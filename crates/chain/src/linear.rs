@@ -30,14 +30,17 @@ pub const RING_ROWS: usize = DELTA_RING.rows();
 /// The conv ring of a layer whose causal depthwise conv has `taps` taps: the inputs of the last
 /// positions a call wrote, the input of position `p` in slot `p mod rows`, so a later call finds
 /// its tokens' predecessors by position without a copy. The delta layers' conv, Mamba-2's and a
-/// short conv's differ in `taps` alone; what a ring does with it is here once.
+/// short conv's differ in `taps` alone, and a body whose verify window is wider than
+/// [`PASS_ROWS`] also in the window it takes back ([`Ring::with_pass`]); what a ring does with
+/// them is here once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ring {
     taps: usize,
+    pass: usize,
 }
 
 impl Ring {
-    /// The ring of a `taps`-tap conv.
+    /// The ring of a `taps`-tap conv that takes back a pass of [`PASS_ROWS`] positions.
     ///
     /// # Panics
     ///
@@ -45,7 +48,34 @@ impl Ring {
     #[must_use]
     pub const fn new(taps: usize) -> Ring {
         assert!(taps >= 1, "Ring::new: a conv of at least one tap");
-        Ring { taps }
+        Ring {
+            taps,
+            pass: PASS_ROWS,
+        }
+    }
+
+    /// The ring of a `taps`-tap conv that takes back a call of `pass` positions: a body whose
+    /// verify window is `pass` rows passes its width here, and every kernel, store size and
+    /// rollback reach that reads the ring reads it from this value.
+    ///
+    /// # Panics
+    ///
+    /// On a conv of no tap or a pass of no position, by name.
+    #[must_use]
+    pub const fn with_pass(taps: usize, pass: usize) -> Ring {
+        assert!(taps >= 1, "Ring::with_pass: a conv of at least one tap");
+        assert!(
+            pass >= 1,
+            "Ring::with_pass: a pass of at least one position"
+        );
+        Ring { taps, pass }
+    }
+
+    /// The positions of the widest call the ring takes back a rollback into: [`PASS_ROWS`] for
+    /// [`Ring::new`], the width [`Ring::with_pass`] was given.
+    #[must_use]
+    pub const fn pass(self) -> usize {
+        self.pass
     }
 
     /// Taps of the conv, the current position's among them.
@@ -60,14 +90,14 @@ impl Ring {
         self.taps - 1
     }
 
-    /// Slots of the ring, [`stores::conv_ring_rows`]: the reach and a pass ([`PASS_ROWS`]). A
-    /// rollback to position `n` inside a call of `m <= PASS_ROWS` positions from `p` reads the
+    /// Slots of the ring, [`stores::conv_ring_rows_for`]: the reach and a pass ([`Ring::pass`]). A
+    /// rollback to position `n` inside a call of `m <= pass` positions from `p` reads the
     /// inputs of `n − reach .. n − 1 >= p − reach + 1`, which the ring holds while it keeps
     /// `m + reach − 1` positions; with `m + reach` the call's writes also never land on the slots
     /// of `p − reach .. p − 1`.
     #[must_use]
     pub const fn rows(self) -> usize {
-        stores::conv_ring_rows(self.taps)
+        stores::conv_ring_rows_for(self.taps, self.pass)
     }
 
     /// f32s of a ring over `channels` channels: `rows · channels`.
@@ -226,33 +256,46 @@ mod tests {
         assert_eq!(shape.channels(), (2 * 16 + 48) * HEAD);
         assert_eq!(shape.ring_len(), 11 * 10_240);
         assert_eq!(Ring::new(7).values(2048), 14 * 2048);
+        // A ring built for a wider window holds that window's rows: 3 + 32 for the Mini's four
+        // taps at its 32-row wide verify.
+        assert_eq!(Ring::with_pass(4, 32).values(6656), 35 * 6656);
+        assert_eq!(Ring::with_pass(4, 32).pass(), 32);
+        assert_eq!(Ring::new(4), Ring::with_pass(4, PASS_ROWS));
     }
 
-    /// After a call of `m <= PASS_ROWS` positions from `p`, the slots hold the inputs the next
+    /// After a call of `m <= ring.pass()` positions from `p`, the slots hold the inputs the next
     /// call reads, whether it continues at `p + m` or a rollback restarts it at any `n` between,
     /// `p` itself included: every predecessor `n − d` is in slot [`Ring::before`] names, or is
-    /// before the sequence's start and so zero. The value written at position `q` is `q + 1`.
-    /// Mutant: `Ring::rows` one row short (`reach + PASS_ROWS − 1`: the call at `m = PASS_ROWS`
-    /// overwrites the slot of `p − reach`), or `before` returns `(p + d) % rows`.
+    /// before the sequence's start and so zero. The value written at position `q` is `q + 1`. The
+    /// ring is the captured verify's ([`PASS_ROWS`] positions) and the wide window's (24 and 32).
+    /// Mutant: `Ring::rows` one row short (`reach + pass − 1`: the call at `m = pass` overwrites
+    /// the slot of `p − reach`), or `before` returns `(p + d) % rows`.
     #[test]
     fn a_ring_holds_every_input_the_next_call_reads() {
         for taps in 1..=8 {
-            let ring = Ring::new(taps);
-            let rows = ring.rows();
-            for p in 0..2 * rows + 3 {
-                for m in 1..=PASS_ROWS {
-                    let mut slots = vec![0usize; rows];
-                    for q in 0..p + m {
-                        slots[q % rows] = q + 1;
-                    }
-                    for n in p..=p + m {
-                        for d in 1..=ring.reach() {
-                            let want = if n < d { 0 } else { n - d + 1 };
-                            let got = ring.before(n, d).map_or(0, |slot| slots[slot]);
-                            assert_eq!(
-                                got, want,
-                                "taps {taps}, call {m} from {p}, next at {n}, d {d}"
-                            );
+            for ring in [
+                Ring::new(taps),
+                Ring::with_pass(taps, 24),
+                Ring::with_pass(taps, 32),
+            ] {
+                let rows = ring.rows();
+                for p in 0..2 * rows + 3 {
+                    for m in 1..=ring.pass() {
+                        let mut slots = vec![0usize; rows];
+                        for q in 0..p + m {
+                            slots[q % rows] = q + 1;
+                        }
+                        for n in p..=p + m {
+                            for d in 1..=ring.reach() {
+                                let want = if n < d { 0 } else { n - d + 1 };
+                                let got = ring.before(n, d).map_or(0, |slot| slots[slot]);
+                                assert_eq!(
+                                    got,
+                                    want,
+                                    "taps {taps}, pass {}, call {m} from {p}, next at {n}, d {d}",
+                                    ring.pass()
+                                );
+                            }
                         }
                     }
                 }
@@ -271,10 +314,22 @@ mod tests {
         assert_eq!(ring.before(21, 6), Some(1));
     }
 
-    /// No conv has no tap.
+    /// No conv has no tap, and no call has no position.
     #[test]
     #[should_panic(expected = "Ring::new: a conv of at least one tap")]
     fn a_ring_of_no_tap_is_refused_by_name() {
         let _ = Ring::new(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "Ring::with_pass: a conv of at least one tap")]
+    fn a_ring_with_a_pass_and_no_tap_is_refused_by_name() {
+        let _ = Ring::with_pass(0, 32);
+    }
+
+    #[test]
+    #[should_panic(expected = "Ring::with_pass: a pass of at least one position")]
+    fn a_ring_of_no_pass_is_refused_by_name() {
+        let _ = Ring::with_pass(4, 0);
     }
 }

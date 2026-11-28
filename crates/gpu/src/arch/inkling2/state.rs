@@ -10,7 +10,8 @@
 //!   rows below the live count are read, and each is written by its own step or pass first, so a
 //!   reset needs nothing of them.
 //! - A visit's conv ring: [`Ring::values`] over the visit's whole channel width (the k and v
-//!   paths, then the two post convs, `conv_res`'s one ring a visit). A position before the
+//!   paths, then the two post convs, `conv_res`'s one ring a visit), its rows the conv's reach and
+//!   the verify window the load was built for ([`Ring::pass`]). A position before the
 //!   sequence start reads zero whatever the ring holds (`conv_res`'s rule); the ring is zeroed at
 //!   load and at every reset all the same.
 //! - The step's words ([`StepIn`]): the token, the position and the ring row of a windowed

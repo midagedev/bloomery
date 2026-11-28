@@ -245,6 +245,10 @@ struct Dims {
     n_head: usize,
     n_kv: usize,
     taps: usize,
+    /// The visits' conv ring: `taps` taps over the verify window the load was built for. Every
+    /// launch that reads or writes a ring, every store's size and [`Body::rollback_reach`] take it
+    /// from here, so the ring's rows are one value.
+    ring: Ring,
     window: usize,
     ff: usize,
     n_expert: usize,
@@ -659,6 +663,19 @@ impl GpuModel<Body> {
     /// key head, a file whose tensors and prompt pass ([`place::pass_bytes`]) exceed the card's
     /// free bytes.
     pub fn open(gpu: Gpu, file: impl Into<Model>, ctx: usize) -> Result<GpuModel<Body>, GpuError> {
+        GpuModel::<Body>::open_with(gpu, file, ctx, None)
+    }
+
+    /// [`GpuModel::<Body>::open`] with the visits' conv rings built for the verify window
+    /// `window` (`BLOOMERY_RECALL_WIDE`) where one is given, so a rollback of up to that many
+    /// positions below the written end finds every input its next step reads
+    /// ([`Body::rollback_reach`]); `None` builds the captured verify's ring.
+    pub fn open_with(
+        gpu: Gpu,
+        file: impl Into<Model>,
+        ctx: usize,
+        window: Option<place::WideVerify>,
+    ) -> Result<GpuModel<Body>, GpuError> {
         let (file, origin) = file.into().into_whole();
         let n_layers = block_count(&file, OPEN)?;
         let hp = Hparams::read(&file).map_err(|e| GpuError::plan(WHAT, e))?;
@@ -687,7 +704,7 @@ impl GpuModel<Body> {
             true,
             |gpu, w| {
                 let stacks = prepare_stacks(gpu.stream(), &file, w, &hp)?;
-                Body::load(gpu, &file, w, (hp, ctx), (Some(stacks), None))
+                Body::load(gpu, &file, w, (hp, ctx, window), (Some(stacks), None))
             },
         )
     }
@@ -754,7 +771,7 @@ impl GpuModel<Body> {
                     gpu,
                     file,
                     w,
-                    (hp.clone(), ctx),
+                    (hp.clone(), ctx, inputs.verify_window),
                     (Some(halves), Some((open, card))),
                 )?;
                 let reserve = inputs
@@ -1042,10 +1059,11 @@ impl Body {
         gpu: &Gpu,
         file: &Split,
         w: &Weights,
-        (hp, ctx): (Hparams, usize),
+        (hp, ctx, window): (Hparams, usize, Option<place::WideVerify>),
         (stacks, placed): (Option<Vec<[String; 3]>>, PlacedOpen<'_>),
     ) -> Result<Body, GpuError> {
         let stream = gpu.stream();
+        let pass = window.map_or(runtime::stores::PASS_ROWS, place::WideVerify::rows);
         if hp.dialect != Dialect::Unsloth {
             return Err(GpuError::shape(
                 WHAT,
@@ -1123,6 +1141,7 @@ impl Body {
             n_head,
             n_kv,
             taps: hp.conv,
+            ring: Ring::with_pass(hp.conv, pass),
             window: hp.swa,
             ff: hp.expert_ff[0],
             n_expert: hp.n_expert,
@@ -1209,7 +1228,7 @@ impl Body {
             visits.iter().map(|v| hp.windowed[v.layer as usize]),
             (n_kv, HEAD),
             (hp.swa, ctx),
-            (Ring::new(d.taps), d.ch),
+            (d.ring, d.ch),
         );
         let stores = shapes
             .into_iter()
@@ -1319,12 +1338,14 @@ impl Body {
 
     /// The positions a rollback takes back, from the written end: every store is positional, so
     /// the least of the conv ring's reach and each windowed visit ring's slack
-    /// ([`runtime::stores::rollback_reach`]).
+    /// ([`runtime::stores::rollback_reach_for`] at the verify window the ring was built for:
+    /// [`runtime::stores::PASS_ROWS`] unless the load was given a wider one).
     #[must_use]
     pub fn rollback_reach(&self) -> u32 {
         let window = self.hp.swa as u64;
-        runtime::stores::rollback_reach(
+        runtime::stores::rollback_reach_for(
             self.d.taps,
+            self.d.ring.pass(),
             self.stores
                 .iter()
                 .filter(|s| s.shape.ring)
@@ -2142,7 +2163,7 @@ impl<'a> Walk<'a> {
         }
         // The k and v short convs on the visit's ring run inside the epilogue's launch, which
         // appends the key and value rows.
-        let ring = Ring::new(d.taps);
+        let ring = d.ring;
         let (heads, dynamic) = if layer.windowed {
             (0, false)
         } else {
@@ -2478,7 +2499,7 @@ impl<'a> Walk<'a> {
                 n_card: d.n_expert,
                 n: d.n,
                 conv: TailConvArgs {
-                    ring: Ring::new(d.taps),
+                    ring: d.ring,
                     ch: d.ch,
                     base: d.bases[3],
                     scale: conv_scale(d.taps, false),
@@ -2510,7 +2531,7 @@ impl<'a> Walk<'a> {
         self.k.conv.enqueue(
             stream,
             ConvResArgs {
-                ring: Ring::new(d.taps),
+                ring: d.ring,
                 d: d.n,
                 base: d.bases[3],
                 ch: d.ch,

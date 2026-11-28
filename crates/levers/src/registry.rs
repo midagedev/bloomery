@@ -95,6 +95,12 @@ pub const INK2_LOOPCD_REF: &str = "BLOOMERY_INK2_LOOPCD_REF";
 pub const INK2_LOOPCD_PLACES: u32 = 3;
 pub const INK2_LOOPCD_MAX: u64 = 2000;
 
+pub const RECALL_WIDE: &str = "BLOOMERY_RECALL_WIDE";
+
+/// The widest window `BLOOMERY_RECALL_WIDE` takes, in rows: the Inkling 2 body's wide verify
+/// window (`model::arch::inkling2::place::WIDE_VERIFY_ROWS` holds itself equal to it).
+pub const RECALL_WIDE_MAX: usize = 32;
+
 /// The largest `BLOOMERY_PREFILL_GROUP`: the batches a V4.1 prompt group
 /// holds at most, which the body's buffers are sized for.
 pub const PREFILL_GROUP_MAX: u64 = 8;
@@ -1751,6 +1757,27 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
                     item: "set_loopcd",
                 },
             },
+        },
+    },
+    LeverSpec {
+        name: RECALL_WIDE,
+        class: Class::A,
+        kind: Kind::Words(&["off", "24", "32"]),
+        default: Unset::Is("off"),
+        doc: "Inkling 2: the rows of the wide verify window the load builds for, `24` or `32`; \
+              `off` (the default) keeps the captured verify's 8. Each visit's short-conv ring \
+              holds the conv's reach and the window (3 + 8 = 11 rows `off`, 27 at `24`, 35 at \
+              `32`), so a rollback of up to that many positions below the written end finds \
+              every input its next step reads: the seat's rollback and its prefix keep reach \
+              that deep, and the plan counts the ring at that size (`off` counts what it always \
+              did). The window is a width the load provides for and nothing walks it yet: the \
+              draft's verify stays the captured 8 rows. It costs 20.4 MB (`24`) or 30.7 MB \
+              (`32`) of card memory on the Mini [derived: 48 visits · 6,656 channels · 4 B · the \
+              rows past 8]. Read where the seat plans and opens the model; refused by name \
+              where a word is none of the row's.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
         },
     },
     LeverSpec {

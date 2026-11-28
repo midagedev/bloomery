@@ -38,6 +38,9 @@ pub struct Inputs {
     pub spec: ModelSpec,
     /// The trunk's stores, a visit a slot ([`KvLayout::of_visits`]).
     pub kv: KvLayout,
+    /// The wide verify window the stores are counted for and a body opened from these inputs
+    /// builds its conv rings for ([`Inputs::with_verify_window`]); `None` the captured verify's.
+    pub verify_window: Option<WideVerify>,
 }
 
 impl Inputs {
@@ -52,6 +55,25 @@ impl Inputs {
             model: read.tensors,
             spec: read.spec,
             kv,
+            verify_window: None,
+        })
+    }
+
+    /// The same inputs with the trunk's conv state counted at the ring a body builds for the
+    /// verify window `window` ([`KvLayout::of_visits_with_pass`]), and the body opened from them
+    /// building that ring: `taps − 1 + window.rows()` rows a visit where the inputs of
+    /// [`Inputs::describe`] count the reach alone. The window's one other consumer is the body's
+    /// own open ([`WideVerify`]).
+    ///
+    /// # Errors
+    ///
+    /// A layer whose stores [`KvLayout::of`] does not size, by layer.
+    pub fn with_verify_window(self, window: WideVerify) -> Result<Inputs, PlacementError> {
+        let kv = KvLayout::of_visits_with_pass(&self.spec, Some(window.rows()))?;
+        Ok(Inputs {
+            kv,
+            verify_window: Some(window),
+            ..self
         })
     }
 
@@ -306,6 +328,55 @@ fn native_fp4_col_bytes(k: usize) -> usize {
 /// ([`pass_bytes`]), and its mixes run the step's launch pair.
 pub const SMALL_PASS_ROWS: usize = 32;
 
+/// The widest verify window the body's conv rings can be built for, in rows: a window walked as a
+/// small pass ([`SMALL_PASS_ROWS`]), the regime its launches are few-block grids in, and the
+/// widest `BLOOMERY_RECALL_WIDE` word.
+pub const WIDE_VERIFY_ROWS: usize = 32;
+const _: () = assert!(WIDE_VERIFY_ROWS <= SMALL_PASS_ROWS);
+const _: () = assert!(WIDE_VERIFY_ROWS > runtime::stores::PASS_ROWS);
+const _: () = assert!(WIDE_VERIFY_ROWS == bloomery_levers::RECALL_WIDE_MAX);
+
+/// A verify window wider than the captured verify's [`runtime::stores::PASS_ROWS`] rows and at
+/// most [`WIDE_VERIFY_ROWS`]: the datum a body's conv rings and the plan's count of them are built
+/// for. The one place a width is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WideVerify(usize);
+
+/// A verify window the body's conv rings cannot be built for: `rows` is not more than the captured
+/// verify's rows and at most [`WIDE_VERIFY_ROWS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "a verify window of {rows} rows: the conv rings are built for a window of more than the \
+     captured verify's {captured} rows and at most {most}",
+    captured = runtime::stores::PASS_ROWS,
+    most = WIDE_VERIFY_ROWS
+)]
+pub struct WideVerifyError {
+    /// The rows asked.
+    pub rows: usize,
+}
+
+impl WideVerify {
+    /// The window of `rows` rows.
+    ///
+    /// # Errors
+    ///
+    /// A width the body's conv rings cannot be built for ([`WideVerifyError`]).
+    pub const fn new(rows: usize) -> Result<WideVerify, WideVerifyError> {
+        if rows > runtime::stores::PASS_ROWS && rows <= WIDE_VERIFY_ROWS {
+            Ok(WideVerify(rows))
+        } else {
+            Err(WideVerifyError { rows })
+        }
+    }
+
+    /// The window's rows.
+    #[must_use]
+    pub const fn rows(self) -> usize {
+        self.0
+    }
+}
+
 /// The card bytes of the buffers of a prompt pass of `rows` rows over `s`, four bytes a value:
 ///
 /// - f32 rows of the model's width: the stream, the attention mix's three inputs, the three
@@ -381,7 +452,9 @@ mod tests {
 
     use super::super::hparams::Loop;
     use super::super::hparams::tests::{keys, tensors};
-    use super::{Inputs, PassShape, banks_of, pass_bytes};
+    use super::{
+        Inputs, PassShape, WIDE_VERIFY_ROWS, WideVerify, WideVerifyError, banks_of, pass_bytes,
+    };
     use crate::arch::place_hybrid::RingForms;
     use crate::arch::synthetic::{V, header_shaped};
     use crate::placement::{KvBytes, PlacementError, PlanLevers, workstation};
@@ -506,6 +579,67 @@ mod tests {
             Err(PlacementError::Unimplemented(items)) => assert!(!items.is_empty()),
             other => panic!("{other:?}, not the coverage refusal"),
         }
+    }
+
+    /// A wide verify window is more rows than the captured verify's 8 and at most
+    /// [`WIDE_VERIFY_ROWS`], and a width outside that is refused by name, with the bounds. The
+    /// lever's own words, 24 and 32, are inside it. Mutants: the lower bound at `>=` (8 passes), the
+    /// upper bound left open (33 passes).
+    #[test]
+    fn a_wide_verify_window_is_checked_where_it_is_made() {
+        assert_eq!(WIDE_VERIFY_ROWS, 32);
+        for rows in [9, 24, 32] {
+            assert_eq!(WideVerify::new(rows).map(WideVerify::rows), Ok(rows));
+        }
+        for rows in [0, 1, 8, 33, 512] {
+            let err =
+                WideVerify::new(rows).expect_err("outside the window the rings are built for");
+            assert_eq!(err, WideVerifyError { rows });
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!("a verify window of {rows} rows"))
+                    && text.contains("more than the captured verify's 8 rows")
+                    && text.contains("at most 32"),
+                "{text}"
+            );
+        }
+    }
+
+    /// The plan of a file under a wide verify window counts the ring the body builds for it: each
+    /// of the small header's 10 visits (the core's two layers three each, the other four one)
+    /// holds `192 · (3 + 32) · 4` = 26,880 B of conv ring at 32 rows, where the reach's count is
+    /// `192 · 3 · 4` = 2,304 B [derived: 192 = 2·32 + 2·64 channels], so the cards' cache term
+    /// grows by 10 · 24,576 = 245,760 B and by nothing else, and the inputs remember the window
+    /// the body is to build for. The unasked inputs count what they always did and name no window.
+    /// Mutants: the plan counting the 8-row ring (`192 · 11 · 4`, 8,448 B a visit) grows the term
+    /// by 61,440 B, 184,320 B short of the 245,760 at 32 rows; the window ignored leaves it
+    /// unmoved.
+    #[test]
+    fn the_plan_counts_the_ring_of_a_wide_verify_window() {
+        let machine = workstation::plan_gate(6);
+        let kv_bytes = |inputs: &Inputs| {
+            inputs
+                .plan(&machine, 64, &PlanLevers::default(), true)
+                .expect("the gate machine plans the file")
+                .cards[0]
+                .kv_bytes
+        };
+        let base = typed_inputs("inkling2-place-wide-base");
+        assert_eq!(base.verify_window, None);
+        let window = WideVerify::new(32).expect("32 rows is a wide window");
+        let wide = typed_inputs("inkling2-place-wide")
+            .with_verify_window(window)
+            .expect("the trunk is sized");
+        assert_eq!(wide.verify_window, Some(window));
+        assert_eq!(wide.kv.layer_bytes(2, 64), 3 * (64 * 128 + 26_880));
+        assert_eq!(wide.kv.layer_bytes(1, 64), 64 * 128 + 26_880);
+        assert_eq!(kv_bytes(&wide) - kv_bytes(&base), 10 * (26_880 - 2_304));
+        assert_eq!(10 * (26_880 - 2_304), 245_760);
+        assert_eq!(
+            10 * (8_448 - 2_304),
+            61_440,
+            "what the 8-row ring would add"
+        );
     }
 
     /// The Mini's walk banks at most four blocks (the stem's, the prelude's pass's two, the

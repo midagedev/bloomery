@@ -16,9 +16,9 @@ impl Rollback for Body {
     /// its conv ring by `position mod rows`, the rest per token), and the next step or pass
     /// writes a position's rows before any launch reads them. The depth is measured from the
     /// written end ([`Body::rollback_floor`]): the conv ring holds [`Body::rollback_reach`]
-    /// positions below it ([`runtime::stores::PASS_ROWS`]), and a position below that is refused
-    /// by name. The written end stays, so a second rollback is as deep as the first and the span
-    /// between.
+    /// positions below it ([`runtime::stores::PASS_ROWS`], or the verify window a wider load's ring
+    /// was built for), and a position below that is refused by name. The written end stays, so a
+    /// second rollback is as deep as the first and the span between.
     fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
         if self.held == u32::MAX {
             return Err(GpuError::shape(
