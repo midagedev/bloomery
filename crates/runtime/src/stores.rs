@@ -39,15 +39,31 @@ pub const fn reader_columns(ubatch: u64) -> u64 {
 }
 
 /// Rows of a recurrent layer's conv ring: the reach of a `conv`-tap conv and
-/// a pass.
+/// a pass of [`PASS_ROWS`] positions.
 ///
 /// # Panics
 ///
 /// On a conv of no tap, by name.
 #[must_use]
 pub const fn conv_ring_rows(conv: usize) -> usize {
+    conv_ring_rows_for(conv, PASS_ROWS)
+}
+
+/// [`conv_ring_rows`] for a ring that takes back a call of `pass` positions: the reach of a
+/// `conv`-tap conv and `pass` rows. A model whose verify window is wider than [`PASS_ROWS`] passes
+/// its width here, in the one place the plan and the card body size a ring from.
+///
+/// # Panics
+///
+/// On a conv of no tap or a pass of no row, by name.
+#[must_use]
+pub const fn conv_ring_rows_for(conv: usize, pass: usize) -> usize {
     assert!(conv >= 1, "conv_ring_rows: a conv of at least one tap");
-    conv - 1 + PASS_ROWS
+    assert!(
+        pass >= 1,
+        "conv_ring_rows_for: a pass of at least one position"
+    );
+    conv - 1 + pass
 }
 
 /// A recurrent layer's conv ring in bytes: [`conv_ring_rows`] rows of `channels` f32 values.
@@ -57,7 +73,17 @@ pub const fn conv_ring_rows(conv: usize) -> usize {
 /// On a conv of no tap, by name.
 #[must_use]
 pub const fn conv_ring_bytes(conv: usize, channels: u64) -> u64 {
-    conv_ring_rows(conv) as u64 * channels * F32_BYTES
+    conv_ring_bytes_for(conv, PASS_ROWS, channels)
+}
+
+/// [`conv_ring_bytes`] for a ring of [`conv_ring_rows_for`] `(conv, pass)` rows.
+///
+/// # Panics
+///
+/// On a conv of no tap or a pass of no row, by name.
+#[must_use]
+pub const fn conv_ring_bytes_for(conv: usize, pass: usize, channels: u64) -> u64 {
+    conv_ring_rows_for(conv, pass) as u64 * channels * F32_BYTES
 }
 
 /// Rows of a PLE conv ring: the reach of `taps` taps `dilation` apart and a
@@ -156,7 +182,20 @@ pub const fn ring_cut_reach(rows: u64, window: u64) -> u64 {
 /// On a conv of no tap, by name.
 #[must_use]
 pub const fn conv_cut_reach(conv: usize) -> usize {
-    conv_ring_rows(conv) - (conv - 1)
+    conv_cut_reach_for(conv, PASS_ROWS)
+}
+
+/// [`conv_cut_reach`] of a ring of [`conv_ring_rows_for`] `(conv, pass)` rows: `pass` positions.
+/// A verify window of `pass` rows written from `p` leaves the written end `p + pass`; a window
+/// that keeps only its first row rolls back to `p + 1`, `pass - 1` below that end, and a step
+/// there reads the inputs of `p - (conv - 2) .. p`, which the ring holds.
+///
+/// # Panics
+///
+/// On a conv of no tap or a pass of no row, by name.
+#[must_use]
+pub const fn conv_cut_reach_for(conv: usize, pass: usize) -> usize {
+    conv_ring_rows_for(conv, pass) - (conv - 1)
 }
 
 /// The positions a body whose stores are all positional takes back, from the end its writes
@@ -169,10 +208,25 @@ pub const fn conv_cut_reach(conv: usize) -> usize {
 /// On a conv of no tap, by name.
 #[must_use]
 pub fn rollback_reach(conv: usize, rings: impl IntoIterator<Item = (u64, u64)>) -> u32 {
+    rollback_reach_for(conv, PASS_ROWS, rings)
+}
+
+/// [`rollback_reach`] of a body whose conv ring takes back a call of `pass` positions
+/// ([`conv_cut_reach_for`]).
+///
+/// # Panics
+///
+/// On a conv of no tap or a pass of no row, by name.
+#[must_use]
+pub fn rollback_reach_for(
+    conv: usize,
+    pass: usize,
+    rings: impl IntoIterator<Item = (u64, u64)>,
+) -> u32 {
     let least = rings
         .into_iter()
         .map(|(rows, window)| ring_cut_reach(rows, window))
-        .fold(conv_cut_reach(conv) as u64, u64::min);
+        .fold(conv_cut_reach_for(conv, pass) as u64, u64::min);
     u32::try_from(least).unwrap_or(u32::MAX)
 }
 
@@ -603,11 +657,12 @@ impl PosLayout {
 mod tests {
     use super::{
         DELTA_VERIFY_ROWS, PASS_ROWS, PROMPT_BATCH, RING_ALIGN, Rows, conv_cut_reach,
-        conv_ring_bytes, conv_ring_rows, cut_depth_keeps, delta_carry_bytes, delta_lane_bytes,
+        conv_cut_reach_for, conv_ring_bytes, conv_ring_bytes_for, conv_ring_rows,
+        conv_ring_rows_for, cut_depth_keeps, delta_carry_bytes, delta_lane_bytes,
         delta_record_bytes, delta_record_words, dense_kv_bytes, index_ring_bytes, index_ring_rows,
         kv_plane_bytes, kv_row_bytes, mamba2_bytes, mamba2_lens, ple_ring_bytes, ple_ring_rows,
         pooled_rows, recurrent_bytes, ring_cut_reach, ring_rows, rollback_floor, rollback_reach,
-        selecting_bytes, selecting_rows_bytes, window_rows,
+        rollback_reach_for, selecting_bytes, selecting_rows_bytes, window_rows,
     };
 
     /// A GQA layer's planes over `ctx` positions are `ctx` rows of the layout asked for: f16 K and V,
@@ -845,8 +900,13 @@ mod tests {
 
     impl SimRing {
         fn new(conv: usize) -> SimRing {
+            SimRing::with_pass(conv, PASS_ROWS)
+        }
+
+        /// The ring of a body that verifies windows of `pass` rows.
+        fn with_pass(conv: usize, pass: usize) -> SimRing {
             SimRing {
-                slots: vec![None; conv_ring_rows(conv)],
+                slots: vec![None; conv_ring_rows_for(conv, pass)],
                 conv,
             }
         }
@@ -889,6 +949,111 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The ring a body builds for a verify window of `pass` rows takes back `pass` positions from
+    /// the written end and not one more, at the captured verify's 8 rows and at the wide
+    /// window's 24 and 32, for every conv of two taps up to eight: a step at the position `depth`
+    /// below the end finds its predecessors exactly while `depth <= pass`, and
+    /// [`conv_cut_reach_for`], [`rollback_reach_for`] and [`rollback_floor`] say so. The three
+    /// arithmetic functions of the captured verify are the `_for` ones at [`PASS_ROWS`]. Mutants: a
+    /// ring a row short (`conv_ring_rows_for` returning `conv - 2 + pass`) fails the reach's
+    /// equality with `pass` and the step at the floor; a reach that answers [`PASS_ROWS`] for a wide
+    /// window fails the equality with `pass`.
+    #[test]
+    fn a_conv_ring_takes_back_the_window_it_is_built_for_and_no_more() {
+        for conv in 1..=8usize {
+            assert_eq!(conv_ring_rows(conv), conv_ring_rows_for(conv, PASS_ROWS));
+            assert_eq!(conv_cut_reach(conv), conv_cut_reach_for(conv, PASS_ROWS));
+            assert_eq!(
+                rollback_reach(conv, [(1030, 1024)]),
+                rollback_reach_for(conv, PASS_ROWS, [(1030, 1024)])
+            );
+            assert_eq!(
+                conv_ring_bytes(conv, 10),
+                conv_ring_bytes_for(conv, PASS_ROWS, 10)
+            );
+        }
+        for pass in [PASS_ROWS, 24, 32] {
+            for conv in 2..=8usize {
+                let ctx = format!("conv {conv}, pass {pass}");
+                assert_eq!(conv_ring_rows_for(conv, pass), conv - 1 + pass, "{ctx}");
+                assert_eq!(conv_cut_reach_for(conv, pass), pass, "{ctx}");
+                let reach = rollback_reach_for(conv, pass, []);
+                assert_eq!(reach as usize, pass, "{ctx}");
+                let end = 100;
+                let mut ring = SimRing::with_pass(conv, pass);
+                (0..end).for_each(|p| ring.write(p));
+                let floor = rollback_floor(end as u32, reach) as usize;
+                assert_eq!(floor, end - pass, "{ctx}");
+                for q in end - pass - 3..=end {
+                    assert_eq!(
+                        ring.reads_hold(q),
+                        q >= floor,
+                        "{ctx}: a step at {q} after writes to {end}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A verify window of `pass` rows from `p` writes `p .. p + pass`, and a window whose first
+    /// rejected draft is row 1 keeps its first row alone and rolls back to `p + 1`, `pass - 1`
+    /// below the written end: the ring built for that window finds every input the step at `p + 1`
+    /// reads, at 24 and at 32 rows and for every conv of two taps up to eight, where the 8-row ring
+    /// of the captured verify has lost them (this is why a wide window needs its ring built for
+    /// it). Mutant: `conv_ring_rows_for` that ignores `pass` (the 8-row ring) fails the first
+    /// assertion.
+    #[test]
+    fn a_wide_window_that_keeps_only_its_first_row_is_taken_back() {
+        for pass in [24, 32] {
+            for conv in 2..=8usize {
+                let p = 50;
+                let window = |ring: &mut SimRing| {
+                    (0..p + pass).for_each(|q| ring.write(q));
+                };
+                let (mut wide, mut captured) = (SimRing::with_pass(conv, pass), SimRing::new(conv));
+                window(&mut wide);
+                window(&mut captured);
+                let end = (p + pass) as u32;
+                let n = p + 1;
+                assert!(
+                    n >= rollback_floor(end, rollback_reach_for(conv, pass, [])) as usize,
+                    "conv {conv}, pass {pass}: the floor takes the cut to {n}"
+                );
+                assert!(
+                    wide.reads_hold(n),
+                    "conv {conv}, pass {pass}: the step at {n} after a window written to {end}"
+                );
+                assert!(
+                    !captured.reads_hold(n),
+                    "conv {conv}, pass {pass}: the 8-row ring does not take the window back"
+                );
+                assert!(
+                    n < rollback_floor(end, rollback_reach(conv, [])) as usize,
+                    "conv {conv}, pass {pass}: the captured verify's floor refuses the cut"
+                );
+            }
+        }
+    }
+
+    /// A ring of the Mini's visits' 6,656 channels at four taps holds `conv_ring_rows_for` rows: 11
+    /// at the captured verify's 8, 27 at 24, 35 at 32 [derived: 3 + pass], so 292,864 B, 718,848 B
+    /// and 931,840 B a visit; a pass of no position is refused by name. Mutant: `pass` dropped
+    /// (the reach's 3 rows), or rows counted at f16.
+    #[test]
+    fn a_ring_for_a_wide_window_is_its_rows_of_f32_channels() {
+        for (pass, rows, bytes) in [(8, 11, 292_864), (24, 27, 718_848), (32, 35, 931_840)] {
+            assert_eq!(conv_ring_rows_for(4, pass), rows);
+            assert_eq!(conv_ring_bytes_for(4, pass, 6_656), bytes);
+        }
+        assert_eq!(conv_ring_bytes(4, 6_656), 292_864);
+    }
+
+    #[test]
+    #[should_panic(expected = "conv_ring_rows_for: a pass of at least one position")]
+    fn a_ring_for_a_pass_of_no_position_is_refused_by_name() {
+        let _ = conv_ring_rows_for(4, std::hint::black_box(0));
     }
 
     /// The depth is measured from the written end. Writes to 34 and a rollback to 30 leave the

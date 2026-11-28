@@ -1256,13 +1256,28 @@ impl KvLayout {
     /// recurrent state buffer a cache slot, its channels the widest layer's,
     /// src/models/inkling2.cpp:70-87). Every other mixer's hold is [`KvLayout::of`]'s, at its
     /// stored layer; the plan reads a layer's visits' stores at its stored index, beside the
-    /// weights it holds once.
+    /// weights it holds once. The conv state counts the reach alone: `taps − 1` rows a visit.
     ///
     /// # Errors
     ///
     /// A layer whose stores [`KvLayout::of`] does not size, by layer.
     pub fn of_visits(spec: &ModelSpec) -> Result<KvLayout, PlacementError> {
-        let conv = conv_state_bytes(spec);
+        KvLayout::of_visits_with_pass(spec, None)
+    }
+
+    /// [`KvLayout::of_visits`] with the conv state counted at the ring a body builds for a verify
+    /// window of `pass` rows where one is given: `taps − 1 + pass` rows a visit
+    /// ([`stores::conv_ring_bytes_for`], the arithmetic the card body sizes its ring by); `None` is
+    /// [`KvLayout::of_visits`]'s count.
+    ///
+    /// # Errors
+    ///
+    /// A layer whose stores [`KvLayout::of`] does not size, by layer.
+    pub fn of_visits_with_pass(
+        spec: &ModelSpec,
+        pass: Option<usize>,
+    ) -> Result<KvLayout, PlacementError> {
+        let conv = conv_state_bytes(spec, pass);
         let mut holds = Vec::with_capacity(spec.layers.len());
         let mut ropes: Vec<(u32, u32)> = Vec::new();
         let mut sink_row = 0;
@@ -1532,8 +1547,10 @@ fn built(holds: Vec<Hold>, ropes: Vec<(u32, u32)>, sink_row: u64) -> KvLayout {
 /// A trunk's short-convolution state a visit, in bytes: the last `taps − 1` inputs over
 /// `2·kv + 2·hidden` channels of its widest relative-position bias layer, f32 — the reference's
 /// one recurrent state buffer a cache slot, its channels the widest layer's
-/// (src/models/inkling2.cpp:78-87). 0 for a trunk that holds no such layer.
-fn conv_state_bytes(spec: &ModelSpec) -> u64 {
+/// (src/models/inkling2.cpp:78-87). With a `pass`, the ring the body builds for a verify window of
+/// that many rows instead: `taps − 1 + pass` rows ([`stores::conv_ring_bytes_for`]). 0 for a trunk
+/// that holds no such layer.
+fn conv_state_bytes(spec: &ModelSpec, pass: Option<usize>) -> u64 {
     let mut channels = 0;
     let mut taps = 0;
     for l in &spec.layers {
@@ -1544,7 +1561,10 @@ fn conv_state_bytes(spec: &ModelSpec) -> u64 {
             taps = taps.max(u64::from(a.taps));
         }
     }
-    channels * taps.saturating_sub(1) * stores::F32_BYTES
+    match pass {
+        Some(pass) if taps > 0 => stores::conv_ring_bytes_for(taps as usize, pass, channels),
+        _ => channels * taps.saturating_sub(1) * stores::F32_BYTES,
+    }
 }
 
 /// How many times a loop runs stored layer `layer`: the loop's `passes` inside its core, once
@@ -2622,33 +2642,32 @@ mod tests {
     /// are the loop's.
     /// Mutants: a visit's state dropped, the core's visits not multiplied, the ring counted a
     /// visit.
-    #[test]
-    fn a_relbias_layer_holds_its_visits_stores() {
-        let relbias = |window: Option<u32>| {
-            Mixer::RelBias(models::RelBias {
-                heads: 24,
-                kv_heads: 8,
-                head_dim: 128,
-                window,
-                out_gate: models::OutGate::Proj,
-                d_rel: 16,
-                extent: 1024,
-                qk_clip: 22.627_417,
-                rel_clip: 8.0,
-                log_floor: 8192,
-                log_alpha: 0.1,
-                taps: 4,
-                dynamic: window.is_none(),
-            })
-        };
-        let (row, conv) = (
-            8 * 2 * 128 * stores::F16_BYTES,
-            (2 * 1024 + 2 * 2304) * 3 * 4,
-        );
-        assert_eq!((row, conv), (4_096, 79_872));
+    /// The published Mini's relative-position bias mixer (24 heads over 8 key heads of 128, 4
+    /// taps), over `window` positions or none.
+    fn mini_relbias(window: Option<u32>) -> Mixer {
+        Mixer::RelBias(models::RelBias {
+            heads: 24,
+            kv_heads: 8,
+            head_dim: 128,
+            window,
+            out_gate: models::OutGate::Proj,
+            d_rel: 16,
+            extent: 1024,
+            qk_clip: 22.627_417,
+            rel_clip: 8.0,
+            log_floor: 8192,
+            log_alpha: 0.1,
+            taps: 4,
+            dynamic: window.is_none(),
+        })
+    }
+
+    /// The published Mini's trunk: 24 stored layers, the windowless 5, 11, 17 and 23, hidden 2304,
+    /// the core [6, 18) three passes.
+    fn mini_spec() -> models::ModelSpec {
         let layers: Vec<models::LayerSpec> = (0..24)
             .map(|l| models::LayerSpec {
-                mixer: relbias((l % 6 != 5).then_some(1024)),
+                mixer: mini_relbias((l % 6 != 5).then_some(1024)),
                 ffn: models::Ffn::Dense {
                     ff: 0,
                     act: models::Act::ReluSqr,
@@ -2657,7 +2676,7 @@ mod tests {
                 extras: Vec::new(),
             })
             .collect();
-        let mut spec = models::ModelSpec {
+        models::ModelSpec {
             arch: models::Arch::Inkling2,
             hidden: 2304,
             vocab: 201_024,
@@ -2681,7 +2700,17 @@ mod tests {
                 tools: None,
                 reasoning: None,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn a_relbias_layer_holds_its_visits_stores() {
+        let (row, conv) = (
+            8 * 2 * 128 * stores::F16_BYTES,
+            (2 * 1024 + 2 * 2304) * 3 * 4,
+        );
+        assert_eq!((row, conv), (4_096, 79_872));
+        let mut spec = mini_spec();
         let kv = KvLayout::of_visits(&spec).expect("the trunk is sized");
         let at = |l: usize, ctx| kv.layer_bytes(l, ctx);
         // A stem windowed layer, the stem's windowless layer 5, a core windowed layer's 3 visits,
@@ -2716,7 +2745,7 @@ mod tests {
         let plain = KvLayout::of_visits(&spec).expect("the trunk is sized");
         assert_eq!(plain.layer_bytes(6, 64), ring_rows(1024, 64) * row + conv);
         // The mixer alone does not name its visits: `of` refuses it by name.
-        let err = KvLayout::of([&relbias(Some(1024))]).expect_err("refused");
+        let err = KvLayout::of([&mini_relbias(Some(1024))]).expect_err("refused");
         let PlacementError::Unimplemented(items) = err else {
             panic!("{err:?}, not the unimplemented list");
         };
@@ -2726,6 +2755,48 @@ mod tests {
             items[0].feature.contains("a relative-position bias mixer"),
             "{items:?}"
         );
+    }
+
+    /// The plan counts the ring the body builds for a verify window of `pass` rows when asked, and
+    /// the reach alone otherwise: the Mini's 6,656 channels (2·1,024 + 2·2,304) at four taps are
+    /// 79,872 B a visit counted by the reach (3 rows, as `of_visits` always counted them) and
+    /// `(3 + pass)` rows of 26,624 B counted for the window: 718,848 B at 24 and 931,840 B at 32
+    /// [derived: 26,624 = 6,656·4]. The 48 visits' conv then total 3,833,856 B by the reach,
+    /// 34,504,704 B at 24 and 44,728,320 B at 32; the card's ring at the captured verify's 8 rows
+    /// is 14,057,472 B [derived: 11 rows], 10,223,616 B past what the reach count holds, which
+    /// this does not change. Only the conv term moves: the planes' rows and every other layer's
+    /// hold are as before. Mutants: the window counted as the 8-row ring (292,864 B a visit), the
+    /// reach counted besides the window, `pass` ignored.
+    #[test]
+    fn the_conv_state_counts_the_ring_a_wide_window_builds() {
+        let spec = mini_spec();
+        let per_visit = |kv: &KvLayout| {
+            // A windowless stem layer's visit at one position: one row and the conv state.
+            kv.layer_bytes(5, 1) - 4_096
+        };
+        let reach = KvLayout::of_visits(&spec).expect("the trunk is sized");
+        assert_eq!(per_visit(&reach), 79_872);
+        assert_eq!(
+            per_visit(&KvLayout::of_visits_with_pass(&spec, None).expect("sized")),
+            79_872,
+            "no window asked is the reach's count"
+        );
+        for (pass, conv) in [(8, 292_864), (24, 718_848), (32, 931_840)] {
+            let wide = KvLayout::of_visits_with_pass(&spec, Some(pass)).expect("sized");
+            assert_eq!(per_visit(&wide), conv, "pass {pass}");
+            // Everything but the conv state is the reach's layout's: the 40 windowed and 8
+            // windowless visits of the trunk at 4,096 positions differ by the conv term alone.
+            let whole = |kv: &KvLayout| (0..24).map(|l| kv.layer_bytes(l, 4096)).sum::<u64>();
+            assert_eq!(
+                whole(&wide) - whole(&reach),
+                48 * (conv - 79_872),
+                "pass {pass}"
+            );
+        }
+        assert_eq!(48 * 79_872, 3_833_856);
+        assert_eq!(48 * 718_848, 34_504_704);
+        assert_eq!(48 * 931_840, 44_728_320);
+        assert_eq!(48 * 292_864 - 48 * 79_872, 10_223_616);
     }
 
     /// A stack is card-routed when the common kernel table gives its type the entry this

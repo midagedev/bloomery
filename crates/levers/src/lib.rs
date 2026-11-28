@@ -35,8 +35,9 @@ use registry::REGISTRY;
 pub use registry::{
     AUTOTUNE, ELASTIC, INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES,
     INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, PREPARE_Q8,
-    REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX,
-    ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP, SPLIT_WALK, XSTREAM,
+    RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS,
+    ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP,
+    SPLIT_WALK, XSTREAM,
 };
 pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
@@ -1835,6 +1836,19 @@ impl Levers {
     pub fn ink2_loopcd_ref(&self) -> u32 {
         let n = Levers::defaulted(INK2_LOOPCD_REF, self.count(INK2_LOOPCD_REF));
         u32::try_from(n).unwrap_or_else(|_| panic!("{INK2_LOOPCD_REF}={n} past u32"))
+    }
+
+    /// `BLOOMERY_RECALL_WIDE`: the rows of the wide verify window an Inkling 2 load builds its conv
+    /// rings and plan for, `24` or `32` ([`RECALL_WIDE_MAX`] at most); `None` off, the captured
+    /// verify's rows.
+    #[must_use]
+    pub fn recall_wide(&self) -> Option<usize> {
+        match Levers::defaulted(RECALL_WIDE, self.word(RECALL_WIDE)) {
+            "off" => None,
+            "24" => Some(24),
+            "32" => Some(RECALL_WIDE_MAX),
+            other => panic!("{RECALL_WIDE} holds {other:?}, a word its row does not take"),
+        }
     }
 
     /// `BLOOMERY_ROUTE_RESIDENT_BONUS`: λ, the bonus a routed decode step adds to the selection

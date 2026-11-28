@@ -90,7 +90,6 @@ use crate::tensor::{Window, WindowMut, copy_row};
 use crate::weights::Weights;
 use crate::{DeviceBufferRaw, Gpu, GpuError};
 use bloomery_levers::Ink2PassAct;
-use chain::linear::Ring;
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
 use model::arch::inkling2::hparams::{Hparams, Loop};
@@ -1606,7 +1605,7 @@ impl<'a> RowWalk<'a> {
             }
         }
         // The k and v short convs over the rows on the visit's ring.
-        let ring = Ring::new(d.taps);
+        let ring = d.ring;
         let (heads, dynamic) = if layer.windowed {
             (0, false)
         } else {
@@ -2094,7 +2093,7 @@ impl<'a> RowWalk<'a> {
         self.k.conv.enqueue(
             stream,
             ConvResArgs {
-                ring: Ring::new(d.taps),
+                ring: d.ring,
                 d: d.n,
                 base: d.bases[3],
                 ch: d.ch,

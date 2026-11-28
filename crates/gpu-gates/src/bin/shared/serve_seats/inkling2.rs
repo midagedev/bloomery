@@ -168,6 +168,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::INK2_LOOPCD,
     bloomery_levers::INK2_LOOPCD_REF,
     bloomery_levers::INK2_PASS_ACT,
+    bloomery_levers::RECALL_WIDE,
     bloomery_levers::HOST_POPULATE,
     bloomery_levers::HOST_LOCK,
     bloomery_levers::CARD_DONTNEED,
@@ -521,6 +522,9 @@ struct OpenSeat {
     loopcd: Option<(f32, u32)>,
     /// The rows the prompt pass's routed GEMMs read (`BLOOMERY_INK2_PASS_ACT`).
     pass_act: Ink2PassAct,
+    /// The wide verify window the conv rings are built for (`BLOOMERY_RECALL_WIDE`), `None` the
+    /// captured verify's. A placed load builds for the window its inputs carry, which is this one.
+    window: Option<place::WideVerify>,
     /// The placed load's inputs, for a file whose experts the card leg does not run.
     placed: Option<PlacedOpen>,
 }
@@ -548,7 +552,7 @@ impl Inkling2 {
         let mut m = match a.placed {
             None => {
                 let gpu = Gpu::open_card_after_hook(&a.card, a.device)?;
-                GpuModel::<Body>::open(gpu, file, a.ctx)?
+                GpuModel::<Body>::open_with(gpu, file, a.ctx, a.window)?
             }
             Some(p) => {
                 let (split, _) = file.into_whole();
@@ -1192,7 +1196,14 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         a.template_file.path(),
         "inkling2",
     )?;
-    let inputs = Inputs::read(split)?;
+    let window = levers
+        .recall_wide()
+        .map(place::WideVerify::new)
+        .transpose()?;
+    let inputs = match window {
+        Some(w) => Inputs::read(split)?.with_verify_window(w)?,
+        None => Inputs::read(split)?,
+    };
     let hp = Hparams::read(split).map_err(|e| format!("{}: {e}", path.display()))?;
     let plan_levers = PlanLevers::from_levers(&levers)?;
     let (slots, from) = slots_of(a.parallel, a.ctx.is_some(), DEFAULT_SLOTS)?;
@@ -1342,6 +1353,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             .ink2_loopcd()
             .map(|omega| (omega, levers.ink2_loopcd_ref())),
         pass_act: levers.ink2_pass_act(),
+        window,
         placed: host_experts.then(|| PlacedOpen {
             inputs,
             machine: machine.clone(),

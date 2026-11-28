@@ -762,6 +762,7 @@ fn accessors_read_their_rows() {
             INK2_PASS_ACT,
             INK2_LOOPCD,
             INK2_LOOPCD_REF,
+            RECALL_WIDE,
             ROUTE_RESIDENT_BONUS,
             ROUTE_TOPK,
             ROUTE_MASK,
@@ -835,6 +836,28 @@ fn ink2_passes_takes_one_to_five_and_refuses_the_rest() {
             panic!("{bad:?} is not a count of the row and must be refused");
         };
         assert!(e.to_string().contains(INK2_PASSES), "{e}");
+    }
+}
+
+/// `BLOOMERY_RECALL_WIDE` is off unset and as `off`, takes the widths 24 and 32 (the widest being
+/// [`RECALL_WIDE_MAX`]), and refuses any other word by name with the words the row takes.
+#[test]
+fn recall_wide_takes_off_24_and_32_and_refuses_the_rest() {
+    let wide = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.recall_wide());
+    assert_eq!(wide(&[]).unwrap(), None);
+    assert_eq!(wide(&[(RECALL_WIDE, "off")]).unwrap(), None);
+    assert_eq!(wide(&[(RECALL_WIDE, "24")]).unwrap(), Some(24));
+    assert_eq!(wide(&[(RECALL_WIDE, "32")]).unwrap(), Some(RECALL_WIDE_MAX));
+    assert_eq!(RECALL_WIDE_MAX, 32);
+    for bad in ["8", "16", "33", "64", "on", "Off", "32 ", ""] {
+        let Err(e) = wide(&[(RECALL_WIDE, bad)]) else {
+            panic!("{bad:?} is not a word of the row and must be refused");
+        };
+        let text = e.to_string();
+        assert!(
+            text.contains(RECALL_WIDE) && text.contains("one of off, 24, 32"),
+            "{text}"
+        );
     }
 }
 
