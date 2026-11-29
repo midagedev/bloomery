@@ -56,8 +56,9 @@ pub const ANSWER: &str = "<|message_model|><|content_text|>";
 /// What ends a generation whose prompt ended with [`ANSWER`]: the model opening a thinking block
 /// or another text block after the answer block closed. A request for no thinking has its answer
 /// in that block, so a block of either kind after it is the model going on past its answer
-/// (thinking it was asked not to do, or the answer again), and its text would join the answer's
-/// in `content`. A call block after the answer is the turn's own and runs on.
+/// (thinking it was asked not to do, or the answer again); the text block's text would join the
+/// answer's in `content` and the thinking block's leak as `reasoning_content`. A call block after
+/// the answer is the turn's own and runs on.
 #[must_use]
 pub fn after_answer_stops() -> [String; 2] {
     [format!("{HEADER}{THINK}"), format!("{HEADER}{TEXT}")]
