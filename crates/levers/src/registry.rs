@@ -782,7 +782,8 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               `dspark` finds it and the plan holds it, the recall draft where it is not (it \
               reads no file and sets no bytes aside), and the plain path on a load that is \
               not the whole-card one or a plan with no room for a draft beside the context, \
-              each miss named in the `draft rule` record's why, never a refusal. Every other binary and \
+              each miss named in the `draft rule` record's why; a found checkpoint folder that \
+              does not open is refused, as under a set word. Every other binary and \
               family refuses each word by name, `off` included (the qwen3 and raon1 seats' apart).",
         site: Site::Parsed {
             left: &[],

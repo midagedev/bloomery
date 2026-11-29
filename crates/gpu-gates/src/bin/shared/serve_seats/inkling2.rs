@@ -865,8 +865,9 @@ impl Seat for Inkling2 {
 }
 
 /// What the unset `BLOOMERY_DRAFT` serves: the DSpark draft under the width chooser where its
-/// folder is found and the whole-card plan holds it beside the context, else the plain path
-/// ([`draft_of`]). The serving default; false serves the plain path unset, as `off` does.
+/// folder is found and the whole-card plan holds it beside the context, else the recall draft, else
+/// the plain path ([`draft_of`]). The serving default; false serves the plain path unset, as `off`
+/// does.
 const UNSET_SERVES_DSPARK: bool = true;
 
 /// What `BLOOMERY_DRAFT` resolved to before the plan ([`draft_of`]): the draft the load opens,
@@ -874,9 +875,9 @@ const UNSET_SERVES_DSPARK: bool = true;
 struct DraftRule {
     draft: Option<OpenDraft>,
     why: String,
-    /// The draft is the unset word's: a plan the draft's reserve (or the whole-card plan the
-    /// verify needs) leaves short serves the plain path instead ([`DraftRule::plain`]), where a
-    /// set word's is the plan's refusal.
+    /// The draft is the unset word's: where a plan the draft's reserve (or the whole-card plan
+    /// the verify needs) leaves short, the DSpark draft yields to the recall draft and either to
+    /// the plain path ([`DraftRule::plain`]); a set word's is the plan's refusal.
     unset: bool,
 }
 
