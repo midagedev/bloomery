@@ -1,0 +1,28 @@
+# Round defaulton, the start's A/B (same source, one line apart), tape n1: the seed's saving on a context with nothing to recall. Inkling 2 Mini UD-Q4_K_XL, one RTX 5090. Two binaries built from the round's tree: `bloomery-defaulton`
+# (Recall::RULE seed: Some(Seed::LINE), the seeded start) and `bloomery-defaulton-rot` (the same tree with `seed: None`, the old rotation: the warm queue forces 28 verifies, widths 7..1 four each); arms
+# BLOOMERY_DRAFT=recall on each, and BLOOMERY_DRAFT=off on the seeded tree as the anchor. The first sitting of this round (unset vs off, the seeded build) measured n1 -1.05 % +- 0.19, n2d -0.49 +- 0.13,
+# n2l -0.51 +- 0.31, a1 at N 1024 +83.1 % +- 0.97; its `mtp width` records show the loss of n1 is 31 windows that kept 41 ids at the measured costs (plain 5.04 ms, k=1 7.32, k=2 8.30, k=3 8.43 ms):
+# 234.1 ms against 206.6 ms for 41 plain steps = 27.5 ms = 5.5 steps = 1.07 % of 512 [derived from the record, the row's -1.05 % is the measurement]. This A/B prices what the seed itself saves.
+#
+# Paper decomposition. Replay of the recorded greedy text through Recall + Choosing on a mock clock (c(r) = 1.386 + 0.21 (r - 2) steps; a throwaway test of crates/runtime/src/recall.rs), first request, N = 512:
+#  n1: seeded wall 513.4 steps, rotation 527.3 (F +1.4 vs +15.3): a seeded rate 2.7 % above the rotation's.
+# The replay under-states the real loss (n1: replay F +1.4 steps, measured 5.4; the real k=1 verify costs 1.452 steps against the line's 1.386 and the seed's 1.29) and its error on the old start was -4.0,
+# -2.6, +4.4 steps on n1, n2d, n2l; the band is the replay's difference +- the error over N.
+# Resource timeline per unit (a decode step; a verify window of k + 1 rows): host CPU 2 us recall + launch and readback (serial); card SMs 5.04 ms a step at D 95, 5.40 ms at D 3,757, a verify (1.45 + 0.2 (k - 1))
+# steps; PCIe 4 B a kept token; host DRAM < 0.2 MB; NVMe 0. The wall is the card's sum; the seeded start removes the verifies the rotation forces, nothing else differs between the two binaries.
+kind: ab
+question: does the seeded start (Recall::RULE seed) leave a fresh server's first request faster than the old 28-verify rotation, on a context with nothing to recall
+  (n1, 95-id prompt, 512 tokens), same binary otherwise?
+term: tg tok/s @ n=512, depth 95 (the d1 essay prompt ids), BLOOMERY_DRAFT=recall, seeded tree against the rotation tree (changed = seeded), LCPP_WARM_EOS=stop,
+  thinking off, Inkling-2-Mini-UD-Q4_K_XL.gguf, RTX 5090, a fresh server a row (first request)
+unit: %
+predict: 1.6..3.8
+rounds: 6
+sd: 0.3 % <sitting 1 of this round: n1 recall-arm sd 0.15 %, off 0.14 %, the arms' sds 0.05 to 0.58 %>
+condition: one lease for the call (tools/ref/depth-serve.sh, 3 arms x N rounds), the 5090 alone and no ComfyUI; the two recall arms print `draft rule drafts=recall`
+  in the round-1 hook and their rows carry a `draft n/acc` column, the off arm none; the binaries' sha256 differ (the seed line) and each equals itself before and
+  after; [cpu-busy], [other-busy] and [cold] rows are out of the means
+decide-in: inside +1.6..+3.8 %: the seed is what moved the first request from the rotation's loss toward the unset row's -1.05 %; report the mean and the interval.
+decide-below: below +1.6 %: the seed saves less than derived: the loss of the first request is the gate's learning of the acceptance, not the forced rotation; report
+  the records and name the learning as the term.
+decide-above: above +3.8 %: the rotation costs more than the replay says (the real verify costs more than the line); report it and the rotation's rate.

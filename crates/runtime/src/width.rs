@@ -35,7 +35,9 @@
 //!   width's cost and that walk times the ids walked past it.
 //!
 //! Until every width's cost holds [`Rule::min_timings`] readings the passes
-//! rotate the widths, widest first, and nothing is decided. Past that two
+//! rotate the widths, widest first, and nothing is decided; a rule with a
+//! [`Rule::seed`] rotates the plain step alone, whose first readings start the
+//! verify widths' costs, and decides from the first window on. Past that two
 //! choices are made, each on its own profile:
 //!
 //! - the gate, on the last `1 / calibrate` windows that filled their room
@@ -190,6 +192,37 @@ impl Mode {
     }
 }
 
+/// The line a verify width's cost starts on when no rotation reads it
+/// ([`Rule::seed`]): a verify of `k` drafted ids costs the plain step's median
+/// times `1 + pass + row · k`.
+///
+/// Derivation: a verify of `k + 1` rows streams the weights the plain step
+/// streams, once, so it costs the step and what the further rows add. The
+/// measured cells in steps, at 2, 4 and 8 rows, are 1.209, 1.620 and 2.401 on
+/// a dense 27B (`recall`'s `VERIFY_STEPS`, a line `1 + 0.2 k`) and 1.386,
+/// 1.81 and 2.65 on a mixture-of-experts model (rig-log recallpol 2, a line
+/// `1 + 0.18 + 0.21 k`: the rows' union of experts is a pass constant the dense
+/// model has not). [`Seed::LINE`] is the middle of the two, a prior that is
+/// no reading of this card and no per-card figure, only the step's own time
+/// carried over the rows; a width's own readings replace it, each through
+/// the median of [`Rule::timings`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Seed {
+    /// The share of the step a verify costs over a plain step whatever its
+    /// width.
+    pub pass: f64,
+    /// The share of the step each drafted id adds.
+    pub row: f64,
+}
+
+impl Seed {
+    /// The middle of the dense and the mixture-of-experts lines (the type).
+    pub const LINE: Seed = Seed {
+        pass: 0.09,
+        row: 0.2,
+    };
+}
+
 /// The chooser's numbers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rule {
@@ -237,6 +270,12 @@ pub struct Rule {
     pub timings: usize,
     /// Readings of every width's cost before the chooser compares rates.
     pub min_timings: usize,
+    /// A start with no rotation: the verify widths' costs start from the
+    /// plain step's own median, read in the first [`Rule::min_timings`] plain
+    /// passes, along a [`Seed`] line, [`Rule::min_timings`] readings of it
+    /// each, and the readings the passes take replace them. `None` starts
+    /// with the rotation.
+    pub seed: Option<Seed>,
     /// The calibration's step: how far a tested position's `g_i` moves
     /// toward what happened. The mean profile moves by it too, and the gate
     /// rates the widths over the last `1 / calibrate` windows, the windows
@@ -276,6 +315,7 @@ impl Rule {
         dwell: 5,
         timings: 8,
         min_timings: 4,
+        seed: None,
         calibrate: 0.05,
         prior: None,
         probe_every: 64,
@@ -305,6 +345,10 @@ impl Rule {
             "a cost of zero readings"
         } else if self.timings < self.min_timings {
             "a cost's readings fewer than its decision minimum"
+        } else if self.seed.is_some_and(|s| {
+            !(s.pass.is_finite() && s.pass >= 0.0 && s.row.is_finite() && s.row >= 0.0)
+        }) {
+            "the cost seed's shares must be finite and not negative"
         } else if self.dwell > self.timings {
             "a dwell of more readings than a cost holds"
         } else if !(self.calibrate > 0.0 && self.calibrate <= 1.0) {
@@ -961,6 +1005,8 @@ pub struct Choosing<D, C = Wall> {
     /// The widths whose readings are not all in: the warm-up's rotation,
     /// or a width a probe started over.
     warm: VecDeque<usize>,
+    /// The verify widths' costs have been seeded ([`Rule::seed`]), once.
+    seeded: bool,
     /// The rotation's readings as the check that drops them sees them (the
     /// module).
     start: Start,
@@ -1054,8 +1100,17 @@ where
             read_at: vec![0; widths],
             fresh: vec![0; widths],
             dwelling: false,
-            warm: (0..widths).rev().collect(),
-            start: Start::Warming,
+            warm: if rule.seed.is_some() {
+                VecDeque::from([0])
+            } else {
+                (0..widths).rev().collect()
+            },
+            seeded: false,
+            start: if rule.seed.is_some() {
+                Start::Settled
+            } else {
+                Start::Warming
+            },
             ids: vec![0; D::WIDTH],
             p: vec![0.0; D::WIDTH],
             a: vec![0.0; D::WIDTH],
@@ -1302,6 +1357,7 @@ impl<D, C: Clock> Choosing<D, C> {
         {
             self.warm.pop_front();
         }
+        self.seed_costs();
         if warming && self.warm.is_empty() {
             if matches!(self.start, Start::Warming) {
                 self.start = Start::Provisional(self.medians.iter().map(|&m| (m, 0)).collect());
@@ -1315,6 +1371,22 @@ impl<D, C: Clock> Choosing<D, C> {
             }
         }
         Ok(())
+    }
+
+    /// The verify widths' costs seeded from the plain step's median once it
+    /// holds its readings ([`Rule::seed`]); nothing for a rule with no seed.
+    fn seed_costs(&mut self) {
+        let (Some(seed), Some(step), false) = (self.rule.seed, self.medians[0], self.seeded) else {
+            return;
+        };
+        self.seeded = true;
+        for k in 1..self.costs.len() {
+            let ms = step * (1.0 + seed.pass + seed.row * k as f64);
+            for _ in 0..self.rule.min_timings {
+                self.costs[k].push(ms);
+            }
+            self.medians[k] = self.costs[k].median();
+        }
     }
 
     /// The rate of verifying `k` ids over the profile `a` at `k`'s cost;
@@ -1852,7 +1924,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use super::{Batch, Choosing, Chosen, Mode, Rule, Tally, Wall, WidthError, expected};
+    use super::{Batch, Choosing, Chosen, Mode, Rule, Seed, Tally, Wall, WidthError, expected};
     use crate::mock::{Call, Clockwork, Mock, MockError, Quiet};
     use crate::{
         Advance, Committed, Draft, Plain, Speculative, Stop, TapNeed, Target, Want, generate,
@@ -3642,6 +3714,26 @@ mod tests {
                     ..Rule::DEFAULT
                 },
                 "a period of zero passes",
+            ),
+            (
+                Rule {
+                    seed: Some(Seed {
+                        pass: -0.1,
+                        row: 0.2,
+                    }),
+                    ..Rule::DEFAULT
+                },
+                "the cost seed's shares must be finite and not negative",
+            ),
+            (
+                Rule {
+                    seed: Some(Seed {
+                        pass: 0.09,
+                        row: f64::NAN,
+                    }),
+                    ..Rule::DEFAULT
+                },
+                "the cost seed's shares must be finite and not negative",
             ),
         ] {
             assert_eq!(rule.check(), Err(WidthError::Rule(why)));

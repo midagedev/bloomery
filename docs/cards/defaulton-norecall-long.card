@@ -1,0 +1,21 @@
+# Round defaulton, Step 1, tape n2 at N = 1408: the amortized figure. The fixed warm-up cost F (derived 22 steps, the n1 and deep cards) is paid once a server; the marginal cost m
+# a step after it is the closed gate's probes and the host's 2 us (0.2 .. 0.3 %). A first request of N steps shows -(F / N + m): -1.6 % - 0.3 % = -1.9 % at N = 1408 [derived],
+# against -4.4 % at N = 512 on the deep card: the pair (N = 512, N = 1408 on one tape) separates F from m, which one N cannot. The lever-off greedy text of n2 ends at EOS id 1487
+# [look L0, untimed], so N = 1408 keeps the predicted_n of every arm equal to N with LCPP_WARM_EOS=stop.
+# Resource timeline and the other terms: as the n1 and deep cards. The longer window adds 896 decode steps at the closed gate's probe rate (1 verify in 256 passes after the
+# first two): 3 more verifies, 1.5 steps, inside m.
+kind: ab
+question: at N = 1408 (a first request on the deep context n2), what is the recall draft's cost once the chooser's warm-up is spread over 1,408 steps, on the one RTX 5090?
+term: tg tok/s @ n=1408, depth 3697 (the n2 prompt ids), bloomery-serve at the serving defaults with BLOOMERY_DRAFT=recall against BLOOMERY_DRAFT=off, LCPP_WARM_EOS=stop,
+  thinking off, Inkling-2-Mini-UD-Q4_K_XL.gguf, RTX 5090, one binary, a fresh server a row
+unit: %
+predict: -3.0..-1.0
+rounds: 6
+condition: one lease for the call (3 arms x 6 rounds), the 5090 alone and no ComfyUI; the recall arm's rows carry `draft n/acc` with n of about 110..300 (the closed gate's probes add
+  a few) and the off arms' rows none, or the row is void; every row's predicted_n is 1408 (the runner fails a row that is not); [cpu-busy], [other-busy] and [cold] rows are out of
+  the means; the binary's sha256 equals before and after
+decide-in: inside -3.0..-1.0 %: F / N + m as derived; with the N = 512 cards this gives F and m, and the lead's condition is read off them (a first request under about 1,000 steps loses
+  more than the ruler; a server's later requests lose m)
+decide-below: below -3.0 %: the cost does not amortize as 1 / N: a per-step term (host work, probes more often than derived) is larger than derived; read draft n/acc, report
+decide-above: above -1.0 %: the warm-up amortizes faster than derived or the gate opens and pays; inside the ruler of 0 (|effect| under 0.8 %) the first-request loss at N = 512 is only
+  the fixed cost and the long-run cost is zero within the ruler: report F and m from the pair

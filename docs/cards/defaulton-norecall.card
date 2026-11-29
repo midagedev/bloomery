@@ -1,0 +1,46 @@
+# Round defaulton, Step 1, tape n1: the cost of the recall draft on a context with nothing to recall. Inkling 2 Mini UD-Q4_K_XL, one RTX 5090,
+# bloomery-serve at main 1f1669064 (one binary, three arms: BLOOMERY_DRAFT=off, BLOOMERY_DRAFT=recall, and off again with the explicit
+# BLOOMERY_RECALL_WIDE=off as the A/A), the serving defaults otherwise. Tape n1 = the English essay prompt d1 of the ftape set (95 ids, no source in
+# the prompt, thinking off; the base binary's lever-off greedy text runs past 900 ids with no EOS [look L0, untimed], so N = 512 is inside it).
+#
+# Paper decomposition (per request of N = 512 steps; step = the plain decode step, 5.07 ms at D 95 [look L0 of this round, untimed: 197.11 tok/s, one fresh server, N 900], 6.13 ms at D 3757 on the older binary [measured, 163.17 tok/s, LOG 11-28]; the verdict is a ratio):
+#  A. host per step, recall arm: Recall::push 3 hashed inserts + Recall::propose 3 lookups (crates/runtime/src/recall.rs, O(1) a step, the
+#     context's length does not enter) + the chooser's bookkeeping: about 2 us of 6130 us = 0.03 % [derived]. Serial with the card (the next step's input is the last token).
+#  B. the chooser's warm-up (crates/runtime/src/width.rs: `warm: (0..widths).rev()`, `if let Some(&k) = self.warm.front()` forces k, `k.min(n)`, no cut by the
+#     proposal's p): until every width's cost holds min_timings = 4 readings the proposals are verified at widths 7, 6, .. 1 in turn, each a pass of k+1 rows
+#     whatever the match's quality: 7 widths x 4 = 28 forced verifies, each needing a proposal (a 3-gram match). Pass cost c(rows) = 1.386 + 0.21 (rows - 2)
+#     plain steps [derived, recallpol 2: c(2) 1.386, c(4) 1.81, c(8) 2.65], sum over k = 1..7 of c(k+1) = 14.1, x4 = 56.4 step-equivalents. A pass keeps
+#     1 + a ids, a about 0.23 on d1 (pos share 0.086, AL 1.02 over positions [offline, recallpol 3]), 33.6 kept in 28 passes. Loss = 56.4 - 33.6 = 22.8 steps.
+#     All 28 proposals come inside the window iff pos share >= 28/512 = 5.5 % (d1: 8.6 %, 44 proposals).
+#  C. after the warm-up the gate closes (plain rate beats the drafted by margin_close 1.05), shadows cost 0 (the draft reads no weights), the closed probes
+#     verify at +64, +192, +448 passes: about 1 more verify in the window, 0.5 steps.
+#  Total [derived]: (22.8 + 0.5 + 0.2 host) / 512 = -4.5 % of the off arm's rate. The offline replay of the same tape (recallpol, the calibrated chooser
+#  without the warm-up and the probes) says -0.3 .. +0.1 %: the run separates the two models by 4 percent, the ruler is 0.77 at 6 rounds.
+#
+# Resource timeline per unit (one decode step; one forced warm-up verify of r rows): host CPU 2 us recall + the step's launch and token readback (serial: the
+# next step needs the token); card SMs 6.13 ms a step, c(r) x 6.13 = 8.5 .. 16.2 ms a verify of r = 2 .. 8 rows (the weight stream is read once, the rows ride on it);
+# PCIe 4 B token readback, one launch; host DRAM the recall tables, 3 x (D + N) x 16 B = under 0.1 MB, cache-resident; NVMe 0 (the model is resident before the request).
+# NOTE the warm-up is the chooser's start-of-life state: its queue is built once per server (Choosing::new), so a long-lived server pays the 22 steps once (about 0.12 s) and a
+# fresh server's first request, which this run times, carries all of it; the deep and long cards (n2) split the fixed cost from the marginal one.
+# Wall = the card's term plus the serial host tail: a sum, and only the card's verify rows matter. The flow lever is already the draft-and-verify (bulk); the
+# loss is the verifies spent learning the cost table at each server's start, a term under no other resource's shadow. Report-only candidate if it is
+# the loss: seed the chooser's cost medians from the body's measured c(r) so the warm-up forces no verify (not built here).
+kind: ab
+question: does the recall draft (BLOOMERY_DRAFT=recall) leave the decode rate unchanged on a context with nothing to recall (tape n1, English essay,
+  95-id prompt), or does the chooser's forced warm-up cost more than the ruler, on the one RTX 5090?
+term: tg tok/s @ n=512, depth 95 (the d1 essay prompt ids), bloomery-serve at the serving defaults with BLOOMERY_DRAFT=recall against BLOOMERY_DRAFT=off,
+  LCPP_WARM_EOS=stop, thinking off, Inkling-2-Mini-UD-Q4_K_XL.gguf, RTX 5090, one binary, a fresh server a row (the first request, warm-up included)
+unit: %
+predict: -6.5..-2.5
+rounds: 6
+condition: one lease for the call (tools/ref/depth-serve.sh, 3 arms x 6 rounds, BLOOMERY_AB_ROUNDS=6), the 5090 alone and no ComfyUI; the recall arm's rows carry a
+  `draft n/acc` column with n of about 110..150 ids (28 forced verifies) and the off arms' rows carry none, or the row is void; the round-1 hook prints /props'
+  draft row and the `draft rule` record of each arm (recall, off, off); [cpu-busy], [other-busy] and [cold] rows are out of the means; the binary's sha256 equals
+  before and after
+decide-in: inside -6.5..-2.5 %: the chooser's forced warm-up (28 verifies at widths 7..1) is the term and the offline replay is the wrong model for a short
+  generation; STOP, no unconditional flip of BLOOMERY_DRAFT; report the loss and the N it needs (its fixed cost, 22 steps, is -4.5 % at 512 and -2.2 % at 1024)
+  so the lead decides the condition (a warm-up that forces no verify, or draft only after a match of 12 ids or more)
+decide-below: below -6.5 %: more than the warm-up explains, a term not derived (per-step host work, the prompt's table rebuild, a record print on the path); read
+  the draft n/acc column and the `mtp width` record, report, no flip
+decide-above: above -2.5 %: the warm-up costs less than derived (fewer proposals reach 28, or the cost medians come seeded); inside the ruler of 0 (|effect| under 0.8 %)
+  the offline replay stands and Step 2 starts; between -2.5 and -0.8 % the loss is past the ruler and below the derived: report the number, STOP per the spec's kill line
