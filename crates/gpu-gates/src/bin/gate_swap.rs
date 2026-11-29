@@ -114,7 +114,11 @@
 //!   its lane threads off that cpu.
 //! - hints: a machine whose config does not lend starts no `swap-advise`
 //!   thread, one that lends starts `ADVISE_THREADS` (its mutant: the lane
-//!   starts them for every machine).
+//!   starts them for every machine); unset lends over a map whose tier holds
+//!   experts and has the card's copy of its places, and over no other (its
+//!   mutants: unset lends everywhere; unset never lends; unset over a tier
+//!   with no copy is refused), and a machine asked to lend over a tier with
+//!   no copy is refused by name.
 //! - lane-a: a reset under a closed window (c7's arm, every job's staging
 //!   paced so that jobs taken one after another overlap) stages its seed
 //!   copies on two lane threads or more, back at the seed, and the trace
@@ -894,35 +898,69 @@ mod gate {
         Ok(ok)
     }
 
-    /// hints: a machine whose config does not lend starts no `swap-advise`
-    /// thread (a load that does not lend starts the lane's threads and no
-    /// more), one that lends starts [`ADVISE_THREADS`]. Both machines open
-    /// over a map with no tier: only the lane's threads differ.
-    fn hints(gpu: &Gpu, pm: &probe_kernels::LoadedModule) -> Result<bool, GateError> {
-        let mut started = [0; 2];
-        for (n, lend) in started.iter_mut().zip([false, true]) {
+    /// hints: what a machine's lend ask comes to, read at the `swap-advise`
+    /// threads its lane starts (a machine that does not lend starts the lane's
+    /// threads and no more, one that lends starts [`ADVISE_THREADS`]) and at
+    /// whether it opens. Over a map with no tier expert, `Some(false)` and
+    /// unset do not lend and `Some(true)` does. Over a map whose tier holds
+    /// experts and has no card copy of its places, unset does not lend and
+    /// opens, `Some(true)` is refused by name; with the copy, unset lends.
+    fn hints(
+        gpu: &Gpu,
+        pm: &probe_kernels::LoadedModule,
+        trace: &Trace,
+    ) -> Result<bool, GateError> {
+        // (arm, the map holds tier experts, the card holds the tier's places,
+        // the ask, the threads wanted or `None` for a refusal by name)
+        type Arm = (&'static str, bool, bool, Option<bool>, Option<usize>);
+        const ARMS: [Arm; 6] = [
+            ("off, no tier expert", false, false, Some(false), Some(0)),
+            (
+                "on, no tier expert",
+                false,
+                false,
+                Some(true),
+                Some(ADVISE_THREADS),
+            ),
+            ("unset, no tier expert", false, false, None, Some(0)),
+            ("unset, tier experts, no copy", true, false, None, Some(0)),
+            ("on, tier experts, no copy", true, false, Some(true), None),
+            (
+                "unset, tier experts, copy",
+                true,
+                true,
+                None,
+                Some(ADVISE_THREADS),
+            ),
+        ];
+        let tiers = tier_sets(trace);
+        let mut ok = true;
+        for (arm, tiered, copy, ask, want) in ARMS {
             let before = tids_named("swap-advise")?;
+            let map = seed_map(if tiered { &tiers } else { &[] })?;
+            if copy {
+                map.tier_places(gpu.stream(), 0)?;
+            }
             let asked = MachineCfg {
-                lend,
+                lend: ask,
                 ..cfg(DELAY, DEADLINE)
             };
-            let r = start(gpu, pm, seed_map(&[])?, Faults::default(), asked)?;
-            if let Some(e) = &r.err {
-                println!("hints: the machine (lend {lend}) did not open: {e} FAIL");
-                return Ok(false);
-            }
+            let r = start(gpu, pm, map, Faults::default(), asked)?;
             let now = tids_named("swap-advise")?;
-            *n = now.iter().filter(|t| !before.contains(t)).count();
+            let started = now.iter().filter(|t| !before.contains(t)).count();
+            let good = match (want, &r.err) {
+                (Some(n), None) => started == n,
+                (None, Some(e)) => e.contains("no card copy"),
+                _ => false,
+            };
+            println!(
+                "hints: {arm}: {started} swap-advise threads (want {want:?}), error {} {}",
+                show(&r.err),
+                verdict(good)
+            );
+            ok &= good;
             drop(r);
         }
-        let ok = started == [0, ADVISE_THREADS];
-        println!(
-            "hints: a machine that does not lend started {} swap-advise threads (want 0), one \
-             that lends {} (want {ADVISE_THREADS}) {}",
-            started[0],
-            started[1],
-            verdict(ok)
-        );
         Ok(ok)
     }
 
@@ -1579,7 +1617,7 @@ mod gate {
             max_rows: MAX_ROWS,
             unrouted: Vec::new(),
             deadline,
-            lend: false,
+            lend: Some(false),
         }
     }
 
@@ -5977,7 +6015,7 @@ mod gate {
         ok &= fault_code()?;
         ok &= stall(&gpu, &pm, &trace)?;
         ok &= placement(&gpu, &pm)?;
-        ok &= hints(&gpu, &pm)?;
+        ok &= hints(&gpu, &pm, &trace)?;
         ok &= lane_window(&gpu, &pm, &trace, &a)?;
         ok &= lane_due(&gpu, &pm, &trace, &a)?;
         ok &= lane_flush(&gpu, &pm, &trace, &a)?;

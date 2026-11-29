@@ -64,7 +64,9 @@
 //!   continued: its held step fails, naming the node's release and the lost
 //!   card, and returns no token from the rows node 1 served after it.
 //! - Lend: the residency machine under `mid-p0-s1` with `BLOOMERY_NODE_LEND=1`
-//!   lends a tier expert to the stage card. A reseed names, in each tier
+//!   (the fresh load below leaves it unset, the default, which lends over its
+//!   map: a tier of this process with the card's copy of its places) lends a
+//!   tier expert to the stage card. A reseed names, in each tier
 //!   layer, the layer's first tier expert in the place of the seed's last
 //!   card expert, so the machine lends it at once (the clause needs no
 //!   skewed router). Node 0 with the tier on a fresh node 1 and the same plan
@@ -81,7 +83,7 @@
 //!   lends again in the second history exactly as a fresh one does (each
 //!   lending load must have lent over its second history). That fresh load,
 //!   and the lent run, are held to the run of a machine that lends nothing
-//!   within the residency's stream rule (`GREEDY_MARGIN`: the greedy ids
+//!   (`BLOOMERY_NODE_LEND=0`) within the residency's stream rule (`GREEDY_MARGIN`: the greedy ids
 //!   equal or parted first at a near tie, every logits row before that within
 //!   the band), not bit for bit: the fresh load must have lent (its map says
 //!   how many), and a lend moves a tier expert to the card, which changes
@@ -257,6 +259,16 @@ mod gate {
     }
 
     impl LendArm {
+        /// What the arm's load has [`NODE_LEND`] at: the fresh load leaves it
+        /// unset, the default, which lends over this load's map.
+        fn asks(self) -> Option<bool> {
+            match self {
+                LendArm::Base => Some(false),
+                LendArm::Fresh => None,
+                LendArm::Node | LendArm::Local => Some(true),
+            }
+        }
+
         fn word(self) -> &'static str {
             match self {
                 LendArm::Node => "node",
@@ -2032,8 +2044,9 @@ mod gate {
 
     /// One load of the lend clause (`--lend <arm> <gib> <out>`, the module
     /// doc's Lend): the plan under `gib` GiB opened under [`LEND_RESIDENCY`],
-    /// the machine lending when [`NODE_LEND`] is set (the clause's loads that lend
-    /// have it, the base has not; any other pairing is refused here). The base
+    /// the machine lending by [`NODE_LEND`] (the base load has it `0`, the
+    /// local and node loads `1`, the fresh load unset, the default; any other
+    /// pairing is refused here). The base
     /// and the fresh load are reseeded to the seed alone and write their
     /// history to `out` and its routing ([`Routed`]) to `out`'s `.routed`; the
     /// fresh load's machine must have lent over it, and the places' copy is
@@ -2046,11 +2059,11 @@ mod gate {
     fn lend_run(c: &Common, arm: LendArm, gib: u64, out: &Path) -> Result<bool, GateError> {
         let lends = arm != LendArm::Base;
         let asked = bloomery_levers::node_lend()?;
-        if asked != lends {
+        if asked != arm.asks() {
             return Err(format!(
-                "{NODE_LEND} is {} in the {} arm of the lend clause",
-                if asked { "set" } else { "unset" },
-                arm.word()
+                "{NODE_LEND} is {asked:?} in the {} arm of the lend clause, which asks {:?}",
+                arm.word(),
+                arm.asks()
             )
             .into());
         }
@@ -2229,8 +2242,16 @@ mod gate {
             }
             cmd.args(["--lend", arm.word(), &gib.to_string()])
                 .arg(path(arm));
-            if arm != LendArm::Base {
-                cmd.env(NODE_LEND, "1");
+            match arm {
+                LendArm::Base => {
+                    cmd.env(NODE_LEND, "0");
+                }
+                LendArm::Fresh => {
+                    cmd.env_remove(NODE_LEND);
+                }
+                LendArm::Node | LendArm::Local => {
+                    cmd.env(NODE_LEND, "1");
+                }
             }
             if arm == LendArm::Node {
                 cmd.env(TIER_NODES, addr.to_string());

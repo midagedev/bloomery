@@ -288,14 +288,16 @@ impl Residency {
 }
 
 /// The lend lever (`BLOOMERY_NODE_LEND`): `1` lets the machine lend the
-/// experts homed on a tier to the stage card (`0`, unset: they run where the
-/// load put them for the machine's life). A lent expert is an ordinary
-/// resident the rule may admit and evict; its bytes come from the host's file
-/// like any admit's, the tier keeps its own, and an eviction gives the expert
-/// back to its tier slot ([`SlotMap::lend`]). A machine over a map whose tier
-/// holds experts and has no card copy of its places ([`SlotMap::tier_places`])
-/// refuses to lend by name. The lever registry parses it
-/// (`bloomery_levers::node_lend`); a load hands the machine the bool as
+/// experts homed on a tier to the stage card (`0`: they run where the load
+/// put them for the machine's life; unset: the machine lends over a map that
+/// holds tier experts and a card copy of every holding tier's places, and
+/// does not lend over any other). A lent expert is an ordinary resident the
+/// rule may admit and evict; its bytes come from the host's file like any
+/// admit's, the tier keeps its own, and an eviction gives the expert back to
+/// its tier slot ([`SlotMap::lend`]). A machine asked to lend (`1`) over a
+/// map whose tier holds experts and has no card copy of its places
+/// ([`SlotMap::tier_places`]) refuses by name. The lever registry parses it
+/// (`bloomery_levers::node_lend`); a load hands the machine what it read as
 /// [`MachineCfg::lend`].
 pub use bloomery_levers::NODE_LEND;
 
@@ -2011,6 +2013,10 @@ enum Gate {
     Returned,
 }
 
+/// The card copies of the tiers' place views a lending machine writes, one per
+/// tier the map names ([`SlotMap::tier_copies`]).
+type TierViews = Vec<Option<Arc<DeviceTensor<u32>>>>;
+
 /// The shape a machine is built for.
 #[derive(Clone, Debug)]
 pub struct MachineCfg {
@@ -2037,8 +2043,11 @@ pub struct MachineCfg {
     /// preparation and staging.
     pub deadline: Duration,
     /// The machine lends the experts homed on a tier to the stage card
-    /// ([`NODE_LEND`]); `false` leaves them where the load put them.
-    pub lend: bool,
+    /// ([`NODE_LEND`]): `Some(false)` leaves them where the load put them,
+    /// `Some(true)` lends or refuses by name, `None` (unset) lends where the
+    /// map allows it ([`SwapMachine::lend_tables`]) and leaves them
+    /// otherwise.
+    pub lend: Option<bool>,
 }
 
 /// The machine's view of a load's map ([`SwapMachine::new`]): per layer, the
@@ -2121,7 +2130,7 @@ pub struct SwapMachine {
     /// Per tier: the card copy of its view the machine writes as an expert
     /// is lent or comes home ([`SlotMap::tier_places`]); `None` for a tier no
     /// reader made one for.
-    tier_views: Vec<Option<Arc<DeviceTensor<u32>>>>,
+    tier_views: TierViews,
     /// The words queued for the tiers' copies: (layer, id, tier, entry),
     /// written with the card's ([`SwapMachine::write_changed`]).
     tier_changed: Vec<(usize, u32, usize, u32)>,
@@ -2250,8 +2259,7 @@ impl SwapMachine {
             ));
         }
         let layout = SwapMachine::layout(slots, &cfg.pinned, cfg.params.spares)?;
-        let lend = cfg.lend;
-        let tier_views = SwapMachine::lend_tables(slots, lend)?;
+        let (lend, tier_views) = SwapMachine::lend_tables(slots, cfg.lend)?;
         let mut unrouted = Vec::with_capacity(cfg.unrouted.len());
         for &l in &cfg.unrouted {
             let cap = match layers.contains(&l) {
@@ -2477,34 +2485,42 @@ impl SwapMachine {
             .map_err(|e| rule_err("SwapMachine::new", e))
     }
 
-    /// The card copies of the tiers' views a lending machine writes
-    /// ([`SlotMap::tier_copies`]), one per tier the map names; none when it
-    /// does not lend. Refused by name: a lending machine over a tier that
-    /// holds experts in some layer and has no copy: the handoff would still
-    /// read those experts' places as the tier's.
-    fn lend_tables(
-        slots: &SlotMap,
-        lend: bool,
-    ) -> Result<Vec<Option<Arc<DeviceTensor<u32>>>>, GpuError> {
-        if !lend {
-            return Ok(Vec::new());
+    /// Whether the machine lends, and the card copies of the tiers' views a
+    /// lending machine writes ([`SlotMap::tier_copies`]), one per tier the
+    /// map names; none when it does not lend. Asked to lend (`Some(true)`),
+    /// a tier that holds experts in some layer and has no copy is refused by
+    /// name: the handoff would still read those experts' places as the
+    /// tier's. Unset (`None`) lends when the map has experts homed on a tier
+    /// and every tier that holds some has its copy, and does not lend
+    /// otherwise, refusing nothing.
+    fn lend_tables(slots: &SlotMap, ask: Option<bool>) -> Result<(bool, TierViews), GpuError> {
+        if ask == Some(false) {
+            return Ok((false, Vec::new()));
         }
         let views = slots.tier_copies();
+        let mut homed_any = false;
         for (tier, view) in views.iter().enumerate() {
             let homed = slots
                 .layers()
                 .any(|l| slots.on_tier_of(tier, l).is_ok_and(|k| k > 0));
+            homed_any |= homed;
             if homed && view.is_none() {
-                return Err(GpuError::shape(
-                    "SwapMachine::new",
-                    format!(
-                        "{NODE_LEND}=1 over tier {tier}, which holds experts and has no card \
-                         copy of its places: the machine writes that copy as an expert is lent"
-                    ),
-                ));
+                return match ask {
+                    None => Ok((false, Vec::new())),
+                    Some(_) => Err(GpuError::shape(
+                        "SwapMachine::new",
+                        format!(
+                            "{NODE_LEND}=1 over tier {tier}, which holds experts and has no card \
+                             copy of its places: the machine writes that copy as an expert is lent"
+                        ),
+                    )),
+                };
             }
         }
-        Ok(views)
+        match (ask, homed_any) {
+            (None, false) => Ok((false, Vec::new())),
+            _ => Ok((true, views)),
+        }
     }
 
     /// The staging window word: the lane copies while it is nonzero (a due

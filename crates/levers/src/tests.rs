@@ -2893,16 +2893,16 @@ fn word_ops_reads_each_word_and_refuses_the_rest() {
     assert!(read(&env(&[(WORD_OPS, "kernel")]), NO_LEVER).is_ok());
 }
 
-/// The residency machine's lend ([`Scope::NodeLend`]): unset is off, `0` and `1`
-/// are the two values, anything else is refused by name, and every binary's
-/// `main` acts on it.
+/// The residency machine's lend ([`Scope::NodeLend`]): unset is its own state
+/// (the machine resolves it over the load's map), `0` and `1` are the two
+/// values, anything else is refused by name, and every binary's `main` acts
+/// on it.
 #[test]
-fn node_lend_is_off_unless_one() {
-    let lend =
-        |pairs: &[(&str, &str)]| read(&env(pairs), Scope::NodeLend).map(|l| l.flag(NODE_LEND));
-    assert!(!lend(&[]).unwrap());
-    assert!(!lend(&[(NODE_LEND, "0")]).unwrap());
-    assert!(lend(&[(NODE_LEND, "1")]).unwrap());
+fn node_lend_is_unset_unless_asked() {
+    let lend = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::NodeLend).map(|l| l.node_lend());
+    assert_eq!(lend(&[]).unwrap(), None);
+    assert_eq!(lend(&[(NODE_LEND, "0")]).unwrap(), Some(false));
+    assert_eq!(lend(&[(NODE_LEND, "1")]).unwrap(), Some(true));
     for bad in ["on", "true", "2", "", " 1"] {
         let Err(e) = lend(&[(NODE_LEND, bad)]) else {
             panic!("{bad:?} is not a flag of the row and must be refused");
