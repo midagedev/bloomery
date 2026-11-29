@@ -56,11 +56,34 @@
 //!     three pairwise different: each word reaches the role it names), and `exact` again after the
 //!     others leaves the first `exact`'s bits (the setter turns the FP4 rows off and on without a
 //!     trace).
+//! 14. `wide_verify_is_pass`: the wide verify (`GpuModel::step_wide`, 9 to 32 rows walked as one
+//!     prompt pass ending in the head over every row in groups of eight) on a load whose conv
+//!     rings were built for the widest window, at windows of 9, 24, 31 and 32 rows from the
+//!     sequence's start and from five positions under the windowed key rings' turn, under each
+//!     pass word: every row's argmax is the host argmax of the row `prompt_pass_scored` keeps
+//!     for the same ids, and the written stores are the pass's bit for bit. The premise is held
+//!     with it: the ids vary along a window and the second head group's ids are not the first's.
+//! 15. `wide_verify_rolls_back`: on loads whose rings were built for a window of 24 and of 32, after
+//!     a wide verify of the whole window `rollback` keeping 0, 1, 6, `w - 9` and `w - 1` rows
+//!     (the rollback reach is the window) leaves the next two steps equal, token and logits
+//!     bits, to a pass of the kept rows followed by those steps; one position below the reach
+//!     is refused by name with the model standing, and a window one row past the rings' is
+//!     refused by name before any launch.
+//! 16. `wide_verify_refused`: on the default load (rings of the captured verify's rows, the lever
+//!     off) a wide verify of 9 and of 32 rows is refused by name for the rings, and a count the
+//!     entry takes at no load (8 rows, 33 rows) for its range, each leaving the model where it
+//!     stood: the next step equals a run that made no call.
 //!
 //! Clauses 8 and 9 read the tier's model file (the fixture's on the fixture tier, the Mini's on
-//! the real tier): its expert stacks, nothing else. Clauses 10 to 13 load the whole file; 10, 11
-//! and 13 run on the fixture tier, where the sets are; the real tier runs 12 and the development
-//! timing (the pass at `DEV_P` rows and the graph step at `DEV_DEPTH`, printed, no pin).
+//! the real tier): its expert stacks, nothing else. Clauses 10 to 16 load the whole file; 10, 11,
+//! 13, 14, 15 and 16 run on the fixture tier, where the sets are (14 and 15 on loads of their
+//! own, built for the window); the real tier runs 12 and the development timing (the pass at
+//! `DEV_P` rows and the graph step at `DEV_DEPTH`, printed, no pin).
+//!
+//! What 14 and 15 cannot see: the fixture fills every mix query with 1, so the head's mix over the
+//! banks weighs them alike there, and a wrong bank or query a uniform weight hides turns neither;
+//! the ids a window of random ids yields say nothing of text. The real-file check of the round
+//! (the probe's tapes through the entry) reads real queries and real rows.
 //!
 //! [derived] [`PP_BAND`]: the two kernels compute the same f32 rule in two orders — the step's
 //! lane dot and segment merge against the tensor core's k16 steps and the tile walk — with the
@@ -76,7 +99,10 @@
 //! out turn `prefill_attn`; any change to the controller's order of rounding turns `control_rows`;
 //! SwiGLU in SiTU's place in the route block turns `moe_rows`; the conv rings cleared at a pass
 //! boundary turn `pass_is_steps`; every visit routed by the first visit's picks turns
-//! `pass_is_the_oracle`; a pass buffer one row short turns `pass_reserve`.
+//! `pass_is_the_oracle`; a pass buffer one row short turns `pass_reserve`; a head group that
+//! reads its rows from the first group's base turns `wide_verify_is_pass` at the ninth row; a
+//! conv ring one row short of the window with the lever on turns the whole-window case of
+//! `wide_verify_rolls_back` (two short, the one-row case too).
 //! A native fill that scales its codes by half turns `moe_rows`' FP4 clauses and the first visits
 //! of `full` and `gate-up`; the `exact` word left reading the FP4 rows turns `exact`'s clauses and
 //! `pass_act_words`; `gate-up` left running the down GEMM in FP4 turns `pass_act_words`.
@@ -1044,7 +1070,7 @@ mod gate {
         use super::clause;
         use bloomery_gpu::arch::inkling2::{Body, StoreHost, TAP_STAGES};
         use bloomery_gpu::model::StepMode;
-        use bloomery_gpu::{Gpu, GpuModel};
+        use bloomery_gpu::{Gpu, GpuError, GpuModel};
         use bloomery_gpu_gates::prompts::{MARGIN_FLOOR, std_normal_cdf};
         use bloomery_gpu_gates::rel::rel;
         use bloomery_gpu_gates::tier::{self, Tier};
@@ -1056,7 +1082,7 @@ mod gate {
         use gguf::quant::half_to_f32;
         use model::arch::Arch;
         use model::arch::inkling2::hparams::Hparams;
-        use model::arch::inkling2::place::Inputs;
+        use model::arch::inkling2::place::{Inputs, WIDE_VERIFY_ROWS, WideVerify};
         use refset::arch::{inkling2, prompt_tables};
 
         const NAME: &str = "gate_inkling2_pp";
@@ -1850,6 +1876,290 @@ mod gate {
             Ok(())
         }
 
+        /// The window widths clauses 14 and 15 run: one past the captured verify's rows, a
+        /// multiple of the head's group of eight (24), one under the widest and the widest. At 9
+        /// and 31 the last head group is the head's eight rows ending at the window's last row, so
+        /// it overlaps the group before it.
+        const WIDE_WIDTHS: [usize; 4] = [9, 24, 31, 32];
+
+        /// The ids a wide clause walks: set `e`'s prompt, cycled, `n` of them.
+        fn cycled(s: &SetE, n: usize) -> Vec<u32> {
+            s.prompt.iter().copied().cycle().take(n).collect()
+        }
+
+        /// The first positions of a wide window: the sequence's start, and five positions under
+        /// the turn of the windowed visits' key rings (`stores::ring_rows`), so the window crosses
+        /// it and its rows land on both ends of the ring.
+        fn wide_starts(hp: &Hparams) -> Result<[usize; 2], GateError> {
+            let ring = usize::try_from(runtime::stores::ring_rows(hp.swa as u64, CTX as u64))?;
+            let start = ring
+                .checked_sub(5)
+                .filter(|&s| s > 0)
+                .ok_or_else(|| format!("{NAME}: a key ring of {ring} rows"))?;
+            Ok([0, start])
+        }
+
+        /// The first index of the largest value, as the head's argmax breaks ties; a NaN is
+        /// refused by name.
+        fn host_argmax(row: &[f32]) -> Result<u32, GateError> {
+            if row.is_empty() || row.iter().any(|x| x.is_nan()) {
+                return Err(
+                    format!("{NAME}: a logits row of {} values with a NaN", row.len()).into(),
+                );
+            }
+            let best = row
+                .iter()
+                .enumerate()
+                .fold(0usize, |b, (i, &x)| if x > row[b] { i } else { b });
+            Ok(u32::try_from(best)?)
+        }
+
+        /// A wide clause's arm opening: the stores reset and the first `start` ids walked as a
+        /// pass.
+        fn wide_arm(m: &mut GpuModel<Body>, ids: &[u32], start: usize) -> Result<(), GateError> {
+            m.reset()?;
+            if start > 0 {
+                m.prompt_pass(&ids[..start])?;
+            }
+            Ok(())
+        }
+
+        /// Whether `r` is an error whose text holds every one of `phrases`; the text.
+        fn names<T>(r: Result<T, GpuError>, phrases: &[&str]) -> (bool, String) {
+            match r {
+                Ok(_) => (false, "no error".to_string()),
+                Err(e) => {
+                    let text = e.to_string();
+                    (phrases.iter().all(|p| text.contains(p)), text)
+                }
+            }
+        }
+
+        /// Clause 14 `wide_verify_is_pass` (module doc): on `m`, a load whose rings were built for
+        /// the widest window, each pass word, each of `starts` and each of [`WIDE_WIDTHS`].
+        fn wide_verify_is_pass(
+            m: &mut GpuModel<Body>,
+            s: &SetE,
+            starts: [usize; 2],
+        ) -> Result<bool, GateError> {
+            m.set_mode(StepMode::Eager);
+            let ids = cycled(s, starts[1] + WIDE_VERIFY_ROWS);
+            let (mut cases, mut rows, mut miss) = (0usize, 0usize, None::<String>);
+            let (mut stores_equal, mut premise) = (true, true);
+            let mut refused_after = true;
+            for act in [Ink2PassAct::Exact, Ink2PassAct::Full, Ink2PassAct::GateUp] {
+                m.set_pass_act(act)?;
+                for &start in &starts {
+                    for &w in &WIDE_WIDTHS {
+                        let window = &ids[start..start + w];
+                        let all: Vec<usize> = (0..w).collect();
+                        wide_arm(m, &ids, start)?;
+                        let (_, kept) = m.prompt_pass_scored(window, &all)?;
+                        let want = kept
+                            .iter()
+                            .map(|r| host_argmax(r))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let pass_stores = stores(m)?;
+                        wide_arm(m, &ids, start)?;
+                        let got = match m.step_wide(window) {
+                            Ok(g) => g,
+                            Err(e) => {
+                                miss.get_or_insert(format!(
+                                    "{act} start {start} width {w}: the wide verify refused: {e}"
+                                ));
+                                continue;
+                            }
+                        };
+                        cases += 1;
+                        rows += w;
+                        if got.len() != w {
+                            miss.get_or_insert(format!(
+                                "{act} start {start} width {w}: {} ids for {w} rows",
+                                got.len()
+                            ));
+                        } else if let Some(r) = got.iter().zip(&want).position(|(a, b)| a != b) {
+                            miss.get_or_insert(format!(
+                                "{act} start {start} width {w}: row {r} is id {} where the pass \
+                                 keeps {}",
+                                got[r], want[r]
+                            ));
+                        }
+                        stores_equal &= same_stores(&pass_stores, &stores(m)?, start + w);
+                        // The premise that makes the comparison read rows: the ids vary along
+                        // the window, and a second head group's ids are not the first's.
+                        let mut distinct = want.clone();
+                        distinct.sort_unstable();
+                        distinct.dedup();
+                        premise &= distinct.len() >= 3 && (w < 16 || want[..8] != want[8..16]);
+                        refused_after &=
+                            names(m.logits(), &["wide verify"]).0 && m.pos() as usize == start + w;
+                    }
+                }
+            }
+            let pass = miss.is_none() && stores_equal && premise && refused_after && cases > 0;
+            Ok(clause(
+                "wide_verify_is_pass",
+                pass,
+                &format!(
+                    "{cases} windows of {WIDE_WIDTHS:?} rows from {starts:?} under each pass word \
+                     ({rows} rows): every row's argmax = the host argmax of the row \
+                     `prompt_pass_scored` keeps, first miss {miss:?}; the written stores bit for \
+                     bit the pass's {stores_equal}; premise (at least three distinct ids along \
+                     a window, the second head group's rows 8..16 not the first's) {premise}; \
+                     the logits readback refused by name after it and the model standing at \
+                     `start + width` {refused_after}"
+                ),
+            ))
+        }
+
+        /// Clause 15 `wide_verify_rolls_back` (module doc): on `m`, a load whose rings were built
+        /// for a window of `w` rows, the kept rows of [`wide_kept`] at each of `starts`.
+        fn wide_verify_rolls_back(
+            m: &mut GpuModel<Body>,
+            s: &SetE,
+            w: usize,
+            starts: [usize; 2],
+        ) -> Result<bool, GateError> {
+            m.set_mode(StepMode::Eager);
+            m.set_pass_act(Ink2PassAct::Exact)?;
+            let reach = m.body(NAME)?.rollback_reach() as usize;
+            let ids = cycled(s, starts[1] + w + 2);
+            let (mut cases, mut miss) = (0usize, None::<String>);
+            let (mut named, mut stands, mut over) = (true, true, true);
+            for &start in &starts {
+                for kept in wide_kept(w) {
+                    let to = start + kept;
+                    // The rolled arm: the window, the rows past `kept` taken back, two steps.
+                    wide_arm(m, &ids, start)?;
+                    m.step_wide(&ids[start..start + w])?;
+                    if let Err(e) = m.rollback(u32::try_from(to)?) {
+                        miss.get_or_insert(format!(
+                            "start {start} kept {kept}: a rollback to {to} refused: {e}"
+                        ));
+                        continue;
+                    }
+                    stands &= m.pos() as usize == to;
+                    let mut rolled = Vec::new();
+                    for &id in &ids[to..to + 2] {
+                        let token = m.step(&[id])?;
+                        rolled.push((token, m.logits()?));
+                    }
+                    // The fresh arm: only the kept rows walked, as a pass, then the same steps.
+                    wide_arm(m, &ids, start)?;
+                    if kept > 0 {
+                        m.prompt_pass(&ids[start..to])?;
+                    }
+                    for (i, &id) in ids[to..to + 2].iter().enumerate() {
+                        let token = m.step(&[id])?;
+                        let same = token == rolled[i].0 && bits_equal(&m.logits()?, &rolled[i].1);
+                        if !same {
+                            miss.get_or_insert(format!(
+                                "start {start} kept {kept}: step {i} after the rollback differs \
+                                 from the fresh run"
+                            ));
+                        }
+                    }
+                    cases += 1;
+                }
+                // Past the reach: refused by name and the model where it stood.
+                if start > 0 {
+                    wide_arm(m, &ids, start)?;
+                    m.step_wide(&ids[start..start + w])?;
+                    let end = start + w;
+                    let below = u32::try_from(end - reach - 1)?;
+                    let (ok, _) = names(
+                        m.rollback(below),
+                        &["inkling2::Body::rollback", "conv ring"],
+                    );
+                    named &= ok;
+                    stands &= m.pos() as usize == end;
+                }
+            }
+            // A window one row past the rings' is refused by name, before any launch.
+            wide_arm(m, &ids, 0)?;
+            let (past_ok, past_text) = names(
+                m.step_wide(&cycled(s, w + 1)),
+                &[
+                    "wide verify",
+                    if w < WIDE_VERIFY_ROWS {
+                        "conv rings"
+                    } else {
+                        "at most"
+                    },
+                ],
+            );
+            over &= past_ok && m.pos() == 0;
+            let pass = cases == 2 * 5 && miss.is_none() && named && stands && over && reach == w;
+            Ok(clause(
+                "wide_verify_rolls_back",
+                pass,
+                &format!(
+                    "window {w} (reach {reach}): {cases} cases of kept rows {:?} at {starts:?}, \
+                     the two steps after `rollback` = the same steps after a pass of the kept \
+                     rows (token and logits bits), first miss {miss:?}; one below the reach \
+                     refused by name {named}; the model stands where each rollback put it \
+                     {stands}; {} rows refused ({past_text}) {over}",
+                    wide_kept(w),
+                    w + 1
+                ),
+            ))
+        }
+
+        /// The kept rows of a rollback clause's window of `w` rows: none (the whole window taken
+        /// back, which the reach just holds), the anchor alone, a few, and all but 8 and 1 of
+        /// `w`. A ring one row short of the window turns only the first, at a start past the
+        /// sequence's.
+        fn wide_kept(w: usize) -> [usize; 5] {
+            [0, 1, 6, w - 9, w - 1]
+        }
+
+        /// Clause 16 `wide_verify_refused` (module doc): on `m`, the load whose rings are the
+        /// captured verify's (the lever off).
+        fn wide_verify_refused(m: &mut GpuModel<Body>, s: &SetE) -> Result<bool, GateError> {
+            m.set_mode(StepMode::Eager);
+            let ids = cycled(s, WIDE_VERIFY_ROWS + 2);
+            // The next step's logits where no call was refused.
+            wide_arm(m, &ids, 5)?;
+            m.step(&[ids[5]])?;
+            let clean = m.logits()?;
+            let (mut all, mut notes) = (true, Vec::new());
+            for (rows, phrases) in [
+                (
+                    9,
+                    vec![
+                        "wide verify of 9 rows",
+                        "BLOOMERY_RECALL_WIDE",
+                        "conv rings",
+                    ],
+                ),
+                (WIDE_VERIFY_ROWS, vec!["BLOOMERY_RECALL_WIDE", "conv rings"]),
+                (8, vec!["wide verify of 8 rows", "at most"]),
+                (
+                    WIDE_VERIFY_ROWS + 1,
+                    vec!["wide verify of 33 rows", "at most"],
+                ),
+            ] {
+                wide_arm(m, &ids, 5)?;
+                let (named, text) = names(m.step_wide(&ids[..rows]), &phrases);
+                let stands = m.pos() == 5;
+                m.step(&[ids[5]])?;
+                let clean_after = bits_equal(&m.logits()?, &clean);
+                notes.push(format!(
+                    "{rows} rows: named {named}, stands {stands}, the next step = a run with no \
+                     call {clean_after} ({text})"
+                ));
+                all &= named && stands && clean_after;
+            }
+            Ok(clause(
+                "wide_verify_refused",
+                all,
+                &format!(
+                    "the lever off, rings of the captured verify's rows: {}",
+                    notes.join("; ")
+                ),
+            ))
+        }
+
         pub(super) fn clauses() -> Result<Vec<bool>, GateError> {
             let tier = Tier::from_env()?;
             let split = open_split(Arch::Inkling2, RECIPE)?;
@@ -1903,6 +2213,21 @@ mod gate {
                     }
                     ok.push(pass_act_words(&mut m, s)?);
                     m.set_pass_act(Ink2PassAct::Full)?;
+                    ok.push(wide_verify_refused(&mut m, s)?);
+                    drop(m);
+                    let starts = wide_starts(&hp)?;
+                    for w in [24, WIDE_VERIFY_ROWS] {
+                        let mut mw = GpuModel::<Body>::open_with(
+                            Gpu::new()?,
+                            open_split(Arch::Inkling2, RECIPE)?,
+                            ctx,
+                            Some(WideVerify::new(w)?),
+                        )?;
+                        if w == WIDE_VERIFY_ROWS {
+                            ok.push(wide_verify_is_pass(&mut mw, s, starts)?);
+                        }
+                        ok.push(wide_verify_rolls_back(&mut mw, s, w, starts)?);
+                    }
                 }
                 None => dev_timing(&mut m)?,
             }

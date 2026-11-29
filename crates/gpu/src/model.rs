@@ -414,6 +414,35 @@ pub trait Rows: ChainBody {
     fn enqueue_rows(&mut self, gpu: &Gpu, w: &Weights, heads: &mut [Head]) -> Result<(), GpuError>;
 }
 
+/// A body that can verify a window of more rows than the captured chain's [`MAX_PASS_ROWS`]: the
+/// window walked as one eager prompt pass, whose head reads every row in groups of the pass's head.
+/// A row's argmax is the row the same call keeps through the prompt pass, bit for bit, whatever the
+/// window's width and where it starts; it is not the one-token step's row (the pass's kernels sum in
+/// another order), so a wide verify is its own greedy path and its entry is named for it
+/// ([`GpuModel::step_wide`]). The body lays its rows as one head ([`Rows::HEADS`] is
+/// [`RowHeads::One`]).
+pub trait WideRows: Rows {
+    /// The most rows a wide window holds, more than [`MAX_PASS_ROWS`]. A load takes a window of
+    /// fewer when its state cannot take that many positions back.
+    const WIDE_ROWS: usize;
+
+    /// Walk `tokens` (more than [`MAX_PASS_ROWS`] ids, at most [`WideRows::WIDE_ROWS`]) from
+    /// position `pos` as one prompt pass over the body's every layer, then `head` (the model's head
+    /// of [`MAX_PASS_ROWS`] rows) over the rows in groups of its rows, and return each row's
+    /// argmax in row order. The body stands `tokens.len()` positions on and its written end moves
+    /// as a pass moves it, so a rollback after it is the pass's. Refused by name, before any
+    /// launch, a window this load's state cannot take back, forced picks and armed taps, a
+    /// position the body does not stand at.
+    fn walk_wide(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        head: &mut Head,
+        tokens: &[u32],
+        pos: u32,
+    ) -> Result<Vec<u32>, GpuError>;
+}
+
 /// A body that can take positions back.
 pub trait Rollback: ChainBody {
     /// Take back the positions from `pos` on, so the next step runs at `pos`.
@@ -615,7 +644,9 @@ pub struct GpuModel<B: ChainBody> {
     /// first pass of `m` rows.
     pass_heads: Vec<Option<Head>>,
     /// The rows of the last call when it was a [`RowHeads::One`] pass: its
-    /// logits are that head's, and the step head's readbacks refuse.
+    /// logits are that head's, and the step head's readbacks refuse. After a
+    /// wide verify ([`GpuModel::step_wide`]) its rows, more than
+    /// [`MAX_PASS_ROWS`]: no head holds them, and every readback refuses.
     one_pass: Option<usize>,
     /// The rows of the last call when it was a pass of several slots: what
     /// [`GpuModel::slots_logits`] reads.
@@ -1775,6 +1806,13 @@ impl<B: ChainBody> GpuModel<B> {
     /// that head never saw, is refused by name.
     fn refuse_one_pass(&self, what: &'static str) -> Result<(), GpuError> {
         match self.one_pass {
+            Some(m) if m > MAX_PASS_ROWS => Err(GpuError::shape(
+                what,
+                format!(
+                    "the last call was a wide verify of {m} rows, which keeps each row's argmax \
+                     id and no logits"
+                ),
+            )),
             Some(m) => Err(GpuError::shape(
                 what,
                 format!(
@@ -3313,6 +3351,76 @@ const fn rows_fit<B: Rows>(m: usize) {
     assert!(
         m >= 2 && m <= B::MAX_ROWS,
         "a pass of this many rows is not one this body takes (Rows::MAX_ROWS)"
+    );
+}
+
+impl<B: WideRows> GpuModel<B> {
+    /// Run `tokens[r]` at position `pos + r`, for the model's position `pos`, as one wide verify
+    /// ([`WideRows::walk_wide`]) and return each row's greedy next token: more than
+    /// [`MAX_PASS_ROWS`] rows and at most the body's [`WideRows::WIDE_ROWS`]. Each row is the row
+    /// the same ids keep through [`GpuModel`]'s prompt pass (bit for bit), not the one-token step's,
+    /// and the model stands `tokens.len()` positions on. The walk is eager whatever the mode (no
+    /// graph holds a window of this many rows), and it needs the one head of [`MAX_PASS_ROWS`]
+    /// rows, made by the first call. The rows' logits are not kept: every logits readback is
+    /// refused by name until the next step or pass. A caller that keeps
+    /// fewer rows takes the rest back with [`GpuModel::rollback`]; the body's refusal of a window
+    /// its stores cannot take back comes before any launch and leaves the model where it stood. A
+    /// fault the walk raised is its error, as [`GpuModel::step`]'s is.
+    pub fn step_wide(&mut self, tokens: &[u32]) -> Result<Vec<u32>, GpuError> {
+        const WHAT: &str = "GpuModel::step_wide";
+        const { wide_fit::<B>() };
+        let _busy = watchdog::busy(&self.watch, watchdog::STEP_ROWS, self.reads);
+        self.refuse_if_poisoned(WHAT)?;
+        self.refuse_if_slots_wait(WHAT)?;
+        let rows = tokens.len();
+        if rows <= MAX_PASS_ROWS || rows > B::WIDE_ROWS {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a wide verify of {rows} rows: more than the captured pass's \
+                     {MAX_PASS_ROWS} and at most {}",
+                    B::WIDE_ROWS
+                ),
+            ));
+        }
+        let pos = self.pos;
+        let rows_u32 = crate::launch_u32(WHAT, "rows", rows)?;
+        self.check_pos(pos + (rows_u32 - 1), WHAT)?;
+        self.make_heads(MAX_PASS_ROWS, RowHeads::One, WHAT)?;
+        let GpuModel {
+            pass_heads,
+            body,
+            weights,
+            gpu,
+            ..
+        } = self;
+        let head = pass_heads
+            .get_mut(MAX_PASS_ROWS - 1)
+            .and_then(Option::as_mut)
+            .ok_or(no_head(WHAT))?;
+        let ids = body.walk_wide(gpu, weights, head, tokens, pos);
+        let ids = self.name_host_refusal(ids);
+        let ids = self.note_fault(WHAT, ids)?;
+        // No head holds the window's rows (the one head holds its last group, which the call's
+        // ids already say), and the step head holds none of this call's: every readback is
+        // refused by name until the next step or pass.
+        self.one_pass = Some(rows);
+        self.slot_rows = None;
+        self.stand_at(pos + rows_u32);
+        Ok(ids)
+    }
+}
+
+/// Holds when `B` can walk a wide window: more rows than a captured pass takes, read through the
+/// pass's one head. Evaluated at compile time by [`GpuModel::step_wide`].
+const fn wide_fit<B: WideRows>() {
+    assert!(
+        B::WIDE_ROWS > MAX_PASS_ROWS,
+        "a body's WideRows::WIDE_ROWS is more than MAX_PASS_ROWS"
+    );
+    assert!(
+        matches!(B::HEADS, RowHeads::One),
+        "a wide verify reads its rows through the pass's one head (Rows::HEADS is RowHeads::One)"
     );
 }
 

@@ -24,6 +24,11 @@
 //! After the last visit the head's mix runs over the rows and the head over the last row, so the
 //! call's argmax and logits are the last position's, the first decode step's input.
 //!
+//! A wide verify ([`rows`], [`GpuModel::step_wide`]) is this walk over a window of 9 to
+//! [`place::WIDE_VERIFY_ROWS`] rows ending in the head over every row ([`Tail::Wide`]): the pass's
+//! kernels throughout, so each row's argmax is the one the same ids keep through
+//! [`GpuModel::prompt_pass_scored`].
+//!
 //! A block draft's taps ([`GpuModel::set_draft_taps`]) are laid over the rows as the step's walk
 //! lays them ([`super::Walk`]): the rows entering each tapped visit, and the final normed row of
 //! every row, which [`GpuModel::prompt_pass_tapped`] hands the draft as each pass ends.
@@ -733,10 +738,11 @@ impl Body {
             Tail::Pass { at, .. } => (
                 forced.as_ref().map(|f| (f, at.first)),
                 None,
-                (m <= SMALL_ROWS)
-                    .then(|| verify.as_mut().map(|v| &mut v.mix))
-                    .flatten(),
+                small_pass_mix(verify, m),
             ),
+            // A wide verify is a prompt pass: its kernels are the pass's, so each row is the
+            // row the same call through `prompt_pass_scored` keeps.
+            Tail::Wide(_) => (None, None, small_pass_mix(verify, m)),
             Tail::Verify => (
                 None,
                 Some(
@@ -896,6 +902,7 @@ impl Body {
                     t.enter(gpu.stream(), i, x, m)?;
                 }
             }
+            Tail::Wide(tokens) => r.finish_wide((visits.len(), &s.pad), head, logits, tokens)?,
             Tail::Verify => {
                 r.finish_rows((visits.len(), &s.pad), head, logits)?;
                 // The verify's head holds every row: its normed rows are the tap's.
@@ -911,13 +918,24 @@ impl Body {
 }
 
 /// What a walk over rows ends with: a prompt pass's head over its kept rows and, on the call's
-/// last pass, its last row; or a verify's head over every row ([`rows`]).
+/// last pass, its last row; a verify's head over every row ([`rows`]); or a wide verify's head over
+/// every row of a pass, in groups of the head's rows, its argmax ids pushed in row order
+/// ([`crate::model::WideRows`]).
 enum Tail<'t, 'c> {
     Pass {
         at: &'t PassAt<'c>,
         kept: &'t mut Vec<Vec<f32>>,
     },
     Verify,
+    Wide(&'t mut Vec<u32>),
+}
+
+/// The step's mix scratch a pass of `m` rows runs its mixes on (the step's launch pair), which a
+/// small pass ([`SMALL_ROWS`]) does and a larger one does not.
+fn small_pass_mix(verify: &mut Option<rows::VerifyBufs>, m: usize) -> Option<&mut MixStepScratch> {
+    (m <= SMALL_ROWS)
+        .then(|| verify.as_mut().map(|v| &mut v.mix))
+        .flatten()
 }
 
 /// A hosted layer's buffers beside the pass's own ([`PlacedPass`]): the places of the visit's slots,
