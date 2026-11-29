@@ -1152,7 +1152,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         name: NODE_LEND,
         class: Class::A,
         kind: Kind::Flag,
-        default: Unset::Is("0"),
+        default: Unset::Means(
+            "on where the load builds a residency machine whose tier experts have a card copy \
+             of their places, off where it does not",
+        ),
         doc: "Adaptive residency (`BLOOMERY_RESIDENCY=mid-…`): `1` lets the residency rule \
               admit an expert homed on a tier card or a node into the stage card's churn pool \
               like any expert off the card (a lend) and evict it back to its tier slot like \
@@ -1161,12 +1164,17 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               admit's, the tier keeps its copy and is never read or written, and the card's \
               handoff stops sending the expert to the tier the pass it lands in and sends it \
               again the pass it is evicted in (the tier's place word of the expert is the \
-              machine's to write). A prompt call's pick never lends. A load whose tier \
-              experts have no card copy of their places refuses it set, by name, and \
-              every binary that opens no residency machine ignores it. Read where a placed \
-              load builds its residency machine (`bloomery_levers::node_lend`), below every \
-              binary's `main`; the machine takes it as a bool in its config, and spawns the \
-              read-ahead threads of a lend only when it is `1`.",
+              machine's to write). A prompt call's pick never lends. Unset lends where the \
+              machine can: a map with experts homed on a tier, and a card copy of the places \
+              of every tier that holds them; a map with no tier expert, or a tier without that \
+              copy, keeps its experts where the plan put them, and unset never refuses a \
+              load. `1` on a load whose tier experts have no card copy of their places \
+              refuses, by name, and every binary that opens no residency machine ignores the \
+              lever. Read where a placed load builds its residency machine \
+              (`bloomery_levers::node_lend`), below every binary's `main`; the machine takes \
+              the asked value as an `Option<bool>` in its config, resolves unset when it \
+              holds the map, and spawns the read-ahead threads of a lend only when it \
+              lends.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

@@ -1706,6 +1706,18 @@ impl Levers {
         }
     }
 
+    /// `BLOOMERY_NODE_LEND`: the residency machine lends the experts homed on
+    /// a tier to the stage card; `None` when unset, which the machine
+    /// resolves over the load's map ([`node_lend`]).
+    #[must_use]
+    pub fn node_lend(&self) -> Option<bool> {
+        match self.entry(NODE_LEND).value {
+            None => None,
+            Some(Value::Flag(b)) => Some(b),
+            ref v => panic!("{NODE_LEND} holds {v:?}, not a flag"),
+        }
+    }
+
     /// `BLOOMERY_LANE_PREFETCH`: the host union's row-lane packs prefetch
     /// each group's successor.
     #[must_use]
@@ -3959,11 +3971,11 @@ fn word_ops_of(levers: &Levers) -> WordOps {
 /// `BLOOMERY_NODE_LEND` from the process environment ([`NODE_LEND`]), parsed
 /// as [`at_main`] parses it, and refused when it is set to a value its kind
 /// does not take and when a retired name is set: whether the residency
-/// machine lends the experts homed on a tier to the stage card. Nothing
-/// else.
-pub fn node_lend() -> Result<bool, LeverError> {
+/// machine lends the experts homed on a tier to the stage card, `None` when
+/// unset (the machine resolves it over the load's map). Nothing else.
+pub fn node_lend() -> Result<Option<bool>, LeverError> {
     let env = process_env();
-    Ok(read(&env, Scope::NodeLend)?.flag(NODE_LEND))
+    Ok(read(&env, Scope::NodeLend)?.node_lend())
 }
 
 /// Whether a tier's explicit listen or connect address is on a trusted local network:
