@@ -14,26 +14,34 @@
 //!
 //! A verify takes no forced picks, no armed stage taps ([`Body::arm_taps`]) and no importance
 //! collector: each is refused by name. A block draft's taps it lays ([`super::pass`]).
+//!
+//! A wide verify ([`WideRows`], 9 to [`place::WIDE_VERIFY_ROWS`] rows, a load whose conv rings were
+//! built for the window, `BLOOMERY_RECALL_WIDE`) is the other way round: the prompt pass's kernels
+//! at every node, so each row is the row the same ids keep through [`GpuModel::prompt_pass_scored`]
+//! and the stores are the pass's, and the pass's head runs over the rows in groups of the head's
+//! eight ([`RowWalk::finish_wide`]), every row's argmax read back. It takes no forced picks, no
+//! armed taps and no block draft's taps, and a placed load has none: each is refused by name.
 
 use super::super::route::N_USED;
 use super::super::{Body, DOWN_ROLE, Dims, GATE_UP_ROLE, HEAD, Layer, MIX_EPS, head_logits};
-use super::{Bufs, MixAt, RowWalk, Tail};
+use super::{Bufs, MixAt, RowWalk, Tail, copy_span};
 use crate::attn_res::AttnResNormedArgs;
 use crate::attn_res_step::MixStepScratch;
 use crate::card_leg::{LegBufs, LegRun, LegShape, LegStacks, LegSum};
 use crate::flash_gqa::window_segments;
 use crate::head::Head;
 use crate::hybrid::Chain;
-use crate::model::{GpuModel, MAX_PASS_ROWS, RowHeads, Rows};
+use crate::model::{GpuModel, MAX_PASS_ROWS, RowHeads, Rows, WideRows};
 use crate::tensor::Window;
 use crate::weights::Weights;
 use crate::{Gpu, GpuError, launch_u32};
 use cuda_core::{CudaStream, DeviceBuffer};
-use model::arch::inkling2::names;
+use model::arch::inkling2::{names, place};
 use model::placement::accepts::{self, Program};
 use model::placement::kernels::DownAct;
 
 const WHAT: &str = "inkling2 verify";
+const WIDE: &str = "inkling2 wide verify";
 
 /// The most rows a verify walks: a draft block, its anchor and the drafted ids.
 pub(in crate::arch::inkling2) const VERIFY_ROWS: usize = MAX_PASS_ROWS;
@@ -168,6 +176,139 @@ impl Rows for Body {
         let m = head.m();
         self.verify_refusal(m)?;
         self.walk_rows(gpu, w, head, (m, Tail::Verify))
+    }
+}
+
+impl Body {
+    /// A wide verify of `m` rows on this load now, or why not by name: a count the captured verify
+    /// takes, a window the conv rings were not built for (the lever off builds them for the
+    /// captured verify's rows, and a rollback of the rows past those would find inputs the window
+    /// overwrote) or the pass's rows at this context, forced picks, armed taps, a block draft's
+    /// taps, an importance collector, a placed load.
+    fn wide_refusal(&self, m: usize) -> Result<(), GpuError> {
+        if self.placed.is_some() {
+            return Err(GpuError::state(
+                WIDE,
+                "a whole-card load (a placed load has no verify: its prompt and drafts are steps)",
+            ));
+        }
+        let pass = self
+            .pass
+            .as_ref()
+            .ok_or(GpuError::state(WIDE, "a load with the pass's buffers"))?;
+        if m <= MAX_PASS_ROWS {
+            return Err(GpuError::shape(
+                WIDE,
+                format!(
+                    "a wide verify of {m} rows: more than the captured verify's \
+                     {MAX_PASS_ROWS} (`step_rows` takes up to those)"
+                ),
+            ));
+        }
+        let ring = self.d.ring.pass();
+        if m > ring {
+            return Err(GpuError::shape(
+                WIDE,
+                format!(
+                    "a wide verify of {m} rows: this load's conv rings take back {ring} \
+                     positions below the written end, so a rollback inside the window would \
+                     find inputs it overwrote (BLOOMERY_RECALL_WIDE=24 or 32 builds them for the \
+                     window; `off` builds them for the captured verify's {MAX_PASS_ROWS})"
+                ),
+            ));
+        }
+        let most = pass.rows.min(place::WIDE_VERIFY_ROWS);
+        if m > most {
+            return Err(GpuError::shape(
+                WIDE,
+                format!(
+                    "a wide verify of {m} rows: at most {most} (the widest window \
+                     {}, the pass's {} rows at this context)",
+                    place::WIDE_VERIFY_ROWS,
+                    pass.rows
+                ),
+            ));
+        }
+        if self.forced.is_some() || pass.forced.is_some() {
+            return Err(GpuError::state(
+                WIDE,
+                "a wide verify under forced picks: unforce them first",
+            ));
+        }
+        if self.taps.is_some() {
+            return Err(GpuError::state(
+                WIDE,
+                "a wide verify with the taps armed: disarm them first",
+            ));
+        }
+        if self.draft.is_some() {
+            return Err(GpuError::state(
+                WIDE,
+                "a wide verify with a block draft's taps set: the walk lays no taps for a window \
+                 past the draft's block",
+            ));
+        }
+        if crate::imatrix::collector().is_some() {
+            return Err(GpuError::state(
+                WIDE,
+                "a wide verify under an importance collector, which would take the rejected rows",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl WideRows for Body {
+    const WIDE_ROWS: usize = place::WIDE_VERIFY_ROWS;
+
+    /// The window's ids, ring slots, first position and global factors staged as a prompt pass's,
+    /// the pass walked over its rows ([`Tail::Wide`]), and the held position and the written end
+    /// moved as the pass moves them (the held position nowhere while the walk runs: a call that
+    /// fails part-way leaves the stores to a reset). Refused by name before any launch as
+    /// [`Body::wide_refusal`] says, and off the held position.
+    fn walk_wide(
+        &mut self,
+        gpu: &Gpu,
+        w: &Weights,
+        head: &mut Head,
+        tokens: &[u32],
+        pos: u32,
+    ) -> Result<Vec<u32>, GpuError> {
+        let m = tokens.len();
+        self.wide_refusal(m)?;
+        if pos != self.held {
+            return Err(GpuError::shape(
+                WIDE,
+                format!(
+                    "a wide verify at position {pos}; the stores stand at {} (reset after a call \
+                     that failed part-way)",
+                    self.held
+                ),
+            ));
+        }
+        let end = pos
+            .checked_add(launch_u32(WIDE, "rows", m)?)
+            .ok_or_else(|| GpuError::shape(WIDE, "the window's positions pass u32"))?;
+        let pass = self
+            .pass
+            .as_mut()
+            .ok_or(GpuError::state(WIDE, "a load with the pass's buffers"))?;
+        let (rows, ring) = (pass.rows, self.ring);
+        let (floor, alpha) = (self.hp.log_floor, self.hp.log_alpha);
+        pass.b
+            .stage(gpu.stream(), (tokens, pos, rows), (ring, floor, alpha))?;
+        self.held = u32::MAX;
+        let mut ids = Vec::with_capacity(m);
+        self.walk_rows(gpu, w, head, (m, Tail::Wide(&mut ids)))?;
+        if ids.len() != m {
+            return Err(GpuError::shape(
+                WIDE,
+                format!("{} argmax ids for a window of {m} rows", ids.len()),
+            ));
+        }
+        self.held = end;
+        self.end = self.end.max(end);
+        Ok(ids)
     }
 }
 
@@ -338,5 +479,65 @@ impl RowWalk<'_> {
             None,
         ))?;
         head_logits((gpu, w), head, pad, logits, self.m)
+    }
+
+    /// The head's mix of the banked blocks and the stream over the rows as the prompt pass mixes
+    /// them ([`RowWalk::finish`]), then the head over every row in groups of the head's rows: a
+    /// group's rows of the mix copied into the head, its argmax read back before the next group
+    /// reuses the head's buffers, the ids pushed in row order. The last group is the head's rows
+    /// ending at the last row, so every row the head reads is a row of the pass; the rows it shares
+    /// with the group before are those group's ids again (a head's rows are independent) and are
+    /// not pushed twice.
+    pub(super) fn finish_wide(
+        &mut self,
+        (n_visits, pad): (usize, &DeviceBuffer<f32>),
+        head: &mut Head,
+        logits: (f32, usize, usize),
+        ids: &mut Vec<u32>,
+    ) -> Result<(), GpuError> {
+        let (gpu, w) = (self.gpu, self.w);
+        let (n, m, group) = (self.d.n, self.m, head.m());
+        if m <= group || !ids.is_empty() {
+            return Err(GpuError::shape(
+                WIDE,
+                format!(
+                    "a head of {group} rows over {m} rows with {} ids taken: a wide head reads \
+                     more rows than one group, from the first",
+                    ids.len()
+                ),
+            ));
+        }
+        let mx = self.mixes(gpu.layer_sink(n_visits)?);
+        let b = &mut *self.b;
+        mx.mix(
+            (&b.banks, self.pushed),
+            &b.x,
+            (w.f32_buf(WIDE, names::OUTPUT_RES_QUERY)?, 0),
+            &mut b.fmix,
+        )?;
+        let mut done = 0;
+        while done < m {
+            let from = done.min(m - group);
+            copy_span(
+                gpu.stream(),
+                (&b.fmix, from * n),
+                (head.input_mut(), 0),
+                group * n,
+            )?;
+            head_logits((gpu, w), head, pad, logits, group)?;
+            let read = head.tokens(gpu)?;
+            let fresh = read
+                .get(done - from..)
+                .filter(|_| read.len() == group)
+                .ok_or_else(|| {
+                    GpuError::shape(
+                        WIDE,
+                        format!("{} argmax ids from a head of {group} rows", read.len()),
+                    )
+                })?;
+            ids.extend_from_slice(fresh);
+            done = from + group;
+        }
+        Ok(())
     }
 }
