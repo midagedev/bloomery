@@ -1,0 +1,45 @@
+# Round defaulton, Step 1 re-run (the seeded chooser start), tape n1: the cost of the unset (recall) draft on a context with nothing to recall. Inkling 2 Mini UD-Q4_K_XL, one RTX 5090, bloomery-serve built from the round's tree
+# (Recall::RULE carries Seed::LINE; the Inkling 2 seat's unset word serves recall where it finds no DSpark folder). Arms: BLOOMERY_DRAFT=off (the base), BLOOMERY_DRAFT unset
+# with BLOOMERY_RECALL_WIDE=off (its own default, so the env list differs) and the A/A (BLOOMERY_DRAFT=off, BLOOMERY_RECALL_WIDE=off); the call's environment carries
+# BLOOMERY_DSPARK_MODEL=/nonexistent/x.gguf (the runner takes it in no arm's list; the explicit off never reads it): this box keeps the Q8_0 DSpark draft beside the target, which the unset word
+# serves, so the unset arm reaches the unset word's no-draft branch, which serves recall, through a draft path that names no draft; a user whose download has no draft file takes the same branch
+# with the why `no DSpark draft folder` (gate clause). The serving defaults otherwise. n1 = the English essay prompt d1 (95 ids); n2 = the same request after 3,600 ids of the Inkling 2 prose corpus (D 3,697); a1 = recall24's S/R edit tape (D 3,757).
+#
+# Paper decomposition (per request of N steps; step = the plain decode step, 5.07 ms at D 95, 5.26 ms at D 3,697 [look L0 of this round, untimed]; the verdict is a ratio):
+#  A. host per step, unset arm: Recall::push + propose + the chooser's bookkeeping, O(1) in the context: about 2 us of 5,070 = 0.04 % [derived].
+#  B. the chooser's start. The old warm queue forced 28 verifies (widths 7..1, four each) whatever the proposals' quality: measured F = 19.3 steps on n1 and 7.5 on n2d [sitting 1 of
+#     this round: -3.76 % and -1.46 %]. Recall::RULE now seeds the verify widths' costs from the plain step's own median along Seed::LINE (1 + 0.09 + 0.2 k steps for k drafted ids: a prior
+#     from the measured dense and mixture-of-experts verify lines, no per-card figure), rotates the plain step alone (min_timings = 4 plain readings) and decides from the first window on;
+#     each width's own readings replace the prior through the median. No verify is forced.
+#  C. replay of the recorded greedy text through Recall + Choosing on a mock clock priced by the measured verify line (c(r) = 1.386 + 0.21 (r - 2) steps, recallpol 2; a throwaway test
+#     of crates/runtime/src/recall.rs in the round's tree): 26 verifies at k=1, 7 at k=2, 4 at k=3, 1 at k=4 over 512 tokens (457 plain steps), F = +1.4 steps = +0.28 % of N (second request +0.4); with the host's 0.04 % the effect is -0.31 %.
+#     The same replay of the old rotation gives F = +15.3 / +4.9 / +13.6 steps on n1 / n2d / n2l against the measured 19.3 / 7.5 / 9.2: its error on the old start was -4.0, -2.6 and +4.4
+#     steps. The band below is the replay's F +- 3 steps over N, plus the host's 0.04 % [judgment: the seeded start has no 28-verify rotation to mis-price].
+#
+# Resource timeline per unit (one decode step; one verify window of k + 1 rows): host CPU 2 us recall + the step's launch and token readback (serial: the next step needs the token);
+# card SMs 5.07 ms a step, (1 + 0.09 + 0.2 k) x step a verify of k drafted ids (the weight stream is read once, the rows ride on it); PCIe 4 B per kept token; host DRAM the recall
+# tables, 3 x (D + N) x 16 B < 0.2 MB, cache-resident; NVMe 0 (the model is resident before the request). Wall = the card's term + the serial host tail, a sum: only the verifies the gate
+# lets through that keep fewer ids than they cost matter, and the seed leaves the gate only the windows the proposals' own confidence rates above 1.05.
+kind: noninf
+question: does the unset draft (recall, the seeded chooser start) leave the decode rate of a fresh server's first request within the margin of BLOOMERY_DRAFT=off on
+  a context with nothing to recall (n1, English essay, 95-id prompt, 512 tokens), on the one RTX 5090?
+term: tg tok/s @ n=512, depth 95 (the d1 essay prompt ids), bloomery-serve at the serving defaults with BLOOMERY_DRAFT unset
+  (BLOOMERY_DSPARK_MODEL=/nonexistent/x.gguf in the call's environment) against BLOOMERY_DRAFT=off, LCPP_WARM_EOS=stop, thinking off, Inkling-2-Mini-UD-Q4_K_XL.gguf,
+  RTX 5090, one binary, a fresh server a row (the first request, the chooser's start included)
+unit: %
+predict: -0.9..0.3
+rounds: 6
+sd: 0.3 % <this round's sitting 1, the same server, tapes and arms: per-arm tg sd 0.06 to 0.29 % over 6 rounds each>
+margin: 1.5 % <the lead's accept line for this re-run is every row within the six-round ruler of off (0.8 % at the default sd); the card's verdict pass line is
+  looser by the paired interval the card itself prices (0.45 % at sd 0.3 and six rounds), and the lead's line is read from the printed per-row interval>
+condition: one lease for the call (tools/ref/depth-serve.sh, 3 arms x 6 rounds, BLOOMERY_AB_ROUNDS=6), the 5090 alone and no ComfyUI; the round-1 hook prints each
+  arm's /props draft row and `draft rule` record: the unset arm's names drafts=recall with `unset: BLOOMERY_DSPARK_MODEL: ... not a DSpark draft's path` and its rows
+  carry a `draft n/acc` column, the off arms' (drafts=off) carry none, or the row is void; [cpu-busy], [other-busy] and [cold] rows are out of the means; the
+  binary's sha256 equals before and after
+decide-in: inside -0.9..0.3 %: the seeded start costs what the replay derives (a few k=1 windows near break-even); the flip stands on this row. Report the mean and
+  the interval.
+decide-below: below -0.9 %: the start still pays more than derived (the seed line under-prices a verify on this card, or windows open at k >= 2 that do not keep
+  their cost); read the draft n/acc column and the `mtp width` tally, re-derive Seed::LINE against the measured verify cost, no flip on the Inkling 2 seat until the
+  loss is inside the margin.
+decide-above: above 0.3 %: the unset arm gained on a no-match tape (its proposals found matches the replay does not); read draft n/acc, inside the ruler of 0 the
+  flip stands.

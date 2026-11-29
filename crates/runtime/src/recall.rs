@@ -37,7 +37,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::width::Rule;
+use crate::width::{Rule, Seed};
 use crate::{Draft, TapNeed, Verify};
 
 /// The longest match a proposal reports: a match is widened backward over
@@ -107,12 +107,17 @@ fn mix(gram: &[u32]) -> u64 {
 
 impl<const W: usize> Recall<W> {
     /// The width chooser's rule for the recall draft: [`Rule::DEFAULT`], the
-    /// starting gain counted as one test ([`Rule::prior`]). The confidences
-    /// it reports rate a window by its own match; the gain scales them to
-    /// the text, and the gate closes once the verify of the widest window
-    /// that pays costs more than the ids it keeps.
+    /// starting gain counted as one test ([`Rule::prior`]), and the verify
+    /// widths' costs started from the plain step ([`Rule::seed`]). The
+    /// confidences it reports rate a window by its own match; the gain scales
+    /// them to the text, and the gate closes once the verify of the widest
+    /// window that pays costs more than the ids it keeps. A proposal costs
+    /// the host a lookup and no weights, so a rotation that verified every
+    /// width at the start would spend its verifies on whatever the first
+    /// matches propose, kept or not.
     pub const RULE: Rule = Rule {
         prior: Some(1.0),
+        seed: Some(Seed::LINE),
         ..Rule::DEFAULT
     };
 
@@ -777,6 +782,16 @@ mod tests {
     /// `prompt` ids until `made` tokens are made; `skip` tokens in, the
     /// chooser's count starts over.
     fn run(text: &[u32], prompt: usize, made: usize, skip: usize) -> Run {
+        run_rule(text, prompt, made, skip, Recall::<7>::RULE)
+    }
+
+    fn run_rule(
+        text: &[u32],
+        prompt: usize,
+        made: usize,
+        skip: usize,
+        rule: crate::width::Rule,
+    ) -> Run {
         let clock = Clockwork::new(STEP_US, 0);
         let mut cost = vec![STEP_US];
         cost.extend(
@@ -794,7 +809,7 @@ mod tests {
         let draft = <Recall<7> as Chosen<Script>>::choosing_by(
             Recall::new(3).unwrap(),
             Mode::Cost,
-            Recall::<7>::RULE,
+            rule,
             Rc::clone(&clock),
         )
         .unwrap();
@@ -820,6 +835,53 @@ mod tests {
             kept: tally.e(),
             width: spec.draft().width(),
         }
+    }
+
+    /// A start of the chooser costs a short generation under a percent where
+    /// the text has nothing to copy, and none where it has plenty. Without a
+    /// seed the chooser rotates the seven widths, four verifies each, whatever
+    /// the first matches propose: 28 passes of 2 to 8 rows at about 1.2 to 2.4
+    /// steps against the ids they keep, a fixed cost of the first request of a
+    /// server (the mock's 512 tokens of fresh text lose 4.3 % to it). A
+    /// seeded start closes the gate on the first few windows
+    /// ([`crate::width::Seed`]): the same text loses 0.5 %, and the text with
+    /// long copies gains what the rotation did, or more.
+    #[test]
+    fn a_start_costs_a_short_request_under_a_percent() {
+        let rotated = crate::width::Rule {
+            seed: None,
+            ..Recall::<7>::RULE
+        };
+        let sparse = [ids(900, 12, 13), ids(64, 12, 17)].concat();
+        let seeded = run(&sparse, 300, 512, 0);
+        assert!(
+            seeded.gain > 0.99,
+            "sparse matches: {:.4} ids a step",
+            seeded.gain
+        );
+        let unseeded = run_rule(&sparse, 300, 512, 0, rotated);
+        assert!(
+            unseeded.gain < 0.97,
+            "sparse matches, the rotation: {:.4} ids a step",
+            unseeded.gain
+        );
+        let plenty = [ids(900, 6, 13), ids(64, 6, 17)].concat();
+        let seeded = run(&plenty, 300, 512, 0);
+        assert!(
+            seeded.gain > 0.985 && seeded.width == 0,
+            "plenty of matches that never carry on: {:.4} ids a step, gate {}",
+            seeded.gain,
+            seeded.width
+        );
+        let copies = copying(900, 12, 40);
+        let seeded = run(&copies, 300, 512, 0);
+        let unseeded = run_rule(&copies, 300, 512, 0, rotated);
+        assert!(
+            seeded.gain >= unseeded.gain && seeded.gain > 1.8,
+            "long copies: {:.4} ids a step seeded, {:.4} rotated",
+            seeded.gain,
+            unseeded.gain
+        );
     }
 
     /// Text of fresh ids with a copy of an earlier stretch after each: `fresh`

@@ -76,8 +76,9 @@
 //!   prompts, the prose one), each from an empty cache, and print the width chooser's `mtp width`
 //!   record, and the recall word's plan names the recall draft in its `draft rule` record. `BLOOMERY_DRAFT=dspark`
 //!   with no draft folder named is refused by name before any plan (the variable, and
-//!   `BLOOMERY_DSPARK_MODEL`), and the word unset with none plans the plain path, its `draft rule`
-//!   record naming `off` and the missing folder. In the real tier, where the environment names the
+//!   `BLOOMERY_DSPARK_MODEL`), and the word unset with none plans the recall draft, its `draft rule`
+//!   record naming `recall` and the missing folder; a server under it answers the plain ids and
+//!   its `draft rule` record names `recall` too. In the real tier, where the environment names the
 //!   official checkpoint folder (`BLOOMERY_INK2_OFFICIAL`, which states the draft): a server under
 //!   `BLOOMERY_DRAFT=dspark` with that folder as `BLOOMERY_DSPARK_MODEL` answers the plain ids
 //!   too, its `load draft=dspark` record printed; on the folder, the unset word plans the folder's
@@ -972,18 +973,33 @@ mod gate {
             "draft_on_is_the_plain_ids dspark refused",
             !status.success() && named && no_plan,
         );
-        // Unset with no draft folder: the plain path, and the record says why.
-        let unset_plain = rule_is(
+        // Unset with no draft folder: the recall draft, and the record says why.
+        let unset_rule = rule_is(
             dir,
             ("draft-unset-nofolder", file),
             &[(draft, None), (DSPARK_MODEL, None)],
-            ("off", "no DSpark draft folder"),
+            ("recall", "no DSpark draft folder"),
         )?;
-        check(
-            &mut ok,
-            "draft_on_is_the_plain_ids unset plain",
-            unset_plain,
-        );
+        check(&mut ok, "draft_on_is_the_plain_ids unset rule", unset_rule);
+        // A server under the unset word answers the plain ids, and says it serves the recall draft.
+        let ServedOnce { answers, log } = server_under(
+            dir,
+            file,
+            &[(draft, None), (DSPARK_MODEL, None)],
+            "serve-unset",
+            &prompts,
+        )?;
+        let says_recall = log
+            .as_ref()
+            .and_then(|l| l.first(&record::DRAFT_RULE).ok().flatten())
+            .is_some_and(|r| r.word("drafts").is_ok_and(|w| w == "recall"));
+        println!("draft unset: the server's draft rule record names recall {says_recall}");
+        let unset = says_recall
+            && match answers {
+                Some(answers) => same_ids("unset", &plain, &answers, log.as_ref(), false)?,
+                None => false,
+            };
+        check(&mut ok, "draft_on_is_the_plain_ids unset recall", unset);
         // The real tier, on the official checkpoint folder, which states the draft the Mini's
         // visits feed.
         let official = std::env::var_os(INK2_OFFICIAL).filter(|v| !v.is_empty());

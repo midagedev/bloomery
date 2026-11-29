@@ -70,8 +70,9 @@
 //! a file that takes the mixed or the hosted one is refused by name under a draft word.
 //! Unset, the seat serves the DSpark draft under the width chooser where the draft is
 //! found as `dspark` finds it and the whole-card plan holds it ([`UNSET_SERVES_DSPARK`]), and
-//! the plain path otherwise; `off` serves the plain path. The `draft rule` record names which
-//! and why ([`draft_of`]). A request that samples runs plain steps under a draft. Under a
+//! the recall draft where it is not; the plain path where the load is not the whole-card
+//! one or the plan does not hold a draft beside the context; `off` serves the plain path.
+//! The `draft rule` record names which and why ([`draft_of`]). A request that samples runs plain steps under a draft. Under a
 //! DSpark draft a cut anywhere but where the draft stands keeps nothing and the prompt is fed
 //! again through the draft ([`ServedDraft::keep`]).
 //!
@@ -203,9 +204,9 @@ const DRAFT_WORDS_DOC: &str = "the lookup draft (lookup), the recall draft (reca
 #[cfg(not(feature = "dspark-hf"))]
 const DRAFT_WORDS_DOC: &str = "the lookup draft (lookup), the recall draft (recall), off or unset";
 
-/// `BLOOMERY_DRAFT` with `BLOOMERY_MTP_WIDTH`'s mode: unset and `off` serve the plain path,
-/// `lookup`, `recall` and `dspark` a draft behind the width chooser; any other word is refused by
-/// name.
+/// `BLOOMERY_DRAFT` with `BLOOMERY_MTP_WIDTH`'s mode: `off` serves the plain path, `lookup`,
+/// `recall` and `dspark` a draft behind the width chooser, unset one of them ([`draft_of`]); any
+/// other word is refused by name.
 fn draft_asked(levers: &Levers) -> Result<(Option<DraftWord>, WidthMode), GateError> {
     let width = WidthMode::of(levers.mtp_width())?;
     let word = levers.draft_word(&DRAFT_WORDS).map_err(|e| {
@@ -864,8 +865,9 @@ impl Seat for Inkling2 {
 }
 
 /// What the unset `BLOOMERY_DRAFT` serves: the DSpark draft under the width chooser where its
-/// folder is found and the whole-card plan holds it beside the context, else the plain path
-/// ([`draft_of`]). The serving default; false serves the plain path unset, as `off` does.
+/// folder is found and the whole-card plan holds it beside the context, else the recall draft, else
+/// the plain path ([`draft_of`]). The serving default; false serves the plain path unset, as `off`
+/// does.
 const UNSET_SERVES_DSPARK: bool = true;
 
 /// What `BLOOMERY_DRAFT` resolved to before the plan ([`draft_of`]): the draft the load opens,
@@ -873,12 +875,32 @@ const UNSET_SERVES_DSPARK: bool = true;
 struct DraftRule {
     draft: Option<OpenDraft>,
     why: String,
-    /// The draft is the unset word's: a plan the draft's reserve leaves short serves the plain
-    /// path instead ([`DraftRule::plain`]), where a set word's is the plan's refusal.
+    /// The draft is the unset word's: where a plan the draft's reserve (or the whole-card plan
+    /// the verify needs) leaves short, the DSpark draft yields to the recall draft and either to
+    /// the plain path ([`DraftRule::plain`]); a set word's is the plan's refusal.
     unset: bool,
 }
 
 impl DraftRule {
+    /// The recall draft the unset word serves where it finds no DSpark draft to serve, `why`
+    /// the record's reason: the draft reads no file and sets no bytes aside, and a plan that does not
+    /// hold the verify beside the context serves the plain path instead ([`DraftRule::unset`]).
+    fn unset_recall(width: WidthMode, dense: (bool, Option<usize>), why: String) -> DraftRule {
+        DraftRule {
+            draft: Some(OpenDraft {
+                word: DraftWord::Recall,
+                width,
+                source: None,
+                taps: Vec::new(),
+                reserve_fixed: 0,
+                reserve_per_pos: 0,
+                dense,
+            }),
+            why,
+            unset: true,
+        }
+    }
+
     /// The plain path for `why`; a set width lever is refused by name, since nothing drafts.
     fn plain(levers: &Levers, why: String) -> Result<DraftRule, GateError> {
         refuse_plain_width(levers, Some(&why))?;
@@ -908,8 +930,9 @@ impl DraftRule {
 /// ([`dspark_source_of`]) and holds the draft's taps against the target's visits
 /// ([`visits_of`]); a draft word asks for a whole-card load, each miss refused by name. Unset
 /// takes the DSpark draft as `dspark` would ([`UNSET_SERVES_DSPARK`]), and each miss — no
-/// folder or file, two candidates, a GGUF draft of another model, a build without the draft's reader, a load the verify does not run on, taps past the
-/// visits — is the plain path with its why instead of a refusal.
+/// folder or file, two candidates, a GGUF draft of another model, a build without the draft's
+/// reader, taps past the visits — is the recall draft with its why instead of a refusal; a load
+/// the verify does not run on is the plain path with its why.
 fn draft_of(
     levers: &Levers,
     (path, hp): (&Path, &Hparams),
@@ -973,10 +996,14 @@ fn draft_of(
     }
     #[cfg(feature = "dspark-hf")]
     {
-        // A miss the unset word serves plain with its why; a set word's is the refusal.
+        // A miss the unset word serves recall with its why; a set word's is the refusal.
         let missed = |why: String, hint: &str| -> Result<DraftRule, GateError> {
             if unset {
-                return DraftRule::plain(levers, format!("unset: {why}"));
+                return Ok(DraftRule::unset_recall(
+                    width,
+                    dense,
+                    format!("unset: {why}"),
+                ));
             }
             Err(format!("{named}: {why}{hint}").into())
         };
@@ -1007,7 +1034,7 @@ fn draft_of(
             // A folder's refusal stays one for the unset word too; a GGUF's is a plain path with
             // its why (a draft of another model, a type the load does not read, a missing tensor).
             Err(e) if unset && matches!(form, DsparkForm::Gguf(_)) => {
-                return DraftRule::plain(levers, format!("unset: {e}"));
+                return Ok(DraftRule::unset_recall(width, dense, format!("unset: {e}")));
             }
             Err(e) => return Err(e),
         };
@@ -1042,12 +1069,13 @@ fn draft_of(
     }
     #[cfg(not(feature = "dspark-hf"))]
     {
-        let _ = (hp, width, dense);
+        let _ = hp;
         if unset {
-            return DraftRule::plain(
-                levers,
+            return Ok(DraftRule::unset_recall(
+                width,
+                dense,
                 "unset: this build reads no DSpark draft (the dspark-hf feature)".to_owned(),
-            );
+            ));
         }
         Err(no_dspark_reader())
     }
@@ -1293,18 +1321,30 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             })
         })
     };
-    // The unset word's draft yields to the plain path where its reserve leaves the card short.
+    // The unset word's draft yields where its reserve leaves the card short: the DSpark draft to
+    // the recall draft, which sets nothing aside, and either to the plain path.
     let asked = match choose(rule.draft.as_ref()) {
         Err(e) if rule.unset => {
-            let plain = choose(None)?;
-            rule = DraftRule::plain(
-                &levers,
-                format!(
-                    "{}: the plan does not hold the draft beside the context: {e}",
-                    rule.why
-                ),
-            )?;
-            plain
+            let why = format!(
+                "{}: the plan does not hold the draft beside the context: {e}",
+                rule.why
+            );
+            let recall = rule
+                .draft
+                .as_ref()
+                .filter(|d| d.word == DraftWord::Dspark)
+                .map(|d| DraftRule::unset_recall(d.width, d.dense, why.clone()));
+            match recall.and_then(|r| choose(r.draft.as_ref()).ok().map(|a| (a, r))) {
+                Some((asked, recalled)) => {
+                    rule = recalled;
+                    asked
+                }
+                None => {
+                    let plain = choose(None)?;
+                    rule = DraftRule::plain(&levers, why)?;
+                    plain
+                }
+            }
         }
         asked => asked?,
     };

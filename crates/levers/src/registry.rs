@@ -675,7 +675,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              (on the server, on one slot), else the plain path with a `load draft=off` record \
              naming why; the GLM seat of \
              `bloomery-serve`: `mtp` under `--place a` or `bp` on a file of one next-token layer, else the \
-             plain path, with a `draft unset` record naming why (`bloomery_levers::glm_unset`)",
+             plain path, with a `draft unset` record naming why (`bloomery_levers::glm_unset`); \
+             the Inkling 2 seat of `bloomery-serve`: the DSpark draft where its folder is found, \
+             else `recall`, on the whole-card load whose plan holds the draft beside the \
+             context, else the plain path, the `draft rule` record naming which and why",
         ),
         doc: "`generate_ds41` and `bloomery-serve-ds41`: `lookup` serves an n-gram lookup \
               draft, `dspark` the DSpark draft (`$BLOOMERY_DSPARK_MODEL`), through the skewed \
@@ -774,7 +777,13 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               round of several slots running one slot's pass at a time; the qwen3 seat of \
               `bloomery-serve` on the same whole-card verifying load `lookup` takes, and the \
               Inkling 2 seat's whole-card load, serve it, and the \
-              greedy ids are the plain run's. Every other binary and \
+              greedy ids are the plain run's. The Inkling 2 seat takes `lookup`, `recall`, \
+              `dspark` and `off`; unset serves the DSpark draft where the folder is found as \
+              `dspark` finds it and the plan holds it, the recall draft where it is not (it \
+              reads no file and sets no bytes aside), and the plain path on a load that is \
+              not the whole-card one or a plan with no room for a draft beside the context, \
+              each miss named in the `draft rule` record's why; a found checkpoint folder that \
+              does not open is refused, as under a set word. Every other binary and \
               family refuses each word by name, `off` included (the qwen3 and raon1 seats' apart).",
         site: Site::Parsed {
             left: &[],

@@ -1,0 +1,27 @@
+# Round defaulton, Step 1, tape n2 at N = 512: the same question as defaulton-norecall.card on a DEEP context with nothing to recall. n2 = the d1 essay
+# instruction after 3,600 ids of an unrelated document (the first 3,600 ids of the Inkling 2 prose corpus: llama.cpp's Android and template-analyzer docs), D = 3,697.
+# The generation is an essay on speculative decoding, written from the model's own knowledge: the lever-off text carries no copy of the document, only the 3-gram
+# matches any English text has against a 3.7k history (more of them than at D 95: the proposals come sooner). Same arms, same binary, same terms as the n1 card:
+#  B. 28 forced warm-up verifies at widths 7..1 (4 each), c(k+1) = 1.386 + 0.21 (k - 1) plain steps, 56.4 step-equivalents, each keeping 1 + a ids with a about 0.2..0.3 (3-gram
+#     matches: the Korean 3-gram bucket hit at 0.31..0.48 [offline, recallpol 1], English prose is below it): 28 x 1.25 = 35 kept, loss 21 .. 23 steps.
+#  Post-warm-up the gate closes unless a width's E(k)/c(k+1) beats the plain step by 1.03: k = 1 needs a1 above 0.43, which 3-gram matches do not reach; a closed gate probes
+#  3 times in 512 steps (0.5 step). The look L0 plain step: 5.26 ms at D 3697 (190.15 tok/s, EOS at id 1487) [untimed look].
+#  Total [derived]: (22 + 0.5 + 0.2 host) / 512 = -4.4 %; the band spreads to the open side by the post-warm-up gains a deep context's extra matches can pay (0 .. +2 %).
+# Resource timeline: as the n1 card; the deeper context adds 3.6k positions of attention to every step and every verify row (a ratio, which cancels), and the recall tables
+# (3 x 3.7k x 16 B = 0.18 MB, cache-resident); no resource other than the card's weight stream and attention reads sets the wall.
+kind: ab
+question: does the recall draft leave the decode rate unchanged on a deep context (D 3,697, an unrelated document and an essay request) with nothing to recall, at N = 512
+  (a first request: the chooser's warm-up inside the window), on the one RTX 5090?
+term: tg tok/s @ n=512, depth 3697 (the n2 prompt ids: 3,600 prose-corpus ids and the d1 essay request), bloomery-serve at the serving defaults with BLOOMERY_DRAFT=recall
+  against BLOOMERY_DRAFT=off, LCPP_WARM_EOS=stop, thinking off, Inkling-2-Mini-UD-Q4_K_XL.gguf, RTX 5090, one binary, a fresh server a row
+unit: %
+predict: -6.5..-2.0
+rounds: 6
+condition: one lease for the call (3 arms x 6 rounds, BLOOMERY_AB_ROUNDS=6), the 5090 alone and no ComfyUI; the recall arm's rows carry a `draft n/acc` column with n of about 110..250
+  and the off arms' rows none, or the row is void; the round-1 hook prints /props' draft row and the `draft rule` record per arm and a second request's draft n on the same server
+  (a look, outside the window); [cpu-busy], [other-busy] and [cold] rows are out of the means; the binary's sha256 equals before and after
+decide-in: inside -6.5..-2.0 %: the forced warm-up is the term on a deep context too; with the n1 result this is the first-request price; read the long card's amortized figure for the
+  condition, report, no unconditional flip
+decide-below: below -6.5 %: more than the warm-up explains; read draft n/acc and the `mtp width` record, report, no flip
+decide-above: above -2.0 %: the deep context pays part of the warm-up back (matches that accept) or the warm-up is shorter than derived; inside the ruler of 0 (|effect| under 0.8 %) the
+  offline replay stands; between -2.0 and -0.8 % report the number against the n1 and long results
