@@ -933,10 +933,16 @@ template uses is read from the call it renders, and a `tool_choice` that forces 
   model begins inside its answer block; the reply is `content` from its first byte. That block is the whole answer: a
   thinking block or another text block the model opens after it ends the generation (`finish_reason` `stop`, and
   `end_turn` with no `stop_sequence` on `/v1/messages`), so neither reaches `reasoning_content` nor joins `content`,
-  while a call block after it runs on. The stop holds for the whole reply, so a text or thinking block after that call
-  block ends the reply too (`finish_reason` `tool_calls`). A request whose program starts at
+  while such a request reads no call, so a block of another kind the model opens after it (a call block under
+  `tool_choice: "none"`) stays in `content` as the model wrote it. A request whose program starts at
   the first generated id (a forced `tool_choice`, a JSON `response_format`) writes its own header or text and keeps
-  the effort-0 prompt alone, and `add_generation_prompt: false` keeps the template's render. A template whose assistant
+  the effort-0 prompt alone, and `add_generation_prompt: false` keeps the template's render. So does a request the
+  server scans for tool calls (non-empty `tools` and a `tool_choice` other than `"none"`): the answer block is a text
+  block and takes the slot where the model opens its call, so a model that starts inside it answers in a sentence
+  and ends without calling. That request's prompt is the template's own effort-0 render, the model may think before it
+  calls, and the thinking comes back as `reasoning_content` (a `thinking` block on `/v1/messages`) although thinking was
+  asked off; `reasoning_budget: 0` is the same switch there and any other budget is still a 400. One line at start
+  says so. A request with `tool_choice: "none"` or no tools keeps the answer block. A template whose assistant
   turn is not that block refuses the request by name.
   `/props`' `thinking_off` names the template's case: `"switch"`, `"low_effort"`, `"off_word"`, `"neither"` or
   `"fixed"`. Unlike llama-server, a request that names neither field keeps the template's own default (thinking is off
