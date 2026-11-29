@@ -452,7 +452,10 @@ impl Server {
             eprintln!(
                 "bloomery-serve: chat template: no generation prompt; reasoning_effort \"none\", \
                  enable_thinking false and reasoning_budget 0 end the prompt with {open}, the \
-                 answer block"
+                 answer block, except on a request whose output is scanned for tool calls: the \
+                 answer block takes the slot where the model opens a call, so that prompt is the \
+                 template's own effort-0 render, the model may think before it calls and its \
+                 thinking comes back as reasoning_content"
             );
         }
         let vocab = Arc::new(constrain::Vocab::read(&*tok));
@@ -3706,8 +3709,12 @@ fn probe_answer_open(t: &ChatTemplate, format: ToolFormat) -> Option<&'static st
 /// template whose model opens its own block, so that it starts inside its answer. Asked by
 /// `off` (the thinking vars, [`thinking_vars`], and a `reasoning_budget` of 0), and not where
 /// the client asked for no generation prompt or a program starts at the first id (a forced call
-/// writes its own header, a JSON document its own text: none of them thinks). A request for no
-/// thinking on a template of that kind with no such prompt is a 400.
+/// writes its own header, a JSON document its own text: none of them thinks). Nor where the
+/// output is scanned for calls ([`parses_tools`]): the answer block is a text block and takes the
+/// slot where the model opens its call, so such a request keeps the template's own effort-0
+/// render and the model opens the block it needs, a thinking block before its call among them
+/// ([`thinking_off_calls`]). A request for no thinking on a template of that kind with no such
+/// prompt is a 400.
 fn thinking_off_prompt(
     state: &State,
     b: &Map<String, Value>,
@@ -3717,7 +3724,7 @@ fn thinking_off_prompt(
         return Ok(None);
     }
     let generating = get_b(b, "add_generation_prompt")?.unwrap_or(true);
-    if !off || !generating || constrain::starts_at_once(b) {
+    if !off || !generating || constrain::starts_at_once(b) || parses_tools(b) {
         return Ok(None);
     }
     state.answer_open.map(Some).ok_or_else(|| {
@@ -3733,24 +3740,28 @@ fn thinking_off_prompt(
 /// 2's thinking block, Muse Spark's message to `self`): the budget's tracker reads a think span
 /// whose tags such a model never writes, so a budget would be accepted and never spent. A prompt
 /// that ends in Inkling 2's answer block has no reasoning to cap, and the budget is moot as a
-/// closed `<think>` span makes it ([`gate_think_span`]); any other budget is a 400.
+/// closed `<think>` span makes it ([`gate_think_span`]); so is a budget of 0 on a request for no
+/// thinking that carries tools (`off_calls`, [`thinking_off_calls`]), which is the effort-0
+/// switch and nothing more; any other budget is a 400.
 fn scanned_reasoning_budget(
     state: &State,
     p: &mut GenParams,
     prompt: &str,
+    off_calls: bool,
 ) -> Result<(), ApiError> {
     let Some(budget) = p.reasoning_budget else {
         return Ok(());
     };
     let why = match state.tool_format {
-        ToolFormat::Inkling if prompt.ends_with(inkling::ANSWER) => {
+        ToolFormat::Inkling if prompt.ends_with(inkling::ANSWER) || (budget == 0 && off_calls) => {
             p.reasoning_budget = None;
             return Ok(());
         }
         ToolFormat::Inkling => format!(
             "its thinking is a block no budget closes: a chat request that asks for a generation \
              prompt ends it with {} for reasoning_budget 0, reasoning_effort \"none\" or \
-             enable_thinking false, which turns it off; send -1 to leave it",
+             enable_thinking false (the template's own effort-0 prompt when the request carries \
+             tools), which turns it off; send -1 to leave it",
             inkling::ANSWER
         ),
         ToolFormat::MuseSpark => {
@@ -3764,11 +3775,20 @@ fn scanned_reasoning_budget(
     .at("reasoning_budget"))
 }
 
+/// Whether the chat request asks for a generation prompt and has its output scanned for calls
+/// ([`parses_tools`]): when it also asks for no thinking, [`thinking_off_prompt`] ends its prompt
+/// where the template does and the model may think before it calls.
+fn thinking_off_calls(b: &Map<String, Value>) -> Result<bool, ApiError> {
+    Ok(parses_tools(b) && get_b(b, "add_generation_prompt")?.unwrap_or(true))
+}
+
 /// A chat request whose prompt ends in Inkling 2's answer block (a request for no thinking,
 /// [`thinking_off_prompt`]) ends its generation where the answer block ends: the model's next
 /// block being a thinking or a text one ([`inkling::after_answer_stops`]) is the model going on
 /// past its answer, and what it wrote there would join the answer in `content` or leak as
-/// reasoning. A call block after the answer is the turn's own and is not stopped.
+/// reasoning. A call block after the answer is not stopped, as the model wrote it. A prompt that
+/// does not end in the answer block (a request that carries tools) sets no stop: its thinking
+/// block is the reasoning and its call block the call.
 fn stop_after_answer(state: &State, p: &mut GenParams, prompt: &str) {
     if state.tool_format == ToolFormat::Inkling && prompt.ends_with(inkling::ANSWER) {
         p.stop.extend(inkling::after_answer_stops());
@@ -4893,7 +4913,7 @@ fn completion_plan(state: &State, b: &Map<String, Value>) -> Result<CompletionPl
             Some(Value::String(s)) => s.clone(),
             _ => state.tok.decode(&ids),
         };
-        scanned_reasoning_budget(state, &mut p, &text)?;
+        scanned_reasoning_budget(state, &mut p, &text, false)?;
         gate_think_span(&mut p, &text);
         // A forced call's span ends at its close alone ([`ChatParser::following_reasoning`]).
         if let (ToolFormat::QwenXml(framing), false) = (state.tool_format, call) {
@@ -5272,7 +5292,7 @@ fn chat_plan(
         ReasoningFormat::from_request(format).map_err(|e| invalid(e).at("reasoning_format"))?;
     let (text, input) = chat_input(state, b)?;
     let tools = tool_scan(state, b)?;
-    scanned_reasoning_budget(state, &mut p, &text)?;
+    scanned_reasoning_budget(state, &mut p, &text, thinking_off_calls(b)?)?;
     stop_after_answer(state, &mut p, &text);
     gate_think_span(&mut p, &text);
     let mut parser =
