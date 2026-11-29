@@ -3764,6 +3764,17 @@ fn scanned_reasoning_budget(
     .at("reasoning_budget"))
 }
 
+/// A chat request whose prompt ends in Inkling 2's answer block (a request for no thinking,
+/// [`thinking_off_prompt`]) ends its generation where the answer block ends: the model's next
+/// block being a thinking or a text one ([`inkling::after_answer_stops`]) is the model going on
+/// past its answer, and what it wrote there would join the answer in `content` or leak as
+/// reasoning. A call block after the answer is the turn's own and is not stopped.
+fn stop_after_answer(state: &State, p: &mut GenParams, prompt: &str) {
+    if state.tool_format == ToolFormat::Inkling && prompt.ends_with(inkling::ANSWER) {
+        p.stop.extend(inkling::after_answer_stops());
+    }
+}
+
 /// The tool calls of message `at` with each string `arguments` parsed as JSON,
 /// as llama-server's template application does for a template that reads
 /// objects (`func_args_not_string`, `common/chat.cpp`); a string that is not
@@ -5262,6 +5273,7 @@ fn chat_plan(
     let (text, input) = chat_input(state, b)?;
     let tools = tool_scan(state, b)?;
     scanned_reasoning_budget(state, &mut p, &text)?;
+    stop_after_answer(state, &mut p, &text);
     gate_think_span(&mut p, &text);
     let mut parser =
         ChatParser::with_tags(&text, format, tools, state.think).for_template(state.tool_format);
