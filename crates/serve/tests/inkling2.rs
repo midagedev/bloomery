@@ -780,6 +780,78 @@ fn hw_inkling2_a_reply_in_the_answer_block_is_content() {
     }
 }
 
+/// A request for no thinking ends where its answer block ends: the model's next block being a
+/// thinking block (it thinks after the answer it was asked to give straight) or another text block
+/// (the answer again) is cut, so `content` is the answer block's text alone, `reasoning_content`
+/// is empty and the finish is `stop`, streamed and not; on `/v1/messages` the stop is the turn's
+/// `end_turn` with no `stop_sequence`, while a stop sequence the client sent still reports as
+/// one. Without the request for no thinking the same blocks are the reply's reasoning and
+/// content (`hw_inkling2_reply_splits_into_blocks`), and a call block after the answer still
+/// runs (`hw_inkling2_a_reply_in_the_answer_block_is_content`). Mutant: a server that does not
+/// stop answers `BD` and the thinking as reasoning, and `AA`; one that stops on the thinking
+/// block alone answers `AA`; one that reports the server's stop as a `stop_sequence` answers it
+/// on `/v1/messages`.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_a_thinking_off_reply_ends_where_its_answer_block_ends() {
+    let thinks =
+        format!("B{E}{H}<|content_thinking|>The user wants a letter. D.{E}{H}<|content_text|>D{E}");
+    let again = format!("A{E}{H}<|content_text|>A{E}");
+    for (name, reply, answer) in [("think", &thinks, "B"), ("again", &again, "A")] {
+        for stream in [false, true] {
+            let addr = start(reply, MINI);
+            let mut body = plain_body(stream);
+            body["reasoning_effort"] = json!("none");
+            let (finish, reasoning, content, calls) =
+                message_of(&post(addr, "/v1/chat/completions", &body), stream);
+            assert_eq!(
+                (finish, reasoning.as_str(), content.as_str(), calls.len()),
+                (json!("stop"), "", answer, 0),
+                "{name}, stream {stream}"
+            );
+        }
+        let addr = start(reply, MINI);
+        let r = post(
+            addr,
+            "/v1/messages",
+            &json!({
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "thinking": {"type": "disabled"},
+            }),
+        );
+        assert_eq!(r.status, 200, "{name}: {}", r.body);
+        let v = r.json();
+        assert_eq!(
+            (&v["content"], &v["stop_reason"], &v["stop_sequence"]),
+            (
+                &json!([{"type": "text", "text": answer}]),
+                &json!("end_turn"),
+                &Value::Null
+            ),
+            "{name}: {v}"
+        );
+    }
+    let addr = start(&format!("Hello X more{E}"), MINI);
+    let r = post(
+        addr,
+        "/v1/messages",
+        &json!({
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"type": "disabled"},
+            "stop_sequences": ["X"],
+        }),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(
+        (&v["stop_reason"], &v["stop_sequence"]),
+        (&json!("stop_sequence"), &json!("X")),
+        "{v}"
+    );
+}
+
 /// `reasoning_budget` on Inkling 2 is 0 or -1: its thinking is a block of its own that the budget
 /// tracker (which reads `<think>` spans) cannot see, so a budget of 0 is the request for no
 /// thinking (the prompt ends in the answer block and the reply is content), -1 and no budget leave

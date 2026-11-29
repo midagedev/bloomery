@@ -705,20 +705,26 @@ fn tool_use(ids: &Ids, c: &ToolCall) -> Result<Value, ApiError> {
     Ok(json!({ "type": "tool_use", "id": ids.tool_id(c.index), "name": c.name, "input": input }))
 }
 
+/// A stop the server set ([`crate::inkling::after_answer_stops`]) is the turn's own end, not a
+/// `stop_sequence` the client sent.
+fn server_stop(o: &Outcome) -> bool {
+    o.stop == StopKind::Word && crate::inkling::is_after_answer_stop(&o.stopping_word)
+}
+
 fn stop_reason(o: &Outcome, m: &Message) -> &'static str {
     match o.stop {
         StopKind::Limit => "max_tokens",
-        StopKind::Word => "stop_sequence",
-        StopKind::Eos if m.calls.is_empty() => "end_turn",
-        StopKind::Eos => "tool_use",
+        StopKind::Word if !server_stop(o) => "stop_sequence",
+        StopKind::Eos | StopKind::Word if m.calls.is_empty() => "end_turn",
+        StopKind::Eos | StopKind::Word => "tool_use",
         StopKind::Loop => "reasoning_loop",
     }
 }
 
 fn stop_sequence(o: &Outcome) -> Value {
     match o.stop {
-        StopKind::Word => json!(o.stopping_word),
-        StopKind::Eos | StopKind::Limit | StopKind::Loop => Value::Null,
+        StopKind::Word if !server_stop(o) => json!(o.stopping_word),
+        StopKind::Word | StopKind::Eos | StopKind::Limit | StopKind::Loop => Value::Null,
     }
 }
 

@@ -53,6 +53,24 @@ pub const END: &str = "<|end_message|>";
 /// thinking.
 pub const ANSWER: &str = "<|message_model|><|content_text|>";
 
+/// What ends a generation whose prompt ended with [`ANSWER`]: the model opening a thinking block
+/// or another text block after the answer block closed. A request for no thinking has its answer
+/// in that block, so a block of either kind after it is the model going on past its answer
+/// (thinking it was asked not to do, or the answer again); the text block's text would join the
+/// answer's in `content` and the thinking block's leak as `reasoning_content`. A call block after
+/// the answer is the turn's own and runs on.
+#[must_use]
+pub fn after_answer_stops() -> [String; 2] {
+    [format!("{HEADER}{THINK}"), format!("{HEADER}{TEXT}")]
+}
+
+/// Whether `word` is one of [`after_answer_stops`]: a stop the server set, not one the client
+/// sent.
+#[must_use]
+pub fn is_after_answer_stop(word: &str) -> bool {
+    after_answer_stops().iter().any(|s| s == word)
+}
+
 /// A generation whose block markup does not parse. `index` counts calls in the generation from 0.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InklingError {
