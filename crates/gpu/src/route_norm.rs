@@ -63,6 +63,14 @@ const _: () = assert!(
 );
 const _: () = assert!(ROUTER_THREADS == 128 && QUANT_WARPS == 4 && MAX_K == 3072);
 
+/// Whether the entry takes a router weight of `k` columns: a multiple of 256 up to [`MAX_K`]. The
+/// one owner of the rule: [`RouteNormKernels::enqueue`] refuses any other width by name, and a
+/// body that has the three launches for the widths this refuses asks it at load.
+#[must_use]
+pub fn takes_width(k: usize) -> bool {
+    k != 0 && k.is_multiple_of(256) && k <= MAX_K
+}
+
 #[cuda_module]
 mod route_norm_kernels {
     use super::*;
@@ -73,7 +81,9 @@ mod route_norm_kernels {
     /// one-column `Q8Act` of `n_sb = k / 256` super-blocks, `half_it` and `quad_it` its group
     /// counts), the logit and the score of every expert to `logits` and `probs`, and the picks to
     /// `ids` and `weights` in rank order. `done[0]` is the block ticket count: zero before the
-    /// launch, zero again after it. Grid [`BLOCKS`] blocks of [`THREADS`].
+    /// launch, zero again after it. Grid [`BLOCKS`] blocks of [`THREADS`]. The contract binds the
+    /// plane geometry to the row: `k = 256 · n_sb`, `half_it = ceil(n_sb / 2)` and
+    /// `quad_it = ceil(n_sb / 4)` (the relations have no division, so each is a pair).
     #[allow(
         clippy::too_many_arguments,
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -86,6 +96,11 @@ mod route_norm_kernels {
         requires = (
             k >= 256,
             k <= 3072,
+            k == 256 * n_sb,
+            2 * half_it >= n_sb,
+            2 * half_it <= n_sb + 1,
+            4 * quad_it >= n_sb,
+            4 * quad_it <= n_sb + 3,
             n_expert == 128,
             w.len() >= n_expert * k,
             x.len() >= k,
@@ -203,8 +218,8 @@ mod route_norm_kernels {
             let mut b = blk + BLOCKS * (wi - ROWS_PER_BLOCK);
             while b < blocks {
                 let at = 128 * b + 4 * lane;
-                // SAFETY: at + 3 < 128 · blocks <= k (k a multiple of 256 by the launcher), and
-                // the shared row holds k values past the barrier above.
+                // SAFETY: at + 3 < 128 · blocks = k (k = 256 · n_sb by the contract), and the
+                // shared row holds k values past the barrier above.
                 let v = unsafe {
                     [
                         *xn.add(at),
@@ -213,10 +228,10 @@ mod route_norm_kernels {
                         *xn.add(at + 3),
                     ]
                 };
-                // SAFETY: column 0, b < 2 · n_sb (n_sb = k / 256, host-checked), the planes' sizes
-                // are the contract's (half_it, quad_it the launcher's ceil(n_sb / 2), ceil(n_sb /
-                // 4)), the whole warp enters with the same b, `v` holds values 128 · b + 4 · lane
-                // ..+3, and no other warp of the grid enters with that b.
+                // SAFETY: column 0, b < blocks = 2 · n_sb (k = 256 · n_sb by the contract), the
+                // planes' sizes and group counts are the contract's (half_it = ceil(n_sb / 2),
+                // quad_it = ceil(n_sb / 4)), the whole warp enters with the same b, `v` holds
+                // values 128 · b + 4 · lane ..+3, and no other warp of the grid enters with that b.
                 let refused = unsafe {
                     q8_1_quant_vals(
                         v, 0, b, n_sb, half_it, quad_it, lane, &mut q3, &mut q4, &mut q6, &mut s8,
@@ -236,7 +251,7 @@ mod route_norm_kernels {
                 // it from here on.
                 let xs: &[f32] = unsafe { core::slice::from_raw_parts(xn.cast_const(), k_us) };
                 // SAFETY: row < n_expert, so w holds the row's k values by the contract; xs holds
-                // k values, k a multiple of 32 (host-checked) and lane < 32.
+                // k values, k a multiple of 32 (k = 256 · n_sb by the contract) and lane < 32.
                 let partial = unsafe { f32_lane_partial_1col_w32(w, xs, k, row, lane) };
                 let logit = warp::reduce_sum_f32(partial);
                 if lane == 0 {
@@ -351,9 +366,11 @@ impl RouteNormKernels {
     }
 
     /// Enqueue the norm, the q8_1 form and the router of one token (module doc). Refused by name,
-    /// nothing enqueued: a weight that is not [`E`] rows of a multiple of 256 up to [`MAX_K`]
-    /// values, an activation plane of another width or more than one column, a short buffer, a
-    /// non-finite scale. Asynchronous, allocation-free, capturable.
+    /// nothing enqueued: a weight that is not [`E`] rows of a width [`takes_width`] takes, an
+    /// activation plane of another width or more than one column, a short buffer, a non-finite
+    /// scale. The launch's `n_sb`, `half_it` and `quad_it` come from the checked activation
+    /// (`k / 256`, its halves and quarters rounded up), so the contract's relations on them hold
+    /// whenever this does not refuse. Asynchronous, allocation-free, capturable.
     pub fn enqueue(
         &self,
         stream: &CudaStream,
@@ -377,7 +394,7 @@ impl RouteNormKernels {
             ticket,
         } = o;
         let k = w.cols();
-        if w.rows() != E || k == 0 || !k.is_multiple_of(256) || k > MAX_K {
+        if w.rows() != E || !takes_width(k) {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
