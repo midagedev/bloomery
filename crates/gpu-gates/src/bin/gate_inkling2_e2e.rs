@@ -33,8 +33,10 @@
 //!   windowless ones at the tier's slots.
 //! - `loop_proven`: set `a`'s logits with the messages off (`Body::set_messages`) differ from
 //!   those with them on: the message path is live.
-//! - `graph_nodes_are_the_walks`: the captured step holds the nodes the walk derives
-//!   ([`derived_nodes`], term by term from the body's launches), LoopCD-Hidden off and on.
+//! - `graph_nodes_are_the_walks`: the body runs the fused feed-forward front where the file asks
+//!   for it (a 128-expert router over a width `takes_width` takes, the card leg reading its
+//!   planes), and the captured step holds the nodes the walk derives ([`derived_nodes`], term by
+//!   term from the body's launches), LoopCD-Hidden off and on.
 //! - `graph_is_eager`: set `a`'s prompt and [`GRAPH_STEPS`] greedy steps in graph mode (the chain
 //!   captured once and replayed at every position) give the eager chain's ids and last logits row
 //!   bit for bit.
@@ -91,6 +93,7 @@ fn main() -> std::process::ExitCode {
 mod gate {
     use bloomery_gpu::arch::inkling2::{Body, PAD_LOGIT, TAP_STAGES};
     use bloomery_gpu::model::{Rows, StepMode};
+    use bloomery_gpu::route_norm::takes_width;
     use bloomery_gpu::{Gpu, GpuModel};
     use bloomery_gpu_gates::prompts::{GreedyRow, MARGIN_FLOOR, compare_forced, std_normal_cdf};
     use bloomery_gpu_gates::rel::rel;
@@ -730,7 +733,9 @@ mod gate {
         Ok((nodes, entries))
     }
 
-    /// Clause `graph_nodes_are_the_walks`: the captured step's node count is [`derived_nodes`],
+    /// Clause `graph_nodes_are_the_walks`: the body runs the fused feed-forward front exactly where
+    /// the file asks for it (a 128-expert router over a width `takes_width` takes: `route_norm`
+    /// and, whole-card, `leg_prequant`), and the captured step's node count is [`derived_nodes`],
     /// LoopCD-Hidden off and on (on: the reference pass's copy and the boundary's launch alone).
     fn graph_nodes_are_the_walks(m: &mut GpuModel<Body>, hp: &Hparams) -> Result<bool, GateError> {
         if !tier::run_clause("graph_nodes_are_the_walks", Tag::SelfConsistency)? {
@@ -748,6 +753,11 @@ mod gate {
                 (body.route_norm(), body.leg_prequant()),
             )
         };
+        // The fused front is asked of the file, not of the body: a 128-expert file of a width the
+        // launch takes runs it, and on this whole-card load the card leg reads its planes. A body
+        // that loaded the three launches would still match its own `derived_nodes`.
+        let fused = hp.n_expert == 128 && takes_width(hp.n_embd);
+        let front = route == (fused, fused);
         let flags = (&norm_proj[..], &o_tail[..]);
         let (want, terms) = derived_nodes(hp, &table, flags, route, None);
         let (nodes, entries) = captured_entries(m)?;
@@ -756,10 +766,12 @@ mod gate {
         let (nodes_on, entries_on) = captured_entries(m)?;
         m.set_loopcd(0.0, LOOPCD_REF)?;
         m.set_mode(StepMode::Eager);
-        let pass = nodes == want && nodes_on == want_on && nodes_on == nodes + 2;
+        let pass = front && nodes == want && nodes_on == want_on && nodes_on == nodes + 2;
         println!(
-            "graph_nodes_are_the_walks nodes={nodes} want={want} ({terms}) on_nodes={nodes_on} \
-             on_want={want_on} ({terms_on}) {}",
+            "graph_nodes_are_the_walks route_norm={} leg_prequant={} fused_wanted={fused} nodes={nodes} \
+             want={want} ({terms}) on_nodes={nodes_on} on_want={want_on} ({terms_on}) {}",
+            route.0,
+            route.1,
             verdict(pass)
         );
         println!("  entries: {entries}");

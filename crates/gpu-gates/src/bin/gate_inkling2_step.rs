@@ -81,7 +81,8 @@
 //!     buffers) and the entry's narrowest and widest rows, a NaN input value (the norm's fault, the
 //!     quantizer's and the router's) and a NaN gain value (a finite scale, one 128-value block
 //!     with no q8_1 form); a shape the launch cannot take is refused by name with nothing
-//!     enqueued.
+//!     enqueued, and `takes_width` (the rule both that refusal and the body's load-time choice of
+//!     the three launches read) takes exactly the widths run above.
 //!
 //! The oracle clauses (`fx_ref_inkling2_a`, its positions' count read from the set, the fixture's
 //! 25-visit schedule — the stem 0-5, the core's three passes 6-11, 12-17, 18-23, the coda 24; the
@@ -134,7 +135,7 @@ mod gate {
     use bloomery_gpu::qk_clip::{QkClipArgs, QkClipConv, QkClipKernels};
     use bloomery_gpu::route_body::sigmoid_128_8;
     use bloomery_gpu::route_norm::{
-        ActPlanes, RouteNormArgs, RouteNormKernels, RouteNormOut, act_planes,
+        ActPlanes, RouteNormArgs, RouteNormKernels, RouteNormOut, act_planes, takes_width,
     };
     use bloomery_gpu::{DeviceTensor, Fault, Gpu, GpuError, Q8Act};
     use bloomery_gpu_gates::tier::{self, Tier};
@@ -2352,6 +2353,28 @@ mod gate {
         Ok(out)
     }
 
+    /// The widths the fused front takes (module doc, clause 11b): [`takes_width`], the rule
+    /// `enqueue` refuses by and the Inkling 2 body loads the three launches by, takes the widths
+    /// the clauses above run and none of those they refuse, nor a multiple of 128 that is no
+    /// multiple of 256 (a width whose 128-value quantizer blocks would pass the activation's
+    /// super-blocks).
+    fn route_norm_widths() -> Vec<bool> {
+        let taken = ROUTE_WIDTHS.iter().map(|&k| (k, true));
+        let refused = [0, 128, 2336, 2432, 3328, 4096].map(|k| (k, false));
+        taken
+            .chain(refused)
+            .map(|(k, want)| {
+                let got = takes_width(k);
+                let pass = got == want;
+                println!(
+                    "  route_norm_is_the_launches the width {k}: taken {got}: {}",
+                    verdict(pass)
+                );
+                pass
+            })
+            .collect()
+    }
+
     // ------------------------------------------------------------------ the refusals
 
     /// The text of the refusal `r` is, or `None` when it ran.
@@ -3063,6 +3086,7 @@ mod gate {
         results.extend(conv_tail_clauses(&gpu, (&conv, &slots, &tail))?);
         results.extend(route_norm_clauses(&gpu, &router, &route_norm)?);
         results.extend(route_norm_refusals(&gpu, &route_norm)?);
+        results.extend(route_norm_widths());
         results.extend(refusal_clauses(&gpu, &mix, &control, &conv)?);
         results.extend(oracle_clauses(&gpu, &mix, &control)?);
         let failed = results.iter().filter(|p| !**p).count();

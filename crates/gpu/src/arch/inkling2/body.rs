@@ -75,7 +75,7 @@ use crate::norm_proj_bf16::{self, Bf16Site, NormProjBf16Args, NormProjBf16Kernel
 use crate::q38::{EmbedIo, Q38Kernels};
 use crate::qk_clip::{CONV_TAPS, QkClipArgs, QkClipConv, QkClipKernels};
 use crate::rel_bias::{REL, RelBiasArgs, RelBiasKernels};
-use crate::route_norm::{RouteNormArgs, RouteNormKernels, RouteNormOut};
+use crate::route_norm::{self, RouteNormArgs, RouteNormKernels, RouteNormOut};
 use crate::routed_block::RouteIn;
 use crate::site::{self, KGemvKernels, SiteTy};
 use crate::tensor::{PartedBuffer, Q8Act, Window, WindowMut, copy_row};
@@ -277,7 +277,9 @@ struct Kernels {
     out_gate: OutGateKernels,
     router: Route,
     /// The feed-forward norm, its q8_1 form and the router in one launch, where the router is the
-    /// 128-expert instance.
+    /// 128-expert instance and the model's width is one the launch takes
+    /// ([`route_norm::takes_width`]); `None` runs the norm, the router and the card leg's
+    /// quantize as three launches.
     route_norm: Option<RouteNormKernels>,
     leg: CardLeg,
     /// The LoopCD-Hidden boundary step ([`loop_cd`]).
@@ -285,7 +287,8 @@ struct Kernels {
 }
 
 impl Kernels {
-    fn load(gpu: &Gpu, n_expert: usize) -> Result<Kernels, GpuError> {
+    /// The kernels for `n_expert` experts and a model `n` wide.
+    fn load(gpu: &Gpu, n_expert: usize, n: usize) -> Result<Kernels, GpuError> {
         let ctx = gpu.context();
         let router = Route::load(ctx, n_expert)?;
         Ok(Kernels {
@@ -303,14 +306,42 @@ impl Kernels {
             clip: QkClipKernels::load(ctx)?,
             rel: RelBiasKernels::load(ctx)?,
             out_gate: OutGateKernels::load(ctx)?,
+            // The three-launch front is the one the 384-expert router always runs, and any width
+            // the fused entry refuses runs the same: selected here, once, never at a step.
             route_norm: match &router {
-                Route::E128(_) => Some(RouteNormKernels::load(ctx)?),
-                Route::E384(_) => None,
+                Route::E128(_) if route_norm::takes_width(n) => Some(RouteNormKernels::load(ctx)?),
+                Route::E128(_) | Route::E384(_) => None,
             },
             router,
             leg: CardLeg::load(gpu)?,
             loop_cd: LoopCdKernels::load(ctx)?,
         })
+    }
+}
+
+/// What the fused feed-forward front ([`RouteNormKernels`]) and the card leg behind it keep beside
+/// the step's rows.
+struct FrontBufs {
+    /// The normed row's q8_1 planes, which the fused launch writes for the card leg.
+    act: Q8Act,
+    /// The fused launch's block ticket, zero between launches.
+    ticket: DeviceBuffer<u32>,
+    /// The card leg's down rows where it reads `act`.
+    down: DeviceBuffer<f32>,
+}
+
+impl FrontBufs {
+    /// The buffers for a model `n` wide. Load-time only.
+    fn new(stream: &CudaStream, n: usize) -> Result<FrontBufs, GpuError> {
+        Ok(FrontBufs {
+            act: Q8Act::with_k(stream, 1, n)?,
+            ticket: DeviceBuffer::zeroed(stream, 1)?,
+            down: DeviceBuffer::zeroed(stream, N_USED * n)?,
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.act.device_bytes() + self.ticket.num_bytes() + self.down.num_bytes()
     }
 }
 
@@ -348,12 +379,8 @@ struct Scratch {
     fmix: DeviceBuffer<f32>,
     fctl: DeviceBuffer<f32>,
     fxn: DeviceBuffer<f32>,
-    /// The feed-forward norm's q8_1 planes, which the fused norm and router writes for the card leg.
-    fxq: Q8Act,
-    /// The fused router's block ticket, zero between launches.
-    rtick: DeviceBuffer<u32>,
-    /// The card leg's down rows where it reads `fxq`.
-    fdown: DeviceBuffer<f32>,
+    /// The fused feed-forward front's own buffers, where the body loaded it.
+    front: Option<FrontBufs>,
     moe: DeviceBuffer<f32>,
     /// A placed layer's card slots' weighted sum, which the host's joins to make `moe`.
     cacc: DeviceBuffer<f32>,
@@ -376,7 +403,15 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new(stream: &CudaStream, d: &Dims, pad: usize, router: &Route) -> Result<Scratch, GpuError> {
+    /// The step's buffers for `router`'s instance, with the fused front's own (`fused`) where the
+    /// body runs that launch. Load-time only.
+    fn new(
+        stream: &CudaStream,
+        d: &Dims,
+        pad: usize,
+        router: &Route,
+        fused: bool,
+    ) -> Result<Scratch, GpuError> {
         let z = |len: usize| -> Result<DeviceBuffer<f32>, GpuError> {
             Ok(DeviceBuffer::zeroed(stream, len.max(1))?)
         };
@@ -417,9 +452,7 @@ impl Scratch {
             fmix: z(n)?,
             fctl: z(n)?,
             fxn: z(n)?,
-            fxq: Q8Act::with_k(stream, 1, n)?,
-            rtick: DeviceBuffer::zeroed(stream, 1)?,
-            fdown: z(N_USED * n)?,
+            front: fused.then(|| FrontBufs::new(stream, n)).transpose()?,
             moe: z(n)?,
             cacc: z(n)?,
             ffn_out: z(n)?,
@@ -463,7 +496,6 @@ impl Scratch {
             &self.fmix,
             &self.fctl,
             &self.fxn,
-            &self.fdown,
             &self.moe,
             &self.cacc,
             &self.ffn_out,
@@ -486,16 +518,7 @@ impl Scratch {
             + self.leg.bytes()
             + self.mix_step.bytes()
             + self.route.bytes()
-            + [
-                self.fxq.q3.num_bytes(),
-                self.fxq.q4.num_bytes(),
-                self.fxq.q6.num_bytes(),
-                self.fxq.s8.num_bytes(),
-                self.fxq.d8.num_bytes(),
-                self.rtick.num_bytes(),
-            ]
-            .iter()
-            .sum::<usize>()
+            + self.front.as_ref().map_or(0, FrontBufs::bytes)
     }
 }
 
@@ -1101,7 +1124,7 @@ impl Body {
                 ),
             ));
         }
-        let k = Kernels::load(gpu, hp.n_expert)?;
+        let k = Kernels::load(gpu, hp.n_expert, n)?;
         let core = hp.loop_.filter(|lp| lp.passes > 1);
         let loop_spec = hp.loop_.map(|lp| LoopSpec {
             core_start: lp.core_start as u32,
@@ -1273,7 +1296,7 @@ impl Body {
         Ok(Body {
             pass,
             verify,
-            s: Scratch::new(stream, &d, pad, &k.router)?,
+            s: Scratch::new(stream, &d, pad, &k.router, k.route_norm.is_some())?,
             k,
             placed,
             step_in: StepIn::new(stream)?,
@@ -2394,6 +2417,10 @@ impl<'a> Walk<'a> {
         };
         if let (Some(fused), RouteOut::E128(out)) = (self.route_norm, &mut s.route) {
             // The norm, its q8_1 form and the router in one launch.
+            let front = s
+                .front
+                .as_mut()
+                .ok_or(GpuError::state(STEP, "the fused front's buffers"))?;
             return fused.enqueue(
                 stream,
                 RouteNormArgs {
@@ -2407,9 +2434,9 @@ impl<'a> Walk<'a> {
                 },
                 RouteNormOut {
                     y: &mut s.fxn,
-                    act: &mut s.fxq,
+                    act: &mut front.act,
                     route: out,
-                    ticket: &mut s.rtick,
+                    ticket: &mut front.ticket,
                 },
             );
         }
@@ -2459,21 +2486,16 @@ impl<'a> Walk<'a> {
             Some((ids, ws)) => (ids, ws),
             None => (s.route.ids(), s.route.weights()),
         };
-        let run = LegRun {
-            layer: slot,
-            stacks: &stacks,
-            normed: &s.fxn,
-            m: 1,
-            sel,
-            n_card: d.n_expert,
-            rule: self.act,
-        };
-        if self.prequant {
+        let down: &DeviceBuffer<f32> = if self.prequant {
             // The fused launch wrote the normed row's q8_1 planes: the leg's other launches.
+            let front = s
+                .front
+                .as_mut()
+                .ok_or(GpuError::state(STEP, "the fused front's buffers"))?;
             let quant = QuantRun {
                 layer: slot,
                 stacks: &stacks,
-                act: &s.fxq,
+                act: &front.act,
                 m: 1,
                 sel,
                 n_card: d.n_expert,
@@ -2481,19 +2503,26 @@ impl<'a> Walk<'a> {
             };
             self.k
                 .leg
-                .enqueue_rows_quantized(gpu, &mut s.leg, &quant, &mut s.fdown)?;
+                .enqueue_rows_quantized(gpu, &mut s.leg, &quant, &mut front.down)?;
+            &front.down
         } else {
+            let run = LegRun {
+                layer: slot,
+                stacks: &stacks,
+                normed: &s.fxn,
+                m: 1,
+                sel,
+                n_card: d.n_expert,
+                rule: self.act,
+            };
             self.k.leg.enqueue(gpu, &mut s.leg, &run, None)?;
-        }
+            s.leg.down()
+        };
         let inp = if self.banked { &s.attn_out } else { &s.ffn_inp };
         self.k.tail.enqueue_card_acc_conv(
             stream,
             CardAccConvArgs {
-                down: if self.prequant {
-                    &s.fdown
-                } else {
-                    s.leg.down()
-                },
+                down,
                 w: weights,
                 sel,
                 n_card: d.n_expert,
