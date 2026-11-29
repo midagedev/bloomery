@@ -4913,7 +4913,9 @@ fn completion_plan(state: &State, b: &Map<String, Value>) -> Result<CompletionPl
             Some(Value::String(s)) => s.clone(),
             _ => state.tok.decode(&ids),
         };
-        scanned_reasoning_budget(state, &mut p, &text, false)?;
+        // A raw completion is no chat request for no thinking that carries tools.
+        let off_calls = false;
+        scanned_reasoning_budget(state, &mut p, &text, off_calls)?;
         gate_think_span(&mut p, &text);
         // A forced call's span ends at its close alone ([`ChatParser::following_reasoning`]).
         if let (ToolFormat::QwenXml(framing), false) = (state.tool_format, call) {

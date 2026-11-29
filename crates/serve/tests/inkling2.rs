@@ -667,32 +667,13 @@ fn hw_inkling2_tool_choice_none_reads_no_call() {
             let mut body = common::tool_body(tools(), stream);
             body["tool_choice"] = json!("none");
             let r = post(addr, "/v1/chat/completions", &body);
-            assert_eq!(r.status, 200, "{}", r.body);
-            let (finish, reasoning, content, calls) = if stream {
-                let (f, m) = common::fold_stream(&r.body, &[]).expect("no error event");
-                (
-                    f,
-                    m["reasoning_content"].clone(),
-                    m["content"].clone(),
-                    m["calls"].as_array().expect("calls").len(),
-                )
-            } else {
-                let v = r.json();
-                let c = &v["choices"][0];
-                let m = &c["message"];
-                (
-                    c["finish_reason"].clone(),
-                    m["reasoning_content"].clone(),
-                    m["content"].clone(),
-                    m["tool_calls"].as_array().map_or(0, Vec::len),
-                )
-            };
+            let (finish, reasoning, content, calls) = message_of(&r, stream, &[]);
             assert_eq!(
-                (finish, reasoning, content, calls),
+                (finish, reasoning.as_str(), content.as_str(), calls.len()),
                 (
                     json!("stop"),
-                    json!("The user wants the weather."),
-                    json!(format!("Checking.{call}")),
+                    "The user wants the weather.",
+                    format!("Checking.{call}").as_str(),
                     0
                 ),
                 "stream {stream}"
@@ -717,10 +698,14 @@ fn hw_inkling2_malformed_call_is_an_api_error() {
 }
 
 /// The message a chat answer carries as `(finish, reasoning, content, calls)`, whole or streamed.
-fn message_of(r: &common::Reply, stream: bool) -> (Value, String, String, Vec<Value>) {
+fn message_of(
+    r: &common::Reply,
+    stream: bool,
+    markup: &[&str],
+) -> (Value, String, String, Vec<Value>) {
     assert_eq!(r.status, 200, "{}", r.body);
     if stream {
-        let (finish, m) = common::fold_stream(&r.body, &[H, E]).expect("no error event");
+        let (finish, m) = common::fold_stream(&r.body, markup).expect("no error event");
         return (
             finish,
             m["reasoning_content"]
@@ -767,7 +752,7 @@ fn hw_inkling2_a_reply_in_the_answer_block_is_content() {
         let mut body = plain_body(stream);
         body["reasoning_effort"] = json!("none");
         let (finish, reasoning, content, calls) =
-            message_of(&post(addr, "/v1/chat/completions", &body), stream);
+            message_of(&post(addr, "/v1/chat/completions", &body), stream, &[H, E]);
         assert_eq!(
             (finish, reasoning.as_str(), content.as_str(), calls.len()),
             (json!("stop"), "", "Hello!", 0),
@@ -778,27 +763,11 @@ fn hw_inkling2_a_reply_in_the_answer_block_is_content() {
         let mut body = common::tool_body(tools(), stream);
         body["reasoning_effort"] = json!("none");
         body["tool_choice"] = json!("none");
-        let r = post(addr, "/v1/chat/completions", &body);
-        assert_eq!(r.status, 200, "stream {stream}: {}", r.body);
-        let (finish, content, calls) = if stream {
-            let (f, m) = common::fold_stream(&r.body, &[]).expect("no error event");
-            (
-                f,
-                m["content"].clone(),
-                m["calls"].as_array().expect("calls").len(),
-            )
-        } else {
-            let v = r.json();
-            let c = &v["choices"][0];
-            (
-                c["finish_reason"].clone(),
-                c["message"]["content"].clone(),
-                c["message"]["tool_calls"].as_array().map_or(0, Vec::len),
-            )
-        };
+        let (finish, reasoning, content, calls) =
+            message_of(&post(addr, "/v1/chat/completions", &body), stream, &[]);
         assert_eq!(
-            (finish, content, calls),
-            (json!("stop"), json!(format!("On it.{call}")), 0),
+            (finish, reasoning.as_str(), content.as_str(), calls.len()),
+            (json!("stop"), "", format!("On it.{call}").as_str(), 0),
             "stream {stream}"
         );
     }
@@ -827,7 +796,7 @@ fn hw_inkling2_a_thinking_off_reply_ends_where_its_answer_block_ends() {
             let mut body = plain_body(stream);
             body["reasoning_effort"] = json!("none");
             let (finish, reasoning, content, calls) =
-                message_of(&post(addr, "/v1/chat/completions", &body), stream);
+                message_of(&post(addr, "/v1/chat/completions", &body), stream, &[H, E]);
             assert_eq!(
                 (finish, reasoning.as_str(), content.as_str(), calls.len()),
                 (json!("stop"), "", answer, 0),
@@ -912,7 +881,7 @@ fn hw_inkling2_a_thinking_off_request_with_tools_may_think_and_call() {
                     .expect("an object")
                     .extend(off.as_object().expect("an object").clone());
                 let (finish, reasoning, content, calls) =
-                    message_of(&post(addr, "/v1/chat/completions", &body), stream);
+                    message_of(&post(addr, "/v1/chat/completions", &body), stream, &[H, E]);
                 assert_eq!(
                     (finish, reasoning.as_str(), content.as_str(), &calls),
                     (json!("tool_calls"), thinks, "", &vec![want_call.clone()]),
@@ -1048,7 +1017,8 @@ fn hw_inkling2_a_budget_is_zero_or_refused() {
             .extend(extra.as_object().expect("an object").clone());
         post(addr, "/v1/chat/completions", &body)
     };
-    let (_, reasoning, content, _) = message_of(&chat(json!({"reasoning_budget": 0})), false);
+    let (_, reasoning, content, _) =
+        message_of(&chat(json!({"reasoning_budget": 0})), false, &[H, E]);
     assert_eq!((reasoning.as_str(), content.as_str()), ("", "Hello!"));
     for extra in [
         json!({"reasoning_budget": -1}),

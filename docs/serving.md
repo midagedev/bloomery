@@ -933,8 +933,8 @@ template uses is read from the call it renders, and a `tool_choice` that forces 
   model begins inside its answer block; the reply is `content` from its first byte. That block is the whole answer: a
   thinking block or another text block the model opens after it ends the generation (`finish_reason` `stop`, and
   `end_turn` with no `stop_sequence` on `/v1/messages`), so neither reaches `reasoning_content` nor joins `content`,
-  while a call block after it runs on. The stop holds for the whole reply, so a text or thinking block after that call
-  block ends the reply too (`finish_reason` `tool_calls`). A request whose program starts at
+  while such a request reads no call, so a block of another kind the model opens after it (a call block under
+  `tool_choice: "none"`) stays in `content` as the model wrote it. A request whose program starts at
   the first generated id (a forced `tool_choice`, a JSON `response_format`) writes its own header or text and keeps
   the effort-0 prompt alone, and `add_generation_prompt: false` keeps the template's render. So does a request the
   server scans for tool calls (non-empty `tools` and a `tool_choice` other than `"none"`): the answer block is a text
