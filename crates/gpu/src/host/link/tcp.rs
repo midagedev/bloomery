@@ -309,11 +309,7 @@ impl<P: Page + 'static> Tcp<P> {
     /// a receiver thread, which first checks the other end's hello against
     /// `hello` when this end has not yet read it.
     fn attach(&mut self, stream: TcpStream, hello: Option<Hello>) -> Result<(), String> {
-        let clone = || {
-            stream
-                .try_clone()
-                .map_err(|e| format!("the link's stream: {e}"))
-        };
+        let clone = || os::try_clone(&stream).map_err(|e| format!("the link's stream: {e}"));
         let (rx, ctl) = (clone()?, clone()?);
         let tx = Arc::new(Mutex::new(stream));
         let shared = Arc::new(Shared::default());

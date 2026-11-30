@@ -169,6 +169,23 @@ pub fn inside(name: &str) -> bool {
             .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
+/// The record [`verify`] keeps for the folder `abs` (its canonical path): `<16 hex of the SHA-256 of
+/// the path's bytes>.tsv` in `.cache/bloomery/verified` below the home folder `home`
+/// (`runtime::cache::under_home`). An empty `home` is refused by name.
+pub fn verified_record(home: &Path, abs: &Path) -> Result<PathBuf, GpuError> {
+    let dir = runtime::cache::under_home(Some(home.as_os_str().to_owned()), "verified")
+        .ok_or_else(|| {
+            GpuError::shape(
+                WHAT,
+                "the home folder is empty: the record of the checked files lies below it"
+                    .to_owned(),
+            )
+        })?;
+    let mut h = Sha256::new();
+    h.update(abs.as_os_str().as_encoded_bytes());
+    Ok(dir.join(format!("{}.tsv", &hex(&h.finish())[..16])))
+}
+
 /// Check every file of `files` in folder `dir` against its digest, once: a
 /// file whose digest, length, modification and change times and inode the record at
 /// `record` lists is taken as checked; every other file is hashed, on
@@ -991,7 +1008,7 @@ impl Relays {
     /// Keep `s` to cut on a failure; `None` once cut, and `s` is shut down.
     fn hold(&self, s: &TcpStream) -> Option<()> {
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        match (live.as_mut(), s.try_clone()) {
+        match (live.as_mut(), os::try_clone(s)) {
             (Some(v), Ok(c)) => {
                 v.push(c);
                 Some(())
@@ -1417,13 +1434,13 @@ fn decode_have(b: &[u8]) -> Result<(Vec<Held>, bool), String> {
 mod tests {
     use super::{
         ACK, DIRECT_ALIGN, HAVE_FRAME, HELLO, Out, RELAY, ReadRange, Relays, SourceFile, Store,
-        fetch, hello, inside, read_ranges, serve, verify,
+        fetch, hello, inside, read_ranges, serve, verified_record, verify,
     };
     use crate::host::rank::RankList;
     use gguf::digest::Sha256;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -1432,6 +1449,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The record's file name is the first 16 hex digits of the SHA-256 of the folder's path bytes,
+    /// `.tsv`, in the folder `runtime::cache` names for the store `verified`; an empty home is refused.
+    #[test]
+    fn the_record_is_named_by_the_folders_digest() {
+        let (home, folder, name) = if cfg!(windows) {
+            ("C:\\Users\\u", "C:\\d", "80ba6d97a2893988.tsv")
+        } else {
+            ("/h", "/d", "4823e769dbaf8fb9.tsv")
+        };
+        let record = verified_record(Path::new(home), Path::new(folder)).expect("a record");
+        let below = runtime::cache::under_home(Some(home.into()), "verified").expect("the store");
+        assert_eq!(record, below.join(name));
+        let err = verified_record(Path::new(""), Path::new(folder)).expect_err("no home");
+        assert!(err.to_string().contains("home folder is empty"), "{err}");
     }
 
     // Rank 0 sends each rank its ranges at their offsets on its data streams, a run of short

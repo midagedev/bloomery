@@ -724,13 +724,12 @@ pub fn mmproj_sibling<'a>(entries: &'a [Entry], model: &str) -> Option<&'a Entry
 /// else `.cache/bloomery/hf` under the user's home folder (`home`, as
 /// `os::home_dir` gives it); neither is [`HfError::NoCache`].
 pub fn cache_root(cache: Option<OsString>, home: Option<OsString>) -> Result<PathBuf, HfError> {
-    match (cache, home) {
-        (Some(c), _) if !c.is_empty() => Ok(PathBuf::from(c)),
-        (_, Some(h)) if !h.is_empty() => {
-            Ok(PathBuf::from(h).join(".cache").join("bloomery").join("hf"))
-        }
-        _ => Err(HfError::NoCache),
-    }
+    runtime::cache::dir(cache, home, "hf").ok_or(HfError::NoCache)
+}
+
+/// [`cache_root`] for this process: `$BLOOMERY_CACHE` and the home folder (`os::home_dir`).
+pub fn process_cache_root() -> Result<PathBuf, HfError> {
+    cache_root(std::env::var_os("BLOOMERY_CACHE"), os::home_dir())
 }
 
 /// Where `path` of `repo` ([`RepoRef::id`]) lives under `root`:

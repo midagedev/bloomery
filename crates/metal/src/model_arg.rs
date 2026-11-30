@@ -62,13 +62,13 @@ impl std::fmt::Display for ResolveError {
 
 impl std::error::Error for ResolveError {}
 
-/// The cache `--hf` and a start by name read and fill: `$BLOOMERY_CACHE`, else `~/.cache/bloomery/hf`.
-/// The one place this crate reads those two variables.
+/// The cache `--hf` and a start by name read and fill: `$BLOOMERY_CACHE`, else `~/.cache/bloomery/hf`
+/// under the home folder `os::home_dir` names. This crate's one door to the hub's cache folder.
 ///
 /// # Errors
 /// A value the hub's reader refuses, or no home to put the default under.
 pub fn cache_root() -> Result<PathBuf, HfError> {
-    hf::cache_root(std::env::var_os("BLOOMERY_CACHE"), os::home_dir())
+    hf::process_cache_root()
 }
 
 /// The model `source` names: a path as given, a repo fetched into the cache (`$BLOOMERY_CACHE`,

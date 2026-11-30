@@ -218,12 +218,58 @@ impl<T: Read> Read for Counting<T> {
     }
 }
 
+/// The names Windows may open as a device whatever directory they are in, each
+/// with or without an extension (`NUL.bin` is `NUL`), in any letter case: the
+/// list of Microsoft's "Naming Files, Paths, and Namespaces".
+const WINDOWS_DEVICE_NAMES: &[&str] = &[
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "COM0",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{B9}",
+    "COM\u{B2}",
+    "COM\u{B3}",
+    "LPT0",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{B9}",
+    "LPT\u{B2}",
+    "LPT\u{B3}",
+];
+
+/// Whether `name` is one of [`WINDOWS_DEVICE_NAMES`], before its first dot.
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    WINDOWS_DEVICE_NAMES
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+}
+
 /// llama.cpp's `fs_validate_filename` without subdirectories: a non-empty base
 /// name of at most 255 bytes, no path separator, no control character, none of
 /// `: * ? " < > |` nor their look-alikes, no `..`, not `.`, and no leading or
-/// trailing space or trailing dot.
+/// trailing space or trailing dot. On Windows a device name
+/// ([`WINDOWS_DEVICE_NAMES`]) is no file name either: the open or the rename
+/// would reach the device, not a file in the slot folder.
 pub(crate) fn valid_filename(name: &str) -> bool {
-    if name.is_empty() || name.len() > 255 {
+    if name.is_empty() || name.len() > 255 || (cfg!(windows) && is_windows_device_name(name)) {
         return false;
     }
     let forbidden = |c: char| {
@@ -295,6 +341,47 @@ mod tests {
             assert!(!valid_filename(bad), "{bad:?} accepted");
         }
         assert!(valid_filename(&"x".repeat(255)));
+    }
+
+    /// A Windows device name, with or without an extension, is no slot file
+    /// there and an ordinary name elsewhere; a name that only starts or ends
+    /// like one is a file everywhere.
+    #[test]
+    fn a_windows_device_name_is_no_slot_file_on_windows() {
+        for device in [
+            "NUL",
+            "nul",
+            "Con",
+            "AUX",
+            "prn",
+            "COM1",
+            "com9",
+            "COM0",
+            "LPT1",
+            "lpt0",
+            "COM\u{B2}",
+            "lpt\u{B3}",
+            "NUL.bin",
+            "con.tar.gz",
+            "aux.txt",
+            "COM1.x",
+        ] {
+            assert_eq!(valid_filename(device), !cfg!(windows), "{device:?}");
+        }
+        for file in [
+            "nulx",
+            "console",
+            "com10",
+            "COM",
+            "LPT",
+            "lpt1x.bin",
+            "a.nul",
+            "null",
+            "con-1",
+            "x.con",
+        ] {
+            assert!(valid_filename(file), "{file:?} refused");
+        }
     }
 
     fn span(at: usize, len: usize, key: u8) -> MediaSpan {

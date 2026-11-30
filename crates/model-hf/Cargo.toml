@@ -20,6 +20,8 @@ bloomery-levers = { path = "../levers" }
 bloomery-model = { path = "../model" }
 # `--hf` of bloomery-quantize reads a checkpoint folder as the split `prepare` writes: the quantizer's `Source`.
 bloomery-quantize = { path = "../quantize" }
+# The scale store's folder follows the cache rule every store shares (`runtime::cache`).
+bloomery-runtime = { path = "../runtime" }
 bloomery-safetensors = { path = "../safetensors" }
 bloomery-threads = { path = "../threads" }
 # A whole stored tensor is read past the page cache through the one direct reader.

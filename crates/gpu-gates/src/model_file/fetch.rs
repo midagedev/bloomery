@@ -66,10 +66,7 @@ fn client(repo: &str) -> Result<Client, GateError> {
 
 /// The hub cache's root: `$BLOOMERY_CACHE`, else `.cache/bloomery/hf` under the home folder.
 pub fn cache_root() -> Result<PathBuf, GateError> {
-    Ok(hf::cache_root(
-        std::env::var_os("BLOOMERY_CACHE"),
-        os::home_dir(),
-    )?)
+    Ok(hf::process_cache_root()?)
 }
 
 /// What a fetch has written of a set or checkpoint, as the start reports it on `/health`:

@@ -22,8 +22,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::Duration;
 
-#[cfg_attr(unix, path = "term/unix.rs")]
-#[cfg_attr(windows, path = "term/windows.rs")]
+#[cfg(unix)]
+#[path = "term/unix.rs"]
+pub(super) mod sys;
+#[cfg(windows)]
+#[path = "term/windows.rs"]
 pub(super) mod sys;
 
 /// Switches to the alternate screen and hides the cursor.

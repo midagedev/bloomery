@@ -8950,7 +8950,7 @@ mod tests {
                 client
                     .stream
                     .as_ref()
-                    .and_then(|s| os::try_clone(&s).ok())
+                    .and_then(|s| os::try_clone(s).ok())
                     .expect("the checker's connection"),
             );
             consumed
@@ -9157,10 +9157,14 @@ mod tests {
                                 super::super::http::respond(w, req, 200, "text/plain", &[], &body)
                             };
                             let kind = result.expect_err("the reader made no progress").kind();
-                            assert!(
-                                matches!(kind, io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
-                                "{kind:?}"
-                            );
+                            // A write that waited out its timeout is `TimedOut` on Windows
+                            // and `WouldBlock` on Unix.
+                            let want = if cfg!(windows) {
+                                io::ErrorKind::TimedOut
+                            } else {
+                                io::ErrorKind::WouldBlock
+                            };
+                            assert_eq!(kind, want, "{kind:?}");
                             Ok(false)
                         },
                     );
@@ -9243,16 +9247,16 @@ mod tests {
             s.set_read_timeout(Some(wait)).expect("timeout");
             let t = Instant::now();
             let e = s.peek(&mut [0u8; 1]).expect_err("nothing to read");
+            let waited = t.elapsed() >= wait / 2;
             // A read that waited out its timeout is `TimedOut` on Windows and
             // `WouldBlock` on Unix; a non-blocking one is `WouldBlock` on both.
-            assert!(
-                matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ),
-                "{e}"
-            );
-            t.elapsed() >= wait / 2
+            let want = if cfg!(windows) && waited {
+                io::ErrorKind::TimedOut
+            } else {
+                io::ErrorKind::WouldBlock
+            };
+            assert_eq!(e.kind(), want, "{e}");
+            waited
         }
 
         /// The probe over a real socket pair: a quiet peer and a peer with

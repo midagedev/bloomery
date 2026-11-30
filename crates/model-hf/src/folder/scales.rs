@@ -41,17 +41,7 @@ pub(crate) fn store() -> Option<PathBuf> {
 
 /// [`store`] for the override `scales` and the home folder `home`.
 fn store_in(scales: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
-    scales
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            home.filter(|h| !h.is_empty()).map(|h| {
-                PathBuf::from(h)
-                    .join(".cache")
-                    .join("bloomery")
-                    .join("scales")
-            })
-        })
+    runtime::cache::dir(scales, home, "scales")
 }
 
 /// FNV-1a over `bytes`.
