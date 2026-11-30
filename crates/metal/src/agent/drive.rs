@@ -200,7 +200,7 @@ fn choose(
         fn probe(&mut self, row: &'static Row) -> Result<Plan, PlanRefusal> {
             let planned = self.world.plan(row, self.wants, self.free);
             if let Err(refusal) = &planned {
-                self.offers.note(refusal);
+                self.offers.note(row, refusal);
             }
             planned
         }
@@ -369,10 +369,20 @@ fn no_pick(target: &Target, outcome: &Outcome, offers: &Offers) -> Refusal {
              on this Mac; start one by naming its variant (--model NAME:VARIANT)",
         ),
     };
+    // A refusal that is a class of its own (not a lack of room) names each row's cause: the
+    // code word alone does not say which count or flag it refused.
     let reasons: Vec<String> = outcome
         .rejected
         .iter()
-        .map(|r| format!("{}: {}", r.row.variant, r.why))
+        .map(|r| {
+            let cause = matches!(why, Why::PlanRefused(_))
+                .then(|| offers.cause_of(r.row.variant))
+                .flatten();
+            match cause {
+                Some(cause) => format!("{}: {} ({cause})", r.row.variant, r.why),
+                None => format!("{}: {}", r.row.variant, r.why),
+            }
+        })
         .collect();
     let need = outcome
         .least_need_bytes()
@@ -480,18 +490,26 @@ fn serve(
         None => world.machine()?,
     };
     if let Err(unfit) = world.fits(&model.path, wants, machine.free_bytes()) {
-        let mut refusal = unfit.refusal();
-        if let (Code::NoFit, Some(smaller), true) =
-            (refusal.code, &next_smaller, refusal.next.is_empty())
-        {
-            refusal = refusal.offering(&["--model", smaller]);
-        }
-        return Err(refusal);
+        return Err(with_smaller(unfit.refusal(), next_smaller.as_deref()));
     }
 
     progress.phase(Phase::Load);
-    let server = world.open(args, &model, listener)?;
+    let server = world
+        .open(args, &model, listener)
+        .map_err(|refusal| with_smaller(refusal, next_smaller.as_deref()))?;
     Ok(Prepared::Serve(Box::new(server.with_place(PLACE))))
+}
+
+/// A `no-fit` refusal that offers no argument list offers the next smaller variant of the model
+/// the start named, where there is one: the refusal of the fit check and the open's own, which
+/// reads the free bytes again, end alike.
+fn with_smaller(refusal: Refusal, next_smaller: Option<&str>) -> Refusal {
+    match next_smaller {
+        Some(smaller) if refusal.code == Code::NoFit && refusal.next.is_empty() => {
+            refusal.offering(&["--model", smaller])
+        }
+        _ => refusal,
+    }
 }
 
 #[cfg(test)]
@@ -677,6 +695,7 @@ mod tests {
                     code: "no-fit".to_owned(),
                     need_bytes: Some(row.bytes),
                     ctx_offer: None,
+                    cause: String::new(),
                 });
             }
             self.judge(wants)
@@ -730,7 +749,11 @@ mod tests {
             self.fitted = Some((*wants, free));
             self.at("fits");
             self.fits.clone()?;
-            self.judge(wants).map(|ctx| Fits { ctx, held_bytes: 1 })
+            self.judge(wants).map(|ctx| Fits {
+                ctx,
+                held_bytes: 1,
+                unasked: None,
+            })
         }
 
         fn open(
@@ -745,7 +768,7 @@ mod tests {
                 return Err(Refusal {
                     code: refusal.code,
                     message: refusal.message.clone(),
-                    next: Vec::new(),
+                    next: refusal.next.clone(),
                 });
             }
             let config = ServerConfig {
@@ -1327,6 +1350,73 @@ mod tests {
         fake.room_ctx = Some(65_536);
         let (done, out) = start(&mut fake, "--model qwen3-coder --dry-run --json");
         assert_eq!(done, Some(0), "{:?}", out.stderr);
+    }
+
+    /// When the plan refuses every row for a reason that is a class of its own, the message names
+    /// each row's cause, not its code word alone: a count past the file's training says the count
+    /// it asked and the one the file was trained to, beside `next`'s `--ctx`. A lack of room keeps
+    /// its own wording. Mutant: a pick that drops the cause the plan gave.
+    #[test]
+    fn a_refusal_of_every_row_names_each_rows_cause() {
+        let mut fake = Fake::new(64 * GB);
+        fake.limit = Some(262_144);
+        let (done, out) = start(
+            &mut fake,
+            "--model qwen3-coder --ctx 100000000 --dry-run --json",
+        );
+        assert_eq!(done, Some(64), "{:?}", out.stderr);
+        let error = parsed(&out).pop().expect("an error event");
+        let message = error["message"].as_str().expect("a message");
+        assert!(
+            message.contains("mlx-4bit: plan:usage (fake: a cache of 100000000 rows; the file was trained to 262144)"),
+            "{message}"
+        );
+        assert_eq!(error["next"], json!([["--ctx", "262144"]]));
+
+        let mut fake = Fake::new(64 * GB);
+        fake.room_ctx = Some(65_536);
+        let (done, out) = start(
+            &mut fake,
+            "--model qwen3-coder --ctx 200000 --dry-run --json",
+        );
+        assert_eq!(done, Some(80), "{:?}", out.stderr);
+        let message = parsed(&out).pop().expect("an error event")["message"].to_string();
+        assert!(!message.contains("does not fit; 65536 do"), "{message}");
+    }
+
+    /// An open that refuses for memory (the free bytes it reads when it opens are under what the
+    /// plan judged) ends in the class the fit check gives the same refusal: `no-fit`, offering the
+    /// rows that hold, else the next smaller variant of the model the start named, as the
+    /// check's own refusal does. Mutant: an open refusal passed on with no `next`.
+    #[test]
+    fn an_open_that_refuses_for_memory_ends_no_fit_and_offers_the_next_step() {
+        let no_fit = || Refusal::new(Code::NoFit, "the load asks 9 bytes; the free bytes are 8");
+        let mut fake = Fake::new(64 * GB);
+        fake.open = Err(no_fit());
+        let (done, out) = start(&mut fake, "--model qwen3.6-35b-a3b:UD-Q4_K_XL --port 0");
+        assert_eq!(done, Some(80), "{:?}", out.stderr);
+        let error = parsed(&out).pop().expect("an error event");
+        assert_eq!(error["code"], "no-fit");
+        assert_eq!(
+            error["next"],
+            json!([["--model", "qwen3.6-35b-a3b:mlx-4bit"]])
+        );
+        assert_eq!(fake.calls.last(), Some(&"open"));
+
+        let mut fake = Fake::new(64 * GB);
+        fake.open = Err(no_fit().offering(&["--ctx", "4096"]));
+        let (done, out) = start(&mut fake, "--model qwen3.6-35b-a3b:UD-Q4_K_XL --port 0");
+        assert_eq!(done, Some(80), "{:?}", out.stderr);
+        assert_eq!(
+            parsed(&out).pop().expect("an error")["next"],
+            json!([["--ctx", "4096"]])
+        );
+
+        let mut fake = Fake::new(64 * GB);
+        fake.open = Err(no_fit());
+        let (done, out) = start(&mut fake, &format!("-m {} --port 0", here()));
+        assert_eq!(done, Some(80), "{:?}", out.stderr);
+        assert_eq!(parsed(&out).pop().expect("an error")["next"], json!([]));
     }
 
     /// The flags that can refuse a start reach the plan of every row and the fit check of the file

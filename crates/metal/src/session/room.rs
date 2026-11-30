@@ -1,8 +1,10 @@
 //! The room rule: the bytes a session asks of the driver held to the
 //! device's free bytes, generic over the family's byte plan
 //! ([`SessionBytes`]). The one refusal the header alone cannot decide: the
-//! census reads the free bytes and hands them over (the open its reading,
-//! the plan the same figure).
+//! census reads the free bytes and hands them over. A start reads them once,
+//! and its cut of the cache's rows, its room check and the open's own rule
+//! (`agent::fit::room_at_open`) all hold to that figure; an open that no start
+//! judged reads them itself.
 
 /// A pass-through page: Apple silicon's, the size a Metal buffer's bytes round
 /// up to in the driver's count.

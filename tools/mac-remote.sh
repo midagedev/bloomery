@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # bloomery — the Mac static tier on the second Mac. `just mac-static` takes 590-820 s on a Mac that also runs
 # five Claude sessions (load 40-80, the disk 97 % full, a timing self-test inside check-recipes red from the
-# load alone); the second Mac is idle and runs the same step list on a tree sent to it.
+# load alone); the second Mac carries a VM and CI runners of its own and runs the same step list on a tree sent
+# to it.
 #
 #   tools/mac-remote.sh [--tree DIR] [--fresh] [BASE]
 #                                             `just mac-static [--fresh] BASE` for the worktree DIR (default: the tree

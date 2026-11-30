@@ -244,14 +244,15 @@ mod cli {
     use std::process::ExitCode;
     use std::time::{Duration, Instant};
 
+    use bloomery_metal::agent::fit;
     use bloomery_metal::arch::qwen3moe::{
         check,
         count::{GroupKind, KINDS},
         generate::{Generated, greedy, greedy_lookup, greedy_mtp},
         mtp_check, plan,
         session::{
-            DraftTimes, Op, PassOut, PassSample, ProfileGroup, Session, StateOut, StepMode,
-            VerifyTrace,
+            CHECKPOINT_EVERY, DraftTimes, MarkCopies, Op, PassOut, PassSample, ProfileGroup,
+            Session, StateOut, StepMode, VerifyTrace,
         },
     };
     use bloomery_metal::device::MetalDevice;
@@ -1434,18 +1435,25 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             return bloomery_metal::arch::inkling2::plan::plan_of(model, &header, ctx, CTX_DEFAULT)
                 .map_err(plan::OpenError::Unreadable);
         }
-        let (ctx, unasked) = match ctx {
-            Some(c) => (c, None),
-            None => {
-                let u = plan::unasked_ctx(header.split(), CTX_DEFAULT, model)
-                    .map_err(plan::OpenError::Unreadable)?;
-                (u.ctx, Some(u))
-            }
-        };
+        // The census is read once: the cut of an unasked count, the room item and the device
+        // line the plan prints all hold to the one figure.
         let device = plan::device_room();
         let free = match &device {
             Ok(d) => Ok(d.free),
             Err(e) => Err(e.clone()),
+        };
+        let (ctx, unasked) = match ctx {
+            Some(c) => (c, None),
+            None => {
+                let u = plan::unasked_ctx_at(
+                    header.split(),
+                    CTX_DEFAULT,
+                    model,
+                    free.as_ref().ok().copied(),
+                )
+                .map_err(plan::OpenError::Unreadable)?;
+                (u.ctx, Some(u))
+            }
         };
         let outcome = check::check_room(header.split(), ctx, free);
         let mut printed = plan::render(
@@ -1456,15 +1464,7 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             &device,
             &plan::HostMemory::probe(),
         );
-        // The room's cut of the default, right after the line naming the rows.
-        if let Some(note) = unasked.and_then(|u| u.note()) {
-            let at = printed
-                .lines
-                .iter()
-                .position(|l| l.starts_with("plan: ctx="))
-                .map_or(printed.lines.len(), |i| i + 1);
-            printed.lines.insert(at, format!("plan: {note}"));
-        }
+        printed.note_cut(unasked);
         Ok(printed)
     }
 
@@ -1613,13 +1613,12 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             ProfileGroup, Session,
             count::{KINDS, Kind},
             generate::greedy,
-            plan,
         };
         use bloomery_metal::device::MetalDevice;
         use bloomery_metal::kernels::NvfpLayout;
         use model_hf::ModelFile;
 
-        use super::{Acc, Args, CTX_DEFAULT, Draft, Profile, Prompt, Stream, print_acc};
+        use super::{Acc, Args, CTX_DEFAULT, Draft, Profile, Prompt, Stream, fit, print_acc};
 
         /// The architecture the family's files name.
         pub const ARCH: &str = "inkling2";
@@ -1656,16 +1655,18 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
                 return Err("the prompt has no ids".into());
             }
             let prompt = &prompt[..];
-            let ctx = match a.ctx {
-                Some(c) => c,
-                None => plan::unasked_ctx(file.header(), CTX_DEFAULT, path)?,
-            };
+            let judged =
+                fit::at_open(file.header(), path, a.ctx, CTX_DEFAULT).map_err(|e| e.message)?;
+            if let Some(note) = judged.note() {
+                eprintln!("generate_metal: {note}");
+            }
+            let ctx = judged.ctx();
             let instance = Session::instance_of(&file, ctx).map_err(|e| e.to_string())?;
             let device = MetalDevice::open(instance).map_err(|e| e.to_string())?;
             let mx8 = NvfpLayout::mx8_of(a.mx8)
                 .map_err(|e| format!("{}={e}", bloomery_levers::METAL_MX8))?;
             let t0 = Instant::now();
-            let mut session = Session::open_with(&device, device.library(), &file, ctx, mx8)
+            let mut session = Session::open_judged(&device, device.library(), &file, mx8, &judged)
                 .map_err(|e| e.to_string())?;
             drop(file);
             let open_s = t0.elapsed().as_secs_f64();
@@ -1945,16 +1946,12 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         }
         // The cache rows: the asked count, else the smaller of the default cap and the file's
         // `context_length`, cut to the largest whose session fits the device's room.
-        let ctx = match a.ctx {
-            Some(c) => c,
-            None => {
-                let unasked = plan::unasked_ctx(file.header(), CTX_DEFAULT, &model.path)?;
-                if let Some(note) = unasked.note() {
-                    eprintln!("generate_metal: {note}");
-                }
-                unasked.ctx
-            }
-        };
+        let judged =
+            fit::at_open(file.header(), &model.path, a.ctx, CTX_DEFAULT).map_err(|e| e.message)?;
+        if let Some(note) = judged.note() {
+            eprintln!("generate_metal: {note}");
+        }
+        let ctx = judged.ctx();
         // The library is the instance the file's shape selects, by the check `--plan` prints.
         let instance = Session::instance_of_model(&file, ctx).map_err(|e| e.to_string())?;
         if instance.name == bloomery_metal::instance::UNREGISTERED {
@@ -1964,8 +1961,15 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         }
         let device = MetalDevice::open(instance).map_err(|e| e.to_string())?;
         let t0 = Instant::now();
-        let mut session = Session::open_model(&device, device.library(), &file, ctx)
-            .map_err(|e| e.to_string())?;
+        let mut session = Session::open_judged(
+            &device,
+            device.library(),
+            &file,
+            CHECKPOINT_EVERY,
+            MarkCopies::OnFirstMark,
+            &judged,
+        )
+        .map_err(|e| e.to_string())?;
         // The session holds its own buffers: the file's mapping is not kept for the run.
         drop(file);
         session.set_prefill(a.prefill);

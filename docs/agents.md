@@ -111,7 +111,7 @@ none fits. A pick is:
 | `download` | bytes still to download; 0 when the file is cached |
 | `cached` | a verified copy is in the cache |
 | `place` | the placement the plan chose |
-| `ctx`, `slots` | context per slot and slot count the start serves |
+| `ctx`, `slots` | context per slot and slot count the plan reads at the pick; a start with no `--ctx` cuts the context again at its own reading of the free bytes, so the `ready` event's `ctx` is the one served |
 | `paged` | weight bytes paged from NVMe; 0 when the cards and host memory hold the model |
 | `fit` | `planned`: the server's own plan ran on the file's header; `estimate`: decided from file size alone |
 
@@ -160,8 +160,11 @@ Until `ready`, every route answers 503, and `GET /health` says where the start i
     {"status":"loading","phase":"fetch"|"plan"|"load","bytes_done":N,"bytes_total":N,
      "error":{"code":503,"message":"Loading model","type":"unavailable_error"}}
 
-`phase` is `fetch` (the download, with `bytes_done` of `bytes_total`), `plan` or `load`. After `ready`, `/health` is
-200 `{"status":"ok",...}`.
+`phase` is `fetch` (the download, with `bytes_done` of `bytes_total`), `plan` or `load`. A start reports them in the
+order `plan` (the pick), `fetch` (0 of 0 when the files are cached), `plan` (the fit check of the resolved file) and
+`load`, so `plan` comes twice. After `ready`, `/health` is 200 `{"status":"ok","slots_idle":N,"slots_processing":M}`
+while a slot is free, and 200 `{"status":"no slot available",...}` while a request holds every slot (503 under
+`/health?fail_on_no_slot`); both servers answer so.
 
 A start by name serves under the catalog name it was asked by (`nemotron-3-nano-4b`, not the name the file states;
 `--alias NAME` replaces it). A start with `-m PATH` or `--hf REPO` serves under the name its file states.
@@ -199,6 +202,11 @@ codes. A start by name is `bloomery-serve`'s and `bloomery-serve-metal`'s.
 | 81 | `card-busy` | A fit refusal on a card another process holds. | retry when the process holding the card ends |
 | 82 | `disk-short` | The cache's filesystem cannot take the download. | free disk space, or set BLOOMERY_CACHE to a larger drive |
 | 83 | `port-in-use` | The address the server was asked to listen on is taken. | use --port 0 or another port |
+
+`no-fit` (80) is the plan's verdict on memory: it reads the free bytes and judges the load before the first allocation,
+in the dry run, in the pick and, on a Mac, at the open itself. An allocation the driver then refuses on its own (a
+card or the unified memory that filled after the plan read it) has no class of its own: the start ends `refused` (1)
+with the driver's message. Both servers end so.
 
 The `error` event's `next` is a list of argument lists, each runnable as it stands after `bloomery-serve`, for example
 `["--model","qwen3.8-flash-next:UD-Q3_K_XL"]` for a `no-fit`.

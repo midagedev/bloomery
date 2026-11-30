@@ -83,6 +83,29 @@ pub(crate) fn synthetic_header() -> (Vec<u8>, u64) {
     qwen3moe::check::tests::synthetic_header()
 }
 
+/// The open's room rule ([`crate::agent::fit::room_at_open`]) at the session of `rows` cache rows
+/// of the synthetic file `split`, as a test of the start's hand-over reads it: `judged` is the
+/// start's figure, `read` the census an open no start judged takes, the refusal its words.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn synthetic_room_at_open(
+    split: &Split,
+    rows: usize,
+    judged: Option<&crate::agent::fit::Judged>,
+    read: impl FnOnce() -> u64,
+) -> Result<(), String> {
+    let checked = qwen3moe::check::check(split, rows)
+        .checked
+        .expect("the synthetic file checks at these rows");
+    crate::agent::fit::room_at_open(
+        judged,
+        split,
+        &checked,
+        qwen3moe::session::CHECKPOINT_EVERY,
+        || Ok(read()),
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

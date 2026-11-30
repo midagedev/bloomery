@@ -205,13 +205,16 @@ pub struct Plan {
     pub fit: Fit,
 }
 
-/// The refusal of one row: the plan's code word, the bytes it asked where it says, and the count
-/// of cache rows that would have held where a count is the cure.
+/// The refusal of one row: the plan's code word, the bytes it asked where it says, the count
+/// of cache rows that would have held where a count is the cure, and the cause in the words of
+/// the file's own fit check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanRefusal {
     pub code: String,
     pub need_bytes: Option<u64>,
     pub ctx_offer: Option<usize>,
+    /// Empty for a row whose header could not be read: its cause is on stderr.
+    pub cause: String,
 }
 
 impl PlanRefusal {
@@ -225,6 +228,7 @@ impl PlanRefusal {
             code: Self::HEADER.to_owned(),
             need_bytes: None,
             ctx_offer: None,
+            cause: String::new(),
         }
     }
 
@@ -235,23 +239,38 @@ impl PlanRefusal {
             code: unfit.code().name().to_owned(),
             need_bytes: unfit.need(),
             ctx_offer: unfit.ctx_offer(),
+            cause: unfit.to_string(),
         }
     }
 }
 
-/// The cache rows the refusals of a pick offer instead of the count asked: what a `--ctx` cure
-/// reads from them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What the refusals of a pick say beyond their code word: the cache rows they offer instead of
+/// the count asked (what a `--ctx` cure reads from them) and each row's own cause.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Offers {
     /// The most rows any `no-fit` refusal says would fit.
     pub fits: Option<usize>,
     /// The fewest rows any `usage` refusal says the file was trained to: the count every row takes.
     pub limit: Option<usize>,
+    /// The cause each refused row gave, by variant, as its fit check words it.
+    pub causes: Vec<(&'static str, String)>,
 }
 
 impl Offers {
-    /// Takes what `refusal` offers.
-    pub fn note(&mut self, refusal: &PlanRefusal) {
+    /// The cause the refusal of `variant` gave, when it gave one.
+    #[must_use]
+    pub fn cause_of(&self, variant: &str) -> Option<&str> {
+        self.causes
+            .iter()
+            .find(|(v, _)| *v == variant)
+            .map(|(_, cause)| cause.as_str())
+    }
+
+    /// Takes what the refusal of `row` offers and says.
+    pub fn note(&mut self, row: &'static Row, refusal: &PlanRefusal) {
+        if !refusal.cause.is_empty() {
+            self.causes.push((row.variant, refusal.cause.clone()));
+        }
         let Some(rows) = refusal.ctx_offer else {
             return;
         };
@@ -576,6 +595,7 @@ mod tests {
                     code: "no-fit".to_owned(),
                     need_bytes: Some(row.bytes),
                     ctx_offer: None,
+                    cause: String::new(),
                 });
             }
             Ok(Plan {
@@ -838,9 +858,9 @@ mod tests {
             code: code.to_owned(),
             need_bytes: None,
             ctx_offer: rows,
+            cause: format!("{code} at {rows:?}"),
         };
-        let mut offers = Offers::default();
-        for (code, rows) in [
+        let walk = [
             ("no-fit", Some(100)),
             ("no-fit", Some(300)),
             ("no-fit", None),
@@ -848,17 +868,44 @@ mod tests {
             ("usage", Some(2048)),
             ("unsupported", Some(1)),
             ("header", Some(1)),
-        ] {
-            offers.note(&refusal(code, rows));
+        ];
+        let mut offers = Offers::default();
+        for (code, rows) in walk {
+            offers.note(&MODEL.rows[0], &refusal(code, rows));
         }
         assert_eq!(
             offers,
             Offers {
                 fits: Some(300),
-                limit: Some(2048)
+                limit: Some(2048),
+                causes: walk
+                    .iter()
+                    .map(|(code, rows)| (MODEL.rows[0].variant, format!("{code} at {rows:?}")))
+                    .collect(),
             }
         );
         assert_eq!(Offers::default().fits, None);
+    }
+
+    /// Each refused row's cause is kept under its own variant, and a row that gave none (a header
+    /// that could not be read) has none. Mutant: a cause kept under the first row for all.
+    #[test]
+    fn a_refused_row_keeps_its_cause_under_its_variant() {
+        let said = |cause: &str| PlanRefusal {
+            code: "usage".to_owned(),
+            need_bytes: None,
+            ctx_offer: None,
+            cause: cause.to_owned(),
+        };
+        let first = "a cache of 9 rows; the file was trained to 4";
+        let second = "a cache of 9 rows; the file was trained to 6";
+        let mut offers = Offers::default();
+        offers.note(&MODEL.rows[0], &said(first));
+        offers.note(&MODEL.rows[1], &said(second));
+        offers.note(&MODEL.rows[2], &PlanRefusal::header());
+        assert_eq!(offers.cause_of(MODEL.rows[0].variant), Some(first));
+        assert_eq!(offers.cause_of(MODEL.rows[1].variant), Some(second));
+        assert_eq!(offers.cause_of(MODEL.rows[2].variant), None);
     }
 
     /// The next variant down is the largest verified row under the one that did not fit; a row

@@ -24,7 +24,9 @@ use super::check::{self, Checked, Refusal};
 use super::clock::{StepClock, Trace};
 use super::ops::Walk;
 use super::pass::{self as rows, Pass, PassBufs, PassRoutes};
+use super::plan::File;
 use super::profile::ProfileGroup;
+use crate::agent::fit::{Judged, room_at_open};
 use crate::device::MetalDevice;
 use crate::instance::{INKLING2_MINI, Instance};
 use crate::kernels::{Kernels, NvfpLayout};
@@ -228,7 +230,10 @@ impl Session {
     /// [`Session::open`] with the folder's MXFP8 coda stacks loaded in the
     /// layout `mx8`, [`NvfpLayout::Mxfp8Quads`] or [`NvfpLayout::Mxfp8Rows`]:
     /// the decode and the prompt pass read the layout the load wrote, and a
-    /// file with no MXFP8 stack loads the same bytes under both.
+    /// file with no MXFP8 stack loads the same bytes under both. The room rule
+    /// reads the census at the check, and a census that cannot be read is a
+    /// refusal of its own: an open no start judged (a gate's); a start opens
+    /// with [`Session::open_judged`].
     ///
     /// # Errors
     /// The check's refusal (a layout the coda does not take, a width it
@@ -240,19 +245,46 @@ impl Session {
         ctx: usize,
         mx8: NvfpLayout,
     ) -> Result<Session, SessionError> {
+        Self::open_held(device, library, file, ctx, mx8, None)
+    }
+
+    /// [`Session::open_with`] for a start that judged the file: the cache holds the rows `judged`
+    /// was cut at, and the room rule holds the session to the figure of that one reading
+    /// ([`room_at_open`]), so a census that moves after the cut cannot refuse the cut's own
+    /// session.
+    ///
+    /// # Errors
+    /// As [`Session::open_with`], the room's refusal at the figure `judged` holds.
+    pub fn open_judged(
+        device: &MetalDevice,
+        library: &Library,
+        file: &ModelFile,
+        mx8: NvfpLayout,
+        judged: &Judged,
+    ) -> Result<Session, SessionError> {
+        Self::open_held(device, library, file, judged.ctx(), mx8, Some(judged))
+    }
+
+    /// The open both entries share; `judged` is the start's figure for the room rule, none for the
+    /// census's reading.
+    fn open_held(
+        device: &MetalDevice,
+        library: &Library,
+        file: &ModelFile,
+        ctx: usize,
+        mx8: NvfpLayout,
+        judged: Option<&Judged>,
+    ) -> Result<Session, SessionError> {
         let split = file.header();
         let checked = check::check_with(split, ctx, mx8)
             .checked_or_first()
             .map_err(SessionError::Refused)?;
-        let free = crate::plan::device_room().map(|d| d.free);
-        if let Ok(free) = free {
-            let held = checked.bytes().held().requested;
-            if held > free {
-                return Err(refuse(format!(
-                    "the session asks {held} bytes of the device, which has {free} free"
-                )));
-            }
-        }
+        room_at_open(judged, &File(split), &checked, 0, || {
+            crate::plan::device_room()
+                .map(|d| d.free)
+                .map_err(|e| Refusal(format!("the device's free bytes could not be read: {e}")))
+        })
+        .map_err(SessionError::Refused)?;
         let logit_scale = model::arch::inkling2::spec::read(split)
             .ok()
             .and_then(|r| r.spec.logit_epilogue)
