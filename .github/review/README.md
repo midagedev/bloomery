@@ -236,7 +236,7 @@ not the prose written. The knobs below act on that.
 | engines and their order | `glm,claude,codex` | `REVIEW_ENGINE` repository variable |
 | model, effort | `claude-sonnet-5-5`, high | `REVIEW_MODEL` in the workflow, `run-claude.sh` |
 | glm model, endpoint | `glm-5.4`, `https://api.z.ai/api/anthropic`, high | `REVIEW_MODEL_GLM` in the workflows, `ZAI_BASE_URL`, `tools/review/run.py` |
-| turns | reviewer 60, validator 30 | `run-claude.sh` |
+| turns | reviewer 150, validator 60 | `run-claude.sh` |
 | Codex model, effort, CLI | `gpt-6.1-sol`, xhigh, 0.160.0 | `REVIEW_CODEX_MODEL`, `CODEX_VERSION` in the workflows, `run-codex.sh` |
 | Codex service tier | the account's default | `REVIEW_CODEX_TIER` (unset in the workflows; a tier the model does not offer fails the run), `run-codex.sh` |
 | minutes per engine run | reviewer 20, validator 10, learner 15 | `run.py` `MINUTES`, the jobs' `timeout-minutes` |
