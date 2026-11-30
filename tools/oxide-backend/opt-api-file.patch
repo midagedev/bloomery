@@ -1,0 +1,32 @@
+--- a/cuda-oxide/crates/cuda-oxide-codegen/src/ptx.rs
++++ b/cuda-oxide/crates/cuda-oxide-codegen/src/ptx.rs
+@@ -182,7 +182,18 @@
+         return Ok((None, Vec::new()));
+     };
+ 
+-    let optimization_args = optimization_args(public_symbols, target_sm, libdevice_linked)?;
++    let mut optimization_args = optimization_args(public_symbols, target_sm, libdevice_linked)?;
++    // The public symbols reach `opt` in a file, not as one comma-joined argument: with hundreds of kernels that argument
++    // passes the 32,767-character command line of Windows.
++    for arg in &mut optimization_args {
++        if let Some(list) = arg.strip_prefix("-internalize-public-api-list=") {
++            let file = ll_path.with_extension("public-api.txt");
++            std::fs::write(&file, list.replace(',', "\n") + "\n").map_err(|error| {
++                PipelineError::Optimization(format!("cannot write {}: {error}", file.display()))
++            })?;
++            *arg = format!("-internalize-public-api-file={}", file.display());
++        }
++    }
+ 
+     let opt_ll = ll_path.with_extension("opt.ll");
+     match std::process::Command::new(&opt.path)
+@@ -583,7 +594,8 @@
+             toolchain,
+             generated,
+         },
+-        false,
++        // A requested `opt` that cannot run fails the build instead of continuing with unoptimized IR.
++        true,
+         diagnostic_sink,
+         libdevice_path,
+     )?;

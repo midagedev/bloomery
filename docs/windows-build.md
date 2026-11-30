@@ -73,9 +73,16 @@ cargo install --locked --path C:/src/cuda-rust/cuda-oxide/crates/cargo-oxide --r
 export PATH="$(cygpath -u "$USERPROFILE")/.cargo/cuda-oxide-bloomery/$rev/bin:$PATH"
 cargo oxide doctor          # every line passes, the card among them
 cargo fetch
-tools/oxide-backend.sh      # the pin's rustc_codegen_cuda.dll, release profile, linked with lld-link; PROVENANCE records the wall
-tools/oxide-host.sh         # writes .cargo/cuda-oxide.toml (the CPU flags and the backend) and checks the llc
+tools/oxide-backend.sh      # the pin's rustc_codegen_cuda.dll plus one patch, release profile, linked with lld-link; PROVENANCE records the patch and the wall
+tools/oxide-host.sh         # writes .cargo/cuda-oxide.toml (the CPU flags and the backend) and checks the llc and the backend
 ```
+
+The patch is `tools/oxide-backend/opt-api-file.patch`, applied to a copy of the pin's checkout (`patch` and `tar` come with Git
+for Windows). Stock cuda-oxide passes `opt` every public symbol of a module as one argument. For a crate with hundreds of
+kernels such as `bloomery-gpu` the command line is longer than the 32,767 characters Windows allows, the spawn fails (os
+error 206), and the build goes on with unoptimized IR and no error. The patch writes the list to a file next to the module's
+IR and passes `-internalize-public-api-file`, and it makes a build fail when `opt` cannot run. `tools/oxide-host.sh` refuses
+by name a `rustc_codegen_cuda.dll` that was built without the patch: build it again with `tools/oxide-backend.sh`.
 
 If you run `cargo oxide` inside the cuda-rust checkout, it uses that repository's own alias and builds the checkout's
 cargo-oxide and backend instead.
@@ -126,8 +133,13 @@ attributes and need AVX2 and FMA in any case. The table is in [BUILD.md](BUILD.m
 - These calls are refused by name on Windows: `SO_BUSY_POLL` (a TCP tier link reads without busy polling), the
   engram helper's own fault counts (reported as absent, as on macOS), the parent-death signal a gate gives its
   children (the gate stops by name), and `/proc/net/route`, which only the RDMA path reads.
-- The kernels build without `opt`'s pass: cuda-oxide passes every entry name to `opt` on one command line, which is
-  longer than Windows allows (os error 206). The PTX is valid but unoptimized (`docs/upstream/nvlabs-ledger.md`).
+- The backend is the pin's source plus the patch above, not the pin as published: it is the one place where a Windows
+  build differs from a Linux build in what it compiles with (`docs/upstream/nvlabs-ledger.md`, row 60).
+- The kernels are optimized, and they are the Linux kernels but one. The PTX of `bloomery-gpu` for `sm_120a` was compared
+  entry by entry (`tools/ref/ptx-canon.py`) with a build of the same tree on aarch64 Linux: of 597 entries 588 are
+  identical, 8 are value-equal and `gemm_q3k_bf16` differs. For that kernel the front end hands `opt` another IR on
+  this host (`opt` itself gives the same output for the same input), and the PTX has `add` where Linux has `or` on
+  the masked words. Linux gate evidence covers the other 596 entries; the Q3_K GEMM gates need a run on Windows.
 - Under WDDM a device allocation past the free bytes the driver reports is not refused: with all but six pages of
   the free bytes held, a room still backs sixteen more pages. A plan sized from the free bytes is unaffected, but
   `room::tests::hw_held_a_fit_past_the_free_bytes_is_refused_by_name` fails.
