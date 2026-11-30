@@ -727,8 +727,8 @@ impl MappedHost {
         })
     }
 
-    /// The `bytes` of the file at `path` (under `/dev/shm`, so host memory)
-    /// mapped shared and registered as `ctx`'s mapped host memory
+    /// The `bytes` of the file at `path` (in the shared-memory directory, so
+    /// host memory) mapped shared and registered as `ctx`'s mapped host memory
     /// (`cuMemHostRegister` with `PORTABLE | DEVICEMAP`): this process
     /// reaches them as it reaches [`MappedHost::new`]'s, and every other
     /// process that maps the file reaches the same bytes. With `create` the

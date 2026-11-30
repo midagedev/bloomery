@@ -89,10 +89,11 @@ pub fn device_key(ctx: &CudaContext) -> Result<String, GpuError> {
     // The host's online CPUs, not the calling thread's mask: a load runs pinned.
     let cpus = os::online_cpus().map_err(|e| GpuError::plan("the cost key", e))?;
     let cpus = std::ffi::c_long::try_from(cpus).map_err(|e| GpuError::plan("the cost key", e))?;
+    let cpu = os::cpu_name().map_err(|e| GpuError::plan("the cost key", e))?;
     Ok(format!(
         "{} {}",
         card_key(ctx)?,
-        runtime::costs::cpu_key("/proc/cpuinfo".as_ref(), cpus, model::ops::host_kernels())?
+        runtime::costs::cpu_key(&cpu, cpus, model::ops::host_kernels())?
     ))
 }
 

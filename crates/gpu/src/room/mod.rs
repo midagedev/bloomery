@@ -198,9 +198,66 @@ fn spare(device: CUdevice, page: usize) -> Result<(Arc<PhysicalAllocation>, bool
     {
         return Ok((s, false));
     }
-    let s = Arc::new(PhysicalAllocation::new(device, page).map_err(driver("cuMemCreate"))?);
+    let s = Arc::new(card_memory(device, page)?);
     spares.push((device, page, Arc::downgrade(&s)));
     Ok((s, true))
+}
+
+/// Why a page got no card memory ([`card_memory`]).
+enum NoCardMemory {
+    /// The driver refused `cuMemCreate`.
+    Driver(DriverError),
+    /// Under WDDM, a page past the device's free bytes, refused before
+    /// `cuMemCreate`.
+    PastFree { page: usize, free: usize },
+    /// The driver model or the free bytes could not be read.
+    Unread(GpuError),
+}
+
+impl NoCardMemory {
+    /// Whether the card ran out of memory: the refusal a [`Backing::Spill`]
+    /// room answers on the host.
+    fn is_out_of_memory(&self) -> bool {
+        match self {
+            NoCardMemory::Driver(source) => is_out_of_memory(source),
+            NoCardMemory::PastFree { .. } => true,
+            NoCardMemory::Unread(_) => false,
+        }
+    }
+}
+
+impl From<NoCardMemory> for GpuError {
+    fn from(e: NoCardMemory) -> GpuError {
+        match e {
+            NoCardMemory::Driver(source) => driver("cuMemCreate")(source),
+            NoCardMemory::PastFree { page, free } => GpuError::plan(
+                "cuMemCreate",
+                format!(
+                    "a page of {page} B is past the card's {free} B free: under WDDM the free \
+                     bytes are this process's video memory budget less its usage, and past them \
+                     the driver backs memory with shared system memory instead of refusing it"
+                ),
+            ),
+            NoCardMemory::Unread(e) => e,
+        }
+    }
+}
+
+/// Card memory of `page` bytes on `device`, whose context is current on the
+/// thread: `cuMemCreate` at the device. Under WDDM
+/// ([`crate::raw_device_wddm`]) `cuMemGetInfo`'s free bytes are this
+/// process's video memory budget less its usage, and the driver backs memory
+/// past them with shared system memory instead of refusing it, so there a
+/// page past the free bytes is refused before the call, as the driver
+/// refuses it elsewhere: no room's page lands off the card unnamed.
+fn card_memory(device: CUdevice, page: usize) -> Result<PhysicalAllocation, NoCardMemory> {
+    if crate::raw_device_wddm(device).map_err(NoCardMemory::Unread)? {
+        let (free, _) = crate::current_mem_info().map_err(NoCardMemory::Unread)?;
+        if page > free {
+            return Err(NoCardMemory::PastFree { page, free });
+        }
+    }
+    PhysicalAllocation::new(device, page).map_err(NoCardMemory::Driver)
 }
 
 fn driver(op: &'static str) -> impl Fn(DriverError) -> GpuError {
@@ -302,9 +359,7 @@ impl Room {
         ctx.bind_to_thread()?;
         let device = ctx.cu_device();
         match self.backing {
-            Backing::Card => Ok(Owned::Card(Arc::new(
-                PhysicalAllocation::new(device, self.page).map_err(driver("cuMemCreate"))?,
-            ))),
+            Backing::Card => Ok(Owned::Card(Arc::new(card_memory(device, self.page)?))),
             Backing::Host => Ok(Owned::Host(Arc::new(HostPage::new(device, self.page)?))),
             Backing::Spill { keep } => {
                 let host = || -> Result<Owned, GpuError> {
@@ -313,10 +368,10 @@ impl Room {
                 if keep.past_margin(self.page as u64)? {
                     return host();
                 }
-                match PhysicalAllocation::new(device, self.page) {
+                match card_memory(device, self.page) {
                     Ok(card) => Ok(Owned::Card(Arc::new(card))),
-                    Err(source) if is_out_of_memory(&source) => host(),
-                    Err(source) => Err(driver("cuMemCreate")(source)),
+                    Err(no) if no.is_out_of_memory() => host(),
+                    Err(no) => Err(no.into()),
                 }
             }
         }
@@ -1233,6 +1288,48 @@ mod tests {
     use super::*;
     use crate::tensor::{Pitched, Window, WindowMut, dtoh_2d, htod_2d};
 
+    /// Holds of the device's memory that leave between `keep` and `keep`
+    /// plus eight pages free. Each hold takes half of what is free past
+    /// `keep`, and the free bytes are read again after it: under WDDM they
+    /// are the process's video memory budget less its usage, and the budget
+    /// moves with the usage, so one hold sized from the first reading can
+    /// pass the budget, where the driver backs memory with shared system
+    /// memory. A hold that leaves less than `keep` is given back. Panics by
+    /// name when the device has less than `keep` free with nothing held, and
+    /// when the free bytes do not settle: holds past the bytes that were free
+    /// at the start, or 64 rounds.
+    fn hold_free_to(stream: &Arc<CudaStream>, page: usize, keep: usize) -> Vec<DeviceBuffer<u8>> {
+        let mut held: Vec<DeviceBuffer<u8>> = Vec::new();
+        let mut first = None;
+        for _ in 0..64 {
+            crate::tensor::settle_retirements(stream);
+            let (free, _) = crate::current_mem_info().expect("the device's free bytes");
+            let first = *first.get_or_insert(free);
+            let total: usize = held.iter().map(DeviceBuffer::len).sum();
+            assert!(
+                total <= first,
+                "holds of {total} B leave {free} B free of the {first} B free at the start: \
+                 the free bytes do not fall with the holds"
+            );
+            if free < keep {
+                held.pop()
+                    .expect("a hold to give back: the device has the bytes the test keeps");
+                continue;
+            }
+            let over = free - keep;
+            if over < 8 * page {
+                return held;
+            }
+            held.push(
+                DeviceBuffer::<u8>::zeroed(stream, (over / 2) & !(page - 1))
+                    .expect("half the device's free bytes past the pages kept"),
+            );
+        }
+        panic!(
+            "the device's free bytes did not settle within eight pages over {keep} B in 64 holds"
+        );
+    }
+
     /// A room backs only the pages a fit reaches, zeroed, at the addresses
     /// reserved for the whole buffers: two buffers of two heads' rows, four
     /// rows a page and eighteen rows a head, put the second head half a
@@ -1381,18 +1478,19 @@ mod tests {
     /// A fit past the device's free bytes is refused by name: the store, the
     /// positions, the bytes of new pages the fit asks, the page it was
     /// backing among the room's, the pages the room had backed and the
-    /// device's free bytes, with the driver's own refusal. With the device
-    /// holding all but a few pages free, the first pages of a fit back and a
-    /// later one cannot.
+    /// device's free bytes, with the driver's own refusal, or under WDDM,
+    /// whose driver backs such a page with shared system memory, the room's
+    /// own refusal before `cuMemCreate`. With the device holding all but a few
+    /// pages free, the first pages of a fit back and a later one cannot.
+    /// Mutant: `card_memory` without its WDDM check backs all sixteen pages
+    /// on a WDDM card.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_held_a_fit_past_the_free_bytes_is_refused_by_name() {
         let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
         let page = vmm::allocation_granularity(ctx.cu_device()).expect("the granularity");
         ctx.bind_to_thread().expect("the context binds");
-        let (free, _) = crate::current_mem_info().expect("the device's free bytes");
-        let held = DeviceBuffer::<u8>::zeroed(&stream, free.saturating_sub(6 * page) & !(page - 1))
-            .expect("the device's free bytes less a few pages");
+        let held = hold_free_to(&stream, page, 6 * page);
         let runs = [Run {
             at: 0,
             row: page,
@@ -1420,6 +1518,12 @@ mod tests {
         );
         assert!(text.contains(" B free"), "{text}");
         assert!(text.contains("cuMemCreate"), "{text}");
+        let wddm = crate::raw_device_wddm(ctx.cu_device()).expect("the driver model");
+        assert_eq!(
+            text.contains("under WDDM") && text.contains("shared system memory"),
+            wddm,
+            "{text}"
+        );
         drop(r);
         drop(held);
         stream.synchronize().expect("the room's work finished");

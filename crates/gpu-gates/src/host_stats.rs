@@ -54,23 +54,12 @@ impl Probe {
     }
 }
 
-/// The process's minor and major page faults since start: fields 10 and
-/// 12 of `/proc/self/stat`, counted past the command's closing
-/// parenthesis.
+/// The process's minor and major page faults since start
+/// ([`os::fault_counts`]; refused by name where the platform keeps no such
+/// split).
 pub fn faults() -> Result<(u64, u64), GateError> {
-    let stat = std::fs::read_to_string("/proc/self/stat")?;
-    let rest = stat
-        .rsplit_once(')')
-        .map(|(_, r)| r)
-        .ok_or("/proc/self/stat: no command field")?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    let at = |i: usize| -> Result<u64, GateError> {
-        Ok(fields
-            .get(i)
-            .ok_or_else(|| format!("/proc/self/stat: {} fields past the command", fields.len()))?
-            .parse::<u64>()?)
-    };
-    Ok((at(7)?, at(9)?))
+    let counts = os::fault_counts(os::FaultScope::Process)?;
+    Ok((counts.minor, counts.major))
 }
 
 /// One `stat step` record per generated step from the deltas of `probes`

@@ -26,8 +26,10 @@
 //!   what one node holds of a link between two.
 //!
 //! A tier served by another process on the same machine (a tier node,
-//! [`super::node`]) reaches a shared page through a file under `/dev/shm`
-//! that the stage card's process makes ([`Link::across`]) and the node's
+//! [`super::node`]) reaches a shared page through a file in the platform's
+//! shared-memory directory ([`os::shared_memory_dir`], Linux's `/dev/shm`;
+//! refused by name where there is none) that the stage card's process makes
+//! ([`Link::across`]) and the node's
 //! process opens and registers in its own tier card's context
 //! ([`Link::open_across`]): one physical page, at its own address on each
 //! side, so each word is still one location and each side's host reaches it
@@ -77,9 +79,9 @@ pub use tcp::{TcpEnd, TcpPeer};
 /// finish, and a release or drop then for the posts it aborted.
 const DRAIN: Duration = Duration::from_secs(1);
 
-/// Where a page shared with a tier node's process lives, and how its file's
-/// name starts ([`Link::across`]); [`Link::open_across`] opens no other.
-const ACROSS_DIR: &str = "/dev/shm";
+/// How the file of a page shared with a tier node's process is named, in the
+/// shared-memory directory ([`across_dir`], [`Link::across`]);
+/// [`Link::open_across`] opens no other.
 const ACROSS_NAME: &str = "bloomery-tier-";
 
 /// The tier page's bytes as every side reaches them: the stage card's page,
@@ -542,7 +544,8 @@ impl Link {
         })
     }
 
-    /// At least `bytes` zeroed bytes of page in a new file under `/dev/shm`,
+    /// At least `bytes` zeroed bytes of page in a new file in the
+    /// shared-memory directory ([`across_dir`]),
     /// registered in the stage card's context `ctx`, for a tier node's
     /// process to open by its path ([`Link::path`], [`Link::open_across`]),
     /// readable and writable by its user alone, whose counters are at bytes
@@ -555,8 +558,9 @@ impl Link {
     ) -> Result<Link, GpuError> {
         // An atomic count, so two loads of one process never name one file.
         static MADE: AtomicU32 = AtomicU32::new(0);
+        let dir = across_dir("Link::across")?;
         let n = MADE.fetch_add(1, Ordering::Relaxed);
-        let path = Path::new(ACROSS_DIR).join(format!("{ACROSS_NAME}{}-{n}", std::process::id()));
+        let path = dir.join(format!("{ACROSS_NAME}{}-{n}", std::process::id()));
         let bytes = bytes.next_multiple_of(SHARED_PAGE);
         let page = MappedHost::shared_file(ctx, &path, bytes, true, "the tier page's file")?;
         Ok(Link {
@@ -572,21 +576,24 @@ impl Link {
     /// The page another process made ([`Link::across`]): the file at `path`,
     /// `bytes` long, registered in this process's tier card's context `ctx`,
     /// whose tier's counters are at bytes `counters`.
-    /// A path that is not a file [`Link::across`] names (in `/dev/shm`, its
-    /// name starting `bloomery-tier-`) is refused by name: the path comes
-    /// over a channel with no authentication. Load-time only.
+    /// A path that is not a file [`Link::across`] names (in the
+    /// shared-memory directory, its name starting `bloomery-tier-`) is
+    /// refused by name: the path comes over a channel with no
+    /// authentication. Load-time only.
     pub(super) fn open_across(
         ctx: &Arc<CudaContext>,
         path: &Path,
         bytes: usize,
         counters: Vec<usize>,
     ) -> Result<Link, GpuError> {
-        if !across_named(path) {
+        let dir = across_dir("Link::open_across")?;
+        if !across_named(dir, path) {
             return Err(GpuError::shape(
                 "Link::open_across",
                 format!(
-                    "a page at {}: a tier page is a file {ACROSS_DIR}/{ACROSS_NAME}*",
-                    path.display()
+                    "a page at {}: a tier page is a file {}/{ACROSS_NAME}*",
+                    path.display(),
+                    dir.display()
                 ),
             ));
         }
@@ -1153,9 +1160,20 @@ impl Drop for Link {
     }
 }
 
-/// Whether `path` is a name [`Link::across`] gives.
-fn across_named(path: &Path) -> bool {
-    path.parent() == Some(Path::new(ACROSS_DIR))
+/// The directory a tier page's file lives in ([`os::shared_memory_dir`]);
+/// refused by name for `what` on a platform that has none.
+fn across_dir(what: &'static str) -> Result<&'static Path, GpuError> {
+    os::shared_memory_dir().map_err(|e| {
+        GpuError::link(
+            what,
+            format!("a page shared with a tier node's process on this machine: {e}"),
+        )
+    })
+}
+
+/// Whether `path` is a name [`Link::across`] gives in directory `dir`.
+fn across_named(dir: &Path, path: &Path) -> bool {
+    path.parent() == Some(dir)
         && path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1237,7 +1255,8 @@ pub(super) mod tests {
     /// A tier node opens only a file the stage side's process names.
     #[test]
     fn a_tier_node_opens_only_a_tier_pages_name() {
-        assert!(across_named(Path::new("/dev/shm/bloomery-tier-41-0")));
+        let dir = Path::new("/dev/shm");
+        assert!(across_named(dir, Path::new("/dev/shm/bloomery-tier-41-0")));
         for p in [
             "/dev/shm/bloomery-tier-",
             "/dev/shm/other",
@@ -1246,7 +1265,7 @@ pub(super) mod tests {
             "/dev/shm/..",
             "bloomery-tier-1",
         ] {
-            assert!(!across_named(Path::new(p)), "{p}");
+            assert!(!across_named(dir, Path::new(p)), "{p}");
         }
     }
 }
