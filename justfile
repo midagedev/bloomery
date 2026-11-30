@@ -1280,6 +1280,12 @@ release-build VERSION:
     ./tools/release/carry.sh
     ./tools/box.sh "${BLOOMERY_RELEASE_TARGET:+BLOOMERY_RELEASE_TARGET=$BLOOMERY_RELEASE_TARGET }bash tools/release/build.sh {{VERSION}} $(git rev-parse --short=12 HEAD)"
 
+# The prebuilt Windows release (tools/release/build-windows.sh's header: the checks it runs on the binaries before it packs):
+# run on a Windows host in Git Bash with cargo oxide set up (docs/windows-build.md). COMMIT is the binaries' --version
+# commit; the zip lands in target/release-dist/.
+release-build-windows VERSION COMMIT:
+    bash tools/release/build-windows.sh {{VERSION}} {{COMMIT}}
+
 # The release sitting (tools/release/sitting.sh's header: the cells file, the order, the hold, the verdict): every cell of the
 # release's table timed and checked on one binary inside one hold. CELLS is a cells file on the box (or under the synced tree);
 # ARGS are the script's: `--binary portable --tarball target/release-dist/bloomery-<v>-linux-x86_64-cuda-sm86.tar.gz` for the
