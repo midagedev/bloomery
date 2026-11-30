@@ -25,6 +25,24 @@ compile_error!(
     "bloomery-os has a body for Linux, macOS and Windows only; add this platform's calls here"
 );
 
+mod clock;
+#[cfg(windows)]
+pub mod console;
+mod names;
+mod net;
+mod process;
+#[cfg(windows)]
+pub mod pty;
+mod stop;
+mod tty;
+
+pub use clock::{LocalTime, local_time};
+pub use names::thread_names;
+pub use net::{connection_error, reset_on_close, try_clone};
+pub use process::{output, own_group, spawn};
+pub use stop::{SecondStop, StopCause, at_exit, exit_now, on_stop, request_stop};
+pub use tty::{Terminal, take_escape_sequences, terminal_size};
+
 /// A refusal by the platform: a call it does not have, or one the kernel
 /// refused.
 #[derive(Debug)]
