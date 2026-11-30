@@ -2199,6 +2199,9 @@ mod drive {
                 .u("cut", b.prefill_cut_lever())
                 .f("load_s", total.as_secs_f64())
                 .print();
+            if let Some(pick) = b.route_bonus() {
+                record::route_bonus(pick).print();
+            }
             if let Some(times) = m.load_times() {
                 record::load_phases(
                     total.as_secs_f64(),

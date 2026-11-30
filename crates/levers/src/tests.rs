@@ -563,7 +563,7 @@ fn accessors_read_their_rows() {
     assert!(!unset.replay_poison());
     assert_eq!(unset.ink2_loopcd(), None);
     assert_eq!(unset.ink2_loopcd_ref(), 1);
-    assert_eq!(unset.route_resident_bonus(), None);
+    assert_eq!(unset.route_resident_bonus(), BonusAsk::Unset);
     assert_eq!(unset.route_topk(), None);
     assert_eq!(unset.route_mask(), None);
     assert_eq!(unset.route_census(), None);
@@ -683,10 +683,7 @@ fn accessors_read_their_rows() {
     assert!(set.replay_poison());
     assert_eq!(set.ink2_loopcd().map(f32::to_bits), Some(0.2f32.to_bits()));
     assert_eq!(set.ink2_loopcd_ref(), 2);
-    assert_eq!(
-        set.route_resident_bonus().map(f32::to_bits),
-        Some(1.5f32.to_bits())
-    );
+    assert_eq!(set.route_resident_bonus(), BonusAsk::Lambda(1.5));
     assert_eq!(set.route_topk(), Some(4));
     assert_eq!(
         set.host(),
@@ -3678,23 +3675,42 @@ fn launch_queues_default_keep_refuse() {
     }
 }
 
-/// `BLOOMERY_ROUTE_RESIDENT_BONUS` is off unset and at 0; a decimal of at most three places from
-/// 0 to 100 reads as the `f32` nearest that decimal; anything else is refused by name.
-/// `BLOOMERY_ROUTE_TOPK` takes 1 to 16 and refuses the rest by name.
+/// `BLOOMERY_ROUTE_RESIDENT_BONUS` is [`BonusAsk::Unset`] unset in a binary that acts on it (the
+/// family's load resolves it), [`BonusAsk::Off`] unset in one that does not and at 0; a decimal of
+/// at most three places from 0 to 100 reads as the `f32` nearest that decimal; anything else is
+/// refused by name. `BLOOMERY_ROUTE_TOPK` takes 1 to 16 and refuses the rest by name.
 #[test]
 fn route_dials_take_their_ranges_and_refuse_the_rest() {
-    let bonus = |pairs: &[(&str, &str)]| {
-        read(&env(pairs), Scope::Every).map(|l| l.route_resident_bonus().map(f32::to_bits))
+    let bonus =
+        |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.route_resident_bonus());
+    assert_eq!(bonus(&[]).unwrap(), BonusAsk::Unset);
+    let acting = Scope::Main {
+        bin: "b",
+        acts_on: &[ROUTE_RESIDENT_BONUS],
     };
-    assert_eq!(bonus(&[]).unwrap(), None);
+    assert_eq!(
+        read(&env::<&str>(&[]), acting)
+            .unwrap()
+            .route_resident_bonus(),
+        BonusAsk::Unset,
+        "a binary that acts on the lever resolves it"
+    );
+    assert_eq!(
+        read(&env::<&str>(&[]), NO_LEVER)
+            .unwrap()
+            .route_resident_bonus(),
+        BonusAsk::Off,
+        "a binary that does not act on it asks for no bonus"
+    );
     for zero in ["0", "0.0", "0.000"] {
         assert_eq!(
             bonus(&[(ROUTE_RESIDENT_BONUS, zero)]).unwrap(),
-            None,
+            BonusAsk::Off,
             "{zero}"
         );
     }
     for (word, want) in [
+        ("0.1", 0.1f32),
         ("0.5", 0.5f32),
         ("1", 1.0),
         ("2", 2.0),
@@ -3703,7 +3719,7 @@ fn route_dials_take_their_ranges_and_refuse_the_rest() {
     ] {
         assert_eq!(
             bonus(&[(ROUTE_RESIDENT_BONUS, word)]).unwrap(),
-            Some(want.to_bits()),
+            BonusAsk::Lambda(want),
             "{word}"
         );
     }
@@ -3726,4 +3742,51 @@ fn route_dials_take_their_ranges_and_refuse_the_rest() {
         };
         assert!(e.to_string().contains(ROUTE_TOPK), "{e}");
     }
+}
+
+/// A family's load runs an unset bonus at the family's default unless it found a reason the default
+/// does not cover (a draft, no hot subset), which resolves to none and never refuses; a set λ and
+/// `Off` are what they say whatever the load found, and each `why` has its own record word.
+#[test]
+fn an_unset_bonus_takes_the_family_default_unless_the_load_declines_it() {
+    let family = 0.1f32;
+    assert_eq!(
+        BonusAsk::Unset.pick(family, None),
+        BonusPick {
+            lambda: Some(family),
+            why: BonusWhy::Default
+        }
+    );
+    for d in [BonusDeclined::Draft, BonusDeclined::NoHotSubset] {
+        assert_eq!(
+            BonusAsk::Unset.pick(family, Some(d)),
+            BonusPick {
+                lambda: None,
+                why: BonusWhy::Declined(d)
+            }
+        );
+        assert_eq!(
+            BonusAsk::Lambda(0.3).pick(family, Some(d)).lambda,
+            Some(0.3),
+            "a set value is the load's check's to refuse, not the default's to decline"
+        );
+        assert_eq!(BonusAsk::Off.pick(family, Some(d)).lambda, None);
+    }
+    assert_eq!(BonusAsk::Lambda(0.3).pick(family, None).why, BonusWhy::Set);
+    assert_eq!(
+        BonusAsk::Off.pick(family, None),
+        BonusPick {
+            lambda: None,
+            why: BonusWhy::Off
+        }
+    );
+    let names = [
+        BonusWhy::Set,
+        BonusWhy::Off,
+        BonusWhy::Default,
+        BonusWhy::Declined(BonusDeclined::Draft),
+        BonusWhy::Declined(BonusDeclined::NoHotSubset),
+    ]
+    .map(BonusWhy::name);
+    assert_eq!(names, ["set", "off", "default", "draft", "no_hot_subset"]);
 }

@@ -99,7 +99,7 @@ use bloomery_gpu::{
     HostYieldMove, HostYielder, KvBacking, KvRoomBody, PartedBuffer, RoomTensor, capturing,
     fit_rooms, kv_backing, window,
 };
-use bloomery_levers::{ChurnHosting, HostCfg, KvHost, ResidencyAt};
+use bloomery_levers::{BonusDeclined, BonusPick, ChurnHosting, HostCfg, KvHost, ResidencyAt};
 use cuda_core::{CudaStream, DeviceBuffer, DeviceCopy, IntoResult, PinnedHostBuffer, sys};
 use gguf::Split;
 use model::arch::Arch;
@@ -182,7 +182,7 @@ pub const PAIR_ROWS: usize = 2;
 
 /// The V4.1 body's own levers, parsed once by the binary
 /// ([`OpenCfg::from_levers`]) and held by the body from its load.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyLevers {
     /// A prompt call runs the CED triangle where the file allows it
     /// (`BLOOMERY_CED`).
@@ -211,7 +211,8 @@ pub struct BodyLevers {
     /// pool (`BLOOMERY_HOSTSTREAM`, [`prefill`]); only under a residency.
     pub hoststream: bool,
     /// The router dials of the decode step's front (`BLOOMERY_ROUTE_RESIDENT_BONUS`,
-    /// `BLOOMERY_ROUTE_TOPK`): off is the model's own routing, bit for bit.
+    /// `BLOOMERY_ROUTE_TOPK`): off is the model's own routing, bit for bit; an unset bonus is
+    /// resolved where the load knows its slot map ([`FfnPiece::set_route_dials`]).
     pub route: RouteDials,
 }
 
@@ -311,6 +312,13 @@ impl OpenCfg {
             missing: "batch or steps",
         })?;
         let hoststream = hoststream_under(levers.hoststream(), residency)?;
+        let draft = levers.draft().is_some_and(|w| w != "off");
+        let mut route = RouteDials::from_levers(levers);
+        if draft {
+            // A draft's verify rows pick without the bonus: an unset one is not applied, and a set
+            // one is refused below.
+            route = route.declined(BonusDeclined::Draft);
+        }
         let body = BodyLevers {
             ced: levers.ced(),
             prefill,
@@ -320,10 +328,10 @@ impl OpenCfg {
             host: levers.host(),
             residency,
             hoststream,
-            route: RouteDials::from_levers(levers),
+            route,
         };
         let route_files = levers.route_mask().is_some() || levers.route_census().is_some();
-        if (body.route.any() || route_files) && levers.draft().is_some_and(|w| w != "off") {
+        if (body.route.any() || route_files) && draft {
             return Err(GpuError::Shape {
                 what: "BLOOMERY_ROUTE_*",
                 detail: "beside BLOOMERY_DRAFT: a draft's verify rows pick without the dials, the \
@@ -3237,7 +3245,7 @@ impl Body {
         // The router levers, set before the first step so the capture holds their launches: the
         // dials as the binary parsed them, the mask and census files from the environment.
         let setup = RouteSetup::with_env_files(meta.levers.route)?;
-        if setup.any() {
+        if setup.any() || setup.dials.bonus_unset() {
             let (gpu, w, body) = m.body_parts("deepseek41 Body::open_placed_slots")?;
             body.set_route_dials((gpu, w, meta.hp.n_layer), &setup)?;
         }
@@ -3252,7 +3260,9 @@ impl Body {
     /// ([`FfnPiece::set_route_dials`]), and the host tier's skip of the slots a cut leaves unrun
     /// (`HostTier::set_route_cut`). Refused by name: a cut above `k`, the dials beside an expert
     /// tier card (its images carry the slot weights the cut zeroes on the stage card only), and
-    /// what [`RouteSetup::check`] refuses. All unset leaves the load as it was. Load-time only.
+    /// what [`RouteSetup::check`] refuses. An unset bonus is resolved over the load's slot map
+    /// ([`FfnPiece::set_route_dials`], [`Body::route_bonus`]). All off leaves the load as it was.
+    /// Load-time only.
     pub fn set_route_dials(
         &mut self,
         (gpu, w, n_layer): (&Gpu, &Weights, usize),
@@ -3266,6 +3276,13 @@ impl Body {
         let cut = self.ffn.set_route_dials((gpu, w, n_layer), setup, beside)?;
         self.hybrid.set_route_cut(cut);
         Ok(())
+    }
+
+    /// The resident bonus the load runs and why; `None` where the load's router levers were not
+    /// set (no placed load, or a binary that resolved none).
+    #[must_use]
+    pub fn route_bonus(&self) -> Option<BonusPick> {
+        self.ffn.route_bonus()
     }
 
     /// Write the routing census now; nothing with the census off.

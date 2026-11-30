@@ -70,6 +70,7 @@ mod tool {
     use bloomery_gpu::GpuError;
     use bloomery_gpu::host::swap::Residency;
     use bloomery_gpu::model::{ChainBody, StepMode};
+    use bloomery_gpu::route_dial::RouteDials;
     use bloomery_gpu_deepseek41::body::{self, Body, Deepseek41Model};
     use bloomery_gpu_deepseek41::swap;
     use bloomery_gpu_gates::generate::Place;
@@ -258,6 +259,8 @@ mod tool {
         record::residency_lever(pick).print();
         let word = Residency::parse(pick.word)?;
         let mut cfg = body::OpenCfg::from_levers_with(levers, word)?.with_host_reading(room);
+        // The loss and the importance counts are the router's own unless a dial is set.
+        cfg.body.route = RouteDials::of(cfg.body.route.bonus(), cfg.body.route.topk());
         if how.collect {
             // Every layer runs every position, so a weight's counts are the rows fed.
             cfg.body.ced = false;

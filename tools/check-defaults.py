@@ -208,7 +208,7 @@ def recipes_of(root):
     except OSError as e:
         raise InputError(f"{JUSTFILE}: {e}") from None
     out, name, body = {}, None, []
-    header = re.compile(r"^([a-z0-9][a-z0-9_-]*)(?:[ \t]*[a-zA-Z0-9_*'\",=\[\].() -]*):")
+    header = re.compile(r"^([a-z0-9][a-z0-9_-]*)(?:[ \t]*[a-zA-Z0-9_*'\",=\[\].() /+$-]*):")
     for line in lines:
         if line[:1] not in (" ", "\t"):
             if name is not None:
@@ -235,7 +235,8 @@ def scan_justfile(root, live):
         lines = open(os.path.join(root, JUSTFILE), encoding="utf-8").read().split("\n")
     except OSError as e:
         raise InputError(f"{JUSTFILE}: {e}") from None
-    pins, header = [], re.compile(r"^([a-z0-9][a-z0-9_-]*)(?:[ \t]*[a-zA-Z0-9_*'\",=\[\].() -]*):")
+    # The class after the name holds a parameter default as written: a path (`/`), a `$VAR`, a `+PARAM`.
+    pins, header = [], re.compile(r"^([a-z0-9][a-z0-9_-]*)(?:[ \t]*[a-zA-Z0-9_*'\",=\[\].() /+$-]*):")
     assign = re.compile(r"(BLOOMERY_[A-Z0-9_]+)=" + f"({NAME_TAIL})")
     name = None
     for n, line in enumerate(lines, 1):

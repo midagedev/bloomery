@@ -781,6 +781,90 @@ impl std::fmt::Display for DraftWord {
     }
 }
 
+/// What `BLOOMERY_ROUTE_RESIDENT_BONUS` asks of a load ([`Levers::route_resident_bonus`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum BonusAsk {
+    /// No bonus: set to 0, or unset in a binary that does not act on the lever.
+    #[default]
+    Off,
+    /// Unset in a binary that acts on the lever: a family's load resolves it with its own default
+    /// where it applies, and to no bonus where it does not.
+    Unset,
+    /// Set: λ.
+    Lambda(f32),
+}
+
+/// What a load found that its family's default bonus does not cover ([`BonusAsk::pick`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BonusDeclined {
+    /// A draft runs: its verify rows pick without the bonus.
+    Draft,
+    /// No routed layer keeps some, and not all, of its experts on the stage card: the bonus would
+    /// add a launch a layer and move no pick.
+    NoHotSubset,
+}
+
+/// Why a load runs the bonus it runs, the `route bonus` record's `why` ([`BonusPick`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BonusWhy {
+    /// The lever was set to a value above 0.
+    Set,
+    /// The lever was set to 0, or the binary does not act on it.
+    Off,
+    /// Unset, and the family's default applies.
+    Default,
+    /// Unset, and the family's default does not apply.
+    Declined(BonusDeclined),
+}
+
+impl BonusWhy {
+    /// The word the record prints.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            BonusWhy::Set => "set",
+            BonusWhy::Off => "off",
+            BonusWhy::Default => "default",
+            BonusWhy::Declined(BonusDeclined::Draft) => "draft",
+            BonusWhy::Declined(BonusDeclined::NoHotSubset) => "no_hot_subset",
+        }
+    }
+}
+
+/// The bonus a load runs: λ (`None` when none) and why.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BonusPick {
+    pub lambda: Option<f32>,
+    pub why: BonusWhy,
+}
+
+impl BonusAsk {
+    /// The bonus a family's load runs: a set λ as it is, `Off` as none, and an unset ask the
+    /// family's own default `family` unless the load found a reason (`declined`) the default does
+    /// not cover, which resolves to none, never to a refusal.
+    #[must_use]
+    pub fn pick(self, family: f32, declined: Option<BonusDeclined>) -> BonusPick {
+        match (self, declined) {
+            (BonusAsk::Lambda(l), _) => BonusPick {
+                lambda: Some(l),
+                why: BonusWhy::Set,
+            },
+            (BonusAsk::Off, _) => BonusPick {
+                lambda: None,
+                why: BonusWhy::Off,
+            },
+            (BonusAsk::Unset, Some(d)) => BonusPick {
+                lambda: None,
+                why: BonusWhy::Declined(d),
+            },
+            (BonusAsk::Unset, None) => BonusPick {
+                lambda: Some(family),
+                why: BonusWhy::Default,
+            },
+        }
+    }
+}
+
 /// A `BLOOMERY_DRAFT` word the row takes but the reading seat's architecture
 /// does not; a seat words its own refusal from `word`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1863,13 +1947,20 @@ impl Levers {
         }
     }
 
-    /// `BLOOMERY_ROUTE_RESIDENT_BONUS`: λ, the bonus a routed decode step adds to the selection
-    /// value of an expert on the stage card, the row's value in units of its last place over that
-    /// unit; `None` unset or 0, the rule off.
+    /// `BLOOMERY_ROUTE_RESIDENT_BONUS` as asked: λ, the bonus a routed decode step adds to the
+    /// selection value of an expert on the stage card, the row's value in units of its last place
+    /// over that unit ([`BonusAsk::Lambda`]); [`BonusAsk::Off`] at 0, and unset in a binary that
+    /// does not act on the lever; [`BonusAsk::Unset`] unset in one that does, which a family's load
+    /// resolves with the family's own default.
     #[must_use]
-    pub fn route_resident_bonus(&self) -> Option<f32> {
-        let units = self.count(ROUTE_RESIDENT_BONUS)?;
-        (units != 0).then(|| units as f32 / 10f32.powi(ROUTE_RESIDENT_BONUS_PLACES as i32))
+    pub fn route_resident_bonus(&self) -> BonusAsk {
+        match self.count(ROUTE_RESIDENT_BONUS) {
+            None if self.entry(ROUTE_RESIDENT_BONUS).acts => BonusAsk::Unset,
+            None | Some(0) => BonusAsk::Off,
+            Some(units) => {
+                BonusAsk::Lambda(units as f32 / 10f32.powi(ROUTE_RESIDENT_BONUS_PLACES as i32))
+            }
+        }
     }
 
     /// `BLOOMERY_ROUTE_TOPK`: k', the experts a routed decode step runs; `None` unset, the model's

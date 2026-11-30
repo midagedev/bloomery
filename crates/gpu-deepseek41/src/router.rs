@@ -78,6 +78,11 @@ pub const N_EXPERT: usize = 384;
 /// Experts each token routes to (`expert_used_count`).
 pub const N_USED: usize = 6;
 
+/// The resident bonus an unset `BLOOMERY_ROUTE_RESIDENT_BONUS` takes on a decode whose layers
+/// keep some of their experts on the stage card: the value its row names, 0.1, in the arithmetic
+/// of a set `0.1`.
+pub const ROUTE_BONUS_DEFAULT: f32 = 0.1;
+
 /// Scores each lane of the selecting warp owns: experts `lane + 32 j`.
 const PER_LANE: usize = N_EXPERT / 32;
 

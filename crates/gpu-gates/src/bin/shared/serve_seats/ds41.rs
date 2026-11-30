@@ -1806,6 +1806,9 @@ impl OpenLog<Body> for Log<'_> {
             .w("pinned", self.pinned)
             .f("load_s", total.as_secs_f64())
             .eprint();
+        if let Some(pick) = b.route_bonus() {
+            record::route_bonus(pick).eprint();
+        }
         record::eprint_load_phases(m, total, self.opened);
         if let Some(h) = b.hybrid().residency() {
             for r in record::host_residency(h) {

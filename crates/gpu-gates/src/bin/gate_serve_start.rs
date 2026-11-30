@@ -77,6 +77,15 @@
 //!   offers no variant); a `BLOOMERY_*` value no lever takes is 78 and names it; a port another process holds is 83,
 //!   found before the load, with `--port 0` in `next`.
 //!
+//! - (s11) the resident bonus (`BLOOMERY_ROUTE_RESIDENT_BONUS`) of a seat that registers the `route bonus` record
+//!   (V4.1's), the fixture's plan holding some of its experts on the card and some on the host: (s1)'s plain start,
+//!   every lever unset, prints one `route bonus` record, `lambda=0.100 why=default`, and its decode step's graph holds
+//!   one launch more per routed layer than a start under `BLOOMERY_ROUTE_RESIDENT_BONUS=0` (which prints no `route
+//!   bonus` record); a start under `BLOOMERY_DRAFT=lookup` listens and prints `lambda=0.000 why=draft` (a draft's
+//!   verify rows pick without the bonus, so an unset one is not applied beside it); a start with no card budget (the
+//!   card holds every expert, so no layer keeps only some) prints `lambda=0.000 why=no_hot_subset`; a bonus set
+//!   beside the draft is refused by name.
+//!
 //! A clause's failure never ends the run: an error inside a clause (a server that exits before it listens,
 //! a kind the log is not read by) is that clause's FAIL line, and (s4) reads every log the run wrote.
 //!
@@ -102,7 +111,7 @@ use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::tier::{self, Tier};
 use bloomery_gpu_gates::vision_seat::{self, EncoderSeat, Flags, Projector};
 use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path};
-use bloomery_levers::CARD_BUDGET;
+use bloomery_levers::{CARD_BUDGET, DRAFT, ROUTE_RESIDENT_BONUS};
 use gguf::Split;
 use gguf::write::{Layout, TensorDecl, Writer};
 use refset::arch::deepseek41v::{VISION, VISION_SET};
@@ -835,6 +844,10 @@ impl Refusal {
 /// The sha256 of each file, one thread a file; an error names the file.
 type Hashed = JoinHandle<Result<Vec<String>, String>>;
 
+/// The environment a server starts under, on top of the inherited one: the names to set with their values,
+/// and the names to remove.
+type EnvEdit<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
+
 fn hash_in_background(files: Vec<PathBuf>) -> Hashed {
     std::thread::spawn(move || {
         std::thread::scope(|s| {
@@ -944,6 +957,8 @@ struct Gate {
     images: Result<Images, String>,
     /// `/apply-template` of [`call_messages`] on (s1)'s server, which (s5) compares its render with.
     plain_render: OnceCell<String>,
+    /// (s1)'s server stderr, which (s11) reads the plain start's `plan`, `route bonus` and `capture` records from.
+    plain_log: OnceCell<String>,
     /// The thread that hashes the shards and the projector, until [`Gate::digests`] joins it.
     hashing: RefCell<Option<Hashed>>,
     /// The sha256 of the shards and then the projector (the shards alone when no projector opened), once the
@@ -981,6 +996,7 @@ impl Gate {
             shards,
             images,
             plain_render: OnceCell::new(),
+            plain_log: OnceCell::new(),
             hashing: RefCell::new(None),
             digests: OnceCell::new(),
             named: OnceCell::new(),
@@ -1070,11 +1086,35 @@ impl Gate {
 
     /// A server started with `args` in `<dir>/<tag>` and waited on until it listens.
     fn start(&self, tag: &str, args: &[String], cache: Option<&Path>) -> Result<Up, GateError> {
+        self.start_env(tag, (&[], &[]), args, cache)
+    }
+
+    /// [`Gate::start`] with `env` set and the names in `unset` removed, on top of the inherited
+    /// environment.
+    fn start_env(
+        &self,
+        tag: &str,
+        (env, unset): EnvEdit,
+        args: &[String],
+        cache: Option<&Path>,
+    ) -> Result<Up, GateError> {
         let dir = self.dir.join(tag);
         std::fs::create_dir_all(&dir)?;
+        let mut cmd = command(cache)?;
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        for key in unset {
+            cmd.env_remove(key);
+        }
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        println!("{tag}: bloomery-serve {}", argv.join(" "));
-        let mut served = Served::spawn_cmd(command(cache)?, &argv, &dir)?;
+        let pins: String = env
+            .iter()
+            .map(|(k, v)| format!("{k}={v} "))
+            .chain(unset.iter().map(|k| format!("unset {k} ")))
+            .collect();
+        println!("{tag}: {pins}bloomery-serve {}", argv.join(" "));
+        let mut served = Served::spawn_cmd(cmd, &argv, &dir)?;
         let err = dir.join("server.err");
         let addr = served
             .address(&err, POLLS, POLL)
@@ -1108,12 +1148,123 @@ impl Gate {
         println!("s1: call-carrying prompt {}", tail(&prompt, 160));
         let _ = self.plain_render.set(prompt);
         let text = up.text()?;
+        let _ = self.plain_log.set(text.clone());
         println!(
             "s1: {}\ns1: {}",
             self.line_of(&text, &record::PLACE_UNSET),
             self.line_of(&text, &record::PLAN)
         );
         println!("s1: server stopped: {}", up.served.stop()?);
+        Ok(ok)
+    }
+
+    /// The stderr of a server started with `env` ([`Gate::start_env`]), read once it listens, and
+    /// the server stopped.
+    fn log_under(&self, tag: &str, env: EnvEdit) -> Result<String, GateError> {
+        let mut up = self.start_env(tag, env, &self.file_args(), None)?;
+        let text = up.text()?;
+        println!("{tag}: server stopped: {}", up.served.stop()?);
+        Ok(text)
+    }
+
+    /// (s11), for a seat that registers the `route bonus` record.
+    fn route_bonus(&self) -> Result<bool, GateError> {
+        let kinds = self.family.kinds();
+        let Some(plain) = self.plain_log.get() else {
+            return Err("(s11) reads (s1)'s server log, and (s1) left none".into());
+        };
+        let plain = record::Log::of(plain, kinds);
+        let Some(plan) = plain.first(&record::PLAN)? else {
+            return Err("(s1)'s server log holds no `plan` record".into());
+        };
+        let (card, host, routed) = (
+            plan.u64("card_experts")?,
+            plan.u64("host_experts")?,
+            plan.u64("n_l_layers")?,
+        );
+        println!(
+            "s11: the plain start's plan: {card} card experts, {host} host experts, {routed} routed layers"
+        );
+        let mut ok = check(
+            "s11_the_plan_keeps_experts_on_the_card_and_on_the_host",
+            card > 0 && host > 0,
+        );
+        let picks = |log: &record::Log| -> Result<Vec<(f64, String)>, GateError> {
+            log.all(&record::ROUTE_BONUS)?
+                .iter()
+                .map(|r| Ok((r.f64("lambda")?, r.word("why")?.to_owned())))
+                .collect()
+        };
+        let nodes = |log: &record::Log| -> Result<u64, GateError> {
+            let Some(c) = log.first(&record::CAPTURE)? else {
+                return Err("a server log holds no `capture` record".into());
+            };
+            Ok(c.u64("graph_nodes")?)
+        };
+        let default = picks(&plain)?;
+        println!(
+            "s11: plain start: route bonus {default:?}, graph nodes {}",
+            nodes(&plain)?
+        );
+        ok &= check(
+            "s11_unset_with_a_hot_subset_runs_the_bonus_at_0_1",
+            matches!(default.as_slice(), [(l, w)] if (l - 0.1).abs() < 1e-9 && w == "default"),
+        );
+        let zero = record::Log::of(
+            &self.log_under("s11_zero", (&[(ROUTE_RESIDENT_BONUS, "0")], &[]))?,
+            kinds,
+        );
+        let (n_plain, n_zero) = (nodes(&plain)?, nodes(&zero)?);
+        println!(
+            "s11: bonus 0: graph nodes {n_zero}, the plain start's {n_plain}, routed layers {routed}"
+        );
+        ok &= check("s11_zero_prints_no_bonus_record", picks(&zero)?.is_empty());
+        ok &= check(
+            "s11_the_bonus_is_one_launch_per_routed_layer_of_the_step",
+            n_plain == n_zero + routed,
+        );
+        let draft = record::Log::of(
+            &self.log_under("s11_draft", (&[(DRAFT, "lookup")], &[]))?,
+            kinds,
+        );
+        let drafted = picks(&draft)?;
+        println!("s11: draft lookup: route bonus {drafted:?}");
+        ok &= check(
+            "s11_unset_beside_a_draft_runs_0_and_listens",
+            matches!(drafted.as_slice(), [(l, w)] if l.abs() < 1e-9 && w == "draft"),
+        );
+        let whole = self.log_under("s11_whole", (&[], &[CARD_BUDGET]))?;
+        let whole = record::Log::of(&whole, kinds);
+        let Some(plan) = whole.first(&record::PLAN)? else {
+            return Err("the whole-on-the-card start's log holds no `plan` record".into());
+        };
+        let (card, host) = (plan.u64("card_experts")?, plan.u64("host_experts")?);
+        let kept = picks(&whole)?;
+        println!(
+            "s11: no card budget: {card} card experts, {host} host experts: route bonus {kept:?}"
+        );
+        ok &= check(
+            "s11_a_card_with_every_expert_has_no_hot_subset",
+            card > 0 && host == 0,
+        );
+        ok &= check(
+            "s11_unset_with_no_hot_subset_runs_0",
+            matches!(kept.as_slice(), [(l, w)] if l.abs() < 1e-9 && w == "no_hot_subset"),
+        );
+        let r = self.refusal(
+            "s11_set_beside_draft",
+            &[(ROUTE_RESIDENT_BONUS, "0.1"), (DRAFT, "lookup")],
+            &self.file_args(),
+            None,
+        )?;
+        ok &= check(
+            "s11_a_set_bonus_beside_a_draft_is_refused_by_name",
+            r.is(Code::Lever)
+                && r.says(&format!(
+                    "--model {}: BLOOMERY_ROUTE_*: beside BLOOMERY_DRAFT",
+                    self.family.word()
+                )),
+        );
         Ok(ok)
     }
 
@@ -2002,6 +2153,15 @@ fn run() -> Result<(), GateError> {
     ok &= guarded("s8", gate.dry_run());
     tier::sc("s10_exit_table")?;
     ok &= guarded("s10", gate.exit_table());
+    if gate
+        .family
+        .kinds()
+        .iter()
+        .any(|k| k.name == record::ROUTE_BONUS.name)
+    {
+        tier::sc("s11_route_bonus")?;
+        ok &= guarded("s11", gate.route_bonus());
+    }
     tier::sc("s4_no_unregistered_kind")?;
     ok &= guarded("s4", gate.no_unregistered_kind());
     println!("{}", tier::tally_line());

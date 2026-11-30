@@ -95,6 +95,7 @@ use bloomery_gpu::quant_sel::QuantSelKernels;
 use bloomery_gpu::route_dial::{Beside, MaskedBias, RouteCensus, RouteDialKernels, RouteSetup};
 use bloomery_gpu::weights::{DevWeight, Weights};
 use bloomery_gpu::{DeviceTensor, FaultSink, Gpu, GpuError, Q8Act, launch_u32};
+use bloomery_levers::BonusPick;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
 use cuda_host::cuda_module;
@@ -110,7 +111,7 @@ use runtime::routedial::MaskShape;
 use crate::chain::join::TRUNK;
 use crate::dense::{Dense, DenseKernels};
 use crate::experts::{ExpertGateUp, ExpertKernels};
-use crate::router::{N_EXPERT, N_USED, RouterKernels, RouterOut};
+use crate::router::{N_EXPERT, N_USED, ROUTE_BONUS_DEFAULT, RouterKernels, RouterOut};
 use bloomery_gpu::hc::{
     HC_MAX_TOKENS, HC_MIX, HC_PIECE, HC_STREAMS, HcFn, HcFnArgs, HcKernels, HcPostArgs,
     HcPreScratch, hc_fold_elem, hc_post_elem,
@@ -1237,6 +1238,8 @@ pub struct FfnPiece {
     /// The router dials of the decode step's front ([`FfnPiece::set_route_dials`]); `None`
     /// routes as the file says, with no launch of the dials'.
     dials: Option<DialState>,
+    /// The bonus the load runs ([`FfnPiece::set_route_dials`]); `None` before it ran.
+    bonus_pick: Option<BonusPick>,
 }
 
 /// A load's router levers, resolved ([`FfnPiece::set_route_dials`]).
@@ -1379,6 +1382,7 @@ impl FfnPiece {
             routes,
             hc_scratch: HcPreScratch::new(stream, HC_STREAMS * n_embd)?,
             dials: None,
+            bonus_pick: None,
         })
     }
 
@@ -1389,11 +1393,14 @@ impl FfnPiece {
     /// weighs the rest 0. The mask is a bias buffer per masked layer (the file's plus
     /// [`runtime::routedial::BAN`] on the banned experts) that the decode router and the prompt
     /// batch's both read, and the base the bonus adds to; a media call's `exp_probs_b_vl` picks
-    /// are not masked. The census counts the picks of both. Refused by name above the model's `k`,
-    /// beside what `beside` says, and a mask line on a layer this piece does not route. Returns
-    /// the cut as a slot count (`None`: the model's own `k`), which the host tier needs as well
-    /// (`HostTier::set_route_cut`). All unset leaves the piece as it was: no launch, the file's
-    /// bias. Load-time only.
+    /// are not masked. The census counts the picks of both. An unset bonus takes
+    /// [`ROUTE_BONUS_DEFAULT`] when some layer keeps some, not all and not none, of its experts
+    /// on the stage card ([`RouteDials::pick_bonus`], which also holds a draft's decline) and no
+    /// bonus otherwise; [`FfnPiece::route_bonus`] says which and why. Refused by name above the
+    /// model's `k`, beside what `beside` says, and a mask line on a layer this piece does not
+    /// route. Returns the cut as a slot count (`None`: the model's own `k`), which the host tier
+    /// needs as well (`HostTier::set_route_cut`). All off, the piece is as it was: no launch, the
+    /// file's bias. Load-time only.
     pub fn set_route_dials(
         &mut self,
         (gpu, w, n_layer): (&Gpu, &Weights, usize),
@@ -1401,7 +1408,13 @@ impl FfnPiece {
         beside: Beside,
     ) -> Result<Option<usize>, GpuError> {
         let cut = setup.check(N_USED, beside)?;
-        if !setup.any() {
+        let hot_subset = self
+            .cfg
+            .iter()
+            .any(|c| 0 < c.n_card && c.n_card < self.n_expert);
+        let pick = setup.dials.pick_bonus(ROUTE_BONUS_DEFAULT, hot_subset);
+        self.bonus_pick = Some(pick);
+        if !setup.any() && pick.lambda.is_none() {
             self.dials = None;
             return Ok(None);
         }
@@ -1418,9 +1431,8 @@ impl FfnPiece {
             Ok(w.f32_buf(ENQUEUE, &self.cfg[i].bias)?
                 .to_host_vec(gpu.stream())?)
         })?;
-        let bonus = setup
-            .dials
-            .bonus()
+        let bonus = pick
+            .lambda
             .map(|lambda| {
                 Ok::<_, GpuError>((lambda, DeviceBuffer::zeroed(gpu.stream(), self.n_expert)?))
             })
@@ -1440,6 +1452,13 @@ impl FfnPiece {
             census,
         });
         Ok(cut)
+    }
+
+    /// The bonus the load runs and why ([`FfnPiece::set_route_dials`]); `None` before the load's
+    /// router levers were set.
+    #[must_use]
+    pub fn route_bonus(&self) -> Option<BonusPick> {
+        self.bonus_pick
     }
 
     /// Write the routing census now ([`RouteCensus::flush`]); nothing with the census off.

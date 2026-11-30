@@ -1567,6 +1567,21 @@ pub static RESIDENCY_LEVER: Kind = Kind {
     parts: &[key("residency", Word, ""), key("why", Word, "")],
 };
 
+/// The resident bonus a V4.1 decode runs ([`bloomery_levers::BonusPick`]).
+pub static ROUTE_BONUS: Kind = Kind {
+    name: "route_bonus",
+    head: "route bonus",
+    doc: "The resident bonus the load runs on a DeepSeek V4.1 decode (BLOOMERY_ROUTE_RESIDENT_BONUS): \
+          lambda (0 when none runs) and why: set (a value above 0 was given), default (unset, and the \
+          load keeps some of a layer's experts on the stage card with no draft: 0.1), draft (unset \
+          beside a draft, whose verify rows pick without the bonus: none) or no_hot_subset (unset, \
+          and no layer keeps some, and not all, of its experts on the stage card: none) or off (set \
+          to 0 while the cut, the mask or the census is set; none). Printed after the load line by a \
+          binary that acts on the lever, when the bonus is set or unset; 0 set with no other dial \
+          prints nothing.",
+    parts: &[key("lambda", F64(3), ""), key("why", Word, "")],
+};
+
 /// What `BLOOMERY_RESIDENCY` unset resolved to in `generate_qwen3moe`
 /// ([`bloomery_levers::Residency38Pick`]).
 pub static RESIDENCY_UNSET: Kind = Kind {
@@ -3461,6 +3476,7 @@ pub static GENERATE_DS41: &[&Kind] = &[
     &CALL_LB,
     &LANE,
     &LOAD,
+    &ROUTE_BONUS,
     &LOAD_PHASES,
     &CARD_BYTES,
     &CARD_UNMEASURED,
@@ -3545,6 +3561,7 @@ pub static BLOOMERY_SERVE_DS41: &[&Kind] = kinds![
         &CACHE_CONFIG,
         &LANE,
         &LOAD_GENERATOR,
+        &ROUTE_BONUS,
         &LOAD_PHASES,
         &HOST_POPULATE,
         &HOST_POPULATE_OFF,
@@ -4657,6 +4674,13 @@ pub fn host_residency(h: &HostResidency) -> Vec<Record> {
         );
     }
     out
+}
+
+/// The resident bonus a load runs, with why ([`ROUTE_BONUS`]).
+pub fn route_bonus(pick: bloomery_levers::BonusPick) -> Record {
+    Record::new(&ROUTE_BONUS)
+        .f("lambda", f64::from(pick.lambda.unwrap_or(0.0)))
+        .w("why", pick.why.name())
 }
 
 /// The resolved residency lever's record.

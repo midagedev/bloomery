@@ -22,13 +22,14 @@
 //! - **Census** ([`RouteCensus`], `route_census_add`): per (layer, expert) the picks that ran and
 //!   their gate weights, two device counters, one launch after a router launch.
 //!
-//! Neither launch exists when its dial is unset: the router launch reads the file's bias buffer,
-//! and no kernel of the step changed.
+//! Neither launch exists when its dial is off: the router launch reads the file's bias buffer,
+//! and no kernel of the step changed. An unset bonus is resolved where a family's load knows the
+//! facts ([`RouteDials::pick_bonus`]); a family that resolves none keeps no bonus unset.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bloomery_levers::Levers;
+use bloomery_levers::{BonusAsk, BonusDeclined, BonusPick, Levers};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32, DeviceAtomicU32};
 use cuda_device::float::add_rn_f32;
@@ -46,27 +47,30 @@ const THREADS: u32 = 256;
 const _: () = assert!(THREADS == 256);
 
 /// The dials of a load, parsed once ([`RouteDials::from_levers`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RouteDials {
-    /// λ's `f32` bits; `None` off.
-    bonus: Option<u32>,
+    bonus: BonusAsk,
     /// k'; `None` the model's own.
     topk: Option<usize>,
+    /// Why an unset bonus is not applied, when the caller of the load already knows it (a draft).
+    declined: Option<BonusDeclined>,
 }
 
 impl RouteDials {
     /// No dial: today's routing.
     pub const OFF: RouteDials = RouteDials {
-        bonus: None,
+        bonus: BonusAsk::Off,
         topk: None,
+        declined: None,
     };
 
     /// The dials of a binary's one parse (`bloomery_levers::at_main`).
     #[must_use]
     pub fn from_levers(levers: &Levers) -> RouteDials {
         RouteDials {
-            bonus: levers.route_resident_bonus().map(f32::to_bits),
+            bonus: levers.route_resident_bonus(),
             topk: levers.route_topk(),
+            declined: None,
         }
     }
 
@@ -74,15 +78,48 @@ impl RouteDials {
     #[must_use]
     pub fn of(bonus: Option<f32>, topk: Option<usize>) -> RouteDials {
         RouteDials {
-            bonus: bonus.filter(|&b| b != 0.0).map(f32::to_bits),
+            bonus: bonus
+                .filter(|&b| b != 0.0)
+                .map_or(BonusAsk::Off, BonusAsk::Lambda),
             topk,
+            declined: None,
         }
     }
 
-    /// λ, when the bonus is on.
+    /// λ, when the bonus is set. An unset bonus is [`RouteDials::pick_bonus`]'s.
     #[must_use]
     pub fn bonus(&self) -> Option<f32> {
-        self.bonus.map(f32::from_bits)
+        match self.bonus {
+            BonusAsk::Lambda(l) => Some(l),
+            BonusAsk::Off | BonusAsk::Unset => None,
+        }
+    }
+
+    /// Whether the bonus is unset, for a family's load to resolve.
+    #[must_use]
+    pub fn bonus_unset(&self) -> bool {
+        matches!(self.bonus, BonusAsk::Unset)
+    }
+
+    /// These dials with `why` as the reason an unset bonus is not applied, which the caller of the
+    /// load knows before it (a draft); a set bonus keeps its refusals ([`RouteDials::check`]).
+    #[must_use]
+    pub fn declined(self, why: BonusDeclined) -> RouteDials {
+        RouteDials {
+            declined: Some(why),
+            ..self
+        }
+    }
+
+    /// The bonus a family's load runs ([`BonusAsk::pick`]): a set λ, none at 0, and an unset ask
+    /// the family's default `family` unless a draft runs (`declined`) or the load keeps no hot
+    /// subset on its stage card (`hot_subset` false). The one place an unset bonus gets a value.
+    #[must_use]
+    pub fn pick_bonus(&self, family: f32, hot_subset: bool) -> BonusPick {
+        let declined = self
+            .declined
+            .or_else(|| (!hot_subset).then_some(BonusDeclined::NoHotSubset));
+        self.bonus.pick(family, declined)
     }
 
     /// The value of `BLOOMERY_ROUTE_TOPK` as set.
@@ -91,11 +128,11 @@ impl RouteDials {
         self.topk
     }
 
-    /// Whether any dial is on (a count equal to the model's `k` is a dial a load drops, so this
-    /// reads the values as set).
+    /// Whether any dial is set (a count equal to the model's `k` is a dial a load drops, so this
+    /// reads the values as set; an unset bonus is not one, and no refusal reads it).
     #[must_use]
     pub fn any(&self) -> bool {
-        self.bonus.is_some() || self.topk.is_some()
+        self.bonus().is_some() || self.topk.is_some()
     }
 
     /// The load's check of the dials against the model's own `k` and what it runs beside:
@@ -119,7 +156,7 @@ impl RouteDials {
                 other: "an expert tier card",
             }));
         }
-        if self.bonus.is_some() && beside.softmax {
+        if self.bonus().is_some() && beside.softmax {
             return Err(GpuError::shape(
                 WHAT,
                 "BLOOMERY_ROUTE_RESIDENT_BONUS on a router that selects by probability alone: it \
@@ -141,7 +178,7 @@ pub struct Beside {
 /// What a load takes of the router levers: the dials, the banned-experts sidecar's path and the
 /// census file's ([`RouteSetup::from_levers`]). A family reads the mask against its own shape
 /// ([`RouteSetup::read_mask`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RouteSetup {
     pub dials: RouteDials,
     pub mask: Option<PathBuf>,

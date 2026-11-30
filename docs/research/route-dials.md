@@ -1,9 +1,10 @@
 # Router dials: steering a routed MoE toward the experts on the card
 
-An experiment report. Two opt-in levers change which experts a routed MoE decode step runs, to trade a little
-closeness to the model's own routing for decode speed on a load that keeps only part of the experts on the card. Both
-are off by default and the engine's output is unchanged when they are unset. A third and fourth lever (an expert mask
-and a route census) are tools for the same line of work.
+An experiment report. Two levers change which experts a routed MoE decode step runs, to trade a little closeness to
+the model's own routing for decode speed on a load that keeps only part of the experts on the card. The top-k cut is
+off by default. The resident bonus is on at 0.1 by default on DeepSeek V4.1 (below) and off by default elsewhere;
+`BLOOMERY_ROUTE_RESIDENT_BONUS=0` turns it off. A third and fourth lever (an expert mask and a route census) are tools
+for the same line of work.
 
 | Lever | What it does |
 |---|---|
@@ -13,6 +14,17 @@ and a route census) are tools for the same line of work.
 | `BLOOMERY_ROUTE_CENSUS=<file>` | writes how often each expert was picked and the weight it carried (`# route-census v1`) |
 
 `crates/levers/src/registry.rs` holds the exact rule of each; `tools/route-mask.py` turns a census into a mask.
+
+## The default on DeepSeek V4.1
+
+Unset, `BLOOMERY_ROUTE_RESIDENT_BONUS` is 0.1 on a V4.1 decode whose load keeps some of a layer's experts on the stage
+card (a layer with some, and not all, of its experts there), and it is 0 where it would move no pick or where the
+picks are not the router's alone: a load that keeps all or none of every layer's experts on the card, a decode beside
+a draft (its verify rows pick without the bonus), a binary that does not act on the lever and every other model. A
+V4.1 server and `generate_ds41` print the value they run in a `route bonus` record (`lambda`, and `why`: `default`,
+`set`, `draft`, `no_hot_subset`, or `off` for a 0 set beside another dial). A value set beside a draft is refused by
+name, as before. Perplexity and the task scores at 0.1 are the rows below; a census taken under the default reflects
+the biased picks, so take a census for `tools/route-mask.py` with `BLOOMERY_ROUTE_RESIDENT_BONUS=0`.
 
 ## Why it can work
 
@@ -77,6 +89,19 @@ eval, a look and not a timed number.
 
 No arm differs from the unset one at these sample sizes.
 
+The default was scored once more as it is served, with thinking at the model's default (`toktape eval --thinking
+default`, a 16,384-token reply cap, one server per arm, the same binary): KMMLU and MMLU-Pro (first 100 each),
+HumanEval and HumanEval+ (164). `only` counts the items one arm alone got right.
+
+| Suite | n | unset (0.1) | `=0` | only unset | only `=0` | McNemar p | cap hits unset / `=0` |
+|---|---|---|---|---|---|---|---|
+| KMMLU | 100 | 80.0 % | 81.0 % | 2 | 3 | 1.000 | 8 / 6 |
+| MMLU-Pro | 100 | 92.0 % | 93.0 % | 2 | 3 | 1.000 | 0 / 1 |
+| HumanEval | 164 | 98.8 % | 96.3 % | 4 | 0 | 0.125 | 2 / 6 |
+| HumanEval+ | 164 | 93.9 % | 92.7 % | 4 | 2 | 0.688 | (same replies) |
+
+No suite differs at these sample sizes, in either direction.
+
 ERNIE 5.5 Flash Preview F8M4 on the same card took the same levers, and its eval was stopped early: unset KMMLU
 69.0 %, HumanEval 98.8 %, HumanEval+ 93.9 %, 43.4 decode ids/s (look); bonus 0.1 KMMLU 69.3 %, its other suites not
 run. ERNIE has no timed row and no perplexity yet.
@@ -92,6 +117,8 @@ run. ERNIE has no timed row and no perplexity yet.
 - The cut is a one-column decode rule: a batched or speculative pass weighs all k slots.
 - The mask and the census have run in no timed or scored experiment yet.
 - ERNIE 5.5 has one score at one bonus and no timed row.
+- The default beside an expert tier card (a second card that holds experts) runs 0.1 and has no timed or scored row:
+  every row above is one card.
 
 ## Related: pass count and loop contrast on Inkling 2 Mini
 

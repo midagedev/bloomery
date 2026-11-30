@@ -16,15 +16,13 @@ mod gate {
     use bloomery_gpu::host::tier::TierOpen;
     use bloomery_gpu_deepseek41::body::{Body, BodyMeta, OpenCfg};
     use bloomery_gpu_gates::{GateError, ref_model_path};
-    use bloomery_levers::Levers;
     use gguf::Split;
     use model::arch::deepseek41::place::{PlanInputs, tier_batch};
     use model::placement::PlanLevers;
 
     pub fn run() -> Result<(), GateError> {
-        bloomery_levers::at_main(&[])?;
+        let levers = bloomery_levers::at_main(&[])?;
         let (budget, out) = crate::node_history::args()?;
-        let levers = Levers::from_env()?;
         let file = Split::open(ref_model_path()?)?;
         let inputs = PlanInputs::describe(&file)?;
         let (machine, node) =
