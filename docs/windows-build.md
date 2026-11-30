@@ -128,6 +128,10 @@ The server keeps its caches under `%USERPROFILE%` (`HOME` first where it is set;
 `USERPROFILE`): the model cache in `.cache\bloomery\hf` (`BLOOMERY_CACHE` moves it), the scale and cost stores in
 `.cache\bloomery\scales` and `.cache\bloomery\costs`, and it reads the hub token from `.cache\huggingface\token`.
 
+`--slot-save-path` takes no file name that is a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9`,
+`LPT0` to `LPT9`, with or without an extension, in any letter case): a save or restore of one answers 400 `Invalid
+filename`, as an empty name does. On Unix those are plain names.
+
 What was run on one RTX 5090 (driver 621.24, Windows 11):
 
 - `--recommend --json` and `--dry-run --model qwen3.8-flash-next` end with rc 0 once the header cache is sparse (see
@@ -144,19 +148,31 @@ What was run on one RTX 5090 (driver 621.24, Windows 11):
 
 ## The Windows archive
 
-`tools/release/build-windows.sh <version> <commit>` (`just release-build-windows`) builds `bloomery-serve.exe` and
-`bloomery-quantize.exe` for x86-64-v3 into `target/portable-windows-sm120a/`, checks them and packs
-`target/release-dist/bloomery-<version>-windows-x86_64-cuda-sm120a.zip` with a `.sha256` beside it. The zip has the
-Linux tarball's layout: `bin/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `serving.md`, `README.md`
+`tools/release/build-windows.sh [--allow-dirty] <version> [<commit>]` (`just release-build-windows`) builds
+`bloomery-serve.exe` and `bloomery-quantize.exe` for x86-64-v3 into `target/portable-windows-sm120a/`, checks them and
+packs `target/release-dist/bloomery-<version>-windows-x86_64-cuda-sm120a.zip` with a `.sha256` beside it. The zip has
+the Linux tarball's layout: `bin/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `serving.md`, `README.md`
 (`tools/release/README.release-windows.md`), `VERSION`, and a `SHA256SUMS` of the other files.
 
+- The commit is the tree's HEAD (`git rev-parse --short=12 HEAD`); a `<commit>` that names another is refused, and so is
+  a tree with uncommitted changes to tracked files unless `--allow-dirty` is given. A tree with no `.git` (a synced
+  copy) takes the commit from the command line. Each binary's `--version` must be exactly
+  `<binary> <version> (commit <commit>)`.
+- Host code past x86-64-v3 (EVEX, opmask registers, SHA, VAES and VPCLMULQDQ on ymm and the like) may sit only in the
+  functions that run after a CPU check: the SHA, CRC and AVX-512 dot-product arms. A PE keeps no function names, so
+  the check reads them from the PDB the linker wrote for each binary, and a function the PDB does not name counts
+  as outside the set. The PDB names a function only where its crate carries debug info, so the build gives line
+  tables to the four crates that hold those arms (`bloomery-qdot`, `sha1`, `sha2`, `crc32fast`). Debug info is the
+  PDB's and moves no kernel.
 - The binaries import Windows' own DLLs (the Universal CRT through `api-ms-win-crt-*`) and `VCRUNTIME140.dll`. The
   driver's `nvcuda.dll` is loaded at run time, and no CUDA toolkit DLL is needed. The script copies the imported VC
   runtime DLLs from the build host's VC redist folder into `bin/`, and refuses a binary that imports any other DLL.
 - The GPU code stays sm_120a PTX in the binary's `.oxart` section. The driver compiles it on the first start and caches
   it, as for the Linux sm_86 archive. The Linux sm_120a archive packs cubins with `objcopy`, which renames an ELF
   section; a PE file cannot take that step.
-- `tools/release/build-windows.sh --self-test` runs the binary checks on stub tools, on any host.
+- `tools/release/build-windows.sh --self-test` runs the binary checks and the argument rules on stub tools and a
+  scratch git tree, on any host. `--check <dir>` runs the binary checks alone on `<dir>/<bin>.exe`, with the PDB each
+  names.
 - Unpacked into a new directory and started with a `PATH` that holds no CUDA toolkit, LLVM or vcpkg directory, the
   server loads `VCRUNTIME140.dll` from the archive's `bin/` and the driver's `nvcuda.dll`, and Inkling 2 Mini starts,
   answers and stops as above (Ctrl-Break and `POST /shutdown`, exit code 0 each). The 0.3.19 zip was 32,694,647 bytes.
@@ -229,8 +245,10 @@ attributes and need AVX2 and FMA in any case. The table is in [BUILD.md](BUILD.m
 - `CUDA_SCALE_LAUNCH_QUEUES` cannot be set by the process itself: Windows has loader threads running before `main`, so
   the server prints that the lever was not set. Set it in the environment.
 - The Linux sm_120a archive keeps its PTX in an ELF section that `objcopy --rename-section` makes. `llvm-objcopy`
-  cannot rename a COFF section ("option is not supported for COFF"), so the Windows archive carries PTX alone (above),
-  and `hw_a_refused_cubin_loads_its_ptx` fails without GNU `objcopy`.
+  cannot rename a COFF section ("option is not supported for COFF"), so the Windows archive carries PTX alone (above).
+  `hw_a_refused_cubin_loads_its_ptx`, which renames the section with GNU `objcopy` and reads the copy, is ELF only. On
+  Windows `hw_a_refused_cubin_loads_the_bundles_ptx_on_windows` pins what is left: the PE has no `.oxart.ptx`, and the
+  bundle's PTX loads after a refusal and resolves every kernel entry.
 - Windows long paths are off by default (`LongPathsEnabled` = 0). Keep the checkout short, for example `C:\src\<name>`.
 - Defender's real-time scan covers the build directories unless they are excluded or on a Dev Drive. Make that choice
   for your own machine.

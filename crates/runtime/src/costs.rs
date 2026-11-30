@@ -250,14 +250,10 @@ impl Source {
 
 /// The host portion of a cost key: the CPU model `cpu` names (the device reader passes
 /// `os::cpu_name`'s), its spaces as underscores, the online CPU count, and the effective choices
-/// of the kernels the caller is about to calibrate. A name with nothing in it and a failed or
-/// zero CPU count are refused before they become a persistent identity.
-pub fn cpu_key(
-    cpu: &str,
-    cpus: std::ffi::c_long,
-    kernels: HostKernels,
-) -> Result<String, CostError> {
-    if cpus <= 0 {
+/// of the kernels the caller is about to calibrate. A name with nothing in it and a zero CPU count
+/// are refused before they become a persistent identity.
+pub fn cpu_key(cpu: &str, cpus: u32, kernels: HostKernels) -> Result<String, CostError> {
+    if cpus == 0 {
         return Err(CostError(format!("online CPUs {cpus}: must be positive")));
     }
     let cpu = cpu.trim();
@@ -351,17 +347,7 @@ pub fn check_range(
 /// The store's directory for the override `costs` and the home folder `home`: the override when
 /// it is not empty, else `.cache/bloomery/costs` below the home folder.
 fn dir_in(costs: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
-    costs
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            home.filter(|h| !h.is_empty()).map(|h| {
-                PathBuf::from(h)
-                    .join(".cache")
-                    .join("bloomery")
-                    .join("costs")
-            })
-        })
+    crate::cache::dir(costs, home, "costs")
 }
 
 /// The cost store: one file a key under its directory, `$BLOOMERY_COSTS` when set, else
@@ -959,13 +945,11 @@ mod tests {
                     "different host kernels collided: {kernels:?}"
                 );
             }
-            for count in [-1, 0] {
-                let e = cpu_key(name, count, base).unwrap_err();
-                assert!(
-                    e.0.contains("online CPUs") && e.0.contains("positive"),
-                    "{e}"
-                );
-            }
+            let e = cpu_key(name, 0, base).unwrap_err();
+            assert!(
+                e.0.contains("online CPUs") && e.0.contains("positive"),
+                "{e}"
+            );
         }
         for name in ["", " \t"] {
             let e = cpu_key(name, 1, base).unwrap_err();

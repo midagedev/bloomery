@@ -26,6 +26,7 @@
 //! that pin it must agree on.
 
 pub mod autotune;
+pub mod cache;
 pub mod combine;
 pub mod costs;
 pub mod dspark;

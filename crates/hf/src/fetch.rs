@@ -322,7 +322,7 @@ impl Client {
 
     /// `cmd`, a [`Client::command`], started and given the token.
     fn spawn(&self, mut cmd: Command, what: &str) -> Result<Child, HfError> {
-        let mut child = cmd.spawn().map_err(|e| HfError::Curl {
+        let mut child = os::spawn(&mut cmd).map_err(|e| HfError::Curl {
             what: what.to_owned(),
             why: format!("{e} (the fetch shells out to curl, which must be on PATH)"),
         })?;

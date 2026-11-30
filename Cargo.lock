@@ -500,6 +500,7 @@ dependencies = [
  "bloomery-os",
  "bloomery-quantize",
  "bloomery-refset",
+ "bloomery-runtime",
  "bloomery-safetensors",
  "bloomery-threads",
  "bloomery-tokenizer",

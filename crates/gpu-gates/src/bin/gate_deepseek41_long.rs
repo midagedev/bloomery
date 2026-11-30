@@ -425,12 +425,27 @@ mod gate {
 
     /// The engram helper thread's page faults so far, major and minor; zero
     /// with the helper off (`BLOOMERY_ENGRAM_HELPER=0`), whose rows the
-    /// step thread reads and which then count.
+    /// step thread reads and which then count, and zero while the helper has
+    /// read no token on its own thread. [`helper_faults_counted`] has refused
+    /// a platform that counts none before this is read.
     fn helper_faults(m: &Deepseek41Model) -> Result<[u64; 2], GateError> {
         Ok(m.body("faults")?
             .step_rows()
             .helper_faults()
             .map_or([0, 0], |f| [f.major, f.minor]))
+    }
+
+    /// Refuses by name a run whose engram helper is on where no thread's own
+    /// page faults are counted (macOS, Windows): the helper's share of the
+    /// process's faults is then unknown, and [`helper_faults`] would read it as
+    /// zero.
+    fn helper_faults_counted(m: &Deepseek41Model) -> Result<(), GateError> {
+        if m.body("faults")?.step_rows().helper_cpu().is_some() {
+            os::fault_counts(os::FaultScope::Thread).map_err(|e| {
+                format!("the engram helper is on and its thread's page faults are not counted: {e}")
+            })?;
+        }
+        Ok(())
     }
 
     /// The faults arm: `prompt` from a reset, then [`FAULT_STEPS`] greedy
@@ -441,6 +456,7 @@ mod gate {
         prompt: &[u32],
         host: HostCfg,
     ) -> Result<bool, GateError> {
+        helper_faults_counted(m)?;
         m.reset()?;
         let mut next = m.step(prompt)?;
         let (mut tokens, mut rows) = (

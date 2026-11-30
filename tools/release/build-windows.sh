@@ -13,12 +13,23 @@
 #     driver's nvcuda.dll, and the VC runtime DLLs the archive carries beside the binaries (copied from the build host's
 #     VC redist folder, which licenses them for that);
 #   - a binary with no embedded PTX of sm_120a, or PTX for another target;
-#   - a --version that does not name the version and the commit;
-#   - host code built for the build host's CPU: the release builds with -C target-cpu=x86-64-v3, as the Linux archives do.
-# Usage: tools/release/build-windows.sh <version> <commit>
-#        tools/release/build-windows.sh --check <dir>   (the binary checks alone, on <dir>/<bin>.exe; builds and packs nothing)
-#        tools/release/build-windows.sh --self-test     (the import and PTX checks on stub tools; runs on any host)
-# Tools: cargo oxide (docs/windows-build.md), llvm-readobj and llvm-strings (LLVM 21's bin), python3 (the zip), sha256sum.
+#   - a --version line that is not exactly `<binary> <version> (commit <commit>)`;
+#   - host code past x86-64-v3 (EVEX, opmask registers, SHA, VAES and VPCLMULQDQ on ymm and the like) in any function
+#     but the ones that run only after a CPU check (DISPATCHED): the release builds with -C target-cpu=x86-64-v3, as the
+#     Linux archives do, and a flag that did not reach the build puts such instructions in code every CPU runs. A PE has
+#     no function names of its own, so the scan reads them from the PDB the linker wrote (llvm-symbolizer finds it by the
+#     path in the binary's debug directory, else beside the binary), and a function the PDB does not name is outside the
+#     set. The PDB names a function only where its crate carries debug
+#     info: the four crates that hold the dispatched arms are built with line tables (DEBUG_CRATES).
+# The tree it builds must be the commit it names: the commit comes from `git rev-parse` when the tree has a .git, and a
+# tree with uncommitted changes is refused unless --allow-dirty names that choice.
+# Usage: tools/release/build-windows.sh [--allow-dirty] <version> [<commit>]
+#        tools/release/build-windows.sh --check <dir>   (the binary checks alone, on <dir>/<bin>.exe, with the PDB each names;
+#                                                       builds and packs nothing)
+#        tools/release/build-windows.sh --self-test     (the checks and the arguments on stub tools; runs on any host)
+# <commit> is optional in a git tree and must then be HEAD's; a tree with no .git (a synced copy) takes it from here.
+# Tools: cargo oxide (docs/windows-build.md), llvm-readobj, llvm-strings, llvm-objdump and llvm-symbolizer (LLVM 21's
+# bin), awk, python3 (the zip), sha256sum.
 # Writes target/release-dist/$NAME.zip and $NAME.zip.sha256; the zip holds a SHA256SUMS of its own files.
 set -euo pipefail
 
@@ -31,6 +42,12 @@ HOST_CPU=x86-64-v3
 FEATURES=glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint
 # Windows' own DLLs, and the driver's. A name is compared in lower case.
 SYSTEM_DLLS='^(kernel32|kernelbase|ntdll|advapi32|user32|shell32|ole32|oleaut32|ws2_32|bcrypt|bcryptprimitives|crypt32|secur32|userenv|psapi|dbghelp|iphlpapi|shlwapi|synchronization|powrprof|winmm|version|setupapi|cfgmgr32|ucrtbase|api-ms-win-[a-z0-9-]+|ext-ms-win-[a-z0-9-]+|nvcuda)\.dll$'
+# The functions that hold instructions past x86-64-v3 because they run only after a CPU check: tools/release/build.sh's
+# list, as the PDB names them (a const generic is printed `<N>`, not `::<N>`).
+DISPATCHED='^(sha2::sha256::x86::digest_blocks|sha1::compress::x86::digest_blocks|crc32fast::specialized::pclmulqdq::calculate_avx(512|2)|qdot::dot_(q4k_q82x4_tile|lanes)_avx512<[0-9]+>)$'
+# The packages those functions are in: built with line tables, so the PDB holds their functions' names. Debug info is
+# the PDB's and moves no kernel.
+DEBUG_CRATES=(bloomery-qdot sha1 sha2 crc32fast)
 # The VC runtime the archive carries beside the binaries.
 VC_DLLS='^(vcruntime140|vcruntime140_1|msvcp140|msvcp140_1|msvcp140_2|concrt140)\.dll$'
 
@@ -41,9 +58,91 @@ imports() {
   llvm-readobj --coff-imports "$1" | sed -n 's/^ *Name: *\(.*\.[dD][lL][lL]\) *$/\1/p' | tr 'A-Z' 'a-z' | sort -u
 }
 
+# scan_past_v3 <exe>: `llvm-objdump -d` of <exe>, then the PDB's name for the function of each instruction past
+# x86-64-v3 (llvm-symbolizer). Prints `<count> <function>, first at <address>: <instruction>` for each function outside
+# DISPATCHED that holds one, then `past-v3=[<n> instructions in <k> dispatched functions]` on the last line, and ends 1
+# when a function outside holds one or the listing cannot be read. A past-v3 instruction is:
+#   - an EVEX one: its opcode byte (after any 0x67 or segment prefix) is 0x62, which in 64-bit mode is EVEX alone; this
+#     is AVX-512 at any vector width, masked or not;
+#   - one that names an opmask register (%k0 to %k7);
+#   - one from an extension x86-64-v3 lacks, by its mnemonic: SHA, SSE4a, clzero, monitorx, mwaitx, rdpid, AVX-VNNI and
+#     its INT8 and INT16 forms, AVX-IFMA, GFNI, and VAES and VPCLMULQDQ on ymm (their xmm forms need only AES-NI or
+#     PCLMULQDQ with AVX, which dependencies select at run time).
+# A listing with an instruction line and no bytes, or with no instruction, is refused by name: either would pass every
+# function.
+scan_past_v3() {
+  local exe=$1 w insns unread n lines rc=0
+  w=$(mktemp -d) || return 1
+  if ! llvm-objdump -d "$exe" | awk -v counts="$w/counts" '
+    BEGIN { cand = "^[0-9a-f]+: ((26|2e|36|3e|64|65|67) )*62 |%k[0-7]|sha1|sha256|extrq|insertq|clzero|monitorx|mwaitx|rdpid|vpdp|vpmadd52|gf2p8|vaes|vpclmul" }
+    /^[0-9a-f]+: / {
+      if ($0 !~ /^[0-9a-f]+: [0-9a-f][0-9a-f][ \t]/) { unread++; next }
+      insns++
+      if ($0 !~ cand) next # one pattern settles the instructions that cannot be past v3
+      n = split($0, f, "\t")
+      bytes = f[1]; sub(/^[0-9a-f]+: */, "", bytes)
+      split(bytes, b, " ")
+      i = 1
+      while (b[i] ~ /^(26|2e|36|3e|64|65|67)$/) i++
+      t = f[2]
+      for (k = 3; k <= n; k++) t = t " " f[k]
+      m = t
+      while (sub(/^(\{[a-z0-9]+\}|addr(16|32)|data(16|32)|rex[.A-Z0-9]*|lock|rep[a-z]*|notrack|bnd|xacquire|xrelease|[c-gs]s) +/, "", m)) ;
+      sub(/ .*/, "", m)
+      kind = ""
+      if (b[i] == "62") kind = "evex"
+      else if (t ~ /%k[0-7]/) kind = "opmask"
+      else if (m ~ /^(sha1[a-z0-9]*|sha256[a-z0-9]*|extrq|insertq|clzero|monitorx|mwaitx|rdpid|vpdp[a-z]+|vpmadd52[a-z]+|v?gf2p8[a-z]+)$/) kind = "extension"
+      else if (m ~ /^(vaes[a-z]*|vpclmul[a-z]*)$/ && t ~ /%ymm/) kind = "ymm"
+      if (kind != "") { a = f[1]; sub(/:.*/, "", a); print a "\t" t }
+    }
+    END { print insns + 0, unread + 0 > counts }' > "$w/hits"; then
+    echo "build-windows.sh: llvm-objdump -d ${exe##*/} failed" >&2
+    rm -rf "$w"
+    return 1
+  fi
+  read -r insns unread < "$w/counts"
+  if [ "$unread" != 0 ]; then
+    echo "build-windows.sh: instruction lines with no bytes in the llvm-objdump listing of ${exe##*/}: $unread; the scan reads the bytes" >&2
+    rc=1
+  elif [ "$insns" = 0 ]; then
+    echo "build-windows.sh: the llvm-objdump listing of ${exe##*/} holds no instruction; the scan reads llvm-objdump -d lines (address, colon, bytes, tab, instruction)" >&2
+    rc=1
+  fi
+  n=$(wc -l < "$w/hits" | tr -d ' ')
+  : > "$w/syms"
+  if [ "$rc" = 0 ] && [ "$n" != 0 ]; then
+    cut -f1 "$w/hits" | sed 's/^/0x/' | llvm-symbolizer --obj="$exe" --functions=short --demangle --no-inlines > "$w/syms" || rc=1
+    lines=$(wc -l < "$w/syms" | tr -d ' ')
+    if [ "$rc" = 0 ] && [ "$lines" != $((3 * n)) ]; then
+      echo "build-windows.sh: llvm-symbolizer printed $lines lines for $n addresses, not three each (function, location, blank)" >&2
+      rc=1
+    fi
+  fi
+  if [ "$rc" = 0 ]; then
+    awk 'NR % 3 == 1' "$w/syms" | paste -d '\t' "$w/hits" - | awk -F '\t' -v allow="$DISPATCHED" '
+      $3 ~ allow { inside++; ok[$3] = 1; next }
+      { if (!bad[$3]++) first[$3] = $1 ": " $2; count[$3]++ }
+      END {
+        for (k in ok) funcs++
+        for (k in bad) print count[k] " " k ", first at " first[k]
+        print "past-v3=[" inside + 0 " instructions in " funcs + 0 " dispatched functions]"
+      }' > "$w/report"
+    grep -v '^past-v3=' "$w/report" || true
+    tail -n 1 "$w/report"
+    if grep -q '^[0-9]* ??,' "$w/report"; then
+      echo "build-windows.sh: ${exe##*/}: the PDB the exe names does not name a function that holds such an instruction (the PDB is missing, or the function's crate has no debug info)" >&2
+    fi
+    if [ -n "$(grep -v '^past-v3=' "$w/report")" ]; then rc=1; fi
+  fi
+  rm -rf "$w"
+  return "$rc"
+}
+
 # check_bin <exe> <version> <commit>: the archive's checks on one binary; prints one summary line, rc 1 on a failed check.
+# An empty <version> and <commit> (--check) leave the --version line out; one empty and not the other is refused.
 check_bin() {
-  local f=$1 version=$2 commit=$3 b machine bad targets v rc=0
+  local f=$1 version=$2 commit=$3 b machine bad targets v rc=0 scan scan_rc=0 want
   b=${f##*/}
   machine=$(llvm-readobj --file-headers "$f" | sed -n 's/^ *Machine: *\([A-Z0-9_]*\).*/\1/p' | head -1)
   if [ "$machine" != IMAGE_FILE_MACHINE_AMD64 ]; then
@@ -60,16 +159,28 @@ check_bin() {
     echo "build-windows.sh: $b embeds PTX targets [$targets], not $ARCH alone" >&2
     rc=1
   fi
-  if [ -n "$commit" ]; then
-    if ! v=$("$f" --version); then
+  if [ -n "$version$commit" ]; then
+    if [ -z "$version" ] || [ -z "$commit" ]; then
+      echo "build-windows.sh: $b: the --version check needs both a version ('$version') and a commit ('$commit')" >&2
+      rc=1
+    elif ! v=$("$f" --version); then
       echo "build-windows.sh: $b --version failed" >&2
       rc=1
-    elif [[ "$v" != *"$commit"* || "$v" != *" $version ("* ]]; then
-      echo "build-windows.sh: $b --version does not name the version $version and the commit $commit: $v" >&2
-      rc=1
+    else
+      v=${v//$'\r'/}
+      want="${b%.exe} $version (commit $commit)"
+      if [ "$v" != "$want" ]; then
+        echo "build-windows.sh: $b --version is not '$want': $v" >&2
+        rc=1
+      fi
     fi
   fi
-  echo "build-windows.sh: $b machine=$machine imports=[$(imports "$f" | tr '\n' ' ')] ptx=[$targets] bytes=$(stat -c %s "$f")"
+  scan=$(scan_past_v3 "$f") || scan_rc=$?
+  if [ "$scan_rc" != 0 ]; then
+    [ -z "$scan" ] || echo "build-windows.sh: $b holds an instruction past x86-64-v3 outside the dispatched functions: $(echo "$scan" | grep -v '^past-v3=' | tr '\n' ';')" >&2
+    rc=1
+  fi
+  echo "build-windows.sh: $b machine=$machine imports=[$(imports "$f" | tr '\n' ' ')] ptx=[$targets] $(echo "$scan" | grep '^past-v3=' | head -1) bytes=$(wc -c < "$f" | tr -d ' ')"
   return "$rc"
 }
 
@@ -88,20 +199,106 @@ vc_redist() {
   ls -d "$(cygpath -u "$base")"/x64/Microsoft.VC*.CRT 2> /dev/null | sort -V | tail -1
 }
 
+RELEASE_USAGE="usage: tools/release/build-windows.sh [--allow-dirty] <version> [<commit>]"
+
+# need_tools <tool>…: ends 69 naming the first tool that is not on PATH.
+need_tools() {
+  local t
+  for t in "$@"; do
+    command -v "$t" > /dev/null || { echo "build-windows.sh: $t is not on PATH (docs/windows-build.md)" >&2; exit 69; }
+  done
+}
+
+# release_args <root> <argument>…: sets VERSION and COMMIT for a build of the tree <root>, from `[--allow-dirty]
+# <version> [<commit>]`. In a git tree the commit is HEAD's (`git rev-parse --short=12 HEAD`, as `just release-build`
+# takes it), a <commit> that is another is refused, and a tree with uncommitted changes to tracked files is refused
+# unless --allow-dirty says so. A tree with no .git takes the commit from the caller and cannot say whether it is clean.
+# Returns 64 for a malformed command line, 1 for a refused tree.
+release_args() {
+  local root=$1 allow_dirty=0 head dirty pos=()
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --allow-dirty) allow_dirty=1; shift ;;
+      -*) echo "build-windows.sh: unknown argument $1; $RELEASE_USAGE" >&2; return 64 ;;
+      *) pos+=("$1"); shift ;;
+    esac
+  done
+  if [ "${#pos[@]}" != 1 ] && [ "${#pos[@]}" != 2 ]; then echo "$RELEASE_USAGE" >&2; return 64; fi
+  VERSION=${pos[0]}
+  COMMIT=
+  [ -n "$VERSION" ] || { echo "build-windows.sh: the version is empty; $RELEASE_USAGE" >&2; return 64; }
+  if [ "${#pos[@]}" = 2 ]; then
+    COMMIT=${pos[1]}
+    [ -n "$COMMIT" ] || { echo "build-windows.sh: the commit is empty; $RELEASE_USAGE" >&2; return 64; }
+  fi
+  if head=$(git -C "$root" rev-parse --short=12 HEAD 2> /dev/null); then
+    if [ -n "$COMMIT" ] && [ "$COMMIT" != "$head" ]; then
+      echo "build-windows.sh: the commit $COMMIT is not the tree's HEAD $head (git rev-parse --short=12 HEAD)" >&2
+      return 1
+    fi
+    COMMIT=$head
+    dirty=$(git -C "$root" status --porcelain --untracked-files=no)
+    if [ -n "$dirty" ] && [ "$allow_dirty" = 0 ]; then
+      echo "build-windows.sh: the tree has uncommitted changes (--allow-dirty builds it under the commit $head anyway):" >&2
+      echo "$dirty" | head -n 5 >&2
+      return 1
+    fi
+    [ -z "$dirty" ] || echo "build-windows.sh: the tree has uncommitted changes; --allow-dirty builds it under the commit $head"
+  else
+    [ -n "$COMMIT" ] || { echo "build-windows.sh: $root has no .git, so the commit must be named; $RELEASE_USAGE" >&2; return 1; }
+    echo "build-windows.sh: $root has no .git: the commit $COMMIT and a clean tree are the caller's word"
+  fi
+}
+
 self_test() {
   local t fails=0
   t=$(mktemp -d)
   trap 'rm -rf "$t"' RETURN
   mkdir "$t/stubs"
-  # A stub llvm-readobj answers from STUB_MACHINE and STUB_IMPORTS; a stub llvm-strings from STUB_STRINGS.
+  # A stub llvm-readobj answers from STUB_MACHINE and STUB_IMPORTS; a stub llvm-strings from STUB_STRINGS; a stub
+  # llvm-objdump prints the file STUB_LISTING; a stub llvm-symbolizer names an address by the line "<address> <name>" of
+  # STUB_SYMS, else `??`, in llvm-symbolizer's three lines an address (function, location, blank).
   printf '#!/bin/sh\ncase "$1" in --file-headers) echo "  Machine: $STUB_MACHINE (0x8664)";; --coff-imports) for d in $STUB_IMPORTS; do echo "  Name: $d"; done;; esac\n' > "$t/stubs/llvm-readobj"
   printf '#!/bin/sh\nprintf "%%b\\n" "$STUB_STRINGS"\n' > "$t/stubs/llvm-strings"
+  printf '#!/bin/sh\ncat "$STUB_LISTING"\n' > "$t/stubs/llvm-objdump"
+  printf '#!/bin/sh\nwhile read -r a; do n=$(grep "^$a " "$STUB_SYMS" | cut -d" " -f2-); printf "%%s\\n??:0:0\\n\\n" "${n:-??}"; done\n' > "$t/stubs/llvm-symbolizer"
   chmod +x "$t/stubs/"*
+  # The binary prints STUB_VERSION for --version, as bloomery-serve prints "bloomery-serve <version> (commit <commit>)".
+  printf '#!/bin/sh\n[ "$1" = --version ] && [ -n "$STUB_VERSION" ] && echo "$STUB_VERSION"\n' > "$t/bloomery-serve.exe"
+  chmod +x "$t/bloomery-serve.exe"
+  # The listing of llvm-objdump -d: address, colon, bytes, tab, mnemonic, tab, operands.
+  local tab insn_plain insn_evex insn_opmask insn_sha insn_vaes_ymm insn_vaes_xmm
+  tab=$(printf '\t')
+  insn_plain="140001000: 55                           ${tab}pushq${tab}%rbp"
+  insn_evex="140001010: 62 f1 7c 48 29 44 24 0d     ${tab}vmovaps${tab}%zmm0, 0x340(%rsp)"
+  insn_opmask="140001020: c5 f8 90 c1                 ${tab}kmovw${tab}%k1, %eax"
+  insn_sha="140001030: 0f 38 cb d1                 ${tab}sha256rnds2${tab}%xmm0, %xmm1, %xmm2"
+  insn_vaes_ymm="140001040: c4 e2 7d dc c1              ${tab}vaesenc${tab}%ymm1, %ymm0, %ymm0"
+  insn_vaes_xmm="140001050: c4 e2 79 dc c1              ${tab}vaesenc${tab}%xmm1, %xmm0, %xmm0"
+  listing() { # listing NAME LINE…: the stub listing of a case
+    local f=$t/$1.dis
+    shift
+    { echo "$t/bloomery-serve.exe:${tab}file format coff-x86-64"; echo; echo "Disassembly of section .text:"; echo; echo "0000000140001000 <.text>:"; printf '%s\n' "$@"; } > "$f"
+    echo "$f"
+  }
+  syms() { # syms NAME "ADDRESS FUNCTION"…: the stub symbol table of a case
+    local f=$t/$1.sym
+    shift
+    printf '%s\n' "$@" > "$f"
+    echo "$f"
+  }
+  local clean_listing clean_syms
+  clean_listing=$(listing clean "$insn_plain" "$insn_evex" "$insn_sha")
+  clean_syms=$(syms clean "0x140001000 bloomery_serve::main" "0x140001010 qdot::dot_lanes_avx512<4>" "0x140001030 sha2::sha256::x86::digest_blocks")
   : > "$t/bin.exe"
+  # A case runs check_bin on the stub binary with the version and the commit of arg_version and arg_commit, and the
+  # binary prints stub_version for --version (the clean line unless a case sets them).
+  local stub_version="bloomery-serve 0.3.19 (commit abc123456789)" arg_version=0.3.19 arg_commit=abc123456789
   expect() {
     local name=$1 want=$2 want_line=$3 out rc
     shift 3
-    out=$(env PATH="$t/stubs:$PATH" "$@" "$t/bin.exe" 0.3.19 "" 2>&1) && rc=0 || rc=$?
+    out=$(env PATH="$t/stubs:$PATH" STUB_VERSION="$stub_version" "$@" "$t/bloomery-serve.exe" "$arg_version" "$arg_commit" 2>&1) && rc=0 || rc=$?
     if [ "$rc" != "$want" ] || [[ "$out" != *"$want_line"* ]]; then
       echo "self-test $name: rc $rc (want $want): $out" >&2
       fails=$((fails + 1))
@@ -109,20 +306,106 @@ self_test() {
       echo "self-test $name: ok"
     fi
   }
-  export -f check_bin imports
-  export SYSTEM_DLLS VC_DLLS ARCH
+  export -f check_bin imports scan_past_v3
+  export SYSTEM_DLLS VC_DLLS ARCH DISPATCHED
   expect clean 0 "imports=[kernel32.dll nvcuda.dll vcruntime140.dll ] ptx=[sm_120a ]" \
-    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll nvcuda.dll VCRUNTIME140.dll" STUB_STRINGS='.target sm_120a' bash -c 'check_bin "$@"' x
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll nvcuda.dll VCRUNTIME140.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
   expect toolkit-dll 1 "imports a DLL outside Windows, the driver and the VC runtime: cudart64_13.dll" \
-    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll cudart64_13.dll" STUB_STRINGS='.target sm_120a' bash -c 'check_bin "$@"' x
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll cudart64_13.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
   expect ffi 1 "imports a DLL outside Windows, the driver and the VC runtime: ffi-8.dll" \
-    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="ffi-8.dll" STUB_STRINGS='.target sm_120a' bash -c 'check_bin "$@"' x
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="ffi-8.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
   expect two-targets 1 "embeds PTX targets [sm_120a sm_86 ], not sm_120a alone" \
-    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a\n.target sm_86' bash -c 'check_bin "$@"' x
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a\n.target sm_86' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
   expect no-ptx 1 "embeds PTX targets [], not sm_120a alone" \
-    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='' bash -c 'check_bin "$@"' x
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
   expect arm64 1 "is a binary for 'IMAGE_FILE_MACHINE_ARM64', not IMAGE_FILE_MACHINE_AMD64" \
-    env STUB_MACHINE=IMAGE_FILE_MACHINE_ARM64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' bash -c 'check_bin "$@"' x
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_ARM64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
+  # The host code past x86-64-v3: only the dispatched functions may hold it.
+  local l s
+  l=$(listing evex-outside "$insn_plain" "$insn_evex")
+  s=$(syms evex-outside "0x140001000 bloomery_serve::main" "0x140001010 bloomery_serve::main")
+  expect evex-outside 1 "holds an instruction past x86-64-v3 outside the dispatched functions: 1 bloomery_serve::main, first at 140001010: vmovaps" \
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$l" STUB_SYMS="$s" bash -c 'check_bin "$@"' x
+  l=$(listing opmask-outside "$insn_plain" "$insn_opmask")
+  s=$(syms opmask-outside "0x140001020 bloomery_serve::main")
+  expect opmask-outside 1 "1 bloomery_serve::main, first at 140001020: kmovw" \
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$l" STUB_SYMS="$s" bash -c 'check_bin "$@"' x
+  l=$(listing sha-outside "$insn_plain" "$insn_sha")
+  s=$(syms sha-outside "0x140001030 bloomery_hf::digest")
+  expect sha-outside 1 "1 bloomery_hf::digest, first at 140001030: sha256rnds2" \
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$l" STUB_SYMS="$s" bash -c 'check_bin "$@"' x
+  l=$(listing vaes-ymm-outside "$insn_plain" "$insn_vaes_ymm")
+  s=$(syms vaes-ymm-outside "0x140001040 bloomery_serve::main")
+  expect vaes-ymm-outside 1 "1 bloomery_serve::main, first at 140001040: vaesenc" \
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$l" STUB_SYMS="$s" bash -c 'check_bin "$@"' x
+  l=$(listing vaes-xmm "$insn_plain" "$insn_vaes_xmm")
+  s=$(syms vaes-xmm "0x140001050 bloomery_serve::main")
+  expect vaes-xmm-is-v3 0 "past-v3=[0 instructions" \
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$l" STUB_SYMS="$s" bash -c 'check_bin "$@"' x
+  l=$(listing unnamed "$insn_plain" "$insn_evex")
+  s=$(syms unnamed "0x140001000 bloomery_serve::main")
+  expect unnamed-function 1 "1 ??, first at 140001010: vmovaps" \
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$l" STUB_SYMS="$s" bash -c 'check_bin "$@"' x
+  expect unnamed-says-why 1 "the PDB the exe names does not name" \
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$l" STUB_SYMS="$s" bash -c 'check_bin "$@"' x
+  : > "$t/empty.dis"
+  expect empty-listing 1 "holds no instruction" \
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$t/empty.dis" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
+  l=$(listing no-bytes "$insn_plain" "140001060: ${tab}pushq${tab}%rbp")
+  expect listing-without-bytes 1 "instruction lines with no bytes" \
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$l" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
+  # The --version line: the binary's name, the version and the whole commit, nothing else.
+  vcase() { # vcase NAME WANT LINE STUB_VERSION VERSION COMMIT
+    stub_version=$4 arg_version=$5 arg_commit=$6
+    expect "$1" "$2" "$3" \
+      env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
+    stub_version="bloomery-serve 0.3.19 (commit abc123456789)" arg_version=0.3.19 arg_commit=abc123456789
+  }
+  vcase version-ok 0 "bytes=" "bloomery-serve 0.3.19 (commit abc123456789)" 0.3.19 abc123456789
+  vcase version-crlf 0 "bytes=" "$(printf 'bloomery-serve 0.3.19 (commit abc123456789)\r')" 0.3.19 abc123456789
+  vcase commit-is-a-prefix-of-the-binarys 1 "--version is not 'bloomery-serve 0.3.19 (commit abc1)'" "bloomery-serve 0.3.19 (commit abc123456789)" 0.3.19 abc1
+  vcase commit-is-longer-than-the-binarys 1 "--version is not 'bloomery-serve 0.3.19 (commit abc123456789ff)'" "bloomery-serve 0.3.19 (commit abc123456789)" 0.3.19 abc123456789ff
+  vcase wrong-commit 1 "--version is not 'bloomery-serve 0.3.19 (commit def456789012)'" "bloomery-serve 0.3.19 (commit abc123456789)" 0.3.19 def456789012
+  vcase wrong-version 1 "--version is not 'bloomery-serve 0.3.20 (commit abc123456789)'" "bloomery-serve 0.3.19 (commit abc123456789)" 0.3.20 abc123456789
+  vcase version-names-no-binary 1 "--version is not 'bloomery-serve 0.3.19 (commit abc123456789)'" "0.3.19 (commit abc123456789)" 0.3.19 abc123456789
+  vcase version-fails 1 "bloomery-serve.exe --version failed" "" 0.3.19 abc123456789
+  vcase empty-commit 1 "needs both a version ('0.3.19') and a commit ('')" "bloomery-serve 0.3.19 (commit abc123456789)" 0.3.19 ""
+  # The command line and the tree: the commit is HEAD's, a dirty tree needs its flag.
+  local repo=$t/repo nogit=$t/nogit head
+  mkdir "$repo" "$nogit"
+  git init -q "$repo"
+  echo a > "$repo/file"
+  git -C "$repo" add file
+  git -C "$repo" -c user.name=selftest -c user.email=selftest@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m a
+  head=$(git -C "$repo" rev-parse --short=12 HEAD)
+  aexpect() { # aexpect NAME WANT LINE ROOT ARGS…: release_args on ROOT, its status and what it printed
+    local name=$1 want=$2 want_line=$3 root=$4 out rc
+    shift 4
+    out=$( (GIT_CEILING_DIRECTORIES=$t release_args "$root" "$@" && echo "VERSION=$VERSION COMMIT=$COMMIT") 2>&1) && rc=0 || rc=$?
+    if [ "$rc" != "$want" ] || [[ "$out" != *"$want_line"* ]]; then
+      echo "self-test $name: rc $rc (want $want): $out" >&2
+      fails=$((fails + 1))
+    else
+      echo "self-test $name: ok"
+    fi
+  }
+  aexpect commit-from-head 0 "VERSION=0.3.19 COMMIT=$head" "$repo" 0.3.19
+  aexpect commit-named-as-head 0 "VERSION=0.3.19 COMMIT=$head" "$repo" 0.3.19 "$head"
+  aexpect commit-is-not-head 1 "the commit abc123456789 is not the tree's HEAD $head" "$repo" 0.3.19 abc123456789
+  aexpect commit-is-a-prefix-of-head 1 "the commit ${head%????} is not the tree's HEAD $head" "$repo" 0.3.19 "${head%????}"
+  aexpect commit-is-empty 64 "the commit is empty" "$repo" 0.3.19 ""
+  aexpect version-is-empty 64 "the version is empty" "$repo" ""
+  aexpect no-arguments 64 "usage: tools/release/build-windows.sh" "$repo"
+  aexpect three-arguments 64 "usage: tools/release/build-windows.sh" "$repo" 0.3.19 "$head" extra
+  aexpect unknown-flag 64 "unknown argument --force" "$repo" --force 0.3.19
+  echo b >> "$repo/file"
+  aexpect dirty-tree 1 "the tree has uncommitted changes (--allow-dirty builds it under the commit $head anyway)" "$repo" 0.3.19
+  aexpect dirty-tree-named 0 "VERSION=0.3.19 COMMIT=$head" "$repo" --allow-dirty 0.3.19
+  git -C "$repo" checkout -q file
+  echo u > "$repo/untracked"
+  aexpect untracked-file-is-clean 0 "VERSION=0.3.19 COMMIT=$head" "$repo" 0.3.19
+  aexpect no-git-no-commit 1 "has no .git, so the commit must be named" "$nogit" 0.3.19
+  aexpect no-git-commit-named 0 "VERSION=0.3.19 COMMIT=abc123456789" "$nogit" 0.3.19 abc123456789
   [ "$fails" = 0 ] && echo "self-test: all green" || { echo "self-test: $fails failed" >&2; return 1; }
 }
 
@@ -134,20 +417,18 @@ case "${1:-}" in
     ;;
   --check)
     [ $# = 2 ] || { echo "usage: tools/release/build-windows.sh --check <dir>" >&2; exit 64; }
+    need_tools llvm-readobj llvm-strings llvm-objdump llvm-symbolizer awk
     rc=0
     for b in "${BINS[@]}"; do check_bin "$2/$b.exe" "" "" || rc=1; done
     exit "$rc"
     ;;
 esac
-[ $# = 2 ] || { echo "usage: tools/release/build-windows.sh <version> <commit>" >&2; exit 64; }
-VERSION=$1 COMMIT=$2
+release_args "$ROOT" "$@" || exit $?
 case "$(uname -s)" in
-  MINGW64_NT* | MSYS_NT*) ;;
+  MINGW* | MSYS* | CYGWIN*) ;;
   *) echo "build-windows.sh: builds on a Windows host in Git Bash; this is $(uname -s)" >&2; exit 69 ;;
 esac
-for t in cargo llvm-readobj llvm-strings sha256sum; do
-  command -v "$t" > /dev/null || { echo "build-windows.sh: $t is not on PATH (docs/windows-build.md)" >&2; exit 69; }
-done
+need_tools cargo llvm-readobj llvm-strings llvm-objdump llvm-symbolizer awk sha256sum
 # Python writes the zip. Windows may put a python3 stub on PATH that only opens the Store, so the one that runs is taken.
 PY=
 for p in python python3; do
@@ -169,7 +450,9 @@ export CARGO_TARGET_DIR CUDA_OXIDE_PTX_DIR="$OXIDE_OUT"
 export RUSTFLAGS="-C target-cpu=$HOST_CPU"
 bin_args=()
 for b in "${BINS[@]}"; do bin_args+=(--bin "$b"); done
-BLOOMERY_GIT_COMMIT="$COMMIT" cargo oxide build --arch "$ARCH" -- -p bloomery-gpu-gates --features "$FEATURES" --release "${bin_args[@]}"
+debug_args=()
+for c in "${DEBUG_CRATES[@]}"; do debug_args+=(--config "profile.release.package.$c.debug=1"); done
+BLOOMERY_GIT_COMMIT="$COMMIT" cargo oxide build --arch "$ARCH" -- -p bloomery-gpu-gates --features "$FEATURES" --release "${bin_args[@]}" "${debug_args[@]}"
 
 BIN_DIR="$CARGO_TARGET_DIR/release"
 fail_any=0
