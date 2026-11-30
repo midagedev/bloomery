@@ -552,6 +552,30 @@ pub fn open_private(path: &Path, create: bool) -> Result<File, OsError> {
     Ok(file)
 }
 
+/// The directory whose files are host memory that processes of this machine
+/// map shared, with no drive behind them.
+///
+/// Linux: `/dev/shm`. macOS names its shared memory through `shm_open` and
+/// Windows through named file mappings, neither a directory of files, so
+/// both are refused by name.
+#[cfg(target_os = "linux")]
+pub fn shared_memory_dir() -> Result<&'static Path, OsError> {
+    Ok(Path::new("/dev/shm"))
+}
+
+/// The directory whose files are host memory that processes of this machine
+/// map shared, with no drive behind them.
+///
+/// Linux: `/dev/shm`. macOS names its shared memory through `shm_open` and
+/// Windows through named file mappings, neither a directory of files, so
+/// both are refused by name.
+#[cfg(any(target_os = "macos", windows))]
+pub fn shared_memory_dir() -> Result<&'static Path, OsError> {
+    Err(OsError::Unsupported {
+        call: "a directory of shared-memory files (/dev/shm)",
+    })
+}
+
 /// Rename `from` to `to`, refused when `to` exists.
 ///
 /// Linux: `renameat2` with `RENAME_NOREPLACE`. macOS: `renamex_np` with
@@ -2688,6 +2712,242 @@ pub unsafe fn drop_mapped_pages(addr: *const std::ffi::c_void, len: usize) -> Re
     dropped
 }
 
+// ----------------------------------------------------------- anonymous memory
+
+/// Anonymous read-write memory of this process: zeroed at the start, on a
+/// page boundary, at an address that never moves, freed on drop. Its pages
+/// leave only over the ranges its owner names ([`AnonPages::release`]).
+#[derive(Debug)]
+pub struct AnonPages {
+    base: std::ptr::NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: the value owns its memory, which belongs to no thread.
+unsafe impl Send for AnonPages {}
+// SAFETY: `&AnonPages` reads only the address and the length; the bytes
+// behind the address are reached through raw pointers whose accesses the
+// callers order.
+unsafe impl Sync for AnonPages {}
+
+impl AnonPages {
+    /// `len` zeroed bytes.
+    ///
+    /// Linux and macOS: `mmap` of a private anonymous mapping. Windows:
+    /// `VirtualAlloc` reserving and committing the range. A length of 0 is
+    /// refused by name.
+    pub fn new(len: usize) -> Result<AnonPages, OsError> {
+        if len == 0 {
+            return Err(OsError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "anonymous memory of 0 bytes",
+            )));
+        }
+        Ok(AnonPages {
+            base: anon_map(len)?,
+            len,
+        })
+    }
+
+    /// The first byte.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.base.as_ptr()
+    }
+
+    /// The length in bytes.
+    pub fn bytes(&self) -> usize {
+        self.len
+    }
+
+    /// Give the pages of `at .. at + len` back to the system: the next touch
+    /// of the range reads zeroes, and every byte outside it keeps its value.
+    ///
+    /// Linux: `madvise(MADV_DONTNEED)`. macOS: a fixed anonymous mapping over
+    /// the range (its `MADV_DONTNEED` may leave the bytes in place). Windows:
+    /// `VirtualFree(MEM_DECOMMIT)`, then `VirtualAlloc(MEM_COMMIT)` of the
+    /// range. A range off the base page's boundaries ([`page_bytes`]) or past
+    /// the memory is refused by name, and nothing is released.
+    ///
+    /// # Safety
+    /// Nothing reads or writes the range while the call runs (on Windows the
+    /// range has no pages between its two calls), and no reference into the
+    /// range lives across the call.
+    pub unsafe fn release(&self, at: usize, len: usize) -> Result<(), OsError> {
+        let page = page_bytes()?;
+        let whole = |n: usize| u64::try_from(n).is_ok_and(|n| n.is_multiple_of(page));
+        if !whole(at) || !whole(len) || at.checked_add(len).is_none_or(|end| end > self.len) {
+            return Err(OsError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "bytes {at}..+{len} of {} B of anonymous memory: a release takes whole \
+                     {page} B pages inside it",
+                    self.len
+                ),
+            )));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: `at .. at + len` is whole pages inside this value's memory
+        // (checked above); the caller's contract keeps every access off it.
+        unsafe { anon_release(self.base.as_ptr().add(at), len) }
+    }
+}
+
+impl Drop for AnonPages {
+    fn drop(&mut self) {
+        // SAFETY: the memory is this value's own, made by `anon_map` with
+        // `len` bytes, and no reference into it outlives the value.
+        unsafe { anon_unmap(self.base.as_ptr(), self.len) };
+    }
+}
+
+/// `len` bytes of a new private anonymous mapping, zeroed.
+#[cfg(unix)]
+fn anon_map(len: usize) -> Result<std::ptr::NonNull<u8>, OsError> {
+    // SAFETY: a new mapping at an address the kernel picks; no memory of
+    // ours is read or written.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        return Err(OsError::Io(std::io::Error::last_os_error()));
+    }
+    std::ptr::NonNull::new(p.cast()).ok_or_else(|| {
+        OsError::Io(std::io::Error::other(
+            "mmap placed anonymous memory at address 0",
+        ))
+    })
+}
+
+/// `len` bytes committed in a new reservation, zeroed.
+#[cfg(windows)]
+fn anon_map(len: usize) -> Result<std::ptr::NonNull<u8>, OsError> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+    };
+    // SAFETY: a new reservation at an address the system picks; no memory of
+    // ours is read or written.
+    let p = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            len,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+    };
+    std::ptr::NonNull::new(p.cast()).ok_or_else(|| OsError::Io(std::io::Error::last_os_error()))
+}
+
+/// Free the pages of `at .. at + len`; the next touch reads zeroes.
+///
+/// # Safety
+/// Whole pages of one private anonymous mapping of this process, which
+/// nothing reads or writes during the call.
+#[cfg(target_os = "linux")]
+unsafe fn anon_release(at: *mut u8, len: usize) -> Result<(), OsError> {
+    // SAFETY: the caller's contract; on a private anonymous mapping
+    // MADV_DONTNEED frees the pages and the next touch maps zeroed ones.
+    if unsafe { libc::madvise(at.cast(), len, libc::MADV_DONTNEED) } == 0 {
+        Ok(())
+    } else {
+        Err(OsError::Io(std::io::Error::last_os_error()))
+    }
+}
+
+/// Free the pages of `at .. at + len`; the next touch reads zeroes.
+///
+/// # Safety
+/// Whole pages of one private anonymous mapping of this process, which
+/// nothing reads or writes during the call.
+#[cfg(target_os = "macos")]
+unsafe fn anon_release(at: *mut u8, len: usize) -> Result<(), OsError> {
+    // SAFETY: the caller's contract; a fixed mapping replaces exactly the
+    // range's pages with new zeroed ones, at the same address.
+    let p = unsafe {
+        libc::mmap(
+            at.cast(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        Err(OsError::Io(std::io::Error::last_os_error()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Free the pages of `at .. at + len`; the next touch reads zeroes. A commit
+/// that fails after the decommit leaves the range without pages: the error
+/// says so, and a touch of the range then faults.
+///
+/// # Safety
+/// Whole pages inside one reservation of [`anon_map`]'s, which nothing reads
+/// or writes during the call.
+#[cfg(windows)]
+unsafe fn anon_release(at: *mut u8, len: usize) -> Result<(), OsError> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    // SAFETY: the caller's contract: whole committed pages of our own
+    // reservation, untouched while their storage goes.
+    if unsafe { VirtualFree(at.cast(), len, MEM_DECOMMIT) } == 0 {
+        return Err(OsError::Io(std::io::Error::last_os_error()));
+    }
+    // SAFETY: the same pages, reserved and uncommitted now; a commit gives
+    // them storage that reads zeroes on the next touch.
+    if unsafe { VirtualAlloc(at.cast(), len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        let e = std::io::Error::last_os_error();
+        return Err(OsError::Io(std::io::Error::new(
+            e.kind(),
+            format!("the range was decommitted and its commit failed, so it has no pages: {e}"),
+        )));
+    }
+    Ok(())
+}
+
+/// Unmap [`anon_map`]'s `len` bytes at `base`.
+///
+/// # Safety
+/// `base` and `len` are one live mapping of [`anon_map`]'s, used no more.
+#[cfg(unix)]
+unsafe fn anon_unmap(base: *mut u8, len: usize) {
+    // SAFETY: the caller's contract.
+    let rc = unsafe { libc::munmap(base.cast(), len) };
+    assert!(
+        rc == 0,
+        "munmap of anonymous memory: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// Release [`anon_map`]'s reservation at `base`.
+///
+/// # Safety
+/// `base` is one live reservation of [`anon_map`]'s, used no more.
+#[cfg(windows)]
+unsafe fn anon_unmap(base: *mut u8, _len: usize) {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    // SAFETY: the caller's contract; a release takes the whole reservation.
+    let ok = unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    assert!(
+        ok != 0,
+        "VirtualFree of anonymous memory: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
 // --------------------------------------------------------- shared libraries
 
 /// A shared library loaded into the process and never unloaded, so every
@@ -2886,6 +3146,170 @@ pub fn online_cpus() -> Result<u32, OsError> {
         return Err(OsError::Io(std::io::Error::last_os_error()));
     }
     Ok(n)
+}
+
+/// The host CPU's model, as the platform names it.
+///
+/// Linux: `/proc/cpuinfo`'s first `model name` (x86), else its cores'
+/// distinct `CPU implementer` and `CPU part` pairs in order, each
+/// `implementer:part`, joined by commas (aarch64, which names no model).
+/// macOS: the `machdep.cpu.brand_string` sysctl. Windows on x86_64: the
+/// processor's brand string (`cpuid` leaves `0x80000002` to `0x80000004`);
+/// on another architecture refused by name. A host that names no CPU is
+/// refused by name.
+#[cfg(target_os = "linux")]
+pub fn cpu_name() -> Result<String, OsError> {
+    const CPUINFO: &str = "/proc/cpuinfo";
+    let text = std::fs::read_to_string(CPUINFO).map_err(|e| {
+        OsError::Io(std::io::Error::new(
+            e.kind(),
+            format!("read {CPUINFO}: {e}"),
+        ))
+    })?;
+    cpuinfo_name(&text).ok_or_else(|| no_cpu_name(CPUINFO))
+}
+
+/// The host CPU's model, as the platform names it.
+///
+/// Linux: `/proc/cpuinfo`'s first `model name` (x86), else its cores'
+/// distinct `CPU implementer` and `CPU part` pairs in order, each
+/// `implementer:part`, joined by commas (aarch64, which names no model).
+/// macOS: the `machdep.cpu.brand_string` sysctl. Windows on x86_64: the
+/// processor's brand string (`cpuid` leaves `0x80000002` to `0x80000004`);
+/// on another architecture refused by name. A host that names no CPU is
+/// refused by name.
+#[cfg(target_os = "macos")]
+pub fn cpu_name() -> Result<String, OsError> {
+    const NAME: &str = "machdep.cpu.brand_string";
+    let c = CString::new(NAME).expect("a sysctl name holds no NUL");
+    let mut len = 0usize;
+    // SAFETY: a null buffer asks the value's length alone, written to `len`.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c.as_ptr(),
+            std::ptr::null_mut(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(sysctl_refused(NAME));
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `buf` is `len` writable bytes, and the call writes at most `len`.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(sysctl_refused(NAME));
+    }
+    buf.truncate(len);
+    named_cpu(&buf, NAME)
+}
+
+/// The host CPU's model, as the platform names it.
+///
+/// Linux: `/proc/cpuinfo`'s first `model name` (x86), else its cores'
+/// distinct `CPU implementer` and `CPU part` pairs in order, each
+/// `implementer:part`, joined by commas (aarch64, which names no model).
+/// macOS: the `machdep.cpu.brand_string` sysctl. Windows on x86_64: the
+/// processor's brand string (`cpuid` leaves `0x80000002` to `0x80000004`);
+/// on another architecture refused by name. A host that names no CPU is
+/// refused by name.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn cpu_name() -> Result<String, OsError> {
+    use std::arch::x86_64::__cpuid;
+    const LEAVES: &str = "cpuid(0x80000002..=0x80000004)";
+    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+        return Err(no_cpu_name(LEAVES));
+    }
+    let mut brand = Vec::with_capacity(48);
+    for leaf in 0x8000_0002..=0x8000_0004 {
+        let r = __cpuid(leaf);
+        for word in [r.eax, r.ebx, r.ecx, r.edx] {
+            brand.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    named_cpu(&brand, LEAVES)
+}
+
+/// The host CPU's model, as the platform names it.
+///
+/// Linux: `/proc/cpuinfo`'s first `model name` (x86), else its cores'
+/// distinct `CPU implementer` and `CPU part` pairs in order, each
+/// `implementer:part`, joined by commas (aarch64, which names no model).
+/// macOS: the `machdep.cpu.brand_string` sysctl. Windows on x86_64: the
+/// processor's brand string (`cpuid` leaves `0x80000002` to `0x80000004`);
+/// on another architecture refused by name. A host that names no CPU is
+/// refused by name.
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+pub fn cpu_name() -> Result<String, OsError> {
+    Err(OsError::Unsupported {
+        call: "the processor's brand string (cpuid)",
+    })
+}
+
+/// The CPU model `cpuinfo` (a `/proc/cpuinfo` text) names: its first
+/// `model name`, else its cores' distinct `implementer:part` pairs in order,
+/// joined by commas; each value trimmed. `None` when it names neither.
+#[cfg(target_os = "linux")]
+fn cpuinfo_name(cpuinfo: &str) -> Option<String> {
+    let field = |l: &str, name: &str| {
+        l.strip_prefix(name)
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, v)| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(m) = cpuinfo.lines().find_map(|l| field(l, "model name")) {
+        return Some(m);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut implementer = None;
+    for l in cpuinfo.lines() {
+        if let Some(v) = field(l, "CPU implementer") {
+            implementer = Some(v);
+        } else if let (Some(i), Some(p)) = (&implementer, field(l, "CPU part")) {
+            let pair = format!("{i}:{p}");
+            if !parts.contains(&pair) {
+                parts.push(pair);
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(","))
+}
+
+/// The name a NUL-padded brand string `raw`, read from `source`, holds: up
+/// to its first NUL, trimmed. Refused by name when it is not UTF-8 or holds
+/// nothing.
+#[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+fn named_cpu(raw: &[u8], source: &str) -> Result<String, OsError> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let name = std::str::from_utf8(&raw[..end]).map_err(|e| {
+        OsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{source}: the CPU's name is not UTF-8: {e}"),
+        ))
+    })?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(no_cpu_name(source));
+    }
+    Ok(name.to_owned())
+}
+
+/// The refusal of a host whose `source` names no CPU model.
+fn no_cpu_name(source: &str) -> OsError {
+    OsError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("{source} names no CPU model"),
+    ))
 }
 
 /// One last-level cache of the machine and the cores that share it.
@@ -4872,5 +5296,129 @@ mod tests {
             "{before} B before a {BLOCK} B block, {after} B after"
         );
         drop(block);
+    }
+
+    /// Anonymous memory reads zeroes at the start; a release of whole pages
+    /// reads zeroes there next, leaves every other byte as it was and keeps
+    /// the range writable; a range off the page boundaries or past the
+    /// memory, and memory of no bytes, are refused by name with nothing
+    /// released. Mutants: a release that leaves the bytes (an advice that
+    /// keeps them) fails the zero read; one that rounds its range out to
+    /// pages fails the neighbours' bytes.
+    #[test]
+    fn released_anonymous_pages_read_zeroes() {
+        let page = usize::try_from(super::page_bytes().expect("the base page")).unwrap();
+        let len = 4 * page;
+        let m = super::AnonPages::new(len).expect("four pages");
+        assert_eq!(m.bytes(), len);
+        let base = m.as_ptr();
+        let read = || {
+            // SAFETY: the four pages are this test's alone and live with `m`;
+            // the copy is made before any later call touches them.
+            unsafe { std::slice::from_raw_parts(base, len) }.to_vec()
+        };
+        assert!(read().iter().all(|&b| b == 0), "new memory reads zeroes");
+        // SAFETY: as above; no reference to the bytes is held.
+        unsafe { std::ptr::write_bytes(base, 0xA5, len) };
+        // SAFETY: nothing touches the pages during the call.
+        unsafe { m.release(page, 2 * page) }.expect("a release of the middle pages");
+        let got = read();
+        assert!(
+            got[..page].iter().all(|&b| b == 0xA5),
+            "the first page kept"
+        );
+        assert!(
+            got[page..3 * page].iter().all(|&b| b == 0),
+            "the released pages read zeroes"
+        );
+        assert!(
+            got[3 * page..].iter().all(|&b| b == 0xA5),
+            "the last page kept"
+        );
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(base.add(page), 0x5A, 2 * page) };
+        assert!(
+            read()[page..3 * page].iter().all(|&b| b == 0x5A),
+            "released pages take writes"
+        );
+        for (at, n) in [
+            (1, page),
+            (page, page + 1),
+            (3 * page, 2 * page),
+            (usize::MAX, page),
+        ] {
+            // SAFETY: as above; a refused range touches nothing.
+            match unsafe { m.release(at, n) } {
+                Err(OsError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
+                other => panic!("a release of {at}..+{n}: {other:?}"),
+            }
+        }
+        let got = read();
+        assert!(
+            got[page..3 * page].iter().all(|&b| b == 0x5A)
+                && got[..page].iter().all(|&b| b == 0xA5),
+            "a refused release left the bytes"
+        );
+        assert!(matches!(
+            super::AnonPages::new(0),
+            Err(OsError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+    }
+
+    /// The host names its CPU: a name with nothing to trim and no NUL.
+    #[test]
+    fn the_host_names_its_cpu() {
+        let name = super::cpu_name().expect("the host's CPU name");
+        assert!(
+            !name.is_empty() && name.trim() == name && !name.contains('\0'),
+            "{name:?}"
+        );
+    }
+
+    /// A `/proc/cpuinfo` text names its first `model name` (x86), else its
+    /// cores' distinct implementer and part pairs (aarch64), and a text that
+    /// names neither names nothing (mutant: a fallback name in place of
+    /// `None`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cpuinfo_names_a_model_or_its_parts() {
+        let x86 = "processor\t: 0\nmodel name\t: AMD Ryzen 9 9950X\n\
+                   processor\t: 1\nmodel name\t: AMD Ryzen 9 9950X\n";
+        let arm = "processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd87\n\
+                   processor\t: 1\nCPU implementer\t: 0x41\nCPU part\t: 0xd87\n\
+                   processor\t: 2\nCPU implementer\t: 0x41\nCPU part\t: 0xd85\n";
+        assert_eq!(
+            super::cpuinfo_name(x86).as_deref(),
+            Some("AMD Ryzen 9 9950X")
+        );
+        assert_eq!(
+            super::cpuinfo_name(arm).as_deref(),
+            Some("0x41:0xd87,0x41:0xd85")
+        );
+        for text in [
+            "",
+            "processor: 0\n",
+            "model name: \n",
+            "CPU implementer: \nCPU part: \n",
+        ] {
+            assert_eq!(super::cpuinfo_name(text), None, "{text:?}");
+        }
+    }
+
+    /// Linux names `/dev/shm` as the directory of shared-memory files; macOS
+    /// and Windows have none and refuse by name.
+    #[test]
+    fn the_shared_memory_directory_is_named_or_refused() {
+        let got = super::shared_memory_dir();
+        #[cfg(target_os = "linux")]
+        assert!(
+            matches!(got, Ok(dir) if dir == std::path::Path::new("/dev/shm") && dir.is_dir()),
+            "{got:?}"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            matches!(got, Err(OsError::Unsupported { call }) if call.contains("/dev/shm")),
+            "{got:?}"
+        );
     }
 }

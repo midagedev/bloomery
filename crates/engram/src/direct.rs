@@ -18,8 +18,6 @@ use std::io::ErrorKind;
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 
-use memmap2::MmapMut;
-
 use crate::EngramError;
 
 /// The alignment `O_DIRECT` reads keep: the buffer's address, the file
@@ -149,22 +147,28 @@ pub fn aligned_span(at: u64, len: u64) -> (u64, usize, usize) {
 /// An anonymous read-write mapping, the arena a caller fills with direct
 /// reads: page-aligned by construction (so [`DIRECT_ALIGN`]-aligned windows
 /// carved in it stay aligned) and never moved. Its pages leave only over
-/// the ranges its owner names ([`AnonMap::dontneed`]), which frees an
-/// anonymous range's pages — the next touch reads zeroes, which is the
-/// owner's to guarantee does not name a span still read.
-pub struct AnonMap(MmapMut);
+/// the ranges its owner names ([`AnonMap::dontneed`]), which frees a
+/// range's pages — the next touch reads zeroes, which is the owner's to
+/// guarantee does not name a span still read.
+pub struct AnonMap(os::AnonPages);
 
 impl AnonMap {
-    /// `bytes` zeroed bytes of anonymous memory.
+    /// `bytes` zeroed bytes of anonymous memory ([`os::AnonPages`]).
     pub fn new(bytes: usize) -> Result<AnonMap, EngramError> {
-        MmapMut::map_anon(bytes)
-            .map_err(|source| EngramError::AnonMap { bytes, source })
+        os::AnonPages::new(bytes)
+            .map_err(|e| EngramError::AnonMap {
+                bytes,
+                source: e.into(),
+            })
             .map(AnonMap)
     }
 
     /// The mapping's bytes, read where a caller lends them.
     pub fn bytes(&self) -> &[u8] {
-        &self.0
+        // SAFETY: the memory is `self.0.bytes()` bytes, live and readable
+        // (zeroed at the start) as long as `self`; its writers own disjoint
+        // windows by the caller's books.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr(), self.0.bytes()) }
     }
 
     /// The mapping's first byte as a pointer, for the caller that carves
@@ -174,30 +178,17 @@ impl AnonMap {
     }
 
     /// Return the pages of `at .. at + len` — whole pages of the mapping —
-    /// to the kernel: the next touch of the range reads zeroes. Windows has no
-    /// call that does this to a part of a mapping, so it refuses by name.
+    /// to the system ([`os::AnonPages::release`]): the next touch of the
+    /// range reads zeroes. A range off the pages or past the mapping is
+    /// refused by name.
     pub fn dontneed(&self, at: usize, len: usize) -> Result<(), EngramError> {
-        #[cfg(unix)]
-        {
-            // SAFETY: the mapping is this value's own anonymous `MmapMut`, so
-            // DONTNEED frees the range's pages rather than dropping a file's,
-            // and `at .. at + len` names whole pages inside it (the caller carves
-            // the ranges it owns); nothing aliases the range through another
-            // view — the bytes are reached only through this mapping.
-            unsafe {
-                self.0
-                    .unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, at, len)
-            }
-            .map_err(|source| EngramError::AnonMapAdvise { at, len, source })
-        }
-        #[cfg(windows)]
-        Err(EngramError::AnonMapAdvise {
+        // SAFETY: the range is one the caller carved and gave up: nothing
+        // reads or writes it while the call runs, and no borrow of it lives
+        // across the call (the owner's books hold the slot free).
+        unsafe { self.0.release(at, len) }.map_err(|e| EngramError::AnonMapAdvise {
             at,
             len,
-            source: std::io::Error::new(
-                ErrorKind::Unsupported,
-                "unsupported on this platform: madvise(MADV_DONTNEED) of an anonymous mapping",
-            ),
+            source: e.into(),
         })
     }
 }

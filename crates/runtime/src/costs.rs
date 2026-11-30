@@ -22,7 +22,7 @@
 //! times and writes, the next ones read the same bits.
 
 use std::fmt::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// A price the rule cannot read, by name.
 #[derive(Clone, Debug, PartialEq)]
@@ -247,28 +247,25 @@ impl Source {
     }
 }
 
-/// The host CPU's identity read from `path` (the device reader passes `/proc/cpuinfo`).
-/// A read failure or a file naming no CPU is refused before it becomes a persistent cache key.
-fn cpu_model(path: &Path) -> Result<String, CostError> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| CostError(format!("read {}: {e}", path.display())))?;
-    cpu_model_of(&text).ok_or_else(|| CostError(format!("{} names no CPU model", path.display())))
-}
-
-/// The host portion of a cost key. A failed or zero online-CPU count must not become a
-/// persistent identity; `path` supplies the CPU model through its existing reader, and the
-/// caller supplies the effective choices of the kernels it is about to calibrate.
+/// The host portion of a cost key: the CPU model `cpu` names (the device reader passes
+/// `os::cpu_name`'s), its spaces as underscores, the online CPU count, and the effective choices
+/// of the kernels the caller is about to calibrate. A name with nothing in it and a failed or
+/// zero CPU count are refused before they become a persistent identity.
 pub fn cpu_key(
-    path: &Path,
+    cpu: &str,
     cpus: std::ffi::c_long,
     kernels: HostKernels,
 ) -> Result<String, CostError> {
     if cpus <= 0 {
         return Err(CostError(format!("online CPUs {cpus}: must be positive")));
     }
+    let cpu = cpu.trim();
+    if cpu.is_empty() {
+        return Err(CostError("the host names no CPU model".to_owned()));
+    }
     Ok(format!(
         "cpu={} cpus={cpus} kernels={kernels:?}",
-        cpu_model(path)?
+        cpu.replace(' ', "_")
     ))
 }
 
@@ -279,34 +276,6 @@ pub struct HostKernels {
     pub lane_prefetch: bool,
     pub steal: bool,
     pub defer_quant: bool,
-}
-
-/// The CPU model `cpuinfo` names: its first `model name` (x86), else its cores' distinct
-/// `CPU implementer` and `CPU part` pairs in order (aarch64, which names no model). `None`
-/// when it names neither.
-fn cpu_model_of(cpuinfo: &str) -> Option<String> {
-    let field = |l: &str, name: &str| {
-        l.strip_prefix(name)
-            .and_then(|l| l.split_once(':'))
-            .map(|(_, v)| v.trim().replace(' ', "_"))
-            .filter(|v| !v.is_empty())
-    };
-    if let Some(m) = cpuinfo.lines().find_map(|l| field(l, "model name")) {
-        return Some(m);
-    }
-    let mut parts: Vec<String> = Vec::new();
-    let mut implementer = None;
-    for l in cpuinfo.lines() {
-        if let Some(v) = field(l, "CPU implementer") {
-            implementer = Some(v);
-        } else if let (Some(i), Some(p)) = (&implementer, field(l, "CPU part")) {
-            let pair = format!("{i}:{p}");
-            if !parts.contains(&pair) {
-                parts.push(pair);
-            }
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join(","))
 }
 
 /// The lane calibration namespace: device/host identity, actual pinned staging slots
@@ -904,28 +873,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// CPU identification names both ISA families, and refuses an unreadable or unnamed host
-    /// before any cache key can use it (mutants: `unknown` on a read or parse failure).
+    /// The host key names the CPU model with its spaces as underscores (an x86 brand and an
+    /// aarch64 part list alike), the CPU count and the kernels, and refuses an unnamed host or
+    /// a count that is not positive before any cache key can use it (mutants: `unknown` for an
+    /// empty name; the name as it is).
     #[test]
     fn calibration_cpu_identity_is_named_or_refused() {
-        let path =
-            std::env::temp_dir().join(format!("bloomery-cpuinfo-test-{}", std::process::id()));
-        let x86 = "processor\t: 0\nmodel name\t: AMD Ryzen 9 9950X\n\
-                   processor\t: 1\nmodel name\t: AMD Ryzen 9 9950X\n";
-        let arm = "processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd87\n\
-                   processor\t: 1\nCPU implementer\t: 0x41\nCPU part\t: 0xd87\n\
-                   processor\t: 2\nCPU implementer\t: 0x41\nCPU part\t: 0xd85\n";
         let base = HostKernels {
             q4k_avx512: false,
             lane_prefetch: false,
             steal: true,
             defer_quant: true,
         };
-        for (text, want) in [(x86, "AMD_Ryzen_9_9950X"), (arm, "0x41:0xd87,0x41:0xd85")] {
-            std::fs::write(&path, text).unwrap();
-            assert_eq!(cpu_model(&path).unwrap(), want);
+        for (name, want) in [
+            ("AMD Ryzen 9 9950X", "AMD_Ryzen_9_9950X"),
+            ("0x41:0xd87,0x41:0xd85", "0x41:0xd87,0x41:0xd85"),
+        ] {
             assert_eq!(
-                cpu_key(&path, 1, base).unwrap(),
+                cpu_key(name, 1, base).unwrap(),
                 format!("cpu={want} cpus=1 kernels={base:?}")
             );
             let mut keys = std::collections::HashSet::new();
@@ -936,33 +901,24 @@ mod tests {
                     steal: bits & 4 != 0,
                     defer_quant: bits & 8 != 0,
                 };
-                let key = cpu_key(&path, 1, kernels).unwrap();
+                let key = cpu_key(name, 1, kernels).unwrap();
                 assert!(
                     keys.insert(key),
                     "different host kernels collided: {kernels:?}"
                 );
             }
             for count in [-1, 0] {
-                let e = cpu_key(&path, count, base).unwrap_err();
+                let e = cpu_key(name, count, base).unwrap_err();
                 assert!(
                     e.0.contains("online CPUs") && e.0.contains("positive"),
                     "{e}"
                 );
             }
         }
-        let e = cpu_model(&path.join("cpuinfo")).unwrap_err();
-        assert!(e.0.starts_with("read ") && e.0.contains("cpuinfo"), "{e}");
-        for text in [
-            "",
-            "processor: 0\n",
-            "model name: \n",
-            "CPU implementer: \nCPU part: \n",
-        ] {
-            std::fs::write(&path, text).unwrap();
-            let e = cpu_model(&path).unwrap_err();
+        for name in ["", " \t"] {
+            let e = cpu_key(name, 1, base).unwrap_err();
             assert!(e.0.contains("names no CPU model"), "{e}");
         }
-        std::fs::remove_file(path).unwrap();
     }
 
     /// A tiny probe cannot seed a model rate; every transfer condition gets its own entry,
