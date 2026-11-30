@@ -3613,7 +3613,8 @@ ik-greedy-ds41 PROMPT='0':
 # V4.1 decode CLI, functional run (no timing): generate_ds41 feeds the prompt one real step per id, then greedy
 # -n tokens, and prints them. The recipe loads the step gate's placement on the 3090 (--place gate); generate_ds41 runs
 # the routing bonus's default there, so its tokens are comparable with gate-gpu-ds41-long's free arm only under
-# `BLOOMERY_ROUTE_RESIDENT_BONUS=0 just gen-ds41`; later arguments override the placement (a flag given twice takes its last value) —
+# `BLOOMERY_BOX_ENV=BLOOMERY_ROUTE_RESIDENT_BONUS=0 just gen-ds41` (a bare lever in the environment does not cross box.sh);
+# later arguments override the placement (a flag given twice takes its last value) —
 # `BLOOMERY_CARD=a6000 just gen-ds41 --place a …` loads the serving placement (a) on the A6000. 3090, gate lock.
 [group('v41-load')]
 gen-ds41 *ARGS:
