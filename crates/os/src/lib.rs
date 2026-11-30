@@ -1862,12 +1862,17 @@ pub fn path_id(path: &Path) -> Result<FileId, OsError> {
 /// Write the directory `dir`'s entries out to the drive, after a file was
 /// created, linked or renamed in it.
 ///
-/// Linux and macOS: `fsync` of the directory. Windows: there is no directory
-/// handle to flush, the file system journals its entries, so the call has
-/// nothing to do and says so.
+/// Linux and macOS: `fsync` of the directory, opened with `O_DIRECTORY` so a
+/// path that is no directory is refused instead of synced as a file. Windows:
+/// there is no directory handle to flush, the file system journals its
+/// entries, so the call has nothing to do beyond checking the path is one.
 #[cfg(unix)]
 pub fn sync_dir(dir: &Path) -> Result<(), OsError> {
-    File::open(dir)
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(dir)
         .and_then(|d| d.sync_all())
         .map_err(OsError::Io)
 }
@@ -1875,9 +1880,10 @@ pub fn sync_dir(dir: &Path) -> Result<(), OsError> {
 /// Write the directory `dir`'s entries out to the drive, after a file was
 /// created, linked or renamed in it.
 ///
-/// Linux and macOS: `fsync` of the directory. Windows: there is no directory
-/// handle to flush, the file system journals its entries, so the call has
-/// nothing to do and says so.
+/// Linux and macOS: `fsync` of the directory, opened with `O_DIRECTORY` so a
+/// path that is no directory is refused instead of synced as a file. Windows:
+/// there is no directory handle to flush, the file system journals its
+/// entries, so the call has nothing to do beyond checking the path is one.
 #[cfg(windows)]
 pub fn sync_dir(dir: &Path) -> Result<(), OsError> {
     if dir.is_dir() {
