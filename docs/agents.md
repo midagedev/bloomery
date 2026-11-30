@@ -221,6 +221,6 @@ The `error` event's `next` is a list of argument lists, each runnable as it stan
 ## Use the server
 
 Take `url` from the `ready` event (`--port 0` gives a free port). OpenAI clients use `URL/v1` as the base URL. Claude
-Code runs with `ANTHROPIC_BASE_URL=URL` ([`claude-code.md`](claude-code.md) has the full setup). The cache is `~/.cache/bloomery/hf`; `BLOOMERY_CACHE` moves it, and
+Code runs with `ANTHROPIC_BASE_URL=URL` ([`claude-code.md`](claude-code.md) has the full setup). The cache is `~/.cache/bloomery/hf` (under `%USERPROFILE%` on Windows); `BLOOMERY_CACHE` moves it, and
 `HF_HUB_OFFLINE=1` starts from a cached variant. Every flag and the API: [`serving.md`](serving.md). What each model
 needs: [`models.md`](models.md).

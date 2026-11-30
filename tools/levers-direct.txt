@@ -95,12 +95,12 @@ crates/vision/tests/common/mod.rs	BLOOMERY_VISION_SET	stays: the vision referenc
 crates/gpu-gates/src/tier.rs	BLOOMERY_TIER	stays: the tier a gate runs in, read once here and checked against the file it opens
 crates/gpu-gates/src/card_bytes.rs	BLOOMERY_CARD_HELD	stays: whether the run holds its card, which tools/gpu-gate.sh and the release sitting export
 crates/gpu-gates/src/gpu_census.rs	BLOOMERY_CARD_FELLOW	stays: the gate's pid a server a gate started leaves out of its holder lists, set by serve_client::serve_cmd where the run holds its card
-crates/gpu-gates/src/model_file/fetch.rs	BLOOMERY_CACHE,HOME	stays: a server's --hf cache
-crates/gpu-gates/src/bin/shared/ds41_tp.rs	HOME	stays: the TP head's record of the source files it checked, under the user's cache beside the hub's
-crates/metal/src/model_arg.rs	BLOOMERY_CACHE,HOME	stays: the Metal server's --hf cache, read where gpu-gates' fetch reads it
-crates/runtime/src/costs.rs	BLOOMERY_COSTS,HOME	stays: the cost store's directory, read where every load's expert stream and split walk keep their timings
-crates/model-hf/src/folder/scales.rs	BLOOMERY_SCALES,HOME	stays: the scale store's directory, read where a folder's open places the block scales it reads back
-crates/hf/src/fetch.rs	HF_TOKEN,HOME,HF_HUB_OFFLINE	stays: the hub token for a gated repo, and its file; the hub's own switch to stay offline
+crates/gpu-gates/src/model_file/fetch.rs	BLOOMERY_CACHE	stays: a server's --hf cache
+crates/metal/src/model_arg.rs	BLOOMERY_CACHE	stays: the Metal server's --hf cache, read where gpu-gates' fetch reads it
+crates/runtime/src/costs.rs	BLOOMERY_COSTS	stays: the cost store's directory, read where every load's expert stream and split walk keep their timings
+crates/model-hf/src/folder/scales.rs	BLOOMERY_SCALES	stays: the scale store's directory, read where a folder's open places the block scales it reads back
+crates/hf/src/fetch.rs	HF_TOKEN,HF_HUB_OFFLINE	stays: the hub token for a gated repo, and its file; the hub's own switch to stay offline
+crates/os/src/home.rs	HOME,USERPROFILE	stays: the one reader of the user's home folder, where the hub cache, the hub token, the scale and cost stores and the TP head's record lie; USERPROFILE is read on Windows alone, where a desktop session sets no HOME
 crates/metal/src/stream.rs	BLOOMERY_METAL_BREADCRUMB	stays: the Metal crash breadcrumb
 crates/hf/src/vocab/tiktoken/tests.rs	BLOOMERY_KIMI_K3_HF,BLOOMERY_KIMI_K3_GGUF	stays: the Kimi-K3 folder and the K3 GGUF header the vocabulary gate reads (cfg(test) only)
 crates/hf/src/arch/inkling2/dspark.rs	BLOOMERY_INKLING2_HF	stays: the Inkling 2 Mini folder whose config.json and mtp.safetensors header the draft gate reads (cfg(test) only)

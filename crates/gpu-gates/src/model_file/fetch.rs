@@ -64,11 +64,11 @@ fn client(repo: &str) -> Result<Client, GateError> {
     Ok(pinned(Client::new(cache_root()?)?, repo))
 }
 
-/// The hub cache's root: `$BLOOMERY_CACHE`, else `~/.cache/bloomery/hf`.
+/// The hub cache's root: `$BLOOMERY_CACHE`, else `.cache/bloomery/hf` under the home folder.
 pub fn cache_root() -> Result<PathBuf, GateError> {
     Ok(hf::cache_root(
         std::env::var_os("BLOOMERY_CACHE"),
-        std::env::var_os("HOME"),
+        os::home_dir(),
     )?)
 }
 

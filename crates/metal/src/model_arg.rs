@@ -68,7 +68,7 @@ impl std::error::Error for ResolveError {}
 /// # Errors
 /// A value the hub's reader refuses, or no home to put the default under.
 pub fn cache_root() -> Result<PathBuf, HfError> {
-    hf::cache_root(std::env::var_os("BLOOMERY_CACHE"), std::env::var_os("HOME"))
+    hf::cache_root(std::env::var_os("BLOOMERY_CACHE"), os::home_dir())
 }
 
 /// The model `source` names: a path as given, a repo fetched into the cache (`$BLOOMERY_CACHE`,

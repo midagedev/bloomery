@@ -21,6 +21,7 @@
 //! cost store, and every later load of the key reads it instead of timing again: the first load
 //! times and writes, the next ones read the same bits.
 
+use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 
@@ -347,10 +348,27 @@ pub fn check_range(
     Ok(())
 }
 
+/// The store's directory for the override `costs` and the home folder `home`: the override when
+/// it is not empty, else `.cache/bloomery/costs` below the home folder.
+fn dir_in(costs: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    costs
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|h| !h.is_empty()).map(|h| {
+                PathBuf::from(h)
+                    .join(".cache")
+                    .join("bloomery")
+                    .join("costs")
+            })
+        })
+}
+
 /// The cost store: one file a key under its directory, `$BLOOMERY_COSTS` when set, else
-/// `~/.cache/bloomery/costs`. A file holds its key and each value as its `f64` bits, so a
-/// load that reads it prices with the bits the measuring load priced with. A key's first
-/// measurement stands until its file is deleted; the next load of the key then times again.
+/// `.cache/bloomery/costs` under the home folder (`os::home_dir`). A file holds its key and each
+/// value as its `f64` bits, so a load that reads it prices with the bits the measuring load priced
+/// with. A key's first measurement stands until its file is deleted; the next load of the key then
+/// times again.
 pub struct Store {
     dir: Option<PathBuf>,
 }
@@ -359,15 +377,9 @@ impl Store {
     /// The store every load reads and writes.
     #[must_use]
     pub fn shared() -> Store {
-        let dir = std::env::var_os("BLOOMERY_COSTS")
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|h| !h.is_empty())
-                    .map(|h| PathBuf::from(h).join(".cache/bloomery/costs"))
-            });
-        Store { dir }
+        Store {
+            dir: dir_in(std::env::var_os("BLOOMERY_COSTS"), os::home_dir()),
+        }
     }
 
     /// A store under `dir`.
@@ -382,7 +394,7 @@ impl Store {
     /// held from the read to the write, so two loads that miss the same key at once take one
     /// measurement: the second reads the
     /// first's. `measure`'s error is returned whole. Refused by name: no directory (neither
-    /// `BLOOMERY_COSTS` nor `HOME`), and a store that cannot be locked, read or written, since a
+    /// `BLOOMERY_COSTS` nor a home folder), and a store that cannot be locked, read or written, since a
     /// value the store does not keep would let the next load price with other bits.
     pub fn get_or<E: From<CostError>>(
         &self,
@@ -416,9 +428,10 @@ impl Store {
         measure: impl FnOnce() -> Result<Vec<f64>, E>,
     ) -> Result<(Vec<f64>, Source), E> {
         let dir = self.dir.as_ref().ok_or_else(|| {
-            E::from(CostError(
-                "cost store: no directory (BLOOMERY_COSTS or HOME)".into(),
-            ))
+            E::from(CostError(format!(
+                "cost store: no directory (BLOOMERY_COSTS or {})",
+                os::HOME_VAR
+            )))
         })?;
         let bad = |what: &str, e: std::io::Error| {
             E::from(CostError(format!(
@@ -777,6 +790,45 @@ mod tests {
             };
             assert!(fit_union(8, 16, bad).is_err(), "sample {i} NaN");
         }
+    }
+
+    /// The store is the override when set and not empty, else `.cache/bloomery/costs` below the
+    /// home folder, spelled with the platform's separator and, on Unix, byte for byte as before;
+    /// with neither it has no directory and refuses by the name of the variable this OS reads.
+    #[test]
+    fn the_store_is_the_override_else_below_the_home() {
+        let (home, want, refusal) = if cfg!(windows) {
+            (
+                "C:\\Users\\u",
+                "C:\\Users\\u\\.cache\\bloomery\\costs",
+                "cost store: no directory (BLOOMERY_COSTS or USERPROFILE)",
+            )
+        } else {
+            (
+                "/h",
+                "/h/.cache/bloomery/costs",
+                "cost store: no directory (BLOOMERY_COSTS or HOME)",
+            )
+        };
+        let of = |costs: Option<&str>, home: Option<&str>| {
+            dir_in(costs.map(OsString::from), home.map(OsString::from))
+        };
+        assert_eq!(
+            of(None, Some(home)).as_deref().and_then(|d| d.to_str()),
+            Some(want)
+        );
+        assert_eq!(
+            of(Some(""), Some(home)).as_deref().and_then(|d| d.to_str()),
+            Some(want)
+        );
+        assert_eq!(of(Some("/c"), Some(home)), Some(PathBuf::from("/c")));
+        assert_eq!(of(None, Some("")), None);
+        let e = Store {
+            dir: of(None, None),
+        }
+        .get_or::<CostError>("k", &["a"], || panic!("no directory, no measurement"))
+        .unwrap_err();
+        assert_eq!(e.0, refusal);
     }
 
     /// A first load measures and writes, the next reads the same bits without measuring, and a

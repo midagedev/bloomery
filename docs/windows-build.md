@@ -124,6 +124,10 @@ cargo oxide build --arch "$arch" -- -p bloomery-gpu-gates --release --bin bloome
   --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint
 ```
 
+The server keeps its caches under `%USERPROFILE%` (`HOME` first where it is set; a desktop session sets only
+`USERPROFILE`): the model cache in `.cache\bloomery\hf` (`BLOOMERY_CACHE` moves it), the scale and cost stores in
+`.cache\bloomery\scales` and `.cache\bloomery\costs`, and it reads the hub token from `.cache\huggingface\token`.
+
 What was run on one RTX 5090 (driver 621.24, Windows 11):
 
 - `--recommend --json` and `--dry-run --model qwen3.8-flash-next` end with rc 0 once the header cache is sparse (see

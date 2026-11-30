@@ -128,7 +128,10 @@ pub enum HfError {
     },
     #[error("{repo} holds no file {name:?}")]
     NoFile { repo: String, name: String },
-    #[error("no cache directory: set BLOOMERY_CACHE, or HOME for ~/.cache/bloomery/hf")]
+    #[error(
+        "no cache directory: set BLOOMERY_CACHE, or {} for ~/.cache/bloomery/hf",
+        os::HOME_VAR
+    )]
     NoCache,
     #[error(
         "HF_HUB_OFFLINE={0:?}: it is 1, true, yes or on to stay offline, 0, false, no, off or empty not to"
@@ -718,11 +721,14 @@ pub fn mmproj_sibling<'a>(entries: &'a [Entry], model: &str) -> Option<&'a Entry
 }
 
 /// The cache's root: `$BLOOMERY_CACHE` (`cache`) when set and non-empty,
-/// else `$HOME/.cache/bloomery/hf`; neither is [`HfError::NoCache`].
+/// else `.cache/bloomery/hf` under the user's home folder (`home`, as
+/// `os::home_dir` gives it); neither is [`HfError::NoCache`].
 pub fn cache_root(cache: Option<OsString>, home: Option<OsString>) -> Result<PathBuf, HfError> {
     match (cache, home) {
         (Some(c), _) if !c.is_empty() => Ok(PathBuf::from(c)),
-        (_, Some(h)) if !h.is_empty() => Ok(PathBuf::from(h).join(".cache/bloomery/hf")),
+        (_, Some(h)) if !h.is_empty() => {
+            Ok(PathBuf::from(h).join(".cache").join("bloomery").join("hf"))
+        }
         _ => Err(HfError::NoCache),
     }
 }
@@ -1210,6 +1216,30 @@ mod tests {
             assert_eq!(quant_bits(path), bits, "{path}");
         }
         assert_eq!(quant_bits("m-Q99999999999999999999999.gguf"), u64::MAX);
+    }
+
+    /// The cache below a home folder is spelled with the platform's separator and, on Unix, byte
+    /// for byte as before; with no override and no home, the refusal names the variable this OS
+    /// reads.
+    #[test]
+    fn the_cache_lies_below_the_home_and_its_absence_is_named() {
+        let (home, want, refusal) = if cfg!(windows) {
+            (
+                "C:\\Users\\u",
+                "C:\\Users\\u\\.cache\\bloomery\\hf",
+                "no cache directory: set BLOOMERY_CACHE, or USERPROFILE for ~/.cache/bloomery/hf",
+            )
+        } else {
+            (
+                "/h",
+                "/h/.cache/bloomery/hf",
+                "no cache directory: set BLOOMERY_CACHE, or HOME for ~/.cache/bloomery/hf",
+            )
+        };
+        let root = cache_root(None, Some(home.into())).expect("root");
+        assert_eq!(root.to_str(), Some(want));
+        let err = cache_root(None, Some("".into())).expect_err("no home");
+        assert_eq!(err.to_string(), refusal);
     }
 
     #[test]
