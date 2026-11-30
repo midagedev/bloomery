@@ -17,6 +17,7 @@
 
 use os::FileExt;
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -32,16 +33,24 @@ use crate::part;
 /// The file's first page: the key, once the scales after it are written.
 const HEAD: usize = 4096;
 
-/// The store's directory: `$BLOOMERY_SCALES` when set, else `~/.cache/bloomery/scales`; `None`
-/// with neither that nor `HOME`.
+/// The store's directory: `$BLOOMERY_SCALES` when set, else `.cache/bloomery/scales` under the
+/// home folder (`os::home_dir`); `None` with neither.
 pub(crate) fn store() -> Option<PathBuf> {
-    std::env::var_os("BLOOMERY_SCALES")
+    store_in(std::env::var_os("BLOOMERY_SCALES"), os::home_dir())
+}
+
+/// [`store`] for the override `scales` and the home folder `home`.
+fn store_in(scales: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    scales
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(|h| PathBuf::from(h).join(".cache/bloomery/scales"))
+            home.filter(|h| !h.is_empty()).map(|h| {
+                PathBuf::from(h)
+                    .join(".cache")
+                    .join("bloomery")
+                    .join("scales")
+            })
         })
 }
 
@@ -95,7 +104,8 @@ impl Wanted {
         let path = self.path.clone().ok_or_else(|| {
             format!(
                 "{weight}: its block scale is stored compressed and a load reads it back into the \
-                 scale store, which has no directory (BLOOMERY_SCALES or HOME)"
+                 scale store, which has no directory (BLOOMERY_SCALES or {})",
+                os::HOME_VAR
             )
         })?;
         let (scale, compressed) =
@@ -129,7 +139,10 @@ impl Wanted {
         let mut pending = key.clone();
         pending[0] = b'!';
         let base = self.path.ok_or_else(|| {
-            "the scale store has no directory (BLOOMERY_SCALES or HOME)".to_string()
+            format!(
+                "the scale store has no directory (BLOOMERY_SCALES or {})",
+                os::HOME_VAR
+            )
         })?;
         let path = base.with_extension(format!("{:016x}.scales", digest(&key)));
         let len = HEAD as u64 + self.bytes;
@@ -293,5 +306,36 @@ impl Decoded {
         file.write_all_at(&self.key, 0)
             .and_then(|()| file.sync_data())
             .map_err(|e| io("write the key", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The store is the override when set and not empty, else `.cache/bloomery/scales` below the
+    /// home folder, spelled with the platform's separator and, on Unix, byte for byte as before;
+    /// with neither it is absent.
+    #[test]
+    fn the_store_is_the_override_else_below_the_home() {
+        let (home, want) = if cfg!(windows) {
+            ("C:\\Users\\u", "C:\\Users\\u\\.cache\\bloomery\\scales")
+        } else {
+            ("/h", "/h/.cache/bloomery/scales")
+        };
+        let of = |scales: Option<&str>, home: Option<&str>| {
+            store_in(scales.map(OsString::from), home.map(OsString::from))
+        };
+        assert_eq!(
+            of(None, Some(home)).as_deref().and_then(Path::to_str),
+            Some(want)
+        );
+        assert_eq!(
+            of(Some(""), Some(home)).as_deref().and_then(Path::to_str),
+            Some(want)
+        );
+        assert_eq!(of(Some("/s"), Some(home)), Some(PathBuf::from("/s")));
+        assert_eq!(of(None, Some("")), None);
+        assert_eq!(of(None, None), None);
     }
 }

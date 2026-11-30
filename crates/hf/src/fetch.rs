@@ -205,6 +205,11 @@ pub fn token_of(env: Option<String>, file: Option<String>) -> Option<String> {
         .find(|t| !t.is_empty())
 }
 
+/// The hub token file under the home folder `home`, where `hf auth login` writes it.
+fn token_file(home: &Path) -> PathBuf {
+    home.join(".cache").join("huggingface").join("token")
+}
+
 /// The HTTP status a `--fail` curl names on its stderr (`The requested URL
 /// returned error: 404`), if it names one.
 pub fn http_status(stderr: &str) -> Option<u16> {
@@ -278,12 +283,12 @@ fn curl_why(code: Option<i32>, stderr: &str) -> String {
 
 impl Client {
     /// The hub at `https://huggingface.co`, the cache root `root`, the token
-    /// from `$HF_TOKEN` or `$HOME/.cache/huggingface/token`, `curl` from
-    /// `PATH`, and offline when `$HF_HUB_OFFLINE` says so ([`hub_offline`],
-    /// which refuses a value it does not read).
+    /// from `$HF_TOKEN` or the file `.cache/huggingface/token` under the home
+    /// folder (`os::home_dir`), `curl` from `PATH`, and offline when
+    /// `$HF_HUB_OFFLINE` says so ([`hub_offline`], which refuses a value it
+    /// does not read).
     pub fn new(root: PathBuf) -> Result<Client, HfError> {
-        let file = std::env::var_os("HOME")
-            .and_then(|h| fs::read_to_string(Path::new(&h).join(".cache/huggingface/token")).ok());
+        let file = os::home_dir().and_then(|h| fs::read_to_string(token_file(Path::new(&h))).ok());
         let offline = match std::env::var_os("HF_HUB_OFFLINE") {
             None => false,
             Some(v) => {
@@ -3023,6 +3028,18 @@ pub(crate) mod tests {
             assert!(!network_failure(Some(c)), "{c}");
         }
         assert!(!network_failure(None));
+    }
+
+    /// The token file lies at `.cache/huggingface/token` below the home folder, spelled with the
+    /// platform's separator and, on Unix, byte for byte as the hub's tools write it.
+    #[test]
+    fn the_token_file_lies_below_the_home() {
+        let (home, want) = if cfg!(windows) {
+            ("C:\\Users\\u", "C:\\Users\\u\\.cache\\huggingface\\token")
+        } else {
+            ("/h", "/h/.cache/huggingface/token")
+        };
+        assert_eq!(token_file(Path::new(home)).to_str(), Some(want));
     }
 
     #[test]

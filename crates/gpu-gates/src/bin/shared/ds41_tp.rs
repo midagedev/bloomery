@@ -142,16 +142,26 @@ fn source_files(dir: &Path) -> Result<Vec<SourceFile>, GateError> {
         .into_iter()
         .map(|(name, (digest, size))| SourceFile { name, digest, size })
         .collect();
-    let home = std::env::var_os("HOME")
-        .ok_or("HOME is not set: the head records its checked files under it")?;
+    let home = os::home_dir().ok_or_else(|| {
+        format!(
+            "{} is not set: the head records its checked files under it",
+            os::HOME_VAR
+        )
+    })?;
     let abs = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    dist::verify(dir, &files, &verified_record(Path::new(&home), &abs))?;
+    Ok(files)
+}
+
+/// The record of the checked files of the folder `abs` (its canonical path), a file under
+/// `.cache/bloomery/verified` below the home folder `home`.
+fn verified_record(home: &Path, abs: &Path) -> PathBuf {
     let mut h = Sha256::new();
     h.update(abs.as_os_str().as_encoded_bytes());
-    let record = PathBuf::from(home)
-        .join(".cache/bloomery/verified")
-        .join(format!("{}.tsv", &hex(&h.finish())[..16]));
-    dist::verify(dir, &files, &record)?;
-    Ok(files)
+    home.join(".cache")
+        .join("bloomery")
+        .join("verified")
+        .join(format!("{}.tsv", &hex(&h.finish())[..16]))
 }
 
 /// `reads` of the folder `root` as ranges of `files` (`dist::read_ranges`), the folder's
@@ -357,4 +367,30 @@ pub fn run(args: &[String], levers: &Levers) -> Result<(), GateError> {
             .print();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The record is `.cache/bloomery/verified/<16 hex of the folder's SHA-256>.tsv` below the
+    /// home folder, spelled with the platform's separator and, on Unix, byte for byte as before.
+    #[test]
+    fn the_record_lies_below_the_home() {
+        let (home, folder, want) = if cfg!(windows) {
+            (
+                "C:\\Users\\u",
+                "C:\\d",
+                "C:\\Users\\u\\.cache\\bloomery\\verified\\80ba6d97a2893988.tsv",
+            )
+        } else {
+            (
+                "/h",
+                "/d",
+                "/h/.cache/bloomery/verified/4823e769dbaf8fb9.tsv",
+            )
+        };
+        let record = verified_record(Path::new(home), Path::new(folder));
+        assert_eq!(record.to_str(), Some(want));
+    }
 }
