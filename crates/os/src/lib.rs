@@ -449,6 +449,109 @@ pub fn open_direct(path: &Path) -> Result<File, OsError> {
         .map_err(OsError::Io)
 }
 
+/// The existing file `path` opened for writes that bypass the page cache.
+///
+/// Linux: the `O_DIRECT` flag. macOS: the file is opened and its cache turned
+/// off with `F_NOCACHE`. Windows: `FILE_FLAG_NO_BUFFERING`. The caller owes
+/// the alignment [`open_direct`] names, for every write.
+#[cfg(target_os = "linux")]
+pub fn open_direct_write(path: &Path) -> Result<File, OsError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(path)
+        .map_err(OsError::Io)
+}
+
+/// The existing file `path` opened for writes that bypass the page cache.
+///
+/// Linux: the `O_DIRECT` flag. macOS: the file is opened and its cache turned
+/// off with `F_NOCACHE`. Windows: `FILE_FLAG_NO_BUFFERING`. The caller owes
+/// the alignment [`open_direct`] names, for every write.
+#[cfg(target_os = "macos")]
+pub fn open_direct_write(path: &Path) -> Result<File, OsError> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(OsError::Io)?;
+    // SAFETY: the descriptor is this file's own and lives across the call.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+    if rc != 0 {
+        return Err(OsError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(file)
+}
+
+/// The existing file `path` opened for writes that bypass the page cache.
+///
+/// Linux: the `O_DIRECT` flag. macOS: the file is opened and its cache turned
+/// off with `F_NOCACHE`. Windows: `FILE_FLAG_NO_BUFFERING`. The caller owes
+/// the alignment [`open_direct`] names, for every write.
+#[cfg(windows)]
+pub fn open_direct_write(path: &Path) -> Result<File, OsError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING)
+        .open(path)
+        .map_err(OsError::Io)
+}
+
+/// `path` opened for reads and writes as a file of its owner's alone, a
+/// symbolic link at `path` refused rather than followed; `create` makes a new
+/// file and is refused when one exists.
+///
+/// Linux and macOS: mode 0600 and `O_NOFOLLOW`. Windows: the new file takes
+/// the access list its folder passes down, and the open does not follow a
+/// link (`FILE_FLAG_OPEN_REPARSE_POINT`), so a link it meets is refused by
+/// name.
+#[cfg(unix)]
+pub fn open_private(path: &Path, create: bool) -> Result<File, OsError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(OsError::Io)
+}
+
+/// `path` opened for reads and writes as a file of its owner's alone, a
+/// symbolic link at `path` refused rather than followed; `create` makes a new
+/// file and is refused when one exists.
+///
+/// Linux and macOS: mode 0600 and `O_NOFOLLOW`. Windows: the new file takes
+/// the access list its folder passes down, and the open does not follow a
+/// link (`FILE_FLAG_OPEN_REPARSE_POINT`), so a link it meets is refused by
+/// name.
+#[cfg(windows)]
+pub fn open_private(path: &Path, create: bool) -> Result<File, OsError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(create)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(OsError::Io)?;
+    if file
+        .metadata()
+        .map_err(OsError::Io)?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(OsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is a symbolic link", path.display()),
+        )));
+    }
+    Ok(file)
+}
+
 /// Rename `from` to `to`, refused when `to` exists.
 ///
 /// Linux: `renameat2` with `RENAME_NOREPLACE`. macOS: `renamex_np` with
@@ -1129,6 +1232,76 @@ fn rss_bytes(maxrss: libc::c_long) -> u64 {
 #[cfg(target_os = "macos")]
 fn rss_bytes(maxrss: libc::c_long) -> u64 {
     u64::try_from(maxrss).expect("getrusage peak RSS must be nonnegative")
+}
+
+/// This process's resident pages that are off the host's available memory,
+/// in bytes: what a card's context and its pinned staging take from the room
+/// [`host_memory`] reads.
+///
+/// Linux: `/proc/self/status`'s `RssAnon` and `RssShmem` (its file pages stay
+/// available as page cache). Windows: `GetProcessMemoryInfo`'s
+/// `WorkingSetSize` (a working set's pages, its image pages among them, are
+/// on no available list). macOS: refused by name.
+#[cfg(target_os = "linux")]
+pub fn held_pages_bytes() -> Result<u64, OsError> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let field = |key: &str| -> Result<u64, OsError> {
+        let kib = status
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
+            .and_then(|v| v.trim().strip_suffix(" kB")?.parse::<u64>().ok())
+            .ok_or_else(|| {
+                OsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("/proc/self/status has no {key} line in kB"),
+                ))
+            })?;
+        Ok(kib << 10)
+    };
+    Ok(field("RssAnon")? + field("RssShmem")?)
+}
+
+/// This process's resident pages that are off the host's available memory,
+/// in bytes: what a card's context and its pinned staging take from the room
+/// [`host_memory`] reads.
+///
+/// Linux: `/proc/self/status`'s `RssAnon` and `RssShmem` (its file pages stay
+/// available as page cache). Windows: `GetProcessMemoryInfo`'s
+/// `WorkingSetSize` (a working set's pages, its image pages among them, are
+/// on no available list). macOS: refused by name.
+#[cfg(windows)]
+pub fn held_pages_bytes() -> Result<u64, OsError> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: `PROCESS_MEMORY_COUNTERS` is a C struct of integers; all-zero
+    // bytes are a value of it.
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>())
+        .expect("a PROCESS_MEMORY_COUNTERS is smaller than a u32 holds");
+    counters.cb = size;
+    // SAFETY: the pseudo handle of this process is always valid, and
+    // `counters` is a live `PROCESS_MEMORY_COUNTERS` of `size` bytes.
+    if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, size) } == 0 {
+        return Err(OsError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(counters.WorkingSetSize as u64)
+}
+
+/// This process's resident pages that are off the host's available memory,
+/// in bytes: what a card's context and its pinned staging take from the room
+/// [`host_memory`] reads.
+///
+/// Linux: `/proc/self/status`'s `RssAnon` and `RssShmem` (its file pages stay
+/// available as page cache). Windows: `GetProcessMemoryInfo`'s
+/// `WorkingSetSize` (a working set's pages, its image pages among them, are
+/// on no available list). macOS: refused by name.
+#[cfg(target_os = "macos")]
+pub fn held_pages_bytes() -> Result<u64, OsError> {
+    Err(OsError::Unsupported {
+        call: "/proc/self/status",
+    })
 }
 
 /// The `u32` the named sysctl holds.
@@ -1992,6 +2165,98 @@ pub fn path_id(path: &Path) -> Result<FileId, OsError> {
     file_id(&file)
 }
 
+impl FileId {
+    /// The volume the file lives on: the device number on Linux and macOS,
+    /// the volume serial number on Windows.
+    pub fn volume(&self) -> u64 {
+        self.volume
+    }
+
+    /// The file's number on its volume: the inode on Linux and macOS, the
+    /// file index on Windows.
+    pub fn index(&self) -> u64 {
+        self.index
+    }
+}
+
+/// When a file last changed, and which file it is: what a record of checked
+/// files compares to take a file as unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    /// Its length in bytes.
+    pub len: u64,
+    /// When its bytes last changed: seconds since the Unix epoch and the
+    /// nanoseconds past them.
+    pub modified: (i64, i64),
+    /// When its bytes or its record (name, links, permissions) last changed,
+    /// in the same units.
+    pub changed: (i64, i64),
+    pub id: FileId,
+}
+
+/// The stamp of the file `path` names, a symbolic link followed.
+///
+/// Linux and macOS: `stat`'s size, `mtime`, `ctime`, device and inode.
+/// Windows: the size, `LastWriteTime` and `ChangeTime` of
+/// `GetFileInformationByHandleEx` (`FileBasicInfo`), and [`file_id`].
+#[cfg(unix)]
+pub fn file_stamp(path: &Path) -> Result<FileStamp, OsError> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).map_err(OsError::Io)?;
+    Ok(FileStamp {
+        len: m.len(),
+        modified: (m.mtime(), m.mtime_nsec()),
+        changed: (m.ctime(), m.ctime_nsec()),
+        id: FileId {
+            volume: m.dev(),
+            index: m.ino(),
+        },
+    })
+}
+
+/// The stamp of the file `path` names, a symbolic link followed.
+///
+/// Linux and macOS: `stat`'s size, `mtime`, `ctime`, device and inode.
+/// Windows: the size, `LastWriteTime` and `ChangeTime` of
+/// `GetFileInformationByHandleEx` (`FileBasicInfo`), and [`file_id`].
+#[cfg(windows)]
+pub fn file_stamp(path: &Path) -> Result<FileStamp, OsError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    /// FILETIME ticks (tenths of a microsecond) from 1601-01-01 to the Unix epoch.
+    const EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+    let unix = |ticks: i64| {
+        let t = ticks - EPOCH_TICKS;
+        (t.div_euclid(10_000_000), t.rem_euclid(10_000_000) * 100)
+    };
+    let file = File::open(path).map_err(OsError::Io)?;
+    // SAFETY: `FILE_BASIC_INFO` is a C struct of integers; all-zero bytes are
+    // a value of it.
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let size = u32::try_from(size_of::<FILE_BASIC_INFO>()).expect("the struct's size fits u32");
+    // SAFETY: the handle is the file's own and lives across the call, and
+    // `info` is storage for one `FILE_BASIC_INFO` of `size` bytes.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if ok == 0 {
+        return Err(OsError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(FileStamp {
+        len: file.metadata().map_err(OsError::Io)?.len(),
+        modified: unix(info.LastWriteTime),
+        changed: unix(info.ChangeTime),
+        id: file_id(&file)?,
+    })
+}
+
 /// Write the directory `dir`'s entries out to the drive, after a file was
 /// created, linked or renamed in it.
 ///
@@ -2590,6 +2855,39 @@ pub fn thread_count() -> Result<usize, OsError> {
     }
 }
 
+/// The machine's online logical cpus, whatever this thread's mask holds.
+///
+/// Linux and macOS: `sysconf(_SC_NPROCESSORS_ONLN)`. Windows:
+/// `GetActiveProcessorCount` over every processor group. A count of zero is
+/// refused by name.
+#[cfg(unix)]
+pub fn online_cpus() -> Result<u32, OsError> {
+    // SAFETY: `sysconf` reads no memory of ours and writes none.
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    if n <= 0 {
+        return Err(OsError::Io(std::io::Error::other(format!(
+            "sysconf(_SC_NPROCESSORS_ONLN) = {n}"
+        ))));
+    }
+    u32::try_from(n).map_err(|e| OsError::Io(std::io::Error::other(e)))
+}
+
+/// The machine's online logical cpus, whatever this thread's mask holds.
+///
+/// Linux and macOS: `sysconf(_SC_NPROCESSORS_ONLN)`. Windows:
+/// `GetActiveProcessorCount` over every processor group. A count of zero is
+/// refused by name.
+#[cfg(windows)]
+pub fn online_cpus() -> Result<u32, OsError> {
+    use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
+    // SAFETY: the call takes no pointer.
+    let n = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+    if n == 0 {
+        return Err(OsError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(n)
+}
+
 /// One last-level cache of the machine and the cores that share it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheGroup {
@@ -2639,6 +2937,169 @@ pub fn l3_groups() -> Result<Vec<CacheGroup>, OsError> {
         .collect();
     groups.sort_by_key(|g| g.cores.first().and_then(|c| c.first().copied()));
     Ok(groups)
+}
+
+// ------------------------------------------------------------------ network
+
+/// Have a blocking read on `stream` busy-poll its device queue for `us`
+/// microseconds before it sleeps.
+///
+/// Linux: `SO_BUSY_POLL` (raising it past `net.core.busy_read` needs
+/// `CAP_NET_ADMIN`, and the kernel refuses it otherwise). macOS and Windows:
+/// the sockets have no such option, refused by name.
+#[cfg(target_os = "linux")]
+pub fn socket_busy_poll(stream: &std::net::TcpStream, us: u32) -> Result<(), OsError> {
+    use std::os::fd::AsRawFd;
+    let us = libc::c_int::try_from(us)
+        .map_err(|e| OsError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+    let len = libc::socklen_t::try_from(size_of::<libc::c_int>())
+        .expect("an int's size fits a socklen_t");
+    // SAFETY: the descriptor is `stream`'s, open for the call; the value is a
+    // live `c_int` and `len` its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BUSY_POLL,
+            (&raw const us).cast(),
+            len,
+        )
+    };
+    if rc != 0 {
+        return Err(OsError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Have a blocking read on `stream` busy-poll its device queue for `us`
+/// microseconds before it sleeps.
+///
+/// Linux: `SO_BUSY_POLL` (raising it past `net.core.busy_read` needs
+/// `CAP_NET_ADMIN`, and the kernel refuses it otherwise). macOS and Windows:
+/// the sockets have no such option, refused by name.
+#[cfg(not(target_os = "linux"))]
+pub fn socket_busy_poll(_stream: &std::net::TcpStream, _us: u32) -> Result<(), OsError> {
+    Err(OsError::Unsupported {
+        call: "SO_BUSY_POLL",
+    })
+}
+
+/// The kernel's IPv4 main routing table as text, one route a line.
+///
+/// Linux: `/proc/net/route`. macOS and Windows: the routes are not a file
+/// in that format, refused by name.
+#[cfg(target_os = "linux")]
+pub fn route_table() -> Result<String, OsError> {
+    std::fs::read_to_string("/proc/net/route").map_err(OsError::Io)
+}
+
+/// The kernel's IPv4 main routing table as text, one route a line.
+///
+/// Linux: `/proc/net/route`. macOS and Windows: the routes are not a file
+/// in that format, refused by name.
+#[cfg(not(target_os = "linux"))]
+pub fn route_table() -> Result<String, OsError> {
+    Err(OsError::Unsupported {
+        call: "/proc/net/route",
+    })
+}
+
+// ---------------------------------------------------------------- processes
+
+/// Have the child `cmd` spawns killed when the process that spawns it dies,
+/// even while the child is stopped.
+///
+/// Linux: the child sets `PR_SET_PDEATHSIG` to `SIGKILL` before it runs, then
+/// checks that its parent is still the spawner (one that died first fails
+/// the spawn with `ESRCH`). macOS and Windows: no signal on a parent's death,
+/// refused by name.
+#[cfg(target_os = "linux")]
+pub fn kill_with_parent(cmd: &mut std::process::Command) -> Result<(), OsError> {
+    use std::os::unix::process::CommandExt;
+
+    let parent = std::process::id();
+    let setup = move || {
+        // SAFETY: prctl changes only this child's parent-death signal.
+        let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: getppid reads this child's parent PID.
+        let ppid = unsafe { libc::getppid() };
+        if u32::try_from(ppid) != Ok(parent) {
+            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        Ok(())
+    };
+    // SAFETY: setup uses only async-signal-safe calls and no allocation.
+    unsafe { cmd.pre_exec(setup) };
+    Ok(())
+}
+
+/// Have the child `cmd` spawns killed when the process that spawns it dies,
+/// even while the child is stopped.
+///
+/// Linux: the child sets `PR_SET_PDEATHSIG` to `SIGKILL` before it runs, then
+/// checks that its parent is still the spawner (one that died first fails
+/// the spawn with `ESRCH`). macOS and Windows: no signal on a parent's death,
+/// refused by name.
+#[cfg(not(target_os = "linux"))]
+pub fn kill_with_parent(_cmd: &mut std::process::Command) -> Result<(), OsError> {
+    Err(OsError::Unsupported {
+        call: "prctl(PR_SET_PDEATHSIG)",
+    })
+}
+
+// -------------------------------------------------------------------- paths
+
+/// A path as the bytes a file records it by, read back by
+/// [`path_from_bytes`].
+///
+/// Linux and macOS: the path's bytes as they are. Windows: its UTF-8; a
+/// path that is not Unicode is refused by name.
+#[cfg(unix)]
+pub fn path_bytes(path: &Path) -> Result<&[u8], OsError> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(path.as_os_str().as_bytes())
+}
+
+/// A path as the bytes a file records it by, read back by
+/// [`path_from_bytes`].
+///
+/// Linux and macOS: the path's bytes as they are. Windows: its UTF-8; a
+/// path that is not Unicode is refused by name.
+#[cfg(windows)]
+pub fn path_bytes(path: &Path) -> Result<&[u8], OsError> {
+    path.to_str().map(str::as_bytes).ok_or_else(|| {
+        OsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the path {} is not Unicode", path.display()),
+        ))
+    })
+}
+
+/// The path a file's recorded bytes name ([`path_bytes`]).
+///
+/// Linux and macOS: the bytes as they are. Windows: UTF-8; other bytes are
+/// refused by name.
+#[cfg(unix)]
+pub fn path_from_bytes(bytes: &[u8]) -> Result<std::path::PathBuf, OsError> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::ffi::OsStr::from_bytes(bytes).into())
+}
+
+/// The path a file's recorded bytes name ([`path_bytes`]).
+///
+/// Linux and macOS: the bytes as they are. Windows: UTF-8; other bytes are
+/// refused by name.
+#[cfg(windows)]
+pub fn path_from_bytes(bytes: &[u8]) -> Result<std::path::PathBuf, OsError> {
+    std::str::from_utf8(bytes).map(Into::into).map_err(|e| {
+        OsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("a recorded path that is not UTF-8: {e}"),
+        ))
+    })
 }
 
 /// Refuses a machine whose cpus span `groups` processor groups when that is
@@ -4218,5 +4679,198 @@ mod tests {
         assert!(library.symbol(c"bloomery_no_such_symbol").is_err());
         // SAFETY: the load of a name no library has fails before it runs anything.
         assert!(unsafe { super::Library::open(c"bloomery-no-such-library.so.9") }.is_err());
+    }
+
+    /// A direct write lands in the file: a whole aligned page written through
+    /// the direct handle reads back through a plain one.
+    #[test]
+    fn a_direct_write_lands_in_the_file() {
+        use super::FileExt;
+        let p = scratch("direct-write");
+        std::fs::write(&p, vec![0u8; 8192]).expect("the file is written");
+        let span = Page::new(4096);
+        // SAFETY: the span is `len` writable, initialised bytes owned by `span`.
+        let buf = unsafe { std::slice::from_raw_parts_mut(span.ptr, span.len) };
+        buf.fill(9);
+        let wrote = super::open_direct_write(&p)
+            .map_err(std::io::Error::from)
+            .and_then(|file| file.write_all_at(buf, 4096));
+        let read = std::fs::read(&p);
+        let _ = std::fs::remove_file(&p);
+        wrote.expect("a page-aligned direct write is taken");
+        let read = read.expect("the file reads back");
+        assert!(read[..4096].iter().all(|&b| b == 0), "the first page stays");
+        assert!(
+            read[4096..].iter().all(|&b| b == 9),
+            "the second page is the write"
+        );
+    }
+
+    /// A private open makes a new file once, opens it again without
+    /// creating, and refuses a symbolic link to it.
+    #[test]
+    fn a_private_open_refuses_a_link() {
+        let (file, link) = (scratch("private"), scratch("private-link"));
+        let _ = std::fs::remove_file(&link);
+        let made = super::open_private(&file, true).map(drop);
+        let again = super::open_private(&file, true).map(drop);
+        let reopened = super::open_private(&file, false).map(drop);
+        let linked = super::symlink(&file, &link);
+        let through = super::open_private(&link, false).map(drop);
+        let _ = super::remove_symlink(&link);
+        let _ = std::fs::remove_file(&file);
+        made.expect("a new private file is made");
+        let e = again.expect_err("a second create of one name is refused");
+        assert!(
+            matches!(&e, OsError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{e}"
+        );
+        reopened.expect("the file opens again");
+        linked.expect("the link is made");
+        through.expect_err("a link is refused, not followed");
+    }
+
+    /// A stamp names the file its path id names, its length, and two times:
+    /// the bytes' (which a set modification time moves) and the record's
+    /// (which that same set moves to now).
+    #[test]
+    fn a_stamp_reads_the_two_times_and_the_file() {
+        let p = scratch("stamp");
+        std::fs::write(&p, b"bloomery").expect("the file is written");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        let set = std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .and_then(|f| f.set_modified(old));
+        let stamp = super::file_stamp(&p);
+        let id = super::path_id(&p);
+        let _ = std::fs::remove_file(&p);
+        set.expect("the modification time is set");
+        let stamp = stamp.expect("the file is stamped");
+        assert_eq!(stamp.id, id.expect("the file has an id"));
+        assert_eq!(stamp.len, 8);
+        assert_eq!(stamp.modified, (1000, 0), "the bytes' time is the one set");
+        assert!(
+            stamp.changed.0 > 1000,
+            "the record's time is the set's own: {:?}",
+            stamp.changed
+        );
+    }
+
+    /// The online cpus are at least the cpus this process may run on.
+    #[test]
+    fn the_online_cpus_hold_the_process() {
+        let online = super::online_cpus().expect("the cpus are counted");
+        let usable = std::thread::available_parallelism().expect("the process's cpus");
+        assert!(
+            usize::try_from(online).expect("a count fits usize") >= usable.get(),
+            "{online} online, {usable} usable"
+        );
+    }
+
+    /// Busy polling is Linux's: a socket there takes it or the kernel refuses
+    /// it, and every other platform refuses it by name.
+    #[test]
+    fn busy_polling_is_linux_s_alone() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let stream = std::net::TcpStream::connect(listener.local_addr().expect("its address"))
+            .expect("a loopback connection");
+        let got = super::socket_busy_poll(&stream, 50);
+        #[cfg(target_os = "linux")]
+        assert!(!matches!(got, Err(OsError::Unsupported { .. })), "{got:?}");
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            matches!(got, Err(OsError::Unsupported { call }) if call == "SO_BUSY_POLL"),
+            "{got:?}"
+        );
+    }
+
+    /// The route table is Linux's `/proc/net/route`, whose first line is its
+    /// header; every other platform refuses it by name.
+    #[test]
+    fn the_route_table_is_linux_s_alone() {
+        let got = super::route_table();
+        #[cfg(target_os = "linux")]
+        assert!(
+            got.as_deref()
+                .expect("the table reads")
+                .starts_with("Iface"),
+            "{got:?}"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            matches!(got, Err(OsError::Unsupported { call }) if call == "/proc/net/route"),
+            "{got:?}"
+        );
+    }
+
+    /// A path read back from its recorded bytes is the path; a path the
+    /// platform cannot record is refused by name.
+    #[test]
+    fn a_path_reads_back_from_its_bytes() {
+        let path = std::path::Path::new("models/Inkling-2-Mini/ü.gguf");
+        let bytes = super::path_bytes(path).expect("a Unicode path is recorded");
+        assert_eq!(
+            super::path_from_bytes(bytes).expect("its bytes read back"),
+            path
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let odd = std::path::Path::new(std::ffi::OsStr::from_bytes(b"a\xffb"));
+            let bytes = super::path_bytes(odd).expect("any path's bytes are recorded");
+            assert_eq!(super::path_from_bytes(bytes).expect("they read back"), odd);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let odd = std::path::PathBuf::from(std::ffi::OsString::from_wide(&[0x61, 0xd800]));
+            super::path_bytes(&odd).expect_err("an unpaired surrogate is refused");
+            super::path_from_bytes(b"a\xffb").expect_err("bytes that are not UTF-8 are refused");
+        }
+    }
+
+    /// Linux arms a child to die with its spawner and the child runs; every
+    /// other platform refuses by name.
+    #[test]
+    fn a_child_dies_with_its_parent_on_linux_alone() {
+        let mut cmd = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" });
+        if cfg!(windows) {
+            cmd.args(["/C", "exit 0"]);
+        }
+        let got = super::kill_with_parent(&mut cmd);
+        #[cfg(target_os = "linux")]
+        {
+            got.expect("the child is armed");
+            let status = cmd.status().expect("the armed child runs");
+            assert!(status.success(), "{status}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            matches!(got, Err(OsError::Unsupported { call }) if call == "prctl(PR_SET_PDEATHSIG)"),
+            "{got:?}"
+        );
+    }
+
+    /// A block the process writes adds its pages to the held count where the
+    /// platform counts them, and macOS refuses the read by name.
+    #[test]
+    fn a_written_block_adds_its_held_pages() {
+        const BLOCK: usize = 64 << 20;
+        if cfg!(target_os = "macos") {
+            assert!(matches!(
+                super::held_pages_bytes(),
+                Err(OsError::Unsupported { .. })
+            ));
+            return;
+        }
+        let before = super::held_pages_bytes().expect("the held pages");
+        let block = std::hint::black_box(vec![1u8; BLOCK]);
+        let after = super::held_pages_bytes().expect("the held pages");
+        assert!(
+            after >= before + (BLOCK as u64) / 4 * 3,
+            "{before} B before a {BLOCK} B block, {after} B after"
+        );
+        drop(block);
     }
 }
