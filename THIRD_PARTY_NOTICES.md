@@ -98,7 +98,8 @@ Apache-2.0 headers from cuda-oxide. The GPU crates depend on cuda-oxide (Apache-
 `Cargo.toml` takes cuda-oxide from [NVIDIA/cuda-rust](https://github.com/NVIDIA/cuda-rust) (cuda-oxide lives under
 `cuda-oxide/` there) at revision `ab2b6738a729d97db1cde2efa569f8c4cc7f9256`, as published: bloomery carries no fork (the
 fork's last pinned revision is the tag `pin/87bc9518` of [midagedev/cuda-oxide](https://github.com/midagedev/cuda-oxide)).
-`tools/oxide-backend.sh` builds the backend from that checkout without a patch. The one patch of the backend source that
+`tools/oxide-backend.sh` builds the backend from that checkout: without a patch on Linux, and on Windows with
+`tools/oxide-backend/opt-api-file.patch` (`opt` reads its public-symbol list from a file). The one patch of the backend source that
 earlier pins needed,
 [NVIDIA/cuda-rust#1648](https://github.com/NVIDIA/cuda-rust/pull/1648) by juliankang4 (dialect-cute's verifier indexes
 its provenance facts by carrier and skips a story whose family has no operation in the scope), is in this revision. What earlier
