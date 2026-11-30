@@ -329,7 +329,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    const CHILD: &str = "BLOOMERY_OS_CLONE_TEST_CHILD";
+    const CHILD: &str = "OS_CLONE_TEST_CHILD";
 
     /// The sockets a child of this test binary holds at its start, counted by
     /// the child.
