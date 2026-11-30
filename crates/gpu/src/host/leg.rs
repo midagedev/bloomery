@@ -411,15 +411,31 @@ impl<'a, H: HostExperts> BatchLeg<'a, H> {
         }
     }
 
-    /// Whether `layer` is a tiered layer: one an expert tier holds experts
-    /// of for the batch ([`HostTier::batch_slots`]: a tier on a node with no
-    /// batch leg holds none, the host serves its experts), whose serve leaves
-    /// the upload to [`BatchLeg::join_tiered`].
-    fn tiered(&self, layer: usize) -> Result<bool, GpuError> {
+    /// The experts layer `layer`'s expert tiers hold for this batch, as the
+    /// batch's view of the slot map reads them ([`HostTier::batch_slots`]):
+    /// the map's own count on a tier card of this process, 0 on a tier on a
+    /// node with no batch leg, whose experts the batch's host serves; 0 on a
+    /// load with no tier. The one reading a layer program takes of whether
+    /// its layer is tiered — its route's download
+    /// ([`HostTier::enqueue_download_tiered`] or [`HostTier::enqueue_download`]),
+    /// its card sum and its join — which the leg's serve and
+    /// [`BatchLeg::join_tiered`] share. A body whose card side is the common
+    /// [`CardExperts`](crate::card_experts::CardExperts) reads the same view
+    /// once a group ([`CardExperts::read_batch_tiers`](crate::card_experts::CardExperts::read_batch_tiers)),
+    /// which its card kernels read too. A layer the map has no row for is
+    /// refused by name.
+    pub fn tier_k(&self, layer: usize) -> Result<usize, GpuError> {
         if self.hybrid.tiers().is_empty() {
-            return Ok(false);
+            return Ok(0);
         }
-        Ok(self.hybrid.batch_slots()?.on_tier(layer)? > 0)
+        self.hybrid.batch_slots()?.on_tier(layer)
+    }
+
+    /// Whether `layer` is a tiered layer: one an expert tier holds experts
+    /// of for the batch ([`BatchLeg::tier_k`]), whose serve leaves the upload
+    /// to [`BatchLeg::join_tiered`].
+    fn tiered(&self, layer: usize) -> Result<bool, GpuError> {
+        Ok(self.tier_k(layer)? > 0)
     }
 
     /// The join of `at`'s tiered layer after its serve: the expert tier's
