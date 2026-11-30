@@ -77,6 +77,12 @@
 //! else `a`; one card `a` on the one card), its `place unset` record among
 //! the seat's first records after a set residency lever's.
 //!
+//! The one expert tier card of `bp` may be a node's: `BLOOMERY_TIER_NODES` names the node's
+//! address and the plan takes the tier card from that node's census, so a machine of one card
+//! plans the two-machine placement under `--place bp`. The seat holds the stage card and the
+//! tier cards of this process before it reads the host's room (`generate::Place::tier_specs_here`);
+//! a node's card is its node's to open, and `/props` leaves its placement out by name.
+//!
 //! The positions a slot serves are the stores the load sized
 //! (`--ctx-size` names one request's context: while `--parallel` names no
 //! count one slot serves the whole of it, and under `--parallel N` it is
@@ -2154,11 +2160,12 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     }
     // What a default context leaves the unset residency, decided once for every plan below.
     let floor = default_floor(a.place, feed, experts, set);
-    // Plan (b′)'s tier cards held too, and the room read again: every plan
-    // below and the engine thread's take it.
-    let tiers = &a.place.cards.card_specs()?[1..];
+    // Plan (b′)'s tier cards of this process held too, and the room read again:
+    // every plan below and the engine thread's take it. A tier on a node of
+    // its own is that node's to open, its host bytes the node's.
+    let tiers = a.place.cards.tier_specs_here()?;
     if !tiers.is_empty() {
-        for t in tiers {
+        for t in &tiers {
             Gpu::hold_card(t.name, t.device)?;
         }
         inputs.room = host_available_read()?;
