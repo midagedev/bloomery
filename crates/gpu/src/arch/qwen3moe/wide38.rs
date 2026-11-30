@@ -2360,13 +2360,13 @@ impl WideParts<'_> {
         &mut self,
         u: &mut UnitRows38,
         l: usize,
+        tiered: bool,
         ring: Option<&RingLayer>,
         land: &[LandBatch],
     ) -> Result<(), GpuError> {
         if !self.card.has(l) {
             return Ok(());
         }
-        let tiered = self.tier_k(l) > 0;
         let c = &self.c;
         let x = &mut *self.x;
         let Some(r) = x.card.as_mut() else {
@@ -2397,19 +2397,15 @@ impl WideParts<'_> {
         )
     }
 
-    /// The tier's experts of layer `l`: 0 off the tier and on a load
-    /// without one.
-    fn tier_k(&self, l: usize) -> usize {
-        self.tier.map_or(0, |t| t.k(l))
-    }
-
     /// Tier layer `l`'s download after its front: the unit's tier places
     /// from its ids and the map's tier view into the card route's, then the
     /// arena's activations, routing and those places into the batch port's
     /// set ([`crate::host::HostTier::enqueue_download_tiered_pitched`]),
-    /// which the tier's service reads. The card route's tier places, run
-    /// buffers and join rows are indexed from the walk's first row, so a unit
-    /// that starts past it is refused by name.
+    /// which the tier's service reads. A layer is a tier layer for the batch
+    /// by [`BatchLeg::tier_k`] (a tier on a node runs no block, so the host
+    /// serves its experts). The card route's tier places, run buffers and
+    /// join rows are indexed from the walk's first row, so a unit that starts
+    /// past it is refused by name.
     fn download_tiered(
         &mut self,
         u: &UnitRows38,
@@ -2462,15 +2458,15 @@ impl WideParts<'_> {
     }
 
     /// Tier layer `l`'s join after the host's wait for the tier
-    /// ([`CardRoute38::enqueue_tier_acc`] over the tier's rows `trows`):
-    /// the card sum into unit `u`'s acc, which the back's combine reads.
+    /// ([`CardRoute38::enqueue_tier_acc`] over the tier's rows `trows`, the
+    /// `n_tier` experts the batch routes to the tier): the card sum into
+    /// unit `u`'s acc, which the back's combine reads.
     fn tier_acc(
         &mut self,
         u: &mut UnitRows38,
-        l: usize,
+        (l, n_tier): (usize, usize),
         trows: &DeviceBuffer<f32>,
     ) -> Result<(), GpuError> {
-        let n_tier = self.tier_k(l);
         let n_card = self.card.reach(l);
         let (c, x) = (&self.c, &mut *self.x);
         let r = x
@@ -3125,16 +3121,20 @@ impl<'a> LayerProgram for UnitWalk<'_, 'a> {
         let stream = p.c.gpu.stream();
         let r = if p.card.hostless(l) {
             Ok(())
-        } else if p.tier_k(l) > 0 {
-            p.download_tiered(u, port, key)
         } else {
-            port.hybrid().enqueue_download_pitched(
-                stream,
-                [&p.s.ffn_x, &p.x.weights],
-                &p.x.ids,
-                p.c.geo.w_pitch(),
-                key,
-            )
+            port.tier_k(l).and_then(|n_tier| {
+                if n_tier > 0 {
+                    p.download_tiered(u, port, key)
+                } else {
+                    port.hybrid().enqueue_download_pitched(
+                        stream,
+                        [&p.s.ffn_x, &p.x.weights],
+                        &p.x.ids,
+                        p.c.geo.w_pitch(),
+                        key,
+                    )
+                }
+            })
         };
         let marked = r.and_then(|()| port.mark(at, Mark::Down as usize));
         port.part_end(at, enq);
@@ -3173,8 +3173,9 @@ impl<'a> LayerProgram for UnitWalk<'_, 'a> {
                     return Ok(());
                 }
                 p.shared(u, l)?;
+                let tiered = port.tier_k(l)? > 0;
                 if !p.stream.streaming() {
-                    return p.route_card(u, l, None, &[]);
+                    return p.route_card(u, l, tiered, None, &[]);
                 }
                 p.stream.return_at_shadow(port, at, walk_end)?;
                 let (ring, land) = if at.unit == 0 {
@@ -3199,7 +3200,7 @@ impl<'a> LayerProgram for UnitWalk<'_, 'a> {
                     (ring, h.land)
                 };
                 let streams = ring.is_some();
-                p.route_card(u, l, ring.as_ref(), &land)?;
+                p.route_card(u, l, tiered, ring.as_ref(), &land)?;
                 if !last {
                     *held = Some(Held {
                         layer: l,
@@ -3229,11 +3230,14 @@ impl<'a> LayerProgram for UnitWalk<'_, 'a> {
         let p = &mut *self.p;
         let summed = if p.card.hostless(l) {
             Ok(())
-        } else if p.tier_k(l) > 0 {
-            port.join_tiered(at, |_, trows| p.tier_acc(u, l, trows))
-                .and_then(|()| p.shared_add(u, l))
         } else {
-            p.shared_add(u, l)
+            match port.tier_k(l) {
+                Ok(0) => p.shared_add(u, l),
+                Ok(n_tier) => port
+                    .join_tiered(at, |_, trows| p.tier_acc(u, (l, n_tier), trows))
+                    .and_then(|()| p.shared_add(u, l)),
+                Err(e) => Err(e),
+            }
         };
         let r = summed.and_then(|()| port.mark(at, Mark::Back as usize));
         // The layer's host service has run for every unit once its last

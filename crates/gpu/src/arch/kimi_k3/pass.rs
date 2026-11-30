@@ -752,7 +752,8 @@ impl PassWalk<'_> {
 
     /// A hosted layer's front from the block's norm: the router over the rows, the latent down
     /// into the rows the host and the tier read, the card's places and the tier's, and the
-    /// download of the rows to the host's batch set.
+    /// download of the rows to the host's batch set. The tier's places go with it on a layer the
+    /// batch routes to the tier ([`BatchLeg::tier_k`]).
     fn hosted_front(
         &mut self,
         port: &mut BatchLeg<'_, HostRun>,
@@ -810,7 +811,8 @@ impl PassWalk<'_> {
         let placed = self.placed;
         placed.places_rows(gpu, l, (&*p.ids, m), &mut *p.sel)?;
         let rows = (&*p.act, &*p.weights, &*p.ids);
-        match tier.filter(|t| t.k(l) > 0) {
+        let tiered = port.tier_k(l)? > 0;
+        match tier.filter(|_| tiered) {
             Some(t) => {
                 placed.places_rows_in(gpu, l, t.places(), (&*p.ids, m), &mut *p.tsel)?;
                 placed.download_rows(port, at, rows, &[&*p.tsel])
@@ -880,19 +882,16 @@ impl PassWalk<'_> {
     }
 
     /// A hosted layer's back from the join on: the tier's sum, the cards' and the host's sums
-    /// added `(card + tier) + host`, the routed norm, the latent up, the update and the sum.
-    fn hosted_back(
-        &mut self,
-        port: &mut BatchLeg<'_, HostRun>,
-        at: At,
-        tier: Option<&super::super::tier::TierParts>,
-    ) -> Result<(), GpuError> {
+    /// added `(card + tier) + host`, the routed norm, the latent up, the update and the sum. The
+    /// tier's experts are the batch's view of them ([`BatchLeg::tier_k`]: a tier on a node runs no
+    /// block, so the host's sum holds its experts).
+    fn hosted_back(&mut self, port: &mut BatchLeg<'_, HostRun>, at: At) -> Result<(), GpuError> {
         let l = at.layer;
         let (m, n, lat, used) = (self.m, self.n, self.latent, self.n_used);
         let gpu = self.cx.gpu;
         let stream = gpu.stream();
         let n_card = self.placed.n_card(l);
-        let n_tier = tier.map_or(0, |t| t.k(l));
+        let n_tier = port.tier_k(l)?;
         let acc_k = &self.side.acc_k;
         if n_tier > 0 {
             let p = &mut self.p;
@@ -1017,7 +1016,7 @@ impl<'a> LayerProgram for PassProgram<'a, '_> {
         if !self.walk.placed.hosted(at.layer) {
             return Ok(());
         }
-        self.walk.hosted_back(port, at, self.tier)?;
+        self.walk.hosted_back(port, at)?;
         self.walk.close()
     }
 }
