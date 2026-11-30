@@ -4,7 +4,8 @@
 //! ([`super::tier::TierCard`]); the tier's work ([`TierWork`]) runs in a tier
 //! server's process (node 1, [`serve`]), and each step node 0 asks of it is a
 //! request over a TCP control channel ([`TierNode`]). A shared page is a
-//! file under `/dev/shm` both processes map ([`super::link::Link::across`]).
+//! file in the shared-memory directory (Linux's `/dev/shm`) both processes
+//! map ([`super::link::Link::across`]).
 //! A remote bind gives each process its own page, whose end of the link,
 //! RDMA or TCP, exchanges what the other end needs to meet it on this channel
 //! ([`super::link::Peer`]: a queue pair's endpoint, or a TCP listener's

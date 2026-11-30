@@ -19,9 +19,10 @@
 //! this arena's, its slot refused by name while unfilled.
 //!
 //! The arena's own pages leave only when a landing frees a slot
-//! ([`NvTier::release`]), `MADV_DONTNEED` on the slot's windows through the
-//! arena's one give-back (`ArenaMem::give_back`, the only door to the
-//! mapping's advice), which frees an anonymous range's pages — that is why
+//! ([`NvTier::release`]), the slot's windows given back to the system
+//! (`os::AnonPages::release`, `MADV_DONTNEED` on Linux) through the arena's
+//! one give-back (`ArenaMem::give_back`, the only door to the mapping's
+//! advice), which frees an anonymous range's pages — that is why
 //! the arena is anonymous and not the page cache, whose warm set nothing
 //! else can flush. A provided arena returns none: its allocation is the
 //! plan's for the load. On write-combined pages (an integrated device's) a
@@ -304,7 +305,7 @@ mod arena_mem {
         }
 
         /// Return the pages of `at .. at + len` — whole pages of a slot the
-        /// books gave up — to the kernel: the next touch reads zeroes. The
+        /// books gave up — to the system: the next touch reads zeroes. The
         /// one place the arena's pages are advised. Nothing on provided
         /// pages: the allocation is the plan's for the load, and on
         /// write-combined pages advice leaves the range unbacked for the next

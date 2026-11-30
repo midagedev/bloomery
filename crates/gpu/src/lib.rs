@@ -2299,6 +2299,23 @@ pub fn raw_device_attribute(
     Ok(value)
 }
 
+/// Whether device `dev` runs under WDDM: a Windows driver whose card is not
+/// in TCC mode (`CU_DEVICE_ATTRIBUTE_TCC_DRIVER` 0), which backs a device
+/// allocation past the card's free bytes with shared system memory instead
+/// of refusing it. `false` on every other platform, where the driver refuses
+/// it and the attribute names no driver model.
+pub(crate) fn raw_device_wddm(dev: cuda_core::sys::CUdevice) -> Result<bool, GpuError> {
+    if !cfg!(windows) {
+        return Ok(false);
+    }
+    let tcc = raw_device_attribute(
+        dev,
+        cuda_core::sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_TCC_DRIVER,
+        "cuDeviceGetAttribute(TCC_DRIVER)",
+    )?;
+    Ok(tcc == 0)
+}
+
 /// Whether device `dev` allocates from host memory
 /// (`CU_DEVICE_ATTRIBUTE_INTEGRATED`), asked of the driver without a context.
 fn raw_device_integrated(dev: cuda_core::sys::CUdevice) -> Result<bool, GpuError> {
@@ -4269,10 +4286,13 @@ mod context_tests {
     /// another card gets) loads from the PTX a release binary keeps, and every
     /// kernel entry of the bundle resolves in that module; a refusal with no
     /// PTX beside it, and a failure that is no refusal, stay the load's own
-    /// error. The release binary is a copy of the test binary whose `.oxart`
-    /// is renamed as `tools/release/build.sh` renames it. Mutants: `load_or_ptx`
-    /// returning `load`'s result as it is fails the first load; `file_ptx`
-    /// reading another section finds no PTX in the copy.
+    /// error. On ELF the release binary is a copy of the test binary whose
+    /// `.oxart` is renamed as `tools/release/build.sh` renames it. A COFF image
+    /// keeps no PTX section (a mapped section's name fits eight bytes, and no
+    /// Windows pack writes `.oxart.ptx`), so there the PTX loaded is the
+    /// bundle's own. Mutants: `load_or_ptx` returning `load`'s result as it is
+    /// fails the first load; on ELF, `file_ptx` reading another section finds
+    /// no PTX in the copy.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
     fn hw_a_refused_cubin_loads_its_ptx() {
@@ -4288,27 +4308,35 @@ mod context_tests {
             .expect("this crate's bundle");
         let ptx = bundle.payload(ArtifactPayloadKind::Ptx).expect("its PTX");
         let exe = std::env::current_exe().expect("the test binary");
-        let release = std::env::temp_dir().join(format!("bloomery-gpu-ptx-{}", std::process::id()));
-        let renamed = std::process::Command::new("objcopy")
-            .args(["--rename-section", ".oxart=.oxart.ptx"])
-            .arg(&exe)
-            .arg(&release)
-            .status()
-            .expect("objcopy");
-        assert!(renamed.success(), "objcopy: {renamed}");
         assert_eq!(
             super::file_ptx(&exe, name).expect("the test binary reads"),
             None,
             "a binary with no PTX section"
         );
-        let kept = super::file_ptx(&release, name).expect("the copy reads");
-        std::fs::remove_file(&release).expect("the copy is removed");
-        assert!(
-            kept.as_deref() == Some(ptx),
-            "the copy's PTX of this bundle, {:?} bytes against {}",
-            kept.as_ref().map(Vec::len),
-            ptx.len()
-        );
+        #[cfg(not(windows))]
+        let kept = {
+            let release =
+                std::env::temp_dir().join(format!("bloomery-gpu-ptx-{}", std::process::id()));
+            let renamed = std::process::Command::new("objcopy")
+                .args(["--rename-section", ".oxart=.oxart.ptx"])
+                .arg(&exe)
+                .arg(&release)
+                .status()
+                .expect("objcopy");
+            assert!(renamed.success(), "objcopy: {renamed}");
+            let kept = super::file_ptx(&release, name).expect("the copy reads");
+            std::fs::remove_file(&release).expect("the copy is removed");
+            assert!(
+                kept.as_deref() == Some(ptx),
+                "the copy's PTX of this bundle, {:?} bytes against {}",
+                kept.as_ref().map(Vec::len),
+                ptx.len()
+            );
+            kept
+        };
+        // A COFF image keeps no `.oxart.ptx` (see above): the bundle's own PTX.
+        #[cfg(windows)]
+        let kept = Some(ptx.to_vec());
         let broken = |_: &Arc<CudaContext>| -> Result<Arc<CudaModule>, EmbeddedModuleError> {
             Err(EmbeddedModuleError::Driver(DriverError(
                 sys::cudaError_enum_CUDA_ERROR_NO_BINARY_FOR_GPU,
