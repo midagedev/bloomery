@@ -29,7 +29,7 @@ network, never rewrites Cargo.lock), and the sources as text. It builds nothing 
     python3 tools/recipes.py pure-crates [--names]  # the crates tools/mac-check.sh test runs natively on the Mac, each rejected one with its reason
     python3 tools/recipes.py host-nightly [--excluded]  # the units tools/nightly/run.sh runs on a Linux host with no card and no model files: name<TAB>command
     python3 tools/recipes.py combos           # every build shape a recipe compiles, one cargo check command each (tools/mac-check.sh combos)
-    python3 tools/recipes.py orphan-tests      # every #[test] no gate-* or lab-* recipe runs on the box
+    python3 tools/recipes.py orphan-tests      # every #[test] no gate-* or lab-* recipe runs on its host
     python3 tools/recipes.py expand [--justfile F]  # every recipe as just runs it, each top-level variable replaced by its value in this environment
     python3 tools/recipes.py --self-test [--serial]  # its sections run as forked processes; --serial: one after another in this one
     python3 tools/recipes.py --self-test --part K    # part K of SELFTEST_PARTS (check-recipes runs one scheduler job a part): its sections one child after another
@@ -215,13 +215,15 @@ of the units are every `tools/check-*.sh` minus HOST_CHECK_SKIP, then HOST_EXTRA
 error of `check` and of this command, never a silent no-op.
 
 Orphan tests (`orphan-tests`). Every `#[test]` fn of every workspace target (lib, bins, tests/*.rs) is run
-on the box by some cargo test call of a gate-* or lab-* recipe (a lab-* recipe is a lab crate's own test
-runner; `just mac-test` runs on the Mac and is not one). A call runs a test when all hold:
+by some cargo test call of a gate-* or lab-* recipe (a lab-* recipe is a lab crate's own test runner;
+`just mac-test` runs on the Mac and is not one), on the recipe's host: the box, the Mac for a recipe that runs
+tools/mac-gate.sh, an x86_64 Windows host for one that runs tools/win-gate.sh (`just lab-windows`, whose
+calls are tools/gate.sh's). A call runs a test when all hold:
   1. it runs the test's target — `--lib` for a lib's tests, `--bin N`, `--test N`, no selector for all
      three kinds (doctests are not #[test] fns; example and bench tests run only with `test = true`);
   2. every cfg on the test's path — the file's `#![cfg]`, each module's `#[cfg]`, the fn's own — holds on
-     x86_64-unknown-linux-gnu with cfg(test) on and the call's features: its `--features`, the defaults
-     unless `--no-default-features`, their closure;
+     the host's target (x86_64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-pc-windows-msvc) with cfg(test)
+     on and the call's features: its `--features`, the defaults unless `--no-default-features`, their closure;
   3. its name filter, if any, matches the libtest name (the module path from the target's root, then the fn:
      a substring, or equality under `--exact`), and no `--skip` does;
   4. its ignore flags reach it: an `#[ignore]`d test needs `--ignored` or `--include-ignored`, and
@@ -732,7 +734,7 @@ def _classify(cmd: list[str], rc: RecipeCommands, raw: str) -> None:
     s = _norm(script)
     if re.match(r"^(tools|crates)/", s):
         rc.scripts.append(s)
-    if s == "tools/gate.sh":
+    if s in (GATE_SH, WIN_GATE):  # tools/win-gate.sh hands its arguments to tools/gate.sh
         inv = parse_cargo(sargs, raw, via_gate_sh=True)
         if inv is not None:
             inv.target_dir = inv.target_dir or held
@@ -919,15 +921,25 @@ def table_read(key: str, host: str = "box") -> bool | None:
     return key == triple
 
 
+def lines_host(lines: list[str]) -> str:
+    """The HOSTS key of the host a recipe's own lines run on: `win` when one runs WIN_GATE, `mac` when one runs
+    MAC_GATE, else `box`."""
+    if any(WIN_GATE in line for line in lines):
+        return "win"
+    return "mac" if any(MAC_GATE in line for line in lines) else "box"
+
+
 def recipe_host(recipes: dict[str, Recipe], name: str, _seen: frozenset[str] = frozenset()) -> str:
-    """`mac` for a recipe that runs MAC_GATE, itself or through a dependency (its tests run on the Mac, under the Mac's
-    cfg, as `orphan_tests` reads it), else `box`."""
+    """The host a recipe builds and runs its tests on, itself or through a dependency (`lines_host`): `win` for one that
+    runs WIN_GATE, `mac` for one that runs MAC_GATE (their tests run under that host's cfg, as `orphan_tests` reads it),
+    else `box`."""
     r = recipes.get(name)
     if r is None or name in _seen:
         return "box"
-    if any(MAC_GATE in line for line in r.lines):
-        return "mac"
-    return "mac" if any(recipe_host(recipes, d, _seen | {name}) == "mac" for d in r.deps) else "box"
+    own = lines_host(r.lines)
+    if own != "box":
+        return own
+    return next((h for d in r.deps if (h := recipe_host(recipes, d, _seen | {name})) != "box"), "box")
 
 
 def manifest_view(doc: dict, pkg_dir: str, wants: frozenset[Entry] | None, host: str | None = None) -> dict:
@@ -2294,8 +2306,9 @@ class TableReads:
         self.lock = diff
 
     def host(self, n: str) -> str:
-        """Where recipe `n` builds, read on both sides: the Mac when either side's recipe runs MAC_GATE (`recipe_host`)."""
-        return "mac" if any(s is not None and recipe_host(s.recipes, n) == "mac" for s in (self.a, self.b)) else "box"
+        """Where recipe `n` builds, read on both sides: the host either side's recipe runs on when it is not the box
+        (`recipe_host`), this side's first."""
+        return next((h for s in (self.a, self.b) if s is not None and (h := recipe_host(s.recipes, n)) != "box"), "box")
 
     @staticmethod
     def _feature_param(side: Side, n: str, _seen: frozenset[str] = frozenset()) -> bool:
@@ -8944,8 +8957,21 @@ def cmd_combos(args: argparse.Namespace) -> int:
 TEST_RUNNERS = ("gate-", "lab-")
 # The box's target, x86_64-unknown-linux-gnu, where every gate-* recipe runs; any other key is unknown. A recipe
 # that runs tools/mac-gate.sh (MAC_GATE) runs on an Apple Silicon Mac instead, so its tests are read under the
-# Mac's keys (_MAC_CFG_KEYS).
+# Mac's keys (_MAC_CFG_KEYS); one that runs tools/win-gate.sh (WIN_GATE) runs on an x86_64 Windows host under Git
+# Bash, read under _WIN_CFG_KEYS.
 MAC_GATE = "tools/mac-gate.sh"
+WIN_GATE = "tools/win-gate.sh"
+WIN_TARGET = "x86_64-pc-windows-msvc"
+_WIN_CFG_KEYS = {
+    "target_arch": "x86_64",
+    "target_os": "windows",
+    "target_family": "windows",
+    "target_vendor": "pc",
+    "target_env": "msvc",
+    "target_pointer_width": "64",
+    "target_endian": "little",
+}
+_WIN_CFG_NAMES = {"unix": False, "windows": True}
 BOX_TARGET = "x86_64-unknown-linux-gnu"
 _BOX_CFG_KEYS = {
     "target_arch": "x86_64",
@@ -8957,11 +8983,12 @@ _BOX_CFG_KEYS = {
     "target_endian": "little",
 }
 _BOX_CFG_NAMES = {"unix": True, "windows": False}
-# The two hosts a gate recipe builds on, by name: (triple, cfg keys, cfg names, how a note names the build). A recipe runs on the
-# box unless it runs MAC_GATE (`recipe_host`).
+# The hosts a gate or lab recipe builds on, by name: (triple, cfg keys, cfg names, how a note names the build). A recipe
+# runs on the box unless it runs MAC_GATE or WIN_GATE (`recipe_host`).
 HOSTS = {
     "box": (BOX_TARGET, _BOX_CFG_KEYS, _BOX_CFG_NAMES, "x86_64-linux"),
     "mac": (MAC_TARGET, _MAC_CFG_KEYS, _MAC_CFG_NAMES, "aarch64-macos"),
+    "win": (WIN_TARGET, _WIN_CFG_KEYS, _WIN_CFG_NAMES, "x86_64-windows"),
 }
 # libtest's options. The ones that take a value have one owner, tools/gate.sh's `LIBTEST_VALUE=(…)` line
 # (gate.sh skips their values when it looks for a call's filters, and runs on the box with no Python):
@@ -9335,7 +9362,7 @@ class TestRun:
     recipe: str
     features: set[str] | None  # None: a feature from a recipe parameter, known only at run time
     args: LibtestArgs
-    mac: bool = False  # the recipe runs MAC_GATE: its tests run on the Mac, under the Mac's cfg
+    host: str = "box"  # HOSTS key: the recipe runs MAC_GATE or WIN_GATE, so its tests run under that host's cfg
 
 
 def orphan_tests(tree: Tree, recipes: dict[str, Recipe], prefixes: tuple[str, ...] = TEST_RUNNERS) -> tuple[list[str], list[str], int]:
@@ -9352,7 +9379,7 @@ def orphan_tests(tree: Tree, recipes: dict[str, Recipe], prefixes: tuple[str, ..
         except RecipeError as err:
             errors.append(f"justfile:{recipes[rname].line} {rname}: {err}")
             continue
-        mac = any(MAC_GATE in line for line in recipes[rname].lines)
+        host = lines_host(recipes[rname].lines)
         for inv in invocations:
             if inv.sub != "test":
                 continue
@@ -9372,7 +9399,7 @@ def orphan_tests(tree: Tree, recipes: dict[str, Recipe], prefixes: tuple[str, ..
                     # doctests are not #[test] fns; an example's or a bench's tests run only with `test = true`
                     continue
                 enabled = None if param else tree.feature_closure(tree.packages[pname], feats, not inv.no_default, inv.all_features)[0]
-                runs.setdefault(key, []).append(TestRun(rname, enabled, args, mac))
+                runs.setdefault(key, []).append(TestRun(rname, enabled, args, host))
     # A cfg name a workspace build script both declares (`rustc-check-cfg=cfg(NAME)`) and emits (`rustc-cfg=NAME`)
     # is set by the box build's target (a card's arch): a test under it exists only in a build where its path
     # holds, and runs there. A name only declared, a name another package's build script emits (cargo applies a
@@ -9406,8 +9433,8 @@ def orphan_tests(tree: Tree, recipes: dict[str, Recipe], prefixes: tuple[str, ..
                 used = sorted(n for n in build_cfgs[pname] if any(re.search(rf"\b{n}\b", c[2]) for c in item.cfgs))
                 builds = [dict(zip(used, vals)) for vals in itertools.product((True, False), repeat=len(used))]
                 for run in cands:
-                    keys, names = (_MAC_CFG_KEYS, _MAC_CFG_NAMES) if run.mac else (_BOX_CFG_KEYS, _BOX_CFG_NAMES)
-                    for build in builds if not run.mac else [{}]:
+                    _, keys, names, _ = HOSTS[run.host]
+                    for build in builds if run.host == "box" else [{}]:
                         bad = None
                         for f, ln, text, pred in item.cfgs:
                             v = eval_cfg(pred, True, keys, {**names, **build}, run.features)
@@ -13905,6 +13932,7 @@ def orphan_self_test(expect, real: Side) -> None:
                 "#[cfg(test)]\nmod m;\n"
                 '#[path = "other.rs"]\nmod moved;\n'
                 'const S: &str = "#[test] fn fake() {}";\n'
+                "#[cfg(windows)]\nmod win {\n    #[test]\n    fn t() {}\n}\n"
             ),
             "p/src/m.rs": "#[test]\nfn file_mod() {}\nmod deep {\n    #[test]\n    fn t() { let _ = '{'; }\n}\n",
             "p/src/other.rs": '#[cfg(all(unix, not(windows)))]\n#[test]\nfn via_path() {}\n',
@@ -13970,18 +13998,30 @@ def orphan_self_test(expect, real: Side) -> None:
         }
         orphans, errors, checked = orphan_tests(st, rs)
         names = sorted(o.split(" ")[1] for o in orphans)
-        expect(names == ["common::shared", "feat::t", "integ", "mac::t"], f"orphan scan: orphans {names}")
+        expect(names == ["common::shared", "feat::t", "integ", "mac::t", "win::t"], f"orphan scan: orphans {names}")
         expect(any("p/src/lib.rs:12 feat::t" in o and 'cfg(feature = "f") at p/src/lib.rs:9 is false' in o for o in orphans), f"orphan scan: feat::t's line {orphans}")
         expect(any(o.startswith("p/tests/it.rs:3 integ — p test it: no gate-* or lab-* recipe") for o in orphans), f"orphan scan: a check-* recipe counted as a runner {orphans}")
         # a test under a cfg a build script declares and emits (q's card_fp4) is run by the box recipe that runs its
         # target, in the build that sets it; a name q only declares (card_decl, which r's build script emits for r alone)
         # and a Mac-only run (r) stay unknown
-        expect(checked == 14, f"orphan scan: {checked} tests checked, not 14")
+        expect(checked == 15, f"orphan scan: {checked} tests checked, not 15")
         # a recipe that runs MAC_GATE runs its tests on the Mac: the macOS module's test is run there, and the
         # feature-gated one stays an orphan
         mac_rs = dict(rs, **{"lab-p": Recipe("lab-p", [f"cargo test -p p --lib && ./{MAC_GATE} gate_p"], [], "")})
         mac_names = sorted(o.split(" ")[1] for o in orphan_tests(st, mac_rs)[0])
-        expect(mac_names == ["common::shared", "feat::t", "integ"], f"orphan scan: a {MAC_GATE} recipe's run, orphans {mac_names}")
+        expect(mac_names == ["common::shared", "feat::t", "integ", "win::t"], f"orphan scan: a {MAC_GATE} recipe's run, orphans {mac_names}")
+        # a recipe that runs WIN_GATE runs its tests on Windows, its calls tools/gate.sh's: the Windows module's test is
+        # run there, the macOS one's and the feature-gated one stay orphans
+        win_rs = dict(rs, **{"lab-w": Recipe("lab-w", [f"./{WIN_GATE} -p p --lib"], [], "")})
+        win_names = sorted(o.split(" ")[1] for o in orphan_tests(st, win_rs)[0])
+        expect(win_names == ["common::shared", "feat::t", "integ", "mac::t"], f"orphan scan: a {WIN_GATE} recipe's run, orphans {win_names}")
+        # alone, it reads every cfg under Windows' keys: a Unix-only test is not run there, by name
+        win_only = orphan_tests(st, {"lab-w": win_rs["lab-w"]})[0]
+        expect(not any(o.startswith("p/src/lib.rs:32 win::t") for o in win_only), f"orphan scan: the Windows run misses win::t {win_only}")
+        expect(
+            any(o.startswith("p/src/other.rs:3 moved::via_path") and "lab-w (features default): cfg(all(unix, not(windows))) at p/src/other.rs:1 is false" in o for o in win_only),
+            f"orphan scan: a Unix-only test under a {WIN_GATE} run {win_only}",
+        )
         for where, why in [
             ("q/src/lib.rs:1:", "cfg_attr"),
             ("q/src/lib.rs:6:", "macro_rules! mk"),
@@ -14045,7 +14085,9 @@ def orphan_self_test(expect, real: Side) -> None:
         with open(lib, "a", encoding="utf-8") as fh:
             fh.write('#[cfg(feature = "nonexistent")]\nmod x {\n    #[test]\n    fn t() {}\n}\n')
         got = set(orphan_tests(Tree(copy_root, cargo_metadata(ROOT)), real.recipes)[0]) - base
-        want = f"{rel}:{n_lines + 4} x::t — bloomery-levers lib: gate-levers (no feature): cfg(feature = \"nonexistent\") at {rel}:{n_lines + 1} is false"
+        # every recipe that runs the lib names its reason: just lab-windows (on Windows), then gate-levers (on the box)
+        off = f"(no feature): cfg(feature = \"nonexistent\") at {rel}:{n_lines + 1} is false"
+        want = f"{rel}:{n_lines + 4} x::t — bloomery-levers lib: lab-windows {off}; gate-levers {off}"
         expect(got == {want}, f"orphan FAIL-first (b): {sorted(got)}, not {want}")
 
 
@@ -16356,8 +16398,10 @@ def _st_host_crates(fails: list[str], side: Side) -> None:
     # PIN(2026-10-21): bloomery-record joined: the record core lifted out of gpu-gates
     # PIN(2026-10-29): qdot joined: its threads dependency's sysfs sibling lookup is Linux-only;
     # `cargo test -p bloomery-qdot` passes natively on macOS, replacing its threads rejection below.
+    # PIN(2026-12-01): bloomery-engram joined: its libc calls (reads, page advice, thread faults) go through crates/os;
+    # `cargo test -p bloomery-engram` passes natively on macOS.
     expect(
-        pure_now == ["bloomery-decision", "bloomery-device", "bloomery-embed", "bloomery-gguf", "bloomery-hf", "bloomery-jinja", "bloomery-levers", "bloomery-models", "bloomery-os", "bloomery-placement", "bloomery-qdot", "bloomery-quantize", "bloomery-record", "bloomery-refset", "bloomery-runtime", "bloomery-safetensors", "bloomery-sampler", "bloomery-serve", "bloomery-tokenizer", "bloomery-verbs", "bloomery-vision"],
+        pure_now == ["bloomery-decision", "bloomery-device", "bloomery-embed", "bloomery-engram", "bloomery-gguf", "bloomery-hf", "bloomery-jinja", "bloomery-levers", "bloomery-models", "bloomery-os", "bloomery-placement", "bloomery-qdot", "bloomery-quantize", "bloomery-record", "bloomery-refset", "bloomery-runtime", "bloomery-safetensors", "bloomery-sampler", "bloomery-serve", "bloomery-tokenizer", "bloomery-verbs", "bloomery-vision"],
         f"pure: the real tree's pure crates are {pure_now} — a new member of the set is proven by `just mac-test` before this list takes it",
     )
     # the host chain's Linux-only items are the one owner's now, behind its own cfg, so a crate that holds
