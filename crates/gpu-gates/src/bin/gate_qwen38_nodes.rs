@@ -31,6 +31,11 @@
 //!   nodes per layer and the fault copy; each chain fed and captured once and replayed by
 //!   every later pass. Precondition: node 1 holds the tier's experts and
 //!   every tier layer was sent a routed slot.
+//! - Prompt: node 0, with the tier on node 1, runs one prompt call of [`PROMPT`] ids
+//!   from a clear: a tier load runs it as a ubatch through the host tier's batch
+//!   port, whose view of the slot map routes nothing to a tier on a node (it runs
+//!   no block), so the batch's host serves node 1's experts. The call ends, its
+//!   last logits row is finite and its argmax is an id of the row.
 //! - Fed bits: node 1 started with no model file (no `-m`, no
 //!   `$BLOOMERY_REF_MODEL`) says so in its census, and node 0 feeds it its
 //!   tier's rows from its own file over the channel at open
@@ -105,6 +110,16 @@
 //!   each and none failed, the bytes hinted are the bytes it moved to the
 //!   card (whole pages over each run), every lending history hinted at
 //!   least one, and the load that lends nothing hinted none.
+//! - Seat (`--seat`, a run of its own): `bloomery-serve-qwen38 --place bp --plan` beside this
+//!   binary, with `BLOOMERY_TIER_NODES` naming a node of another host: a listener on this
+//!   machine's non-loopback address that sends the census of a card no process here sees and
+//!   answers nothing else. The seat plans plan (b′) on this machine's card and the node's, and
+//!   ends zero, printing a `plan place=bp` record, without holding the node's card (a card of
+//!   another host is not in this process's census, `generate::Place::tier_specs_here`). A
+//!   loopback node, as every clause above runs, cannot pin that: its card is this process's
+//!   own, held or not. The plan runs under the environment's `BLOOMERY_CARD_BUDGET` (the
+//!   fixture's), else [`SEAT_BUDGET`]. FAIL-first: the seat holding `card_specs()[1..]` ends 1 naming the
+//!   card as not in view.
 //!
 //! `--host` lowers an equal partition of expert ids into the loaded map.
 //! The functional gate's loopback server has 20 GiB of host room; measurements
@@ -145,7 +160,8 @@ mod node_proc;
 mod gate {
     use std::cell::RefCell;
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+    use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+    use std::num::NonZeroU64;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -162,7 +178,7 @@ mod gate {
     use bloomery_gpu::host::PoisonKind;
     use bloomery_gpu::host::lane::LaneStats;
     use bloomery_gpu::host::node::wire::{In, MAX_FRAME, Out as Payload, Tag};
-    use bloomery_gpu::host::node::{NodeOpen, TierNode, node_cards};
+    use bloomery_gpu::host::node::{NodeCensus, NodeOpen, TierNode, node_cards};
     use bloomery_gpu::host::slots::{Slot, SlotMap};
     use bloomery_gpu::host::step::Chain;
     use bloomery_gpu::host::swap::{NODE_LEND, Residency};
@@ -179,10 +195,11 @@ mod gate {
     use model::arch::qwen35moe::place::{
         Experts, PlaceError, PlanInputs, machine_bp_on, tier_batch,
     };
-    use model::placement::devices::spec_of_device;
+    use model::placement::devices::{DeviceInfo, spec_of_device};
     use model::placement::nodes::{NodeBudget, NodesError, Terms};
-    use model::placement::workstation::{self, CardSpec};
+    use model::placement::workstation::{self, CardSpec, HostRead};
     use model::placement::{Machine, PlacementError, Plan, PlanLevers};
+    use runtime::{Out, Target, Want};
 
     use crate::q38_history::{self, PROMPT, Run, same, tier_graphs_and_chains, tier_layers};
     use crate::q38place;
@@ -201,6 +218,12 @@ mod gate {
     /// How long node 0's stage runs its held step before node 0 is killed or
     /// stopped: room for it to reach its first wait.
     const HOLD: Duration = Duration::from_millis(500);
+    /// How long the seat's `--plan` run may take.
+    const SEAT_BOUND: Duration = Duration::from_secs(600);
+    /// The card budget the seat's plan runs under when the environment names none: below the
+    /// file's experts, so the tier card holds some, and past the least the seat plans a card
+    /// at.
+    const SEAT_BUDGET: &str = "16G";
     /// The line node 0 prints before the step the relay holds.
     const ARMED: &str = "armed: the next step waits for a line on stdin";
     /// The line node 0 prints with the held step's result.
@@ -231,6 +254,8 @@ mod gate {
             tokens: usize,
             out: PathBuf,
         },
+        /// The seat's plan with a tier on a node of another host ([`seat`]).
+        Seat,
         /// A node 0 that holds its stage's stream and asks a step.
         Hold0 {
             gib: u64,
@@ -282,7 +307,7 @@ mod gate {
     fn parse_args(args: &[String]) -> Result<(Mode, bool), GateError> {
         const USAGE: &str = "usage: gate_qwen38_nodes [--host] (node 0 modes, run by the gate: --node0 \
                              <gib> <out> <server pid> | --hold0 <gib>) or --measure \
-                             <local|node> <gib> or --decode0 <gib> <tokens> <out> or --history <gib> <out> or --lend <node|local|base|fresh> <gib> <out>";
+                             <local|node> <gib> or --decode0 <gib> <tokens> <out> or --history <gib> <out> or --lend <node|local|base|fresh> <gib> <out> or --seat";
         let host = args.first().is_some_and(|a| a == "--host");
         let args = if host { &args[1..] } else { args };
         let gib = |s: &str, max: u64| -> Result<u64, GateError> {
@@ -325,6 +350,7 @@ mod gate {
             ["--hold0", g] => Mode::Hold0 {
                 gib: gib(g, TOP_GIB)?,
             },
+            ["--seat"] => Mode::Seat,
             [
                 "--lend",
                 arm @ ("node" | "local" | "base" | "fresh"),
@@ -351,6 +377,9 @@ mod gate {
         };
         if host && matches!(mode, Mode::Decode { .. }) {
             return Err("--host is not supported with --decode0; use --history".into());
+        }
+        if host && matches!(mode, Mode::Seat) {
+            return Err("--host is not supported with --seat: it starts no load".into());
         }
         Ok((mode, host))
     }
@@ -1176,6 +1205,9 @@ mod gate {
         let run = q38_history::history(&mut s, &c.ids, |_| Ok(()))?;
         write_run(&run, out)?;
         ok &= tier_structure(&mut s, &layers)?;
+        if addr.is_some() {
+            ok &= node_prompt(&mut s, &c.ids[..PROMPT])?;
+        }
         if let Some(server) = server {
             ok &= lost_node1(
                 s.model_mut(),
@@ -1184,6 +1216,26 @@ mod gate {
                 server,
             )?;
         }
+        Ok(ok)
+    }
+
+    /// From a clear, `ids` as one prompt call (a tier load runs every prompt as
+    /// a ubatch through the host tier's batch port, which routes nothing to a
+    /// tier on a node: the batch's host serves its experts): the call ends,
+    /// its last logits row is finite and its argmax is an id of the row.
+    fn node_prompt(s: &mut Session<Body38>, ids: &[u32]) -> Result<bool, GateError> {
+        s.clear()?;
+        let Out::Logits { argmax, row } = s.prompt(ids, Want::Logits)? else {
+            return Err("a prompt call asked for its logits gave the argmax alone".into());
+        };
+        let ok = row.iter().all(|v| v.is_finite()) && (argmax as usize) < row.len();
+        println!(
+            "node 0: a prompt call of {} ids, the batch's host serving the node's experts, read \
+             argmax {argmax} over {} logits, finite and in range: {}",
+            ids.len(),
+            row.len(),
+            verdict(ok)
+        );
         Ok(ok)
     }
 
@@ -2578,6 +2630,162 @@ mod gate {
         Ok(())
     }
 
+    /// The card the stand-in node of another host sends in its census.
+    const OTHER_HOST_CARD: &str = "NVIDIA tier node card (census stand-in)";
+
+    /// One frame as the node protocol writes it: its length counting the tag, the tag, the body.
+    fn send_frame(s: &mut TcpStream, tag: Tag, body: &[u8]) -> Result<(), GateError> {
+        s.write_all(&u32::try_from(body.len() + 1)?.to_le_bytes())?;
+        s.write_all(&[tag as u8])?;
+        s.write_all(body)?;
+        Ok(())
+    }
+
+    /// A tier node of another host as far as a plan reads one: a listener that sends the census
+    /// of a card no process of this machine sees, and answers each request with an empty `Ok`.
+    struct OtherHostNode {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl OtherHostNode {
+        /// The node listening on `ip` and a free port, until it is dropped.
+        fn start(ip: IpAddr) -> Result<OtherHostNode, GateError> {
+            let card = DeviceInfo {
+                ordinal: 0,
+                name: OTHER_HOST_CARD.to_owned(),
+                total_bytes: 32 << 30,
+                free_bytes: 30 << 30,
+                integrated: false,
+                granule_bytes: NonZeroU64::new(2 << 20),
+                compute_capability: None,
+                uuid: [0x5a; 16],
+                pci_bus: "0000:ff:00.0".to_owned(),
+                held_by: None,
+            };
+            let census = NodeCensus {
+                devices: vec![card],
+                host_room: (256 << 30, HostRead::Given),
+                arena_given: None,
+                file: true,
+            };
+            let mut body = Payload::default();
+            census.write(&mut body);
+            let body = body.done().to_vec();
+            let listener = TcpListener::bind((ip, 0))?;
+            listener.set_nonblocking(true)?;
+            let addr = listener.local_addr()?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            // A connection that ends or errs is the plan's census read done.
+                            drop(Self::converse(&mut s, &body));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Ok(OtherHostNode {
+                addr,
+                stop,
+                thread: Some(thread),
+            })
+        }
+
+        /// The census, then an `Ok` to each frame until the peer ends.
+        fn converse(s: &mut TcpStream, census: &[u8]) -> Result<(), GateError> {
+            s.set_nonblocking(false)?;
+            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+            send_frame(s, Tag::Census, census)?;
+            loop {
+                node_frame(s)?;
+                send_frame(s, Tag::Ok, &[])?;
+            }
+        }
+    }
+
+    impl Drop for OtherHostNode {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                drop(t.join());
+            }
+        }
+    }
+
+    /// This machine's address on the route to another host: what a node of another host would
+    /// be reached at, and not a loopback address.
+    fn lan_ip() -> Result<IpAddr, GateError> {
+        let probe = UdpSocket::bind("0.0.0.0:0")?;
+        // A datagram socket's connect only picks the route; nothing is sent (TEST-NET-1).
+        probe
+            .connect("192.0.2.1:9")
+            .map_err(|e| format!("this machine has no route off its host: {e}"))?;
+        let ip = probe.local_addr()?.ip();
+        if ip.is_loopback() {
+            return Err(format!("this machine's route off its host starts at {ip}").into());
+        }
+        Ok(ip)
+    }
+
+    /// `--seat` (module header): the Qwen3.8 seat plans plan (b′) with its tier card on a node of
+    /// another host, and does not hold that card here.
+    fn seat(levers: &Levers) -> Result<(), GateError> {
+        let model = ref_model_path()?;
+        let node = OtherHostNode::start(lan_ip()?)?;
+        println!(
+            "{NAME} --seat: a node of another host on {} sends the census of {OTHER_HOST_CARD:?}",
+            node.addr
+        );
+        let mut cmd = Command::new(bloomery_gpu_gates::beside("bloomery-serve-qwen38")?);
+        cmd.args(["--place", "bp", "--plan"])
+            .env("BLOOMERY_REF_MODEL", &model)
+            .env(TIER_NODES, node.addr.to_string())
+            .env(bloomery_levers::TIER_LINK, "tcp")
+            .env(bloomery_levers::DRAFT, "off");
+        if !levers.card_budget().is_set() {
+            cmd.env(CARD_BUDGET, SEAT_BUDGET);
+        }
+        let mut seat = Proc::spawn(cmd, "seat")?;
+        let end = Instant::now() + SEAT_BOUND;
+        loop {
+            match seat.next_line(end.saturating_duration_since(Instant::now())) {
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(
+                        format!("the seat did not end within {} s", SEAT_BOUND.as_secs()).into(),
+                    );
+                }
+            }
+        }
+        let status = seat
+            .wait_within(Duration::from_secs(10))?
+            .ok_or("the seat closed its output and did not exit")?;
+        let err = seat.stderr();
+        let plan = err.lines().find(|l| l.starts_with("plan place=bp "));
+        let ok = status.success()
+            && plan.is_some_and(|l| l.contains(" tier="))
+            && !err.contains("is not in view");
+        println!(
+            "{} seat: --place bp --plan with the tier on another host: {status}, plan record {plan:?}{}",
+            if ok { "ok" } else { "FAIL" },
+            if ok {
+                String::new()
+            } else {
+                format!("; stderr {err:?}")
+            }
+        );
+        if ok { Ok(()) } else { Err(checks_failed()) }
+    }
+
     pub fn run() -> Result<(), GateError> {
         let levers = bloomery_levers::at_main(&[
             CARD_BUDGET,
@@ -2588,6 +2796,9 @@ mod gate {
         ])?;
         record::at_main(NAME, record::GATE_QWEN38_NODES);
         let (mode, host) = parse_args(&std::env::args().skip(1).collect::<Vec<_>>())?;
+        if matches!(mode, Mode::Seat) {
+            return seat(&levers);
+        }
         let mut c = Common::new(&levers)?;
         c.node_host = host;
         match mode {
@@ -2614,6 +2825,7 @@ mod gate {
                 }
             }
             Mode::Decode { gib, tokens, out } => measure(&c, gib, Some((tokens, &out))),
+            Mode::Seat => unreachable!("--seat returned before the common inputs"),
             Mode::Hold0 { gib } => run_hold0(&c, gib),
             Mode::Lend { arm, gib, out } => {
                 if lend_run(&c, arm, gib, &out)? {

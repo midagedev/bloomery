@@ -132,6 +132,33 @@
 //! break-even and basis. Three loads, one a
 //! process.
 //!
+//! `--node`: the plan's one expert tier on a node (`BLOOMERY_TIER_NODES`, a loopback node
+//! of this binary's own with no model file, `--node-serve`, so a fed open over
+//! `BLOOMERY_TIER_LINK=tcp`), the
+//! prompt batch served. A tier on a node has no block leg (`LegTier` reads no block
+//! planes), so the batch's host serves the node's experts and every tier layer is
+//! `Slot::Host` in the batch's view (`HostTier::batch_slots`); a body that routes the
+//! batch by the step's map is refused there by name. The load is a second run of this
+//! binary (`--node0`: the node lever is read at every load) on one card in view: the
+//! node's card is the stage's own, so the plan's card budget splits the device
+//! (`node_machine`, which `Place::machine` refuses on one device); on two cards in view
+//! the node is pinned to the tier card (`node_device`), which its census then lists
+//! alone. Three clauses, each a
+//! self-consistency clause that both tiers run (the real tier needs two cards in view,
+//! else it is left by name):
+//! - `node_load`: the node printed its `fed open` line, and the load's tier holds
+//!   experts on at least one layer, opened on the node's card;
+//! - `node_batch`: the call of [`CALL_PROMPT`] ids as one prompt batch over the node
+//!   tier is served, then [`NODE_STEPS`] greedy decode steps over it, every token inside
+//!   the vocabulary and every logits row finite. A refusal of the batch is the clause's
+//!   red, its text printed;
+//! - `node_call_bits`: that call's token and logits row are, bit for bit, those of the
+//!   same call on this process's load of the stage card with no tier
+//!   (`node_reference`, read before the node starts): the batch's host serves a node's
+//!   experts as it serves the host tier's, and the stage card keeps the same experts
+//!   under the same budget. FAIL-first: the host's sum of one node-homed layer skipped
+//!   in the batch moves the row.
+//!
 //! Cards: every arm asks the view for what it needs before any load. Plan (b′)
 //! takes two cards in view (the stage the largest, the tier the next); the bits
 //! and `--nextn` arms' reference holds the stage's experts and the tier's on
@@ -165,6 +192,14 @@ mod glm5next_tier;
 mod glm_place;
 
 #[cfg(feature = "glm5next")]
+#[allow(
+    dead_code,
+    reason = "the gates that start a node share the module; each takes the helpers it reads"
+)]
+#[path = "shared/node_proc.rs"]
+mod node_proc;
+
+#[cfg(feature = "glm5next")]
 #[path = "shared/quiet.rs"]
 mod quiet;
 
@@ -178,7 +213,11 @@ mod tier_twocard;
 
 #[cfg(feature = "glm5next")]
 mod gate {
-    use std::time::Instant;
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpListener};
+    use std::process::Command;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
 
     use app::arch::glm5next::{GlmCfg, open_nextn, open_pair, open_resident};
     use app::mtp::{MtpDraft, open_draft};
@@ -191,16 +230,22 @@ mod gate {
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::generate::Place;
     use bloomery_gpu_gates::record::{self, Fields, ReadError};
-    use bloomery_gpu_gates::residency38::glm_machine;
+    use bloomery_gpu_gates::residency38::{
+        CHECKPOINTS_RESERVE, Seqs, checkpoints_pinned, glm_machine,
+    };
     use bloomery_gpu_gates::tier::{self, Tag, Tier};
-    use bloomery_gpu_gates::{Fnv1a64, GateError, checks_failed, verdict};
+    use bloomery_gpu_gates::{Fnv1a64, GateError, checks_failed, fnv_row, verdict};
     use bloomery_gpu_glm5next::{
         Body, Glm5nextModel, NEXTN_ON_TIER, PrefillMode, TIER_BEFORE_UPLOAD, checkpoint_price,
         feed, set_prefill_group,
     };
-    use bloomery_levers::{CARD_DONTNEED, GLM_RESIDENCY_UNSET, HOST_LOCK, HOST_POPULATE};
+    use bloomery_levers::{
+        CARD_BUDGET, CARD_DONTNEED, GLM_RESIDENCY_UNSET, HOST_LOCK, HOST_POPULATE, TIER_LINK,
+        TIER_NODES,
+    };
     use model::arch::glm5next::names;
     use model::arch::glm5next::place::{self, KdaLanes, NextnInputs, NextnPlan, PlanInputs};
+    use model::placement::workstation::{self, CardSpec, TierBatchBytes};
     use model::placement::{
         self, Device, ExpertList, Format, Machine, Plan, PlanLevers, Role, Row, Segment,
     };
@@ -208,6 +253,7 @@ mod gate {
     use runtime::{Advance as _, Committed, Out, PassSink, Stop, Target, Want};
 
     use crate::glm5next_tier;
+    use crate::node_proc::{LISTENING, Proc, on_device, tier_server};
     use crate::quiet::Quiet;
     use crate::tier_twocard::{self, Leg, Sent, plus, same, sent_between, sent_every};
     use model::placement::union_plan;
@@ -252,6 +298,27 @@ mod gate {
     const RECORDS_BP: &str = "records (--place bp)";
     const RECORDS_UNSET: &str =
         "records-unset: the unset rule keeps bp at the real file's tier size";
+    const NODE_LOAD: &str = "node_load";
+    const NODE_BATCH: &str = "node_batch";
+    const NODE_CALL: &str = "node_call_bits";
+    const NODE_CLAUSES: [&str; 3] = [NODE_LOAD, NODE_BATCH, NODE_CALL];
+    /// The node arm's two runs of this binary: the parent (`--node`) and the load whose
+    /// tier is on the node (`--node0`), which tells the parent its results as `NODEARM
+    /// result <clause> <verdict>` lines.
+    const NODE: &str = "--node";
+    const NODE0: &str = "--node0";
+    /// The node itself, a third run of this binary: the `tier_server` bin serves GLM's tier only
+    /// when built with `glm5next`, which the one feature set every recipe builds it with leaves out.
+    const NODE_SERVE: &str = "--node-serve";
+    const RESULT: &str = "NODEARM result";
+    /// The node run's call leg, `NODEARM call <token> <fnv1a64 of the logits row, hex>`.
+    const CALL: &str = "NODEARM call";
+    /// Greedy decode steps after the node run's prompt batch.
+    const NODE_STEPS: usize = 4;
+    /// The node run's bound: a load of the plan with a fed tier, one batch and the steps.
+    const NODE_RUN_BOUND: Duration = Duration::from_secs(1800);
+    /// How long the parent waits for a line, or an exit, a finished run left.
+    const LINE_WITHIN: Duration = Duration::from_secs(10);
     /// Cache rows: every position the latent layers attend whole
     /// (`place::dense_positions`), past every leg's last position.
     const CTX: usize = 2051;
@@ -317,6 +384,7 @@ mod gate {
     fn open_two(
         machine: impl Fn(usize) -> Machine,
         cfg: &GlmCfg,
+        at: TierAt,
     ) -> Result<Session<Body>, GateError> {
         let t0 = Instant::now();
         let file = glm5next_tier::open()?;
@@ -328,8 +396,18 @@ mod gate {
             cfg: cfg.clone(),
         };
         let s = open_pair(file, args, &mut Quiet)?.ok_or("the open planned nothing")?;
-        tier_on_card(&s, "load", t0)?;
+        match at {
+            TierAt::Card => tier_on_card(&s, "load", t0)?,
+            TierAt::Node => tier_on_node(&s, "node load", t0)?,
+        }
         Ok(s)
+    }
+
+    /// Where an open's tier is: a card of this process, or a node's.
+    #[derive(Clone, Copy)]
+    enum TierAt {
+        Card,
+        Node,
     }
 
     /// Refused unless `s`'s tier `Gpu` is the plan's tier card; prints the load
@@ -340,12 +418,21 @@ mod gate {
         tier_twocard::tier_on_card(what, t0, (&stage.0, stage.1), m.body(NAME)?.hybrid())
     }
 
-    /// The reference: `plan`, whose stage card holds the union
-    /// ([`union_plan`]), opened on card 0 with no tier.
+    /// Refused unless `s`'s tier is on a node's card; prints the load line,
+    /// `what` its name.
+    fn tier_on_node(s: &Session<Body>, what: &str, t0: Instant) -> Result<(), GateError> {
+        let m = s.model();
+        let stage = (m.gpu().device_name()?, m.resident_bytes());
+        tier_twocard::tier_on_node(what, t0, (&stage.0, stage.1), m.body(NAME)?.hybrid())
+    }
+
+    /// A reference: `plan` opened on card 0 with no tier, the stage card holding `holds`
+    /// (the union of [`union_plan`], or the stage's experts with the host serving the rest).
     fn open_union(
         plan: &Plan<'_>,
         inputs: &PlanInputs,
         cfg: &GlmCfg,
+        holds: &str,
     ) -> Result<Session<Body>, GateError> {
         let t0 = Instant::now();
         let file = glm5next_tier::open()?;
@@ -366,7 +453,7 @@ mod gate {
         let s = Loaded::from_model(model, cfg.clone(), u32::try_from(plan.ctx_max)?)
             .ready(&mut Quiet)?;
         println!(
-            "reference load in {:.1} s: {} ({} B) holds the union, no tier",
+            "reference load in {:.1} s: {} ({} B) holds {holds}, no tier",
             t0.elapsed().as_secs_f64(),
             s.model().gpu().device_name()?,
             s.model().resident_bytes(),
@@ -514,6 +601,12 @@ mod gate {
         Nextn,
         /// `--records`.
         Records,
+        /// `--node`.
+        Node,
+        /// `--node0`: the node arm's load, a run of its parent's.
+        Node0,
+        /// `--node-serve`: the node arm's node, a run of its parent's.
+        NodeServe,
     }
 
     /// The arm the command line names; any other argument is refused by name.
@@ -524,9 +617,12 @@ mod gate {
             ["--residency"] => Ok(Arm::Residency),
             ["--nextn"] => Ok(Arm::Nextn),
             ["--records"] => Ok(Arm::Records),
+            [NODE] => Ok(Arm::Node),
+            [NODE0] => Ok(Arm::Node0),
+            [NODE_SERVE] => Ok(Arm::NodeServe),
             _ => Err(format!(
-                "{NAME} takes no flag, --residency, --nextn or --records (the module header), not \
-                 {args:?}"
+                "{NAME} takes no flag, --residency, --nextn, --records or --node (the module \
+                 header; --node0 is the node arm's own run), not {args:?}"
             )
             .into()),
         }
@@ -536,6 +632,9 @@ mod gate {
         let arm = arm_of()?;
         let levers =
             bloomery_levers::at_main(&tier::acts_on(&[HOST_POPULATE, HOST_LOCK, CARD_DONTNEED])?)?;
+        if arm == Arm::NodeServe {
+            return node_serve();
+        }
         glm5next_tier::init_file()?;
         // Both plans run under one budget that no environment moves: the real tier's
         // [`BUDGET`], a parameter of the real file (the union it leaves is the stage card's to hold); the
@@ -560,6 +659,9 @@ mod gate {
             Arm::Residency => residency_arm(&cfg, &inputs)?,
             Arm::Nextn => nextn_arm(&cfg, &inputs)?,
             Arm::Records => records_arm(&levers)?,
+            Arm::Node => node_arm(&cfg, &inputs)?,
+            Arm::Node0 => return node_run(&cfg, &inputs),
+            Arm::NodeServe => unreachable!("--node-serve returned before the file opened"),
         };
         println!("{NAME}: {}", tier::tally_line());
         if !pass {
@@ -675,11 +777,11 @@ mod gate {
             uplan.n_l.iter().sum::<u64>()
         );
         let want = {
-            let mut s = open_union(&uplan, inputs, &cfg)?;
+            let mut s = open_union(&uplan, inputs, &cfg, "the union")?;
             legs(&mut s, &prompt)?
         };
         let (got, [g1, g2]) = {
-            let mut s = open_two(bp, &cfg)?;
+            let mut s = open_two(bp, &cfg, TierAt::Card)?;
             let run = legs(&mut s, &prompt)?;
             (run, group_leg(&mut s, &prompt)?)
         };
@@ -1263,6 +1365,300 @@ mod gate {
             nextn_stage(&s, nextn.index, windows.as_ref(), &tier_layers),
         );
         Ok(pass)
+    }
+
+    // ------------------------------------------------ the tier on a node
+
+    /// Plan (b′)'s machine over `stage` and `tier` (a card and the prompt batch's card bytes
+    /// it holds), which may be one device: the stage card for `layers` layers, the tier card
+    /// beside it, and the host's rows of it. `Place::machine` refuses a tier on the stage's
+    /// own device (`workstation::check_holding`); the planner's card budget, which the
+    /// gate sets, is what splits one device between the two; the node's tier is then another
+    /// process's bytes on the stage's device, which the device-wide card reading cannot tell
+    /// from the stage's own (`bloomery_gpu::card_bytes`, `unmeasured_why`), so the stage card
+    /// names that holder. With no `tier` the machine is the stage card and the host alone,
+    /// which the batch's host serves every expert past the stage's from.
+    /// `checkpoints` is the host reserve of the sequence's checkpoints, as `glm_machine`
+    /// declares it.
+    fn node_machine(
+        layers: usize,
+        stage: CardSpec,
+        tier: Option<(CardSpec, TierBatchBytes)>,
+        checkpoints: u64,
+    ) -> Machine {
+        let stage = match tier {
+            Some((tier, _)) if stage.device == tier.device => CardSpec {
+                held_by: Some("the node's tier_server, this device (a loopback node)"),
+                ..stage
+            },
+            _ => stage,
+        };
+        let mut m = workstation::plan_on(stage, layers);
+        if let Some((tier, batch)) = tier {
+            m.tiers.push(workstation::tier_card(tier, batch));
+            m.host_mut()
+                .reserves
+                .push((workstation::TIER_BATCH_HOST_RESERVE.to_string(), batch.host));
+        }
+        m.host_mut()
+            .reserves
+            .push((CHECKPOINTS_RESERVE.to_owned(), checkpoints));
+        m
+    }
+
+    /// From a reset, the call of [`CALL_PROMPT`] ids as one prompt batch: its token and logits
+    /// row.
+    fn call(m: &mut Glm5nextModel, prompt: &[u32]) -> Result<(u32, Vec<f32>), GateError> {
+        m.reset()?;
+        let token = feed(m, &prompt[..CALL_PROMPT])?;
+        Ok((token, m.logits()?))
+    }
+
+    /// The call leg of the load the node load's batch must equal ([`NODE_CALL`]): this
+    /// process's stage card with no tier, the host serving every expert past the stage's. A
+    /// node's tier has no block leg, so the node load's batch serves its experts from the host
+    /// the same way, and the stage card keeps the same experts under the same budget.
+    fn node_reference(cfg: &GlmCfg, inputs: &PlanInputs) -> Result<(u32, u64), GateError> {
+        let place = Place::by_cards(&bloomery_gpu_gates::gpu_census::census()?)?;
+        let stage = *place
+            .card_specs()?
+            .first()
+            .ok_or("the placement names no stage card")?;
+        let checkpoints = checkpoints_pinned(
+            Seqs::priced(1, checkpoint_price(inputs)?),
+            u64::try_from(CTX)?,
+        )?;
+        let machine = node_machine(inputs.model.layers, stage, None, checkpoints);
+        let plan = inputs.plan_lanes(&machine, u64::try_from(CTX)?, &cfg.place, KdaLanes::Two)?;
+        let mut s = open_union(&plan, inputs, cfg, "the stage's experts, the host the rest")?;
+        let (token, row) = call(s.model_mut(), &prompt()?)?;
+        Ok((token, fnv_row(&row)))
+    }
+
+    /// The device the node arm's node serves: the tier card of the placement the cards in view
+    /// offer ([`Place::by_cards`]), so the node's census lists that card alone
+    /// ([`on_device`]). `None` when one card is in view: the node's census is that card whole.
+    fn node_device() -> Result<Option<[u8; 16]>, GateError> {
+        let place = Place::by_cards(&bloomery_gpu_gates::gpu_census::census()?)?;
+        Ok(place
+            .card_specs()?
+            .get(1)
+            .and_then(|tier| tier.device)
+            .map(|d| d.uuid))
+    }
+
+    /// The node run (`--node0`, module header): the plan with its tier on the node
+    /// `BLOOMERY_TIER_NODES` names, `node_load` and `node_batch` decided here and printed
+    /// as [`RESULT`] lines for the parent. A refused batch ends the run with the
+    /// refusal, after the `node_load` line.
+    fn node_run(cfg: &GlmCfg, inputs: &PlanInputs) -> Result<(), GateError> {
+        let prompt = prompt()?;
+        let place = Place::Bp.on_host()?;
+        let specs = place.card_specs()?;
+        let &[stage, tier] = specs.as_slice() else {
+            return Err(format!(
+                "--place {}: the node arm takes a stage card and one tier card",
+                place.name()
+            )
+            .into());
+        };
+        let batch = place::tier_batch(inputs)?;
+        let checkpoints = checkpoints_pinned(
+            Seqs::priced(1, checkpoint_price(inputs)?),
+            u64::try_from(CTX)?,
+        )?;
+        let machine = move |layers| node_machine(layers, stage, Some((tier, batch)), checkpoints);
+        let mut s = open_two(machine, cfg, TierAt::Node)?;
+        let tier_layers = tier_layers_of(&s)?;
+        let load_ok = !tier_layers.is_empty();
+        println!(
+            "{NODE_LOAD}: the node tier holds experts on {} layers: {}",
+            tier_layers.len(),
+            verdict(load_ok)
+        );
+        println!("{RESULT} {NODE_LOAD} {}", verdict(load_ok));
+
+        let m = s.model_mut();
+        let (first, row) = call(m, &prompt)?;
+        println!("{CALL} {first} {:016x}", fnv_row(&row));
+        let mut leg = Leg::default();
+        leg.tokens.push(first);
+        leg.logits.push(row);
+        let mut tok = first;
+        for _ in 0..NODE_STEPS {
+            tok = step(m, tok, &mut leg)?;
+        }
+        let inside = leg.tokens.iter().all(|&t| t < N_VOCAB);
+        let finite = leg.logits.iter().flatten().all(|x| x.is_finite());
+        let batch_ok = inside && finite && leg.tokens.len() == NODE_STEPS + 1;
+        println!(
+            "{NODE_BATCH}: the batch of {CALL_PROMPT} ids and {NODE_STEPS} steps over the node tier gave tokens \
+             {:?}; every id inside the vocabulary {inside}, every logit finite {finite}: {}",
+            leg.tokens,
+            verdict(batch_ok)
+        );
+        println!("{RESULT} {NODE_BATCH} {}", verdict(batch_ok));
+        Ok(())
+    }
+
+    /// The node arm's node (`--node-serve`): GLM's tier service on a free loopback port with no
+    /// model file, so the open it serves is fed by the load's rows, until the load closes.
+    fn node_serve() -> Result<(), GateError> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        println!("{LISTENING}{}", listener.local_addr()?);
+        std::io::stdout().flush()?;
+        bloomery_gpu::host::node::serve_on(
+            &listener,
+            None,
+            &[bloomery_gpu_glm5next::NODE_FAMILY],
+            |words| println!("{words}"),
+            |fed| println!("{fed}"),
+        )?;
+        println!("node 0 closed the load");
+        Ok(())
+    }
+
+    /// What the node run printed and how it ended: its stdout's lines, and the line that
+    /// says why it failed when its exit was not 0.
+    struct NodeRun {
+        lines: Vec<String>,
+        failure: Option<String>,
+    }
+
+    /// One run of this binary as the node arm's load: `BLOOMERY_TIER_NODES` naming the
+    /// node `addr` and the link TCP in its environment alone, its stdout read to the end
+    /// within [`NODE_RUN_BOUND`]. The run does not claim the card hold its parent keeps
+    /// ([`bloomery_gpu_gates::card_bytes::HELD`]): its stage shares the device with the
+    /// node, so its card reading is unmeasured by name, a record there and a refusal here.
+    fn node_child(addr: SocketAddr) -> Result<NodeRun, GateError> {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg(NODE0)
+            .env(TIER_NODES, addr.to_string())
+            .env(TIER_LINK, "tcp")
+            .env_remove(bloomery_gpu_gates::card_bytes::HELD);
+        let mut p = Proc::spawn(cmd, "node 0")?;
+        let end = Instant::now() + NODE_RUN_BOUND;
+        let mut lines = Vec::new();
+        loop {
+            match p.next_line(end.saturating_duration_since(Instant::now())) {
+                Ok(l) => lines.push(l),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(
+                        format!("node 0: not done within {} s", NODE_RUN_BOUND.as_secs()).into(),
+                    );
+                }
+            }
+        }
+        let status = p
+            .wait_within(LINE_WITHIN)?
+            .ok_or("node 0: closed its output and did not exit")?;
+        let failure =
+            (!status.success()).then(|| format!("node 0: {status}; stderr: {}", p.stderr()));
+        Ok(NodeRun { lines, failure })
+    }
+
+    /// The verdict word of the node run's `clause` line, `None` when it printed none.
+    fn node_result<'a>(run: &'a NodeRun, clause: &str) -> Option<&'a str> {
+        let prefix = format!("{RESULT} {clause} ");
+        run.lines
+            .iter()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .map(str::trim)
+    }
+
+    /// `node_call_bits`: the node load's call leg ([`CALL`]) is the reference's ([`node_reference`])
+    /// token and logits row, bit for bit. A host that drops or sums wrongly the experts of a
+    /// layer the node homes moves the row.
+    fn node_call_bits(
+        want: Result<(u32, u64), GateError>,
+        run: &NodeRun,
+    ) -> Result<bool, GateError> {
+        let (want_token, want_fnv) = want?;
+        if let Some(why) = &run.failure {
+            return Err(why.clone().into());
+        }
+        let got = run
+            .lines
+            .iter()
+            .find_map(|l| l.strip_prefix(CALL))
+            .ok_or_else(|| format!("{NODE_CALL}: the node run printed no call line"))?;
+        let (token, fnv) = got
+            .trim()
+            .split_once(' ')
+            .ok_or_else(|| format!("{NODE_CALL}: the call line {got:?} is not `<token> <fnv>`"))?;
+        let (token, fnv) = (token.parse::<u32>()?, u64::from_str_radix(fnv, 16)?);
+        let ok = token == want_token && fnv == want_fnv;
+        println!(
+            "{NODE_CALL}: the call of {CALL_PROMPT} ids over the node tier read token {token}, logits \
+             fnv1a64={fnv:016x}; the stage-only load's read {want_token}, fnv1a64={want_fnv:016x}: {}",
+            verdict(ok)
+        );
+        Ok(ok)
+    }
+
+    /// The node arm (module header): the reference load ([`node_reference`]), this binary's own
+    /// node on a free loopback port with no model file ([`node_serve`]) pinned to one device
+    /// ([`node_device`]), the node run against it ([`node_child`]), and the clauses.
+    fn node_arm(cfg: &GlmCfg, inputs: &PlanInputs) -> Result<bool, GateError> {
+        if let (Tier::Real, Some(why)) = (Tier::from_env()?, tier::two_cards_lack()?) {
+            tier::defer_for_room(&NODE_CLAUSES, &why)?;
+            return Ok(true);
+        }
+        if !bloomery_levers::tier_nodes()?.is_empty() {
+            return Err(
+                format!("{TIER_NODES} is set: the node arm sets it for its run alone").into(),
+            );
+        }
+        // The reference load comes first and ends before the node starts: both are bytes of
+        // the one device on a machine of one card.
+        let want = node_reference(cfg, inputs);
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg(NODE_SERVE)
+            .env_remove(TIER_NODES)
+            .env_remove(CARD_BUDGET)
+            .env_remove(HOST_POPULATE)
+            .env_remove(HOST_LOCK)
+            .env_remove(CARD_DONTNEED);
+        if let Some(uuid) = node_device()? {
+            on_device(&mut cmd, &uuid);
+        }
+        let (mut server, addr) = tier_server(cmd, "node")?;
+        println!(
+            "{NAME}: the node (pid {}) serves on {addr}, fed",
+            server.id()
+        );
+        let run = node_child(addr);
+        let fed = server.wait_line("fed open: ", LINE_WITHIN).is_ok();
+        let closed = matches!(run, Ok(NodeRun { failure: None, .. }))
+            .then(|| server.wait_within(LINE_WITHIN))
+            .transpose()?
+            .flatten()
+            .is_some_and(|s| s.success());
+        drop(server);
+        let run = run?;
+        let load = node_result(&run, NODE_LOAD).map(|v| fed && v == verdict(true));
+        println!(
+            "{NODE_LOAD}: the node printed its fed open {fed}; the run's tier holds experts {load:?}; the node \
+             exited 0 once the load closed {closed}"
+        );
+        let mut pass = held(
+            NODE_LOAD,
+            load.ok_or_else(|| format!("{NODE_LOAD}: the node run printed no result").into()),
+        );
+        pass &= held(
+            NODE_BATCH,
+            match &run.failure {
+                Some(why) => Err(why.clone().into()),
+                None => node_result(&run, NODE_BATCH)
+                    .map(|v| v == verdict(true))
+                    .ok_or_else(|| format!("{NODE_BATCH}: the node run printed no result").into()),
+            },
+        );
+        pass &= held(NODE_CALL, node_call_bits(want, &run));
+        // A node that outlives a clean load is the node's fault (its close is a clause of
+        // its own load): only a run that ended cleanly owes it.
+        Ok(pass && (closed || run.failure.is_some()))
     }
 
     // ------------------------------------------------ the load record's cards

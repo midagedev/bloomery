@@ -3864,10 +3864,12 @@ gate-gpu-qwen3moe-twocard:
 # or stopped mid-step: node 1 releases its own counters and go words, drains and exits naming the loss; stopped node 0,
 # continued, fails its held step naming the release and the lost card. Each budget at most 16 GiB, sized for both
 # processes on one card: on the box the A6000 by box.sh's pick (`BLOOMERY_CARD=a6000`), as two 16 GiB budgets pass the
-# 3090's 24 GB. The binary's cleanup unit tests run through tools/gate.sh before the card gate.
+# 3090's 24 GB. The binary's cleanup unit tests run through tools/gate.sh before the card gate. The gate runs --seat first: the Qwen3.8 seat
+# (bloomery-serve-qwen38 --place bp --plan) with its tier on a node of another host, a stand-in listener on this machine's own
+# address that sends the census of a card no process here sees: the seat plans and ends zero without holding that card.
 [group('v41-load')]
 gate-gpu-qwen38-nodes *ARGS='':
-    BLOOMERY_MODEL=qwen4exp BLOOMERY_CARD=a6000 ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features gpu --bin gate_qwen38_nodes && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features gpu --bin gate_qwen38_nodes -- --ignored hw_census_clause_requires_the_remote_census && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,flint,mistrallarge4 --release --bin gate_qwen38_nodes --bin tier_server && bash tools/gpu-gate.sh gate_qwen38_nodes {{ARGS}}'
+    BLOOMERY_MODEL=qwen4exp BLOOMERY_CARD=a6000 ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features gpu --bin gate_qwen38_nodes && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features gpu --bin gate_qwen38_nodes -- --ignored hw_census_clause_requires_the_remote_census && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,flint,mistrallarge4 --release --bin gate_qwen38_nodes --bin tier_server && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,gemma-embedding2,hf --release --bin bloomery-serve-qwen38 && bash tools/gpu-gate.sh gate_qwen38_nodes --seat && bash tools/gpu-gate.sh gate_qwen38_nodes {{ARGS}}'
 
 # A refused replay on a separate tier node resets to its fresh history. Requires BLOOMERY_TIER_NODES
 # and BLOOMERY_TIER_LINK=rdma, with tier_server already serving the same model on that node. Without
@@ -4614,7 +4616,14 @@ gate-gpu-glm5next-nvtier:
 # card's copy of the map), and --nextn (a NextN plan with a next-token expert on the tier refused by name before any
 # upload, then the drafted ids and windows on the two cards against the one-card NextN load of the union, the walk on
 # the stage card). Two loads each. Then --records: generate_glm5next's load record names the A6000 alone under --place a
-# and the A6000 then the 3090 (with the tier's experts) under bp, one child process a placement. Both cards
+# and the A6000 then the 3090 (with the tier's experts) under bp, one child process a placement. Then --node (node_load,
+# node_batch, node_call_bits): the plan's one expert tier on a loopback node of the gate binary's own (--node-serve, no model file: a fed open
+# over BLOOMERY_TIER_LINK=tcp), the load a run of the binary under BLOOMERY_TIER_NODES (--node0): the node's tier holds experts,
+# the 512-position prompt batch is served (a node tier has no block leg, so the batch's host serves its experts: the batch view,
+# HostTier::batch_slots, which the body's route reads through BatchLeg::tier_k) and then 4 greedy steps over the node, every
+# token in the vocabulary and every logits row finite; the batch's token and logits row bit for bit the stage-only load's (the
+# host serving every expert past the stage's). One card in view is enough in the fixture tier (the node's card is the
+# stage's own, the card budget splits the device); the real tier needs two and is left by name on one. Both cards
 # (BLOOMERY_CARD=both: both gate locks), alone in a batch, in both tiers: a tier is two cards by construction. In the
 # fixture tier the clauses that need the file's trained weights (a pair that accepts a proposal, flips landed and an
 # expert admitted, the plan with no budget leaving the tier experts, the unset rule's bp at the real file's tier size)
@@ -4622,7 +4631,7 @@ gate-gpu-glm5next-nvtier:
 [group('solo')]
 [group('v41-load')]
 gate-gpu-glm5next-twocard:
-    BLOOMERY_MODEL=glm5next BLOOMERY_CARD=both ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,mimo2,vision,hf,glm5next-hf --release --bin gate_glm5next_twocard --bin generate_glm5next && bash tools/gpu-gate.sh gate_glm5next_twocard && bash tools/gpu-gate.sh gate_glm5next_twocard --residency && bash tools/gpu-gate.sh gate_glm5next_twocard --nextn && bash tools/gpu-gate.sh gate_glm5next_twocard --records'
+    BLOOMERY_MODEL=glm5next BLOOMERY_CARD=both ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,mimo2,vision,hf,glm5next-hf --release --bin gate_glm5next_twocard --bin generate_glm5next && bash tools/gpu-gate.sh gate_glm5next_twocard && bash tools/gpu-gate.sh gate_glm5next_twocard --residency && bash tools/gpu-gate.sh gate_glm5next_twocard --nextn && bash tools/gpu-gate.sh gate_glm5next_twocard --records && bash tools/gpu-gate.sh gate_glm5next_twocard --node'
 
 # GLM's adaptive expert residency on the gate placement (BLOOMERY_RESIDENCY set in the gate at mid-p<P>-s1, P half the
 # plan's least card slots a layer): the churn pool's host refusal at load, the batch prompt one pass keeping 0 and each
