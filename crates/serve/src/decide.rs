@@ -1684,7 +1684,11 @@ mod tests {
             "{e}"
         );
         let e = row_of_config(ROWS, &dir.join("none/x.safetensors"), None).unwrap_err();
-        assert!(e.contains("rowa: ") && e.contains("none/a.json"), "{e}");
+        let none_a = dir.join("none").join("a.json");
+        assert!(
+            e.contains("rowa: ") && e.contains(&none_a.display().to_string()),
+            "{e}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

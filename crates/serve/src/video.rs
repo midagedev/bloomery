@@ -299,10 +299,7 @@ impl FfmpegDecoder {
     /// it lacked the option.
     pub fn detect() -> Result<FfmpegDecoder, VideoError> {
         let first_line = |name: &str| -> Result<String, VideoError> {
-            let out = Command::new(name)
-                .arg("-version")
-                .stdin(Stdio::null())
-                .output()
+            let out = os::output(Command::new(name).arg("-version"))
                 .map_err(|e| VideoError::Absent(format!("{name}: {e}")))?;
             if !out.status.success() {
                 return Err(VideoError::Absent(format!(
@@ -561,11 +558,11 @@ fn output_within(
     };
     let (out_file, out) = scratch("probe-out")?;
     let (err_file, err) = scratch("probe-err")?;
-    let mut child = cmd
-        .stdout(Stdio::from(out_file))
-        .stderr(Stdio::from(err_file))
-        .spawn()
-        .map_err(|e| VideoError::Probe(e.to_string()))?;
+    let mut child = os::spawn(
+        cmd.stdout(Stdio::from(out_file))
+            .stderr(Stdio::from(err_file)),
+    )
+    .map_err(|e| VideoError::Probe(e.to_string()))?;
     let Some(status) =
         wait_within(&mut child, limit).map_err(|e| VideoError::Probe(e.to_string()))?
     else {
@@ -676,7 +673,7 @@ impl Decoder for FfmpegDecoder {
             .map_err(|e| VideoError::Temp(format!("{}: {e}", log_path.display())))?;
         let log = TempFile(log_path);
         cmd.stderr(Stdio::from(file));
-        let mut child = cmd.spawn().map_err(|e| VideoError::Decode(e.to_string()))?;
+        let mut child = os::spawn(&mut cmd).map_err(|e| VideoError::Decode(e.to_string()))?;
         let got = read_frames(&mut child, meta, indices, self.read_limit, each);
         // A reader that stopped or failed is done with the process, whatever it was doing. One that
         // took every planned frame lets ffmpeg end on its own, within `exit_limit`, so its status

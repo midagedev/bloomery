@@ -27,8 +27,12 @@ const LOAD_MS: u64 = 4000;
 /// Starts the mock with `args`; returns it and a channel of its stdout lines. Its stderr is not
 /// read: the events carry what the clauses assert.
 fn spawn(args: &[&str]) -> (Reaped, mpsc::Receiver<String>) {
-    let mut child = Command::new(MOCK)
-        .args(args)
+    started(Command::new(MOCK).args(args))
+}
+
+/// Starts `command` (the mock) with its stdout read as [`spawn`] reads it.
+fn started(command: &mut Command) -> (Reaped, mpsc::Receiver<String>) {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -242,5 +246,48 @@ fn hw_a_refusal_exits_with_its_code_and_prints_one_error_event() {
                 "{args:?}: no {key}: {v}"
             );
         }
+    }
+}
+
+/// A stop request ends the server in order, as a terminal's Ctrl-C or a supervisor's stop does:
+/// a `stopped` event naming the cause `signal`, then exit 0. Unix asks with `SIGINT` and with
+/// `SIGTERM`; Windows has the one console event, Ctrl-Break, sent to the group the server leads.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_stop_request_ends_the_server_with_the_stopped_event_and_exit_0() {
+    let causes: &[os::StopCause] = if cfg!(windows) {
+        &[os::StopCause::Interrupt]
+    } else {
+        &[os::StopCause::Interrupt, os::StopCause::Terminate]
+    };
+    for &cause in causes {
+        let mut command = Command::new(MOCK);
+        command.args(["--port", "0", "--mock-load-ms", "100"]);
+        os::own_group(&mut command);
+        let (mut mock, lines) = started(&mut command);
+        let bound = next_event(&lines, "bound", Duration::from_secs(10));
+        next_event(&lines, "ready", Duration::from_secs(10));
+        let (status, health) = get(addr_of(&bound), "/health").expect("/health before the stop");
+        assert_eq!((status, &health["status"]), (200, &json!("ok")), "{health}");
+
+        os::request_stop(mock.0.id(), cause).expect("the stop request");
+        let stopped = next_event(&lines, "stopped", Duration::from_secs(10));
+        assert_eq!(
+            (&stopped["cause"], &stopped["exit"]),
+            (&json!("signal"), &json!(0)),
+            "{cause:?}: {stopped}"
+        );
+        let until = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = mock.0.try_wait().expect("wait on the mock") {
+                break status;
+            }
+            assert!(
+                Instant::now() < until,
+                "{cause:?}: the server still ran 10 s after its stop"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(0), "{cause:?}: {status:?}");
     }
 }

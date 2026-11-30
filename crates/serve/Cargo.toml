@@ -51,8 +51,13 @@ serde_json = { version = "=1.0.151", features = ["preserve_order", "arbitrary_pr
 # A `logit_bias` key named twice, which `serde_json`'s map keeps only the last of.
 serde = "=1.0.229"
 thiserror.workspace = true
-# The orderly stop's signal handlers: `sigaction`, a `write` a handler makes,
-# a `read` the reader thread blocks on. The workspace's pinned version.
+# The operating-system calls the server makes: the stop handlers and the process end that skips the
+# exit handlers, the terminal's size, the local clock, a connection reset, the thread names.
+bloomery-os.workspace = true
+
+# The live view's terminal on Unix: termios, the job-control signals and the descriptor swap that
+# holds stderr back. The workspace's pinned version.
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]

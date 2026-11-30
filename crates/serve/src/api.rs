@@ -1099,109 +1099,42 @@ pub(crate) fn emit_stopped(e: &ServeError) {
 /// process exit ([`crate::worker::serve`]).
 const ENGINE_STOP: Duration = Duration::from_secs(5);
 
-/// The signal handlers' whole state, the only things a handler touches: the
-/// pipe end a first signal writes one byte to, and whether a first signal was
-/// already taken — both async-signal-safe to reach (one atomic, one `write`).
-struct Signals {
-    /// The pipe's write end.
-    w: libc::c_int,
-    taken: AtomicBool,
-}
-
-static SIGNALS: OnceLock<Signals> = OnceLock::new();
-
-/// Whether the signal handlers were installed: once a process. The first
-/// server to `run` owns the signals; a later one's `run` leaves them as they
-/// are, so its own stop is not asked for by them.
+/// Whether the stop handlers were installed: once a process. The first
+/// server to `run` owns them; a later one's `run` leaves them as they are, so
+/// its own stop is not asked for by them.
 static SIGNALS_ARMED: AtomicBool = AtomicBool::new(false);
 
-/// Installs the `SIGINT`/`SIGTERM` handlers, llama-server's shape: the first
-/// signal becomes the server's orderly stop through `on_first`; a second one
-/// terminates the process at once, in case the stop hangs. The handler itself
-/// does only async-signal-safe work — one atomic and one `write` to the pipe
-/// this function owns; everything else (`begin_stop`, the channel send)
-/// happens on the reader thread spawned here, which `on_first` runs on.
+/// What the second stop request writes before the process ends at once.
+const SECOND_INTERRUPT: &[u8] =
+    b"bloomery-serve: Received second interrupt, terminating immediately.\n";
+
+/// Installs the stop handlers, llama-server's shape: the first stop request
+/// (`SIGINT` or `SIGTERM`; on Windows Ctrl-C, Ctrl-Break, the console closing
+/// or a shutdown) becomes the server's orderly stop through `on_first`; a
+/// second one terminates the process at once, in case the stop hangs.
+/// `on_first` runs on a thread of its own, never inside a handler
+/// ([`os::on_stop`]).
 pub(crate) fn install_signals(on_first: impl Fn(Stop) + Send + 'static) {
     if SIGNALS_ARMED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `fds` is a valid two-int array the call may write to.
-    let piped = unsafe { libc::pipe(fds.as_mut_ptr()) };
-    assert_eq!(piped, 0, "cannot make the signal handlers' pipe: {piped}");
-    let _ = SIGNALS.set(Signals {
-        w: fds[1],
-        taken: AtomicBool::new(false),
-    });
-    let reader = thread::Builder::new()
-        .name("serve-signals".to_owned())
-        .spawn(move || {
-            let mut byte = [0u8; 1];
-            loop {
-                // SAFETY: `byte` is a valid one-byte buffer the call may write
-                // to; the fd is this pair's read end, owned until the thread
-                // ends.
-                let read = unsafe { libc::read(fds[0], byte.as_mut_ptr().cast(), 1) };
-                match read {
-                    1 => match i32::from(byte[0]) {
-                        libc::SIGINT => on_first(Stop::Sigint),
-                        libc::SIGTERM => on_first(Stop::Sigterm),
-                        _ => {}
-                    },
-                    // The pipe cannot fill (one byte a process), so a failed
-                    // read is EINTR or a broken pipe: the former reads again,
-                    // the latter leaves the signals to the default.
-                    -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
-                    _ => return,
-                }
-            }
-        });
-    if let Err(e) = reader {
-        panic!("cannot start the signal reader thread: {e}");
-    }
-    handle(libc::SIGINT, on_signal as *const () as usize);
-    handle(libc::SIGTERM, on_signal as *const () as usize);
-}
-
-/// Registers `action` (a handler, `SIG_DFL` or `SIG_IGN`) for `sig` with
-/// `SA_RESTART`, so a signal arriving mid-`accept` or mid-`read` restarts the
-/// call instead of failing it: the stop is carried by the pipe, not by an
-/// EINTR. Async-signal-safe (`sigaction` only).
-pub(crate) fn handle(sig: libc::c_int, action: libc::sighandler_t) {
-    // SAFETY: an all-zero `sigaction` is a valid value — a null handler, an
-    // empty mask, no flags — and only the fields set below are changed.
-    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
-    act.sa_sigaction = action;
-    act.sa_flags = libc::SA_RESTART;
-    // SAFETY: `act` is fully initialized and a valid `sigaction` for the
-    // call; the old action is not asked for.
-    unsafe { libc::sigaction(sig, &act, std::ptr::null_mut()) };
-}
-
-/// The `SIGINT`/`SIGTERM` handler: the first signal writes its number on the
-/// pipe for the reader thread; a second terminates at once, as llama-server's
-/// does. Async-signal-safe only: two atomics and two `write`s.
-extern "C" fn on_signal(sig: libc::c_int) {
-    let Some(s) = SIGNALS.get() else {
-        return;
+    let second = os::SecondStop {
+        before: crate::live::restore_from_signal,
+        line: SECOND_INTERRUPT,
+        code: 1,
     };
-    if s.taken.swap(true, Ordering::SeqCst) {
-        crate::live::restore_from_signal();
-        const LINE: &[u8] =
-            b"bloomery-serve: Received second interrupt, terminating immediately.\n";
-        // SAFETY: `write` and `_exit` are async-signal-safe; the line is a
-        // static buffer, not touched again.
-        unsafe {
-            libc::write(libc::STDERR_FILENO, LINE.as_ptr().cast(), LINE.len());
-            libc::_exit(1);
-        }
+    let installed = os::on_stop(
+        move |cause| {
+            on_first(match cause {
+                os::StopCause::Interrupt => Stop::Sigint,
+                os::StopCause::Terminate => Stop::Sigterm,
+            });
+        },
+        second,
+    );
+    if let Err(e) = installed {
+        panic!("cannot install the stop handlers: {e}");
     }
-    let byte = sig as u8;
-    // SAFETY: `byte` is a valid one-byte buffer for the write; the fd is the
-    // pipe's write end, which lives until the process ends. A failed write
-    // (the reader thread gone) leaves this signal uncarried — the stop then
-    // still has its other path, `POST /shutdown`.
-    unsafe { libc::write(s.w, &byte as *const u8 as *const libc::c_void, 1) };
 }
 
 /// How the orderly stop's wait ended ([`Shared::wait_stop`],
@@ -1247,9 +1180,7 @@ pub(crate) fn exit_shutdown(cause: &Stop, wait: impl FnOnce(Duration) -> Waited)
         if let Err(e) = io::Write::flush(&mut io::stdout()) {
             eprintln!("bloomery-serve: stdout: {e}");
         }
-        // SAFETY: `_exit` takes no pointer and does not return; it ends the
-        // process without its exit handlers and destructors.
-        unsafe { libc::_exit(0) }
+        os::exit_now(0)
     }
     std::process::exit(0)
 }
@@ -1478,7 +1409,7 @@ pub(crate) fn keep_alive(
     if stream.set_write_timeout(Some(RESPONSE_WRITE)).is_err() {
         return;
     }
-    let Ok(mut w) = stream.try_clone() else {
+    let Ok(mut w) = os::try_clone(&stream) else {
         return;
     };
     let mut r = BufReader::new(stream);
@@ -4419,7 +4350,7 @@ impl Client {
 /// A transport error ends a request. Read EOF alone also describes a client
 /// that closed only its write side and is still waiting for the response.
 fn probe_client(w: &TcpStream) -> io::Result<()> {
-    match w.take_error()? {
+    match os::connection_error(w)? {
         None => Ok(()),
         Some(e) => match e.kind() {
             io::ErrorKind::ConnectionReset
@@ -4463,7 +4394,7 @@ fn run_whole_choices(
         input,
         prompt,
         ps,
-        Client::of(w.try_clone()?, req),
+        Client::of(os::try_clone(w)?, req),
         &mut |_, _, _| Ok(()),
     ) {
         Err(e) => Ok(Err(e)),
@@ -4973,7 +4904,7 @@ fn completion(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<boo
             ),
         };
     }
-    let peer = w.try_clone()?;
+    let peer = os::try_clone(w)?;
     let mut stream: Option<EventStream<'_>> = None;
     let mut w_opt = Some(w);
     let tpt = p.timings_per_token;
@@ -5400,7 +5331,7 @@ fn chat(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
         note_unnamed_blocks(state, &ids_meta.id, &req.path, unnamed);
         return send_json(w, req, 200, &chat_final(&ids_meta, choices, &all));
     }
-    let peer = w.try_clone()?;
+    let peer = os::try_clone(w)?;
     let mut stream: Option<EventStream<'_>> = None;
     let mut w_opt = Some(w);
     let tpt = p.timings_per_token;
@@ -7655,7 +7586,7 @@ mod tests {
         }
 
         let mut client = std::net::TcpStream::connect(addr).expect("connect");
-        let mut read = BufReader::new(client.try_clone().expect("clone"));
+        let mut read = BufReader::new(os::try_clone(&client).expect("clone"));
         let mut next = || {
             write!(
                 client,
@@ -7686,7 +7617,15 @@ mod tests {
         use std::io::{BufRead, BufReader, Write};
         use std::sync::Arc;
 
-        for background in [false, true] {
+        // Windows completes one large send at once and keeps the data pending
+        // for the peer, so the background answer's single 8 MiB write never
+        // blocks there; the other answer is written in pieces and does.
+        let modes: &[bool] = if cfg!(windows) {
+            &[false]
+        } else {
+            &[false, true]
+        };
+        for &background in modes {
             let (keys, _) = crate::flag::key_file("blocked", "sk-one inflight=1\n");
             let mut config = super::testserve::mock_config();
             config.api_keys = keys.expect("the key file");
@@ -8737,24 +8676,8 @@ mod tests {
             }
         }
 
-        #[cfg(unix)]
         fn reset(client: TcpStream) {
-            use std::os::fd::AsRawFd;
-            let linger = libc::linger {
-                l_onoff: 1,
-                l_linger: 0,
-            };
-            // SAFETY: the socket is live and linger points to a value of the stated size.
-            let rc = unsafe {
-                libc::setsockopt(
-                    client.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_LINGER,
-                    (&linger as *const libc::linger).cast(),
-                    std::mem::size_of_val(&linger) as libc::socklen_t,
-                )
-            };
-            assert_eq!(rc, 0, "linger: {}", io::Error::last_os_error());
+            os::reset_on_close(&client).expect("the linger option");
             drop(client);
         }
 
@@ -8777,7 +8700,6 @@ mod tests {
 
         /// An opened SSE stream holds its key's one place until completion
         /// or disconnect, including while the next engine step is blocked.
-        #[cfg(unix)]
         #[test]
         fn a_stream_keeps_its_key_place_until_completion_or_disconnect() {
             use std::io::{BufRead, BufReader};
@@ -8861,7 +8783,6 @@ mod tests {
         /// connection resets both keep it while the prefill is held, though
         /// their request side ends at its next disconnect check, and give it back
         /// once the prefill ends.
-        #[cfg(unix)]
         #[test]
         fn a_left_request_keeps_its_key_place_until_the_engine_leaves_it() {
             use crate::mock::{DraftMock, Hold};
@@ -8947,7 +8868,6 @@ mod tests {
             );
         }
 
-        #[cfg(unix)]
         #[test]
         fn lifecycle_reset_while_queued_never_prefills() {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -9011,7 +8931,6 @@ mod tests {
             );
         }
 
-        #[cfg(unix)]
         #[test]
         fn lifecycle_concurrent_reset_never_starts_a_prompt() {
             use crate::api::Client;
@@ -9054,7 +8973,7 @@ mod tests {
                 client
                     .stream
                     .as_ref()
-                    .and_then(|s| s.try_clone().ok())
+                    .and_then(|s| os::try_clone(&s).ok())
                     .expect("the checker's connection"),
             );
             consumed
@@ -9127,7 +9046,6 @@ mod tests {
         /// and one whose client resets while A's snapshot is taken for the
         /// move takes B's handed-back state with its prompt. A completes and
         /// the server serves on.
-        #[cfg(unix)]
         #[test]
         fn lifecycle_resets_around_a_turn_switch_leave_the_turns_serving() {
             use crate::api::Server;
@@ -9222,7 +9140,15 @@ mod tests {
 
         #[test]
         fn lifecycle_stalled_writers_release_their_connection() {
-            for streaming in [false, true] {
+            // A single large send completes at once on Windows (the data stays
+            // pending for the peer), so only the answer written in pieces can
+            // stall there.
+            let modes: &[bool] = if cfg!(windows) {
+                &[true]
+            } else {
+                &[false, true]
+            };
+            for &streaming in modes {
                 let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
                 let mut client =
                     TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
@@ -9242,13 +9168,14 @@ mod tests {
                             w.set_write_timeout(Some(Duration::from_millis(100)))?;
                             let body = vec![b'x'; 16 << 20];
                             let result = if streaming {
-                                super::super::http::EventStream::start(
+                                let mut stream = super::super::http::EventStream::start(
                                     w,
                                     req,
                                     200,
                                     "text/event-stream",
-                                )?
-                                .send(&body)
+                                )?;
+                                body.chunks(1 << 20)
+                                    .try_for_each(|piece| stream.send(piece))
                             } else {
                                 super::super::http::respond(w, req, 200, "text/plain", &[], &body)
                             };
@@ -9339,7 +9266,15 @@ mod tests {
             s.set_read_timeout(Some(wait)).expect("timeout");
             let t = Instant::now();
             let e = s.peek(&mut [0u8; 1]).expect_err("nothing to read");
-            assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+            // A read that waited out its timeout is `TimedOut` on Windows and
+            // `WouldBlock` on Unix; a non-blocking one is `WouldBlock` on both.
+            assert!(
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ),
+                "{e}"
+            );
             t.elapsed() >= wait / 2
         }
 
@@ -9380,7 +9315,6 @@ mod tests {
         /// engine is held at a gate and given one step at a time: a
         /// generation that is not cancelled takes every step the test gives,
         /// to a context the mock never ends, and the slot is still running.
-        #[cfg(unix)]
         #[test]
         fn a_whole_answer_whose_client_closed_ends_at_the_next_event() {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -9425,7 +9359,6 @@ mod tests {
         /// After each, the slot's save holds what the engine holds (the save
         /// refuses a count that differs) and a request that keeps the slot's
         /// prefix and adds to it answers as on the plain engine.
-        #[cfg(unix)]
         #[test]
         fn an_answer_stepped_ahead_ends_as_a_plain_one() {
             use std::io::{BufRead, BufReader};
@@ -9477,7 +9410,7 @@ mod tests {
                     &[],
                     r#"{"prompt":"abab","temperature":0,"stream":true}"#,
                 );
-                let mut read = BufReader::new(client.try_clone().expect("the stream's reader"));
+                let mut read = BufReader::new(os::try_clone(&client).expect("the stream's reader"));
                 loop {
                     let mut line = String::new();
                     assert_ne!(read.read_line(&mut line).expect("stream head or event"), 0);
@@ -10216,9 +10149,7 @@ mod tests {
                 eprintln!("{TORN}");
             }
             if let Some(case) = std::env::args().skip_while(|a| a != FRESH).nth(1) {
-                // SAFETY: `torn` is a function of no arguments that lives as
-                // long as the process.
-                assert_eq!(unsafe { libc::atexit(torn) }, 0, "the exit handler");
+                os::at_exit(torn).expect("the exit handler");
                 let waited = match case.as_str() {
                     "done" => Waited::Done,
                     "loop" => Waited::Loop,
@@ -10229,9 +10160,16 @@ mod tests {
             }
             let exe = std::env::current_exe().expect("the test binary");
             for (case, torn_down) in [("done", true), ("loop", false), ("answers", false)] {
-                let out = std::process::Command::new(&exe)
+                // The process is created through `os::spawn`: a plain `output()`
+                // here can start while another test duplicates a socket.
+                let mut command = std::process::Command::new(&exe);
+                command
                     .args(["--exact", NAME, FRESH, case, "--nocapture"])
-                    .output()
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let out = os::spawn(&mut command)
+                    .and_then(std::process::Child::wait_with_output)
                     .expect("the fresh process");
                 let err = String::from_utf8_lossy(&out.stderr);
                 assert!(

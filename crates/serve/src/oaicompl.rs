@@ -90,7 +90,7 @@ pub(super) fn completions(state: &State, req: &Request, w: &mut TcpStream) -> io
             }
         };
     }
-    let peer = w.try_clone()?;
+    let peer = os::try_clone(w)?;
     let mut stream: Option<EventStream<'_>> = None;
     let mut w_opt = Some(w);
     let tpt = p.timings_per_token;

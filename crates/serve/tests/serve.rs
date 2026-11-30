@@ -1396,12 +1396,14 @@ fn spawn_command(
     String,
 ) {
     use std::io::BufRead;
+    // `os::spawn`: a server of this process may be duplicating a socket as the child starts.
     let mut child = Reaped(
-        command
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn bloomery-serve"),
+        os::spawn(
+            command
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped()),
+        )
+        .expect("spawn bloomery-serve"),
     );
     let err = child.0.stderr.take().expect("stderr");
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2820,11 +2822,12 @@ fn hw_slot_action_errors() {
     assert_eq!(erase(unsupported).json()["n_erased"], 10);
 
     // The flag names a directory that must exist.
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_bloomery-serve"))
-        .args(["--port", "0", "--slot-save-path"])
-        .arg(dir.join("missing"))
-        .output()
-        .expect("run bloomery-serve");
+    let out = os::output(
+        std::process::Command::new(env!("CARGO_BIN_EXE_bloomery-serve"))
+            .args(["--port", "0", "--slot-save-path"])
+            .arg(dir.join("missing")),
+    )
+    .expect("run bloomery-serve");
     assert_eq!(out.status.code(), Some(64), "{out:?}");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("not a directory"), "{err}");

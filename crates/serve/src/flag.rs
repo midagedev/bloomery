@@ -640,10 +640,11 @@ mod tests {
         assert!(keys.allows("POST", "/completion", Some("second"), None));
         assert!(keys.allows("POST", "/completion", Some("Bearer from-flag"), None));
         let missing = dir.join("no-such-file");
+        let why = std::fs::read_to_string(&missing).expect_err("no such file");
         assert_eq!(
             keys.add("--api-key-file", &missing.display().to_string()),
             Err(format!(
-                "--api-key-file {:?}: cannot read it: No such file or directory (os error 2)",
+                "--api-key-file {:?}: cannot read it: {why}",
                 missing.display().to_string()
             ))
         );

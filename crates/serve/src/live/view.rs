@@ -15,7 +15,7 @@
 //! from their timings, where the model went from the start's records.
 
 use std::net::SocketAddr;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::screen::{
     self, BOLD, DIM, Facts, HOST, INK, LABEL, MARGIN, Marks, ORANGE, RED, SLATE, Style, Text,
@@ -1065,19 +1065,10 @@ fn uptime(d: Duration) -> String {
 /// `at` as the local time of day, `HH:MM:SS`; dashes for a time the clock
 /// cannot name.
 fn clock(at: SystemTime) -> String {
-    let Ok(since) = at.duration_since(UNIX_EPOCH) else {
+    let Ok(t) = os::local_time(at) else {
         return "--:--:--".to_owned();
     };
-    let Ok(secs) = libc::time_t::try_from(since.as_secs()) else {
-        return "--:--:--".to_owned();
-    };
-    // SAFETY: an all-zero tm is a valid value for localtime_r to fill.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: secs and tm are valid for the call, which fills tm.
-    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-        return "--:--:--".to_owned();
-    }
-    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
 }
 
 #[cfg(test)]
