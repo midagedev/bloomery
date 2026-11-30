@@ -2,7 +2,7 @@
 
 For a program or an agent that starts `bloomery-serve` and then calls its API. stdout is machine-readable: JSON,
 one object a line. stderr is text for people; do not parse it. On a Mac the server is `bloomery-serve-metal`, which
-has none of this yet: read [On a Mac](#on-a-mac) instead. To run a coding agent on the model you started, read
+speaks the same contract with a table of its own: read [On a Mac](#on-a-mac) for what differs. To run a coding agent on the model you started, read
 [Which coding agent](#which-coding-agent).
 
 ## Which coding agent
@@ -34,28 +34,44 @@ change from 2.1.312 to 2.1.314 alone broke a rehearsed session. The setup pages:
 
 ## On a Mac
 
-Apple Silicon runs `bloomery-serve-metal` ([`mac.md`](mac.md)). It has no `--recommend`, no start by name and no
-events, so the steps differ:
+Apple Silicon runs `bloomery-serve-metal` ([`mac.md`](mac.md)). It speaks the contract below (`--recommend --json`,
+`--model NAME`, `--dry-run`, the `pick`, `bound`, `ready` and `error` events, the `/health` phases and the exit
+codes), and differs in these:
+
+- The models are the rows of [mac.md's table](mac.md#which-files-run): MLX folders and GGUF files of the Qwen, LFM and
+  Ornith families. A row that is "runs, unverified" starts only when named (`--model NAME:VARIANT`).
+- There is no placement. The model sits in the Mac's unified memory, in one slot: `place` is `unified`, `slots` 1 and
+  `paged` 0, and `machine.class` is `apple` with one `cards` entry (`cc` is `null`). Its `free` is the GPU working set
+  less what the process holds, capped by the host's available memory, and a row is judged against it.
+- `fit` is `planned` for a row the cache holds whole (the plan read its header, so `ctx` is a number) and `estimate`
+  for any other (the repo's file sizes against `free`, `ctx` is `null`). An estimate can still end in `no-fit` after
+  the download, when the open's own plan reads the header.
+- A start by name follows `main` of each repo: there is no `--revision`, and the `start` of a dry run replays the row,
+  not a commit.
+- `--place`, `--parallel` and `-ngl` are refused: exit 64 and an `error` event whose `next` is `["--help"]`.
+
+The steps:
 
 1. Install with `brew install midagedev/tap/bloomery`, or with the installer line in the README. If Homebrew stops
    with "Your Command Line Tools are too outdated", use the installer: it needs no build tools.
-2. Pick a folder from [mac.md's table](mac.md#which-files-run). On a 32 GB Mac, the coding pick is
-   `mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit` (17.2 GB to download). Ask the user before a download that
-   large.
-3. Start it in the background, with stdout and stderr to a file:
+2. `bloomery-serve-metal --recommend --json` prints what this Mac serves. On a 32 GB Mac the coding pick is
+   `qwen3-coder-30b-a3b-instruct`, 17.2 GB to download: ask the user before a download that large.
+   `bloomery-serve-metal --model NAME --dry-run --json` checks one model and prints the `start` arguments.
+3. Start it in the background with stdout to a file for the events and stderr to a file for people:
 
-       bloomery-serve-metal --hf mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit --port 8080 > serve.log 2>&1 &
+       bloomery-serve-metal --model qwen3-coder --port 0 > events.ndjson 2> serve.log &
 
-4. Poll `GET /health` until it answers 200. Requests sent before that fail. If the process exits first, `serve.log`
-   says why. The exit status is 64 for a flag or value it refuses, 70 when the engine ended the run, and 1 for any
-   other refusal.
-5. `--ctx` unset is the smaller of 32,768 and the model's own context. Raise it only when the user asks, or when the
-   client is Claude Code ([`claude-code.md`](claude-code.md)).
+   Read `events.ndjson` as in [section 3](#3-start): `bound` as soon as the port is up, `pick`, then `ready`. Until
+   `ready`, `GET /health` answers 503 with the `phase` (`fetch`, `plan`, `load`) and the download's bytes. Requests
+   sent before `ready` fail. If the process exits first, the last line is the `error` event, and its status is the
+   class in the [exit codes](#exit-codes).
+4. `--ctx` unset is the smaller of 32,768 and the model's own context, cut to what the Mac holds. Raise it only when
+   the user asks, or when the client is Claude Code ([`claude-code.md`](claude-code.md)).
+5. A file you already have starts with `-m PATH` or `--hf REPO[:QUANT]`. A `--model` value that is an existing path
+   is refused with 64 and `next` `["-m", PATH]`.
 
 A long request is not a stuck one: the server prints one stderr line when each request ends and a `generating` line
 while a long one runs, so `serve.log` tells an agent it is still working.
-
-Do not pass `--place`, `--parallel` or `-ngl`: the Mac server refuses them with 64.
 
 ## 1. What this machine serves
 
@@ -138,7 +154,7 @@ Q8_0, Q6_K or Q5_K_M or a row with `"verified":false`; name one to start it (`--
 Stop the server with SIGTERM to the pid you started, then wait for `stopped` and exit 0.
 
 `bloomery-serve-ds41` and `bloomery-serve-qwen38`, the binaries of one seat each, speak the same events and exit
-codes. A start by name is `bloomery-serve`'s alone.
+codes. A start by name is `bloomery-serve`'s and `bloomery-serve-metal`'s.
 
 ## Exit codes
 
