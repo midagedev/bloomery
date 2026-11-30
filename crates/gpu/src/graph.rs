@@ -16,7 +16,6 @@ use cuda_core::{
     sys,
 };
 use std::ffi::c_void;
-use std::os::unix::fs::OpenOptionsExt;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -548,7 +547,7 @@ impl Branch {
                         deps.cast_mut(),
                         data,
                         n,
-                        sys::CUstreamUpdateCaptureDependencies_flags_enum_CU_STREAM_SET_CAPTURE_DEPENDENCIES,
+                        flag(sys::CUstreamUpdateCaptureDependencies_flags_enum_CU_STREAM_SET_CAPTURE_DEPENDENCIES),
                     )
                 };
                 cu(rc, "cuStreamUpdateCaptureDependencies_v2")?;
@@ -751,13 +750,7 @@ impl MappedHost {
                 format!("a shared page of {bytes} bytes: a whole number of {SHARED_PAGE}"),
             ));
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(create)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
+        let file = os::open_private(path, create)
             .map_err(|e| GpuError::link(what, format!("{}: {e}", path.display())))?;
         let r = MappedHost::map_file(ctx, &file, path, bytes, create, what);
         if r.is_err() && create {
@@ -932,6 +925,17 @@ pub(crate) const SHARED_PAGE: usize = 1 << 16;
 
 // ------------------------------------------------------ stream memory ops
 
+/// A flag constant of the driver as the `unsigned int` its field or parameter
+/// is: the bindings type some enums' constants `c_uint` on Linux and `c_int`
+/// on Windows, where every C enum is an `int`.
+fn flag<T>(v: T) -> std::ffi::c_uint
+where
+    T: TryInto<std::ffi::c_uint>,
+    T::Error: std::fmt::Debug,
+{
+    v.try_into().expect("a driver flag is not negative")
+}
+
 /// An all-zero batch operation.
 fn op_zero() -> sys::CUstreamBatchMemOpParams {
     // SAFETY: every member of the union is a plain C struct of integers, so
@@ -950,7 +954,7 @@ pub fn op_wait_geq(addr: sys::CUdeviceptr, value: u32) -> sys::CUstreamBatchMemO
             sys::CUstreamBatchMemOpParams_union_CUstreamMemOpWaitValueParams_st__bindgen_ty_1 {
                 value,
             },
-        flags: sys::CUstreamWaitValue_flags_enum_CU_STREAM_WAIT_VALUE_GEQ,
+        flags: flag(sys::CUstreamWaitValue_flags_enum_CU_STREAM_WAIT_VALUE_GEQ),
         alias: 0,
     };
     p
@@ -966,7 +970,7 @@ pub fn op_write(addr: sys::CUdeviceptr, value: u32) -> sys::CUstreamBatchMemOpPa
             sys::CUstreamBatchMemOpParams_union_CUstreamMemOpWriteValueParams_st__bindgen_ty_1 {
                 value,
             },
-        flags: sys::CUstreamWriteValue_flags_enum_CU_STREAM_WRITE_VALUE_DEFAULT,
+        flags: flag(sys::CUstreamWriteValue_flags_enum_CU_STREAM_WRITE_VALUE_DEFAULT),
         alias: 0,
     };
     p
@@ -978,7 +982,7 @@ pub fn op_barrier_sys() -> sys::CUstreamBatchMemOpParams {
     let mut p = op_zero();
     p.memoryBarrier = sys::CUstreamBatchMemOpParams_union_CUstreamMemOpMemoryBarrierParams_st {
         operation: sys::CUstreamBatchMemOpType_enum_CU_STREAM_MEM_OP_BARRIER,
-        flags: sys::CUstreamMemoryBarrier_flags_enum_CU_STREAM_MEMORY_BARRIER_TYPE_SYS,
+        flags: flag(sys::CUstreamMemoryBarrier_flags_enum_CU_STREAM_MEMORY_BARRIER_TYPE_SYS),
     };
     p
 }

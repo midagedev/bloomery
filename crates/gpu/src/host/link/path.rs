@@ -75,8 +75,8 @@ pub fn paths(
         ));
     }
     let mark = fabric.map(relay_mark).transpose()?.flatten();
-    let table = std::fs::read_to_string("/proc/net/route")
-        .map_err(|e| GpuError::link(WHAT, format!("/proc/net/route: {e}")))?;
+    let table =
+        os::route_table().map_err(|e| GpuError::link(WHAT, format!("the route table: {e}")))?;
     let routes = Route::table(&table)?;
     let (mine, skipped): (Vec<Vec<PeerPath>>, Vec<Vec<String>>) = peers
         .iter()

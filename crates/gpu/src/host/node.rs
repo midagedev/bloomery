@@ -2706,21 +2706,20 @@ pub(super) mod tests {
         let map = g.mapping();
         let offset = file.find(&release_tensor().name).unwrap().1.offset;
         let at = usize::try_from(g.data_base() + offset).unwrap() + expert * RELEASE_PER;
-        // SAFETY: sysconf reads no memory of ours.
-        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let page = usize::try_from(os::page_bytes().unwrap()).unwrap();
         let (first, end) = (at.div_ceil(page) * page, (at + RELEASE_PER) / page * page);
         let mut vec = vec![0u8; (end - first) / page];
         // SAFETY: `first..end` is whole pages inside the live mapping
         // (page-aligned, as every mapping is), and `vec` holds a byte for each
         // of them.
-        let rc = unsafe {
-            libc::mincore(
+        unsafe {
+            os::mincore(
                 map.as_ptr().add(first).cast_mut().cast(),
                 end - first,
-                vec.as_mut_ptr(),
+                &mut vec,
             )
-        };
-        assert_eq!(rc, 0, "mincore: {}", std::io::Error::last_os_error());
+        }
+        .expect("mincore");
         (vec.len(), vec.iter().filter(|&&b| b & 1 == 1).count())
     }
 

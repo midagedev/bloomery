@@ -3,13 +3,12 @@
 `docs/BUILD.md` is the main build page. This page lists what is different on native Windows.
 
 What works: the pinned cuda-oxide rev builds kernels and launches them on Windows. Its own examples run (vecadd,
-atomics, shared and dynamic shared memory, warp reductions, ldmatrix, CUDA graphs). So do four of `crates/gpu`'s kernel
-modules, copied into a scratch crate that is not in this repository: shared tiles, PTX `red.global` atomics, a
-cooperative launch with a grid barrier, and the round-to-nearest float intrinsics. Their float outputs equalled the
-host's bit for bit, and the grid-barrier kernels' own output checks passed. That was one RTX 5090 (compute capability
-12.0, driver 621.24), Windows 11, CUDA 13.3, cuda-rust rev `ab2b673`, and `--arch sm_120a` for the kernel modules; it
-reports a run, and this repository holds no command that repeats it. What does not work yet: `bloomery-gpu` stops before
-its kernels because three host crates use Unix-only calls (`crates/os`, `crates/verbs`, `crates/gguf`).
+atomics, shared and dynamic shared memory, warp reductions, ldmatrix, CUDA graphs), and so do four of `crates/gpu`'s
+kernel modules copied into a scratch crate: shared tiles, PTX `red.global` atomics, a cooperative launch with a grid
+barrier, and the round-to-nearest float intrinsics, all bit-identical to the host. The host crates build and test,
+and `bloomery-gpu` builds with its kernels: every OS call it makes goes through `crates/os`, and a call Windows does
+not have (`SO_BUSY_POLL`, `/proc/net/route`, a parent-death signal, a thread's own fault counts) is refused by name.
+RDMA (`crates/verbs`) stays Linux-only behind its named refusal.
 
 Run every command below in Git Bash. Paths use drive letters with forward slashes (`C:/...`).
 
@@ -89,6 +88,21 @@ cargo oxide build --arch "$arch" -- -p <crate> --release
 cargo oxide test --arch "$arch" -- -p <crate> --release --lib
 ```
 
+`bloomery-gpu`'s library gate is the same command with `-- --include-ignored --skip hw_held_`, then
+`RUST_TEST_THREADS=1` with `-- --include-ignored hw_held_`, as `just gate-gpu-lib` runs it on Linux.
+
+## Run a model
+
+`generate_inkling2` runs an Inkling 2 file that fits one card, with greedy decoding and no server:
+
+```sh
+cargo oxide build --arch "$arch" -- -p bloomery-gpu-gates --features gpu --release --bin generate_inkling2
+BLOOMERY_REF_MODEL=C:/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf \
+  target/release/generate_inkling2.exe --prompt "The capital of France is" -n 32
+```
+
+Build only the library and this bin of `bloomery-gpu-gates` on Windows, not the `gate_*` bins.
+
 ## The CPU flag
 
 `.cargo/config.toml` builds `x86_64-pc-windows-msvc` for the same CPU as the Linux table: `-C target-cpu=znver3 -C
@@ -103,8 +117,27 @@ attributes and need AVX2 and FMA in any case. The table is in [BUILD.md](BUILD.m
 
 ## Known limits
 
-- GeForce cards run under WDDM. If a kernel runs longer than the TDR delay (2 s unless `TdrDelay` is set), Windows
-  resets the card.
+- GeForce cards run under WDDM. They have no TCC mode (`nvidia-smi -q` shows `Driver Model: WDDM`). If a kernel runs
+  longer than the TDR delay (2 s unless `TdrDelay` is set under
+  `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`), Windows resets the card and logs System event 4101.
+- Page-locked host memory is not capped by the process's working-set quota: `cuMemHostAlloc` and
+  `cuMemHostRegister` with `PORTABLE | DEVICEMAP` take 128 GiB on a 256 GiB host. A raw `VirtualLock` fails with
+  error 1453 above the default working set; `os::lock_pages` raises the quota first.
+- These calls are refused by name on Windows: `SO_BUSY_POLL` (a TCP tier link reads without busy polling), the
+  engram helper's own fault counts (reported as absent, as on macOS), the parent-death signal a gate gives its
+  children (the gate stops by name), and `/proc/net/route`, which only the RDMA path reads.
+- The kernels build without `opt`'s pass: cuda-oxide passes every entry name to `opt` on one command line, which is
+  longer than Windows allows (os error 206). The PTX is valid but unoptimized (`docs/upstream/nvlabs-ledger.md`).
+- Under WDDM a device allocation past the free bytes the driver reports is not refused: with all but six pages of
+  the free bytes held, a room still backs sixteen more pages. A plan sized from the free bytes is unaffected, but
+  `room::tests::hw_held_a_fit_past_the_free_bytes_is_refused_by_name` fails.
+- An NVMe tier cannot give an evicted slot's pages back: `AnonMap::dontneed` (`crates/engram`) is refused by name,
+  so the tier's release fails at its first eviction.
+- The host's cost key reads `/proc/cpuinfo`, so a path that needs it (the cross-stream fallback copy) fails with
+  "read /proc/cpuinfo".
+- A release binary keeps its PTX in an ELF section that `objcopy --rename-section` makes. `llvm-objcopy` cannot
+  rename a COFF section ("option is not supported for COFF"), so a Windows release has no such section yet, and
+  `hw_a_refused_cubin_loads_its_ptx` fails without GNU `objcopy`.
 - Windows long paths are off by default (`LongPathsEnabled` = 0). Keep the checkout short, for example `C:\src\<name>`.
 - Defender's real-time scan covers the build directories unless they are excluded or on a Dev Drive. Make that choice
   for your own machine.

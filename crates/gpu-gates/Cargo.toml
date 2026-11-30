@@ -857,6 +857,10 @@ name = "generate_qwen3moe"
 required-features = ["gpu"]
 
 [[bin]]
+name = "generate_inkling2"
+required-features = ["gpu"]
+
+[[bin]]
 name = "oxart_jit"
 required-features = ["gpu"]
 

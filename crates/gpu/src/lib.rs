@@ -4169,7 +4169,7 @@ mod context_tests {
     /// A card held before the host's room is read leaves the room its load
     /// reads after the open: in a fresh process (no other test's `Gpu`
     /// holding the device), `Gpu::hold_card` brings more than
-    /// [`HELD_FLOOR`] of the process's own anonymous and shared pages — the
+    /// [`HELD_FLOOR`] of the process's own held pages (`os::held_pages_bytes`) — the
     /// first open's, its context and the bundle — and the room read after
     /// `Gpu::open_card` on the held card is the held one, and its pages the
     /// held ones, to within [`OPEN_BAND`]. The hold's floor is read off the
@@ -4200,18 +4200,8 @@ mod context_tests {
             );
             i128::from(bytes)
         };
-        // The process's anonymous and shared pages (`RssAnon`, `RssShmem`).
-        let pages = || -> i128 {
-            let status = std::fs::read_to_string("/proc/self/status").expect("the process status");
-            status
-                .lines()
-                .filter_map(|l| {
-                    let (key, kib) = l.split_once(':')?;
-                    let kib = kib.trim().strip_suffix(" kB")?.parse::<i128>().ok()?;
-                    matches!(key, "RssAnon" | "RssShmem").then_some(kib << 10)
-                })
-                .sum()
-        };
+        // The process's pages off the host's available memory.
+        let pages = || i128::from(os::held_pages_bytes().expect("the process's held pages"));
         let seen = super::census().expect("the census");
         let card = seen.first().expect("a visible device");
         let id = ::model::placement::workstation::DeviceId {

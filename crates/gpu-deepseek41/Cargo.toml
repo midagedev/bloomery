@@ -24,3 +24,5 @@ bloomery-models = { path = "../models" }
 bloomery-engram = { path = "../engram" }
 # Host only: the step and the pair pass are walks of the schedules' overlap (`runtime::sched`).
 bloomery-runtime = { path = "../runtime" }
+# Host only: a saved state records its model file's path as bytes (`body::snap`).
+bloomery-os.workspace = true

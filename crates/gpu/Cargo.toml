@@ -33,7 +33,6 @@ bloomery-runtime = { path = "../runtime" }
 bloomery-verbs = { path = "../verbs" }
 # The expert tier's page shared with a tier node's process through a /dev/shm file (`graph::MappedHost`).
 memmap2.workspace = true
-libc.workspace = true
 # A release binary's `.oxart.ptx` section, read when the driver refuses the cubins its `.oxart` carries
 # (`bundle_module`): the section through object's ELF reader and its bundles through the container parser
 # cuda-core's loader links. Both take the features cuda-core already turns on.
