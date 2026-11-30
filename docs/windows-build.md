@@ -113,7 +113,49 @@ BLOOMERY_REF_MODEL=C:/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf 
   target/release/generate_inkling2.exe --prompt "The capital of France is" -n 32
 ```
 
-Build only the library and this bin of `bloomery-gpu-gates` on Windows, not the `gate_*` bins.
+Of the `gate_*` bins, only `gate_gemm` has been built and run on Windows (`--case bf16_store`, below).
+
+## The server
+
+`bloomery-serve` builds with the release features:
+
+```sh
+cargo oxide build --arch "$arch" -- -p bloomery-gpu-gates --release --bin bloomery-serve \
+  --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint
+```
+
+What was run on one RTX 5090 (driver 621.24, Windows 11):
+
+- `--recommend --json` and `--dry-run --model qwen3.8-flash-next` end with rc 0 once the header cache is sparse (see
+  the limits below).
+- Inkling 2 Mini by path, `-m <file> --port 0`: stdout carries `bound`, then `ready`; `GET /health` answers 503 with
+  the phases `plan` and `load`, then 200; a chat request and a streamed one answer 200 at temperature 0. Ctrl-Break
+  (the server started in its own process group) ends with `{"event":"stopped","cause":"signal","exit":0}` and exit
+  code 0, and `POST /shutdown` with `"cause":"shutdown"` and exit code 0. No System event 4101 was logged.
+- Qwen3.8-Flash-Next `UD-Q4_K_XL` by name (`--model qwen3.8-flash-next`, no `--place`, no lever set): the plan is
+  place `a`, 5,683 experts on the card and 18,893 on the host, context 262,144, with the MTP draft. In a start whose
+  load passes, a short request and one of 5,196 prompt tokens answer 200, with the server holding 29.3 GB of the
+  card ("Dedicated Usage") and 13.5 GB of host memory mapped for it ("Shared Usage"), and no event 4101. That run
+  read the CPU model from a file in place of `/proc/cpuinfo` (the limits below); the load fails in other starts.
+
+## The Windows archive
+
+`tools/release/build-windows.sh <version> <commit>` (`just release-build-windows`) builds `bloomery-serve.exe` and
+`bloomery-quantize.exe` for x86-64-v3 into `target/portable-windows-sm120a/`, checks them and packs
+`target/release-dist/bloomery-<version>-windows-x86_64-cuda-sm120a.zip` with a `.sha256` beside it. The zip has the
+Linux tarball's layout: `bin/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `serving.md`, `README.md`
+(`tools/release/README.release-windows.md`), `VERSION`, and a `SHA256SUMS` of the other files.
+
+- The binaries import Windows' own DLLs (the Universal CRT through `api-ms-win-crt-*`) and `VCRUNTIME140.dll`. The
+  driver's `nvcuda.dll` is loaded at run time, and no CUDA toolkit DLL is needed. The script copies the imported VC
+  runtime DLLs from the build host's VC redist folder into `bin/`, and refuses a binary that imports any other DLL.
+- The GPU code stays sm_120a PTX in the binary's `.oxart` section. The driver compiles it on the first start and caches
+  it, as for the Linux sm_86 archive. The Linux sm_120a archive packs cubins with `objcopy`, which renames an ELF
+  section; a PE file cannot take that step.
+- `tools/release/build-windows.sh --self-test` runs the binary checks on stub tools, on any host.
+- Unpacked into a new directory and started with a `PATH` that holds no CUDA toolkit, LLVM or vcpkg directory, the
+  server loads `VCRUNTIME140.dll` from the archive's `bin/` and the driver's `nvcuda.dll`, and Inkling 2 Mini starts,
+  answers and stops as above (Ctrl-Break and `POST /shutdown`, exit code 0 each). The 0.3.19 zip was 32,694,647 bytes.
 
 ## The CPU flag
 
@@ -140,14 +182,25 @@ attributes and need AVX2 and FMA in any case. The table is in [BUILD.md](BUILD.m
   children (the gate stops by name), and `/proc/net/route`, which only the RDMA path reads.
 - The backend is the pin's source plus the patch above, not the pin as published: it is the one place where a Windows
   build differs from a Linux build in what it compiles with (`docs/upstream/nvlabs-ledger.md`, row 60).
-- The kernels are optimized, and they are the Linux kernels but one. The PTX of `bloomery-gpu` for `sm_120a` was compared
-  entry by entry (`tools/ref/ptx-canon.py`) with a build of the same tree on aarch64 Linux: of 597 entries 588 are
-  identical, 8 are value-equal and `gemm_q3k_bf16` differs. For that kernel the front end hands `opt` another IR on
-  this host (`opt` itself gives the same output for the same input), and the PTX has `add` where Linux has `or` on
-  the masked words. Linux gate evidence covers the other 596 entries; the Q3_K GEMM gates need a run on Windows.
+- The kernels are optimized, and they compute what the Linux kernels compute. The PTX of `bloomery-gpu` for `sm_120a`
+  was compared entry by entry (`tools/ref/ptx-canon.py`) with a build of the same tree on aarch64 Linux: of 597
+  entries 588 are identical, 8 are value-equal and `gemm_q3k_bf16` differs. For that kernel the front end hands `opt`
+  another IR on this host (`opt` itself gives the same output for the same input), and the PTX has `add` where Linux
+  has `or` on the masked words of `q3k_dequant` (`crates/gpu/src/cores.rs`). Each of those words is
+  `x & 0x03030303` shifted, so every byte has bit 7 clear, and `x | 0x80808080` equals `x + 0x80808080` for every
+  such `x`: the two programs give the same bits. `gate_gemm --case bf16_store`, which builds and runs on Windows,
+  passes for Q3_K at m = 7 and m = 300: the BF16 store equals the F32 store rounded to nearest even.
 - Under WDDM a device allocation past the free bytes the driver reports is not refused: with all but six pages of
   the free bytes held, a room still backs sixteen more pages. A plan sized from the free bytes is unaffected, but
   `room::tests::hw_held_a_fit_past_the_free_bytes_is_refused_by_name` fails.
+- Nor is another process's allocation refused when the server holds the card: Windows moves part of the server's
+  memory to host memory instead, as a browser, a game or an image tool holding the card would. A Qwen3.8-Flash-Next
+  server planned its card bytes from the 32.5 GB free at its start; another process then took the card during the
+  load. The `GPU Process Memory` counters showed the server's "Dedicated Usage" fall to about 1 GB while the card
+  stayed full, and once it was ready, 10 to 21 GB on the card and 21.7 GB of "Shared Usage" (host memory). `/health`
+  answered `ok` and no record named it. A short request then ran at a look of 1.5 tokens/s for the prompt and
+  1.2 for decode, against 14 and 73 for the same request in a start that held the card alone. On Windows, give a
+  large model the card alone.
 - Under WDDM a new VMM mapping at an address (`cuMemUnmap`, then `cuMemMap` of another allocation and
   `cuMemSetAccess`) takes effect under the work still running on that address, and that work's access faults: CUDA
   error 700, with System event 13 from `nvlddmkm` ("MMU NACK"). The Linux driver completes that sequence when the new
@@ -156,11 +209,24 @@ attributes and need AVX2 and FMA in any case. The table is in [BUILD.md](BUILD.m
   zeroing of the device's spare page, which runs through the page a room's first fit maps next.
 - An NVMe tier cannot give an evicted slot's pages back: `AnonMap::dontneed` (`crates/engram`) is refused by name,
   so the tier's release fails at its first eviction.
-- The host's cost key reads `/proc/cpuinfo`, so a path that needs it (the cross-stream fallback copy) fails with
-  "read /proc/cpuinfo".
-- A release binary keeps its PTX in an ELF section that `objcopy --rename-section` makes. `llvm-objcopy` cannot
-  rename a COFF section ("option is not supported for COFF"), so a Windows release has no such section yet, and
-  `hw_a_refused_cubin_loads_its_ptx` fails without GNU `objcopy`.
+- The host's cost key reads `/proc/cpuinfo`, so a path that needs it fails with "read /proc/cpuinfo": the
+  cross-stream fallback copy, and every load that puts experts on the host (`host::costs`), such as Qwen3.8-Flash-Next
+  at its default plan on one 32 GB card, at the end of its load.
+- `--recommend` writes each catalog model's header into the cache with `set_len` of the file's full size
+  (`crates/model-hf/src/remote.rs`). Linux leaves the unwritten span sparse; NTFS allocates it, so one `--recommend`
+  took 741 GiB of disk before it failed with os error 112. With `os::set_len_sparse` at those three calls the same
+  cache takes 0.29 GiB on disk.
+- The Qwen3.8-Flash-Next load above failed in 6 of 10 starts, about one second into its load phase, before the
+  host tier's load lines: `cuMemsetD8Async: DriverError(700, "an illegal memory access was encountered")`. It failed
+  on a card no other process held, and with the draft off, the K/V planes on the card alone or a context of 8192.
+  With `CUDA_LAUNCH_BLOCKING=1` the load passes, but the first request then stops the engine (the residency machine
+  waits on staging copies that do not land). The error is reported as exit code 1 (`refused`), where an engine
+  failure is exit code 70.
+- `CUDA_SCALE_LAUNCH_QUEUES` cannot be set by the process itself: Windows has loader threads running before `main`, so
+  the server prints that the lever was not set. Set it in the environment.
+- The Linux sm_120a archive keeps its PTX in an ELF section that `objcopy --rename-section` makes. `llvm-objcopy`
+  cannot rename a COFF section ("option is not supported for COFF"), so the Windows archive carries PTX alone (above),
+  and `hw_a_refused_cubin_loads_its_ptx` fails without GNU `objcopy`.
 - Windows long paths are off by default (`LongPathsEnabled` = 0). Keep the checkout short, for example `C:\src\<name>`.
 - Defender's real-time scan covers the build directories unless they are excluded or on a Dev Drive. Make that choice
   for your own machine.
