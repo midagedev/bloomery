@@ -17,6 +17,11 @@ rustflags = ["-C", "target-cpu=znver3", "-C", "target-feature=-sse4a"]
 [target.aarch64-unknown-linux-gnu]
 rustflags = ["-C", "target-cpu=native"]
 
+# Windows (MSVC) runs on the same Zen 3 machine as the x86_64 Linux table, so it takes the same list and the same
+# -sse4a reason.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=znver3", "-C", "target-feature=-sse4a"]
+
 # cuda-device, cuda-host and cuda-macros use `#![feature(..)]` gates, and `cargo oxide` passes `-Z` options to rustc. The
 # pinned toolchain is a stable release (rust-toolchain.toml), which accepts both only with RUSTC_BOOTSTRAP=1. This is the
 # same entry `cargo oxide new` writes into a project's .cargo/config.toml. bloomery's own crates use no feature gate.
