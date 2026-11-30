@@ -3040,13 +3040,15 @@ impl PromptProgram<'_> {
         if self.p.card.hostless(l) {
             return Ok(());
         }
-        let Some(side) = self.p.card.tier().filter(|t| t.k(l) > 0) else {
+        let tiered = port.tier_k(l)? > 0;
+        let Some(side) = self.p.card.tier().filter(|_| tiered) else {
             return port
                 .hybrid()
                 .enqueue_download(stream, [&b.normed, &ub.weights], &b.ids, key);
         };
-        // A tiered layer's route carries each slot's tier place too, which the
-        // tier's service reads.
+        // A layer the batch routes to the tier (`BatchLeg::tier_k`: a tier on
+        // a node runs no block, so its experts are the host's) carries each
+        // slot's tier place too, which the tier's service reads.
         let tsel = ub.tsel.as_mut().ok_or(GpuError::State {
             what: WHAT,
             missing: "the tier places of a batch made with a tier",
@@ -3074,15 +3076,16 @@ impl PromptProgram<'_> {
 
     /// `at`'s card experts, where the slot map puts any, and its shared
     /// expert by chunk, under its host leg; the card sum joined with the
-    /// shared expert's output after them ([`ffn::enqueue_join`]).
-    fn shadow_rows(&mut self, at: At) -> Result<(), GpuError> {
+    /// shared expert's output after them ([`ffn::enqueue_join`]), unless the
+    /// layer is `tiered` for the batch ([`BatchLeg::tier_k`]), whose join
+    /// waits for the tier's rows ([`PromptProgram::join_tier`]).
+    fn shadow_rows(&mut self, at: At, tiered: bool) -> Result<(), GpuError> {
         let l = at.layer;
         let (gpu, w, t) = (self.gpu, self.w, self.t[at.unit]);
         let stream = gpu.stream();
         let c = self.p.cfg[l];
         let n = self.p.d.embd;
         let card = self.p.card.has(l);
-        let tiered = self.p.card.tier_k(l) > 0;
         let b = &mut *self.b;
         let ub = &self.u[at.unit];
         if card {
@@ -3138,12 +3141,16 @@ impl PromptProgram<'_> {
     /// every token's slots in slot order from the stage card's downs or the
     /// tier's rows (`ds41_ffn_card_acc_8_tier`), then the shared expert's
     /// output added — the shadow's two launches of a one-card layer.
-    fn join_tier(&mut self, port: &mut BatchLeg<'_, HostRun>, at: At) -> Result<(), GpuError> {
+    fn join_tier(
+        &mut self,
+        port: &mut BatchLeg<'_, HostRun>,
+        at: At,
+        n_tier: usize,
+    ) -> Result<(), GpuError> {
         let l = at.layer;
         let (gpu, t) = (self.gpu, self.t[at.unit]);
         let n = self.p.d.embd;
         let n_card = self.p.card.n_card(l);
-        let n_tier = self.p.card.tier_k(l);
         let batch = self.p.card.batch();
         let b = &mut *self.b;
         let ub = &self.u[at.unit];
@@ -3308,8 +3315,9 @@ impl<'a> LayerProgram for PromptProgram<'a> {
             return Ok(());
         }
         let enq = port.part_start();
-        let r = self
-            .shadow_rows(at)
+        let r = port
+            .tier_k(at.layer)
+            .and_then(|k| self.shadow_rows(at, k > 0))
             .and_then(|()| port.mark(at, Mark::Shadow as usize));
         port.part_end(at, enq);
         r
@@ -3324,13 +3332,18 @@ impl<'a> LayerProgram for PromptProgram<'a> {
         }
         let enq = port.part_start();
         let r = (|| {
-            if self.p.card.tier_k(l) > 0 {
-                self.join_tier(port, at)?;
+            let n_tier = port.tier_k(l)?;
+            if n_tier > 0 {
+                self.join_tier(port, at, n_tier)?;
             }
             let n = self.p.d.embd;
             let t = self.t[at.unit];
             let b = &mut *self.b;
-            let shadowed = if self.p.card.sums(l) { &b.pre } else { &b.sh_y };
+            let shadowed = if self.p.card.has(l) || n_tier > 0 {
+                &b.pre
+            } else {
+                &b.sh_y
+            };
             if self.p.card.hostless(l) {
                 span_mut(WHAT, &mut b.out, 0, t * n)?
                     .copy_from_device_raw(&*span(WHAT, shadowed, 0, t * n)?, self.gpu.stream())?;
