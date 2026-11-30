@@ -128,7 +128,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use crate::{Draft, TapNeed, Verify};
+use crate::{Draft, TapNeed, Verify, Widths, Window};
 
 /// A clock the chooser reads once a pass.
 pub trait Clock {
@@ -989,6 +989,16 @@ pub struct Choosing<D, C = Wall> {
     /// holds [`Rule::min_timings`] readings.
     walk: Timings,
     walk_ms: f64,
+    /// The widths the window runs, index `k` the passes that verify `k` ids:
+    /// every width when the chooser is built, the window's own after
+    /// [`Choosing::on_window`] (index 0, the plain step, always). Every pass
+    /// the chooser forces, probes or cuts to runs one of them.
+    keyed: Vec<bool>,
+    /// Whether the window skips a width between its narrowest and its widest
+    /// ([`Choosing::on_window`]): a position past the widest narrow width is
+    /// then measured only by a wide window, and a narrow window's success is
+    /// no evidence against it ([`Choosing::calibrate`]).
+    sparse: bool,
     /// The last readings of each width's cost: index `k` the passes that
     /// verified `k` ids, index 0 the plain steps.
     costs: Vec<Timings>,
@@ -1093,6 +1103,8 @@ where
             gated: vec![0.0; D::WIDTH],
             walk: Timings::new("walk", rule.timings),
             walk_ms: 0.0,
+            keyed: vec![true; widths],
+            sparse: false,
             costs: (0..widths)
                 .map(|k| Timings::new(if k == 0 { "step" } else { "verify" }, rule.timings))
                 .collect(),
@@ -1136,6 +1148,57 @@ impl<D, C: Clock> Choosing<D, C> {
     /// See [`Choosing::draft`].
     pub fn draft_mut(&mut self) -> &mut D {
         &mut self.draft
+    }
+
+    /// The chooser of the window `M`: every pass it forces, probes or cuts to
+    /// runs a width the window keys ([`Widths::has`]), the warm-up rotating
+    /// those (a rule with a [`Rule::seed`] rotates the plain step alone and
+    /// seeds those widths' costs) and the gate rating those. A window that
+    /// keys every width from 2 to its widest (a captured pass's) leaves the
+    /// chooser as built, so a seat of such a window changes nothing; a wider
+    /// window (the recall draft's 32 rows, which keys 2 to 8 and 32) is rated
+    /// on the widths it runs alone, so no width between them is waited on for
+    /// a reading it never gets. Refused by name where the draft's widest
+    /// proposal is not a width of the window.
+    ///
+    /// # Errors
+    ///
+    /// [`WidthError::Rule`] where the window does not key the draft's widest
+    /// verify.
+    pub fn on_window<const M: usize>(mut self) -> Result<Choosing<D, C>, WidthError>
+    where
+        Window<M>: Widths,
+    {
+        let widest = self.keyed.len() - 1;
+        if !Window::<M>::has(widest + 1) {
+            return Err(WidthError::Rule(
+                "the window does not key a verify of the draft's widest proposal",
+            ));
+        }
+        for k in 1..=widest {
+            self.keyed[k] = Window::<M>::has(k + 1);
+        }
+        self.sparse = self.keyed.iter().any(|&k| !k);
+        if self.rule.seed.is_none() {
+            self.warm = self.widths().rev().collect();
+        }
+        Ok(self)
+    }
+
+    /// The widths the chooser runs, ascending: 0 the plain step, then each
+    /// width of the window ([`Choosing::on_window`]).
+    fn widths(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        (0..self.keyed.len()).filter(|&k| self.keyed[k])
+    }
+
+    /// The widest width the chooser runs that verifies at most `n` ids; 0
+    /// when none: a width a proposal of `n` ids cannot fill falls to the
+    /// widest of the window's below it.
+    fn fit(&self, n: usize) -> usize {
+        (0..=n.min(self.keyed.len() - 1))
+            .rev()
+            .find(|&k| self.keyed[k])
+            .unwrap_or(0)
     }
 
     /// A prompt call of the draft's own, `f` run on the draft with the chooser's flight forgotten
@@ -1380,7 +1443,7 @@ impl<D, C: Clock> Choosing<D, C> {
             return;
         };
         self.seeded = true;
-        for k in 1..self.costs.len() {
+        for k in (1..self.costs.len()).filter(|&k| self.keyed[k]) {
             let ms = step * (1.0 + seed.pass + seed.row * k as f64);
             for _ in 0..self.rule.min_timings {
                 self.costs[k].push(ms);
@@ -1399,7 +1462,7 @@ impl<D, C: Clock> Choosing<D, C> {
     /// `a.len()`, the wider on a tie; `None` while a cost is unread.
     fn best(&self, a: &[f64]) -> Option<(f64, usize)> {
         let mut best: Option<(f64, usize)> = None;
-        for k in 1..=a.len() {
+        for k in (1..=a.len()).filter(|&k| self.keyed[k]) {
             let r = self.rate(a, k)?;
             if best.is_none_or(|(b, _)| r >= b) {
                 best = Some((r, k));
@@ -1412,7 +1475,7 @@ impl<D, C: Clock> Choosing<D, C> {
     /// unless `a` rates another by the margin above it, each at its own cost
     /// (the module); `None` while a cost is unread.
     fn cut_of(&self, a: &[f64], w: usize) -> Option<usize> {
-        let w = w.min(a.len());
+        let w = self.fit(w.min(a.len()));
         let held = self.rate(a, w)?;
         let (best, b) = self.best(a)?;
         Some(if b != w && best > held * self.rule.margin {
@@ -1509,7 +1572,8 @@ impl<D, C: Clock> Choosing<D, C> {
         };
         warmed[k].1 += 1;
         let costs = &self.costs;
-        let renewed = |w: usize| 2 * warmed[w].1 > costs[w].len();
+        let keyed = &self.keyed;
+        let renewed = |w: usize| !keyed[w] || 2 * warmed[w].1 > costs[w].len();
         let band = self.rule.margin_close;
         let moved = renewed(k)
             && warmed[k]
@@ -1521,7 +1585,8 @@ impl<D, C: Clock> Choosing<D, C> {
         }
         self.start = Start::Settled;
         if moved {
-            for w in (0..self.costs.len()).rev() {
+            let all: Vec<usize> = self.widths().rev().collect();
+            for w in all {
                 self.start_over(w);
             }
         }
@@ -1540,7 +1605,7 @@ impl<D, C: Clock> Choosing<D, C> {
     /// no window is in or a cost is unread.
     fn decision(&mut self) -> Option<usize> {
         let mut a = std::mem::take(&mut self.gated);
-        self.dwelling = self.dwelling && self.fresh.iter().any(|&n| n < self.rule.dwell);
+        self.dwelling = self.dwelling && self.widths().any(|k| self.fresh[k] < self.rule.dwell);
         let decided = self.decided(&mut a);
         self.gated = a;
         decided
@@ -1550,7 +1615,7 @@ impl<D, C: Clock> Choosing<D, C> {
     fn decided(&self, a: &mut [f64]) -> Option<usize> {
         let plain = 1.0 / self.medians[0]?;
         let (mut held, mut cut, mut best) = (None, 0, None);
-        for w in 1..=a.len() {
+        for w in (1..=a.len()).filter(|&w| self.keyed[w]) {
             let (r, below) = self.gate_rate(w, a)?;
             if w == self.width {
                 (held, cut) = (Some(r), below);
@@ -1578,7 +1643,7 @@ impl<D, C: Clock> Choosing<D, C> {
     /// window's own profile `a[..n]` rates another by the margin above it.
     fn cut(&self, n: usize) -> usize {
         self.cut_of(&self.a[..n], self.width)
-            .unwrap_or(self.width.min(n))
+            .unwrap_or_else(|| self.fit(self.width.min(n)))
     }
 
     /// The proposal's probabilities of its first `n` ids into the mean
@@ -1609,7 +1674,7 @@ impl<D, C: Clock> Choosing<D, C> {
 
     /// The width read longest ago, the incumbent aside.
     fn stalest(&self) -> usize {
-        (0..self.costs.len())
+        self.widths()
             .filter(|&k| k != self.width)
             .min_by_key(|&k| self.read_at[k])
             .unwrap_or(self.width)
@@ -1626,7 +1691,11 @@ impl<D, C: Clock> Choosing<D, C> {
     /// (the module): each tested position's gain moves toward its hit — a
     /// hit for `i < j`, the miss at `i = j` when `j < k` — and when all `k`
     /// were kept the positions past them move toward the deepest tested
-    /// one's.
+    /// one's. Where the window skips widths ([`Choosing::on_window`]) a
+    /// position some pass has tested keeps its own evidence: a narrow
+    /// window's success pulls only the positions no pass has reached, or the
+    /// narrow windows that follow every wide miss undo it, and the gate
+    /// rates the wide window as if the text were a rewrite.
     fn calibrate(&mut self, k: usize, j: usize) {
         let step = self.rule.calibrate;
         let tested = (j + usize::from(j < k)).min(self.gains.len());
@@ -1642,7 +1711,10 @@ impl<D, C: Clock> Choosing<D, C> {
         }
         if j == k && k > 0 {
             let deepest = self.gains[k - 1];
-            for g in &mut self.gains[k..] {
+            for (i, g) in self.gains.iter_mut().enumerate().skip(k) {
+                if self.sparse && self.tested[i] > 0 {
+                    continue;
+                }
                 *g += step * (deepest - *g);
             }
         }
@@ -1849,7 +1921,7 @@ where
             self.learn(n);
         }
         let k = match forced {
-            Some(k) => k.min(n),
+            Some(k) => self.fit(k.min(n)),
             None => {
                 if filled {
                     self.gate();
@@ -2274,6 +2346,270 @@ mod tests {
             self.last = *out.last().unwrap();
             (self.spec.draft().width(), c.proposed)
         }
+    }
+
+    /// A draft of 31 ids whose first `right` are the target's own next
+    /// tokens and the rest are not, every window the same: the recall
+    /// draft's width on the mock, its acceptance a datum of the test.
+    struct Run31 {
+        right: Rc<Cell<usize>>,
+    }
+
+    impl Draft<Mock> for Run31 {
+        const WIDTH: usize = 31;
+        const TAPS: TapNeed = TapNeed::None;
+
+        fn begin(&mut self, _t: &Mock, _prompt: &[u32], _first: u32) -> Result<(), MockError> {
+            Ok(())
+        }
+
+        fn propose(
+            &mut self,
+            t: &mut Mock,
+            last: u32,
+            out: &mut [u32],
+        ) -> Result<usize, MockError> {
+            let n = out.len().min(Self::WIDTH);
+            let truth = t.greedy_after(last, n);
+            for (i, o) in out[..n].iter_mut().enumerate() {
+                *o = if i < self.right.get() {
+                    truth[i]
+                } else {
+                    (truth[i] + 1) % 5
+                };
+            }
+            Ok(n)
+        }
+
+        fn accept(
+            &mut self,
+            _t: &mut Mock,
+            _rows: &[u32],
+            _out: &[u32],
+            _accepted: usize,
+        ) -> Result<(), MockError> {
+            Ok(())
+        }
+
+        fn stepped(&mut self, _t: &mut Mock, _last: u32, _next: u32) -> Result<(), MockError> {
+            Ok(())
+        }
+    }
+
+    /// The mock clock's plain step, µs. The verifies of the recall draft's
+    /// window are priced in units of it (`wide_costs`): a line over 2 to 8
+    /// rows up to the captured verify's cost, a line over 8 to 31 rows up to
+    /// the wide pass's, and the wide pass of 32 rows with its eager launches;
+    /// rows 9 to 31 are never run.
+    const WIDE_STEP_US: u64 = 6_134;
+
+    fn wide_costs() -> Vec<u64> {
+        let units = |rows: usize| {
+            if rows <= 8 {
+                1.0 + (rows - 1) as f64 * (2.605 - 1.0) / 7.0
+            } else if rows < 32 {
+                2.605 + (rows - 8) as f64 * (5.817 - 2.605) / 24.0
+            } else {
+                5.817 + 0.107
+            }
+        };
+        (2..=32)
+            .map(|r| (units(r) * WIDE_STEP_US as f64).round() as u64)
+            .collect()
+    }
+
+    /// A [`Run31`] behind the chooser of the window of 32 rows, standing
+    /// after a prompt.
+    struct WideRig {
+        t: Mock,
+        spec: Speculative<Choosing<Run31, Rc<Clockwork>>, 32>,
+        right: Rc<Cell<usize>>,
+        last: u32,
+    }
+
+    impl WideRig {
+        fn new(right: usize) -> WideRig {
+            WideRig::on_rule(right, Rule::DEFAULT)
+        }
+
+        /// The rig under `rule` (the chooser's start: a rotation, or a seed).
+        fn on_rule(right: usize, rule: Rule) -> WideRig {
+            let clock = Clockwork::new(WIDE_STEP_US, 0);
+            clock.verify_rows(&wide_costs());
+            let right = Rc::new(Cell::new(right));
+            let draft = Run31 {
+                right: Rc::clone(&right),
+            };
+            let choosing = draft
+                .choosing_by(Mode::Cost, rule, Rc::clone(&clock))
+                .unwrap()
+                .on_window::<32>()
+                .unwrap();
+            let mut spec = Speculative::new(choosing);
+            let mut t = Mock::new().with_ctx(1_000_000).with_clock(clock);
+            let prompt = [1, 2, 3, 1, 2];
+            let last = spec.prompt(&mut t, &prompt).unwrap();
+            spec.begin(&t, &prompt, last).unwrap();
+            WideRig {
+                t,
+                spec,
+                right,
+                last,
+            }
+        }
+
+        /// `n` passes, the rows each ran.
+        fn run(&mut self, n: usize) -> Vec<usize> {
+            let mut out = Vec::with_capacity(32);
+            let mut rows = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.clear();
+                let c = self.spec.pass(&mut self.t, self.last, &mut out).unwrap();
+                rows.push(c.rows);
+                self.last = *out.last().unwrap();
+            }
+            rows
+        }
+    }
+
+    /// The chooser of a window that keys a few widths (the recall draft's 8
+    /// captured rows and the wide pass) rates, rotates, probes and cuts
+    /// those only: the list is the window's, in order, widest first for the
+    /// warm-up; a width no verify of the window runs is no width, and a
+    /// proposal's room falls to the widest the list holds under it. A window
+    /// that keys every width leaves the chooser as built. [derived] from
+    /// `Widths::has` of `Window<32>`: rows 2 to 8 and 32, so ids 1 to 7 and
+    /// 31.
+    #[test]
+    fn a_window_that_keys_some_widths_is_chosen_over_those() {
+        let clock = Clockwork::new(WIDE_STEP_US, 0);
+        let right = Rc::new(Cell::new(31));
+        let build = || {
+            Run31 {
+                right: Rc::clone(&right),
+            }
+            .choosing_by(Mode::Cost, Rule::DEFAULT, Rc::clone(&clock))
+            .unwrap()
+        };
+        let c = build().on_window::<32>().unwrap();
+        assert_eq!(c.widths().collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6, 7, 31]);
+        assert_eq!(c.warm, [31, 7, 6, 5, 4, 3, 2, 1, 0]);
+        let fit: Vec<usize> = [0, 1, 7, 8, 30, 31].iter().map(|&n| c.fit(n)).collect();
+        assert_eq!(fit, [0, 1, 7, 7, 7, 31]);
+        // The window that keys no verify of the draft's widest, or one
+        // narrower, is refused by name.
+        for refused in [build().on_window::<8>(), build().on_window::<24>()] {
+            assert!(matches!(refused, Err(WidthError::Rule(_))));
+        }
+        // A window that keys every width leaves the list as built.
+        let draft =
+            Scored::<false>::new(&Rc::new(Cell::new([1.0; 3])), &Rc::new(Cell::new([1.0; 3])));
+        let c = draft
+            .choosing_by(Mode::Cost, Rule::DEFAULT, Rc::clone(&clock))
+            .unwrap();
+        let built = (c.keyed.clone(), c.warm.clone());
+        let c = c.on_window::<4>().unwrap();
+        assert_eq!((c.keyed.clone(), c.warm.clone()), built);
+        assert_eq!(c.keyed, [true; 4]);
+    }
+
+    /// The chooser of the recall draft's window runs only the verifies that
+    /// window has: 100 passes at every acceptance run rows 1 to 8 and 32
+    /// alone ([`Window::one`] panics by name on any other, so a width off
+    /// the list fails here), the warm-up's rotation of 9 widths 4 readings
+    /// each. On a rewrite (all 31 ids right) the gate sits at the wide
+    /// window: 32 rows is 3.1x the plain step's rows at 5.92 steps. [derived]
+    /// where 8 rows keep 8 of 2.605 steps: 3.07 rows a step against 5.4.
+    /// On text the draft gets right 2 ids of, it leaves: a window of 3 rows
+    /// keeps 3 of about 1.6 steps. Expected: after the warm-up, at least 90
+    /// % of the right-31 run's passes are 32 rows; the right-2 run ends at a
+    /// width of 2 or 3 ids.
+    #[test]
+    fn the_wide_gate_holds_on_a_rewrite_and_leaves_what_does_not_pay() {
+        let mut r = WideRig::new(31);
+        let warm = r.run(36);
+        assert_eq!(warm.iter().filter(|&&n| n == 32).count(), 4);
+        let steady = r.run(400);
+        let wide = steady.iter().filter(|&&n| n == 32).count();
+        assert!(wide * 10 >= steady.len() * 9, "{wide} of {}", steady.len());
+        assert!(
+            warm.iter().chain(&steady).all(|n| matches!(n, 1..=8 | 32)),
+            "{:?}",
+            warm.iter()
+                .chain(&steady)
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+
+        let mut r = WideRig::new(2);
+        r.run(36);
+        let steady = r.run(400);
+        assert!(
+            steady.iter().all(|n| matches!(n, 1..=8 | 32)),
+            "{:?}",
+            steady.iter().collect::<std::collections::BTreeSet<_>>()
+        );
+        let wide = steady.iter().filter(|&&n| n == 32).count();
+        assert!(wide * 10 <= steady.len(), "{wide} of {}", steady.len());
+        assert!(
+            (2..=3).contains(&r.spec.draft().width()),
+            "{}",
+            r.spec.draft().width()
+        );
+        // The same draft turns to a rewrite: the wide window comes back.
+        r.right.set(31);
+        let back = r.run(2_000);
+        assert!(back.iter().filter(|&&n| n == 32).count() > 1_000);
+    }
+
+    /// A rule with a seed starts the recall draft's window with no rotation:
+    /// the plain step alone is read (four passes), the verify widths of the
+    /// window (1 to 7 ids and 31) start on the seed's line and nothing else,
+    /// and the gate decides from the first window on. [derived] the seed line
+    /// puts the 32-row pass at 1 + 0.09 + 0.2 · 31 = 7.29 steps, the mock's
+    /// pass costs 5.92, so a rewrite that keeps every row still rates the
+    /// window above the 8-row one at the seed (32 rows over 7.29 steps is 4.4
+    /// rows a step, 8 rows over 2.49 steps 3.2): after the first five wide
+    /// passes the readings have replaced the seed. Expected: the first four
+    /// passes are plain steps, no pass runs a width off the list, at least
+    /// 90 % of the passes after the first 40 are 32 rows on a rewrite and at
+    /// most 10 % on text the draft gets right 2 ids of.
+    #[test]
+    fn a_seeded_window_starts_on_the_plain_step_and_reaches_the_wide_gate() {
+        let seeded = Rule {
+            seed: Some(Seed::LINE),
+            ..Rule::DEFAULT
+        };
+        let mut r = WideRig::on_rule(31, seeded);
+        assert_eq!(
+            r.spec.draft().warm,
+            [0],
+            "a seeded rule rotates the step alone"
+        );
+        let start = r.run(4);
+        assert_eq!(start, [1; 4], "the plain step's readings come first");
+        let rest = r.run(36);
+        let steady = r.run(400);
+        let wide = steady.iter().filter(|&&n| n == 32).count();
+        assert!(wide * 10 >= steady.len() * 9, "{wide} of {}", steady.len());
+        assert!(
+            start
+                .iter()
+                .chain(&rest)
+                .chain(&steady)
+                .all(|n| matches!(n, 1..=8 | 32)),
+            "a width off the window's list ran"
+        );
+
+        let mut r = WideRig::on_rule(2, seeded);
+        r.run(40);
+        let steady = r.run(400);
+        let wide = steady.iter().filter(|&&n| n == 32).count();
+        assert!(wide * 10 <= steady.len(), "{wide} of {}", steady.len());
+        assert!(
+            (2..=3).contains(&r.spec.draft().width()),
+            "{}",
+            r.spec.draft().width()
+        );
     }
 
     /// A closed gate re-reads the stale cost it closed on: a warm-up whose

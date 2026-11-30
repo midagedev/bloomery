@@ -386,6 +386,27 @@ impl std::fmt::Display for CtxDoesNotFit {
 
 impl std::error::Error for CtxDoesNotFit {}
 
+/// `e` with `note` after its words, where `e` is a refusal of a context ([`CtxDoesNotFit`] or
+/// [`FloorShort`]): the type stays, since a start reads the hint it offers from it. Any other
+/// refusal is returned as it is.
+#[must_use]
+pub fn noting(e: GateError, note: &str) -> GateError {
+    let e = match e.downcast::<CtxDoesNotFit>() {
+        Ok(mut short) => {
+            short.text.push_str(note);
+            return short;
+        }
+        Err(e) => e,
+    };
+    match e.downcast::<FloorShort>() {
+        Ok(mut short) => {
+            short.text.push_str(note);
+            short
+        }
+        Err(e) => e,
+    }
+}
+
 /// A seat's boxed plan refusal read as a short memory
 /// ([`placement::ctx_ask::PlanRefusal::short`]): the family's error `E` when
 /// the box holds one, else a bare placement error's card reading, else a host

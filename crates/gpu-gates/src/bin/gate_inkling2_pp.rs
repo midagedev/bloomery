@@ -74,10 +74,25 @@
 //!     entry takes at no load (8 rows, 33 rows) for its range, each leaving the model where it
 //!     stood: the next step equals a run that made no call.
 //!
+//! 17. `wide_windows_leave_the_pass_state`: the served shape of the wide verify, a chain of
+//!     windows each taken back to its kept rows ([`CHAIN`]: windows of 9 to 32 rows, one kept
+//!     whole, one kept to its anchor, plain steps between) on a load whose rings were built for
+//!     the widest window, from the sequence's start and from five positions under the windowed
+//!     key rings' turn, under each pass word. A window's rejected rows are fed ids the sequence
+//!     does not carry there (a draft that missed), so what they leave in the stores is not what
+//!     the kept path writes later. The oracle is the state, not an argmax: a replay
+//!     that runs only the kept rows of each window as a prompt pass (and the same plain steps)
+//!     leaves the same key and value rows of every position a later window attends, the same
+//!     conv ring slots of the last three positions (the ones the next row reads), and the same
+//!     token and logits bits for the two steps that follow. A window's rows are the pass's rows
+//!     whose argmax the step's arithmetic does not always agree with, so no clause asks the
+//!     chain for the step's ids: what a served stream carries from one window to the next is the
+//!     pass's own values for the kept rows, and this clause holds that and nothing else.
+//!
 //! Clauses 8 and 9 read the tier's model file (the fixture's on the fixture tier, the Mini's on
-//! the real tier): its expert stacks, nothing else. Clauses 10 to 16 load the whole file; 10, 11,
-//! 13, 14, 15 and 16 run on the fixture tier, where the sets are (14 and 15 on loads of their
-//! own, built for the window); the real tier runs 12 and the development timing (the pass at
+//! the real tier): its expert stacks, nothing else. Clauses 10 to 17 load the whole file; 10, 11,
+//! 13, 14, 15, 16 and 17 run on the fixture tier, where the sets are (14, 15 and 17 on loads of
+//! their own, built for the window); the real tier runs 12 and the development timing (the pass at
 //! `DEV_P` rows and the graph step at `DEV_DEPTH`, printed, no pin).
 //!
 //! What 14 and 15 cannot see: the fixture fills every mix query with 1, so the head's mix over the
@@ -102,7 +117,13 @@
 //! `pass_is_the_oracle`; a pass buffer one row short turns `pass_reserve`; a head group that
 //! reads its rows from the first group's base turns `wide_verify_is_pass` at the ninth row; a
 //! conv ring one row short of the window with the lever on turns the whole-window case of
-//! `wide_verify_rolls_back` (two short, the one-row case too).
+//! `wide_verify_rolls_back` (two short, the one-row case too); a rollback that takes back no
+//! more than the captured verify's 7 positions turns `wide_verify_rolls_back` and
+//! `wide_windows_leave_the_pass_state` (a rollback refused by name); a rollback that leaves the
+//! held position where it was stops the gate at `wide_verify_rolls_back` (the next step is refused
+//! by name); a window staged at the written end instead of the held position turns
+//! `wide_windows_leave_the_pass_state` alone (the single-window clauses start a window at its
+//! own end).
 //! A native fill that scales its codes by half turns `moe_rows`' FP4 clauses and the first visits
 //! of `full` and `gate-up`; the `exact` word left reading the FP4 rows turns `exact`'s clauses and
 //! `pass_act_words`; `gate-up` left running the down GEMM in FP4 turns `pass_act_words`.
@@ -2105,6 +2126,217 @@ mod gate {
             ))
         }
 
+        /// One link of clause 17's chain: a window of `rows` rows walked as a wide verify of which
+        /// the first `kept` stay (`rows` 1 is a plain step).
+        #[derive(Clone, Copy)]
+        struct Link {
+            rows: usize,
+            kept: usize,
+        }
+
+        /// Clause 17's chain: windows of 32, 32, 32, 32, 9 and 32 rows kept to 10 rows, 1 row (the
+        /// anchor alone), the whole window, 23 rows, 3 rows and 17 rows, and plain steps after the
+        /// second and the fourth window and again after the fifth: six windows, five taken back
+        /// by 22, 31, 9, 6 and 15 positions, one kept whole.
+        const CHAIN: [Link; 9] = [
+            Link { rows: 32, kept: 10 },
+            Link { rows: 32, kept: 1 },
+            Link { rows: 1, kept: 1 },
+            Link { rows: 32, kept: 32 },
+            Link { rows: 32, kept: 23 },
+            Link { rows: 1, kept: 1 },
+            Link { rows: 9, kept: 3 },
+            Link { rows: 1, kept: 1 },
+            Link { rows: 32, kept: 17 },
+        ];
+
+        /// The positions the chain keeps, from its start.
+        const CHAIN_KEPT: usize = 10 + 1 + 1 + 32 + 23 + 1 + 3 + 1 + 17;
+
+        const _: () = {
+            let mut kept = 0;
+            let mut i = 0;
+            while i < CHAIN.len() {
+                assert!(CHAIN[i].kept >= 1 && CHAIN[i].kept <= CHAIN[i].rows);
+                assert!(CHAIN[i].rows == 1 || CHAIN[i].rows > 8);
+                assert!(CHAIN[i].rows <= WIDE_VERIFY_ROWS);
+                kept += CHAIN[i].kept;
+                i += 1;
+            }
+            assert!(kept == CHAIN_KEPT);
+        };
+
+        /// An id of set `e`'s prompt other than `id`, picked from `at`: what a draft that missed
+        /// feeds a rejected row.
+        fn other_than(s: &SetE, id: u32, at: usize) -> u32 {
+            let pool = &s.prompt;
+            (0..pool.len())
+                .map(|k| pool[(at * 7 + k) % pool.len()])
+                .find(|&other| other != id)
+                .expect("a prompt of more than one distinct id")
+        }
+
+        /// What one arm of clause 17 leaves: the stores at the chain's end, and the token and logits
+        /// of the two steps after it.
+        struct ChainEnd {
+            stores: Vec<StoreHost>,
+            steps: Vec<(u32, Vec<f32>)>,
+            pos: usize,
+            stands: bool,
+        }
+
+        /// One arm of clause 17 from `start`: with `rolled`, each window walked as a wide verify (its
+        /// rejected rows fed other ids than the sequence's own) and taken back to its kept rows;
+        /// without, only its kept rows walked as a prompt pass. The plain steps are the same calls
+        /// in both. A rollback the body refuses is returned as the error's text.
+        fn chain_arm(
+            m: &mut GpuModel<Body>,
+            (s, ids): (&SetE, &[u32]),
+            start: usize,
+            rolled: bool,
+        ) -> Result<Result<ChainEnd, String>, GateError> {
+            wide_arm(m, ids, start)?;
+            let (mut pos, mut stands) = (start, true);
+            for link in CHAIN {
+                if link.rows == 1 {
+                    m.step(&[ids[pos]])?;
+                } else if rolled {
+                    let mut window = ids[pos..pos + link.rows].to_vec();
+                    for (j, id) in window.iter_mut().enumerate().skip(link.kept) {
+                        *id = other_than(s, *id, pos + j);
+                    }
+                    m.step_wide(&window)?;
+                    if let Err(e) = m.rollback(u32::try_from(pos + link.kept)?) {
+                        return Ok(Err(format!(
+                            "a rollback to {} from {} refused: {e}",
+                            pos + link.kept,
+                            pos + link.rows
+                        )));
+                    }
+                } else {
+                    m.prompt_pass(&ids[pos..pos + link.kept])?;
+                }
+                pos += link.kept;
+                stands &= m.pos() as usize == pos;
+            }
+            let held = stores(m)?;
+            let mut steps = Vec::with_capacity(2);
+            for &id in &ids[pos..pos + 2] {
+                let token = m.step(&[id])?;
+                steps.push((token, m.logits()?));
+            }
+            Ok(Ok(ChainEnd {
+                stores: held,
+                steps,
+                pos,
+                stands,
+            }))
+        }
+
+        /// The first difference between two arms' stores at the written end `pos`, as a text: the key
+        /// and value rows of every position a later window attends (every position below `pos` on
+        /// a full plane, the last `swa` on a ring: an older ring row holds what an earlier window
+        /// left, and nothing reads it) and the conv ring's slots of the last three positions, which
+        /// the next row's conv reads (`conv_rows` slots a visit; the rest of the ring holds what a
+        /// taken-back window left).
+        fn state_differs(
+            (a, b): (&[StoreHost], &[StoreHost]),
+            pos: usize,
+            (swa, conv_rows): (usize, usize),
+        ) -> Option<String> {
+            for (v, (x, y)) in a.iter().zip(b).enumerate() {
+                let heads = x.k.len() / (x.rows * 128);
+                let from = if x.ring { pos.saturating_sub(swa) } else { 0 };
+                for p in from..pos {
+                    let slot = if x.ring { p % x.rows } else { p };
+                    for h in 0..heads {
+                        let at = (h * x.rows + slot) * 128..(h * x.rows + slot + 1) * 128;
+                        if x.k[at.clone()] != y.k[at.clone()] {
+                            return Some(format!("visit {v} key position {p} head {h}"));
+                        }
+                        if x.v[at.clone()] != y.v[at] {
+                            return Some(format!("visit {v} value position {p} head {h}"));
+                        }
+                    }
+                }
+                let ch = x.conv.len() / conv_rows;
+                for p in pos - 3..pos {
+                    let at = (p % conv_rows) * ch..(p % conv_rows + 1) * ch;
+                    if !bits_equal(&x.conv[at.clone()], &y.conv[at]) {
+                        return Some(format!("visit {v} conv slot of position {p}"));
+                    }
+                }
+            }
+            None
+        }
+
+        /// Clause 17 `wide_windows_leave_the_pass_state` (module doc): on `m`, a load whose rings
+        /// were built for the widest window, [`CHAIN`] from each of `starts` under each pass word,
+        /// the rolled arm against the arm that walks only the kept rows as a pass.
+        fn wide_windows_leave_the_pass_state(
+            m: &mut GpuModel<Body>,
+            s: &SetE,
+            starts: [usize; 2],
+            swa: usize,
+        ) -> Result<bool, GateError> {
+            m.set_mode(StepMode::Eager);
+            let conv_rows = m.body(NAME)?.rollback_reach() as usize + 3;
+            let ids = cycled(s, starts[1] + CHAIN_KEPT + WIDE_VERIFY_ROWS + 2);
+            let (mut cases, mut miss) = (0usize, None::<String>);
+            let mut stands = true;
+            for act in [Ink2PassAct::Exact, Ink2PassAct::Full, Ink2PassAct::GateUp] {
+                m.set_pass_act(act)?;
+                for &start in &starts {
+                    let rolled = match chain_arm(m, (s, &ids), start, true)? {
+                        Ok(r) => r,
+                        Err(why) => {
+                            miss.get_or_insert(format!("{act} start {start}: {why}"));
+                            continue;
+                        }
+                    };
+                    let fresh = match chain_arm(m, (s, &ids), start, false)? {
+                        Ok(r) => r,
+                        Err(why) => {
+                            miss.get_or_insert(format!("{act} start {start}: the replay: {why}"));
+                            continue;
+                        }
+                    };
+                    cases += 1;
+                    stands &= rolled.stands && fresh.stands && rolled.pos == fresh.pos;
+                    if let Some(at) = state_differs(
+                        (&rolled.stores, &fresh.stores),
+                        rolled.pos,
+                        (swa, conv_rows),
+                    ) {
+                        miss.get_or_insert(format!(
+                            "{act} start {start}: the chain's stores differ from the replay's at {at}"
+                        ));
+                    }
+                    for (i, (r, f)) in rolled.steps.iter().zip(&fresh.steps).enumerate() {
+                        if r.0 != f.0 || !bits_equal(&r.1, &f.1) {
+                            miss.get_or_insert(format!(
+                                "{act} start {start}: step {i} after the chain differs from the \
+                                 replay's"
+                            ));
+                        }
+                    }
+                }
+            }
+            let pass = cases == 2 * 3 && miss.is_none() && stands;
+            Ok(clause(
+                "wide_windows_leave_the_pass_state",
+                pass,
+                &format!(
+                    "{cases} chains of {} links ({CHAIN_KEPT} positions kept) from {starts:?} \
+                     under each pass word: the key and value rows a later window attends, the \
+                     conv slots of the last three positions and the two steps after the chain \
+                     (token and logits bits) equal a replay of the kept rows as a pass, first miss \
+                     {miss:?}; the model stood where each link put it {stands}",
+                    CHAIN.len()
+                ),
+            ))
+        }
+
         /// The kept rows of a rollback clause's window of `w` rows: none (the whole window taken
         /// back, which the reach just holds), the anchor alone, a few, and all but 8 and 1 of
         /// `w`. A ring one row short of the window turns only the first, at a start past the
@@ -2227,6 +2459,11 @@ mod gate {
                             ok.push(wide_verify_is_pass(&mut mw, s, starts)?);
                         }
                         ok.push(wide_verify_rolls_back(&mut mw, s, w, starts)?);
+                        if w == WIDE_VERIFY_ROWS {
+                            ok.push(wide_windows_leave_the_pass_state(
+                                &mut mw, s, starts, hp.swa,
+                            )?);
+                        }
                     }
                 }
                 None => dev_timing(&mut m)?,

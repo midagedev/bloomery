@@ -18,10 +18,26 @@
 //!   prints `place unset`, the plan record and the `parallel` line, in that order, and no `load`
 //!   or `listening` record; the `parallel` line is the default's one slot. The one `ctx` line
 //!   holds its word (`ctx_ladder::default_line_held`) and names the plan's `ctx_max`; that
-//!   context stands (`--ctx <ctx_max> --plan` exits 0) and the step above it, when there is one,
-//!   does not (the whole model no longer fits the card at it).
+//!   context stands (`--ctx <ctx_max> --plan` exits 0) on the default's window, its `draft rule`
+//!   naming the 32 rows and no yield. The 8-row plan's largest context is read
+//!   (`BLOOMERY_RECALL_WIDE=off`), and every step from the default's up to it plans on the 8-row
+//!   window, its `draft rule` naming the yield (a card with no step between the two is a named
+//!   FAIL: the yield would not be exercised), and the step above that is refused, its text naming
+//!   the context and the 8-row plan's largest (the PIN below).
 //! - `parallel_above_one_is_refused`: `--parallel 2 --plan` exits non-zero, its stderr names the
 //!   body's one sequence and no `plan` record is printed (the refusal comes before any plan).
+//! - `recall_window_yields_to_the_context` (plans, then two servers): the recall draft's default
+//!   window (32 rows) is held at the floor context when the seat decides it, so a `--ctx` the 8-row
+//!   plan holds and the 32-row plan does not is a start, not a refusal. The gate reads the two largest contexts from
+//!   the default `--plan` of the recall draft with `BLOOMERY_RECALL_WIDE` `off` and unset (the
+//!   card budget of the tier puts both under the trained limit, the 8-row one above the other),
+//!   and then: at the 8-row maximum, `BLOOMERY_DRAFT=recall` and the unset word plan (exit 0, a
+//!   plan record at that context) and their `draft rule` record names 8 rows with the reason
+//!   and no 32; at the 32-row maximum the record names 32 rows; a set `BLOOMERY_RECALL_WIDE=32`
+//!   at the 8-row maximum is refused, its message naming the lever and the context; a context
+//!   past both is refused with no plan record; and a server started at the 8-row maximum
+//!   listens, loads that context and holds the resident bytes of one under
+//!   `BLOOMERY_RECALL_WIDE=off` (the window's conv rings are not built).
 //!
 //! One server as a user starts it, `--port 0` and no other flag:
 //!
@@ -48,11 +64,14 @@
 //!   weights the reply holds no call block either way, so this half carries the served route's
 //!   outcome only; the scan's refusal to read a call at `none` is held by the host test
 //!   `hw_inkling2_tool_choice_none_reads_no_call` (`gate-serve`).
-//! - `edit_resend_is_a_fresh_run`: a prompt answered with the prompt cache, then resent with its
-//!   second half changed, answers the ids of the same request run from an empty cache and keeps
-//!   nothing (`cache_n` 0): the shared prefix is further below the held sequence's end than the
-//!   conv ring holds, so the slot is reset. A `keep` that grants the shared prefix reaches the
-//!   body's refused rollback, the request fails and the clause is red.
+//! - `edit_resend_is_a_fresh_run`: a prompt answered with the prompt cache, then resent with all
+//!   but its first quarter changed, answers the ids of the same request run from an empty cache
+//!   and keeps nothing (`cache_n` 0). Its premise is checked first, under its own name: after the
+//!   held request the context stands more than the verify window's rows (the 32 of the widest
+//!   window the default builds; [`PASS_ROWS`] where the server's `draft rule` names no window)
+//!   above the kept quarter, so the shared prefix lies below the conv rings' reach and the slot
+//!   is reset. A `keep` that grants the shared prefix reaches the body's refused rollback, the
+//!   request fails and the clause is red.
 //! - `extension_keeps_the_held_sequence`: the prompt resent with its answer appended keeps the
 //!   held positions (`cache_n` above 0): the shared prefix is the whole held sequence.
 //!
@@ -74,7 +93,12 @@
 //! - `draft_on_is_the_plain_ids`: a second server under `BLOOMERY_DRAFT=lookup`, and a third under
 //!   `recall`, answer the plain server's ids to the gate's prompts (the four oracle and chat
 //!   prompts, the prose one), each from an empty cache, and print the width chooser's `mtp width`
-//!   record, and the recall word's plan names the recall draft in its `draft rule` record. `BLOOMERY_DRAFT=dspark`
+//!   record, and the recall word's plan names the recall draft in its `draft rule` record. These
+//!   servers run the 8-row window (`BLOOMERY_RECALL_WIDE=off`): the plain-ids contract is the
+//!   captured verify's, and the wide window, a different greedy path, is `gate_inkling2_recall`'s.
+//!   The rule records name the window the draft opens: 32 rows for the recall word and for the unset
+//!   word that resolves to recall, with `BLOOMERY_RECALL_WIDE` unset, and 24 or 8 rows where the
+//!   lever says `24` or `off`. `BLOOMERY_DRAFT=dspark`
 //!   with no draft folder named is refused by name before any plan (the variable, and
 //!   `BLOOMERY_DSPARK_MODEL`), and the word unset with none plans the recall draft, its `draft rule`
 //!   record naming `recall` and the missing folder; a server under it answers the plain ids and
@@ -97,6 +121,10 @@
 //! rollback no longer holds.
 //! PIN(2026-11-25): `draft_is_refused_until_wired` is `draft_on_is_the_plain_ids`: the seat serves
 //! the lookup and the DSpark draft, so the refusal of every draft word no longer holds.
+//! PIN(2026-11-30): `plan_only_names_its_default` reads the steps above the default as planned on
+//! the 8-row window up to the 8-row plan's largest context, then refused, where it read the step
+//! above as refused: the default is fitted under the 32-row plan, so the steps above it up to the
+//! 8-row maximum now start on 8 rows (`recall_window_yields_to_the_context`).
 
 #[cfg(feature = "deepseek41")]
 fn main() -> std::process::ExitCode {
@@ -112,7 +140,7 @@ mod gate {
     use bloomery_gpu::arch::inkling2::Body;
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu::{Gpu, GpuModel};
-    use bloomery_gpu_gates::ctx_ladder::{ctx_line, default_line_held, field, step_above};
+    use bloomery_gpu_gates::ctx_ladder::{STEP, ctx_line, default_line_held, field, step_above};
     use bloomery_gpu_gates::generate;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
@@ -149,6 +177,31 @@ mod gate {
 
     /// The lever naming the DSpark draft's folder.
     const DSPARK_MODEL: &str = "BLOOMERY_DSPARK_MODEL";
+
+    /// The lever naming the recall draft's verify window.
+    const RECALL_WIDE: &str = bloomery_levers::RECALL_WIDE;
+
+    /// What the `draft rule` record's why says where the recall draft's default window is not the
+    /// window the plan at the context asked can hold.
+    const WINDOW_YIELDED: &str =
+        "verify window 8 rows (the plan at this context does not hold the window's rings)";
+
+    /// What it says where the recall draft opens the default's window, the lever unset.
+    const WINDOW_DEFAULT: &str = "verify window 32 rows (BLOOMERY_RECALL_WIDE unset)";
+
+    /// The recall draft on the captured verify's 8-row window (`BLOOMERY_RECALL_WIDE=off`), and
+    /// on the window the default takes (unset): the levers of a `--plan` that reads each plan's
+    /// largest context, the draft's folder removed so the word resolves to recall alone.
+    const NARROW: [(&str, Option<&str>); 3] = [
+        (bloomery_levers::DRAFT, Some("recall")),
+        (DSPARK_MODEL, None),
+        (RECALL_WIDE, Some("off")),
+    ];
+    const WIDE: [(&str, Option<&str>); 3] = [
+        (bloomery_levers::DRAFT, Some("recall")),
+        (DSPARK_MODEL, None),
+        (RECALL_WIDE, None),
+    ];
 
     /// The environment variable naming the official checkpoint folder.
     const INK2_OFFICIAL: &str = "BLOOMERY_INK2_OFFICIAL";
@@ -324,6 +377,8 @@ mod gate {
                     && field(l, "ctx") == Some(c)
             });
             println!("plan only: the ctx line {line:?} holds its word at {c} {held}");
+            // The default's own context stands on the default's window: the draft rule of the
+            // default's plan and of the plan asked there names the 32 rows and no yield.
             let c_arg = c.to_string();
             let (st, at_log, _) = SEAT.plan(dir, "plan-at-default", file, &["--ctx", &c_arg])?;
             let stands = st.success()
@@ -331,24 +386,39 @@ mod gate {
                     Some(p) => p.u64("ctx_max")? == c,
                     None => false,
                 };
-            println!("plan only: --ctx {c} stands {stands}");
-            let above_short = match step_above(limit, c) {
+            let on_default = |rule: &Option<(String, String)>| {
+                rule.as_ref().is_some_and(|(_, why)| {
+                    why.contains(WINDOW_DEFAULT) && !why.contains(WINDOW_YIELDED)
+                })
+            };
+            let (rule, asked) = (rule_of(&log)?, rule_of(&at_log)?);
+            let window = on_default(&rule) && on_default(&asked);
+            println!(
+                "plan only: --ctx {c} stands {stands}; the draft rule of the default's plan \
+                 {rule:?} and of the plan asked there {asked:?} name the default's window and no \
+                 yield {window}"
+            );
+            check(&mut ok, "plan_only_names_its_default window", window);
+            // Above the default: every step up to the 8-row plan's largest context plans on the 8
+            // rows, and the step past that is refused.
+            let (some, yielded, refused) = match step_above(limit, c) {
                 None => {
                     println!("plan only: the default {c} is the target, none above it");
-                    true
+                    (true, true, true)
                 }
-                Some(above) => {
-                    let above_arg = above.to_string();
-                    let (st, _, _) =
-                        SEAT.plan(dir, "plan-past-default", file, &["--ctx", &above_arg])?;
-                    println!(
-                        "plan only: --ctx {above}, the step above, is refused {}",
-                        !st.success()
-                    );
-                    !st.success()
+                Some(_) => {
+                    let m8 = window_ctx_max(dir, ("plan-max-8", file), &NARROW)?;
+                    println!("plan only: the 8-row plan holds at most {m8:?} positions");
+                    steps_above_the_default(dir, (c, m8), file)?
                 }
             };
-            default_ok = line_ok && held && stands && above_short;
+            check(
+                &mut ok,
+                "plan_only_names_its_default steps",
+                some && yielded,
+            );
+            check(&mut ok, "plan_only_names_its_default refused", refused);
+            default_ok = line_ok && held && stands;
         }
         check(
             &mut ok,
@@ -356,6 +426,68 @@ mod gate {
             exits && in_order && no_load && default_ok,
         );
         Ok((ctx_line(&text).and_then(|l| field(l, "ctx")), ok))
+    }
+
+    /// The steps of [`STEP`] from the one above the default `c` to the 8-row plan's largest
+    /// context `m8`, each planned as the server's default: whether there is one, whether each
+    /// plans at that context with a `draft rule` naming the 8-row yield and no 32, and whether the
+    /// step above them is refused, its text naming the context (the slots' ask) and the 8-row
+    /// plan's largest. Part of `plan_only_names_its_default`.
+    fn steps_above_the_default(
+        dir: &Path,
+        (c, m8): (u64, Option<u64>),
+        file: &Path,
+    ) -> Result<(bool, bool, bool), GateError> {
+        let step = STEP;
+        let Some(m8) = m8 else {
+            println!("plan only: the 8-row plan holds no context: nothing for the yield to hold");
+            return Ok((false, false, false));
+        };
+        let first = c + step;
+        let mut yielded = true;
+        let mut steps = 0;
+        let mut at = first;
+        while at <= m8 {
+            steps += 1;
+            let got = plan_at_ctx(dir, (&format!("plan-step-{at}"), file), at, &[])?;
+            let names_yield = got
+                .rule
+                .as_ref()
+                .is_some_and(|(_, why)| why.contains(WINDOW_YIELDED) && !why.contains("32 rows"));
+            let holds = got.exits && got.planned == Some(at) && names_yield;
+            println!(
+                "plan only: --ctx {at} plans (exit 0) {} at that context {} on the 8 rows \
+                 {names_yield}; the draft rule {:?}",
+                got.exits,
+                got.planned == Some(at),
+                got.rule
+            );
+            yielded &= holds;
+            at += step;
+        }
+        let some = steps > 0;
+        if !some {
+            println!(
+                "plan only: no step above the default {c} and up to the 8-row plan's largest \
+                 {m8}: the yield would not be exercised"
+            );
+        }
+        let above = m8 + step;
+        let got = plan_at_ctx(dir, ("plan-past-8", file), above, &[])?;
+        let ask =
+            format!("--ctx {above} over {DEFAULT_SLOTS} slot(s) asks {above} positions a slot");
+        let most = format!("a slot holds at most {m8} here");
+        let refused = !got.exits
+            && got.planned.is_none()
+            && got.text.contains(&ask)
+            && got.text.contains(&most);
+        println!(
+            "plan only: --ctx {above}, the step above the 8-row maximum, exits non-zero {} with \
+             no plan record {} and names {ask:?} and {most:?}: {refused}",
+            !got.exits,
+            got.planned.is_none()
+        );
+        Ok((some, yielded, refused))
     }
 
     /// `parallel_above_one_is_refused` (the module header).
@@ -408,12 +540,13 @@ mod gate {
         Ok(m)
     }
 
-    /// The prompt `ids` with the second half's ids moved by one: the same length and the same
-    /// first half.
+    /// The prompt `ids` with all but the first quarter's ids moved by one: the same length and the
+    /// same first quarter, so the prefix a resend shares lies below the held sequence's end by
+    /// more than the widest conv ring's reach.
     fn edited(prose: &[u32]) -> Vec<u32> {
-        let half = prose.len() / 2;
-        let mut ids = prose[..half].to_vec();
-        ids.extend(prose[half..].iter().map(|&id| id + 1));
+        let kept = prose.len() / 4;
+        let mut ids = prose[..kept].to_vec();
+        ids.extend(prose[kept..].iter().map(|&id| id + 1));
         ids
     }
 
@@ -512,14 +645,49 @@ mod gate {
         Ok(calls.is_empty() && finish != "tool_calls")
     }
 
+    /// The most the server's conv rings take back, in positions: the rows of the verify window
+    /// its `draft rule` record names (`verify window <rows> rows`), the captured verify's
+    /// ([`PASS_ROWS`]) where the server plans no draft or its rule names no window.
+    fn reach_of(log: &Log) -> Result<u64, GateError> {
+        let Some(why) = log
+            .first(&record::DRAFT_RULE)?
+            .map(|r| r.text("why").map(str::to_owned))
+            .transpose()?
+        else {
+            return Ok(u64::try_from(PASS_ROWS)?);
+        };
+        match why.split_once("verify window ") {
+            None => Ok(u64::try_from(PASS_ROWS)?),
+            Some((_, after)) => after
+                .split_once(" rows")
+                .and_then(|(rows, _)| rows.parse::<u64>().ok())
+                .ok_or_else(|| {
+                    format!("the draft rule's why {why:?} names no window's rows").into()
+                }),
+        }
+    }
+
     /// `edit_resend_is_a_fresh_run` (the module header): the slot holds the prose prompt and its
-    /// answer, and the same prompt with its second half changed is sent.
+    /// answer, and the same prompt with all but its first quarter changed is sent. The clause's
+    /// premise first: after the held request the context stands more than `reach` above the kept
+    /// quarter, so the shared prefix lies below the conv rings' reach; then the fresh run.
     fn edit_resend(
         url: &dyn Fn(&str) -> String,
         dir: &Path,
         prose: &[u32],
-    ) -> Result<bool, GateError> {
-        let (_, _) = greedy(url, prose.to_vec(), N, dir, "prose-held", true)?;
+        reach: u64,
+    ) -> Result<(bool, bool), GateError> {
+        let (_, held) = greedy(url, prose.to_vec(), N, dir, "prose-held", true)?;
+        let end = held["timings"]["n_past"]
+            .as_u64()
+            .ok_or("/completion: missing or invalid timings.n_past")?;
+        let quarter = u64::try_from(prose.len() / 4)?;
+        let above = end.saturating_sub(quarter);
+        let premise = above > reach;
+        println!(
+            "edit resend: after the held request the context stands at {end}, {above} above the \
+             kept quarter's end {quarter} (the rings take back at most {reach}): {premise}"
+        );
         let changed = edited(prose);
         let (fresh, _) = greedy(url, changed.clone(), N, dir, "edit-fresh", false)?;
         let (_, _) = greedy(url, prose.to_vec(), N, dir, "prose-held-again", true)?;
@@ -529,7 +697,10 @@ mod gate {
             resent.tokens == fresh.tokens,
             resent.cache_n
         );
-        Ok(resent.tokens == fresh.tokens && resent.cache_n == 0)
+        Ok((
+            premise,
+            resent.tokens == fresh.tokens && resent.cache_n == 0,
+        ))
     }
 
     /// `extension_keeps_the_held_sequence` (the module header): the slot holds the prose prompt
@@ -599,6 +770,10 @@ mod gate {
             same_ctx && loaded && ctx_is_plans && in_order,
         );
         let counts = (load.u64("layers")?, load.u64("visits")?);
+        let reach = reach_of(&records)?;
+        println!(
+            "serve at {addr}: the conv rings take back at most {reach} positions (the load's draft rule)"
+        );
         let url = |p: &str| format!("http://{addr}{p}");
         // A clause whose requests fail is that clause's FAIL, printed; the gate goes on.
         let mut run = |name: &str, r: Result<bool, GateError>| {
@@ -640,7 +815,14 @@ mod gate {
             "tool_choice_none_reads_no_call",
             tool_choice_none_reads_no_call(&url, &d),
         );
-        run("edit_resend_is_a_fresh_run", edit_resend(&url, &d, &prose));
+        // The edit clause's premise under its own name, then the clause: a prompt too short for the
+        // premise fails with that name, not with the clause's own message.
+        let (premise, fresh) = edit_resend(&url, &d, &prose, reach).unwrap_or_else(|e| {
+            println!("edit_resend_is_a_fresh_run: {e}");
+            (false, false)
+        });
+        check(&mut ok, "edit_resend_is_a_fresh_run premise", premise);
+        check(&mut ok, "edit_resend_is_a_fresh_run", fresh);
         let resent = match extension(&url, &d, &prose, &prose_answer) {
             Ok(r) => Some(r),
             Err(e) => {
@@ -780,6 +962,18 @@ mod gate {
         name: &str,
         prompts: &[(&str, Vec<u32>)],
     ) -> Result<ServedOnce, GateError> {
+        server_with(dir, file, &[], env, name, prompts)
+    }
+
+    /// [`server_under`] with the seat's own flags `flags` before `--port 0`.
+    fn server_with(
+        dir: &Path,
+        file: &Path,
+        flags: &[&str],
+        env: &[(&str, Option<&str>)],
+        name: &str,
+        prompts: &[(&str, Vec<u32>)],
+    ) -> Result<ServedOnce, GateError> {
         let d = dir.join(name);
         std::fs::create_dir_all(&d)?;
         let (mut cmd, mut all) = SEAT.command(file)?;
@@ -789,6 +983,7 @@ mod gate {
                 None => cmd.env_remove(k),
             };
         }
+        all.extend(flags.iter().map(|f| (*f).to_owned()));
         all.extend(["--port".to_owned(), "0".to_owned()]);
         let all: Vec<&str> = all.iter().map(String::as_str).collect();
         let mut s = Served::spawn_cmd(cmd, &all, &d)?;
@@ -879,6 +1074,15 @@ mod gate {
         Ok(same && width && (ran || !drafted))
     }
 
+    /// A plan run's `draft rule` record: the drafts it names and its why; `None` where none
+    /// printed.
+    fn rule_of(log: &Log) -> Result<Option<(String, String)>, GateError> {
+        Ok(match log.first(&record::DRAFT_RULE)? {
+            Some(r) => Some((r.word("drafts")?.to_owned(), r.text("why")?.to_owned())),
+            None => None,
+        })
+    }
+
     /// The `draft rule` record of a `--plan` of `file` under `env` names `drafts`, its why holding
     /// `why`, and the plan record follows: a part of `draft_on_is_the_plain_ids`.
     fn rule_is(
@@ -888,11 +1092,7 @@ mod gate {
         (drafts, why): (&str, &str),
     ) -> Result<bool, GateError> {
         let (status, log, _) = SEAT.plan_under((dir, name), file, &[], env)?;
-        let rule = log.first(&record::DRAFT_RULE)?;
-        let got = match rule {
-            Some(r) => Some((r.word("drafts")?.to_owned(), r.text("why")?.to_owned())),
-            None => None,
-        };
+        let got = rule_of(&log)?;
         let planned = log.first(&record::PLAN)?.is_some();
         let held = status.success()
             && planned
@@ -905,6 +1105,185 @@ mod gate {
             status.success()
         );
         Ok(held)
+    }
+
+    /// One `--plan` of `file` at `--ctx ctx` under `env`: whether it exits 0, the context its plan
+    /// record holds, its `draft rule` record's drafts and why, and its stderr.
+    struct PlanAt {
+        exits: bool,
+        planned: Option<u64>,
+        rule: Option<(String, String)>,
+        text: String,
+    }
+
+    fn plan_at_ctx(
+        dir: &Path,
+        (name, file): (&str, &Path),
+        ctx: u64,
+        env: &[(&str, Option<&str>)],
+    ) -> Result<PlanAt, GateError> {
+        let arg = ctx.to_string();
+        let (status, log, text) = SEAT.plan_under((dir, name), file, &["--ctx", &arg], env)?;
+        let planned = match log.first(&record::PLAN)? {
+            Some(p) => Some(p.u64("ctx_max")?),
+            None => None,
+        };
+        let rule = rule_of(&log)?;
+        Ok(PlanAt {
+            exits: status.success(),
+            planned,
+            rule,
+            text,
+        })
+    }
+
+    /// The largest context a recall draft's plan holds under `env`: the default `--plan`'s
+    /// `ctx_max`.
+    fn window_ctx_max(
+        dir: &Path,
+        (name, file): (&str, &Path),
+        env: &[(&str, Option<&str>)],
+    ) -> Result<Option<u64>, GateError> {
+        let (status, log, _) = SEAT.plan_under((dir, name), file, &[], env)?;
+        match (status.success(), log.first(&record::PLAN)?) {
+            (true, Some(p)) => Ok(Some(p.u64("ctx_max")?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// `recall_window_yields_to_the_context` (the module header).
+    fn recall_window_yields_to_the_context(dir: &Path, file: &Path) -> Result<bool, GateError> {
+        let mut ok = true;
+        let draft = bloomery_levers::DRAFT;
+        let name = "recall_window_yields_to_the_context";
+        let (c8, c32) = (
+            window_ctx_max(dir, ("window-max-8", file), &NARROW)?,
+            window_ctx_max(dir, ("window-max-32", file), &WIDE)?,
+        );
+        println!("window maxima: the 8-row plan holds {c8:?} positions, the 32-row plan {c32:?}");
+        let (Some(c8), Some(c32)) = (c8, c32) else {
+            check(&mut ok, name, false);
+            return Ok(ok);
+        };
+        if c32 >= c8 {
+            println!(
+                "window maxima: the window's rings move no context here ({c32} is not under                  {c8}): there is no context between the two to ask"
+            );
+            check(&mut ok, name, false);
+            return Ok(ok);
+        }
+        // The 8-row maximum: the recall word and the unset word that resolves to recall plan the
+        // captured verify's 8 rows, and say why.
+        let mut at_edge = true;
+        for (label, word) in [("recall", Some("recall")), ("unset", None)] {
+            let got = plan_at_ctx(
+                dir,
+                (&format!("window-edge-{label}"), file),
+                c8,
+                &[(draft, word), (DSPARK_MODEL, None), (RECALL_WIDE, None)],
+            )?;
+            let held = got.exits
+                && got.planned == Some(c8)
+                && got.rule.as_ref().is_some_and(|(drafts, why)| {
+                    drafts == "recall" && why.contains(WINDOW_YIELDED) && !why.contains("32 rows")
+                });
+            println!(
+                "window edge {label}: --ctx {c8} plans (exit 0) {} at that context {}; the draft \
+                 rule {:?}, want recall with {WINDOW_YIELDED:?} and no 32 rows: {held}",
+                got.exits,
+                got.planned == Some(c8),
+                got.rule
+            );
+            at_edge &= held;
+        }
+        check(&mut ok, "recall_window_yields_to_the_context edge", at_edge);
+        // The 32-row maximum: the window the default takes stays.
+        let got = plan_at_ctx(
+            dir,
+            ("window-below-edge", file),
+            c32,
+            &[
+                (draft, Some("recall")),
+                (DSPARK_MODEL, None),
+                (RECALL_WIDE, None),
+            ],
+        )?;
+        let kept = got.exits
+            && got.planned == Some(c32)
+            && got
+                .rule
+                .as_ref()
+                .is_some_and(|(_, why)| why.contains(WINDOW_DEFAULT));
+        println!(
+            "window below the edge: --ctx {c32} plans {} and its draft rule {:?} names 32 rows: \
+             {kept}",
+            got.exits, got.rule
+        );
+        check(&mut ok, "recall_window_yields_to_the_context kept", kept);
+        // A set window keeps its refusal, and names the lever and the context.
+        let got = plan_at_ctx(
+            dir,
+            ("window-set-refused", file),
+            c8,
+            &[
+                (draft, Some("recall")),
+                (DSPARK_MODEL, None),
+                (RECALL_WIDE, Some("32")),
+            ],
+        )?;
+        let named = got.text.contains("BLOOMERY_RECALL_WIDE=32")
+            && got.text.contains(&format!("--ctx {c8} "));
+        let refused = !got.exits && got.planned.is_none() && named;
+        println!(
+            "window set: BLOOMERY_RECALL_WIDE=32 at --ctx {c8} exits non-zero {} with no plan \
+             record {} and names the lever and the context {named}",
+            !got.exits,
+            got.planned.is_none()
+        );
+        check(&mut ok, "recall_window_yields_to_the_context set", refused);
+        // A context neither window holds is a refusal, whatever the draft word falls back to.
+        let past = c8 + u64::try_from(generate::CTX_GRAN)?;
+        let got = plan_at_ctx(
+            dir,
+            ("window-past-both", file),
+            past,
+            &[(draft, None), (DSPARK_MODEL, None), (RECALL_WIDE, None)],
+        )?;
+        let refused =
+            !got.exits && got.planned.is_none() && got.text.contains(&format!("--ctx {past} "));
+        println!(
+            "window past both: --ctx {past} exits non-zero {} with no plan record {} and names the \
+             context {refused}",
+            !got.exits,
+            got.planned.is_none()
+        );
+        check(&mut ok, "recall_window_yields_to_the_context past", refused);
+        // A server at the 8-row maximum listens and loads that context with the rings of the 8-row
+        // window, the bytes of a server that asks for it.
+        let arg = c8.to_string();
+        let flags = ["--ctx", arg.as_str()];
+        let loaded =
+            |name: &str, env: &[(&str, Option<&str>)]| -> Result<Option<(u64, u64)>, GateError> {
+                let served = server_with(dir, file, &flags, env, name, &[])?;
+                let Some(log) = served.log.filter(|_| served.answers.is_some()) else {
+                    return Ok(None);
+                };
+                let Some(load) = log.first(&record::LOAD_INKLING2)? else {
+                    return Ok(None);
+                };
+                Ok(Some((load.u64("ctx")?, load.u64("resident_bytes")?)))
+            };
+        let by_default = loaded("serve-window-edge", &WIDE)?;
+        let by_ask = loaded("serve-window-8-at-edge", &NARROW)?;
+        let same = by_default.is_some()
+            && by_default == by_ask
+            && by_default.is_some_and(|(ctx, _)| ctx == c8);
+        println!(
+            "window served at --ctx {c8}: (ctx, resident bytes) {by_default:?} under the unset \
+             window, {by_ask:?} under off: listened and equal {same}"
+        );
+        check(&mut ok, "recall_window_yields_to_the_context served", same);
+        Ok(ok)
     }
 
     /// `draft_on_is_the_plain_ids` (the module header).
@@ -933,7 +1312,7 @@ mod gate {
         let ServedOnce { answers, log } = server_under(
             dir,
             file,
-            &[(draft, Some("recall"))],
+            &[(draft, Some("recall")), (RECALL_WIDE, Some("off"))],
             "serve-recall",
             &prompts,
         )?;
@@ -953,6 +1332,39 @@ mod gate {
             &mut ok,
             "draft_on_is_the_plain_ids recall rule",
             recall_rule,
+        );
+        // The window the recall draft opens: 32 rows unset (the default), the word's own where set,
+        // for the recall word and for the unset word that resolves to recall.
+        let windows = [
+            (
+                "draft-recall-window-unset",
+                &[(draft, Some("recall")), (RECALL_WIDE, None)][..],
+                WINDOW_DEFAULT,
+            ),
+            (
+                "draft-recall-window-24",
+                &[(draft, Some("recall")), (RECALL_WIDE, Some("24"))][..],
+                "verify window 24 rows (BLOOMERY_RECALL_WIDE=24)",
+            ),
+            (
+                "draft-recall-window-off",
+                &[(draft, Some("recall")), (RECALL_WIDE, Some("off"))][..],
+                "verify window 8 rows (BLOOMERY_RECALL_WIDE=off)",
+            ),
+            (
+                "draft-unset-window-unset",
+                &[(draft, None), (DSPARK_MODEL, None), (RECALL_WIDE, None)][..],
+                WINDOW_DEFAULT,
+            ),
+        ];
+        let mut window_rules = true;
+        for (name, env, why) in windows {
+            window_rules &= rule_is(dir, (name, file), env, ("recall", why))?;
+        }
+        check(
+            &mut ok,
+            "draft_on_is_the_plain_ids recall window",
+            window_rules,
         );
         // `dspark` with no draft folder: refused by name before any plan, naming the lever.
         let (status, planned, text) = SEAT.plan_under(
@@ -985,7 +1397,11 @@ mod gate {
         let ServedOnce { answers, log } = server_under(
             dir,
             file,
-            &[(draft, None), (DSPARK_MODEL, None)],
+            &[
+                (draft, None),
+                (DSPARK_MODEL, None),
+                (RECALL_WIDE, Some("off")),
+            ],
             "serve-unset",
             &prompts,
         )?;
@@ -1089,7 +1505,11 @@ mod gate {
         let ServedOnce { answers, log } = server_under(
             dir,
             &folder,
-            &[(draft, Some("recall")), (DSPARK_MODEL, None)],
+            &[
+                (draft, Some("recall")),
+                (DSPARK_MODEL, None),
+                (RECALL_WIDE, Some("off")),
+            ],
             "folder-recall",
             &prompts,
         )?;
@@ -1148,6 +1568,7 @@ mod gate {
         let (default_ctx, pass) = plan_only_names_its_default(&dir, &file)?;
         ok &= pass;
         ok &= parallel_above_one_is_refused(&dir, &file)?;
+        ok &= recall_window_yields_to_the_context(&dir, &file)?;
         let (answers, pass) = served(&dir, &file, default_ctx)?;
         ok &= pass;
         // The server stopped, the body on the card: the one in-process load both clauses read.

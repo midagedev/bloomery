@@ -1435,11 +1435,32 @@ impl<B: ChainBody> Resettable for Session<B> {
 
 impl<B: Prompt + Keep + Rows + Rollback> Verify for Session<B> {
     const MAX_ROWS: usize = B::MAX_ROWS;
+    const WINDOW_ROWS: usize = B::WINDOW_ROWS;
 
     fn verify<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], SessionError> {
         self.idle("verify")?;
         let first = self.model.pos();
         let out = self.model.step_rows::<M>(rows)?;
+        self.rows = Some(RowsInFlight {
+            first,
+            m: M,
+            fetched: false,
+            best_fetched: false,
+        });
+        self.card_check(CardPhase::FirstStep)?;
+        Ok(out)
+    }
+
+    fn verify_wide<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], SessionError> {
+        self.idle("verify_wide")?;
+        let first = self.model.pos();
+        let ids = B::verify_wide(&mut self.model, &rows)?;
+        let out: [u32; M] = ids.try_into().map_err(|v: Vec<u32>| {
+            SessionError::Refused(format!(
+                "a wide verify of {M} rows returned {} ids",
+                v.len()
+            ))
+        })?;
         self.rows = Some(RowsInFlight {
             first,
             m: M,
@@ -1550,17 +1571,23 @@ impl<B: Rows, L: RowsLog> Width for CaptureRows<'_, B, L> {
         let nodes = self.model.rows_graph_nodes::<R>()?.len();
         self.log.capture_rows(R, nodes, bytes)
     }
+
+    /// A wide window is walked eagerly ([`Rows::verify_wide`]): no graph to capture.
+    fn run_wide<const R: usize>(&mut self) -> Result<(), SessionError> {
+        Ok(())
+    }
 }
 
 impl<B: Prompt + Keep + Rows + Rollback> Session<B> {
-    /// Drive `draft` on this session: in graph mode a verify pass of every
-    /// width the draft may propose, 2 to `M` = [`Draft::WIDTH`] + 1 rows,
-    /// captured now with the heads it needs, so no pass pays for them, and
-    /// `log` told of each; in eager mode nothing is captured and the first
-    /// pass of each width makes its heads. A draft that reads the target's
-    /// hidden rows has attached its taps on the [`Loaded`] model already. `M`
-    /// past the body's [`Rows::MAX_ROWS`] or a pass's rows, or not the
-    /// draft's width + 1, does not compile.
+    /// Drive `draft` on this session, its window `M` = [`Draft::WIDTH`] + 1
+    /// rows. In graph mode the window's captured widths are taken now with
+    /// the heads they need (2 to `M` within a pass's rows; for a wider
+    /// window, 2 to the captured pass's rows, its own width running eager,
+    /// [`Width::run_wide`]), and `log` told of each; in eager mode nothing is
+    /// captured and the first pass of each width makes its heads. A draft
+    /// that reads the target's hidden rows has attached its taps on the
+    /// [`Loaded`] model already. `M` past the body's [`Rows::WINDOW_ROWS`],
+    /// or not the draft's width + 1, does not compile.
     pub fn with_draft<D: Draft<Self>, const M: usize>(
         &mut self,
         draft: D,

@@ -126,15 +126,22 @@ request at a time; `--parallel` above 1 is refused by name there.
 ## 4. Speculative decoding
 
 Where a model has a draft, the server drafts by default: a small draft proposes a few tokens and the model checks them
-in one pass, so a reply decodes faster with the same tokens a plain run gives. `BLOOMERY_DRAFT` chooses the draft:
+in one pass, so a reply decodes faster with the same tokens a plain run gives — except Inkling 2's wide recall window
+(`BLOOMERY_RECALL_WIDE`, 32 rows by default where the recall draft serves the whole-card load and the plan at the
+context served holds the window's conv rings beside it; the DSpark draft opens no window, and `off` keeps the 8-row
+window, whose ids are the plain run's), whose verify runs through the prompt pass, whose arithmetic is not the step's:
+its greedy ids part from a plain run's at close calls, with no measured loss of answer quality (toktape eval on
+humaneval, kogen, mmlupro and kmmlu, recall with the 32-row window against recall alone, McNemar p = 1.000 on every
+suite; Inkling 2 Mini UD-Q4_K_XL on an RTX 5090). `BLOOMERY_DRAFT` chooses the draft:
 
 | `BLOOMERY_DRAFT` | What drafts |
 |---|---|
-| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; no draft on V4.1 |
+| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Inkling 2, the DSpark draft where its file is found, else the recall draft; no draft on V4.1 |
 | `mtp` | the MTP draft, kept on whatever the context |
 | `off` | nothing |
 | `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target |
 | `lookup` | the n-gram lookup draft (Qwen3.8, and on the qwen3 seat a whole-card verifying load) |
+| `recall` | the recall draft: the ids that followed the longest earlier match of the context's tail (Inkling 2's whole-card load, and on the qwen3 seat a whole-card verifying load); no file |
 
 **The yield rule (Qwen3.8, GLM-5.3 and the qwen3 seat).** Unset, the MTP draft yields to the context. It goes off when the plan with it leaves a slot half
 the positions of the plan without it or fewer, or holds no context at all, a set `--ctx-size` included. A `draft

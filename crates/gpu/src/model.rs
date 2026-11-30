@@ -395,6 +395,31 @@ pub trait Rows: ChainBody {
     /// How the pass lays its rows over output heads.
     const HEADS: RowHeads = RowHeads::PerRow;
 
+    /// The most rows a verify window the runtime may name holds (`runtime::Verify::WINDOW_ROWS` of a
+    /// session on this body, so the widest draft that fits it): [`Rows::MAX_ROWS`] unless the body
+    /// walks a wide window too ([`WideRows`]), whose rows it then is. The windows past
+    /// [`Rows::MAX_ROWS`] run as [`Rows::verify_wide`]; no captured pass is built for them.
+    const WINDOW_ROWS: usize = Self::MAX_ROWS;
+
+    /// A window of more than [`Rows::MAX_ROWS`] rows and at most [`Rows::WINDOW_ROWS`] from the
+    /// model's position: each row's greedy next token, the model standing `tokens.len()`
+    /// positions on. A body that walks no wide window ([`WideRows`]) refuses it by name, and the
+    /// runtime's window never asks one of it (its [`Rows::WINDOW_ROWS`] is [`Rows::MAX_ROWS`]).
+    fn verify_wide(model: &mut GpuModel<Self>, tokens: &[u32]) -> Result<Vec<u32>, GpuError>
+    where
+        Self: Sized,
+    {
+        let _ = model;
+        Err(GpuError::shape(
+            "Rows::verify_wide",
+            format!(
+                "a wide verify of {} rows on a body that walks none (Rows::MAX_ROWS {})",
+                tokens.len(),
+                Self::MAX_ROWS
+            ),
+        ))
+    }
+
     /// The chain a replay of the pass of `m` rows is served as: [`Rows::CHAIN`]
     /// unless the body's chain depends on the rows.
     fn chain_of(m: usize) -> Chain {

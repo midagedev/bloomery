@@ -288,8 +288,33 @@ impl Target for Mock {
 
 impl Verify for Mock {
     const MAX_ROWS: usize = 4;
+    const WINDOW_ROWS: usize = 32;
 
     fn verify<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], MockError> {
+        self.verified(rows)
+    }
+
+    fn verify_wide<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], MockError> {
+        self.verified(rows)
+    }
+
+    fn commit(&mut self, accepted: usize) -> Result<(), MockError> {
+        self.calls.push(Call::Commit(accepted));
+        let (first, m) = self
+            .rows
+            .take()
+            .ok_or(MockError::Mock("a commit with no verify"))?;
+        if !(1..=m).contains(&accepted) {
+            return Err(MockError::Mock("a commit outside the verify's rows"));
+        }
+        self.history.truncate(first + accepted);
+        Ok(())
+    }
+}
+
+impl Mock {
+    /// A verify of `M` rows, the captured and the wide walk alike.
+    fn verified<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], MockError> {
         self.calls.push(Call::Verify(self.at(), M));
         self.idle()?;
         self.fits(M)?;
@@ -304,19 +329,6 @@ impl Verify for Mock {
         }
         self.rows = Some((first, M));
         Ok(out)
-    }
-
-    fn commit(&mut self, accepted: usize) -> Result<(), MockError> {
-        self.calls.push(Call::Commit(accepted));
-        let (first, m) = self
-            .rows
-            .take()
-            .ok_or(MockError::Mock("a commit with no verify"))?;
-        if !(1..=m).contains(&accepted) {
-            return Err(MockError::Mock("a commit outside the verify's rows"));
-        }
-        self.history.truncate(first + accepted);
-        Ok(())
     }
 }
 

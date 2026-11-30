@@ -677,6 +677,19 @@ impl Phase {
     }
 }
 
+/// What `BLOOMERY_RECALL_WIDE` asks of the recall draft's verify window on an Inkling 2 load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecallWide {
+    /// Unset: [`RECALL_WIDE_MAX`] rows where the seat serves the recall draft on the whole-card
+    /// load and the card holds the window's conv rings there and at the context served, else the
+    /// captured verify's rows.
+    Unset,
+    /// `off`: the captured verify's rows.
+    Off,
+    /// `24` or `32` ([`RECALL_WIDE_MAX`] at most): that many rows, asked by name.
+    Rows(usize),
+}
+
 /// The words of `BLOOMERY_INK2_PASS_ACT`'s row: which of the Inkling 2 prompt pass's routed-expert
 /// GEMMs read FP4 rows where their stacks are NVFP4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1935,15 +1948,15 @@ impl Levers {
     }
 
     /// `BLOOMERY_RECALL_WIDE`: the rows of the wide verify window an Inkling 2 load builds its conv
-    /// rings and plan for, `24` or `32` ([`RECALL_WIDE_MAX`] at most); `None` off, the captured
-    /// verify's rows.
+    /// rings and plan for ([`RecallWide`]); unset, the seat resolves it over the draft it serves.
     #[must_use]
-    pub fn recall_wide(&self) -> Option<usize> {
-        match Levers::defaulted(RECALL_WIDE, self.word(RECALL_WIDE)) {
-            "off" => None,
-            "24" => Some(24),
-            "32" => Some(RECALL_WIDE_MAX),
-            other => panic!("{RECALL_WIDE} holds {other:?}, a word its row does not take"),
+    pub fn recall_wide(&self) -> RecallWide {
+        match self.word(RECALL_WIDE) {
+            None => RecallWide::Unset,
+            Some("off") => RecallWide::Off,
+            Some("24") => RecallWide::Rows(24),
+            Some("32") => RecallWide::Rows(RECALL_WIDE_MAX),
+            Some(other) => panic!("{RECALL_WIDE} holds {other:?}, a word its row does not take"),
         }
     }
 

@@ -1,0 +1,33 @@
+# Round wideland: BLOOMERY_RECALL_WIDE unset = the 32-row verify window where the Inkling 2 seat serves the recall draft on the whole-card load; `off` is the 8-row window (the base).
+# Inkling 2 Mini UD-Q4_K_XL, one RTX 5090, bloomery-serve built from the round's tree (origin/recalldefault + W3 + the default flip). One binary, three arms of one remote dir, the first the base
+# (BLOOMERY_DRAFT=recall,BLOOMERY_RECALL_WIDE=off), the second the changed arm (BLOOMERY_DRAFT=recall: the lever unset), the third the A/A (the base's env list in another order, so it has its own label).
+# The word is read at the load and a server answers one timed request, so every row is a fresh server and the chooser's start (the seed of #1232: four plain readings, no forced warm-up) is inside it.
+#
+# Paper (/root/agents/specs/wideland/paper.md, sections 2 and 4). Prediction = the measured anchor + (the seeded replay - the unseeded replay):
+#  anchor [measured, widew3's sitting on the unseeded chooser, recall vs recall + WIDE=32, 6 rounds]: b1 +38.37 % +- 0.52, b3 +20.52 % +- 0.14, a1 +8.23 % +- 0.48.
+#  replay [simulated, never a timing]: the real Recall + Choosing on a mock clock priced by the measured lines (step 6.134 ms at b1; the 8-row verify 2.605 steps-units, the 32-row pass 5.817 + 0.107 + 0.254),
+#  the three-way run on the served streams (a: 8 rows on the lever-off text, b: 8 rows on the lever-on text, c: 32 rows on the lever-on text; the sitting times c against a). The merged tree with the seed off
+#  reproduces widew3's pair exactly (b1 +49.7, b3 +21.5, a1 +10.6, n1 -3.3); with the seed: b1 +53.1, b3 +47.5, a1 +9.3, n1 +0.1. The seed shifts the pair by b1 +3.4, b3 +26.0, a1 -1.3, n1 +3.4 points
+#  (b3: the wide arm's 36-pass forced warm-up, four of them 32-row windows that keep nothing at the start of a short request, is gone; an 800-id request lasts 1.2-1.7 s).
+# Resource timeline per unit (one decode pass of the recall draft): host CPU 0.77 ms launch + readback (the 32-row pass: ~8 ms of eager launches, under the card's 36 ms); card SMs 5.36 ms a plain step,
+# ~15.2 ms an 8-row captured window, ~36.7 ms a 32-row eager pass (5.817 units + 0.107 + 0.254); PCIe < 1 KB; host DRAM the recall tables (< 0.2 MB); NVMe 0. Wall = the card in every unit, a sum with the readback.
+# The flip changes no kernel and no launch (ptx-scan identical); it changes which existing window the seat opens, the conv rings (+30.7 MB) and the context's last up to 31 positions as plain steps (`off`: 7).
+# b3 (D 5,095, N 800, not 4,096: the lever-off stream ends on EOS at id 876 and depth-serve fails a row whose predicted_n is not N): the replay's short request. Replay pair +47.5 % against the unseeded +21.5 (anchor +20.52 measured);
+# derived centre = 20.52 + 26.0 = +46.5 %, band +34..+56 (the seed removes the wide arm's forced 36 passes, 25 of 69 passes at N 800; an 800-id request has the largest share of its start).
+kind: ab
+question: does the lever's default (the 32-row verify window) decode a short rewrite (b3, D 5,095, 800 tokens) faster than BLOOMERY_RECALL_WIDE=off, by the seed's shift over widew3's +20.5 % (no forced warm-up,
+  the chooser opens on the seed's line), on the one RTX 5090?
+term: tg tok/s @ n=800, depth 5,095 (the b3 prompt ids), bloomery-serve at the serving defaults with BLOOMERY_DRAFT=recall, LCPP_WARM_EOS=stop, thinking off, Inkling-2-Mini-UD-Q4_K_XL.gguf, RTX 5090, one binary,
+  a fresh server a row (the first request, the chooser's start included): the lever unset against BLOOMERY_RECALL_WIDE=off
+unit: %
+predict: 34..56
+rounds: 6
+sd: 0.6 % <AGENTS.md Know the ruler: an 800-id request is 1.2-1.7 s; widew3's per-arm sd on this tape 0.05 to 0.3 %, the default kept for the shorter request>
+condition: one lease for the call (tools/ref/depth-serve.sh, 3 arms x 6 rounds, BLOOMERY_AB_ROUNDS=6), the 5090 alone and no ComfyUI; the round-1 hook (DEPTH_SERVE_AFTER) prints each arm's /props draft row and
+  `draft rule` record: the changed arm's why names `verify window 32 rows`, the base's and the A/A's `verify window 8 rows`, and every row carries a `draft n/acc` column with n > 0, or the row is void;
+  the changed arm's draft n is above the base's (it proposes up to 31 ids a window); [cpu-busy], [other-busy] and [cold] rows are out of the means; the arms' predicted_n equals N; the binary's sha256 equals before and after
+decide-in: inside +34..+56 %: the seeded window pays on the short rewrite as the replay says; pr.md carries the mean and the interval beside widew3's +20.5 % and names the seed as the difference.
+decide-below: below +34 %: inside +19..+34 the seed's shift on a short request is smaller than derived (widew3's measured +20.5 % is the unseeded floor and the flip still stands: the term mis-derived
+  is the warm-up's share, 25 of the wide arm's 69 passes in the replay); read the hook's `mtp width` records for the first windows (which width the first window took, how many plain steps ran before it)
+  and draft n/acc and name what took the difference; below +19 % NOT A WIN YET: the seeded start costs the wide arm more than the unseeded one did, report it before continuing.
+decide-above: above +56 %: the narrow arm's own start costs more than the replay prices: record the row beside draft n/acc, no claim past the number.

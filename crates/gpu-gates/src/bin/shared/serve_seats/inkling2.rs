@@ -95,6 +95,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::folder;
+use super::recalled::{RECALL_ROWS, RECALL_WIDTH};
 use super::served::ServedDraft;
 use app::{Keep, Prompt, Session};
 use bloomery_gpu::arch::inkling2::Body;
@@ -106,12 +107,12 @@ use bloomery_gpu_gates::bind::{
     ChatSurface, Pass, Seat, SeatEngine, SeatFlags, Vocab, arm_screen, model_props, note_line,
     parallel_line, placement_of, prefill_closing, refuse_plain_width, slots_of,
 };
-use bloomery_gpu_gates::generate::{Place, SEAT_STEPS, choose_ctx};
+use bloomery_gpu_gates::generate::{self, Place, SEAT_STEPS, choose_ctx};
 use bloomery_gpu_gates::need;
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::{GateError, gpu_census, ref_model_path};
-use bloomery_levers::{DraftWord, HostCfg, Ink2PassAct, Levers};
+use bloomery_levers::{DraftWord, HostCfg, Ink2PassAct, Levers, RECALL_WIDE_MAX, RecallWide};
 use gguf::Split;
 use model::arch::Arch;
 use model::arch::inkling2::hparams::{Hparams, PASSES_OVERRIDE};
@@ -157,7 +158,8 @@ const USAGE: &str = "usage: bloomery-serve --model inkling2 [-m PATH | --hf <rep
 
 /// The levers this seat acts on: the plan's card budget, the start screen, how a
 /// structured-output request's fixed runs are fed, the draft word ([`draft_asked`]) and the
-/// width chooser's mode, which a drafted window reads.
+/// width chooser's mode, which a drafted window reads, and the recall draft's verify window
+/// (`BLOOMERY_RECALL_WIDE`: the load's conv rings and the draft's window both).
 pub const ACTS_ON: &[&str] = &[
     bloomery_levers::CARD_BUDGET,
     bloomery_levers::SCREEN,
@@ -215,7 +217,75 @@ fn draft_asked(levers: &Levers) -> Result<(Option<DraftWord>, WidthMode), GateEr
             e.word
         )
     })?;
+    if let RecallWide::Rows(rows) = levers.recall_wide()
+        && word != Some(DraftWord::Recall)
+    {
+        return Err(format!(
+            "BLOOMERY_RECALL_WIDE={rows} sets the recall draft's verify window, and the draft is \
+             {}: set BLOOMERY_DRAFT=recall, or unset BLOOMERY_RECALL_WIDE",
+            word.map_or_else(|| "unset".to_owned(), |w| format!("BLOOMERY_DRAFT={w}"))
+        )
+        .into());
+    }
     Ok((word, width))
+}
+
+/// The verify window the recall draft the load serves opens, and the inputs the plan reads: the
+/// window `asked` names (`BLOOMERY_RECALL_WIDE`), and for the unset word the widest
+/// ([`RECALL_WIDE_MAX`] rows) where the whole-card plan holds its conv rings at the floor
+/// context, else the captured verify's rows; `run` plans again on the captured verify's rows where
+/// the plan at the context asked does not hold the widest window's rings. A draft that is not
+/// recall opens no window. The `draft rule` record's why names the window and where it came from.
+fn recall_window(
+    asked: RecallWide,
+    (window, inputs): (Option<place::WideVerify>, Inputs),
+    rule: &mut DraftRule,
+    (split, machine, levers, mixed): (&Split, &Machine, &PlanLevers, bool),
+) -> Result<(Option<place::WideVerify>, Inputs), GateError> {
+    if !rule
+        .draft
+        .as_ref()
+        .is_some_and(|d| d.word == DraftWord::Recall)
+    {
+        return Ok((window, inputs));
+    }
+    let (window, inputs, how) = match asked {
+        RecallWide::Rows(rows) => (window, inputs, format!("BLOOMERY_RECALL_WIDE={rows}")),
+        RecallWide::Off => (None, inputs, "BLOOMERY_RECALL_WIDE=off".to_owned()),
+        RecallWide::Unset => {
+            let wide = place::WideVerify::new(RECALL_WIDE_MAX)?;
+            let wider = Inputs::read(split)?.with_verify_window(wide)?;
+            if Shape::of(&wider, machine, levers, mixed) == Shape::Whole {
+                (Some(wide), wider, "BLOOMERY_RECALL_WIDE unset".to_owned())
+            } else {
+                (
+                    None,
+                    inputs,
+                    "BLOOMERY_RECALL_WIDE unset, but the whole-card plan does not hold the \
+                     widest window's conv rings"
+                        .to_owned(),
+                )
+            }
+        }
+    };
+    rule.why.push_str(&format!(
+        "; verify window {} rows ({how})",
+        window.map_or(VERIFY_ROWS, place::WideVerify::rows)
+    ));
+    Ok((window, inputs))
+}
+
+/// `e`, the refusal of a plan that carries the verify window a set `BLOOMERY_RECALL_WIDE` names,
+/// with that window named: its conv rings are card bytes the captured verify's plan does not count.
+fn name_window(e: GateError, rows: usize) -> GateError {
+    generate::noting(
+        e,
+        &format!(
+            "; BLOOMERY_RECALL_WIDE={rows} plans the verify window's conv rings beside the \
+             context: ask a smaller --ctx, or set BLOOMERY_RECALL_WIDE=off for the captured \
+             verify's {VERIFY_ROWS} rows"
+        ),
+    )
 }
 
 /// The plan of `inputs` on `machine` at `ctx` positions that holds the whole model on the card:
@@ -601,9 +671,19 @@ impl Inkling2 {
             Some(d) if d.word == DraftWord::Lookup => {
                 ServedDraft::lookup(&mut s, 1, d.width, &mut Quiet, None)?
             }
-            Some(d) if d.word == DraftWord::Recall => {
-                ServedDraft::recall(&mut s, 1, d.width, &mut Quiet, None)?
-            }
+            Some(d) if d.word == DraftWord::Recall => match a.window.map(place::WideVerify::rows) {
+                None => ServedDraft::recall::<RECALL_WIDTH, RECALL_ROWS>(
+                    &mut s, 1, d.width, &mut Quiet, None,
+                )?,
+                Some(24) => ServedDraft::recall::<23, 24>(&mut s, 1, d.width, &mut Quiet, None)?,
+                Some(32) => ServedDraft::recall::<31, 32>(&mut s, 1, d.width, &mut Quiet, None)?,
+                Some(rows) => {
+                    return Err(format!(
+                        "BLOOMERY_RECALL_WIDE={rows}: the recall draft's wide window is 24 or 32 rows"
+                    )
+                    .into());
+                }
+            },
             Some(d) => open_dspark(&mut s, (&a.path, &a.card, a.device, a.ctx), d)?,
         };
         Ok(Inkling2 {
@@ -1224,11 +1304,11 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         a.template_file.path(),
         "inkling2",
     )?;
-    let window = levers
-        .recall_wide()
-        .map(place::WideVerify::new)
-        .transpose()?;
-    let inputs = match window {
+    let asked_window = match levers.recall_wide() {
+        RecallWide::Rows(rows) => Some(place::WideVerify::new(rows)?),
+        RecallWide::Off | RecallWide::Unset => None,
+    };
+    let inputs = match asked_window {
         Some(w) => Inputs::read(split)?.with_verify_window(w)?,
         None => Inputs::read(split)?,
     };
@@ -1263,27 +1343,33 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         (&path, &hp),
         (shape, (levers.ink2_dense_q8(), levers.ink2_passes())),
     )?;
-    let layers = inputs.model.layers;
-    // Whether the plan holds at a context, on the machine of that context ([`machine_at`]): under
-    // a draft the whole-card plan, else the seat's shape's. The plan itself is made once more at
-    // the chosen context, on the machine the seat keeps.
-    let plan_at = |draft: Option<&OpenDraft>, c: u64| -> Result<(), PlaceError> {
-        let machine = machine_at(make_machine, (layers, held), draft, c)?;
-        plan_on(
+    let why_base = rule.why.len();
+    let (mut window, mut inputs) = recall_window(
+        levers.recall_wide(),
+        (asked_window, inputs),
+        &mut rule,
+        (
+            split,
             &machine,
-            (&inputs, &plan_levers),
-            (shape, draft.is_some()),
-            c,
-        )
-        .map(|_| ())
+            &plan_levers,
+            matches!(weights, Weights::File(_)),
+        ),
+    )?;
+    let layers = inputs.model.layers;
+    // Whether the plan of `at` holds at a context, on the machine of that context
+    // ([`machine_at`]): under a draft the whole-card plan, else the seat's shape's. The plan itself
+    // is made once more at the chosen context, on the machine the seat keeps.
+    let plan_at = |at: &Inputs, draft: Option<&OpenDraft>, c: u64| -> Result<(), PlaceError> {
+        let machine = machine_at(make_machine, (layers, held), draft, c)?;
+        plan_on(&machine, (at, &plan_levers), (shape, draft.is_some()), c).map(|_| ())
     };
     // The context the slots serve under `draft`. A folder's MXFP8 stacks have no host kernel, so
     // a context the card cannot hold whole is the plan's refusal, not a short card: with no
     // context asked, the seat takes the largest it holds.
-    let choose = |draft: Option<&OpenDraft>| -> Result<Chosen<()>, GateError> {
+    let choose = |at: &Inputs, draft: Option<&OpenDraft>| -> Result<Chosen<()>, GateError> {
         let ctx_ask = match (a.ctx, matches!(weights, Weights::Folder(_))) {
             (None, true) => Some(
-                folder_fit(|c| match plan_at(draft, c) {
+                folder_fit(|c| match plan_at(at, draft, c) {
                     Ok(_) => Ok(true),
                     Err(PlaceError::Placement(PlacementError::NoHostKernel { .. })) => Ok(false),
                     Err(e) => probe_of(Err::<(), _>(e)).map(|_| false),
@@ -1299,7 +1385,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             (c, _) => c,
         };
         choose_ctx(split, (ctx_ask, slots), (None, None), |c| {
-            probe_of(plan_at(draft, c)).map(unit).map_err(|e| {
+            probe_of(plan_at(at, draft, c)).map(unit).map_err(|e| {
                 beside::refusal(
                     held,
                     format!(
@@ -1321,9 +1407,24 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             })
         })
     };
+    let mut tried = choose(&inputs, rule.draft.as_ref());
+    // A window the seat took by default is not a reason to refuse: where the plan at the context
+    // asked does not hold its conv rings, the recall draft is planned again on the captured
+    // verify's rows, with inputs that count no window, before anything yields. A set window keeps
+    // the refusal.
+    if tried.is_err() && window.is_some() && levers.recall_wide() == RecallWide::Unset {
+        inputs = Inputs::read(split)?;
+        window = None;
+        rule.why.truncate(why_base);
+        rule.why.push_str(&format!(
+            "; verify window {VERIFY_ROWS} rows (the plan at this context does not hold the \
+             window's rings)"
+        ));
+        tried = choose(&inputs, rule.draft.as_ref());
+    }
     // The unset word's draft yields where its reserve leaves the card short: the DSpark draft to
     // the recall draft, which sets nothing aside, and either to the plain path.
-    let asked = match choose(rule.draft.as_ref()) {
+    let asked = match tried {
         Err(e) if rule.unset => {
             let why = format!(
                 "{}: the plan does not hold the draft beside the context: {e}",
@@ -1334,19 +1435,26 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
                 .as_ref()
                 .filter(|d| d.word == DraftWord::Dspark)
                 .map(|d| DraftRule::unset_recall(d.width, d.dense, why.clone()));
-            match recall.and_then(|r| choose(r.draft.as_ref()).ok().map(|a| (a, r))) {
+            match recall.and_then(|r| choose(&inputs, r.draft.as_ref()).ok().map(|a| (a, r))) {
                 Some((asked, recalled)) => {
                     rule = recalled;
+                    rule.why.push_str(&format!(
+                        "; verify window {VERIFY_ROWS} rows (the load was planned beside the \
+                         DSpark draft, with no wide window)"
+                    ));
                     asked
                 }
                 None => {
-                    let plain = choose(None)?;
+                    let plain = choose(&inputs, None)?;
                     rule = DraftRule::plain(&levers, why)?;
                     plain
                 }
             }
         }
-        asked => asked?,
+        tried => tried.map_err(|e| match levers.recall_wide() {
+            RecallWide::Rows(rows) => name_window(e, rows),
+            RecallWide::Unset | RecallWide::Off => e,
+        })?,
     };
     rule.eprint();
     let draft = rule.draft;

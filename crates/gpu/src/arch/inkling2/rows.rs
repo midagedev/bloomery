@@ -131,6 +131,13 @@ impl Body {
 
 impl Rows for Body {
     const MAX_ROWS: usize = VERIFY_ROWS;
+    /// The wide window ([`WideRows`]) is a window the runtime names.
+    const WINDOW_ROWS: usize = <Body as WideRows>::WIDE_ROWS;
+
+    /// [`GpuModel::step_wide`].
+    fn verify_wide(model: &mut GpuModel<Body>, tokens: &[u32]) -> Result<Vec<u32>, GpuError> {
+        model.step_wide(tokens)
+    }
     /// No host tier serves an Inkling 2 replay; the verify is the step's one-token layout at `m`
     /// rows.
     const CHAIN: Chain = Chain::Step;

@@ -270,7 +270,7 @@ use serve::{CacheNote, DraftProps, Drafted, EngineProps, Saved, ServeError};
 use tokenizer::Tokenizer;
 
 use super::drafted::{HistoryDrafts, LOOKUP_ROWS, SlotDrafts};
-use super::recalled::RECALL_ROWS;
+use super::recalled::{RECALL_ROWS, RECALL_WIDTH};
 use super::served::{self, ServedDraft};
 use super::{folder, qwen3_folder};
 use crate::dspark_hf;
@@ -1036,7 +1036,9 @@ impl Body3 for Body35 {
             );
         }
         let mut log = Quiet;
-        Ok(Some(ServedDraft::recall(s, slots, mode, &mut log, None)?))
+        Ok(Some(ServedDraft::recall::<RECALL_WIDTH, RECALL_ROWS>(
+            s, slots, mode, &mut log, None,
+        )?))
     }
 
     fn placed(m: &Qwen35moeModel) -> Result<bool, GateError> {

@@ -836,15 +836,19 @@ fn ink2_passes_takes_one_to_five_and_refuses_the_rest() {
     }
 }
 
-/// `BLOOMERY_RECALL_WIDE` is off unset and as `off`, takes the widths 24 and 32 (the widest being
-/// [`RECALL_WIDE_MAX`]), and refuses any other word by name with the words the row takes.
+/// `BLOOMERY_RECALL_WIDE` is a state of its own unset (the seat resolves it over the draft it
+/// serves), `off` as a word, takes the widths 24 and 32 (the widest being [`RECALL_WIDE_MAX`]),
+/// and refuses any other word by name with the words the row takes.
 #[test]
 fn recall_wide_takes_off_24_and_32_and_refuses_the_rest() {
     let wide = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.recall_wide());
-    assert_eq!(wide(&[]).unwrap(), None);
-    assert_eq!(wide(&[(RECALL_WIDE, "off")]).unwrap(), None);
-    assert_eq!(wide(&[(RECALL_WIDE, "24")]).unwrap(), Some(24));
-    assert_eq!(wide(&[(RECALL_WIDE, "32")]).unwrap(), Some(RECALL_WIDE_MAX));
+    assert_eq!(wide(&[]).unwrap(), RecallWide::Unset);
+    assert_eq!(wide(&[(RECALL_WIDE, "off")]).unwrap(), RecallWide::Off);
+    assert_eq!(wide(&[(RECALL_WIDE, "24")]).unwrap(), RecallWide::Rows(24));
+    assert_eq!(
+        wide(&[(RECALL_WIDE, "32")]).unwrap(),
+        RecallWide::Rows(RECALL_WIDE_MAX)
+    );
     assert_eq!(RECALL_WIDE_MAX, 32);
     for bad in ["8", "16", "33", "64", "on", "Off", "32 ", ""] {
         let Err(e) = wide(&[(RECALL_WIDE, bad)]) else {

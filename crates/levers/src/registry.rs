@@ -1704,8 +1704,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               `full` (gate-inkling2-pp, the fixture's experts, seeded rows: bands that catch a \
               bug, not a quality figure). The speed: `full` is the fastest and `exact` the \
               slowest, `gate-up` between them (its place is derived, not measured). Only the \
-              prompt pass reads it; a decode step, a verify's rows \
-              and a layer whose experts are not NVFP4 run the same under every word. Changeable \
+              prompt pass reads it, and with it the recall draft's wide window \
+              (`BLOOMERY_RECALL_WIDE`, a prompt pass over the window's rows); a decode step, a \
+              captured verify's rows (2 to 8) and a layer whose experts are not NVFP4 run the \
+              same under every word. Changeable \
               between calls of one loaded model through `GpuModel::<Body>::set_pass_act`, the \
               environment value the initial one. Nothing changes where the build has no native \
               FP4 product.",
@@ -1780,18 +1782,51 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         name: RECALL_WIDE,
         class: Class::A,
         kind: Kind::Words(&["off", "24", "32"]),
-        default: Unset::Is("off"),
-        doc: "Inkling 2: the rows of the wide verify window the load builds for, `24` or `32`; \
-              `off` (the default) keeps the captured verify's 8. Each visit's short-conv ring \
-              holds the conv's reach and the window (3 + 8 = 11 rows `off`, 27 at `24`, 35 at \
-              `32`), so a rollback of up to that many positions below the written end finds \
-              every input its next step reads: the seat's rollback and its prefix keep reach \
-              that deep, and the plan counts the ring at that size (`off` counts what it always \
-              did). The window is a width the load provides for and nothing walks it yet: the \
-              draft's verify stays the captured 8 rows. It costs 20.4 MB (`24`) or 30.7 MB \
-              (`32`) of card memory on the Mini [derived: 48 visits · 6,656 channels · 4 B · the \
-              rows past 8]. Read where the seat plans and opens the model; refused by name \
-              where a word is none of the row's.",
+        default: Unset::Means(
+            "32 where the Inkling 2 seat serves the recall draft on the whole-card load and the \
+             card holds the window's rings there and at the context served, the captured \
+             verify's 8 elsewhere",
+        ),
+        doc: "Inkling 2, the recall draft (`BLOOMERY_DRAFT=recall`, or the unset word where it \
+              resolves to recall before the plan): the rows of the draft's verify window, `24` \
+              or `32`; `off` keeps the captured verify's 8. Unset is `32` on the whole-card \
+              load, and the 8 where the card cannot hold the 32-row window's conv rings beside \
+              the plan, at the floor context or at the context asked (a `--ctx` the 8-row plan \
+              holds and the 32-row plan does not serves the 8; the `draft rule` record names \
+              the window it took) or the draft is not recall (DSpark, lookup, off, and an unset \
+              word's DSpark draft that yields to recall once the plan is short of the card: \
+              that load is planned with no window). A set `24` or `32` beside any other draft \
+              word, or with `BLOOMERY_DRAFT` unset (the word that resolves to recall as well), \
+              is refused by name, and one the plan at the context asked does not hold is \
+              refused naming the lever; `off` is taken beside any word. A window is \
+              verified as one eager prompt pass (the prompt pass's kernels, its head over the \
+              rows in groups of eight), beside the captured verifies of 2 to 8 rows, and the \
+              width chooser rates the widths 1 to 7 ids and the window's, so a proposal that \
+              does not pay the window runs a captured verify and a text with no long copy \
+              leaves the window. The window's rows are the prompt pass's rows, not the \
+              one-token step's: the window is **a different greedy path**, and `off` is the \
+              step's own. Measured on teacher-forced rows, a row's argmax departs from the \
+              step's on about 1 row in 943 (10 of 9,456 rows at the default `full` pass word; \
+              Inkling 2 Mini UD-Q4_K_XL on an RTX 5090, two whole-file rewrite tapes of depth \
+              4,360 and 5,095; 0 departures for the captured 8-row verify). That counts the \
+              rows the pass itself gets differently; a kept row of the pass also writes its \
+              own K and V into the stores, so a served stream departs sooner and by more than \
+              the rate says: the later rows read the pass's values, not the step's. The state \
+              the windows leave is exactly the state of a pass over the kept rows \
+              (`gate-inkling2-pp`), so the departure is the pass's arithmetic and nothing \
+              carried across windows. Which rows go through the pass follows the chooser's \
+              measured wall, so two runs of one request can differ; `BLOOMERY_MTP_WIDTH=fixed` \
+              verifies every proposal as one window and reads no clock. A request that samples \
+              runs plain steps. Near the end of the context a window that does not fit gives way \
+              to plain steps: up to 31 positions where `off` has up to 7. Each visit's \
+              short-conv ring holds the conv's reach and the window (3 + 8 = 11 rows `off`, 27 \
+              at `24`, 35 at `32`), so a rollback of up to that many positions below the written \
+              end finds every input its next step reads: the seat's rollback and its prefix keep \
+              reach that deep, and the plan counts the ring at that size (`off` counts what it \
+              always did). The rings cost 20.4 MB (`24`) or 30.7 MB (`32`) of card memory on \
+              the Mini [derived: 48 visits · 6,656 channels · 4 B · the rows past 8]. Read where \
+              the seat plans and opens the model; refused by name where a word is none of the \
+              row's.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

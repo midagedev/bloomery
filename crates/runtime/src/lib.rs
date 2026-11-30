@@ -301,11 +301,29 @@ pub trait Verify: Target {
     /// The most rows one pass runs, 2 or more.
     const MAX_ROWS: usize;
 
+    /// The most rows one verify window holds: [`Verify::MAX_ROWS`] unless the
+    /// target walks a wide window too ([`Verify::verify_wide`]), whose rows it
+    /// then is. The widest draft a window of this target takes is one less
+    /// ([`Draft::FITS`]); a draft's own sizes that read the captured pass
+    /// (a block draft's width) read [`Verify::MAX_ROWS`].
+    const WINDOW_ROWS: usize = Self::MAX_ROWS;
+
     /// Run `rows[r]` at position `pos + r`, for the target's position `pos`,
     /// as one pass of `M` rows and return each row's argmax; the target stands
     /// `M` positions on until [`Verify::commit`], which must come next. `M` is
     /// 2 to [`Verify::MAX_ROWS`], or the call does not compile.
     fn verify<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], Self::Error>;
+
+    /// [`Verify::verify`] of a wide window: `M` rows past [`Verify::MAX_ROWS`],
+    /// up to [`Verify::WINDOW_ROWS`], walked as one pass whose row argmax is
+    /// the pass's. [`Verify::commit`] follows it as it follows a verify. A
+    /// target whose [`Verify::WINDOW_ROWS`] is its [`Verify::MAX_ROWS`] keys no
+    /// wide width ([`crate::Window`]), so nothing asks it: reaching this
+    /// default is a bug in the target's window and panics by name.
+    fn verify_wide<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], Self::Error> {
+        let _ = rows;
+        panic!("a wide verify of {M} rows on a target that walks none")
+    }
 
     /// Keep the first `accepted` rows of the last verify, 1 to its `M`; the
     /// positions of the rest are taken back.

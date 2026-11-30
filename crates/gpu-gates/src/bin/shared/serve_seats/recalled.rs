@@ -1,16 +1,17 @@
-//! The recall draft's one constructor, for the seats whose body verifies eight
-//! rows (the qwen3 seat's `Body35` and the Inkling 2 seat). It sits in a file
-//! of its own, which only the binary that serves those seats includes: the
-//! draft's window is `RECALL_ROWS` rows, a body whose pass holds fewer does
-//! not compile it ([`runtime::Draft::FITS`]), and the per-model binaries of
-//! the V4.1 and qwen38 seats include the table and the served draft without
-//! this.
+//! The recall draft's constructor, for the seats whose body verifies eight
+//! rows (the qwen3 seat's `Body35` and the Inkling 2 seat) and, for a body that
+//! also walks a wide window (the Inkling 2 seat, `BLOOMERY_RECALL_WIDE`), the
+//! wide window's. It sits in a file of its own, which only the binary that
+//! serves those seats includes: the draft's window is `RECALL_ROWS` rows (or the
+//! wide one's), a body whose window holds fewer does not compile it
+//! ([`runtime::Draft::FITS`]), and the per-model binaries of the V4.1 and qwen38
+//! seats include the table and the served draft without this.
 
 use app::{Keep, Prompt, RowsLog, Session};
 use bloomery_gpu::model::{Rollback, Rows, Slots};
 use bloomery_gpu_gates::GateError;
-use runtime::Recall;
 use runtime::width::Mode as WidthMode;
+use runtime::{Recall, Widths, Window};
 
 use super::drafted::{History, HistoryDrafts};
 use super::served::ServedDraft;
@@ -31,14 +32,22 @@ where
     B: Prompt + Keep + Slots + 'static,
     B::Seq: 'static,
 {
-    /// The recall draft on each of `slots` resident slots of `s` (its ladder
-    /// the served one, [`RECALL_ROWS`] rows a pass), as
+    /// The recall draft on each of `slots` resident slots of `s`: `W` proposed
+    /// ids a pass, `M` = `W` + 1 rows a window. The window is the captured
+    /// verify's [`RECALL_ROWS`] rows ([`RECALL_WIDTH`] ids), or on a body that
+    /// walks a wide window (`BLOOMERY_RECALL_WIDE`) 9 to the body's
+    /// [`Rows::WINDOW_ROWS`], verified as one wide pass ([`Rows::verify_wide`])
+    /// beside the captured verifies of 2 to 8 rows. As
     /// [`ServedDraft::lookup`] opens the lookup: each behind a width chooser
     /// of `mode`, each served slot's verify pass captured now (`log` told of
-    /// each); `history` the body's token history, where it keeps one. A seat
-    /// whose body's pass holds fewer rows refuses the draft word by name
-    /// instead.
-    pub fn recall(
+    /// each); `history` the body's token history, where it keeps one. The
+    /// chooser rates the widths the window keys ([`runtime::width::Choosing::on_window`]:
+    /// 1 to 7 ids and `W`), so a proposal the draft makes of fewer ids than `W`
+    /// runs the widest captured verify that holds it. A seat whose body's pass
+    /// holds fewer rows than the window refuses the draft word by name instead,
+    /// and a window wider than the body walks does not compile
+    /// ([`runtime::Draft::FITS`]).
+    pub fn recall<const W: usize, const M: usize>(
         s: &mut Session<B>,
         slots: usize,
         mode: WidthMode,
@@ -47,15 +56,16 @@ where
     ) -> Result<Self, GateError>
     where
         B: Rows + Rollback,
+        Window<M>: Widths,
     {
-        let table = HistoryDrafts::open::<Recall<RECALL_WIDTH>, RECALL_ROWS>(
+        let table = HistoryDrafts::open::<Recall<W>, M>(
             s,
             slots,
             mode,
             log,
             history,
             Recall::served,
-            Recall::<RECALL_WIDTH>::RULE,
+            Recall::<W>::RULE,
         )?;
         Ok(Self::of_history(table))
     }

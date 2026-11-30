@@ -228,7 +228,7 @@ enum Call {
 }
 
 /// The history draft a seat serves (the lookup of [`LOOKUP_ROWS`] rows, or
-/// the recall draft of `recalled::RECALL_ROWS`), its one owner: each resident slot's
+/// the recall draft of `recalled::RECALL_ROWS` or of a wider window's rows), its one owner: each resident slot's
 /// window over its own context behind its own width chooser, as each slot
 /// has its own MTP draft ([`SlotDrafts::open`]), verified by the target's
 /// pass of the window's rows ([`HistoryDrafts::rows`]).
@@ -308,7 +308,12 @@ impl<B: Prompt + Keep + Rows + Rollback> HistoryDrafts<Session<B>> {
         if slots == 0 {
             return Err(format!("the {} draft of no slot", draft().kind()).into());
         }
-        let choosing = || <D as Chosen<Session<B>>>::choosing_by(draft(), mode, rule, Wall::new());
+        // The chooser runs the widths the window `M` keys: every width of a captured window, the
+        // narrow ones and the wide one of a wide window (`Choosing::on_window`).
+        let choosing = || {
+            <D as Chosen<Session<B>>>::choosing_by(draft(), mode, rule, Wall::new())
+                .and_then(|c| c.on_window::<M>())
+        };
         let mut windows: Vec<Box<dyn HistoryWindow<Session<B>>>> = Vec::with_capacity(slots);
         for slot in 0..slots {
             if slot < s.slots() {
