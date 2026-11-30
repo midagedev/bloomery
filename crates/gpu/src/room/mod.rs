@@ -318,7 +318,14 @@ impl Room {
     }
 
     /// Page `i` mapped read-write for the room's device to `own`, or to the
-    /// spare without it, whatever mapped it before unmapped first.
+    /// spare without it, whatever mapped it before unmapped first. No work
+    /// in flight may reach page `i`: an access by work still running when
+    /// its address is unmapped or mapped anew faults
+    /// (`CUDA_ERROR_ILLEGAL_ADDRESS`; under WDDM even when the new mapping
+    /// follows at once). `settle`, `share` and `own_from` synchronize first,
+    /// `release_from`'s caller has the device finished, and `fit` and
+    /// `restore` move only pages that map the spare, which no work reaches
+    /// once its zeroing is waited for ([`Roomed::with_backing`]).
     fn back(&mut self, i: usize, own: Option<Owned>) -> Result<(), GpuError> {
         if let Some(gone) = self.pages[i].take() {
             match gone.own {
@@ -934,7 +941,10 @@ impl<V: Views> Roomed<V> {
             room.back(i, None)?;
         }
         if fresh {
+            // The zeroing runs through page 0, whose mapping a fit moves
+            // next ([`Room::back`]), so it is waited for here.
             room.zero(0)?;
+            room.stream.synchronize()?;
         }
         // The views last: an error before them returns with no buffer over
         // the range, so none frees an address in it.
