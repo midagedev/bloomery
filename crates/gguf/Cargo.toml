@@ -12,14 +12,12 @@ name = "gguf"
 workspace = true
 
 [dependencies]
+bloomery-os.workspace = true
 memmap2.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-# The lib test reads a thread's own page faults.
-bloomery-os.workspace = true
-libc.workspace = true
 # The dequant oracle's sets open through their refset family; refset reads the GGUF files
 # through this crate, so the tests link the lib once and refset beside it.
 bloomery-refset = { path = "../refset" }

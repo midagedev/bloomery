@@ -1345,7 +1345,8 @@ mod tests {
         let e = refused(&["--plan", "a"], true);
         assert!(e.contains(PREPARE_Q8), "{e}");
         let e = refused(&["--plan", "/nonexistent-folder"], false);
-        assert!(e.contains("/nonexistent-folder/config.json"), "{e}");
+        let config = Path::new("/nonexistent-folder").join("config.json");
+        assert!(e.contains(&config.display().to_string()), "{e}");
         let e = refused(&["a", "b", "--keep-bf16"], true);
         assert!(e.contains("--keep-bf16 keeps the BF16 matrices"), "{e}");
     }

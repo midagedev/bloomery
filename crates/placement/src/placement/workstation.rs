@@ -1798,9 +1798,10 @@ impl HostNeed {
 pub enum HostRead {
     /// `/proc/meminfo`'s `MemAvailable`.
     MemAvailable,
-    /// The host's free and inactive pages, as the platform's
+    /// The host's free and reclaimable pages, as the platform's
     /// virtual-memory statistics report them (macOS's
-    /// `host_statistics64(HOST_VM_INFO64)`).
+    /// `host_statistics64(HOST_VM_INFO64)` free and inactive pages, Windows'
+    /// `GlobalMemoryStatusEx` available physical bytes).
     VmStats,
     /// The room under the cgroup v2 memory limit at `path`, as
     /// [`cgroup_v2_path`] names it under `/sys/fs/cgroup`.
@@ -1824,7 +1825,13 @@ impl fmt::Display for HostRead {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HostRead::MemAvailable => write!(f, "MemAvailable in /proc/meminfo"),
+            #[cfg(not(windows))]
             HostRead::VmStats => write!(f, "the host's free and inactive pages (vm_statistics64)"),
+            #[cfg(windows)]
+            HostRead::VmStats => write!(
+                f,
+                "the host's available physical bytes (GlobalMemoryStatusEx)"
+            ),
             HostRead::Cgroup { path } => write!(
                 f,
                 "the room under the cgroup v2 memory limit at /sys/fs/cgroup{path} \

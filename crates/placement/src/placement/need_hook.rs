@@ -228,7 +228,8 @@ fn refusal_in(slots: &Slots) -> Option<String> {
         .clone()
 }
 
-#[cfg(test)]
+// The hooks these tests run are shell scripts.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

@@ -416,9 +416,7 @@ pub fn write(
         return Err(cleanup(tmp, error));
     }
     std::fs::remove_file(&tmp).map_err(|e| io_err(&tmp, "remove the temporary file", e))?;
-    File::open(parent)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| io_err(parent, "fsync", e))?;
+    os::sync_dir(parent).map_err(|e| io_err(parent, "fsync", e.into()))?;
     let sha256 =
         digest::sha256_file(out).map_err(|e| io_err(out, "read back", io::Error::other(e)))?;
     let (tensors, bytes, gen_secs, write_secs) = filled;

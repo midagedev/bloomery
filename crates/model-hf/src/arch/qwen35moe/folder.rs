@@ -203,6 +203,8 @@ mod tests {
         with_draft.push(eh_proj.clone());
         with_draft.sort_unstable();
         assert_eq!(held(&o), with_draft);
+        // A file cannot be rewritten while a mapping of it is open, on Windows.
+        drop(o);
         let o = write(Some("F32")).expect("the target opens beside an F32 MTP layer");
         let Err(why) = &o.draft else {
             panic!("F32 projections: a draft");
@@ -215,9 +217,11 @@ mod tests {
             assert!(o.header.find(name).is_some(), "{name}");
         }
         assert!(o.header.find(&eh_proj).is_none());
+        drop(o);
         let o = write(None).expect("a folder with no MTP layer");
         assert!(matches!(o.draft, Ok(None)));
         assert_eq!(held(&o), want);
+        drop(o);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

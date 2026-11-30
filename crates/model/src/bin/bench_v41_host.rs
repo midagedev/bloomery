@@ -146,7 +146,7 @@
 //! through its shape and the `union` shape on every layer, and their outputs
 //! must be equal bit for bit.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::c_void;
 use std::ops::Range;
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -254,30 +254,6 @@ const USAGE: &str = "usage: bench_v41_host --check [--arms A,B,...]
   --check --arms: the pre-timing check of those arms on every layer, no timing
   the model is $BLOOMERY_REF_MODEL (tools/box.sh exports it from the BLOOMERY_MODEL profile: deepseek41 or qwen4exp)";
 
-// The page bookkeeping's libc calls; `std` already links libc on this target.
-unsafe extern "C" {
-    fn mincore(addr: *mut c_void, length: usize, vec: *mut u8) -> c_int;
-    fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
-    fn mmap(
-        addr: *mut c_void,
-        length: usize,
-        prot: c_int,
-        flags: c_int,
-        fd: c_int,
-        offset: i64,
-    ) -> *mut c_void;
-    fn munmap(addr: *mut c_void, length: usize) -> c_int;
-    safe fn getpagesize() -> c_int;
-}
-
-/// `MADV_WILLNEED` in the Linux UAPI (`asm-generic/mman-common.h`).
-const MADV_WILLNEED: c_int = 3;
-/// `MADV_COLLAPSE`, same header: collapse a range into huge pages now.
-const MADV_COLLAPSE: c_int = 25;
-/// `PROT_READ | PROT_WRITE` (`asm-generic/mman-common.h`).
-const PROT_RW: c_int = 0x1 | 0x2;
-/// `MAP_PRIVATE | MAP_ANONYMOUS` (`linux/mman.h`, `asm-generic/mman-common.h`).
-const MAP_PRIVATE_ANON: c_int = 0x02 | 0x20;
 /// A transparent huge page on x86-64: one PMD entry.
 const HUGE_PAGE: usize = 2 << 20;
 /// Bytes compared at each end of every matrix when the copy is verified.
@@ -2255,8 +2231,7 @@ fn fold_bytes(s: &[u8]) -> u64 {
 /// touch, holding a copy of every layer's working set from a huge-page
 /// boundary on; unmapped on drop.
 struct ThpCopy {
-    map: *mut c_void,
-    map_len: usize,
+    map: memmap2::MmapMut,
     /// Bytes from `map` to the first huge-page boundary, where the copy starts.
     lead: usize,
     len: usize,
@@ -2296,32 +2271,20 @@ impl ThpCopy {
             .into());
         }
         let map_len = len.next_multiple_of(HUGE_PAGE) + HUGE_PAGE;
-        // SAFETY: a fresh anonymous private mapping with no address hint and no
-        // file: it aliases nothing, and a failure comes back as MAP_FAILED.
-        let map = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                map_len,
-                PROT_RW,
-                MAP_PRIVATE_ANON,
-                -1,
-                0,
-            )
-        };
-        if map.addr() == usize::MAX {
-            return Err(format!("mmap {map_len} B: {}", std::io::Error::last_os_error()).into());
-        }
-        let lead = map.addr().next_multiple_of(HUGE_PAGE) - map.addr();
+        let mut map = memmap2::MmapMut::map_anon(map_len)
+            .map_err(|e| format!("anonymous map of {map_len} B: {e}"))?;
+        let base = map.as_mut_ptr();
+        let lead = base.addr().next_multiple_of(HUGE_PAGE) - base.addr();
+        let span = len.next_multiple_of(HUGE_PAGE);
+        // SAFETY: the rounded span lies inside the owned private anonymous mapping.
+        unsafe { os::advise_huge(base.wrapping_add(lead).cast(), span) }
+            .map_err(|e| format!("madvise(HUGEPAGE): {e}"))?;
         let mut copy = ThpCopy {
             map,
-            map_len,
             lead,
             len,
             at: Vec::new(),
         };
-        // SAFETY: the rounded span lies inside the owned private anonymous mapping.
-        unsafe { os::advise_huge(map.wrapping_byte_add(lead), len.next_multiple_of(HUGE_PAGE)) }
-            .map_err(|e| format!("madvise(HUGEPAGE): {e}"))?;
         let t0 = Instant::now();
         let data = copy.data_mut();
         for (layer, ranges) in mapped.iter().zip(&at) {
@@ -2337,17 +2300,9 @@ impl ThpCopy {
         let t0 = Instant::now();
         // SAFETY: the range `madvise(HUGEPAGE)` took above. COLLAPSE moves the
         // range's contents into huge pages; no byte of it changes.
-        let rc = unsafe {
-            madvise(
-                map.wrapping_byte_add(lead),
-                len.next_multiple_of(HUGE_PAGE),
-                MADV_COLLAPSE,
-            )
-        };
-        let collapse = if rc == 0 {
-            "ok".to_string()
-        } else {
-            format!("refused({})", std::io::Error::last_os_error())
+        let collapse = match unsafe { os::advise_collapse(base.wrapping_add(lead).cast(), span) } {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("refused({e})"),
         };
         let collapse_s = t0.elapsed().as_secs_f64();
         let checked = copy.verify(mapped)?;
@@ -2363,18 +2318,12 @@ impl ThpCopy {
 
     /// The copy's bytes.
     fn data(&self) -> &[u8] {
-        // SAFETY: `lead..lead + len` lies inside the live mapping (see `make`);
-        // anonymous pages read as zeros until written, so every byte is
-        // initialized; the borrow of `self` keeps the mapping alive and rules
-        // out a `data_mut` borrow for as long as the slice lives.
-        unsafe { std::slice::from_raw_parts(self.map.cast::<u8>().add(self.lead), self.len) }
+        &self.map[self.lead..self.lead + self.len]
     }
 
     /// The copy's bytes, writable: the same range as `data`.
     fn data_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as `data`; the exclusive borrow of `self` makes this the only
-        // live view of the range.
-        unsafe { std::slice::from_raw_parts_mut(self.map.cast::<u8>().add(self.lead), self.len) }
+        &mut self.map[self.lead..self.lead + self.len]
     }
 
     /// Every layer's working set, per slot, as the copy holds it.
@@ -2418,29 +2367,9 @@ impl ThpCopy {
     }
 }
 
-impl Drop for ThpCopy {
-    fn drop(&mut self) {
-        // SAFETY: `map` and `map_len` are the mapping `make` got from mmap,
-        // unmapped here once; every slice borrowed from `self` is dead.
-        let rc = unsafe { munmap(self.map, self.map_len) };
-        if rc != 0 {
-            eprintln!("munmap: {}", std::io::Error::last_os_error());
-        }
-    }
-}
-
-/// `MemAvailable` from `/proc/meminfo`, in bytes.
+/// The memory available to the process, in bytes.
 fn mem_available() -> Result<u64, BenchError> {
-    let s = std::fs::read_to_string("/proc/meminfo")?;
-    let kb: u64 = s
-        .lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:"))
-        .ok_or("/proc/meminfo has no MemAvailable")?
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()?;
-    Ok(kb * 1024)
+    Ok(os::host_memory()?.available_bytes)
 }
 
 /// The kernel's transparent-huge-page mode: the bracketed word of
@@ -2476,7 +2405,7 @@ struct Pages<'a> {
 
 impl<'a> Pages<'a> {
     fn of(layers: &[Layer<'a>]) -> Result<Pages<'a>, BenchError> {
-        let page = usize::try_from(getpagesize())?;
+        let page = usize::try_from(os::page_bytes()?)?;
         let mut spans = Vec::new();
         for l in layers {
             for e in &l.experts {
@@ -2520,10 +2449,7 @@ impl<'a> Pages<'a> {
             // file mapping covers whole pages, so the range lies inside the
             // shard's live mapping. mincore only reads the range's page state
             // and writes one byte per page into `vec`, which holds that many.
-            let rc = unsafe { mincore(addr, len, vec.as_mut_ptr()) };
-            if rc != 0 {
-                return Err(format!("mincore: {}", std::io::Error::last_os_error()).into());
-            }
+            unsafe { os::mincore(addr, len, &mut vec) }.map_err(|e| format!("mincore: {e}"))?;
             n += vec.iter().filter(|&&b| b & 1 == 1).count();
         }
         Ok(n)
@@ -2537,10 +2463,8 @@ impl<'a> Pages<'a> {
             // SAFETY: the range `resident` reads, inside the live mapping.
             // WILLNEED only starts readahead of the file pages behind it; no
             // byte of the mapping changes.
-            let rc = unsafe { madvise(addr, len, MADV_WILLNEED) };
-            if rc != 0 {
-                return Err(format!("madvise: {}", std::io::Error::last_os_error()).into());
-            }
+            unsafe { os::advise_mapped(addr, len, os::Advice::WillNeed) }
+                .map_err(|e| format!("madvise: {e}"))?;
         }
         let mut acc = 0u64;
         for s in &self.spans {

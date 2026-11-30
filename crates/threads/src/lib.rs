@@ -836,7 +836,7 @@ mod tests {
     /// thread count the lever gave stands over it. The unpinned process sees
     /// the whole mask, the topology whole and no cut.
     #[cfg_attr(
-        not(target_os = "linux"),
+        not(any(target_os = "linux", windows)),
         ignore = "the Linux fact it reads: a thread's own affinity mask"
     )]
     #[test]
@@ -880,7 +880,7 @@ mod tests {
     /// The built pool and the plan before it are one placement, and a pool
     /// built on a one-cpu thread pins its workers inside that mask.
     #[cfg_attr(
-        not(target_os = "linux"),
+        not(any(target_os = "linux", windows)),
         ignore = "the Linux fact it reads: a thread's own affinity mask"
     )]
     #[test]
@@ -919,7 +919,7 @@ mod tests {
         let refused = super::pin(1 << 20).expect_err("no cpu_set_t holds that cpu");
         // Linux: the cpu is past the mask's size, and the refusal says so.
         // A platform with no per-thread mask refuses the pin by name.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
             assert!(refused.to_string().contains("1048576"), "{refused}");

@@ -204,8 +204,16 @@ fn variant_root(base: &str, variant: Option<&str>) -> String {
     match variant {
         None => base.to_string(),
         Some(tag) => {
-            let parent = base.rsplit_once('/').map_or(base, |(parent, _)| parent);
-            format!("{parent}/fixture-variants/{tag}")
+            // A Windows path separates its directories with `\` as well, and keeps the one it has.
+            let cut = if cfg!(windows) {
+                base.rfind(['/', '\\'])
+            } else {
+                base.rfind('/')
+            };
+            match cut {
+                Some(at) => format!("{}{}fixture-variants/{tag}", &base[..at], &base[at..=at]),
+                None => format!("{base}/fixture-variants/{tag}"),
+            }
         }
     }
 }

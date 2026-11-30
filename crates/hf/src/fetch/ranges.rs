@@ -655,7 +655,10 @@ fn backoff(idle: u32) -> Duration {
 mod tests {
     use super::*;
     use crate::Check;
-    use crate::fetch::tests::{content, fake_curl, hex, hub_answering, run_split, scratch, served};
+    use crate::fetch::tests::{content, hex, hub_answering, run_split, scratch};
+    #[cfg(unix)]
+    use crate::fetch::tests::{fake_curl, served};
+    #[cfg(unix)]
     use crate::fetch::with_suffix;
     use sha2::Digest as _;
 
@@ -667,7 +670,9 @@ mod tests {
 
     /// `curl` behind a script in `dir` that appends each call's `--continue-at` byte (0 without
     /// one) to `dir/calls`, then starts curl once `at_once` calls have begun; a call that waits
-    /// five seconds for them exits 2, a failure no fetch asks again.
+    /// five seconds for them exits 2, a failure no fetch asks again. The script is a shell one,
+    /// so the tests that run it are Unix ones.
+    #[cfg(unix)]
     fn logging_curl(dir: &Path, at_once: usize) -> std::ffi::OsString {
         fake_curl(
             dir,
@@ -681,6 +686,7 @@ mod tests {
         .into_os_string()
     }
 
+    #[cfg(unix)]
     fn calls(dir: &Path) -> Vec<u64> {
         let mut v: Vec<u64> = fs::read_to_string(dir.join("calls"))
             .unwrap_or_default()
@@ -736,6 +742,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_large_file_is_fetched_over_ranges_at_once() {
         let d = scratch("ranges-parallel");
@@ -756,6 +763,7 @@ mod tests {
 
     /// A killed fetch keeps the initial record even when later ranges reached the part's end
     /// before the first range wrote anything: holes must be fetched, not treated as held bytes.
+    #[cfg(unix)]
     #[test]
     fn a_kill_before_the_first_save_resumes_the_initial_ranges() {
         let d = std::env::current_dir().unwrap();
@@ -906,6 +914,7 @@ exec curl "$@""#,
         assert_eq!(fs::metadata(&part).unwrap().len(), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn each_range_resumes_where_it_stopped_and_another_files_ranges_are_stale() {
         let d = scratch("ranges-resume");

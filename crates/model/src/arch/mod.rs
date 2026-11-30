@@ -1304,7 +1304,7 @@ pub(crate) mod synthetic {
         // tensors writes only its header's bytes.
         let file = std::fs::File::create(&path).expect("create the synthetic header");
         std::io::Write::write_all(&mut &file, &b).expect("write the synthetic header");
-        file.set_len(b.len() as u64 + offset)
+        os::set_len_sparse(&file, b.len() as u64 + offset)
             .expect("size the synthetic header's data");
         path
     }

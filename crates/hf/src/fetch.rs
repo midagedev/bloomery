@@ -929,14 +929,17 @@ pub fn verified_entries(root: &Path, repo: &str) -> Result<Vec<Entry>, HfError> 
                 40 => Check::GitSha1,
                 _ => continue,
             };
+            // A repo file is named with `/`, whatever the platform's separator.
             let rel = path
                 .strip_prefix(&top)
                 .map_err(|_| HfError::Path {
                     repo: repo.to_owned(),
                     path: path.display().to_string(),
                 })?
-                .to_string_lossy()
-                .into_owned();
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
             out.push(Entry {
                 path: rel,
                 size,
@@ -1128,12 +1131,27 @@ pub(crate) mod tests {
 
     /// A scratch directory under the target dir, fresh for `name`.
     pub(crate) fn scratch(name: &str) -> PathBuf {
+        // The workspace's target directory, spelled without `..`, which curl's
+        // file URLs do not resolve on Windows.
         let d = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/hf-tests")
+            .ancestors()
+            .nth(2)
+            .expect("the crate sits two directories below the workspace")
+            .join("target/hf-tests")
             .join(name);
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).expect("scratch dir");
         d
+    }
+
+    /// The `file://` URL of `dir`: a Windows drive path is `file:///C:/...` for curl.
+    pub(super) fn file_url(dir: &Path) -> String {
+        let path = dir.display().to_string().replace('\\', "/");
+        if path.starts_with('/') {
+            format!("file://{path}")
+        } else {
+            format!("file:///{path}")
+        }
     }
 
     pub(super) fn hex(b: &[u8]) -> String {
@@ -1144,6 +1162,7 @@ pub(crate) mod tests {
     /// shell so this process never holds the script open for writing: a fork in another test
     /// thread (every engine curl spawn is one) inherits an open write fd until it execs, and
     /// the engine's exec of the script then gets ETXTBSY.
+    #[cfg(unix)]
     pub(super) fn fake_curl(dir: &Path, text: &str) -> PathBuf {
         let script = dir.join("curl");
         let mut sh = Command::new("sh")
@@ -1171,7 +1190,7 @@ pub(crate) mod tests {
         fs::create_dir_all(src.parent().expect("parent")).expect("hub dir");
         fs::write(&src, content).expect("hub file");
         let client = Client {
-            base: format!("file://{}", dir.join("hub").display()),
+            base: file_url(&dir.join("hub")),
             token: None,
             root: dir.join("cache"),
             curl: "curl".into(),
@@ -1222,7 +1241,7 @@ pub(crate) mod tests {
         fs::create_dir_all(&tree).expect("tree dir");
         fs::write(tree.join(rev), format!("[{}]", json.join(","))).expect("listing");
         Client {
-            base: format!("file://{}", dir.join("hub").display()),
+            base: file_url(&dir.join("hub")),
             token: None,
             root: dir.join("cache"),
             curl: "curl".into(),

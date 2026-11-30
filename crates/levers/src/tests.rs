@@ -1,8 +1,28 @@
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use super::*;
+
+/// A value that is not valid Unicode: the byte `0xff` between `head` and `tail` on Unix, a lone
+/// surrogate on Windows.
+fn not_unicode(head: &str, tail: &str) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut bytes = head.as_bytes().to_vec();
+        bytes.push(0xff);
+        bytes.extend(tail.as_bytes());
+        OsStr::from_bytes(&bytes).to_owned()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let mut wide: Vec<u16> = head.encode_utf16().collect();
+        wide.push(0xD800);
+        wide.extend(tail.encode_utf16());
+        OsString::from_wide(&wide)
+    }
+}
 
 /// The list of in-place reads `tools/check-levers.sh` holds the crates to.
 const ALLOW_LIST: &str = include_str!("../../../tools/levers-direct.txt");
@@ -2614,7 +2634,8 @@ fn qwen38_experts_unset_is_card() {
 /// reads it.
 #[test]
 fn levers_refuse_what_their_kind_does_not_take() {
-    let raw = OsStr::from_bytes(b"o\xffn");
+    let raw = not_unicode("o", "n");
+    let raw = raw.as_os_str();
     for r in parsed()
         .chain(direct(Readers::Every))
         .chain(direct(Readers::Named))
@@ -2679,7 +2700,8 @@ fn levers_refuse_what_their_kind_does_not_take() {
 #[test]
 fn retired_names_are_refused_whatever_their_value() {
     for r in retired() {
-        let values = [OsStr::new(""), OsStr::new("1"), OsStr::from_bytes(b"\xff")];
+        let invalid = not_unicode("", "");
+        let values = [OsStr::new(""), OsStr::new("1"), invalid.as_os_str()];
         let scopes = [
             Scope::Main {
                 bin: "b",

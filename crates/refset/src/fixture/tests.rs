@@ -1208,6 +1208,11 @@ fn a_variant_moves_the_root_and_names_its_sets() {
         variant_root("/m/fixtures", Some("iq4xs")),
         "/m/fixture-variants/iq4xs"
     );
+    #[cfg(windows)]
+    assert_eq!(
+        variant_root(r"C:\m\fixtures", Some("iq4xs")),
+        r"C:\m\fixture-variants/iq4xs"
+    );
     assert_eq!(
         variant_set_name("iq4xs", "fx_ref_glm5next_d1k"),
         "fx_iq4xs_ref_glm5next_d1k"
@@ -1255,7 +1260,10 @@ fn a_variant_file_is_found_under_its_root_and_says_so() -> Result<(), RefError> 
     let var_first = with_root(&root, || with_variant("iq4xs", || first_shard("glm5next")))?;
     assert_eq!(var_first, var);
     assert!(
-        var.starts_with(&format!("{}/fixture-variants/iq4xs/", top.display())),
+        var.starts_with(&format!(
+            "{}/",
+            top.join("fixture-variants/iq4xs").display()
+        )),
         "{var}"
     );
 

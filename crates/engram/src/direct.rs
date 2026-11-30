@@ -16,7 +16,6 @@
 use std::fs::File;
 use std::io::ErrorKind;
 use std::mem::MaybeUninit;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use memmap2::MmapMut;
@@ -175,18 +174,31 @@ impl AnonMap {
     }
 
     /// Return the pages of `at .. at + len` — whole pages of the mapping —
-    /// to the kernel: the next touch of the range reads zeroes.
+    /// to the kernel: the next touch of the range reads zeroes. Windows has no
+    /// call that does this to a part of a mapping, so it refuses by name.
     pub fn dontneed(&self, at: usize, len: usize) -> Result<(), EngramError> {
-        // SAFETY: the mapping is this value's own anonymous `MmapMut`, so
-        // DONTNEED frees the range's pages rather than dropping a file's,
-        // and `at .. at + len` names whole pages inside it (the caller carves
-        // the ranges it owns); nothing aliases the range through another
-        // view — the bytes are reached only through this mapping.
-        unsafe {
-            self.0
-                .unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, at, len)
+        #[cfg(unix)]
+        {
+            // SAFETY: the mapping is this value's own anonymous `MmapMut`, so
+            // DONTNEED frees the range's pages rather than dropping a file's,
+            // and `at .. at + len` names whole pages inside it (the caller carves
+            // the ranges it owns); nothing aliases the range through another
+            // view — the bytes are reached only through this mapping.
+            unsafe {
+                self.0
+                    .unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, at, len)
+            }
+            .map_err(|source| EngramError::AnonMapAdvise { at, len, source })
         }
-        .map_err(|source| EngramError::AnonMapAdvise { at, len, source })
+        #[cfg(windows)]
+        Err(EngramError::AnonMapAdvise {
+            at,
+            len,
+            source: std::io::Error::new(
+                ErrorKind::Unsupported,
+                "unsupported on this platform: madvise(MADV_DONTNEED) of an anonymous mapping",
+            ),
+        })
     }
 }
 
@@ -216,20 +228,11 @@ fn read_all(file: &File, dst: &mut [MaybeUninit<u8>], at: u64) -> Result<usize, 
     let mut got = 0usize;
     while got < dst.len() {
         let rest = &mut dst[got..];
-        let off = libc::off_t::try_from(at + got as u64)
-            .map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
-        // SAFETY: `rest` is `rest.len()` bytes this call borrows mutably, and
-        // `pread` writes at most that many into it.
-        let n = unsafe { libc::pread(file.as_raw_fd(), rest.as_mut_ptr().cast(), rest.len(), off) };
-        match usize::try_from(n) {
+        match os::read_at_uninit(file, rest, at + got as u64) {
             Ok(0) => break,
             Ok(n) => got += n,
-            Err(_) => {
-                let e = std::io::Error::last_os_error();
-                if e.kind() != ErrorKind::Interrupted {
-                    return Err(e);
-                }
-            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(got)

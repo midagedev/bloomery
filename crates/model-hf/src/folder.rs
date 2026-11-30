@@ -1718,12 +1718,18 @@ mod tests {
         assert!(e.contains("its parts hold 5 rows, the table 6"), "{e}");
         let e = refusal(&folder, &p, GgmlType::NVFP4_ROWS, 5);
         assert!(e.contains("not plain NVFP4 code and scale rows"), "{e}");
+        // The next folder rewrites the files, which Windows refuses while they are mapped.
+        drop(folder);
         let (folder, p) = make(false, 2.0, 160);
         let e = refusal(&folder, &p, GgmlType::F8E4M3_ROWS, 5);
         assert!(e.contains("e.shard_1.weight: tensor scale 2"), "{e}");
+        // The next folder rewrites the files, which Windows refuses while they are mapped.
+        drop(folder);
         let (folder, p) = make(false, 1.5, 96);
         let e = refusal(&folder, &p, GgmlType::F8E4M3_ROWS, 5);
         assert!(e.contains("rows of 96 values, the table's 160"), "{e}");
+        // The next folder rewrites the files, which Windows refuses while they are mapped.
+        drop(folder);
         let (folder, p) = make(true, 1.5, 160);
         let got = table_rows(&folder, &p, &decl(GgmlType::NVFP4_ROWS, 5), &m).unwrap();
         assert_eq!((got.values.row_bytes, got.scale), (80, 1.5));
@@ -1733,12 +1739,17 @@ mod tests {
         assert_eq!(scales.row_bytes, 10);
         assert_eq!(read(&scales.runs[0]), vec![0x38; 20]);
         assert_eq!(read(&scales.runs[1]), vec![0x40; 30]);
+        // The next folder rewrites the files, which Windows refuses while they are mapped.
+        drop(folder);
         let (folder, p) = make(true, 2.0, 160);
         let e = refusal(&folder, &p, GgmlType::NVFP4_ROWS, 5);
         assert!(e.contains("e.shard_1.weight: tensor scale 2"), "{e}");
+        // The next folder rewrites the files, which Windows refuses while they are mapped.
+        drop(folder);
         let (folder, p) = make(true, 1.5, 96);
         let e = refusal(&folder, &p, GgmlType::NVFP4_ROWS, 5);
         assert!(e.contains("rows of 96 values, the table's 160"), "{e}");
+        drop(folder);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2238,7 +2249,7 @@ mod tests {
             assert_eq!(matrix(split, e).1, csf_scales(e), "expert {e}");
         }
         let alias = dir.with_extension("alias");
-        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        os::symlink(&dir, &alias).unwrap();
         let through = toy_assembled(&alias).unwrap();
         assert_eq!(
             through
@@ -2254,9 +2265,9 @@ mod tests {
             csf_scales(0),
             "an alias of the folder keeps its file"
         );
-        std::fs::remove_file(&alias).unwrap();
+        os::remove_symlink(&alias).unwrap();
         let poke = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
-        std::os::unix::fs::FileExt::write_all_at(&poke, &[0x55], scales_at[0]).unwrap();
+        os::FileExt::write_all_at(&poke, &[0x55], scales_at[0]).unwrap();
         let b = toy_assembled(&dir).unwrap();
         assert_eq!(b.header.shard_path(2).unwrap(), file);
         b.source.make_in_place().unwrap();

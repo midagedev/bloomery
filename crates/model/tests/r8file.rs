@@ -586,7 +586,8 @@ fn convert_refuses_by_name() {
 /// closing: a child spawned while the lock is held keeps a copy of the
 /// descriptor — here past its exec, which stands for the fork-to-exec window
 /// of any concurrent spawn — and a lock left to the close would stay with
-/// that copy.
+/// that copy (on Windows a spawned child inherits no handle but the standard
+/// ones, so there is no such copy to hold).
 #[test]
 fn a_leftover_part_is_removed_and_a_live_one_is_not() {
     let d = dir("part");
@@ -597,12 +598,15 @@ fn a_leftover_part_is_removed_and_a_live_one_is_not() {
     std::fs::write(&part, b"live").unwrap();
     let live = File::open(&part).unwrap();
     live.try_lock().unwrap();
-    let mut child = spawn_holding(&live);
+    let child = spawn_holding(&live);
     match r8_err(r8file::convert(&split, &names(), &out, &mut |_| {})) {
         R8Error::Busy { path } => assert_eq!(path, part),
         other => panic!("wrong refusal: {other}"),
     }
-    assert_eq!(std::fs::read(&part).unwrap(), b"live");
+    // The lock is mandatory on Windows, so the part is read through the handle that holds it.
+    let mut held = [0u8; 4];
+    os::FileExt::read_exact_at(&live, &mut held, 0).unwrap();
+    assert_eq!(&held, b"live");
     assert!(!out.exists());
     live.unlock().unwrap();
     drop(live);
@@ -616,15 +620,25 @@ fn a_leftover_part_is_removed_and_a_live_one_is_not() {
     assert_eq!(removed, std::slice::from_ref(&part));
     assert!(!part.exists());
     Sidecar::open(&out, &split, LAZY).unwrap();
-    child.kill().unwrap();
-    child.wait().unwrap();
+    if let Some(mut child) = child {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
     std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// No child holds a copy of a handle on Windows: a spawned process inherits
+/// the standard handles only.
+#[cfg(windows)]
+fn spawn_holding(_file: &File) -> Option<std::process::Child> {
+    None
 }
 
 /// A child that holds a copy of `file`'s descriptor — the same open file
 /// description, so the same `flock` — until it is killed: `sleep` spawned
 /// with that copy kept across its exec.
-fn spawn_holding(file: &File) -> std::process::Child {
+#[cfg(unix)]
+fn spawn_holding(file: &File) -> Option<std::process::Child> {
     use std::os::fd::AsRawFd;
     let copy = file.try_clone().unwrap();
     let fd = copy.as_raw_fd();
@@ -637,7 +651,7 @@ fn spawn_holding(file: &File) -> std::process::Child {
     assert_eq!(rc, 0, "F_SETFD: {}", std::io::Error::last_os_error());
     let child = Command::new("sleep").arg("120").spawn().unwrap();
     drop(copy);
-    child
+    Some(child)
 }
 
 /// A flipped sidecar byte passes the identity check — it reads no stack — and

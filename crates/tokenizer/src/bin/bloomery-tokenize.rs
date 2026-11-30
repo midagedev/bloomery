@@ -56,7 +56,7 @@ fn parse() -> Result<Args, String> {
             "-m" | "--model" => a.model = value()?.to_string_lossy().into_owned(),
             "-p" | "--prompt" => {
                 sources += 1;
-                a.prompt = Some(os_bytes(value()?));
+                a.prompt = Some(os_bytes(value()?)?);
             }
             "-f" | "--file" => {
                 sources += 1;
@@ -98,15 +98,20 @@ fn parse() -> Result<Args, String> {
     Ok(a)
 }
 
+/// The bytes of a command-line argument: Unix hands over bytes as they are.
 #[cfg(unix)]
-fn os_bytes(s: std::ffi::OsString) -> Vec<u8> {
+fn os_bytes(s: std::ffi::OsString) -> Result<Vec<u8>, String> {
     use std::os::unix::ffi::OsStringExt;
-    s.into_vec()
+    Ok(s.into_vec())
 }
 
+/// The bytes of a command-line argument: Windows hands over UTF-16, and text
+/// that is not valid Unicode has no bytes to tokenize, so it is refused.
 #[cfg(not(unix))]
-fn os_bytes(s: std::ffi::OsString) -> Vec<u8> {
-    s.to_string_lossy().into_owned().into_bytes()
+fn os_bytes(s: std::ffi::OsString) -> Result<Vec<u8>, String> {
+    s.into_string()
+        .map(String::into_bytes)
+        .map_err(|s| format!("the argument {s:?} is not valid Unicode"))
 }
 
 fn info(tok: &Tokenizer, out: &mut impl Write) -> std::io::Result<()> {

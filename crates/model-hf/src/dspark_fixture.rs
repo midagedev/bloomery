@@ -545,9 +545,8 @@ pub fn write_dir(
     let written = write_files(&tmp, target, draft, vocab, &list, seed);
     match written {
         Ok(()) => {
-            File::open(out.parent().unwrap_or(Path::new(".")))
-                .and_then(|d| d.sync_all())
-                .map_err(|e| io_err(out, "fsync", e))?;
+            os::sync_dir(out.parent().unwrap_or(Path::new(".")))
+                .map_err(|e| io_err(out, "fsync", e.into()))?;
             model::fileio::rename_noreplace(&tmp, out).map_err(|e| match e.kind() {
                 io::ErrorKind::AlreadyExists => FixtureError::Exists {
                     path: out.to_path_buf(),

@@ -84,6 +84,13 @@ fn platform_total() -> &'static str {
     "hw.memsize"
 }
 
+/// The platform's own figure of the host's memory, as the host capacity
+/// names it.
+#[cfg(windows)]
+fn platform_total() -> &'static str {
+    "ullTotalPhys of GlobalMemoryStatusEx"
+}
+
 /// The platform's own reading of the host's available bytes, as the host
 /// room names it.
 #[cfg(target_os = "linux")]
@@ -93,7 +100,7 @@ fn platform_reading() -> HostRead {
 
 /// The platform's own reading of the host's available bytes, as the host
 /// room names it.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn platform_reading() -> HostRead {
     HostRead::VmStats
 }
@@ -110,8 +117,16 @@ pub fn nvtier_arena_given() -> Result<Option<u64>, String> {
 }
 
 /// One cgroup v2 level's file, read under `/sys/fs/cgroup`.
+#[cfg(unix)]
 fn cgroup_read(path: &str, file: &str) -> std::io::Result<String> {
     std::fs::read_to_string(format!("/sys/fs/cgroup{path}/{file}"))
+}
+
+/// The cgroup v2 levels above this process: none on Windows, which has no cgroups.
+#[cfg(windows)]
+fn cgroup_levels() -> Result<Vec<(String, String, String, String)>, String> {
+    // Windows has no cgroups: no level binds this process's memory.
+    Ok(Vec::new())
 }
 
 /// The cgroup v2 levels above this process — its own cgroup first, then
@@ -129,6 +144,7 @@ fn cgroup_read(path: &str, file: &str) -> std::io::Result<String> {
 /// one), so it sets no limit and is skipped; any other failure to read a
 /// level's files is an error by name — the limit it may hold is not
 /// silently dropped.
+#[cfg(unix)]
 fn cgroup_levels() -> Result<Vec<(String, String, String, String)>, String> {
     let controllers = match std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers") {
         Ok(text) => text,
@@ -195,7 +211,7 @@ mod tests {
                 || word == "given-above",
             "{word}"
         );
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         assert!(
             word == "vmstats" || word == "given" || word == "given-above",
             "{word}"

@@ -24,7 +24,6 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -646,13 +645,11 @@ impl HostLock {
         let (spans, walked) = walk(src, set, |span| {
             // SAFETY: `span` is a live sub-slice of one of the set's mappings:
             // a shard's read-only file mapping, or the sidecar's, which is its
-            // file's mapping or a resident anonymous copy. mlock faults its
+            // file's mapping or a resident anonymous copy. The lock faults its
             // pages in and pins them on either kind, and never writes them.
-            if unsafe { libc::mlock(span.as_ptr().cast(), span.len()) } == 0 {
-                Ok(0)
-            } else {
-                let e = io::Error::last_os_error();
-                Err(format!("mlock: {e} ({})", memlock_limit()))
+            match unsafe { os::lock_pages(span.as_ptr().cast(), span.len()) } {
+                Ok(()) => Ok(0),
+                Err(e) => Err(format!("{}: {e} ({})", os::LOCK_CALL, os::lock_limit())),
             }
         });
         let mut lock = HostLock {
@@ -702,41 +699,15 @@ impl HostLock {
 impl Drop for HostLock {
     fn drop(&mut self) {
         for &(addr, len) in &self.spans {
-            // SAFETY: munlock reads no memory through `addr`; it clears the
+            // SAFETY: the unlock reads no memory through `addr`; it clears the
             // lock bit of the pages mapped there, which are this lock's spans:
             // a shard's while the split lives (the type's contract), the
             // sidecar's while `_sidecar` holds its mapping — that field drops
             // after this loop. A failure leaves them locked until the mapping
             // goes, and a drop has no one to report it to.
-            unsafe {
-                libc::munlock(addr as *const libc::c_void, len);
-            }
+            let _ = unsafe { os::unlock_pages(addr as *const libc::c_void, len) };
         }
     }
-}
-
-/// `RLIMIT_MEMLOCK` of this process, for an `mlock` refusal's message.
-fn memlock_limit() -> String {
-    let mut lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes one `rlimit` into `lim`, which lives here.
-    if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut lim) } != 0 {
-        return "RLIMIT_MEMLOCK unreadable; see `ulimit -l`".into();
-    }
-    let show = |v: libc::rlim_t| {
-        if v == libc::RLIM_INFINITY {
-            "unlimited".to_string()
-        } else {
-            format!("{v} B")
-        }
-    };
-    format!(
-        "RLIMIT_MEMLOCK soft {} hard {}; raise `ulimit -l` or run with CAP_IPC_LOCK",
-        show(lim.rlim_cur),
-        show(lim.rlim_max)
-    )
 }
 
 /// The host pages of the experts a plan keeps at load to yield to its K/V's growth
@@ -880,16 +851,16 @@ impl YieldPages {
                             run.at
                         ))
                     })?;
-                // SAFETY: munlock reads no memory; `addr .. addr + len` is the file's mapping,
+                // SAFETY: the unlock reads no memory; `addr .. addr + len` is the file's mapping,
                 // which outlives this owner (its contract, as `HostLock`'s), and the span lies
                 // inside it (checked above).
-                if unsafe { libc::munlock((addr + span.0) as *const libc::c_void, span.1 - span.0) }
-                    != 0
-                {
+                if let Err(e) = unsafe {
+                    os::unlock_pages((addr + span.0) as *const libc::c_void, span.1 - span.0)
+                } {
                     return Err(PlacementError::Host(format!(
-                        "munlock of {} bytes {first}..{end}: {}",
-                        path.display(),
-                        io::Error::last_os_error()
+                        "{} of {} bytes {first}..{end}: {e}",
+                        os::UNLOCK_CALL,
+                        path.display()
                     )));
                 }
             }
@@ -1070,30 +1041,18 @@ pub(crate) fn drop_pages(
                     map.len()
                 ))
             })?;
-        // SAFETY: `span` is a live sub-slice of a read-only MAP_SHARED file
-        // mapping (`FileMapping`'s one invariant). MADV_DONTNEED on it drops
-        // this process's page-table entries only; the next touch re-faults
-        // the same file bytes, so no borrow of the mapping ever sees other
-        // contents.
-        if unsafe {
-            libc::madvise(
-                span.as_ptr().cast_mut().cast(),
-                span.len(),
-                libc::MADV_DONTNEED,
-            )
-        } != 0
-        {
+        // SAFETY: `span` is a live sub-slice of a read-only shared file
+        // mapping (`FileMapping`'s one invariant). The drop takes this
+        // process's page-table entries only; the next touch re-faults the same
+        // file bytes, so no borrow of the mapping ever sees other contents.
+        if let Err(e) = unsafe { os::drop_mapped_pages(span.as_ptr().cast(), span.len()) } {
             return Err(PlacementError::Host(format!(
-                "madvise(MADV_DONTNEED) of {name} bytes {first}..{end}: {}",
-                io::Error::last_os_error()
+                "{} of {name} bytes {first}..{end}: {e}",
+                os::DROP_CALL
             )));
         }
     }
-    let off = |v: u64| {
-        libc::off_t::try_from(v)
-            .map_err(|_| PlacementError::Host(format!("{name} offset {v} passes off_t")))
-    };
-    drop_cached_pages(file.as_raw_fd(), off(first)?, off(end - first)?).map_err(|e| {
+    drop_cached_pages(file, first, end - first).map_err(|e| {
         PlacementError::Host(format!(
             "posix_fadvise(DONTNEED) of {name} bytes {first}..{end}: {e}"
         ))
@@ -1136,12 +1095,8 @@ static SAID_FADVISE: AtomicBool = AtomicBool::new(false);
 /// where the platform has such a call. A platform without one keeps its
 /// pages: the refusal is the platform saying so, the line says it once, and
 /// the drop goes on. Any other error is the caller's to refuse.
-pub(crate) fn drop_cached_pages(
-    fd: std::os::fd::RawFd,
-    at: libc::off_t,
-    len: libc::off_t,
-) -> Result<(), os::OsError> {
-    match os::fadvise_dontneed(fd, at, len) {
+pub(crate) fn drop_cached_pages(file: &File, at: u64, len: u64) -> Result<(), os::OsError> {
+    match os::fadvise_dontneed(file, at, len) {
         Ok(()) => Ok(()),
         Err(os::OsError::Unsupported {
             call: "posix_fadvise",
@@ -1164,7 +1119,7 @@ pub(crate) const NO_POPULATE_READ: &str = "host populate: madvise(MADV_POPULATE_
 
 /// The line a populate prints once when the platform has no
 /// `MADV_POPULATE_READ`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) const NO_POPULATE_READ: &str = "host populate: this platform has no madvise(MADV_POPULATE_READ), \
                                 so the load reads one byte a page instead";
 
@@ -1520,11 +1475,13 @@ mod tests {
     fn a_kernel_without_populate_read_reads_a_byte_a_page() {
         let page = 4096u64;
         let span: Vec<u8> = (0..3 * 4096 + 7).map(|i| (i % 251) as u8).collect();
-        let einval = |_: &[u8]| {
-            Err(os::OsError::Io(std::io::Error::from_raw_os_error(
-                libc::EINVAL,
-            )))
-        };
+        // The refusal that names the advice as unknown: EINVAL, or the
+        // platform's invalid-parameter error.
+        #[cfg(unix)]
+        let invalid = || std::io::Error::from_raw_os_error(libc::EINVAL);
+        #[cfg(windows)]
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        let einval = |_: &[u8]| Err(os::OsError::Io(invalid()));
         assert_eq!(populate_span(&span, page, einval), Ok(Populated::Touched));
         let absent = |_: &[u8]| {
             Err(os::OsError::Unsupported {

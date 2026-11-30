@@ -2355,9 +2355,8 @@ mod split_tests {
             matches!(r, Err(LoadError::UnsupportedType { .. })),
             "the file must be refused by the strict pass"
         );
-        // SAFETY: `sysconf` reads a static system value and touches no memory of ours.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let pages = u64::try_from(DATA).unwrap() / u64::try_from(page).unwrap();
+        let page = os::page_bytes().expect("the base page reads");
+        let pages = u64::try_from(DATA).unwrap() / page;
         println!(
             "populating open of a refused file: {faults} page faults, data section {pages} pages"
         );
@@ -3146,6 +3145,8 @@ mod located_tests {
         let m = s.matrix("t.weight", 1).unwrap();
         assert_eq!(m.codes, &file_bytes(1)[48..60]);
         assert!(m.block_scales.is_empty());
+        // The files are written again below, which Windows refuses while they are mapped.
+        drop(s);
         let e = refused(&d, places()[..3].to_vec());
         assert!(e.contains("3 places for the header's 5 tensors"), "{e}");
         let fs = files(&d);

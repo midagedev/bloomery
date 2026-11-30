@@ -179,6 +179,8 @@ mod tests {
             Gguf::open(&p),
             Err(LoadError::UnsupportedType { .. })
         ));
+        // The file is written again below, which Windows refuses while it is mapped.
+        drop(g);
         tagged(&p, &[], &[64, 4], 300);
         assert!(matches!(
             Gguf::open_split_shard(&p),
