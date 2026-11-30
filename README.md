@@ -414,14 +414,20 @@ every gate is shown to fail on its defect before the fix lands ([how](docs/perfo
   (one slot; off by default this release). With thinking off and
   a one-letter answer it leans to the last option on multiple-choice questions it is unsure of; llama.cpp on the same
   file leans the same way.
-- The expert tier on another machine (`BLOOMERY_TIER_NODES`, `tier_server`) was run on this release with DeepSeek
+- The expert tier on another machine (`BLOOMERY_TIER_NODES`, `tier_server`) was run on 0.3.18 with DeepSeek
   V4.1-Flash only ([its rows](docs/numbers.md#one-rtx-5090-with-a-dgx-spark-as-the-expert-tier-0318)): over
   `BLOOMERY_TIER_LINK=rdma` it is 6 to 8 % faster on the prompt and about even on decode against one card, and over
-  `tcp` its decode is slower than one card alone. GLM-5.3's first prompt with a node tier is refused by name, the
-  Qwen3.8 seat does not start with one on a machine of one card, and Kimi K3 / K3.1's prompt pass has GLM's defect by
-  the code (not run); the other families were not run with a node. Set `BLOOMERY_CARD_BUDGET` beside the node: unset,
-  the plan asks the node for all its memory, and the node can refuse the load. The RAM arena (`BLOOMERY_NVME_ARENA`)
-  refuses a plan with a rank file (`BLOOMERY_EXPERT_RANK`) by name.
+  `tcp` its decode is slower than one card alone. At 0.3.18 GLM-5.3's first prompt with a node tier was refused by
+  name and the Qwen3.8 seat did not start with one. Main after 0.3.18 fixes both, and the same read in Kimi K3 / K3.1
+  and MiMo2. What ran after the fix, on one RTX 5090 with a DGX Spark over `rdma` (`--place bp`,
+  `BLOOMERY_CARD_BUDGET` set, a 512-id prompt and 64 tokens, one request each, no timed table): Qwen3.8-Flash-Next
+  `UD-Q4_K_XL` with the MTP draft on, GLM-5.3-Flash `UD-Q4_K_XL` with a node that holds no model file, and V4.1-Flash
+  again; all three served. The node has no block leg in the first two: the host serves the prompt batch, and a prompt
+  rate against one card is not known for them. Kimi K3 / K3.1 and MiMo2 were not run with a node (`tier_server` has no
+  MiMo2 family, and Kimi's gate clause takes two devices); the other families were not run with a node. A GLM-5.3 node
+  needs a `tier_server` built with the `glm5next` feature. Set `BLOOMERY_CARD_BUDGET` beside the node: unset, the plan
+  asks the node for all its memory, and the node can refuse the load. The RAM arena (`BLOOMERY_NVME_ARENA`) refuses a
+  plan with a rank file (`BLOOMERY_EXPERT_RANK`) by name.
 
 Every limit, by seat: [`docs/serving.md`](docs/serving.md#12-limits).
 
