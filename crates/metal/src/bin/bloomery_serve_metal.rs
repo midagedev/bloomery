@@ -263,7 +263,7 @@ mod cli {
         if let Some(note) = judged.note() {
             eprintln!("bloomery-serve-metal: {note}");
         }
-        let ctx = judged.fits.ctx;
+        let ctx = judged.ctx();
         let arch = split
             .architecture()
             .ok_or_else(|| format!("{}: the header names no architecture", path.display()))?
@@ -285,14 +285,13 @@ mod cli {
         }
         let device = MetalDevice::open(instance).map_err(|e| e.to_string())?;
         let t0 = Instant::now();
-        let mut session = Session::open_model_as(
+        let mut session = Session::open_judged(
             &device,
             device.library(),
             &file,
-            ctx,
             CHECKPOINT_EVERY,
             MarkCopies::AtOpen,
-            Some(judged.free),
+            &judged,
         )
         .map_err(|e| e.to_string())?;
         // The session holds its own buffers: the file's mapping is not kept for the run.
@@ -426,7 +425,7 @@ mod cli {
             if let Some(note) = judged.note() {
                 eprintln!("bloomery-serve-metal: {note}");
             }
-            let ctx = judged.fits.ctx;
+            let ctx = judged.ctx();
             let ChatSurface { template, name } = ChatSurface::read(
                 path,
                 split.value("tokenizer.chat_template"),
@@ -441,15 +440,8 @@ mod cli {
             let mx8 = NvfpLayout::mx8_of(a.mx8)
                 .map_err(|e| format!("{}={e}", bloomery_levers::METAL_MX8))?;
             let t0 = Instant::now();
-            let session = Session::open_with(
-                &device,
-                device.library(),
-                &file,
-                ctx,
-                mx8,
-                Some(judged.free),
-            )
-            .map_err(|e| e.to_string())?;
+            let session = Session::open_judged(&device, device.library(), &file, mx8, &judged)
+                .map_err(|e| e.to_string())?;
             drop(file);
             eprintln!(
                 "bloomery-serve-metal: opened {} in {:.1} s, ctx {ctx}, prompt passes of up to \

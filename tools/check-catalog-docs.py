@@ -394,7 +394,9 @@ def self_test():
         red("an event the docs do not show is red", '`"event":"stopped"`',
             agents=('{"event":"stopped"', '{"evt":"stopped"'))
         red("a stop cause the docs do not name is red", "stop cause `listener`", agents=("`listener`", "`socket`"))
-        red("a loading phase the docs do not name is red", "phase `plan`", agents=("`plan`", "`planning`"))
+        # The docs name `plan` more than once (a start reports it twice), and the check is that the word is
+        # named at all: the edit takes every mention out, so the phase is named nowhere.
+        red("a loading phase the docs do not name is red", "phase `plan`", agents=("`plan`", "`planning`", "all"))
         red("a README with no pointer is red", "README.md: it does not point at docs/agents.md",
             readme=("docs/agents.md", "docs/agent.md", "all"))
         red("an llms.txt with no pointer is red", "llms.txt: it does not point at docs/agents.md",

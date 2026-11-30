@@ -114,6 +114,7 @@ use super::count::{GroupBytes, GroupKind, Layer};
 use super::lanes;
 use super::ops::{Feed, Half, MetalOps, RowsCtx};
 use super::rows::{RowsArena, SnapBufs};
+use crate::agent::fit::{Judged, room_at_open};
 use crate::buffer::MetalBuffer;
 use crate::checkpoint::{self, Checkpoints, Restore};
 use crate::device::MetalDevice;
@@ -124,7 +125,6 @@ use crate::instance::Instance;
 use crate::kernels::{Kernels, PASS_ROWS, SNAPS};
 use crate::library::Library;
 use crate::residency::{Alloc, ResidencyStats};
-use crate::session::room::room_at_open;
 use crate::stream::{GpuInterval, MetalStream, Settled, Signalled, host_secs};
 use objc2_metal::MTLDevice;
 
@@ -640,15 +640,7 @@ impl Session {
         every: u32,
         copies: MarkCopies,
     ) -> Result<Session, SessionError> {
-        Self::open_model_as(
-            device,
-            library,
-            &ModelFile::open(path)?,
-            ctx,
-            every,
-            copies,
-            None,
-        )
+        Self::open_model_as(device, library, &ModelFile::open(path)?, ctx, every, copies)
     }
 
     /// [`Session::open`] over a model file already open: a GGUF split or a
@@ -666,7 +658,6 @@ impl Session {
             ctx,
             CHECKPOINT_EVERY,
             MarkCopies::OnFirstMark,
-            None,
         )
     }
 
@@ -676,12 +667,8 @@ impl Session {
     /// pipeline but the first marked pass of a session opened
     /// [`MarkCopies::OnFirstMark`]. A file whose geometry some kernel cannot
     /// take, or whose instance is another than `library`'s, is refused by
-    /// name.
-    ///
-    /// `judged` is the device's free bytes a start already cut `ctx` and checked its room at
-    /// ([`crate::agent::fit::Judged::free`]): the open's room rule holds the session to that
-    /// figure, so a census that moves after the cut cannot refuse the cut's own session. `None`
-    /// reads the census at the room check.
+    /// name. The room rule reads the census at the check: an open no start
+    /// judged (a gate's); a start opens with [`Session::open_judged`].
     pub fn open_model_as(
         device: &MetalDevice,
         library: &Library,
@@ -689,7 +676,42 @@ impl Session {
         ctx: usize,
         every: u32,
         copies: MarkCopies,
-        judged: Option<u64>,
+    ) -> Result<Session, SessionError> {
+        Self::open_held(device, library, file, ctx, every, copies, None)
+    }
+
+    /// [`Session::open_model_as`] for a start that judged the file: the cache holds the rows
+    /// `judged` was cut at, and the room rule holds the session to the figure of that one reading
+    /// ([`room_at_open`]), so a census that moves after the cut cannot refuse the cut's own session.
+    pub fn open_judged(
+        device: &MetalDevice,
+        library: &Library,
+        file: &ModelFile,
+        every: u32,
+        copies: MarkCopies,
+        judged: &Judged,
+    ) -> Result<Session, SessionError> {
+        Self::open_held(
+            device,
+            library,
+            file,
+            judged.ctx(),
+            every,
+            copies,
+            Some(judged),
+        )
+    }
+
+    /// The open both entries share; `judged` is the start's figure for the room rule, none for the
+    /// census's reading.
+    fn open_held(
+        device: &MetalDevice,
+        library: &Library,
+        file: &ModelFile,
+        ctx: usize,
+        every: u32,
+        copies: MarkCopies,
+        judged: Option<&Judged>,
     ) -> Result<Session, SessionError> {
         // The pipelines are built on a thread of their own while this one
         // reads the plan and loads the weights: the two share the device and
@@ -784,7 +806,7 @@ impl Session {
         ctx: usize,
         every: u32,
         copies: MarkCopies,
-        judged: Option<u64>,
+        judged: Option<&Judged>,
     ) -> Result<Loaded, SessionError> {
         let started = Instant::now();
         // Every refusal the header and tensor table hold, in the order the
@@ -804,7 +826,7 @@ impl Session {
         // buffer is made: the session's bytes, the copies it makes later
         // among them, held to the device's free bytes: the figure the start judged at, else the
         // census's reading.
-        room_at_open(file.header(), &checked, every, judged, || {
+        room_at_open(judged, file.header(), &checked, every, || {
             Ok(device.info()?.free_bytes)
         })?;
         let mut stream = device.new_stream()?;

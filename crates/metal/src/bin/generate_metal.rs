@@ -1660,21 +1660,14 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             if let Some(note) = judged.note() {
                 eprintln!("generate_metal: {note}");
             }
-            let ctx = judged.fits.ctx;
+            let ctx = judged.ctx();
             let instance = Session::instance_of(&file, ctx).map_err(|e| e.to_string())?;
             let device = MetalDevice::open(instance).map_err(|e| e.to_string())?;
             let mx8 = NvfpLayout::mx8_of(a.mx8)
                 .map_err(|e| format!("{}={e}", bloomery_levers::METAL_MX8))?;
             let t0 = Instant::now();
-            let mut session = Session::open_with(
-                &device,
-                device.library(),
-                &file,
-                ctx,
-                mx8,
-                Some(judged.free),
-            )
-            .map_err(|e| e.to_string())?;
+            let mut session = Session::open_judged(&device, device.library(), &file, mx8, &judged)
+                .map_err(|e| e.to_string())?;
             drop(file);
             let open_s = t0.elapsed().as_secs_f64();
             let allocated = device.allocated_bytes().map_err(|e| e.to_string())?;
@@ -1958,7 +1951,7 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         if let Some(note) = judged.note() {
             eprintln!("generate_metal: {note}");
         }
-        let ctx = judged.fits.ctx;
+        let ctx = judged.ctx();
         // The library is the instance the file's shape selects, by the check `--plan` prints.
         let instance = Session::instance_of_model(&file, ctx).map_err(|e| e.to_string())?;
         if instance.name == bloomery_metal::instance::UNREGISTERED {
@@ -1968,14 +1961,13 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         }
         let device = MetalDevice::open(instance).map_err(|e| e.to_string())?;
         let t0 = Instant::now();
-        let mut session = Session::open_model_as(
+        let mut session = Session::open_judged(
             &device,
             device.library(),
             &file,
-            ctx,
             CHECKPOINT_EVERY,
             MarkCopies::OnFirstMark,
-            Some(judged.free),
+            &judged,
         )
         .map_err(|e| e.to_string())?;
         // The session holds its own buffers: the file's mapping is not kept for the run.

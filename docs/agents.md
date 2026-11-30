@@ -203,6 +203,11 @@ codes. A start by name is `bloomery-serve`'s and `bloomery-serve-metal`'s.
 | 82 | `disk-short` | The cache's filesystem cannot take the download. | free disk space, or set BLOOMERY_CACHE to a larger drive |
 | 83 | `port-in-use` | The address the server was asked to listen on is taken. | use --port 0 or another port |
 
+`no-fit` (80) is the plan's verdict on memory: it reads the free bytes and judges the load before the first allocation,
+in the dry run, in the pick and, on a Mac, at the open itself. An allocation the driver then refuses on its own (a
+card or the unified memory that filled after the plan read it) has no class of its own: the start ends `refused` (1)
+with the driver's message. Both servers end so.
+
 The `error` event's `next` is a list of argument lists, each runnable as it stands after `bloomery-serve`, for example
 `["--model","qwen3.8-flash-next:UD-Q3_K_XL"]` for a `no-fit`.
 

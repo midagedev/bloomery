@@ -13,6 +13,7 @@ use serve::exit::Code;
 
 use super::refuse::Refusal;
 use crate::plan::open_plan_header;
+use crate::session::room::{self, SessionBytes};
 
 pub use crate::plan::{Fits, Unfit};
 
@@ -110,14 +111,22 @@ pub fn of_path(path: &Path, wants: &Wants, cap: usize, free: u64) -> Result<Fits
 }
 
 /// What an open is judged at: the file's fit and the device's free bytes it was judged at, the
-/// figure the session's own room rule is held to.
+/// figure the session's own room rule is held to ([`room_at_open`]). Only [`at_open`] builds one,
+/// and a session of a start opens on it, so the rows it serves and the figure it is held to are one
+/// reading of the census, and no figure of another origin reaches the room rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Judged {
-    pub fits: Fits,
-    pub free: u64,
+    fits: Fits,
+    free: u64,
 }
 
 impl Judged {
+    /// The cache rows the start serves.
+    #[must_use]
+    pub fn ctx(&self) -> usize {
+        self.fits.ctx
+    }
+
     /// The line naming the room's cut of an unset `--ctx`; none when the default stands or a
     /// count was asked.
     #[must_use]
@@ -126,10 +135,32 @@ impl Judged {
     }
 }
 
+/// The open's room rule for the session `checked` of `file` (checkpoints every `every` positions):
+/// held to the figure the start `judged` it at, the census not read again, so a reading that moved
+/// after the cut cannot refuse the cut's own session (the cut leaves less than a row's bytes of
+/// room); an open no start judged (`None`, a gate's) takes the one reading `read` gives.
+///
+/// # Errors
+/// The family's refusal of a load past the figure, naming the bytes and the rows that fit, or the
+/// error of `read`.
+pub fn room_at_open<F: SessionBytes>(
+    judged: Option<&Judged>,
+    file: &F,
+    checked: &F::Checked,
+    every: u32,
+    read: impl FnOnce() -> Result<u64, F::Error>,
+) -> Result<(), F::Error> {
+    let free = match judged {
+        Some(judged) => judged.free,
+        None => read()?,
+    };
+    room::room(file, checked, every, free)
+}
+
 /// The fit of the file `split` at the open, `asked` cache rows or the default under `cap`, at one
 /// reading of the device's free bytes ([`at_open_with`] on the device's census). Every caller that
-/// opens a session takes its rows from this: the cut of an unset count, the room rule and the
-/// session's own check (`Session::open_model_as`'s `judged`) hold to the figure it returns.
+/// opens a session takes its rows from this and opens on what it returns: the cut of an unset
+/// count, the room rule and the session's own check ([`room_at_open`]) hold to one figure.
 ///
 /// # Errors
 /// The refusal of a start, in the class of its [`Unfit`]: a memory the session does not fit is
@@ -146,10 +177,7 @@ pub fn at_open(
 }
 
 /// [`at_open`] with the census as `read` gives it: read once, here.
-///
-/// # Errors
-/// As [`at_open`].
-pub fn at_open_with(
+fn at_open_with(
     split: &Split,
     model: &Path,
     asked: Option<usize>,
@@ -174,6 +202,7 @@ mod tests {
     use gguf::write::{Layout as FileLayout, TensorDecl};
 
     use super::*;
+    use crate::arch::synthetic_room_at_open;
 
     /// A file the reader cannot take is `unsupported`, named with its path, and a missing file
     /// too: the plan never says it fits what it did not read. Mutant: an `of_path` that maps the
@@ -349,10 +378,10 @@ mod tests {
         (path, header)
     }
 
-    /// An open with no `--ctx` is cut, checked and handed on at one reading of the free bytes: the
-    /// census is read once, the rows are the largest that fit that figure (the cut leaves less than
-    /// a row's bytes of room), the figure is what the open's own room rule is given, and the line
-    /// naming the cut states it. Mutant: the figure handed on one byte under the one the cut used.
+    /// An open with no `--ctx` is cut and judged at one reading of the free bytes: the census is
+    /// read once, the rows are the largest that fit that figure, the figure is what the start
+    /// holds on to, and the line naming the cut states it. Mutant: the figure kept one byte under
+    /// the one the cut used.
     #[test]
     fn an_unasked_start_cuts_and_hands_on_the_one_reading() {
         let dir = scratch("one-reading");
@@ -375,20 +404,77 @@ mod tests {
             Ok(free)
         })
         .expect("the cut's own session fits the reading it was cut at");
-        assert_eq!((reads, judged.free, judged.fits.ctx), (1, free, rows));
-        assert_eq!(judged.fits.held_bytes, held(rows));
-        assert!(judged.fits.held_bytes <= judged.free);
-        assert!(judged.note().is_some_and(|n| n.contains(&free.to_string())));
+        assert_eq!(
+            (reads, judged.free, judged.fits.ctx, judged.fits.held_bytes),
+            (1, free, rows, held(rows)),
+            "one reading, kept as read, at the rows it cut"
+        );
+        assert!(
+            judged.note().is_some_and(|n| n.contains(&free.to_string())),
+            "the note names the figure: {:?}",
+            judged.note()
+        );
         fs::remove_dir_all(dir).expect("cleaned");
     }
 
-    /// A memory refusal at the open ends as the start's fit check ends the same refusal: `no-fit`
-    /// (80) offering the most rows that hold, a count past the file's training `usage` (64)
-    /// offering its limit, and a census that cannot be read the unnamed class, by name. The count
-    /// offered starts and one more does not. Mutant: the refusal taken as its words alone
-    /// (`Refusal::from`), which is the unnamed class with no `next`.
+    /// An open is held to the figure its start cut the rows at. The cut leaves less than a row of
+    /// room, so a census read again after it can fall under the cut's own session: an open given
+    /// the `Judged` passes whatever the census says next (a byte under the session's bytes, none,
+    /// more), does not read it, and refuses a session of one row more at that figure; an open no
+    /// start judged takes its own reading and meets the lower figure by name. Mutant:
+    /// `room_at_open` reading the census whatever `judged` is (the old open), or holding to a
+    /// figure a byte under it, or to none.
     #[test]
-    fn a_memory_refusal_at_the_open_is_no_fit_offering_the_rows_that_hold() {
+    fn an_open_is_held_to_the_figure_its_rows_were_cut_at() {
+        let dir = scratch("held");
+        let (path, header) = synthetic(&dir);
+        let split = header.split();
+        let held = |rows: usize| {
+            at_open_with(split, &path, Some(rows), 4096, || Ok(u64::MAX))
+                .expect("the rows hold")
+                .fits
+                .held_bytes
+        };
+        let rows = 48;
+        // A byte short of one more row: the most room the cut can leave.
+        let free = held(rows + 1) - 1;
+        let judged = at_open_with(split, &path, None, 4096, || Ok(free)).expect("the cut");
+        assert_eq!(judged.ctx(), rows, "the cut leaves a byte short of one row");
+        let asked = held(rows);
+        assert!(asked <= free && free - asked < asked, "{asked} {free}");
+        let at = |rows, judged, census| synthetic_room_at_open(split, rows, judged, || census);
+        for later in [asked - 1, 0, asked / 2, free, free + asked] {
+            at(rows, Some(&judged), later)
+                .unwrap_or_else(|e| panic!("a census of {later} refused the cut's session: {e}"));
+        }
+        let past = at(rows + 1, Some(&judged), u64::MAX)
+            .expect_err("a session of one row more is past the figure, whatever the census says");
+        assert!(
+            past.contains(&format!(
+                "the device's free bytes are {free}; a cache of {rows} rows fits"
+            )),
+            "{past}"
+        );
+        let lower = at(rows, None, asked - 1)
+            .expect_err("an open that reads the census again meets the lower figure");
+        assert!(
+            lower.contains(&format!(
+                "the device's free bytes are {}; a cache of {} rows fits",
+                asked - 1,
+                rows - 1
+            )),
+            "{lower}"
+        );
+        fs::remove_dir_all(dir).expect("cleaned");
+    }
+
+    /// A refusal at the open is the start's class, and a census that cannot be read is named: the
+    /// room's refusal is `no-fit` (80) offering the most rows that hold, through [`Unfit::refusal`]
+    /// and not as its words alone; a census that fails is the unnamed class with the reason.
+    /// Mutant: the refusal taken as its words alone (`Refusal::from`), which is the unnamed class
+    /// with no `next`.
+    #[test]
+    fn an_open_refusal_is_the_starts_class_and_an_unread_census_is_named() {
         let dir = scratch("open-class");
         let (path, header) = synthetic(&dir);
         let split = header.split();
@@ -404,19 +490,6 @@ mod tests {
         assert_eq!(refused.code, Code::NoFit, "{refused}");
         assert_eq!(refused.code.status(), 80);
         assert_eq!(refused.next, [["--ctx", "999"]]);
-        let offered = at_open_with(split, &path, Some(999), 4096, || Ok(free)).expect("it starts");
-        assert_eq!(offered.fits.ctx, 999);
-        assert!(at_open_with(split, &path, Some(1_000), 4096, || Ok(free)).is_err());
-
-        let past = at_open_with(split, &path, Some(262_145), 4096, || Ok(u64::MAX))
-            .expect_err("past the file's training");
-        assert_eq!(
-            (past.code, past.next),
-            (
-                Code::Usage,
-                vec![vec!["--ctx".to_owned(), "262144".to_owned()]]
-            )
-        );
 
         let unread = at_open_with(split, &path, None, 4096, || Err("no census".to_owned()))
             .expect_err("no free bytes");

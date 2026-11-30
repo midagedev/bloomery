@@ -860,8 +860,7 @@ mod tests {
             ctx_offer: rows,
             cause: format!("{code} at {rows:?}"),
         };
-        let mut offers = Offers::default();
-        for (code, rows) in [
+        let walk = [
             ("no-fit", Some(100)),
             ("no-fit", Some(300)),
             ("no-fit", None),
@@ -869,15 +868,27 @@ mod tests {
             ("usage", Some(2048)),
             ("unsupported", Some(1)),
             ("header", Some(1)),
-        ] {
+        ];
+        let mut offers = Offers::default();
+        for (code, rows) in walk {
             offers.note(&MODEL.rows[0], &refusal(code, rows));
         }
-        assert_eq!((offers.fits, offers.limit), (Some(300), Some(2048)));
+        assert_eq!(
+            offers,
+            Offers {
+                fits: Some(300),
+                limit: Some(2048),
+                causes: walk
+                    .iter()
+                    .map(|(code, rows)| (MODEL.rows[0].variant, format!("{code} at {rows:?}")))
+                    .collect(),
+            }
+        );
         assert_eq!(Offers::default().fits, None);
     }
 
-    /// A refused row's cause is kept under its variant, and a row that gave none (a header that
-    /// could not be read) has none. Mutant: a cause kept under the first row for all.
+    /// Each refused row's cause is kept under its own variant, and a row that gave none (a header
+    /// that could not be read) has none. Mutant: a cause kept under the first row for all.
     #[test]
     fn a_refused_row_keeps_its_cause_under_its_variant() {
         let said = |cause: &str| PlanRefusal {
@@ -886,17 +897,15 @@ mod tests {
             ctx_offer: None,
             cause: cause.to_owned(),
         };
+        let first = "a cache of 9 rows; the file was trained to 4";
+        let second = "a cache of 9 rows; the file was trained to 6";
         let mut offers = Offers::default();
-        offers.note(
-            &MODEL.rows[0],
-            &said("a cache of 9 rows; the file was trained to 4"),
-        );
-        offers.note(&MODEL.rows[1], &PlanRefusal::header());
-        assert_eq!(
-            offers.cause_of(MODEL.rows[0].variant),
-            Some("a cache of 9 rows; the file was trained to 4")
-        );
-        assert_eq!(offers.cause_of(MODEL.rows[1].variant), None);
+        offers.note(&MODEL.rows[0], &said(first));
+        offers.note(&MODEL.rows[1], &said(second));
+        offers.note(&MODEL.rows[2], &PlanRefusal::header());
+        assert_eq!(offers.cause_of(MODEL.rows[0].variant), Some(first));
+        assert_eq!(offers.cause_of(MODEL.rows[1].variant), Some(second));
+        assert_eq!(offers.cause_of(MODEL.rows[2].variant), None);
     }
 
     /// The next variant down is the largest verified row under the one that did not fit; a row
