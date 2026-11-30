@@ -7,17 +7,17 @@
 //! memory, so a row either holds or does not, and the first row of the rank order that holds
 //! wins. The rows of a model are in rank order, fastest first.
 //!
-//! A row the cache holds whole is planned from its header (`fit: planned`, [`super::fit`]). Any
-//! other row is judged by its set's bytes against the device's free bytes ([`estimate`], `fit:
-//! estimate`, no context): the bytes stand for the weights the open maps, so a folder that holds
-//! files the open skips reads larger than it is, and a row that passes may still be refused by the
-//! open's own room rule at its context.
+//! Every row the pick asks about is planned from its header (`fit: planned`, [`super::fit`]): the
+//! cache's own file when it holds the set whole, else a header-only copy read from the hub by
+//! range. A row whose header cannot be read is rejected as `plan:header`, with the cause on stderr.
 
 use std::path::PathBuf;
 
 use bloomery_placement::placement::devices::DeviceInfo;
-use hf::catalog::{CatalogError, Fit, Kind, Reason, Status};
+use hf::catalog::{Avail, CatalogError, Files, Fit, Kind, Reason, Status};
 use serde_json::{Map, Value, json};
+
+use super::fit::Unfit;
 
 /// The placement word every Mac pick and `ready` event carries: the model's bytes sit in the
 /// device's working set, which is the host's memory.
@@ -44,6 +44,16 @@ pub struct Row {
 }
 
 impl Row {
+    /// What names this row's files in its repo, as the hub's helpers read it.
+    #[must_use]
+    pub fn files(&self) -> Files<'_> {
+        Files {
+            kind: self.kind,
+            repo: self.repo,
+            variant: self.variant,
+        }
+    }
+
     /// The `--hf` value that names this row's files.
     #[must_use]
     pub fn hf(&self) -> String {
@@ -187,31 +197,70 @@ impl Machine {
     }
 }
 
-/// What the repo's listing and the cache say of one row's files.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Listed {
-    /// The repo holds the files: their `set_bytes`, of which `download_bytes` are still to
-    /// fetch (none when the cache holds a verified set).
-    Present { set_bytes: u64, download_bytes: u64 },
-    /// The listing lacks the row's set.
-    NotInRepo,
-    /// No listing could be read, and no verified set is cached.
-    OfflineUncached,
-}
-
 /// The plan of one row, when it holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// The cache rows the start serves; `None` for an estimate, which reads no header.
-    pub ctx: Option<u64>,
+    /// The cache rows the start serves.
+    pub ctx: u64,
     pub fit: Fit,
 }
 
-/// The refusal of one row: the plan's code word and the bytes it asked, where it says.
+/// The refusal of one row: the plan's code word, the bytes it asked where it says, and the count
+/// of cache rows that would have held where a count is the cure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanRefusal {
     pub code: String,
     pub need_bytes: Option<u64>,
+    pub ctx_offer: Option<usize>,
+}
+
+impl PlanRefusal {
+    /// The code word of a row whose header could not be read.
+    pub const HEADER: &'static str = "header";
+
+    /// The refusal of a row whose header could not be read; the cause is the caller's to print.
+    #[must_use]
+    pub fn header() -> PlanRefusal {
+        PlanRefusal {
+            code: Self::HEADER.to_owned(),
+            need_bytes: None,
+            ctx_offer: None,
+        }
+    }
+
+    /// The refusal of a row the file's fit check refused, in the class of that refusal.
+    #[must_use]
+    pub fn of(unfit: &Unfit) -> PlanRefusal {
+        PlanRefusal {
+            code: unfit.code().name().to_owned(),
+            need_bytes: unfit.need(),
+            ctx_offer: unfit.ctx_offer(),
+        }
+    }
+}
+
+/// The cache rows the refusals of a pick offer instead of the count asked: what a `--ctx` cure
+/// reads from them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Offers {
+    /// The most rows any `no-fit` refusal says would fit.
+    pub fits: Option<usize>,
+    /// The fewest rows any `usage` refusal says the file was trained to: the count every row takes.
+    pub limit: Option<usize>,
+}
+
+impl Offers {
+    /// Takes what `refusal` offers.
+    pub fn note(&mut self, refusal: &PlanRefusal) {
+        let Some(rows) = refusal.ctx_offer else {
+            return;
+        };
+        match refusal.code.as_str() {
+            "no-fit" => self.fits = Some(self.fits.map_or(rows, |had| had.max(rows))),
+            "usage" => self.limit = Some(self.limit.map_or(rows, |had| had.min(rows))),
+            _ => {}
+        }
+    }
 }
 
 /// The row a pick chose.
@@ -252,29 +301,13 @@ impl Outcome {
     }
 }
 
-/// The plan of a row the cache does not hold whole: its files' `set_bytes` against `free`. A set
-/// larger than the room is `no-fit`, with the set's bytes as the need; any other set may hold,
-/// and the open's own room rule has the last word.
-pub fn estimate(set_bytes: u64, free: u64) -> Result<Plan, PlanRefusal> {
-    if set_bytes > free {
-        return Err(PlanRefusal {
-            code: "no-fit".to_owned(),
-            need_bytes: Some(set_bytes),
-        });
-    }
-    Ok(Plan {
-        ctx: None,
-        fit: Fit::Estimate,
-    })
-}
-
 /// What a pick asks of the machine, one row at a time.
 pub trait Asked {
     /// What the listing and the cache hold of `row`.
-    fn listed(&mut self, row: &'static Row) -> Listed;
+    fn listed(&mut self, row: &'static Row) -> Avail;
 
-    /// The plan of `row`, whose files are `set_bytes`.
-    fn probe(&mut self, row: &'static Row, set_bytes: u64) -> Result<Plan, PlanRefusal>;
+    /// The plan of `row`, read from its header.
+    fn probe(&mut self, row: &'static Row) -> Result<Plan, PlanRefusal>;
 }
 
 /// The row of `target`'s model that holds, and every other candidate with a reason. The candidates
@@ -303,34 +336,31 @@ pub fn pick(target: &Target, cache_free: u64, ask: &mut dyn Asked) -> Outcome {
             });
             continue;
         }
-        let (set_bytes, download_bytes) = match ask.listed(row) {
-            Listed::NotInRepo => {
+        let download_bytes = match ask.listed(row) {
+            Avail::NotInRepo => {
                 rejected.push(Rejected {
                     row,
                     why: Reason::NotInRepo,
                 });
                 continue;
             }
-            Listed::OfflineUncached => {
+            Avail::OfflineUncached => {
                 rejected.push(Rejected {
                     row,
                     why: Reason::OfflineUncached,
                 });
                 continue;
             }
-            Listed::Present { download_bytes, .. } if download_bytes > cache_free => {
+            Avail::Present { download_bytes } if download_bytes > cache_free => {
                 rejected.push(Rejected {
                     row,
                     why: Reason::DiskShort,
                 });
                 continue;
             }
-            Listed::Present {
-                set_bytes,
-                download_bytes,
-            } => (set_bytes, download_bytes),
+            Avail::Present { download_bytes } => download_bytes,
         };
-        match ask.probe(row, set_bytes) {
+        match ask.probe(row) {
             Ok(plan) => {
                 picked = Some(Picked {
                     row,
@@ -399,15 +429,16 @@ pub fn why_none(outcome: &Outcome) -> Why {
     }
 }
 
-/// The plan refusal code every one of `whys` carries, when it is a class other than a lack of
-/// room.
+/// The plan refusal code every one of `whys` carries, when it is one of the classes a start can
+/// end in besides a fit refusal.
 fn shared_class(whys: &[&Reason]) -> Option<String> {
     let mut codes = whys.iter().map(|why| match why {
         Reason::Plan { code, .. } => Some(code.as_str()),
         _ => None,
     });
     let first = codes.next()??;
-    (first == "unsupported" && codes.all(|code| code == Some(first))).then(|| first.to_owned())
+    (["unsupported", "usage", "lever"].contains(&first) && codes.all(|code| code == Some(first)))
+        .then(|| first.to_owned())
 }
 
 /// The variant of `model` one step smaller than `row`: among its verified rows, the largest one
@@ -507,10 +538,11 @@ mod tests {
     }
 
     /// A machine as a script says: each row listed as `listing` answers (a row it does not name is
-    /// uncached at its table bytes) and planned by the estimate's rule at `free`; the rows asked.
+    /// uncached at its table bytes) and planned by a rule of its table bytes against `free` (a row
+    /// larger than the room is `no-fit`, naming its bytes); the rows asked.
     struct Script {
         free: u64,
-        listing: Vec<(&'static str, Listed)>,
+        listing: Vec<(&'static str, Avail)>,
         asked: Vec<&'static str>,
     }
 
@@ -525,22 +557,31 @@ mod tests {
     }
 
     impl Asked for Script {
-        fn listed(&mut self, row: &'static Row) -> Listed {
+        fn listed(&mut self, row: &'static Row) -> Avail {
             self.listing
                 .iter()
                 .find(|(variant, _)| *variant == row.variant)
                 .map_or(
-                    Listed::Present {
-                        set_bytes: row.bytes,
+                    Avail::Present {
                         download_bytes: row.bytes,
                     },
                     |(_, listed)| *listed,
                 )
         }
 
-        fn probe(&mut self, row: &'static Row, set_bytes: u64) -> Result<Plan, PlanRefusal> {
+        fn probe(&mut self, row: &'static Row) -> Result<Plan, PlanRefusal> {
             self.asked.push(row.variant);
-            estimate(set_bytes, self.free)
+            if row.bytes > self.free {
+                return Err(PlanRefusal {
+                    code: "no-fit".to_owned(),
+                    need_bytes: Some(row.bytes),
+                    ctx_offer: None,
+                });
+            }
+            Ok(Plan {
+                ctx: 4096,
+                fit: Fit::Planned,
+            })
         }
     }
 
@@ -567,7 +608,7 @@ mod tests {
         let picked = outcome.picked.as_ref().expect("a pick");
         assert_eq!(picked.row.variant, "mlx-4bit");
         assert_eq!(picked.download_bytes, 12);
-        assert_eq!(picked.plan.fit, Fit::Estimate);
+        assert_eq!(picked.plan.fit, Fit::Planned);
         assert_eq!(asked, ["mlx-4bit"]);
         assert_eq!(
             whys(&outcome),
@@ -578,9 +619,8 @@ mod tests {
         );
     }
 
-    /// A row the room cannot hold is rejected with the plan's word and the bytes it asked, and the
-    /// next row is asked: the smaller file wins. Mutant: a rule that compares the set with the
-    /// room the wrong way round.
+    /// A row the plan refuses is rejected with the plan's word and the bytes it asked, and the
+    /// next row is asked: the smaller file wins. Mutant: a pick that ends at the first refusal.
     #[test]
     fn a_row_larger_than_the_room_is_rejected_and_the_next_is_asked() {
         let (outcome, asked) = run(&target(None), 11, 1_000);
@@ -601,25 +641,6 @@ mod tests {
         assert_eq!(none.least_need_bytes(), Some(10));
     }
 
-    /// `estimate` holds a set equal to the room and refuses one byte over, naming the set's bytes.
-    #[test]
-    fn the_estimate_holds_the_room_exactly() {
-        assert_eq!(
-            estimate(100, 100),
-            Ok(Plan {
-                ctx: None,
-                fit: Fit::Estimate
-            })
-        );
-        assert_eq!(
-            estimate(101, 100),
-            Err(PlanRefusal {
-                code: "no-fit".to_owned(),
-                need_bytes: Some(101)
-            })
-        );
-    }
-
     /// A named variant is the only candidate, and it is asked though it is unverified: a start
     /// that names a row takes it.
     #[test]
@@ -637,15 +658,14 @@ mod tests {
     fn the_listing_and_the_cache_reject_a_row_by_name() {
         let mut script = Script::new(1_000);
         script.listing = vec![
-            ("mlx-4bit", Listed::NotInRepo),
+            ("mlx-4bit", Avail::NotInRepo),
             (
                 "Q4_K_M",
-                Listed::Present {
-                    set_bytes: 12,
+                Avail::Present {
                     download_bytes: 101,
                 },
             ),
-            ("UD-Q4_K_XL", Listed::OfflineUncached),
+            ("UD-Q4_K_XL", Avail::OfflineUncached),
         ];
         let outcome = pick(&target(None), 100, &mut script);
         assert!(script.asked.is_empty());
@@ -670,16 +690,13 @@ mod tests {
     fn a_cached_set_downloads_nothing() {
         struct Cached;
         impl Asked for Cached {
-            fn listed(&mut self, row: &'static Row) -> Listed {
-                Listed::Present {
-                    set_bytes: row.bytes,
-                    download_bytes: 0,
-                }
+            fn listed(&mut self, _: &'static Row) -> Avail {
+                Avail::Present { download_bytes: 0 }
             }
 
-            fn probe(&mut self, _: &'static Row, _: u64) -> Result<Plan, PlanRefusal> {
+            fn probe(&mut self, _: &'static Row) -> Result<Plan, PlanRefusal> {
                 Ok(Plan {
-                    ctx: Some(4096),
+                    ctx: 4096,
                     fit: Fit::Planned,
                 })
             }
@@ -795,12 +812,53 @@ mod tests {
                 vec![plan("unsupported"), plan("unsupported")],
                 Why::PlanRefused("unsupported".to_owned()),
             ),
+            (
+                vec![plan("usage"), plan("usage")],
+                Why::PlanRefused("usage".to_owned()),
+            ),
+            (
+                vec![plan("lever"), plan("lever")],
+                Why::PlanRefused("lever".to_owned()),
+            ),
+            (vec![plan("header"), plan("header")], Why::NoFit),
             (vec![plan("unsupported"), plan("no-fit")], Why::NoFit),
             (vec![Unverified, Unverified], Why::NamedOnly),
         ];
         for (whys, want) in cases {
             assert_eq!(why_none(&rejecting(&whys)), want, "{whys:?}");
         }
+    }
+
+    /// The rows a pick offers instead of the count asked: of the `no-fit` refusals the most that
+    /// fit (some row holds there), of the `usage` ones the fewest a file was trained to (every row
+    /// takes it); a refusal in another class offers none. Mutant: the two folds swapped.
+    #[test]
+    fn the_offers_are_the_most_that_fit_and_the_fewest_trained() {
+        let refusal = |code: &str, rows: Option<usize>| PlanRefusal {
+            code: code.to_owned(),
+            need_bytes: None,
+            ctx_offer: rows,
+        };
+        let mut offers = Offers::default();
+        for (code, rows) in [
+            ("no-fit", Some(100)),
+            ("no-fit", Some(300)),
+            ("no-fit", None),
+            ("usage", Some(4096)),
+            ("usage", Some(2048)),
+            ("unsupported", Some(1)),
+            ("header", Some(1)),
+        ] {
+            offers.note(&refusal(code, rows));
+        }
+        assert_eq!(
+            offers,
+            Offers {
+                fits: Some(300),
+                limit: Some(2048)
+            }
+        );
+        assert_eq!(Offers::default().fits, None);
     }
 
     /// The next variant down is the largest verified row under the one that did not fit; a row

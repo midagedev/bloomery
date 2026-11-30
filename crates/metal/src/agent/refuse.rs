@@ -42,6 +42,20 @@ impl Refusal {
     }
 }
 
+/// A refusal no class names: a session or a file that failed in words of its own. A start that
+/// can name the class says so with [`Refusal::new`].
+impl From<String> for Refusal {
+    fn from(message: String) -> Refusal {
+        Refusal::new(Code::Refused, message)
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(message: &str) -> Refusal {
+        Refusal::new(Code::Refused, message)
+    }
+}
+
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)

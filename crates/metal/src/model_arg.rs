@@ -62,6 +62,15 @@ impl std::fmt::Display for ResolveError {
 
 impl std::error::Error for ResolveError {}
 
+/// The cache `--hf` and a start by name read and fill: `$BLOOMERY_CACHE`, else `~/.cache/bloomery/hf`.
+/// The one place this crate reads those two variables.
+///
+/// # Errors
+/// A value the hub's reader refuses, or no home to put the default under.
+pub fn cache_root() -> Result<PathBuf, HfError> {
+    hf::cache_root(std::env::var_os("BLOOMERY_CACHE"), std::env::var_os("HOME"))
+}
+
 /// The model `source` names: a path as given, a repo fetched into the cache (`$BLOOMERY_CACHE`,
 /// else `~/.cache/bloomery/hf`; offline under `$HF_HUB_OFFLINE`), what the fetch does printed on
 /// stderr a line an event ([`event_line`]).
@@ -85,8 +94,7 @@ pub fn resolve_with(
                 repo: repo.to_string(),
                 error,
             };
-            let root = hf::cache_root(std::env::var_os("BLOOMERY_CACHE"), std::env::var_os("HOME"))
-                .map_err(hub)?;
+            let root = cache_root().map_err(hub)?;
             let client = Client::new(root).map_err(hub)?;
             fetch_typed(&client, repo, events)
         }

@@ -179,6 +179,11 @@ fn usage(message: impl Into<String>) -> Refusal {
     Refusal::new(Code::Usage, message)
 }
 
+/// A `BLOOMERY_*` value the server refuses: the class of a lever, not of a flag.
+fn lever(message: impl Into<String>) -> Refusal {
+    Refusal::new(Code::Lever, message)
+}
+
 /// The server's flags in `args` (the agent contract's are out), with `width` the value of
 /// `BLOOMERY_MTP_WIDTH`. A flag or a value the server refuses is a usage refusal naming it.
 pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
@@ -253,14 +258,35 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
     if let Some(w) = width
         && a.draft.is_none()
     {
-        return Err(usage(format!(
+        return Err(lever(format!(
             "{}={w}: it picks the width a drafted window verifies; give --draft lookup or mtp",
             bloomery_levers::MTP_WIDTH
         )));
     }
     a.width = WidthMode::of(width)
-        .map_err(|_| usage(format!("{}: cost or fixed", bloomery_levers::MTP_WIDTH)))?;
+        .map_err(|_| lever(format!("{}: cost or fixed", bloomery_levers::MTP_WIDTH)))?;
     Ok(a)
+}
+
+/// The files the flags name, which a start reads whatever model it runs: the template and the MTP
+/// sidecar. A file that is not there is `no-model`, said before anything is picked or fetched, so
+/// that a dry run and a start end alike.
+///
+/// # Errors
+/// The first flag whose file cannot be read, as `no-model`.
+pub fn check_files(a: &Args) -> Result<(), Refusal> {
+    a.template_file
+        .check()
+        .map_err(|e| Refusal::new(Code::NoModel, e))?;
+    if let Some(path) = &a.mtp
+        && !path.exists()
+    {
+        return Err(Refusal::new(
+            Code::NoModel,
+            format!("--mtp {}: no such file or folder", path.display()),
+        ));
+    }
+    Ok(())
 }
 
 /// The refusal of a start that names no model.
@@ -410,7 +436,34 @@ mod tests {
             "{}",
             e.message
         );
+        assert_eq!(e.code, Code::Lever, "a BLOOMERY_* value is a lever's class");
+        let bad = parse(Some("sideways"), &line("-m /x --draft lookup")).unwrap_err();
+        assert_eq!(bad.code, Code::Lever, "{}", bad.message);
         assert!(parse(Some("fixed"), &line("-m /x --draft lookup")).is_ok());
+    }
+
+    /// A file a flag names that is not there is `no-model` before anything is picked: the
+    /// template, and the sidecar of `--draft mtp`. Mutant: a `check_files` that returns `Ok`.
+    #[test]
+    fn a_flag_that_names_a_missing_file_is_no_model() {
+        let dir = std::env::temp_dir().join(format!("bloomery-flags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch dir");
+        let there = dir.join("t.jinja");
+        std::fs::write(&there, "{{ x }}").expect("a template");
+        let gone = dir.join("gone");
+        let ok = format!("-m /x --chat-template-file {}", there.display());
+        assert!(check_files(&parsed(&ok).expect("parses")).is_ok());
+        let no_template = format!("-m /x --chat-template-file {}", gone.display());
+        let e = check_files(&parsed(&no_template).expect("parses")).unwrap_err();
+        assert_eq!(e.code, Code::NoModel);
+        assert!(e.message.contains("--chat-template-file"), "{}", e.message);
+        let no_sidecar = format!("-m /x --draft mtp --mtp {}", gone.display());
+        let e = check_files(&parsed(&no_sidecar).expect("parses")).unwrap_err();
+        assert_eq!(e.code, Code::NoModel);
+        assert!(e.message.contains("--mtp"), "{}", e.message);
+        let sidecar = format!("-m /x --draft mtp --mtp {}", dir.display());
+        assert!(check_files(&parsed(&sidecar).expect("parses")).is_ok());
+        std::fs::remove_dir_all(dir).expect("cleaned");
     }
 
     /// The text a bare start prints names every model the rows hold.

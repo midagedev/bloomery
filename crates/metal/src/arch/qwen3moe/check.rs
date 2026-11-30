@@ -1849,7 +1849,7 @@ impl Checked {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
 
     /// The refusal of a session that asks `bytes` of the driver against
@@ -2441,6 +2441,14 @@ mod tests {
             Split::header_only(PathBuf::from("synthetic.gguf"), &self.layout())
                 .expect("the synthetic header opens")
         }
+    }
+
+    /// The bytes of a GGUF file that holds the Qwen3.6 row's header and tensor table and none of
+    /// its tensors' data, and the length the whole file would have: a file a plan reads as a
+    /// cut-short one, for the tests of the start's fit check.
+    pub(crate) fn synthetic_header() -> (Vec<u8>, u64) {
+        let layout = Synthetic::new().layout();
+        (layout.header_bytes().to_vec(), layout.file_len())
     }
 
     const CTX: usize = 4096;

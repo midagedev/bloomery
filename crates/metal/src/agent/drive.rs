@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::path::Path;
 
 use hf::RepoRef;
+use hf::catalog::Avail;
 use hf::fetch::Event as FetchEvent;
 use hf::source::Source;
 use serde_json::{Map, Value, json};
@@ -21,10 +22,10 @@ use serve::listener::{Listener, Phase};
 use serve::{COMMIT, ServeError, Server};
 
 use super::NAME;
-use super::fit::{Fits, Unfit};
+use super::fit::{Fits, Unfit, Wants};
 use super::flags::{self, Agent, Args, USAGE};
 use super::pick::{
-    self, Asked, Listed, Machine, Outcome, PLACE, Plan, PlanRefusal, Row, Target, Why,
+    self, Asked, Machine, Offers, Outcome, PLACE, Plan, PlanRefusal, Row, Target, Why,
 };
 use super::progress::Tally;
 use super::refuse::{self, Out, Refusal};
@@ -46,11 +47,11 @@ pub trait World {
 
     /// What the hub's listing and the cache hold of `row`'s files. A refusal that is not the
     /// network's ends the pick by name.
-    fn listed(&mut self, row: &'static Row) -> Result<Listed, Refusal>;
+    fn listed(&mut self, row: &'static Row) -> Result<Avail, Refusal>;
 
-    /// The plan of `row`, whose files are `set_bytes`, at `free` bytes of the device's room: read
-    /// from the header when the cache holds the set, else the estimate.
-    fn plan(&mut self, row: &'static Row, set_bytes: u64, free: u64) -> Result<Plan, PlanRefusal>;
+    /// The plan of `row`, read from its header, at `free` bytes of the device's room and under the
+    /// start's flags (`wants`): the verdict a start of the row would reach after its download.
+    fn plan(&mut self, row: &'static Row, wants: &Wants, free: u64) -> Result<Plan, PlanRefusal>;
 
     /// The model `source` names, fetched into the cache as `events` say.
     fn resolve(
@@ -59,9 +60,8 @@ pub trait World {
         events: &mut dyn FnMut(&FetchEvent<'_>),
     ) -> Result<Resolved, Refusal>;
 
-    /// What the file at `path` asks of the device at `ctx` cache rows (or the open's default),
-    /// against `free` bytes of its room; `None` for a family that plans in its own open.
-    fn fits(&mut self, path: &Path, ctx: Option<usize>, free: u64) -> Result<Option<Fits>, Unfit>;
+    /// What the file at `path` asks of the device under `wants`, against `free` bytes of its room.
+    fn fits(&mut self, path: &Path, wants: &Wants, free: u64) -> Result<Fits, Unfit>;
 
     /// Opens the session of `model` and makes the server over `listener`.
     fn open(&mut self, args: Args, model: &Resolved, listener: Listener)
@@ -123,6 +123,11 @@ fn begin(
     }
     let mut args = flags::parse(env.width, &rest)?;
     args.mx8 = env.mx8;
+    let wants = Wants {
+        ctx: args.ctx,
+        draft: args.draft.is_some(),
+        mx8: args.mx8,
+    };
     let target = agent.model.as_deref().map(target_of).transpose()?;
     if let (Some(target), Some(_)) = (&target, &args.model) {
         return Err(Refusal::new(
@@ -131,8 +136,9 @@ fn begin(
         ));
     }
     if agent.recommend {
-        return recommend(world, out, &agent, target.as_ref()).map(Prepared::Done);
+        return recommend(world, out, &agent, target.as_ref(), &wants).map(Prepared::Done);
     }
+    flags::check_files(&args)?;
     if agent.dry_run {
         let Some(target) = &target else {
             return Err(Refusal::new(
@@ -141,12 +147,12 @@ fn begin(
             )
             .offering(&["--recommend", "--json"]));
         };
-        return dry_run(world, out, &agent, target, &rest).map(Prepared::Done);
+        return dry_run(world, out, &agent, target, &rest, &wants).map(Prepared::Done);
     }
     if target.is_none() && args.model.is_none() {
         return Err(flags::no_model());
     }
-    serve(world, out, args, target.as_ref())
+    serve(world, out, args, target.as_ref(), &wants)
 }
 
 /// The target `--model` names: a catalog model, never a path.
@@ -165,37 +171,51 @@ fn target_of(value: &str) -> Result<Target, Refusal> {
         .map_err(|e| Refusal::new(Code::Usage, e.to_string()).offering(&["--recommend", "--json"]))
 }
 
-/// The pick of `target` on `machine`, asked of `world` row by row.
-fn choose(world: &mut dyn World, target: &Target, machine: &Machine) -> Result<Outcome, Refusal> {
+/// The pick of `target` on `machine` under `wants`, asked of `world` row by row, and the cache rows
+/// its refusals offer instead.
+fn choose(
+    world: &mut dyn World,
+    target: &Target,
+    machine: &Machine,
+    wants: &Wants,
+) -> Result<(Outcome, Offers), Refusal> {
     struct Ask<'w> {
         world: &'w mut dyn World,
+        wants: &'w Wants,
         free: u64,
+        offers: Offers,
         failure: Option<Refusal>,
     }
     impl Asked for Ask<'_> {
-        fn listed(&mut self, row: &'static Row) -> Listed {
+        fn listed(&mut self, row: &'static Row) -> Avail {
             match self.world.listed(row) {
                 Ok(listed) => listed,
                 Err(refusal) => {
                     self.failure.get_or_insert(refusal);
-                    Listed::NotInRepo
+                    Avail::NotInRepo
                 }
             }
         }
 
-        fn probe(&mut self, row: &'static Row, set_bytes: u64) -> Result<Plan, PlanRefusal> {
-            self.world.plan(row, set_bytes, self.free)
+        fn probe(&mut self, row: &'static Row) -> Result<Plan, PlanRefusal> {
+            let planned = self.world.plan(row, self.wants, self.free);
+            if let Err(refusal) = &planned {
+                self.offers.note(refusal);
+            }
+            planned
         }
     }
     let mut ask = Ask {
         world,
+        wants,
         free: machine.free_bytes(),
+        offers: Offers::default(),
         failure: None,
     };
     let outcome = pick::pick(target, machine.cache_free, &mut ask);
     match ask.failure {
         Some(refusal) => Err(refusal),
-        None => Ok(outcome),
+        None => Ok((outcome, ask.offers)),
     }
 }
 
@@ -262,6 +282,7 @@ fn recommend(
     out: &mut dyn Out,
     agent: &Agent,
     named: Option<&Target>,
+    wants: &Wants,
 ) -> Result<u8, Refusal> {
     let machine = world.machine()?;
     let targets: Vec<Target> = match named {
@@ -276,7 +297,7 @@ fn recommend(
     };
     let mut entries = Vec::new();
     for target in &targets {
-        let outcome = choose(world, target, &machine)?;
+        let (outcome, _) = choose(world, target, &machine, wants)?;
         entries.push(pick::model_json(target.model, &outcome));
     }
     print_models(out, agent.json, &machine, &entries, None);
@@ -292,9 +313,10 @@ fn dry_run(
     agent: &Agent,
     target: &Target,
     flags: &[String],
+    wants: &Wants,
 ) -> Result<u8, Refusal> {
     let machine = world.machine()?;
-    let outcome = choose(world, target, &machine)?;
+    let (outcome, offers) = choose(world, target, &machine, wants)?;
     let entry = pick::model_json(target.model, &outcome);
     let start = outcome.picked.as_ref().map(|picked| {
         let mut argv = vec![
@@ -313,14 +335,15 @@ fn dry_run(
     );
     match outcome.picked {
         Some(_) => Ok(0),
-        None => Err(no_pick(target, &outcome)),
+        None => Err(no_pick(target, &outcome, &offers)),
     }
 }
 
 /// The refusal of a start whose pick found no row: the class its rejections share, every
-/// rejection with its reason, and, for a variant the start named that does not fit, the next
+/// rejection with its reason, and what would fix it: the cache rows that would hold (`--ctx N`)
+/// when the plan said a count, else, for a variant the start named that does not fit, the next
 /// smaller one.
-fn no_pick(target: &Target, outcome: &Outcome) -> Refusal {
+fn no_pick(target: &Target, outcome: &Outcome, offers: &Offers) -> Refusal {
     let why = pick::why_none(outcome);
     let (code, what) = match &why {
         Why::NotInRepo => (Code::NoModel, "no row of the model is in its repo"),
@@ -366,7 +389,14 @@ fn no_pick(target: &Target, outcome: &Outcome) -> Refusal {
             refusal = refusal.offering(&["--model", &named]);
         }
     }
-    if code == Code::NoFit
+    let rows = match code {
+        Code::Usage => offers.limit,
+        Code::NoFit => offers.fits,
+        _ => None,
+    };
+    if let Some(rows) = rows {
+        refusal = refusal.offering(&["--ctx", &rows.to_string()]);
+    } else if code == Code::NoFit
         && let Some(variant) = target.variant
         && let Some(row) = target.model.row(variant)
         && let Some(smaller) = pick::next_smaller(target.model, row)
@@ -384,6 +414,7 @@ fn serve(
     out: &mut dyn Out,
     mut args: Args,
     target: Option<&Target>,
+    wants: &Wants,
 ) -> Result<Prepared, Refusal> {
     let listener = match Listener::early((args.host.as_str(), args.port)) {
         Ok(listener) => listener,
@@ -398,9 +429,9 @@ fn serve(
     let mut next_smaller: Option<String> = None;
     if let Some(target) = target {
         let read = world.machine()?;
-        let outcome = choose(world, target, &read)?;
+        let (outcome, offers) = choose(world, target, &read, wants)?;
         let Some(picked) = &outcome.picked else {
-            return Err(no_pick(target, &outcome));
+            return Err(no_pick(target, &outcome, &offers));
         };
         let entry = pick::model_json(target.model, &outcome);
         let mut fields: Map<String, Value> = pick::pick_fields(picked);
@@ -448,9 +479,11 @@ fn serve(
         Some(machine) => machine,
         None => world.machine()?,
     };
-    if let Err(unfit) = world.fits(&model.path, args.ctx, machine.free_bytes()) {
+    if let Err(unfit) = world.fits(&model.path, wants, machine.free_bytes()) {
         let mut refusal = unfit.refusal();
-        if let (Code::NoFit, Some(smaller)) = (refusal.code, &next_smaller) {
+        if let (Code::NoFit, Some(smaller), true) =
+            (refusal.code, &next_smaller, refusal.next.is_empty())
+        {
             refusal = refusal.offering(&["--model", smaller]);
         }
         return Err(refusal);
@@ -470,7 +503,7 @@ mod tests {
     use std::sync::atomic::{AtomicU16, Ordering};
 
     use bloomery_placement::placement::devices::DeviceInfo;
-    use hf::catalog::{Fit, Reason};
+    use hf::catalog::Fit;
     use serve::flag::ApiKeys;
     use serve::{FATAL_LINGER, MockEngine, ServerConfig, SlotConfig};
 
@@ -530,9 +563,14 @@ mod tests {
         machine: Machine,
         /// What the listing says of a repo; a repo not named is listed at the row's table bytes,
         /// none cached.
-        listing: Vec<(&'static str, Listed)>,
+        listing: Vec<(&'static str, Avail)>,
         resolve: Result<PathBuf, Refusal>,
-        fits: Result<Option<Fits>, Unfit>,
+        /// How the file the start fetched fails the fit check after the download, if it does.
+        fits: Result<(), Unfit>,
+        /// The cache rows the file was trained to, and the most that fit the room: what the
+        /// header says, which the plan of a row and the fit check of its file both read.
+        limit: Option<usize>,
+        room_ctx: Option<usize>,
         open: Result<(), Refusal>,
         /// Read `/health` at each stage, on the port the start bound.
         probe: bool,
@@ -544,8 +582,10 @@ mod tests {
         health: Vec<(&'static str, Value)>,
         /// What `open` was handed.
         opened: Option<(Option<String>, Option<Source>)>,
-        /// What `fits` was asked: the context and the free bytes.
-        fitted: Option<(Option<usize>, u64)>,
+        /// What `fits` was asked: the flags and the free bytes.
+        fitted: Option<(Wants, u64)>,
+        /// What each plan of a row was asked: its variant and the flags.
+        planned: Vec<(&'static str, Wants)>,
     }
 
     impl Fake {
@@ -554,7 +594,9 @@ mod tests {
                 machine: machine(free, 1_000 * GB),
                 listing: Vec::new(),
                 resolve: Ok(PathBuf::from(here())),
-                fits: Ok(None),
+                fits: Ok(()),
+                limit: None,
+                room_ctx: None,
                 open: Ok(()),
                 probe: false,
                 bound: Arc::default(),
@@ -562,7 +604,28 @@ mod tests {
                 health: Vec::new(),
                 opened: None,
                 fitted: None,
+                planned: Vec::new(),
             }
+        }
+
+        /// The cache rows a start under `wants` serves, or why the header refuses them.
+        fn judge(&self, wants: &Wants) -> Result<usize, Unfit> {
+            let ctx = wants.ctx.unwrap_or(crate::agent::fit::CTX_DEFAULT);
+            if let Some(limit) = self.limit
+                && ctx > limit
+            {
+                return Err(crate::plan::past_limit(Path::new("fake"), ctx, limit));
+            }
+            if let Some(room) = self.room_ctx
+                && ctx > room
+            {
+                return Err(Unfit::NoFit {
+                    message: format!("a cache of {ctx} rows does not fit; {room} do"),
+                    need: Some(1),
+                    largest_ctx: Some(room),
+                });
+            }
+            Ok(ctx)
         }
 
         fn at(&mut self, stage: &'static str) {
@@ -587,15 +650,14 @@ mod tests {
             Ok(self.machine.clone())
         }
 
-        fn listed(&mut self, row: &'static Row) -> Result<Listed, Refusal> {
+        fn listed(&mut self, row: &'static Row) -> Result<Avail, Refusal> {
             self.at("listed");
             Ok(self
                 .listing
                 .iter()
                 .find(|(repo, _)| *repo == row.repo)
                 .map_or(
-                    Listed::Present {
-                        set_bytes: row.bytes,
+                    Avail::Present {
                         download_bytes: row.bytes,
                     },
                     |(_, listed)| *listed,
@@ -604,12 +666,25 @@ mod tests {
 
         fn plan(
             &mut self,
-            _row: &'static Row,
-            set_bytes: u64,
+            row: &'static Row,
+            wants: &Wants,
             free: u64,
         ) -> Result<Plan, PlanRefusal> {
             self.at("plan");
-            pick::estimate(set_bytes, free)
+            self.planned.push((row.variant, *wants));
+            if row.bytes > free {
+                return Err(PlanRefusal {
+                    code: "no-fit".to_owned(),
+                    need_bytes: Some(row.bytes),
+                    ctx_offer: None,
+                });
+            }
+            self.judge(wants)
+                .map(|ctx| Plan {
+                    ctx: ctx as u64,
+                    fit: Fit::Planned,
+                })
+                .map_err(|unfit| PlanRefusal::of(&unfit))
         }
 
         fn resolve(
@@ -651,15 +726,11 @@ mod tests {
             Ok(Resolved { path, repo: None })
         }
 
-        fn fits(
-            &mut self,
-            _path: &Path,
-            ctx: Option<usize>,
-            free: u64,
-        ) -> Result<Option<Fits>, Unfit> {
-            self.fitted = Some((ctx, free));
+        fn fits(&mut self, _path: &Path, wants: &Wants, free: u64) -> Result<Fits, Unfit> {
+            self.fitted = Some((*wants, free));
             self.at("fits");
-            self.fits.clone()
+            self.fits.clone()?;
+            self.judge(wants).map(|ctx| Fits { ctx, held_bytes: 1 })
         }
 
         fn open(
@@ -754,8 +825,8 @@ mod tests {
         assert_eq!(pick["download"], 17_197_118_924_u64);
         assert_eq!(pick["cached"], false);
         assert_eq!(pick["place"], "unified");
-        assert_eq!(pick["fit"], "estimate");
-        assert!(pick["ctx"].is_null(), "{pick}");
+        assert_eq!(pick["fit"], "planned");
+        assert_eq!(pick["ctx"], 32768);
         assert_eq!(pick["rejected"], json!([]));
         let phases = fake.phases();
         assert_eq!(
@@ -816,7 +887,11 @@ mod tests {
         let (done, out) = start(&mut fake, &format!("-m {} --ctx 4096 --port 0", here()));
         assert_eq!(done, None, "{:?}", out.stderr);
         assert_eq!(kinds(&out), ["bound"]);
-        assert_eq!(fake.fitted, Some((Some(4096), 64 * GB)));
+        let asked = Wants {
+            ctx: Some(4096),
+            ..Wants::default()
+        };
+        assert_eq!(fake.fitted, Some((asked, 64 * GB)));
         assert!(!fake.calls.contains(&"listed"));
         assert_eq!(fake.opened.take().expect("opened").0, None);
     }
@@ -920,14 +995,19 @@ mod tests {
 
     /// The fit is judged by this Mac's memory: a set equal to the free bytes holds and one byte
     /// less room rejects it as `plan:no-fit`, in the same document; without `--json` a person
-    /// gets lines. Mutant: a rule that compares against the host's room or the total.
+    /// gets lines. The plan is asked the devices' free bytes, not the host room beside them nor
+    /// the working set. Mutant: a pick that plans at `host_room` or at the card's total.
     #[test]
     fn recommend_judges_fit_by_this_macs_memory() {
         let bytes = 17_197_087_380_u64;
         let mut fake = Fake::new(bytes);
+        fake.machine.host_room = 1;
+        fake.machine.cards[0].total_bytes = 100 * bytes;
         let (_, out) = start(&mut fake, "--recommend --json --model qwen3");
         assert_eq!(document(&out)["models"][0]["pick"]["variant"], "mlx-4bit");
         let mut fake = Fake::new(bytes - 1);
+        fake.machine.host_room = 100 * bytes;
+        fake.machine.cards[0].total_bytes = 100 * bytes;
         let (done, out) = start(&mut fake, "--recommend --json --model qwen3");
         assert_eq!(done, Some(0), "no fit is an answer, not a refusal");
         let entry = &document(&out)["models"][0];
@@ -1069,7 +1149,7 @@ mod tests {
         }
         let mut cases: Vec<Case> = Vec::new();
         let mut fake = Fake::new(64 * GB);
-        fake.listing = vec![("LiquidAI/LFM3-1.7B-MLX-4bit", Listed::NotInRepo)];
+        fake.listing = vec![("LiquidAI/LFM3-1.7B-MLX-4bit", Avail::NotInRepo)];
         cases.push(Case {
             argv: "--model lfm3-1.7b",
             fake,
@@ -1078,7 +1158,7 @@ mod tests {
             next: json!([]),
         });
         let mut fake = Fake::new(64 * GB);
-        fake.listing = vec![("LiquidAI/LFM3-1.7B-MLX-4bit", Listed::OfflineUncached)];
+        fake.listing = vec![("LiquidAI/LFM3-1.7B-MLX-4bit", Avail::OfflineUncached)];
         cases.push(Case {
             argv: "--model lfm3-1.7b",
             fake,
@@ -1166,6 +1246,7 @@ mod tests {
         let no_fit = Unfit::NoFit {
             message: "it asks more".to_owned(),
             need: Some(1),
+            largest_ctx: None,
         };
         let mut fake = Fake::new(64 * GB);
         fake.fits = Err(no_fit.clone());
@@ -1189,36 +1270,104 @@ mod tests {
         assert_eq!(fake.calls.last(), Some(&"open"));
     }
 
-    /// A row the cache holds whole is planned from its header: `fit: planned`, a context and no
-    /// bytes to download. Mutant: a pick that reports a cached set as an estimate.
+    /// What `--ctx` can refuse is refused before anything is downloaded, and a dry run and a start
+    /// reach one verdict: a count past the file's training is a usage refusal offering the count
+    /// it was trained to, a count the room cannot hold is `no-fit` offering the most that holds,
+    /// and the start never reaches the fetch. Each is the class of the refusal the start gave
+    /// after the download. Mutant: `choose` asks the plan with no flags.
     #[test]
-    fn a_cached_row_is_planned_and_downloads_nothing() {
-        struct Cached;
-        impl Asked for Cached {
-            fn listed(&mut self, row: &'static Row) -> Listed {
-                Listed::Present {
-                    set_bytes: row.bytes,
-                    download_bytes: 0,
-                }
-            }
+    fn a_dry_run_and_a_start_reach_one_verdict_under_ctx() {
+        let cases = [
+            (
+                Some(262_144),
+                None,
+                "--ctx 262145",
+                64,
+                "usage",
+                json!([["--ctx", "262144"]]),
+            ),
+            (
+                None,
+                Some(65_536),
+                "--ctx 200000",
+                80,
+                "no-fit",
+                json!([["--ctx", "65536"]]),
+            ),
+        ];
+        for (limit, room_ctx, flag, status, code, next) in cases {
+            let by = |mode: &str| {
+                let mut fake = Fake::new(64 * GB);
+                fake.limit = limit;
+                fake.room_ctx = room_ctx;
+                let (done, out) = start(&mut fake, &format!("--model qwen3-coder {mode} {flag}"));
+                (done, out, fake)
+            };
+            let (done, out, _) = by("--dry-run --json");
+            assert_eq!(done, Some(status), "{flag}: dry run: {:?}", out.stderr);
+            let error = parsed(&out).pop().expect("an error event");
+            assert_eq!(
+                (error["code"].clone(), error["next"].clone()),
+                (code.into(), next.clone())
+            );
+            assert!(document(&out)["models"][0]["pick"].is_null());
 
-            fn probe(&mut self, _: &'static Row, _: u64) -> Result<Plan, PlanRefusal> {
-                Ok(Plan {
-                    ctx: Some(32768),
-                    fit: Fit::Planned,
-                })
+            let (done, out, fake) = by("--port 0");
+            assert_eq!(done, Some(status), "{flag}: start: {:?}", out.stderr);
+            assert!(!fake.calls.contains(&"resolve"), "{flag}: {:?}", fake.calls);
+            let error = parsed(&out).pop().expect("an error event");
+            assert_eq!(
+                (error["code"].clone(), error["next"].clone()),
+                (code.into(), next)
+            );
+        }
+        // Without the flag the same file starts.
+        let mut fake = Fake::new(64 * GB);
+        fake.limit = Some(262_144);
+        fake.room_ctx = Some(65_536);
+        let (done, out) = start(&mut fake, "--model qwen3-coder --dry-run --json");
+        assert_eq!(done, Some(0), "{:?}", out.stderr);
+    }
+
+    /// The flags that can refuse a start reach the plan of every row and the fit check of the file
+    /// alike: the context, `--draft` and the process's `BLOOMERY_METAL_MX8` value. Mutant: a
+    /// `fits` called with the default flags.
+    #[test]
+    fn the_flags_reach_the_plan_and_the_fit_check() {
+        let mut fake = Fake::new(64 * GB);
+        let mut out = Collected::default();
+        let env = Env {
+            width: None,
+            mx8: Some("rows"),
+        };
+        let argv = line("--model qwen3-coder --ctx 4096 --draft lookup --port 0");
+        let prepared = prepare(&mut fake, &mut out, &argv, &env);
+        assert!(matches!(prepared, Prepared::Serve(_)), "{:?}", out.stderr);
+        let wants = Wants {
+            ctx: Some(4096),
+            draft: true,
+            mx8: Some("rows"),
+        };
+        assert_eq!(fake.planned, [("mlx-4bit", wants)]);
+        assert_eq!(fake.fitted, Some((wants, 64 * GB)));
+    }
+
+    /// A file a flag names that is not there ends a dry run and a start alike, `no-model`, before
+    /// the port is bound or anything is read. Mutant: the check left to the start alone.
+    #[test]
+    fn a_missing_flag_file_ends_a_dry_run_and_a_start_alike() {
+        for flags in [
+            "--chat-template-file /no/such/template",
+            "--draft mtp --mtp /no/such/sidecar",
+        ] {
+            for mode in ["--dry-run --json", "--port 0"] {
+                let mut fake = Fake::new(64 * GB);
+                let (done, out) = start(&mut fake, &format!("--model lfm3-1.7b {mode} {flags}"));
+                assert_eq!(done, Some(66), "{mode} {flags}: {:?}", out.stderr);
+                assert_eq!(kinds(&out), ["error"], "{mode} {flags}");
+                assert_eq!(parsed(&out)[0]["code"], "no-model");
+                assert!(fake.calls.is_empty(), "{mode} {flags}: {:?}", fake.calls);
             }
         }
-        let target = Target::parse("lfm3-1.7b").expect("a target");
-        let outcome = pick::pick(&target, 0, &mut Cached);
-        let entry = pick::model_json(target.model, &outcome);
-        assert_eq!(entry["pick"]["fit"], "planned");
-        assert_eq!(entry["pick"]["cached"], true);
-        assert_eq!(entry["pick"]["download"], 0);
-        assert_eq!(entry["pick"]["ctx"], 32768);
-        assert!(!matches!(
-            outcome.rejected.first().map(|r| &r.why),
-            Some(Reason::DiskShort)
-        ));
     }
 }

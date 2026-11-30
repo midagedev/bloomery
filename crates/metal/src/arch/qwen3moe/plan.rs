@@ -6,15 +6,17 @@
 //! crate's own [`crate::plan`], generic over the family's verdict; this
 //! module states the qwen3moe family's ([`Verdict` for `Outcome`]: the arch
 //! line from the description the check read, the refusals, the checked
-//! file's bytes) and the cache rows of an open that asked for none, which
-//! the family's room rule cuts.
+//! file's bytes), the cache rows of an open that asked for none, which
+//! the family's room rule cuts, and what a start's fit check asks of the file
+//! ([`fit_at`]).
 
 use std::path::Path;
 
 use gguf::Split;
 
-use super::check::{Bytes, Outcome};
-use super::session::SessionError;
+use super::check::{Bytes, Outcome, check};
+use super::session::{CHECKPOINT_EVERY, SessionError};
+use crate::session::room;
 
 pub use crate::plan::*;
 
@@ -35,21 +37,58 @@ pub fn unasked_ctx_at(
     model: &Path,
     free: Option<u64>,
 ) -> Result<Unasked, String> {
-    let train = split
-        .arch_get_u64("context_length")
-        .and_then(|v| usize::try_from(v).ok())
-        .ok_or_else(|| {
-            format!(
-                "{}: {} is absent or not a count",
-                model.display(),
-                split.arch_key("context_length")
-            )
-        })?;
-    let default = cap.min(train);
+    let default = cap.min(trained_ctx(split, model)?);
     let ctx = free.map_or(default, |free| {
         super::check::unasked_ctx(split, default, free)
     });
     Ok(Unasked { ctx, default, free })
+}
+
+/// What the file `split` asks of the device, read from its header and tensor table alone: the
+/// family's check at `asked` cache rows (unasked: the rows an open takes by default, at most `cap`,
+/// cut to `free`), then the open's room rule at `free` bytes. `model` names the file in a refusal.
+///
+/// # Errors
+/// [`Unfit`], in the class a start ends in: the shape, the rows past the file's training, or the
+/// room.
+pub fn fit_at(
+    split: &Split,
+    model: &Path,
+    asked: Option<usize>,
+    cap: usize,
+    free: u64,
+) -> Result<Fits, Unfit> {
+    let train = trained_ctx(split, model).map_err(Unfit::Unsupported)?;
+    let ctx = match asked {
+        Some(ctx) if ctx > train => return Err(past_limit(model, ctx, train)),
+        Some(ctx) => ctx,
+        None => {
+            unasked_ctx_at(split, cap, model, Some(free))
+                .map_err(Unfit::Unsupported)?
+                .ctx
+        }
+    };
+    let outcome = check(split, ctx);
+    let Some(checked) = outcome.checked else {
+        let first = outcome.items.first().map_or_else(
+            || "the file was refused with no item named".to_owned(),
+            |item| item.error.to_string(),
+        );
+        return Err(Unfit::Unsupported(format!("{}: {first}", model.display())));
+    };
+    let held_bytes = checked
+        .bytes()
+        .map_err(|e| Unfit::Unsupported(format!("{}: {e}", model.display())))?
+        .held()
+        .requested;
+    match room::room(split, &checked, CHECKPOINT_EVERY, free) {
+        Ok(()) => Ok(Fits { ctx, held_bytes }),
+        Err(e) => Err(Unfit::NoFit {
+            message: format!("{}: {e}", model.display()),
+            need: Some(held_bytes),
+            largest_ctx: room::largest_ctx_of(split, ctx, CHECKPOINT_EVERY, free),
+        }),
+    }
 }
 
 /// The qwen3moe family's plan verdict: the arch line from the description

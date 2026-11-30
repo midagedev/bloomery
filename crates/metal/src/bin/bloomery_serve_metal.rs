@@ -106,7 +106,6 @@ mod cli {
     use bloomery_metal::agent::flags::{Args, Draft};
     use bloomery_metal::agent::local::Local;
     use bloomery_metal::agent::refuse::{self, Refusal, Terminal};
-    use bloomery_metal::arch::inkling2;
     use bloomery_metal::arch::qwen3moe::plan;
     use bloomery_metal::arch::qwen3moe::session::{
         CHECKPOINT_EVERY, MarkCopies, Session, StepMode,
@@ -241,24 +240,24 @@ mod cli {
             .with_starts(STARTS))
     }
 
-    /// The server over the model `model` names, on `listener`; a refusal the session or the file
-    /// gives is the unnamed class (the start's fit check has already named the classes it can).
+    /// The server over the model `model` names, on `listener`. The classes the flags and the file
+    /// can refuse in are named by the start's fit check before the download; they are named
+    /// here too, for a file that reaches the open another way. A refusal of the session itself
+    /// is the unnamed class.
     pub(super) fn open(a: Args, model: &Model, listener: Listener) -> Result<Server, Refusal> {
-        open_model(a, model, listener).map_err(|e| Refusal::new(Code::Refused, e))
-    }
-
-    fn open_model(a: Args, model: &Model, listener: Listener) -> Result<Server, String> {
         let path = &model.path;
         let file = ModelFile::open(path).map_err(|e| e.to_string())?;
         let split = file.header();
-        if split.architecture() == Some(inkling2::ARCH) {
+        if split.architecture() == Some(ink2::ARCH) {
             return ink2::open(a, model, file, listener);
         }
         if let Some(w) = a.mx8 {
-            return Err(format!(
-                "{}={w}: it picks the layout of an {} file's MXFP8 coda; this file is another family's",
-                bloomery_levers::METAL_MX8,
-                inkling2::ARCH
+            return Err(Refusal::new(
+                Code::Lever,
+                format!(
+                    "{}={w}: it picks the layout of an MXFP8 coda; this file is another family's",
+                    bloomery_levers::METAL_MX8
+                ),
             ));
         }
         let ctx = match a.ctx {
@@ -331,6 +330,12 @@ mod cli {
                     .mtp
                     .as_deref()
                     .ok_or("--draft mtp: the draft layer is the sidecar's; give --mtp SIDECAR")?;
+                if !path.exists() {
+                    return Err(Refusal::new(
+                        Code::NoModel,
+                        format!("--mtp {}: no such file or folder", path.display()),
+                    ));
+                }
                 let window = open_draft(&device, &mut session, path, a.width)?;
                 drafted(
                     session,
@@ -391,10 +396,13 @@ mod cli {
         use std::time::Instant;
 
         use bloomery_metal::MetalDevice;
-        use bloomery_metal::arch::inkling2::{ARCH, Session, plan};
+        use bloomery_metal::agent::refuse::Refusal;
+        pub use bloomery_metal::arch::inkling2::ARCH;
+        use bloomery_metal::arch::inkling2::{Session, plan};
         use bloomery_metal::kernels::NvfpLayout;
         use bloomery_metal::model_arg::{self, Model};
         use model_hf::ModelFile;
+        use serve::exit::Code;
         use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
@@ -408,10 +416,13 @@ mod cli {
             model: &Model,
             file: ModelFile,
             listener: Listener,
-        ) -> Result<Server, String> {
+        ) -> Result<Server, Refusal> {
             if a.draft.is_some() || a.mtp.is_some() {
-                return Err(format!(
-                    "an {ARCH} file serves no draft: --draft and --mtp are the qwen3.5 family's"
+                return Err(Refusal::new(
+                    Code::Usage,
+                    format!(
+                        "an {ARCH} file serves no draft: --draft and --mtp are the qwen3.5 family's"
+                    ),
                 ));
             }
             let path = &model.path;
