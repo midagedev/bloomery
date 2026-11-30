@@ -18,7 +18,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use hf::catalog::{self, Avail, CatalogRef, Kind, Machine, Outcome, Plan, Refusal, Row};
 use hf::fetch::{Client, NOT_THERE_HINT, verified_entries};
@@ -253,15 +253,15 @@ fn run_plan(exe: &Path, header: &Path, flags: &[String]) -> Result<Plan, Refusal
             need_bytes: None,
         }
     };
-    let out = Command::new(exe)
-        .arg("-m")
-        .arg(header)
-        .args(flags)
-        .args(["--plan", "--json"])
-        .env_remove("BLOOMERY_REF_MODEL")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| failed(format!("{}: {e}", exe.display())))?;
+    let out = os::output(
+        Command::new(exe)
+            .arg("-m")
+            .arg(header)
+            .args(flags)
+            .args(["--plan", "--json"])
+            .env_remove("BLOOMERY_REF_MODEL"),
+    )
+    .map_err(|e| failed(format!("{}: {e}", exe.display())))?;
     match catalog::read_plan(&String::from_utf8_lossy(&out.stdout)) {
         Ok(answer) => answer,
         Err(why) => Err(failed(format!(
