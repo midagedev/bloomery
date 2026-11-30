@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.3.17">0.3.17 release notes</a> ·
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.3.18">0.3.18 release notes</a> ·
   <a href="docs/models.md">Models</a> ·
   <a href="docs/serving.md">Serving</a> ·
   <a href="docs/agents.md">Agents</a> ·
@@ -120,12 +120,12 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # or the plain tarball
-tar -xzf bloomery-0.3.17-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.3.17-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.3.18-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.3.18-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
 The tarballs are on the [releases page](https://github.com/midagedev/bloomery/releases)
-([0.3.17](https://github.com/midagedev/bloomery/releases/tag/v0.3.17)).
+([0.3.18](https://github.com/midagedev/bloomery/releases/tag/v0.3.18)).
 
 From 0.3.11 the release carries an archive for the RTX 50 series (`linux-x86_64-cuda-sm120a`, compute capability 12.0:
 the RTX 5090 and the RTX PRO Blackwell cards), built for the Blackwell FP4 and FP8 tensor cores. The installer takes it
@@ -151,7 +151,7 @@ The Mac needs macOS 26.2 or newer; the binaries are signed and notarized. The se
 brew install midagedev/tap/bloomery
 bloomery-serve-metal -m PATH/Qwen3.6-35B-A3B-Q4_K_M.gguf
 
-# or the same installer as on Linux (bloomery-0.3.17-macos-arm64-metal.tar.gz on the releases page)
+# or the same installer as on Linux (bloomery-0.3.18-macos-arm64-metal.tar.gz on the releases page)
 curl -fsSL https://raw.githubusercontent.com/midagedev/bloomery/main/tools/release/install.sh | sh
 ~/.local/bin/bloomery-serve-metal -m PATH/Qwen3.6-35B-A3B-Q4_K_M.gguf
 ```
@@ -249,45 +249,53 @@ Ada cards (sm_89) have no report yet, and AMD GPUs are not supported yet. On an 
 accelerators for the prompt's GEMMs. What each part of the machine costs in a decode step:
 [`docs/HARDWARE.md`](docs/HARDWARE.md).
 
-## Status (0.3.17)
+## Status (0.3.18)
 
 Four common machines, one table each, tok/s. Every other record (two cards, the RTX 3090 and RTX A6000 that left our
 workstation, older releases, other cards and Macs, the reference engines) is in [`docs/numbers.md`](docs/numbers.md),
-with its machine and conditions. Each table names the release or commit it was measured on; 0.3.15's own rows are in its
-[release notes](https://github.com/midagedev/bloomery/releases/tag/v0.3.15).
+with its machine and conditions. Each table names the release or commit it was measured on; the rows this table carried
+through 0.3.17 (the 0.3.15, 0.3.16 and 0.3.17 binaries) are in the
+[0.3.17 README](https://github.com/midagedev/bloomery/blob/v0.3.17/README.md#status-0317).
 
-**One RTX 5090 32 GB**, on our workstation (32-core AVX2 host, 256 GB of RAM, the card at its 600 W limit): the tagged
-0.3.15 binary at the serving defaults (`--place` unset, every lever unset, speculative drafts on where a model has one,
-no `--parallel`, no `--ctx-size`: the unset rule picks the context). Means of two rounds. "Where it runs" is what each
-file's `--plan` prints on this card.
+**One RTX 5090 32 GB**, on our workstation (32-core AVX2 host, 256 GB of RAM, the card at its 600 W limit): the 0.3.18
+binary (the `sm120a` archive's `bloomery-serve`, in the release's sitting) at the serving defaults (`--place` unset,
+every lever unset, speculative drafts on where a model has one, no `--parallel`, no `--ctx-size`: the unset rule picks
+the context). Means of two rounds, every row of every model in one sitting. "Where it runs" is what each file's
+`--plan` prints on this card.
 
 | Model | Where it runs | Prompt, 512 tokens | Prompt, 4,096 tokens | Decode at depth 512 | Decode at depth 4,096 |
 |---|---|---|---|---|---|
-| DeepSeek-V4.1-Flash `bq3km` with its r8 sidecar | card + CPU | 245.87 | 402.19 | 30.24 | 30.06 |
-| Qwen3.8-Flash-Next `UD-Q4_K_XL` | card + CPU | 791.62 ¹ | 1,281.84 | 117.34 ² | 110.06 ² |
-| Hy4-flash `Q4_K_M` | card + CPU | 31.75 ³ | 31.48 ³ | 31.71 | 31.78 |
-| GLM-5.3-Flash `UD-Q4_K_XL` | card + CPU | 194.44 | 210.03 | 30.09 | 26.17 |
-| Nemotron 3.5 Bolt 74B-A9B `24GB` | the whole model on the card | 4,971.72 | 7,166.02 | 182.41 | 180.44 |
-| ERNIE 5.5 Flash Preview `F8M4` (our GGUF) ⁵ | card + CPU | 161.54 | 141.34 | 43.46 | 36.07 |
-| Inkling 2 Mini `UD-Q4_K_XL` ⁴ | the whole model on the card | 4,962.77 | 4,759.63 | 155.33 | 150.91 |
-| Inkling 2 Mini, the official checkpoint folder ⁴ | the whole model on the card | 3,818.15 | 3,703.65 | 153.82 | 151.38 |
+| DeepSeek-V4.1-Flash `bq3km` with its r8 sidecar ⁵ | card + CPU | 305.23 | 496.79 | 71.53 | 50.30 |
+| Qwen3.8-Flash-Next `UD-Q4_K_XL` | card + CPU | 880.95 ¹ | 1,467.93 | 118.70 ² | 123.47 ² |
+| Hy4-flash `Q4_K_M` | card + CPU | 438.16 ³ | 462.22 ³ | 48.94 | 41.39 |
+| GLM-5.3-Flash `UD-Q4_K_XL` | card + CPU | 184.08 | 205.20 | 29.34 ² | 26.15 ² |
+| Nemotron 3.5 Bolt 74B-A9B `24GB` | the whole model on the card | 4,965.82 | 7,114.83 | 195.75 | 194.88 |
+| ERNIE 5.5 Flash Preview `F8M4` (our GGUF) | card + CPU | 158.78 | 140.32 | 43.03 | 35.77 |
+| Inkling 2 Mini `UD-Q4_K_XL` ⁴ | the whole model on the card | 7,051.53 | 6,700.75 | 187.81 | 180.88 |
+| Inkling 2 Mini, the official checkpoint folder ⁴ | the whole model on the card | 4,949.88 | 4,773.73 | 186.46 | 180.81 |
 
-¹ rounds 699.14 and 884.09.
+¹ rounds 851.00 and 910.90.
 
 ² with the file's MTP draft, which `bloomery-serve` turns on by default (`BLOOMERY_DRAFT=off` serves without it).
 
-³ Hy4-flash's prompt pass computes the host's share of its routed experts on the CPU, so its prompt runs at about its
-decode rate; at the unset context (1,048,576 positions) the plan holds 2,004 of its 20,992 routed experts on the card.
+³ at the unset context (1,048,576 positions) the plan holds 4,416 of Hy4-flash's 20,992 routed experts on the card and
+the prompt pass's reserve, so the prompt runs as a pass. Through 0.3.17 this row read 31.75 and 31.48, on a plan that
+held 2,004 experts on the card.
 
-⁴ the tagged 0.3.16 binary, in 0.3.16's release sitting, without a draft (0.3.16 serves Inkling 2 Mini without one).
-The folder's dense weights are written as Q8_0 at load (the default; `BLOOMERY_INK2_DENSE=bf16` keeps them as stored).
+⁴ the default draft is loaded (a DSpark file sits beside the GGUF on this machine; the folder carries its own) and
+proposes nothing on the sitting's request: the Inkling 2 seat drafts a request whose prompt leaves the model inside its
+think span (a chat request with thinking on), and the sitting sends token ids to `/completion`. Both rows are the
+draft-less path with the draft's 1.9 GB on the card. The folder's dense weights are written as Q8_0 at load (the
+default; `BLOOMERY_INK2_DENSE=bf16` keeps them as stored).
 
-⁵ the tagged 0.3.17 binary, in 0.3.17's release sitting (two rounds). In the same sitting DeepSeek-V4.1-Flash read 30.61 and
-30.48 tok/s of decode at depths 512 and 4,096, and Inkling 2 Mini `UD-Q4_K_XL` 158.84 and 154.34: the sitting's request
-sets `ignore_eos`, which Inkling 2 Mini's draft does not serve, so that row is the draft-less path with the draft loaded.
+⁵ with the router's resident bonus at its default (`BLOOMERY_ROUTE_RESIDENT_BONUS` unset is 0.1 on this load; the
+server's record reads `route bonus lambda=0.100 why=default`): at a near tie the router picks an expert that is already
+on the card. [`docs/research/route-dials.md`](docs/research/route-dials.md) has its perplexity and task scores; `=0`
+turns it off. 0.3.17's sitting read 30.61 and 30.48 tok/s of decode on this row.
 
-The Hy4-flash and GLM-5.3-Flash cells were re-run in the same sitting (`sitting.sh --resume --only`) after their first rows
-read cold (major faults after another model's load evicted their files from the page cache).
+The DeepSeek-V4.1-Flash, Hy4-flash and ERNIE 5.5 cells were re-run in the same sitting (`sitting.sh --resume --only`,
+Hy4-flash twice) after rows of theirs read cold (major faults after another model's load evicted their files from the
+page cache).
 
 The DGX Spark and RTX 5090 tables were measured by [@juliankang4](https://github.com/juliankang4) at main
 `e7180ea9`, on the same four models with the MTP draft on: NVIDIA's FP4-Local and NVFP4 folders as downloaded (their
@@ -365,13 +373,13 @@ release's check:
 Output is checked layer by layer against ik_llama.cpp (V4.1: PPL 2.2401 against 2.2378, same top token 97.46 %), and
 every gate is shown to fail on its defect before the fix lands ([how](docs/performance.md#how-it-is-verified)).
 
-## Known limits (0.3.17)
+## Known limits (0.3.18)
 
 - Inkling 2 Mini's draft serves greedy requests only (temperature 0, no `logit_bias`, no `ignore_eos`, no
   `logprobs`). A sampled request takes the draft-less path, about 3 % slower than `BLOOMERY_DRAFT=off` on one RTX 5090
   while the draft is loaded. The draft is CUDA only; on a Mac the model serves without one.
-- Hy4-flash's prompt pass computes the host's share of its routed experts on the CPU, so its prompt runs at about its
-  decode rate on a card + CPU plan.
+- Hy4-flash's prompt runs as a pass only where the plan holds the pass's reserve (it does on one RTX 5090 at the unset
+  context); a plan that does not walks the prompt one id a step.
 - Hy4-flash turns thinking off on `reasoning_effort: "none"`; `chat_template_kwargs: {"enable_thinking": false}` is not
   read for it (its template has no such switch).
 - DeepSeek V4.1 on two cards (`--place bp`) is not faster than one card (`--place a`). Unset `--place` picks `a`.

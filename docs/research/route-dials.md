@@ -102,6 +102,11 @@ HumanEval and HumanEval+ (164). `only` counts the items one arm alone got right.
 
 No suite differs at these sample sizes, in either direction.
 
+The 0.3.18 release sitting ran the default on the shipped binary at the serving defaults (context 1,048,576, the
+plan's place `a`, two rounds, a fresh server a row): 71.53 and 50.30 decode tok/s at depths 512 and 4,096, 305.23 and
+496.79 prompt tok/s at 512 and 4,096 tokens. That sitting has no `=0` arm; 0.3.17's sitting, before the default and
+before the placement changes of 0.3.18, read 30.61 and 30.48 decode tok/s.
+
 ERNIE 5.5 Flash Preview F8M4 on the same card took the same levers, and its eval was stopped early: unset KMMLU
 69.0 %, HumanEval 98.8 %, HumanEval+ 93.9 %, 43.4 decode ids/s (look); bonus 0.1 KMMLU 69.3 %, its other suites not
 run. ERNIE has no timed row and no perplexity yet.
