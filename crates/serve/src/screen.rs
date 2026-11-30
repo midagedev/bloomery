@@ -32,7 +32,6 @@
 
 use std::cell::RefCell;
 use std::io::IsTerminal;
-use std::os::fd::AsRawFd;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -166,6 +165,10 @@ pub fn arm(on: bool) -> bool {
     if !on || !std::io::stderr().is_terminal() {
         return false;
     }
+    if let Err(e) = os::take_escape_sequences(&std::io::stderr()) {
+        eprintln!("start screen: the terminal takes no escape sequences: {e}");
+        return false;
+    }
     *tape() = Some((Style::of_terminal(), Vec::new()));
     ACTIVE.store(true, Ordering::Release);
     true
@@ -202,7 +205,7 @@ fn paint(lines: &[String], style: Style, live: bool) -> bool {
     if Start::new(lines).listening().is_none() {
         return false;
     }
-    let (columns, _) = match winsize(std::io::stderr().as_raw_fd()) {
+    let (columns, _) = match os::terminal_size(&std::io::stderr()) {
         Ok(size) => size,
         Err(e) => {
             eprintln!("start screen: terminal width: {e}");
@@ -220,21 +223,6 @@ fn paint(lines: &[String], style: Style, live: bool) -> bool {
         }
         None => false,
     }
-}
-
-/// The terminal's columns and rows; an invalid or non-terminal fd is an error.
-pub(crate) fn winsize(fd: std::os::fd::RawFd) -> std::io::Result<(u16, u16)> {
-    let mut size = libc::winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    // SAFETY: size is a writable winsize for this ioctl, which rejects an invalid fd.
-    if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok((size.ws_col, size.ws_row))
 }
 
 /// Names the live view's key on a row of stderr, for a server that takes
@@ -2375,6 +2363,7 @@ mod tests {
             },
         )
         .unwrap();
+        // Unix only by nature: each command is run through a POSIX shell.
         #[cfg(unix)]
         for addr in [
             "127.0.0.1:8080",
@@ -2443,8 +2432,6 @@ mod tests {
         use std::io::{BufRead, Read, Write};
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::process::{Command, Stdio};
-
-        assert!(super::winsize(-1).is_err());
 
         if let Ok(fixture) = std::env::var("SCREEN_PTY_CHILD") {
             assert!(!super::arm(false));
@@ -2529,7 +2516,7 @@ mod tests {
                     let mut master = unsafe { std::fs::File::from_raw_fd(master) };
                     // SAFETY: openpty succeeded and transferred ownership of this distinct slave fd.
                     let slave = unsafe { std::fs::File::from_raw_fd(slave) };
-                    assert_eq!(super::winsize(slave.as_raw_fd()).unwrap(), (cols, 100));
+                    assert_eq!(os::terminal_size(&slave).unwrap(), (cols, 100));
                     let mut child = command(fixture, term, color)
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())

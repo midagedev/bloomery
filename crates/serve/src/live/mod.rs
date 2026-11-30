@@ -19,7 +19,7 @@
 //! and keeps serving.
 
 mod parts;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "../../tests/common/process.rs"]
 mod process;
 mod ring;
@@ -41,12 +41,12 @@ use term::Capture;
 use view::Fixed;
 
 /// How often the open view draws a frame, in milliseconds.
-const REDRAW_MS: libc::c_int = 500;
+const REDRAW_MS: i32 = 500;
 /// How far back a decoding slot's rate looks: long enough to span several
 /// steps of a draft that adds a few tokens at a time.
 const RATE_WINDOW: Duration = Duration::from_secs(2);
 /// How long an `Esc` waits for the rest of an arrow key's sequence.
-const ESC_MS: libc::c_int = 30;
+const ESC_MS: i32 = 30;
 /// How long the view's thread waits before it looks again while the process
 /// is in the background.
 const BACKGROUND: Duration = Duration::from_millis(300);
@@ -326,7 +326,7 @@ impl Live {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -350,7 +350,7 @@ mod tests {
             }
         })
         .unwrap();
-        let tstp = super::term::only(libc::SIGTSTP);
+        let tstp = super::term::sys::only(libc::SIGTSTP);
         // SAFETY: tstp is read by the call; the old mask is not asked for.
         let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &tstp, std::ptr::null_mut()) };
         assert_eq!(rc, 0);
@@ -546,5 +546,177 @@ mod tests {
             want,
             "the settings at exit, then before the start"
         );
+    }
+}
+
+/// The same view on a Windows console: a pseudoconsole stands for the terminal, the test binary
+/// runs the server on it as a child, and the test types at it and reads what it draws. No job
+/// control exists there, so no `Ctrl+Z` clause.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use os::console::{InputMode, OutputMode};
+    use os::pty::Pty;
+
+    /// The console's settings, one line: what the child prints at its start and at its exit.
+    fn settings() -> String {
+        format!(
+            "{:?} {:?}",
+            InputMode::current().expect("the input mode"),
+            OutputMode::current().expect("the output mode")
+        )
+    }
+
+    extern "C" fn report() {
+        println!("settings at exit: {}", settings());
+    }
+
+    /// The child's server: the mock engine, the live view on, run as a seat runs it.
+    fn child() -> ! {
+        // A console started under a harness may have Ctrl-C ignored; the view's stop is
+        // the one a person gets at a terminal.
+        os::console::take_ctrl_c().expect("Ctrl-C is an event");
+        println!("settings at start: {}", settings());
+        // The exit handler runs on the thread that exits the process: the one that runs the server.
+        os::at_exit(report).expect("the exit report");
+        super::enable(true);
+        let config = crate::ServerConfig {
+            model_alias: "mock".to_owned(),
+            model_path: "mock.gguf".to_owned(),
+            chat_template: "{%- for m in messages %}{{ m.content }}{%- endfor %}".to_owned(),
+            chat_preparation: None,
+            sampler: None,
+            fatal_linger: crate::FATAL_LINGER,
+            slot_save_path: None,
+            api_keys: crate::flag::ApiKeys::default(),
+        };
+        let server =
+            crate::Server::bind("127.0.0.1:0", Box::new(crate::MockEngine::new(64)), config)
+                .expect("bind");
+        let e = server.run();
+        panic!("the server ended: {e}");
+    }
+
+    /// The live view on a console the server controls, as the Unix clause of this name does it:
+    /// the key named once the server listens, `d` opening the alternate screen with the
+    /// Overview, a console too narrow for it said so and drawn again once wide, `q` closing it,
+    /// `d` again and `Ctrl+C` stopping the server the orderly way with the view closed first,
+    /// and the console's input and output settings at the exit as they were at the start.
+    #[test]
+    fn a_console_opens_and_closes_the_view_and_gets_its_settings_back() {
+        if std::env::var_os("LIVE_PTY_CHILD").is_some() {
+            child();
+        }
+        let exe = std::env::current_exe().unwrap();
+        let mut pty = Pty::spawn(
+            &exe,
+            &[
+                "--exact",
+                "live::windows_tests::a_console_opens_and_closes_the_view_and_gets_its_settings_back",
+                "--nocapture",
+            ],
+            &[("LIVE_PTY_CHILD", "1"), ("TERM", "xterm")],
+            100,
+            40,
+        )
+        .expect("a pseudoconsole and its program");
+
+        let (tx, rx) = mpsc::channel();
+        let mut output = pty.take_output();
+        let mut reply = pty.input().try_clone().unwrap();
+        threads::helper::spawn_helper(
+            "live-test-read",
+            threads::helper::Placement::Float,
+            move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = output.read(&mut buf) {
+                    if n == 0 {
+                        return;
+                    }
+                    // The pseudoconsole asks where the cursor is and waits for the answer.
+                    if buf[..n].windows(4).any(|w| w == b"\x1b[6n") {
+                        let _ = reply.write_all(b"\x1b[1;1R");
+                    }
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        return;
+                    }
+                }
+            },
+        )
+        .unwrap();
+        let seen = std::cell::RefCell::new(String::new());
+        // The position after `what`, once it came after `from` and within `within`.
+        let wait_within = |what: &str, from: usize, within: Duration| -> Option<usize> {
+            let until = Instant::now() + within;
+            loop {
+                if let Some(at) = seen.borrow()[from..].find(what) {
+                    return Some(from + at + what.len());
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(left) {
+                    Ok(b) => seen.borrow_mut().push_str(&String::from_utf8_lossy(&b)),
+                    Err(_) => return None,
+                }
+            }
+        };
+        let wait_for = |what: &str, from: usize| -> usize {
+            wait_within(what, from, Duration::from_secs(20))
+                .unwrap_or_else(|| panic!("no {what:?} after {from}:\n{:?}", seen.borrow()))
+        };
+        // A key the view takes or ignores by its state (`d` opens, `q` closes) is typed again
+        // when the pseudoconsole dropped it, as it does for a key typed as it resizes.
+        let press_until = |pty: &mut Pty, key: &[u8], what: &str, from: usize| -> usize {
+            for _ in 0..6 {
+                pty.input().write_all(key).unwrap();
+                if let Some(at) = wait_within(what, from, Duration::from_secs(3)) {
+                    return at;
+                }
+            }
+            panic!(
+                "no {what:?} after {from}, typing {key:?}:\n{:?}",
+                seen.borrow()
+            );
+        };
+        // The text up to the first escape sequence: the pseudoconsole ends a line with one.
+        let plain = |from: usize, to: usize| -> String {
+            let text = &seen.borrow()[from..to];
+            text.split('\x1b')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_owned()
+        };
+        let at = wait_for("settings at start: ", 0);
+        let started = plain(at, wait_for("\n", at));
+        let at = wait_for("opens the live view", at);
+        let at = press_until(&mut pty, b"d", "\x1b[?1049h", at);
+        let at = wait_for("Overview", at);
+        let at = wait_for("Decode", at);
+        pty.resize(3, 40).unwrap();
+        let at = wait_for("terminal too small", at);
+        pty.resize(100, 40).unwrap();
+        let at = wait_for("Overview", at);
+        let at = press_until(&mut pty, b"q", "\x1b[?1049l", at);
+        let at = press_until(&mut pty, b"d", "\x1b[?1049h", at);
+        let at = wait_for("Overview", at);
+        pty.input().write_all(b"\x03").unwrap();
+        let at = wait_for("\x1b[?1049l", at);
+        let at = wait_for("shutdown (SIGINT)", at);
+        let at = wait_for("settings at exit: ", at);
+        let exited = plain(at, wait_for("\n", at));
+        let until = Instant::now() + Duration::from_secs(20);
+        let code = loop {
+            if let Some(code) = pty.try_wait().unwrap() {
+                break code;
+            }
+            assert!(Instant::now() < until, "the child did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let seen = seen.into_inner();
+        assert_eq!(code, 0, "{seen:?}");
+        assert_eq!(exited, started, "the settings at exit, then at the start");
     }
 }

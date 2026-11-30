@@ -714,7 +714,7 @@ mod tests {
                     .as_bytes(),
             )
             .expect("the head is sent");
-        let mut w = server.try_clone().expect("a writer half");
+        let mut w = os::try_clone(&server).expect("a writer half");
         let mut r = BufReader::new(server);
         let mut req = read_head(&mut r).expect("a valid head").expect("a request");
         let err = read_body(&mut r, &mut w, &mut req).expect_err("a body past the limit");

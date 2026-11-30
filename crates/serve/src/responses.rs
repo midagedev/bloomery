@@ -1559,7 +1559,7 @@ fn stream(
         prompt,
         mut parser,
     } = plan;
-    let peer = w.try_clone()?;
+    let peer = os::try_clone(w)?;
     let mut stream: Option<EventStream<'_>> = None;
     let mut w_opt = Some(w);
     let mut frames = Frames::default();

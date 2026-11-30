@@ -8,9 +8,9 @@ mod common;
 use common::{get, post, start};
 use serde_json::json;
 
-/// The connection clauses count the server's threads through `/proc`, so they
-/// run on Linux only (the box); the context clause runs everywhere.
-#[cfg(target_os = "linux")]
+/// The connection clauses count the server's threads by name ([`os::thread_names`]), so they
+/// run where the platform lists them (Linux and Windows); the context clause runs everywhere.
+#[cfg(any(target_os = "linux", windows))]
 mod connections {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
@@ -23,10 +23,10 @@ mod connections {
     /// The server's connection threads (named `serve:<port>`) alive in this process.
     fn connection_threads(port: u16) -> usize {
         let name = format!("serve:{port}");
-        std::fs::read_dir("/proc/self/task")
-            .unwrap_or_else(|e| panic!("/proc/self/task: {e}"))
-            .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
-            .filter(|comm| comm.trim_end() == name)
+        os::thread_names()
+            .unwrap_or_else(|e| panic!("thread names: {e}"))
+            .iter()
+            .filter(|n| **n == name)
             .count()
     }
 

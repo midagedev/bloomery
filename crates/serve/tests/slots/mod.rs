@@ -507,11 +507,13 @@ fn hw_slots_an_engine_does_not_declare_are_refused() {
     );
     assert!(m.contains(&format!("--queue-depth {}", most + 1)), "{m}");
     for args in [["--parallel", "0"], ["-np", "65"]] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_bloomery-serve"))
-            .args(["--port", "0"])
-            .args(args)
-            .output()
-            .expect("run bloomery-serve");
+        // `os::output`: a server of this process may be duplicating a socket as the child starts.
+        let out = os::output(
+            std::process::Command::new(env!("CARGO_BIN_EXE_bloomery-serve"))
+                .args(["--port", "0"])
+                .args(args),
+        )
+        .expect("run bloomery-serve");
         assert_eq!(out.status.code(), Some(64), "{args:?}: {out:?}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("--parallel"), "{args:?}: {err}");

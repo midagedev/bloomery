@@ -887,7 +887,7 @@ fn stream(
         prompt,
         mut parser,
     } = plan;
-    let peer = w.try_clone()?;
+    let peer = os::try_clone(w)?;
     let mut out = Out {
         req,
         w: Some(w),

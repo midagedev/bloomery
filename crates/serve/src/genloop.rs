@@ -2032,13 +2032,17 @@ fn message_starts(ids: &[u32], marker: &[u32], from: usize) -> Vec<usize> {
 }
 
 /// Where a save to `path` is written before it is renamed there: a name no
-/// slot file can take (a slot file name has no `:`), and no other save's —
+/// slot file can take (a slot file name has no `..`; a `:` would be a stream
+/// name on NTFS), and no other save's —
 /// the process id and a count of the process's saves, so two servers of one
 /// process saving into one directory never write one file.
 fn partial_path(path: &Path) -> PathBuf {
     static SAVES: AtomicU64 = AtomicU64::new(0);
     let n = SAVES.fetch_add(1, Ordering::Relaxed);
-    path.with_file_name(format!(".bloomery-slot-{}-{n}:partial", std::process::id()))
+    path.with_file_name(format!(
+        ".bloomery-slot-{}-{n}..partial",
+        std::process::id()
+    ))
 }
 
 /// What a prompt's opening kept ([`Gen::open`]): the positions the cache
