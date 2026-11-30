@@ -24,6 +24,17 @@ pub use crate::plan::*;
 /// ([`super::check::unasked_ctx`]). A file with no `context_length` count is
 /// refused by name.
 pub fn unasked_ctx(split: &Split, cap: usize, model: &Path) -> Result<Unasked, String> {
+    unasked_ctx_at(split, cap, model, device_room().ok().map(|d| d.free))
+}
+
+/// [`unasked_ctx`] at `free` bytes of the device's room, the figure the caller already read (`None`
+/// when the census could not be read: the default stands and the open reads it again).
+pub fn unasked_ctx_at(
+    split: &Split,
+    cap: usize,
+    model: &Path,
+    free: Option<u64>,
+) -> Result<Unasked, String> {
     let train = split
         .arch_get_u64("context_length")
         .and_then(|v| usize::try_from(v).ok())
@@ -35,7 +46,6 @@ pub fn unasked_ctx(split: &Split, cap: usize, model: &Path) -> Result<Unasked, S
             )
         })?;
     let default = cap.min(train);
-    let free = device_room().ok().map(|d| d.free);
     let ctx = free.map_or(default, |free| {
         super::check::unasked_ctx(split, default, free)
     });

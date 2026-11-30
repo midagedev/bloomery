@@ -65,6 +65,8 @@ pub mod router_geom;
 pub mod session;
 
 #[cfg(target_os = "macos")]
+pub mod agent;
+#[cfg(target_os = "macos")]
 pub mod buffer;
 #[cfg(target_os = "macos")]
 pub mod census;

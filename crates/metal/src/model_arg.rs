@@ -8,9 +8,9 @@
 
 use std::path::PathBuf;
 
-use hf::RepoRef;
 use hf::fetch::{Client, Event, Sources};
 use hf::source::{self, Source};
+use hf::{HfError, RepoRef};
 
 /// The model a binary opens: its path, and the repo it was fetched from.
 #[derive(Debug, PartialEq, Eq)]
@@ -42,40 +42,85 @@ pub fn named(
         .ok_or_else(|| format!("no model named: give {how}"))
 }
 
+/// Why a source did not become a model.
+#[derive(Debug)]
+pub enum ResolveError {
+    /// A `--hf` repo the hub or the cache refused, with the hub's own error.
+    Hf { repo: String, error: HfError },
+    /// Any other refusal, with its words.
+    Other(String),
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResolveError::Hf { repo, error } => write!(f, "--hf {repo}: {error}"),
+            ResolveError::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
 /// The model `source` names: a path as given, a repo fetched into the cache (`$BLOOMERY_CACHE`,
 /// else `~/.cache/bloomery/hf`; offline under `$HF_HUB_OFFLINE`), what the fetch does printed on
 /// stderr a line an event ([`event_line`]).
 pub fn resolve(source: &Source) -> Result<Model, String> {
+    resolve_with(source, &mut |e| eprintln!("{}", event_line(e))).map_err(|e| e.to_string())
+}
+
+/// [`resolve`] with the fetch's events handed to `events` and a refusal that keeps the hub's own
+/// error, for the caller that tells one class of refusal from another.
+pub fn resolve_with(
+    source: &Source,
+    events: &mut dyn FnMut(&Event<'_>),
+) -> Result<Model, ResolveError> {
     match source {
         Source::File(path) => Ok(Model {
             path: PathBuf::from(path),
             repo: None,
         }),
         Source::Hf(repo) => {
+            let hub = |error: HfError| ResolveError::Hf {
+                repo: repo.to_string(),
+                error,
+            };
             let root = hf::cache_root(std::env::var_os("BLOOMERY_CACHE"), std::env::var_os("HOME"))
-                .map_err(|e| format!("--hf {repo}: {e}"))?;
-            let client = Client::new(root).map_err(|e| format!("--hf {repo}: {e}"))?;
-            fetch(&client, repo, &mut |line| eprintln!("{line}"))
+                .map_err(hub)?;
+            let client = Client::new(root).map_err(hub)?;
+            fetch_typed(&client, repo, events)
         }
-        Source::Named(name) => Err(format!(
+        Source::Named(name) => Err(ResolveError::Other(format!(
             "{name} names a catalog model, which this binary does not pick: name the model with \
              -m PATH or --hf REPO"
-        )),
+        ))),
     }
 }
 
-/// `repo` through `client`: the GGUF set's first shard, or the checkpoint's folder. The draft
-/// handling of the CUDA seats has no Metal reader, so none is fetched.
+/// [`fetch_typed`] with the events as stderr lines and the refusal as its words.
+#[cfg(test)]
 fn fetch(client: &Client, repo: &RepoRef, out: &mut dyn FnMut(&str)) -> Result<Model, String> {
+    fetch_typed(client, repo, &mut |e| out(&event_line(e))).map_err(|e| e.to_string())
+}
+
+/// `repo` through `client`: the GGUF set's first shard, or the checkpoint's folder. The draft
+/// handling of the CUDA seats has no Metal reader, so none is fetched. The events are the fetch's
+/// own, and a refusal keeps its type.
+fn fetch_typed(
+    client: &Client,
+    repo: &RepoRef,
+    events: &mut dyn FnMut(&Event<'_>),
+) -> Result<Model, ResolveError> {
     let files = client
-        .resolve(repo, Sources::GgufOrCheckpoint, None, &mut |e| {
-            out(&event_line(e));
-        })
-        .map_err(|e| format!("--hf {repo}: {e}"))?;
+        .resolve(repo, Sources::GgufOrCheckpoint, None, &mut |e| events(e))
+        .map_err(|error| ResolveError::Hf {
+            repo: repo.to_string(),
+            error,
+        })?;
     let path = files
         .into_iter()
         .next()
-        .ok_or_else(|| format!("--hf {repo}: the picked set has no file"))?;
+        .ok_or_else(|| ResolveError::Other(format!("--hf {repo}: the picked set has no file")))?;
     Ok(Model {
         path,
         repo: Some(repo.repo.clone()),
@@ -83,7 +128,7 @@ fn fetch(client: &Client, repo: &RepoRef, out: &mut dyn FnMut(&str)) -> Result<M
 }
 
 /// A fetch's event as one stderr line, `hf <what> key=value …`.
-fn event_line(e: &Event<'_>) -> String {
+pub fn event_line(e: &Event<'_>) -> String {
     match e {
         Event::Set { repo, set } => format!(
             "hf set repo={repo} set={} tag={} files={} bytes={}",
@@ -364,6 +409,24 @@ mod tests {
         let absent = RepoRef::parse("mlx-community/Absent").unwrap();
         let e = fetch(&offline(root), &absent, &mut |_| {}).unwrap_err();
         assert!(e.starts_with("--hf mlx-community/Absent: "), "{e}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A refusal of the hub keeps its type through the typed fetch, and prints as the string
+    /// refusal does. Mutant: a typed fetch that words its refusal another way.
+    #[test]
+    fn a_fetch_refusal_keeps_the_hubs_error_and_its_words() {
+        let dir = scratch("typed");
+        let root = dir.join("cache");
+        let absent = RepoRef::parse("mlx-community/Absent-4bit").unwrap();
+        let typed = fetch_typed(&offline(root.clone()), &absent, &mut |_| {}).unwrap_err();
+        assert!(matches!(typed, ResolveError::Hf { .. }), "{typed:?}");
+        let text = fetch(&offline(root), &absent, &mut |_| {}).unwrap_err();
+        assert_eq!(typed.to_string(), text);
+        assert!(
+            text.starts_with("--hf mlx-community/Absent-4bit: "),
+            "{text}"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

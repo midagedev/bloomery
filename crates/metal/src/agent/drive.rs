@@ -1,0 +1,1224 @@
+//! The start of `bloomery-serve-metal`, in the order the agent contract gives: the command line
+//! read, `--recommend` and `--dry-run` answered with a document on stdout, and a start that
+//! serves binding its listener first (the `bound` event, `/health` answering `loading` with its
+//! phase), then picking, fetching, planning and loading, then handing the listener to the server,
+//! which prints `ready` itself. Every refusal on the way ends as its class with one `error`
+//! event ([`super::refuse`]).
+//!
+//! What touches this Mac (the census, the hub and the cache, the session) is behind [`World`], so
+//! the whole order is run by a host test with a scripted machine and no card.
+
+use std::cell::RefCell;
+use std::path::Path;
+
+use hf::RepoRef;
+use hf::fetch::Event as FetchEvent;
+use hf::source::Source;
+use serde_json::{Map, Value, json};
+use serve::event::{self, Event};
+use serve::exit::Code;
+use serve::listener::{Listener, Phase};
+use serve::{COMMIT, ServeError, Server};
+
+use super::NAME;
+use super::fit::{Fits, Unfit};
+use super::flags::{self, Agent, Args, USAGE};
+use super::pick::{
+    self, Asked, Listed, Machine, Outcome, PLACE, Plan, PlanRefusal, Row, Target, Why,
+};
+use super::progress::Tally;
+use super::refuse::{self, Out, Refusal};
+use crate::model_arg::{self, Model as Resolved};
+
+/// What a start reads of the process's levers, taken in `main` before the start.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Env<'a> {
+    /// `BLOOMERY_MTP_WIDTH`.
+    pub width: Option<&'a str>,
+    /// `BLOOMERY_METAL_MX8`.
+    pub mx8: Option<&'static str>,
+}
+
+/// What a start asks of the machine it runs on.
+pub trait World {
+    /// This Mac: its devices, the host's room and the cache's.
+    fn machine(&mut self) -> Result<Machine, Refusal>;
+
+    /// What the hub's listing and the cache hold of `row`'s files. A refusal that is not the
+    /// network's ends the pick by name.
+    fn listed(&mut self, row: &'static Row) -> Result<Listed, Refusal>;
+
+    /// The plan of `row`, whose files are `set_bytes`, at `free` bytes of the device's room: read
+    /// from the header when the cache holds the set, else the estimate.
+    fn plan(&mut self, row: &'static Row, set_bytes: u64, free: u64) -> Result<Plan, PlanRefusal>;
+
+    /// The model `source` names, fetched into the cache as `events` say.
+    fn resolve(
+        &mut self,
+        source: &Source,
+        events: &mut dyn FnMut(&FetchEvent<'_>),
+    ) -> Result<Resolved, Refusal>;
+
+    /// What the file at `path` asks of the device at `ctx` cache rows (or the open's default),
+    /// against `free` bytes of its room; `None` for a family that plans in its own open.
+    fn fits(&mut self, path: &Path, ctx: Option<usize>, free: u64) -> Result<Option<Fits>, Unfit>;
+
+    /// Opens the session of `model` and makes the server over `listener`.
+    fn open(&mut self, args: Args, model: &Resolved, listener: Listener)
+    -> Result<Server, Refusal>;
+}
+
+/// How a start ended before it served, or the server it ends in.
+pub enum Prepared {
+    /// The start answered or refused: the process exits with this status.
+    Done(u8),
+    /// The server to run.
+    Serve(Box<Server>),
+}
+
+/// The start of a process: everything up to the server, then the server. The status the process
+/// exits with.
+pub fn run(world: &mut dyn World, out: &mut dyn Out, argv: &[String], env: &Env<'_>) -> u8 {
+    match prepare(world, out, argv, env) {
+        Prepared::Done(status) => status,
+        Prepared::Serve(server) => {
+            let ended = server.run();
+            refuse::ended(out, &ended)
+        }
+    }
+}
+
+/// Everything a start does before the server runs.
+pub fn prepare(
+    world: &mut dyn World,
+    out: &mut dyn Out,
+    argv: &[String],
+    env: &Env<'_>,
+) -> Prepared {
+    match begin(world, out, argv, env) {
+        Ok(prepared) => prepared,
+        Err(refusal) => Prepared::Done(refuse::refuse(out, &refusal)),
+    }
+}
+
+fn begin(
+    world: &mut dyn World,
+    out: &mut dyn Out,
+    argv: &[String],
+    env: &Env<'_>,
+) -> Result<Prepared, Refusal> {
+    let (agent, rest) = flags::take_agent(argv)?;
+    if agent.version {
+        out.stdout(&format!(
+            "{NAME} {} (commit {COMMIT})",
+            env!("CARGO_PKG_VERSION")
+        ));
+        return Ok(Prepared::Done(0));
+    }
+    if agent.help || argv.is_empty() {
+        out.stdout(flags::LEAD);
+        out.stdout(USAGE);
+        out.stdout(&flags::models_text());
+        return Ok(Prepared::Done(0));
+    }
+    let mut args = flags::parse(env.width, &rest)?;
+    args.mx8 = env.mx8;
+    let target = agent.model.as_deref().map(target_of).transpose()?;
+    if let (Some(target), Some(_)) = (&target, &args.model) {
+        return Err(Refusal::new(
+            Code::Usage,
+            format!("the model is named twice: --model {target} and the model flag beside it"),
+        ));
+    }
+    if agent.recommend {
+        return recommend(world, out, &agent, target.as_ref()).map(Prepared::Done);
+    }
+    if agent.dry_run {
+        let Some(target) = &target else {
+            return Err(Refusal::new(
+                Code::Usage,
+                "--dry-run picks a catalog model: name one with --model NAME",
+            )
+            .offering(&["--recommend", "--json"]));
+        };
+        return dry_run(world, out, &agent, target, &rest).map(Prepared::Done);
+    }
+    if target.is_none() && args.model.is_none() {
+        return Err(flags::no_model());
+    }
+    serve(world, out, args, target.as_ref())
+}
+
+/// The target `--model` names: a catalog model, never a path.
+fn target_of(value: &str) -> Result<Target, Refusal> {
+    if Path::new(value).exists() {
+        return Err(Refusal::new(
+            Code::Usage,
+            format!(
+                "--model {value} is an existing path: --model takes a catalog model's name, and a \
+                 model file is -m {value}"
+            ),
+        )
+        .offering(&["-m", value]));
+    }
+    Target::parse(value)
+        .map_err(|e| Refusal::new(Code::Usage, e.to_string()).offering(&["--recommend", "--json"]))
+}
+
+/// The pick of `target` on `machine`, asked of `world` row by row.
+fn choose(world: &mut dyn World, target: &Target, machine: &Machine) -> Result<Outcome, Refusal> {
+    struct Ask<'w> {
+        world: &'w mut dyn World,
+        free: u64,
+        failure: Option<Refusal>,
+    }
+    impl Asked for Ask<'_> {
+        fn listed(&mut self, row: &'static Row) -> Listed {
+            match self.world.listed(row) {
+                Ok(listed) => listed,
+                Err(refusal) => {
+                    self.failure.get_or_insert(refusal);
+                    Listed::NotInRepo
+                }
+            }
+        }
+
+        fn probe(&mut self, row: &'static Row, set_bytes: u64) -> Result<Plan, PlanRefusal> {
+            self.world.plan(row, set_bytes, self.free)
+        }
+    }
+    let mut ask = Ask {
+        world,
+        free: machine.free_bytes(),
+        failure: None,
+    };
+    let outcome = pick::pick(target, machine.cache_free, &mut ask);
+    match ask.failure {
+        Some(refusal) => Err(refusal),
+        None => Ok(outcome),
+    }
+}
+
+/// One model's pick as the lines a person reads: the picked variant, or that nothing fits, then
+/// each rejected variant with its reason.
+fn model_text(entry: &Value) -> String {
+    let name = entry["name"].as_str().unwrap_or_default();
+    let pick = &entry["pick"];
+    let mut text = if pick.is_null() {
+        format!("{name}: nothing fits")
+    } else {
+        format!(
+            "{name}: {} ({}), place {}, ctx {}, {} bytes to download",
+            pick["variant"].as_str().unwrap_or_default(),
+            pick["source"].as_str().unwrap_or_default(),
+            pick["place"].as_str().unwrap_or_default(),
+            pick["ctx"],
+            pick["download"],
+        )
+    };
+    for rejected in entry["rejected"].as_array().into_iter().flatten() {
+        text.push_str(&format!(
+            "\n  {}: {}",
+            rejected["variant"].as_str().unwrap_or_default(),
+            rejected["why"].as_str().unwrap_or_default()
+        ));
+    }
+    text
+}
+
+/// The models of `entries` on stdout: the JSON contract's one document (`start` the argument list
+/// a dry run's start would run), or lines for a person.
+fn print_models(
+    out: &mut dyn Out,
+    json: bool,
+    machine: &Machine,
+    entries: &[Value],
+    start: Option<Vec<String>>,
+) {
+    if !json {
+        for entry in entries {
+            out.stdout(&model_text(entry));
+        }
+        return;
+    }
+    let mut doc = json!({
+        "schema": RECOMMEND_SCHEMA,
+        "machine": machine.json(),
+        "models": entries,
+    });
+    if let Some(argv) = start {
+        doc["start"] = json!(argv);
+    }
+    out.stdout(&doc.to_string());
+}
+
+/// The schema `--recommend --json` names.
+pub const RECOMMEND_SCHEMA: &str = "bloomery.recommend/1";
+
+/// `--recommend`: the pick of every model (or of the one `--model` names), printed; the exit is 0
+/// whether or not a model fits (each entry says).
+fn recommend(
+    world: &mut dyn World,
+    out: &mut dyn Out,
+    agent: &Agent,
+    named: Option<&Target>,
+) -> Result<u8, Refusal> {
+    let machine = world.machine()?;
+    let targets: Vec<Target> = match named {
+        Some(target) => vec![*target],
+        None => pick::models()
+            .iter()
+            .map(|model| Target {
+                model,
+                variant: None,
+            })
+            .collect(),
+    };
+    let mut entries = Vec::new();
+    for target in &targets {
+        let outcome = choose(world, target, &machine)?;
+        entries.push(pick::model_json(target.model, &outcome));
+    }
+    print_models(out, agent.json, &machine, &entries, None);
+    Ok(0)
+}
+
+/// `--dry-run`: the pick of `target` and what the start would run, then stop with nothing
+/// fetched, no listener bound and no card opened. A model with no row that holds is its class's
+/// refusal after the document is printed.
+fn dry_run(
+    world: &mut dyn World,
+    out: &mut dyn Out,
+    agent: &Agent,
+    target: &Target,
+    flags: &[String],
+) -> Result<u8, Refusal> {
+    let machine = world.machine()?;
+    let outcome = choose(world, target, &machine)?;
+    let entry = pick::model_json(target.model, &outcome);
+    let start = outcome.picked.as_ref().map(|picked| {
+        let mut argv = vec![
+            "--model".to_owned(),
+            format!("{}:{}", target.model.name, picked.row.variant),
+        ];
+        argv.extend(flags.iter().cloned());
+        argv
+    });
+    print_models(
+        out,
+        agent.json,
+        &machine,
+        std::slice::from_ref(&entry),
+        start,
+    );
+    match outcome.picked {
+        Some(_) => Ok(0),
+        None => Err(no_pick(target, &outcome)),
+    }
+}
+
+/// The refusal of a start whose pick found no row: the class its rejections share, every
+/// rejection with its reason, and, for a variant the start named that does not fit, the next
+/// smaller one.
+fn no_pick(target: &Target, outcome: &Outcome) -> Refusal {
+    let why = pick::why_none(outcome);
+    let (code, what) = match &why {
+        Why::NotInRepo => (Code::NoModel, "no row of the model is in its repo"),
+        Why::Offline => (
+            Code::Network,
+            "no listing could be read and no row of the model is cached",
+        ),
+        Why::DiskShort => (
+            Code::DiskShort,
+            "the cache's drive cannot take the least row of the model",
+        ),
+        Why::NoFit => (
+            Code::NoFit,
+            "no row of the model fits this Mac's memory as asked",
+        ),
+        Why::PlanRefused(word) => (
+            Code::from_name(word).unwrap_or(Code::NoFit),
+            "the plan refuses every row of the model, and the refusal is not a lack of room",
+        ),
+        Why::NamedOnly => (
+            Code::Usage,
+            "no row of the model starts on its name alone: each is unverified, so none was planned \
+             on this Mac; start one by naming its variant (--model NAME:VARIANT)",
+        ),
+    };
+    let reasons: Vec<String> = outcome
+        .rejected
+        .iter()
+        .map(|r| format!("{}: {}", r.row.variant, r.why))
+        .collect();
+    let need = outcome
+        .least_need_bytes()
+        .map_or_else(String::new, |bytes| {
+            format!(" (the least plan needs {bytes} bytes)")
+        });
+    let mut refusal = Refusal::new(
+        code,
+        format!("{target}: {what}{need}; {}", reasons.join("; ")),
+    );
+    if why == Why::NamedOnly {
+        for rejected in &outcome.rejected {
+            let named = format!("{}:{}", target.model.name, rejected.row.variant);
+            refusal = refusal.offering(&["--model", &named]);
+        }
+    }
+    if code == Code::NoFit
+        && let Some(variant) = target.variant
+        && let Some(row) = target.model.row(variant)
+        && let Some(smaller) = pick::next_smaller(target.model, row)
+    {
+        let smaller = format!("{}:{}", target.model.name, smaller.variant);
+        refusal = refusal.offering(&["--model", &smaller]);
+    }
+    refusal
+}
+
+/// A start that serves: the listener bound before anything is read or fetched, the pick (by
+/// name), the fetch, the plan and the load, each with its phase on `/health`.
+fn serve(
+    world: &mut dyn World,
+    out: &mut dyn Out,
+    mut args: Args,
+    target: Option<&Target>,
+) -> Result<Prepared, Refusal> {
+    let listener = match Listener::early((args.host.as_str(), args.port)) {
+        Ok(listener) => listener,
+        Err(e) => return Err(refuse::of_serve(&ServeError::Io(e))),
+    };
+    let progress = listener.progress();
+    let url = event::url(listener.local_addr());
+    out.event(&Event::Bound { url: &url });
+    progress.phase(Phase::Plan);
+
+    let mut machine: Option<Machine> = None;
+    let mut next_smaller: Option<String> = None;
+    if let Some(target) = target {
+        let read = world.machine()?;
+        let outcome = choose(world, target, &read)?;
+        let Some(picked) = &outcome.picked else {
+            return Err(no_pick(target, &outcome));
+        };
+        let entry = pick::model_json(target.model, &outcome);
+        let mut fields: Map<String, Value> = pick::pick_fields(picked);
+        fields.insert("model".to_owned(), json!(target.model.name));
+        fields.insert("rejected".to_owned(), entry["rejected"].clone());
+        out.event(&Event::Pick(&fields));
+        out.stderr(&format!(
+            "{NAME}: pick: {} is --hf {} ({} bytes to download)",
+            target.model.name,
+            picked.row.hf(),
+            picked.download_bytes
+        ));
+        let repo = RepoRef::parse(&picked.row.hf())
+            .map_err(|e| Refusal::new(refuse::hf_code(&e), e.to_string()))?;
+        args.model = Some(Source::Hf(repo));
+        if args.alias.is_none() {
+            args.alias = Some(target.model.name.to_owned());
+        }
+        next_smaller = pick::next_smaller(target.model, picked.row)
+            .map(|row| format!("{}:{}", target.model.name, row.variant));
+        machine = Some(read);
+    }
+    let source = args.model.clone().ok_or_else(flags::no_model)?;
+
+    progress.phase(Phase::Fetch);
+    let tally = RefCell::new(Tally::default());
+    let model = {
+        let mut events = |e: &FetchEvent<'_>| {
+            out.stderr(&model_arg::event_line(e));
+            if let Some((done, total)) = tally.borrow_mut().on(e) {
+                progress.bytes(done, total);
+            }
+        };
+        world.resolve(&source, &mut events)?
+    };
+    if !model.path.exists() {
+        return Err(Refusal::new(
+            Code::NoModel,
+            format!("{}: no such file or folder", model.path.display()),
+        ));
+    }
+
+    progress.phase(Phase::Plan);
+    let machine = match machine {
+        Some(machine) => machine,
+        None => world.machine()?,
+    };
+    if let Err(unfit) = world.fits(&model.path, args.ctx, machine.free_bytes()) {
+        let mut refusal = unfit.refusal();
+        if let (Code::NoFit, Some(smaller)) = (refusal.code, &next_smaller) {
+            refusal = refusal.offering(&["--model", smaller]);
+        }
+        return Err(refusal);
+    }
+
+    progress.phase(Phase::Load);
+    let server = world.open(args, &model, listener)?;
+    Ok(Prepared::Serve(Box::new(server.with_place(PLACE))))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    use bloomery_placement::placement::devices::DeviceInfo;
+    use hf::catalog::{Fit, Reason};
+    use serve::flag::ApiKeys;
+    use serve::{FATAL_LINGER, MockEngine, ServerConfig, SlotConfig};
+
+    use super::*;
+    use crate::agent::pick::Row;
+    use crate::agent::refuse::tests::{Collected, parsed};
+
+    const GB: u64 = 1_000_000_000;
+
+    /// A path that exists on every host the tests run on: the crate's own directory.
+    fn here() -> String {
+        env!("CARGO_MANIFEST_DIR").to_owned()
+    }
+
+    fn card(free: u64) -> DeviceInfo {
+        DeviceInfo {
+            ordinal: 0,
+            name: "Apple M-test".to_owned(),
+            total_bytes: free,
+            free_bytes: free,
+            integrated: true,
+            granule_bytes: None,
+            compute_capability: None,
+            uuid: [0; 16],
+            pci_bus: String::new(),
+            held_by: None,
+        }
+    }
+
+    fn machine(free: u64, cache_free: u64) -> Machine {
+        Machine {
+            cards: vec![card(free)],
+            host_room: free,
+            cache_root: PathBuf::from("/cache"),
+            cache_free,
+        }
+    }
+
+    /// `GET /health` on `port`: its status and JSON body.
+    fn health(port: u16) -> (u16, Value) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        s.write_all(b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            .expect("write");
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).expect("read");
+        let (head, body) = raw.split_once("\r\n\r\n").expect("a head");
+        let status = head.split_whitespace().nth(1).and_then(|c| c.parse().ok());
+        (
+            status.expect("a status line"),
+            serde_json::from_str(body).expect("a JSON body"),
+        )
+    }
+
+    /// A scripted Mac: what the census, the hub and the cache answer, and a record of what the
+    /// start asked of it and what `/health` said while it did.
+    struct Fake {
+        machine: Machine,
+        /// What the listing says of a repo; a repo not named is listed at the row's table bytes,
+        /// none cached.
+        listing: Vec<(&'static str, Listed)>,
+        resolve: Result<PathBuf, Refusal>,
+        fits: Result<Option<Fits>, Unfit>,
+        open: Result<(), Refusal>,
+        /// Read `/health` at each stage, on the port the start bound.
+        probe: bool,
+        /// The port of the start's `bound` event, shared with the sink that hears it.
+        bound: Arc<AtomicU16>,
+        /// Each call the start made, in order.
+        calls: Vec<&'static str>,
+        /// `/health`'s body at the calls that ran with the listener up.
+        health: Vec<(&'static str, Value)>,
+        /// What `open` was handed.
+        opened: Option<(Option<String>, Option<Source>)>,
+        /// What `fits` was asked: the context and the free bytes.
+        fitted: Option<(Option<usize>, u64)>,
+    }
+
+    impl Fake {
+        fn new(free: u64) -> Fake {
+            Fake {
+                machine: machine(free, 1_000 * GB),
+                listing: Vec::new(),
+                resolve: Ok(PathBuf::from(here())),
+                fits: Ok(None),
+                open: Ok(()),
+                probe: false,
+                bound: Arc::default(),
+                calls: Vec::new(),
+                health: Vec::new(),
+                opened: None,
+                fitted: None,
+            }
+        }
+
+        fn at(&mut self, stage: &'static str) {
+            self.calls.push(stage);
+            if self.probe {
+                let (_, body) = health(self.bound.load(Ordering::SeqCst));
+                self.health.push((stage, body));
+            }
+        }
+
+        fn phases(&self) -> Vec<(&'static str, String)> {
+            self.health
+                .iter()
+                .map(|(stage, body)| (*stage, body["phase"].as_str().unwrap_or("-").to_owned()))
+                .collect()
+        }
+    }
+
+    impl World for Fake {
+        fn machine(&mut self) -> Result<Machine, Refusal> {
+            self.calls.push("machine");
+            Ok(self.machine.clone())
+        }
+
+        fn listed(&mut self, row: &'static Row) -> Result<Listed, Refusal> {
+            self.at("listed");
+            Ok(self
+                .listing
+                .iter()
+                .find(|(repo, _)| *repo == row.repo)
+                .map_or(
+                    Listed::Present {
+                        set_bytes: row.bytes,
+                        download_bytes: row.bytes,
+                    },
+                    |(_, listed)| *listed,
+                ))
+        }
+
+        fn plan(
+            &mut self,
+            _row: &'static Row,
+            set_bytes: u64,
+            free: u64,
+        ) -> Result<Plan, PlanRefusal> {
+            self.at("plan");
+            pick::estimate(set_bytes, free)
+        }
+
+        fn resolve(
+            &mut self,
+            source: &Source,
+            events: &mut dyn FnMut(&FetchEvent<'_>),
+        ) -> Result<Resolved, Refusal> {
+            self.calls.push("resolve");
+            events(&FetchEvent::Checkpoint {
+                repo: "o/n",
+                files: 1,
+                bytes: 1000,
+            });
+            events(&FetchEvent::File {
+                file: "m.safetensors",
+                bytes: 1000,
+                state: hf::fetch::State::Fetch,
+                from: 0,
+            });
+            events(&FetchEvent::Progress {
+                file: "m.safetensors",
+                have: 400,
+                of: 1000,
+            });
+            if self.probe {
+                let (_, body) = health(self.bound.load(Ordering::SeqCst));
+                self.health.push(("resolve", body));
+            }
+            let path = match (&self.resolve, source) {
+                (Ok(path), _) => path.clone(),
+                (Err(refusal), _) => {
+                    return Err(Refusal {
+                        code: refusal.code,
+                        message: refusal.message.clone(),
+                        next: refusal.next.clone(),
+                    });
+                }
+            };
+            Ok(Resolved { path, repo: None })
+        }
+
+        fn fits(
+            &mut self,
+            _path: &Path,
+            ctx: Option<usize>,
+            free: u64,
+        ) -> Result<Option<Fits>, Unfit> {
+            self.fitted = Some((ctx, free));
+            self.at("fits");
+            self.fits.clone()
+        }
+
+        fn open(
+            &mut self,
+            args: Args,
+            _model: &Resolved,
+            listener: Listener,
+        ) -> Result<Server, Refusal> {
+            self.at("open");
+            self.opened = Some((args.alias.clone(), args.model.clone()));
+            if let Err(refusal) = &self.open {
+                return Err(Refusal {
+                    code: refusal.code,
+                    message: refusal.message.clone(),
+                    next: Vec::new(),
+                });
+            }
+            let config = ServerConfig {
+                model_alias: args.alias.unwrap_or_default(),
+                model_path: "mock".to_owned(),
+                chat_template: "{%- for m in messages %}{{- m.content }}{%- endfor %}".to_owned(),
+                chat_preparation: None,
+                sampler: None,
+                fatal_linger: FATAL_LINGER,
+                slot_save_path: None,
+                api_keys: ApiKeys::default(),
+            };
+            Server::bind_listener(
+                listener,
+                Box::new(MockEngine::new(64)),
+                config,
+                SlotConfig::default(),
+            )
+            .map_err(|e| Refusal::new(Code::Refused, e.to_string()))
+        }
+    }
+
+    fn line(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// Runs a start of `argv` on `fake`; the status when it ended before a server, and what it
+    /// printed.
+    fn start(fake: &mut Fake, argv: &str) -> (Option<u8>, Collected) {
+        let mut out = Collected::default();
+        fake.bound = Arc::clone(&out.port);
+        let prepared = prepare(fake, &mut out, &line(argv), &Env::default());
+        match prepared {
+            Prepared::Done(status) => (Some(status), out),
+            Prepared::Serve(_) => (None, out),
+        }
+    }
+
+    /// The `event` names of a start's lines, in order.
+    fn kinds(out: &Collected) -> Vec<String> {
+        parsed(out)
+            .iter()
+            .map(|e| e["event"].as_str().unwrap_or("-").to_owned())
+            .collect()
+    }
+
+    /// The JSON document a `--json` run printed on stdout.
+    fn document(out: &Collected) -> Value {
+        assert_eq!(out.stdout.len(), 1, "{:?}", out.stdout);
+        serde_json::from_str(&out.stdout[0]).expect("a JSON document")
+    }
+
+    /// A start by name runs in the contract's order, with `/health` telling each phase: the
+    /// listener is up before the listing is read (`bound`, then `pick`), the listing and the
+    /// plan are the `plan` phase, the download the `fetch` phase with its bytes, the fit check
+    /// `plan` again and the open `load`; the server it hands over listens on that same socket.
+    /// Mutant: a start that binds after the fetch, or never moves the phase.
+    #[test]
+    fn a_start_by_name_runs_bound_pick_fetch_plan_load() {
+        let mut fake = Fake::new(64 * GB);
+        fake.probe = true;
+        let (done, out) = start(&mut fake, "--model qwen3-coder --port 0");
+        assert_eq!(done, None, "{:?}", out.stderr);
+        assert_eq!(kinds(&out), ["bound", "pick"]);
+        let events = parsed(&out);
+        let port = out.port.load(Ordering::SeqCst);
+        assert_ne!(port, 0);
+        assert_eq!(events[0]["url"], format!("http://127.0.0.1:{port}"));
+        assert_eq!(events[0]["phase"], "loading");
+        let pick = &events[1];
+        assert_eq!(pick["model"], "qwen3-coder-30b-a3b-instruct");
+        assert_eq!(pick["variant"], "mlx-4bit");
+        assert_eq!(
+            pick["source"],
+            "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit"
+        );
+        assert_eq!(pick["download"], 17_197_118_924_u64);
+        assert_eq!(pick["cached"], false);
+        assert_eq!(pick["place"], "unified");
+        assert_eq!(pick["fit"], "estimate");
+        assert!(pick["ctx"].is_null(), "{pick}");
+        assert_eq!(pick["rejected"], json!([]));
+        let phases = fake.phases();
+        assert_eq!(
+            phases,
+            [
+                ("listed", "plan".to_owned()),
+                ("plan", "plan".to_owned()),
+                ("resolve", "fetch".to_owned()),
+                ("fits", "plan".to_owned()),
+                ("open", "load".to_owned()),
+            ]
+        );
+        let fetching = &fake.health[2].1;
+        assert_eq!(fetching["status"], "loading");
+        assert_eq!(
+            (
+                fetching["bytes_done"].clone(),
+                fetching["bytes_total"].clone()
+            ),
+            (400.into(), 1000.into())
+        );
+        let opened = fake.opened.take().expect("the open ran");
+        assert_eq!(opened.0.as_deref(), Some("qwen3-coder-30b-a3b-instruct"));
+        let Some(Source::Hf(repo)) = opened.1 else {
+            panic!("the open gets the picked repo");
+        };
+        assert_eq!(repo.repo, "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit");
+    }
+
+    /// The server a start hands over answers on the socket the start bound first, and an alias
+    /// the start was given stays: the catalog's name is only the default.
+    #[test]
+    fn the_server_listens_where_the_start_bound_and_an_alias_stays() {
+        let mut fake = Fake::new(64 * GB);
+        let mut out = Collected::default();
+        let argv = line("--model lfm3-1.7b --alias mine --port 0");
+        let Prepared::Serve(server) = prepare(&mut fake, &mut out, &argv, &Env::default()) else {
+            panic!("the start refused: {:?}", out.stderr);
+        };
+        assert_eq!(
+            fake.opened.as_ref().and_then(|(a, _)| a.as_deref()),
+            Some("mine")
+        );
+        let addr = server.spawn().expect("serving");
+        let port = out.port.load(Ordering::SeqCst);
+        assert_ne!(port, 0);
+        assert_eq!(addr.port(), port);
+        assert_eq!(health(port).0, 200);
+    }
+
+    /// A start by `-m PATH` binds first and fits the file, but picks nothing: no `pick` event,
+    /// the alias is the file's own, and the context asked reaches the fit check with the room
+    /// the census gave.
+    #[test]
+    fn a_start_by_path_binds_fits_and_picks_nothing() {
+        let mut fake = Fake::new(64 * GB);
+        fake.probe = true;
+        let (done, out) = start(&mut fake, &format!("-m {} --ctx 4096 --port 0", here()));
+        assert_eq!(done, None, "{:?}", out.stderr);
+        assert_eq!(kinds(&out), ["bound"]);
+        assert_eq!(fake.fitted, Some((Some(4096), 64 * GB)));
+        assert!(!fake.calls.contains(&"listed"));
+        assert_eq!(fake.opened.take().expect("opened").0, None);
+    }
+
+    /// A dry run by name prints the pick with its download bytes and the argument list a start
+    /// would run, then stops: nothing fetched, no listener bound (a port that is taken does not
+    /// stop it), no event line, no card opened. Mutant: a dry run that binds the port or resolves
+    /// the model.
+    #[test]
+    fn a_dry_run_prints_the_pick_and_runs_nothing() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let port = held.local_addr().expect("an address").port();
+        let mut fake = Fake::new(64 * GB);
+        let (done, out) = start(
+            &mut fake,
+            &format!("--model qwen3-coder --dry-run --json --port {port}"),
+        );
+        assert_eq!(done, Some(0));
+        assert!(out.events.is_empty(), "{:?}", out.events);
+        assert_eq!(out.port.load(Ordering::SeqCst), 0);
+        assert!(!fake.calls.contains(&"resolve") && !fake.calls.contains(&"open"));
+        let doc = document(&out);
+        assert_eq!(doc["schema"], "bloomery.recommend/1");
+        assert_eq!(doc["models"].as_array().map(Vec::len), Some(1));
+        let pick = &doc["models"][0]["pick"];
+        assert_eq!(pick["variant"], "mlx-4bit");
+        assert_eq!(pick["download"], 17_197_118_924_u64);
+        assert_eq!(
+            doc["start"],
+            json!([
+                "--model",
+                "qwen3-coder-30b-a3b-instruct:mlx-4bit",
+                "--port",
+                port.to_string()
+            ])
+        );
+    }
+
+    /// A dry run is of a catalog model: with no name it is a usage refusal that points at
+    /// `--recommend --json`.
+    #[test]
+    fn a_dry_run_without_a_name_is_a_usage_refusal() {
+        let mut fake = Fake::new(64 * GB);
+        let (done, out) = start(&mut fake, "--dry-run --json");
+        assert_eq!(done, Some(64));
+        let error = &parsed(&out)[0];
+        assert_eq!(error["event"], "error");
+        assert_eq!(error["code"], "usage");
+        assert_eq!(error["next"], json!([["--recommend", "--json"]]));
+        assert!(fake.calls.is_empty(), "{:?}", fake.calls);
+    }
+
+    /// `--recommend --json` is one document of the contract's shape: the machine with its cards
+    /// and the cache, and every model of the table with its pick or `null` and every other row
+    /// with its one word. A model whose only rows are unverified has no pick by name.
+    #[test]
+    fn recommend_is_the_contracts_document_over_every_model() {
+        let mut fake = Fake::new(64 * GB);
+        let (done, out) = start(&mut fake, "--recommend --json");
+        assert_eq!(done, Some(0));
+        assert!(out.events.is_empty());
+        let doc = document(&out);
+        assert_eq!(doc["schema"], "bloomery.recommend/1");
+        let machine = &doc["machine"];
+        assert_eq!(machine["class"], "apple");
+        assert_eq!(machine["build"]["backend"], "metal");
+        assert_eq!(machine["cards"][0]["integrated"], true);
+        assert_eq!(machine["cards"][0]["free"], 64 * GB);
+        assert_eq!(machine["cache"]["dir"], "/cache");
+        assert_eq!(machine["cache"]["free"], 1_000 * GB);
+        assert_eq!(machine["host"]["room"], 64 * GB);
+        let models = doc["models"].as_array().expect("models");
+        assert_eq!(models.len(), pick::models().len());
+        let by_name = |name: &str| {
+            models
+                .iter()
+                .find(|m| m["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is listed"))
+        };
+        let qwen = by_name("qwen3.6-35b-a3b");
+        assert_eq!(qwen["seat"], "metal");
+        assert_eq!(qwen["pick"]["variant"], "mlx-4bit");
+        assert_eq!(
+            qwen["rejected"],
+            json!([
+                {"variant": "Q4_K_M", "why": "unverified"},
+                {"variant": "UD-Q4_K_XL", "why": "unverified"},
+            ])
+        );
+        let ornith = by_name("ornith-1.5-35b-a3b");
+        assert!(ornith["pick"].is_null(), "{ornith}");
+        assert_eq!(
+            ornith["rejected"],
+            json!([{"variant": "Q4_K_M", "why": "unverified"}])
+        );
+        for model in models {
+            let keys: Vec<&String> = model.as_object().expect("an object").keys().collect();
+            assert_eq!(keys, ["name", "seat", "pick", "rejected"], "{model}");
+        }
+    }
+
+    /// The fit is judged by this Mac's memory: a set equal to the free bytes holds and one byte
+    /// less room rejects it as `plan:no-fit`, in the same document; without `--json` a person
+    /// gets lines. Mutant: a rule that compares against the host's room or the total.
+    #[test]
+    fn recommend_judges_fit_by_this_macs_memory() {
+        let bytes = 17_197_087_380_u64;
+        let mut fake = Fake::new(bytes);
+        let (_, out) = start(&mut fake, "--recommend --json --model qwen3");
+        assert_eq!(document(&out)["models"][0]["pick"]["variant"], "mlx-4bit");
+        let mut fake = Fake::new(bytes - 1);
+        let (done, out) = start(&mut fake, "--recommend --json --model qwen3");
+        assert_eq!(done, Some(0), "no fit is an answer, not a refusal");
+        let entry = &document(&out)["models"][0];
+        assert!(entry["pick"].is_null(), "{entry}");
+        assert_eq!(
+            entry["rejected"][0],
+            json!({"variant": "mlx-4bit", "why": "plan:no-fit"})
+        );
+        let (_, text) = start(&mut Fake::new(bytes), "--recommend --model qwen3");
+        assert!(
+            text.stdout[0].starts_with("qwen3-30b-a3b-instruct-2507: mlx-4bit "),
+            "{:?}",
+            text.stdout
+        );
+    }
+
+    /// The flags the CUDA server takes and this one cannot honour are a usage refusal by name,
+    /// before the port is bound and whatever mode they come with: status 64 and one `error` event
+    /// with `next` offering `--help`. Mutant: a parser that skips the flag and its value.
+    #[test]
+    fn the_refused_flags_end_as_a_usage_error_event() {
+        for flag in ["--place a", "--parallel 2", "-np 2", "-ngl 99"] {
+            for mode in [
+                "--model lfm3-1.7b",
+                "--recommend --json",
+                "--dry-run --model lfm3-1.7b",
+            ] {
+                let mut fake = Fake::new(64 * GB);
+                let (done, out) = start(&mut fake, &format!("{mode} {flag}"));
+                assert_eq!(done, Some(64), "{mode} {flag}");
+                assert_eq!(kinds(&out), ["error"], "{mode} {flag}");
+                let error = &parsed(&out)[0];
+                assert_eq!(error["exit"], 64);
+                assert_eq!(error["code"], "usage");
+                let name = flag.split_whitespace().next().expect("a flag");
+                assert!(
+                    error["message"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with(&format!("{name}: "))),
+                    "{error}"
+                );
+                assert_eq!(error["next"], json!([["--help"]]));
+                assert!(fake.calls.is_empty(), "{mode} {flag}: {:?}", fake.calls);
+            }
+        }
+    }
+
+    /// `--model` takes a catalog name: an existing path is refused offering `-m PATH`, an unknown
+    /// name lists the known ones, and a name beside a model flag is the model named twice.
+    #[test]
+    fn the_model_flag_takes_a_name_and_refuses_a_path() {
+        let mut fake = Fake::new(64 * GB);
+        let (done, out) = start(&mut fake, &format!("--model {}", here()));
+        assert_eq!(done, Some(64));
+        let error = &parsed(&out)[0];
+        assert_eq!(error["next"], json!([["-m", here()]]));
+        assert!(
+            error["message"].as_str().unwrap_or_default().contains("-m"),
+            "{error}"
+        );
+        let (done, out) = start(&mut fake, "--model nope");
+        assert_eq!(done, Some(64));
+        let error = &parsed(&out)[0];
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("qwen3.6-35b-a3b")
+        );
+        assert_eq!(error["next"], json!([["--recommend", "--json"]]));
+        let (done, out) = start(&mut fake, &format!("--model lfm3-1.7b -m {}", here()));
+        assert_eq!(done, Some(64));
+        assert!(
+            parsed(&out)[0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("named twice"),
+            "{:?}",
+            out.events
+        );
+        assert!(fake.calls.is_empty(), "{:?}", fake.calls);
+    }
+
+    /// A bare start and `--help` print the lead, the usage and the models on stdout and exit 0;
+    /// `--version` prints the build. No event line, nothing read or bound.
+    #[test]
+    fn a_bare_start_prints_the_usage_and_exits_zero() {
+        for argv in ["", "--help", "-h", "--port 0 --help"] {
+            let mut fake = Fake::new(64 * GB);
+            let (done, out) = start(&mut fake, argv);
+            assert_eq!(done, Some(0), "{argv:?}");
+            assert!(out.events.is_empty());
+            assert!(
+                out.stdout[0].contains("--recommend --json"),
+                "{:?}",
+                out.stdout
+            );
+            assert!(out.stdout[1].starts_with("usage: bloomery-serve-metal"));
+            assert!(out.stdout[2].contains("qwen3.6-35b-a3b"));
+            assert!(fake.calls.is_empty());
+        }
+        let (done, out) = start(&mut Fake::new(GB), "--version");
+        assert_eq!(done, Some(0));
+        assert!(
+            out.stdout[0].starts_with("bloomery-serve-metal "),
+            "{:?}",
+            out.stdout
+        );
+    }
+
+    /// A taken port is found before anything is read or picked: status 83, one `error` event
+    /// offering `--port 0`, no `bound` and no `pick`.
+    #[test]
+    fn a_taken_port_ends_before_the_pick() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let port = held.local_addr().expect("an address").port();
+        let mut fake = Fake::new(64 * GB);
+        let (done, out) = start(&mut fake, &format!("--model lfm3-1.7b --port {port}"));
+        assert_eq!(done, Some(83));
+        assert_eq!(kinds(&out), ["error"]);
+        let error = &parsed(&out)[0];
+        assert_eq!(error["code"], "port-in-use");
+        assert_eq!(error["next"], json!([["--port", "0"]]));
+        assert!(fake.calls.is_empty(), "{:?}", fake.calls);
+    }
+
+    /// A pick with no row ends in the class its rejections share, after `bound` for a start and
+    /// after the document for a dry run; a named variant that does not fit offers the next smaller
+    /// one, and a model with only unverified rows offers each by name. Mutant: every class the
+    /// unnamed 1.
+    #[test]
+    fn a_pick_with_no_row_ends_in_its_class() {
+        struct Case {
+            argv: &'static str,
+            fake: Fake,
+            status: u8,
+            code: &'static str,
+            next: Value,
+        }
+        let mut cases: Vec<Case> = Vec::new();
+        let mut fake = Fake::new(64 * GB);
+        fake.listing = vec![("LiquidAI/LFM3-1.7B-MLX-4bit", Listed::NotInRepo)];
+        cases.push(Case {
+            argv: "--model lfm3-1.7b",
+            fake,
+            status: 66,
+            code: "no-model",
+            next: json!([]),
+        });
+        let mut fake = Fake::new(64 * GB);
+        fake.listing = vec![("LiquidAI/LFM3-1.7B-MLX-4bit", Listed::OfflineUncached)];
+        cases.push(Case {
+            argv: "--model lfm3-1.7b",
+            fake,
+            status: 74,
+            code: "network",
+            next: json!([]),
+        });
+        let mut fake = Fake::new(64 * GB);
+        fake.machine.cache_free = 1;
+        cases.push(Case {
+            argv: "--model lfm3-1.7b",
+            fake,
+            status: 82,
+            code: "disk-short",
+            next: json!([]),
+        });
+        cases.push(Case {
+            argv: "--model qwen3.6-35b-a3b",
+            fake: Fake::new(8 * GB),
+            status: 80,
+            code: "no-fit",
+            next: json!([]),
+        });
+        cases.push(Case {
+            argv: "--model qwen3.6-35b-a3b:UD-Q4_K_XL",
+            fake: Fake::new(21 * GB),
+            status: 80,
+            code: "no-fit",
+            next: json!([["--model", "qwen3.6-35b-a3b:mlx-4bit"]]),
+        });
+        cases.push(Case {
+            argv: "--model ornith-1.5-35b-a3b",
+            fake: Fake::new(64 * GB),
+            status: 64,
+            code: "usage",
+            next: json!([["--model", "ornith-1.5-35b-a3b:Q4_K_M"]]),
+        });
+        for mut case in cases {
+            let argv = format!("{} --port 0", case.argv);
+            let (done, out) = start(&mut case.fake, &argv);
+            assert_eq!(done, Some(case.status), "{argv}: {:?}", out.stderr);
+            assert_eq!(kinds(&out), ["bound", "error"], "{argv}");
+            let error = &parsed(&out)[1];
+            assert_eq!(error["code"], case.code, "{argv}");
+            assert_eq!(error["exit"], case.status, "{argv}");
+            assert_eq!(error["next"], case.next, "{argv}");
+            assert!(!case.fake.calls.contains(&"resolve"), "{argv}");
+        }
+        let mut fake = Fake::new(8 * GB);
+        let (done, out) = start(&mut fake, "--model qwen3.6-35b-a3b --dry-run --json");
+        assert_eq!(done, Some(80));
+        assert_eq!(kinds(&out), ["error"]);
+        assert!(document(&out)["models"][0]["pick"].is_null());
+    }
+
+    /// What goes wrong after the pick ends as its class too, each with one `error` event: the hub's
+    /// refusal keeps its class, a file that is not there is `no-model`, a file the plan cannot
+    /// run is `unsupported`, one the room cannot hold is `no-fit` (offering the next smaller
+    /// variant for a start by name), and a refused open the unnamed class. Nothing after the
+    /// failing step runs.
+    #[test]
+    fn a_failure_after_the_pick_ends_as_its_class() {
+        // The hub refuses the fetch.
+        let mut fake = Fake::new(64 * GB);
+        fake.resolve = Err(Refusal::new(Code::Network, "no route"));
+        let (done, out) = start(&mut fake, "--model lfm3-1.7b --port 0");
+        assert_eq!(done, Some(74));
+        assert_eq!(kinds(&out), ["bound", "pick", "error"]);
+        assert!(!fake.calls.contains(&"fits") && !fake.calls.contains(&"open"));
+        // A path that is not there.
+        let mut fake = Fake::new(64 * GB);
+        fake.resolve = Ok(PathBuf::from("/no/such/model"));
+        let (done, out) = start(&mut fake, "-m /no/such/model --port 0");
+        assert_eq!(done, Some(66));
+        assert_eq!(parsed(&out)[1]["code"], "no-model");
+        assert!(!fake.calls.contains(&"fits"));
+        // The plan cannot run the file.
+        let mut fake = Fake::new(64 * GB);
+        fake.fits = Err(Unfit::Unsupported("a shape".to_owned()));
+        let (done, out) = start(&mut fake, &format!("-m {} --port 0", here()));
+        assert_eq!(done, Some(65));
+        assert_eq!(parsed(&out)[1]["code"], "unsupported");
+        assert!(!fake.calls.contains(&"open"));
+        // The room cannot hold it: by path no variant is offered, by name the next smaller is.
+        let no_fit = Unfit::NoFit {
+            message: "it asks more".to_owned(),
+            need: Some(1),
+        };
+        let mut fake = Fake::new(64 * GB);
+        fake.fits = Err(no_fit.clone());
+        let (done, out) = start(&mut fake, &format!("-m {} --port 0", here()));
+        assert_eq!(done, Some(80));
+        assert_eq!(parsed(&out)[1]["next"], json!([]));
+        let mut fake = Fake::new(64 * GB);
+        fake.fits = Err(no_fit);
+        let (done, out) = start(&mut fake, "--model qwen3.6-35b-a3b:UD-Q4_K_XL --port 0");
+        assert_eq!(done, Some(80));
+        assert_eq!(
+            parsed(&out)[2]["next"],
+            json!([["--model", "qwen3.6-35b-a3b:mlx-4bit"]])
+        );
+        // The open refuses.
+        let mut fake = Fake::new(64 * GB);
+        fake.open = Err(Refusal::new(Code::Refused, "the session refused"));
+        let (done, out) = start(&mut fake, &format!("-m {} --port 0", here()));
+        assert_eq!(done, Some(1));
+        assert_eq!(parsed(&out)[1]["message"], "the session refused");
+        assert_eq!(fake.calls.last(), Some(&"open"));
+    }
+
+    /// A row the cache holds whole is planned from its header: `fit: planned`, a context and no
+    /// bytes to download. Mutant: a pick that reports a cached set as an estimate.
+    #[test]
+    fn a_cached_row_is_planned_and_downloads_nothing() {
+        struct Cached;
+        impl Asked for Cached {
+            fn listed(&mut self, row: &'static Row) -> Listed {
+                Listed::Present {
+                    set_bytes: row.bytes,
+                    download_bytes: 0,
+                }
+            }
+
+            fn probe(&mut self, _: &'static Row, _: u64) -> Result<Plan, PlanRefusal> {
+                Ok(Plan {
+                    ctx: Some(32768),
+                    fit: Fit::Planned,
+                })
+            }
+        }
+        let target = Target::parse("lfm3-1.7b").expect("a target");
+        let outcome = pick::pick(&target, 0, &mut Cached);
+        let entry = pick::model_json(target.model, &outcome);
+        assert_eq!(entry["pick"]["fit"], "planned");
+        assert_eq!(entry["pick"]["cached"], true);
+        assert_eq!(entry["pick"]["download"], 0);
+        assert_eq!(entry["pick"]["ctx"], 32768);
+        assert!(!matches!(
+            outcome.rejected.first().map(|r| &r.why),
+            Some(Reason::DiskShort)
+        ));
+    }
+}

@@ -6,6 +6,9 @@
 //! runtime's target (`target`), greedy generation ([`generate`]) and
 //! `generate_metal --plan`'s verdict ([`plan`]).
 
+/// The architecture the family's files name.
+pub const ARCH: &str = "inkling2";
+
 #[cfg(target_os = "macos")]
 mod arena;
 #[cfg(target_os = "macos")]
