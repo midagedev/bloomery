@@ -189,6 +189,16 @@ pub fn tier_server_command(model: Option<&Path>) -> Result<Command, GateError> {
     Ok(cmd)
 }
 
+/// `cmd`, a node, limited to the one device `uuid` names. A node serves one tier card: a node
+/// process that sees two lists two in its census, which the plan of a tier on it refuses by name
+/// (`bloomery_gpu::host::node::node_cards`).
+pub fn on_device(cmd: &mut Command, uuid: &[u8; 16]) {
+    cmd.env(
+        "CUDA_VISIBLE_DEVICES",
+        bloomery_gpu_gates::gpu_census::gpu_uuid(uuid),
+    );
+}
+
 /// `cmd`, a [`tier_server_command`] and what its caller added, started under
 /// `tag`, and the address it printed once bound ([`LISTENING`], within
 /// [`BIND_WITHIN`]).
