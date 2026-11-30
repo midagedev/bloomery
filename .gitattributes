@@ -1,2 +1,13 @@
 # tools/gate-paths.tsv merges by row, gates as sets (tools/gate-paths-merge.py; `--install` registers the driver in a clone).
 tools/gate-paths.tsv merge=gate-paths
+
+# Line ends. Git for Windows clones with core.autocrlf=true, which would make every text file CRLF: a script then fails on the
+# CR (`#!/usr/bin/env bash\r`, `pipefail\r`, a heredoc's end word), and a fixture a test compares byte for byte differs from
+# its expectation. Text files are LF in every working tree and in the index; git leaves what it detects as binary alone.
+* text=auto eol=lf
+# What bash and python read line by line is text whatever git detects.
+*.sh text eol=lf
+justfile text eol=lf
+*.py text eol=lf
+*.tsv text eol=lf
+*.toml text eol=lf

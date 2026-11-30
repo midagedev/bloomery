@@ -223,6 +223,11 @@ EOF
   run 'a file of another owner is refused, not overwritten' 70 'was not written by tools/oxide-host\.sh' env CARGO_BUILD_TARGET=$X CUDA_OXIDE_LLC="$t/bin/llc21" bash "$oh"
   grep -q '^backend = ' "$t/tree/.cargo/cuda-oxide.toml" && echo "oxide-host self-test: ok  the other owner's file is intact" || { echo "oxide-host self-test: BAD the other owner's file was overwritten"; fails=$((fails + 1)); }
   rm -f "$t/tree/.cargo/cuda-oxide.toml"
+  # A host with no home to put the backend root under is refused by name before the file is written, never given a path under /.
+  run 'no HOME and no root is refused by name before the file is written' 70 'oxide-backend: HOME is not set' env -u BLOOMERY_OXIDE_BACKENDS -u CARGO_HOME -u HOME CARGO_BUILD_TARGET=$X CUDA_OXIDE_LLC="$t/bin/llc21" bash "$oh"
+  [ ! -e "$t/tree/.cargo/cuda-oxide.toml" ] && echo "oxide-host self-test: ok  no file was written without a backend root" || { echo "oxide-host self-test: BAD the file was written without a backend root: $(cat "$t/tree/.cargo/cuda-oxide.toml")"; fails=$((fails + 1)); }
+  run 'no USERPROFILE and no root is refused by name on Windows' 70 'oxide-backend: USERPROFILE is not set' env -u BLOOMERY_OXIDE_BACKENDS -u CARGO_HOME -u USERPROFILE PATH="$t/win:$PATH" CARGO_BUILD_TARGET=x86_64-pc-windows-msvc CUDA_OXIDE_LLC="$t/bin/llc21" bash "$oh"
+  [ ! -e "$t/tree/.cargo/cuda-oxide.toml" ] && echo "oxide-host self-test: ok  no file was written on Windows without a backend root" || { echo "oxide-host self-test: BAD the file was written on Windows without a backend root: $(cat "$t/tree/.cargo/cuda-oxide.toml")"; fails=$((fails + 1)); }
   run 'an unset CUDA_OXIDE_LLC is refused by name' 70 'CUDA_OXIDE_LLC is not set' bash "$oh" --llc
   run 'a missing llc is refused by name' 70 "CUDA_OXIDE_LLC=$t/bin/none is not an executable file" env CUDA_OXIDE_LLC="$t/bin/none" bash "$oh" --llc
   run 'a bare name on no PATH directory is refused' 70 'bare name that is on no PATH directory' env CUDA_OXIDE_LLC=llc-in-no-dir bash "$oh" --llc
