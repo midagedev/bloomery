@@ -143,6 +143,12 @@ attributes and need AVX2 and FMA in any case. The table is in [BUILD.md](BUILD.m
 - Under WDDM a device allocation past the free bytes the driver reports is not refused: with all but six pages of
   the free bytes held, a room still backs sixteen more pages. A plan sized from the free bytes is unaffected, but
   `room::tests::hw_held_a_fit_past_the_free_bytes_is_refused_by_name` fails.
+- Under WDDM a new VMM mapping at an address (`cuMemUnmap`, then `cuMemMap` of another allocation and
+  `cuMemSetAccess`) takes effect under the work still running on that address, and that work's access faults: CUDA
+  error 700, with System event 13 from `nvlddmkm` ("MMU NACK"). The Linux driver completes that sequence when the new
+  mapping follows at once, but faults the same way on an address left unmapped, and the CUDA documentation promises no
+  order either way. So a room moves a page's mapping only when no work in flight reaches the page, and it waits for the
+  zeroing of the device's spare page, which runs through the page a room's first fit maps next.
 - An NVMe tier cannot give an evicted slot's pages back: `AnonMap::dontneed` (`crates/engram`) is refused by name,
   so the tier's release fails at its first eviction.
 - The host's cost key reads `/proc/cpuinfo`, so a path that needs it (the cross-stream fallback copy) fails with
