@@ -19,9 +19,10 @@
 set -euo pipefail
 
 role=${1:?role}; base=${2:?base tree}; pr=${3:?pr tree}; ctx=${4:?ctx}; out=${5:?out}; trace=${6:?trace}
+# The minutes in run.py bound a run's time; the turns only stop a loop, so they leave a large diff's reads room.
 case "$role" in
-  reviewer) turns=60 ;;
-  validator) turns=30 ;;
+  reviewer) turns=150 ;;
+  validator) turns=60 ;;
   learner) turns=40 ;;
   *) echo "run-claude.sh: role is reviewer, validator or learner, not '$role'" >&2; exit 64 ;;
 esac
