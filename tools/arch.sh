@@ -26,6 +26,8 @@ bloomery_arch() {
     fi
     v=
     while IFS= read -r capability; do
+      # nvidia-smi.exe ends every line with CR LF, and bash on Windows strips only the last line's CR from `$(...)`.
+      capability=${capability%$'\r'}
       case $capability in
         12.0) capability=sm_120a ;;
         12.1) capability=sm_121a ;;

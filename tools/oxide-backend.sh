@@ -13,18 +13,35 @@
 # .cargo/cuda-oxide.toml carries `backend = <path>` (tools/oxide-host.sh), and tools/box.sh exports CUDA_OXIDE_BACKEND to the
 # same file.
 #
-# The directory. <root>/<rev>/ holds librustc_codegen_cuda.so, source-rev.txt (the pin rev) and PROVENANCE (the source, the
-# command, the toolchain, the wall, the md5). <root> is BLOOMERY_OXIDE_BACKENDS, else ${CARGO_HOME:-~/.cargo}/cuda-oxide-bloomery.
-# A file in it is written once, by temp file and mv (a rustc that has the .so mapped keeps the old inode). --check refuses by
-# name a backend with another source rev or no file: tools/oxide-host.sh runs it before every `cargo oxide` build, so a build
-# never runs on the backend of another rev.
+# The directory. <root>/<rev>/ holds the backend (librustc_codegen_cuda.so; rustc_codegen_cuda.dll on Windows), source-rev.txt
+# (the pin rev) and PROVENANCE (the source, the command, the toolchain, the wall, the md5). <root> is BLOOMERY_OXIDE_BACKENDS,
+# else ${CARGO_HOME:-~/.cargo}/cuda-oxide-bloomery (a host with no HOME is refused by name). A file in it is written once, by temp file and mv (a rustc that has the .so
+# mapped keeps the old inode). --check refuses by name a backend with another source rev or no file: tools/oxide-host.sh runs it
+# before every `cargo oxide` build, so a build never runs on the backend of another rev.
+#
+# Windows. Under Git Bash (uname MINGW*/MSYS*/CYGWIN*) the default root is %USERPROFILE%/.cargo, where cargo keeps its home
+# there, and a root that is a drive path or a relative one is written with forward slashes (C:/Users/...), which bash and the
+# native cargo-oxide read alike. An absolute POSIX root (/tmp/x, /c/x) is printed as given, which a native program cannot read:
+# name a drive path. The build runs with the environment cargo-oxide's Windows backend command gives it (backend.rs
+# backend_build_command_in): ffi.lib's directory first on LIB, looked up as cargo-oxide looks (LIBFFI_LIB_DIR, each LIB entry,
+# VCPKG_ROOT when it is a directory, each PATH directory that holds vcpkg); lld-link as the linker when it is on PATH and no linker
+# is named; libffi's bin directory (LIBFFI_BIN_DIR, else the sibling of its lib directory) and the toolchain's bin directory first
+# on PATH. One difference: cargo-oxide goes on without an ffi.lib and lets the link fail, this script refuses by name before the
+# build.
 #
 # The build. The pin's checkout is the one cargo made for the cuda-device dependency (`cargo metadata`, as cargo-oxide finds
 # it). Its cuda-oxide/crates/rustc-codegen-cuda is built in place, as cargo-oxide builds it, with the toolchain its
 # cuda-oxide/rust-toolchain.toml names; the build tree stays in <root>/work-<rev>/target.
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# on_windows: the shell is Git Bash (or another MSYS or Cygwin shell) on Windows, where the toolchain is the msvc one.
+on_windows() {
+  case $(uname -s 2> /dev/null) in MINGW* | MSYS* | CYGWIN*) return 0 ;; esac
+  return 1
+}
+
+# The tree as a native program reads it: Git Bash's `pwd -W` is the drive path; elsewhere `pwd` is.
+ROOT=$(cd "$(dirname "$0")/.." && { { on_windows && pwd -W 2> /dev/null; } || pwd; })
 
 refuse() { # refuse <message>: the one exit for a backend that is not ready
   echo "oxide-backend: $1" >&2
@@ -38,21 +55,50 @@ pin_rev() { # the first cuda-device rev of Cargo.toml's [workspace.dependencies]
   printf '%s\n' "$rev"
 }
 
-# A relative root is the tree's: the build changes directory into its copy, and a later --path or --check runs from anywhere.
-backends_root() {
-  local root=${BLOOMERY_OXIDE_BACKENDS:-${CARGO_HOME:-$HOME/.cargo}/cuda-oxide-bloomery}
-  case $root in
-    /*) printf '%s\n' "$root" ;;
-    *) printf '%s/%s\n' "$ROOT" "$root" ;;
-  esac
+# The backend's file name: rustc loads a codegen backend as the host's shared library.
+backend_file() {
+  if on_windows; then echo rustc_codegen_cuda.dll; else echo librustc_codegen_cuda.so; fi
 }
 
-backend_path() { printf '%s/%s/librustc_codegen_cuda.so\n' "$(backends_root)" "$(pin_rev)"; }
+# A relative root is the tree's: the build changes directory into its copy, and a later --path or --check runs from anywhere.
+# On Windows a drive path is absolute too, and a backslash path (a Windows CARGO_HOME) is written with forward slashes.
+backends_root() {
+  local root=${BLOOMERY_OXIDE_BACKENDS:-} absolute=0
+  if [ -z "$root" ]; then
+    if [ -n "${CARGO_HOME:-}" ]; then
+      root=$CARGO_HOME
+    elif on_windows; then
+      [ -n "${USERPROFILE:-}" ] || refuse "USERPROFILE is not set: the default root is %USERPROFILE%/.cargo/cuda-oxide-bloomery; set BLOOMERY_OXIDE_BACKENDS or CARGO_HOME"
+      root=$USERPROFILE/.cargo
+    else
+      [ -n "${HOME:-}" ] || refuse "HOME is not set: the default root is ~/.cargo/cuda-oxide-bloomery; set BLOOMERY_OXIDE_BACKENDS or CARGO_HOME"
+      root=$HOME/.cargo
+    fi
+    root=$root/cuda-oxide-bloomery
+  fi
+  if on_windows; then
+    root=${root//\\//}
+    case $root in [A-Za-z]:/*) absolute=1 ;; esac
+  fi
+  case $root in /*) absolute=1 ;; esac
+  if [ "$absolute" = 1 ]; then printf '%s\n' "$root"; else printf '%s/%s\n' "$ROOT" "$root"; fi
+}
+
+# The refusals of backends_root and pin_rev end their own subshell: every caller takes the rc (`|| exit $?`), so a `$(backend_path)`
+# inside another substitution, where `set -e` does not reach, still ends with the refusal and prints no half path.
+backend_path() {
+  local root rev file
+  root=$(backends_root) || exit $?
+  rev=$(pin_rev) || exit $?
+  file=$(backend_file)
+  printf '%s/%s/%s\n' "$root" "$rev" "$file"
+}
 
 # check [SO]: SO is the pin's backend; prints its path.
 check() {
-  local so=${1:-${CUDA_OXIDE_BACKEND:-$(backend_path)}} dir rev recorded
-  rev=$(pin_rev)
+  local so=${1:-${CUDA_OXIDE_BACKEND:-}} dir rev recorded
+  rev=$(pin_rev) || exit $?
+  if [ -z "$so" ]; then so=$(backend_path) || exit $?; fi
   dir=$(dirname "$so")
   [ -f "$so" ] || refuse "no backend at $so: build it with tools/oxide-backend.sh"
   recorded=$(cat "$dir/source-rev.txt" 2> /dev/null || true)
@@ -71,18 +117,87 @@ for pkg in json.load(sys.stdin)["packages"]:
         d = os.path.dirname(pkg["manifest_path"])
         while d != os.path.dirname(d):
             if os.path.isfile(os.path.join(d, "cuda-oxide/crates/rustc-codegen-cuda/Cargo.toml")):
-                print(d)
+                sys.stdout.write(d.replace(os.sep, "/"))
                 sys.exit(0)
             d = os.path.dirname(d)
 sys.exit(1)
 ' || refuse "cargo metadata names no NVIDIA/cuda-rust checkout with cuda-oxide/crates/rustc-codegen-cuda for cuda-device"
 }
 
+# posix_path P: a drive path (C:/x or C:\x) as Git Bash's PATH holds it (/c/x); any other path as is.
+posix_path() {
+  local p=${1//\\//} drive
+  case $p in
+    [A-Za-z]:/*)
+      drive=$(printf '%s' "${p:0:1}" | tr '[:upper:]' '[:lower:]')
+      printf '/%s%s\n' "$drive" "${p:2}"
+      ;;
+    *) printf '%s\n' "$p" ;;
+  esac
+}
+
+# ffi_candidates: the directories cargo-oxide's find_windows_libffi_paths (backend.rs) tries for ffi.lib, in its order, one a line.
+ffi_candidates() {
+  local dir vcpkg=${VCPKG_ROOT:-}
+  vcpkg=${vcpkg//\\//}
+  if [ -n "${LIBFFI_LIB_DIR:-}" ]; then printf '%s\n' "${LIBFFI_LIB_DIR//\\//}"; fi
+  if [ -n "${LIB:-}" ]; then printf '%s\n' "${LIB//\\//}" | tr ';' '\n'; fi
+  if [ -n "$vcpkg" ] && [ -d "$vcpkg" ]; then printf '%s/installed/x64-windows/lib\n' "${vcpkg%/}"; fi
+  while IFS= read -r dir; do
+    if [ -n "$dir" ] && { [ -f "$dir/vcpkg.exe" ] || [ -f "$dir/vcpkg" ]; }; then printf '%s/installed/x64-windows/lib\n' "${dir%/}"; fi
+  done <<< "$(printf '%s\n' "$PATH" | tr ':' '\n')"
+}
+
+# ffi_lib_dir: the first of those that holds an ffi.lib; rc 1 when none does.
+ffi_lib_dir() {
+  local cands cand
+  cands=$(ffi_candidates)
+  while IFS= read -r cand; do
+    if [ -n "$cand" ] && [ -f "$cand/ffi.lib" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done <<< "$cands"
+  return 1
+}
+
+# ffi_bin_dir LIBDIR: libffi's runtime directory: LIBFFI_BIN_DIR when it is a directory, else the bin beside LIBDIR when that is one.
+ffi_bin_dir() {
+  local bin=${LIBFFI_BIN_DIR:-}
+  bin=${bin//\\//}
+  if [ -z "$bin" ] || [ ! -d "$bin" ]; then
+    bin=${1%/}
+    bin=${bin%/*}/bin
+    [ -d "$bin" ] || bin=
+  fi
+  printf '%s\n' "$bin"
+}
+
+# windows_link_env SYSROOT: the environment cargo-oxide's Windows backend command adds (backend.rs backend_build_command_in), set in
+# this shell (the refusal must end it): ffi.lib's directory first on LIB, lld-link as the linker when it is on PATH and no linker is
+# named. LOADER_PATH is what the build puts first on PATH (libffi's bin, the toolchain's bin) and LINK_WORDS the PROVENANCE words.
+windows_link_env() {
+  local ffi bin linker
+  ffi=$(ffi_lib_dir) || refuse "no ffi.lib (LIBFFI_LIB_DIR '${LIBFFI_LIB_DIR:-}', VCPKG_ROOT '${VCPKG_ROOT:-}'): the Windows backend links libffi; install libffi:x64-windows with vcpkg and set VCPKG_ROOT, or set LIBFFI_LIB_DIR"
+  export LIB="$ffi${LIB:+;$LIB}"
+  linker=${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER:-}
+  if [ -z "$linker" ] && command -v lld-link > /dev/null 2>&1; then
+    linker=lld-link
+    export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker
+  fi
+  bin=$(ffi_bin_dir "$ffi")
+  LOADER_PATH=
+  if [ -n "$bin" ]; then LOADER_PATH=$(posix_path "$bin"):; fi
+  LOADER_PATH=$LOADER_PATH$(posix_path "$1")/bin
+  LINK_WORDS="LIB with $ffi first, PATH with $LOADER_PATH first, linker ${linker:-the default}"
+}
+
 build() {
-  local rev co root work target sysroot so out wall start md5 tool
+  local rev co root work target sysroot so out wall start md5 tool file envline
   for tool in cargo python3 rustc; do
     command -v "$tool" > /dev/null 2>&1 || refuse "\`$tool\` is not on PATH"
   done
+  file=$(backend_file)
   rev=$(pin_rev)
   co=$(checkout_of_pin)
   if [ -e "$co/.git" ]; then
@@ -100,50 +215,76 @@ build() {
   # several times slower; the profile changes the compiler's speed, not the PTX it writes.
   cd "$co/cuda-oxide/crates/rustc-codegen-cuda"
   sysroot=$(rustc --print sysroot)
+  if on_windows; then
+    windows_link_env "$sysroot"
+    envline=$LINK_WORDS
+  else
+    envline="LIBRARY_PATH and LD_LIBRARY_PATH $sysroot/lib"
+  fi
   start=$(date +%s)
   (
     unset RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_BUILD_TARGET
-    export CARGO_ENCODED_RUSTFLAGS= RUSTC_BOOTSTRAP=1 LIBRARY_PATH="$sysroot/lib" LD_LIBRARY_PATH="$sysroot/lib"
+    export CARGO_ENCODED_RUSTFLAGS= RUSTC_BOOTSTRAP=1
+    if on_windows; then export PATH="$LOADER_PATH:$PATH"; else export LIBRARY_PATH="$sysroot/lib" LD_LIBRARY_PATH="$sysroot/lib"; fi
     cargo build --lib --release --target host-tuple --locked --target-dir "$target" --message-format=short
   )
   wall=$(($(date +%s) - start))
-  so=$(ls "$target"/*/release/librustc_codegen_cuda.so 2> /dev/null | head -n 1 || true)
-  [ -n "$so" ] && [ -f "$so" ] || refuse "the backend build left no librustc_codegen_cuda.so under $target"
+  so=$(ls "$target"/*/release/"$file" 2> /dev/null | head -n 1 || true)
+  [ -n "$so" ] && [ -f "$so" ] || refuse "the backend build left no $file under $target"
   mkdir -p "$out"
-  cp "$so" "$out/.librustc_codegen_cuda.so.tmp"
-  mv "$out/.librustc_codegen_cuda.so.tmp" "$out/librustc_codegen_cuda.so"
-  md5=$( (md5sum "$out/librustc_codegen_cuda.so" 2> /dev/null || md5 -r "$out/librustc_codegen_cuda.so") | cut -d' ' -f1)
+  cp "$so" "$out/.$file.tmp"
+  mv "$out/.$file.tmp" "$out/$file"
+  md5=$( (md5sum "$out/$file" 2> /dev/null || md5 -r "$out/$file") | cut -d' ' -f1)
   printf '%s\n' "$rev" > "$out/.source-rev.tmp"
   mv "$out/.source-rev.tmp" "$out/source-rev.txt"
-  printf 'source: NVIDIA/cuda-rust %s, checkout %s\nbuild: cargo build --lib --release --target host-tuple --locked (cargo-oxide'"'"'s backend command plus --release), CARGO_ENCODED_RUSTFLAGS empty, RUSTFLAGS/CARGO_BUILD_RUSTFLAGS/CARGO_BUILD_TARGET unset, LIBRARY_PATH and LD_LIBRARY_PATH %s/lib\ntoolchain: %s\ntarget dir: %s, wall %s s, on %s\nmd5 %s\n' \
-    "$rev" "$co" "$sysroot" "$(rustc -V)" "$target" "$wall" "$(date -u +%FT%TZ)" "$md5" > "$out/.PROVENANCE.tmp"
+  printf 'source: NVIDIA/cuda-rust %s, checkout %s\nbuild: cargo build --lib --release --target host-tuple --locked (cargo-oxide'"'"'s backend command plus --release), CARGO_ENCODED_RUSTFLAGS empty, RUSTFLAGS/CARGO_BUILD_RUSTFLAGS/CARGO_BUILD_TARGET unset, %s\ntoolchain: %s\ntarget dir: %s, wall %s s, on %s\nmd5 %s\n' \
+    "$rev" "$co" "$envline" "$(rustc -V)" "$target" "$wall" "$(date -u +%FT%TZ)" "$md5" > "$out/.PROVENANCE.tmp"
   mv "$out/.PROVENANCE.tmp" "$out/PROVENANCE"
-  check "$out/librustc_codegen_cuda.so"
+  check "$out/$file"
 }
 
 self_test() {
-  local t fails=0 out rc rev=0123456789abcdef0123456789abcdef01234567 d
+  local t tn fails=0 out rc rev=0123456789abcdef0123456789abcdef01234567 d
   t=$(mktemp -d "${TMPDIR:-/tmp}/oxide-backend.XXXXXX")
   trap 'rm -rf "$t"' RETURN
-  mkdir -p "$t/tree/tools" "$t/bin" "$t/ck/${rev:0:7}/cuda-oxide/crates/rustc-codegen-cuda" "$t/ck/${rev:0:7}/cuda-oxide/crates/cuda-device" "$t/backends"
+  # The fixture's paths as a native Windows program sees them: Git Bash turns a POSIX path argument of a native
+  # program into a drive path, and a native program reads only drive paths.
+  tn=$t
+  case $(uname -s 2> /dev/null) in MINGW* | MSYS* | CYGWIN*) tn=$(cygpath -m "$t") ;; esac
+  mkdir -p "$t/tree/tools" "$t/bin" "$t/win" "$t/lld" "$t/ffi/lib" "$t/ffi2/lib" "$t/nolib/lib" "$t/ffi3/lib" "$t/ffibin" "$t/vcpkg/installed/x64-windows/lib" "$t/vcpkg/installed/x64-windows/bin" "$t/vcp/installed/x64-windows/lib" "$t/ck/${rev:0:7}/cuda-oxide/crates/rustc-codegen-cuda" "$t/ck/${rev:0:7}/cuda-oxide/crates/cuda-device" "$t/backends"
   cp "$0" "$t/tree/tools/oxide-backend.sh"
   printf '[workspace.dependencies]\ncuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "%s" }\n' "$rev" > "$t/tree/Cargo.toml"
   printf 'one\ntwo\nthree\n' > "$t/ck/${rev:0:7}/cuda-oxide/stub.txt"
   : > "$t/ck/${rev:0:7}/cuda-oxide/crates/rustc-codegen-cuda/Cargo.toml"
   : > "$t/ck/${rev:0:7}/cuda-oxide/crates/cuda-device/Cargo.toml"
   # A stub cargo: `metadata` names the stub checkout (the directory $CK_NAME, default the pin's), `build` leaves a backend
-  # holding the stub file of the directory it runs in.
+  # holding the stub file of the directory it runs in, under the name uname says the host takes, and logs the LIB it saw.
   cat > "$t/bin/cargo" <<EOF
 #!/bin/sh
 case "\$1" in
-  metadata) printf '{"packages":[{"name":"cuda-device","source":"git+https://github.com/NVIDIA/cuda-rust.git?rev=$rev#0123456","manifest_path":"%s/ck/%s/cuda-oxide/crates/cuda-device/Cargo.toml"}]}' "$t" "\${CK_NAME:-${rev:0:7}}" ;;
+  metadata) printf '{"packages":[{"name":"cuda-device","source":"git+https://github.com/NVIDIA/cuda-rust.git?rev=$rev#0123456","manifest_path":"%s/ck/%s/cuda-oxide/crates/cuda-device/Cargo.toml"}]}' "$tn" "\${CK_NAME:-${rev:0:7}}" ;;
   build)
     while [ "\$#" -gt 0 ]; do [ "\$1" = --target-dir ] && dir=\$2; shift; done
     mkdir -p "\$dir/x86_64-unknown-linux-gnu/release"
-    cat "\$PWD/../../stub.txt" > "\$dir/x86_64-unknown-linux-gnu/release/librustc_codegen_cuda.so" ;;
+    case \$(uname -s) in MINGW*) f=rustc_codegen_cuda.dll ;; *) f=librustc_codegen_cuda.so ;; esac
+    printf 'LIB=%s\\nLINKER=%s\\nPATH=%s\\n' "\${LIB-}" "\${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER-}" "\${PATH-}" > "$t/cargo-env"
+    cat "\$PWD/../../stub.txt" > "\$dir/x86_64-unknown-linux-gnu/release/\$f" ;;
 esac
 EOF
-  printf '#!/bin/sh\ncase "$1" in --print) echo "%s/sysroot" ;; *) echo "rustc 0.0.0 (stub)" ;; esac\n' "$t" > "$t/bin/rustc"
+  # Stub unames: Linux for every case (the cases mean the same on any host, Git Bash included), and Windows (Git Bash)
+  # first on PATH in the Windows cases.
+  printf '#!/bin/sh\necho Linux\n' > "$t/bin/uname"
+  printf '#!/bin/sh\necho MINGW64_NT-10.0-26300\n' > "$t/win/uname"
+  chmod +x "$t/bin/uname" "$t/win/uname"
+  : > "$t/ffi/lib/ffi.lib"
+  : > "$t/ffi2/lib/ffi.lib"
+  : > "$t/ffi3/lib/ffi.lib"
+  : > "$t/vcpkg/installed/x64-windows/lib/ffi.lib"
+  : > "$t/vcp/installed/x64-windows/lib/ffi.lib"
+  printf '#!/bin/sh\n' > "$t/vcp/vcpkg"
+  printf '#!/bin/sh\n' > "$t/lld/lld-link"
+  chmod +x "$t/vcp/vcpkg" "$t/lld/lld-link"
+  printf '#!/bin/sh\ncase "$1" in --print) printf "%%s\\n" "${STUB_SYSROOT:-%s/sysroot}" ;; *) echo "rustc 0.0.0 (stub)" ;; esac\n' "$t" > "$t/bin/rustc"
   chmod +x "$t/bin/cargo" "$t/bin/rustc"
   run() { # run NAME WANT_RC PATTERN [ENV…] -- ARGS…
     local name=$1 want=$2 pat=$3
@@ -153,6 +294,32 @@ EOF
       echo "oxide-backend self-test: ok  $name"
     else
       echo "oxide-backend self-test: BAD $name: rc $rc (want $want), output: $out"
+      fails=$((fails + 1))
+    fi
+  }
+  cargo_env() { sed -n "s/^$1=//p" "$t/cargo-env"; } # what the stub cargo saw: LIB, LINKER or PATH
+  is() { # is NAME WANT GOT: one equality of the self-test
+    if [ "$3" = "$2" ]; then
+      echo "oxide-backend self-test: ok  $1"
+    else
+      echo "oxide-backend self-test: BAD $1: got '$3', want '$2'"
+      fails=$((fails + 1))
+    fi
+  }
+  starts() { # starts NAME PREFIX GOT
+    case $3 in
+      "$2"*) echo "oxide-backend self-test: ok  $1" ;;
+      *)
+        echo "oxide-backend self-test: BAD $1: got '${3:0:200}', want it to start with '$2'"
+        fails=$((fails + 1))
+        ;;
+    esac
+  }
+  prov() { # prov NAME TEXT: the build line of the installed PROVENANCE holds TEXT
+    if sed -n 2p "$t/backends/$rev/PROVENANCE" 2> /dev/null | grep -qF -- "$2"; then
+      echo "oxide-backend self-test: ok  $1"
+    else
+      echo "oxide-backend self-test: BAD $1: '$2' is not in $(sed -n 2p "$t/backends/$rev/PROVENANCE" 2> /dev/null)"
       fails=$((fails + 1))
     fi
   }
@@ -167,7 +334,7 @@ EOF
     echo "oxide-backend self-test: BAD the installed backend is not the checkout's build: $(cat "$d/librustc_codegen_cuda.so")"
     fails=$((fails + 1))
   fi
-  [ "$(head -n 1 "$d/PROVENANCE")" = "source: NVIDIA/cuda-rust $rev, checkout $t/ck/${rev:0:7}" ] && echo "oxide-backend self-test: ok  PROVENANCE opens with the source rev and checkout" || { echo "oxide-backend self-test: BAD PROVENANCE: $(head -n 1 "$d/PROVENANCE")"; fails=$((fails + 1)); }
+  [ "$(head -n 1 "$d/PROVENANCE")" = "source: NVIDIA/cuda-rust $rev, checkout $tn/ck/${rev:0:7}" ] && echo "oxide-backend self-test: ok  PROVENANCE opens with the source rev and checkout" || { echo "oxide-backend self-test: BAD PROVENANCE: $(head -n 1 "$d/PROVENANCE")"; fails=$((fails + 1)); }
   run 'the built backend passes --check' 0 'oxide-backend: .* rev 01234567$' bash "$ob" --check
   run 'CUDA_OXIDE_BACKEND is the file --check reads' 70 'no backend at /nowhere/lib\.so' env CUDA_OXIDE_BACKEND=/nowhere/lib.so bash "$ob" --check
   printf 'ffffffffffffffffffffffffffffffffffffffff\n' > "$d/source-rev.txt"
@@ -183,9 +350,80 @@ EOF
   # a checkout that is not the pin's
   cp -R "$t/ck/${rev:0:7}" "$t/ck/fffffff"
   rm -rf "$t/backends"
-  run 'a checkout of another rev is refused by name and installs nothing' 70 "the checkout $t/ck/fffffff is not named for the pin $rev" env CK_NAME=fffffff bash "$ob"
+  run 'a checkout of another rev is refused by name and installs nothing' 70 "the checkout $tn/ck/fffffff is not named for the pin $rev" env CK_NAME=fffffff bash "$ob"
   [ ! -e "$t/backends/$rev/librustc_codegen_cuda.so" ] && echo "oxide-backend self-test: ok  nothing was installed" || { echo "oxide-backend self-test: BAD a backend was installed"; fails=$((fails + 1)); }
   run 'a usage error ends 64' 64 'usage:' bash "$ob" --nonsense
+  # No home to default the root from: a named refusal, never a path under /.
+  run 'with HOME unset --path is refused by name' 70 'oxide-backend: HOME is not set' env -u BLOOMERY_OXIDE_BACKENDS -u CARGO_HOME -u HOME bash "$ob" --path
+  run 'with HOME unset --path prints nothing' 70 '^$' sh -c "env -u BLOOMERY_OXIDE_BACKENDS -u CARGO_HOME -u HOME bash '$ob' --path 2> /dev/null"
+  run 'with HOME unset --check is refused by name' 70 'oxide-backend: HOME is not set' env -u BLOOMERY_OXIDE_BACKENDS -u CARGO_HOME -u HOME bash "$ob" --check
+  run 'with HOME unset a named root still works' 0 "^$t/backends/$rev/librustc_codegen_cuda\\.so\$" env -u HOME bash "$ob" --path
+  run 'a drive-looking root is a relative path on Linux' 0 "^$tr/C:/x/$rev/librustc_codegen_cuda\\.so\$" env BLOOMERY_OXIDE_BACKENDS=C:/x bash "$ob" --path
+  # Windows (Git Bash): the backend is a .dll, and every path is a drive path with forward slashes.
+  local w="$t/win:$t/bin:$PATH"
+  rm -rf "$t/backends"
+  run 'on Windows the backend is the .dll under the root' 0 "^$t/backends/$rev/rustc_codegen_cuda\\.dll\$" env PATH="$w" bash "$ob" --path
+  run 'on Windows the default root is USERPROFILE/.cargo with forward slashes' 0 "^C:/Users/me/\\.cargo/cuda-oxide-bloomery/$rev/rustc_codegen_cuda\\.dll\$" env -u BLOOMERY_OXIDE_BACKENDS -u CARGO_HOME 'USERPROFILE=C:\Users\me' PATH="$w" bash "$ob" --path
+  run 'a backslash CARGO_HOME is a drive path, not a path under the tree' 0 "^D:/cargo/cuda-oxide-bloomery/$rev/rustc_codegen_cuda\\.dll\$" env -u BLOOMERY_OXIDE_BACKENDS 'CARGO_HOME=D:\cargo' PATH="$w" bash "$ob" --path
+  run 'the Windows build with no ffi.lib is refused by name' 70 'no ffi\.lib .*install libffi:x64-windows with vcpkg' env -u VCPKG_ROOT -u LIBFFI_LIB_DIR PATH="$w" bash "$ob"
+  [ ! -e "$t/backends/$rev" ] && echo "oxide-backend self-test: ok  nothing was built or installed without ffi.lib" || { echo "oxide-backend self-test: BAD something was installed without ffi.lib"; fails=$((fails + 1)); }
+  run 'the Windows build installs the .dll of the pin' 0 "oxide-backend: $t/backends/$rev/rustc_codegen_cuda\\.dll rev 01234567\$" env -u VCPKG_ROOT LIBFFI_LIB_DIR="$t/ffi/lib" LIB='C:/sdk/lib' PATH="$w" bash "$ob"
+  [ "$(cargo_env LIB)" = "$t/ffi/lib;C:/sdk/lib" ] && echo "oxide-backend self-test: ok  the Windows build puts ffi.lib's directory first on LIB" || { echo "oxide-backend self-test: BAD the build saw LIB=$(cargo_env LIB), not $t/ffi/lib;C:/sdk/lib"; fails=$((fails + 1)); }
+  run 'the installed .dll passes --check on Windows' 0 'rev 01234567$' env PATH="$w" bash "$ob" --check
+  run 'on Windows with USERPROFILE unset --path is refused by name' 70 'oxide-backend: USERPROFILE is not set' env -u BLOOMERY_OXIDE_BACKENDS -u CARGO_HOME -u USERPROFILE PATH="$w" bash "$ob" --path
+  run 'on Windows with USERPROFILE unset --path prints nothing' 70 '^$' sh -c "env -u BLOOMERY_OXIDE_BACKENDS -u CARGO_HOME -u USERPROFILE PATH='$w' bash '$ob' --path 2> /dev/null"
+  run 'on Windows with USERPROFILE unset --check is refused by name' 70 'oxide-backend: USERPROFILE is not set' env -u BLOOMERY_OXIDE_BACKENDS -u CARGO_HOME -u USERPROFILE PATH="$w" bash "$ob" --check
+  run 'on Windows a drive path is an absolute root' 0 "^E:/b/cuda-oxide-bloomery/$rev/rustc_codegen_cuda\\.dll\$" env BLOOMERY_OXIDE_BACKENDS=E:/b/cuda-oxide-bloomery PATH="$w" bash "$ob" --path
+  run 'on Windows a backslash drive root is a drive path' 0 "^E:/b/$rev/rustc_codegen_cuda\\.dll\$" env 'BLOOMERY_OXIDE_BACKENDS=E:\b' PATH="$w" bash "$ob" --path
+  # A relative root is the tree's, written as the path `pwd -W` gives (where bash has no -W, a shim answers it with a link to the tree).
+  ln -s "$t/tree" "$t/treelink"
+  run 'on Windows a relative root is under the tree as `pwd -W` prints it' 0 "^$t/treelink/rel/$rev/rustc_codegen_cuda\\.dll\$" env BLOOMERY_OXIDE_BACKENDS=rel PATH="$w" SHIM_W="$t/treelink" bash -c 'pwd() { if [ "${1-}" = -W ]; then echo "$SHIM_W"; else builtin pwd "$@"; fi; }; export -f pwd; exec bash "$0" "$@"' "$ob" --path
+  case $(uname -s 2> /dev/null) in
+    MINGW* | MSYS* | CYGWIN*)
+      run 'on Git Bash a relative root is under the tree as `pwd -W` prints it' 0 "^$(cd "$t/tree" && pwd -W)/rel/$rev/rustc_codegen_cuda\\.dll\$" env BLOOMERY_OXIDE_BACKENDS=rel PATH="$PATH" bash "$ob" --path
+      ;;
+  esac
+  # The Windows build's environment, the way cargo-oxide's backend command finds it (backend.rs): ffi.lib from LIBFFI_LIB_DIR, each
+  # LIB entry, VCPKG_ROOT, then each PATH directory that holds vcpkg; lld-link when it is on PATH and no linker is named; libffi's
+  # bin directory and the toolchain's first on PATH.
+  winbuild() { # winbuild NAME WANT PATTERN [VAR=value…]: a Windows build in a fresh root, with none of those lookups set but the ones given
+    local name=$1 want=$2 pat=$3
+    shift 3
+    rm -rf "$t/backends"
+    run "$name" "$want" "$pat" env -u VCPKG_ROOT -u LIBFFI_LIB_DIR -u LIBFFI_BIN_DIR -u LIB -u CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER PATH="$w" "$@" bash "$ob"
+  }
+  local sr=$t/sysroot/bin vx=$t/vcpkg/installed/x64-windows
+  winbuild 'VCPKG_ROOT names ffi.lib under installed/x64-windows/lib' 0 'oxide-backend: ' VCPKG_ROOT="$t/vcpkg"
+  is 'the VCPKG_ROOT build puts that lib directory first on LIB' "$vx/lib" "$(cargo_env LIB)"
+  starts 'the VCPKG_ROOT build puts that bin directory and the toolchain bin first on PATH' "$vx/bin:$sr:" "$(cargo_env PATH)"
+  prov 'PROVENANCE names the lib and the loader PATH' "LIB with $vx/lib first, PATH with $vx/bin:$sr first, linker"
+  winbuild 'a LIB entry that holds ffi.lib is found' 0 'oxide-backend: ' LIB="$t/nolib/lib;$t/ffi2/lib"
+  is 'the LIB entry that holds ffi.lib goes first, the LIB it came from stays' "$t/ffi2/lib;$t/nolib/lib;$t/ffi2/lib" "$(cargo_env LIB)"
+  winbuild 'a PATH directory that holds vcpkg names its installed/x64-windows/lib' 0 'oxide-backend: ' PATH="$t/vcp:$w"
+  is 'the vcpkg directory of PATH puts its lib first on LIB' "$t/vcp/installed/x64-windows/lib" "$(cargo_env LIB)"
+  winbuild 'a LIBFFI_LIB_DIR without ffi.lib falls through to VCPKG_ROOT' 0 'oxide-backend: ' LIBFFI_LIB_DIR="$t/nolib/lib" VCPKG_ROOT="$t/vcpkg"
+  is 'the fall-through lands on the VCPKG_ROOT lib directory' "$vx/lib" "$(cargo_env LIB)"
+  winbuild 'a VCPKG_ROOT that is no directory is not a source' 70 'no ffi\.lib ' VCPKG_ROOT="$t/vcpkg-none"
+  winbuild 'LIBFFI_LIB_DIR comes before VCPKG_ROOT' 0 'oxide-backend: ' LIBFFI_LIB_DIR="$t/ffi2/lib" VCPKG_ROOT="$t/vcpkg"
+  is 'LIBFFI_LIB_DIR is the first on LIB' "$t/ffi2/lib" "$(cargo_env LIB)"
+  winbuild 'LIBFFI_BIN_DIR, a directory, is libffi bin on PATH' 0 'oxide-backend: ' LIBFFI_LIB_DIR="$t/ffi3/lib" LIBFFI_BIN_DIR="$t/ffibin"
+  starts 'LIBFFI_BIN_DIR leads PATH, then the toolchain bin' "$t/ffibin:$sr:" "$(cargo_env PATH)"
+  winbuild 'a lib directory with no sibling bin adds only the toolchain bin' 0 'oxide-backend: ' LIBFFI_LIB_DIR="$t/ffi3/lib"
+  starts 'PATH leads with the toolchain bin alone' "$sr:" "$(cargo_env PATH)"
+  winbuild 'a drive-path sysroot is written the way Git Bash holds it on PATH' 0 'oxide-backend: ' LIBFFI_LIB_DIR="$t/ffi3/lib" 'STUB_SYSROOT=C:\Users\me\tc'
+  starts 'the toolchain bin is /c/Users/me/tc/bin' "/c/Users/me/tc/bin:" "$(cargo_env PATH)"
+  winbuild 'the Windows build takes lld-link when it is on PATH' 0 'oxide-backend: ' LIBFFI_LIB_DIR="$t/ffi/lib" PATH="$t/lld:$w"
+  is 'lld-link is the linker cargo saw' lld-link "$(cargo_env LINKER)"
+  prov 'PROVENANCE names lld-link' ', linker lld-link'
+  winbuild 'a linker the caller names is kept over lld-link' 0 'oxide-backend: ' LIBFFI_LIB_DIR="$t/ffi/lib" PATH="$t/lld:$w" CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=link.exe
+  is 'link.exe is the linker cargo saw' link.exe "$(cargo_env LINKER)"
+  if ! (PATH="$w" command -v lld-link > /dev/null 2>&1); then
+    winbuild 'with no lld-link on PATH no linker is named' 0 'oxide-backend: ' LIBFFI_LIB_DIR="$t/ffi/lib"
+    is 'no linker reached cargo' '' "$(cargo_env LINKER)"
+    prov 'PROVENANCE names the default linker' ', linker the default'
+  else
+    echo "oxide-backend self-test: skip the case with no lld-link: this host has one on PATH"
+  fi
   if [ "$fails" = 0 ]; then
     echo "oxide-backend self-test: all green"
   else

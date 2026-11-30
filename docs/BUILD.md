@@ -1,6 +1,6 @@
 # Building and running bloomery
 
-This page is for building and running bloomery on your own Linux host.
+This page is for building and running bloomery on your own Linux host. Native Windows (`x86_64-pc-windows-msvc`) has its own page, [`windows-build.md`](windows-build.md), which lists what differs.
 
 The `just` recipes and `tools/box.sh` are the maintainers' tooling for one remote workstation. `tools/box.sh` copies the tree there over ssh and runs the recipe's command inside the quotes. Those commands take lock files under `/root` (a gate lock per card, a machine-wide timing lease), check the cards first and source an environment file of that machine. On a Linux host with a card of its own, `BLOOMERY_BOX_LOCAL=1` runs the same recipes there instead, on the cards in view and with the locks in a directory of yours ([`contrib/local-check.md`](contrib/local-check.md), section 3). This page gives the direct commands: `cargo oxide build …`, then `target/release/<bin>` with the model file named in an environment variable or a flag.
 
@@ -67,9 +67,10 @@ path and version from `cargo oxide doctor` as well; see the [toolchain ledger](u
 | Triple | Flags | Machine |
 |---|---|---|
 | `x86_64-unknown-linux-gnu` | `-C target-cpu=znver3 -C target-feature=-sse4a` | the development machine (Zen 3) |
+| `x86_64-pc-windows-msvc` | `-C target-cpu=znver3 -C target-feature=-sse4a -C link-arg=/STACK:8388608` | the development machine booted into Windows ([`windows-build.md`](windows-build.md#the-cpu-flag)) |
 | `aarch64-unknown-linux-gnu` | `-C target-cpu=native` | a DGX Spark, building for itself |
 
-Every bit gate runs under the x86_64 flags. An x86_64 host that is not Zen 3 has not been tested; on an older AMD or an Intel CPU a binary built for `znver3` may stop with an illegal instruction. To build for your own x86_64 CPU, change that triple's list in `.cargo/config.toml`, for example to `target-cpu=native`; the oxide file follows from it. `tools/check-rustflags.sh` (`just check-rustflags`) checks that the x86_64 list still names `znver3` and `-sse4a`, that the aarch64 list names no x86 CPU or feature, and that the generator returns the config's list, so it fails after that change; that check is the maintainers'. The kernels carry their own `#[target_feature]` attributes and need AVX2 and FMA in any case.
+Every bit gate runs under the x86_64 flags. An x86_64 host that is not Zen 3 has not been tested; on an older AMD or an Intel CPU a binary built for `znver3` may stop with an illegal instruction. To build for your own x86_64 CPU, change that triple's list in `.cargo/config.toml`, for example to `target-cpu=native`; the oxide file follows from it. `tools/check-rustflags.sh` (`just check-rustflags`) checks that the x86_64 lists (Linux and Windows) still name `znver3` and `-sse4a`, that the Windows list keeps its stack reserve, that the aarch64 list names no x86 CPU or feature, and that the generator returns the config's list, so it fails after that change; that check is the maintainers'. The kernels carry their own `#[target_feature]` attributes and need AVX2 and FMA in any case.
 
 ## Building
 
