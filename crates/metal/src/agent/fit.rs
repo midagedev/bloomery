@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+use gguf::Split;
 use serve::exit::Code;
 
 use super::refuse::Refusal;
@@ -106,6 +107,63 @@ pub fn of_path(path: &Path, wants: &Wants, cap: usize, free: u64) -> Result<Fits
         )));
     }
     crate::arch::fit_at(split, path, wants.ctx, cap, free)
+}
+
+/// What an open is judged at: the file's fit and the device's free bytes it was judged at, the
+/// figure the session's own room rule is held to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Judged {
+    pub fits: Fits,
+    pub free: u64,
+}
+
+impl Judged {
+    /// The line naming the room's cut of an unset `--ctx`; none when the default stands or a
+    /// count was asked.
+    #[must_use]
+    pub fn note(&self) -> Option<String> {
+        self.fits.unasked.and_then(|unasked| unasked.note())
+    }
+}
+
+/// The fit of the file `split` at the open, `asked` cache rows or the default under `cap`, at one
+/// reading of the device's free bytes ([`at_open_with`] on the device's census). Every caller that
+/// opens a session takes its rows from this: the cut of an unset count, the room rule and the
+/// session's own check (`Session::open_model_as`'s `judged`) hold to the figure it returns.
+///
+/// # Errors
+/// The refusal of a start, in the class of its [`Unfit`]: a memory the session does not fit is
+/// `no-fit` offering `--ctx N`; a census that cannot be read is the unnamed class, by name.
+pub fn at_open(
+    split: &Split,
+    model: &Path,
+    asked: Option<usize>,
+    cap: usize,
+) -> Result<Judged, Refusal> {
+    at_open_with(split, model, asked, cap, || {
+        crate::plan::device_room().map(|d| d.free)
+    })
+}
+
+/// [`at_open`] with the census as `read` gives it: read once, here.
+///
+/// # Errors
+/// As [`at_open`].
+pub fn at_open_with(
+    split: &Split,
+    model: &Path,
+    asked: Option<usize>,
+    cap: usize,
+    read: impl FnOnce() -> Result<u64, String>,
+) -> Result<Judged, Refusal> {
+    let free = read().map_err(|e| {
+        Refusal::new(
+            Code::Refused,
+            format!("the device's free bytes could not be read: {e}"),
+        )
+    })?;
+    let fits = crate::arch::fit_at(split, model, asked, cap, free).map_err(|e| e.refusal())?;
+    Ok(Judged { fits, free })
 }
 
 #[cfg(test)]
@@ -281,5 +339,94 @@ mod tests {
         assert_eq!(past.refusal().next, [["--ctx", "4096"]]);
         assert_eq!(room.refusal().next, [["--ctx", "512"]]);
         assert_eq!(none.refusal().next, nothing);
+    }
+
+    /// The synthetic file at `dir`, whose header and tensor table the plan reads.
+    fn synthetic(dir: &Path) -> (PathBuf, crate::plan::Header) {
+        let path = dir.join("synthetic.gguf");
+        fs::write(&path, crate::arch::synthetic_header().0).expect("a file");
+        let header = open_plan_header(&path).expect("the header reads");
+        (path, header)
+    }
+
+    /// An open with no `--ctx` is cut, checked and handed on at one reading of the free bytes: the
+    /// census is read once, the rows are the largest that fit that figure (the cut leaves less than
+    /// a row's bytes of room), the figure is what the open's own room rule is given, and the line
+    /// naming the cut states it. Mutant: the figure handed on one byte under the one the cut used.
+    #[test]
+    fn an_unasked_start_cuts_and_hands_on_the_one_reading() {
+        let dir = scratch("one-reading");
+        let (path, header) = synthetic(&dir);
+        let split = header.split();
+        let held = |rows: usize| {
+            at_open_with(split, &path, Some(rows), 4096, || Ok(u64::MAX))
+                .expect("the rows hold")
+                .fits
+                .held_bytes
+        };
+        let rows = 48;
+        let row = held(rows + 1) - held(rows);
+        assert!(row >= 4, "a row of the cache costs bytes: {row}");
+        // The room the cut fills to within a fraction of a row, as a census leaves it.
+        let free = held(rows) + row / 4;
+        let mut reads = 0;
+        let judged = at_open_with(split, &path, None, 4096, || {
+            reads += 1;
+            Ok(free)
+        })
+        .expect("the cut's own session fits the reading it was cut at");
+        assert_eq!((reads, judged.free, judged.fits.ctx), (1, free, rows));
+        assert_eq!(judged.fits.held_bytes, held(rows));
+        assert!(judged.fits.held_bytes <= judged.free);
+        assert!(judged.note().is_some_and(|n| n.contains(&free.to_string())));
+        fs::remove_dir_all(dir).expect("cleaned");
+    }
+
+    /// A memory refusal at the open ends as the start's fit check ends the same refusal: `no-fit`
+    /// (80) offering the most rows that hold, a count past the file's training `usage` (64)
+    /// offering its limit, and a census that cannot be read the unnamed class, by name. The count
+    /// offered starts and one more does not. Mutant: the refusal taken as its words alone
+    /// (`Refusal::from`), which is the unnamed class with no `next`.
+    #[test]
+    fn a_memory_refusal_at_the_open_is_no_fit_offering_the_rows_that_hold() {
+        let dir = scratch("open-class");
+        let (path, header) = synthetic(&dir);
+        let split = header.split();
+        let held = |rows: usize| {
+            at_open_with(split, &path, Some(rows), 4096, || Ok(u64::MAX))
+                .expect("the rows hold")
+                .fits
+                .held_bytes
+        };
+        let free = held(1_000) - 1;
+        let refused = at_open_with(split, &path, Some(1_000), 4096, || Ok(free))
+            .expect_err("a count the free bytes cannot hold");
+        assert_eq!(refused.code, Code::NoFit, "{refused}");
+        assert_eq!(refused.code.status(), 80);
+        assert_eq!(refused.next, [["--ctx", "999"]]);
+        let offered = at_open_with(split, &path, Some(999), 4096, || Ok(free)).expect("it starts");
+        assert_eq!(offered.fits.ctx, 999);
+        assert!(at_open_with(split, &path, Some(1_000), 4096, || Ok(free)).is_err());
+
+        let past = at_open_with(split, &path, Some(262_145), 4096, || Ok(u64::MAX))
+            .expect_err("past the file's training");
+        assert_eq!(
+            (past.code, past.next),
+            (
+                Code::Usage,
+                vec![vec!["--ctx".to_owned(), "262144".to_owned()]]
+            )
+        );
+
+        let unread = at_open_with(split, &path, None, 4096, || Err("no census".to_owned()))
+            .expect_err("no free bytes");
+        assert_eq!(unread.code, Code::Refused);
+        assert!(
+            unread
+                .message
+                .contains("the device's free bytes could not be read: no census"),
+            "{unread}"
+        );
+        fs::remove_dir_all(dir).expect("cleaned");
     }
 }

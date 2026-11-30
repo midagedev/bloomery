@@ -1,8 +1,10 @@
 //! The room rule: the bytes a session asks of the driver held to the
 //! device's free bytes, generic over the family's byte plan
 //! ([`SessionBytes`]). The one refusal the header alone cannot decide: the
-//! census reads the free bytes and hands them over (the open its reading,
-//! the plan the same figure).
+//! census reads the free bytes and hands them over. A start reads them once,
+//! and its cut of the cache's rows, its room check and the open's own rule
+//! ([`room_at_open`]) all hold to that figure; an open that no start judged
+//! reads them itself.
 
 /// A pass-through page: Apple silicon's, the size a Metal buffer's bytes round
 /// up to in the driver's count.
@@ -151,6 +153,25 @@ pub fn room<F: SessionBytes>(
         free,
         largest_ctx_of(file, ctx, every, free),
     )))
+}
+
+/// The open's room rule at the figure the open is held to: `judged`, the free
+/// bytes the start cut and checked the cache's rows at, when it took one, else
+/// the one reading `read` takes. A cut leaves less than a row's bytes of room
+/// (the largest cache that fits), so a census read again after it can refuse
+/// the cut's own session; one figure for the cut and the check cannot.
+pub fn room_at_open<F: SessionBytes>(
+    file: &F,
+    checked: &F::Checked,
+    every: u32,
+    judged: Option<u64>,
+    read: impl FnOnce() -> Result<u64, F::Error>,
+) -> Result<(), F::Error> {
+    let free = match judged {
+        Some(free) => free,
+        None => read()?,
+    };
+    room(file, checked, every, free)
 }
 
 /// Whether a session of `bytes` fits `free` bytes of the device's room: the

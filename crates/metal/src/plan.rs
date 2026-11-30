@@ -205,7 +205,7 @@ pub struct Unasked {
     /// `ctx` unless the device's room cut it.
     pub default: usize,
     /// The device's free bytes the cut was judged at; none when the census
-    /// could not be read, and the open reads it again.
+    /// could not be read.
     pub free: Option<u64>,
 }
 
@@ -251,6 +251,9 @@ pub struct Fits {
     /// The bytes the session asks of the driver at those rows, the copies it makes later among
     /// them.
     pub held_bytes: u64,
+    /// The cut of an unasked count, with the room it was judged at; none for a count that was
+    /// asked.
+    pub unasked: Option<Unasked>,
 }
 
 /// Why a file does not fit: its shape, the rows asked of it or the room.
@@ -446,6 +449,22 @@ fn tally(t: &crate::session::room::Tally) -> String {
 pub struct Printed {
     pub lines: Vec<String>,
     pub code: u8,
+}
+
+impl Printed {
+    /// The room's cut of an unasked count ([`Unasked::note`]) as a line, right after the line
+    /// naming the rows; no line when the default stands or the count was asked.
+    pub fn note_cut(&mut self, unasked: Option<Unasked>) {
+        let Some(note) = unasked.and_then(|u| u.note()) else {
+            return;
+        };
+        let at = self
+            .lines
+            .iter()
+            .position(|l| l.starts_with("plan: ctx="))
+            .map_or(self.lines.len(), |i| i + 1);
+        self.lines.insert(at, format!("plan: {note}"));
+    }
 }
 
 /// The plan's lines for `outcome`, read at a cache of `ctx` rows from the file

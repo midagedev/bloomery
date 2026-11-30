@@ -11,8 +11,8 @@ use gguf::Split;
 
 use super::check::{Checked, Outcome, Refusal, check, check_room};
 use crate::plan::{
-    Fits, Header, HostMemory, Item, Printed, Unfit, Verdict, device_room, past_limit, render,
-    trained_ctx,
+    Fits, Header, HostMemory, Item, Printed, Unasked, Unfit, Verdict, device_room, past_limit,
+    render, trained_ctx,
 };
 use crate::session::room::{self, Bytes, SessionBytes};
 
@@ -56,19 +56,11 @@ impl SessionBytes for File<'_> {
     }
 }
 
-/// The cache rows of an open that asked for none: the smaller of `cap` and
-/// the file's `context_length`, cut to the largest cache whose session fits
-/// the device's free bytes. A file with no `context_length` count is refused
-/// by name.
-///
-/// # Errors
-/// The missing count, by its key.
-pub fn unasked_ctx(split: &Split, cap: usize, model: &Path) -> Result<usize, String> {
-    unasked_ctx_at(split, cap, model, device_room().ok().map(|d| d.free))
-}
-
-/// [`unasked_ctx`] at `free` bytes of the device's room, the figure the caller already read
-/// (`None` when the census could not be read: the default stands).
+/// The cache rows of an open that asked for none, at `free` bytes of the device's room (`None`
+/// when the census could not be read: the default stands): the smaller of `cap` and the file's
+/// `context_length`, cut to the largest cache whose session fits `free`. A file with no
+/// `context_length` count is refused by name. The caller reads the census once and holds
+/// everything it judges to that figure.
 ///
 /// # Errors
 /// The missing count, by its key.
@@ -77,11 +69,12 @@ pub fn unasked_ctx_at(
     cap: usize,
     model: &Path,
     free: Option<u64>,
-) -> Result<usize, String> {
+) -> Result<Unasked, String> {
     let default = cap.min(trained_ctx(split, model)?);
-    Ok(free.map_or(default, |free| {
+    let ctx = free.map_or(default, |free| {
         crate::session::room::unasked_ctx(&File(split), default, 0, free)
-    }))
+    });
+    Ok(Unasked { ctx, default, free })
 }
 
 /// What the file `split` asks of the device, read from its header and tensor table alone: the
@@ -99,17 +92,25 @@ pub fn fit_at(
     free: u64,
 ) -> Result<Fits, Unfit> {
     let train = trained_ctx(split, model).map_err(Unfit::Unsupported)?;
-    let ctx = match asked {
+    let (ctx, unasked) = match asked {
         Some(ctx) if ctx > train => return Err(past_limit(model, ctx, train)),
-        Some(ctx) => ctx,
-        None => unasked_ctx_at(split, cap, model, Some(free)).map_err(Unfit::Unsupported)?,
+        Some(ctx) => (ctx, None),
+        None => {
+            let unasked =
+                unasked_ctx_at(split, cap, model, Some(free)).map_err(Unfit::Unsupported)?;
+            (unasked.ctx, Some(unasked))
+        }
     };
     let checked = check(split, ctx)
         .checked_or_first()
         .map_err(|e| Unfit::Unsupported(format!("{}: {e}", model.display())))?;
     let held_bytes = checked.bytes().held().requested;
     match room::room(&File(split), &checked, 0, free) {
-        Ok(()) => Ok(Fits { ctx, held_bytes }),
+        Ok(()) => Ok(Fits {
+            ctx,
+            held_bytes,
+            unasked,
+        }),
         Err(e) => Err(Unfit::NoFit {
             message: format!("{}: {e}", model.display()),
             need: Some(held_bytes),
@@ -129,19 +130,24 @@ pub fn plan_of(
     ctx: Option<usize>,
     cap: usize,
 ) -> Result<Printed, String> {
-    let ctx = match ctx {
-        Some(c) => c,
-        None => unasked_ctx(header.split(), cap, model)?,
-    };
     let device = device_room();
     let free = device.as_ref().map(|d| d.free).map_err(Clone::clone);
+    let (ctx, unasked) = match ctx {
+        Some(c) => (c, None),
+        None => {
+            let unasked = unasked_ctx_at(header.split(), cap, model, free.as_ref().ok().copied())?;
+            (unasked.ctx, Some(unasked))
+        }
+    };
     let outcome = check_room(header.split(), ctx, free);
-    Ok(render(
+    let mut printed = render(
         model,
         header.data,
         ctx,
         &outcome,
         &device,
         &HostMemory::probe(),
-    ))
+    );
+    printed.note_cut(unasked);
+    Ok(printed)
 }

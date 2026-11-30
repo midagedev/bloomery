@@ -24,6 +24,7 @@ use super::check::{self, Checked, Refusal};
 use super::clock::{StepClock, Trace};
 use super::ops::Walk;
 use super::pass::{self as rows, Pass, PassBufs, PassRoutes};
+use super::plan::File;
 use super::profile::ProfileGroup;
 use crate::device::MetalDevice;
 use crate::instance::{INKLING2_MINI, Instance};
@@ -32,7 +33,7 @@ use crate::library::Library;
 use crate::residency::Alloc;
 use crate::session::clock::Stepped;
 use crate::session::pass::{PassOut, Passed};
-use crate::session::room::{Bytes, Tally};
+use crate::session::room::{Bytes, Tally, room_at_open};
 use crate::stream::MetalStream;
 
 /// The family's name in an error.
@@ -222,7 +223,7 @@ impl Session {
         file: &ModelFile,
         ctx: usize,
     ) -> Result<Session, SessionError> {
-        Self::open_with(device, library, file, ctx, NvfpLayout::Mxfp8Quads)
+        Self::open_with(device, library, file, ctx, NvfpLayout::Mxfp8Quads, None)
     }
 
     /// [`Session::open`] with the folder's MXFP8 coda stacks loaded in the
@@ -233,26 +234,30 @@ impl Session {
     /// # Errors
     /// The check's refusal (a layout the coda does not take, a width it
     /// cannot hold), the room's, or the device's, by name.
+    ///
+    /// `judged` is the device's free bytes a start already cut `ctx` and
+    /// checked its room at ([`crate::agent::fit::Judged::free`]): the room rule
+    /// holds the session to that figure, so a census that moves after the cut
+    /// cannot refuse the cut's own session. `None` reads the census at the
+    /// room check, and a census that cannot be read is a refusal of its own.
     pub fn open_with(
         device: &MetalDevice,
         library: &Library,
         file: &ModelFile,
         ctx: usize,
         mx8: NvfpLayout,
+        judged: Option<u64>,
     ) -> Result<Session, SessionError> {
         let split = file.header();
         let checked = check::check_with(split, ctx, mx8)
             .checked_or_first()
             .map_err(SessionError::Refused)?;
-        let free = crate::plan::device_room().map(|d| d.free);
-        if let Ok(free) = free {
-            let held = checked.bytes().held().requested;
-            if held > free {
-                return Err(refuse(format!(
-                    "the session asks {held} bytes of the device, which has {free} free"
-                )));
-            }
-        }
+        room_at_open(&File(split), &checked, 0, judged, || {
+            crate::plan::device_room()
+                .map(|d| d.free)
+                .map_err(|e| Refusal(format!("the device's free bytes could not be read: {e}")))
+        })
+        .map_err(SessionError::Refused)?;
         let logit_scale = model::arch::inkling2::spec::read(split)
             .ok()
             .and_then(|r| r.spec.logit_epilogue)

@@ -124,6 +124,7 @@ use crate::instance::Instance;
 use crate::kernels::{Kernels, PASS_ROWS, SNAPS};
 use crate::library::Library;
 use crate::residency::{Alloc, ResidencyStats};
+use crate::session::room::room_at_open;
 use crate::stream::{GpuInterval, MetalStream, Settled, Signalled, host_secs};
 use objc2_metal::MTLDevice;
 
@@ -639,7 +640,15 @@ impl Session {
         every: u32,
         copies: MarkCopies,
     ) -> Result<Session, SessionError> {
-        Self::open_model_as(device, library, &ModelFile::open(path)?, ctx, every, copies)
+        Self::open_model_as(
+            device,
+            library,
+            &ModelFile::open(path)?,
+            ctx,
+            every,
+            copies,
+            None,
+        )
     }
 
     /// [`Session::open`] over a model file already open: a GGUF split or a
@@ -657,6 +666,7 @@ impl Session {
             ctx,
             CHECKPOINT_EVERY,
             MarkCopies::OnFirstMark,
+            None,
         )
     }
 
@@ -667,6 +677,11 @@ impl Session {
     /// [`MarkCopies::OnFirstMark`]. A file whose geometry some kernel cannot
     /// take, or whose instance is another than `library`'s, is refused by
     /// name.
+    ///
+    /// `judged` is the device's free bytes a start already cut `ctx` and checked its room at
+    /// ([`crate::agent::fit::Judged::free`]): the open's room rule holds the session to that
+    /// figure, so a census that moves after the cut cannot refuse the cut's own session. `None`
+    /// reads the census at the room check.
     pub fn open_model_as(
         device: &MetalDevice,
         library: &Library,
@@ -674,6 +689,7 @@ impl Session {
         ctx: usize,
         every: u32,
         copies: MarkCopies,
+        judged: Option<u64>,
     ) -> Result<Session, SessionError> {
         // The pipelines are built on a thread of their own while this one
         // reads the plan and loads the weights: the two share the device and
@@ -687,7 +703,7 @@ impl Session {
                 kernels.prepare_prefill()?;
                 Ok::<_, SessionError>((kernels, started.elapsed()))
             });
-            let loaded = Self::open_load(device, library, file, ctx, every, copies);
+            let loaded = Self::open_load(device, library, file, ctx, every, copies, judged);
             let built = pipelines
                 .join()
                 .unwrap_or_else(|p| std::panic::resume_unwind(p));
@@ -768,6 +784,7 @@ impl Session {
         ctx: usize,
         every: u32,
         copies: MarkCopies,
+        judged: Option<u64>,
     ) -> Result<Loaded, SessionError> {
         let started = Instant::now();
         // Every refusal the header and tensor table hold, in the order the
@@ -785,9 +802,11 @@ impl Session {
         }
         // The room rule, the one `--plan` prints as an item, before any
         // buffer is made: the session's bytes, the copies it makes later
-        // among them, held to the device's free bytes, the census's reading.
-        let free = device.info()?.free_bytes;
-        check::room(file.header(), &checked, every, free)?;
+        // among them, held to the device's free bytes: the figure the start judged at, else the
+        // census's reading.
+        room_at_open(file.header(), &checked, every, judged, || {
+            Ok(device.info()?.free_bytes)
+        })?;
         let mut stream = device.new_stream()?;
         stream.enable_residency(device.metal())?;
         let residency = stream

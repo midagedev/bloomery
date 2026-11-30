@@ -1871,6 +1871,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::instance::{FfnAxes, MoeAxes};
+    use crate::session::room::room_at_open;
 
     /// A file's header and tensor table, in memory, at a registered row's
     /// shapes (or `lfm3_instance`'s): two layers (the Qwen3.6 row's a delta
@@ -2589,6 +2590,42 @@ pub(crate) mod tests {
         assert!(
             refused.to_string().contains("a cache of 63 rows"),
             "{refused}"
+        );
+    }
+
+    /// The open's room rule at the figure a start cut the rows at. The cut leaves less than a row
+    /// of room, so a census read again after it can fall under the cut's own session: an open
+    /// given the figure it was judged at passes whatever the census says next (nothing, a byte
+    /// under the session's bytes, more), and an open that takes its own reading meets the lower
+    /// one by name. Mutant: `room_at_open` reading the census whatever `judged` is.
+    #[test]
+    fn an_open_is_held_to_the_figure_its_rows_were_cut_at() {
+        let t = Synthetic::new();
+        let split = t.split();
+        let free = {
+            let held = |rows| {
+                let checked = check(&split, rows).checked.expect("a clean table");
+                checked.bytes().expect("the bytes").held().requested
+            };
+            held(64) - 1
+        };
+        let rows = unasked_ctx(&split, 64, free);
+        assert_eq!(rows, 63, "the cut leaves a byte short of one row");
+        let checked = check(&split, rows).checked.expect("a clean table");
+        let asked = checked.bytes().expect("the bytes").held().requested;
+        assert!(asked <= free && free - asked < asked, "{asked} {free}");
+        for later in [asked - 1, 0, asked / 2, free, free + asked] {
+            room_at_open(&split, &checked, CHECKPOINT_EVERY, Some(free), || Ok(later))
+                .unwrap_or_else(|e| panic!("a census of {later} refused the cut's session: {e}"));
+        }
+        let lower = room_at_open(&split, &checked, CHECKPOINT_EVERY, None, || Ok(asked - 1))
+            .expect_err("an open that reads the census again meets the lower figure");
+        assert!(
+            lower.to_string().contains(&format!(
+                "the device's free bytes are {}; a cache of 62 rows fits",
+                asked - 1
+            )),
+            "{lower}"
         );
     }
 

@@ -111,7 +111,7 @@ none fits. A pick is:
 | `download` | bytes still to download; 0 when the file is cached |
 | `cached` | a verified copy is in the cache |
 | `place` | the placement the plan chose |
-| `ctx`, `slots` | context per slot and slot count the start serves |
+| `ctx`, `slots` | context per slot and slot count the plan reads at the pick; a start with no `--ctx` cuts the context again at its own reading of the free bytes, so the `ready` event's `ctx` is the one served |
 | `paged` | weight bytes paged from NVMe; 0 when the cards and host memory hold the model |
 | `fit` | `planned`: the server's own plan ran on the file's header; `estimate`: decided from file size alone |
 
@@ -160,8 +160,11 @@ Until `ready`, every route answers 503, and `GET /health` says where the start i
     {"status":"loading","phase":"fetch"|"plan"|"load","bytes_done":N,"bytes_total":N,
      "error":{"code":503,"message":"Loading model","type":"unavailable_error"}}
 
-`phase` is `fetch` (the download, with `bytes_done` of `bytes_total`), `plan` or `load`. After `ready`, `/health` is
-200 `{"status":"ok",...}`.
+`phase` is `fetch` (the download, with `bytes_done` of `bytes_total`), `plan` or `load`. A start reports them in the
+order `plan` (the pick), `fetch` (0 of 0 when the files are cached), `plan` (the fit check of the resolved file) and
+`load`, so `plan` comes twice. After `ready`, `/health` is 200 `{"status":"ok","slots_idle":N,"slots_processing":M}`
+while a slot is free, and 200 `{"status":"no slot available",...}` while a request holds every slot (503 under
+`/health?fail_on_no_slot`); both servers answer so.
 
 A start by name serves under the catalog name it was asked by (`nemotron-3-nano-4b`, not the name the file states;
 `--alias NAME` replaces it). A start with `-m PATH` or `--hf REPO` serves under the name its file states.

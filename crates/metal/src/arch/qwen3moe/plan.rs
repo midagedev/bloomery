@@ -20,17 +20,11 @@ use crate::session::room;
 
 pub use crate::plan::*;
 
-/// The cache rows of an open of `model` that asked for none: the smaller of
-/// `cap` and the file's `context_length`, cut to the largest cache whose
-/// session fits the device's free bytes when that default's does not
-/// ([`super::check::unasked_ctx`]). A file with no `context_length` count is
-/// refused by name.
-pub fn unasked_ctx(split: &Split, cap: usize, model: &Path) -> Result<Unasked, String> {
-    unasked_ctx_at(split, cap, model, device_room().ok().map(|d| d.free))
-}
-
-/// [`unasked_ctx`] at `free` bytes of the device's room, the figure the caller already read (`None`
-/// when the census could not be read: the default stands and the open reads it again).
+/// The cache rows of an open of `model` that asked for none, at `free` bytes of the device's room
+/// (`None` when the census could not be read: the default stands): the smaller of `cap` and the
+/// file's `context_length`, cut to the largest cache whose session fits `free` when that default's
+/// does not ([`super::check::unasked_ctx`]). A file with no `context_length` count is refused by
+/// name. The caller reads the census once and holds everything it judges to that figure.
 pub fn unasked_ctx_at(
     split: &Split,
     cap: usize,
@@ -59,13 +53,13 @@ pub fn fit_at(
     free: u64,
 ) -> Result<Fits, Unfit> {
     let train = trained_ctx(split, model).map_err(Unfit::Unsupported)?;
-    let ctx = match asked {
+    let (ctx, unasked) = match asked {
         Some(ctx) if ctx > train => return Err(past_limit(model, ctx, train)),
-        Some(ctx) => ctx,
+        Some(ctx) => (ctx, None),
         None => {
-            unasked_ctx_at(split, cap, model, Some(free))
-                .map_err(Unfit::Unsupported)?
-                .ctx
+            let unasked =
+                unasked_ctx_at(split, cap, model, Some(free)).map_err(Unfit::Unsupported)?;
+            (unasked.ctx, Some(unasked))
         }
     };
     let outcome = check(split, ctx);
@@ -82,7 +76,11 @@ pub fn fit_at(
         .held()
         .requested;
     match room::room(split, &checked, CHECKPOINT_EVERY, free) {
-        Ok(()) => Ok(Fits { ctx, held_bytes }),
+        Ok(()) => Ok(Fits {
+            ctx,
+            held_bytes,
+            unasked,
+        }),
         Err(e) => Err(Unfit::NoFit {
             message: format!("{}: {e}", model.display()),
             need: Some(held_bytes),

@@ -102,11 +102,10 @@ mod cli {
 
     use bloomery_metal::MetalDevice;
     use bloomery_metal::agent::drive::{self, Env};
-    use bloomery_metal::agent::fit::CTX_DEFAULT;
+    use bloomery_metal::agent::fit::{self, CTX_DEFAULT};
     use bloomery_metal::agent::flags::{Args, Draft};
     use bloomery_metal::agent::local::Local;
     use bloomery_metal::agent::refuse::{self, Refusal, Terminal};
-    use bloomery_metal::arch::qwen3moe::plan;
     use bloomery_metal::arch::qwen3moe::session::{
         CHECKPOINT_EVERY, MarkCopies, Session, StepMode,
     };
@@ -260,16 +259,11 @@ mod cli {
                 ),
             ));
         }
-        let ctx = match a.ctx {
-            Some(c) => c,
-            None => {
-                let unasked = plan::unasked_ctx(split, CTX_DEFAULT, path)?;
-                if let Some(note) = unasked.note() {
-                    eprintln!("bloomery-serve-metal: {note}");
-                }
-                unasked.ctx
-            }
-        };
+        let judged = fit::at_open(split, path, a.ctx, CTX_DEFAULT)?;
+        if let Some(note) = judged.note() {
+            eprintln!("bloomery-serve-metal: {note}");
+        }
+        let ctx = judged.fits.ctx;
         let arch = split
             .architecture()
             .ok_or_else(|| format!("{}: the header names no architecture", path.display()))?
@@ -298,6 +292,7 @@ mod cli {
             ctx,
             CHECKPOINT_EVERY,
             MarkCopies::AtOpen,
+            Some(judged.free),
         )
         .map_err(|e| e.to_string())?;
         // The session holds its own buffers: the file's mapping is not kept for the run.
@@ -398,7 +393,7 @@ mod cli {
         use bloomery_metal::MetalDevice;
         use bloomery_metal::agent::refuse::Refusal;
         pub use bloomery_metal::arch::inkling2::ARCH;
-        use bloomery_metal::arch::inkling2::{Session, plan};
+        use bloomery_metal::arch::inkling2::Session;
         use bloomery_metal::kernels::NvfpLayout;
         use bloomery_metal::model_arg::{self, Model};
         use model_hf::ModelFile;
@@ -408,7 +403,7 @@ mod cli {
         use serve::vocab::{ChatSurface, Vocab};
         use serve::{EngineProps, FATAL_LINGER, Server, ServerConfig, SlotConfig, TargetEngine};
 
-        use super::{Args, CTX_DEFAULT, bind};
+        use super::{Args, CTX_DEFAULT, bind, fit};
 
         /// The server over `file`, the model `model` resolved, as `a` asks, on `listener`.
         pub fn open(
@@ -427,10 +422,11 @@ mod cli {
             }
             let path = &model.path;
             let split = file.header();
-            let ctx = match a.ctx {
-                Some(c) => c,
-                None => plan::unasked_ctx(split, CTX_DEFAULT, path)?,
-            };
+            let judged = fit::at_open(split, path, a.ctx, CTX_DEFAULT)?;
+            if let Some(note) = judged.note() {
+                eprintln!("bloomery-serve-metal: {note}");
+            }
+            let ctx = judged.fits.ctx;
             let ChatSurface { template, name } = ChatSurface::read(
                 path,
                 split.value("tokenizer.chat_template"),
@@ -445,8 +441,15 @@ mod cli {
             let mx8 = NvfpLayout::mx8_of(a.mx8)
                 .map_err(|e| format!("{}={e}", bloomery_levers::METAL_MX8))?;
             let t0 = Instant::now();
-            let session = Session::open_with(&device, device.library(), &file, ctx, mx8)
-                .map_err(|e| e.to_string())?;
+            let session = Session::open_with(
+                &device,
+                device.library(),
+                &file,
+                ctx,
+                mx8,
+                Some(judged.free),
+            )
+            .map_err(|e| e.to_string())?;
             drop(file);
             eprintln!(
                 "bloomery-serve-metal: opened {} in {:.1} s, ctx {ctx}, prompt passes of up to \
