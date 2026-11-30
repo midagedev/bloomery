@@ -2,14 +2,25 @@
 //! Mac's Metal device: a model opened as `generate_metal` opens it, served
 //! by `serve::TargetEngine`.
 //!
-//!     bloomery-serve-metal (-m PATH | --hf REPO) [--host 127.0.0.1]
-//!                          [--port 8080] [--ctx C]
+//!     bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --hf REPO]
+//!                          [--recommend | --dry-run] [--json]
+//!                          [--host 127.0.0.1] [--port 8080] [--ctx C]
 //!                          [--chat-template-file PATH] [--alias NAME]
 //!                          [--queue-depth Q] [--api-key KEY] [--api-key-file F]
 //!                          [--draft lookup | --draft mtp --mtp SIDECAR]
 //!
-//! The model is a GGUF file's first shard or a checkpoint folder (an MLX
-//! folder as downloaded, no `prepare`); `--hf REPO` fetches a repo into the
+//! The start contract is the CUDA server's (`bloomery_metal::agent`, docs/agents.md):
+//! `--model NAME` picks the first verified row of the catalog's Mac table that
+//! fits this Mac's memory and fetches it; `--recommend` and `--dry-run` print the
+//! pick and stop with nothing downloaded; `bound`, `pick`, `ready` and `error`
+//! events (`serve::event`) go to stdout, `/health` answers 503 with its `phase`
+//! until the model is open, and the exit status is the refusal's class
+//! (`serve::exit::Code`).
+//! `--place`, `--parallel` and `-ngl` are refused with 64, as an `error` event
+//! too: the Mac has one pool of memory and one slot.
+//!
+//! The model of `-m` is a GGUF file's first shard or a checkpoint folder (an
+//! MLX folder as downloaded, no `prepare`); `--hf REPO` fetches a repo into the
 //! cache and opens it (`bloomery_metal::model_arg`). `--ctx-size` and `-c`
 //! are `--ctx` under llama-server's spellings; unset, the cache holds the
 //! smaller of 32768 rows and the file's `context_length`, cut to the largest
@@ -17,8 +28,8 @@
 //! the cut); an asked count that does not fit is refused by name. The file
 //! gives the vocabulary, `tokenizer.chat_template` the chat template
 //! (`--chat-template-file` replaces it) and the alias (`--alias` replaces
-//! it): `general.name`, else the folder's name, else the repo's, else the
-//! architecture's.
+//! it): the catalog name of a start by name, else `general.name`, else the
+//! folder's name, else the repo's, else the architecture's.
 //! Sampling is the sampler crate's chain; `temperature <= 0` is the
 //! session's argmax, the ids `generate_metal --tokens` picks for the same
 //! prompt ids.
@@ -71,9 +82,11 @@
 //! `BLOOMERY_SCREEN` (on unset) lets `d` open the server's live view on a
 //! terminal (`serve::live`); the start screen is the CUDA seats' alone.
 //!
-//! A bad flag or value is a named error and exit 64; a refusal of the file,
-//! the device or the session is a named error and exit 1; an engine failure
-//! while serving ends the run with exit 70. The body is macOS only;
+//! Every refusal is a named error whose exit status is its class: 64 a flag,
+//! value or name it refuses, 65 a file it does not serve, 66 no model, 69 no
+//! device, 74 the hub unreachable, 78 a `BLOOMERY_*` value, 80 a model that
+//! does not fit, 82 a cache short of disk, 83 a taken port, 70 an engine
+//! failure while serving, 1 any other refusal. The body is macOS only;
 //! elsewhere it refuses and exits 78.
 
 #[cfg(target_os = "macos")]
@@ -88,39 +101,28 @@ mod cli {
     use std::time::Instant;
 
     use bloomery_metal::MetalDevice;
+    use bloomery_metal::agent::drive::{self, Env};
+    use bloomery_metal::agent::fit::CTX_DEFAULT;
+    use bloomery_metal::agent::flags::{Args, Draft};
+    use bloomery_metal::agent::local::Local;
+    use bloomery_metal::agent::refuse::{self, Refusal, Terminal};
     use bloomery_metal::arch::qwen3moe::plan;
     use bloomery_metal::arch::qwen3moe::session::{
         CHECKPOINT_EVERY, MarkCopies, Session, StepMode,
     };
-    use bloomery_metal::model_arg;
-    use hf::source::Source;
+    use bloomery_metal::model_arg::{self, Model};
     use model_hf::ModelFile;
     use runtime::mtp::MtpDraft;
     use runtime::width::{Chosen, Mode as WidthMode, Wall};
     use runtime::{Choosing, Lookup, Speculative};
-    use serve::flag::{self, ApiKeys};
+    use serve::exit::Code;
+    use serve::listener::Listener;
     use serve::sampling::sampler_factory;
-    use serve::vocab::{ChatSurface, TemplateFile, Vocab};
+    use serve::vocab::{ChatSurface, Vocab};
     use serve::{
-        DraftProps, DraftWindow, EngineProps, FATAL_LINGER, ServeError, Server, ServerConfig,
-        SlotConfig, TargetEngine,
+        DraftProps, DraftWindow, EngineProps, FATAL_LINGER, Server, ServerConfig, SlotConfig,
+        TargetEngine,
     };
-
-    /// The cache rows' default cap.
-    const CTX_DEFAULT: usize = 32768;
-
-    const USAGE: &str = "\
-bloomery-serve-metal (-m PATH | --hf REPO) [--host H] [--port P] [--ctx C] [--chat-template-file PATH]
-                     [--alias NAME] [--queue-depth Q] [--api-key KEY] [--api-key-file F]
-                     [--draft lookup | --draft mtp --mtp SIDECAR]
-  --draft lookup            serves the n-gram lookup draft (no sidecar), two rows a pass
-  --draft mtp --mtp SIDECAR serves the MTP draft layer of the sidecar's folder, two rows a pass
-  PATH is a GGUF file (its first shard) or a checkpoint folder; REPO is fetched into the cache
-  --ctx (--ctx-size, -c) defaults to the smaller of 32768 and the file's context_length,
-  cut to the largest that fits the device's free bytes";
-
-    /// The model's path flags; `--hf` is the repo's.
-    const PATH_FLAGS: &[&str] = &["-m", "--model"];
 
     /// What this server starts the optional parts with: nothing, since `parse` takes no
     /// embedding model flag and no slot save directory, so the server's 501 answers name no flag.
@@ -129,107 +131,8 @@ bloomery-serve-metal (-m PATH | --hf REPO) [--host H] [--port P] [--ctx C] [--ch
         slot_save: None,
     };
 
-    struct Args {
-        model: Source,
-        host: String,
-        port: u16,
-        ctx: Option<usize>,
-        template_file: TemplateFile,
-        alias: Option<String>,
-        queue_depth: Option<usize>,
-        api_keys: ApiKeys,
-        /// `--draft`: which draft the server runs beside the session.
-        draft: Option<Draft>,
-        /// `--mtp`: the sidecar of `--draft mtp`.
-        mtp: Option<std::path::PathBuf>,
-        /// `BLOOMERY_MTP_WIDTH`: how many of a proposal's ids a pass verifies.
-        width: WidthMode,
-        /// `BLOOMERY_METAL_MX8`: the layout an Inkling 2 file's MXFP8 coda
-        /// stacks load in; `None` unset (the quads).
-        mx8: Option<&'static str>,
-    }
-
-    /// The drafts the server runs.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Draft {
-        /// `--draft mtp --mtp SIDECAR`: the sidecar's draft layer.
-        Mtp,
-        /// `--draft lookup`: the context's n-grams.
-        Lookup,
-    }
-
-    fn parse(width: Option<&str>, args: impl IntoIterator<Item = String>) -> Result<Args, String> {
-        let mut model = Vec::new();
-        let mut a = Args {
-            model: Source::File(String::new()),
-            host: "127.0.0.1".to_owned(),
-            port: 8080,
-            ctx: None,
-            template_file: TemplateFile::default(),
-            alias: None,
-            queue_depth: None,
-            api_keys: ApiKeys::default(),
-            draft: None,
-            mtp: None,
-            width: WidthMode::Cost,
-            mx8: None,
-        };
-        let mut it = args.into_iter();
-        while let Some(f) = it.next() {
-            let mut val = || it.next().ok_or_else(|| format!("{f} needs a value"));
-            match f.as_str() {
-                "-m" | "--model" | "--hf" => model.push((f.clone(), val()?)),
-                "--host" => a.host = val()?,
-                "--port" => a.port = flag::number(&f, &val()?)?,
-                c if flag::CTX.contains(&c) => a.ctx = Some(flag::number(&f, &val()?)?),
-                TemplateFile::FLAG => a.template_file.set(&val()?),
-                "--alias" => a.alias = Some(val()?),
-                "--queue-depth" => a.queue_depth = Some(flag::number(&f, &val()?)?),
-                k if flag::KEYS.contains(&k) => a.api_keys.add(&f, &val()?)?,
-                "--draft" => match val()?.as_str() {
-                    "mtp" => a.draft = Some(Draft::Mtp),
-                    "lookup" => a.draft = Some(Draft::Lookup),
-                    other => return Err(format!("--draft {other}: lookup or mtp\n{USAGE}")),
-                },
-                "--mtp" => a.mtp = Some(val()?.into()),
-                "--help" | "-h" => return Err(USAGE.to_owned()),
-                other => return Err(format!("unknown flag {other}\n{USAGE}")),
-            }
-        }
-        a.model = model_arg::named(&model, PATH_FLAGS, None, "-m PATH or --hf REPO")
-            .map_err(|e| format!("{e}\n{USAGE}"))?;
-        match (a.draft, &a.mtp) {
-            (Some(Draft::Mtp), None) => {
-                return Err(format!(
-                    "--draft mtp: the draft layer is the sidecar's; give --mtp SIDECAR\n{USAGE}"
-                ));
-            }
-            (None, Some(_)) => {
-                return Err(format!(
-                    "--mtp: the server drafts with the sidecar only under --draft mtp\n{USAGE}"
-                ));
-            }
-            (Some(Draft::Lookup), Some(_)) => {
-                return Err(format!(
-                    "--draft lookup: the lookup has no sidecar; --mtp goes with --draft mtp\n{USAGE}"
-                ));
-            }
-            _ => {}
-        }
-        if let Some(w) = width
-            && a.draft.is_none()
-        {
-            return Err(format!(
-                "{}={w}: it picks the width a drafted window verifies; give --draft lookup or mtp",
-                bloomery_levers::MTP_WIDTH
-            ));
-        }
-        a.width = WidthMode::of(width)
-            .map_err(|_| format!("{}: cost or fixed", bloomery_levers::MTP_WIDTH))?;
-        Ok(a)
-    }
-
     pub(super) fn run() -> ExitCode {
+        serve::event::enable();
         let levers = match bloomery_levers::at_main(&[
             bloomery_levers::SCREEN,
             bloomery_levers::MTP_WIDTH,
@@ -237,39 +140,18 @@ bloomery-serve-metal (-m PATH | --hf REPO) [--host H] [--port P] [--ctx C] [--ch
         ]) {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("bloomery-serve-metal: {e}");
-                return ExitCode::from(1);
+                let refusal = Refusal::new(Code::Lever, e.to_string());
+                return ExitCode::from(refuse::refuse(&mut Terminal, &refusal));
             }
         };
         serve::live::enable(levers.screen());
-        let a = match parse(levers.mtp_width(), std::env::args().skip(1)) {
-            Ok(a) => Args {
-                mx8: levers.metal_mx8(),
-                ..a
-            },
-            Err(e) => {
-                eprintln!("bloomery-serve-metal: {e}");
-                return ExitCode::from(64);
-            }
+        let env = Env {
+            width: levers.mtp_width(),
+            mx8: levers.metal_mx8(),
         };
-        let server = match open(a) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("bloomery-serve-metal: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        let e = server.run();
-        eprintln!("bloomery-serve-metal: {e}");
-        match e {
-            // EX_SOFTWARE: the engine, not the listener, ended the run.
-            ServeError::Engine(_) => ExitCode::from(70),
-            ServeError::Io(_)
-            | ServeError::Template(_)
-            | ServeError::SlotSavePath(_)
-            | ServeError::NoStops
-            | ServeError::Slots(_) => ExitCode::from(1),
-        }
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        let mut world = Local::new(open);
+        ExitCode::from(drive::run(&mut world, &mut Terminal, &argv, &env))
     }
 
     /// The MTP draft layer of the sidecar at `path` opened beside `session`, as
@@ -345,31 +227,37 @@ bloomery-serve-metal (-m PATH | --hf REPO) [--host H] [--port P] [--ctx C] [--ch
         )?))
     }
 
-    /// The server over `engine` on `addr`, with [`STARTS`] as the flags its 501 answers name.
+    /// The server over `engine` on the `listener` the start bound first, with [`STARTS`] as the
+    /// flags its 501 answers name.
     fn bind(
         engine: Box<dyn serve::Engine>,
         config: ServerConfig,
         slots: SlotConfig,
-        addr: (&str, u16),
+        listener: Listener,
     ) -> Result<Server, String> {
-        Ok(Server::bind_with(addr, engine, config, slots)
+        Ok(Server::bind_listener(listener, engine, config, slots)
             .map_err(|e| e.to_string())?
             .with_starts(STARTS))
     }
 
-    fn open(a: Args) -> Result<Server, String> {
-        let model = model_arg::resolve(&a.model)?;
+    /// The server over the model `model` names, on `listener`. The classes the flags and the file
+    /// can refuse in are named by the start's fit check before the download; they are named
+    /// here too, for a file that reaches the open another way. A refusal of the session itself
+    /// is the unnamed class.
+    pub(super) fn open(a: Args, model: &Model, listener: Listener) -> Result<Server, Refusal> {
         let path = &model.path;
         let file = ModelFile::open(path).map_err(|e| e.to_string())?;
         let split = file.header();
         if split.architecture() == Some(ink2::ARCH) {
-            return ink2::open(a, &model, file);
+            return ink2::open(a, model, file, listener);
         }
         if let Some(w) = a.mx8 {
-            return Err(format!(
-                "{}={w}: it picks the layout of an {} file's MXFP8 coda; this file is another family's",
-                bloomery_levers::METAL_MX8,
-                ink2::ARCH
+            return Err(Refusal::new(
+                Code::Lever,
+                format!(
+                    "{}={w}: it picks the layout of an MXFP8 coda; this file is another family's",
+                    bloomery_levers::METAL_MX8
+                ),
             ));
         }
         let ctx = match a.ctx {
@@ -442,6 +330,12 @@ bloomery-serve-metal (-m PATH | --hf REPO) [--host H] [--port P] [--ctx C] [--ch
                     .mtp
                     .as_deref()
                     .ok_or("--draft mtp: the draft layer is the sidecar's; give --mtp SIDECAR")?;
+                if !path.exists() {
+                    return Err(Refusal::new(
+                        Code::NoModel,
+                        format!("--mtp {}: no such file or folder", path.display()),
+                    ));
+                }
                 let window = open_draft(&device, &mut session, path, a.width)?;
                 drafted(
                     session,
@@ -489,7 +383,7 @@ bloomery-serve-metal (-m PATH | --hf REPO) [--host H] [--port P] [--ctx C] [--ch
             queue_depth: a.queue_depth,
             ..SlotConfig::default()
         };
-        let server = bind(engine, config, slots, (a.host.as_str(), a.port))?;
+        let server = bind(engine, config, slots, listener)?;
         let addr = server.local_addr().map_err(|e| e.to_string())?;
         eprintln!("bloomery-serve-metal: listening on http://{addr}");
         Ok(server)
@@ -502,24 +396,33 @@ bloomery-serve-metal (-m PATH | --hf REPO) [--host H] [--port P] [--ctx C] [--ch
         use std::time::Instant;
 
         use bloomery_metal::MetalDevice;
+        use bloomery_metal::agent::refuse::Refusal;
+        pub use bloomery_metal::arch::inkling2::ARCH;
         use bloomery_metal::arch::inkling2::{Session, plan};
         use bloomery_metal::kernels::NvfpLayout;
         use bloomery_metal::model_arg::{self, Model};
         use model_hf::ModelFile;
+        use serve::exit::Code;
+        use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
         use serve::{EngineProps, FATAL_LINGER, Server, ServerConfig, SlotConfig, TargetEngine};
 
         use super::{Args, CTX_DEFAULT, bind};
 
-        /// The architecture the family's files name.
-        pub const ARCH: &str = "inkling2";
-
-        /// The server over `file`, the model `model` resolved, as `a` asks.
-        pub fn open(a: Args, model: &Model, file: ModelFile) -> Result<Server, String> {
+        /// The server over `file`, the model `model` resolved, as `a` asks, on `listener`.
+        pub fn open(
+            a: Args,
+            model: &Model,
+            file: ModelFile,
+            listener: Listener,
+        ) -> Result<Server, Refusal> {
             if a.draft.is_some() || a.mtp.is_some() {
-                return Err(format!(
-                    "an {ARCH} file serves no draft: --draft and --mtp are the qwen3.5 family's"
+                return Err(Refusal::new(
+                    Code::Usage,
+                    format!(
+                        "an {ARCH} file serves no draft: --draft and --mtp are the qwen3.5 family's"
+                    ),
                 ));
             }
             let path = &model.path;
@@ -575,7 +478,7 @@ bloomery-serve-metal (-m PATH | --hf REPO) [--host H] [--port P] [--ctx C] [--ch
                 queue_depth: a.queue_depth,
                 ..SlotConfig::default()
             };
-            let server = bind(engine, config, slots, (a.host.as_str(), a.port))?;
+            let server = bind(engine, config, slots, listener)?;
             let addr = server.local_addr().map_err(|e| e.to_string())?;
             eprintln!("bloomery-serve-metal: listening on http://{addr}");
             Ok(server)
@@ -587,12 +490,15 @@ bloomery-serve-metal (-m PATH | --hf REPO) [--host H] [--port P] [--ctx C] [--ch
         use std::io::{Read, Write};
         use std::net::{SocketAddr, TcpStream};
 
+        use bloomery_metal::agent::flags;
         use serve::MockEngine;
+        use serve::flag::ApiKeys;
 
         use super::*;
 
-        fn parsed(args: &[&str]) -> Result<Args, String> {
-            parse(None, args.iter().map(|a| (*a).to_owned()))
+        fn parsed(args: &[&str]) -> Result<Args, Refusal> {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            flags::parse(None, &args)
         }
 
         /// The server's answer to `method path`, whole: its status and body.
@@ -617,8 +523,12 @@ bloomery-serve-metal (-m PATH | --hf REPO) [--host H] [--port P] [--ctx C] [--ch
         #[test]
         fn the_501_answers_name_no_flag_the_server_refuses() {
             for flag in ["--embd-model", "--embd-hf", "--slot-save-path"] {
-                let e = parsed(&["-m", "x", flag, "y"]).err().expect(flag);
-                assert!(e.starts_with(&format!("unknown flag {flag}")), "{e}");
+                let e = parsed(&["-m", "x", flag, "y"]).expect_err(flag);
+                assert!(
+                    e.message.starts_with(&format!("unknown flag {flag}")),
+                    "{}",
+                    e.message
+                );
             }
             let config = ServerConfig {
                 model_alias: "mock".to_owned(),
@@ -630,11 +540,12 @@ bloomery-serve-metal (-m PATH | --hf REPO) [--host H] [--port P] [--ctx C] [--ch
                 slot_save_path: None,
                 api_keys: ApiKeys::default(),
             };
+            let listener = Listener::early(("127.0.0.1", 0)).expect("a listener");
             let addr = bind(
                 Box::new(MockEngine::new(64)),
                 config,
                 SlotConfig::default(),
-                ("127.0.0.1", 0),
+                listener,
             )
             .expect("bind")
             .spawn()
@@ -654,7 +565,7 @@ bloomery-serve-metal (-m PATH | --hf REPO) [--host H] [--port P] [--ctx C] [--ch
                 for flag in body.split('`').skip(1).step_by(2) {
                     let taken = parsed(&["-m", "x", flag, "y"]);
                     assert!(
-                        taken.is_ok() || !taken.err().unwrap().contains("unknown flag"),
+                        taken.is_ok() || !taken.err().unwrap().message.contains("unknown flag"),
                         "{path} names {flag}, which the server refuses: {body}"
                     );
                 }

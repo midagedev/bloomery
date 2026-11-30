@@ -225,6 +225,80 @@ impl Unasked {
     }
 }
 
+/// The file's trained context, the most cache rows a session of it may hold: its
+/// `context_length` count, or a refusal naming the key.
+///
+/// # Errors
+/// A file with no `context_length` count.
+pub fn trained_ctx(split: &Split, model: &Path) -> Result<usize, String> {
+    split
+        .arch_get_u64("context_length")
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| {
+            format!(
+                "{}: {} is absent or not a count",
+                model.display(),
+                split.arch_key("context_length")
+            )
+        })
+}
+
+/// What a file asks of the Mac, when it fits: what a start's fit check hands the load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fits {
+    /// The cache rows the start serves.
+    pub ctx: usize,
+    /// The bytes the session asks of the driver at those rows, the copies it makes later among
+    /// them.
+    pub held_bytes: u64,
+}
+
+/// Why a file does not fit: its shape, the rows asked of it or the room.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unfit {
+    /// The file's shape is one the server does not run, or its header cannot be read.
+    Unsupported(String),
+    /// A flag the file's family does not take (a draft of a file that serves none).
+    Usage(String),
+    /// A lever the file's family does not read (the MXFP8 layout of a file with no such coda).
+    Lever(String),
+    /// The cache asked is more rows than the file was trained to hold: no room cures it, a
+    /// count at or under `limit` does.
+    PastLimit { message: String, limit: usize },
+    /// The shape is served and the session asks more than the device's free bytes; `need` is
+    /// what it asks, where the plan says, and `largest_ctx` the most rows that would fit, when
+    /// one does.
+    NoFit {
+        message: String,
+        need: Option<u64>,
+        largest_ctx: Option<usize>,
+    },
+}
+
+impl fmt::Display for Unfit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unfit::Unsupported(message)
+            | Unfit::Usage(message)
+            | Unfit::Lever(message)
+            | Unfit::PastLimit { message, .. }
+            | Unfit::NoFit { message, .. } => f.write_str(message),
+        }
+    }
+}
+
+/// The refusal of `ctx` cache rows of the file at `model`, which was trained to `train`.
+#[must_use]
+pub fn past_limit(model: &Path, ctx: usize, train: usize) -> Unfit {
+    Unfit::PastLimit {
+        message: format!(
+            "{}: a cache of {ctx} rows; the file was trained to {train}",
+            model.display()
+        ),
+        limit: train,
+    }
+}
+
 /// The default device's room, or the reason there is none.
 pub fn device_room() -> Result<DeviceRoom, String> {
     let default = MTLCreateSystemDefaultDevice()

@@ -621,15 +621,36 @@ impl Fit {
     }
 }
 
+/// What names a row's files in its repo: how they are stored, the repo and the variant. The
+/// catalog's [`Row`] is one; a seat with a table of its own (the Mac's) names its rows the same
+/// way and reads them through the same helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Files<'a> {
+    pub kind: Kind,
+    pub repo: &'a str,
+    pub variant: &'a str,
+}
+
+impl<'a> From<&'a Row> for Files<'a> {
+    fn from(row: &'a Row) -> Files<'a> {
+        Files {
+            kind: row.kind,
+            repo: row.repo,
+            variant: row.variant,
+        }
+    }
+}
+
 /// The files of `row` in the repo's listing `entries`: the GGUF set its quant tag names, or the
 /// checkpoint's manifest when `index` is its verified cached index, otherwise the candidates
 /// (all listed shards and top-level configs), an upper bound. `None` when the listing lacks
 /// the set; a repo the listing makes ambiguous or incomplete is refused by name ([`HfError`]).
-pub fn row_files(
-    row: &Row,
+pub fn row_files<'a>(
+    row: impl Into<Files<'a>>,
     entries: &[Entry],
     index: Option<&Path>,
 ) -> Result<Option<Vec<Entry>>, HfError> {
+    let row = row.into();
     match row.kind {
         Kind::Gguf => {
             let sets = crate::gguf_sets(row.repo, entries)?;
@@ -658,8 +679,8 @@ pub fn is_cached(file: &Entry, cached: &[Entry]) -> bool {
 /// What the repo's listing `entries` and the cache's verified files `cached` say of `row`'s files:
 /// the bytes of [`row_files`] the cache does not hold ([`is_cached`]), or [`Avail::NotInRepo`]
 /// when the listing lacks the set.
-pub fn availability(
-    row: &Row,
+pub fn availability<'a>(
+    row: impl Into<Files<'a>>,
     entries: &[Entry],
     cached: &[Entry],
     index: Option<&Path>,
@@ -678,7 +699,11 @@ pub fn availability(
 /// [`availability`] when no listing could be read: the verified `cached` files are all there is,
 /// so a row whose set they hold whole is present with nothing to fetch and every other row is
 /// [`Avail::OfflineUncached`].
-pub fn availability_offline(row: &Row, cached: &[Entry], index: Option<&Path>) -> Avail {
+pub fn availability_offline<'a>(
+    row: impl Into<Files<'a>>,
+    cached: &[Entry],
+    index: Option<&Path>,
+) -> Avail {
     match availability(row, cached, cached, index) {
         Ok(avail @ Avail::Present { .. }) => avail,
         Ok(Avail::NotInRepo | Avail::OfflineUncached) | Err(_) => Avail::OfflineUncached,

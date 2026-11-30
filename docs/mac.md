@@ -52,19 +52,23 @@ cargo build --release -p bloomery-metal --bin bloomery-serve-metal --bin generat
 
 ## Which files run
 
-| File | State |
-|---|---|
-| Qwen3.6-35B-A3B, an MLX 4-bit folder | verified on the 4-layer fixture split; the numbers are below |
-| Qwen3.6-35B-A3B, Q4_K_M GGUF | runs, unverified |
-| [Ornith-1.5-35B](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF), Q4_K_M | runs, unverified, text only: it has Qwen3.6's shapes, and its next-token layer is not read |
-| [MiniCPM-V 4.7 35B-A3B](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf), Q4_K_M | runs, unverified, text only: its `mmproj` is not read. Release 0.3.9 refuses it: `qwen35moe arena: a vocabulary of 248144; the head reads 248320` |
-| [Sage-A1.5](https://huggingface.co/InternScience/Sage-A1.5-Q4_K_M-GGUF), Q4_K_M | runs, unverified; no Mac run is recorded on this page. It has Qwen3.6's shapes |
-| [Qwen3-30B-A3B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-30B-A3B-Instruct-2507), an MLX 4-bit folder | verified on the 4-layer fixture split, on a build after 0.3.9, text only. Release 0.3.9 refuses it: architecture `qwen3moe` |
-| [Qwen3-30B-A3B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-30B-A3B-Instruct-2507), Q4_K_M | runs, unverified, text only |
-| [Qwen3-Coder-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct), an MLX 4-bit folder | verified on a build after 0.3.10, text only, on Qwen3-30B-A3B's 4-layer fixture split: it has those shapes (`qwen3moe`), and the gate does not open its folder. Its XML tool calls parse into OpenAI `tool_calls` |
-| [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) `UD-Q4_K_XL` | runs, unverified, text only. Release 0.3.9 refuses it: its Q8_0, Q5_K and f32 tensors |
-| [Qwen3.8-27B](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit), an MLX 4-bit folder | verified on a build after 0.3.10, text only, on a 4-layer cut of the folder in its stored bits (three delta layers, one attention layer, a dense FFN in each): its logits at positions 0 to 3 match mlx-lm's in f32 within 0.01 |
-| [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-MLX-4bit), an MLX 4-bit folder | verified on a build after 0.3.10, text only, on the whole folder: its logits at positions 0 to 3 match mlx-vlm's `lfm3` in f32 within 0.06, and at seven steps from 255 to 599 of a 600-id walk (past its 256-key sliding window) within 0.02, with the same argmax |
+`bloomery-serve-metal --model NAME` starts a model of this table by its name: the first verified row that fits this
+Mac's memory ([Serve](#serve)). A row whose state is "runs, unverified" starts only when named, `--model NAME:VARIANT`.
+`crates/metal/src/agent/rows.rs` holds these rows as data, and a test holds this table to it.
+
+| Model (`--model`) | Variant | Repo | State |
+|---|---|---|---|
+| Qwen3.6-35B-A3B (`qwen3.6-35b-a3b`) | `mlx-4bit` | [`mlx-community/Qwen3.6-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit) | verified on the 4-layer fixture split; the numbers are below |
+| Qwen3.6-35B-A3B (`qwen3.6-35b-a3b`) | `Q4_K_M` | [`lmstudio-community/Qwen3.6-35B-A3B-GGUF`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF) | runs, unverified |
+| Qwen3.6-35B-A3B (`qwen3.6-35b-a3b`) | `UD-Q4_K_XL` | [`unsloth/Qwen3.6-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | runs, unverified, text only. Release 0.3.9 refuses it: its Q8_0, Q5_K and f32 tensors |
+| Qwen3-30B-A3B-Instruct-2507 (`qwen3-30b-a3b-instruct-2507`) | `mlx-4bit` | [`mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit`](https://huggingface.co/mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit) | verified on the 4-layer fixture split, on a build after 0.3.9, text only. Release 0.3.9 refuses it: architecture `qwen3moe` |
+| Qwen3-30B-A3B-Instruct-2507 (`qwen3-30b-a3b-instruct-2507`) | `Q4_K_M` | [`unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF`](https://huggingface.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF) | runs, unverified, text only |
+| Qwen3-Coder-30B-A3B-Instruct (`qwen3-coder-30b-a3b-instruct`) | `mlx-4bit` | [`mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit`](https://huggingface.co/mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit) | verified on a build after 0.3.10, text only, on Qwen3-30B-A3B's 4-layer fixture split: it has those shapes (`qwen3moe`), and the gate does not open its folder. Its XML tool calls parse into OpenAI `tool_calls` |
+| Qwen3.8-27B (`qwen3.8-27b`) | `mlx-4bit` | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit) | verified on a build after 0.3.10, text only, on a 4-layer cut of the folder in its stored bits (three delta layers, one attention layer, a dense FFN in each): its logits at positions 0 to 3 match mlx-lm's in f32 within 0.01 |
+| LFM3-1.7B (`lfm3-1.7b`) | `mlx-4bit` | [`LiquidAI/LFM3-1.7B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM3-1.7B-MLX-4bit) | verified on a build after 0.3.10, text only, on the whole folder: its logits at positions 0 to 3 match mlx-vlm's `lfm3` in f32 within 0.06, and at seven steps from 255 to 599 of a 600-id walk (past its 256-key sliding window) within 0.02, with the same argmax |
+| Ornith-1.5-35B (`ornith-1.5-35b-a3b`) | `Q4_K_M` | [`ornith-ai/Ornith-1.5-35B-A3B-GGUF`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF) | runs, unverified, text only: it has Qwen3.6's shapes, and its next-token layer is not read |
+| MiniCPM-V 4.7 35B-A3B (`minicpm-v-4.7-35b-a3b`) | `Q4_K_M` | [`openbmb/MiniCPM-V-4.7-35B-A3B-gguf`](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf) | runs, unverified, text only: its `mmproj` is not read. Release 0.3.9 refuses it: `qwen35moe arena: a vocabulary of 248144; the head reads 248320` |
+| Sage-A1.5 (`sage-a1.5`) | `Q4_K_M` | [`InternScience/Sage-A1.5-Q4_K_M-GGUF`](https://huggingface.co/InternScience/Sage-A1.5-Q4_K_M-GGUF) | runs, unverified; no Mac run is recorded on this page. It has Qwen3.6's shapes |
 
 The mat-vec kernels run Q4_K, Q5_K, Q6_K, Q8_0 and MLX 4-bit weights, and f32 at the delta layers' `ssm_alpha` and
 `ssm_beta`. The gate verifies the MLX 4-bit path on the 4-layer fixture splits of Qwen3.6-35B-A3B and Qwen3-30B-A3B:
@@ -144,8 +148,10 @@ fetch comes first, and it downloads what the cache lacks. A 24 MB cut of a Hub G
 ## Serve
 
 ```sh
+target/release/bloomery-serve-metal --recommend --json            # what this Mac serves: one JSON document
+target/release/bloomery-serve-metal --model qwen3-coder --port 8080
+# or a repo, or a folder or a GGUF file you have
 target/release/bloomery-serve-metal --hf mlx-community/Qwen3.6-35B-A3B-4bit --port 8080
-# or a folder or a GGUF file you have
 target/release/bloomery-serve-metal -m PATH/Qwen3.6-35B-A3B-4bit --port 8080
 
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
@@ -156,11 +162,30 @@ The model thinks first: its reasoning comes back in `reasoning_content`, so leav
 `/health`, `/v1/models`, `/v1/chat/completions` and `/completion` answer as llama-server's do, and `/v1/messages`
 as Anthropic's, so Claude Code runs on the model: [`claude-code.md`](claude-code.md).
 
-The flags it takes: `-m`/`--model` or `--hf` (one of the two), `--host`, `--port`, `--ctx` (also `--ctx-size` and `-c`;
-unset, the smaller of 32,768 and the file's `context_length`), `--chat-template-file`, `--alias` (unset, the file's
-`general.name`, else the folder's name, else the repo's), `--queue-depth`, `--api-key` and `--api-key-file`, and the
-speculative drafts below. Any other flag, `--parallel`, `-ngl`, `--mmproj` and `--flash-attn` among them, is refused by
-name with exit 64.
+A start by name (`--model NAME[:VARIANT]`, a name from [the table](#which-files-run)) picks the first verified row that
+fits this Mac's memory and fetches it into the cache; `--model NAME:VARIANT` starts the row you name, verified or not.
+`--recommend [--json]` prints the pick of every model (or of the one `--model` names) and stops; `--dry-run [--json]`
+prints one model's pick, with the bytes it would download and the arguments a start runs, and stops with nothing
+downloaded. A row's fit is judged by this Mac's memory: the GPU working set less what this process holds, capped by
+the host's available memory (its free and inactive pages; the same reading is `machine.host.room`, and one that fails
+is `refused`, not `no-device`). Every row is planned from its file's header (`fit: planned`, with `ctx`): the cache's
+own file when it holds the row whole, otherwise a header-only copy read by range from the hub into
+`$BLOOMERY_CACHE/headers`. The plan is the start's own, so a row the plan refuses is refused before any download, with
+the class the start ends in: 80 for a room it cannot fit, 64 for a count past the file's training, 65 for a file it
+does not run. `--ctx`, `--draft` and the levers `BLOOMERY_METAL_MX8` and `BLOOMERY_MTP_WIDTH` are judged there too,
+and a missing `--chat-template-file` or `--mtp` sidecar is 66. The rows follow `main` of each repo, so the headers
+are read again on every pick. The events, the `/health` phases and the exit codes are the CUDA server's, and
+[`agents.md`](agents.md#on-a-mac) says how an agent reads them, the orderly stop's limit (it holds from `ready` on)
+included.
+
+The flags it takes: `--model NAME[:VARIANT]` (a catalog name, never a path), `-m`/`--model-file` or `--hf` (one of the
+three), `--recommend`, `--dry-run`, `--json`, `--host`, `--port`, `--ctx` (also `--ctx-size` and `-c`; unset, the
+smaller of 32,768 and the file's `context_length`), `--chat-template-file`, `--alias` (unset: the catalog name of a
+start by name, else the file's `general.name`, else the folder's name, else the repo's), `--queue-depth`, `--api-key`
+and `--api-key-file`, and the speculative drafts below. A `--model` value that is an existing path is refused with 64
+and a `next` that offers `-m PATH`. Any other flag, `--place`, `--parallel`, `-ngl`, `--mmproj` and `--flash-attn`
+among them, is refused by name with exit 64 and an `error` event. With no argument it prints the usage and the models
+and exits 0.
 
 `--draft lookup` and `--draft mtp --mtp SIDECAR` (off by default) serve with a draft, as `generate_metal --draft` runs it:
 the shared window (`serve::TargetEngine::drafted` over `runtime::Speculative` behind the width chooser, two rows a pass),
@@ -170,8 +195,9 @@ request cut back to a checkpoint and one that samples both keep drafting. The MT
 rejoins a request that cuts back to a checkpoint because each checkpoint a prompt call takes keeps the target's hidden row
 of the position before it (one row of `hidden` values, written to the step arena by the cut), and it stays off after a step that
 reads the logits row until the next reset. `--draft mtp` without `--mtp`, `--mtp` without `--draft mtp`, `--draft lookup`
-with `--mtp`, any other `--draft` word (DSpark has no Metal draft model) and `BLOOMERY_MTP_WIDTH` beside no draft are
-refused by name with exit 64, and a file the two-row pass does not serve before the server listens. `/props`' `engine.draft`
+with `--mtp` and any other `--draft` word (DSpark has no Metal draft model) are refused by name with exit 64,
+`BLOOMERY_MTP_WIDTH` beside no draft (or with a value other than `cost` or `fixed`) with exit 78, and a file the two-row
+pass does not serve before the server listens. `/props`' `engine.draft`
 names the draft, and each request's passes are one `draft:` line on stderr when the next request opens.
 
 ## What it does and does not do yet

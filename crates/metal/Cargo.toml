@@ -157,6 +157,8 @@ bloomery-model-hf = { path = "../model-hf" }
 bloomery-safetensors = { path = "../safetensors" }
 # `--hf REPO`: the hub's fetch into the cache, and the rule that a model is named once (`model_arg`).
 bloomery-hf = { path = "../hf" }
+# The agent start's JSON documents (`agent`): `--recommend --json` and `--dry-run --json`, the pin `serve` holds.
+serde_json = { version = "=1.0.151" }
 # Where the fixture file sits (the one owner of the fixture root and layout),
 # and the e2e gate's oracle: ik's reference sets, opened through their family.
 bloomery-refset = { path = "../refset" }

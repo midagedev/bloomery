@@ -1,16 +1,20 @@
 //! `generate_metal --plan` for an Inkling 2 file: what it asks of this Mac,
 //! read from its header and tensor table alone. The frame (the header read,
 //! the device's and the host's room, the render and its exit codes) is the
-//! crate's own [`crate::plan`]; this module states the family's verdict and
-//! the cache rows of an open that asked for none.
+//! crate's own [`crate::plan`]; this module states the family's verdict, the
+//! cache rows of an open that asked for none and what a start's fit check
+//! asks of the file ([`fit_at`]).
 
 use std::path::Path;
 
 use gguf::Split;
 
 use super::check::{Checked, Outcome, Refusal, check, check_room};
-use crate::plan::{Header, HostMemory, Item, Printed, Verdict, device_room, render};
-use crate::session::room::{Bytes, SessionBytes};
+use crate::plan::{
+    Fits, Header, HostMemory, Item, Printed, Unfit, Verdict, device_room, past_limit, render,
+    trained_ctx,
+};
+use crate::session::room::{self, Bytes, SessionBytes};
 
 impl Verdict for Outcome {
     type Error = Refusal;
@@ -60,20 +64,58 @@ impl SessionBytes for File<'_> {
 /// # Errors
 /// The missing count, by its key.
 pub fn unasked_ctx(split: &Split, cap: usize, model: &Path) -> Result<usize, String> {
-    let train = split
-        .arch_get_u64("context_length")
-        .and_then(|v| usize::try_from(v).ok())
-        .ok_or_else(|| {
-            format!(
-                "{}: {} is absent or not a count",
-                model.display(),
-                split.arch_key("context_length")
-            )
-        })?;
-    let default = cap.min(train);
-    Ok(device_room().ok().map_or(default, |d| {
-        crate::session::room::unasked_ctx(&File(split), default, 0, d.free)
+    unasked_ctx_at(split, cap, model, device_room().ok().map(|d| d.free))
+}
+
+/// [`unasked_ctx`] at `free` bytes of the device's room, the figure the caller already read
+/// (`None` when the census could not be read: the default stands).
+///
+/// # Errors
+/// The missing count, by its key.
+pub fn unasked_ctx_at(
+    split: &Split,
+    cap: usize,
+    model: &Path,
+    free: Option<u64>,
+) -> Result<usize, String> {
+    let default = cap.min(trained_ctx(split, model)?);
+    Ok(free.map_or(default, |free| {
+        crate::session::room::unasked_ctx(&File(split), default, 0, free)
     }))
+}
+
+/// What the file `split` asks of the device, read from its header and tensor table alone: the
+/// family's check at `asked` cache rows (unasked: the rows an open takes by default, at most `cap`,
+/// cut to `free`), then the open's room rule at `free` bytes. `model` names the file in a refusal.
+///
+/// # Errors
+/// [`Unfit`], in the class a start ends in: the shape, the rows past the file's training, or the
+/// room.
+pub fn fit_at(
+    split: &Split,
+    model: &Path,
+    asked: Option<usize>,
+    cap: usize,
+    free: u64,
+) -> Result<Fits, Unfit> {
+    let train = trained_ctx(split, model).map_err(Unfit::Unsupported)?;
+    let ctx = match asked {
+        Some(ctx) if ctx > train => return Err(past_limit(model, ctx, train)),
+        Some(ctx) => ctx,
+        None => unasked_ctx_at(split, cap, model, Some(free)).map_err(Unfit::Unsupported)?,
+    };
+    let checked = check(split, ctx)
+        .checked_or_first()
+        .map_err(|e| Unfit::Unsupported(format!("{}: {e}", model.display())))?;
+    let held_bytes = checked.bytes().held().requested;
+    match room::room(&File(split), &checked, 0, free) {
+        Ok(()) => Ok(Fits { ctx, held_bytes }),
+        Err(e) => Err(Unfit::NoFit {
+            message: format!("{}: {e}", model.display()),
+            need: Some(held_bytes),
+            largest_ctx: room::largest_ctx_of(&File(split), ctx, 0, free),
+        }),
+    }
 }
 
 /// The plan of `model`, whose header `header` holds, at `ctx` rows (`None`:

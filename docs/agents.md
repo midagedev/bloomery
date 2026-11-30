@@ -2,7 +2,7 @@
 
 For a program or an agent that starts `bloomery-serve` and then calls its API. stdout is machine-readable: JSON,
 one object a line. stderr is text for people; do not parse it. On a Mac the server is `bloomery-serve-metal`, which
-has none of this yet: read [On a Mac](#on-a-mac) instead. To run a coding agent on the model you started, read
+speaks the same contract with a table of its own: read [On a Mac](#on-a-mac) for what differs. To run a coding agent on the model you started, read
 [Which coding agent](#which-coding-agent).
 
 ## Which coding agent
@@ -34,28 +34,63 @@ change from 2.1.312 to 2.1.314 alone broke a rehearsed session. The setup pages:
 
 ## On a Mac
 
-Apple Silicon runs `bloomery-serve-metal` ([`mac.md`](mac.md)). It has no `--recommend`, no start by name and no
-events, so the steps differ:
+Apple Silicon runs `bloomery-serve-metal` ([`mac.md`](mac.md)). It speaks the contract below (`--recommend --json`,
+`--model NAME`, `--dry-run`, the `pick`, `bound`, `ready` and `error` events, the `/health` phases and the exit
+codes), and differs in these:
+
+- The models are the rows of [mac.md's table](mac.md#which-files-run): MLX folders and GGUF files of the Qwen, LFM and
+  Ornith families. A row that is "runs, unverified" starts only when named (`--model NAME:VARIANT`).
+- There is no placement. The model sits in the Mac's unified memory, in one slot: `place` is `unified`, `slots` 1 and
+  `paged` 0, and `machine.class` is `apple` with one `cards` entry (`cc` is `null`). Its `free` is the GPU working set
+  less what the process holds, capped by the host's available memory, and a row is judged against it.
+- Available memory has one definition: the host's free and inactive pages, as its statistics count them. The cap in
+  `cards[].free` and `machine.host.room` are the same reading. A reading that fails ends the command with exit 1
+  (`refused`) and a message that says the host's available memory could not be read; `no-device` means no Metal
+  device, never this.
+- `fit` is always `planned`: every row is judged by the plan that reads its file's header, so `ctx` is a number. A row
+  the cache holds whole is planned from its own file. Any other row is planned from a header-only copy read by range
+  from the hub (a few MB a file, in `$BLOOMERY_CACHE/headers`; nothing of the model is downloaded), so the plan is the
+  one the start runs and its refusal comes before any download. The rows follow `main`, which is not a commit, so the
+  headers are read again on every pick: six rows took 32 s and left 88 MiB in `headers` (an Apple M4 Pro with 48 GB
+  on a home connection, 2026-12-01). A row is read only while no better-ranked row holds.
+- A header the hub does not give (a failed read, a file whose header disagrees with its listed size) rejects its row as
+  `plan:header`, and stderr names the file and the cause. When every row ends so, the pick ends 80 with the rows'
+  `plan:header` in the message; read stderr for the cause.
+- `--ctx N` is judged in the dry run and in the pick, as the start judges it, before any download. A count past the
+  file's training is `usage` (64) with `next` `["--ctx","LIMIT"]`; a count the Mac cannot hold is `no-fit` (80) with
+  `next` `["--ctx","LARGEST"]`, the largest count that fits. The same holds for the other flags that can refuse a
+  start: `--draft` on a family that has no draft is `usage`, `BLOOMERY_METAL_MX8` on a file of a family with no MXFP8
+  coda is `lever` (78) and names the variable and its value, `BLOOMERY_MTP_WIDTH` with a bad value or beside no draft is
+  `lever`, and a `--chat-template-file` or an `--mtp` sidecar that is not there is `no-model` (66). Each ends a dry run
+  and a start alike, before the pick.
+- A start by name follows `main` of each repo: there is no `--revision`, and the `start` of a dry run replays the row,
+  not a commit.
+- `--place`, `--parallel` and `-ngl` are refused: exit 64 and an `error` event whose `next` is `["--help"]`.
+- An offline start (`HF_HUB_OFFLINE=1`) with a folder row the cache holds in part is `offline-uncached`, and a pick
+  with no other row ends 74 (`network`), not 65.
+
+The steps:
 
 1. Install with `brew install midagedev/tap/bloomery`, or with the installer line in the README. If Homebrew stops
    with "Your Command Line Tools are too outdated", use the installer: it needs no build tools.
-2. Pick a folder from [mac.md's table](mac.md#which-files-run). On a 32 GB Mac, the coding pick is
-   `mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit` (17.2 GB to download). Ask the user before a download that
-   large.
-3. Start it in the background, with stdout and stderr to a file:
+2. `bloomery-serve-metal --recommend --json` prints what this Mac serves. On a 32 GB Mac the coding pick is
+   `qwen3-coder-30b-a3b-instruct`, 17.2 GB to download: ask the user before a download that large.
+   `bloomery-serve-metal --model NAME --dry-run --json` checks one model and prints the `start` arguments.
+3. Start it in the background with stdout to a file for the events and stderr to a file for people:
 
-       bloomery-serve-metal --hf mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit --port 8080 > serve.log 2>&1 &
+       bloomery-serve-metal --model qwen3-coder --port 0 > events.ndjson 2> serve.log &
 
-4. Poll `GET /health` until it answers 200. Requests sent before that fail. If the process exits first, `serve.log`
-   says why. The exit status is 64 for a flag or value it refuses, 70 when the engine ended the run, and 1 for any
-   other refusal.
-5. `--ctx` unset is the smaller of 32,768 and the model's own context. Raise it only when the user asks, or when the
-   client is Claude Code ([`claude-code.md`](claude-code.md)).
+   Read `events.ndjson` as in [section 3](#3-start): `bound` as soon as the port is up, `pick`, then `ready`. Until
+   `ready`, `GET /health` answers 503 with the `phase` and the download's bytes, as in [section 3](#3-start). Requests
+   sent before `ready` fail. If the process exits first, the last line is the `error` event, and its status is the
+   class in the [exit codes](#exit-codes).
+4. `--ctx` unset is the smaller of 32,768 and the model's own context, cut to what the Mac holds. Raise it only when
+   the user asks, or when the client is Claude Code ([`claude-code.md`](claude-code.md)).
+5. A file you already have starts with `-m PATH` or `--hf REPO[:QUANT]`. A `--model` value that is an existing path
+   is refused with 64 and `next` `["-m", PATH]`.
 
 A long request is not a stuck one: the server prints one stderr line when each request ends and a `generating` line
 while a long one runs, so `serve.log` tells an agent it is still working.
-
-Do not pass `--place`, `--parallel` or `-ngl`: the Mac server refuses them with 64.
 
 ## 1. What this machine serves
 
@@ -135,10 +170,15 @@ A catalog name is a start by name. A `--model` value that is an existing path is
 names `-m`: a file you already have starts with `-m PATH` or `--hf REPO[:QUANT]`. The automatic pick never takes
 Q8_0, Q6_K or Q5_K_M or a row with `"verified":false`; name one to start it (`--model NAME:Q8_0`).
 
-Stop the server with SIGTERM to the pid you started, then wait for `stopped` and exit 0.
+Stop the server with SIGTERM to the pid you started, then wait for `stopped` and exit 0. The orderly stop holds from
+`ready` on: the handlers are armed when the server begins to serve, so a SIGTERM or SIGINT while the model is still
+being fetched, planned or loaded takes the default action and ends the process with no `stopped` and no `error` event.
+That holds for `bloomery-serve` and `bloomery-serve-metal` alike. Before `ready`, stop by the pid and treat the missing
+event as the stop. An orderly stop at any phase would need the handler armed in `main`, before the fetch, with the
+fetch and the load checking a stop flag between files; neither server does that.
 
 `bloomery-serve-ds41` and `bloomery-serve-qwen38`, the binaries of one seat each, speak the same events and exit
-codes. A start by name is `bloomery-serve`'s alone.
+codes. A start by name is `bloomery-serve`'s and `bloomery-serve-metal`'s.
 
 ## Exit codes
 
