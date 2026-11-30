@@ -1,10 +1,57 @@
 # Numbers
 
-The README's [Status](../README.md#status-0315) shows one table for each of four common machines. This page holds every
+The README's [Status](../README.md#status-0318) shows one table for each of four common machines. This page holds every
 other record. Every number here is a release check or a sitting of the runners in `tools/ref/`, with its machine and conditions.
 The reference engines' rows are on
 [rig-log's bench page](https://github.com/midagedev/rig-log/blob/main/docs/bloomery-bench.md) with their flags,
 measured in the same sitting as ours (the Mac's in [its own log](https://github.com/midagedev/rig-log/blob/main/log/2026-10-25.md#mac-m4pro-xeng)). Conditions: [`performance.md`](performance.md#conditions-of-the-numbers).
+
+## One RTX 5090 with a DGX Spark as the expert tier, 0.3.18
+
+DeepSeek-V4.1-Flash `bq3km` + r8 on one RTX 5090 32 GB (32-core AVX2 host, 256 GB RAM), with a DGX Spark (GB10, 128 GB)
+holding part of the expert tier over a direct 100 GbE link. The 0.3.18 `sm120a` archive's `bloomery-serve` at the
+serving defaults (context unset, which plans 1,048,576); the Spark runs `tier_server` built from the same commit. The
+two-machine rows add `--place bp`, `BLOOMERY_TIER_NODES=<node>:19000` and `BLOOMERY_CARD_BUDGET=53866M`, which puts
+3,186 experts (53.4 GB) on the node and leaves 10,610 on the host; one card alone keeps 13,796 on the host. One fresh
+server a row, 128 generated tokens, tok/s; a difference carries its 95 % interval.
+
+| Where it runs | Rounds | Prompt 512 | Prompt 4,096 | Decode @ 512 | Decode @ 4,096 |
+|---|---|---|---|---|---|
+| one card + CPU | 4 | 307.06 | 489.71 | 70.09 | 51.00 |
+| one card + CPU + node, `BLOOMERY_TIER_LINK=rdma` | 4 | 325.33 | 529.33 | 71.31 | 53.91 |
+| difference | | +5.95 % ±2.34 | +8.09 % ±2.43 | +1.76 % ±2.85 | +5.70 % ±2.41 |
+
+The link, in a second sitting of the same binary and plan (6 rounds):
+
+| Tier link | Prompt 512 | Prompt 4,096 | Decode @ 512 | Decode @ 4,096 |
+|---|---|---|---|---|
+| `rdma` | 327.77 | 531.71 | 71.83 | 55.00 |
+| `tcp` | 327.63 | 537.80 | 51.02 | 43.94 |
+| `tcp` against `rdma` | −0.04 % ±2.53 | +1.15 % ±1.77 | −28.98 % ±12.20 | −20.11 % ±7.40 |
+
+How much the node holds, in a third sitting (6 rounds, depth 512):
+
+| Where it runs | Experts on the node | Prompt 512 | Decode @ 512 |
+|---|---|---|---|
+| one card + CPU | none | 305.31 | 70.25 |
+| + node, `BLOOMERY_CARD_BUDGET=53866M` | 3,186 (53.4 GB) | 327.75 (+7.35 % ±2.23) | 71.00 (+1.06 % ±4.69) |
+| + node, `BLOOMERY_CARD_BUDGET=90G` | 5,580 (93.6 GB) | 339.76 (+11.28 % ±2.66) | 71.22 (+1.38 % ±1.64) |
+
+Reading:
+
+- Over RDMA the node is worth 6 to 8 % of prompt rate and about 6 % of decode at depth 4,096; at depth 512 the decode
+  difference is inside its interval. The node also takes 53.4 GB of experts off the host.
+- Over TCP on the same link, decode is 20 to 29 % slower than over RDMA, and slower than one card alone. The rows
+  scatter (41 to 64 tok/s at depth 512). The prompt pass does not move with the link.
+- The routing default does most of the work on this row: with `BLOOMERY_ROUTE_RESIDENT_BONUS=0` the two-machine decode
+  at depth 512 is 55.66 tok/s (−22.23 % ±1.45, 4 rounds). `BLOOMERY_NODE_LEND=0` reads 72.62 (+1.45 % ±1.36) on these
+  one-request servers: a fresh server's first request waits for the lent experts to land (40 ms of host wait). A
+  server that stays up is not measured on this binary.
+- A larger node speeds the prompt (11 % at 93.6 GB) and does not move decode at depth 512: one expert visit on the
+  node, with its trip, takes about as long as one on the host.
+- With `BLOOMERY_CARD_BUDGET` unset the plan asks the node for every expert its memory holds (7,357 experts, 123.4 GB
+  on the 128 GB machine), and in this sitting the node refused that load (`cuDevicePrimaryCtxRetain`: out of memory).
+  Set a budget.
 
 ## RTX A6000 48 GB + RTX 3090 24 GB, 0.3.10
 

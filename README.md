@@ -414,9 +414,14 @@ every gate is shown to fail on its defect before the fix lands ([how](docs/perfo
   (one slot; off by default this release). With thinking off and
   a one-letter answer it leans to the last option on multiple-choice questions it is unsure of; llama.cpp on the same
   file leans the same way.
-- The expert tier on another machine (`BLOOMERY_TIER_NODES`, `tier_server`) serves DeepSeek V4.1-Flash, GLM-5.3, Qwen3.8,
-  Solar-Open2 and Kimi K3 / K3.1; a node serves no prompt batch (the batch is the host's), and the RAM arena
-  (`BLOOMERY_NVME_ARENA`) refuses a plan with a rank file (`BLOOMERY_EXPERT_RANK`) by name.
+- The expert tier on another machine (`BLOOMERY_TIER_NODES`, `tier_server`) was run on this release with DeepSeek
+  V4.1-Flash only ([its rows](docs/numbers.md#one-rtx-5090-with-a-dgx-spark-as-the-expert-tier-0318)): over
+  `BLOOMERY_TIER_LINK=rdma` it is 6 to 8 % faster on the prompt and about even on decode against one card, and over
+  `tcp` its decode is slower than one card alone. GLM-5.3's first prompt with a node tier is refused by name, the
+  Qwen3.8 seat does not start with one on a machine of one card, and Kimi K3 / K3.1's prompt pass has GLM's defect by
+  the code (not run); the other families were not run with a node. Set `BLOOMERY_CARD_BUDGET` beside the node: unset,
+  the plan asks the node for all its memory, and the node can refuse the load. The RAM arena (`BLOOMERY_NVME_ARENA`)
+  refuses a plan with a rank file (`BLOOMERY_EXPERT_RANK`) by name.
 
 Every limit, by seat: [`docs/serving.md`](docs/serving.md#12-limits).
 
