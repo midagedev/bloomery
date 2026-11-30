@@ -167,10 +167,16 @@ fits this Mac's memory and fetches it into the cache; `--model NAME:VARIANT` sta
 `--recommend [--json]` prints the pick of every model (or of the one `--model` names) and stops; `--dry-run [--json]`
 prints one model's pick, with the bytes it would download and the arguments a start runs, and stops with nothing
 downloaded. A row's fit is judged by this Mac's memory: the GPU working set less what this process holds, capped by
-the host's available memory. A row the cache holds whole is planned from its header (`fit: planned`, with `ctx`);
-any other row is judged by its files' bytes against that room (`fit: estimate`, `ctx: null`), and the start's own
-plan, after the download, may still refuse it with 80. The rows follow `main` of each repo. The events, the `/health`
-phases and the exit codes are the CUDA server's, and [`agents.md`](agents.md#on-a-mac) says how an agent reads them.
+the host's available memory (its free and inactive pages; the same reading is `machine.host.room`, and one that fails
+is `refused`, not `no-device`). Every row is planned from its file's header (`fit: planned`, with `ctx`): the cache's
+own file when it holds the row whole, otherwise a header-only copy read by range from the hub into
+`$BLOOMERY_CACHE/headers`. The plan is the start's own, so a row the plan refuses is refused before any download, with
+the class the start ends in: 80 for a room it cannot fit, 64 for a count past the file's training, 65 for a file it
+does not run. `--ctx`, `--draft` and the levers `BLOOMERY_METAL_MX8` and `BLOOMERY_MTP_WIDTH` are judged there too,
+and a missing `--chat-template-file` or `--mtp` sidecar is 66. The rows follow `main` of each repo, so the headers
+are read again on every pick. The events, the `/health` phases and the exit codes are the CUDA server's, and
+[`agents.md`](agents.md#on-a-mac) says how an agent reads them, the orderly stop's limit (it holds from `ready` on)
+included.
 
 The flags it takes: `--model NAME[:VARIANT]` (a catalog name, never a path), `-m`/`--model-file` or `--hf` (one of the
 three), `--recommend`, `--dry-run`, `--json`, `--host`, `--port`, `--ctx` (also `--ctx-size` and `-c`; unset, the
@@ -189,8 +195,9 @@ request cut back to a checkpoint and one that samples both keep drafting. The MT
 rejoins a request that cuts back to a checkpoint because each checkpoint a prompt call takes keeps the target's hidden row
 of the position before it (one row of `hidden` values, written to the step arena by the cut), and it stays off after a step that
 reads the logits row until the next reset. `--draft mtp` without `--mtp`, `--mtp` without `--draft mtp`, `--draft lookup`
-with `--mtp`, any other `--draft` word (DSpark has no Metal draft model) and `BLOOMERY_MTP_WIDTH` beside no draft are
-refused by name with exit 64, and a file the two-row pass does not serve before the server listens. `/props`' `engine.draft`
+with `--mtp` and any other `--draft` word (DSpark has no Metal draft model) are refused by name with exit 64,
+`BLOOMERY_MTP_WIDTH` beside no draft (or with a value other than `cost` or `fixed`) with exit 78, and a file the two-row
+pass does not serve before the server listens. `/props`' `engine.draft`
 names the draft, and each request's passes are one `draft:` line on stderr when the next request opens.
 
 ## What it does and does not do yet

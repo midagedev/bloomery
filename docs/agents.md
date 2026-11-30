@@ -43,12 +43,31 @@ codes), and differs in these:
 - There is no placement. The model sits in the Mac's unified memory, in one slot: `place` is `unified`, `slots` 1 and
   `paged` 0, and `machine.class` is `apple` with one `cards` entry (`cc` is `null`). Its `free` is the GPU working set
   less what the process holds, capped by the host's available memory, and a row is judged against it.
-- `fit` is `planned` for a row the cache holds whole (the plan read its header, so `ctx` is a number) and `estimate`
-  for any other (the repo's file sizes against `free`, `ctx` is `null`). An estimate can still end in `no-fit` after
-  the download, when the open's own plan reads the header.
+- Available memory has one definition: the host's free and inactive pages, as its statistics count them. The cap in
+  `cards[].free` and `machine.host.room` are the same reading. A reading that fails ends the command with exit 1
+  (`refused`) and a message that says the host's available memory could not be read; `no-device` means no Metal
+  device, never this.
+- `fit` is always `planned`: every row is judged by the plan that reads its file's header, so `ctx` is a number. A row
+  the cache holds whole is planned from its own file. Any other row is planned from a header-only copy read by range
+  from the hub (a few MB a file, in `$BLOOMERY_CACHE/headers`; nothing of the model is downloaded), so the plan is the
+  one the start runs and its refusal comes before any download. The rows follow `main`, which is not a commit, so the
+  headers are read again on every pick: six rows took 32 s and left 88 MiB in `headers` (an Apple M4 Pro with 48 GB
+  on a home connection, 2026-12-01). A row is read only while no better-ranked row holds.
+- A header the hub does not give (a failed read, a file whose header disagrees with its listed size) rejects its row as
+  `plan:header`, and stderr names the file and the cause. When every row ends so, the pick ends 80 with the rows'
+  `plan:header` in the message; read stderr for the cause.
+- `--ctx N` is judged in the dry run and in the pick, as the start judges it, before any download. A count past the
+  file's training is `usage` (64) with `next` `["--ctx","LIMIT"]`; a count the Mac cannot hold is `no-fit` (80) with
+  `next` `["--ctx","LARGEST"]`, the largest count that fits. The same holds for the other flags that can refuse a
+  start: `--draft` on a family that has no draft is `usage`, `BLOOMERY_METAL_MX8` on a file of a family with no MXFP8
+  coda is `lever` (78) and names the variable and its value, `BLOOMERY_MTP_WIDTH` with a bad value or beside no draft is
+  `lever`, and a `--chat-template-file` or an `--mtp` sidecar that is not there is `no-model` (66). Each ends a dry run
+  and a start alike, before the pick.
 - A start by name follows `main` of each repo: there is no `--revision`, and the `start` of a dry run replays the row,
   not a commit.
 - `--place`, `--parallel` and `-ngl` are refused: exit 64 and an `error` event whose `next` is `["--help"]`.
+- An offline start (`HF_HUB_OFFLINE=1`) with a folder row the cache holds in part is `offline-uncached`, and a pick
+  with no other row ends 74 (`network`), not 65.
 
 The steps:
 
@@ -62,7 +81,7 @@ The steps:
        bloomery-serve-metal --model qwen3-coder --port 0 > events.ndjson 2> serve.log &
 
    Read `events.ndjson` as in [section 3](#3-start): `bound` as soon as the port is up, `pick`, then `ready`. Until
-   `ready`, `GET /health` answers 503 with the `phase` (`fetch`, `plan`, `load`) and the download's bytes. Requests
+   `ready`, `GET /health` answers 503 with the `phase` and the download's bytes, as in [section 3](#3-start). Requests
    sent before `ready` fail. If the process exits first, the last line is the `error` event, and its status is the
    class in the [exit codes](#exit-codes).
 4. `--ctx` unset is the smaller of 32,768 and the model's own context, cut to what the Mac holds. Raise it only when
@@ -151,7 +170,12 @@ A catalog name is a start by name. A `--model` value that is an existing path is
 names `-m`: a file you already have starts with `-m PATH` or `--hf REPO[:QUANT]`. The automatic pick never takes
 Q8_0, Q6_K or Q5_K_M or a row with `"verified":false`; name one to start it (`--model NAME:Q8_0`).
 
-Stop the server with SIGTERM to the pid you started, then wait for `stopped` and exit 0.
+Stop the server with SIGTERM to the pid you started, then wait for `stopped` and exit 0. The orderly stop holds from
+`ready` on: the handlers are armed when the server begins to serve, so a SIGTERM or SIGINT while the model is still
+being fetched, planned or loaded takes the default action and ends the process with no `stopped` and no `error` event.
+That holds for `bloomery-serve` and `bloomery-serve-metal` alike. Before `ready`, stop by the pid and treat the missing
+event as the stop. An orderly stop at any phase would need the handler armed in `main`, before the fetch, with the
+fetch and the load checking a stop flag between files; neither server does that.
 
 `bloomery-serve-ds41` and `bloomery-serve-qwen38`, the binaries of one seat each, speak the same events and exit
 codes. A start by name is `bloomery-serve`'s and `bloomery-serve-metal`'s.
