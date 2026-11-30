@@ -80,7 +80,7 @@ fn a_helper_leaves_its_openers_one_cpu_mask() {
     // Where a thread inherits its opener's mask a two-cpu mask floats already and is
     // kept; where a new thread starts on the process's mask the helper has all of it.
     let kept = if os::THREAD_INHERITS_AFFINITY {
-        pair.clone()
+        pair
     } else {
         wide.clone()
     };
@@ -140,7 +140,7 @@ fn a_scoped_thread_floats_off_its_openers_one_cpu_mask() {
     let starts_on = if os::THREAD_INHERITS_AFFINITY {
         vec![c]
     } else {
-        wide.clone()
+        wide
     };
     assert_eq!(
         inherited, starts_on,

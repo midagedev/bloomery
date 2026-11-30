@@ -649,7 +649,7 @@ impl HostLock {
             // pages in and pins them on either kind, and never writes them.
             match unsafe { os::lock_pages(span.as_ptr().cast(), span.len()) } {
                 Ok(()) => Ok(0),
-                Err(e) => Err(format!("{}: {e} ({})", os::LOCK_CALL, os::lock_limit())),
+                Err(e) => Err(format!("{e} ({})", lock_limit())),
             }
         });
         let mut lock = HostLock {
@@ -707,6 +707,26 @@ impl Drop for HostLock {
             // goes, and a drop has no one to report it to.
             let _ = unsafe { os::unlock_pages(addr as *const libc::c_void, len) };
         }
+    }
+}
+
+/// The limit a refused lock ran into ([`os::lock_limit`]), and what raises it.
+fn lock_limit() -> String {
+    match os::lock_limit() {
+        Ok(os::LockLimit::Rlimit { soft, hard }) => {
+            let show =
+                |v: Option<u64>| v.map_or_else(|| "unlimited".to_owned(), |b| format!("{b} B"));
+            format!(
+                "RLIMIT_MEMLOCK soft {} hard {}; raise `ulimit -l` or run with CAP_IPC_LOCK",
+                show(soft),
+                show(hard)
+            )
+        }
+        Ok(os::LockLimit::WorkingSet { minimum, maximum }) => format!(
+            "working set minimum {minimum} B, maximum {maximum} B; the lock raises the minimum by \
+             each span, and the machine's free memory bounds the raise"
+        ),
+        Err(e) => format!("the lock limit is unreadable: {e}"),
     }
 }
 
@@ -858,8 +878,7 @@ impl YieldPages {
                     os::unlock_pages((addr + span.0) as *const libc::c_void, span.1 - span.0)
                 } {
                     return Err(PlacementError::Host(format!(
-                        "{} of {} bytes {first}..{end}: {e}",
-                        os::UNLOCK_CALL,
+                        "unlock of {} bytes {first}..{end}: {e}",
                         path.display()
                     )));
                 }
@@ -1047,8 +1066,7 @@ pub(crate) fn drop_pages(
         // file bytes, so no borrow of the mapping ever sees other contents.
         if let Err(e) = unsafe { os::drop_mapped_pages(span.as_ptr().cast(), span.len()) } {
             return Err(PlacementError::Host(format!(
-                "{} of {name} bytes {first}..{end}: {e}",
-                os::DROP_CALL
+                "drop of {name} bytes {first}..{end}: {e}"
             )));
         }
     }

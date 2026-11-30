@@ -387,8 +387,8 @@ static LIB: OnceLock<Verbs> = OnceLock::new();
 ///
 /// # Safety
 ///
-/// `F` is an `unsafe extern "C" fn` type whose signature is `name`'s C
-/// prototype.
+/// `F` is the C function pointer type of `name`'s prototype, its ABI and
+/// signature both.
 unsafe fn entry<F: Copy>(lib: &os::Library, name: &CStr) -> Result<F, VerbsError> {
     const { assert!(size_of::<F>() == size_of::<*mut c_void>()) };
     let p = lib

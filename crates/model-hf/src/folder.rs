@@ -2248,24 +2248,26 @@ mod tests {
         for e in 0..3 {
             assert_eq!(matrix(split, e).1, csf_scales(e), "expert {e}");
         }
-        let alias = dir.with_extension("alias");
-        os::symlink(&dir, &alias).unwrap();
-        let through = toy_assembled(&alias).unwrap();
-        assert_eq!(
-            through
-                .header
-                .shard_path(2)
-                .unwrap()
-                .canonicalize()
-                .unwrap(),
-            file.canonicalize().unwrap()
-        );
-        assert_eq!(
-            matrix(&through.header, 0).1,
-            csf_scales(0),
-            "an alias of the folder keeps its file"
-        );
-        os::remove_symlink(&alias).unwrap();
+        if os::symlinks_or_skip("a_folder_reads_compressed_block_scales_back_once's alias clause") {
+            let alias = dir.with_extension("alias");
+            os::symlink(&dir, &alias).unwrap();
+            let through = toy_assembled(&alias).unwrap();
+            assert_eq!(
+                through
+                    .header
+                    .shard_path(2)
+                    .unwrap()
+                    .canonicalize()
+                    .unwrap(),
+                file.canonicalize().unwrap()
+            );
+            assert_eq!(
+                matrix(&through.header, 0).1,
+                csf_scales(0),
+                "an alias of the folder keeps its file"
+            );
+            os::remove_symlink(&alias).unwrap();
+        }
         let poke = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
         os::FileExt::write_all_at(&poke, &[0x55], scales_at[0]).unwrap();
         let b = toy_assembled(&dir).unwrap();

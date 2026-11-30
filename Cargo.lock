@@ -523,6 +523,7 @@ name = "bloomery-os"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "memmap2",
  "windows-sys",
 ]
 

@@ -658,6 +658,9 @@ mod tests {
     /// real shard is the run's, as the real directory spells it.
     #[test]
     fn a_symlinked_target_finds_the_draft_beside_the_real_shard() {
+        if !os::symlinks_or_skip("a_symlinked_target_finds_the_draft_beside_the_real_shard") {
+            return;
+        }
         let s = Scratch::new("link-real");
         let shard = s.file("real", "shard-00001.gguf");
         s.file("real", ROW_NAME);
@@ -672,6 +675,9 @@ mod tests {
     /// directory is the user's word, the resolved one the fallback.
     #[test]
     fn a_draft_beside_the_link_wins_over_one_beside_the_real_shard() {
+        if !os::symlinks_or_skip("a_draft_beside_the_link_wins_over_one_beside_the_real_shard") {
+            return;
+        }
         let s = Scratch::new("link-first");
         let shard = s.file("real", "shard-00001.gguf");
         s.file("real", ROW_NAME);
@@ -684,6 +690,9 @@ mod tests {
     /// path.
     #[test]
     fn a_symlink_with_no_draft_beside_either_shard_is_the_family_path() {
+        if !os::symlinks_or_skip("a_symlink_with_no_draft_beside_either_shard_is_the_family_path") {
+            return;
+        }
         let s = Scratch::new("link-none");
         let shard = s.file("real", "shard-00001.gguf");
         let target = s.link(&shard);
@@ -711,6 +720,9 @@ mod tests {
     /// directory however it is spelled, so the off line names it once.
     #[test]
     fn a_target_under_a_symlinked_directory_names_its_directory_once() {
+        if !os::symlinks_or_skip("a_target_under_a_symlinked_directory_names_its_directory_once") {
+            return;
+        }
         let s = Scratch::new("dir-link");
         s.file("real", "shard-00001.gguf");
         let dir = s.0.join("dir");
@@ -745,6 +757,9 @@ mod tests {
     /// real shard, and the family's path is last. The off line names all three.
     #[test]
     fn places_names_the_link_the_real_shard_and_the_family_path() {
+        if !os::symlinks_or_skip("places_names_the_link_the_real_shard_and_the_family_path") {
+            return;
+        }
         let s = Scratch::new("places");
         let shard = s.file("real", "shard-00001.gguf");
         let target = s.link(&shard);
@@ -860,6 +875,9 @@ mod tests {
     /// anything else refused by name.
     #[test]
     fn the_dspark_draft_beside_a_target_is_the_one_of_its_name() {
+        if !os::symlinks_or_skip("the_dspark_draft_beside_a_target_is_the_one_of_its_name") {
+            return;
+        }
         let root =
             std::env::temp_dir().join(format!("bloomery-dspark-beside-{}", std::process::id()));
         let at = |p: &Path| p.display().to_string();

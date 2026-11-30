@@ -369,33 +369,6 @@ pub fn running_cpu() -> Result<u32, OsError> {
     Ok(unsafe { GetCurrentProcessorNumber() })
 }
 
-// -------------------------------------------------------------------- rusage
-
-/// The page faults the calling thread has taken, minor and major.
-///
-/// Linux: the kernel's count for the calling thread. macOS and Windows: the
-/// platform counts a process, not a thread, so the call is refused by name.
-#[cfg(target_os = "linux")]
-pub fn thread_faults() -> Result<u64, OsError> {
-    // SAFETY: `rusage` is a C struct of integers; all-zero bytes are a value of it.
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: `usage` is a live, writable `rusage` for the duration of the call.
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) };
-    assert_eq!(rc, 0, "getrusage(RUSAGE_THREAD)");
-    Ok(u64::try_from(usage.ru_minflt + usage.ru_majflt).expect("a fault count is not negative"))
-}
-
-/// The page faults the calling thread has taken, minor and major.
-///
-/// Linux: the kernel's count for the calling thread. macOS and Windows: the
-/// platform counts a process, not a thread, so the call is refused by name.
-#[cfg(any(target_os = "macos", windows))]
-pub fn thread_faults() -> Result<u64, OsError> {
-    Err(OsError::Unsupported {
-        call: "getrusage(RUSAGE_THREAD)",
-    })
-}
-
 // ---------------------------------------------------------------------- file
 
 /// The open flag a direct read carries, where the platform has one: Linux's
@@ -480,7 +453,10 @@ pub fn open_direct(path: &Path) -> Result<File, OsError> {
 ///
 /// Linux: `renameat2` with `RENAME_NOREPLACE`. macOS: `renamex_np` with
 /// `RENAME_EXCL`. Windows: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`,
-/// which refuses an existing target with `ERROR_ALREADY_EXISTS`.
+/// which refuses an existing target with `ERROR_ALREADY_EXISTS`, and with
+/// `MOVEFILE_WRITE_THROUGH`, so the call returns once the new name is on the
+/// drive. On Linux and macOS the new name reaches the drive with the
+/// directory's [`sync_dir`].
 #[cfg(target_os = "linux")]
 pub fn rename_noreplace(from: &Path, to: &Path) -> Result<(), OsError> {
     let (a, b) = (c_path(from)?, c_path(to)?);
@@ -505,7 +481,10 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> Result<(), OsError> {
 ///
 /// Linux: `renameat2` with `RENAME_NOREPLACE`. macOS: `renamex_np` with
 /// `RENAME_EXCL`. Windows: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`,
-/// which refuses an existing target with `ERROR_ALREADY_EXISTS`.
+/// which refuses an existing target with `ERROR_ALREADY_EXISTS`, and with
+/// `MOVEFILE_WRITE_THROUGH`, so the call returns once the new name is on the
+/// drive. On Linux and macOS the new name reaches the drive with the
+/// directory's [`sync_dir`].
 #[cfg(target_os = "macos")]
 pub fn rename_noreplace(from: &Path, to: &Path) -> Result<(), OsError> {
     let (a, b) = (c_path(from)?, c_path(to)?);
@@ -522,13 +501,16 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> Result<(), OsError> {
 ///
 /// Linux: `renameat2` with `RENAME_NOREPLACE`. macOS: `renamex_np` with
 /// `RENAME_EXCL`. Windows: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`,
-/// which refuses an existing target with `ERROR_ALREADY_EXISTS`.
+/// which refuses an existing target with `ERROR_ALREADY_EXISTS`, and with
+/// `MOVEFILE_WRITE_THROUGH`, so the call returns once the new name is on the
+/// drive. On Linux and macOS the new name reaches the drive with the
+/// directory's [`sync_dir`].
 #[cfg(windows)]
 pub fn rename_noreplace(from: &Path, to: &Path) -> Result<(), OsError> {
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
     let (a, b) = (win::wide_path(from)?, win::wide_path(to)?);
     // SAFETY: both are NUL-terminated wide strings that live across the call.
-    if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0) } == 0 {
+    if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
         Err(OsError::Io(std::io::Error::last_os_error()))
     } else {
         Ok(())
@@ -730,9 +712,7 @@ fn base_page() -> Result<u64, OsError> {
 #[cfg(windows)]
 fn base_page() -> Result<u64, OsError> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
-    // SAFETY: `SYSTEM_INFO` is a C struct of integers and pointers; all-zero
-    // bytes are a value of it.
-    let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+    let mut info = SYSTEM_INFO::default();
     // SAFETY: `info` is storage for one `SYSTEM_INFO`, which the call fills.
     unsafe { GetSystemInfo(&raw mut info) };
     Ok(u64::from(info.dwPageSize))
@@ -842,11 +822,11 @@ pub fn host_memory() -> Result<HostMemory, OsError> {
 #[cfg(windows)]
 pub fn host_memory() -> Result<HostMemory, OsError> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: `MEMORYSTATUSEX` is a C struct of integers; all-zero bytes are
-    // a value of it.
-    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    status.dwLength = u32::try_from(size_of::<MEMORYSTATUSEX>())
-        .expect("a MEMORYSTATUSEX is smaller than a u32 holds");
+    let mut status = MEMORYSTATUSEX {
+        dwLength: u32::try_from(size_of::<MEMORYSTATUSEX>())
+            .expect("a MEMORYSTATUSEX is smaller than a u32 holds"),
+        ..Default::default()
+    };
     // SAFETY: `status` is a live `MEMORYSTATUSEX` whose `dwLength` is set.
     if unsafe { GlobalMemoryStatusEx(&raw mut status) } == 0 {
         return Err(OsError::Io(std::io::Error::last_os_error()));
@@ -855,6 +835,140 @@ pub fn host_memory() -> Result<HostMemory, OsError> {
         total_bytes: status.ullTotalPhys,
         available_bytes: status.ullAvailPhys,
     })
+}
+
+/// The memory limit of the job object this process runs in, and the
+/// committed bytes charged against it. A job limit counts committed memory
+/// only: the pages of a file mapping are not charged to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobMemory {
+    /// The limit's bytes.
+    pub limit: u64,
+    /// The committed bytes charged against it.
+    pub committed: u64,
+    /// Whether the limit is the whole job's (`JobMemoryLimit`, charged with
+    /// every process of the job) or each process's own (`ProcessMemoryLimit`,
+    /// charged with this process's private bytes).
+    pub whole_job: bool,
+}
+
+impl JobMemory {
+    /// The bytes left under the limit; a charge over it leaves none.
+    pub fn room(&self) -> u64 {
+        self.limit.saturating_sub(self.committed)
+    }
+}
+
+/// Of the job's two memory limits, the one that leaves the less room: `job`
+/// is the job-wide limit and the job's committed bytes, `process` the
+/// per-process limit and this process's private bytes, each `None` where
+/// the job does not set it; a tie names the job-wide one.
+#[cfg(any(windows, test))]
+fn binding_job_limit(job: Option<(u64, u64)>, process: Option<(u64, u64)>) -> Option<JobMemory> {
+    let job = job.map(|(limit, committed)| JobMemory {
+        limit,
+        committed,
+        whole_job: true,
+    });
+    let process = process.map(|(limit, committed)| JobMemory {
+        limit,
+        committed,
+        whole_job: false,
+    });
+    match (job, process) {
+        (Some(j), Some(p)) => Some(if p.room() < j.room() { p } else { j }),
+        (j, p) => j.or(p),
+    }
+}
+
+/// The memory limit of the job object this process runs in
+/// ([`JobMemory`]): `Ok(None)` when the process runs in no job, or in one
+/// that sets no memory limit; where the job sets both its own limit and a
+/// per-process one, the one that leaves the less room.
+///
+/// Windows: `IsProcessInJob`, then `QueryInformationJobObject`'s extended
+/// limits, the job's committed bytes from its limit-violation record, and
+/// this process's private bytes from `GetProcessMemoryInfo`. Linux and macOS
+/// have no job objects (a Linux limit is a cgroup's) and refuse by name.
+#[cfg(unix)]
+pub fn job_memory() -> Result<Option<JobMemory>, OsError> {
+    Err(OsError::Unsupported {
+        call: "QueryInformationJobObject",
+    })
+}
+
+/// The memory limit of the job object this process runs in
+/// ([`JobMemory`]): `Ok(None)` when the process runs in no job, or in one
+/// that sets no memory limit; where the job sets both its own limit and a
+/// per-process one, the one that leaves the less room.
+///
+/// Windows: `IsProcessInJob`, then `QueryInformationJobObject`'s extended
+/// limits, the job's committed bytes from its limit-violation record, and
+/// this process's private bytes from `GetProcessMemoryInfo`. Linux and macOS
+/// have no job objects (a Linux limit is a cgroup's) and refuse by name.
+#[cfg(windows)]
+pub fn job_memory() -> Result<Option<JobMemory>, OsError> {
+    use windows_sys::Win32::System::JobObjects::{
+        IsProcessInJob, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECT_LIMIT_VIOLATION_INFORMATION,
+        JobObjectExtendedLimitInformation, JobObjectLimitViolationInformation,
+        QueryInformationJobObject,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let refused = |call| refused_by(call, std::io::Error::last_os_error());
+    let mut in_job = 0;
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    let mut violation = JOBOBJECT_LIMIT_VIOLATION_INFORMATION::default();
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+        cb: u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>()).expect("fits u32"),
+        ..Default::default()
+    };
+    let size = |bytes: usize| u32::try_from(bytes).expect("a job record fits u32");
+    // SAFETY: the pseudo handle of this process is always valid; a null job
+    // handle names the job this process runs in; every output is a live value
+    // of the type and size each call is told.
+    unsafe {
+        if IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &raw mut in_job) == 0 {
+            return Err(refused("IsProcessInJob"));
+        }
+        if in_job == 0 {
+            return Ok(None);
+        }
+        let query = |class, out: *mut std::ffi::c_void, bytes| {
+            QueryInformationJobObject(
+                std::ptr::null_mut(),
+                class,
+                out,
+                bytes,
+                std::ptr::null_mut(),
+            ) != 0
+        };
+        if !query(
+            JobObjectExtendedLimitInformation,
+            (&raw mut limits).cast(),
+            size(size_of_val(&limits)),
+        ) || !query(
+            JobObjectLimitViolationInformation,
+            (&raw mut violation).cast(),
+            size(size_of_val(&violation)),
+        ) {
+            return Err(refused("QueryInformationJobObject"));
+        }
+        if GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), counters.cb) == 0 {
+            return Err(refused("GetProcessMemoryInfo"));
+        }
+    }
+    let flags = limits.BasicLimitInformation.LimitFlags;
+    let job = (flags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0)
+        .then_some((limits.JobMemoryLimit as u64, violation.JobMemory));
+    let process = (flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0).then_some((
+        limits.ProcessMemoryLimit as u64,
+        counters.PrivateUsage as u64,
+    ));
+    Ok(binding_job_limit(job, process))
 }
 
 /// The `MemTotal` and `MemAvailable` of a `/proc/meminfo` text, in bytes.
@@ -952,12 +1066,12 @@ pub fn max_rss_bytes() -> Result<u64, OsError> {
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    // SAFETY: `PROCESS_MEMORY_COUNTERS` is a C struct of integers; all-zero
-    // bytes are a value of it.
-    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>())
         .expect("a PROCESS_MEMORY_COUNTERS is smaller than a u32 holds");
-    counters.cb = size;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size,
+        ..Default::default()
+    };
     // SAFETY: the pseudo handle of this process is always valid, and
     // `counters` is a live `PROCESS_MEMORY_COUNTERS` of `size` bytes.
     if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, size) } == 0 {
@@ -1404,7 +1518,8 @@ fn mincore_addr(addr: *mut std::ffi::c_void) -> *const std::ffi::c_void {
 /// same call, whose vector is a `c_char` a page; the shapes are settled here.
 /// Windows: `QueryWorkingSetEx`'s `Valid` bit of each page, which is whether
 /// the page is in this process's working set; a page the system's cache holds
-/// that this process has not touched reads as absent.
+/// that this process has not touched reads as absent; an address that is not
+/// on a page boundary is refused (`InvalidInput`), as Linux refuses it.
 ///
 /// # Safety
 /// `addr .. addr + len` must be inside one live mapping, and `vec` must hold
@@ -1430,7 +1545,8 @@ pub unsafe fn mincore(
 /// same call, whose vector is a `c_char` a page; the shapes are settled here.
 /// Windows: `QueryWorkingSetEx`'s `Valid` bit of each page, which is whether
 /// the page is in this process's working set; a page the system's cache holds
-/// that this process has not touched reads as absent.
+/// that this process has not touched reads as absent; an address that is not
+/// on a page boundary is refused (`InvalidInput`), as Linux refuses it.
 ///
 /// # Safety
 /// `addr .. addr + len` must be inside one live mapping, and `vec` must hold
@@ -1441,44 +1557,25 @@ pub unsafe fn mincore(
     len: usize,
     vec: &mut [u8],
 ) -> Result<(), OsError> {
-    use windows_sys::Win32::System::ProcessStatus::{
-        PSAPI_WORKING_SET_EX_INFORMATION, QueryWorkingSetEx,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let page = usize::try_from(page_bytes()?).expect("a base page fits usize");
     let pages = len.div_ceil(page);
-    if vec.len() < pages {
+    if !addr.addr().is_multiple_of(page) || vec.len() < pages {
         return Err(OsError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "{pages} pages need {pages} bytes of vector, not {}",
+                "the {pages} pages at {:#x} need a page-aligned address and {pages} bytes of \
+                 vector, not {}",
+                addr.addr(),
                 vec.len()
             ),
         )));
     }
-    // SAFETY: `PSAPI_WORKING_SET_EX_INFORMATION` is a pointer and a union of
-    // integers; all-zero bytes are a value of it.
-    let zero: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
-    let mut query = vec![zero; pages];
-    for (i, entry) in query.iter_mut().enumerate() {
-        entry.VirtualAddress = addr.wrapping_byte_add(i * page);
-    }
-    let bytes = u32::try_from(size_of_val(query.as_slice())).map_err(|_| {
-        OsError::Io(std::io::Error::other(
-            "the span has too many pages for one query",
-        ))
-    })?;
-    // SAFETY: the pseudo handle of this process is always valid, and `query`
-    // is `bytes` writable bytes of entries; the call only reads the working
-    // set and writes nothing through `addr`.
-    if unsafe { QueryWorkingSetEx(GetCurrentProcess(), query.as_mut_ptr().cast(), bytes) } == 0 {
-        return Err(OsError::Io(std::io::Error::last_os_error()));
-    }
-    for (out, entry) in vec.iter_mut().zip(&query) {
-        // SAFETY: the call wrote the `Flags` view of every entry's union.
-        *out = u8::from(unsafe { entry.VirtualAttributes.Flags } & 1 == 1);
-    }
-    Ok(())
+    let mut out = vec.iter_mut();
+    win::page_flags(addr, len, |_, flags| {
+        if let Some(byte) = out.next() {
+            *byte = u8::from(flags & 1 == 1);
+        }
+    })
 }
 
 // ----------------------------------------------------------- positional io
@@ -1639,27 +1736,37 @@ pub unsafe fn advise_mapped(
     len: usize,
     advice: Advice,
 ) -> Result<(), OsError> {
-    match advice {
-        Advice::WillNeed => {
-            // SAFETY: the caller's contract above: the span is live mapped memory.
-            let span = unsafe { std::slice::from_raw_parts(addr.cast::<u8>().cast_const(), len) };
-            queue_willneed(span, span.as_ptr(), len)
+    // SAFETY: the caller's contract above: the span is live mapped memory,
+    // which the queueing only names, and the drop gets the range its own
+    // contract asks for.
+    unsafe {
+        match advice {
+            Advice::WillNeed => {
+                let span = std::slice::from_raw_parts(addr.cast::<u8>().cast_const(), len);
+                queue_willneed(span, span.as_ptr(), len)
+            }
+            Advice::DontNeed => drop_mapped_pages(addr, len),
+            Advice::Random | Advice::Normal => Err(OsError::Unsupported {
+                call: advice.call(),
+            }),
         }
-        // SAFETY: the caller's contract above.
-        Advice::DontNeed => unsafe { drop_mapped_pages(addr, len) },
-        Advice::Random | Advice::Normal => Err(OsError::Unsupported {
-            call: advice.call(),
-        }),
     }
 }
 
+/// The most bytes one [`read_at_uninit`] places: Linux's own cap on one
+/// `pread`, a whole number of 4096-byte sectors, so a handle that reads only
+/// whole sectors takes it, and under the `i32` a macOS read refuses past.
+pub const MAX_READ: usize = 0x7fff_f000;
+
 /// Read the bytes of `file` at `offset` into `dst` once, as `pread` does: the
-/// bytes placed, fewer than asked at the end of the file, 0 past it.
-/// The buffer is written as it stands, so memory never written is read into
-/// in place.
+/// bytes placed, fewer than asked at the end of the file or past
+/// [`MAX_READ`], 0 past the end. The buffer is written as it stands, so
+/// memory never written is read into in place.
 ///
-/// Windows: `ReadFile` with the offset in its overlapped block. A read of more
-/// than `u32::MAX` bytes is one read of that many.
+/// Windows: `ReadFile` with the offset in its overlapped block, whose event
+/// is the calling thread's own, and the call waits for the read to end
+/// (`GetOverlappedResult`), so a handle opened for overlapped reads, which
+/// several threads may read at once, reads as a synchronous one does.
 #[cfg(unix)]
 pub fn read_at_uninit(
     file: &File,
@@ -1669,19 +1776,22 @@ pub fn read_at_uninit(
     use std::os::fd::AsRawFd;
     let off = libc::off_t::try_from(offset)
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    // SAFETY: `dst` is `dst.len()` bytes this call borrows mutably, and `pread`
-    // writes at most that many into it.
-    let n = unsafe { libc::pread(file.as_raw_fd(), dst.as_mut_ptr().cast(), dst.len(), off) };
+    let want = dst.len().min(MAX_READ);
+    // SAFETY: `dst` is at least `want` bytes this call borrows mutably, and
+    // `pread` writes at most that many into it.
+    let n = unsafe { libc::pread(file.as_raw_fd(), dst.as_mut_ptr().cast(), want, off) };
     usize::try_from(n).map_err(|_| std::io::Error::last_os_error())
 }
 
 /// Read the bytes of `file` at `offset` into `dst` once, as `pread` does: the
-/// bytes placed, fewer than asked at the end of the file, 0 past it.
-/// The buffer is written as it stands, so memory never written is read into
-/// in place.
+/// bytes placed, fewer than asked at the end of the file or past
+/// [`MAX_READ`], 0 past the end. The buffer is written as it stands, so
+/// memory never written is read into in place.
 ///
-/// Windows: `ReadFile` with the offset in its overlapped block. A read of more
-/// than `u32::MAX` bytes is one read of that many.
+/// Windows: `ReadFile` with the offset in its overlapped block, whose event
+/// is the calling thread's own, and the call waits for the read to end
+/// (`GetOverlappedResult`), so a handle opened for overlapped reads, which
+/// several threads may read at once, reads as a synchronous one does.
 #[cfg(windows)]
 pub fn read_at_uninit(
     file: &File,
@@ -1689,29 +1799,41 @@ pub fn read_at_uninit(
     offset: u64,
 ) -> std::io::Result<usize> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::Foundation::{
+        ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
+    };
     use windows_sys::Win32::Storage::FileSystem::ReadFile;
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-    // SAFETY: `OVERLAPPED` is a C struct of integers and a handle; all-zero
-    // bytes are a value of it.
-    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    let mut overlapped = OVERLAPPED {
+        // The low bit keeps the read's end off any completion port the
+        // handle belongs to: this call is the one that waits for it.
+        hEvent: win::read_event()?.map_addr(|a| a | 1),
+        ..Default::default()
+    };
     overlapped.Anonymous.Anonymous.Offset = offset as u32;
     overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-    let want = u32::try_from(dst.len()).unwrap_or(u32::MAX);
+    let want = u32::try_from(dst.len().min(MAX_READ)).expect("MAX_READ fits u32");
+    let handle = file.as_raw_handle();
     let mut read = 0u32;
-    // SAFETY: the handle is the file's own and lives across the call, `dst` is
-    // at least `want` bytes this call borrows mutably, and the handle is
-    // synchronous, so the call has finished with both blocks when it returns.
-    let ok = unsafe {
-        ReadFile(
-            file.as_raw_handle(),
+    // SAFETY: the handle is the file's own and lives across the call, and
+    // `dst` is at least `want` bytes this call borrows mutably. The read
+    // writes `dst` and `overlapped` until it ends, which may be after
+    // `ReadFile` returns on an overlapped handle; `GetOverlappedResult` waits
+    // for that end, on this thread's own event, before either goes out of
+    // scope, and the count comes only from it.
+    let ended = unsafe {
+        let queued = ReadFile(
+            handle,
             dst.as_mut_ptr().cast(),
             want,
-            &raw mut read,
+            std::ptr::null_mut(),
             &raw mut overlapped,
-        )
+        ) != 0
+            || std::io::Error::last_os_error().raw_os_error()
+                == i32::try_from(ERROR_IO_PENDING).ok();
+        queued && GetOverlappedResult(handle, &raw const overlapped, &raw mut read, 1) != 0
     };
-    if ok != 0 {
+    if ended {
         return Ok(read as usize);
     }
     let e = std::io::Error::last_os_error();
@@ -1753,13 +1875,10 @@ pub enum FaultScope {
 /// no major and minor split, so both are refused by name.
 #[cfg(unix)]
 pub fn fault_counts(scope: FaultScope) -> Result<FaultCounts, OsError> {
-    #[cfg(target_os = "linux")]
-    // glibc's `RUSAGE_THREAD`, which the `libc` crate does not name for linux-gnu.
-    const RUSAGE_THREAD: libc::c_int = 1;
     let who = match scope {
         FaultScope::Process => libc::RUSAGE_SELF,
         #[cfg(target_os = "linux")]
-        FaultScope::Thread => RUSAGE_THREAD,
+        FaultScope::Thread => libc::RUSAGE_THREAD,
         #[cfg(target_os = "macos")]
         FaultScope::Thread => {
             return Err(OsError::Unsupported {
@@ -1827,9 +1946,7 @@ pub fn file_id(file: &File) -> Result<FileId, OsError> {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
-    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a C struct of integers; all-zero
-    // bytes are a value of it.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is the file's own and lives across the call, and
     // `info` is storage for one `BY_HANDLE_FILE_INFORMATION`.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
@@ -1862,10 +1979,13 @@ pub fn path_id(path: &Path) -> Result<FileId, OsError> {
 /// Write the directory `dir`'s entries out to the drive, after a file was
 /// created, linked or renamed in it.
 ///
-/// Linux and macOS: `fsync` of the directory, opened with `O_DIRECTORY` so a
-/// path that is no directory is refused instead of synced as a file. Windows:
-/// there is no directory handle to flush, the file system journals its
-/// entries, so the call has nothing to do beyond checking the path is one.
+/// A path that is no directory is refused (`NotADirectory`) on all three.
+/// Linux and macOS: `fsync` of the directory, opened with `O_DIRECTORY`, so
+/// the open itself refuses a path that is no directory (a FIFO or a device
+/// is never opened). Windows: `FlushFileBuffers` of the directory, opened
+/// for writing with `FILE_FLAG_BACKUP_SEMANTICS` (the flag that opens a
+/// directory; it asks for no privilege), then held to be one; a directory
+/// the process may not write is refused by the system's own error.
 #[cfg(unix)]
 pub fn sync_dir(dir: &Path) -> Result<(), OsError> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -1880,20 +2000,56 @@ pub fn sync_dir(dir: &Path) -> Result<(), OsError> {
 /// Write the directory `dir`'s entries out to the drive, after a file was
 /// created, linked or renamed in it.
 ///
-/// Linux and macOS: `fsync` of the directory, opened with `O_DIRECTORY` so a
-/// path that is no directory is refused instead of synced as a file. Windows:
-/// there is no directory handle to flush, the file system journals its
-/// entries, so the call has nothing to do beyond checking the path is one.
+/// A path that is no directory is refused (`NotADirectory`) on all three.
+/// Linux and macOS: `fsync` of the directory, opened with `O_DIRECTORY`, so
+/// the open itself refuses a path that is no directory (a FIFO or a device
+/// is never opened). Windows: `FlushFileBuffers` of the directory, opened
+/// for writing with `FILE_FLAG_BACKUP_SEMANTICS` (the flag that opens a
+/// directory; it asks for no privilege), then held to be one; a directory
+/// the process may not write is refused by the system's own error.
 #[cfg(windows)]
 pub fn sync_dir(dir: &Path) -> Result<(), OsError> {
-    if dir.is_dir() {
-        Ok(())
-    } else {
-        Err(OsError::Io(std::io::Error::new(
+    use std::os::windows::fs::OpenOptionsExt;
+    let handle = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .map_err(OsError::Io)?;
+    if !handle.metadata().map_err(OsError::Io)?.is_dir() {
+        return Err(OsError::Io(std::io::Error::new(
             std::io::ErrorKind::NotADirectory,
             format!("{} is not a directory", dir.display()),
-        )))
+        )));
     }
+    handle.sync_all().map_err(OsError::Io)
+}
+
+/// The bytes the drive holds for the data of the file `path` names, which
+/// for a file with holes is less than its length.
+///
+/// Linux and macOS: `st_blocks`, in 512-byte units. Windows:
+/// `GetCompressedFileSizeW`, the bytes a sparse or compressed file holds.
+pub fn allocated_bytes(path: &Path) -> Result<u64, OsError> {
+    #[cfg(unix)]
+    let held = std::fs::metadata(path)
+        .map(|m| std::os::unix::fs::MetadataExt::blocks(&m).saturating_mul(512))
+        .map_err(OsError::Io)?;
+    #[cfg(windows)]
+    let held = {
+        use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
+        let wide = win::wide_path(path)?;
+        let mut high = 0u32;
+        // SAFETY: `wide` is a NUL-terminated wide string that lives across the
+        // call, and `high` a live `u32` the call writes.
+        let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &raw mut high) };
+        // The low word can be all ones for a real size: the last error tells.
+        let e = std::io::Error::last_os_error();
+        if low == INVALID_FILE_SIZE && e.raw_os_error() != Some(0) {
+            return Err(refused_by("GetCompressedFileSizeW", e));
+        }
+        u64::from(high) << 32 | u64::from(low)
+    };
+    Ok(held)
 }
 
 /// Size `file` to `len` bytes with the new bytes a hole: nothing is stored
@@ -1932,22 +2088,78 @@ pub fn set_len_sparse(file: &File, len: u64) -> Result<(), OsError> {
     file.set_len(len).map_err(OsError::Io)
 }
 
-/// A symbolic link at `link` that names `target`.
+/// A symbolic link at `link` that names `target`; a relative `target` is
+/// read from the link's own directory, as Unix reads it.
 ///
-/// Linux and macOS: `symlink`. Windows: a file or a directory link as
-/// `target` is one (a `target` that does not exist is a file link), made
-/// without the privilege a developer-mode machine does not ask for; a machine
-/// that asks for it refuses with the system's own error.
+/// Linux and macOS: `symlink`. Windows: a directory link when `target`, read
+/// from the link's directory, is a directory, else a file link (a `target`
+/// that does not exist is a file link); the call asks for a privilege that
+/// Developer Mode or an elevated process holds, and is refused without it
+/// by the system's own error ([`may_symlink`] says which).
 pub fn symlink(target: &Path, link: &Path) -> Result<(), OsError> {
     #[cfg(unix)]
     let made = std::os::unix::fs::symlink(target, link);
     #[cfg(windows)]
-    let made = if target.is_dir() {
+    let made = if link.parent().unwrap_or(Path::new("")).join(target).is_dir() {
         std::os::windows::fs::symlink_dir(target, link)
     } else {
         std::os::windows::fs::symlink_file(target, link)
     };
     made.map_err(OsError::Io)
+}
+
+/// Whether this process may make a symbolic link with [`symlink`]: always on
+/// Linux and macOS; on Windows, a probe link made once in the temp directory
+/// says, and a refusal other than the missing privilege is returned.
+pub fn may_symlink() -> Result<bool, OsError> {
+    #[cfg(unix)]
+    let may = true;
+    #[cfg(windows)]
+    let may = {
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+        static MAY: OnceLock<bool> = OnceLock::new();
+        static PROBE: AtomicU64 = AtomicU64::new(0);
+        match MAY.get() {
+            Some(&may) => may,
+            None => {
+                let link = std::env::temp_dir().join(format!(
+                    "bloomery-os-link-probe-{}-{}",
+                    std::process::id(),
+                    PROBE.fetch_add(1, Ordering::Relaxed)
+                ));
+                let may = match std::os::windows::fs::symlink_file("absent", &link) {
+                    Ok(()) => {
+                        std::fs::remove_file(&link).map_err(OsError::Io)?;
+                        true
+                    }
+                    Err(e) if e.raw_os_error() == i32::try_from(ERROR_PRIVILEGE_NOT_HELD).ok() => {
+                        false
+                    }
+                    Err(e) => return Err(refused_by("CreateSymbolicLinkW", e)),
+                };
+                *MAY.get_or_init(|| may)
+            }
+        }
+    };
+    Ok(may)
+}
+
+/// For a test that makes symbolic links: `true` where this process may make
+/// them ([`may_symlink`]); `false` where it may not, after a line that names
+/// `test` as skipped and why, so the test returns early instead of failing on
+/// a Windows machine without Developer Mode or elevation. A probe that fails
+/// for another reason panics with it.
+pub fn symlinks_or_skip(test: &str) -> bool {
+    let may = may_symlink().unwrap_or_else(|e| panic!("{test}: the symbolic-link probe: {e}"));
+    if !may {
+        eprintln!(
+            "{test}: skipped, this process may not make symbolic links (Windows without \
+             Developer Mode or elevation)"
+        );
+    }
+    may
 }
 
 /// Remove the symbolic link `link`, not what it names.
@@ -1969,204 +2181,236 @@ pub fn remove_symlink(link: &Path) -> Result<(), OsError> {
 
 // ---------------------------------------------------------------- page lock
 
-/// The call [`lock_pages`] makes, as a refusal's text names it.
-#[cfg(unix)]
-pub const LOCK_CALL: &str = "mlock";
-
-/// The call [`lock_pages`] makes, as a refusal's text names it.
-#[cfg(windows)]
-pub const LOCK_CALL: &str = "VirtualLock";
-
-/// The call [`unlock_pages`] makes, as a refusal's text names it.
-#[cfg(unix)]
-pub const UNLOCK_CALL: &str = "munlock";
-
-/// The call [`unlock_pages`] makes, as a refusal's text names it.
-#[cfg(windows)]
-pub const UNLOCK_CALL: &str = "VirtualUnlock";
-
-/// The call [`drop_mapped_pages`] makes, as a refusal's text names it.
-#[cfg(unix)]
-pub const DROP_CALL: &str = "madvise(MADV_DONTNEED)";
-
-/// The call [`drop_mapped_pages`] makes, as a refusal's text names it.
-#[cfg(windows)]
-pub const DROP_CALL: &str = "VirtualUnlock";
+/// `e`, the refusal of `call`, with the call named in its text; its kind stays.
+fn refused_by(call: &str, e: std::io::Error) -> OsError {
+    OsError::Io(std::io::Error::new(e.kind(), format!("{call}: {e}")))
+}
 
 /// Pin the pages of `addr .. addr + len` in physical memory, faulting in the
-/// ones not there.
+/// ones not there. A refusal names the call (`mlock`, `VirtualLock`);
+/// [`lock_limit`] reads the limit it ran into.
 ///
 /// Linux and macOS: `mlock`. Windows: `VirtualLock`; when the process's
-/// working-set minimum is too small for the span, it is raised by the span's
-/// length once and the lock is tried again.
+/// working set is short of room for the span, the lock is tried again with
+/// no other lock of this process running, then once more after the minimum
+/// is raised by the span's length, so threads that lock at once each keep
+/// the room they raised.
 ///
 /// # Safety
 /// `addr .. addr + len` must be inside one live mapping.
-#[cfg(unix)]
 pub unsafe fn lock_pages(addr: *const std::ffi::c_void, len: usize) -> Result<(), OsError> {
+    #[cfg(unix)]
     // SAFETY: the caller's contract above; mlock faults the pages in and pins
     // them, and never writes them.
-    if unsafe { libc::mlock(addr, len) } == 0 {
-        Ok(())
-    } else {
-        Err(OsError::Io(std::io::Error::last_os_error()))
-    }
-}
-
-/// Pin the pages of `addr .. addr + len` in physical memory, faulting in the
-/// ones not there.
-///
-/// Linux and macOS: `mlock`. Windows: `VirtualLock`; when the process's
-/// working-set minimum is too small for the span, it is raised by the span's
-/// length once and the lock is tried again.
-///
-/// # Safety
-/// `addr .. addr + len` must be inside one live mapping.
-#[cfg(windows)]
-pub unsafe fn lock_pages(addr: *const std::ffi::c_void, len: usize) -> Result<(), OsError> {
-    use windows_sys::Win32::Foundation::ERROR_WORKING_SET_QUOTA;
-    use windows_sys::Win32::System::Memory::VirtualLock;
-    let lock = || {
-        // SAFETY: the caller's contract above; VirtualLock pins the pages and
-        // never writes them.
-        if unsafe { VirtualLock(addr.cast_mut(), len) } == 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+    let locked = match unsafe { libc::mlock(addr, len) } {
+        0 => Ok(()),
+        _ => Err(refused_by("mlock", std::io::Error::last_os_error())),
     };
-    match lock() {
-        Err(e) if e.raw_os_error() == i32::try_from(ERROR_WORKING_SET_QUOTA).ok() => {
-            win::raise_working_set(len)?;
-            lock().map_err(OsError::Io)
+    #[cfg(windows)]
+    let locked = {
+        use std::sync::PoisonError;
+        use windows_sys::Win32::Foundation::{ERROR_NO_SYSTEM_RESOURCES, ERROR_WORKING_SET_QUOTA};
+        use windows_sys::Win32::System::Memory::VirtualLock;
+        let lock = || {
+            // SAFETY: the caller's contract above; VirtualLock pins the pages
+            // and never writes them.
+            if unsafe { VirtualLock(addr.cast_mut(), len) } == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        };
+        // The working set's room is short: the system answers the quota error,
+        // or, while other locks run, the resources error.
+        let short = |e: &std::io::Error| {
+            [ERROR_WORKING_SET_QUOTA, ERROR_NO_SYSTEM_RESOURCES]
+                .iter()
+                .any(|&code| e.raw_os_error() == i32::try_from(code).ok())
+        };
+        let first = {
+            let _beside_others = win::LOCKS.read().unwrap_or_else(PoisonError::into_inner);
+            lock()
+        };
+        match first {
+            Err(e) if short(&e) => {
+                let _alone = win::LOCKS.write().unwrap_or_else(PoisonError::into_inner);
+                // Another thread's raise may have made the room already.
+                match lock() {
+                    Err(e) if short(&e) => {
+                        win::raise_working_set(len)?;
+                        lock()
+                    }
+                    other => other,
+                }
+            }
+            other => other,
         }
-        other => other.map_err(OsError::Io),
-    }
+        .map_err(|e| refused_by("VirtualLock", e))
+    };
+    locked
 }
 
-/// Release the lock [`lock_pages`] took on `addr .. addr + len`.
+/// Release the lock [`lock_pages`] took on the pages of `addr .. addr + len`
+/// that hold one; a page that holds none is left as it is, so a range only
+/// part of which is locked unlocks that part and succeeds. A refusal names
+/// the call.
+///
+/// Linux and macOS: `munlock`, which does that. Windows: `VirtualUnlock` over
+/// each run of the range's locked pages (the working set's `Locked` flag);
+/// over a page that holds no lock the call would take the page off the
+/// working set and refuse.
 ///
 /// # Safety
 /// `addr .. addr + len` must be inside one live mapping.
-#[cfg(unix)]
 pub unsafe fn unlock_pages(addr: *const std::ffi::c_void, len: usize) -> Result<(), OsError> {
+    #[cfg(unix)]
     // SAFETY: the caller's contract above; munlock reads no memory through
     // `addr`, it clears the lock bit of the pages mapped there.
-    if unsafe { libc::munlock(addr, len) } == 0 {
-        Ok(())
-    } else {
-        Err(OsError::Io(std::io::Error::last_os_error()))
-    }
+    let unlocked = match unsafe { libc::munlock(addr, len) } {
+        0 => Ok(()),
+        _ => Err(refused_by("munlock", std::io::Error::last_os_error())),
+    };
+    #[cfg(windows)]
+    let unlocked = {
+        use windows_sys::Win32::System::Memory::VirtualUnlock;
+        let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+        win::page_flags(addr, len, |at, flags| {
+            if win::locked(flags) {
+                match runs.last_mut() {
+                    Some(run) if run.end == at.start => run.end = at.end,
+                    _ => runs.push(at),
+                }
+            }
+        })?;
+        runs.into_iter().try_for_each(|run| {
+            let start = addr.cast_mut().with_addr(run.start);
+            // SAFETY: the caller's contract above: the run is locked pages of
+            // the live range; VirtualUnlock reads no memory there, it clears
+            // their lock.
+            match unsafe { VirtualUnlock(start, run.len()) } {
+                0 => Err(refused_by("VirtualUnlock", std::io::Error::last_os_error())),
+                _ => Ok(()),
+            }
+        })
+    };
+    unlocked
 }
 
-/// Release the lock [`lock_pages`] took on `addr .. addr + len`.
-///
-/// # Safety
-/// `addr .. addr + len` must be inside one live mapping.
-#[cfg(windows)]
-pub unsafe fn unlock_pages(addr: *const std::ffi::c_void, len: usize) -> Result<(), OsError> {
-    use windows_sys::Win32::System::Memory::VirtualUnlock;
-    // SAFETY: the caller's contract above; VirtualUnlock reads no memory
-    // through `addr`, it clears the lock of the pages there.
-    if unsafe { VirtualUnlock(addr.cast_mut(), len) } == 0 {
-        Err(OsError::Io(std::io::Error::last_os_error()))
-    } else {
-        Ok(())
-    }
+/// The limit on locked memory this process runs under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockLimit {
+    /// `RLIMIT_MEMLOCK`, soft and hard, in bytes; `None` is no limit.
+    Rlimit {
+        soft: Option<u64>,
+        hard: Option<u64>,
+    },
+    /// The working set's minimum and maximum in bytes: `VirtualLock` pins
+    /// within the minimum, which [`lock_pages`] raises when a lock needs it.
+    WorkingSet { minimum: u64, maximum: u64 },
 }
 
-/// The limit on locked memory this process runs under, as the sentence a
-/// refused [`lock_pages`] adds to its error.
+/// The limit a refused [`lock_pages`] ran into.
 ///
-/// Linux and macOS: `RLIMIT_MEMLOCK`, soft and hard. Windows: the working
-/// set's minimum and maximum, which bound what `VirtualLock` may pin.
+/// Linux and macOS: `RLIMIT_MEMLOCK` ([`LockLimit::Rlimit`]). Windows: the
+/// working set's minimum and maximum ([`LockLimit::WorkingSet`]).
 #[cfg(unix)]
-pub fn lock_limit() -> String {
+pub fn lock_limit() -> Result<LockLimit, OsError> {
     let mut lim = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     // SAFETY: getrlimit writes one `rlimit` into `lim`, which lives here.
     if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut lim) } != 0 {
-        return "RLIMIT_MEMLOCK unreadable; see `ulimit -l`".into();
+        return Err(refused_by(
+            "getrlimit(RLIMIT_MEMLOCK)",
+            std::io::Error::last_os_error(),
+        ));
     }
-    let show = |v: libc::rlim_t| {
-        if v == libc::RLIM_INFINITY {
-            "unlimited".to_string()
-        } else {
-            format!("{v} B")
-        }
-    };
-    format!(
-        "RLIMIT_MEMLOCK soft {} hard {}; raise `ulimit -l` or run with CAP_IPC_LOCK",
-        show(lim.rlim_cur),
-        show(lim.rlim_max)
-    )
+    let bytes = |v: libc::rlim_t| (v != libc::RLIM_INFINITY).then_some(v);
+    Ok(LockLimit::Rlimit {
+        soft: bytes(lim.rlim_cur),
+        hard: bytes(lim.rlim_max),
+    })
 }
 
-/// The limit on locked memory this process runs under, as the sentence a
-/// refused [`lock_pages`] adds to its error.
+/// The limit a refused [`lock_pages`] ran into.
 ///
-/// Linux and macOS: `RLIMIT_MEMLOCK`, soft and hard. Windows: the working
-/// set's minimum and maximum, which bound what `VirtualLock` may pin.
+/// Linux and macOS: `RLIMIT_MEMLOCK` ([`LockLimit::Rlimit`]). Windows: the
+/// working set's minimum and maximum ([`LockLimit::WorkingSet`]).
 #[cfg(windows)]
-pub fn lock_limit() -> String {
-    match win::working_set() {
-        Ok((min, max, _)) => format!(
-            "working set minimum {min} B maximum {max} B; VirtualLock pins within the minimum, \
-             which the process may raise to the physical memory it has"
-        ),
-        Err(e) => format!("the working set's limits are unreadable: {e}"),
-    }
+pub fn lock_limit() -> Result<LockLimit, OsError> {
+    let (minimum, maximum, _) = win::working_set()?;
+    Ok(LockLimit::WorkingSet {
+        minimum: minimum as u64,
+        maximum: maximum as u64,
+    })
 }
 
 /// Drop `addr .. addr + len` of a read-only file mapping from this process's
-/// page tables; the next touch reads the same file bytes again.
+/// page tables; the next touch reads the same file bytes again. A refusal
+/// names the call. A range that holds a locked page is refused
+/// (`InvalidInput`) and nothing is dropped: Linux refuses it (`EINVAL`) and
+/// Windows checks for one first; macOS's advice takes the range.
 ///
 /// Linux and macOS: `madvise(MADV_DONTNEED)`. Windows: `VirtualUnlock` over
-/// pages that are not locked, which removes them from the working set (the
-/// system answers `ERROR_NOT_LOCKED` for that, which is the success here).
+/// pages that hold no lock, which takes them off the working set (the system
+/// answers `ERROR_NOT_LOCKED` for that, which is the success here), once the
+/// working set's `Locked` flags show no page of the range holds one; a lock
+/// another thread takes between that check and the drop is refused after it.
 ///
 /// # Safety
 /// `addr .. addr + len` must be whole pages of a read-only file mapping: the
 /// advice on an anonymous mapping would zero it.
-#[cfg(unix)]
 pub unsafe fn drop_mapped_pages(addr: *const std::ffi::c_void, len: usize) -> Result<(), OsError> {
+    #[cfg(unix)]
     // SAFETY: the caller's contract above; MADV_DONTNEED on a file mapping
     // drops page-table entries only.
-    if unsafe { libc::madvise(addr.cast_mut(), len, libc::MADV_DONTNEED) } == 0 {
-        Ok(())
-    } else {
-        Err(OsError::Io(std::io::Error::last_os_error()))
-    }
-}
-
-/// Drop `addr .. addr + len` of a read-only file mapping from this process's
-/// page tables; the next touch reads the same file bytes again.
-///
-/// Linux and macOS: `madvise(MADV_DONTNEED)`. Windows: `VirtualUnlock` over
-/// pages that are not locked, which removes them from the working set (the
-/// system answers `ERROR_NOT_LOCKED` for that, which is the success here).
-///
-/// # Safety
-/// `addr .. addr + len` must be whole pages of a read-only file mapping: the
-/// advice on an anonymous mapping would zero it.
-#[cfg(windows)]
-pub unsafe fn drop_mapped_pages(addr: *const std::ffi::c_void, len: usize) -> Result<(), OsError> {
-    use windows_sys::Win32::Foundation::ERROR_NOT_LOCKED;
-    use windows_sys::Win32::System::Memory::VirtualUnlock;
-    // SAFETY: the caller's contract above; on pages that are not locked
-    // VirtualUnlock reads and writes no memory, it takes them off the
-    // working set.
-    if unsafe { VirtualUnlock(addr.cast_mut(), len) } != 0 {
-        return Ok(());
-    }
-    let e = std::io::Error::last_os_error();
-    if e.raw_os_error() == i32::try_from(ERROR_NOT_LOCKED).ok() {
-        Ok(())
-    } else {
-        Err(OsError::Io(e))
-    }
+    let dropped = match unsafe { libc::madvise(addr.cast_mut(), len, libc::MADV_DONTNEED) } {
+        0 => Ok(()),
+        _ => Err(refused_by(
+            "madvise(MADV_DONTNEED)",
+            std::io::Error::last_os_error(),
+        )),
+    };
+    #[cfg(windows)]
+    let dropped = {
+        use windows_sys::Win32::Foundation::ERROR_NOT_LOCKED;
+        use windows_sys::Win32::System::Memory::VirtualUnlock;
+        let locked = |what: String| {
+            OsError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "VirtualUnlock: {what} of the {len} bytes at {:#x}, and a range that holds a \
+                     locked page is not dropped",
+                    addr.addr()
+                ),
+            ))
+        };
+        let mut held = None;
+        win::page_flags(addr, len, |at, flags| {
+            if held.is_none() && win::locked(flags) {
+                held = Some(at.start);
+            }
+        })?;
+        if let Some(at) = held {
+            return Err(locked(format!("the page at {at:#x} is locked")));
+        }
+        // SAFETY: the caller's contract above; on pages that hold no lock
+        // VirtualUnlock reads and writes no memory, it takes them off the
+        // working set.
+        if unsafe { VirtualUnlock(addr.cast_mut(), len) } != 0 {
+            return Err(locked(
+                "a lock was taken during the drop, which released it".into(),
+            ));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == i32::try_from(ERROR_NOT_LOCKED).ok() {
+            Ok(())
+        } else {
+            Err(refused_by("VirtualUnlock", e))
+        }
+    };
+    dropped
 }
 
 // --------------------------------------------------------- shared libraries
@@ -2296,7 +2540,7 @@ pub fn thread_count() -> Result<usize, OsError> {
 #[cfg(target_os = "macos")]
 pub fn thread_count() -> Result<usize, OsError> {
     Err(OsError::Unsupported {
-        call: "/proc/self/task",
+        call: "readdir(/proc/self/task)",
     })
 }
 
@@ -2310,31 +2554,29 @@ pub fn thread_count() -> Result<usize, OsError> {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    // SAFETY: the call takes no pointer.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err(OsError::Io(std::io::Error::last_os_error()));
+    let mut entry = THREADENTRY32 {
+        dwSize: u32::try_from(size_of::<THREADENTRY32>())
+            .expect("a THREADENTRY32 is smaller than a u32 holds"),
+        ..Default::default()
+    };
+    let me = std::process::id();
+    // SAFETY: the snapshot call takes no pointer; the walk writes `entry`, a
+    // live `THREADENTRY32` whose `dwSize` is set, through the live snapshot,
+    // which is closed once at its end and never used after.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(OsError::Io(std::io::Error::last_os_error()));
+        }
+        let mut count = 0;
+        let mut more = Thread32First(snapshot, &raw mut entry);
+        while more != 0 {
+            count += usize::from(entry.th32OwnerProcessID == me);
+            more = Thread32Next(snapshot, &raw mut entry);
+        }
+        CloseHandle(snapshot);
+        Ok(count)
     }
-    // SAFETY: `THREADENTRY32` is a C struct of integers; all-zero bytes are a
-    // value of it.
-    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-    entry.dwSize = u32::try_from(size_of::<THREADENTRY32>())
-        .expect("a THREADENTRY32 is smaller than a u32 holds");
-    // SAFETY: the call takes no pointer.
-    let me = unsafe { GetCurrentProcessId() };
-    let mut count = 0;
-    // SAFETY: `snapshot` is the live snapshot above and `entry` a live
-    // `THREADENTRY32` whose `dwSize` is set.
-    let mut more = unsafe { Thread32First(snapshot, &raw mut entry) };
-    while more != 0 {
-        count += usize::from(entry.th32OwnerProcessID == me);
-        // SAFETY: as above.
-        more = unsafe { Thread32Next(snapshot, &raw mut entry) };
-    }
-    // SAFETY: `snapshot` is the live handle above, closed once.
-    unsafe { CloseHandle(snapshot) };
-    Ok(count)
 }
 
 /// One last-level cache of the machine and the cores that share it.
@@ -2388,32 +2630,44 @@ pub fn l3_groups() -> Result<Vec<CacheGroup>, OsError> {
     Ok(groups)
 }
 
+/// Refuses a machine whose cpus span `groups` processor groups when that is
+/// more than one: a Windows mask names the cpus of one group, and a mask cut
+/// to the first group would be wrong without saying so. The count is the
+/// caller's, so the refusal is tested on every platform.
+#[cfg(any(windows, test))]
+fn one_group_of(groups: u16) -> Result<(), OsError> {
+    if groups == 1 {
+        return Ok(());
+    }
+    Err(OsError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "this machine has {groups} processor groups; a cpu mask names the cpus of one group"
+        ),
+    )))
+}
+
 // ------------------------------------------------------------------ windows
 
 /// The Win32 helpers the Windows bodies above share.
 #[cfg(windows)]
 mod win {
     use super::OsError;
+    use std::ops::Range;
     use std::path::{Component, Path, Prefix};
-    use std::sync::Mutex;
+    use std::sync::RwLock;
 
-    /// Refuses a machine whose cpus span more than one processor group: a
-    /// mask names the cpus of one group, and a mask cut to the first group
-    /// would be wrong without saying so.
+    /// The page locks of this process: a lock runs holding it for reading, a
+    /// raise of the working set and the lock that raised it hold it for
+    /// writing, so the room a raise makes is taken by the lock it was made for.
+    pub(super) static LOCKS: RwLock<()> = RwLock::new(());
+
+    /// Refuses a machine whose cpus span more than one processor group
+    /// ([`super::one_group_of`] of the system's count).
     pub(super) fn one_group() -> Result<(), OsError> {
         use windows_sys::Win32::System::Threading::GetActiveProcessorGroupCount;
         // SAFETY: the call takes no pointer.
-        let groups = unsafe { GetActiveProcessorGroupCount() };
-        if groups == 1 {
-            return Ok(());
-        }
-        Err(OsError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!(
-                "this machine has {groups} processor groups; a cpu mask names the cpus of one \
-                 group"
-            ),
-        )))
+        super::one_group_of(unsafe { GetActiveProcessorGroupCount() })
     }
 
     /// Set the calling thread's affinity mask.
@@ -2489,13 +2743,37 @@ mod win {
         Ok((min, max, flags))
     }
 
+    /// The calling thread's event for the reads it waits on: a manual-reset
+    /// event made on the thread's first read and closed when the thread ends.
+    pub(super) fn read_event() -> Result<windows_sys::Win32::Foundation::HANDLE, OsError> {
+        use std::cell::OnceCell;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        thread_local! {
+            static EVENT: OnceCell<OwnedHandle> = const { OnceCell::new() };
+        }
+        EVENT.with(|event| {
+            if let Some(made) = event.get() {
+                return Ok(made.as_raw_handle());
+            }
+            // SAFETY: no attributes and no name make a new unnamed event,
+            // whose handle the call returns and nothing else holds.
+            let made = unsafe {
+                let raw = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+                (!raw.is_null()).then(|| OwnedHandle::from_raw_handle(raw))
+            };
+            let made = made.ok_or_else(|| {
+                super::refused_by("CreateEventW", std::io::Error::last_os_error())
+            })?;
+            Ok(event.get_or_init(|| made).as_raw_handle())
+        })
+    }
+
     /// Raise the working set's minimum by `bytes`, and its maximum with it.
-    /// Threads that lock in parallel raise it one after another.
+    /// The caller holds [`LOCKS`] for writing.
     pub(super) fn raise_working_set(bytes: usize) -> Result<(), OsError> {
         use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        static RAISE: Mutex<()> = Mutex::new(());
-        let _held = RAISE.lock().unwrap_or_else(|e| e.into_inner());
         let (min, max, flags) = working_set()?;
         let min = min.saturating_add(bytes);
         let max = max.max(min.saturating_add(bytes));
@@ -2510,9 +2788,73 @@ mod win {
         Ok(())
     }
 
+    /// The working-set flags of each page from the one holding `addr` to the
+    /// one holding `addr + len - 1`, as `each(the page's addresses, its
+    /// flags)`, read by `QueryWorkingSetEx` a bounded number of pages at a
+    /// time. The call reads the working set, never the pages.
+    pub(super) fn page_flags(
+        addr: *const std::ffi::c_void,
+        len: usize,
+        mut each: impl FnMut(Range<usize>, usize),
+    ) -> Result<(), OsError> {
+        use windows_sys::Win32::System::ProcessStatus::{
+            PSAPI_WORKING_SET_EX_INFORMATION, QueryWorkingSetEx,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const CHUNK: usize = 1 << 16;
+        let page = usize::try_from(super::page_bytes()?).expect("a base page fits usize");
+        let first = addr.addr() / page * page;
+        let end = addr.addr().checked_add(len).ok_or_else(|| {
+            OsError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{len} bytes at {:#x} run past the address space",
+                    addr.addr()
+                ),
+            ))
+        })?;
+        let pages = (end - first).div_ceil(page);
+        let mut query = Vec::with_capacity(pages.min(CHUNK));
+        for start in (0..pages).step_by(CHUNK) {
+            let at = |i: usize| first + (start + i) * page;
+            query.clear();
+            query.extend(
+                (0..CHUNK.min(pages - start)).map(|i| PSAPI_WORKING_SET_EX_INFORMATION {
+                    VirtualAddress: addr.cast_mut().with_addr(at(i)),
+                    ..Default::default()
+                }),
+            );
+            let bytes = u32::try_from(size_of_val(query.as_slice())).expect("a chunk fits u32");
+            // SAFETY: the pseudo handle of this process is always valid, and
+            // `query` is `bytes` writable bytes of entries; the call reads the
+            // working set, writes nothing through their addresses, and on
+            // success has written the `Flags` view of every entry.
+            unsafe {
+                if QueryWorkingSetEx(GetCurrentProcess(), query.as_mut_ptr().cast(), bytes) == 0 {
+                    let e = std::io::Error::last_os_error();
+                    return Err(super::refused_by("QueryWorkingSetEx", e));
+                }
+                for (i, entry) in query.iter().enumerate() {
+                    each(at(i)..at(i) + page, entry.VirtualAttributes.Flags);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether working-set flags read by [`page_flags`] are a page's in the
+    /// working set and locked there (`Valid`, bit 0, and `Locked`, bit 22).
+    pub(super) fn locked(flags: usize) -> bool {
+        flags & 1 == 1 && flags >> 22 & 1 == 1
+    }
+
+    /// The cpu masks of the machine's cores, and the cpu mask and bytes of
+    /// each of its L3 caches.
+    type Relations = (Vec<usize>, Vec<(usize, u64)>);
+
     /// The cpu masks of the machine's cores, and of its L3 caches with their
     /// sizes, from one `GetLogicalProcessorInformationEx` call.
-    pub(super) fn processor_relations() -> Result<(Vec<usize>, Vec<(usize, u64)>), OsError> {
+    pub(super) fn processor_relations() -> Result<Relations, OsError> {
         use windows_sys::Win32::System::SystemInformation::{
             GetLogicalProcessorInformationEx, RelationAll, RelationCache, RelationProcessorCore,
             SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
@@ -2542,29 +2884,31 @@ mod win {
         while at < bytes as usize {
             // SAFETY: the records are laid end to end from the start of the
             // buffer, each `Size` bytes, and the buffer is 8-aligned as the
-            // records are; `at` is inside the `bytes` the call wrote.
-            let record = unsafe { base.add(at) }.cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
-            // SAFETY: `record` points at a record the call wrote; the union
-            // member read is the one `Relationship` names.
-            let (relationship, size) = unsafe { ((*record).Relationship, (*record).Size) };
+            // records are; `at` is inside the `bytes` the call wrote, so
+            // `record` points at a record the call wrote, and the union
+            // member read is the one its `Relationship` names.
+            // The fields are read in place: a record may be shorter than the
+            // struct, whose union is sized for its largest member.
+            let size = unsafe {
+                let record = base
+                    .add(at)
+                    .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
+                let (relationship, size) = ((*record).Relationship, (*record).Size);
+                if size != 0 && relationship == RelationProcessorCore {
+                    cores.push((*record).Anonymous.Processor.GroupMask[0].Mask);
+                } else if size != 0 && relationship == RelationCache {
+                    let cache = &(*record).Anonymous.Cache;
+                    if cache.Level == 3 {
+                        caches.push((cache.Anonymous.GroupMask.Mask, u64::from(cache.CacheSize)));
+                    }
+                }
+                size
+            };
             if size == 0 {
                 return Err(OsError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "a processor information record of size 0",
                 )));
-            }
-            if relationship == RelationProcessorCore {
-                // SAFETY: as above, the `Processor` member.
-                cores.push(unsafe { (*record).Anonymous.Processor.GroupMask[0].Mask });
-            } else if relationship == RelationCache {
-                // SAFETY: as above, the `Cache` member.
-                let (level, mask, size) = unsafe {
-                    let cache = &(*record).Anonymous.Cache;
-                    (cache.Level, cache.Anonymous.GroupMask.Mask, cache.CacheSize)
-                };
-                if level == 3 {
-                    caches.push((mask, u64::from(size)));
-                }
             }
             at += size as usize;
         }
@@ -2585,43 +2929,74 @@ mod tests {
         p
     }
 
-    /// `len` bytes on a page boundary, zeroed: the mapping the populate
-    /// advice and the resident-page count take.
+    /// `len` zeroed bytes on a page boundary, inside one live mapping: the
+    /// span the lock, populate and resident-page calls take.
     struct Page {
-        ptr: *mut u8,
+        buf: Vec<u8>,
+        at: usize,
         len: usize,
-        layout: std::alloc::Layout,
     }
 
     impl Page {
         fn new(len: usize) -> Page {
-            let layout =
-                std::alloc::Layout::from_size_align(len, 4096).expect("a page-aligned layout");
-            // SAFETY: `layout` has a non-zero size; the memory is zeroed below
-            // before anything reads it.
-            let ptr = unsafe { std::alloc::alloc(layout) };
-            assert!(!ptr.is_null(), "the page-aligned memory is there");
-            // SAFETY: `ptr` is `len` writable bytes of the allocation above.
-            unsafe { std::ptr::write_bytes(ptr, 0, len) };
-            Page { ptr, len, layout }
+            let buf = vec![0u8; len + 4096];
+            let at = buf.as_ptr().align_offset(4096);
+            Page { buf, at, len }
         }
 
-        fn addr(&self) -> *mut std::ffi::c_void {
-            self.ptr.cast()
+        fn bytes(&mut self) -> &mut [u8] {
+            &mut self.buf[self.at..self.at + self.len]
+        }
+
+        fn addr(&mut self) -> *mut std::ffi::c_void {
+            self.bytes().as_mut_ptr().cast()
         }
     }
 
-    impl Drop for Page {
-        fn drop(&mut self) {
-            // SAFETY: `ptr` came from `alloc` with this layout, and nothing
-            // uses it after the drop.
-            unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    /// `len` bytes of `v`'s spare room on a page boundary, never written: the
+    /// buffer a direct read fills.
+    fn aligned_uninit(v: &mut Vec<u8>, len: usize) -> &mut [std::mem::MaybeUninit<u8>] {
+        v.reserve_exact(len + 4096);
+        let spare = v.spare_capacity_mut();
+        let at = spare.as_ptr().align_offset(4096);
+        &mut spare[at..at + len]
+    }
+
+    /// Whether the affinity calls run on this machine: Windows refuses them by
+    /// name on a machine of several processor groups, and a test of them then
+    /// returns early and says so instead of failing.
+    fn affinity_here(test: &str) -> bool {
+        #[cfg(windows)]
+        if let Err(e) = super::win::one_group() {
+            eprintln!("{test}: skipped, {e}");
+            return false;
+        }
+        let _ = test;
+        true
+    }
+
+    /// One processor group is what a cpu mask names; a machine of more is
+    /// refused by name, whatever machine the test runs on.
+    #[test]
+    fn a_machine_of_several_processor_groups_is_refused() {
+        super::one_group_of(1).expect("one group");
+        for groups in [2u16, 4] {
+            let e = super::one_group_of(groups).expect_err("several groups");
+            assert!(
+                matches!(&e, OsError::Io(io) if io.kind() == std::io::ErrorKind::Unsupported)
+                    && e.to_string()
+                        .contains(&format!("{groups} processor groups")),
+                "{e}"
+            );
         }
     }
 
     /// The cpus the calling thread may run on: at least one, ascending.
     #[test]
     fn the_mask_names_the_cpus_the_thread_may_run_on() {
+        if !affinity_here("the_mask_names_the_cpus_the_thread_may_run_on") {
+            return;
+        }
         let cpus = super::mask_cpus().expect("the mask reads");
         assert!(!cpus.is_empty(), "the mask names a cpu");
         assert!(
@@ -2634,6 +3009,9 @@ mod tests {
     /// with no per-thread mask refuses the call by name.
     #[test]
     fn the_mask_is_the_one_the_caller_sets() {
+        if !affinity_here("the_mask_is_the_one_the_caller_sets") {
+            return;
+        }
         #[cfg(any(target_os = "linux", windows))]
         {
             let cpus = super::mask_cpus().expect("the mask reads");
@@ -2655,6 +3033,9 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_pin_past_the_mask_is_refused() {
+        if !affinity_here("a_pin_past_the_mask_is_refused") {
+            return;
+        }
         let e = super::pin(u32::MAX).expect_err("the cpu is past the mask");
         assert!(
             matches!(&e, OsError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
@@ -2666,6 +3047,9 @@ mod tests {
     /// no per-thread mask refuses the pin by name.
     #[test]
     fn a_pin_holds_the_thread_on_its_cpu() {
+        if !affinity_here("a_pin_holds_the_thread_on_its_cpu") {
+            return;
+        }
         #[cfg(any(target_os = "linux", windows))]
         {
             let cpus = super::mask_cpus().expect("the mask reads");
@@ -2687,6 +3071,9 @@ mod tests {
     /// platform that names no running cpu refuses by name.
     #[test]
     fn a_pinned_thread_reads_its_running_cpu() {
+        if !affinity_here("a_pinned_thread_reads_its_running_cpu") {
+            return;
+        }
         #[cfg(any(target_os = "linux", windows))]
         {
             let cpus = super::mask_cpus().expect("the mask reads");
@@ -2708,6 +3095,9 @@ mod tests {
     /// the platform with no mask has nothing to widen and says so.
     #[test]
     fn floating_widens_the_mask() {
+        if !affinity_here("floating_widens_the_mask") {
+            return;
+        }
         #[cfg(any(target_os = "linux", windows))]
         {
             let cpus = super::mask_cpus().expect("the mask reads");
@@ -2721,30 +3111,6 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         super::float_everywhere().expect("there is no mask to widen");
-    }
-
-    /// The page faults of the calling thread are a count that does not go
-    /// back; the platform that counts a process, not a thread, refuses the
-    /// per-thread count by name.
-    #[test]
-    fn the_thread_faults_are_counted() {
-        #[cfg(target_os = "linux")]
-        {
-            let before = super::thread_faults().expect("the fault count reads");
-            let after = super::thread_faults().expect("the fault count reads");
-            assert!(
-                after >= before,
-                "the count does not go back: {before} then {after}"
-            );
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let e = super::thread_faults().expect_err("the platform counts a process");
-            assert!(
-                matches!(e, OsError::Unsupported { call } if call == "getrusage(RUSAGE_THREAD)"),
-                "{e}"
-            );
-        }
     }
 
     /// A direct open of a file the process wrote is the handle of that file;
@@ -2765,16 +3131,16 @@ mod tests {
 
     /// A direct read bypasses the cache: the platform takes a sector-aligned
     /// read and refuses one that is not, which a buffered handle would take.
-    #[cfg(windows)]
+    /// macOS's `F_NOCACHE` owes no alignment, so it has no such clause.
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_direct_read_owes_the_sector_alignment() {
         use super::FileExt;
         let p = scratch("direct-align");
         std::fs::write(&p, vec![7u8; 8192]).expect("the file is written");
         let file = super::open_direct(&p).expect("the file opens for direct reads");
-        let span = Page::new(4096);
-        // SAFETY: the span is `len` writable, initialised bytes owned by `span`.
-        let buf = unsafe { std::slice::from_raw_parts_mut(span.ptr, span.len) };
+        let mut span = Page::new(4096);
+        let buf = span.bytes();
         let aligned = file.read_exact_at(buf, 4096);
         let ragged = file.read_exact_at(&mut buf[..100], 0);
         let _ = std::fs::remove_file(&p);
@@ -2786,19 +3152,14 @@ mod tests {
     /// A direct read that starts inside the file and runs past its end gets
     /// the bytes up to the end, and one that starts at or past the end, at
     /// any offset, gets 0, as `pread` does.
-    #[cfg(windows)]
     #[test]
     fn a_direct_read_stops_at_the_end_of_the_file() {
         let p = scratch("direct-eof");
         let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&p, &data).expect("the file is written");
         let file = super::open_direct(&p).expect("the file opens for direct reads");
-        let span = Page::new(8192);
-        // SAFETY: the span is `len` writable bytes owned by `span`, and the read
-        // only writes into them.
-        let buf = unsafe {
-            std::slice::from_raw_parts_mut(span.ptr.cast::<std::mem::MaybeUninit<u8>>(), span.len)
-        };
+        let mut room = Vec::new();
+        let buf = aligned_uninit(&mut room, 8192);
         let inside = super::read_at_uninit(&file, buf, 8192);
         let at_end = super::read_at_uninit(&file, buf, 12_288);
         // The offsets a short read leaves a retry at: unaligned, at the end and past it.
@@ -2887,23 +3248,28 @@ mod tests {
             .open(&p)
             .expect("the file opens");
         super::sync_range(&file, 0, 8).expect("the bytes are written out");
-        // An offset the kernel's offset type cannot hold is refused by name.
-        #[cfg(unix)]
+        // Linux writes out the range: an offset the kernel's offset type
+        // cannot hold is refused by name. macOS and Windows sync the whole file,
+        // so the range is not read and the call takes it.
+        let far = super::sync_range(&file, u64::MAX, 8);
+        let _ = std::fs::remove_file(&p);
+        #[cfg(target_os = "linux")]
         {
-            let e = super::sync_range(&file, u64::MAX, 8).expect_err("the offset is too big");
+            let e = far.expect_err("the offset is too big");
             assert!(
                 matches!(&e, OsError::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput),
                 "{e}"
             );
         }
-        let _ = std::fs::remove_file(&p);
+        #[cfg(not(target_os = "linux"))]
+        far.expect("the whole file is written out");
     }
 
     /// The pages of a span are faulted in: by the platform's advice where it
     /// has one, by a read of one byte a page where it has none.
     #[test]
     fn a_span_is_faulted_in() {
-        let span = Page::new(8192);
+        let mut span = Page::new(8192);
         let addr = span.addr();
         // SAFETY: the span is the page-aligned allocation above, so its pages
         // are inside one live mapping.
@@ -2923,7 +3289,7 @@ mod tests {
     /// macOS and Windows, which have no such advice, refuse it by name.
     #[test]
     fn the_huge_page_advice_is_taken_where_the_platform_has_it() {
-        let span = Page::new(4 << 20);
+        let mut span = Page::new(4 << 20);
         // SAFETY: the span is the page-aligned allocation above, whole pages
         // of this process's anonymous memory.
         let got = unsafe { super::advise_huge(span.addr(), span.len) };
@@ -2974,16 +3340,19 @@ mod tests {
         // answers with their bytes.
         #[cfg(windows)]
         {
-            let span = Page::new(5 << 20);
-            // SAFETY: the span is `len` initialised bytes owned by `span`.
-            let bytes = unsafe { std::slice::from_raw_parts(span.ptr, span.len) };
-            let covered = super::advise_willneed(&bytes[100..bytes.len() - 100])
-                .expect("the advice is taken");
-            assert_eq!(covered, span.len as u64, "whole pages over the span");
+            let (p, map) = mapped("willneed", 5 << 20, 7);
+            let covered = super::advise_willneed(&map[100..map.len() - 100]);
+            let len = map.len() as u64;
+            drop(map);
+            let _ = std::fs::remove_file(&p);
+            assert_eq!(
+                covered.expect("the advice is taken"),
+                len,
+                "whole pages over the span"
+            );
         }
         #[cfg(target_os = "linux")]
         {
-            use std::os::fd::AsRawFd;
             let p = scratch("willneed");
             let len = 5 * (1 << 20) + 123;
             std::fs::write(&p, vec![7u8; len]).expect("the file is written");
@@ -2993,26 +3362,15 @@ mod tests {
                 .open(&p)
                 .expect("the file opens");
             file.sync_all().expect("the pages are written out");
-            let fd = file.as_raw_fd();
-            // SAFETY: a read-only shared mapping of the open file over its length; it is unmapped
-            // below, after the last use of `span`.
-            let map = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ,
-                    libc::MAP_SHARED,
-                    fd,
-                    0,
-                )
-            };
-            assert_ne!(map, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+            // SAFETY: the file is this test's own, and nothing writes it while the mapping lives.
+            let map = unsafe { memmap2::Mmap::map(&file) }.expect("the file maps");
+            let at = map.as_ptr().cast_mut().cast();
             let pages = len.div_ceil(4096);
             let resident = |vec: &mut Vec<u8>| {
                 vec.clear();
                 vec.resize(pages, 0);
                 // SAFETY: the mapping above holds `len` bytes, and `vec` a byte a page of them.
-                unsafe { super::mincore(map.cast(), len, vec) }.expect("the pages are counted");
+                unsafe { super::mincore(at, len, vec) }.expect("the pages are counted");
                 vec.iter().filter(|b| **b & 1 == 1).count()
             };
             let mut vec = Vec::new();
@@ -3023,9 +3381,7 @@ mod tests {
                 "the cache dropped no page of the file ({before} of {pages} resident): this \
                  filesystem keeps its pages, so the advice has nothing to bring back"
             );
-            // SAFETY: the whole mapping, live until the unmap below.
-            let span = unsafe { std::slice::from_raw_parts(map.cast::<u8>().cast_const(), len) };
-            let covered = super::advise_willneed(span).expect("the advice is taken");
+            let covered = super::advise_willneed(&map).expect("the advice is taken");
             assert_eq!(covered, (pages * 4096) as u64, "whole pages over the span");
             let t0 = std::time::Instant::now();
             let mut now = resident(&mut vec);
@@ -3033,8 +3389,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 now = resident(&mut vec);
             }
-            // SAFETY: `map` and `len` are the mapping above; `span` is not used past this point.
-            unsafe { libc::munmap(map, len) };
+            drop(map);
             let _ = std::fs::remove_file(&p);
             assert_eq!(
                 now, pages,
@@ -3046,7 +3401,7 @@ mod tests {
     /// The resident pages of a span are counted, a byte a page.
     #[test]
     fn a_span_s_resident_pages_are_counted() {
-        let span = Page::new(8192);
+        let mut span = Page::new(8192);
         let mut vec = [0u8; 2];
         // SAFETY: the span is the page-aligned allocation above, so its pages
         // are inside one live mapping, and `vec` holds a byte for each.
@@ -3236,6 +3591,9 @@ mod tests {
     /// platforms that read their topology elsewhere refuse by name.
     #[test]
     fn the_l3_groups_cover_the_cpus() {
+        if !affinity_here("the_l3_groups_cover_the_cpus") {
+            return;
+        }
         #[cfg(windows)]
         {
             let groups = super::l3_groups().expect("the topology reads");
@@ -3267,107 +3625,214 @@ mod tests {
         }
     }
 
+    /// `f(0) .. f(n - 1)`, each on a thread of its own, all running at once;
+    /// their results in that order. The tests' one thread spawn.
+    #[cfg(any(target_os = "linux", windows))]
+    fn at_once<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        let f = &f;
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..n).map(|i| scope.spawn(move || f(i))).collect();
+            threads
+                .into_iter()
+                .map(|t| t.join().expect("the thread ends"))
+                .collect()
+        })
+    }
+
+    /// A file of `len` bytes of `byte` and its read-only mapping; the caller
+    /// drops the mapping and then removes the file.
+    fn mapped(name: &str, len: usize, byte: u8) -> (PathBuf, memmap2::Mmap) {
+        let p = scratch(name);
+        std::fs::write(&p, vec![byte; len]).expect("the file is written");
+        let file = std::fs::File::open(&p).expect("the file opens");
+        // SAFETY: the file is this test's own, and nothing writes it while
+        // the mapping lives.
+        let map = unsafe { memmap2::Mmap::map(&file) }.expect("the file maps");
+        (p, map)
+    }
+
     /// The thread count includes the threads this process has started and not
     /// ended; macOS refuses it by name.
     #[test]
     fn the_thread_count_follows_the_threads() {
         #[cfg(any(target_os = "linux", windows))]
         {
-            let (stop, parked) = std::sync::mpsc::channel::<()>();
-            let parked = std::sync::Arc::new(std::sync::Mutex::new(parked));
-            let started = std::sync::Arc::new(std::sync::Barrier::new(4));
-            let threads: Vec<_> = (0..3)
-                .map(|_| {
-                    let (parked, started) = (parked.clone(), started.clone());
-                    std::thread::spawn(move || {
-                        started.wait();
-                        let _ = parked.lock().expect("the lock").recv();
-                    })
-                })
-                .collect();
-            started.wait();
-            let count = super::thread_count().expect("the threads are counted");
-            drop(stop);
-            for t in threads {
-                t.join().expect("the thread ends");
-            }
-            // The three threads above and the one this test runs on.
-            assert!(count >= 4, "{count} threads counted");
+            // Every thread is alive while the first one counts: they all wait
+            // for the count before they end.
+            let (counted, ended) = (std::sync::Barrier::new(4), std::sync::Barrier::new(4));
+            let counts = at_once(4, |i| {
+                counted.wait();
+                let count = (i == 0).then(super::thread_count);
+                ended.wait();
+                count
+            });
+            let count = counts[0]
+                .as_ref()
+                .expect("the first thread counts")
+                .as_ref()
+                .expect("the threads are counted");
+            // The four threads above and the one this test runs on.
+            assert!(*count >= 5, "{count} threads counted");
         }
         #[cfg(target_os = "macos")]
         assert!(matches!(
             super::thread_count(),
             Err(OsError::Unsupported {
-                call: "/proc/self/task"
+                call: "readdir(/proc/self/task)"
             })
         ));
     }
 
-    /// Pages are locked and unlocked, and a limit sentence is there for a
-    /// refusal to carry.
+    /// Pages are locked and unlocked, and the limit the lock runs under reads.
     #[test]
     fn pages_are_locked_and_unlocked() {
-        let span = Page::new(4 * 4096);
+        let mut span = Page::new(4 * 4096);
+        let (at, len) = (span.addr(), span.len);
         // SAFETY: the span is the page-aligned allocation above, inside one
-        // live mapping.
-        unsafe { super::lock_pages(span.addr(), span.len) }.expect("the pages lock");
-        // SAFETY: as above; the pages are the ones locked.
-        unsafe { super::unlock_pages(span.addr(), span.len) }.expect("the pages unlock");
-        assert!(!super::lock_limit().is_empty(), "the limit has a sentence");
+        // live mapping; the unlock is of the pages locked.
+        unsafe {
+            super::lock_pages(at, len).expect("the pages lock");
+            super::unlock_pages(at, len).expect("the pages unlock");
+        }
+        super::lock_limit().expect("the lock's limit reads");
     }
 
-    /// Dropping a span's pages from the process keeps what the pages hold:
-    /// the next read gets the same bytes.
-    #[cfg(any(windows, unix))]
+    /// Threads that lock at once all get their pages: on Windows, where each
+    /// span is past the room the working set leaves, each raise of it is taken
+    /// by the lock that asked for it, not spent by another thread first. On
+    /// Linux the spans together take half the soft `RLIMIT_MEMLOCK`, the other
+    /// half left to the other tests' locks.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn pages_lock_from_several_threads_at_once() {
+        const THREADS: usize = 16;
+        #[cfg(windows)]
+        let span: usize = 16 << 20;
+        #[cfg(target_os = "linux")]
+        let span: usize = match super::lock_limit().expect("the lock's limit reads") {
+            super::LockLimit::Rlimit {
+                soft: Some(soft), ..
+            } => {
+                let page =
+                    usize::try_from(super::page_bytes().expect("the base page")).expect("usize");
+                let each = usize::try_from(soft).unwrap_or(usize::MAX) / (2 * THREADS);
+                (each / page * page).min(16 << 20)
+            }
+            _ => 16 << 20,
+        };
+        if span == 0 {
+            println!(
+                "SKIP pages_lock_from_several_threads_at_once: RLIMIT_MEMLOCK leaves no page per thread"
+            );
+            return;
+        }
+        let mut spans: Vec<Page> = (0..THREADS).map(|_| Page::new(span)).collect();
+        let at: Vec<usize> = spans.iter_mut().map(|s| s.addr().addr()).collect();
+        let locked = at_once(THREADS, |i| {
+            // Starts spread over a few milliseconds, so a thread's first lock
+            // can fall between another thread's raise and its retry.
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_micros(200 * i as u64) {
+                std::hint::spin_loop();
+            }
+            // SAFETY: `at[i]` is the start of `spans[i]`, live until the end
+            // of the test.
+            unsafe { super::lock_pages(at[i] as *const std::ffi::c_void, span) }
+        });
+        for (i, got) in locked.iter().enumerate() {
+            if got.is_ok() {
+                // SAFETY: as above; these pages are the ones locked.
+                unsafe { super::unlock_pages(at[i] as *const std::ffi::c_void, span) }
+                    .expect("the pages unlock");
+            }
+        }
+        for (i, got) in locked.into_iter().enumerate() {
+            got.unwrap_or_else(|e| panic!("thread {i}: {e}"));
+        }
+    }
+
+    /// One lock contract on Linux and Windows: a drop of a range that holds a
+    /// locked page is refused (`InvalidInput`, Linux's `EINVAL`) and drops
+    /// nothing; an unlock of a range only part of which is locked unlocks that
+    /// part and succeeds; and the range then drops. macOS's drop takes a
+    /// locked range, so its arm skips the refusal.
+    #[test]
+    fn a_partly_locked_range_unlocks_and_refuses_a_drop_until_then() {
+        let page = usize::try_from(super::page_bytes().expect("the base page")).expect("usize");
+        let (p, map) = mapped("lock-contract", 4 * page, 0x3C);
+        let at = map.as_ptr().cast::<std::ffi::c_void>();
+        // SAFETY: the first two pages and then the whole of the live
+        // read-only file mapping.
+        let (locked, refused, unlocked, dropped) = unsafe {
+            (
+                super::lock_pages(at, 2 * page),
+                super::drop_mapped_pages(at, 4 * page),
+                super::unlock_pages(at, 4 * page),
+                super::drop_mapped_pages(at, 4 * page),
+            )
+        };
+        let same = map.iter().all(|&b| b == 0x3C);
+        drop(map);
+        let _ = std::fs::remove_file(&p);
+        locked.expect("the front pages lock");
+        #[cfg(not(target_os = "macos"))]
+        {
+            let e = refused.expect_err("a range with a locked page is not dropped");
+            assert!(
+                matches!(&e, OsError::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput),
+                "{e}"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        drop(refused);
+        unlocked.expect("a partly locked range unlocks");
+        dropped.expect("the unlocked range drops");
+        assert!(same, "the file's bytes read through every call");
+    }
+
+    /// Dropping a mapped file's pages takes them out of this process (on
+    /// Windows its working set, on Linux its page tables, so reading them
+    /// again faults) and keeps what they hold: the next read gets the file's
+    /// bytes.
     #[test]
     fn dropped_pages_are_read_again() {
+        const PAGES: usize = 8;
+        let page = usize::try_from(super::page_bytes().expect("the base page")).expect("usize");
+        let (p, map) = mapped("drop-mapped", PAGES * page, 0xCD);
+        let at = map.as_ptr().cast::<std::ffi::c_void>();
+        // Every page in, so a drop that drops nothing leaves them there.
+        let read: u64 = map.iter().map(|&b| u64::from(b)).sum();
+        assert_eq!(read, 0xCD * (PAGES * page) as u64);
+        // SAFETY: the whole of the live read-only file mapping.
+        let dropped = unsafe { super::drop_mapped_pages(at, PAGES * page) };
         #[cfg(windows)]
-        {
-            let span = Page::new(8 * 4096);
-            // SAFETY: the span is `len` writable bytes owned by `span`.
-            unsafe { std::ptr::write_bytes(span.ptr, 0xAB, span.len) };
-            // SAFETY: the span is whole pages of this process's memory.
-            unsafe { super::drop_mapped_pages(span.addr(), span.len) }.expect("the pages drop");
-            // SAFETY: the span is `len` initialised bytes owned by `span`.
-            let bytes = unsafe { std::slice::from_raw_parts(span.ptr, span.len) };
-            assert!(bytes.iter().all(|&b| b == 0xAB), "the bytes came back");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let p = scratch("drop-mapped");
-            std::fs::write(&p, vec![0xCDu8; 8 * 4096]).expect("the file is written");
-            let file = std::fs::File::open(&p).expect("the file opens");
-            // SAFETY: a read-only shared mapping of the open file over its
-            // length; it is unmapped below, after the last use.
-            let map = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    8 * 4096,
-                    libc::PROT_READ,
-                    libc::MAP_SHARED,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            assert_ne!(map, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
-            // SAFETY: the whole of a read-only file mapping.
-            let dropped = unsafe { super::drop_mapped_pages(map, 8 * 4096) };
-            // SAFETY: the mapping above, live until the unmap below.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(map.cast::<u8>().cast_const(), 8 * 4096) };
-            let same = bytes.iter().all(|&b| b == 0xCD);
-            // SAFETY: `map` is the mapping above; `bytes` is not used past here.
-            unsafe { libc::munmap(map, 8 * 4096) };
-            let _ = std::fs::remove_file(&p);
-            dropped.expect("the pages drop");
-            assert!(same, "the bytes came back");
-        }
+        let resident = {
+            let mut vec = [0u8; PAGES];
+            // SAFETY: as above, with a byte for each of its pages.
+            unsafe { super::mincore(at.cast_mut(), PAGES * page, &mut vec) }
+                .expect("the pages are counted");
+            vec.iter().filter(|&&b| b & 1 == 1).count()
+        };
+        #[cfg(target_os = "linux")]
+        let before = super::fault_counts(super::FaultScope::Thread).expect("the faults read");
+        let same = map.iter().all(|&b| b == 0xCD);
+        #[cfg(target_os = "linux")]
+        let after = super::fault_counts(super::FaultScope::Thread).expect("the faults read");
+        drop(map);
+        let _ = std::fs::remove_file(&p);
+        dropped.expect("the pages drop");
+        #[cfg(windows)]
+        assert_eq!(resident, 0, "the pages left the working set");
+        #[cfg(target_os = "linux")]
+        assert!(
+            after.minor + after.major > before.minor + before.major,
+            "the read after the drop faulted: {before:?} then {after:?}"
+        );
+        assert!(same, "the bytes came back");
     }
 
-    /// A path past the classic 260-character limit is renamed and measured:
-    /// the wide path takes the verbatim prefix.
-    #[cfg(windows)]
+    /// A path past Windows' classic 260-character limit is renamed and
+    /// measured: on Windows the wide path takes the verbatim prefix.
     #[test]
     fn a_path_past_the_classic_limit_is_renamed() {
         let mut dir = scratch("long");
@@ -3412,7 +3877,7 @@ mod tests {
     }
 
     /// A directory's entries are written out; a path that is no directory is
-    /// refused.
+    /// refused as one.
     #[test]
     fn a_directory_is_synced() {
         super::sync_dir(&std::env::temp_dir()).expect("the directory syncs");
@@ -3420,13 +3885,43 @@ mod tests {
         std::fs::write(&p, b"a").expect("the file is written");
         let e = super::sync_dir(&p);
         let _ = std::fs::remove_file(&p);
-        e.expect_err("a file is no directory");
+        let e = e.expect_err("a file is no directory");
+        assert!(
+            matches!(&e, OsError::Io(io) if io.kind() == std::io::ErrorKind::NotADirectory),
+            "{e}"
+        );
+    }
+
+    /// A link's relative target is read from the link's own directory, as
+    /// Unix reads it, whatever the working directory holds: a link to a
+    /// directory there is a directory link, so it lists.
+    #[test]
+    fn a_relative_link_names_its_target_from_its_own_directory() {
+        if !super::symlinks_or_skip("a_relative_link_names_its_target_from_its_own_directory") {
+            return;
+        }
+        let root = scratch("rel-link");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("real")).expect("the directory is made");
+        std::fs::create_dir_all(root.join("links")).expect("the directory is made");
+        std::fs::write(root.join("real").join("a"), b"a").expect("the file is written");
+        let link = root.join("links").join("real");
+        let made = super::symlink(&std::path::Path::new("..").join("real"), &link);
+        let listed = std::fs::read_dir(&link).map(|d| d.count());
+        let removed = super::remove_symlink(&link);
+        let _ = std::fs::remove_dir_all(&root);
+        made.expect("the link is made");
+        assert_eq!(listed.expect("the link lists its directory"), 1);
+        removed.expect("the link is removed");
     }
 
     /// A link reads as its target, and a link made over an existing name is
     /// refused.
     #[test]
     fn a_symlink_reads_as_its_target() {
+        if !super::symlinks_or_skip("a_symlink_reads_as_its_target") {
+            return;
+        }
         let (target, link) = (scratch("link-target"), scratch("link"));
         std::fs::write(&target, b"bloomery").expect("the file is written");
         let _ = std::fs::remove_file(&link);
@@ -3462,9 +3957,15 @@ mod tests {
         let last = super::FileExt::read_exact_at(&file, &mut byte, len - 1).map(|()| byte[0]);
         let size = file.metadata().map(|m| m.len());
         drop(file);
+        let held = super::allocated_bytes(&path);
         let _ = std::fs::remove_file(&path);
         sized.expect("the file is sized");
         assert_eq!(size.expect("the file has a size"), len);
+        let held = held.expect("the drive's bytes for the file read");
+        assert!(
+            held < 1 << 20,
+            "{held} bytes held on the drive for a hole of {len}"
+        );
         assert_eq!(middle.expect("the hole reads"), 0);
         assert_eq!(last.expect("the last byte reads"), 0);
     }
@@ -3473,6 +3974,9 @@ mod tests {
     /// and what they name stays.
     #[test]
     fn a_symlink_is_removed_and_its_target_stays() {
+        if !super::symlinks_or_skip("a_symlink_is_removed_and_its_target_stays") {
+            return;
+        }
         let (dir, file) = (scratch("rmlink-dir"), scratch("rmlink-file"));
         let (dir_link, file_link) = (scratch("rmlink-dirlink"), scratch("rmlink-filelink"));
         std::fs::create_dir_all(&dir).expect("the directory is made");
@@ -3509,37 +4013,11 @@ mod tests {
     #[test]
     fn mapped_pages_take_advice() {
         use super::Advice;
-        let p = scratch("advise-mapped");
-        std::fs::write(&p, vec![0x5Au8; 4 * 4096]).expect("the file is written");
-        let file = std::fs::File::open(&p).expect("the file opens");
-        #[cfg(unix)]
-        let (map, len) = {
-            use std::os::fd::AsRawFd;
-            // SAFETY: a read-only shared mapping of the open file over its
-            // length; it is unmapped below, after the last use.
-            let map = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    4 * 4096,
-                    libc::PROT_READ,
-                    libc::MAP_SHARED,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            assert_ne!(map, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
-            (map, 4 * 4096)
-        };
-        // An owned span of pages stands for a mapping on Windows: its advice
-        // takes the pages off the working set and never zeroes them.
-        #[cfg(windows)]
-        let page = Page::new(4 * 4096);
-        #[cfg(windows)]
-        let (map, len) = (page.addr(), page.len);
+        let (p, map) = mapped("advise-mapped", 4 * 4096, 0x5A);
+        let (at, len) = (map.as_ptr().cast_mut().cast(), map.len());
         let took = |advice| {
-            // SAFETY: the whole of a read-only mapping (an owned page-aligned
-            // span on Windows, whose advice does not zero it), live here.
-            unsafe { super::advise_mapped(map, len, advice) }
+            // SAFETY: the whole of the live read-only file mapping.
+            unsafe { super::advise_mapped(at, len, advice) }
         };
         for advice in [Advice::WillNeed, Advice::DontNeed] {
             took(advice).unwrap_or_else(|e| panic!("{advice:?}: {e}"));
@@ -3553,19 +4031,10 @@ mod tests {
                 "{advice:?}"
             );
         }
-        #[cfg(unix)]
-        {
-            // SAFETY: the mapping above, live until the unmap below.
-            let bytes = unsafe { std::slice::from_raw_parts(map.cast::<u8>().cast_const(), len) };
-            assert!(
-                bytes.iter().all(|&b| b == 0x5A),
-                "the file's bytes read again"
-            );
-            // SAFETY: `map` and `len` are the mapping above; `bytes` is not used past here.
-            unsafe { libc::munmap(map, len) };
-        }
-        drop(file);
+        let same = map.iter().all(|&b| b == 0x5A);
+        drop(map);
         let _ = std::fs::remove_file(&p);
+        assert!(same, "the file's bytes read again");
     }
 
     /// A positional read into memory nothing has written places the file's
@@ -3588,22 +4057,125 @@ mod tests {
         assert_eq!(past, 0);
     }
 
-    /// The fault counts of a process do not go back; the platform that keeps
-    /// no major and minor split refuses by name.
+    /// Of a job's two memory limits the one that leaves the less room binds,
+    /// a tie names the job-wide one, and a job that sets neither has none.
+    #[test]
+    fn the_job_limit_that_leaves_the_less_room_binds() {
+        use super::{JobMemory, binding_job_limit};
+        assert_eq!(binding_job_limit(None, None), None);
+        let job = JobMemory {
+            limit: 10,
+            committed: 4,
+            whole_job: true,
+        };
+        let process = JobMemory {
+            limit: 8,
+            committed: 1,
+            whole_job: false,
+        };
+        assert_eq!(binding_job_limit(Some((10, 4)), None), Some(job));
+        assert_eq!(binding_job_limit(None, Some((8, 1))), Some(process));
+        assert_eq!(
+            binding_job_limit(Some((10, 4)), Some((8, 1))),
+            Some(job),
+            "6 left beside 7"
+        );
+        assert_eq!(
+            binding_job_limit(Some((10, 4)), Some((8, 2))).map(|m| m.whole_job),
+            Some(true),
+            "a tie"
+        );
+        let over = binding_job_limit(Some((10, 4)), Some((8, 9))).expect("a limit");
+        assert_eq!(
+            (over.whole_job, over.room()),
+            (false, 0),
+            "a charge over its limit leaves none"
+        );
+        // The reading itself: Windows reads this process's job, which may set
+        // no limit; Linux and macOS have no job objects.
+        #[cfg(windows)]
+        super::job_memory().expect("the job's limits read");
+        #[cfg(unix)]
+        assert!(matches!(
+            super::job_memory(),
+            Err(OsError::Unsupported {
+                call: "QueryInformationJobObject"
+            })
+        ));
+    }
+
+    /// A read into 4 GiB or more is one read of at most [`super::MAX_READ`]
+    /// bytes, a whole number of 4 KiB sectors, as Linux's `pread` reads; an
+    /// unbuffered handle, which refuses a length that is no sector multiple,
+    /// takes it too. A read across the end gets the bytes up to it, and a read
+    /// of a file past the cap gets the cap, for the caller's loop to go on.
+    #[test]
+    fn a_read_of_four_gibibytes_takes_a_sector_multiple() {
+        const FILE: u64 = 3 << 30;
+        const BUF: usize = 4 << 30;
+        let p = scratch("read-4g");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&p)
+            .expect("the file is made");
+        super::set_len_sparse(&file, FILE).expect("the file is sized");
+        drop(file);
+        let direct = super::open_direct(&p).expect("the file opens for direct reads");
+        let mut room = Vec::new();
+        let dst = aligned_uninit(&mut room, BUF);
+        let tail = super::read_at_uninit(&direct, dst, FILE - 8192);
+        let whole = super::read_at_uninit(&direct, dst, 0);
+        drop((room, direct));
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(tail.expect("a read across the end is taken"), 8192);
+        assert_eq!(whole.expect("a read of 4 GiB is taken"), super::MAX_READ);
+    }
+
+    /// A span written for the first time faults its pages in: the process's
+    /// minor count, and on Linux the calling thread's, moves by at least one,
+    /// so a count that never moves fails. macOS refuses the thread's count by
+    /// name; Windows, which keeps no major and minor split, refuses both.
     #[test]
     fn the_fault_counts_are_counted() {
-        use super::FaultScope;
+        use super::{FaultCounts, FaultScope};
+        // 64 MiB is past every malloc's mapping threshold, so the span is
+        // fresh pages, not heap this process has touched.
+        let touched = |scope| -> Result<(FaultCounts, FaultCounts), OsError> {
+            let before = super::fault_counts(scope)?;
+            std::hint::black_box(vec![1u8; 64 << 20]);
+            Ok((before, super::fault_counts(scope)?))
+        };
         #[cfg(unix)]
-        {
-            let before = super::fault_counts(FaultScope::Process).expect("the counts read");
-            let after = super::fault_counts(FaultScope::Process).expect("the counts read");
-            assert!(after.major >= before.major && after.minor >= before.minor);
-        }
+        let moved = |(before, after): (FaultCounts, FaultCounts)| {
+            assert!(
+                after.minor > before.minor && after.major >= before.major,
+                "{before:?} then {after:?}"
+            );
+        };
+        #[cfg(unix)]
+        moved(touched(FaultScope::Process).expect("the process's counts read"));
+        #[cfg(target_os = "linux")]
+        moved(touched(FaultScope::Thread).expect("the thread's counts read"));
+        #[cfg(target_os = "macos")]
+        assert!(
+            matches!(
+                touched(FaultScope::Thread),
+                Err(OsError::Unsupported {
+                    call: "getrusage(RUSAGE_THREAD)"
+                })
+            ),
+            "the thread's count is refused by name"
+        );
         #[cfg(windows)]
-        assert!(matches!(
-            super::fault_counts(FaultScope::Process),
-            Err(OsError::Unsupported { .. })
-        ));
+        for scope in [FaultScope::Process, FaultScope::Thread] {
+            assert!(
+                matches!(touched(scope), Err(OsError::Unsupported { .. })),
+                "{scope:?}"
+            );
+        }
     }
 
     /// A library the platform always has loads, gives the address of a symbol
