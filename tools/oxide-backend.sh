@@ -29,6 +29,19 @@
 # on PATH. One difference: cargo-oxide goes on without an ffi.lib and lets the link fail, this script refuses by name before the
 # build.
 #
+# The patch, on Windows only. cuda-oxide passes `opt` every public symbol of a module as one argument
+# (-internalize-public-api-list=a,b,c,...). For a crate with hundreds of kernels that line passes the 32,767 characters
+# Windows allows a command line, the spawn fails (os error 206), and the pin goes on with unoptimized IR on its legacy path
+# (strict_optimization is false there), so a green build holds unoptimized kernels. tools/oxide-backend/opt-api-file.patch
+# writes the list to a file next to the module's IR and passes -internalize-public-api-file=<file> (LLVM reads both the same
+# way), and makes that path strict: an `opt` that cannot run fails the build. The pin has no switch for either. A Windows
+# backend is built from a copy of the pin's checkout without .git (<root>/work-<rev>/src) with the patch applied; the line
+# `patch-sha256: <hex> tools/oxide-backend/opt-api-file.patch` in PROVENANCE names it, and --check refuses by name a Windows
+# backend with no such line or with the line of another patch, which is how tools/oxide-host.sh keeps an unpatched backend
+# from running a build. A patch the pin's source no longer takes is refused by name at build time. Linux is built from the pin
+# as published (its command line has no such cap), so its backend and its PTX stay as they are: patch_wanted below is the one
+# line that would apply the patch there too, and that backend would then be rebuilt and `just canon-check` run on it.
+#
 # The build. The pin's checkout is the one cargo made for the cuda-device dependency (`cargo metadata`, as cargo-oxide finds
 # it). Its cuda-oxide/crates/rustc-codegen-cuda is built in place, as cargo-oxide builds it, with the toolchain its
 # cuda-oxide/rust-toolchain.toml names; the build tree stays in <root>/work-<rev>/target.
@@ -42,6 +55,19 @@ on_windows() {
 
 # The tree as a native program reads it: Git Bash's `pwd -W` is the drive path; elsewhere `pwd` is.
 ROOT=$(cd "$(dirname "$0")/.." && { { on_windows && pwd -W 2> /dev/null; } || pwd; })
+PATCH_REL=tools/oxide-backend/opt-api-file.patch
+
+# patch_wanted: this host's backend is the pin's source plus PATCH_REL (see "The patch" above).
+patch_wanted() { on_windows; }
+
+sha256() { # sha256 FILE
+  if command -v sha256sum > /dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+
+patch_sha() { # the patch's sha256; a tree without the file is refused by name
+  [ -f "$ROOT/$PATCH_REL" ] || refuse "no $PATCH_REL in $ROOT: a Windows backend is built from the pin's source plus it"
+  sha256 "$ROOT/$PATCH_REL"
+}
 
 refuse() { # refuse <message>: the one exit for a backend that is not ready
   echo "oxide-backend: $1" >&2
@@ -96,13 +122,21 @@ backend_path() {
 
 # check [SO]: SO is the pin's backend; prints its path.
 check() {
-  local so=${1:-${CUDA_OXIDE_BACKEND:-}} dir rev recorded
+  local so=${1:-${CUDA_OXIDE_BACKEND:-}} dir rev recorded want have
   rev=$(pin_rev) || exit $?
   if [ -z "$so" ]; then so=$(backend_path) || exit $?; fi
   dir=$(dirname "$so")
   [ -f "$so" ] || refuse "no backend at $so: build it with tools/oxide-backend.sh"
   recorded=$(cat "$dir/source-rev.txt" 2> /dev/null || true)
   [ "$recorded" = "$rev" ] || refuse "the backend at $so records source rev '$recorded', not the pin $rev: build it with tools/oxide-backend.sh"
+  if patch_wanted; then
+    # PROVENANCE describes the installed file only: another file of the directory (a kept older build) is not what it names.
+    [ "$(basename "$so")" = "$(backend_file)" ] || refuse "the backend at $so is not the $(backend_file) its directory's PROVENANCE describes: build it with tools/oxide-backend.sh"
+    want=$(patch_sha) || exit $?
+    have=$(sed -n 's/^patch-sha256: \([0-9a-f]\{64\}\) .*/\1/p' "$dir/PROVENANCE" 2> /dev/null | head -n 1 || true)
+    [ -n "$have" ] || refuse "the backend at $so was built without $PATCH_REL (its PROVENANCE names no patch): on Windows its opt never runs on a large crate's device IR and the build goes on with unoptimized kernels; build it with tools/oxide-backend.sh"
+    [ "$have" = "$want" ] || refuse "the backend at $so was built with patch sha256 ${have:0:12}, this tree's $PATCH_REL is ${want:0:12}: build it with tools/oxide-backend.sh"
+  fi
   echo "oxide-backend: $so rev ${rev:0:8}" >&2
 }
 
@@ -193,10 +227,16 @@ windows_link_env() {
 }
 
 build() {
-  local rev co root work target sysroot so out wall start md5 tool file envline
+  local rev co root work src target sysroot so out wall start md5 tool file envline patchline=
   for tool in cargo python3 rustc; do
     command -v "$tool" > /dev/null 2>&1 || refuse "\`$tool\` is not on PATH"
   done
+  if patch_wanted; then
+    for tool in patch tar; do
+      command -v "$tool" > /dev/null 2>&1 || refuse "\`$tool\` is not on PATH: this host's backend is built from the pin's source plus $PATCH_REL"
+    done
+    patch_sha > /dev/null
+  fi
   file=$(backend_file)
   rev=$(pin_rev)
   co=$(checkout_of_pin)
@@ -209,11 +249,24 @@ build() {
   work=$root/work-$rev
   target=$work/target
   out=$root/$rev
+  src=$co
+  if patch_wanted; then
+    # A copy of the pin's checkout without .git: the checkout is cargo's, other builds read it, and it stays as published.
+    src=$work/src
+    mkdir -p "$work"
+    rm -rf "$src"
+    mkdir -p "$src"
+    (cd "$co" && tar --exclude=.git -cf - .) | tar -C "$src" -xf -
+    patch -p1 -F0 -d "$src" --dry-run -s < "$ROOT/$PATCH_REL" > /dev/null 2>&1 \
+      || refuse "$PATCH_REL does not apply to cuda-rust $rev: the pin may hold the change already (drop the patch) or have moved the code (rebase it)"
+    patch -p1 -F0 -d "$src" -s --no-backup-if-mismatch < "$ROOT/$PATCH_REL"
+    patchline="patch-sha256: $(patch_sha) $PATCH_REL, applied to a copy of the checkout without .git at $src"$'\n'
+  fi
   # cargo-oxide's backend command (crates/cargo-oxide/src/backend.rs backend_build_command_in): the backend crate's own cargo
   # run for the host, with no ambient rustc flags and the toolchain's lib directory on the library path. Plus --release:
   # cargo-oxide builds the backend in the dev profile, where the device lowering of a crate as large as bloomery-gpu runs
   # several times slower; the profile changes the compiler's speed, not the PTX it writes.
-  cd "$co/cuda-oxide/crates/rustc-codegen-cuda"
+  cd "$src/cuda-oxide/crates/rustc-codegen-cuda"
   sysroot=$(rustc --print sysroot)
   if on_windows; then
     windows_link_env "$sysroot"
@@ -233,12 +286,12 @@ build() {
   [ -n "$so" ] && [ -f "$so" ] || refuse "the backend build left no $file under $target"
   mkdir -p "$out"
   cp "$so" "$out/.$file.tmp"
-  mv "$out/.$file.tmp" "$out/$file"
+  mv "$out/.$file.tmp" "$out/$file" || { rm -f "$out/.$file.tmp"; refuse "cannot replace $out/$file: a running \`cargo oxide\` build may have it loaded (Windows keeps a loaded dll); retry when none runs, or build under another BLOOMERY_OXIDE_BACKENDS"; }
   md5=$( (md5sum "$out/$file" 2> /dev/null || md5 -r "$out/$file") | cut -d' ' -f1)
   printf '%s\n' "$rev" > "$out/.source-rev.tmp"
   mv "$out/.source-rev.tmp" "$out/source-rev.txt"
-  printf 'source: NVIDIA/cuda-rust %s, checkout %s\nbuild: cargo build --lib --release --target host-tuple --locked (cargo-oxide'"'"'s backend command plus --release), CARGO_ENCODED_RUSTFLAGS empty, RUSTFLAGS/CARGO_BUILD_RUSTFLAGS/CARGO_BUILD_TARGET unset, %s\ntoolchain: %s\ntarget dir: %s, wall %s s, on %s\nmd5 %s\n' \
-    "$rev" "$co" "$envline" "$(rustc -V)" "$target" "$wall" "$(date -u +%FT%TZ)" "$md5" > "$out/.PROVENANCE.tmp"
+  printf 'source: NVIDIA/cuda-rust %s, checkout %s\nbuild: cargo build --lib --release --target host-tuple --locked (cargo-oxide'"'"'s backend command plus --release), CARGO_ENCODED_RUSTFLAGS empty, RUSTFLAGS/CARGO_BUILD_RUSTFLAGS/CARGO_BUILD_TARGET unset, %s\n%stoolchain: %s\ntarget dir: %s, wall %s s, on %s\nmd5 %s\n' \
+    "$rev" "$co" "$envline" "$patchline" "$(rustc -V)" "$target" "$wall" "$(date -u +%FT%TZ)" "$md5" > "$out/.PROVENANCE.tmp"
   mv "$out/.PROVENANCE.tmp" "$out/PROVENANCE"
   check "$out/$file"
 }
@@ -251,10 +304,12 @@ self_test() {
   # program into a drive path, and a native program reads only drive paths.
   tn=$t
   case $(uname -s 2> /dev/null) in MINGW* | MSYS* | CYGWIN*) tn=$(cygpath -m "$t") ;; esac
-  mkdir -p "$t/tree/tools" "$t/bin" "$t/win" "$t/lld" "$t/ffi/lib" "$t/ffi2/lib" "$t/nolib/lib" "$t/ffi3/lib" "$t/ffibin" "$t/vcpkg/installed/x64-windows/lib" "$t/vcpkg/installed/x64-windows/bin" "$t/vcp/installed/x64-windows/lib" "$t/ck/${rev:0:7}/cuda-oxide/crates/rustc-codegen-cuda" "$t/ck/${rev:0:7}/cuda-oxide/crates/cuda-device" "$t/backends"
+  mkdir -p "$t/tree/tools/oxide-backend" "$t/bin" "$t/win" "$t/lld" "$t/ffi/lib" "$t/ffi2/lib" "$t/nolib/lib" "$t/ffi3/lib" "$t/ffibin" "$t/vcpkg/installed/x64-windows/lib" "$t/vcpkg/installed/x64-windows/bin" "$t/vcp/installed/x64-windows/lib" "$t/ck/${rev:0:7}/cuda-oxide/crates/rustc-codegen-cuda" "$t/ck/${rev:0:7}/cuda-oxide/crates/cuda-device" "$t/backends"
   cp "$0" "$t/tree/tools/oxide-backend.sh"
   printf '[workspace.dependencies]\ncuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "%s" }\n' "$rev" > "$t/tree/Cargo.toml"
   printf 'one\ntwo\nthree\n' > "$t/ck/${rev:0:7}/cuda-oxide/stub.txt"
+  # The stub patch the Windows cases apply: line two of the stub file. The shipped patch is held to its own hunks below.
+  printf -- '--- a/cuda-oxide/stub.txt\n+++ b/cuda-oxide/stub.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO-PATCHED\n three\n' > "$t/tree/$PATCH_REL"
   : > "$t/ck/${rev:0:7}/cuda-oxide/crates/rustc-codegen-cuda/Cargo.toml"
   : > "$t/ck/${rev:0:7}/cuda-oxide/crates/cuda-device/Cargo.toml"
   # A stub cargo: `metadata` names the stub checkout (the directory $CK_NAME, default the pin's), `build` leaves a backend
@@ -323,7 +378,7 @@ EOF
       fails=$((fails + 1))
     fi
   }
-  local ob="$t/tree/tools/oxide-backend.sh"
+  local ob="$t/tree/tools/oxide-backend.sh" psha
   d="$t/backends/$rev"
   run 'the backend of the pin is under the root' 0 "^$t/backends/$rev/librustc_codegen_cuda\.so$" bash "$ob" --path
   run 'no backend is refused by name' 70 'no backend at .*: build it with tools/oxide-backend\.sh' bash "$ob" --check
@@ -370,6 +425,30 @@ EOF
   run 'the Windows build installs the .dll of the pin' 0 "oxide-backend: $t/backends/$rev/rustc_codegen_cuda\\.dll rev 01234567\$" env -u VCPKG_ROOT LIBFFI_LIB_DIR="$t/ffi/lib" LIB='C:/sdk/lib' PATH="$w" bash "$ob"
   [ "$(cargo_env LIB)" = "$t/ffi/lib;C:/sdk/lib" ] && echo "oxide-backend self-test: ok  the Windows build puts ffi.lib's directory first on LIB" || { echo "oxide-backend self-test: BAD the build saw LIB=$(cargo_env LIB), not $t/ffi/lib;C:/sdk/lib"; fails=$((fails + 1)); }
   run 'the installed .dll passes --check on Windows' 0 'rev 01234567$' env PATH="$w" bash "$ob" --check
+  if [ "$(cat "$t/backends/$rev/rustc_codegen_cuda.dll")" = "$(printf 'one\nTWO-PATCHED\nthree')" ]; then
+    echo "oxide-backend self-test: ok  the Windows backend was built from the patched copy"
+  else
+    echo "oxide-backend self-test: BAD the Windows backend is not the patched copy: $(cat "$t/backends/$rev/rustc_codegen_cuda.dll")"
+    fails=$((fails + 1))
+  fi
+  is "the pin's checkout is untouched by the Windows build" "$(printf 'one\ntwo\nthree')" "$(cat "$t/ck/${rev:0:7}/cuda-oxide/stub.txt")"
+  psha=$(sha256 "$t/tree/$PATCH_REL")
+  starts 'PROVENANCE names the patch sha256 and file' "patch-sha256: $psha $PATCH_REL, applied to a copy of the checkout without .git at " "$(sed -n 's/^\(patch-sha256: .*\)$/\1/p' "$t/backends/$rev/PROVENANCE")"
+  is 'PROVENANCE keeps the build line second' build "$(sed -n 2p "$t/backends/$rev/PROVENANCE" | cut -d: -f1)"
+  # The same files with a PROVENANCE that names no patch, and then another patch.
+  d="$t/backends/$rev"
+  cp "$d/PROVENANCE" "$t/PROVENANCE.good"
+  printf 'source: x\nbuild: y\nmd5 0\n' > "$d/PROVENANCE"
+  run 'a Windows backend with no patch line is refused by name' 70 "built without $PATCH_REL \\(its PROVENANCE names no patch\\)" env PATH="$w" bash "$ob" --check
+  run 'a Linux host does not ask for the patch' 0 'rev 01234567$' bash "$ob" --check "$d/rustc_codegen_cuda.dll"
+  cp "$d/rustc_codegen_cuda.dll" "$d/rustc_codegen_cuda.unpatched.dll"
+  run 'a Windows host refuses a kept file of the directory that its PROVENANCE does not describe' 70 "is not the rustc_codegen_cuda\\.dll its directory's PROVENANCE describes" env PATH="$w" bash "$ob" --check "$d/rustc_codegen_cuda.unpatched.dll"
+  rm -f "$d/rustc_codegen_cuda.unpatched.dll"
+  cp "$t/PROVENANCE.good" "$d/PROVENANCE"
+  printf -- '--- a/cuda-oxide/stub.txt\n+++ b/cuda-oxide/stub.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO-OTHER\n three\n' > "$t/tree/$PATCH_REL"
+  run 'a Windows backend built with another patch is refused naming both' 70 "built with patch sha256 ${psha:0:12}, this tree's $PATCH_REL is" env PATH="$w" bash "$ob" --check
+  printf -- '--- a/cuda-oxide/stub.txt\n+++ b/cuda-oxide/stub.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO-PATCHED\n three\n' > "$t/tree/$PATCH_REL"
+  run 'the restored patch passes again' 0 'rev 01234567$' env PATH="$w" bash "$ob" --check
   run 'on Windows with USERPROFILE unset --path is refused by name' 70 'oxide-backend: USERPROFILE is not set' env -u BLOOMERY_OXIDE_BACKENDS -u CARGO_HOME -u USERPROFILE PATH="$w" bash "$ob" --path
   run 'on Windows with USERPROFILE unset --path prints nothing' 70 '^$' sh -c "env -u BLOOMERY_OXIDE_BACKENDS -u CARGO_HOME -u USERPROFILE PATH='$w' bash '$ob' --path 2> /dev/null"
   run 'on Windows with USERPROFILE unset --check is refused by name' 70 'oxide-backend: USERPROFILE is not set' env -u BLOOMERY_OXIDE_BACKENDS -u CARGO_HOME -u USERPROFILE PATH="$w" bash "$ob" --check
@@ -423,6 +502,27 @@ EOF
     prov 'PROVENANCE names the default linker' ', linker the default'
   else
     echo "oxide-backend self-test: skip the case with no lld-link: this host has one on PATH"
+  fi
+  # A pin whose source the patch no longer takes, and a tree with no patch file: refused by name on Windows, nothing installed.
+  printf 'one\nchanged\nthree\n' > "$t/ck/${rev:0:7}/cuda-oxide/stub.txt"
+  winbuild 'a Windows patch that does not apply is refused by name' 70 "$PATCH_REL does not apply to cuda-rust 0123456789abcdef" LIBFFI_LIB_DIR="$t/ffi/lib"
+  is 'nothing was installed past the patch that does not apply' none "$(ls "$t/backends/$rev/rustc_codegen_cuda.dll" 2> /dev/null || echo none)"
+  printf 'one\ntwo\nthree\n' > "$t/ck/${rev:0:7}/cuda-oxide/stub.txt"
+  winbuild 'a Windows backend is built again from the restored pin' 0 'oxide-backend: ' LIBFFI_LIB_DIR="$t/ffi/lib"
+  mv "$t/tree/$PATCH_REL" "$t/patch.away"
+  run 'a Windows --check with no patch file in the tree is refused by name' 70 "no $PATCH_REL in " env PATH="$w" bash "$ob" --check
+  winbuild 'a Windows build with no patch file in the tree is refused by name' 70 "no $PATCH_REL in " LIBFFI_LIB_DIR="$t/ffi/lib"
+  mv "$t/patch.away" "$t/tree/$PATCH_REL"
+  # The shipped patch applies to the text its own hunks expect, at the lines its headers name, and leaves the list in a file and
+  # the build strict. That text is rebuilt from the hunks' old sides, the lines between them filled in.
+  local real="$t/real/cuda-oxide/crates/cuda-oxide-codegen/src/ptx.rs"
+  mkdir -p "${real%/*}"
+  awk '/^@@/ { split($2, a, ","); while (n < -a[1] - 1) { print "//"; n++ } inhunk = 1; next } inhunk && /^\+/ { next } inhunk { print substr($0, 2); n++ }' "$ROOT/$PATCH_REL" > "$real"
+  if patch -p1 -F0 -s -d "$t/real" < "$ROOT/$PATCH_REL" && grep -q -- '"-internalize-public-api-file={}"' "$real" && grep -qx '        true,' "$real" && ! grep -qx '        false,' "$real"; then
+    echo "oxide-backend self-test: ok  the shipped patch applies to its own hunks and sets the file form and strict opt"
+  else
+    echo "oxide-backend self-test: BAD the shipped patch does not apply to its own hunks, or leaves the list form or the lenient opt"
+    fails=$((fails + 1))
   fi
   if [ "$fails" = 0 ]; then
     echo "oxide-backend self-test: all green"

@@ -25,7 +25,9 @@
 #
 # The backend. The file also names the codegen backend (`backend = <path>`, cargo-oxide's second choice after
 # CUDA_OXIDE_BACKEND), and tools/oxide-backend.sh --check refuses by name a backend of another rev or a missing one (that
-# script's header says why it builds the backend itself), so a build never runs on the backend of another pin.
+# script's header says why it builds the backend itself), so a build never runs on the backend of another pin. On Windows the
+# backend is the pin's source plus tools/oxide-backend/opt-api-file.patch (without it `opt` never runs on a large crate and
+# the kernels come out unoptimized), and the same check refuses by name a backend built without that patch.
 #
 # Windows. Under Git Bash the triple is x86_64-pc-windows-msvc, the backend path is a drive path (tools/oxide-backend.sh),
 # CUDA_OXIDE_LLC names llc.exe the same way (C:/.../bin/llc.exe), and the lists and the file are written with LF line ends
@@ -133,7 +135,7 @@ check_backend() {
 }
 
 self_test() {
-  local t tn fails=0 out rc rev=0123456789abcdef0123456789abcdef01234567
+  local t tn fails=0 out rc psha rev=0123456789abcdef0123456789abcdef01234567
   t=$(mktemp -d "${TMPDIR:-/tmp}/oxide-host.XXXXXX")
   trap 'rm -rf "$t"' RETURN
   # The fixture's paths as a native Windows program sees them: Git Bash turns a POSIX path argument of a native
@@ -155,8 +157,12 @@ rustflags = []
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-cpu=znver3", "-C", "target-feature=-sse4a", "-C", "link-arg=/STACK:8388608"]
 EOF
-  mkdir -p "$t/tree/tools" "$t/backends/$rev"
+  mkdir -p "$t/tree/tools/oxide-backend" "$t/backends/$rev"
   cp "$(dirname "$0")/oxide-backend.sh" "$t/tree/tools/oxide-backend.sh"
+  cp "$(dirname "$0")/oxide-backend/opt-api-file.patch" "$t/tree/tools/oxide-backend/opt-api-file.patch"
+  # The Windows backend's record of the patch it was built with: PROVENANCE's patch-sha256 line.
+  psha=$( (sha256sum "$t/tree/tools/oxide-backend/opt-api-file.patch" 2> /dev/null || shasum -a 256 "$t/tree/tools/oxide-backend/opt-api-file.patch") | cut -d' ' -f1)
+  printf 'patch-sha256: %s tools/oxide-backend/opt-api-file.patch, applied to a copy\n' "$psha" > "$t/backends/$rev/PROVENANCE"
   printf '[workspace.dependencies]\ncuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "%s" }\n' "$rev" > "$t/tree/Cargo.toml"
   printf 'so\n' > "$t/backends/$rev/librustc_codegen_cuda.so"
   printf 'dll\n' > "$t/backends/$rev/rustc_codegen_cuda.dll"
@@ -246,6 +252,10 @@ EOF
   run 'the record restored, the host is ready again' 0 'oxide-backend: ' env CARGO_BUILD_TARGET=$X CUDA_OXIDE_LLC="$t/bin/llc21" bash "$oh"
   run 'a usage error ends 64' 64 'usage:' bash "$oh" --nonsense
   local W=x86_64-pc-windows-msvc
+  mv "$t/backends/$rev/PROVENANCE" "$t/PROVENANCE.good"
+  printf 'source: x\n' > "$t/backends/$rev/PROVENANCE"
+  run 'a Windows backend built without the patch ends the host check by name' 70 'was built without tools/oxide-backend/opt-api-file\.patch \(its PROVENANCE names no patch\)' env PATH="$t/win:$PATH" CARGO_BUILD_TARGET=$W CUDA_OXIDE_LLC="$t/bin/llc21" bash "$oh"
+  mv "$t/PROVENANCE.good" "$t/backends/$rev/PROVENANCE"
   run 'Windows (Git Bash) writes its own list and checks the llc' 0 "oxide-host: llc $t/bin/llc21: LLVM version 21\\.1\\.8" env PATH="$t/win:$PATH" CARGO_BUILD_TARGET=$W CUDA_OXIDE_LLC="$t/bin/llc21" bash "$oh"
   if [ "$(sed -n '4,5p' "$t/tree/.cargo/cuda-oxide.toml")" = "$(printf 'extra-rustflags = ["-C", "target-cpu=znver3", "-C", "target-feature=-sse4a", "-C", "link-arg=/STACK:8388608"]\nbackend = "%s"' "$tn/backends/$rev/rustc_codegen_cuda.dll")" ]; then
     echo "oxide-host self-test: ok  the file holds the Windows list and the .dll backend"
