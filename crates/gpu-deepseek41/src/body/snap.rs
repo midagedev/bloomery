@@ -49,12 +49,9 @@
 //! stream that fails or is refused after the reset leaves the model reset.
 //! [`SeqSnapshot::write_state`] writes the same bytes from a held snapshot.
 
-use std::ffi::OsStr;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::ops::Range;
-use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
 
 use bloomery_gpu::checkpoint::bytes::{self, Le, Put, Take};
 use bloomery_gpu::checkpoint::restore::restore_streamed;
@@ -491,7 +488,10 @@ impl Header {
         w.vals(&STATE_TAG)?;
         w.vals(&[STATE_FORMAT])?;
         w.name(self.who.arch.as_bytes())?;
-        w.name(self.who.file.as_os_str().as_bytes())?;
+        w.name(
+            os::path_bytes(&self.who.file)
+                .map_err(|e| refused(format!("the model file's path: {e}")))?,
+        )?;
         w.name(self.who.card.as_bytes())?;
         w.count(self.who.ctx)?;
         w.count(self.slots)?;
@@ -533,7 +533,8 @@ impl Header {
                 String::from_utf8_lossy(&arch)
             )));
         }
-        let file = PathBuf::from(OsStr::from_bytes(&r.name("the model file")?));
+        let file = os::path_from_bytes(&r.name("the model file")?)
+            .map_err(|e| refused(format!("the model file's path: {e}")))?;
         let card = String::from_utf8(r.name("the card")?)
             .map_err(|e| refused(format!("a card name that is not UTF-8: {e}")))?;
         let ctx = r.count("the context")?;
@@ -1349,6 +1350,7 @@ pub fn resume(m: &mut Deepseek41Model, s: &SeqSnapshot) -> Result<(), GpuError> 
 mod tests {
     use std::fmt;
     use std::io;
+    use std::path::PathBuf;
 
     use super::*;
 

@@ -87,8 +87,8 @@ pub fn enqueue_us(stream: &CudaStream) -> Result<f64, GpuError> {
 /// driver ([`card_key`]), the host CPU's model and logical CPUs, and the effective host kernels.
 pub fn device_key(ctx: &CudaContext) -> Result<String, GpuError> {
     // The host's online CPUs, not the calling thread's mask: a load runs pinned.
-    // SAFETY: sysconf reads a constant of the running system.
-    let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    let cpus = os::online_cpus().map_err(|e| GpuError::plan("the cost key", e))?;
+    let cpus = std::ffi::c_long::try_from(cpus).map_err(|e| GpuError::plan("the cost key", e))?;
     Ok(format!(
         "{} {}",
         card_key(ctx)?,

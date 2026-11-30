@@ -99,8 +99,8 @@
 //! over the expert it evicted, and the threads never take the pool's dispatch
 //! lock or the books' lock, and never wait on the card.
 
+use os::FileExt;
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -5772,15 +5772,19 @@ pub(super) mod tests {
             super::open_copies(&split, &mut copies, dirs, 0, false).map(|()| copies)
         };
 
-        let err = format!(
-            "{:?}",
-            open(&dirs).err().expect("a missing copy is refused")
-        );
+        // Display, not Debug: Debug escapes a Windows path's separators.
+        let err = open(&dirs)
+            .err()
+            .expect("a missing copy is refused")
+            .to_string();
         assert!(err.contains(&copy.display().to_string()), "{err}");
         assert!(err.contains("missing"), "{err}");
 
         std::fs::write(&copy, vec![0u8; len as usize - 1]).unwrap();
-        let err = format!("{:?}", open(&dirs).err().expect("a short copy is refused"));
+        let err = open(&dirs)
+            .err()
+            .expect("a short copy is refused")
+            .to_string();
         assert!(err.contains(&copy.display().to_string()), "{err}");
         assert!(err.contains(&format!("{} B", len - 1)), "{err}");
 
@@ -6892,8 +6896,9 @@ pub(super) mod tests {
             near(count(1), quarter + 0.5),
             "a refused claim counts nothing"
         );
+        // A scratch of its own: Windows refuses to rewrite a file `tier` still maps.
         assert_eq!(
-            eight_tier(&scratch, 4, NvTierEvict::Tick).route_count(LAYER, 1),
+            eight_tier(&Scratch::new("tick-counts"), 4, NvTierEvict::Tick).route_count(LAYER, 1),
             None
         );
         let mut c = super::LayerCounts::new(2);

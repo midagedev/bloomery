@@ -1789,7 +1789,7 @@ mod tests {
         };
         use model::placement::workstation;
         use model::placement::{KvBytes, ModelTensors, PlanLevers, plan_host_routed};
-        use std::os::unix::fs::FileExt;
+        use os::FileExt;
 
         struct NoKv;
         impl KvBytes for NoKv {

@@ -76,8 +76,7 @@ const ACCEPT_POLL: Duration = Duration::from_millis(1);
 const CHUNK: usize = 64 << 10;
 /// Microseconds a blocking read on the stream busy-polls its device queue
 /// before it sleeps (`SO_BUSY_POLL`): the rigs' `net.core.busy_read`.
-#[cfg(target_os = "linux")]
-const BUSY_POLL: libc::c_int = 50;
+const BUSY_POLL: u32 = 50;
 
 /// One frame's header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -556,40 +555,22 @@ fn tune(s: &TcpStream) -> io::Result<()> {
 
 /// `SO_BUSY_POLL` at [`BUSY_POLL`] on `s`. A refusal (raising it past
 /// `net.core.busy_read` needs `CAP_NET_ADMIN`) is a warning, once a
-/// process: the sysctl may already cover it.
-#[cfg(target_os = "linux")]
+/// process: the sysctl may already cover it. A platform without the option
+/// reads as the sockets it has do.
 fn busy_poll(s: &TcpStream) {
-    use std::os::fd::AsRawFd;
     static REFUSED: std::sync::Once = std::sync::Once::new();
-    let us = BUSY_POLL;
-    let len = libc::socklen_t::try_from(size_of::<libc::c_int>())
-        .expect("an int's size fits a socklen_t");
-    // SAFETY: the descriptor is `s`'s, open for the call; the value is a live
-    // `c_int` and `len` its size.
-    let rc = unsafe {
-        libc::setsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_BUSY_POLL,
-            (&raw const us).cast(),
-            len,
-        )
-    };
-    if rc != 0 {
-        let e = io::Error::last_os_error();
-        REFUSED.call_once(|| {
+    match os::socket_busy_poll(s, BUSY_POLL) {
+        Ok(()) | Err(os::OsError::Unsupported { .. }) => {}
+        Err(os::OsError::Io(e)) => REFUSED.call_once(|| {
             // `eprintln!` panics when stderr fails.
             drop(writeln!(
                 io::stderr(),
                 "tier link: SO_BUSY_POLL refused ({e}); its reads busy-poll as \
                  net.core.busy_read says"
             ));
-        });
+        }),
     }
 }
-
-#[cfg(not(target_os = "linux"))]
-fn busy_poll(_: &TcpStream) {}
 
 /// Dial the stage's end at `peer` and send this end's hello, `hello`.
 fn dial(peer: &TcpPeer, hello: Hello) -> Result<TcpStream, String> {

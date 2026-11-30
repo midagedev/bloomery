@@ -2012,16 +2012,11 @@ impl StepRows {
 
     /// The page faults the helper thread has taken since it started (its own
     /// `getrusage(RUSAGE_THREAD)`, as of the last token it finished); `None`
-    /// with the helper off, when the calling thread reads the rows itself.
+    /// with the helper off, when the calling thread reads the rows itself,
+    /// and on a platform that counts no thread's own faults (macOS, Windows).
     #[must_use]
     pub fn helper_faults(&self) -> Option<Faults> {
-        self.helper.as_ref().map(|h| {
-            let t = h.last();
-            Faults {
-                major: t.major_faults,
-                minor: t.minor_faults,
-            }
-        })
+        self.helper.as_ref().and_then(|h| h.last().faults)
     }
 
     /// What the fills since open read; all zero unless the rows keep stats

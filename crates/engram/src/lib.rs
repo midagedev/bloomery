@@ -1021,6 +1021,21 @@ pub fn faults_thread() -> Faults {
     faults_of(os::FaultScope::Thread)
 }
 
+/// The calling thread's fault counts as [`faults_thread`] reads them, or
+/// `None` on a platform that counts no thread's own (macOS, Windows). A
+/// refusal by the kernel panics by name.
+pub fn faults_thread_where_counted() -> Option<Faults> {
+    let scope = os::FaultScope::Thread;
+    match os::fault_counts(scope) {
+        Ok(counts) => Some(Faults {
+            major: counts.major,
+            minor: counts.minor,
+        }),
+        Err(os::OsError::Unsupported { .. }) => None,
+        Err(e) => panic!("the fault counts of {scope:?} are refused: {e}"),
+    }
+}
+
 fn faults_of(scope: os::FaultScope) -> Faults {
     os::fault_counts(scope)
         .unwrap_or_else(|e| panic!("the fault counts of {scope:?} are refused: {e}"))

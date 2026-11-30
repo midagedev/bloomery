@@ -513,10 +513,10 @@ fn run_helper_arm(
     let sf1 = faults_thread();
     let f1 = faults();
     let rb1 = read_bytes().map_err(|e| format!("/proc/self/io: {e}"))?;
-    let helper_faults = Faults {
-        major: pf.last().major_faults,
-        minor: pf.last().minor_faults,
-    };
+    let helper_faults = pf
+        .last()
+        .faults
+        .expect("the helper's fault counts: Linux counts a thread's");
     println!("# {name} checksum {acc:#018x}");
 
     Ok(Arm {
@@ -633,10 +633,10 @@ fn run_cached_arm(
     let f1 = faults();
     let rb1 = read_bytes().map_err(|e| format!("/proc/self/io: {e}"))?;
     // Cumulative on the helper, and carried over the tokens that skipped it.
-    let helper_faults = Faults {
-        major: pf.last().major_faults,
-        minor: pf.last().minor_faults,
-    };
+    let helper_faults = pf
+        .last()
+        .faults
+        .expect("the helper's fault counts: Linux counts a thread's");
     println!("# {CACHED} checksum {acc:#018x}");
 
     let trips = h_submit.len();

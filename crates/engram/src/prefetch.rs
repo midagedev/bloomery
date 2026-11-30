@@ -45,7 +45,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use crate::{Engram, EngramError, Faults, RowTable, RowTables, faults_thread};
+use crate::{Engram, EngramError, Faults, RowTable, RowTables, faults_thread_where_counted};
 use threads::helper::Parts;
 
 /// How [`Prefetcher::with_options`] starts its helper.
@@ -146,8 +146,9 @@ pub struct HelperTimes {
     pub submit_ns: u64,
     pub fill_ns: u64,
     pub copy_ns: u64,
-    pub major_faults: u64,
-    pub minor_faults: u64,
+    /// `None` on a platform that counts no thread's own faults (macOS,
+    /// Windows).
+    pub faults: Option<Faults>,
     /// Rows the token asked for.
     pub rows: u64,
     /// Of those, the rows already in the page cache before the advise; zero
@@ -344,8 +345,7 @@ impl Prefetcher {
         }
         let (times, _, err) = read_job(self.tables.as_ref(), self.options, &mut job);
         let times = HelperTimes {
-            major_faults: self.last.major_faults,
-            minor_faults: self.last.minor_faults,
+            faults: self.last.faults,
             ..times
         };
         self.take_back(job, times, err)
@@ -516,16 +516,19 @@ fn helper(
     jobs: &Receiver<Job>,
     done: &Sender<Filled>,
 ) {
-    let base = faults_thread();
+    let base = faults_thread_where_counted();
     // Faults the parts' own threads took: the helper's own count none of them.
     let mut parts_faults = Faults::default();
     while let Ok(mut job) = jobs.recv() {
         let (mut times, faults, err) = read_job(tables, options, &mut job);
         parts_faults.major += faults.major;
         parts_faults.minor += faults.minor;
-        let now = faults_thread();
-        times.major_faults = now.major.saturating_sub(base.major) + parts_faults.major;
-        times.minor_faults = now.minor.saturating_sub(base.minor) + parts_faults.minor;
+        times.faults = base
+            .zip(faults_thread_where_counted())
+            .map(|(base, now)| Faults {
+                major: now.major.saturating_sub(base.major) + parts_faults.major,
+                minor: now.minor.saturating_sub(base.minor) + parts_faults.minor,
+            });
         if done.send(Filled { job, err, times }).is_err() {
             break;
         }
@@ -583,8 +586,7 @@ fn read_job(
         submit_ns: read.submit_ns,
         fill_ns: read.fill_ns,
         copy_ns: read.copy_ns,
-        major_faults: 0,
-        minor_faults: 0,
+        faults: None,
         rows,
         resident_rows,
         classify_ns,
@@ -712,13 +714,14 @@ fn read_parts(
                 std::thread::Builder::new()
                     .name("engram-prefetch-part".into())
                     .spawn_scoped(s, move || {
-                        let base = faults_thread();
+                        let base = faults_thread_where_counted();
                         let mut read = read_part(tables, mode, &ids, slots.into_iter());
-                        let now = faults_thread();
-                        read.faults = Faults {
-                            major: now.major.saturating_sub(base.major),
-                            minor: now.minor.saturating_sub(base.minor),
-                        };
+                        if let Some((base, now)) = base.zip(faults_thread_where_counted()) {
+                            read.faults = Faults {
+                                major: now.major.saturating_sub(base.major),
+                                minor: now.minor.saturating_sub(base.minor),
+                            };
+                        }
                         read
                     })
             })
@@ -850,10 +853,6 @@ mod tests {
     /// counted once; a token too small to split fills the same way. Each
     /// part's own run of ids and its own slot are what make the bytes land
     /// where one read puts them. A helper of no workers is refused by name.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "the helper counts its own thread's faults, which only Linux reports"
-    )]
     #[test]
     fn a_token_read_in_parts_fills_as_one_read() {
         let dir = std::env::temp_dir().join(format!("engram-parts-{}", std::process::id()));
@@ -893,10 +892,6 @@ mod tests {
     /// splits is copied by the helper and its part threads, never by the
     /// caller. While a token is in flight it is refused by name, and a
     /// token of no rows fills nothing.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "the helper counts its own thread's faults, which only Linux reports"
-    )]
     #[test]
     fn read_now_copies_a_token_the_helper_reads_alone_on_the_calling_thread() {
         let dir = std::env::temp_dir().join(format!("engram-now-{}", std::process::id()));
