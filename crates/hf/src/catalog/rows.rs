@@ -429,4 +429,24 @@ pub(super) static MODELS: &[Model] = &[
             },
         ],
     },
+    Model {
+        name: "inkling-2-mini",
+        aliases: &["inkling2"],
+        seat: "inkling2",
+        arch: "inkling2",
+        rows: &[Row {
+            variant: "UD-Q4_K_XL",
+            kind: Kind::Gguf,
+            repo: "unsloth/Inkling-2-Mini-GGUF",
+            // The root file of this commit is the one the maintainers run; the repo's head holds
+            // another build under the same name (llama.cpp mainline's), so the row never floats.
+            // The repo's DSpark draft files are no part of the row: a start fetches the set alone.
+            revision: "ae9327c5fbc7333116ba32eee78bb5d2bbefae4f",
+            format: Format::Gguf4,
+            bytes: Some(17_629_759_456),
+            status: Status::Verified {
+                evidence: "the 0.3.18 release sitting's RTX 5090 rows (README Status) served this file, and its sha256 is the hub's at this revision (read on the maintainers' two machines); revision, size and digest from the hub listing (crates/hf/tests/fixtures/unsloth-inkling-2-mini-gguf.json)",
+            },
+        }],
+    },
 ];

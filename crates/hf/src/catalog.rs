@@ -1488,6 +1488,44 @@ mod tests {
             .unwrap_or_else(|| panic!("{model} has no {variant}"))
     }
 
+    /// Inkling 2 Mini's start serves the recall draft: the seat that serves the architecture takes
+    /// the model, and the row's files are the one GGUF the maintainers run, in the listing of the
+    /// commit the row pins. The repo lists a DSpark draft and a projector beside it; a start that
+    /// fetched either would put a `dspark-*.gguf` beside the model, and the DSpark draft takes the
+    /// recall draft's place (thinking-on requests only).
+    #[test]
+    fn the_inkling_row_fetches_the_maintainers_file_alone() {
+        const LISTING: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/unsloth-inkling-2-mini-gguf.json"
+        );
+        // The sha256 of the file on the maintainers' two machines.
+        const SHA256: &str = "e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15";
+        let model = find("inkling-2-mini").unwrap_or_else(|e| panic!("inkling-2-mini: {e}"));
+        assert_eq!(
+            (model.seat, model.arch, model.aliases),
+            ("inkling2", "inkling2", &["inkling2"][..])
+        );
+        let row = row_of("inkling-2-mini", "UD-Q4_K_XL");
+        let entries = crate::listing(row.repo, &read(LISTING)).expect("the commit's listing");
+        assert!(
+            entries.iter().any(|e| e.name().starts_with("dspark-")),
+            "the listing holds the repo's DSpark draft"
+        );
+        let files = row_files(row, &entries, None)
+            .expect("the set")
+            .expect("the listing holds the row's set");
+        let [file] = files.as_slice() else {
+            panic!("the row's files: {files:?}");
+        };
+        assert_eq!(file.path, "Inkling-2-Mini-UD-Q4_K_XL.gguf");
+        assert_eq!(
+            (file.check, file.digest.as_str()),
+            (crate::Check::Sha256, SHA256)
+        );
+        assert_eq!(Some(file.size), row.bytes);
+    }
+
     /// A row's files are the listing's set it names, the bytes still to fetch are the files the
     /// cache does not hold by path, size and digest, a listing without the set is `NotInRepo`,
     /// and offline only a whole verified set is present.
