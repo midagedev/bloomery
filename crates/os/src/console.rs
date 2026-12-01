@@ -5,7 +5,8 @@
 //! descriptor with its own settings, which the caller reaches through `termios`.
 
 use std::io;
-use std::os::windows::io::{AsHandle, AsRawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -243,13 +244,29 @@ pub fn write(handle: &impl AsHandle, text: &str) -> Result<(), OsError> {
     Ok(())
 }
 
-/// Makes `handle` the process's standard error: what `io::stderr()` and a
-/// child's inherited stderr write to from now on.
+/// The duplicate of a handle that [`set_stderr`] made the process's standard
+/// error, owned here until the next call replaces it.
+static STDERR_OWNED: Mutex<Option<OwnedHandle>> = Mutex::new(None);
+
+/// Makes `handle` (an output handle) the process's standard error: what
+/// `io::stderr()` and a child's inherited stderr write to from now on.
+///
+/// The process takes its own duplicate of `handle` for it, so `handle` may be
+/// closed as soon as the call returns, whether or not the call succeeded. The
+/// duplicate stays open until the next call replaces it, and the standard error
+/// the process started with is never closed.
 pub fn set_stderr(handle: &impl AsHandle) -> Result<(), OsError> {
-    // SAFETY: the handle is live for the call, which only records it.
-    if unsafe { SetStdHandle(STD_ERROR_HANDLE, handle.as_handle().as_raw_handle().cast()) } == 0 {
+    let own = handle
+        .as_handle()
+        .try_clone_to_owned()
+        .map_err(OsError::Io)?;
+    let mut held = STDERR_OWNED.lock().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: `own` stays open: it is stored in `held` below until a later call
+    // replaces it, after that call has made its own duplicate the standard error.
+    if unsafe { SetStdHandle(STD_ERROR_HANDLE, own.as_raw_handle().cast()) } == 0 {
         return Err(last());
     }
+    *held = Some(own);
     Ok(())
 }
 
@@ -268,5 +285,28 @@ mod tests {
         assert_eq!(key_of(0, VK_RIGHT), Some(Key::Right));
         assert_eq!(key_of(0, 0x10), None, "Shift alone");
         assert_eq!(key_of(0xd83d, 0), None, "half of a pair");
+    }
+
+    /// The standard error set from a handle outlives that handle: what the
+    /// process writes to it after the handle is closed still arrives. It runs
+    /// in a process of its own, whose standard error it changes.
+    #[test]
+    fn the_standard_error_outlives_the_handle_it_was_set_from() {
+        use std::io::Read;
+        const NAME: &str = "console::tests::the_standard_error_outlives_the_handle_it_was_set_from";
+        if crate::fresh::case().is_some() {
+            let (mut read, write) = std::io::pipe().expect("a pipe");
+            super::set_stderr(&write).expect("the standard error is set");
+            drop(write);
+            eprintln!("through the duplicate");
+            let mut got = [0u8; 64];
+            let n = read.read(&mut got).expect("the pipe reads");
+            println!("arrived: {}", String::from_utf8_lossy(&got[..n]).trim_end());
+            return;
+        }
+        let out = crate::fresh::run(NAME, "stderr");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{}: {said}", out.status);
+        assert!(said.contains("arrived: through the duplicate"), "{said}");
     }
 }

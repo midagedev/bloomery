@@ -109,8 +109,10 @@ lab-metal:
 # cargo, so no device crate (`lab-windows-gpu` runs the device tests). A lab-, not gate-, recipe: the box runs Linux, so no
 # landing selects it. tools/recipes.py reads its tests under x86_64-pc-windows-msvc's cfg: a cfg(windows) test in a crate
 # no Windows recipe runs is an orphan.
+# bloomery-serve has a call of its own: one cargo call unifies the features of every package in it, and serve's
+# serde_json `arbitrary_precision` would change how the embed oracle's float answers print.
 lab-windows:
-    BLOOMERY_GATE_BOUND=1800 ./tools/win-gate.sh -p bloomery-decision -p bloomery-device -p bloomery-embed -p bloomery-engram -p bloomery-gguf -p bloomery-hf -p bloomery-jinja -p bloomery-levers -p bloomery-model -p bloomery-model-hf -p bloomery-models -p bloomery-os -p bloomery-placement -p bloomery-qdot -p bloomery-quantize -p bloomery-record -p bloomery-refset -p bloomery-runtime -p bloomery-safetensors -p bloomery-sampler -p bloomery-threads -p bloomery-tokenizer -p bloomery-verbs -p bloomery-vision
+    BLOOMERY_GATE_BOUND=1800 ./tools/win-gate.sh -p bloomery-decision -p bloomery-device -p bloomery-embed -p bloomery-engram -p bloomery-gguf -p bloomery-hf -p bloomery-jinja -p bloomery-levers -p bloomery-model -p bloomery-model-hf -p bloomery-models -p bloomery-os -p bloomery-placement -p bloomery-qdot -p bloomery-quantize -p bloomery-record -p bloomery-refset -p bloomery-runtime -p bloomery-safetensors -p bloomery-sampler -p bloomery-threads -p bloomery-tokenizer -p bloomery-verbs -p bloomery-vision && BLOOMERY_GATE_BOUND=1800 ./tools/win-gate.sh -p bloomery-serve
 
 # The device tests the Windows port owns, on an x86_64 Windows host under Git Bash with a CUDA card: bloomery-gpu's lib test
 # of the Windows release's PTX (`hw_a_refused_cubin_loads_the_bundles_ptx_on_windows`: a PE keeps its PTX as the bundle

@@ -1228,7 +1228,13 @@ models 0 0 0
 # engine's host side needs (unbuffered writes, private opens, file stamps, online CPUs, the route table, kill-with-parent,
 # path bytes, held pages, and AnonPages with its release and unmap bodies and its Send and Sync), each with its Unix and
 # Windows arm; the counts are check-unsafe.sh's over crates/os. Each block has its SAFETY line.
-os 114 23 4
+# PIN(2026-12-01): os 114 -> 195 blocks, 23 -> 25 fns, new code, not old code relaxed: the process-level calls the serve
+# crate makes, each with its Unix and Windows arm: stop.rs 17 blocks and 2 fns (the signal pipe and handlers, the console
+# control handler, the fiber-local exit handlers; the two callbacks are `unsafe extern "system" fn`s of the system's
+# signature with no unsafe operation inside); pty.rs 18 (the pseudoconsole and its process); console.rs 16 (console
+# modes, key reads, wide writes, the duplicated standard error); names.rs 12 (the thread walk and its descriptions);
+# net.rs 9 (socket inheritance); clock.rs 6; tty.rs 3. Each block has its SAFETY line.
+os 195 25 4
 placement 0 0 0
 # PIN(2026-10-02): qdot 69 -> 77 blocks, 36 -> 41 fns, new kernels, not old code relaxed: the Q4_K/Q5_K row
 # lanes (pack_lanes_avx2, dot_lanes_avx2 and their helpers transpose8_epi32, transpose8_ps, lane_codes: five

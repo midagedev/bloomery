@@ -68,13 +68,32 @@ pub fn exit_now(code: i32) -> ! {
 /// Registers `handler` to run when the process ends in an orderly way
 /// (`std::process::exit`, the end of `main`), and not when it ends through
 /// [`exit_now`]. For a program that must observe its own end, as a test of
-/// that end does; handlers run in the reverse of their registration.
+/// that end does; each handler runs once, in the reverse of their
+/// registration.
 ///
-/// Windows: the handler runs as the registering thread's fiber-local storage is
-/// torn down at the process end, so a program registers from the thread that
+/// Windows: the handlers run as the registering thread's fiber-local storage
+/// is torn down at the process end, so a program registers from the thread that
 /// ends it.
 pub fn at_exit(handler: extern "C" fn()) -> Result<(), OsError> {
     sys::at_exit(handler)
+}
+
+/// Registers `action` (a handler, `SIG_DFL` or `SIG_IGN`) for the signal `sig`
+/// with `SA_RESTART`, so a signal arriving mid-`accept` or mid-`read` restarts
+/// the call instead of failing it: a stop is carried by a pipe, not by an
+/// `EINTR`. Async-signal-safe: `sigaction` only.
+///
+/// Unix only: Windows has console events instead, which [`on_stop`] takes.
+#[cfg(unix)]
+pub fn handle_signal(sig: libc::c_int, action: libc::sighandler_t) {
+    // SAFETY: an all-zero `sigaction` is a valid value — a null handler, an
+    // empty mask, no flags — and only the fields set below are changed.
+    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+    act.sa_sigaction = action;
+    act.sa_flags = libc::SA_RESTART;
+    // SAFETY: `act` is fully initialized and a valid `sigaction` for the
+    // call; the old action is not asked for.
+    unsafe { libc::sigaction(sig, &act, std::ptr::null_mut()) };
 }
 
 /// Asks the process `pid` to stop the way a terminal does, as a supervisor
@@ -156,23 +175,9 @@ mod sys {
                 }
             })
             .map_err(OsError::Io)?;
-        handle(libc::SIGINT, on_signal as *const () as usize);
-        handle(libc::SIGTERM, on_signal as *const () as usize);
+        super::handle_signal(libc::SIGINT, on_signal as *const () as usize);
+        super::handle_signal(libc::SIGTERM, on_signal as *const () as usize);
         Ok(())
-    }
-
-    /// Registers `action` for `sig` with `SA_RESTART`, so a signal arriving
-    /// mid-`accept` or mid-`read` restarts the call instead of failing it: the
-    /// stop is carried by the pipe, not by an EINTR.
-    fn handle(sig: libc::c_int, action: libc::sighandler_t) {
-        // SAFETY: an all-zero `sigaction` is a valid value — a null handler,
-        // an empty mask, no flags — and only the fields set below are changed.
-        let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
-        act.sa_sigaction = action;
-        act.sa_flags = libc::SA_RESTART;
-        // SAFETY: `act` is fully initialized and a valid `sigaction` for the
-        // call; the old action is not asked for.
-        unsafe { libc::sigaction(sig, &act, std::ptr::null_mut()) };
     }
 
     /// The handler: the first signal writes its number on the pipe for the
@@ -244,7 +249,7 @@ mod sys {
 #[cfg(windows)]
 mod sys {
     use std::io;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock, mpsc};
     use std::thread;
     use std::time::Duration;
@@ -361,24 +366,36 @@ mod sys {
         std::process::abort()
     }
 
-    /// The handlers [`at_exit`] registered, in registration order.
+    /// The handlers [`at_exit`] registered, in registration order; the first
+    /// run takes them all, so each runs once.
     static EXIT_HANDLERS: Mutex<Vec<extern "C" fn()>> = Mutex::new(Vec::new());
 
-    /// The fiber-local storage callback that runs the handlers.
+    /// The fiber-local storage slot whose callback runs the handlers, taken
+    /// by the first registration.
+    static EXIT_SLOT: AtomicU32 = AtomicU32::new(FLS_OUT_OF_INDEXES);
+
+    /// The fiber-local storage callback that runs the handlers, in the reverse
+    /// of their registration. It runs for each registering thread that ends;
+    /// the first run takes the list, so a later one finds it empty.
     unsafe extern "system" fn run_exit_handlers(_: *const std::ffi::c_void) {
-        let handlers = EXIT_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
-        for handler in handlers.iter().rev() {
+        let handlers =
+            std::mem::take(&mut *EXIT_HANDLERS.lock().unwrap_or_else(|e| e.into_inner()));
+        for handler in handlers.into_iter().rev() {
             handler();
         }
     }
 
     pub(super) fn at_exit(handler: extern "C" fn()) -> Result<(), OsError> {
         let mut handlers = EXIT_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: `run_exit_handlers` is a function of the callback's type that
-        // lives as long as the process.
-        let slot = unsafe { FlsAlloc(Some(run_exit_handlers)) };
+        let mut slot = EXIT_SLOT.load(Ordering::SeqCst);
         if slot == FLS_OUT_OF_INDEXES {
-            return Err(OsError::Io(io::Error::last_os_error()));
+            // SAFETY: `run_exit_handlers` is a function of the callback's type
+            // that lives as long as the process.
+            slot = unsafe { FlsAlloc(Some(run_exit_handlers)) };
+            if slot == FLS_OUT_OF_INDEXES {
+                return Err(OsError::Io(io::Error::last_os_error()));
+            }
+            EXIT_SLOT.store(slot, Ordering::SeqCst);
         }
         // A non-null value makes the slot's callback run when this thread's
         // storage is torn down.
@@ -434,23 +451,59 @@ mod tests {
         );
     }
 
-    /// A child that waits is ended by the request, as a signal ends it.
+    /// A child that waits is ended by the request, as a signal ends it. The
+    /// child takes the signal's default action whatever the test run holds:
+    /// a run started in the background of a shell holds SIGINT ignored, and a
+    /// child inherits that.
     #[cfg(unix)]
     #[test]
     fn a_request_reaches_a_child_as_the_signal_it_names() {
-        use std::os::unix::process::ExitStatusExt;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
         for (cause, sig) in [
             (StopCause::Interrupt, libc::SIGINT),
             (StopCause::Terminate, libc::SIGTERM),
         ] {
-            let mut child = std::process::Command::new("sleep")
-                .arg("30")
-                .spawn()
-                .expect("sleep starts");
+            let mut sleep = std::process::Command::new("sleep");
+            sleep.arg("30");
+            // SAFETY: the closure runs in the child between fork and exec and
+            // calls only signal(2), which is async-signal-safe.
+            unsafe {
+                sleep.pre_exec(move || {
+                    if libc::signal(sig, libc::SIG_DFL) == libc::SIG_ERR {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = sleep.spawn().expect("sleep starts");
             super::request_stop(child.id(), cause).expect("the request");
             let status = child.wait().expect("the child ends");
             assert_eq!(status.signal(), Some(sig), "{cause:?}");
         }
+    }
+
+    /// Each exit handler runs once, in the reverse of their registration,
+    /// when a process ends in an orderly way.
+    #[test]
+    fn exit_handlers_run_once_in_the_reverse_of_their_registration() {
+        const NAME: &str =
+            "stop::tests::exit_handlers_run_once_in_the_reverse_of_their_registration";
+        extern "C" fn first() {
+            eprintln!("first handler");
+        }
+        extern "C" fn second() {
+            eprintln!("second handler");
+        }
+        if crate::fresh::case().is_some() {
+            super::at_exit(first).expect("the first handler");
+            super::at_exit(second).expect("the second handler");
+            std::process::exit(0);
+        }
+        let out = crate::fresh::run(NAME, "orderly end");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let ran: Vec<&str> = err.lines().filter(|l| l.ends_with(" handler")).collect();
+        assert!(out.status.success(), "{}: {err}", out.status);
+        assert_eq!(ran, ["second handler", "first handler"], "{err}");
     }
 
     #[test]
