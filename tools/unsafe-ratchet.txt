@@ -1224,7 +1224,11 @@ models 0 0 0
 # memory and the job object, page locks and the working set, positional reads, the processor topology, the thread
 # count) and the tests over both. Each block has its SAFETY line; C structs are built with Default, a Toolhelp walk
 # and a processor record are one block each, and the tests' spans are safe aligned vectors.
-os 86 17 2
+# PIN(2026-12-01): os 86 -> 114 blocks, 17 -> 23 fns, 2 -> 4 impls, new code, not old code relaxed: the calls the card
+# engine's host side needs (unbuffered writes, private opens, file stamps, online CPUs, the route table, kill-with-parent,
+# path bytes, held pages, and AnonPages with its release and unmap bodies and its Send and Sync), each with its Unix and
+# Windows arm; the counts are check-unsafe.sh's over crates/os. Each block has its SAFETY line.
+os 114 23 4
 placement 0 0 0
 # PIN(2026-10-02): qdot 69 -> 77 blocks, 36 -> 41 fns, new kernels, not old code relaxed: the Q4_K/Q5_K row
 # lanes (pack_lanes_avx2, dot_lanes_avx2 and their helpers transpose8_epi32, transpose8_ps, lane_codes: five
