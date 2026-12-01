@@ -3,7 +3,7 @@
 bloomery runs on a Mac's GPU through its own Metal backend: `bloomery-serve-metal` serves the llama-server HTTP API,
 and `generate_metal` runs one prompt from the command line. The host side is Rust; the kernels are Metal Shading
 Language. Two architectures run on a build after 0.3.9: `qwen35moe` (Qwen3.6-35B-A3B and files with its shapes) and
-`qwen3moe` (Qwen3-30B-A3B); a build after 0.3.10 adds `lfm3` (LFM3-1.7B) ([which files](#which-files-run)). The release carries a signed and notarized Apple
+`qwen3moe` (Qwen3-30B-A3B); a build after 0.3.10 adds `lfm3` (LFM3-1.7B) and a build after 0.3.15 adds `inkling2` (Inkling 2 Mini) ([which files](#which-files-run)). The release carries a signed and notarized Apple
 Silicon build; building from source works too. The port's map and design are in [`contrib/mac.md`](contrib/mac.md) and issue
 [#593](https://github.com/midagedev/bloomery/issues/593).
 
@@ -66,6 +66,7 @@ Mac's memory ([Serve](#serve)). A row whose state is "runs, unverified" starts o
 | Qwen3-Coder-30B-A3B-Instruct (`qwen3-coder-30b-a3b-instruct`) | `mlx-4bit` | [`mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit`](https://huggingface.co/mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit) | verified on a build after 0.3.10, text only, on Qwen3-30B-A3B's 4-layer fixture split: it has those shapes (`qwen3moe`), and the gate does not open its folder. Its XML tool calls parse into OpenAI `tool_calls` |
 | Qwen3.8-27B (`qwen3.8-27b`) | `mlx-4bit` | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit) | verified on a build after 0.3.10, text only, on a 4-layer cut of the folder in its stored bits (three delta layers, one attention layer, a dense FFN in each): its logits at positions 0 to 3 match mlx-lm's in f32 within 0.01 |
 | LFM3-1.7B (`lfm3-1.7b`) | `mlx-4bit` | [`LiquidAI/LFM3-1.7B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM3-1.7B-MLX-4bit) | verified on a build after 0.3.10, text only, on the whole folder: its logits at positions 0 to 3 match mlx-vlm's `lfm3` in f32 within 0.06, and at seven steps from 255 to 599 of a 600-id walk (past its 256-key sliding window) within 0.02, with the same argmax |
+| Inkling 2 Mini (`inkling-2-mini`) | `mlx-4bit` | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit) | verified on a build after 0.3.15, text only (the vision tower is skipped), on a 13-layer cut of the folder in its stored bits (the affine 4-bit dense weights, the NVFP4 experts with their global scale and the MXFP8 coda): its logits at the six steps of the gate's pin match mlx-lm's `inkling2` modules in f32 within 0.014. It takes no draft: `--draft` is refused. Until the cache holds it, a pick judges it on its bytes alone (`fit: estimate`) |
 | Ornith-1.5-35B (`ornith-1.5-35b-a3b`) | `Q4_K_M` | [`ornith-ai/Ornith-1.5-35B-A3B-GGUF`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF) | runs, unverified, text only: it has Qwen3.6's shapes, and its next-token layer is not read |
 | MiniCPM-V 4.7 35B-A3B (`minicpm-v-4.7-35b-a3b`) | `Q4_K_M` | [`openbmb/MiniCPM-V-4.7-35B-A3B-gguf`](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf) | runs, unverified, text only: its `mmproj` is not read. Release 0.3.9 refuses it: `qwen35moe arena: a vocabulary of 248144; the head reads 248320` |
 | Sage-A1.5 (`sage-a1.5`) | `Q4_K_M` | [`InternScience/Sage-A1.5-Q4_K_M-GGUF`](https://huggingface.co/InternScience/Sage-A1.5-Q4_K_M-GGUF) | runs, unverified; no Mac run is recorded on this page. It has Qwen3.6's shapes |
@@ -174,7 +175,10 @@ own file when it holds the row whole, otherwise a header-only copy read by range
 the class the start ends in: 80 for a room it cannot fit, 64 for a count past the file's training, 65 for a file it
 does not run. `--ctx`, `--draft` and the levers `BLOOMERY_METAL_MX8` and `BLOOMERY_MTP_WIDTH` are judged there too,
 and a missing `--chat-template-file` or `--mtp` sidecar is 66. The rows follow `main` of each repo, so the headers
-are read again on every pick. The events, the `/health` phases and the exit codes are the CUDA server's, and
+are read again on every pick. Inkling 2 Mini's folder is the one exception to a header plan: its experts' global scales
+are tensors, so a header-only copy cannot be planned. While the cache lacks it, the pick decides it from its bytes
+against the free memory (`fit: estimate`, `ctx` null), and the start plans the folder once it is downloaded, judging
+`--ctx` and `--draft` then. The events, the `/health` phases and the exit codes are the CUDA server's, and
 [`agents.md`](agents.md#on-a-mac) says how an agent reads them, the orderly stop's limit (it holds from `ready` on)
 included.
 

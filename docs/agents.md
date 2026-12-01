@@ -38,8 +38,8 @@ Apple Silicon runs `bloomery-serve-metal` ([`mac.md`](mac.md)). It speaks the co
 `--model NAME`, `--dry-run`, the `pick`, `bound`, `ready` and `error` events, the `/health` phases and the exit
 codes), and differs in these:
 
-- The models are the rows of [mac.md's table](mac.md#which-files-run): MLX folders and GGUF files of the Qwen, LFM and
-  Ornith families. A row that is "runs, unverified" starts only when named (`--model NAME:VARIANT`).
+- The models are the rows of [mac.md's table](mac.md#which-files-run): MLX folders and GGUF files of the Qwen, LFM,
+  Inkling and Ornith families. A row that is "runs, unverified" starts only when named (`--model NAME:VARIANT`).
 - There is no placement. The model sits in the Mac's unified memory, in one slot: `place` is `unified`, `slots` 1 and
   `paged` 0, and `machine.class` is `apple` with one `cards` entry (`cc` is `null`). Its `free` is the GPU working set
   less what the process holds, capped by the host's available memory, and a row is judged against it.
@@ -47,12 +47,18 @@ codes), and differs in these:
   `cards[].free` and `machine.host.room` are the same reading. A reading that fails ends the command with exit 1
   (`refused`) and a message that says the host's available memory could not be read; `no-device` means no Metal
   device, never this.
-- `fit` is always `planned`: every row is judged by the plan that reads its file's header, so `ctx` is a number. A row
+- `fit` is `planned`: every row is judged by the plan that reads its file's header, so `ctx` is a number. A row
   the cache holds whole is planned from its own file. Any other row is planned from a header-only copy read by range
   from the hub (a few MB a file, in `$BLOOMERY_CACHE/headers`; nothing of the model is downloaded), so the plan is the
   one the start runs and its refusal comes before any download. The rows follow `main`, which is not a commit, so the
   headers are read again on every pick: six rows took 32 s and left 88 MiB in `headers` (an Apple M4 Pro with 48 GB
   on a home connection, 2026-12-01). A row is read only while no better-ranked row holds.
+- One row has no header plan: Inkling 2 Mini's folder holds each expert's global scale as a tensor, which a header-only
+  copy has as zeros. While the cache lacks the folder, the pick decides it from the bytes it would download against the
+  free bytes, no header read: `fit` is `estimate` and `ctx` is `null`, and a Mac with less free than the folder is
+  `no-fit` (80) by its bytes. The start's own fit check of the downloaded folder is its plan, and it judges `--ctx`,
+  `--draft` and the levers then, after the download. Once the cache holds the folder whole, it is planned from the
+  cache as any other row.
 - A header the hub does not give (a failed read, a file whose header disagrees with its listed size) rejects its row as
   `plan:header`, and stderr names the file and the cause. When every row ends so, the pick ends 80 with the rows'
   `plan:header` in the message; read stderr for the cause.

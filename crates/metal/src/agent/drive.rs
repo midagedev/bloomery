@@ -690,6 +690,9 @@ mod tests {
         ) -> Result<Plan, PlanRefusal> {
             self.at("plan");
             self.planned.push((row.variant, *wants));
+            if !row.plans_from_header() {
+                return crate::agent::pick::estimate(row.bytes, free);
+            }
             if row.bytes > free {
                 return Err(PlanRefusal {
                     code: "no-fit".to_owned(),
@@ -700,7 +703,7 @@ mod tests {
             }
             self.judge(wants)
                 .map(|ctx| Plan {
-                    ctx: ctx as u64,
+                    ctx: Some(ctx as u64),
                     fit: Fit::Planned,
                 })
                 .map_err(|unfit| PlanRefusal::of(&unfit))
@@ -951,6 +954,83 @@ mod tests {
                 port.to_string()
             ])
         );
+    }
+
+    /// Inkling 2 Mini is a model of the table: its name and its seat word each ask the one folder
+    /// row, and `--dry-run` and `--recommend` answer from the table alone, with nothing resolved,
+    /// opened or downloaded. Its plan reads tensor data, so a cache that lacks the folder decides
+    /// it from its bytes (`fit` `estimate`, no `ctx`). Mutant: a row of another repo or size, or a
+    /// name the table does not answer to.
+    #[test]
+    fn the_inkling_name_answers_a_dry_run_and_a_recommend_without_loading() {
+        for name in ["inkling-2-mini", "inkling2", "Inkling-2-Mini"] {
+            let mut fake = Fake::new(64 * GB);
+            let (done, out) = start(&mut fake, &format!("--model {name} --dry-run --json"));
+            assert_eq!(done, Some(0), "{name}: {:?}", out.stderr);
+            assert!(out.events.is_empty(), "{name}: {:?}", out.events);
+            assert!(
+                !fake.calls.contains(&"resolve") && !fake.calls.contains(&"open"),
+                "{name}: {:?}",
+                fake.calls
+            );
+            let doc = document(&out);
+            let model = &doc["models"][0];
+            assert_eq!(model["name"], "inkling-2-mini", "{name}");
+            let pick = &model["pick"];
+            assert_eq!(pick["variant"], "mlx-4bit", "{name}");
+            assert_eq!(
+                pick["source"], "mlx-community/Inkling-2-Mini-4bit",
+                "{name}"
+            );
+            assert_eq!(pick["download"], 17_334_682_159_u64, "{name}");
+            assert_eq!(pick["fit"], "estimate", "{name}");
+            assert_eq!(pick["ctx"], Value::Null, "{name}");
+            assert_eq!(
+                doc["start"],
+                json!(["--model", "inkling-2-mini:mlx-4bit"]),
+                "{name}"
+            );
+        }
+        let mut fake = Fake::new(64 * GB);
+        let (done, out) = start(&mut fake, "--recommend --json --model inkling-2-mini");
+        assert_eq!(done, Some(0), "{:?}", out.stderr);
+        assert!(
+            !fake.calls.contains(&"resolve") && !fake.calls.contains(&"open"),
+            "{:?}",
+            fake.calls
+        );
+        let models = document(&out)["models"].clone();
+        assert_eq!(models.as_array().map(Vec::len), Some(1));
+        assert_eq!(models[0]["pick"]["fit"], "estimate");
+    }
+
+    /// A start by the Inkling name takes the folder on its bytes, downloads it, and the start's
+    /// own fit check of the downloaded folder is the plan: the order is the other models' (`bound`,
+    /// `pick`, fetch, fit check, open), and the pick says `estimate` where the others say
+    /// `planned`. A Mac whose free bytes are under the folder's refuses it by its bytes before any
+    /// download. Mutant: a pick that plans the folder from a header-only copy.
+    #[test]
+    fn an_inkling_start_is_judged_on_its_bytes_and_planned_after_the_download() {
+        let mut fake = Fake::new(64 * GB);
+        let (done, out) = start(&mut fake, "--model inkling-2-mini --port 0");
+        assert_eq!(done, None, "{:?}", out.stderr);
+        assert_eq!(kinds(&out), ["bound", "pick"]);
+        let pick = &parsed(&out)[1];
+        assert_eq!(pick["model"], "inkling-2-mini");
+        assert_eq!(pick["fit"], "estimate");
+        assert_eq!(pick["ctx"], Value::Null);
+        assert_eq!(
+            fake.calls
+                .iter()
+                .copied()
+                .filter(|call| ["listed", "plan", "resolve", "fits", "open"].contains(call))
+                .collect::<Vec<_>>(),
+            ["listed", "plan", "resolve", "fits", "open"]
+        );
+        let mut tight = Fake::new(17 * GB);
+        let (done, out) = start(&mut tight, "--model inkling-2-mini --dry-run --json");
+        assert_eq!(done, Some(80), "{:?}", out.stderr);
+        assert!(!tight.calls.contains(&"resolve"), "{:?}", tight.calls);
     }
 
     /// A dry run is of a catalog model: with no name it is a usage refusal that points at
