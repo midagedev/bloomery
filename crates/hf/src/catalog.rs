@@ -416,6 +416,9 @@ pub enum Reason {
         code: String,
         need_bytes: Option<u64>,
     },
+    /// The seat plans the row only from its whole files ([`plans_from_header`]) and the cache
+    /// holds not all of them: no plan was asked, since a header-only copy would be refused.
+    NeedsDownload,
     /// The row holds, but only at this slower tier, while a lower-ranked row holds at a faster one.
     Slower(Tier),
     /// A better-ranked row was picked, or ranks above it at the same or a faster tier. The row
@@ -432,6 +435,7 @@ impl fmt::Display for Reason {
             Reason::OfflineUncached => f.write_str("offline-uncached"),
             Reason::DiskShort => f.write_str("disk-short"),
             Reason::Plan { code, .. } => write!(f, "plan:{code}"),
+            Reason::NeedsDownload => f.write_str("needs-download"),
             Reason::Slower(tier) => f.write_str(tier.name()),
             Reason::RankedBelow => f.write_str("ranked-below"),
         }
@@ -524,6 +528,10 @@ pub fn pick(
                 best = Some(best.map_or(tier, |best| best.min(tier)));
                 held.push((row, download_bytes, plan));
             }
+            Err(refusal) if refusal.code == NEEDS_DOWNLOAD => rejected.push(Rejected {
+                row,
+                why: Reason::NeedsDownload,
+            }),
             Err(refusal) => rejected.push(Rejected {
                 row,
                 why: Reason::Plan {
@@ -559,6 +567,22 @@ pub fn pick(
     }
     rejected.sort_by_key(|r| model.rows.iter().position(|m| m.variant == r.row.variant));
     Outcome { picked, rejected }
+}
+
+/// The code a probe's [`Refusal`] carries for a row [`plans_from_header`] says cannot be planned
+/// from a header-only copy, which the pick records as [`Reason::NeedsDownload`].
+pub const NEEDS_DOWNLOAD: &str = "needs-download";
+
+/// The architecture whose checkpoint folders carry per-layer constants as tensor data (the PLE
+/// tables' offsets and sizes): the plan reads them, and a header-only copy holds zeros there.
+const TENSOR_CONSTANTS_ARCH: &str = "qwen4exp";
+
+/// Whether the seat can plan `row` of `model` from a header-only copy of its files. A checkpoint
+/// folder of [`TENSOR_CONSTANTS_ARCH`] cannot: the plan refuses its zeroed constants, so such a row
+/// is planned only once the cache holds every file. A GGUF set holds the same constants in its
+/// header, and every other folder plans from its headers.
+pub fn plans_from_header(model: &Model, row: &Row) -> bool {
+    !(row.kind == Kind::Folder && model.arch == TENSOR_CONSTANTS_ARCH)
 }
 
 /// The fastest tier `row` can reach on `machine` without asking anything: the cards unless its
@@ -964,6 +988,47 @@ mod tests {
             .iter()
             .map(|r| format!("{}: {}", r.row.variant, r.why))
             .collect()
+    }
+
+    /// A row the seat plans only from its whole files is the word `needs-download` where its probe
+    /// says so, not a refusal of the plan: only the Qwen3.8 Flash-Next folders are such rows, and
+    /// the pick is the one the plan refusal gave.
+    #[test]
+    fn a_folder_that_needs_its_data_is_its_own_word() {
+        let flash = find("qwen3.8-flash-next").expect("model");
+        for row in flash.rows {
+            assert_eq!(
+                plans_from_header(flash, row),
+                row.kind == Kind::Gguf,
+                "{}",
+                row.variant
+            );
+        }
+        let dense = find("qwen3.8-27b").expect("model");
+        assert!(dense.rows.iter().all(|row| plans_from_header(dense, row)));
+        let needs = Err(Refusal {
+            code: NEEDS_DOWNLOAD.to_owned(),
+            need_bytes: None,
+        });
+        let class = CardClass::Blackwell;
+        let answers = [
+            ("fp4-local", needs.clone()),
+            ("nvfp4", needs),
+            ("UD-Q4_K_XL", plan(Tier::Cards)),
+            ("UD-Q3_K_XL", plan(Tier::Cards)),
+        ];
+        let (o, probed) = run("qwen3.8-flash-next", class, ROOM, &[], &answers);
+        assert_eq!(probed, ["fp4-local", "nvfp4", "UD-Q4_K_XL"]);
+        assert_eq!(picked(&o), Some("UD-Q4_K_XL"));
+        assert_eq!(
+            rejected(&o),
+            [
+                "UD-Q3_K_XL: ranked-below",
+                "nvfp4: needs-download",
+                "fp4-local: needs-download",
+                "Q8_0: explicit-only"
+            ]
+        );
     }
 
     /// The pick over fixed machines: the fastest tier first, then the best rank. Flash-Next's rows

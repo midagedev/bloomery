@@ -43,6 +43,7 @@ pub(crate) const SERVE_ACTIONS: &[&str] = &[
     "--recommend",
     "--dry-run",
     "--json",
+    "--events",
 ];
 
 /// Whether a serve option consumes its following value. The seat table owns its spellings.

@@ -94,8 +94,8 @@ crates/decision/tests/lev.rs	BLOOMERY_DATA	stays: the data directory
 crates/vision/tests/common/mod.rs	BLOOMERY_VISION_SET	stays: the vision reference set
 crates/gpu-gates/src/tier.rs	BLOOMERY_TIER	stays: the tier a gate runs in, read once here and checked against the file it opens
 crates/gpu-gates/src/card_bytes.rs	BLOOMERY_CARD_HELD	stays: whether the run holds its card, which tools/gpu-gate.sh and the release sitting export
-crates/gpu-gates/src/gpu_census.rs	BLOOMERY_CARD_FELLOW	stays: the gate's pid a server a gate started leaves out of its holder lists, set by serve_client::serve_cmd where the run holds its card
-crates/hf/src/lib.rs	BLOOMERY_CACHE	stays: the hub cache's root, read once for every server's --hf fetch (gpu-gates' and the Metal server's)
+crates/gpu-gates/src/gpu_census.rs	BLOOMERY_CARD_FELLOW,BLOOMERY_PICK_CENSUS	stays: the gate's pid a server a gate started leaves out of its holder lists, set by serve_client::serve_cmd where the run holds its card; and the census a pick's plan children read, set by model_file::pick
+crates/hf/src/lib.rs	BLOOMERY_CACHE,BLOOMERY_META_CACHE	stays: the hub cache's root, read once for every server's --hf fetch (gpu-gates' and the Metal server's), and the folder of the pick's metadata beside it
 crates/runtime/src/costs.rs	BLOOMERY_COSTS	stays: the cost store's directory, read where every load's expert stream and split walk keep their timings
 crates/model-hf/src/folder/scales.rs	BLOOMERY_SCALES	stays: the scale store's directory, read where a folder's open places the block scales it reads back
 crates/hf/src/fetch.rs	HF_TOKEN,HF_HUB_OFFLINE	stays: the hub token for a gated repo, and its file; the hub's own switch to stay offline

@@ -1,7 +1,9 @@
 //! The events of a start, one JSON object a line on stdout, for the agent or supervisor that
 //! started the server: `bound` (the listener is up and answers `loading`), `ready` (the first
 //! moment requests are served, the line to wait on), `error` (before every non-zero exit),
-//! `stopped` (the server ended), and `pick` (a start by name's choice, built by the caller). Every
+//! `stopped` (the server ended), `pick` (a start by name's choice, built by the caller), and the
+//! three of `--recommend --events`: `machine` (first, before any hub request), one `model` a row
+//! as it is decided and `done` (last). Every
 //! line names [`SCHEMA`], so a reader can refuse a version it does not know. The human-readable
 //! lines stay on stderr.
 //!
@@ -76,6 +78,19 @@ pub enum Event<'a> {
         /// The placement's word, when the seat names one.
         place: Option<&'a str>,
     },
+    /// The machine a `--recommend` picks for, the first line of its stream, before any hub
+    /// request.
+    Machine {
+        /// The `machine` object of `--recommend --json`.
+        machine: &'a Value,
+        /// The `model` lines that follow: one for every catalog row asked.
+        models: usize,
+    },
+    /// One model of a `--recommend` as it is decided: the entry `models[]` of `--recommend
+    /// --json` holds for it, unchanged.
+    Model(&'a Value),
+    /// The last line of a `--recommend` that decided every row.
+    Done,
     /// The process exits with `code`'s status after this line; `next` are argument lists to run
     /// instead.
     Error {
@@ -129,6 +144,16 @@ pub fn render(event: &Event<'_>) -> String {
             put("slots", json!(slots));
             put("place", json!(place));
         }
+        Event::Machine { machine, models } => {
+            put("event", json!("machine"));
+            put("machine", (*machine).clone());
+            put("models", json!(models));
+        }
+        Event::Model(entry) => {
+            put("event", json!("model"));
+            put("model", (*entry).clone());
+        }
+        Event::Done => put("event", json!("done")),
         Event::Error {
             code,
             message,
@@ -241,6 +266,31 @@ mod tests {
         assert_eq!(v["event"], "pick", "{v}");
         assert_eq!(v["variant"], "q4_k_m", "{v}");
         assert_eq!(v["schema"], SCHEMA, "{v}");
+    }
+
+    /// The lines of a `--recommend --events`: the machine and the count of rows to come, each
+    /// entry as it stands in `models[]`, and the end.
+    #[test]
+    fn the_recommend_lines_carry_the_json_documents_objects() {
+        let machine = json!({"class": "ada", "cards": []});
+        let line = render(&Event::Machine {
+            machine: &machine,
+            models: 17,
+        });
+        assert_eq!(
+            line,
+            r#"{"schema":"bloomery.event/1","event":"machine","machine":{"class":"ada","cards":[]},"models":17}"#
+        );
+        let entry = json!({"name": "qwen3", "pick": null, "rejected": []});
+        let line = render(&Event::Model(&entry));
+        assert_eq!(
+            line,
+            r#"{"schema":"bloomery.event/1","event":"model","model":{"name":"qwen3","pick":null,"rejected":[]}}"#
+        );
+        assert_eq!(
+            render(&Event::Done),
+            r#"{"schema":"bloomery.event/1","event":"done"}"#
+        );
     }
 
     /// A server bound to every address is reached through its loopback.

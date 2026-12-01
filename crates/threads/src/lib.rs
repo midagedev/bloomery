@@ -767,6 +767,15 @@ pub fn plan_pool() -> Result<PoolPlan, String> {
         .map_err(|e| format!("sched_getaffinity: {e}"))
 }
 
+/// The physical cores the process's cpu mask holds, read without spawning a thread: the count the
+/// pool's default thread count is (one a core), for a caller that sizes its own work by the
+/// machine's cores.
+pub fn physical_cores() -> Result<usize, String> {
+    shape_now(None)
+        .map(|s| s.physical)
+        .map_err(|e| format!("sched_getaffinity: {e}"))
+}
+
 /// The pool's placement now: the built pool's own ([`Pool::plan`]), else
 /// what building it would give ([`plan_pool`]).
 pub fn report() -> Result<PoolPlan, String> {

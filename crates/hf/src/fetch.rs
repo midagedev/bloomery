@@ -55,6 +55,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -75,6 +76,61 @@ const SNAPSHOT_HASH_THREADS: usize = 4;
 /// Seconds curl waits for the connection alone, not the transfer, so an
 /// offline start reaches the cache without curl's default wait.
 const CONNECT_TIMEOUT: &str = "15";
+
+/// Seconds a small call (a listing, a range: [`Client::curl`]) may run beyond what its bytes need.
+/// A listing answers in a fraction of a second and a 4 MiB range in about one, so this is far
+/// past a healthy hub and short of the minutes a stalled one would hold the caller.
+const CALL_SECS: u64 = 30;
+
+/// The slowest stream a small call is held to, in bytes a second (2 Mbit/s): its `--max-time`
+/// grows by one second for each this many bytes the call reads, so a 256 MiB header is not cut
+/// off on a slow link while a stalled connection ends at the base.
+const CALL_FLOOR_BPS: u64 = 256 << 10;
+
+/// The bytes a listing page is taken to hold, for its `--max-time`: the largest repo's pages run
+/// to a few MiB.
+const LISTING_BYTES: u64 = 8 << 20;
+
+/// The `--max-time` of a small call that reads about `bytes`.
+fn call_max_time(bytes: u64) -> u64 {
+    CALL_SECS + bytes.div_ceil(CALL_FLOOR_BPS)
+}
+
+/// How many small calls of this process run at once: the most a caller allows
+/// ([`limit_calls`]) and the count in flight. Unlimited until a caller sets it.
+static CALLS: Mutex<(usize, usize)> = Mutex::new((usize::MAX, 0));
+static CALL_FREE: Condvar = Condvar::new();
+
+/// Lets at most `max` small calls ([`Client::listing_at`], [`Client::fetch_range`]) of this process
+/// run at once, the rest waiting for a free place; a download's own streams are not counted. A
+/// caller that reads many repos at once sets it to what the link carries.
+pub fn limit_calls(max: usize) {
+    CALLS.lock().unwrap_or_else(PoisonError::into_inner).0 = max.max(1);
+    CALL_FREE.notify_all();
+}
+
+/// A place among the small calls in flight, given back when dropped.
+struct CallPlace;
+
+impl CallPlace {
+    fn take() -> CallPlace {
+        let mut calls = CALLS.lock().unwrap_or_else(PoisonError::into_inner);
+        while calls.1 >= calls.0 {
+            calls = CALL_FREE
+                .wait(calls)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        calls.1 += 1;
+        CallPlace
+    }
+}
+
+impl Drop for CallPlace {
+    fn drop(&mut self) {
+        CALLS.lock().unwrap_or_else(PoisonError::into_inner).1 -= 1;
+        CALL_FREE.notify_one();
+    }
+}
 
 /// What a file was found as before its fetch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +337,101 @@ fn curl_why(code: Option<i32>, stderr: &str) -> String {
     }
 }
 
+/// Where the kept listing of `repo` at the commit `rev` lives under `meta`:
+/// `<meta>/listings/<owner>/<name>/<rev>.json`.
+#[must_use]
+pub fn kept_listing_path(meta: &Path, repo: &str, rev: &str) -> PathBuf {
+    meta.join("listings").join(repo).join(format!("{rev}.json"))
+}
+
+/// The entries a kept listing file holds; `None` where there is no file, or where it does not
+/// read (said on stderr).
+fn read_kept(at: &Path) -> Option<Vec<Entry>> {
+    let text = match fs::read_to_string(at) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            eprintln!(
+                "bloomery-serve: listing cache: {}: {e}; listing live",
+                at.display()
+            );
+            return None;
+        }
+    };
+    match kept_entries(&text) {
+        Ok(entries) => Some(entries),
+        Err(why) => {
+            eprintln!(
+                "bloomery-serve: listing cache: {}: {why}; listing live",
+                at.display()
+            );
+            None
+        }
+    }
+}
+
+/// `entries` as a kept listing's text.
+fn kept_text(entries: &[Entry]) -> String {
+    let files: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "path": e.path,
+                "size": e.size,
+                "check": e.check.name(),
+                "digest": e.digest,
+            })
+        })
+        .collect();
+    serde_json::json!({"files": files}).to_string()
+}
+
+/// The entries of a kept listing's `text`; any field missing or of another type, or a check word
+/// it does not know, is refused naming it.
+fn kept_entries(text: &str) -> Result<Vec<Entry>, String> {
+    let doc: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let files = doc["files"].as_array().ok_or("no `files` list")?;
+    files
+        .iter()
+        .enumerate()
+        .map(|(at, file)| {
+            let bad = |field: &str| format!("file {at}: `{field}` is missing or of another type");
+            let check = match file["check"].as_str().ok_or_else(|| bad("check"))? {
+                "sha256" => Check::Sha256,
+                "git-sha1" => Check::GitSha1,
+                other => return Err(format!("file {at}: no check named {other:?}")),
+            };
+            Ok(Entry {
+                path: file["path"].as_str().ok_or_else(|| bad("path"))?.to_owned(),
+                size: file["size"].as_u64().ok_or_else(|| bad("size"))?,
+                check,
+                digest: file["digest"]
+                    .as_str()
+                    .ok_or_else(|| bad("digest"))?
+                    .to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// `entries` written at `at` whole or not at all: a temporary file in its folder, then a rename.
+fn write_kept(at: &Path, entries: &[Entry]) -> std::io::Result<()> {
+    let parent = at.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let part = parent.join(format!(
+        ".{}.{}.part",
+        std::process::id(),
+        CALLS_WRITTEN.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&part, kept_text(entries))?;
+    fs::rename(&part, at).inspect_err(|_| {
+        let _ = fs::remove_file(&part);
+    })
+}
+
+/// Distinguishes the temporary files of kept listings written at once in one process.
+static CALLS_WRITTEN: AtomicUsize = AtomicUsize::new(0);
+
 impl Client {
     /// The hub at `https://huggingface.co`, the cache root `root`, the token
     /// from `$HF_TOKEN` or the file `.cache/huggingface/token` under the home
@@ -341,9 +492,13 @@ impl Client {
         ))
     }
 
-    /// A [`Client::command`] with `args`; its stdout.
-    fn curl(&self, what: &str, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>, HfError> {
+    /// A [`Client::command`] with `args`, held to [`call_max_time`] of `bytes` and to the
+    /// process's [`limit_calls`]; its stdout. A call that runs out of time is a failure of the
+    /// network ([`network_failure`]: curl's exit 28).
+    fn curl(&self, what: &str, bytes: u64, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>, HfError> {
+        let _place = CallPlace::take();
         let mut cmd = self.command();
+        cmd.args(["--max-time", &call_max_time(bytes).to_string()]);
         cmd.args(args).stdout(Stdio::piped());
         let child = self.spawn(cmd, what)?;
         let out = child.wait_with_output().map_err(|e| HfError::Curl {
@@ -427,6 +582,7 @@ impl Client {
             let page = self
                 .curl(
                     &format!("listing {url}"),
+                    LISTING_BYTES,
                     &["--dump-header".as_ref(), headers.as_os_str(), url.as_ref()],
                 )
                 .and_then(|body| {
@@ -446,6 +602,33 @@ impl Client {
                 None => return Ok(out),
             }
         }
+    }
+
+    /// [`Client::listing_at`] of `repo` at `rev`, kept: a listing of a commit never changes, so
+    /// one read from the hub is written under `meta` ([`kept_listing_path`]), and a caller that
+    /// takes a kept listing (`use_kept`) reads it from there and asks the hub nothing, a hub
+    /// that is down included. A revision that is no commit (a branch, a tag) is listed live and
+    /// kept nowhere. A kept file that does not read is named on stderr and the listing is made
+    /// live; a listing that cannot be kept is named and returned all the same.
+    pub fn listing_kept(
+        &self,
+        repo: &str,
+        rev: &str,
+        meta: &Path,
+        use_kept: bool,
+    ) -> Result<Vec<Entry>, HfError> {
+        if !crate::is_commit(rev) {
+            return self.listing_at(repo, rev);
+        }
+        let at = kept_listing_path(meta, repo, rev);
+        if use_kept && let Some(entries) = read_kept(&at) {
+            return Ok(entries);
+        }
+        let entries = self.listing_at(repo, rev)?;
+        if let Err(e) = write_kept(&at, &entries) {
+            eprintln!("bloomery-serve: listing cache: {}: {e}", at.display());
+        }
+        Ok(entries)
     }
 
     /// `entry` of `repo` in the cache, fetched and checked as the module
@@ -588,6 +771,7 @@ impl Client {
         let max = range_limit(len).to_string();
         let body = self.curl(
             &what,
+            len,
             &[
                 "--range".as_ref(),
                 range.as_ref(),
@@ -1970,6 +2154,98 @@ pub(crate) mod tests {
                 assert_eq!(paths, [format!("r{i}-1.gguf"), format!("r{i}-2.gguf")]);
             }
         });
+    }
+
+    /// A commit's listing is read from the hub once and kept: the next read that takes a kept
+    /// listing asks the hub nothing, a read that does not takes the hub's again, and a branch is
+    /// listed live every time and kept nowhere. The call carries its time limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_commits_listing_is_kept_and_a_branchs_is_not() {
+        let d = scratch("listing-kept");
+        let blob = "a".repeat(40);
+        let script = fake_curl(
+            &d,
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> \"$0.calls\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --dump-header ] && : > \"$2\"; shift; done\nprintf '[{{\"type\":\"file\",\"path\":\"m.gguf\",\"size\":3,\"oid\":\"{blob}\"}}]'\n"
+            ),
+        );
+        let c = Client {
+            base: "http://127.0.0.1:1".to_owned(),
+            token: None,
+            root: d.join("cache"),
+            curl: script.clone().into_os_string(),
+            offline: false,
+            revision: "main".to_owned(),
+        };
+        let calls = || {
+            fs::read_to_string(d.join("curl.calls"))
+                .map(|t| t.lines().count())
+                .unwrap_or(0)
+        };
+        let meta = d.join("meta");
+        let commit = "b".repeat(40);
+        let first = c.listing_kept("a/b", &commit, &meta, true).expect("live");
+        assert_eq!((calls(), first.len()), (1, 1));
+        assert!(kept_listing_path(&meta, "a/b", &commit).is_file());
+        let args = fs::read_to_string(d.join("curl.calls")).expect("args");
+        assert!(args.contains("--max-time 62 "), "{args}");
+        assert_eq!(
+            c.listing_kept("a/b", &commit, &meta, true).expect("kept"),
+            first
+        );
+        assert_eq!(calls(), 1, "the kept listing asks the hub nothing");
+        c.listing_kept("a/b", &commit, &meta, false).expect("live");
+        assert_eq!(calls(), 2, "a caller that takes none lists live");
+        c.listing_kept("a/b", "main", &meta, true).expect("branch");
+        c.listing_kept("a/b", "main", &meta, true).expect("branch");
+        assert_eq!(calls(), 4, "a branch is listed live each time");
+        assert!(!kept_listing_path(&meta, "a/b", "main").exists());
+        // A kept file that does not read is listed live over, not trusted.
+        fs::write(kept_listing_path(&meta, "a/b", &commit), "{\"files\":[{}]}").expect("break");
+        c.listing_kept("a/b", &commit, &meta, true)
+            .expect("relisted");
+        assert_eq!(calls(), 5);
+        assert_eq!(
+            c.listing_kept("a/b", &commit, &meta, true).expect("mended"),
+            first
+        );
+        assert_eq!(calls(), 5, "the relisting mended the file");
+    }
+
+    /// A kept listing reads back as it was written, and text that is not one is refused naming
+    /// the field.
+    #[test]
+    fn a_kept_listing_reads_back_as_written() {
+        let entries = vec![
+            Entry {
+                path: "dir/m-00001-of-00002.gguf".to_owned(),
+                size: 42,
+                check: Check::Sha256,
+                digest: "0".repeat(64),
+            },
+            Entry {
+                path: "README.md".to_owned(),
+                size: 7,
+                check: Check::GitSha1,
+                digest: "1".repeat(40),
+            },
+        ];
+        assert_eq!(kept_entries(&kept_text(&entries)), Ok(entries.clone()));
+        let said = |text: String| kept_entries(&text).unwrap_err();
+        assert!(said(kept_text(&entries).replace("\"size\"", "\"sz\"")).contains("`size`"));
+        assert!(said(kept_text(&entries).replace("git-sha1", "md5")).contains("md5"));
+        assert!(said("{}".to_owned()).contains("`files`"));
+    }
+
+    /// A small call's time limit is a base far past a healthy hub's answer and a second more for
+    /// each 256 KiB it reads, and a header of the largest size is not cut off at the base.
+    #[test]
+    fn a_small_calls_time_limit_grows_with_its_bytes() {
+        assert_eq!(call_max_time(0), 30);
+        assert_eq!(call_max_time(4 << 20), 46);
+        assert_eq!(call_max_time(8 << 20), 62);
+        assert_eq!(call_max_time(256 << 20), 30 + 1024);
     }
 
     /// A page curl answered but whose header file cannot be read is an error, not a last page.

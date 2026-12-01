@@ -15,7 +15,6 @@ use std::ffi::OsStr;
 #[cfg(feature = "gpu")]
 use std::process::Command;
 
-#[cfg(any(feature = "gpu", test))]
 use model::placement::workstation::DeviceInfo;
 
 #[cfg(feature = "gpu")]
@@ -31,6 +30,131 @@ use crate::GateError;
 /// refused by name.
 pub const FELLOW: &str = "BLOOMERY_CARD_FELLOW";
 
+/// The census a pick hands to the plan children it runs (`model_file::pick`): the text
+/// [`given_text`] makes of the cards its own process read once. A process that finds it reads that
+/// census ([`from_given`]) and opens no context and runs no `nvidia-smi` for it, so a plan reads
+/// the cards as the parent saw them and the children that run side by side do not count each
+/// other's contexts in the free bytes. A card carries two readings of its free bytes: the bare
+/// one, and the one a process that holds the card reads (its primary context and the bundle on it
+/// are taken, [`bloomery_gpu::card_held`]); a child takes the second from the moment it holds the
+/// card, as the plan of a seat that holds its card before it plans reads it. A value that is not
+/// that text is refused by name.
+pub const GIVEN: &str = "BLOOMERY_PICK_CENSUS";
+
+/// `census` as the text a child reads back ([`from_given`]): one JSON list, a card each, with the
+/// bytes the card has free once a process holds it (`held_free`, a card each, in the order of
+/// `census`).
+#[must_use]
+pub fn given_text(census: &[DeviceInfo], held_free: &[u64]) -> String {
+    assert_eq!(
+        census.len(),
+        held_free.len(),
+        "a held reading for each card of the census"
+    );
+    let cards: Vec<serde_json::Value> = census
+        .iter()
+        .zip(held_free)
+        .map(|(d, held)| {
+            serde_json::json!({
+                "ordinal": d.ordinal,
+                "name": d.name,
+                "total": d.total_bytes,
+                "free": d.free_bytes,
+                "held_free": held,
+                "integrated": d.integrated,
+                "granule": d.granule_bytes.map(std::num::NonZeroU64::get),
+                "cc": d.compute_capability.map(|(major, minor)| [major, minor]),
+                "uuid": d.uuid.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                "pci_bus": d.pci_bus,
+                "held_by": d.held_by,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(cards).to_string()
+}
+
+/// The census [`given_text`] wrote, each card with its free bytes once a process holds it; any
+/// text that is not a list of cards with every field of one is refused naming the field.
+pub fn from_given(text: &str) -> Result<Vec<(DeviceInfo, u64)>, String> {
+    let cards: Vec<serde_json::Value> =
+        serde_json::from_str(text).map_err(|e| format!("not a JSON list of cards: {e}"))?;
+    cards
+        .iter()
+        .enumerate()
+        .map(|(at, card)| {
+            let bad = |field: &str| format!("card {at}: `{field}` is missing or of another type");
+            let num = |field: &str| card[field].as_u64().ok_or_else(|| bad(field));
+            let text_of = |field: &str| {
+                card[field]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| bad(field))
+            };
+            let hex = text_of("uuid")?;
+            let mut uuid = [0u8; 16];
+            if hex.len() != 32 || !hex.is_ascii() {
+                return Err(bad("uuid"));
+            }
+            for (byte, pair) in uuid.iter_mut().zip(hex.as_bytes().chunks(2)) {
+                let pair = std::str::from_utf8(pair).map_err(|_| bad("uuid"))?;
+                *byte = u8::from_str_radix(pair, 16).map_err(|_| bad("uuid"))?;
+            }
+            let compute_capability = match &card["cc"] {
+                serde_json::Value::Null => None,
+                cc => {
+                    let part = |i: usize| {
+                        cc[i]
+                            .as_u64()
+                            .and_then(|v| u32::try_from(v).ok())
+                            .ok_or_else(|| bad("cc"))
+                    };
+                    Some((part(0)?, part(1)?))
+                }
+            };
+            let info = DeviceInfo {
+                ordinal: u32::try_from(num("ordinal")?).map_err(|_| bad("ordinal"))?,
+                name: text_of("name")?,
+                total_bytes: num("total")?,
+                free_bytes: num("free")?,
+                integrated: card["integrated"]
+                    .as_bool()
+                    .ok_or_else(|| bad("integrated"))?,
+                granule_bytes: match &card["granule"] {
+                    serde_json::Value::Null => None,
+                    g => Some(
+                        g.as_u64()
+                            .and_then(std::num::NonZeroU64::new)
+                            .ok_or_else(|| bad("granule"))?,
+                    ),
+                },
+                compute_capability,
+                uuid,
+                pci_bus: text_of("pci_bus")?,
+                held_by: match &card["held_by"] {
+                    serde_json::Value::Null => None,
+                    h => Some(h.as_str().ok_or_else(|| bad("held_by"))?.to_owned()),
+                },
+            };
+            Ok((info, num("held_free")?))
+        })
+        .collect()
+}
+
+/// The census a process that was given one reads: each card's bare free bytes, or the ones a
+/// holder reads where `held` says this process holds the card (by ordinal).
+#[must_use]
+pub fn as_read(given: Vec<(DeviceInfo, u64)>, held: impl Fn(u32) -> bool) -> Vec<DeviceInfo> {
+    given
+        .into_iter()
+        .map(|(mut card, held_free)| {
+            if held(card.ordinal) {
+                card.free_bytes = held_free;
+            }
+            card
+        })
+        .collect()
+}
+
 /// The visible devices with each card's free bytes and, when nvidia-smi
 /// answers, the other processes holding it: the census a plan resolves
 /// against ([`Place::on_host`](crate::generate::Place::on_host)). Our own
@@ -40,6 +164,15 @@ pub const FELLOW: &str = "BLOOMERY_CARD_FELLOW";
 /// holds the card under the same lock this run holds.
 #[cfg(feature = "gpu")]
 pub fn census() -> Result<Vec<DeviceInfo>, GateError> {
+    if let Some(given) = std::env::var_os(GIVEN) {
+        let text = given
+            .to_str()
+            .ok_or_else(|| format!("{GIVEN}: not UTF-8 text"))?;
+        let given = from_given(text).map_err(|e| format!("{GIVEN}: {e}"))?;
+        return Ok(as_read(given, |ordinal| {
+            bloomery_gpu::card_held(ordinal as usize)
+        }));
+    }
     let mut census = bloomery_gpu::census()?;
     // A fellow is named only where this run holds its card: a value where it
     // does not — nothing sets that but a caller's own hand — is refused by
@@ -179,7 +312,10 @@ pub fn gpu_uuid(bytes: &[u8; 16]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeviceInfo, compute_apps_of, fellow_pid, gpu_uuid, name_holders};
+    use super::{
+        DeviceInfo, as_read, compute_apps_of, fellow_pid, from_given, given_text, gpu_uuid,
+        name_holders,
+    };
 
     /// The uuid spelling matches nvidia-smi's: the 8-4-4-4-12 groups of the
     /// driver's sixteen bytes.
@@ -259,6 +395,79 @@ mod tests {
         name_holders(&mut census, &rows, 77, Some(3165383));
         assert_eq!(census[0].held_by.as_deref(), Some("pid 3182623 (977 MiB)"));
         assert_eq!(census[1].held_by.as_deref(), None);
+    }
+
+    /// The census a parent hands its plan children reads back as it was, holders, absent fields
+    /// and the free bytes of a holder included, and text that is not that census is refused naming
+    /// the field.
+    #[test]
+    fn a_given_census_reads_back_as_it_was() {
+        let card = |ordinal: u32, held_by: Option<&str>, cc: Option<(u32, u32)>| DeviceInfo {
+            ordinal,
+            name: format!("card {ordinal}"),
+            total_bytes: 34_359_738_368,
+            free_bytes: 33_000_000_000 + u64::from(ordinal),
+            uuid: [0xab; 16],
+            pci_bus: "00000000:01:00.0".to_owned(),
+            held_by: held_by.map(str::to_owned),
+            compute_capability: cc,
+            granule_bytes: std::num::NonZeroU64::new(2 << 20),
+            integrated: ordinal == 1,
+        };
+        let census = vec![
+            card(0, Some("pid 7 (977 MiB)"), Some((12, 0))),
+            card(1, None, None),
+        ];
+        let held = [32_800_000_000, 32_700_000_001];
+        let text = given_text(&census, &held);
+        let read = from_given(&text).expect("reads back");
+        assert_eq!(
+            read.iter().map(|(c, _)| c).collect::<Vec<_>>(),
+            census.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(read.iter().map(|(_, h)| *h).collect::<Vec<_>>(), held);
+        assert_eq!(from_given("[]"), Ok(Vec::new()));
+        assert!(from_given("not json").unwrap_err().contains("JSON list"));
+        let one = given_text(&[card(0, None, Some((8, 6)))], &[1]);
+        let no_free = one.replace("\"free\"", "\"gone\"");
+        assert!(from_given(&no_free).unwrap_err().contains("`free`"));
+        let no_held = one.replace("\"held_free\"", "\"gone\"");
+        assert!(from_given(&no_held).unwrap_err().contains("`held_free`"));
+        let short_uuid = one.replace(&"ab".repeat(16), "abab");
+        assert!(from_given(&short_uuid).unwrap_err().contains("`uuid`"));
+    }
+
+    /// A process that was given a census reads a card's bare free bytes until it holds the card,
+    /// and the holder's after, card by card: the plan of a seat that holds its card before it plans
+    /// sizes against what a load that opened the card finds.
+    #[test]
+    fn a_given_census_reads_the_held_bytes_of_a_card_the_process_holds() {
+        let card = |ordinal: u32| DeviceInfo {
+            ordinal,
+            name: "c".to_owned(),
+            total_bytes: 100,
+            free_bytes: 90,
+            uuid: [0; 16],
+            pci_bus: String::new(),
+            held_by: None,
+            compute_capability: None,
+            granule_bytes: None,
+            integrated: false,
+        };
+        let given = || vec![(card(0), 80), (card(1), 70)];
+        let free = |held: fn(u32) -> bool| -> Vec<u64> {
+            as_read(given(), held)
+                .iter()
+                .map(|c| c.free_bytes)
+                .collect()
+        };
+        assert_eq!(free(|_| false), [90, 90], "no card held: the bare bytes");
+        assert_eq!(
+            free(|o| o == 1),
+            [90, 70],
+            "card 1 held: its held bytes only"
+        );
+        assert_eq!(free(|_| true), [80, 70]);
     }
 
     /// The pid [`super::FELLOW`] names is a pid or nothing: unset and empty

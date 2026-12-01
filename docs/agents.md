@@ -124,16 +124,49 @@ none fits. A pick is:
 
 `rejected` lists every other variant with one `why` word: `explicit-only` (Q8_0, Q6_K and Q5_K_M start only when
 named), `unverified` (no gate runs the file; the row has `"verified":false`), `not-in-repo`, `offline-uncached`,
-`disk-short`, `plan:CODE` (the plan refused it), `host` or `paged` (it holds, but a lower-ranked variant holds
+`disk-short`, `needs-download` (the server plans this checkpoint folder only from its whole files, which the cache does
+not hold: it cannot be planned before the download, so `--model NAME:VARIANT --dry-run` cannot either),
+`plan:CODE` (the plan refused it), `host` or `paged` (it holds, but a lower-ranked variant holds
 faster), `ranked-below` (a better-ranked variant was picked, and this one would not hold faster). A `ranked-below`
 variant may not have been planned: the pick does not read the file list or the header of a variant that cannot beat
 the one it holds. To see whether it fits, plan it by name: `bloomery-serve --model NAME:VARIANT --dry-run --json`.
 
-The first pick of a model reads each planned file's header from the hub (a few MB a file, fetched in parallel; a
-checkpoint folder also reads its tokenizer and index files, up to tens of MB) and keeps it in
-`$BLOOMERY_CACHE/headers`, so the same pick again reads none. Give the first `--recommend --json` on a
-machine with no cache a timeout of several minutes: on one workstation (an RTX A6000, 2026-10-29) it took 68 s, the
-second one 8 s, and `--model NAME --dry-run --json` for one model 8 s and then 2 s.
+The models are picked side by side, so the document comes when the slowest model is decided. To show rows as they are
+decided, ask for the stream:
+
+    bloomery-serve --recommend --events
+
+Lines of `bloomery.event/1` on stdout, one JSON object each, flushed as it is printed. The first is the machine, printed
+before the server asks the hub anything; then one `model` line a row as its pick is decided (the order they are
+decided, not the catalog's); the last is `done`:
+
+    {"schema":"bloomery.event/1","event":"machine","machine":{...},"models":17}
+    {"schema":"bloomery.event/1","event":"model","model":{"name":"...","seat":"...","pick":{...}|null,"rejected":[...]}}
+    {"schema":"bloomery.event/1","event":"done"}
+
+`machine` is the `machine` object of the document, `models` the number of `model` lines to come (every catalog row
+gets one), and each `model` is the entry `models[]` of the document holds for it, unchanged. A refusal ends the stream
+with the `error` event of every start and its status, and no `done`. `--events` takes `--recommend` and not `--json`
+(64 otherwise); a server that does not know it refuses it as a usage error, which tells a client to fall back to
+`--recommend --json`.
+
+The first pick of a model reads each planned file's header from the hub (a few MB a file; a checkpoint folder also
+reads its tokenizer and index files, up to tens of MB) and keeps it in `$BLOOMERY_CACHE/headers`, so the same pick
+again reads none. A listing of a repo at a pinned commit never changes, so `--recommend` and `--dry-run` keep it in
+`$BLOOMERY_CACHE/listings` and read it from there, also when the hub cannot be reached; a start that downloads lists
+live. Set `BLOOMERY_META_CACHE=DIR` to keep both folders (`headers/`, `listings/`) in DIR instead of the cache: a
+folder that holds the models can then change without the next `--recommend` reading every header again.
+Every hub call has a time limit (30 s and a second for each 256 KiB it reads), so a hub that stalls is a named refusal,
+not a wait.
+
+The rows are picked in parallel: each model's rows in rank order, up to `BLOOMERY_PICK_JOBS` plan children at once
+(unset: a quarter of the physical cores, 1 to 8; 1 runs them one after another). Each child is handed the cards the server read once (with what each card has free once a process holds it, which is
+what a plan that holds its card reads) and the host room, so the children do not count each other's contexts or
+memory, and the picks do not depend on the number of children. The server's own `--plan --json` children are the same program as a start's plan.
+
+On one RTX 5090 (Windows 11, 2026-12-01) `--recommend --json` took 2.0 s with the cache warm and 6.5 s on a new cache
+folder, and the `machine` line of `--events` came 0.14 s after the start. The first run of a new build also waits for
+the driver to compile the GPU code for the card once (tens of seconds); give the first call a timeout of a minute.
 
 ## 2. Check one start
 
