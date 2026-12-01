@@ -32,7 +32,7 @@ mod sys {
 
     pub(super) fn thread_names() -> Result<Vec<String>, OsError> {
         Err(OsError::Unsupported {
-            call: "/proc/self/task/*/comm",
+            call: "the names of the process's threads",
         })
     }
 }
@@ -113,45 +113,43 @@ mod sys {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
     /// A thread built with a name is listed under it while it runs and gone
-    /// once it ends.
-    #[cfg(any(target_os = "linux", windows))]
+    /// once it ends; macOS has no such list and refuses the call by name.
     #[test]
     fn a_named_thread_is_listed_while_it_runs() {
-        let name = format!("os-names-{}", std::process::id());
-        let (stop, stopped) = mpsc::channel::<()>();
-        let (up, started) = mpsc::channel::<()>();
-        let thread = std::thread::Builder::new()
-            .name(name.clone())
-            .spawn(move || {
-                up.send(()).expect("up");
-                let _ = stopped.recv();
-            })
-            .expect("spawn");
-        started.recv().expect("the thread runs");
-        let count = || {
-            super::thread_names()
-                .expect("the names")
-                .iter()
-                .filter(|n| **n == name)
-                .count()
-        };
-        assert_eq!(count(), 1);
-        stop.send(()).expect("stop");
-        thread.join().expect("join");
-        let until = Instant::now() + Duration::from_secs(5);
-        while count() != 0 {
-            assert!(Instant::now() < until, "the ended thread is still listed");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            use std::sync::mpsc;
+            use std::time::{Duration, Instant};
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_refuses_by_name() {
+            let name = format!("os-names-{}", std::process::id());
+            let (stop, stopped) = mpsc::channel::<()>();
+            let (up, started) = mpsc::channel::<()>();
+            let thread = std::thread::Builder::new()
+                .name(name.clone())
+                .spawn(move || {
+                    up.send(()).expect("up");
+                    let _ = stopped.recv();
+                })
+                .expect("spawn");
+            started.recv().expect("the thread runs");
+            let count = || {
+                super::thread_names()
+                    .expect("the names")
+                    .iter()
+                    .filter(|n| **n == name)
+                    .count()
+            };
+            assert_eq!(count(), 1);
+            stop.send(()).expect("stop");
+            thread.join().expect("join");
+            let until = Instant::now() + Duration::from_secs(5);
+            while count() != 0 {
+                assert!(Instant::now() < until, "the ended thread is still listed");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        #[cfg(target_os = "macos")]
         assert!(matches!(
             super::thread_names(),
             Err(crate::OsError::Unsupported { .. })

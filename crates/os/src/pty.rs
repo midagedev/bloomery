@@ -111,19 +111,9 @@ impl Pty {
     ) -> io::Result<Pty> {
         let (to_child, input) = io::pipe()?;
         let (output, from_child) = io::pipe()?;
-        let mut console: HPCON = 0 as HPCON;
-        // SAFETY: both pipe ends are live for the call, which takes its own
-        // references to them; `console` is writable.
-        hresult(unsafe {
-            CreatePseudoConsole(
-                size_of_console(cols, rows)?,
-                to_child.as_raw_handle().cast(),
-                from_child.as_raw_handle().cast(),
-                0,
-                &raw mut console,
-            )
-        })?;
-
+        // Everything a caller can get wrong is checked before the console
+        // exists, so a refused command leaves nothing to close.
+        let size = size_of_console(cols, rows)?;
         let mut line: Vec<u16> = quoted(exe.as_os_str())?;
         for arg in args {
             line.push(u16::from(b' '));
@@ -131,6 +121,18 @@ impl Pty {
         }
         line.push(0);
         let env = environment(env);
+        let mut console: HPCON = 0 as HPCON;
+        // SAFETY: both pipe ends are live for the call, which takes its own
+        // references to them; `console` is writable.
+        hresult(unsafe {
+            CreatePseudoConsole(
+                size,
+                to_child.as_raw_handle().cast(),
+                from_child.as_raw_handle().cast(),
+                0,
+                &raw mut console,
+            )
+        })?;
 
         let mut bytes = 0usize;
         // SAFETY: the sizing call takes no list and writes the size needed.
@@ -272,5 +274,53 @@ impl Drop for Pty {
         self.output = None;
         // SAFETY: the console is the one `spawn` made, closed once.
         unsafe { ClosePseudoConsole(self.console) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::Pty;
+
+    /// A command line that cannot be built is refused before a pseudoconsole
+    /// is made: refusing it again and again opens no handle. It runs in a
+    /// process of its own, whose handle count no other test moves.
+    #[test]
+    fn a_refused_command_line_makes_no_console() {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        const NAME: &str = "pty::tests::a_refused_command_line_makes_no_console";
+        const TRIES: u32 = 32;
+        if crate::fresh::case().is_some() {
+            let handles = || {
+                let mut count = 0u32;
+                // SAFETY: the pseudo handle of this process is always valid and
+                // `count` is writable.
+                let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &raw mut count) };
+                assert_ne!(ok, 0, "the handle count reads");
+                count
+            };
+            let before = handles();
+            for _ in 0..TRIES {
+                let e = Pty::spawn(Path::new("cmd.exe"), &["a\"b"], &[], 80, 24)
+                    .err()
+                    .expect("an argument with a double quote is refused");
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+            }
+            println!("handles opened: {}", handles().saturating_sub(before));
+            return;
+        }
+        let out = crate::fresh::run(NAME, "refused");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{}: {said}", out.status);
+        let opened: u32 = said
+            .lines()
+            .find_map(|l| l.strip_prefix("handles opened: "))
+            .and_then(|n| n.trim().parse().ok())
+            .expect("the fresh process counts its handles");
+        assert!(
+            opened < TRIES,
+            "{opened} handles opened by {TRIES} refused spawns"
+        );
     }
 }

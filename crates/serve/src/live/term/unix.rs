@@ -71,9 +71,9 @@ pub(super) fn foreground() -> bool {
 /// Ignores `SIGTTIN` (a read from the background then fails instead of
 /// stopping the server) and takes the stop and continue signals.
 pub(super) fn take_signals() {
-    handle(libc::SIGTTIN, libc::SIG_IGN);
-    handle(libc::SIGTSTP, on_tstp as *const () as usize);
-    handle(libc::SIGCONT, on_cont as *const () as usize);
+    os::handle_signal(libc::SIGTTIN, libc::SIG_IGN);
+    os::handle_signal(libc::SIGTSTP, on_tstp as *const () as usize);
+    os::handle_signal(libc::SIGCONT, on_cont as *const () as usize);
 }
 
 /// Applies cbreak when the process is in the foreground and the terminal
@@ -169,20 +169,6 @@ pub(super) fn restore_settings() {
     unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
 }
 
-/// Registers `action` (a handler, `SIG_DFL` or `SIG_IGN`) for `sig` with
-/// `SA_RESTART`, so a signal arriving mid-`read` restarts the call instead of
-/// failing it. Async-signal-safe (`sigaction` only).
-pub(super) fn handle(sig: libc::c_int, action: libc::sighandler_t) {
-    // SAFETY: an all-zero `sigaction` is a valid value — a null handler, an
-    // empty mask, no flags — and only the fields set below are changed.
-    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
-    act.sa_sigaction = action;
-    act.sa_flags = libc::SA_RESTART;
-    // SAFETY: `act` is fully initialized and a valid `sigaction` for the
-    // call; the old action is not asked for.
-    unsafe { libc::sigaction(sig, &act, std::ptr::null_mut()) };
-}
-
 /// `SIGTSTP`: the terminal back as it was ([`restore_raw`]), then the stop
 /// itself, on this thread so it takes effect before the call returns. Once
 /// the process continues, or the stop is discarded (an orphaned group), the
@@ -190,13 +176,13 @@ pub(super) fn handle(sig: libc::c_int, action: libc::sighandler_t) {
 /// again from its thread ([`STOPS`]).
 extern "C" fn on_tstp(_: libc::c_int) {
     restore_raw();
-    handle(libc::SIGTSTP, libc::SIG_DFL);
+    os::handle_signal(libc::SIGTSTP, libc::SIG_DFL);
     let tstp = only(libc::SIGTSTP);
     // SAFETY: tstp is read by the call; the old mask is not asked for.
     unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &tstp, std::ptr::null_mut()) };
     // SAFETY: raise takes no pointer; the default action stops here.
     unsafe { libc::raise(libc::SIGTSTP) };
-    handle(libc::SIGTSTP, on_tstp as *const () as usize);
+    os::handle_signal(libc::SIGTSTP, on_tstp as *const () as usize);
     apply();
     if OPEN.load(Ordering::SeqCst) {
         STOPS.fetch_add(1, Ordering::SeqCst);

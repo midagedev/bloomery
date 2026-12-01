@@ -31,7 +31,11 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
 /// own, which [`request_stop`](crate::request_stop) can address alone.
 ///
 /// Windows: `CREATE_NEW_PROCESS_GROUP`, which also turns off the child's own
-/// Ctrl-C, so a Ctrl-C aimed at this process's console does not reach it.
+/// Ctrl-C, so a Ctrl-C aimed at this process's console does not reach it. The
+/// call sets the command's creation flags to that one flag: the standard
+/// library gives no read of flags set before, so they cannot be added to, and a
+/// command that needs other flags too sets all of them itself
+/// (`CommandExt::creation_flags`, `0x200` among them) instead of calling this.
 /// Unix: a stop request names a process, and this changes nothing.
 pub fn own_group(command: &mut Command) -> &mut Command {
     #[cfg(windows)]

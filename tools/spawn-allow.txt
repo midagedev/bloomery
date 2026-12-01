@@ -7,6 +7,9 @@ crates/threads/src/helper.rs 1 the owner: spawn_helper itself
 # PIN(2026-11-01): the cost store's concurrent-miss test spawns from an unpinned libtest thread, not an engine thread.
 crates/runtime/src/costs.rs 1 the concurrent-miss test's scoped loads, from a libtest thread that is never pinned
 crates/os/src/lib.rs 1 the tests' at_once, one thread per call (the thread count's, the parallel page locks'), from a libtest thread that is never pinned
+crates/os/src/names.rs 1 the test's named thread, listed while it runs, from a libtest thread that is never pinned
+crates/os/src/net.rs 1 the test's six cloners of one socket, beside a child's spawn, from a libtest thread that is never pinned
+crates/os/src/stop.rs 2 the stop handlers' one reader thread, one spawn in each platform's arm (the Unix signal pipe's reader, the Windows console handler's channel reader), started once by on_stop from the serve main, which is never pinned
 crates/threads/src/lib.rs 2 the pool's workers: each pins itself, and pool() builds them before pin_caller pins its caller; a test's thread that sets its own cpu mask before reading it
 crates/gpu-gates/src/bind.rs 4 the engine thread, spawned by the serve main, which is never pinned (the engine thread pins itself); a test's echo thread; a test's file thread (the seat's state commands); a test's command receiver, which reads its own CPU time
 crates/gpu-gates/src/side_seat.rs 1 the embedding model's thread, which owns its card, spawned by the serve main, never pinned
@@ -14,7 +17,7 @@ crates/gpu-gates/src/bin/gate_gemma_embedding2_serve.rs 1 the gate's concurrent 
 crates/gpu-gates/src/bin/gate_ernie55_moe.rs 1 the synthetic MXFP4 stacks' row writers (scoped, one per chunk), from the gate main before any pool or pin_caller, never pinned
 crates/gpu-gates/src/serve_client.rs 2 a serve gate's two concurrent requests (together), from the gate main, never pinned
 crates/gpu-gates/src/bin/shared/serve_seats/decide.rs 2 the decide seat's backbone worker thread, which owns the card, spawned by the serve main, never pinned; the worker test's job thread, from a libtest thread that is never pinned
-crates/serve/src/api.rs 4 the HTTP server's threads and the signal handlers' reader thread, spawned by the serve main or its accept loop, never pinned
+crates/serve/src/api.rs 3 the HTTP server's threads, spawned by the serve main or its accept loop, never pinned
 crates/serve/src/responses.rs 1 background response workers, spawned by an unpinned HTTP connection thread
 crates/serve/src/embeddings.rs 2 two tests' requests that wait for a held lock (the model's, the cache's), from the test main, never pinned
 crates/serve/src/decide.rs 2 two tests' threads that run a decision server to its end (`serving`'s, which sends what `run` returns, and the early-listener takeover test's), from a libtest thread that is never pinned
