@@ -113,6 +113,7 @@ none fits. A pick is:
 | `place` | the placement the plan chose |
 | `ctx`, `slots` | context per slot and slot count the plan reads at the pick; a start with no `--ctx` cuts the context again at its own reading of the free bytes, so the `ready` event's `ctx` is the one served |
 | `paged` | weight bytes paged from NVMe; 0 when the cards and host memory hold the model |
+| `tiers` | where the plan puts the weights, as the plan event below says it; absent when the seat's plan states none |
 | `fit` | `planned`: the server's own plan ran on the file's header; `estimate`: decided from file size alone |
 
 `rejected` lists every other variant with one `why` word: `explicit-only` (Q8_0, Q6_K and Q5_K_M start only when
@@ -181,6 +182,7 @@ Read stdout line by line. Every line has `"schema":"bloomery.event/1"`; refuse a
 |---|---|
 | `{"event":"pick",...}` | a start by name chose a file: the pick block above |
 | `{"event":"bound","url":"http://H:P","phase":"loading"}` | the port is bound and answers 503 `loading` |
+| `{"event":"plan","place":"a","tiers":[...]}` | once, after the plan and before `ready`: where the load puts the weights (below); a seat whose plan states no tiers prints none |
 | `{"event":"ready","url":"http://H:P","model":...,"ctx":...,"slots":...,"place":...}` | requests are served: send them now; `model` is the name the server answers to, and `/v1/models` lists it |
 | `{"event":"error","exit":N,"code":"...","message":"...","hint":"...","next":[[...]]}` | before every non-zero exit |
 | `{"event":"stopped","cause":"...","exit":N}` | the server ended |
@@ -195,9 +197,30 @@ Until `ready`, every route answers 503, and `GET /health` says where the start i
 
 `phase` is `fetch` (the download, with `bytes_done` of `bytes_total`), `plan` or `load`. A start reports them in the
 order `plan` (the pick), `fetch` (0 of 0 when the files are cached), `plan` (the fit check of the resolved file) and
-`load`, so `plan` comes twice. After `ready`, `/health` is 200 `{"status":"ok","slots_idle":N,"slots_processing":M}`
+`load`, so `plan` comes twice. In `load`, `bytes_done` and
+`bytes_total` are the loader's own count of the weights it uploads to the cards (a count it keeps as each piece lands,
+not a clock's estimate), `bytes_done` never past `bytes_total`, and `"step"` names what the load does now: `weights`
+(the upload, which the bytes count), `kv` (the KV cache and the buffers beside it are allocated) or `graphs` (the
+step's graphs are captured); an allocation has no progress, so `bytes_done` stays at `bytes_total` through `kv` and
+`graphs`. The figures start from 0 when the phase becomes `load`. `bytes_total` is what the loads that began so far
+place, so a model that loads in several rounds grows it once, as each round begins. A load whose weights stay on the
+host or the NVMe tier (not uploaded) counts only what it uploads. After `ready`, `/health` is 200 `{"status":"ok","slots_idle":N,"slots_processing":M}`
 while a slot is free, and 200 `{"status":"no slot available",...}` while a request holds every slot (503 under
 `/health?fail_on_no_slot`); both servers answer so.
+
+The plan event names the tiers the load fills, each with the fields its plan states and no others (a field left out
+is not stated, never 0):
+
+    {"schema":"bloomery.event/1","event":"plan","place":"a","tiers":[
+      {"tier":"card","device":"GPU0","bytes":N,"kv":N,"experts":N},
+      {"tier":"host","bytes":N,"experts":N},{"tier":"nvme","bytes":N}]}
+
+`card` is a stage card and `tier-card` an expert tier's, each with its `device` (the name `/props` gives it,
+`engine.placement.devices[].device`), `bytes` (the weights the load places on it, the sum of that device's `classes`),
+`kv` (its KV cache, which `/props` sums as `vram_kv_bytes`) and `experts` (routed experts it holds, summed over
+layers). `host` is there when the host holds weights (`bytes`: its routed experts and tables; `experts` only when none
+of its experts lie on the NVMe tier, which the plan counts together with the host's). `nvme` is there when the host
+leg pages experts from NVMe (`bytes` alone). A planned pick carries the same array as `tiers`.
 
 A start by name serves under the catalog name it was asked by (`nemotron-3-nano-4b`, not the name the file states;
 `--alias NAME` replaces it). A start with `-m PATH` or `--hf REPO` serves under the name its file states.

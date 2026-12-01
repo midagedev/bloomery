@@ -70,6 +70,7 @@ use gguf::Split;
 use model::placement::workstation::{self, DeviceId, HostRead};
 use model::placement::{Device, Machine, ModelTensors, Plan, Role, ctx_ask};
 use runtime::prompt::CallEnd;
+use serve::event::Tier;
 use serve::media::{MediaFeed, SharedMediaModel};
 use serve::{
     Ahead, CacheNote, DeviceProps, Drafted, Engine, EngineError, EngineProps, FATAL_LINGER, Flight,
@@ -850,15 +851,183 @@ pub fn check_seat<T>(
 /// index. A placement that cannot be named prints one line under `name` and
 /// is left out.
 pub fn placement_of(name: &str, machine: &Machine, plan: &Plan<'_>) -> Option<PlacementProps> {
-    let placement = machine
-        .all_cards()
-        .map(|c| nvidia_smi_index(&c.name, c.device).map(|i| format!("GPU{i}")))
-        .collect::<Result<Vec<String>, String>>()
-        .and_then(|g| placement_props(plan, &g));
-    if let Err(e) = &placement {
-        eprintln!("{name}: /props leaves the placement out: {e}");
+    placement_and_tiers(name, plan, CardNames::start(machine)).0
+}
+
+/// A value computed on a helper thread that floats off any one-cpu mask its spawner holds
+/// ([`threads::helper::spawn_helper`]), beside the work its starter does meanwhile.
+pub struct Helper<T> {
+    name: &'static str,
+    thread: JoinHandle<()>,
+    value: Receiver<T>,
+}
+
+impl<T: Send + 'static> Helper<T> {
+    /// Starts `body` on a thread named `name`.
+    pub fn start(
+        name: &'static str,
+        body: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<Helper<T>, String> {
+        let (tx, value) = mpsc::sync_channel(1);
+        let (thread, _) =
+            threads::helper::spawn_helper(name, threads::helper::Placement::Float, move || {
+                let _ = tx.send(body());
+            })
+            .map_err(|e| format!("starting the {name} thread: {e}"))?;
+        Ok(Helper {
+            name,
+            thread,
+            value,
+        })
     }
-    placement.ok()
+
+    /// What `body` returned; a thread that panicked is named.
+    pub fn wait(self) -> Result<T, String> {
+        let value = self
+            .value
+            .recv()
+            .map_err(|_| format!("the {} thread panicked", self.name))?;
+        let _ = self.thread.join();
+        Ok(value)
+    }
+}
+
+/// The nvidia-smi names of a machine's cards, the stage cards then the expert tier cards
+/// (`GPU<n>`, [`nvidia_smi_index`]), read on a thread of their own: the reading needs the cards
+/// and not the plan, so a seat starts it before the plan and waits for it after.
+pub struct CardNames(Result<Helper<Result<Vec<String>, String>>, String>);
+
+impl CardNames {
+    /// Starts reading the names of `machine`'s cards.
+    #[must_use]
+    pub fn start(machine: &Machine) -> CardNames {
+        let cards: Vec<(String, Option<DeviceId>)> = machine
+            .all_cards()
+            .map(|c| (c.name.clone(), c.device))
+            .collect();
+        CardNames(Helper::start("card-names", move || {
+            cards
+                .iter()
+                .map(|(name, device)| nvidia_smi_index(name, *device).map(|i| format!("GPU{i}")))
+                .collect()
+        }))
+    }
+
+    /// The names, or why they could not be read.
+    pub fn wait(self) -> Result<Vec<String>, String> {
+        self.0.and_then(Helper::wait)?
+    }
+}
+
+/// [`placement_of`] and the tiers of the same plan ([`plan_tiers`]), by one reading of the card
+/// names. A placement that cannot be named prints one line under `name` and leaves both out.
+pub fn placement_and_tiers(
+    name: &str,
+    plan: &Plan<'_>,
+    names: CardNames,
+) -> (Option<PlacementProps>, Option<Vec<Tier>>) {
+    let named = names
+        .wait()
+        .and_then(|g| Ok((placement_props(plan, &g)?, plan_tiers(plan, &g)?)));
+    match named {
+        Ok((placement, tiers)) => (Some(placement), Some(tiers)),
+        Err(e) => {
+            eprintln!("{name}: /props and the plan's tiers leave the placement out: {e}");
+            (None, None)
+        }
+    }
+}
+
+/// One card of a plan as its tier says it.
+pub struct CardFacts {
+    /// The card's name as `/props` names it (`GPU<n>`).
+    pub device: String,
+    /// The weights the load places on it: its dense bytes and its routed experts'.
+    pub bytes: u64,
+    /// Its KV cache.
+    pub kv: u64,
+    /// The routed experts it holds, summed over layers.
+    pub experts: u64,
+}
+
+/// The host's side of a plan as its tiers say it.
+pub struct HostFacts {
+    /// The weights resident on the host: its routed experts' and its tables'.
+    pub bytes: u64,
+    /// The routed experts the host leg serves, summed over layers, those paged from the NVMe
+    /// tier among them.
+    pub experts: u64,
+    /// The routed-expert bytes the host leg reads from the NVMe tier.
+    pub paged: u64,
+}
+
+/// The tiers of a plan, as the `plan` event and a planned pick say them: a `card` per stage card
+/// and a `tier-card` per expert tier card, in the plan's order, each with its device, weight bytes,
+/// KV bytes and experts; a `host` tier where the host holds weights, its experts stated only when
+/// none of them lie on the NVMe tier (the plan counts the two together); an `nvme` tier where the
+/// host leg pages experts, with the bytes alone. A split the plan does not make is not stated.
+#[must_use]
+pub fn tiers_of(cards: &[CardFacts], stages: usize, host: &HostFacts) -> Vec<Tier> {
+    let mut tiers: Vec<Tier> = cards
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Tier {
+            tier: if i < stages { "card" } else { "tier-card" },
+            device: Some(c.device.clone()),
+            bytes: Some(c.bytes),
+            kv: Some(c.kv),
+            experts: Some(c.experts),
+        })
+        .collect();
+    if host.bytes > 0 {
+        tiers.push(Tier {
+            tier: "host",
+            device: None,
+            bytes: Some(host.bytes),
+            kv: None,
+            experts: (host.paged == 0).then_some(host.experts),
+        });
+    }
+    if host.paged > 0 {
+        tiers.push(Tier {
+            tier: "nvme",
+            device: None,
+            bytes: Some(host.paged),
+            kv: None,
+            experts: None,
+        });
+    }
+    tiers
+}
+
+/// [`tiers_of`] of `plan`, its cards named `gpus` ([`CardNames`]): the totals `/props` sums its
+/// placement from ([`placement_props`]), so a card tier's `bytes` and `kv` are the placement's
+/// card bytes and `vram_kv_bytes`.
+pub fn plan_tiers(plan: &Plan<'_>, gpus: &[String]) -> Result<Vec<Tier>, String> {
+    if gpus.len() != plan.cards.len() {
+        return Err(format!(
+            "{} card names for a plan of {} cards",
+            gpus.len(),
+            plan.cards.len()
+        ));
+    }
+    let cards: Vec<CardFacts> = plan
+        .cards
+        .iter()
+        .zip(gpus)
+        .map(|(c, gpu)| CardFacts {
+            device: gpu.clone(),
+            bytes: c.dense_bytes + c.expert_bytes,
+            kv: c.kv_bytes,
+            experts: c.experts,
+        })
+        .collect();
+    let host = HostFacts {
+        bytes: plan.host.expert_bytes + plan.host.table_bytes,
+        experts: plan.host.experts,
+        paged: plan.host.nvme_expert_bytes,
+    };
+    Ok(tiers_of(&cards, plan.machine.cards.len(), &host))
 }
 
 /// A seat's [`Seat::note`]: a prefix kept less of than shared is a `cache
@@ -3851,8 +4020,80 @@ impl Drop for SeatEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cmd, Link, Reply};
+    use super::{CardFacts, Cmd, Helper, HostFacts, Link, Reply, tiers_of};
     use std::sync::mpsc;
+
+    fn card(device: &str, bytes: u64) -> CardFacts {
+        CardFacts {
+            device: device.to_owned(),
+            bytes,
+            kv: bytes / 4,
+            experts: 7,
+        }
+    }
+
+    /// A helper hands back what its body returned, and a body that panicked is named by the
+    /// thread it ran on, not by a lost channel.
+    #[test]
+    fn a_helper_returns_its_value_and_names_a_panic() {
+        assert_eq!(Helper::start("sum", || 3 + 4).and_then(Helper::wait), Ok(7));
+        let lost = Helper::<u8>::start("lost-body", || panic!("the body fails"))
+            .and_then(Helper::wait)
+            .expect_err("a panic ends the wait");
+        assert_eq!(lost, "the lost-body thread panicked");
+    }
+
+    /// A plan's tiers are what its totals say and no more: a card tier per card, each with its
+    /// device, bytes, KV and experts, a tier card after the stage cards; a host tier only where
+    /// the host holds weights, its experts stated only when none lie on the NVMe tier; an `nvme`
+    /// tier only where experts are paged, with its bytes alone.
+    #[test]
+    fn a_plans_tiers_state_what_its_totals_hold() {
+        let whole = HostFacts {
+            bytes: 0,
+            experts: 0,
+            paged: 0,
+        };
+        let one = tiers_of(&[card("GPU0", 400)], 1, &whole);
+        assert_eq!(
+            one.len(),
+            1,
+            "a whole-card plan has the card tier alone: {one:?}"
+        );
+        assert_eq!(
+            (
+                one[0].tier,
+                one[0].device.as_deref(),
+                one[0].bytes,
+                one[0].kv,
+                one[0].experts
+            ),
+            ("card", Some("GPU0"), Some(400), Some(100), Some(7))
+        );
+        let hosted = HostFacts {
+            bytes: 90,
+            experts: 5,
+            paged: 0,
+        };
+        let two = tiers_of(&[card("GPU1", 400), card("GPU0", 300)], 1, &hosted);
+        let names: Vec<_> = two.iter().map(|t| t.tier).collect();
+        assert_eq!(names, ["card", "tier-card", "host"]);
+        assert_eq!(two[2].bytes, Some(90));
+        assert_eq!(two[2].experts, Some(5));
+        let paged = HostFacts {
+            bytes: 90,
+            experts: 9,
+            paged: 60,
+        };
+        let three = tiers_of(&[card("GPU0", 400)], 1, &paged);
+        let names: Vec<_> = three.iter().map(|t| t.tier).collect();
+        assert_eq!(names, ["card", "host", "nvme"]);
+        assert_eq!(
+            three[1].experts, None,
+            "the plan counts hosted and paged experts together"
+        );
+        assert_eq!((three[2].bytes, three[2].experts), (Some(60), None));
+    }
 
     const N_VOCAB: usize = 8;
 

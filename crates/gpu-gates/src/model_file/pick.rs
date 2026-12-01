@@ -694,6 +694,7 @@ mod tests {
                 slots: 1,
                 host_bytes: 0,
                 paged_bytes: 0,
+                tiers: None,
                 fit: catalog::Fit::Planned,
             })
         );

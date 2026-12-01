@@ -373,6 +373,9 @@ pub struct Plan {
     pub host_bytes: u64,
     /// Of those, the bytes paged from NVMe.
     pub paged_bytes: u64,
+    /// The seat's tiers as its plan line wrote them (`tiers`, an array of the `plan` event's
+    /// tier objects), passed through as written; `None` where the seat stated none.
+    pub tiers: Option<serde_json::Value>,
     pub fit: Fit,
 }
 
@@ -792,6 +795,11 @@ pub fn read_plan(text: &str) -> Result<Result<Plan, Refusal>, String> {
             .as_u64()
             .ok_or_else(|| format!("the plan's {key} is not a number"))
     };
+    let tiers = match line.get("tiers") {
+        None => None,
+        Some(t) if t.is_array() => Some(t.clone()),
+        Some(_) => return Err("the plan's tiers is not an array".to_owned()),
+    };
     Ok(Ok(Plan {
         place: line["place"]
             .as_str()
@@ -801,6 +809,7 @@ pub fn read_plan(text: &str) -> Result<Result<Plan, Refusal>, String> {
         slots: number("slots")?,
         host_bytes: number("host_bytes")?,
         paged_bytes: number("paged")?,
+        tiers,
         fit: Fit::Planned,
     }))
 }
@@ -822,6 +831,9 @@ pub fn pick_fields(picked: &Picked) -> serde_json::Map<String, serde_json::Value
     ];
     for (key, value) in values {
         fields.insert(key.to_owned(), value);
+    }
+    if let Some(tiers) = &picked.plan.tiers {
+        fields.insert("tiers".to_owned(), tiers.clone());
     }
     fields
 }
@@ -914,6 +926,7 @@ mod tests {
             slots: 1,
             host_bytes,
             paged_bytes,
+            tiers: None,
             fit: Fit::Planned,
         })
     }
@@ -1746,6 +1759,7 @@ mod tests {
                 slots: 2,
                 host_bytes: 5,
                 paged_bytes: 3,
+                tiers: None,
                 fit: Fit::Planned,
             })
         );
@@ -1758,6 +1772,21 @@ mod tests {
                 need_bytes: Some(77)
             })
         );
+        // The seat's tiers pass through as written; tiers that are not an array are named.
+        let tiered = r#"{"schema":"bloomery.plan/1","place":"a","ctx":8192,"slots":1,"host_bytes":0,"paged":0,"tiers":[{"tier":"card","device":"GPU0","bytes":9,"kv":4,"experts":128}]}"#;
+        let got = read_plan(tiered).expect("a plan").expect("held");
+        assert_eq!(
+            got.tiers,
+            Some(
+                serde_json::json!([{"tier":"card","device":"GPU0","bytes":9,"kv":4,"experts":128}])
+            )
+        );
+        let e = read_plan(&tiered.replace(
+            r#""tiers":[{"tier":"card","device":"GPU0","bytes":9,"kv":4,"experts":128}]"#,
+            r#""tiers":"card""#,
+        ))
+        .expect_err("tiers that are no array");
+        assert!(e.contains("tiers"), "{e}");
         let e = read_plan("plan a\nnot json").expect_err("no schema line");
         assert!(e.contains(PLAN_SCHEMA), "{e}");
         let e = read_plan(r#"{"schema":"bloomery.plan/1","place":"a","ctx":1}"#)
@@ -1791,6 +1820,23 @@ mod tests {
         assert_eq!(v["pick"]["fit"], "planned");
         assert_eq!(v["rejected"][0]["variant"], "UD-Q3_K_XL");
         assert_eq!(v["rejected"][0]["why"], "ranked-below");
+        assert!(
+            v["pick"].get("tiers").is_none(),
+            "a plan that stated no tiers leaves the key out: {v}"
+        );
+        let tiers = serde_json::json!([{"tier":"card","device":"GPU0","bytes":9,"kv":4}]);
+        let tiered = Outcome {
+            picked: Some(Picked {
+                row: q4,
+                plan: Plan {
+                    tiers: Some(tiers.clone()),
+                    ..plan(Tier::Cards).expect("held")
+                },
+                download_bytes: 0,
+            }),
+            rejected: Vec::new(),
+        };
+        assert_eq!(model_json(model, &tiered)["pick"]["tiers"], tiers);
         let none = Outcome {
             picked: None,
             rejected: Vec::new(),

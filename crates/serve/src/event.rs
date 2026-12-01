@@ -1,9 +1,10 @@
 //! The events of a start, one JSON object a line on stdout, for the agent or supervisor that
 //! started the server: `bound` (the listener is up and answers `loading`), `ready` (the first
 //! moment requests are served, the line to wait on), `error` (before every non-zero exit),
-//! `stopped` (the server ended), `pick` (a start by name's choice, built by the caller), and the
-//! three of `--recommend --events`: `machine` (first, before any hub request), one `model` a row
-//! as it is decided and `done` (last). Every
+//! `plan` (where the load puts its weights, tier by tier, once, between `bound` and `ready`), `stopped` (the
+//! server ended), `pick` (a start by name's choice, built by the caller), and the three of
+//! `--recommend --events`: `machine` (first, before any hub request), one `model` a row as it is
+//! decided and `done` (last). Every
 //! line names [`SCHEMA`], so a reader can refuse a version it does not know. The human-readable
 //! lines stay on stderr.
 //!
@@ -56,6 +57,48 @@ impl Cause {
     }
 }
 
+/// One tier of a plan: a place the load puts weights. Every field but `tier` may be absent; an
+/// absent field is "not stated", never 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tier {
+    /// `card` (a stage card), `tier-card` (an expert tier's card), `host` or `nvme`.
+    pub tier: &'static str,
+    /// The card's name as `/props` names it (`GPU0`); on a card tier only.
+    pub device: Option<String>,
+    /// The weights' bytes the load places on the tier.
+    pub bytes: Option<u64>,
+    /// The KV cache's bytes on the tier, beside the weights' `bytes`.
+    pub kv: Option<u64>,
+    /// The routed experts the tier holds.
+    pub experts: Option<u64>,
+}
+
+/// `tiers` as the JSON array the `plan` event, a planned pick and the plan line carry: each tier's
+/// stated fields in the contract's order.
+#[must_use]
+pub fn tiers_json(tiers: &[Tier]) -> Value {
+    Value::Array(
+        tiers
+            .iter()
+            .map(|t| {
+                let mut one = Map::new();
+                one.insert("tier".to_owned(), json!(t.tier));
+                for (key, value) in [
+                    ("device", t.device.as_ref().map(|d| json!(d))),
+                    ("bytes", t.bytes.map(|b| json!(b))),
+                    ("kv", t.kv.map(|b| json!(b))),
+                    ("experts", t.experts.map(|n| json!(n))),
+                ] {
+                    if let Some(value) = value {
+                        one.insert(key.to_owned(), value);
+                    }
+                }
+                Value::Object(one)
+            })
+            .collect(),
+    )
+}
+
 /// One event.
 pub enum Event<'a> {
     /// A start by name's choice: `fields` are the line's keys after `schema` and `event`.
@@ -64,6 +107,13 @@ pub enum Event<'a> {
     Bound {
         /// Where the server listens.
         url: &'a str,
+    },
+    /// Where the load puts its weights, once, after `bound` and before `ready`.
+    Plan {
+        /// The placement's word.
+        place: &'a str,
+        /// The tiers the plan has, each with the fields it states.
+        tiers: &'a [Tier],
     },
     /// The server serves requests.
     Ready {
@@ -129,6 +179,11 @@ pub fn render(event: &Event<'_>) -> String {
             put("event", json!("bound"));
             put("url", json!(url));
             put("phase", json!("loading"));
+        }
+        Event::Plan { place, tiers } => {
+            put("event", json!("plan"));
+            put("place", json!(place));
+            put("tiers", tiers_json(tiers));
         }
         Event::Ready {
             url,
@@ -207,6 +262,36 @@ mod tests {
 
     fn parsed(event: &Event<'_>) -> Value {
         serde_json::from_str(&render(event)).expect("a line is JSON")
+    }
+
+    /// A `plan` line is the wire the app reads: the place, then each tier with the fields it
+    /// states in the contract's order, an unstated field left out and never written as 0.
+    #[test]
+    fn a_plan_line_states_only_what_a_tier_has() {
+        let tiers = [
+            Tier {
+                tier: "card",
+                device: Some("GPU0".to_owned()),
+                bytes: Some(17_129_507_840),
+                kv: Some(13_416_169_472),
+                experts: Some(1536),
+            },
+            Tier {
+                tier: "host",
+                device: None,
+                bytes: Some(0),
+                kv: None,
+                experts: None,
+            },
+        ];
+        let line = render(&Event::Plan {
+            place: "a",
+            tiers: &tiers,
+        });
+        assert_eq!(
+            line,
+            r#"{"schema":"bloomery.event/1","event":"plan","place":"a","tiers":[{"tier":"card","device":"GPU0","bytes":17129507840,"kv":13416169472,"experts":1536},{"tier":"host","bytes":0}]}"#
+        );
     }
 
     /// Every line opens with its schema and its event, then its own keys in the order the contract

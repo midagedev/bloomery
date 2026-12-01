@@ -12,6 +12,8 @@ crates/os/src/net.rs 1 the test's six cloners of one socket, beside a child's sp
 crates/os/src/stop.rs 2 the stop handlers' one reader thread, one spawn in each platform's arm (the Unix signal pipe's reader, the Windows console handler's channel reader), started once by on_stop from the serve main, which is never pinned
 crates/threads/src/lib.rs 2 the pool's workers: each pins itself, and pool() builds them before pin_caller pins its caller; a test's thread that sets its own cpu mask before reading it
 crates/gpu-gates/src/bind.rs 4 the engine thread, spawned by the serve main, which is never pinned (the engine thread pins itself); a test's echo thread; a test's file thread (the seat's state commands); a test's command receiver, which reads its own CPU time
+# PIN(2026-12-01): the start path's health test runs a scripted loader, scoped, from a libtest thread that is never pinned.
+crates/gpu-gates/src/start.rs 1 the health test's scripted loader (scoped), from a libtest thread that is never pinned
 crates/gpu-gates/src/side_seat.rs 1 the embedding model's thread, which owns its card, spawned by the serve main, never pinned
 crates/gpu-gates/src/bin/gate_gemma_embedding2_serve.rs 1 the gate's concurrent chat request, from the gate main, never pinned
 crates/gpu-gates/src/bin/gate_ernie55_moe.rs 1 the synthetic MXFP4 stacks' row writers (scoped, one per chunk), from the gate main before any pool or pin_caller, never pinned

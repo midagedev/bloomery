@@ -71,6 +71,7 @@ fn load_plan<S: Source + Sync>(
     let mut staged = BTreeMap::new();
     // Dropped before the staged device buffers: draining the ring protects refused loads.
     let mut ring = UploadRing::new(stream, plan.upload_bytes)?;
+    ring.report_load(plan.upload_bytes);
     let live = || host_available_read().map_err(refused);
     let read = read_staged(source, plan, live, release, |_, part| {
         let one = TensorPart {

@@ -104,13 +104,15 @@ use bloomery_gpu::model::{ChainBody, Rows, StepMode};
 use bloomery_gpu::{Gpu, GpuModel};
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
-    ChatSurface, Pass, Seat, SeatEngine, SeatFlags, Vocab, arm_screen, model_props, note_line,
-    parallel_line, placement_of, prefill_closing, refuse_plain_width, slots_of,
+    CardNames, ChatSurface, Helper, Pass, Seat, SeatEngine, SeatFlags, Vocab, arm_screen,
+    model_props, note_line, parallel_line, placement_and_tiers, prefill_closing,
+    refuse_plain_width, slots_of,
 };
 use bloomery_gpu_gates::generate::{self, Place, SEAT_STEPS, choose_ctx};
 use bloomery_gpu_gates::need;
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::side_seat;
+use bloomery_gpu_gates::start;
 use bloomery_gpu_gates::{GateError, gpu_census, ref_model_path};
 use bloomery_levers::{DraftWord, HostCfg, Ink2PassAct, Levers, RECALL_WIDE_MAX, RecallWide};
 use gguf::Split;
@@ -397,9 +399,14 @@ enum Weights {
     /// The folder's located header, tokenizer and part source (boxed: the tokenizer outweighs a
     /// header).
     Folder(Box<folder::Opened>),
-    /// A GGUF file's header; the engine thread opens the file again.
-    File(Split),
+    /// A GGUF file's header, which the engine thread takes over, and the vocabulary's tokenizer
+    /// being built from the file beside the plan.
+    File(Box<Split>, TokenizerBuild),
 }
+
+/// The tokenizer a file's vocabulary is built into, on a thread of its own: its build reads the
+/// header's vocabulary again and touches nothing the plan reads, so it runs under the plan.
+type TokenizerBuild = Helper<Result<Tokenizer, String>>;
 
 /// The model's open on the engine thread ([`Weights::hand_over`]).
 type OpenModel = Box<dyn FnOnce() -> Result<Model, GateError> + Send>;
@@ -475,20 +482,24 @@ impl Weights {
             }
             None => header,
         };
-        Ok(Weights::File(header))
+        let file = path.to_path_buf();
+        let tokenizer = Helper::start("tokenizer", move || {
+            Tokenizer::from_gguf(&file).map_err(|e| e.to_string())
+        })?;
+        Ok(Weights::File(Box::new(header), tokenizer))
     }
 
     /// The header the plan is made from: a split's, a folder's located header.
     fn header(&self) -> &Split {
         match self {
             Weights::Folder(f) => &f.header,
-            Weights::File(header) => header,
+            Weights::File(header, _) => header,
         }
     }
 
     /// The tokenizer the vocabulary is built from, and the model's open on the engine thread: a
-    /// folder's header and part source go with it, a file is opened again there.
-    fn hand_over(self, path: &Path) -> Result<(Tokenizer, OpenModel), GateError> {
+    /// folder's header and part source go with it, and so does a file's header.
+    fn hand_over(self) -> Result<(Tokenizer, OpenModel), GateError> {
         match self {
             Weights::Folder(f) => {
                 let folder::Opened {
@@ -499,20 +510,9 @@ impl Weights {
                 let open: OpenModel = Box::new(move || folder::model(header, source));
                 Ok((tokenizer, open))
             }
-            Weights::File(header) => {
-                let passes = header.value(PASSES_OVERRIDE).cloned();
-                drop(header);
-                let tokenizer = Tokenizer::from_gguf(path)?;
-                let file = path.to_path_buf();
-                let open: OpenModel = Box::new(move || -> Result<Model, GateError> {
-                    let split =
-                        Split::open(&file).map_err(|e| format!("open {}: {e}", file.display()))?;
-                    Ok(match &passes {
-                        Some(p) => split.with_overlay(PASSES_OVERRIDE, p.clone()),
-                        None => split,
-                    }
-                    .into())
-                });
+            Weights::File(header, build) => {
+                let tokenizer = build.wait()??;
+                let open: OpenModel = Box::new(move || Ok((*header).into()));
                 Ok((tokenizer, open))
             }
         }
@@ -1329,11 +1329,13 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let make_machine = place.machine_untiered()?;
     let mut machine = make_machine(inputs.model.layers);
     beside::reserve_on(&mut machine, held);
+    // The cards' names `/props` and the plan's tiers carry are read while the plan is made.
+    let card_names = CardNames::start(&machine);
     let shape = Shape::of(
         &inputs,
         &machine,
         &plan_levers,
-        matches!(weights, Weights::File(_)),
+        matches!(weights, Weights::File(..)),
     );
     // The draft before the plan: its word decides the load the plan must hold (a draft asks for
     // the whole-card one), and a DSpark draft's bytes are set aside on the card at every context
@@ -1352,7 +1354,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             split,
             &machine,
             &plan_levers,
-            matches!(weights, Weights::File(_)),
+            matches!(weights, Weights::File(..)),
         ),
     )?;
     let layers = inputs.model.layers;
@@ -1476,20 +1478,27 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             plan.n_l, inputs.hp.n_expert, plan.host.expert_bytes
         );
     }
+    // The plan's tiers, which a planned pick and the `plan` event say, are read from the plan the
+    // `/props` placement is made from.
+    let (placement, tiers) = placement_and_tiers(NAME, &plan, card_names);
+    if let Some(tiers) = &tiers {
+        start::note_tiers(tiers);
+    }
     need::print(&plan, 0, 0, true)?;
     parallel_line(slots, slot_ctx, from, Pass::One);
     if a.plan_only {
-        bloomery_gpu_gates::start::plan_exit();
+        start::plan_exit();
     }
+    start::announce_plan(place.name());
     let props = EngineProps {
         model: Some(model_props(split, &inputs.model)),
-        placement: placement_of(NAME, &machine, &plan),
+        placement,
         ..EngineProps::default()
     };
     let card = &machine.cards[0];
     let host_experts = shape.placed();
     drop(plan);
-    let (tok, model) = weights.hand_over(&path)?;
+    let (tok, model) = weights.hand_over()?;
     let open = OpenSeat {
         card: card.name.clone(),
         device: card.device,
