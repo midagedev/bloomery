@@ -2510,6 +2510,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         // route trace's directory is not made.
         bloomery_gpu_gates::start::plan_exit();
     }
+    bloomery_gpu_gates::start::plan_made()?;
     // Made last among the refusals, so a load that stops before the engine
     // leaves no directory behind.
     let trace = levers

@@ -49,6 +49,25 @@ pub fn pin_revision(repo: &str, revision: &str) -> Result<(), GateError> {
     .into())
 }
 
+/// The repo whose set a start found whole in the cache by the listing kept at its commit
+/// ([`keep_listing`]).
+static KEPT: OnceLock<String> = OnceLock::new();
+
+/// Says that the start found `repo`'s set whole in the cache by the listing kept at its commit:
+/// this process's fetches of that repo read that listing, which never changes, and ask the hub
+/// nothing (once; a second repo is ignored). A repo with no such listing is listed live as before.
+pub fn keep_listing(repo: &str) {
+    let _ = KEPT.set(repo.to_owned());
+}
+
+/// The folder of the kept listings, when `repo` is the one [`keep_listing`] named.
+fn kept_for(repo: &str) -> Option<PathBuf> {
+    if KEPT.get().map(String::as_str) != Some(repo) {
+        return None;
+    }
+    cache_root().ok().map(|root| hf::process_meta_root(&root))
+}
+
 /// `client` reading the revision [`pin_revision`] pinned when it is `repo` that was pinned.
 fn pinned(mut client: Client, repo: &str) -> Client {
     if let Some((pinned, revision)) = PIN.get()
@@ -251,7 +270,13 @@ pub fn resolve(
                     usable: usable.as_ref(),
                 })
                 .collect();
-            let files = client(&r.repo)?.resolve_drafts(&r, sources, &drafts, &mut print)?;
+            let files = client(&r.repo)?.resolve_drafts_kept(
+                &r,
+                sources,
+                &drafts,
+                kept_for(&r.repo).as_deref(),
+                &mut print,
+            )?;
             Ok(Some(files.into_iter().next().ok_or_else(|| {
                 format!("--hf {r}: the picked set has no file")
             })?))
@@ -263,7 +288,7 @@ pub fn resolve(
 /// paths in that order.
 pub fn fetch_exact(repo: &str, paths: &[&str]) -> Result<Vec<PathBuf>, GateError> {
     record::require(record::groups::fetch::FETCH, "model_file::fetch_exact");
-    Ok(client(repo)?.resolve_exact(repo, paths, &mut print)?)
+    Ok(client(repo)?.resolve_exact_kept(repo, paths, kept_for(repo).as_deref(), &mut print)?)
 }
 
 /// Named embedding prefixes beside a local model, or in its HF repo or single base model, each
@@ -444,7 +469,8 @@ pub fn hf_projector() -> Result<Option<PathBuf>, GateError> {
         .ancestors()
         .nth(repo.split('/').count())
         .ok_or_else(in_repo)?;
-    let Some(path) = pinned(Client::new(root.to_path_buf())?, repo).mmproj_path(repo, &rel)? else {
+    let client = pinned(Client::new(root.to_path_buf())?, repo);
+    let Some(path) = client.mmproj_path_kept(repo, &rel, kept_for(repo).as_deref())? else {
         return Ok(None);
     };
     Ok(fetch_exact(repo, &[path.as_str()])?.into_iter().next())

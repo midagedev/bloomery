@@ -682,6 +682,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     if a.plan_only {
         bloomery_gpu_gates::start::plan_exit();
     }
+    bloomery_gpu_gates::start::plan_made()?;
     let props = EngineProps {
         model: Some(model_props(&split, &inputs.model)),
         placement: placement_of(NAME, &machine, &plan),

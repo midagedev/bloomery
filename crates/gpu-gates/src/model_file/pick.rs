@@ -170,6 +170,19 @@ impl Repo {
         }
         Ok(None)
     }
+
+    /// What the listing (or the cache standing in for it) and the cache say of `row`'s files.
+    fn avail(&self, row: &Row, root: &Path) -> Result<Avail, HfError> {
+        let index = self.index(row, root)?;
+        match &self.listed {
+            Some(entries) => catalog::availability(row, entries, &self.cached, index.as_deref()),
+            None => Ok(catalog::availability_offline(
+                row,
+                &self.cached,
+                index.as_deref(),
+            )),
+        }
+    }
 }
 
 /// What the pick has read of the hub and the cache.
@@ -240,16 +253,7 @@ impl Reader<'_> {
     /// What the listing and the cache hold of `row`.
     fn avail(&mut self, row: &Row) -> Result<Avail, HfError> {
         let root = self.root;
-        let repo = self.repo(row)?;
-        let index = repo.index(row, root)?;
-        match &repo.listed {
-            Some(entries) => catalog::availability(row, entries, &repo.cached, index.as_deref()),
-            None => Ok(catalog::availability_offline(
-                row,
-                &repo.cached,
-                index.as_deref(),
-            )),
-        }
+        self.repo(row)?.avail(row, root)
     }
 
     /// The file or folder the seat plans `row` from: the cache's own when it holds the whole set,
@@ -575,6 +579,44 @@ fn choose_in(
         Some(e) => Err(e),
         None => Ok(outcome),
     }
+}
+
+/// The row a start by name takes with no plan: the one row of `target` the pick asks
+/// ([`catalog::sole`]) whose whole set the cache holds, as the listing kept at its commit says
+/// (`revision` replaces the row's, as in [`Ask::revision`]). It reads the cache and that listing
+/// and nothing else: it asks the hub nothing, opens no card, runs no child. `None` where there is
+/// no sole row, no kept listing (a floating revision keeps none), or the set is not whole in the
+/// cache; the pick of [`choose`] answers those starts. Under `HF_HUB_OFFLINE` the cache's verified
+/// files stand in for the listing, as they do in [`choose`].
+pub fn cached_sole(
+    target: &CatalogRef,
+    revision: Option<&str>,
+) -> Result<Option<catalog::Sole>, GateError> {
+    let Some(sole) = catalog::sole(target) else {
+        return Ok(None);
+    };
+    cached_in(&Env::open()?, sole, revision)
+}
+
+/// [`cached_sole`] of `sole` on `env`.
+fn cached_in(
+    env: &Env,
+    sole: catalog::Sole,
+    revision: Option<&str>,
+) -> Result<Option<catalog::Sole>, GateError> {
+    let row = sole.row;
+    let cached = verified_entries(&env.root, row.repo)?;
+    let listed = if env.client.offline {
+        None
+    } else {
+        let rev = revision.unwrap_or(row.revision);
+        match hf::fetch::kept_listing(&env.meta, row.repo, rev) {
+            Some(entries) => Some(entries),
+            None => return Ok(None),
+        }
+    };
+    let held = Repo { listed, cached }.avail(row, &env.root)?;
+    Ok((held == Avail::Present { download_bytes: 0 }).then_some(sole))
 }
 
 /// The pick of `ask`: the row that holds, and every other row with its reason
@@ -1291,5 +1333,146 @@ fi"#,
         assert_eq!(code("qwen3.8-flash-next", "nvfp4"), catalog::NEEDS_DOWNLOAD);
         assert_eq!(code("qwen3.8-27b", "nvfp4"), "header");
         std::fs::remove_dir_all(d).expect("clean");
+    }
+}
+
+/// The tests of [`cached_sole`], which run no script and so run where the plan child's do not.
+/// The client's curl is never run, so a hub request would fail them.
+#[cfg(test)]
+mod sole_tests {
+    use super::*;
+
+    const FILE: &str = "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf";
+
+    /// A cache of the `Q4_K_M` row of `qwen3` with its file but no marker and no kept listing.
+    struct Held {
+        dir: PathBuf,
+        env: Env,
+        row: &'static catalog::Row,
+        kept: PathBuf,
+        marker: PathBuf,
+        digest: String,
+    }
+
+    impl Held {
+        fn new(name: &str) -> Held {
+            let dir = std::env::temp_dir()
+                .join(format!("bloomery-pick-sole-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("scratch");
+            let row = catalog::find("qwen3")
+                .expect("model")
+                .row("Q4_K_M")
+                .expect("row");
+            let marker = dir.join(row.repo).join(format!("{FILE}.verified"));
+            std::fs::create_dir_all(marker.parent().expect("parent")).expect("repo dir");
+            std::fs::write(dir.join(row.repo).join(FILE), b"0123456789").expect("model");
+            let kept = hf::fetch::kept_listing_path(&dir.join("meta"), row.repo, row.revision);
+            std::fs::create_dir_all(kept.parent().expect("parent")).expect("kept dir");
+            let env = Env {
+                client: Client {
+                    base: "http://hub.invalid".to_owned(),
+                    token: None,
+                    root: dir.clone(),
+                    curl: "curl-is-never-run".into(),
+                    offline: false,
+                    revision: "main".to_owned(),
+                },
+                root: dir.clone(),
+                meta: dir.join("meta"),
+                exe: PathBuf::new(),
+            };
+            Held {
+                dir,
+                env,
+                row,
+                kept,
+                marker,
+                digest: "ab".repeat(32),
+            }
+        }
+
+        /// The kept listing of the row's commit: the one file, of its size and digest.
+        fn keep(&self) {
+            let listing = format!(
+                r#"{{"files":[{{"path":"{FILE}","size":10,"check":"sha256","digest":"{}"}}]}}"#,
+                self.digest
+            );
+            std::fs::write(&self.kept, listing).expect("kept listing");
+        }
+
+        /// The marker of the file, holding `digest`.
+        fn mark(&self, digest: &str) {
+            std::fs::write(&self.marker, digest).expect("marker");
+        }
+
+        /// The cached-sole answer for the `Q4_K_M` target of `qwen3` on `env`, at `revision`.
+        fn take(&self, env: &Env, revision: Option<&str>) -> Option<catalog::Sole> {
+            let named = CatalogRef {
+                model: catalog::find("qwen3").expect("model"),
+                variant: Some("Q4_K_M"),
+            };
+            let sole = catalog::sole(&named).expect("a sole row");
+            cached_in(env, sole, revision).expect("the cache reads")
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The row a start takes with no plan child: the sole row of the target, its whole set in the
+    /// cache (each file's marker holding the listing's digest) and the listing kept at its commit.
+    /// Anything short of that leaves the pick to the full path.
+    #[test]
+    fn a_sole_row_cached_whole_by_its_kept_listing_needs_no_plan_child() {
+        let h = Held::new("whole");
+        assert!(h.take(&h.env, None).is_none(), "no kept listing");
+        h.keep();
+        assert!(h.take(&h.env, None).is_none(), "the set is not verified");
+        h.mark(&"cd".repeat(32));
+        assert!(
+            h.take(&h.env, None).is_none(),
+            "a marker of another content"
+        );
+        h.mark(&h.digest);
+        let got = h.take(&h.env, None).expect("whole in the cache");
+        assert_eq!(
+            (got.row.repo, got.row.variant),
+            (h.row.repo, "Q4_K_M"),
+            "the sole row"
+        );
+    }
+
+    /// A listing of a floating revision is never kept, so a start at one is the full path's.
+    #[test]
+    fn a_floating_revision_leaves_the_pick_to_the_full_path() {
+        let h = Held::new("floating");
+        h.keep();
+        h.mark(&h.digest);
+        // Even a file under the floating name is not read: only a commit's listing never changes.
+        let floating = hf::fetch::kept_listing_path(&h.env.meta, h.row.repo, "main");
+        std::fs::copy(&h.kept, floating).expect("a listing under a branch's name");
+        assert!(h.take(&h.env, Some("main")).is_none());
+        assert!(h.take(&h.env, Some(h.row.revision)).is_some());
+    }
+
+    /// Offline the cache's verified files stand in for the listing, as they do in the full path,
+    /// and no kept listing is read.
+    #[test]
+    fn offline_the_verified_cache_stands_in_for_the_kept_listing() {
+        let h = Held::new("offline");
+        h.mark(&h.digest);
+        let mut offline = h.env.clone();
+        offline.client.offline = true;
+        assert!(h.take(&h.env, None).is_none(), "online: no kept listing");
+        assert!(
+            h.take(&offline, None).is_some(),
+            "offline: the cache decides"
+        );
+        std::fs::remove_file(&h.marker).expect("marker gone");
+        assert!(h.take(&offline, None).is_none(), "offline: not verified");
     }
 }

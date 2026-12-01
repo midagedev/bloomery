@@ -834,7 +834,6 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         )?;
         bloomery_gpu_gates::start::plan_exit();
     }
-    let trace = route_trace(&levers, &cfg, a.place, &path, &inputs)?;
     let Printed {
         card,
         placement,
@@ -850,6 +849,10 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         residency,
         a.cache_ram,
     )?;
+    // Where a plan child ends: the plan is printed and noted, the route trace's directory is not
+    // made yet.
+    bloomery_gpu_gates::start::plan_made()?;
+    let trace = route_trace(&levers, &cfg, a.place, &path, &inputs)?;
     // The load plans at the room the plans above were made at: a reading of its own would plan
     // another headroom than the one the unset residency word was resolved against, and refuse a
     // churn pool the word kept.

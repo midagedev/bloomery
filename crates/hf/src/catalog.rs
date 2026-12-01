@@ -572,6 +572,84 @@ pub fn pick(
     Outcome { picked, rejected }
 }
 
+/// The one row a start by name may ask, with the rows [`policy`] leaves out: a pick of it needs
+/// no plan to choose, since no other row competes for the place ([`sole`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sole {
+    pub model: &'static Model,
+    pub row: &'static Row,
+    /// The model's other candidates, each with the reason of the policy, in the model's row order.
+    pub rejected: Vec<Rejected>,
+}
+
+/// The row of `target` a pick asks alone: the named variant, or the model's one row that
+/// [`policy`] lets a start take on its own. `None` where several rows are asked (the pick compares
+/// their plans, and the best tier wins) or none is. A start whose row is [`Sole`] and whose set is
+/// whole in the cache picks that row whatever the plan says of it: the plan only fills the pick's
+/// fields ([`Sole::planned`]) or refuses it ([`Sole::refused`]).
+pub fn sole(target: &CatalogRef) -> Option<Sole> {
+    let named = target.variant.is_some();
+    let mut asked: Option<&'static Row> = None;
+    let mut rejected = Vec::new();
+    let rows: &'static [Row] = target.model.rows;
+    for row in rows
+        .iter()
+        .filter(|row| target.variant.is_none_or(|variant| row.variant == variant))
+    {
+        match policy(row, named) {
+            Ok(()) => {
+                if asked.replace(row).is_some() {
+                    return None;
+                }
+            }
+            Err(why) => rejected.push(Rejected { row, why }),
+        }
+    }
+    asked.map(|row| Sole {
+        model: target.model,
+        row,
+        rejected,
+    })
+}
+
+impl Sole {
+    /// What [`pick`] decides when the row's set is whole in the cache and the seat's plan holds as
+    /// `plan`.
+    pub fn planned(&self, plan: Plan) -> Outcome {
+        Outcome {
+            picked: Some(Picked {
+                row: self.row,
+                plan,
+                download_bytes: 0,
+            }),
+            rejected: self.rejected.clone(),
+        }
+    }
+
+    /// What [`pick`] decides when the row's set is whole in the cache and the seat's plan refused
+    /// it with `refusal`.
+    pub fn refused(&self, refusal: Refusal) -> Outcome {
+        let mut rejected = self.rejected.clone();
+        rejected.push(Rejected {
+            row: self.row,
+            why: Reason::Plan {
+                code: refusal.code,
+                need_bytes: refusal.need_bytes,
+            },
+        });
+        rejected.sort_by_key(|r| {
+            self.model
+                .rows
+                .iter()
+                .position(|m| m.variant == r.row.variant)
+        });
+        Outcome {
+            picked: None,
+            rejected,
+        }
+    }
+}
+
 /// The code a probe's [`Refusal`] carries for a row [`plans_from_header`] says cannot be planned
 /// from a header-only copy, which the pick records as [`Reason::NeedsDownload`].
 pub const NEEDS_DOWNLOAD: &str = "needs-download";
@@ -1842,5 +1920,84 @@ mod tests {
             rejected: Vec::new(),
         };
         assert!(model_json(model, &none)["pick"].is_null());
+    }
+
+    /// Every target of the catalog, a model bare and by each of its variants.
+    fn targets() -> Vec<(String, CatalogRef)> {
+        models()
+            .iter()
+            .flat_map(|model| {
+                std::iter::once(CatalogRef {
+                    model,
+                    variant: None,
+                })
+                .chain(model.rows.iter().map(move |row| CatalogRef {
+                    model,
+                    variant: Some(row.variant),
+                }))
+            })
+            .map(|target| (target.to_string(), target))
+            .collect()
+    }
+
+    /// A target whose pick asks one row ([`sole`]) decides what [`pick`] decides with that row's
+    /// set whole in the cache: the plan fills its fields or refuses it, whatever the card class,
+    /// and no other row is asked. A target that asks several rows, or none, has no sole row.
+    #[test]
+    fn a_sole_row_is_what_the_pick_decides_without_a_plan() {
+        let mut sole_targets = 0;
+        for (name, target) in targets() {
+            let asked: Vec<&Row> = target
+                .model
+                .rows
+                .iter()
+                .filter(|row| target.variant.is_none_or(|variant| row.variant == variant))
+                .filter(|row| policy(row, target.variant.is_some()).is_ok())
+                .collect();
+            let Some(only) = sole(&target) else {
+                assert_ne!(asked.len(), 1, "{name}: one row is asked and none is sole");
+                continue;
+            };
+            sole_targets += 1;
+            assert_eq!(asked, [only.row], "{name}");
+            for class in [CardClass::Ampere, CardClass::Blackwell, CardClass::Gb10] {
+                let held = plan(Tier::Cards).expect("held");
+                let (outcome, probed) = run(
+                    &name,
+                    class,
+                    ROOM,
+                    &[],
+                    &[(only.row.variant, Ok(held.clone()))],
+                );
+                assert_eq!(outcome, only.planned(held), "{name} on {class:?}");
+                assert_eq!(
+                    probed,
+                    [only.row.variant],
+                    "{name}: only the sole row is asked"
+                );
+                let refusal = Refusal {
+                    code: "no-fit".to_owned(),
+                    need_bytes: Some(7),
+                };
+                let (outcome, _) = run(
+                    &name,
+                    class,
+                    ROOM,
+                    &[],
+                    &[(only.row.variant, Err(refusal.clone()))],
+                );
+                assert_eq!(outcome, only.refused(refusal), "{name} on {class:?}");
+            }
+        }
+        // The catalog has such targets (a variant named, a model of one row, a model whose other
+        // rows are explicit-only) and targets without one (a model of several automatic rows).
+        assert!(sole_targets > 0);
+        assert!(sole_targets < targets().len());
+        let inkling = CatalogRef::parse("inkling-2-mini").expect("model");
+        assert_eq!(
+            sole(&inkling).map(|s| s.row.variant),
+            Some("UD-Q4_K_XL"),
+            "a model of one row is its own sole row"
+        );
     }
 }
