@@ -823,6 +823,7 @@ mod tests {
     /// holds (`LLAMA_API_KEY` is the one with no `LLAMA_ARG_` prefix), and a value that is no
     /// UTF-8 is refused under its name, a key's without the bytes.
     #[test]
+    #[cfg(unix)]
     fn only_llama_variables_are_read_and_a_non_utf8_value_is_named() {
         use std::os::unix::ffi::OsStringExt;
 

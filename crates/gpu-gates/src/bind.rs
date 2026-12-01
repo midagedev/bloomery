@@ -135,8 +135,11 @@ pub struct Listen<'a> {
 /// crate's chain, the fatal
 /// linger every seat keeps, the seat's own slots as the server's, and the side
 /// model beside it. The seat prints its own `listening` record from the bound
-/// server and runs it.
-pub fn bind_server<E: Engine + 'static>(engine: E, l: Listen<'_>) -> Result<Server, ServeError> {
+/// server and runs it. Every seat passes here once, right before its `ready`: a start by name
+/// whose seat made no plan for the pick to wait for ends here by name
+/// ([`crate::start::plan_was_made`]).
+pub fn bind_server<E: Engine + 'static>(engine: E, l: Listen<'_>) -> Result<Server, GateError> {
+    crate::start::plan_was_made()?;
     let slots = slot_config(&l);
     let config = ServerConfig {
         model_alias: l.alias,
@@ -659,7 +662,7 @@ impl SeatFlags {
         slots: usize,
         levers: &Levers,
         side: Option<SideEngine>,
-    ) -> Result<Server, ServeError> {
+    ) -> Result<Server, GateError> {
         let SeatFlags {
             host,
             port,
@@ -4302,6 +4305,7 @@ mod tests {
     /// near the poll's), and every command sent before the sender's end
     /// before it reports the end.
     #[test]
+    #[cfg(target_os = "linux")]
     fn the_command_receiver_parks_and_takes_every_command_before_the_end() {
         let thread_cpu = || {
             let stat = std::fs::read_to_string("/proc/thread-self/schedstat")

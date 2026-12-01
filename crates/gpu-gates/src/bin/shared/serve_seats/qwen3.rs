@@ -1922,6 +1922,17 @@ impl Q3Load {
         Ok(())
     }
 
+    /// The plan's need, staged and noted as the open's records stage it later: a placed load's
+    /// plan holds the host bytes and the paged bytes its `plan` line says, and the line a start
+    /// by name says its pick with is read before the open. A whole load has no need.
+    fn stage_need(&self, levers: &PlanLevers) -> Result<(), GateError> {
+        if let Q3Load::Placed { q, total, .. } = self {
+            // The record is printed by the open, with the plan's own.
+            let _staged = q3place::PlaceQ3::stage_need(&q.plan(*total, levers)?)?;
+        }
+        Ok(())
+    }
+
     /// Whether the open is the placed body ([`Body3::placed`] reads the same
     /// fact off the opened body): a placed load, whether its plan holds host
     /// experts or none. A load that opens the whole model is not.
@@ -3008,7 +3019,8 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         load.print_plan(&levers, vision.as_ref())?;
         bloomery_gpu_gates::start::plan_exit();
     }
-    bloomery_gpu_gates::start::plan_made()?;
+    // The open's records stage the need after this line; a pick waiting for the plan reads it now.
+    bloomery_gpu_gates::start::plan_made_with(|| load.stage_need(&plan_levers))?;
     // `/props`' placement: a placed load's plan, the one its open makes from the same plan and
     // levers; a whole-card load opens with no plan, so it reports none and says so.
     let placement = match &load {

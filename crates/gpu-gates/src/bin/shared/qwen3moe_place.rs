@@ -748,6 +748,12 @@ impl PlaceQ3 {
         self.place.name()
     }
 
+    /// The `need` record of `plan`, staged for the load's hook and noted for the plan line
+    /// ([`bloomery_gpu_gates::need::staged`]); [`Self::records`] prints it with the plan's own.
+    pub fn stage_need(plan: &Plan<'_>) -> Result<Record, GateError> {
+        bloomery_gpu_gates::need::staged(plan, 0, 0)
+    }
+
     /// The `plan` record of `plan`: the card, the architecture, the expert
     /// rule, the routed experts on the card and the host, the fewest and
     /// the most one layer keeps on the card, the expert tier card and the
@@ -819,7 +825,7 @@ impl PlaceQ3 {
             Inputs::Qwen3(_) => Program::Qwen3moeBody,
             Inputs::Qwen35(_) => Program::Qwen35Body,
         };
-        let need = bloomery_gpu_gates::need::staged(plan, 0, 0)?;
+        let need = Self::stage_need(plan)?;
         Ok(std::iter::once(r)
             .chain(std::iter::once(need))
             .chain(record::host_only(plan.model, Some(routed_rule(program)))?))

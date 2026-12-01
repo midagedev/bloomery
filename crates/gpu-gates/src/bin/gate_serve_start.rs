@@ -61,7 +61,10 @@
 //!   under the row's own file names, each beside a `.verified` marker. The `pick` event names the cached row (variant,
 //!   source, `cached`, nothing to download). `pick` and `bound` come before `ready`, which repeats the `bound` url; a
 //!   text chat is a 200; every stdout line is an event of the one schema; a SIGTERM ends the server with exit 0 and a
-//!   `stopped` event whose cause is `signal`.
+//!   `stopped` event whose cause is `signal`. A start that finds its row whole in the cache runs no plan child and says its
+//!   `pick` where the seat's own plan is made; that pick is the one the same start's `--plan --json` (which runs the plan
+//!   children) says, field for field: place, context, slots, paged bytes, fit and tiers (the family's seat file is the
+//!   one whose plan end the pick is read at, `start::plan_made`).
 //! - (s8) `--model <name> --dry-run --json` prints one JSON document and exits 0 without a start: one model entry whose
 //!   pick is the cached row, and `start`, the argument list a real start would run: `--model <name>:<variant>` and the
 //!   flags given, no `--hf` and no `--revision`, so the start replays the pick at the row's pinned commit. That start's
@@ -1794,6 +1797,21 @@ impl Gate {
                     s["cause"] == "signal"
                         && s["exit"].as_u64() == Some(u64::from(Code::Ok.status()))
                 }),
+        );
+        // The same start planned by its children: the pick the seat's own plan gave is theirs.
+        let served = event(&events, "pick");
+        let (_, planned) = self.plan_json("s7_plan", &args, Some(named.cache.0.as_path()))?;
+        ok &= check(
+            "s7_the_pick_a_start_says_is_the_pick_its_plan_children_say",
+            matches!(
+                (served, event(&planned, "pick")),
+                (Some(fast), Some(slow))
+                    if same(
+                        fast,
+                        slow,
+                        &["variant", "source", "revision", "download", "cached", "place", "ctx", "slots", "paged", "fit"],
+                    ) && fast["tiers"] == slow["tiers"]
+            ),
         );
         Ok(ok)
     }
