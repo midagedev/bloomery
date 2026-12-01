@@ -1324,7 +1324,7 @@ pub fn held_pages_bytes() -> Result<u64, OsError> {
 #[cfg(target_os = "macos")]
 pub fn held_pages_bytes() -> Result<u64, OsError> {
     Err(OsError::Unsupported {
-        call: "/proc/self/status",
+        call: "the process's anonymous resident pages",
     })
 }
 
@@ -3424,7 +3424,7 @@ pub fn route_table() -> Result<String, OsError> {
 #[cfg(not(target_os = "linux"))]
 pub fn route_table() -> Result<String, OsError> {
     Err(OsError::Unsupported {
-        call: "/proc/net/route",
+        call: "the IPv4 routing table as text",
     })
 }
 
@@ -5112,9 +5112,8 @@ mod tests {
         use super::FileExt;
         let p = scratch("direct-write");
         std::fs::write(&p, vec![0u8; 8192]).expect("the file is written");
-        let span = Page::new(4096);
-        // SAFETY: the span is `len` writable, initialised bytes owned by `span`.
-        let buf = unsafe { std::slice::from_raw_parts_mut(span.ptr, span.len) };
+        let mut span = Page::new(4096);
+        let buf = span.bytes();
         buf.fill(9);
         let wrote = super::open_direct_write(&p)
             .map_err(std::io::Error::from)
@@ -5223,7 +5222,7 @@ mod tests {
         );
         #[cfg(not(target_os = "linux"))]
         assert!(
-            matches!(got, Err(OsError::Unsupported { call }) if call == "/proc/net/route"),
+            matches!(got, Err(OsError::Unsupported { call }) if call == "the IPv4 routing table as text"),
             "{got:?}"
         );
     }
