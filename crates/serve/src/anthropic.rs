@@ -60,8 +60,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
     ApiError, ChatPlan, Client, JSON, RETRY_AFTER_SECS, State, body, chat_input, chat_plan,
-    engine_error, error_body, get_i, invalid, json_type, run_gen, run_whole, send_json,
-    tool_markup_error,
+    engine_error, error_body, get_i, invalid, json_type, note_unnamed_blocks, run_gen, run_whole,
+    send_json, tool_markup_error,
 };
 use crate::dsml::{Message, ToolCall};
 use crate::genloop::{Event, GenError, Outcome, StopKind, Timings};
@@ -660,6 +660,7 @@ fn whole(
     {
         return send_error(w, req, &tool_markup_error(&e));
     }
+    note_unnamed_blocks(state, &ids.id, &req.path, parser.unnamed_blocks());
     match message_object(ids, &o, parser.message()) {
         Ok(v) => send_json(w, req, 200, &v),
         Err(e) => send_error(w, req, &e),
@@ -948,6 +949,7 @@ fn stream(
             }
             match parser.try_finish_at(o.cut()) {
                 Ok(d) => {
+                    note_unnamed_blocks(state, &ids.id, &req.path, parser.unnamed_blocks());
                     let mut ev = blocks.push(ids, &d);
                     blocks.stop(&mut ev);
                     ev.push(json!({

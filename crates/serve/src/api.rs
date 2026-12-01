@@ -5204,6 +5204,25 @@ fn tool_markup_error(e: &MarkupError) -> ApiError {
     }
 }
 
+/// The stderr line naming the blocks of an Inkling 2 reply that opened like a tool call and
+/// named no function ([`ChatParser::unnamed_blocks`]), once per request, after the id the answer
+/// carries. The answer holds them as `content`, as the model wrote them, and has no field that
+/// says so.
+fn unnamed_blocks_line(id: &str, path: &str, n: usize) -> String {
+    format!(
+        "bloomery-serve: request {id} {path}: {n} reply block(s) opened like a tool call but \
+         named no function: sent as content as the model wrote them, not as calls"
+    )
+}
+
+/// Prints [`unnamed_blocks_line`] for a request whose parsers read `n` such blocks in all; no
+/// line for a clean reply.
+fn note_unnamed_blocks(state: &State, id: &str, path: &str, n: usize) {
+    if n > 0 {
+        state.shared.note(unnamed_blocks_line(id, path, n));
+    }
+}
+
 /// OpenAI's `usage` of a request's choices (each outcome and its slot): the
 /// prompt once, as the first choice evaluated it, and every choice's
 /// completion tokens.
@@ -5377,6 +5396,8 @@ fn chat(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
                 .map(|a| logprobs::chat_object(a.whole(vocab)));
             choices.push(chat_choice(&ids_meta, i, o, parser.message(), lp));
         }
+        let unnamed = parsers.iter().map(ChatParser::unnamed_blocks).sum();
+        note_unnamed_blocks(state, &ids_meta.id, &req.path, unnamed);
         return send_json(w, req, 200, &chat_final(&ids_meta, choices, &all));
     }
     let peer = w.try_clone()?;
@@ -5505,6 +5526,8 @@ fn chat(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
                 last["choices"][0]["logprobs"] = logprobs::chat_object(e);
             }
         }
+        let unnamed = parsers.iter().map(ChatParser::unnamed_blocks).sum();
+        note_unnamed_blocks(state, &ids_meta.id, &req.path, unnamed);
         if include_usage {
             sse(s, &last)?;
             last = ids_meta.chunk(json!([]));
@@ -10940,6 +10963,114 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("budget_tokens")),
             "a template whose budget a tracker keeps drops nothing"
+        );
+    }
+
+    /// An Inkling 2 reply block that opens like a tool call and names no function is content as
+    /// the model wrote it, and the server says so in one stderr line a request, after the id the
+    /// answer carries, on every route that parses the output: chat completions, `/v1/messages` and
+    /// `/v1/responses`, streamed and not. A clean reply prints none, and neither does a request
+    /// that reads no call (`tool_choice: "none"`), whose blocks of another kind are content by
+    /// design. Mutant: a server that prints nothing for the block, or a line a route (or a stream)
+    /// leaves out, fails its row.
+    #[test]
+    fn a_block_that_names_no_function_is_named_in_one_stderr_line() {
+        let inkling = include_str!("../tests/fixtures/inkling2-mini-chat-template.jinja");
+        let prose = "<|message_model|>FILE: tallybook/budget.py\n```python\nTOTAL = 1\n```\n\
+                     <|end_message|>";
+        let clean = "<|message_model|><|content_text|>Done.<|end_message|>";
+        let weather = json!({"type": "object", "properties": {"city": {"type": "string"}}});
+        let bodies = [
+            (
+                "/v1/chat/completions",
+                "chatcmpl-",
+                json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [
+                    {"type": "function", "function": {"name": "get_weather", "parameters": weather}}]}),
+            ),
+            (
+                "/v1/messages",
+                "msg_",
+                json!({"max_tokens": 256, "messages": [{"role": "user", "content": "Hi"}], "tools": [
+                    {"name": "get_weather", "description": "weather", "input_schema": weather}]}),
+            ),
+            (
+                "/v1/responses",
+                "resp_",
+                json!({"input": "Hi", "tools": [
+                    {"type": "function", "name": "get_weather", "parameters": weather}]}),
+            ),
+        ];
+        let lines = |state: &super::State| -> Vec<String> {
+            state
+                .shared
+                .notes()
+                .into_iter()
+                .filter(|l| l.contains("named no function"))
+                .collect()
+        };
+        for (path, prefix, body) in bodies {
+            for stream in [false, true] {
+                let ask = |script: &str, extra: Value| {
+                    let (addr, state, _ended) = super::testserve::spawn(
+                        Box::new(crate::ScriptedEngine::new(4096, script)),
+                        templated(inkling),
+                    );
+                    let mut body = body.clone();
+                    body["stream"] = json!(stream);
+                    if let Value::Object(extra) = extra {
+                        body.as_object_mut().expect("a body").extend(extra);
+                    }
+                    let (status, answer) = roundtrip(addr, "POST", path, &body.to_string());
+                    assert_eq!(status, 200, "{path} stream {stream}: {answer}");
+                    assert!(
+                        !answer.contains("names no function"),
+                        "{path} stream {stream}: {answer}"
+                    );
+                    (state, answer)
+                };
+                let (state, answer) = ask(prose, json!({}));
+                assert!(
+                    answer.contains("FILE: tallybook/budget.py"),
+                    "{path} stream {stream}: the block is in the answer: {answer}"
+                );
+                let id: String = answer
+                    .split_once(prefix)
+                    .map(|(_, rest)| {
+                        rest.chars()
+                            .take_while(char::is_ascii_alphanumeric)
+                            .collect()
+                    })
+                    .unwrap_or_else(|| panic!("{path} stream {stream}: no {prefix} id: {answer}"));
+                let named = lines(&state);
+                assert_eq!(named.len(), 1, "{path} stream {stream}: {named:#?}");
+                assert!(
+                    named[0].starts_with(&format!(
+                        "bloomery-serve: request {prefix}{id} {path}: 1 reply block(s) opened like a tool call"
+                    )),
+                    "{path} stream {stream}: {}",
+                    named[0]
+                );
+                let (state, _) = ask(clean, json!({}));
+                assert_eq!(
+                    lines(&state),
+                    Vec::<String>::new(),
+                    "{path} stream {stream}: clean"
+                );
+            }
+        }
+        let (addr, state, _ended) = super::testserve::spawn(
+            Box::new(crate::ScriptedEngine::new(4096, prose)),
+            templated(inkling),
+        );
+        let body = json!({"messages": [{"role": "user", "content": "Hi"}], "tool_choice": "none",
+            "tools": [{"type": "function", "function": {"name": "get_weather",
+                "parameters": {"type": "object", "properties": {}}}}]});
+        let (status, answer) = roundtrip(addr, "POST", "/v1/chat/completions", &body.to_string());
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(
+            lines(&state),
+            Vec::<String>::new(),
+            "a request that reads no call"
         );
     }
 

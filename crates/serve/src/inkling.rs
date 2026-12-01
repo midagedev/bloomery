@@ -21,12 +21,15 @@
 //! thinking or text block releases its text as it arrives (holding back the tail that could still
 //! become `<|end_message|>`), a call is reported as it is read ([`Scanned::open`]: its name once
 //! `<|content_invoke_tool_json|>` is whole, and the arguments so far once their first byte is read)
-//! and closes when its `<|end_message|>` is whole. Markup that does not parse — no plain name
-//! before `<|content_invoke_tool_json|>`, a body that is not the template's, arguments that are
-//! no JSON object — and a call still open when the generation ends are an [`InklingError`],
-//! never content and never dropped; the chat parser reads a generation the token limit cut inside
-//! a call as an answer, not as this error ([`crate::dsml::ChatParser::try_finish_at`]). Text
-//! outside any block is content.
+//! and closes when its `<|end_message|>` is whole. A block whose header is followed by no plain
+//! name and `<|content_invoke_tool_json|>` (prose where the name goes, an empty name, a name with
+//! `<` or a line break) is no call: it is content as the model wrote it, header and end tag with
+//! it, as a request that reads no call gets every block of another kind, and the blocks around it
+//! (the reasoning, the calls before and after) are read as ever. A call whose name was read and
+//! whose body is not the template's, arguments that are no JSON object, and a call still open when
+//! the generation ends are an [`InklingError`], never content and never dropped; the chat parser
+//! reads a generation the token limit cut inside a call as an answer, not as this error
+//! ([`crate::dsml::ChatParser::try_finish_at`]). Text outside any block is content.
 
 use serde_json::Value;
 
@@ -77,10 +80,6 @@ pub enum InklingError {
     /// The stream ended inside a block header or a call.
     #[error("tool call {index} is not closed when the generation ends: {text:?}")]
     Unterminated { index: usize, text: String },
-    /// A block header followed by neither a content token nor a plain name and
-    /// `<|content_invoke_tool_json|>`.
-    #[error("tool call {index} names no function before {TOOL_JSON}: {found:?}")]
-    NoName { index: usize, found: String },
     /// A call whose body is not `{"name":NAME,"args":OBJECT}` and its end.
     #[error("tool call {index} ({name}) is not the template's call body: {found:?}")]
     BadCall {
@@ -95,7 +94,7 @@ impl InklingError {
     pub(crate) fn unclosed(&self) -> Option<String> {
         match self {
             InklingError::Unterminated { text, .. } => Some(text.clone()),
-            _ => None,
+            InklingError::BadCall { .. } => None,
         }
     }
 }
@@ -111,7 +110,8 @@ enum State {
     Thinking,
     /// Inside a text block.
     Text,
-    /// Inside a block that is neither, with calls off: content, its end tag with it.
+    /// Inside a block that is no call, because calls are off or its header is followed by no
+    /// function name: content, its end tag with it.
     Plain,
     /// A call's name, from after the header.
     Name,
@@ -139,6 +139,8 @@ pub struct InklingScan {
     /// Text not yet decided.
     buf: String,
     calls: usize,
+    /// The blocks read as content because no function name followed their header.
+    unnamed: usize,
 }
 
 impl InklingScan {
@@ -151,6 +153,7 @@ impl InklingScan {
             state: State::Idle,
             buf: String::new(),
             calls: 0,
+            unnamed: 0,
         }
     }
 
@@ -169,6 +172,14 @@ impl InklingScan {
     pub fn without_calls(mut self) -> Self {
         self.calls_on = false;
         self
+    }
+
+    /// How many blocks of the turn so far were read as content because no function name followed
+    /// their header (prose, an empty name, a name with `<` or a line break). A block of a request
+    /// that reads no call ([`InklingScan::without_calls`]) is no such block.
+    #[must_use]
+    pub fn unnamed_blocks(&self) -> usize {
+        self.unnamed
     }
 
     /// Feeds text; returns what may be sent and the calls that closed.
@@ -246,8 +257,7 @@ impl InklingScan {
                 } else if self.calls_on {
                     self.state = State::Name;
                 } else {
-                    out.content.push_str(HEADER);
-                    self.state = State::Plain;
+                    self.plain_block(out);
                 }
                 Ok(true)
             }
@@ -276,13 +286,15 @@ impl InklingScan {
                 let Some(at) = self.buf.find(TOOL_JSON) else {
                     let upto = self.buf.len() - partial_suffix(&self.buf, TOOL_JSON);
                     if self.buf[..upto].contains(['<', '\n']) {
-                        return Err(self.no_name(&self.buf[..upto]));
+                        self.unnamed_block(out);
+                        return Ok(true);
                     }
                     return Ok(false);
                 };
                 let name = self.buf[..at].to_owned();
                 if name.is_empty() || name.contains(['<', '\n']) {
-                    return Err(self.no_name(&name));
+                    self.unnamed_block(out);
+                    return Ok(true);
                 }
                 self.buf.drain(..at + TOOL_JSON.len());
                 self.state = State::Prefix { name };
@@ -338,6 +350,19 @@ impl InklingScan {
         }
     }
 
+    /// [`InklingScan::plain_block`] for a header that no function name follows, counted.
+    fn unnamed_block(&mut self, out: &mut Scanned) {
+        self.unnamed += 1;
+        self.plain_block(out);
+    }
+
+    /// The block the header just read opens is no call: its text, from the header to its end tag,
+    /// is content as the model wrote it. The block's text is still in the buffer.
+    fn plain_block(&mut self, out: &mut Scanned) {
+        out.content.push_str(HEADER);
+        self.state = State::Plain;
+    }
+
     /// The text of an open block that may be sent: up to its end, which is consumed (`true`), or
     /// all but the tail that could still become it.
     fn block_text(&mut self) -> (String, bool) {
@@ -374,14 +399,6 @@ impl InklingScan {
             name: name.clone(),
             args,
         })
-    }
-
-    fn no_name(&self, found: &str) -> InklingError {
-        let end = found.find(['<', '\n']).map_or(found.len(), |at| at + 1);
-        InklingError::NoName {
-            index: self.calls,
-            found: quote(&found[..end]),
-        }
     }
 
     fn bad_call(&self, name: &str, found: &str) -> InklingError {
