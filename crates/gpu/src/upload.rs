@@ -31,9 +31,11 @@ const SLOTS: usize = 3;
 /// The most bytes one slot holds: pieces of this size amortize the copy
 /// enqueue and the event around them, and larger slots would pin host
 /// memory the tiers need for little more overlap. A ring whose pieces are read from
-/// their files ([`READ_PIECES`]) takes twice the bytes: each piece's reads end in a barrier
-/// of the whole team, and fewer pieces pay it less often.
-const SLOT_MAX: usize = if READ_PIECES { 64 << 20 } else { 32 << 20 };
+/// their files ([`UploadRing::reading`]) takes twice the bytes: each piece's reads end in a
+/// barrier of the whole team, and fewer pieces pay it less often.
+const SLOT_MAX: usize = 32 << 20;
+/// The most bytes one slot of a ring that reads its pieces holds.
+const SLOT_MAX_READING: usize = if READ_PIECES { 2 * SLOT_MAX } else { SLOT_MAX };
 /// The least bytes one slot holds, so a small load — a gate's few tensors —
 /// pins a small ring rather than a maximum one.
 const SLOT_MIN: usize = 256 << 10;
@@ -55,7 +57,7 @@ struct Slot {
 pub(crate) struct UploadRing {
     slots: Vec<Slot>,
     next: usize,
-    /// The files whose mappings the pieces are slices of ([`UploadRing::read_from`]): a piece of
+    /// The files whose mappings the pieces are slices of ([`UploadRing::reading`]): a piece of
     /// one is read from its file into the slot rather than copied from its pages.
     origins: Vec<os::MappedFile>,
     /// The load's count of placed bytes ([`UploadRing::report_load`]): `None` for a ring that
@@ -87,7 +89,9 @@ pub(crate) struct Stage<'a> {
 }
 
 impl UploadRing {
-    /// Upper bound on this ring's pinned host bytes, including small loads.
+    /// Upper bound on the pinned host bytes of a ring made by [`UploadRing::new`], including
+    /// small loads: the one a parts load plans its host room around. A reading ring's slots
+    /// reach [`SLOT_MAX_READING`], and no host plan counts them.
     pub(crate) const HOST_MAX: u64 = (SLOTS * SLOT_MAX) as u64;
 
     /// A ring for a load of `budget` upload bytes: [`SLOTS`] slots of the
@@ -95,9 +99,14 @@ impl UploadRing {
     /// nothing takes no slots. `stream`'s context must be current (the
     /// pinned allocation and the events are made in it).
     pub(crate) fn new(stream: &CudaStream, budget: usize) -> Result<UploadRing, GpuError> {
+        UploadRing::sized(stream, budget, SLOT_MAX)
+    }
+
+    /// [`UploadRing::new`] with slots up to `slot_max`.
+    fn sized(stream: &CudaStream, budget: usize, slot_max: usize) -> Result<UploadRing, GpuError> {
         let ctx = stream.context();
         let n = usize::from(budget != 0) * SLOTS;
-        let slot = budget.div_ceil(SLOTS).clamp(SLOT_MIN, SLOT_MAX);
+        let slot = budget.div_ceil(SLOTS).clamp(SLOT_MIN, slot_max);
         let mut slots = Vec::with_capacity(n);
         for _ in 0..n {
             slots.push(Slot {
@@ -121,19 +130,25 @@ impl UploadRing {
         })
     }
 
-    /// Take the pieces that are slices of `split`'s file mappings from their files, as
-    /// [`READ_PIECES`] says, so those pages are never touched. A file that cannot be opened for
+    /// A ring for a load of `budget` upload bytes that takes the pieces that are slices of
+    /// `split`'s file mappings from their files, as [`READ_PIECES`] says, so those pages are
+    /// never touched, in slots up to [`SLOT_MAX_READING`]. A file that cannot be opened for
     /// reads is refused by name.
-    pub(crate) fn read_from(&mut self, split: &Split) -> Result<(), GpuError> {
+    pub(crate) fn reading(
+        stream: &CudaStream,
+        budget: usize,
+        split: &Split,
+    ) -> Result<UploadRing, GpuError> {
+        let mut ring = UploadRing::sized(stream, budget, SLOT_MAX_READING)?;
         if READ_PIECES {
             for (map, path) in split.file_maps() {
                 let origin = os::MappedFile::new(map, path).map_err(|e| {
-                    GpuError::shape("UploadRing::read_from", format!("{}: {e}", path.display()))
+                    GpuError::shape("UploadRing::reading", format!("{}: {e}", path.display()))
                 })?;
-                self.origins.push(origin);
+                ring.origins.push(origin);
             }
         }
-        Ok(())
+        Ok(ring)
     }
 
     /// Count this ring's pieces in the load's progress ([`load_progress`]): the budget it was made
@@ -213,7 +228,7 @@ impl UploadRing {
                 let off = u64::try_from(at).map_err(|_| {
                     GpuError::shape(what, format!("tensor {name}: byte {at} passes u64"))
                 })?;
-                self.push(stream, dst + off, &run[..piece])?;
+                self.push(stream, dst + off, &run[..piece], (what, name))?;
                 at += piece;
                 run = &run[piece..];
                 left -= piece;
@@ -318,11 +333,15 @@ impl UploadRing {
     /// One piece: wait the next slot's earlier copy out, memcpy the piece
     /// into it, enqueue the device copy, and record the slot's event after
     /// it — the event is what the next use of the slot and the drop wait.
+    /// A read the file cannot give is refused under `name`, the stream drained
+    /// first: a piece before this one may still be copying into the caller's
+    /// buffer, which this error is about to drop.
     fn push(
         &mut self,
         stream: &CudaStream,
         at: sys::CUdeviceptr,
         piece: &[u8],
+        (what, name): (&'static str, &str),
     ) -> Result<(), GpuError> {
         let origin = origin_of(&self.origins, piece);
         let i = self.next;
@@ -337,7 +356,8 @@ impl UploadRing {
         match origin {
             Some((file, offset)) => {
                 if let Err(detail) = read_pool(staging, file, offset) {
-                    return Err(GpuError::shape("UploadRing::push", detail));
+                    let _ = stream.synchronize();
+                    return Err(GpuError::shape(what, format!("tensor {name}: {detail}")));
                 }
             }
             None => memcpy_pool(staging, piece),
@@ -615,7 +635,7 @@ pub(crate) fn bytes_of<T: DeviceCopy>(data: &[T]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use super::{TEAM_MIN, origin_of, read_pool};
+    use super::{Stage, TEAM_MIN, UploadRing, origin_of, read_pool};
     use crate::GpuError;
     use crate::mxfp4::{Mxfp4, Nvfp4, repack};
     use crate::q8f32::{E4m3Scales, bf16_mxfp8_planes, e4m3_planes};
@@ -737,5 +757,53 @@ mod tests {
                 && err.contains("the file ends"),
             "{err}"
         );
+    }
+
+    /// A tensor whose file ends inside it is refused under its own name, with the stream drained
+    /// first: the first piece of it was already enqueued, and the buffer this error drops is
+    /// the one that copy writes.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_failed_read_is_refused_under_its_tensor() {
+        let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let bytes = vec![7u8; 8 << 20];
+        let (path, map) = mapped("push", &bytes);
+        let short = std::env::temp_dir().join(format!("upload-{}-push-short", std::process::id()));
+        std::fs::write(&short, &bytes[..4 << 20]).expect("the short file is written");
+        let mut ring = UploadRing::new(&stream, bytes.len()).expect("a ring");
+        ring.origins
+            .push(os::MappedFile::new(&map, &short).expect("the origin opens"));
+        let dst =
+            cuda_core::DeviceBuffer::from_host(&stream, &vec![0u8; bytes.len()]).expect("a buffer");
+        let stage = Stage {
+            what: "test",
+            name: "test_tensor.weight",
+            dst: dst.cu_deviceptr(),
+            dst_bytes: dst.num_bytes(),
+        };
+        let err = ring
+            .copy_bytes(&stream, &stage, &[&map[..]], bytes.len())
+            .expect_err("the file ends inside the tensor");
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&short));
+        let err = err.to_string();
+        assert!(
+            err.contains("tensor test_tensor.weight") && err.contains("the file ends"),
+            "{err}"
+        );
+    }
+
+    /// A ring that reads no piece from a file pins the slots every platform pins, however large
+    /// its budget: the larger slot is the reading ring's alone.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_ring_that_reads_nothing_pins_the_common_slot() {
+        let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let mut ring = UploadRing::new(&stream, 1 << 30).expect("a ring");
+        let sizes: Vec<usize> = ring
+            .slots
+            .iter_mut()
+            .map(|s| s.host.as_mut_slice().len())
+            .collect();
+        assert_eq!(sizes, [super::SLOT_MAX; super::SLOTS]);
     }
 }

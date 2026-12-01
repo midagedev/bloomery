@@ -710,8 +710,7 @@ impl Weights {
         // drains the copies, so no buffer of a refused load is freed while a
         // copy still writes it.
         let budget = kept.iter().map(|&(_, t)| upload_budget(t)).sum();
-        let mut ring = UploadRing::new(stream, budget)?;
-        ring.read_from(split)?;
+        let mut ring = UploadRing::reading(stream, budget, split)?;
         ring.report_load(budget);
         for (shard, t) in kept {
             file_slot(&t.name)?;

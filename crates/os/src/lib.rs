@@ -2074,9 +2074,11 @@ pub fn read_at_uninit(
 ///
 /// Windows: a handle opened for overlapped I/O, because I/O on a synchronous handle takes the file
 /// object's lock, so the reads of any number of threads on one such handle run one at a time. Other
-/// platforms: the plain read-only open, whose `pread` is concurrent as it stands.
+/// platforms: the plain read-only open, whose `pread` is concurrent as it stands. Private: the
+/// handle is [`MappedFile`]'s and is read only through [`read_at_uninit`], which waits out each
+/// read on the calling thread's own event; no other reader of it is vouched for.
 #[cfg(windows)]
-pub fn open_parallel_reads(path: &Path) -> Result<File, OsError> {
+fn open_parallel_reads(path: &Path) -> Result<File, OsError> {
     use std::os::windows::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
@@ -2089,9 +2091,10 @@ pub fn open_parallel_reads(path: &Path) -> Result<File, OsError> {
 ///
 /// Windows: a handle opened for overlapped I/O, because I/O on a synchronous handle takes the file
 /// object's lock, so the reads of any number of threads on one such handle run one at a time. Other
-/// platforms: the plain read-only open, whose `pread` is concurrent as it stands.
+/// platforms: the plain read-only open, whose `pread` is concurrent as it stands. Private: the
+/// handle is [`MappedFile`]'s and is read only through [`read_at_uninit`].
 #[cfg(not(windows))]
-pub fn open_parallel_reads(path: &Path) -> Result<File, OsError> {
+fn open_parallel_reads(path: &Path) -> Result<File, OsError> {
     File::open(path).map_err(OsError::Io)
 }
 
@@ -2112,7 +2115,8 @@ pub struct MappedFile {
 
 impl MappedFile {
     /// The file at `path` whose whole mapping is `map` (file offset `o` at index `o`), opened for
-    /// the reads of several threads ([`open_parallel_reads`]).
+    /// the reads of several threads: on Windows a handle for overlapped I/O, whose reads are
+    /// [`MappedFile::read_exact_at`]'s alone.
     pub fn new(map: &[u8], path: &Path) -> Result<MappedFile, OsError> {
         Ok(MappedFile {
             base: map.as_ptr().addr(),

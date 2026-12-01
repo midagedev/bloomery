@@ -876,7 +876,8 @@ fn dense_card(t: &TensorInfo) -> Option<CardFormat> {
         return Some(accepts::leg_card_format(t.ty));
     }
     // A Q8_0 routed stack loads in the leg's blocks at once: the planes its type's own layout
-    // makes would be written, freed and written again.
+    // makes would be written, freed and written again. The plan's rule gives every routed stack
+    // the leg's format by its own type, so the type of the layer's other stack does not matter.
     if t.name.ends_with("_exps.weight") && t.ty == gguf::GgmlType::Q8_0 {
         return Some(CardFormat::KQuant);
     }
@@ -2737,8 +2738,9 @@ impl ChainBody for Body {
 
 #[cfg(test)]
 mod tests {
-    use super::{CardFormat, conv_scale, dense_card};
+    use super::{CardFormat, Program, accepts, conv_scale, dense_card};
     use gguf::{GgmlType, TensorInfo};
+    use model::placement::{ModelTensor, Role};
 
     fn tensor(name: &str, ty: GgmlType) -> TensorInfo {
         TensorInfo {
@@ -2765,6 +2767,45 @@ mod tests {
         );
         assert_eq!(card("blk.20.attn_q.weight", GgmlType::Q8_0), None);
         assert_eq!(card("blk.0.ffn_gate_up_exps.weight", GgmlType::NVFP4), None);
+    }
+
+    /// A routed stack loads in the format the plan's rule gives its own type, whatever the type of
+    /// its layer's other stack: a layer of a K-quant, i-quant or NVFP4 fused stack and a Q8_0 down
+    /// is one the plan admits (`leg_runs`) and loads as the stacks the leg reads by their own
+    /// types, the Q8_0 down in the leg's blocks as an all-Q8_0 layer's is, and no stack of it is
+    /// left in a form the leg refuses.
+    #[test]
+    fn a_routed_stack_loads_in_the_plans_format_beside_any_other_stack() {
+        const FUSED: &str = "blk.20.ffn_gate_up_exps.weight";
+        const DOWN: &str = "blk.20.ffn_down_exps.weight";
+        let rule = accepts::routed_rule(Program::Inkling2Body);
+        let planned = |name: &str, ty| {
+            let stack = ModelTensor {
+                name: name.to_owned(),
+                shard: 0,
+                layer: Some(20),
+                role: Role::RoutedExperts,
+                ty,
+                dims: vec![256, 4, 2],
+                file_bytes: 0,
+                gathered_rows: None,
+            };
+            rule.format(&stack).expect("a stack of a named part")
+        };
+        let loaded = |name: &str, ty| dense_card(&tensor(name, ty)).or(CardFormat::of(ty));
+        for fused in [
+            GgmlType::Q8_0,
+            GgmlType::Q4_K,
+            GgmlType::IQ3_S,
+            GgmlType::NVFP4,
+        ] {
+            let layer = [fused, fused, GgmlType::Q8_0];
+            assert_eq!(accepts::leg_runs(Program::Inkling2Body, layer), Some(true));
+            for (name, ty) in [(FUSED, fused), (DOWN, GgmlType::Q8_0)] {
+                assert!(planned(name, ty).is_some(), "{name} {ty}: no plan format");
+                assert_eq!(loaded(name, ty), planned(name, ty), "{name} {ty}");
+            }
+        }
     }
 
     /// The conv scales are the reference's `1 / √(taps + 1)` and `1 / √(2·taps + 1)`.

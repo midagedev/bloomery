@@ -776,8 +776,27 @@ mod agent {
                 ])
             );
             let _note = super::super::slot_note_tests();
-            note_tiers(&tiers);
-            assert_eq!(noted_tiers().as_deref(), Some(&tiers[..]));
+            let before = noted_tiers();
+            {
+                let _restore = KeepTiers(before.clone());
+                note_tiers(&tiers);
+                assert_eq!(noted_tiers().as_deref(), Some(&tiers[..]));
+            }
+            assert_eq!(
+                noted_tiers(),
+                before,
+                "the test leaves the noted tiers as it found them"
+            );
+        }
+
+        /// Puts the tiers that were noted back when it goes out of scope: the note is
+        /// process-wide, and a test that sets it must not leave it for another.
+        struct KeepTiers(Option<Vec<Tier>>);
+
+        impl Drop for KeepTiers {
+            fn drop(&mut self) {
+                *TIERS.lock().unwrap_or_else(PoisonError::into_inner) = self.0.take();
+            }
         }
 
         /// One HTTP/1.0 `GET /health` of the early listener at `addr`: its JSON body.
