@@ -349,8 +349,10 @@ blk_sweep() { tool_selftest sweep.sh; }
 # mac-gate.sh runs the Metal gate on a Mac: the refusals (another host, a box card name, a macOS below the floor, no device), the
 # bound and the lock, on a stub gate binary, on any host.
 blk_macgate() { tool_selftest mac-gate.sh; }
-# win-gate.sh runs the host crates' tests on Windows: the refusals (another host, Windows on Arm, Cygwin, --gpu and --oxide,
-# no arguments) and the hand-over of every word to tools/gate.sh with its exit code, on a stub gate runner, on any host.
+# win-gate.sh runs the host crates' tests on Windows, and a device crate's with --oxide: the refusals (another host, Windows on
+# Arm, Cygwin, --gpu, --oxide out of place, no arguments, no cargo-oxide, a bad lock hook) and the hand-over of every word to
+# tools/gate.sh with its exit code; for --oxide the build outside the card's lock, the run inside it, the lock's return on a red
+# run, a held lock and a TERM, on stub gate, oxide-host and lock helpers, on any host.
 blk_wingate() { tool_selftest win-gate.sh; }
 # check-bounded.sh: the scan reads the tree, its self-test reads fixtures (path composed, see blk_scancheck).
 blk_boundedscan() { local c=bounded; bash "$(dirname "$0")/check-$c.sh" > /dev/null && blk_scancheck "$c"; }

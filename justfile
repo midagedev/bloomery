@@ -106,10 +106,23 @@ lab-metal:
 
 # The host crates' tests on an x86_64 Windows host under Git Bash, their cfg(windows) arms with them: tools/win-gate.sh
 # refuses any other host by name and hands the call to tools/gate.sh (the build and run bounds, the exit code). Plain
-# cargo, so no device crate. A lab-, not gate-, recipe: the box runs Linux, so no landing selects it. tools/recipes.py
-# reads its tests under x86_64-pc-windows-msvc's cfg: a cfg(windows) test in a crate this list leaves out is an orphan.
+# cargo, so no device crate (`lab-windows-gpu` runs the device tests). A lab-, not gate-, recipe: the box runs Linux, so no
+# landing selects it. tools/recipes.py reads its tests under x86_64-pc-windows-msvc's cfg: a cfg(windows) test in a crate
+# no Windows recipe runs is an orphan.
 lab-windows:
     BLOOMERY_GATE_BOUND=1800 ./tools/win-gate.sh -p bloomery-decision -p bloomery-device -p bloomery-embed -p bloomery-engram -p bloomery-gguf -p bloomery-hf -p bloomery-jinja -p bloomery-levers -p bloomery-model -p bloomery-model-hf -p bloomery-models -p bloomery-os -p bloomery-placement -p bloomery-qdot -p bloomery-quantize -p bloomery-record -p bloomery-refset -p bloomery-runtime -p bloomery-safetensors -p bloomery-sampler -p bloomery-threads -p bloomery-tokenizer -p bloomery-verbs -p bloomery-vision
+
+# The device tests the Windows port owns, on an x86_64 Windows host under Git Bash with a CUDA card: bloomery-gpu's lib test
+# of the Windows release's PTX (`hw_a_refused_cubin_loads_the_bundles_ptx_on_windows`: a PE keeps its PTX as the bundle
+# itself, so after a refused cubin the load reads that bundle's PTX and every kernel entry resolves). tools/win-gate.sh --oxide
+# builds it with `cargo oxide test` (the pin's cargo-oxide, tools/oxide-host.sh's checks) outside the card's lock, then runs
+# it under the lock (`WIN_GATE_CARD_LOCK`, a helper script; unset, no lock) and gives the lock back on every end; plain cargo
+# cannot build a device crate, so `lab-windows` has no such test. A lab-, not gate-, recipe: no landing selects it, as the box
+# runs Linux. tools/recipes.py reads its tests under x86_64-pc-windows-msvc's cfg, so the cfg(windows) test is run by a
+# recipe. One exact name keeps the filter from running any other ignored test of the lib on this host (gate.sh ends 78 when
+# the name matches no test).
+lab-windows-gpu:
+    ./tools/win-gate.sh --oxide -p bloomery-gpu --release --lib -- --ignored --exact context_tests::hw_a_refused_cubin_loads_the_bundles_ptx_on_windows
 
 # Inkling 2 Mini's MLX folder read back on an Apple Silicon Mac: every tensor's span summed per shard and in all, against
 # the resident bytes the Metal plan names. It reads the machine's own copy of the folder, `$BLOOMERY_REF_MODEL`, after
