@@ -732,6 +732,24 @@ pub fn process_cache_root() -> Result<PathBuf, HfError> {
     cache_root(std::env::var_os("BLOOMERY_CACHE"), os::home_dir())
 }
 
+/// The root of the metadata a pick keeps (the header-only copies under `headers`, the listings
+/// under `listings`): `$BLOOMERY_META_CACHE` (`meta`) when set and non-empty, else the models
+/// folder `cache` itself, where the metadata has always been. Set, a folder that holds the
+/// models can change and the metadata stays.
+#[must_use]
+pub fn meta_root(meta: Option<OsString>, cache: &Path) -> PathBuf {
+    match meta {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => cache.to_path_buf(),
+    }
+}
+
+/// [`meta_root`] for this process: `$BLOOMERY_META_CACHE` and `cache`.
+#[must_use]
+pub fn process_meta_root(cache: &Path) -> PathBuf {
+    meta_root(std::env::var_os("BLOOMERY_META_CACHE"), cache)
+}
+
 /// Where `path` of `repo` ([`RepoRef::id`]) lives under `root`:
 /// `<root>/<owner>/<name>[@<rev>]/<path>`, a split set's subfolder kept so
 /// its shards stay siblings. A path that is
@@ -1239,6 +1257,18 @@ mod tests {
         assert_eq!(root.to_str(), Some(want));
         let err = cache_root(None, Some("".into())).expect_err("no home");
         assert_eq!(err.to_string(), refusal);
+    }
+
+    /// The metadata of a pick lives in the models folder unless a folder of its own is named.
+    #[test]
+    fn the_metadata_lives_in_the_models_folder_unless_told_otherwise() {
+        let models = Path::new("/models");
+        assert_eq!(meta_root(None, models), PathBuf::from("/models"));
+        assert_eq!(meta_root(Some("".into()), models), PathBuf::from("/models"));
+        assert_eq!(
+            meta_root(Some("/meta".into()), models),
+            PathBuf::from("/meta")
+        );
     }
 
     #[test]

@@ -554,6 +554,7 @@ fn accessors_read_their_rows() {
     let unset = read(&[], Scope::Every).expect("nothing is set");
     assert_eq!(unset.threads(), None);
     assert_eq!(unset.spin(), 20_000);
+    assert_eq!(unset.pick_jobs(), None);
     assert!(unset.ced());
     assert_eq!(unset.prefill(), "batch");
     assert_eq!(unset.prefill_group(), 2);
@@ -602,6 +603,7 @@ fn accessors_read_their_rows() {
         &env(&[
             (THREADS, " 3 "),
             (SPIN, "0"),
+            (PICK_JOBS, "3"),
             (CED, "off"),
             (PREFILL, "steps"),
             (PREFILL_GROUP, "1"),
@@ -649,6 +651,7 @@ fn accessors_read_their_rows() {
     .expect("every value is one its kind takes");
     assert_eq!(set.threads(), Some(3));
     assert_eq!(set.spin(), 0);
+    assert_eq!(set.pick_jobs(), Some(3));
     assert!(!set.ced());
     assert_eq!(set.prefill(), "steps");
     assert_eq!(set.prefill_group(), 8);
@@ -722,6 +725,7 @@ fn accessors_read_their_rows() {
         [
             THREADS,
             SPIN,
+            PICK_JOBS,
             CED,
             PREFILL,
             PREFILL_GROUP,
@@ -3699,6 +3703,31 @@ fn launch_queues_default_keep_refuse() {
         let line = r.to_string();
         assert!(line.contains("0.25x, 0.5x, 2x, 4x"), "{line}");
     }
+}
+
+/// The reads that check a start before its model is fetched count the process's threads once
+/// between them, and the read of the run counts again: the first early read's answer is every
+/// early read's, a run's read asks its own.
+#[test]
+fn early_reads_count_the_threads_once() {
+    use std::cell::Cell;
+    let counted = Cell::new(0);
+    let said = |line: &'static str| {
+        counted.set(counted.get() + 1);
+        Some(format!("{line} ({} counts)", counted.get()))
+    };
+    let early = OnceLock::new();
+    let first = launch_queues_note_in(&early, true, || said("first"));
+    let second = launch_queues_note_in(&early, true, || said("second"));
+    assert_eq!(first, Some("first (1 counts)".to_owned()));
+    assert_eq!(
+        second, first,
+        "the second early read takes the first's answer"
+    );
+    assert_eq!(counted.get(), 1, "one count for every early read");
+    let run = launch_queues_note_in(&early, false, || said("run"));
+    assert_eq!(run, Some("run (2 counts)".to_owned()));
+    assert_eq!(counted.get(), 2, "the run's read counts for itself");
 }
 
 /// `BLOOMERY_ROUTE_RESIDENT_BONUS` is [`BonusAsk::Unset`] unset in a binary that acts on it (the

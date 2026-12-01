@@ -12,6 +12,11 @@ use crate::{Class, HostLanes, InPlace, Kind, LeverSpec, Phase, Readers, Setter, 
 
 pub const THREADS: &str = "BLOOMERY_THREADS";
 pub const SPIN: &str = "BLOOMERY_SPIN";
+pub const PICK_JOBS: &str = "BLOOMERY_PICK_JOBS";
+
+/// The largest `BLOOMERY_PICK_JOBS`: far past the cores of any workstation, and past what the hub's
+/// link carries of the pick's header reads.
+pub const PICK_JOBS_MAX: u64 = 64;
 pub const CED: &str = "BLOOMERY_CED";
 pub const PREFILL: &str = "BLOOMERY_PREFILL";
 pub const PREFILL_GROUP: &str = "BLOOMERY_PREFILL_GROUP";
@@ -202,6 +207,26 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         default: Unset::Is("20000"),
         doc: "Spin iterations a waiting pool thread makes before it parks. Read when the \
               pool is built.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: PICK_JOBS,
+        class: Class::C,
+        kind: Kind::Count {
+            min: 1,
+            max: PICK_JOBS_MAX,
+            trim: false,
+        },
+        default: Unset::Means("a quarter of the physical cores, 1 to 8"),
+        doc: "`bloomery-serve --recommend`: the plan children (`--plan --json` runs of the server's \
+              own binary, one per probed row) that run at once; 1 runs them one after another, as \
+              the pick has always run them. A child costs about one core, and past a quarter of \
+              the physical cores the children slow each other more than they overlap. Every \
+              child reads the cards as the pick's own process read them once, so a value moves no \
+              plan. Read when the pick starts.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
@@ -2433,6 +2458,14 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
          `<dir>/<owner>/<name>[@<rev>]/<file>`; `~/.cache/bloomery/hf` when unset.",
     ),
     path(
+        "BLOOMERY_META_CACHE",
+        None,
+        "The directory the metadata of a pick is kept in: the header-only copies of the rows' \
+         files (`headers/`) and the commit-keyed listings (`listings/`). `$BLOOMERY_CACHE` \
+         itself when unset, where they have always been, so a folder that holds the models can \
+         change without the next `--recommend` reading every header again.",
+    ),
+    path(
         "BLOOMERY_COSTS",
         None,
         "The directory of the cost store, where a load keeps what it timed for the expert \
@@ -3122,6 +3155,14 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
          lists, as its own. `serve_client::serve_cmd` sets it on the child only where \
          `BLOOMERY_CARD_HELD=1`; a value that is not a pid, or a fellow named where the run does \
          not hold its card, is refused by name.",
+    ),
+    runner(
+        "BLOOMERY_PICK_CENSUS",
+        None,
+        "The cards as the process that runs a pick's plan children read them once (the text \
+         `gpu_census::given_text` writes): the server's census (`crates/gpu-gates/src/gpu_census.rs`) \
+         answers with it, opening no context and running no `nvidia-smi`. `model_file::pick` sets \
+         it on each `--plan --json` child; a value that is not that text is refused by name.",
     ),
     runner(
         "BLOOMERY_GATE_V41_LOAD",

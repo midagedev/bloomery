@@ -2738,6 +2738,17 @@ fn anchor(device: usize) -> Result<Arc<CudaContext>, GpuError> {
     }
 }
 
+/// Whether this process holds visible device `device`'s anchor ([`anchor`]): a card opened here,
+/// whose primary context and bundle the census then reads as taken.
+#[must_use]
+pub fn card_held(device: usize) -> bool {
+    ANCHORS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(device)
+        .is_some_and(Option::is_some)
+}
+
 /// Device `dev`'s free bytes, read on its primary context: the context the
 /// load itself will run in, so the reading already carries the context's own
 /// creation cost (which a plan's cap adds back,

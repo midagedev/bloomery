@@ -102,7 +102,9 @@
 //! NAME[:VARIANT]` (a catalog model by its name, an alias or its seat word, `hf::catalog`) picks
 //! the row of the model that holds on this machine, fetches it at its pinned commit (`--revision
 //! REV` reads another) and starts it; `--recommend` does that pick for every model and prints it,
-//! `--dry-run` for one, each with `--json` as one document on stdout; `--plan --json` ends with
+//! `--dry-run` for one, each with `--json` as one document on stdout (`--recommend --events` as
+//! one line a model, each printed as its pick is decided; the rows are picked side by side,
+//! `BLOOMERY_PICK_JOBS` plan children at once); `--plan --json` ends with
 //! the plan as one JSON line (`bloomery_gpu_gates::start`). The start's events are JSON lines on
 //! stdout (`serve::event`: `pick`, `bound`, `ready`, `error`, `stopped`), its listener answers
 //! `/health` 503 `loading` from before the fetch, and every refusal ends with the status of
@@ -187,9 +189,11 @@ mod place;
 
 #[cfg(feature = "glm5next")]
 mod drive {
+    use std::cell::RefCell;
     use std::ffi::OsString;
     use std::path::Path;
     use std::process::ExitCode;
+    use std::sync::OnceLock;
 
     use bloomery_gpu_gates::serve_config::SOURCE_FLAGS;
     use bloomery_gpu_gates::side_seat;
@@ -221,7 +225,7 @@ mod drive {
         let words: Vec<&str> = Model::all().map(Model::word).collect();
         format!(
             "usage: bloomery-serve [--model NAME[:VARIANT]|{}|{}] \
-             [--config FILE] [--revision REV] [--recommend] [--dry-run] [--json] \
+             [--config FILE] [--revision REV] [--recommend] [--dry-run] [--json] [--events] \
              [-m PATH | --model-file PATH | --hf <repo>[@<rev>][:<quant>]] [--head <weights> \
              [--head-config <file>]] [--embd-model FILE | --embd-hf \
              <repo>[@<rev>][:<quant>]] [--embd-ctx N] [--embd-cache-bytes N] [--embd-mmproj FILE | \
@@ -365,6 +369,9 @@ models (the --model word is optional with a model file: the file's architecture 
         dry_run: bool,
         /// `--recommend`: the pick for every model of the catalog, then stop.
         recommend: bool,
+        /// `--events`: `--recommend` as `bloomery.event/1` lines (`machine`, a `model` a row as it
+        /// is decided, `done`) instead of one document.
+        events: bool,
         /// `--revision`: read the picked repos at this revision instead of the rows' commits.
         revision: Option<String>,
     }
@@ -379,6 +386,7 @@ models (the --model word is optional with a model file: the file's architecture 
                 "--json" => agent.json = true,
                 "--dry-run" => agent.dry_run = true,
                 "--recommend" => agent.recommend = true,
+                "--events" => agent.events = true,
                 _ => {
                     kept.push(flag.clone());
                     kept.extend(value.cloned());
@@ -783,6 +791,9 @@ models (the --model word is optional with a model file: the file's architecture 
             Err(e) => return refuse(Code::Usage, e),
         };
         let asked = |flag: &str| llama_launch::serve_option(&args, flag);
+        if let Err(e) = check_events(&agent) {
+            return refuse(Code::Usage, e);
+        }
         start::set_plan_json(agent.json && asked("--plan"));
         let ((word, name), rest) = match take_model(&args) {
             Ok(v) => v,
@@ -1139,8 +1150,21 @@ models (the --model word is optional with a model file: the file's architecture 
         out
     }
 
-    /// The models of `entries` on stdout: the JSON contract's one document (`start` the argument
-    /// list a dry run's start would run), or lines for a person.
+    /// The JSON contract's one document: the `machine` object, each model's entry in the
+    /// catalog's order, and `start` (the argument list a dry run's start would run) when there is one.
+    fn recommend_document(machine: Value, entries: &[Value], start: Option<Vec<String>>) -> Value {
+        let mut doc = json!({
+            "schema": "bloomery.recommend/1",
+            "machine": machine,
+            "models": entries,
+        });
+        if let Some(argv) = start {
+            doc["start"] = json!(argv);
+        }
+        doc
+    }
+
+    /// The models of `entries` on stdout: the JSON contract's one document, or lines for a person.
     fn print_models(json: bool, machine: &Machine, entries: &[Value], start: Option<Vec<String>>) {
         if !json {
             for entry in entries {
@@ -1148,19 +1172,123 @@ models (the --model word is optional with a model file: the file's architecture 
             }
             return;
         }
-        let mut doc = json!({
-            "schema": "bloomery.recommend/1",
-            "machine": machine.json(),
-            "models": entries,
-        });
-        if let Some(argv) = start {
-            doc["start"] = json!(argv);
+        println!("{}", recommend_document(machine.json(), entries, start));
+    }
+
+    /// The rows of a `--recommend` as they are decided: with `--events` each is a `model` line at
+    /// once, after the `machine` line; without, they are kept for the document, in the order of the
+    /// catalog whatever the order they were decided in.
+    struct Rows<'a> {
+        events: bool,
+        models: usize,
+        entries: Vec<Option<Value>>,
+        emit: &'a mut dyn FnMut(&Event<'_>),
+    }
+
+    impl<'a> Rows<'a> {
+        fn new(events: bool, models: usize, emit: &'a mut dyn FnMut(&Event<'_>)) -> Rows<'a> {
+            Rows {
+                events,
+                models,
+                entries: vec![None; models],
+                emit,
+            }
         }
-        println!("{doc}");
+
+        /// The first line of the stream.
+        fn machine(&mut self, machine: &Value) {
+            if self.events {
+                (self.emit)(&Event::Machine {
+                    machine,
+                    models: self.models,
+                });
+            }
+        }
+
+        /// Row `i`'s entry, decided.
+        fn decided(&mut self, i: usize, entry: Value) {
+            if self.events {
+                (self.emit)(&Event::Model(&entry));
+            }
+            self.entries[i] = Some(entry);
+        }
+
+        /// The last line of a stream that decided every row.
+        fn done(&mut self) {
+            if self.events {
+                (self.emit)(&Event::Done);
+            }
+        }
+
+        /// The entries, in the catalog's order.
+        fn entries(self) -> Vec<Value> {
+            self.entries.into_iter().flatten().collect()
+        }
+    }
+
+    /// `--events` is the stream of a `--recommend` and not of a document: anything else is a
+    /// usage refusal naming what to give.
+    fn check_events(agent: &Agent) -> Result<(), GateError> {
+        if agent.events && (!agent.recommend || agent.json) {
+            return Err(Refusal::new(
+                Code::Usage,
+                "--events is the event stream of --recommend: give it with --recommend and \
+                 without --json, which prints the same rows as one document",
+            )
+            .offering(&["--recommend", "--events"])
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The census text the plan children of a pick are handed ([`gpu_census::GIVEN`]): the cards
+    /// as `machine` read them, and each card's free bytes once this process holds it, which is what
+    /// the plan of a seat that holds its card before it plans reads. The cards are held here, the
+    /// process's anchor and bundle staying until it ends.
+    fn given_census(machine: &Machine) -> Result<String, GateError> {
+        for card in &machine.census {
+            bloomery_gpu::Gpu::hold_card(
+                &card.name,
+                Some(model::placement::workstation::DeviceId {
+                    ordinal: card.ordinal,
+                    uuid: card.uuid,
+                }),
+            )?;
+        }
+        let held = bloomery_gpu::census()?;
+        let held_free = machine
+            .census
+            .iter()
+            .map(|card| {
+                held.iter()
+                    .find(|h| h.ordinal == card.ordinal && h.uuid == card.uuid)
+                    .map(|h| h.free_bytes)
+                    .ok_or_else(|| {
+                        GateError::from(format!(
+                            "{}: the card the census named is gone from the census read after it was held",
+                            card.name
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<u64>, GateError>>()?;
+        Ok(gpu_census::given_text(&machine.census, &held_free))
+    }
+
+    /// The plan children `--recommend` runs at once: `BLOOMERY_PICK_JOBS`, else
+    /// [`model_file::pick::default_children`] of this machine's physical cores.
+    fn pick_children() -> Result<usize, GateError> {
+        if let Some(set) = bloomery_levers::pick_jobs()? {
+            return Ok(set);
+        }
+        let cores = threads::physical_cores()
+            .map_err(|e| format!("the physical cores a pick sizes its children by: {e}"))?;
+        Ok(model_file::pick::default_children(cores))
     }
 
     /// `--recommend`: the pick of every catalog model (or of the one `--model` names), under the
-    /// user's flags, printed; the exit is 0 whether or not a model fits (each entry says).
+    /// user's flags, printed; the exit is 0 whether or not a model fits (each entry says). The
+    /// rows are picked side by side; `--events` prints each model as its pick is decided, else
+    /// the one document or the lines hold the catalog's order.
     fn recommend(agent: &Agent, name: Option<CatalogRef>, flags: &[String]) -> ExitCode {
         if let Err(e) = serve::preflight::driver(&start::driver_found()) {
             return refuse(Code::NoDevice, e.into());
@@ -1168,6 +1296,10 @@ models (the --model word is optional with a model file: the file's architecture 
         let machine = match Machine::read() {
             Ok(m) => m,
             Err(e) => return refuse(Code::NoDevice, e),
+        };
+        let children = match pick_children() {
+            Ok(k) => k,
+            Err(e) => return refuse(Code::Lever, e),
         };
         let targets: Vec<CatalogRef> = match name {
             Some(target) => vec![target],
@@ -1179,30 +1311,86 @@ models (the --model word is optional with a model file: the file's architecture 
                 })
                 .collect(),
         };
-        let mut entries = Vec::new();
-        for target in &targets {
-            match choose(target, &machine, agent, flags) {
-                Ok(outcome) => entries.push(catalog::model_json(target.model, &outcome)),
-                Err(e) => return refuse(Code::Refused, e),
-            }
+        let for_pick = machine.for_pick();
+        let asks: Vec<model_file::pick::Ask<'_>> = targets
+            .iter()
+            .map(|target| model_file::pick::Ask {
+                target,
+                machine: &for_pick,
+                flags,
+                revision: agent.revision.as_deref(),
+                kept_listings: true,
+            })
+            .collect();
+        // The census the children are handed: read once here, with the cards held as a plan that
+        // holds its card reads them. It is made while the hub is asked, and a child waits for it.
+        let given: OnceLock<Result<String, String>> = OnceLock::new();
+        let census = || {
+            given
+                .get_or_init(|| given_census(&machine).map_err(|e| e.to_string()))
+                .clone()
+        };
+        let pool = model_file::pick::Pool {
+            children,
+            census: Some(&census),
+            host_room: Some(machine.host_room),
+        };
+        let mut emit = |e: &Event<'_>| event::emit(e);
+        let rows = RefCell::new(Rows::new(agent.events, targets.len(), &mut emit));
+        let mut failed: Option<String> = None;
+        std::thread::scope(|scope| {
+            scope.spawn(|| drop(census()));
+            model_file::pick::choose_each(
+                &asks,
+                &pool,
+                || rows.borrow_mut().machine(&machine.json()),
+                &mut |i, answer| {
+                    if failed.is_some() {
+                        return;
+                    }
+                    match answer {
+                        Ok(outcome) => rows
+                            .borrow_mut()
+                            .decided(i, catalog::model_json(targets[i].model, &outcome)),
+                        Err(e) => failed = Some(e),
+                    }
+                },
+            );
+        });
+        if let Some(e) = failed {
+            return refuse(Code::Refused, e.into());
         }
-        print_models(agent.json, &machine, &entries, None);
+        let mut rows = rows.into_inner();
+        if agent.events {
+            rows.done();
+            return ExitCode::SUCCESS;
+        }
+        print_models(agent.json, &machine, &rows.entries(), None);
         ExitCode::SUCCESS
     }
 
-    /// The pick of `target` on `machine` under the user's `flags`.
+    /// The pick of `target` on `machine` under the user's `flags`; a start that only reports
+    /// (`kept_listings`) takes the listings the pick kept.
     fn choose(
         target: &CatalogRef,
         machine: &Machine,
         agent: &Agent,
         flags: &[String],
     ) -> Result<Outcome, GateError> {
-        model_file::pick::choose(&model_file::pick::Ask {
-            target,
-            machine: &machine.for_pick(),
-            flags,
-            revision: agent.revision.as_deref(),
-        })
+        model_file::pick::choose(
+            &model_file::pick::Ask {
+                target,
+                machine: &machine.for_pick(),
+                flags,
+                revision: agent.revision.as_deref(),
+                kept_listings: agent.dry_run,
+            },
+            &model_file::pick::Pool {
+                children: 1,
+                census: None,
+                host_room: None,
+            },
+        )
     }
 
     /// A start by name: the row of `target` that holds on this machine. A real start prints the
@@ -1659,14 +1847,123 @@ models (the --model word is optional with a model file: the file's architecture 
                     json: true,
                     dry_run: true,
                     recommend: false,
+                    events: false,
                     revision: Some("abc".to_owned()),
                 }
             );
             assert_eq!(rest, line("--model glm --alias --json --ctx-size 8"));
             let (agent, rest) = take_agent(&line("--recommend")).expect("flags");
-            assert!(agent.recommend && rest.is_empty());
+            assert!(agent.recommend && !agent.events && rest.is_empty());
+            let (agent, rest) = take_agent(&line("--recommend --events")).expect("flags");
+            assert!(agent.recommend && agent.events && rest.is_empty());
             let e = take_agent(&line("--revision")).expect_err("no value");
             assert_eq!(code_of(&e), Code::Usage);
+        }
+
+        /// `--events` is `--recommend`'s stream: with no `--recommend` or with `--json` it is a usage
+        /// refusal that names the flags to give.
+        #[test]
+        fn the_event_stream_is_recommends_and_takes_no_document_flag() {
+            let agent = |text: &str| take_agent(&line(text)).expect("flags").0;
+            check_events(&agent("--recommend --events")).expect("the stream");
+            check_events(&agent("--recommend --json")).expect("the document");
+            for text in [
+                "--events",
+                "--events --dry-run",
+                "--recommend --events --json",
+            ] {
+                let e = check_events(&agent(text)).expect_err("refused");
+                assert_eq!(code_of(&e), Code::Usage, "{text}");
+                assert!(e.to_string().contains("--events"), "{e}");
+            }
+        }
+
+        /// The lines of a `--recommend --events` carry the entries the one document holds, each as
+        /// the row was decided: the machine first with the count, a `model` line a row in the
+        /// order they were decided, `done` last; and without `--events` the same entries come out
+        /// in the catalog's order, whatever the order they were decided in.
+        #[test]
+        fn the_event_lines_hold_the_documents_entries() {
+            let models: Vec<&'static catalog::Model> = catalog::models().iter().take(3).collect();
+            let machine = catalog::Machine {
+                class: model::placement::devices::CardClass::Ampere,
+                card_bytes: 1 << 40,
+                cache_free_bytes: 1 << 50,
+            };
+            let outcome = |at: usize, model: &'static catalog::Model| {
+                let target = CatalogRef {
+                    model,
+                    variant: None,
+                };
+                catalog::pick(
+                    &target,
+                    &machine,
+                    &mut |_| {
+                        if at % 2 == 0 {
+                            catalog::Avail::Present { download_bytes: 7 }
+                        } else {
+                            catalog::Avail::NotInRepo
+                        }
+                    },
+                    &mut |_| {
+                        Ok(catalog::Plan {
+                            place: "a".to_owned(),
+                            ctx: 4096,
+                            slots: 1,
+                            host_bytes: 0,
+                            paged_bytes: 0,
+                            fit: catalog::Fit::Planned,
+                        })
+                    },
+                )
+            };
+            let entries: Vec<Value> = models
+                .iter()
+                .enumerate()
+                .map(|(at, m)| catalog::model_json(m, &outcome(at, m)))
+                .collect();
+            assert!(entries[0]["pick"].is_object() && entries[1]["pick"].is_null());
+            let machine_json = json!({"class": "ampere", "cards": []});
+            let decided_order = [2usize, 0, 1];
+            let run = |events: bool| {
+                let mut lines: Vec<String> = Vec::new();
+                let mut emit = |e: &Event<'_>| lines.push(event::render(e));
+                let kept = {
+                    let mut rows = Rows::new(events, 3, &mut emit);
+                    rows.machine(&machine_json);
+                    for i in decided_order {
+                        rows.decided(i, entries[i].clone());
+                    }
+                    rows.done();
+                    rows.entries()
+                };
+                (lines, kept)
+            };
+            let (lines, _) = run(true);
+            let doc = recommend_document(machine_json.clone(), &entries, None);
+            let parsed: Vec<Value> = lines
+                .iter()
+                .map(|l| serde_json::from_str(l).expect("a line is JSON"))
+                .collect();
+            assert_eq!(parsed.len(), 5, "{lines:?}");
+            assert_eq!(parsed[0]["event"], "machine");
+            assert_eq!(parsed[0]["machine"], doc["machine"]);
+            assert_eq!(parsed[0]["models"], 3);
+            for (line, i) in parsed[1..4].iter().zip(decided_order) {
+                assert_eq!(line["event"], "model");
+                assert_eq!(line["model"], doc["models"][i], "row {i}");
+            }
+            assert_eq!(
+                parsed[4],
+                json!({"schema": "bloomery.event/1", "event": "done"})
+            );
+            let (lines, kept) = run(false);
+            assert!(lines.is_empty(), "no events asked, none printed: {lines:?}");
+            assert_eq!(
+                json!(kept),
+                doc["models"],
+                "the document's rows are the catalog's order"
+            );
         }
 
         /// A `--model` value is a catalog model by name, alias or seat word (with its variant),

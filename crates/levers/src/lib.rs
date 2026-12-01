@@ -44,10 +44,10 @@ pub use registry::{
     ENGRAM_HELPER, EXPERT_RANK, FORCE_IDS, GEN_SLOTS, GEN_SLOTS_MAX, HOST_LANES,
     HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM, KV_FLOOR, KV_HOST,
     LANE_PREFETCH, LANE_PREFETCH_DEFAULT, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH, MTP_WINDOWS,
-    NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ, PIN_MAIN, PREFILL,
-    PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX,
-    QWEN3_KV, QWEN38_EXPERTS, R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS,
-    TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
+    NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ, PICK_JOBS,
+    PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP,
+    PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX, QWEN3_KV, QWEN38_EXPERTS, R8, RESIDENCY, ROUTE_TRACE,
+    SCREEN, SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
 };
 
 #[cfg(test)]
@@ -1175,6 +1175,10 @@ pub(crate) enum Scope<'a> {
     /// The worker pool ([`pool_levers`]): it reads its two levers alone; the
     /// others are its binary's to read.
     Pool,
+    /// The plan children a pick runs at once ([`pick_jobs`]), read where
+    /// `--recommend` starts them: its one lever alone, so a value of another
+    /// lever the children read is the children's to refuse.
+    Pick,
     /// The host's room and the NVMe expert tier's four levers
     /// ([`nvtier_levers`]), read where they act — the host's reading, the
     /// placement dial and the tier's build, all below every binary's `main`
@@ -1267,6 +1271,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
             }
             (Site::Parsed { .. }, Scope::Every) => true,
             (Site::Parsed { .. }, Scope::Pool) if pool(row.name) => true,
+            (Site::Parsed { .. }, Scope::Pick) if row.name == PICK_JOBS => true,
             (Site::Parsed { .. }, Scope::NvTier) if nvtier(row.name) => true,
             (Site::Parsed { .. }, Scope::Need) if hook(row.name) || row.name == HOST_LOCK => true,
             (Site::Parsed { .. }, Scope::TierLink) if link(row.name) => true,
@@ -1483,6 +1488,14 @@ impl Levers {
     #[must_use]
     pub fn threads(&self) -> Option<usize> {
         self.count(THREADS).map(|n| Levers::usize_of(THREADS, n))
+    }
+
+    /// `BLOOMERY_PICK_JOBS`: the plan children `--recommend` runs at once; `None` unset (a
+    /// quarter of the physical cores, 1 to 8: the caller knows the cores).
+    #[must_use]
+    pub fn pick_jobs(&self) -> Option<usize> {
+        self.count(PICK_JOBS)
+            .map(|n| Levers::usize_of(PICK_JOBS, n))
     }
 
     /// `BLOOMERY_SPIN`: a waiting pool thread's spin iterations.
@@ -3785,7 +3798,7 @@ fn main_reading(
     let reading = reading(&env, Scope::Main { bin: &bin, acts_on });
     let mut notes = reading.unapplied(&bin);
     if let Ok(Some(scale)) = queues
-        && let Some(line) = set_launch_queues(scale)
+        && let Some(line) = launch_queues_note(scale, held)
     {
         notes.push(line);
     }
@@ -3849,6 +3862,30 @@ pub(crate) fn launch_queues(set: Option<&OsStr>) -> Result<Option<&'static str>,
     })
 }
 
+/// [`set_launch_queues`] for one read of the levers. The reads a start makes to check its
+/// arguments before the model is fetched (`held`: one a seat, every seat for a model file that
+/// names none) happen with no thread started between them, so the first of them settles what
+/// they all would: the others take its answer, where each would count the process's threads
+/// again (on Windows that is a snapshot of every thread of the machine). The read of the run
+/// itself counts again, for the threads the fetch may have left.
+fn launch_queues_note(scale: &'static str, held: bool) -> Option<String> {
+    static EARLY: OnceLock<Option<String>> = OnceLock::new();
+    launch_queues_note_in(&EARLY, held, || set_launch_queues(scale))
+}
+
+/// [`launch_queues_note`] over `early`, the cell that keeps the first early read's answer.
+fn launch_queues_note_in(
+    early: &OnceLock<Option<String>>,
+    held: bool,
+    set: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if held {
+        early.get_or_init(set).clone()
+    } else {
+        set()
+    }
+}
+
 /// Writes `scale` as [`LAUNCH_QUEUES`] into the process environment when the
 /// process has one thread (`os::thread_count`), so no other thread can
 /// read the environment while it is written. Otherwise it
@@ -3894,6 +3931,13 @@ pub fn pool_levers() -> Result<PoolLevers, LeverError> {
         threads: levers.threads(),
         spin: levers.spin(),
     })
+}
+
+/// [`PICK_JOBS`] from the process environment, parsed as [`at_main`] parses it and refused when
+/// it is set to a value its kind does not take; `None` unset. Nothing else is read.
+pub fn pick_jobs() -> Result<Option<usize>, LeverError> {
+    let env = process_env();
+    Ok(read(&env, Scope::Pick)?.pick_jobs())
 }
 
 /// The host's room ([`HOST_ROOM`]) and the NVMe expert tier's four levers
