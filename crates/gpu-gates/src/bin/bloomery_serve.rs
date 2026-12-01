@@ -927,6 +927,9 @@ models (the --model word is optional with a model file: the file's architecture 
             );
             return refuse(Code::NoModel, missing.into());
         }
+        // Where a plan child goes: from here, a refusal on the way to the seat's plan is the
+        // pick's (what came before is the start's own, and ended as it would without a pick).
+        start::plan_begins();
         // A head names the decide seat; with none the file goes to the
         // generative seats.
         let repo = match flags.hf.as_deref().map(hf::RepoRef::parse).transpose() {
@@ -944,14 +947,8 @@ models (the --model word is optional with a model file: the file's architecture 
             Err(e) => return refuse(Code::Usage, e),
         };
         if let Some(from) = from {
-            // A start by name that waits for a generative seat's plan has none to wait for here.
-            if start::pick_deferred() {
-                let why = "the model file names a decision head, which makes no plan for a pick \
-                           to wait for; start it with -m PATH";
-                return refuse(
-                    Code::Unsupported,
-                    Refusal::new(Code::Unsupported, why).into(),
-                );
+            if let Some(end) = head_has_no_plan_to_wait_for() {
+                return end;
             }
             // The decision seat's backbone runs on a card: the driver the door let a file start
             // go on without is asked for here.
@@ -1006,6 +1003,22 @@ models (the --model word is optional with a model file: the file's architecture 
         };
         let (run, _) = entries(seat);
         start::ended(NAME, run(&served_as(rest, asked_as), &side))
+    }
+
+    /// The end of a start by name whose file names a decision head: a pick waits for a generative
+    /// seat's plan, and the head makes none. The pick is dropped first, so the sentence the user
+    /// reads is this one and not a refusal of the pick's.
+    fn head_has_no_plan_to_wait_for() -> Option<ExitCode> {
+        if !start::pick_deferred() {
+            return None;
+        }
+        start::drop_pick();
+        let why = "the model file names a decision head, which makes no plan for a pick to wait \
+                   for; start it with -m PATH";
+        Some(refuse(
+            Code::Unsupported,
+            Refusal::new(Code::Unsupported, why).into(),
+        ))
     }
 
     /// The arguments of a start by name, serving the catalog name it asked by: `--alias NAME`
@@ -1970,7 +1983,7 @@ models (the --model word is optional with a model file: the file's architecture 
                     &target,
                     &machine,
                     &mut |_| {
-                        if at % 2 == 0 {
+                        if at.is_multiple_of(2) {
                             catalog::Avail::Present { download_bytes: 7 }
                         } else {
                             catalog::Avail::NotInRepo
@@ -2529,6 +2542,31 @@ models (the --model word is optional with a model file: the file's architecture 
                     .contains("--ubatch-size 0 is not a ubatch size"),
                 "{e}"
             );
+        }
+
+        /// A start by name whose file names a decision head says the head's own sentence and ends
+        /// `unsupported`: the pick waiting for a generative seat's plan is dropped first, and its
+        /// refusal (the `no-fit` of a plan that was never made) does not take the head's place.
+        #[test]
+        fn a_head_start_by_name_ends_in_its_own_refusal_not_the_picks() {
+            let picks_refusal_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ran = picks_refusal_ran.clone();
+            start::defer_pick(start::PendingPick {
+                made: Box::new(|_| Ok(())),
+                refused: Box::new(move |_, _| {
+                    ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                    ExitCode::from(Code::NoFit.status())
+                }),
+            });
+            start::plan_begins();
+            let end = head_has_no_plan_to_wait_for().expect("a pick waits");
+            assert_eq!(
+                format!("{end:?}"),
+                format!("{:?}", ExitCode::from(Code::Unsupported.status()))
+            );
+            assert!(!picks_refusal_ran.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(!start::pick_deferred(), "the pick is dropped");
+            assert!(head_has_no_plan_to_wait_for().is_none(), "no pick, no end");
         }
     }
 }

@@ -2230,7 +2230,7 @@ pub(crate) mod tests {
             base: "http://127.0.0.1:1".to_owned(),
             token: None,
             root: d.join("cache"),
-            curl: script.clone().into_os_string(),
+            curl: script.into_os_string(),
             offline: false,
             revision: "main".to_owned(),
         };

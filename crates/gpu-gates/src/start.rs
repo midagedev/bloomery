@@ -21,8 +21,10 @@
 //! A start by name that asks one row, held whole by the cache, runs no plan child: its pick is
 //! deferred ([`defer_pick`]) and the seat's own plan is the plan. The seat says where that plan is
 //! made ([`plan_made`], on the line a `--plan` run ends at with [`plan_exit`]), the `pick` event
-//! follows with the plan's figures, and a seat whose plan ends in a refusal first ends the start as
-//! the pick of a plan child would have.
+//! follows with the plan's figures, and a refusal the run meets from where a plan child goes
+//! ([`plan_begins`]) to there ends the start as the pick of a plan child would have. An error from
+//! anywhere else keeps its own class, and the pick is dropped ([`drop_pick`]); a server about to be
+//! made with the pick still waiting is a named error ([`plan_was_made`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -156,9 +158,9 @@ pub fn noted_place() -> Option<String> {
 
 #[cfg(any(feature = "deepseek41", feature = "clef"))]
 pub use agent::{
-    PendingPick, Refusal, announce_plan, bind_early, class_of, defer_pick, driver_found, ended,
-    exit_serve, follow_load, note_tiers, noted_tiers, pick_deferred, plan_exit, plan_line,
-    plan_made, refusal_json, take_early,
+    PendingPick, Refusal, announce_plan, bind_early, class_of, defer_pick, driver_found, drop_pick,
+    ended, exit_serve, follow_load, note_tiers, noted_tiers, pick_deferred, plan_begins, plan_exit,
+    plan_line, plan_made, plan_made_with, plan_was_made, refusal_json, take_early,
 };
 
 /// The agent-facing half, which the server crate's types and JSON need.
@@ -272,31 +274,63 @@ mod agent {
         pub refused: Refused,
     }
 
-    static PENDING: Mutex<Option<PendingPick>> = Mutex::new(None);
+    /// A pick that waits, and whether the start has come to the seat's plan: a start ends as the
+    /// pick's refusal only from there.
+    struct Waiting {
+        pick: PendingPick,
+        planning: bool,
+    }
 
-    fn take_from(slot: &Mutex<Option<PendingPick>>) -> Option<PendingPick> {
+    /// Where a pick waits for the seat's plan.
+    type Slot = Mutex<Option<Waiting>>;
+
+    static PENDING: Slot = Mutex::new(None);
+
+    fn take_from(slot: &Slot) -> Option<Waiting> {
         slot.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     #[cfg(test)]
     fn pending() -> Option<PendingPick> {
-        take_from(&PENDING)
+        take_from(&PENDING).map(|w| w.pick)
     }
 
-    /// The end of a start whose pick waits for the plan, when `slot` holds one: the pick's
-    /// refusal for the plan's `code` word and the bytes it asked.
-    fn end_pending(
-        slot: &Mutex<Option<PendingPick>>,
-        code: &str,
-        need: Option<u64>,
-    ) -> Option<ExitCode> {
-        take_from(slot).map(|pick| (pick.refused)(code, need))
+    /// The end of a start whose pick waits for the plan, when `slot` holds one: the pick's refusal
+    /// for the plan's `code` word and the bytes it asked, if the start came to the plan
+    /// ([`plan_begins`]). A pick that was waiting while the start was somewhere a plan child never
+    /// went (the fetch of the files, a decision head) is dropped, and the end is the caller's.
+    fn end_pending(slot: &Slot, code: &str, need: Option<u64>) -> Option<ExitCode> {
+        let waiting = take_from(slot)?;
+        waiting.planning.then(|| (waiting.pick.refused)(code, need))
     }
 
     /// Defers the pick of a start by name to the seat's plan ([`plan_made`]). A second call
     /// replaces the first.
     pub fn defer_pick(pick: PendingPick) {
-        *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(pick);
+        *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Waiting {
+            pick,
+            planning: false,
+        });
+    }
+
+    /// The start comes to where a plan child goes: from here the errors of the run up to the seat's
+    /// plan ([`plan_made`]) are the errors that child would have ended in, and end the start as the
+    /// pick's refusal. What came before (the fetch of the files a pick asks nothing of, the
+    /// model's path) ends the start as it would without a pick. Does nothing with no pick waiting.
+    pub fn plan_begins() {
+        if let Some(waiting) = PENDING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            waiting.planning = true;
+        }
+    }
+
+    /// Gives up the pick that waits for the seat's plan, for a start that ends somewhere no plan
+    /// is made: its refusal is its own.
+    pub fn drop_pick() {
+        drop(take_from(&PENDING));
     }
 
     /// Whether a pick still waits for the seat's plan ([`defer_pick`]): a seat that makes no plan
@@ -314,12 +348,35 @@ mod agent {
     /// `unsupported`, as [`plan_exit`] refuses it, and the deferred pick stays for the refusal's
     /// end ([`exit_serve`]).
     pub fn plan_made() -> Result<(), GateError> {
-        made_in(&PENDING, plan_line)
+        plan_made_with(|| Ok(()))
     }
 
-    /// [`plan_made`] on `slot`, the plan line asked of `line` only when `slot` holds a pick.
+    /// [`plan_made`] for a seat whose plan notes are not all made where its `--plan` run ends: with
+    /// a pick waiting, `stage` makes the notes the plan line reads first (the seat's open makes
+    /// them later, after the line is read). With no pick it runs nothing.
+    pub fn plan_made_with(stage: impl FnOnce() -> Result<(), GateError>) -> Result<(), GateError> {
+        made_in(&PENDING, stage, plan_line)
+    }
+
+    /// The seat's server is about to be made: a pick that still waits means the seat never made
+    /// its plan ([`plan_made`]), and its `pick` event would never be said. Ends the start by name
+    /// as `unsupported` (the pick is dropped, so its own refusal does not stand in).
+    pub fn plan_was_made() -> Result<(), GateError> {
+        if take_from(&PENDING).is_none() {
+            return Ok(());
+        }
+        Err(Box::new(Refusal::new(
+            Code::Unsupported,
+            "this seat made no plan for the pick of a start by name to wait for (it never said \
+             where its plan is made, `start::plan_made`); start it with -m PATH",
+        )))
+    }
+
+    /// [`plan_made`] on `slot`: the notes `stage` makes and the plan line asked of `line` only when
+    /// `slot` holds a pick.
     fn made_in(
-        slot: &Mutex<Option<PendingPick>>,
+        slot: &Slot,
+        stage: impl FnOnce() -> Result<(), GateError>,
         line: impl FnOnce() -> Result<Value, String>,
     ) -> Result<(), GateError> {
         if slot
@@ -329,10 +386,11 @@ mod agent {
         {
             return Ok(());
         }
+        stage()?;
         let line = line()
             .map_err(|why| -> GateError { Box::new(Refusal::new(Code::Unsupported, why)) })?;
         match take_from(slot) {
-            Some(pick) => (pick.made)(&line)
+            Some(Waiting { pick, .. }) => (pick.made)(&line)
                 .map_err(|why| -> GateError { Box::new(Refusal::new(Code::Refused, why)) }),
             None => Ok(()),
         }
@@ -1189,21 +1247,73 @@ mod agent {
             }
         }
 
+        /// A slot that holds a pick waiting for the plan, the start at the plan when `planning`.
+        fn waiting(told: &std::sync::Arc<Mutex<Told>>, planning: bool) -> Slot {
+            Mutex::new(Some(Waiting {
+                pick: pick_into(told),
+                planning,
+            }))
+        }
+
+        fn nothing() -> Result<(), GateError> {
+            Ok(())
+        }
+
+        /// `code` as the status a process ends with, to compare what [`exit_serve`] returned.
+        fn ended_as(end: ExitCode, code: Code) -> bool {
+            format!("{end:?}") == format!("{:?}", ExitCode::from(code.status()))
+        }
+
         /// The seat's plan says the deferred pick once, with the plan line it made; a start with no
         /// deferred pick (a path, a dry run, a plan child) neither asks for the line nor changes.
         #[test]
         fn a_deferred_pick_is_said_once_with_the_plan_the_seat_made() {
             let told = std::sync::Arc::new(Mutex::new(Told::default()));
-            let slot = Mutex::new(Some(pick_into(&told)));
+            let slot = waiting(&told, true);
             let line = json!({"schema": PLAN_SCHEMA, "place": "a", "ctx": 4096});
-            made_in(&slot, || Ok(line.clone())).expect("said");
+            made_in(&slot, nothing, || Ok(line.clone())).expect("said");
             assert_eq!(told.lock().expect("told").made.as_ref(), Some(&line));
             assert!(take_from(&slot).is_none(), "said once");
             let bare = Mutex::new(None);
-            made_in(&bare, || -> Result<Value, String> {
-                panic!("no pick asks no line")
-            })
+            made_in(
+                &bare,
+                || -> Result<(), GateError> { panic!("no pick stages nothing") },
+                || -> Result<Value, String> { panic!("no pick asks no line") },
+            )
             .expect("nothing to say");
+        }
+
+        /// A seat that makes some of its plan's notes only after its `--plan` run would have ended
+        /// ([`plan_made_with`]) makes them before the line is read, and only for a waiting pick:
+        /// the line a pick says is the line the plan child printed.
+        #[test]
+        fn the_notes_a_seat_makes_late_are_made_before_the_plan_line_is_read() {
+            let told = std::sync::Arc::new(Mutex::new(Told::default()));
+            let steps = Mutex::new(Vec::new());
+            let slot = waiting(&told, true);
+            made_in(
+                &slot,
+                || {
+                    steps.lock().expect("steps").push("stage");
+                    Ok(())
+                },
+                || {
+                    steps.lock().expect("steps").push("line");
+                    Ok(json!({"schema": PLAN_SCHEMA}))
+                },
+            )
+            .expect("said");
+            assert_eq!(*steps.lock().expect("steps"), ["stage", "line"]);
+            // A refusal of the staging is the plan's: the pick stays for the start's end.
+            let slot = waiting(&told, true);
+            let refused = made_in(
+                &slot,
+                || Err(Box::new(Refusal::new(Code::NoFit, "no room")) as GateError),
+                || -> Result<Value, String> { panic!("no line after a refused stage") },
+            )
+            .expect_err("refused");
+            assert_eq!(class_of(&refused), Some(Code::NoFit));
+            assert!(take_from(&slot).is_some(), "the pick waits for the end");
         }
 
         /// A seat whose notes make no plan line ends the start as `unsupported`, the class a plan
@@ -1211,8 +1321,9 @@ mod agent {
         #[test]
         fn a_plan_with_no_line_is_unsupported_and_leaves_the_pick_for_its_end() {
             let told = std::sync::Arc::new(Mutex::new(Told::default()));
-            let slot = Mutex::new(Some(pick_into(&told)));
-            let e = made_in(&slot, || Err("no context line".to_owned())).expect_err("no line");
+            let slot = waiting(&told, true);
+            let e =
+                made_in(&slot, nothing, || Err("no context line".to_owned())).expect_err("no line");
             assert_eq!(class_of(&e), Some(Code::Unsupported));
             assert_eq!(told.lock().expect("told").made, None);
             end_pending(&slot, class_of(&e).expect("class").name(), None).expect("kept");
@@ -1222,12 +1333,12 @@ mod agent {
             );
         }
 
-        /// A start that ends before its plan is made ends as the pick's refusal, with the plan's
-        /// code word and the bytes it asked, once; with no deferred pick the end is the caller's.
+        /// A start that ends at the plan ends as the pick's refusal, with the plan's code word and
+        /// the bytes it asked, once; with no deferred pick the end is the caller's.
         #[test]
-        fn a_start_ending_before_its_plan_ends_in_the_picks_refusal() {
+        fn a_start_ending_in_its_plan_ends_in_the_picks_refusal() {
             let told = std::sync::Arc::new(Mutex::new(Told::default()));
-            let slot = Mutex::new(Some(pick_into(&told)));
+            let slot = waiting(&told, true);
             assert!(end_pending(&slot, "no-fit", Some(5)).is_some());
             assert_eq!(
                 told.lock().expect("told").refused,
@@ -1236,11 +1347,22 @@ mod agent {
             assert!(end_pending(&slot, "no-fit", Some(5)).is_none(), "once");
         }
 
+        /// A start that ends before it comes to the plan has an end of its own: the pick is dropped
+        /// and says nothing, whatever the class of the end.
+        #[test]
+        fn a_start_ending_before_its_plan_leaves_the_end_to_its_caller() {
+            let told = std::sync::Arc::new(Mutex::new(Told::default()));
+            let slot = waiting(&told, false);
+            assert!(end_pending(&slot, "network", None).is_none());
+            assert_eq!(*told.lock().expect("told"), Told::default());
+            assert!(take_from(&slot).is_none(), "dropped");
+        }
+
         /// The tests that hold the process's own pick ([`PENDING`]) take this turn.
         static OWN_PICK: Mutex<()> = Mutex::new(());
 
         /// A pick waits for the seat's plan from [`defer_pick`] until the plan is made or the start
-        /// ends, and says so ([`pick_deferred`]).
+        /// ends, and says so ([`pick_deferred`]); a start that gives it up ([`drop_pick`]) has none.
         #[test]
         fn a_deferred_pick_is_known_until_it_is_taken() {
             let _turn = OWN_PICK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1249,15 +1371,19 @@ mod agent {
             assert!(pick_deferred());
             assert!(pending().is_some());
             assert!(!pick_deferred());
+            defer_pick(pick_into(&std::sync::Arc::new(Mutex::new(Told::default()))));
+            drop_pick();
+            assert!(!pick_deferred());
         }
 
-        /// A seat's named refusal ([`exit_serve`]) before the plan ends the start as the pick's
-        /// refusal, with the class the refusal names.
+        /// A seat's named refusal ([`exit_serve`]) on the way to its plan ends the start as the
+        /// pick's refusal, with the class the refusal names.
         #[test]
-        fn a_named_refusal_before_the_plan_is_the_picks_refusal() {
+        fn a_named_refusal_on_the_way_to_the_plan_is_the_picks_refusal() {
             let _turn = OWN_PICK.lock().unwrap_or_else(PoisonError::into_inner);
             let told = std::sync::Arc::new(Mutex::new(Told::default()));
             defer_pick(pick_into(&told));
+            plan_begins();
             let refusal: GateError = Box::new(Refusal::new(Code::Usage, "ctx past the limit"));
             let _ = exit_serve("bloomery-serve", Err(refusal), Code::Refused, |_| {
                 Vec::new()
@@ -1269,13 +1395,52 @@ mod agent {
             assert!(pending().is_none(), "the pick was taken");
         }
 
-        /// The engine ending the run ([`ended`]) before the plan ends the start as the pick's
-        /// `probe` refusal, the one a plan child that gave no plan line has.
+        /// An error that is not the plan's keeps its own class, exit and message while a pick
+        /// waits: the fetch of a file beside the one picked fails on the network, a file is
+        /// unreadable, an argument the start checks before the plan is refused. None of them is
+        /// the pick's refusal, so none is turned into one (`no-fit`, the class most of a plan's
+        /// refusals end in).
         #[test]
-        fn the_engine_ending_before_the_plan_is_the_picks_probe_refusal() {
+        fn an_error_before_the_plan_keeps_its_own_class() {
+            let _turn = OWN_PICK.lock().unwrap_or_else(PoisonError::into_inner);
+            let told = std::sync::Arc::new(Mutex::new(Told::default()));
+            let unreadable: GateError =
+                Box::new(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+            let usage: GateError = Box::new(Refusal::new(Code::Usage, "--parallel 0"));
+            let network = || -> GateError {
+                #[cfg(feature = "hf")]
+                {
+                    Box::new(hf::HfError::Network {
+                        what: "https://hub/x".to_owned(),
+                        why: "unreachable".to_owned(),
+                    })
+                }
+                #[cfg(not(feature = "hf"))]
+                {
+                    Box::new(Refusal::new(Code::Network, "unreachable"))
+                }
+            };
+            for (e, class) in [
+                (network(), Code::Network),
+                (unreadable, Code::Refused),
+                (usage, Code::Usage),
+            ] {
+                defer_pick(pick_into(&told));
+                let end = exit_serve("bloomery-serve", Err(e), Code::Refused, |_| Vec::new());
+                assert!(ended_as(end, class), "the class {class}");
+                assert_eq!(*told.lock().expect("told"), Told::default(), "{class}");
+                assert!(!pick_deferred(), "the pick is dropped by the end: {class}");
+            }
+        }
+
+        /// The engine ending the run ([`ended`]) on the way to the plan ends the start as the
+        /// pick's `probe` refusal, the one a plan child that gave no plan line has.
+        #[test]
+        fn the_engine_ending_on_the_way_to_the_plan_is_the_picks_probe_refusal() {
             let _turn = OWN_PICK.lock().unwrap_or_else(PoisonError::into_inner);
             let told = std::sync::Arc::new(Mutex::new(Told::default()));
             defer_pick(pick_into(&told));
+            plan_begins();
             let failure = EngineFailure {
                 engine: "e".to_owned(),
                 error: "gone".to_owned(),
@@ -1288,8 +1453,71 @@ mod agent {
             assert!(pending().is_none(), "the pick was taken");
         }
 
+        /// A seat whose server is about to be made with the pick still waiting made no plan: a
+        /// named `unsupported` error, not a start with no `pick` event; with no pick nothing.
+        #[test]
+        fn a_server_made_with_a_pick_waiting_is_a_named_error() {
+            let _turn = OWN_PICK.lock().unwrap_or_else(PoisonError::into_inner);
+            plan_was_made().expect("no pick, nothing waits");
+            defer_pick(pick_into(&std::sync::Arc::new(Mutex::new(Told::default()))));
+            plan_begins();
+            let e = plan_was_made().expect_err("the seat made no plan");
+            assert_eq!(class_of(&e), Some(Code::Unsupported));
+            assert!(e.to_string().contains("start::plan_made"), "{e}");
+            assert!(!pick_deferred(), "the pick is dropped with the error");
+        }
+
+        /// The text of the function that holds a seat's first `plan_made`, up to it and without
+        /// its `plan_only` blocks.
+        fn before_plan_made(text: &str) -> Option<String> {
+            let at = text.find("start::plan_made")?;
+            let mut from = 0;
+            let mut line_at = 0;
+            for line in text[..at].split_inclusive('\n') {
+                let item = line.trim_start();
+                let item = item.strip_prefix("pub").map_or(item, |rest| {
+                    let rest = rest.trim_start();
+                    // (`pub(crate)`, `pub(super)`: the visibility's own parentheses.)
+                    rest.strip_prefix('(')
+                        .and_then(|inner| inner.split_once(')'))
+                        .map_or(rest, |(_, after)| after.trim_start())
+                });
+                if item.starts_with("fn ") || item.starts_with("async fn ") {
+                    from = line_at;
+                }
+                line_at += line.len();
+            }
+            let mut before = text[from..at].to_owned();
+            // A `--plan` run's own block makes notes the real run makes at its own place, which is
+            // what a deferred pick would miss.
+            while let Some(open) = before.find("if a.plan_only {") {
+                let mut depth = 0usize;
+                let mut end = open;
+                for (i, c) in before[open..].char_indices() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = open + i + 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                before.replace_range(open..end, "");
+            }
+            Some(before)
+        }
+
         /// Every seat that ends a `--plan` run where its plan is printed makes the plan of a
-        /// deferred pick right after: a seat that did not would start with no `pick` event.
+        /// deferred pick right after (a seat that did not would start with no `pick` event), and
+        /// the notes that plan line reads are made before it, in the same function and outside the
+        /// `--plan` branch: the need is staged by `need::print`/`need::staged`/`note_need` ahead of
+        /// it, or by the closure of `plan_made_with`. A seat that staged its need only inside its
+        /// `--plan` branch, or in a function the plan's end does not pass, would say a pick with no
+        /// host bytes and no paged bytes where its plan child said both.
         #[test]
         fn every_seat_that_ends_a_plan_run_makes_the_plan_of_a_deferred_pick() {
             let seats =
@@ -1303,10 +1531,25 @@ mod agent {
                 let text = std::fs::read_to_string(&path).expect("a seat's source");
                 let (exits, made) = (
                     text.matches("start::plan_exit()").count(),
-                    text.matches("start::plan_made()?").count(),
+                    text.matches("start::plan_made()?").count()
+                        + text.matches("start::plan_made_with(").count(),
                 );
                 assert_eq!(exits, made, "{}", path.display());
                 ends += exits;
+                if made == 0 {
+                    continue;
+                }
+                let before = before_plan_made(&text).expect("the plan's end");
+                // (`print_plan(` is the V4.1 seat's own, which prints the need with the plan.)
+                let stages = ["need::print(", "need::staged(", "note_need(", "print_plan("]
+                    .iter()
+                    .any(|call| before.contains(call))
+                    || text.contains("start::plan_made_with(");
+                assert!(
+                    stages,
+                    "{}: no need is staged before the plan is made outside the --plan branch",
+                    path.display()
+                );
             }
             assert!(ends >= 9, "the seats' plan ends were not found: {ends}");
         }

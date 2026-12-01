@@ -1480,6 +1480,7 @@ mod tests {
     /// An argument that is no UTF-8 is no flag and stays in its place, byte for byte (a prompt of
     /// bytes); a flag's value that is none is refused by name.
     #[test]
+    #[cfg(unix)]
     fn an_argument_that_is_no_utf8_is_left_alone() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
