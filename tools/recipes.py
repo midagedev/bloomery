@@ -217,8 +217,8 @@ error of `check` and of this command, never a silent no-op.
 Orphan tests (`orphan-tests`). Every `#[test]` fn of every workspace target (lib, bins, tests/*.rs) is run
 by some cargo test call of a gate-* or lab-* recipe (a lab-* recipe is a lab crate's own test runner;
 `just mac-test` runs on the Mac and is not one), on the recipe's host: the box, the Mac for a recipe that runs
-tools/mac-gate.sh, an x86_64 Windows host for one that runs tools/win-gate.sh (`just lab-windows`, whose
-calls are tools/gate.sh's). A call runs a test when all hold:
+tools/mac-gate.sh, an x86_64 Windows host for one that runs tools/win-gate.sh (`just lab-windows` and `just
+lab-windows-gpu`, whose calls are tools/gate.sh's, the second one's with --oxide). A call runs a test when all hold:
   1. it runs the test's target — `--lib` for a lib's tests, `--bin N`, `--test N`, no selector for all
      three kinds (doctests are not #[test] fns; example and bench tests run only with `test = true`);
   2. every cfg on the test's path — the file's `#![cfg]`, each module's `#[cfg]`, the fn's own — holds on
@@ -14075,6 +14075,19 @@ def orphan_self_test(expect, real: Side) -> None:
                 fh.write(text[: m.start(1)] + bad + text[m.end(1) :])
             got = set(orphan_tests(real.tree, load_justfile(p))[0]) - base
             expect(got and all(f"its filter {bad} does not match" in o and m.group(1).rstrip(":") in o for o in got), f"orphan FAIL-first (c) {bad}: {sorted(got)}")
+        # (d) the Windows device recipe removed: the one cfg(windows) test of bloomery-gpu is an orphan, naming the cfg the box's run lacks
+        # (the recipe's `--oxide` call is read as a test of that lib on the Windows host, like gate.sh --gpu --oxide's); with it in place
+        # the real tree has no such orphan, which a recipe that names another test or leaves out --ignored would not hold
+        expect(not any("hw_a_refused_cubin_loads_the_bundles_ptx_on_windows" in o for o in base), f"orphan scan: the Windows device test is an orphan on the real tree: {sorted(base)}")
+        m = re.search(r"^lab-windows-gpu:\n(?:    .*\n)+", text, re.M)
+        if m is None:
+            expect(False, "orphan FAIL-first: no lab-windows-gpu recipe to remove")
+        else:
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(text[: m.start()] + text[m.end() :])
+            got = set(orphan_tests(real.tree, load_justfile(p))[0]) - base
+            expect(len(got) == 1 and all("context_tests::hw_a_refused_cubin_loads_the_bundles_ptx_on_windows" in o and "gate-gpu-lib (no feature): cfg(windows)" in o for o in got),
+                   f"orphan FAIL-first (d): {sorted(got)}")
         # (b) a scratch copy of the crates with a test planted behind a feature no recipe enables
         copy_root = os.path.join(tmp, "tree")
         shutil.copytree(os.path.join(ROOT, "crates"), os.path.join(copy_root, "crates"), ignore=lambda d, names: [n for n in names if n == "target" or (os.path.isfile(os.path.join(d, n)) and not n.endswith(".rs"))])

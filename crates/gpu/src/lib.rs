@@ -4282,23 +4282,9 @@ mod context_tests {
         );
     }
 
-    /// A bundle whose compiled code the driver refuses (the code a cubin for
-    /// another card gets) loads from the PTX a release binary keeps, and every
-    /// kernel entry of the bundle resolves in that module; a refusal with no
-    /// PTX beside it, and a failure that is no refusal, stay the load's own
-    /// error. On ELF the release binary is a copy of the test binary whose
-    /// `.oxart` is renamed as `tools/release/build.sh` renames it. A COFF image
-    /// keeps no PTX section (a mapped section's name fits eight bytes, and no
-    /// Windows pack writes `.oxart.ptx`), so there the PTX loaded is the
-    /// bundle's own. Mutants: `load_or_ptx` returning `load`'s result as it is
-    /// fails the first load; on ELF, `file_ptx` reading another section finds
-    /// no PTX in the copy.
-    #[test]
-    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
-    fn hw_a_refused_cubin_loads_its_ptx() {
-        use cuda_core::{CudaContext, CudaModule};
-        use cuda_host::EmbeddedModuleError;
-        use oxide_artifacts::{ArtifactEntryKind, ArtifactPayloadKind};
+    /// The binary's bundle and its PTX, by the reader the engine loads with.
+    fn this_bundle() -> (oxide_artifacts::OwnedArtifactBundle, Vec<u8>) {
+        use oxide_artifacts::ArtifactPayloadKind;
 
         let name = env!("CARGO_PKG_NAME");
         let bundle = cuda_core::embedded::artifact_bundles_from_current_exe()
@@ -4306,37 +4292,26 @@ mod context_tests {
             .into_iter()
             .find(|b| b.name == name)
             .expect("this crate's bundle");
-        let ptx = bundle.payload(ArtifactPayloadKind::Ptx).expect("its PTX");
-        let exe = std::env::current_exe().expect("the test binary");
-        assert_eq!(
-            super::file_ptx(&exe, name).expect("the test binary reads"),
-            None,
-            "a binary with no PTX section"
-        );
-        #[cfg(not(windows))]
-        let kept = {
-            let release =
-                std::env::temp_dir().join(format!("bloomery-gpu-ptx-{}", std::process::id()));
-            let renamed = std::process::Command::new("objcopy")
-                .args(["--rename-section", ".oxart=.oxart.ptx"])
-                .arg(&exe)
-                .arg(&release)
-                .status()
-                .expect("objcopy");
-            assert!(renamed.success(), "objcopy: {renamed}");
-            let kept = super::file_ptx(&release, name).expect("the copy reads");
-            std::fs::remove_file(&release).expect("the copy is removed");
-            assert!(
-                kept.as_deref() == Some(ptx),
-                "the copy's PTX of this bundle, {:?} bytes against {}",
-                kept.as_ref().map(Vec::len),
-                ptx.len()
-            );
-            kept
-        };
-        // A COFF image keeps no `.oxart.ptx` (see above): the bundle's own PTX.
-        #[cfg(windows)]
-        let kept = Some(ptx.to_vec());
+        let ptx = bundle
+            .payload(ArtifactPayloadKind::Ptx)
+            .expect("its PTX")
+            .to_vec();
+        (bundle, ptx)
+    }
+
+    /// What a load does when the driver refuses the bundle's compiled code and
+    /// `kept` is the PTX the release binary keeps: it loads from that PTX, every
+    /// kernel entry of the bundle resolves in the module, a refusal with no PTX
+    /// beside it and a failure that is no refusal stay the load's own error,
+    /// and under a JIT defect the PTX is not read. Mutant: `load_or_ptx`
+    /// returning `load`'s result as it is fails the first load.
+    fn a_refusal_loads_from(kept: Option<Vec<u8>>) {
+        use cuda_core::{CudaContext, CudaModule};
+        use cuda_host::EmbeddedModuleError;
+        use oxide_artifacts::ArtifactEntryKind;
+
+        let name = env!("CARGO_PKG_NAME");
+        let (bundle, _) = this_bundle();
         let broken = |_: &Arc<CudaContext>| -> Result<Arc<CudaModule>, EmbeddedModuleError> {
             Err(EmbeddedModuleError::Driver(DriverError(
                 sys::cudaError_enum_CUDA_ERROR_NO_BINARY_FOR_GPU,
@@ -4389,6 +4364,64 @@ mod context_tests {
             ),
             other => panic!("a refusal under a JIT defect: {:?}", other.map(|_| ())),
         }
+    }
+
+    /// A bundle whose compiled code the driver refuses (the code a cubin for
+    /// another card gets) loads from the PTX a release binary keeps beside it
+    /// (`a_refusal_loads_from`). On ELF the release binary is a copy of the test
+    /// binary whose `.oxart` is renamed as `tools/release/build.sh` renames it,
+    /// and the PTX read from that copy is the bundle's own. Mutant: on ELF,
+    /// `file_ptx` reading another section finds no PTX in the copy.
+    #[cfg(not(windows))]
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_refused_cubin_loads_its_ptx() {
+        let name = env!("CARGO_PKG_NAME");
+        let (_, ptx) = this_bundle();
+        let exe = std::env::current_exe().expect("the test binary");
+        assert_eq!(
+            super::file_ptx(&exe, name).expect("the test binary reads"),
+            None,
+            "a binary with no PTX section"
+        );
+        let release = std::env::temp_dir().join(format!("bloomery-gpu-ptx-{}", std::process::id()));
+        let renamed = std::process::Command::new("objcopy")
+            .args(["--rename-section", ".oxart=.oxart.ptx"])
+            .arg(&exe)
+            .arg(&release)
+            .status()
+            .expect("objcopy");
+        assert!(renamed.success(), "objcopy: {renamed}");
+        let kept = super::file_ptx(&release, name).expect("the copy reads");
+        std::fs::remove_file(&release).expect("the copy is removed");
+        assert!(
+            kept.as_deref() == Some(ptx.as_slice()),
+            "the copy's PTX of this bundle, {:?} bytes against {}",
+            kept.as_ref().map(Vec::len),
+            ptx.len()
+        );
+        a_refusal_loads_from(kept);
+    }
+
+    /// The Windows release keeps its PTX as the bundle itself (`.oxart` of the
+    /// PE; a COFF section name fits eight bytes, so no `.oxart.ptx` exists and
+    /// no pack writes one), so there is no copy to read. This pins what is
+    /// left: the PE carries no `.oxart.ptx`, and the bundle's PTX, loaded
+    /// after a refusal, resolves every kernel entry
+    /// (`a_refusal_loads_from`).
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs a CUDA device; run it on the Windows box under the card lock"]
+    fn hw_a_refused_cubin_loads_the_bundles_ptx_on_windows() {
+        let name = env!("CARGO_PKG_NAME");
+        let (_, ptx) = this_bundle();
+        let exe = std::env::current_exe().expect("the test binary");
+        assert_eq!(
+            super::file_ptx(&exe, name).expect("the test binary reads"),
+            None,
+            "a PE with no `.oxart.ptx`"
+        );
+        a_refusal_loads_from(Some(ptx));
     }
 
     /// Under a JIT defect a bundle the binary carries as PTX alone (this test

@@ -98,6 +98,11 @@ cargo oxide test --arch "$arch" -- -p <crate> --release --lib
 `bloomery-gpu`'s library gate is the same command with `-- --include-ignored --skip hw_held_`, then
 `RUST_TEST_THREADS=1` with `-- --include-ignored hw_held_`, as `just gate-gpu-lib` runs it on Linux.
 
+`just lab-windows-gpu` runs the one `bloomery-gpu` test the Windows port owns (the PE keeps its PTX as the bundle itself, so
+after a refused cubin the load reads that PTX) through `tools/win-gate.sh --oxide`: the build first, then the run under the
+card's lock. `WIN_GATE_CARD_LOCK` names a helper script that answers `take OWNER WAIT_S` and `release OWNER`; with it unset the
+test runs on the card without a lock, which is right on a machine only you use.
+
 ## Run a model
 
 `generate_inkling2` runs an Inkling 2 file that fits one card, with greedy decoding and no server:
