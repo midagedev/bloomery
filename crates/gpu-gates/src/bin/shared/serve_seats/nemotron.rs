@@ -528,6 +528,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         // The records before the load are out; nothing was opened on a card.
         bloomery_gpu_gates::start::plan_exit();
     }
+    bloomery_gpu_gates::start::plan_made()?;
     let props = EngineProps {
         model: Some(model_props(split, &inputs.model)),
         placement: placement_of(NAME, &machine, &plan),

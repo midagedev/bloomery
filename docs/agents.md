@@ -148,7 +148,7 @@ The first pick of a model reads each planned file's header from the hub (a few M
 reads its tokenizer and index files, up to tens of MB) and keeps it in `$BLOOMERY_CACHE/headers`, so the same pick
 again reads none. A listing of a repo at a pinned commit never changes, so `--recommend` and `--dry-run` keep it in
 `$BLOOMERY_CACHE/listings` and read it from there, also when the hub cannot be reached; a start that downloads lists
-live. Set `BLOOMERY_META_CACHE=DIR` to keep both folders (`headers/`, `listings/`) in DIR instead of the cache: a
+live, and a start whose files the cache holds whole by a listing it kept asks the hub nothing (section 3). Set `BLOOMERY_META_CACHE=DIR` to keep both folders (`headers/`, `listings/`) in DIR instead of the cache: a
 folder that holds the models can then change without the next `--recommend` reading every header again.
 Every hub call has a time limit (30 s and a second for each 256 KiB it reads), so a hub that stalls is a named refusal,
 not a wait.
@@ -186,6 +186,14 @@ Read stdout line by line. Every line has `"schema":"bloomery.event/1"`; refuse a
 | `{"event":"ready","url":"http://H:P","model":...,"ctx":...,"slots":...,"place":...}` | requests are served: send them now; `model` is the name the server answers to, and `/v1/models` lists it |
 | `{"event":"error","exit":N,"code":"...","message":"...","hint":"...","next":[[...]]}` | before every non-zero exit |
 | `{"event":"stopped","cause":"...","exit":N}` | the server ended |
+
+A start by name whose target asks one row (`--model NAME:VARIANT`, or a name with one automatic row) runs no plan child
+when the cache holds that row's whole set, each file with its `.verified` marker, by the listing kept at the row's pinned
+commit: it reads no card census and asks the hub nothing, and the seat's own plan is the plan. The `pick` event is then
+said where the seat has made that plan, with that plan's `place`, `ctx`, `slots`, `paged`, `fit` and `tiers`, before the
+`plan` event; every other start (several rows to rank, a file still to download, no kept listing, a branch as
+`--revision`, `--dry-run`, `--recommend`) picks as before and says `pick` after its plan children. A plan that refuses
+the row ends the start with the refusal and `error` event the plan child's refusal would have given.
 
 **Wait for the `ready` line, or for `GET /health` to answer 200.** Not before. `cause` is `signal` (SIGINT or SIGTERM,
 the orderly stop, exit 0), `shutdown` (`POST /shutdown`, exit 0), `engine` (exit 70) or `listener`.

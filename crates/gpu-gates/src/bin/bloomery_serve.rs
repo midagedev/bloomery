@@ -897,7 +897,7 @@ models (the --model word is optional with a model file: the file's architecture 
             None
         };
         if let Some(target) = by_name {
-            let row = match pick_by_name(&target, &agent, &rest) {
+            let row = match pick_by_name(&target, &agent, &rest, serves) {
                 Ok(Some(row)) => row,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(end) => return end,
@@ -944,6 +944,15 @@ models (the --model word is optional with a model file: the file's architecture 
             Err(e) => return refuse(Code::Usage, e),
         };
         if let Some(from) = from {
+            // A start by name that waits for a generative seat's plan has none to wait for here.
+            if start::pick_deferred() {
+                let why = "the model file names a decision head, which makes no plan for a pick \
+                           to wait for; start it with -m PATH";
+                return refuse(
+                    Code::Unsupported,
+                    Refusal::new(Code::Unsupported, why).into(),
+                );
+            }
             // The decision seat's backbone runs on a card: the driver the door let a file start
             // go on without is asked for here.
             if let Err(e) = &driver {
@@ -1371,8 +1380,9 @@ models (the --model word is optional with a model file: the file's architecture 
         ExitCode::SUCCESS
     }
 
-    /// The pick of `target` on `machine` under the user's `flags`; a start that only reports
-    /// (`kept_listings`) takes the listings the pick kept.
+    /// The pick of `target` on `machine` under the user's `flags`. A listing of a commit never
+    /// changes, so every pick takes the one it kept (a start's fetch lists live unless the set is
+    /// whole in the cache, [`model_file::keep_listing`]).
     fn choose(
         target: &CatalogRef,
         machine: &Machine,
@@ -1385,7 +1395,7 @@ models (the --model word is optional with a model file: the file's architecture 
                 machine: &machine.for_pick(),
                 flags,
                 revision: agent.revision.as_deref(),
-                kept_listings: agent.dry_run,
+                kept_listings: true,
             },
             &model_file::pick::Pool {
                 children: 1,
@@ -1399,15 +1409,23 @@ models (the --model word is optional with a model file: the file's architecture 
     /// `pick` event and goes on with the row; a dry run prints the pick (and what the start would
     /// run) and stops, `Ok(None)`. A pick that finds no row ends the start as the class of its
     /// rejections says ([`no_pick`]).
+    ///
+    /// A start that serves, whose target asks one row that the cache holds whole by the listing it
+    /// kept at the row's commit ([`defer_to_plan`]), takes that row with no census, no plan child
+    /// and no hub call: the seat's own plan, made later in this process, is the plan, and the `pick`
+    /// event comes with it.
     fn pick_by_name(
         target: &CatalogRef,
         agent: &Agent,
         flags: &[String],
+        serves: bool,
     ) -> Result<Option<&'static catalog::Row>, ExitCode> {
+        if serves && let Some(row) = defer_to_plan(target, agent) {
+            return Ok(Some(row));
+        }
         let machine = Machine::read().map_err(|e| refuse(Code::NoDevice, e))?;
         let outcome =
             choose(target, &machine, agent, flags).map_err(|e| refuse(Code::Refused, e))?;
-        let entry = catalog::model_json(target.model, &outcome);
         if agent.dry_run {
             let start = outcome.picked.as_ref().map(|picked| {
                 let mut argv = vec![
@@ -1420,6 +1438,7 @@ models (the --model word is optional with a model file: the file's architecture 
                 argv.extend(flags.iter().cloned());
                 argv
             });
+            let entry = catalog::model_json(target.model, &outcome);
             print_models(agent.json, &machine, std::slice::from_ref(&entry), start);
         }
         let Some(picked) = &outcome.picked else {
@@ -1428,6 +1447,20 @@ models (the --model word is optional with a model file: the file's architecture 
         if agent.dry_run {
             return Ok(None);
         }
+        // The fetch of a set the cache holds whole asks the hub nothing of the listing the pick read.
+        if picked.download_bytes == 0 {
+            model_file::keep_listing(picked.row.repo);
+        }
+        say_pick(target, agent.revision.as_deref(), &outcome);
+        Ok(Some(picked.row))
+    }
+
+    /// The `pick` event of a start by name and its line on stderr.
+    fn say_pick(target: &CatalogRef, revision: Option<&str>, outcome: &Outcome) {
+        let Some(picked) = &outcome.picked else {
+            return;
+        };
+        let entry = catalog::model_json(target.model, outcome);
         let mut fields = catalog::pick_fields(picked);
         fields.insert("model".to_owned(), json!(target.model.name));
         fields.insert("rejected".to_owned(), entry["rejected"].clone());
@@ -1436,10 +1469,46 @@ models (the --model word is optional with a model file: the file's architecture 
             "{NAME}: pick: {} is --hf {} at {} ({} bytes to download)",
             target.model.name,
             picked.row.hf(),
-            agent.revision.as_deref().unwrap_or(picked.row.revision),
+            revision.unwrap_or(picked.row.revision),
             picked.download_bytes
         );
-        Ok(Some(picked.row))
+    }
+
+    /// The row of `target` a start takes with no plan child ([`catalog::sole`] held whole by the
+    /// cache, [`model_file::pick::cached_sole`]), its pick left to the seat's own plan: the `pick`
+    /// event is said where the seat's plan is made ([`start::plan_made`]) with that plan's figures,
+    /// and a plan that refuses the row ends the start as the pick of a plan child would
+    /// ([`no_pick`]). `None`, with nothing read of the hub or a card, where any doubt leaves the
+    /// pick to the full path: no sole row, no listing kept at the commit, a set the cache holds
+    /// only in part, a read that fails.
+    fn defer_to_plan(target: &CatalogRef, agent: &Agent) -> Option<&'static catalog::Row> {
+        let sole = model_file::pick::cached_sole(target, agent.revision.as_deref())
+            .ok()
+            .flatten()?;
+        let row = sole.row;
+        model_file::keep_listing(row.repo);
+        let (said, refused) = (sole.clone(), sole);
+        let (target, revision) = (*target, agent.revision.clone());
+        start::defer_pick(start::PendingPick {
+            made: Box::new(move |line| match catalog::read_plan(&line.to_string())? {
+                Ok(plan) => {
+                    say_pick(&target, revision.as_deref(), &said.planned(plan));
+                    Ok(())
+                }
+                Err(refusal) => Err(format!("the plan line is a refusal: {}", refusal.code)),
+            }),
+            refused: Box::new(move |code, need_bytes| {
+                let refusal = catalog::Refusal {
+                    code: code.to_owned(),
+                    need_bytes,
+                };
+                match Machine::read() {
+                    Ok(machine) => no_pick(&target, &refused.refused(refusal), &machine),
+                    Err(e) => refuse(Code::NoDevice, e),
+                }
+            }),
+        });
+        Some(row)
     }
 
     /// The end of a start whose pick found no row: the class its rejections share
@@ -1914,6 +1983,7 @@ models (the --model word is optional with a model file: the file's architecture 
                             slots: 1,
                             host_bytes: 0,
                             paged_bytes: 0,
+                            tiers: None,
                             fit: catalog::Fit::Planned,
                         })
                     },

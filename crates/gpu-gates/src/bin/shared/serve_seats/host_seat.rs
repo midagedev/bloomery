@@ -279,6 +279,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         // The records before the load are out; nothing was opened.
         start::plan_exit();
     }
+    start::plan_made()?;
     // The load: the mapping prefaulted once (a server decodes for hours; a lazy
     // mapping would take a page fault on every expert it first meets), the
     // derived weights and the cache made at the open.

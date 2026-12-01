@@ -3008,6 +3008,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         load.print_plan(&levers, vision.as_ref())?;
         bloomery_gpu_gates::start::plan_exit();
     }
+    bloomery_gpu_gates::start::plan_made()?;
     // `/props`' placement: a placed load's plan, the one its open makes from the same plan and
     // levers; a whole-card load opens with no plan, so it reports none and says so.
     let placement = match &load {

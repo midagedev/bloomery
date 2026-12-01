@@ -344,6 +344,16 @@ pub fn kept_listing_path(meta: &Path, repo: &str, rev: &str) -> PathBuf {
     meta.join("listings").join(repo).join(format!("{rev}.json"))
 }
 
+/// The listing of `repo` at the commit `rev` that an earlier call kept under `meta`
+/// ([`Client::listing_kept`]): `None` where `rev` is no commit, none was kept, or the file does not
+/// read (said on stderr). It asks the hub nothing.
+pub fn kept_listing(meta: &Path, repo: &str, rev: &str) -> Option<Vec<Entry>> {
+    if !crate::is_commit(rev) {
+        return None;
+    }
+    read_kept(&kept_listing_path(meta, repo, rev))
+}
+
 /// The entries a kept listing file holds; `None` where there is no file, or where it does not
 /// read (said on stderr).
 fn read_kept(at: &Path) -> Option<Vec<Entry>> {
@@ -545,11 +555,21 @@ impl Client {
     /// network refuses or the hub answers busy or down is none. Any other
     /// failure is the refusal. Here and in every other call that takes a
     /// `repo`, it is the repo at its revision, [`RepoRef::id`].
-    fn listed(&self, repo: &str) -> Result<Listed, HfError> {
+    ///
+    /// With `kept`, the listing is the one kept under that folder where the repo's revision is a
+    /// commit and one was kept ([`Client::listing_kept`]); else it is live.
+    fn listed(&self, repo: &str, kept: Option<&Path>) -> Result<Listed, HfError> {
         if self.offline {
             return Ok(Listed::Cache(HUB_OFFLINE_WHY.to_owned()));
         }
-        match self.listing(repo) {
+        let listing = match kept {
+            Some(meta) => {
+                let (repo, rev) = self.hub_at(repo);
+                self.listing_kept(repo, rev, meta, true)
+            }
+            None => self.listing(repo),
+        };
+        match listing {
             Ok(entries) => Ok(Listed::Hub(entries)),
             Err(HfError::Network { why, .. } | HfError::Unavailable { why, .. }) => {
                 Ok(Listed::Cache(why))
@@ -826,8 +846,23 @@ impl Client {
         drafts: &[Draft<'_>],
         events: &mut dyn FnMut(&Event<'_>),
     ) -> Result<Vec<PathBuf>, HfError> {
+        self.resolve_drafts_kept(r, sources, drafts, None, events)
+    }
+
+    /// [`Client::resolve_drafts`] for a caller that has read the repo's set whole in its cache
+    /// from the listing it kept under `kept`: a listing of a commit never changes, so that one
+    /// stands for the hub's and the hub is asked nothing ([`Client::listing_kept`]). Without
+    /// `kept`, or where the revision is no commit or none was kept, the listing is live.
+    pub fn resolve_drafts_kept(
+        &self,
+        r: &RepoRef,
+        sources: Sources,
+        drafts: &[Draft<'_>],
+        kept: Option<&Path>,
+        events: &mut dyn FnMut(&Event<'_>),
+    ) -> Result<Vec<PathBuf>, HfError> {
         let id = r.id();
-        let entries = match self.listed(&id)? {
+        let entries = match self.listed(&id, kept)? {
             Listed::Hub(entries) => entries,
             Listed::Cache(why) => return self.offline_set(r, sources, &why, events),
         };
@@ -877,7 +912,17 @@ impl Client {
     /// when the repo holds none. Where the cache stands in for the listing, as for a set, the
     /// verified files are the entries.
     pub fn mmproj_path(&self, repo: &str, model: &str) -> Result<Option<String>, HfError> {
-        let entries = match self.listed(repo)? {
+        self.mmproj_path_kept(repo, model, None)
+    }
+
+    /// [`Client::mmproj_path`], the listing read as [`Client::resolve_drafts_kept`] reads it.
+    pub fn mmproj_path_kept(
+        &self,
+        repo: &str,
+        model: &str,
+        kept: Option<&Path>,
+    ) -> Result<Option<String>, HfError> {
+        let entries = match self.listed(repo, kept)? {
             Listed::Hub(entries) => entries,
             Listed::Cache(_) => verified_entries(&self.root, repo)?,
         };
@@ -945,7 +990,18 @@ impl Client {
         paths: &[&str],
         events: &mut dyn FnMut(&Event<'_>),
     ) -> Result<Vec<PathBuf>, HfError> {
-        let entries = match self.listed(repo)? {
+        self.resolve_exact_kept(repo, paths, None, events)
+    }
+
+    /// [`Client::resolve_exact`], the listing read as [`Client::resolve_drafts_kept`] reads it.
+    pub fn resolve_exact_kept(
+        &self,
+        repo: &str,
+        paths: &[&str],
+        kept: Option<&Path>,
+        events: &mut dyn FnMut(&Event<'_>),
+    ) -> Result<Vec<PathBuf>, HfError> {
+        let entries = match self.listed(repo, kept)? {
             Listed::Cache(why) => {
                 let offline = |cache: HfError| HfError::Offline {
                     repo: repo.to_owned(),
@@ -2211,6 +2267,50 @@ pub(crate) mod tests {
             first
         );
         assert_eq!(calls(), 5, "the relisting mended the file");
+    }
+
+    /// A set the cache holds whole resolves from the listing kept at its commit with no request
+    /// to the hub: an unreachable hub is not even tried, so no offline stand-in is said. Without a
+    /// kept listing, for a branch, or with no folder to read it from, the listing is live (here: it
+    /// fails and the cache stands in, said as `offline`).
+    #[test]
+    fn a_set_cached_whole_resolves_from_the_kept_listing_without_the_hub() {
+        let d = scratch("kept-resolve");
+        let body = content();
+        let commit = "c".repeat(40);
+        let hub = hub_at(&d, "a/b", &commit, &[("m-Q4_K_M.gguf", &body)]);
+        let meta = d.join("meta");
+        let at = RepoRef::parse(&format!("a/b@{commit}:Q4_K_M")).expect("repo");
+        let kept = hub
+            .listing_kept("a/b", &commit, &meta, true)
+            .expect("listing kept");
+        assert_eq!(kept.len(), 1);
+        let fetched = hub
+            .resolve_drafts(&at, Sources::Gguf, &[], &mut |_| {})
+            .expect("fetched once");
+        assert_eq!(fetched.len(), 1);
+        let off = unreachable(&d.join("cache"));
+        let resolve = |r: &RepoRef, kept: Option<&Path>| {
+            let mut seen = Vec::new();
+            let got = off.resolve_drafts_kept(r, Sources::Gguf, &[], kept, &mut |ev| {
+                if let Event::Offline { .. } = ev {
+                    seen.push("offline".to_owned());
+                }
+            });
+            (got, seen)
+        };
+        let (got, seen) = resolve(&at, Some(&meta));
+        assert_eq!(got.expect("from the kept listing"), fetched);
+        assert!(seen.is_empty(), "the hub was tried: {seen:?}");
+        let (got, seen) = resolve(&at, None);
+        assert_eq!(got.expect("the cache stands in"), fetched);
+        assert_eq!(seen, ["offline"], "no kept listing: the listing is live");
+        let branch = RepoRef::parse("a/b:Q4_K_M").expect("repo");
+        let (got, _) = resolve(&branch, Some(&meta));
+        assert!(
+            got.is_err(),
+            "a branch's listing is never kept, so the hub is asked and nothing of main is cached"
+        );
     }
 
     /// A kept listing reads back as it was written, and text that is not one is refused naming

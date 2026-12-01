@@ -23,7 +23,7 @@ use crate::GateError;
 mod fetch;
 #[cfg(feature = "hf")]
 pub use fetch::{
-    cache_root, fetch_exact, hf_projector, hf_repo, name, on_transfer, pin_revision,
+    cache_root, fetch_exact, hf_projector, hf_repo, keep_listing, name, on_transfer, pin_revision,
     quantized_from, repo_architecture, resolve, sentence_prompts, take,
 };
 #[cfg(feature = "hf")]

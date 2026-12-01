@@ -1495,6 +1495,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     if a.plan_only {
         start::plan_exit();
     }
+    start::plan_made()?;
     start::announce_plan(place.name());
     let props = EngineProps {
         model: Some(model_props(split, &inputs.model)),
