@@ -48,6 +48,8 @@ struct Loading {
     phase: Phase,
     bytes_done: u64,
     bytes_total: u64,
+    /// What the load is doing now, while the phase is [`Phase::Load`].
+    step: Option<&'static str>,
 }
 
 /// A connection handler a server installs once.
@@ -67,6 +69,7 @@ impl Gate {
                 phase: Phase::Fetch,
                 bytes_done: 0,
                 bytes_total: 0,
+                step: None,
             }),
             serve: OnceLock::new(),
         }
@@ -86,13 +89,17 @@ impl Gate {
     fn body(&self) -> Value {
         let loading = *relock(&self.loading);
         let refusal = error_body(503, "unavailable_error", LOADING);
-        json!({
+        let mut body = json!({
             "status": "loading",
             "phase": loading.phase.name(),
             "bytes_done": loading.bytes_done,
             "bytes_total": loading.bytes_total,
-            "error": refusal["error"],
-        })
+        });
+        if let (Phase::Load, Some(step)) = (loading.phase, loading.step) {
+            body["step"] = json!(step);
+        }
+        body["error"] = refusal["error"].clone();
+        body
     }
 }
 
@@ -102,9 +109,26 @@ impl Gate {
 pub struct Progress(Arc<Gate>);
 
 impl Progress {
-    /// Says which phase the start is in.
+    /// Says which phase the start is in. Moving to [`Phase::Load`] clears the bytes and the step:
+    /// the figures of the load are the loader's own ([`Progress::load`]), not the download's.
     pub fn phase(&self, phase: Phase) {
-        relock(&self.0.loading).phase = phase;
+        let mut loading = relock(&self.0.loading);
+        if phase == Phase::Load && loading.phase != Phase::Load {
+            loading.bytes_done = 0;
+            loading.bytes_total = 0;
+            loading.step = None;
+        }
+        loading.phase = phase;
+    }
+
+    /// Says how many of `total` bytes the load has placed and which `step` it is in, as the
+    /// loader counted them: what `/health` carries as `bytes_done`, `bytes_total` and `step`
+    /// while the phase is [`Phase::Load`].
+    pub fn load(&self, done: u64, total: u64, step: Option<&'static str>) {
+        let mut loading = relock(&self.0.loading);
+        loading.bytes_done = done;
+        loading.bytes_total = total;
+        loading.step = step;
     }
 
     /// Says how many of `total` bytes of the download are written.
@@ -256,6 +280,39 @@ mod tests {
         progress.phase(Phase::Load);
         let (_, _, v) = ask(addr, "/v1/health");
         assert_eq!(v["phase"], "load", "{v}");
+        // The download's bytes are not the load's: the phase's move clears them.
+        assert_eq!(
+            (&v["bytes_done"], &v["bytes_total"], v.get("step")),
+            (&json!(0), &json!(0), None),
+            "{v}"
+        );
+    }
+
+    /// While the phase is `load`, `/health` carries the loader's bytes placed and its step; a
+    /// step is said in that phase alone, and the bytes follow every change.
+    #[test]
+    fn a_loading_answer_carries_the_loaders_count_and_step() {
+        let listener = Listener::early("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr();
+        let progress = listener.progress();
+        progress.load(7, 9, Some("weights"));
+        let (_, _, v) = ask(addr, "/health");
+        assert_eq!(v.get("step"), None, "a step outside the load phase: {v}");
+        progress.phase(Phase::Load);
+        progress.load(40, 100, Some("weights"));
+        let (_, _, v) = ask(addr, "/health");
+        assert_eq!(
+            (&v["bytes_done"], &v["bytes_total"], &v["step"]),
+            (&json!(40), &json!(100), &json!("weights")),
+            "{v}"
+        );
+        progress.load(100, 100, Some("graphs"));
+        let (_, _, v) = ask(addr, "/health");
+        assert_eq!(
+            (&v["bytes_done"], &v["bytes_total"], &v["step"]),
+            (&json!(100), &json!(100), &json!("graphs")),
+            "{v}"
+        );
     }
 
     /// A server that takes the listener over answers `/health` 200 from its start on, and not

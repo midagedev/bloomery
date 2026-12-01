@@ -41,6 +41,7 @@ pub mod elastic;
 pub mod graphs;
 pub mod heads;
 pub mod host_grow;
+pub mod load_progress;
 pub mod need_hook;
 pub mod nodes;
 pub mod paged_drop;

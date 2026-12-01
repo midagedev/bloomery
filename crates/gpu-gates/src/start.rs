@@ -14,7 +14,9 @@
 //! changes class by accident.
 //!
 //! The listener a start binds before the fetch ([`bind_early`]) is handed to the seat's server
-//! at its bind ([`take_early`]).
+//! at its bind ([`take_early`]). Its `/health` answer follows the load's own count
+//! ([`follow_load`]), and a seat that knows where its plan puts the weights says so once
+//! ([`note_tiers`]): the `plan` event and the plan line carry the tiers.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -148,8 +150,8 @@ pub fn noted_place() -> Option<String> {
 
 #[cfg(any(feature = "deepseek41", feature = "clef"))]
 pub use agent::{
-    Refusal, bind_early, class_of, driver_found, ended, exit_serve, plan_exit, plan_line,
-    refusal_json, take_early,
+    Refusal, announce_plan, bind_early, class_of, driver_found, ended, exit_serve, follow_load,
+    note_tiers, noted_tiers, plan_exit, plan_line, refusal_json, take_early,
 };
 
 /// The agent-facing half, which the server crate's types and JSON need.
@@ -166,11 +168,13 @@ mod agent {
     use model::placement::PlacementError;
     use model::placement::ctx::PastLimit;
     use model::placement::ctx_ask::Short;
+    use model::placement::load_progress::{Count, Step, Tally};
     use model::placement::need_hook::{self, HookError};
     use model::placement::workstation::HostShort;
     use serde_json::{Value, json};
-    use serve::event::{self, Event};
+    use serve::event::{self, Event, Tier};
     use serve::exit::{self, Code};
+    use serve::listener::Progress;
     use serve::preflight::Driver;
     use serve::{Listener, ServeError};
 
@@ -217,9 +221,55 @@ mod agent {
 
     impl Error for Refusal {}
 
-    /// The plan the notes hold, as the `bloomery.plan/1` line says it ([`line_of`]).
+    /// The tiers the plan placed, as the seat noted them ([`note_tiers`]).
+    static TIERS: Mutex<Option<Vec<Tier>>> = Mutex::new(None);
+
+    /// Where the plan puts the weights, tier by tier, as the seat read it from its plan: the
+    /// plan line carries them as `tiers`. A seat that notes none leaves the key out, never a
+    /// guessed split.
+    pub fn note_tiers(tiers: &[Tier]) {
+        *TIERS.lock().unwrap_or_else(PoisonError::into_inner) = Some(tiers.to_vec());
+    }
+
+    /// The tiers [`note_tiers`] kept.
+    #[must_use]
+    pub fn noted_tiers() -> Option<Vec<Tier>> {
+        TIERS.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Says the `plan` event: `place` and the tiers a seat noted ([`note_tiers`]), once, between
+    /// `bound` and `ready`. A seat that noted no tiers says nothing.
+    pub fn announce_plan(place: &str) {
+        if let Some(tiers) = noted_tiers() {
+            event::emit(&Event::Plan {
+                place,
+                tiers: &tiers,
+            });
+        }
+    }
+
+    /// Makes `progress`'s load answer the loader's own count: every change of `tally` (bytes
+    /// placed, bytes the loads that began will place, the step) is said to `/health` as it
+    /// happens.
+    pub fn follow_load(progress: Progress, tally: &Tally) {
+        tally.on_change(move |Count { done, total, step }| {
+            progress.load(done, total, step.map(Step::name));
+        });
+    }
+
+    /// The plan the notes hold, as the `bloomery.plan/1` line says it ([`line_of`]), with the
+    /// tiers a seat noted.
     pub fn plan_line() -> Result<Value, String> {
-        line_of(&report())
+        plan_line_with(&report(), noted_tiers().as_deref())
+    }
+
+    /// [`line_of`] of `report`, with `tiers` where a seat noted them.
+    fn plan_line_with(report: &Report, tiers: Option<&[Tier]>) -> Result<Value, String> {
+        let mut line = line_of(report)?;
+        if let Some(tiers) = tiers {
+            line["tiers"] = event::tiers_json(tiers);
+        }
+        Ok(line)
     }
 
     /// `report` as the `bloomery.plan/1` line, or what the seat did not print: a seat whose plan
@@ -693,6 +743,134 @@ mod agent {
                 (Some(0), Some(0))
             );
             assert!(whole["need"].is_null());
+        }
+
+        /// A plan line carries `tiers` where a seat noted them, each tier's stated fields and no
+        /// others, and none where it noted none; what a seat noted is what is read back.
+        #[test]
+        fn a_plan_line_carries_the_tiers_a_seat_noted() {
+            let bare = plan_line_with(&report_of(true, true, true), None).expect("a plan");
+            assert!(bare.get("tiers").is_none(), "{bare}");
+            let tiers = [
+                Tier {
+                    tier: "card",
+                    device: Some("GPU0".to_owned()),
+                    bytes: Some(12),
+                    kv: Some(5),
+                    experts: None,
+                },
+                Tier {
+                    tier: "host",
+                    device: None,
+                    bytes: Some(7),
+                    kv: None,
+                    experts: Some(3),
+                },
+            ];
+            let held = plan_line_with(&report_of(true, true, true), Some(&tiers)).expect("a plan");
+            assert_eq!(
+                held["tiers"],
+                json!([
+                    {"tier": "card", "device": "GPU0", "bytes": 12, "kv": 5},
+                    {"tier": "host", "bytes": 7, "experts": 3},
+                ])
+            );
+            let _note = super::super::slot_note_tests();
+            note_tiers(&tiers);
+            assert_eq!(noted_tiers().as_deref(), Some(&tiers[..]));
+        }
+
+        /// One HTTP/1.0 `GET /health` of the early listener at `addr`: its JSON body.
+        fn health(addr: std::net::SocketAddr) -> Value {
+            use std::io::Read;
+            let mut s = std::net::TcpStream::connect(addr).expect("connect");
+            s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("a read timeout");
+            write!(s, "GET /health HTTP/1.0\r\nHost: {addr}\r\n\r\n").expect("write");
+            let mut raw = String::new();
+            s.read_to_string(&mut raw).expect("an answer");
+            let (_, body) = raw.split_once("\r\n\r\n").expect("a head");
+            serde_json::from_str(body).unwrap_or_else(|e| panic!("{body:?}: {e}"))
+        }
+
+        /// `/health` in the load phase says what the loader counted and nothing else: a scripted
+        /// loader places a piece at a time, and after each the answer is that count, never
+        /// behind it, never past the total, ending at the total on the last step before
+        /// `ready`; the step follows the loader's.
+        #[test]
+        fn health_follows_the_loaders_own_count() {
+            use std::sync::mpsc;
+            let listener = Listener::early("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr();
+            let progress = listener.progress();
+            let tally = Tally::new();
+            follow_load(progress.clone(), &tally);
+            // The download's figures are not the load's: the move to `load` clears them.
+            progress.bytes(900, 900);
+            progress.phase(serve::listener::Phase::Load);
+            // The loader does one thing at a time, each as it is told, and says when it is done.
+            let (go, run) = mpsc::channel::<Result<u64, Step>>();
+            let (said, heard) = mpsc::channel::<()>();
+            let tally = &tally;
+            let loader = std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    tally.expect(300);
+                    said.send(()).expect("said");
+                    while let Ok(move_) = run.recv() {
+                        match move_ {
+                            Ok(piece) => tally.placed(piece),
+                            Err(step) => tally.step(step),
+                        }
+                        said.send(()).expect("said");
+                    }
+                });
+                let mut seen = Vec::new();
+                let mut read = |heard: &mpsc::Receiver<()>| {
+                    heard.recv().expect("the loader said");
+                    let v = health(addr);
+                    seen.push((
+                        v["bytes_done"].as_u64().expect("bytes_done"),
+                        v["bytes_total"].as_u64().expect("bytes_total"),
+                        v["step"].as_str().map(str::to_owned),
+                        v["status"].as_str().map(str::to_owned),
+                    ));
+                };
+                read(&heard);
+                for piece in [100, 100, 100] {
+                    go.send(Ok(piece)).expect("go");
+                    read(&heard);
+                }
+                for step in [Step::Kv, Step::Graphs] {
+                    go.send(Err(step)).expect("go");
+                    read(&heard);
+                }
+                drop(go);
+                seen
+            });
+            let weights = |done| {
+                (
+                    done,
+                    300,
+                    Some("weights".to_owned()),
+                    Some("loading".to_owned()),
+                )
+            };
+            assert_eq!(
+                loader,
+                [
+                    weights(0),
+                    weights(100),
+                    weights(200),
+                    weights(300),
+                    (300, 300, Some("kv".to_owned()), Some("loading".to_owned())),
+                    (
+                        300,
+                        300,
+                        Some("graphs".to_owned()),
+                        Some("loading".to_owned())
+                    ),
+                ]
+            );
         }
 
         /// The refusals a seat prints are prefixed by the name its binary runs under.

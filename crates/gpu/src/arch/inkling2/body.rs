@@ -677,7 +677,7 @@ impl GpuModel<Body> {
     /// resident on `gpu`, plus the output head: the dense sites and the f32 tables as the file holds
     /// them, a BF16 attention projection, token embedding and head in their stored words
     /// ([`dense_card`]), each routed layer's fused gate·up stack split at upload into its gate and
-    /// up halves (a Q8_0 layer's stacks in the leg's blocks first), the visits' stores of `ctx`
+    /// up halves (a Q8_0 layer's stacks loaded in the leg's blocks), the visits' stores of `ctx`
     /// positions (a windowed visit's ring of its window), the step scratch. The model takes the
     /// file and closes it once the weights are resident.
     ///
@@ -726,7 +726,7 @@ impl GpuModel<Body> {
             0..n_layers,
             true,
             |gpu, w| {
-                let stacks = prepare_stacks(gpu.stream(), &file, w, &hp)?;
+                let stacks = prepare_stacks(gpu.stream(), w, &hp)?;
                 Body::load(gpu, &file, w, (hp, ctx, window), (Some(stacks), None))
             },
         )
@@ -875,6 +875,11 @@ fn dense_card(t: &TensorInfo) -> Option<CardFormat> {
     if t.name.ends_with("_exps.weight") && CardFormat::of(t.ty).is_none() {
         return Some(accepts::leg_card_format(t.ty));
     }
+    // A Q8_0 routed stack loads in the leg's blocks at once: the planes its type's own layout
+    // makes would be written, freed and written again.
+    if t.name.ends_with("_exps.weight") && t.ty == gguf::GgmlType::Q8_0 {
+        return Some(CardFormat::KQuant);
+    }
     let raw = t.name == "token_embd.weight"
         || t.name == "output.weight"
         || t.name
@@ -1019,13 +1024,12 @@ fn controls(
     })
 }
 
-/// Each layer's routed stacks as the card leg reads them, the whole-card load's: a Q8_0 layer's
-/// in the leg's blocks, then the fused gate·up split into its halves (the per-expert scale
-/// shared, the split exact). The names of (gate half, up half, down) a layer, each checked
-/// against the card leg's arms.
+/// Each layer's routed stacks as the card leg reads them, the whole-card load's: the fused
+/// gate·up split into its halves (the per-expert scale shared, the split exact), a Q8_0 layer's
+/// stacks having loaded in the leg's blocks ([`dense_card`]). The names of (gate half, up half,
+/// down) a layer, each checked against the card leg's arms.
 fn prepare_stacks(
     stream: &CudaStream,
-    file: &Split,
     w: &mut Weights,
     hp: &Hparams,
 ) -> Result<Vec<[String; 3]>, GpuError> {
@@ -1036,13 +1040,6 @@ fn prepare_stacks(
     for l in 0..hp.n_layer {
         let fused = names::ffn_gate_up_exps(l);
         let down = format!("blk.{l}.ffn_down_exps.weight");
-        let q8 = file
-            .find(&fused)
-            .is_some_and(|(_, t)| t.ty == gguf::GgmlType::Q8_0);
-        if q8 {
-            w.relayout(stream, file, &fused, CardFormat::KQuant)?;
-            w.relayout(stream, file, &down, CardFormat::KQuant)?;
-        }
         let (gate_half, up_half) = w.split_fused_w13(stream, &fused, ff)?;
         LegStacks::of_arms(
             w,
@@ -2740,7 +2737,35 @@ impl ChainBody for Body {
 
 #[cfg(test)]
 mod tests {
-    use super::conv_scale;
+    use super::{CardFormat, conv_scale, dense_card};
+    use gguf::{GgmlType, TensorInfo};
+
+    fn tensor(name: &str, ty: GgmlType) -> TensorInfo {
+        TensorInfo {
+            name: name.to_owned(),
+            dims: vec![256, 4, 2],
+            ty,
+            offset: 0,
+            nbytes: 0,
+        }
+    }
+
+    /// A Q8_0 routed stack loads in the leg's blocks at once (not as planes to be freed and
+    /// written again), a Q8_0 dense matrix and an NVFP4 stack keep their types' own layouts.
+    #[test]
+    fn a_q8_0_routed_stack_loads_in_the_legs_blocks() {
+        let card = |name: &str, ty| dense_card(&tensor(name, ty));
+        assert_eq!(
+            card("blk.20.ffn_gate_up_exps.weight", GgmlType::Q8_0),
+            Some(CardFormat::KQuant)
+        );
+        assert_eq!(
+            card("blk.20.ffn_down_exps.weight", GgmlType::Q8_0),
+            Some(CardFormat::KQuant)
+        );
+        assert_eq!(card("blk.20.attn_q.weight", GgmlType::Q8_0), None);
+        assert_eq!(card("blk.0.ffn_gate_up_exps.weight", GgmlType::NVFP4), None);
+    }
 
     /// The conv scales are the reference's `1 / √(taps + 1)` and `1 / √(2·taps + 1)`.
     #[test]

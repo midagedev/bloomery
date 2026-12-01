@@ -1111,6 +1111,18 @@ impl Split {
         self.paths.get(i).map(PathBuf::as_path)
     }
 
+    /// Each shard that maps its file ([`Gguf::file_backed`]) as its whole mapping (file offset `o`
+    /// at index `o`) and its path, in shard order: what a reader that takes a span's bytes from the
+    /// file by positioned reads, and leaves the mapping's pages untouched, needs. A header alone
+    /// and an anonymous copy have no file to read and are left out.
+    pub fn file_maps(&self) -> impl Iterator<Item = (&[u8], &Path)> {
+        self.shards
+            .iter()
+            .zip(&self.paths)
+            .filter(|(g, _)| g.file_backed())
+            .map(|(g, p)| (g.mapping(), p.as_path()))
+    }
+
     /// Tensors across all shards.
     pub fn tensor_count(&self) -> usize {
         self.by_name.len()
@@ -2194,6 +2206,29 @@ mod split_tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A split's file maps are its shards' whole mappings with their own paths, in shard order,
+    /// and a tensor's slice lies inside its shard's map at its file offset.
+    #[test]
+    fn the_file_maps_of_a_split_are_its_shards_mappings_with_their_paths() {
+        let d = good_set("file-maps");
+        let s = Split::open(shard_path(&d, 0)).unwrap();
+        let maps: Vec<_> = s.file_maps().collect();
+        let paths: Vec<_> = maps.iter().map(|(_, p)| p.to_path_buf()).collect();
+        let (shard, t) = s.find("c").unwrap();
+        let slice = s.shard(shard).unwrap().data(t).unwrap();
+        let (map, _) = maps[shard];
+        let at = slice.as_ptr() as usize - map.as_ptr() as usize;
+        let on_disk = std::fs::read(shard_path(&d, 1)).unwrap();
+        let held = (
+            paths,
+            at as u64 == s.shard(shard).unwrap().data_base() + t.offset,
+            map[at..at + slice.len()] == on_disk[at..at + slice.len()],
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+        let want: Vec<_> = (0..3).map(|i| shard_path(&d, i)).collect();
+        assert_eq!(held, (want, true, true));
+    }
+
     #[test]
     fn a_file_without_split_count_is_one_shard() {
         let d = set_dir("single");
@@ -2234,6 +2269,7 @@ mod split_tests {
         assert_eq!(infos(&head), infos(&file));
         assert_eq!(head.place("a"), Some(&Place::Made));
         assert_eq!(head.shard_path(0), Some(d.as_path()));
+        assert_eq!(head.file_maps().count(), 0, "a header alone maps no file");
         let shard = head.shard(0).unwrap();
         assert!(!shard.file_backed());
         for (_, t) in head.iter_tensors() {

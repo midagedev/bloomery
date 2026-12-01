@@ -10,7 +10,9 @@
 use crate::GpuError;
 use crate::planes::{self, Format};
 use crate::tensor::window;
+use ::model::placement::load_progress;
 use cuda_core::{CudaStream, DeviceCopy, PinnedHostBuffer, sys};
+use gguf::Split;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -28,8 +30,10 @@ compile_error!(
 const SLOTS: usize = 3;
 /// The most bytes one slot holds: pieces of this size amortize the copy
 /// enqueue and the event around them, and larger slots would pin host
-/// memory the tiers need for little more overlap.
-const SLOT_MAX: usize = 32 << 20;
+/// memory the tiers need for little more overlap. A ring whose pieces are read from
+/// their files ([`READ_PIECES`]) takes twice the bytes: each piece's reads end in a barrier
+/// of the whole team, and fewer pieces pay it less often.
+const SLOT_MAX: usize = if READ_PIECES { 64 << 20 } else { 32 << 20 };
 /// The least bytes one slot holds, so a small load — a gate's few tensors —
 /// pins a small ring rather than a maximum one.
 const SLOT_MIN: usize = 256 << 10;
@@ -51,7 +55,27 @@ struct Slot {
 pub(crate) struct UploadRing {
     slots: Vec<Slot>,
     next: usize,
+    /// The files whose mappings the pieces are slices of ([`UploadRing::read_from`]): a piece of
+    /// one is read from its file into the slot rather than copied from its pages.
+    origins: Vec<os::MappedFile>,
+    /// The load's count of placed bytes ([`UploadRing::report_load`]): `None` for a ring that
+    /// reports nothing.
+    counted: Option<Counted>,
 }
+
+/// What a counting ring told [`load_progress`] it would place, and what it has staged.
+struct Counted {
+    budget: u64,
+    staged: std::cell::Cell<u64>,
+}
+
+/// Whether a piece of a file mapping is read from the file into its slot instead of copied
+/// from the mapping's pages. On Windows the first touch of a mapped page is a soft fault the
+/// kernel serves one at a time, so the copy gains nothing from more workers and every touched
+/// page must be unmapped afterwards, while positioned reads on handles opened for overlapped
+/// I/O run in parallel at the page cache's own pace. Elsewhere the copy from the mapping stays
+/// until the reads are measured there.
+const READ_PIECES: bool = cfg!(windows);
 
 /// One tensor's staged upload: where its bytes go on the device, the size
 /// of the allocation there, and how its refusals name it.
@@ -89,7 +113,48 @@ impl UploadRing {
                     })?,
             });
         }
-        Ok(UploadRing { slots, next: 0 })
+        Ok(UploadRing {
+            slots,
+            next: 0,
+            origins: Vec::new(),
+            counted: None,
+        })
+    }
+
+    /// Take the pieces that are slices of `split`'s file mappings from their files, as
+    /// [`READ_PIECES`] says, so those pages are never touched. A file that cannot be opened for
+    /// reads is refused by name.
+    pub(crate) fn read_from(&mut self, split: &Split) -> Result<(), GpuError> {
+        if READ_PIECES {
+            for (map, path) in split.file_maps() {
+                let origin = os::MappedFile::new(map, path).map_err(|e| {
+                    GpuError::shape("UploadRing::read_from", format!("{}: {e}", path.display()))
+                })?;
+                self.origins.push(origin);
+            }
+        }
+        Ok(())
+    }
+
+    /// Count this ring's pieces in the load's progress ([`load_progress`]): the budget it was made
+    /// for is the bytes the load expects, each staged piece the bytes it has placed, and the
+    /// synchronize that ends the copies settles the rest (a zeroed tail is never staged).
+    pub(crate) fn report_load(&mut self, budget: usize) {
+        let budget = u64::try_from(budget).unwrap_or(u64::MAX);
+        load_progress::expect(budget);
+        self.counted = Some(Counted {
+            budget,
+            staged: std::cell::Cell::new(0),
+        });
+    }
+
+    /// `bytes` staged: the load's progress moves by them when this ring counts.
+    fn staged(&self, bytes: usize) {
+        if let Some(c) = &self.counted {
+            let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+            c.staged.set(c.staged.get().saturating_add(bytes));
+            load_progress::placed(bytes);
+        }
     }
 
     /// Copy the first `take` bytes of `src`'s slices, in order, into the
@@ -244,6 +309,9 @@ impl UploadRing {
     /// which the caller owes before anything it staged is read or released.
     pub(crate) fn finish(&self, stream: &CudaStream) -> Result<(), GpuError> {
         stream.synchronize()?;
+        if let Some(c) = &self.counted {
+            load_progress::placed(c.budget.saturating_sub(c.staged.replace(c.budget)));
+        }
         Ok(())
     }
 
@@ -256,6 +324,7 @@ impl UploadRing {
         at: sys::CUdeviceptr,
         piece: &[u8],
     ) -> Result<(), GpuError> {
+        let origin = origin_of(&self.origins, piece);
         let i = self.next;
         self.next = (self.next + 1) % self.slots.len();
         let slot = &mut self.slots[i];
@@ -263,8 +332,16 @@ impl UploadRing {
             op: Some("cuEventSynchronize (an upload slot)"),
             source,
         })?;
-        let staging = &mut slot.host.as_mut_slice()[..piece.len()];
-        memcpy_pool(staging, piece);
+        let len = piece.len();
+        let staging = &mut slot.host.as_mut_slice()[..len];
+        match origin {
+            Some((file, offset)) => {
+                if let Err(detail) = read_pool(staging, file, offset) {
+                    return Err(GpuError::shape("UploadRing::push", detail));
+                }
+            }
+            None => memcpy_pool(staging, piece),
+        }
         enqueue_from_slot(stream, at, staging)?;
         if let Err(source) = slot.done.record(stream) {
             // The copy above sits enqueued without its event: nothing may
@@ -276,6 +353,7 @@ impl UploadRing {
                 source,
             });
         }
+        self.staged(len);
         Ok(())
     }
 
@@ -291,6 +369,7 @@ impl UploadRing {
         piece: &[u8],
         (what, name): (&'static str, &str),
     ) -> Result<(), GpuError> {
+        let origin = origin_of(&self.origins, piece);
         let i = self.next;
         self.next = (self.next + 1) % self.slots.len();
         let slot = &mut self.slots[i];
@@ -303,7 +382,17 @@ impl UploadRing {
         let rows = piece.len() / row;
         let (code_len, head_len) = (rows * code_row, rows * head_row);
         let staging = &mut slot.host.as_mut_slice()[..code_len + head_len];
-        if let Err(detail) = planes::fill_piece(format, row_recs, first, piece, staging) {
+        let filled = match origin {
+            Some((file, offset)) => planes::fill_piece_read(
+                format,
+                row_recs,
+                first,
+                (file, offset, piece.len()),
+                staging,
+            ),
+            None => planes::fill_piece(format, row_recs, first, piece, staging),
+        };
+        if let Err(detail) = filled {
             // A piece before this one may still be copying into the caller's
             // buffers, which this error is about to drop.
             let _ = stream.synchronize();
@@ -320,8 +409,20 @@ impl UploadRing {
                 source,
             });
         }
+        self.staged(code_len + head_len);
         Ok(())
     }
+}
+
+/// `piece`'s file and offset, when it is a slice of one of `origins`' mappings and large enough
+/// to be worth the workers' reads ([`TEAM_MIN`]).
+fn origin_of<'a>(origins: &'a [os::MappedFile], piece: &[u8]) -> Option<(&'a os::MappedFile, u64)> {
+    if piece.len() < TEAM_MIN {
+        return None;
+    }
+    origins
+        .iter()
+        .find_map(|o| o.offset_of(piece).map(|at| (o, at)))
 }
 
 /// Enqueue the copy of `staging`, bytes of a ring slot, to the `staging.len()`
@@ -391,6 +492,35 @@ fn memcpy_pool(dst: &mut [u8], src: &[u8]) {
             std::ptr::copy_nonoverlapping(src.as_ptr().add(r.start), out.0.add(r.start), r.len());
         }
     });
+}
+
+/// `dst` filled from `file` at `offset` over the resident worker pool, each worker reading its
+/// own chunk straight into the slot: the same bytes [`memcpy_pool`] would copy from the
+/// file's mapping, without touching its pages. A read that fails is the error, the first chunk's
+/// in file order.
+fn read_pool(dst: &mut [u8], file: &os::MappedFile, offset: u64) -> Result<(), String> {
+    let n = dst.len();
+    let out = SharedDst(dst.as_mut_ptr());
+    let failed: Mutex<Option<(usize, usize, String)>> = Mutex::new(None);
+    threads::pool().for_each_chunk(n, |r| {
+        let out = &out;
+        // SAFETY: `for_each_chunk` hands each call a disjoint range inside `0..n`, `dst` holds
+        // `n` bytes and stays borrowed until every chunk has returned.
+        let chunk = unsafe { std::slice::from_raw_parts_mut(out.0.add(r.start), r.len()) };
+        if let Err(e) = file.read_exact_at(chunk, offset + r.start as u64) {
+            let mut first = failed.lock().unwrap_or_else(PoisonError::into_inner);
+            if first.as_ref().is_none_or(|(at, ..)| r.start < *at) {
+                *first = Some((r.start, r.len(), e.to_string()));
+            }
+        }
+    });
+    match failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        None => Ok(()),
+        Some((at, len, e)) => Err(format!(
+            "reading {len} file bytes at offset {}: {e}",
+            offset + at as u64
+        )),
+    }
 }
 
 /// `f` of each of `items` over the resident worker pool, the results in item
@@ -485,7 +615,7 @@ pub(crate) fn bytes_of<T: DeviceCopy>(data: &[T]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use super::TEAM_MIN;
+    use super::{TEAM_MIN, origin_of, read_pool};
     use crate::GpuError;
     use crate::mxfp4::{Mxfp4, Nvfp4, repack};
     use crate::q8f32::{E4m3Scales, bf16_mxfp8_planes, e4m3_planes};
@@ -550,6 +680,61 @@ mod tests {
             .to_string();
         assert!(
             err.contains(&format!("row {} block 1 sub-block 1", rows / 2)),
+            "{err}"
+        );
+    }
+
+    /// `bytes` as a file of its own: its path and its read-only mapping.
+    fn mapped(tag: &str, bytes: &[u8]) -> (std::path::PathBuf, memmap2::Mmap) {
+        let path = std::env::temp_dir().join(format!("upload-{}-{tag}", std::process::id()));
+        std::fs::write(&path, bytes).expect("the file is written");
+        let file = std::fs::File::open(&path).expect("the file opens");
+        // SAFETY: the file is this test's own and nothing writes it while it is mapped.
+        let map = unsafe { memmap2::Mmap::map(&file) }.expect("the file maps");
+        (path, map)
+    }
+
+    /// A piece read from its file by the workers is the piece's bytes the mapping holds, whatever
+    /// its length and offset; only a piece of the origin's mapping is found, and a piece under
+    /// [`TEAM_MIN`] is not worth the workers' reads.
+    #[test]
+    fn a_piece_read_by_the_workers_is_the_mappings_bytes() {
+        let bytes: Vec<u8> = (0..(9u32 << 20))
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        let (path, map) = mapped("pool", &bytes);
+        let origins = [os::MappedFile::new(&map, &path).expect("the origin opens")];
+        let mut held = Vec::new();
+        for (from, len) in [(0, TEAM_MIN), (4097, 5 << 20), (1 << 20, (8 << 20) - 3)] {
+            let piece = &map[from..from + len];
+            let (file, offset) = origin_of(&origins, piece).expect("a piece of the mapping");
+            let mut dst = vec![0xA5u8; len];
+            read_pool(&mut dst, file, offset).unwrap_or_else(|e| panic!("{e}"));
+            held.push((offset == from as u64, dst == piece));
+        }
+        let short = origin_of(&origins, &map[..TEAM_MIN - 1]);
+        let other = vec![0u8; TEAM_MIN];
+        let elsewhere = origin_of(&origins, &other);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(held, [(true, true); 3]);
+        assert!(short.is_none() && elsewhere.is_none());
+    }
+
+    /// A read the file cannot give is the error naming the bytes and offset it was for.
+    #[test]
+    fn a_piece_the_file_cannot_give_is_refused_by_name() {
+        let bytes = vec![7u8; 8 << 20];
+        let (path, map) = mapped("pool-long", &bytes);
+        let short = std::env::temp_dir().join(format!("upload-{}-short", std::process::id()));
+        std::fs::write(&short, &bytes[..4 << 20]).expect("the short file is written");
+        let origin = os::MappedFile::new(&map, &short).expect("the origin opens");
+        let mut dst = vec![0u8; 6 << 20];
+        let err = read_pool(&mut dst, &origin, 1 << 20).expect_err("past the short file's end");
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&short));
+        assert!(
+            err.starts_with("reading ")
+                && err.contains("file bytes at offset")
+                && err.contains("the file ends"),
             "{err}"
         );
     }

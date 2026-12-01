@@ -2070,6 +2070,97 @@ pub fn read_at_uninit(
     }
 }
 
+/// `path` opened to be read by several threads at once through the page cache, by [`read_at_uninit`].
+///
+/// Windows: a handle opened for overlapped I/O, because I/O on a synchronous handle takes the file
+/// object's lock, so the reads of any number of threads on one such handle run one at a time. Other
+/// platforms: the plain read-only open, whose `pread` is concurrent as it stands.
+#[cfg(windows)]
+pub fn open_parallel_reads(path: &Path) -> Result<File, OsError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED)
+        .open(path)
+        .map_err(OsError::Io)
+}
+
+/// `path` opened to be read by several threads at once through the page cache, by [`read_at_uninit`].
+///
+/// Windows: a handle opened for overlapped I/O, because I/O on a synchronous handle takes the file
+/// object's lock, so the reads of any number of threads on one such handle run one at a time. Other
+/// platforms: the plain read-only open, whose `pread` is concurrent as it stands.
+#[cfg(not(windows))]
+pub fn open_parallel_reads(path: &Path) -> Result<File, OsError> {
+    File::open(path).map_err(OsError::Io)
+}
+
+/// A file read-only mapped in memory, with a second way to the same bytes: positioned reads into a
+/// buffer of the caller's. Where first touches of the mapping's pages are the slow part of moving a
+/// file's bytes somewhere else, a reader of a span of the mapping takes its bytes by
+/// [`MappedFile::read_exact_at`] at the span's file offset ([`MappedFile::offset_of`]) and the
+/// pages stay untouched.
+///
+/// The mapping is named by its address range and nothing keeps it alive: this value is for reads
+/// made while the mapping it was made over stands.
+#[derive(Debug)]
+pub struct MappedFile {
+    base: usize,
+    len: usize,
+    file: File,
+}
+
+impl MappedFile {
+    /// The file at `path` whose whole mapping is `map` (file offset `o` at index `o`), opened for
+    /// the reads of several threads ([`open_parallel_reads`]).
+    pub fn new(map: &[u8], path: &Path) -> Result<MappedFile, OsError> {
+        Ok(MappedFile {
+            base: map.as_ptr().addr(),
+            len: map.len(),
+            file: open_parallel_reads(path)?,
+        })
+    }
+
+    /// The file offset of `span`, a non-empty sub-slice of the mapping this value was made over;
+    /// `None` for an empty span, or one that is not wholly inside it.
+    #[must_use]
+    pub fn offset_of(&self, span: &[u8]) -> Option<u64> {
+        let from = span.as_ptr().addr().checked_sub(self.base)?;
+        let end = from.checked_add(span.len())?;
+        (!span.is_empty() && end <= self.len)
+            .then(|| u64::try_from(from).ok())
+            .flatten()
+    }
+
+    /// Fill `dst` with the file's bytes from `offset`; a file that ends before `dst` is full is
+    /// refused by name, with how far it got.
+    pub fn read_exact_at(&self, dst: &mut [u8], offset: u64) -> Result<(), OsError> {
+        let want = dst.len();
+        // SAFETY: `MaybeUninit<u8>` has the layout of `u8` and the callee only writes through the
+        // slice, so initialized bytes stay initialized.
+        let spare: &mut [std::mem::MaybeUninit<u8>] =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), want) };
+        let mut got = 0usize;
+        while got < want {
+            let at = offset
+                .checked_add(got as u64)
+                .ok_or_else(|| OsError::Io(std::io::ErrorKind::InvalidInput.into()))?;
+            match read_at_uninit(&self.file, &mut spare[got..], at).map_err(OsError::Io)? {
+                0 => {
+                    return Err(OsError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "the file ends {got} bytes into a read of {want} at offset {offset}"
+                        ),
+                    )));
+                }
+                n => got += n,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The page faults a process or a thread has taken.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FaultCounts {
@@ -4986,6 +5077,58 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         assert_eq!(head, b"456789");
         assert_eq!(past, 0);
+    }
+
+    /// A span of the mapping is found at its file offset, and a span outside it, straddling its
+    /// end or empty is not found; the positioned read of that offset gives the span's bytes.
+    #[test]
+    fn a_span_of_the_mapping_is_read_at_its_file_offset() {
+        let p = scratch("mapped-file");
+        let bytes: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&p, &bytes).expect("the file is written");
+        // The span arithmetic reads an address range and the reads read the file, so the file's
+        // own bytes in memory stand for the mapping here.
+        let map = std::fs::read(&p).expect("the file reads");
+        let found = super::MappedFile::new(&map, &p).expect("the file opens for reads");
+        let span = &map[4097..9000];
+        let at = found.offset_of(span);
+        let mut got = vec![0u8; span.len()];
+        let read = found.read_exact_at(&mut got, at.unwrap_or(0));
+        let elsewhere = [0u8; 16];
+        let outcome = (
+            at,
+            found.offset_of(&map[..1]),
+            found.offset_of(&map[bytes.len() - 5..]),
+            found.offset_of(&elsewhere),
+            found.offset_of(&map[7..7]),
+            read.is_ok() && got == span,
+        );
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(
+            outcome,
+            (Some(4097), Some(0), Some(19_995), None, None, true)
+        );
+    }
+
+    /// A positioned read past the end of the file is refused by name, with the offset it asked.
+    #[test]
+    fn a_positioned_read_past_the_end_is_refused_by_name() {
+        let p = scratch("mapped-file-short");
+        std::fs::write(&p, [7u8; 100]).expect("the file is written");
+        // The span arithmetic reads an address range and the reads read the file, so the file's
+        // own bytes in memory stand for the mapping here.
+        let map = std::fs::read(&p).expect("the file reads");
+        let found = super::MappedFile::new(&map, &p).expect("the file opens for reads");
+        let mut dst = [0u8; 64];
+        let err = found
+            .read_exact_at(&mut dst, 80)
+            .expect_err("64 bytes from 80 of 100");
+        let _ = std::fs::remove_file(&p);
+        let text = err.to_string();
+        assert!(
+            text.contains("20 bytes into a read of 64 at offset 80"),
+            "{text}"
+        );
     }
 
     /// Of a job's two memory limits the one that leaves the less room binds,

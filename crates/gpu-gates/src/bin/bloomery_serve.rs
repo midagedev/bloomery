@@ -1041,6 +1041,8 @@ models (the --model word is optional with a model file: the file's architecture 
         model_file::on_transfer(move |done, total| written.bytes(done, total));
         let loading = progress.clone();
         start::on_loading(move || loading.phase(Phase::Load));
+        // The load's own count answers `/health` from the first byte it places.
+        start::follow_load(progress.clone(), &model::placement::load_progress::LOAD);
         Ok(progress)
     }
 

@@ -711,6 +711,8 @@ impl Weights {
         // copy still writes it.
         let budget = kept.iter().map(|&(_, t)| upload_budget(t)).sum();
         let mut ring = UploadRing::new(stream, budget)?;
+        ring.read_from(split)?;
+        ring.report_load(budget);
         for (shard, t) in kept {
             file_slot(&t.name)?;
             let gguf = split.shard(shard).ok_or_else(|| {
@@ -1436,7 +1438,9 @@ fn load_segments(
         .filter(|seg| seg.device == Device::Card(card))
         .map(|seg| seg.resident_bytes)
         .sum::<u64>();
-    let mut ring = UploadRing::new(stream, usize::try_from(budget).unwrap_or(usize::MAX))?;
+    let budget = usize::try_from(budget).unwrap_or(usize::MAX);
+    let mut ring = UploadRing::new(stream, budget)?;
+    ring.report_load(budget);
     // The load's steps, in the order it stages them: one a card segment.
     let mut steps = Vec::new();
     for row in rows {
@@ -1675,8 +1679,11 @@ impl SegmentLoad {
             .filter(|seg| seg.device == Device::Card(card))
             .map(|seg| seg.resident_bytes)
             .sum::<u64>();
+        let budget = usize::try_from(budget).unwrap_or(usize::MAX);
+        let mut ring = UploadRing::new(stream, budget)?;
+        ring.report_load(budget);
         Ok(SegmentLoad {
-            ring: UploadRing::new(stream, usize::try_from(budget).unwrap_or(usize::MAX))?,
+            ring,
             weights: Weights::default(),
             split,
             experts: model.experts,

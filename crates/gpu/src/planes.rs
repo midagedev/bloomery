@@ -197,37 +197,139 @@ pub(crate) fn split_rows(
     Ok(())
 }
 
+/// Where a run of whole rows' file bytes are.
+#[derive(Clone, Copy)]
+enum Rows<'a> {
+    /// In memory.
+    Mem(&'a [u8]),
+    /// In a file, `len` bytes at offset `at`: read when a task splits them.
+    File {
+        origin: &'a os::MappedFile,
+        at: u64,
+        len: usize,
+    },
+}
+
+impl Rows<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Rows::Mem(src) => src.len(),
+            Rows::File { len, .. } => *len,
+        }
+    }
+}
+
+/// The most file bytes one read of [`split_read`] takes: the rows it splits next stay in the
+/// reading core's cache.
+const READ_BLOCK: usize = 512 << 10;
+
+thread_local! {
+    /// The bytes a worker's last read placed, kept for its next one.
+    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`split_rows`] over `rows` rows read from `origin` at offset `at`, a block of
+/// [`READ_BLOCK`] bytes at a time through this thread's scratch.
+fn split_read(
+    format: Format,
+    row_recs: usize,
+    first_row: usize,
+    (origin, at): (&os::MappedFile, u64),
+    (codes, heads): (&mut [u8], &mut [u8]),
+) -> Result<(), String> {
+    let (row, code_row, head_row) = row_widths(format, row_recs)?;
+    let rows = codes.len() / code_row;
+    let per = (READ_BLOCK / row).max(1);
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let mut done = 0;
+        while done < rows {
+            let n = per.min(rows - done);
+            let bytes = n * row;
+            if scratch.len() < bytes {
+                scratch.resize(bytes, 0);
+            }
+            let from = at + (done * row) as u64;
+            origin
+                .read_exact_at(&mut scratch[..bytes], from)
+                .map_err(|e| {
+                    format!(
+                        "rows {} to {}: reading {bytes} file bytes at offset {from}: {e}",
+                        first_row + done,
+                        first_row + done + n
+                    )
+                })?;
+            split_rows(
+                format,
+                row_recs,
+                first_row + done,
+                &scratch[..bytes],
+                &mut codes[done * code_row..(done + n) * code_row],
+                &mut heads[done * head_row..(done + n) * head_row],
+            )?;
+            done += n;
+        }
+        Ok(())
+    })
+}
+
 /// [`split_rows`] over the resident worker pool: a run of rows a task, tasks
 /// of about a quarter of a thread's share so that uneven rows keep every
 /// core busy, and the first refusal in row order is the error. A short input
-/// splits on the calling thread ([`TEAM_MIN`]).
+/// splits on the calling thread ([`TEAM_MIN`]). Rows in a file are read by the
+/// task that splits them ([`split_read`]), so the reads of a piece run on every
+/// worker at once.
 fn split_pooled(
     format: Format,
     row_recs: usize,
     first_row: usize,
-    src: &[u8],
+    src: Rows<'_>,
     codes: &mut [u8],
     heads: &mut [u8],
 ) -> Result<(), String> {
     let (row, code_row, head_row) = row_widths(format, row_recs)?;
+    let whole = src.len() / row;
+    if whole * row != src.len()
+        || codes.len() != whole * code_row
+        || heads.len() != whole * head_row
+    {
+        return Err(format!(
+            "{} bytes into {} and {} plane bytes are not whole rows of {row_recs} {format:?} records",
+            src.len(),
+            codes.len(),
+            heads.len()
+        ));
+    }
+    let one = |first: usize, rows: Rows<'_>, c: &mut [u8], h: &mut [u8]| match rows {
+        Rows::Mem(s) => split_rows(format, row_recs, first, s, c, h),
+        Rows::File { origin, at, .. } => split_read(format, row_recs, first, (origin, at), (c, h)),
+    };
     if src.len() < TEAM_MIN {
-        return split_rows(format, row_recs, first_row, src, codes, heads);
+        return one(first_row, src, codes, heads);
     }
     let rows = src.len() / row;
     let run = rows.div_ceil(4 * threads::pool().threads()).max(1);
-    let tasks: Vec<_> = src
-        .chunks(run * row)
-        .zip(codes.chunks_mut(run * code_row))
+    let tasks: Vec<_> = codes
+        .chunks_mut(run * code_row)
         .zip(heads.chunks_mut(run * head_row))
         .enumerate()
-        .map(|(i, ((s, c), h))| (first_row + i * run, s, c, h))
+        .map(|(i, (c, h))| {
+            let (from, n) = (i * run, c.len() / code_row);
+            let part = match src {
+                Rows::Mem(s) => Rows::Mem(&s[from * row..(from + n) * row]),
+                Rows::File { origin, at, .. } => Rows::File {
+                    origin,
+                    at: at + (from * row) as u64,
+                    len: n * row,
+                },
+            };
+            (first_row + from, part, c, h)
+        })
         .collect();
-    pool_map(tasks, |(first, s, c, h)| {
-        split_rows(format, row_recs, first, s, c, h)
-    })
-    .into_iter()
-    .find_map(Result::err)
-    .map_or(Ok(()), Err)
+    pool_map(tasks, |(first, part, c, h)| one(first, part, c, h))
+        .into_iter()
+        .find_map(Result::err)
+        .map_or(Ok(()), Err)
 }
 
 /// The planes of `rows` rows of `format` (`bytes` exactly their file bytes,
@@ -261,8 +363,15 @@ pub(crate) fn split_vecs(
         );
         return Err(GpuError::shape(what, detail));
     }
-    split_pooled(format, row_recs, 0, bytes, &mut codes, &mut heads)
-        .map_err(|e| GpuError::shape(what, e))?;
+    split_pooled(
+        format,
+        row_recs,
+        0,
+        Rows::Mem(bytes),
+        &mut codes,
+        &mut heads,
+    )
+    .map_err(|e| GpuError::shape(what, e))?;
     let words = |plane: Vec<u8>| -> Vec<u32> {
         plane
             .as_chunks::<4>()
@@ -287,7 +396,31 @@ pub(crate) fn fill_piece(
     let (row, code_row, _) = row_widths(format, row_recs)?;
     let rows = src.len() / row;
     let (codes, heads) = out.split_at_mut(rows * code_row);
-    split_pooled(format, row_recs, first_row, src, codes, heads)
+    split_pooled(format, row_recs, first_row, Rows::Mem(src), codes, heads)
+}
+
+/// [`fill_piece`] for rows still in their file: `len` bytes of whole rows at file offset `at` of
+/// `origin`, read a task at a time into the reading worker's own scratch and split from there, so
+/// the mapping the file is also held in is never touched. The planes, the refusals and the rows
+/// they name are those of [`fill_piece`] over the same bytes; a read that fails is the error.
+pub(crate) fn fill_piece_read(
+    format: Format,
+    row_recs: usize,
+    first_row: usize,
+    (origin, at, len): (&os::MappedFile, u64, usize),
+    out: &mut [u8],
+) -> Result<(), String> {
+    let (row, code_row, _) = row_widths(format, row_recs)?;
+    let rows = len / row;
+    let (codes, heads) = out.split_at_mut(rows * code_row);
+    split_pooled(
+        format,
+        row_recs,
+        first_row,
+        Rows::File { origin, at, len },
+        codes,
+        heads,
+    )
 }
 
 /// One of a record's two planes ([`split_plane`]).
@@ -363,7 +496,10 @@ pub(crate) fn piece_rows(format: Format, row_recs: usize, slot_bytes: usize) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Format, fill_piece, piece_rows, row_widths, split_rows, split_vecs};
+    use super::{
+        Format, READ_BLOCK, fill_piece, fill_piece_read, piece_rows, row_widths, split_read,
+        split_rows, split_vecs,
+    };
     use crate::weights::q8_0_planes;
     use gguf::quant::Q8Block;
 
@@ -570,5 +706,111 @@ mod tests {
         let (mut c, mut h) = (vec![0u8; 4 * 128], vec![0u8; 4 * 4]);
         let err = split_rows(Format::Mxfp8, 4, 0, &mx, &mut c, &mut h).unwrap_err();
         assert!(err.starts_with("row 1:"), "{err}");
+    }
+
+    /// `bytes` as a file of its own: the file's path and its read-only mapping.
+    fn mapped(tag: &str, bytes: &[u8]) -> (std::path::PathBuf, memmap2::Mmap) {
+        let path = std::env::temp_dir().join(format!("planes-{}-{tag}", std::process::id()));
+        std::fs::write(&path, bytes).expect("the file is written");
+        let file = std::fs::File::open(&path).expect("the file opens");
+        // SAFETY: the file is this test's own and nothing writes it while it is mapped.
+        let map = unsafe { memmap2::Mmap::map(&file) }.expect("the file maps");
+        (path, map)
+    }
+
+    /// A piece read from its file, at an offset that is no page's start, splits to the planes of
+    /// the same piece in memory, in the bytes of a stale slot and in pieces past the pool's
+    /// threshold (so its tasks read on the workers), and a refused row is named by its row of the
+    /// tensor as the piece in memory names it.
+    #[test]
+    fn a_piece_read_from_its_file_splits_as_the_piece_in_memory() {
+        let lead = 4099;
+        for (format, row_recs, rows) in [
+            (Format::Q8_0, 128, 6144),
+            (Format::Nvfp4, 64, 5000),
+            (Format::Nvfp4, 2, 3),
+            (Format::Mxfp8, 18, 2500),
+            (Format::Fp8B128, 32, 2500),
+        ] {
+            let src = file(format, row_recs, rows, 0xf11e + rows as u64);
+            let mut on_disk = stream(3, lead);
+            on_disk.extend_from_slice(&src);
+            let (path, map) = mapped("same", &on_disk);
+            let origin = os::MappedFile::new(&map, &path).expect("the origin opens");
+            let (row, code_row, head_row) = row_widths(format, row_recs).expect("a row");
+            let piece = &map[lead..];
+            let at = origin.offset_of(piece).expect("the piece is in the map");
+            let mut want = vec![0xA5u8; rows * (code_row + head_row)];
+            fill_piece(format, row_recs, 7, piece, &mut want).unwrap_or_else(|e| panic!("{e}"));
+            let mut got = vec![0x5Au8; rows * (code_row + head_row)];
+            fill_piece_read(format, row_recs, 7, (&origin, at, rows * row), &mut got)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                got == want,
+                "{format:?} {row_recs} records a row, read from its file"
+            );
+        }
+        // A read of more rows than one block holds goes block by block, each at its own offset
+        // (a pooled piece's task is about one block, so only the read itself shows it).
+        let (format, row_recs) = (Format::Q8_0, 128);
+        let (row, code_row, head_row) = row_widths(format, row_recs).expect("a row");
+        let rows = 3 * (READ_BLOCK / row) + 5;
+        let src = file(format, row_recs, rows, 0xb10c);
+        let mut on_disk = stream(5, lead);
+        on_disk.extend_from_slice(&src);
+        let (path, map) = mapped("blocks", &on_disk);
+        let origin = os::MappedFile::new(&map, &path).expect("the origin opens");
+        let at = origin
+            .offset_of(&map[lead..])
+            .expect("the piece is in the map");
+        let (mut want_codes, mut want_heads) =
+            (vec![0u8; rows * code_row], vec![0u8; rows * head_row]);
+        split_rows(format, row_recs, 9, &src, &mut want_codes, &mut want_heads)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (mut codes, mut heads) = (vec![0xA5u8; rows * code_row], vec![0xA5u8; rows * head_row]);
+        split_read(format, row_recs, 9, (&origin, at), (&mut codes, &mut heads))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            codes == want_codes && heads == want_heads,
+            "{rows} rows read in blocks"
+        );
+        let rows = 16384;
+        let mut src = file(Format::Nvfp4, 2, rows, 7);
+        let row = 2 * 36;
+        for r in [rows - 1, rows / 2] {
+            src[r * row + 36 + 1] = 0xFF;
+        }
+        let (path, map) = mapped("refused", &src);
+        let origin = os::MappedFile::new(&map, &path).expect("the origin opens");
+        let mut out = vec![0u8; rows * 2 * 36];
+        let err = fill_piece_read(Format::Nvfp4, 2, 0, (&origin, 0, rows * row), &mut out)
+            .expect_err("a refused row");
+        let _ = std::fs::remove_file(&path);
+        let want = format!("row {} block 1 sub-block 1", rows / 2);
+        assert!(err.starts_with(&want), "{err}");
+    }
+
+    /// A read the file cannot give is refused by name with the rows it was for and the offset it
+    /// read at, whatever the pool task it falls in, and leaves no row to look written.
+    #[test]
+    fn a_read_the_file_cannot_give_is_refused_by_name() {
+        let rows = 8192;
+        let src = file(Format::Q8_0, 128, rows, 11);
+        let (full, map) = mapped("long", &src);
+        // The origin's file is shorter than the mapping that names its offsets.
+        let short = std::env::temp_dir().join(format!("planes-{}-short", std::process::id()));
+        std::fs::write(&short, &src[..src.len() / 2]).expect("the short file is written");
+        let origin = os::MappedFile::new(&map, &short).expect("the origin opens");
+        let (row, code_row, head_row) = row_widths(Format::Q8_0, 128).expect("a row");
+        let mut out = vec![0u8; rows * (code_row + head_row)];
+        let err = fill_piece_read(Format::Q8_0, 128, 0, (&origin, 0, rows * row), &mut out)
+            .expect_err("half the rows are past the file's end");
+        let _ = (std::fs::remove_file(&full), std::fs::remove_file(&short));
+        assert!(
+            err.contains("reading") && err.contains("the file ends"),
+            "{err}"
+        );
     }
 }

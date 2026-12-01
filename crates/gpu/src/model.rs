@@ -67,6 +67,7 @@ use model::moe::HostLayer;
 use model::placement::card_made::{CardPhase, CardReading};
 use model::placement::churn::ChurnPool;
 use model::placement::heads::HeadLayout;
+use model::placement::load_progress::{self, Step};
 use model::placement::need_hook;
 use model::placement::workstation::{self, ArenaGrant, HostNeed};
 use model::placement::{ArenaFloor, ExpertList, HeadSite, Plan};
@@ -847,6 +848,7 @@ impl<B: ChainBody> GpuModel<B> {
                 parts.load_whole(gpu.stream(), card)?
             }
         };
+        load_progress::step(Step::Kv);
         let body = body(&gpu, &mut weights)?;
         let head = if head {
             Some(Head::of(&gpu, &weights, body.head_eps(), body.head_norm())?)
@@ -1399,6 +1401,7 @@ impl<B: ChainBody> GpuModel<B> {
             ..
         } = self;
         let head = heads.first_mut().ok_or(no_head(WHAT))?;
+        load_progress::step(Step::Graphs);
         let graph = gpu.capture(|_| body.enqueue_chain(gpu, weights, head))?;
         let nodes = graph.node_count();
         *graphs.slot(1, WHAT)? = Some(graph);
