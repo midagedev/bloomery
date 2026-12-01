@@ -193,7 +193,7 @@ when the cache holds that row's whole set, each file with its `.verified` marker
 commit: it reads no card census and asks the hub nothing of the row's files (an `--embd-model --hf REPO` still lists
 REPO live for its prompt config), and the seat's own plan is the plan. The `pick` event is then
 said where the seat has made that plan, with that plan's `place`, `ctx`, `slots`, `paged`, `fit` and `tiers`, before the
-`plan` event; every other start (several rows to rank, a file still to download, no kept listing, a branch as
+`"event":"plan"` line; every other start (several rows to rank, a file still to download, no kept listing, a branch as
 `--revision`, `--dry-run`, `--recommend`) picks as before and says `pick` after its plan children. A plan that refuses
 the row ends the start with the refusal and `error` event the plan child's refusal would have given; an error that is
 not the plan's (a file beside the row that fails to download, a path that cannot be read) ends it as it would without
