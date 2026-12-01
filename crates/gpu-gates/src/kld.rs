@@ -1444,10 +1444,7 @@ mod tests {
         let ids0 = [1, 2, 3, 4, 0, 1, 2, 3];
         let ids = [ids0, [4, 3, 2, 1, 0, 4, 3, 2]].concat();
         let write = |name: &str, bytes: &[u8]| {
-            let p = std::env::temp_dir().join(format!(
-                "bloomery-kld-{}-pair-{name}.kld",
-                std::process::id()
-            ));
+            let p = temp(name);
             std::fs::write(&p, bytes).expect("the temp directory is writable");
             let r = KldBase::open_own_vocab(&p);
             let _ = std::fs::remove_file(&p);
@@ -1531,11 +1528,8 @@ mod tests {
     fn a_base_file_reads_back_and_a_bad_one_is_refused() {
         let logits = [0.0f32, -1.0, -30.0];
         let good = tiny_file([2, 0, 1, 1], &logits);
-        let path = |name: &str| {
-            std::env::temp_dir().join(format!("bloomery-kld-{}-{name}.kld", std::process::id()))
-        };
         let open = |name: &str, bytes: &[u8], vocab: usize| {
-            let p = path(name);
+            let p = temp(name);
             std::fs::write(&p, bytes).expect("the temp directory is writable");
             let r = KldBase::open(&p, vocab);
             let _ = std::fs::remove_file(&p);
@@ -1638,8 +1632,22 @@ mod tests {
         }
     }
 
+    /// A path in the temp directory that no other call of this process gets, whatever `name` is:
+    /// the tests run on parallel threads, and two that give one name must write two files.
     fn temp(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("bloomery-kld-{}-{name}.kld", std::process::id()))
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        std::env::temp_dir().join(format!(
+            "bloomery-kld-{}-{}-{name}.kld",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    /// One name never gives one path twice: the walk's and the reader's tests both ask for `short`.
+    #[test]
+    fn a_temp_name_asked_twice_gives_two_paths() {
+        assert_ne!(temp("short"), temp("short"));
     }
 
     /// The loss tools' command line (`cli`): `--ids-of` is the ids a base file holds, `--ids` a file of them, and

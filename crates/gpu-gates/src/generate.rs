@@ -2460,6 +2460,9 @@ mod tests {
                             Err(e) => return Err(e),
                         }
                     };
+                    // On Windows an accepted socket takes its listener's non-blocking mode, and the
+                    // reads below must wait for the client.
+                    stream.set_nonblocking(false)?;
                     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
                     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
                     let mut payload = Out::default();
