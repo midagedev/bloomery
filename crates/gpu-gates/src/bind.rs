@@ -851,7 +851,7 @@ pub fn check_seat<T>(
 /// index. A placement that cannot be named prints one line under `name` and
 /// is left out.
 pub fn placement_of(name: &str, machine: &Machine, plan: &Plan<'_>) -> Option<PlacementProps> {
-    placement_and_tiers(name, plan, CardNames::start(machine)).0
+    placement_and_tiers(name, plan, CardNames::start(machine), TablesAt::Host).0
 }
 
 /// A value computed on a helper thread that floats off any one-cpu mask its spawner holds
@@ -919,16 +919,33 @@ impl CardNames {
     }
 }
 
+/// Where a load puts the dense tables a plan leaves on the host (`HostTotals::table_bytes`: the
+/// token embedding, a row gathered a token).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TablesAt {
+    /// They stay in host RAM, read from the file in place: a placed load, and the plan's own word
+    /// for every seat that states no other.
+    Host,
+    /// The load uploads every tensor of the file, so they sit on the first stage card, the one
+    /// that runs layer 0: a whole-card load.
+    Card,
+}
+
 /// [`placement_of`] and the tiers of the same plan ([`plan_tiers`]), by one reading of the card
-/// names. A placement that cannot be named prints one line under `name` and leaves both out.
+/// names, the plan's host tables where `tables` says the load puts them. A placement that cannot
+/// be named prints one line under `name` and leaves both out.
 pub fn placement_and_tiers(
     name: &str,
     plan: &Plan<'_>,
     names: CardNames,
+    tables: TablesAt,
 ) -> (Option<PlacementProps>, Option<Vec<Tier>>) {
-    let named = names
-        .wait()
-        .and_then(|g| Ok((placement_props(plan, &g)?, plan_tiers(plan, &g)?)));
+    let named = names.wait().and_then(|g| {
+        Ok((
+            placement_props(plan, &g, tables)?,
+            plan_tiers(plan, &g, tables)?,
+        ))
+    });
     match named {
         Ok((placement, tiers)) => (Some(placement), Some(tiers)),
         Err(e) => {
@@ -952,7 +969,8 @@ pub struct CardFacts {
 
 /// The host's side of a plan as its tiers say it.
 pub struct HostFacts {
-    /// The weights resident on the host: its routed experts' and its tables'.
+    /// The weights resident on the host: its routed experts' and the tables the load leaves
+    /// there ([`TablesAt::Host`]).
     pub bytes: u64,
     /// The routed experts the host leg serves, summed over layers, those paged from the NVMe
     /// tier among them.
@@ -1002,8 +1020,9 @@ pub fn tiers_of(cards: &[CardFacts], stages: usize, host: &HostFacts) -> Vec<Tie
 
 /// [`tiers_of`] of `plan`, its cards named `gpus` ([`CardNames`]): the totals `/props` sums its
 /// placement from ([`placement_props`]), so a card tier's `bytes` and `kv` are the placement's
-/// card bytes and `vram_kv_bytes`.
-pub fn plan_tiers(plan: &Plan<'_>, gpus: &[String]) -> Result<Vec<Tier>, String> {
+/// card bytes and `vram_kv_bytes`. The plan's host tables are in the tier of the device `tables`
+/// says the load puts them on: the first stage card's `bytes`, or the host's.
+pub fn plan_tiers(plan: &Plan<'_>, gpus: &[String], tables: TablesAt) -> Result<Vec<Tier>, String> {
     if gpus.len() != plan.cards.len() {
         return Err(format!(
             "{} card names for a plan of {} cards",
@@ -1011,7 +1030,7 @@ pub fn plan_tiers(plan: &Plan<'_>, gpus: &[String]) -> Result<Vec<Tier>, String>
             plan.cards.len()
         ));
     }
-    let cards: Vec<CardFacts> = plan
+    let mut cards: Vec<CardFacts> = plan
         .cards
         .iter()
         .zip(gpus)
@@ -1022,11 +1041,20 @@ pub fn plan_tiers(plan: &Plan<'_>, gpus: &[String]) -> Result<Vec<Tier>, String>
             experts: c.experts,
         })
         .collect();
-    let host = HostFacts {
-        bytes: plan.host.expert_bytes + plan.host.table_bytes,
+    let mut host = HostFacts {
+        bytes: plan.host.expert_bytes,
         experts: plan.host.experts,
         paged: plan.host.nvme_expert_bytes,
     };
+    match tables {
+        TablesAt::Host => host.bytes += plan.host.table_bytes,
+        TablesAt::Card => {
+            let first = cards
+                .first_mut()
+                .ok_or("a plan of no card holds no tables on a card")?;
+            first.bytes += plan.host.table_bytes;
+        }
+    }
     Ok(tiers_of(&cards, plan.machine.cards.len(), &host))
 }
 
@@ -1129,9 +1157,15 @@ pub fn model_props(split: &Split, model: &ModelTensors) -> ModelProps {
 /// its row has no `layers`); then the host's (`CPU`) the same way; and the
 /// cards' KV bytes, cache and shadow. Only the plan's own rows are summed, so
 /// a card's classes add up to its `dense_bytes + expert_bytes` and the host's
-/// to its `expert_bytes + table_bytes`. The NVMe tier holds no resident bytes
-/// and is no device here.
-pub fn placement_props(plan: &Plan<'_>, gpus: &[String]) -> Result<PlacementProps, String> {
+/// to its `expert_bytes + table_bytes`, but for the tables a load that uploads
+/// them ([`TablesAt::Card`]) holds on the first stage card, whose classes carry
+/// them instead of the host's. The NVMe tier holds no resident bytes and is no
+/// device here.
+pub fn placement_props(
+    plan: &Plan<'_>,
+    gpus: &[String],
+    tables: TablesAt,
+) -> Result<PlacementProps, String> {
     let machine: Vec<_> = plan.machine.all_cards().collect();
     if gpus.len() != plan.cards.len() || machine.len() != plan.cards.len() {
         return Err(format!(
@@ -1152,6 +1186,9 @@ pub fn placement_props(plan: &Plan<'_>, gpus: &[String]) -> Result<PlacementProp
         for seg in &r.segments {
             let device = match seg.device {
                 Device::Card(c) => cards.get_mut(c),
+                Device::Host if tables == TablesAt::Card && t.role != Role::RoutedExperts => {
+                    cards.first_mut()
+                }
                 Device::Host => Some(&mut host),
                 Device::Nvme | Device::Unused => None,
             };
@@ -4020,8 +4057,61 @@ impl Drop for SeatEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{CardFacts, Cmd, Helper, HostFacts, Link, Reply, tiers_of};
+    use super::{
+        CardFacts, Cmd, Helper, HostFacts, Link, Machine, Reply, TablesAt, placement_props,
+        plan_tiers, tiers_of,
+    };
+    use gguf::GgmlType;
+    use model::placement::{KvBytes, ModelTensor, ModelTensors, Role, plan_with, workstation};
     use std::sync::mpsc;
+
+    struct NoKv;
+    impl KvBytes for NoKv {
+        fn layer_bytes(&self, _: usize, _: u64) -> u64 {
+            0
+        }
+    }
+
+    /// A one-layer model on the A6000 of a token table, which the plan leaves on the host (the
+    /// card holds no embedding), and an attention matrix and a norm on the card.
+    fn table_model() -> (ModelTensors, Machine) {
+        let tensor = |name: &str, layer, role, dims: Vec<u64>, file_bytes, gathered| ModelTensor {
+            name: name.to_owned(),
+            shard: 0,
+            layer,
+            role,
+            ty: GgmlType::F32,
+            dims,
+            file_bytes,
+            gathered_rows: gathered,
+        };
+        let model = ModelTensors {
+            tensors: vec![
+                tensor(
+                    "table.weight",
+                    None,
+                    Role::TokenEmbedding,
+                    vec![64, 100],
+                    12_800,
+                    Some(1),
+                ),
+                tensor(
+                    "matrix.weight",
+                    Some(0),
+                    Role::Attention,
+                    vec![64, 8],
+                    2_048,
+                    None,
+                ),
+                tensor("norm.weight", Some(0), Role::FfnNorm, vec![64], 256, None),
+            ],
+            layers: 1,
+            experts: 8,
+            experts_used: 2,
+            bf16_words: |_| false,
+        };
+        (model, workstation::plan_on(workstation::A6000, 1))
+    }
 
     fn card(device: &str, bytes: u64) -> CardFacts {
         CardFacts {
@@ -4046,7 +4136,8 @@ mod tests {
     /// A plan's tiers are what its totals say and no more: a card tier per card, each with its
     /// device, bytes, KV and experts, a tier card after the stage cards; a host tier only where
     /// the host holds weights, its experts stated only when none lie on the NVMe tier; an `nvme`
-    /// tier only where experts are paged, with its bytes alone.
+    /// tier only where experts are paged, with its bytes alone; the plan's host tables on the
+    /// device the load puts them on.
     #[test]
     fn a_plans_tiers_state_what_its_totals_hold() {
         let whole = HostFacts {
@@ -4093,6 +4184,36 @@ mod tests {
             "the plan counts hosted and paged experts together"
         );
         assert_eq!((three[2].bytes, three[2].experts), (Some(60), None));
+
+        // The tables a plan leaves on the host are said where the load puts them, in the tiers
+        // and in the `/props` classes alike, each byte once: a whole-card load uploads them, so
+        // they are the card's and no host tier is stated; a load that reads them in place keeps
+        // them on the host. Mutant: `plan_tiers` or `placement_props` counting them on the host
+        // for every load.
+        let (model, machine) = table_model();
+        let plan = plan_with(&model, &machine, 1, &NoKv, None).expect("a plan");
+        let (rest, table) = (plan.cards[0].dense_bytes, plan.host.table_bytes);
+        assert!(rest > 0 && table > 0, "{rest} {table}");
+        let names = ["GPU0".to_owned()];
+        let device_bytes = |at| -> Vec<u64> {
+            let props = placement_props(&plan, &names, at).expect("a placement");
+            props
+                .devices
+                .iter()
+                .map(|d| d.class_bytes.values().sum())
+                .collect()
+        };
+        let tier_bytes = |at| -> Vec<(&'static str, Option<u64>)> {
+            let tiers = plan_tiers(&plan, &names, at).expect("tiers");
+            tiers.iter().map(|t| (t.tier, t.bytes)).collect()
+        };
+        assert_eq!(tier_bytes(TablesAt::Card), [("card", Some(rest + table))]);
+        assert_eq!(device_bytes(TablesAt::Card), [rest + table, 0]);
+        assert_eq!(
+            tier_bytes(TablesAt::Host),
+            [("card", Some(rest)), ("host", Some(table))]
+        );
+        assert_eq!(device_bytes(TablesAt::Host), [rest, table]);
     }
 
     const N_VOCAB: usize = 8;

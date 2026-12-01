@@ -203,10 +203,10 @@ not a clock's estimate), `bytes_done` never past `bytes_total`, and `"step"` nam
 (the upload, which the bytes count), `kv` (the KV cache and the buffers beside it are allocated) or `graphs` (the
 step's graphs are captured); an allocation has no progress, so `bytes_done` stays at `bytes_total` through `kv` and
 `graphs`. The figures start from 0 when the phase becomes `load`. `bytes_total` is what the loads that began so far
-place, so a model that loads in several rounds grows it once, as each round begins. A load whose weights stay on the
-host or the NVMe tier (not uploaded) counts only what it uploads. After `ready`, `/health` is 200 `{"status":"ok","slots_idle":N,"slots_processing":M}`
-while a slot is free, and 200 `{"status":"no slot available",...}` while a request holds every slot (503 under
-`/health?fail_on_no_slot`); both servers answer so.
+place, so a model that loads in several rounds grows it once, and `step` returns to `weights`, as each round begins. A
+load whose weights stay on the host or the NVMe tier (not uploaded) counts only what it uploads. After `ready`, `/health` is 200
+`{"status":"ok","slots_idle":N,"slots_processing":M}` while a slot is free, and 200 `{"status":"no slot available",...}`
+while a request holds every slot (503 under `/health?fail_on_no_slot`); both servers answer so.
 
 The plan event names the tiers the load fills, each with the fields its plan states and no others (a field left out
 is not stated, never 0):
@@ -218,9 +218,12 @@ is not stated, never 0):
 `card` is a stage card and `tier-card` an expert tier's, each with its `device` (the name `/props` gives it,
 `engine.placement.devices[].device`), `bytes` (the weights the load places on it, the sum of that device's `classes`),
 `kv` (its KV cache, which `/props` sums as `vram_kv_bytes`) and `experts` (routed experts it holds, summed over
-layers). `host` is there when the host holds weights (`bytes`: its routed experts and tables; `experts` only when none
-of its experts lie on the NVMe tier, which the plan counts together with the host's). `nvme` is there when the host
-leg pages experts from NVMe (`bytes` alone). A planned pick carries the same array as `tiers`.
+layers). `host` is there when weights stay in host RAM (`bytes`: its routed experts and the token table a load that
+places experts on the host reads in place; `experts` only when none of its experts lie on the NVMe tier, which the plan
+counts together with the host's). A load that holds the whole model on the card uploads the token table with the rest
+of the file, so the table is in the card tier's `bytes` (and in that device's `classes`, and in the loader's
+`bytes_total`) and the event has no `host` tier. `nvme` is there when the host leg pages experts from
+NVMe (`bytes` alone). A planned pick carries the same array as `tiers`.
 
 A start by name serves under the catalog name it was asked by (`nemotron-3-nano-4b`, not the name the file states;
 `--alias NAME` replaces it). A start with `-m PATH` or `--hf REPO` serves under the name its file states.

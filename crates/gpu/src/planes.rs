@@ -793,7 +793,8 @@ mod tests {
     }
 
     /// A read the file cannot give is refused by name with the rows it was for and the offset it
-    /// read at, whatever the pool task it falls in, and leaves no row to look written.
+    /// read at, whatever the pool task it falls in: the first refusal in row order is the read
+    /// that reaches the file's end, at the offset of its first row.
     #[test]
     fn a_read_the_file_cannot_give_is_refused_by_name() {
         let rows = 8192;
@@ -812,5 +813,26 @@ mod tests {
             err.contains("reading") && err.contains("the file ends"),
             "{err}"
         );
+        let (first, last, offset) = refused_rows(&err).unwrap_or_else(|| panic!("{err}"));
+        assert!(
+            first <= rows / 2 && rows / 2 < last,
+            "rows {first} to {last} do not hold the first row past the file's end: {err}"
+        );
+        assert_eq!(offset, (first * row) as u64, "{err}");
+    }
+
+    /// The rows and the offset a read refusal names: `rows A to B: reading N file bytes at
+    /// offset O: ...`.
+    fn refused_rows(err: &str) -> Option<(usize, usize, u64)> {
+        let rest = err.strip_prefix("rows ")?;
+        let (first, rest) = rest.split_once(" to ")?;
+        let (last, rest) = rest.split_once(": reading ")?;
+        let (_, rest) = rest.split_once(" file bytes at offset ")?;
+        let (offset, _) = rest.split_once(": ")?;
+        Some((
+            first.parse().ok()?,
+            last.parse().ok()?,
+            offset.parse().ok()?,
+        ))
     }
 }

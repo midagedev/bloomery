@@ -104,7 +104,7 @@ use bloomery_gpu::model::{ChainBody, Rows, StepMode};
 use bloomery_gpu::{Gpu, GpuModel};
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
-    CardNames, ChatSurface, Helper, Pass, Seat, SeatEngine, SeatFlags, Vocab, arm_screen,
+    CardNames, ChatSurface, Helper, Pass, Seat, SeatEngine, SeatFlags, TablesAt, Vocab, arm_screen,
     model_props, note_line, parallel_line, placement_and_tiers, prefill_closing,
     refuse_plain_width, slots_of,
 };
@@ -1479,8 +1479,14 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         );
     }
     // The plan's tiers, which a planned pick and the `plan` event say, are read from the plan the
-    // `/props` placement is made from.
-    let (placement, tiers) = placement_and_tiers(NAME, &plan, card_names);
+    // `/props` placement is made from. The plan leaves the token table on the host; the whole-card
+    // load uploads it, so there it is on the card.
+    let tables = if shape.placed() {
+        TablesAt::Host
+    } else {
+        TablesAt::Card
+    };
+    let (placement, tiers) = placement_and_tiers(NAME, &plan, card_names, tables);
     if let Some(tiers) = &tiers {
         start::note_tiers(tiers);
     }
