@@ -101,6 +101,7 @@ name = "bloomery-runtime"
 version = "0.1.0"
 dependencies = [
  "bloomery-models",
+ "bloomery-os",
 ]
 
 [[package]]
