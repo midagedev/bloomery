@@ -53,10 +53,20 @@
 //!   at the recorded routes, at each pass's last row: the conv rings, the K
 //!   and V rows and the ring's window carried across the passes are the
 //!   steps'.
+//! - `k_ckpt`: a cut back to a checkpoint restores what a fresh prompt leaves
+//!   there. A prompt of the pin's ids repeated, marked at [`CKPT_MARK`] and
+//!   running [`CKPT_DETOUR`] rows past it (every visit's conv ring rewritten,
+//!   and a windowed visit's ring rows of the keys below the mark, from the
+//!   first past the detour's wrap on), is cut back to the mark and runs a
+//!   tail of other ids, then greedy steps; a fresh prompt of the mark's ids
+//!   and the tail, marked the same, then the same steps: the logits after the
+//!   tail and every pick bit for bit. The fresh call cuts its rows before the
+//!   mark into other passes than the detour's, and the same pass after it.
 //! - `k_serve`: the server's engine over the session (`serve.rs`), last, since
 //!   the engine takes the session: a prompt of the pin's ids repeated to 600
 //!   (two passes), a request extending it by the pin's first 20 ids, and one
-//!   sharing only the prompt.
+//!   sharing only the prompt, which starts from the first request's prompt
+//!   call's end.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -71,12 +81,13 @@ use bloomery_metal::device::MetalDevice;
 use bloomery_metal::library::Library;
 use bloomery_metal::session::room::PAGE;
 use model_hf::ModelFile;
+use runtime::{Target, Want};
 
 use super::mlx::{Pin, distance, parse_pin, pin_of};
 use super::{GATE, flag, mlx_split, mutants, row, serve};
 
 /// The row's clauses, in the order they run.
-pub const NAMES: [&str; 10] = [
+pub const NAMES: [&str; 11] = [
     "k_routes",
     "k_logits",
     "k_greedy",
@@ -86,6 +97,7 @@ pub const NAMES: [&str; 10] = [
     "k_pass",
     "k_pass_pin",
     "k_carry",
+    "k_ckpt",
     "k_serve",
 ];
 
@@ -128,6 +140,21 @@ const BLOCK: usize = 6;
 /// passes of a whole batch whose rows read keys a window back (the second's past the ring's first
 /// wrap, at 1,536 rows at [`CTX`]) and a tail.
 const CARRY_ENDS: [usize; 5] = [512, 515, 1027, 1539, 1600];
+
+/// `k_ckpt`'s mark: a window and more past the first key, so a windowed visit's keys below it
+/// are real positions, their ring rows in two runs (677..1536 and 0..164 of 1,536 at [`CTX`]).
+const CKPT_MARK: usize = 1700;
+
+/// The rows `k_ckpt`'s detour runs past the mark: more than the ring's rows less the window's,
+/// so its appends reach the rows of the keys below the mark.
+const CKPT_DETOUR: usize = 600;
+
+/// `k_ckpt`'s tail after the mark: one pass, the fresh call's last as well (the mark lies in the
+/// last of its passes).
+const CKPT_TAIL: usize = 300;
+
+/// `k_ckpt`'s greedy steps after the tail.
+const CKPT_GEN: usize = 8;
 
 /// The first visit of the second pass: the core's visits from it on merge the messages of the
 /// pass before (`_run_loop` hands a bank to every pass past the first), the visits 12 to 23.
@@ -722,6 +749,101 @@ fn k_carry(session: &mut Session) -> Clause {
     }
 }
 
+/// The logits after the prompt call `run` leaves and the picks of `CKPT_GEN` greedy steps after.
+fn ckpt_run(
+    session: &mut Session,
+    run: impl FnOnce(&mut Session) -> Result<(Vec<f32>, u32), String>,
+) -> Result<(Vec<f32>, Vec<u32>), String> {
+    let (logits, first) = run(session)?;
+    let mut picks = vec![first];
+    while picks.len() < CKPT_GEN {
+        let at = *picks.last().expect("the first pick is in hand");
+        let out = Target::step(session, at, Want::Argmax).map_err(|e| e.to_string())?;
+        picks.push(out.argmax());
+    }
+    Ok((logits, picks))
+}
+
+/// The logits and the pick of a prompt call of `ids` marked at `marks`.
+fn ckpt_prompt(
+    session: &mut Session,
+    ids: &[u32],
+    marks: &[u32],
+) -> Result<(Vec<f32>, u32), String> {
+    match Target::prompt_marked(session, ids, marks, Want::Logits).map_err(|e| e.to_string())? {
+        runtime::Out::Logits { argmax, row } => Ok((row.to_vec(), argmax)),
+        runtime::Out::Argmax(_) => Err("a prompt call asked for logits read back none".into()),
+    }
+}
+
+/// `k_ckpt`: the logits and picks after a detour cut back to a checkpoint against a fresh prompt
+/// of the same ids, bit for bit.
+fn k_ckpt(session: &mut Session) -> Clause {
+    let pin = pin(session)?;
+    let end = CKPT_MARK + CKPT_DETOUR;
+    if session.ctx() < end {
+        return Err(format!(
+            "a cache of {} rows holds no prompt of {end}",
+            session.ctx()
+        ));
+    }
+    let fresh_end = CKPT_MARK + CKPT_TAIL;
+    let batches = runtime::prompt::batches(0, fresh_end, session.pass_rows());
+    if batches.last().is_none_or(|b| !b.contains(&CKPT_MARK)) || CKPT_TAIL > session.pass_rows() {
+        return Err(format!(
+            "the fresh call's passes {batches:?} do not hold the mark {CKPT_MARK} in the last, or \
+             the tail of {CKPT_TAIL} is more than a pass of {}",
+            session.pass_rows()
+        ));
+    }
+    let ids: Vec<u32> = pin.ids.iter().copied().cycle().take(end).collect();
+    let tail: Vec<u32> = pin
+        .ids
+        .iter()
+        .rev()
+        .copied()
+        .cycle()
+        .take(CKPT_TAIL)
+        .collect();
+    let mark = u32::try_from(CKPT_MARK).expect("the mark is a u32 position");
+    session.reset().map_err(|e| e.to_string())?;
+    let (warm, warm_picks) = ckpt_run(session, |s| {
+        ckpt_prompt(s, &ids, &[mark])?;
+        let points = s.checkpoint_positions();
+        if !points.contains(&mark) {
+            return Err(format!(
+                "the detour's points {points:?} hold no mark at {mark}"
+            ));
+        }
+        Target::cut(s, mark).map_err(|e| format!("the cut back to {mark}: {e}"))?;
+        ckpt_prompt(s, &tail, &[])
+    })?;
+    session.reset().map_err(|e| e.to_string())?;
+    let mut fresh_ids = ids[..CKPT_MARK].to_vec();
+    fresh_ids.extend(&tail);
+    let (fresh, fresh_picks) = ckpt_run(session, |s| ckpt_prompt(s, &fresh_ids, &[mark]))?;
+    session.reset().map_err(|e| e.to_string())?;
+    let differ = warm
+        .iter()
+        .zip(&fresh)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let d = distance(&warm, &fresh, f64::INFINITY)?;
+    let line = format!(
+        "a detour to {end} cut back to {CKPT_MARK}, then {CKPT_TAIL} tail ids and {CKPT_GEN} picks \
+         {warm_picks:?}; a fresh call of the mark's ids and the tail {fresh_picks:?}; {differ} of \
+         {} logits differ in their bits (max |difference| {:.3e} at {})",
+        warm.len(),
+        d.max,
+        d.at
+    );
+    if differ == 0 && warm_picks == fresh_picks {
+        Ok(Verdict::Noted(line))
+    } else {
+        Err(line)
+    }
+}
+
 /// `k_visits`.
 fn k_visits(session: &Session) -> Clause {
     let plans = &session.checked().visits;
@@ -1030,6 +1152,7 @@ pub fn run(
             "k_pass" => k_pass(&mut session),
             "k_pass_pin" => k_pass_pin(&mut session),
             "k_carry" => k_carry(&mut session),
+            "k_ckpt" => k_ckpt(&mut session),
             "k_serve" => continue,
             other => Err(format!("no clause named {other}")),
         };

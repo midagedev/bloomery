@@ -1,13 +1,15 @@
 //! The runtime's [`Target`] over an Inkling 2 session: a prompt runs through
 //! the common prompt call ([`prompt_call`]) as passes of rows, a batch of a
 //! few ids as steps, a step reads back the pick or the logits, and a cut keeps
-//! the whole sequence or nothing.
+//! the position, a checkpoint below it, or nothing.
 //!
-//! The family keeps no checkpoint and no hidden row: its conv rings hold only
-//! the last inputs, so the call has no mark to take, and its arenas and rows
-//! name nothing.
+//! The call takes a checkpoint at each of its marks and the caller's
+//! ([`Session::checkpoint`]); a pass copies nothing inside itself, so a mark
+//! inside one ends it there. The family keeps no hidden row: its arenas and
+//! rows name nothing, and a point keeps the stores alone.
 
 use runtime::prompt::PrefillMode;
+use runtime::seqstate::Kept;
 use runtime::{Out, Target, Want};
 
 use super::session::{Session, SessionError, refuse};
@@ -59,21 +61,22 @@ impl Family for Session {
         false
     }
 
-    fn checkpoint_marks(&self, _from: u32, _to: u32) -> Vec<u32> {
-        Vec::new()
+    fn checkpoint_marks(&self, from: u32, to: u32) -> Vec<u32> {
+        Session::checkpoint_marks(self, from, to)
     }
 
     fn checkpoint(&mut self) -> Result<(), SessionError> {
-        Ok(())
+        Session::checkpoint(self)
     }
 
+    /// The point alone: the family keeps no hidden row.
     fn checkpoint_hidden(&mut self, _hidden: ()) -> Result<(), SessionError> {
-        Ok(())
+        Session::checkpoint(self)
     }
 
     fn checkpoint_copy_hidden(&mut self, at: u32, _hidden: ()) -> Result<(), SessionError> {
         Err(refuse(format!(
-            "a checkpoint at {at} inside a pass: the family keeps none"
+            "a checkpoint at {at} inside a pass: a pass copies no store, so a mark ends it"
         )))
     }
 
@@ -121,6 +124,16 @@ impl Target for Session {
         read(self, pick, want)
     }
 
+    fn prompt_marked(
+        &mut self,
+        ids: &[u32],
+        marks: &[u32],
+        want: Want,
+    ) -> Result<Out<'_>, SessionError> {
+        let pick = prompt_call(self, ids, marks, None)?;
+        read(self, pick, want)
+    }
+
     fn step(&mut self, id: u32, want: Want) -> Result<Out<'_>, SessionError> {
         let pick = Session::step(self, id)?;
         read(self, pick, want)
@@ -128,6 +141,10 @@ impl Target for Session {
 
     fn keepable(&self, n: u32) -> u32 {
         Session::keepable(self, n)
+    }
+
+    fn kept(&self, n: u32) -> Kept {
+        Session::kept(self, n)
     }
 
     fn cut(&mut self, n: u32) -> Result<(), SessionError> {

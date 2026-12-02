@@ -41,7 +41,7 @@ const MARKED: &str = "bcdefghij<｜User｜>klmnopqrstb";
 /// The mock's vocabulary with `<｜User｜>` (id 2) opening a message
 /// ([`Tokenizer::user_start`]), so a prompt carrying it has a mark its prompt
 /// call may be cut at.
-struct Marked;
+pub(super) struct Marked;
 
 impl Tokenizer for Marked {
     fn encode(&self, text: &str) -> Vec<u32> {

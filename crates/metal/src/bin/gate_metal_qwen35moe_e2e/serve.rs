@@ -28,7 +28,8 @@
 //!   the plain session's picks: a fresh prompt the target runs in passes, a
 //!   request that extends the cache (the whole sequence kept, the tail
 //!   prompted) and one that shares only the first prompt (the conv rings keep
-//!   no earlier point, so the engine starts over).
+//!   no earlier position, so the engine starts from the checkpoint the first
+//!   request's prompt call took at its end).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -606,20 +607,30 @@ pub fn k_serve(mut s: InkSession, path: &Path, prompt: &[u32], tail: &[u32]) -> 
     e.cut(kept).map_err(|err| err.to_string())?;
     let ext = ink2_request(&mut e, &extended[at..], INK2_GEN, "the extending request")?;
     same(&ext, &more, "the extending request")?;
+    let point = prompt.len() - 1;
     let shared = e.keepable(prompt.len());
-    if shared != 0 {
+    if shared != point {
         return Err(format!(
-            "a request sharing the first prompt: the engine keeps {shared} positions; the conv \
-             rings keep no earlier point than the cache's end"
+            "a request sharing the first prompt: the engine keeps {shared} positions; the first \
+             request's prompt call took its point at its end, {point}"
         ));
     }
+    e.cut(shared).map_err(|err| err.to_string())?;
+    let restored = ink2_request(
+        &mut e,
+        &prompt[point..],
+        INK2_GEN,
+        "the request sharing the prompt",
+    )?;
+    same(&restored, &first, "the request sharing the prompt")?;
     e.reset().map_err(|err| err.to_string())?;
     let again = ink2_request(&mut e, prompt, INK2_GEN, "the request after the reset")?;
     same(&again, &first, "the request after the reset")?;
     Ok(Verdict::Noted(format!(
         "{} prompt ids (passes of up to {rows} rows) then {INK2_GEN} picks {first:?}; the extending \
          request ({} tail ids, {at} positions kept) {ext:?}; the request sharing the prompt starts \
-         over and picks the first's: each the plain session's",
+         from {point} and the request after a reset over, each picking the first's: each the plain \
+         session's",
         prompt.len(),
         extended.len() - at,
     )))
