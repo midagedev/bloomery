@@ -1138,6 +1138,16 @@ impl ChatParser {
         Ok(())
     }
 
+    /// The blocks the Inkling scan read as content so far because no function name followed
+    /// their header ([`InklingScan::unnamed_blocks`]); 0 for every other scan.
+    #[must_use]
+    pub fn unnamed_blocks(&self) -> usize {
+        match &self.scan {
+            Some(Scan::Inkling(i)) => i.unnamed_blocks(),
+            _ => 0,
+        }
+    }
+
     /// The message so far.
     #[must_use]
     pub fn message(&self) -> &Message {

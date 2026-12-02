@@ -883,6 +883,14 @@ template uses is read from the call it renders, and a `tool_choice` that forces 
 - **A cut call.** A generation the token limit cuts inside a call answers 200 with `finish_reason` `length`: the
   call's text as `content` while its name is not whole, and on the chat route the call with the arguments read so far
   once it is. A generation that ends on its own inside a call is a 500 naming the call.
+- **A block that is no call (Inkling 2).** A block header followed by prose where the function's name goes (no plain
+  name before `<|content_invoke_tool_json|>`: a line break or a `<` first, or an empty name) answers 200, not 500: the
+  block, header and end tag included, is `content` as the model wrote it, streamed and not, the reasoning and every
+  call before or after it are read as ever, and `finish_reason` is the one a plain reply gets (`stop`, or `tool_calls`
+  when a call parsed). The answer carries no field for it; the server's stderr prints one line a request naming the
+  blocks (`request <id> <path>: N reply block(s) opened like a tool call but named no function`), on every route that
+  parses calls, and none for a clean reply. A call with a name whose body is not the template's is still a 500 naming
+  it, and a forced `tool_choice` cannot meet the case, since its program writes the header and the name.
 - **DSML spellings.** DeepSeek-V4.1 writes its DSML tags with a space after the token (`<｜DSML｜ invoke>`), V4
   without. The V4.1 GGUFs carry V4's template, so a `deepseek41` file is served with that template respelled as V4.1's,
   and one line at start says so. A template given by `--chat-template-file` (the V4.1, Qwen3, Qwen3.8, GLM, MiMo and
@@ -910,7 +918,10 @@ template uses is read from the call it renders, and a `tool_choice` that forces 
   Qwen3-Coder `<tool_call>` ends the span too. A finite budget beside a forced `tool_choice` is a 400. Inkling 2's
   thinking is a block, not a `<think>` span: there `0` is the request for no thinking (below), `-1` or absent leaves the
   model unrestricted, and any other budget is a 400 naming the field, as on Muse Spark, whose reasoning is a message to
-  `self`. A budget no tracker can spend is refused, never accepted and ignored.
+  `self`. A budget no tracker can spend is refused, never accepted and ignored. A request with tools on Inkling 2 can
+  therefore only ask thinking off, never cap it: `enable_thinking: false`, `reasoning_effort: "none"` and
+  `reasoning_budget: 0` each ask for the template's effort-0 prompt (the model may still think before it calls), and
+  another budget is the same 400.
 - **`reasoning_loop`** (on every generating route): `true` ends a generation whose open think span repeats a cycle of
   up to 1,024 ids over at least 256 ids and one whole cycle. It ends with the reasoning so far and `finish_reason`
   `reasoning_loop` (`stop_reason` on `/v1/messages`, `stop_type` on `/completion`; on `/v1/responses` `status`
@@ -970,6 +981,9 @@ Structured output is served for `response_format` of type `json_schema` or `json
   `temperature` or a penalty draws with the request's sampler from the masked row, so `top_k`, `top_p`, `min_p` and
   `seed` apply. Arrays, numbers and `json_object` have no length bound, so the token or context limit can leave
   incomplete JSON with a `length` finish.
+- **Drafts.** A forced `tool_choice` is a program the server reads a row at a time, so a draft that does not take such
+  requests (Inkling 2's recall draft) is off for it: the request runs plain steps, its `timings` carry no draft counts,
+  and `draft_off` is `"constraint"` unless `ignore_eos`, `logit_bias`, sampling or `logprobs` holds first.
 - **Thinking.** A JSON `response_format` closes an open think span at once and writes the document after it. A forced
   call lets the model reason freely until it generates the span's close itself, and the call starts after that; a
   model that ends before closing the span is a 500 naming the missing call.

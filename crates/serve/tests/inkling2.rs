@@ -23,6 +23,10 @@ const RENDERS: &str = include_str!("fixtures/inkling2-renders.json");
 const E: &str = "<|end_message|>";
 const H: &str = "<|message_model|>";
 const CALL: &str = "special_function<|content_invoke_tool_json|>{\"name\":\"special_function\",\"args\":{\"arg1\":1}}<|end_message|>";
+/// What follows a header when the model writes a file's path and its code where the function's
+/// name goes, with and without the block's end tag.
+const PROSE_BLOCK_OPEN: &str = "FILE: tallybook/budget.py\n```python\nTOTAL = 1\n```\n";
+const PROSE_BLOCK: &str = "FILE: tallybook/budget.py\n```python\nTOTAL = 1\n```\n<|end_message|>";
 
 /// `(name, reasoning format, raw output, expected message)`; the first nine are the reference's own
 /// cases (`tests/test-chat.cpp`, "Inkling 1 and 2").
@@ -162,6 +166,99 @@ fn fixtures() -> Vec<(&'static str, &'static str, ReasoningFormat, String, Messa
             "Hi.<|content_model_end_sampling|>".to_owned(),
             msg("", "Hi.<|content_model_end_sampling|>", vec![]),
         ),
+        (
+            "prose where the name goes: the block is content as written, the reasoning kept",
+            "",
+            Deepseek,
+            format!("{H}<|content_thinking|>Write the files.{E}{H}{PROSE_BLOCK}"),
+            msg("Write the files.", &format!("{H}{PROSE_BLOCK}"), vec![]),
+        ),
+        (
+            "prose where the name goes, the generation ending inside the block",
+            "",
+            Deepseek,
+            format!("{H}{PROSE_BLOCK_OPEN}"),
+            msg("", &format!("{H}{PROSE_BLOCK_OPEN}"), vec![]),
+        ),
+        (
+            "prose where the name goes, with the call's own tag after it, is no call",
+            "",
+            Keep,
+            format!(
+                "{H}Let me call it:\nget_time<|content_invoke_tool_json|>\
+                 {{\"name\":\"get_time\",\"args\":{{}}}}{E}"
+            ),
+            msg(
+                "",
+                &format!(
+                    "{H}Let me call it:\nget_time<|content_invoke_tool_json|>\
+                     {{\"name\":\"get_time\",\"args\":{{}}}}{E}"
+                ),
+                vec![],
+            ),
+        ),
+        (
+            "prose after a first call: the call kept, the block content",
+            "",
+            Keep,
+            format!("{H}{CALL}{H}{PROSE_BLOCK}"),
+            msg(
+                "",
+                &format!("{H}{PROSE_BLOCK}"),
+                vec![call(0, "special_function", r#"{"arg1":1}"#)],
+            ),
+        ),
+        (
+            "a call after prose keeps the first index",
+            "",
+            Keep,
+            format!("{H}{PROSE_BLOCK}{H}{CALL}"),
+            msg(
+                "",
+                &format!("{H}{PROSE_BLOCK}"),
+                vec![call(0, "special_function", r#"{"arg1":1}"#)],
+            ),
+        ),
+        (
+            "a name that holds a <",
+            "",
+            Keep,
+            format!("{H}a<b<|content_invoke_tool_json|>{{}}{E}"),
+            msg(
+                "",
+                &format!("{H}a<b<|content_invoke_tool_json|>{{}}{E}"),
+                vec![],
+            ),
+        ),
+        (
+            "a name that holds a newline, the generation ending inside the block",
+            "",
+            Keep,
+            format!("{H}a\nb<|content_invoke_tool_json|>{{}}"),
+            msg(
+                "",
+                &format!("{H}a\nb<|content_invoke_tool_json|>{{}}"),
+                vec![],
+            ),
+        ),
+        (
+            "an empty name",
+            "",
+            Keep,
+            format!("{H}<|content_invoke_tool_json|>{{}}{E}"),
+            msg(
+                "",
+                &format!("{H}<|content_invoke_tool_json|>{{}}{E}"),
+                vec![],
+            ),
+        ),
+        (
+            "a header closed at once",
+            "",
+            Keep,
+            format!("{H}{E}"),
+            msg("", &format!("{H}{E}"), vec![]),
+        ),
     ]
 }
 
@@ -183,30 +280,6 @@ fn malformed() -> Vec<(&'static str, String, InklingError)> {
             InklingError::Unterminated {
                 index: 0,
                 text: H.to_owned(),
-            },
-        ),
-        (
-            "a name that holds a <",
-            format!("{H}a<b<|content_invoke_tool_json|>{{}}"),
-            InklingError::NoName {
-                index: 0,
-                found: "a<".to_owned(),
-            },
-        ),
-        (
-            "a name that holds a newline",
-            format!("{H}a\nb<|content_invoke_tool_json|>{{}}"),
-            InklingError::NoName {
-                index: 0,
-                found: "a\n".to_owned(),
-            },
-        ),
-        (
-            "an empty name",
-            format!("{H}<|content_invoke_tool_json|>{{}}"),
-            InklingError::NoName {
-                index: 0,
-                found: String::new(),
             },
         ),
         (
@@ -338,6 +411,74 @@ fn hw_a_cut_call_is_kept_or_given_back() {
     assert_eq!(
         run(&format!("{H}f<|content_invoke_tool_js")),
         msg("", &format!("{H}f<|content_invoke_tool_js"), vec![]),
+    );
+}
+
+/// A block that names no function is content, and what a stream sent stays what it sent: fed as a
+/// stream feeds it (a parser that reports its calls as it reads them), cut in two at every byte, the
+/// call that went out before the block is the one the message holds and the deltas add up to the
+/// message, so no cut of the markup (the header, the call tag, the name) makes the block diverge from
+/// anything sent. The block's text is held while its header could still be a call's and goes out in
+/// full once it cannot. Mutant: a scan that reads the block's name as a call's fails the push
+/// that holds the first newline.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_block_that_names_no_function_is_content_as_it_is_read() {
+    let raw = format!("{H}{CALL}{H}{PROSE_BLOCK}");
+    let want = msg(
+        "",
+        &format!("{H}{PROSE_BLOCK}"),
+        vec![call(0, "special_function", r#"{"arg1":1}"#)],
+    );
+    for cut in (0..=raw.len()).filter(|&c| raw.is_char_boundary(c)) {
+        let mut p = ChatParser::with_tools("", ReasoningFormat::Deepseek, Some(Tools::Inkling))
+            .streaming_calls();
+        let mut total = Message::default();
+        let mut args = String::new();
+        let mut opened = Vec::new();
+        for part in [&raw[..cut], &raw[cut..]] {
+            let d = p
+                .try_push(part, &[])
+                .unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+            total.content.push_str(&d.content);
+            total.reasoning.push_str(&d.reasoning);
+            total.calls.extend(d.calls);
+            for piece in p.take_pieces() {
+                match piece {
+                    CallPiece::Open { index, name } => opened.push((index, name)),
+                    CallPiece::Args { text, .. } => args.push_str(&text),
+                }
+            }
+        }
+        let d = p.try_finish().unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+        total.content.push_str(&d.content);
+        total.calls.extend(d.calls);
+        assert_eq!(total, want, "cut {cut}");
+        assert_eq!(p.message(), &want, "cut {cut}");
+        assert_eq!(p.unnamed_blocks(), 1, "cut {cut}");
+        assert_eq!(opened, [(0, "special_function".to_owned())], "cut {cut}");
+        assert_eq!(args, r#"{"arg1":1}"#, "cut {cut}");
+    }
+
+    // A request that reads no call holds the same block as content by design, and counts none.
+    let mut p = ChatParser::with_tools("", ReasoningFormat::Deepseek, Some(Tools::InklingText));
+    p.try_push(&raw, &[]).unwrap();
+    p.try_finish().unwrap();
+    assert_eq!(p.unnamed_blocks(), 0);
+
+    let mut p = ChatParser::with_tools("", ReasoningFormat::Deepseek, Some(Tools::Inkling))
+        .streaming_calls();
+    let held = p.try_push(&format!("{H}FILE: tallybook"), &[]).unwrap();
+    assert_eq!(
+        held,
+        Message::default(),
+        "the header could still be a call's"
+    );
+    let sent = p.try_push("/budget.py\n```", &[]).unwrap();
+    assert_eq!(
+        sent.content,
+        format!("{H}FILE: tallybook/budget.py\n```"),
+        "the newline decides it, and all that was held goes out"
     );
 }
 
@@ -695,6 +836,66 @@ fn hw_inkling2_malformed_call_is_an_api_error() {
         "tool-call markup: tool call 0 (get_time) is not the template's call body: \"{\\\"name\\\":\\\"o\"",
         |body| common::fold_stream(body, &[]),
     );
+}
+
+/// A reply whose block holds prose where the function's name goes is an answer, not a failure:
+/// `content` is the block as the model wrote it (header and end tag with it), the reasoning before
+/// it kept, the finish `stop` and no call, streamed and not, on both templates; after a first call
+/// the call is kept, the block is `content` and the finish is `tool_calls`. The request is the
+/// default one with tools (watched) and the same with a tool outside the schema subset (unwatched),
+/// since a watch writes a call's program and must not decide this. Mutant: a scan that refuses the
+/// block answers a 500 (an error event that ends a stream) naming the call.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_a_block_that_names_no_function_is_an_answer() {
+    let first = format!(
+        "{H}get_weather<|content_invoke_tool_json|>{{\"name\":\"get_weather\",\"args\":\
+         {{\"city\":\"Paris\"}}}}{E}"
+    );
+    let block = format!("{H}{PROSE_BLOCK}");
+    let alone = format!("{H}<|content_thinking|>Write the files.{E}{block}");
+    let after_call = format!("{first}{block}");
+    for template in [MINI, SMALL] {
+        for stream in [false, true] {
+            for watched in [true, false] {
+                let body = || {
+                    let body = common::tool_body(tools(), stream);
+                    if watched {
+                        body
+                    } else {
+                        common::unwatched(body)
+                    }
+                };
+                let at = format!(
+                    "{} stream {stream} watched {watched}",
+                    if template == MINI { "mini" } else { "small" }
+                );
+
+                let addr = start(&alone, template);
+                let r = post(addr, "/v1/chat/completions", &body());
+                let (finish, reasoning, content, calls) = message_of(&r, stream, &[]);
+                assert_eq!(
+                    (finish, reasoning.as_str(), content.as_str(), calls.len()),
+                    (json!("stop"), "Write the files.", block.as_str(), 0),
+                    "{at}"
+                );
+
+                let addr = start(&after_call, template);
+                let r = post(addr, "/v1/chat/completions", &body());
+                let (finish, reasoning, content, calls) = message_of(&r, stream, &[]);
+                assert_eq!(
+                    (finish, reasoning.as_str(), content.as_str(), calls),
+                    (
+                        json!("tool_calls"),
+                        "",
+                        block.as_str(),
+                        vec![json!({"name": "get_weather", "arguments": r#"{"city":"Paris"}"#})]
+                    ),
+                    "{at}"
+                );
+            }
+        }
+    }
 }
 
 /// The message a chat answer carries as `(finish, reasoning, content, calls)`, whole or streamed.

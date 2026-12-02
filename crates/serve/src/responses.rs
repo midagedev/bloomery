@@ -209,7 +209,8 @@ use super::response_store::Refusal;
 use super::{
     ApiError, ChatPlan, Client, State, ThinkingOff, body, chat_input, chat_plan, check_effort,
     engine_error, finish_stream, gen_body, get_b, get_i, get_i_in, invalid, json_type, not_found,
-    progress, run_gen, run_whole, send_error, send_json, tool_markup_error, unix_now,
+    note_unnamed_blocks, progress, run_gen, run_whole, send_error, send_json, tool_markup_error,
+    unix_now,
 };
 use crate::admit::Lease;
 use crate::dsml::{ChatParser, Message, ToolCall};
@@ -1316,12 +1317,19 @@ fn keep(state: &State, ids: &Ids, response: &Value, conversation: Vec<Value>) {
     }
 }
 
-/// The finished response of the whole generation `o`.
-fn answer(ids: &Ids, o: &Outcome, mut parser: ChatParser) -> Result<Value, ApiError> {
+/// The finished response of the whole generation `o` of the request on `route`.
+fn answer(
+    state: &State,
+    ids: &Ids,
+    route: &str,
+    o: &Outcome,
+    mut parser: ChatParser,
+) -> Result<Value, ApiError> {
     parser
         .try_push(&o.content, &o.specials)
         .and_then(|_| parser.try_finish_at(o.cut()))
         .map_err(|e| tool_markup_error(&e))?;
+    note_unnamed_blocks(state, &ids.id, route, parser.unnamed_blocks());
     let mut items = Items::new(ids);
     let mut events = Vec::new();
     items.push(parser.message(), &mut events);
@@ -1345,7 +1353,7 @@ fn whole(
         parser,
     } = plan;
     let response = match run_whole(state, &input, prompt, &p, req, w)?
-        .and_then(|(o, _)| answer(ids, &o, parser))
+        .and_then(|(o, _)| answer(state, ids, &req.path, &o, parser))
     {
         Err(e) => return send_error(w, req, &e),
         Ok(v) => v,
@@ -1434,7 +1442,7 @@ fn run_background(
         // Cancelled or deleted: the store holds what the cancel left.
         Ok(Err(GenError::Client(_))) => return,
         Ok(Err(e)) => Err(engine_error(&e)),
-        Ok(Ok((o, _))) => answer(ids, &o, parser),
+        Ok(Ok((o, _))) => answer(state, ids, &route, &o, parser),
         Err(e) => Err(e),
     };
     match answered {
@@ -1638,7 +1646,10 @@ fn stream(
         };
         let mut events = frames.opening(ids);
         match parser.try_finish_at(o.cut()) {
-            Ok(d) => items.push(&d, &mut events),
+            Ok(d) => {
+                note_unnamed_blocks(state, &ids.id, &req.path, parser.unnamed_blocks());
+                items.push(&d, &mut events);
+            }
             Err(e) => {
                 frames.send(s, events)?;
                 return frames.fail(s, ids, &tool_markup_error(&e));
