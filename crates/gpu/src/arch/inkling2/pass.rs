@@ -611,17 +611,18 @@ impl Body {
     }
 
     /// Rows `from .. from + rows` of the last walk's draft taps, one [`DraftTaps::width`] row
-    /// each. Blocking; refused by name with no taps set, and past the rows the last walk laid in.
+    /// each, in host memory the taps keep (valid until the next read). Blocking; refused by name
+    /// with no taps set, and past the rows the last walk laid in.
     pub(super) fn draft_taps_rows_at(
-        &self,
+        &mut self,
         stream: &CudaStream,
         (from, rows): (usize, usize),
-    ) -> Result<Vec<f32>, GpuError> {
+    ) -> Result<&[f32], GpuError> {
         const WHAT_T: &str = "inkling2::draft_taps_rows";
         self.draft
-            .as_ref()
+            .as_mut()
             .ok_or(GpuError::state(WHAT_T, "taps set (set_draft_taps)"))?
-            .read(stream, from, rows)
+            .read_into(stream, from, rows)
     }
 
     /// Route every visit's rows of the next prompt pass by `ids` and `weights` (visit-major, then

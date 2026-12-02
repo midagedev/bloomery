@@ -1,0 +1,40 @@
+# firstreq-ab (kind ab). Inkling 2 Mini's first request on a fresh server is slower in 0.4.1 than in 0.3.18 (round ckptcost, one
+# lease, D = 512, 10 rounds, one RTX 5090: first - warm request 5.19 ms against 1.34 ms, warm calls equal at ~71 ms, so the
+# excess E = 3.85 ms = A - B +5.59 % +- 1.24 % of ~73 ms).
+# Paper and the probe (nsys -t cuda,osrt, tools/ref/firstreq-nsys.sh, two traces an arm, one lease): the prompt pass's kernel window
+# (first kernel to the last) is the same in both versions (first - second 0.6..0.76 ms in each); the excess is after it, in
+# DraftTaps::read (crates/gpu/src/draft_taps.rs), the readback of the 512 prompt rows of the draft's four taps: four device-to-host
+# copies of 4,718,592 B (512 rows x 2,304 f32) into a new Vec each, each followed by a pass that interleaves it into a new 18.9 MB
+# `out` Vec. The host gaps between the copies, first request / second request: 0.4.1 1471, 1060, 1054, 1088 us / 269, 274, 269, 304
+# (excess 3.56 ms); 0.3.18 506, 506, 500, 499 / 368, 352, 326, 357 (excess 0.61 ms). The warm gap (270 us) is the 4.7 MB copy; the
+# excess is ~785 us a tap = 1,152 pages x 0.68 us: a 4 KiB page fault each, on memory the first request is the first to touch.
+# The readback code is the same in both tags; what changes is what the load leaves behind in the allocator (b23af85fa loads the Q8_0
+# stacks as blocks, no large host buffer is made and freed, so glibc keeps its 128 KiB mmap threshold and the first request's
+# 4.7 MB and 18.9 MB Vecs are fresh mmaps; 0.3.18's load had freed buffers past it). [derived: the excess ~3.56 ms less 0.3.18's
+# own 0.61 ms = 2.95 ms of E's 3.85 ms, the rest being first-use terms the two versions share.]
+# The fix: the taps keep the host memory their prompt reads land in (DraftTaps::warm_host at set_draft_taps, every page written at
+# the open; read_into returns a slice of it), so the first request faults nothing in and a call allocates nothing.
+# Arms (one lease, a fresh server a row, ids and flags the sitting's): B = the 0.4.1 release binary (first, every difference reads
+# against it); F = the same tree with the fix, built the release way (tools/release/build.sh, sm_120a cubins, x86-64-v3); A = the
+# 0.3.18 release binary, the control: F - A is what is left of E after the fix.
+# Prediction: F - B = E less what the fix leaves = (3.56 + the warm calls' saving, 0 .. 0.4 ms) / 73.4 ms = +4.8 .. +5.4 %; the
+# probe's tracer inflates the gaps a little, so the band is +3.5 .. +5.5 %. The lower edge is above the ruler h = 0.564 % at
+# 10 rounds.
+kind: ab
+question: does keeping the draft taps' host readback memory, written at the load, close Inkling 2 Mini's first-request pp tok/s
+  gap between 0.3.18 and 0.4.1?
+term: pp tok/s @ n=128, D=512, fresh server's first request, RTX 5090 32 GB, serving defaults (DSpark draft loaded) -
+  (F fix - B 0.4.1) / B, paired by round
+unit: %
+predict: +3.5..+5.5
+rounds: 10
+condition: one lease (the lead's FIFO hold firstreq), the 5090 alone and idle (no compute process, no ComfyUI), three arms
+  interleaved and rotated every round (BLOOMERY_AB_ROUNDS=10, one fresh server a row, no warm-up request), the ids the sitting
+  sent (first 512 of the prose corpus), the model file and the DSpark file read once into the page cache before the lease; no row
+  carries [cold], [cpu-busy] or [other-busy], majflt 0 at the first request; the two binaries differ in this one change
+decide-in: the fix closes the gap (F - B inside the band, F - A holding 0): keep the patch, run gate-inkling2-serve and gate-gpu-lib on
+  the fixture tier with a FAIL-first of the new gpu-lib test, and the Windows build is the lead's check
+decide-below: F - B holds 0 (the lower bound under 0.56 %): the readback's first touch is not the cost; drop the patch, build the
+  spec's bisect arms (b23af85fa^ and b23af85fa) and find the commit by the same shape, three builds at most
+decide-above: F - B above +5.5 %, or F - A above 0 by more than the ruler: read the warm rows of the tape before crediting the fix
+  (a warm-call saving rides on it), and name what a first request still pays over 0.3.18

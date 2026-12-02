@@ -1,0 +1,38 @@
+# ckptcost (kind ab). Is Inkling 2 Mini's -4.5 % pp@512 on the 0.4.1 release sitting (6,732.38 against the 0.3.18 sitting's
+# 7,051.53 tok/s, a fresh server's first request, +3.4 ms on a ~73 ms call) the checkpoint #1263 takes at every prompt call's
+# end?
+# Paper: the take is a device-to-host copy of the 48 visits' conv rings (48 x 11 rows x 6,656 channels x 4 B = 14.05 MB:
+# 8-row verify window under the DSpark draft, kernel taps 4) and a stream wait, after the call's last readback, so the
+# card is idle for it: the wall is the sum. On PCIe 4.0 x16 (the box's link) that is 0.59 ms of DMA plus 48 enqueues
+# and the wait, 0.6..1.0 ms [derived], 0.8..1.4 % of the call. That is too small for the sitting's gap, and the same
+# sitting's second request on a warm server (the tape, which also takes it) equals 0.3.18's (7,157.24 against 7,158.19):
+# so the gap, if it is the take, is a first-use term of the take (f) on top of c, and the derivation cannot fix f.
+# Under the DSpark draft no later request restarts at a checkpoint (served.rs keep: every cut but the held end keeps 0:
+# the sitting's own `cache reuse ... kept=0` lines), so the take buys nothing in cell 7's shape.
+# Arms (one lease, fresh server a row, ids and flags the sitting's): B = the 0.4.1 release binary (take on, the first arm of
+# the table, so every difference reads against it); P = the same commit's tree with the take off under a draft that restarts
+# nothing (ServedDraft::restarts, Body::set_checkpoints), built the release way (tools/release/build.sh: sm_120a cubins,
+# x86-64-v3); A = the 0.3.18 release binary, a control beside the card's term: A - B is the sitting's gap re-read in one
+# lease (the card's own term is P - B). Round 1's server of each arm also answers five more requests of the row's shape
+# (the tape: the warm rate c, which the sitting's second request says is equal across versions).
+kind: ab
+question: is the first-request pp tok/s gap of Inkling 2 Mini UD-Q4_K_XL at D=512 between 0.3.18 and 0.4.1 the
+  conv-ring checkpoint a prompt call takes, which the DSpark seat never restores?
+term: pp tok/s @ n=128, D=512, fresh server's first request, RTX 5090 32 GB, serving defaults (DSpark draft loaded) -
+  (P take off - B take on) / B, paired by round
+unit: %
+predict: +2.5..+5.5
+rounds: 10
+condition: one lease (the lead's FIFO hold ckptcost), the 5090 alone and idle (no compute process, no ComfyUI), three arms
+  interleaved and rotated every round (BLOOMERY_AB_ROUNDS=10, DEPTH_SERVE_FOLD off: one fresh server a row, no warm-up request),
+  the ids the sitting sent (first 512 of the prose corpus), the model file and the DSpark file read once into the page cache
+  before the lease; no row carries [cold], [cpu-busy] or [other-busy], majflt 0 at the first request, the witness blocks'
+  SM clock beside each row; the take is off in the P arm by the seat (the two arms' binaries differ in this one change)
+decide-in: the take is the cost and buys nothing under the DSpark draft: keep the patch (ServedDraft::restarts,
+  Body::set_checkpoints), run gate-inkling2-serve and gate-gpu-lib on the fixture tier, the A/B row is the proof the gap closed
+decide-below: if the interval of the difference holds 0, the take is not the cost: no code change, report the interval and look at A - B
+  (0.3.18 against 0.4.1 in one lease) for what else the 47 commits moved on a first request (the load path), or whether the
+  sitting's gap was its session; if the lower bound is above 0 and under 2.5 %, the take costs its steady c (0.6..1.0 ms) and
+  part of f: still keep the patch, and name the remaining gap
+decide-above: the take costs more than the sitting's whole gap: keep the patch, read the five tape requests of the P and B
+  arms before crediting it (they split f from c), and re-derive the copy's term
