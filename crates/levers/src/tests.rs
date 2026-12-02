@@ -3730,6 +3730,45 @@ fn early_reads_count_the_threads_once() {
     assert_eq!(counted.get(), 2, "the run's read counts for itself");
 }
 
+/// The launch-queue scale is written where no reader can race the write: in a process of one
+/// thread anywhere, and on Windows at any thread count, where the threads are never counted (the
+/// environment block is locked, and the loader's worker threads are running before `main`). Off
+/// Windows more threads write nothing and say so by name; a platform that cannot count writes
+/// nothing and says nothing.
+#[test]
+fn launch_queues_write_where_no_reader_races() {
+    use std::cell::Cell;
+    let decide = |windows: bool, threads: fn() -> Result<usize, os::OsError>| {
+        let counted = Cell::new(false);
+        let write = launch_queues_write("2x", windows, || {
+            counted.set(true);
+            threads()
+        });
+        (write, counted.get())
+    };
+    let one = || Ok(1);
+    let four = || Ok(4);
+    let unsupported = || {
+        Err(os::OsError::Unsupported {
+            call: "readdir(/proc/self/task)",
+        })
+    };
+    assert_eq!(decide(true, four), (QueuesWrite::Write, false));
+    assert_eq!(decide(true, one), (QueuesWrite::Write, false));
+    assert_eq!(decide(false, one), (QueuesWrite::Write, true));
+    assert_eq!(decide(false, unsupported), (QueuesWrite::Skip, true));
+    let (write, counted) = decide(false, four);
+    assert!(counted);
+    let QueuesWrite::Refuse(line) = write else {
+        panic!("more than one thread off Windows writes nothing: {write:?}");
+    };
+    assert!(
+        line.contains("CUDA_SCALE_LAUNCH_QUEUES is not set to 2x")
+            && line.contains("Ok(4) counted"),
+        "{line}"
+    );
+}
+
 /// `BLOOMERY_ROUTE_RESIDENT_BONUS` is [`BonusAsk::Unset`] unset in a binary that acts on it (the
 /// family's load resolves it), [`BonusAsk::Off`] unset in one that does not and at 0; a decimal of
 /// at most three places from 0 to 100 reads as the `f32` nearest that decimal; anything else is

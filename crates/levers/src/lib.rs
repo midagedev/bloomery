@@ -3833,10 +3833,19 @@ fn main_reading(
 /// host waits on the queue; the engine runs at [`LAUNCH_QUEUES_DEFAULT`]
 /// unless the variable is set. It is the driver's name, not a `BLOOMERY_*`
 /// lever, so no registry row carries it; `docs/serving.md` says it.
+///
+/// On Windows the driver (`nvcuda64.dll`) reads it through `GetEnvironmentVariable`, from the
+/// process environment block, when `nvcuda.dll` first loads: `cuda-bindings` loads it at its
+/// first call, after [`at_main`], so `std::env::set_var` (`SetEnvironmentVariableW`) reaches the
+/// driver at any thread count. The C runtime's own copy (`getenv`) does not see that write, and
+/// the driver does not read it. One stream takes 1,021 launches before `cuLaunchKernel` blocks
+/// unset, 2,045 at `2x` and 4,093 at `4x`, the same whether the value was written by
+/// `set_var` before the first call or set by the parent process (RTX 5090, driver 621.24).
 pub const LAUNCH_QUEUES: &str = "CUDA_SCALE_LAUNCH_QUEUES";
 
 /// The values NVIDIA documents for [`LAUNCH_QUEUES`]. The driver ignores any
-/// other value with a warning; a reading refuses it by name instead.
+/// other value (on Windows with no line on stdout or stderr, the capacity stays the default's);
+/// a reading refuses it by name instead.
 pub const LAUNCH_QUEUES_VALUES: [&str; 4] = ["0.25x", "0.5x", "2x", "4x"];
 
 /// What an unset [`LAUNCH_QUEUES`] becomes in a binary's environment.
@@ -3866,8 +3875,7 @@ pub(crate) fn launch_queues(set: Option<&OsStr>) -> Result<Option<&'static str>,
 /// arguments before the model is fetched (`held`: one a seat, every seat for a model file that
 /// names none) happen with no thread started between them, so the first of them settles what
 /// they all would: the others take its answer, where each would count the process's threads
-/// again (on Windows that is a snapshot of every thread of the machine). The read of the run
-/// itself counts again, for the threads the fetch may have left.
+/// again. The read of the run itself counts again, for the threads the fetch may have left.
 fn launch_queues_note(scale: &'static str, held: bool) -> Option<String> {
     static EARLY: OnceLock<Option<String>> = OnceLock::new();
     launch_queues_note_in(&EARLY, held, || set_launch_queues(scale))
@@ -3886,26 +3894,58 @@ fn launch_queues_note_in(
     }
 }
 
-/// Writes `scale` as [`LAUNCH_QUEUES`] into the process environment when the
-/// process has one thread (`os::thread_count`), so no other thread can
-/// read the environment while it is written. Otherwise it
-/// writes nothing and returns the line that says so; a card opened then runs
-/// at the driver's default depth. A platform that cannot count its threads
-/// opens no CUDA card (macOS), so the scale is not written and nothing is said.
-fn set_launch_queues(scale: &'static str) -> Option<String> {
-    let threads = os::thread_count();
-    match threads {
-        Ok(1) => {
-            // SAFETY: the process has one thread, this one, so no other thread
-            // reads or writes the environment while it is written.
-            unsafe { std::env::set_var(LAUNCH_QUEUES, scale) };
-            None
-        }
-        Err(os::OsError::Unsupported { .. }) => None,
-        other => Some(format!(
+/// What [`set_launch_queues`] does with the process it runs in.
+#[derive(Debug, PartialEq, Eq)]
+enum QueuesWrite {
+    /// The write races no reader: make it.
+    Write,
+    /// A platform that cannot count its threads opens no CUDA card: no write, no line.
+    Skip,
+    /// No write; the line says why, and a card opened then runs at the driver's default depth.
+    Refuse(String),
+}
+
+/// Whether the process may write `scale` as [`LAUNCH_QUEUES`] into its environment. `threads`
+/// counts the process's threads and is asked only where the answer decides: on POSIX a write
+/// races any other thread's `getenv`, so the write waits for a process of one thread. `windows`
+/// names the platform whose environment block is locked (see [`LAUNCH_QUEUES`]): it writes at any
+/// thread count and never counts, where a count is a snapshot of every thread of the machine.
+fn launch_queues_write(
+    scale: &str,
+    windows: bool,
+    threads: impl FnOnce() -> Result<usize, os::OsError>,
+) -> QueuesWrite {
+    if windows {
+        return QueuesWrite::Write;
+    }
+    match threads() {
+        Ok(1) => QueuesWrite::Write,
+        Err(os::OsError::Unsupported { .. }) => QueuesWrite::Skip,
+        other => QueuesWrite::Refuse(format!(
             "{LAUNCH_QUEUES} is not set to {scale}: the process already runs more than one thread \
              ({other:?} counted) when the levers are read; set it in the environment"
         )),
+    }
+}
+
+/// Writes `scale` as [`LAUNCH_QUEUES`] into the process environment when
+/// [`launch_queues_write`] allows it. Otherwise it writes nothing and returns
+/// the line that says so; a card opened then runs at the driver's default
+/// depth. A platform that cannot count its threads opens no CUDA card (macOS),
+/// so the scale is not written and nothing is said.
+fn set_launch_queues(scale: &'static str) -> Option<String> {
+    match launch_queues_write(scale, cfg!(windows), os::thread_count) {
+        QueuesWrite::Write => {
+            // SAFETY: on Windows `SetEnvironmentVariableW` and every
+            // `GetEnvironmentVariableW` take the process environment block's
+            // lock, so no reader sees a half-written block; elsewhere
+            // `launch_queues_write` chose Write for a process of one thread,
+            // this one, so no other thread reads the environment.
+            unsafe { std::env::set_var(LAUNCH_QUEUES, scale) };
+            None
+        }
+        QueuesWrite::Skip => None,
+        QueuesWrite::Refuse(line) => Some(line),
     }
 }
 

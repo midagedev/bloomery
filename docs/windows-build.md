@@ -236,8 +236,6 @@ attributes and need AVX2 and FMA in any case. The table is in [BUILD.md](BUILD.m
   1.43 TB logical size in 0.29 GiB on disk. NTFS allocates a plain `set_len` in full.
 - With `CUDA_LAUNCH_BLOCKING=1` a Qwen3.8-Flash-Next server loads, but its first request stops the engine (the
   residency machine waits on staging copies that do not land). Do not set it for serving.
-- `CUDA_SCALE_LAUNCH_QUEUES` cannot be set by the process itself: Windows has loader threads running before `main`, so
-  the server prints that the lever was not set. Set it in the environment.
 - The Linux sm_120a archive keeps its PTX in an ELF section that `objcopy --rename-section` makes. `llvm-objcopy`
   cannot rename a COFF section ("option is not supported for COFF"), so the Windows archive carries PTX alone (above).
   `hw_a_refused_cubin_loads_its_ptx`, which renames the section with GNU `objcopy` and reads the copy, is ELF only. On
