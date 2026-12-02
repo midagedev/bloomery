@@ -600,8 +600,9 @@ impl GpuModel<Body> {
     /// count is the final normed row) from the next walk on, one row a tap: the step's row, a
     /// verify's rows, a prompt pass's ([`GpuModel::draft_taps_rows`]). The taps hold a prompt
     /// pass's rows ([`Body::pass_rows`]), a verify's at the most. The captured step is dropped
-    /// first, so the next one records the copies. Refused by name on a placed load: its step walk
-    /// carries no taps.
+    /// first, so the next one records the copies. The host memory a prompt pass's reads land in is
+    /// sized and written here ([`DraftTaps::warm_host`]), before the load says ready. Refused by
+    /// name on a placed load: its step walk carries no taps.
     pub fn set_draft_taps(&mut self, visits: &[usize]) -> Result<(), GpuError> {
         const WHAT_S: &str = "inkling2::set_draft_taps";
         self.drop_captures();
@@ -626,6 +627,7 @@ impl GpuModel<Body> {
             free,
         )?;
         t.plan(1);
+        t.warm_host(body.pass_rows());
         body.draft = Some(t);
         Ok(())
     }
