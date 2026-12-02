@@ -54,7 +54,7 @@ codes), and differs in these:
   headers are read again on every pick: six rows took 32 s and left 88 MiB in `headers` (an Apple M4 Pro with 48 GB
   on a home connection, 2026-12-01). A row is read only while no better-ranked row holds.
 - One row has no header plan: Inkling 2 Mini's folder holds each expert's global scale as a tensor, which a header-only
-  copy has as zeros. While the cache lacks the folder, the pick decides it from the bytes it would download against the
+  copy has as zeros. While the cache lacks the folder, the pick decides it from the folder's whole-set bytes against the
   free bytes, no header read: `fit` is `estimate` and `ctx` is `null`, and a Mac with less free than the folder is
   `no-fit` (80) by its bytes. The start's own fit check of the downloaded folder is its plan, and it judges `--ctx`,
   `--draft` and the levers then, after the download. Once the cache holds the folder whole, it is planned from the
@@ -62,7 +62,8 @@ codes), and differs in these:
 - A header the hub does not give (a failed read, a file whose header disagrees with its listed size) rejects its row as
   `plan:header`, and stderr names the file and the cause. When every row ends so, the pick ends 80 with the rows'
   `plan:header` in the message; read stderr for the cause.
-- `--ctx N` is judged in the dry run and in the pick, as the start judges it, before any download. A count past the
+- `--ctx N` is judged in the dry run and in the pick, as the start judges it, before any download (the estimate row
+  excepted). A count past the
   file's training is `usage` (64) with `next` `["--ctx","LIMIT"]`; a count the Mac cannot hold is `no-fit` (80) with
   `next` `["--ctx","LARGEST"]`, the largest count that fits. The same holds for the other flags that can refuse a
   start: `--draft` on a family that has no draft is `usage`, `BLOOMERY_METAL_MX8` on a file of a family with no MXFP8

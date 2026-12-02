@@ -217,17 +217,17 @@ pub struct Plan {
 }
 
 /// The verdict on a row the seat plans only from its whole files ([`Row::plans_from_header`])
-/// while the cache holds not all of them: the `download_bytes` it would fetch against the `free`
-/// bytes of the device, no header read. The files then come to a start whole, and the start's own
+/// while the cache holds not all of them: the bytes of its whole set, the cache's part included
+/// (what a load takes), against the `free` bytes of the device, no header read. The files then come to a start whole, and the start's own
 /// fit check of them is the plan, with its `ctx` and the flags it judges.
 ///
 /// # Errors
 /// [`PlanRefusal`] `no-fit`, naming the bytes, when they exceed `free`.
-pub fn estimate(download_bytes: u64, free: u64) -> Result<Plan, PlanRefusal> {
-    if download_bytes > free {
+pub fn estimate(set_bytes: u64, free: u64) -> Result<Plan, PlanRefusal> {
+    if set_bytes > free {
         return Err(PlanRefusal {
             code: Code::NoFit.name().to_owned(),
-            need_bytes: Some(download_bytes),
+            need_bytes: Some(set_bytes),
             ctx_offer: None,
             cause: String::new(),
         });
