@@ -825,6 +825,7 @@ mod tests {
                 host_bytes: 0,
                 paged_bytes: 0,
                 fit: Fit::Planned,
+                tiers: None,
             },
             download_bytes: 0,
         });
