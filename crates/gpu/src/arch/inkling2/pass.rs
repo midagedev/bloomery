@@ -583,7 +583,7 @@ impl GpuModel<Body> {
                     let handed = chunk.len().min(*window);
                     let from = chunk.len() - handed;
                     let taps = body.draft_taps_rows_at(gpu.stream(), (from, handed))?;
-                    sink(at.pos0 + u32::try_from(from).unwrap_or(u32::MAX), &taps)?;
+                    sink(at.pos0 + u32::try_from(from).unwrap_or(u32::MAX), taps)?;
                 }
             }
             body.held = pos + n;
