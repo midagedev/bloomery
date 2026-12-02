@@ -1,57 +1,43 @@
 //! Inkling 2's body behind the traits the common seats drive a draft through: [`Rollback`], which
-//! takes back the positions its conv ring and window rings still hold, and [`Slots`], which the
+//! takes back the positions its conv ring and window rings still hold or a checkpoint stands at, and
+//! [`Marked`], which takes the checkpoints a prompt call's marks name, and [`Slots`], which the
 //! serve seats' draft owners ask of every body they serve — this one holds a single sequence, so
 //! a second is refused by name.
 
 use super::body::Body;
 use crate::Gpu;
 use crate::GpuError;
+use crate::checkpoint::Marked;
 use crate::model::{Rollback, Slots};
+use runtime::seqstate::Take;
 
-const ROLLBACK: &str = "inkling2::Body::rollback";
 const SLOTS: &str = "inkling2::Body::slots";
 
 impl Rollback for Body {
-    /// Back to `pos`, no device work: every store is positional (a visit's K and V by position,
-    /// its conv ring by `position mod rows`, the rest per token), and the next step or pass
-    /// writes a position's rows before any launch reads them. The depth is measured from the
-    /// written end ([`Body::rollback_floor`]): the conv ring holds [`Body::rollback_reach`]
-    /// positions below it ([`runtime::stores::PASS_ROWS`], or the verify window a wider load's ring
-    /// was built for), and a position below that is refused by name. The written end stays, so a
-    /// second rollback is as deep as the first and the span between.
+    /// Back to `pos`, no device work down to [`Body::rollback_floor`]: every store is positional
+    /// (a visit's K and V by position, its conv ring by `position mod rows`, the rest per token),
+    /// and the next step or pass writes a position's rows before any launch reads them. The depth
+    /// is measured from the written end: the conv ring holds [`Body::rollback_reach`] positions
+    /// below it ([`runtime::stores::PASS_ROWS`], or the verify window a wider load's ring was
+    /// built for), and the written end stays, so a second rollback is as deep as the first and
+    /// the span between. Below it a checkpoint at `pos` puts the conv rings back at the next
+    /// device call ([`Body::cut_to`]); any other position is refused by name.
     fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
-        if self.held == u32::MAX {
-            return Err(GpuError::shape(
-                ROLLBACK,
-                format!(
-                    "a rollback to position {pos}: the stores stand nowhere (a call that failed \
-                     part-way: reset)"
-                ),
-            ));
-        }
-        if pos > self.held {
-            return Err(GpuError::shape(
-                ROLLBACK,
-                format!(
-                    "a rollback to position {pos} past the {} the stores stand at",
-                    self.held
-                ),
-            ));
-        }
-        let floor = self.rollback_floor();
-        if pos < floor {
-            return Err(GpuError::shape(
-                ROLLBACK,
-                format!(
-                    "a rollback to position {pos} from {}: the conv ring holds {} positions \
-                     below the written end, down to {floor}",
-                    self.held,
-                    self.rollback_reach()
-                ),
-            ));
-        }
-        self.held = pos;
-        Ok(())
+        self.cut_to(pos)
+    }
+}
+
+impl Marked for Body {
+    fn marks(&self, from: u32, to: u32) -> Vec<u32> {
+        self.ckpt.marks(from, to)
+    }
+
+    fn call(&mut self, from: u32) {
+        self.ckpt.call(from);
+    }
+
+    fn checkpoint(&mut self, gpu: &Gpu, pos: u32) -> Result<Take, GpuError> {
+        Body::checkpoint(self, gpu, pos)
     }
 }
 

@@ -52,6 +52,7 @@ use crate::arch::hybrid::{Acts, DecodeInput, GqaCx, Site};
 use crate::attn_res::{AttnResKernels, AttnResNormedArgs, MAX_NQ, MAX_VECS};
 use crate::attn_res_step::{AttnResStepKernels, MixStepScratch};
 use crate::card_leg::{CardLeg, LegBufs, LegRun, LegShape, LegStacks, QuantRun};
+use crate::checkpoint::Checkpoints;
 use crate::draft_taps::DraftTaps;
 use crate::flash_gqa::{FlashGqaKernels, window_segments};
 use crate::folder::Model;
@@ -97,6 +98,7 @@ use model::placement::kernels::DownAct;
 use model::placement::{CardFormat, Plan};
 use placed::{LOAD_ROWS, Open, Placed, PlacedPass, StepWalk, placed_map};
 use runtime::layer::hosted;
+use runtime::seqstate::{Floors, Kept, Take};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -114,6 +116,15 @@ type PlacedOpen<'a> = Option<(Open<'a>, usize)>;
 const WHAT: &str = "inkling2::Body::load";
 const STEP: &str = "inkling2 step";
 const OPEN: &str = "inkling2 GpuModel::open";
+const ROLLBACK: &str = "inkling2::Body::rollback";
+
+/// The spacing of a prompt call's inner checkpoints: none. A point restores only while the
+/// window rings still hold the keys it reads ([`Body::restore_floor`]), 513 positions below the
+/// written end, so a point inside a long call would never serve a later request. A call takes a
+/// checkpoint at its start and at its end ([`Checkpoints::marks`]), and the sequence holds the two
+/// newest ([`runtime::seqstate::Price::budget`] of a ledger with no spacing): the prefix mark a
+/// prompt call is cut at ([`bloomery_gpu::checkpoint::Marked`]) and the call's end.
+pub const CHECKPOINT_EVERY: u32 = 0;
 
 /// The mixes' and the controllers' fixed epsilon (`inkling2.cpp`'s `mix` and `control`).
 const MIX_EPS: f32 = 1e-6;
@@ -561,8 +572,19 @@ pub struct Body {
     pub(super) held: u32,
     /// One past the highest position any step or pass wrote since the last reset. A rollback
     /// leaves it where it is, so the depth of a later one is measured from it
-    /// ([`runtime::stores::rollback_floor`]).
-    end: u32,
+    /// ([`runtime::stores::rollback_floor`]); a restore leaves it too, since the windowed visits'
+    /// K/V rings keep every row written past the restored position.
+    pub(super) end: u32,
+    /// One past the highest position written to the conv rings since the last reset or restore.
+    /// It is `end` until a restore puts a checkpoint's rings back: they stand at that position,
+    /// so [`Body::rollback_floor`] measures the conv ring's depth from here and the window
+    /// rings' from `end`.
+    pub(super) conv_end: u32,
+    /// Each visit's conv ring, copied to the host at a prompt call's start and end
+    /// ([`Checkpoints`]). The K/V planes are positional: a windowless visit's holds every position
+    /// and a windowed visit's ring every key a restore reads while [`Body::restore_floor`]
+    /// allows it, so a point is the rings of the convs alone.
+    pub(super) ckpt: Checkpoints,
     ctx: usize,
     /// The prompt pass's buffers and kernels ([`pass`]).
     pass: Option<pass::Pass>,
@@ -1261,6 +1283,12 @@ impl Body {
             }
             None => 0,
         };
+        let ckpt = Checkpoints::sequence(
+            gpu.context(),
+            stores.iter().map(|s| s.shape.conv).collect(),
+            ctx,
+            CHECKPOINT_EVERY,
+        )?;
         let acts = Acts::new(stream, layers.iter().flat_map(Layer::sites))?;
         let pad = hp.n_vocab - hp.n_vocab_unpadded;
         // The pass of a placed load is attached after the load ([`Body::attach_pass`]), once the
@@ -1306,6 +1334,8 @@ impl Body {
             forced: None,
             held: 0,
             end: 0,
+            conv_end: 0,
+            ckpt,
             ctx,
             d,
             visits,
@@ -1357,31 +1387,184 @@ impl Body {
         Ok(())
     }
 
+    /// The `(rows, window)` of the windowed visits' K/V rings, the rings alone: a visit that
+    /// holds a plane of every position takes any cut.
+    fn window_rings(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let window = self.hp.swa as u64;
+        self.stores
+            .iter()
+            .filter(|s| s.shape.ring)
+            .map(move |s| (s.shape.rows as u64, window))
+    }
+
     /// The positions a rollback takes back, from the written end: every store is positional, so
     /// the least of the conv ring's reach and each windowed visit ring's slack
     /// ([`runtime::stores::rollback_reach_for`] at the verify window the ring was built for:
     /// [`runtime::stores::PASS_ROWS`] unless the load was given a wider one).
     #[must_use]
     pub fn rollback_reach(&self) -> u32 {
-        let window = self.hp.swa as u64;
-        runtime::stores::rollback_reach_for(
-            self.d.taps,
-            self.d.ring.pass(),
-            self.stores
-                .iter()
-                .filter(|s| s.shape.ring)
-                .map(|s| (s.shape.rows as u64, window)),
-        )
+        runtime::stores::rollback_reach_for(self.d.taps, self.d.ring.pass(), self.window_rings())
     }
 
-    /// The lowest position a rollback takes back to ([`runtime::stores::rollback_floor`] of the
-    /// written end): nothing at all after a call that failed part-way, until a reset.
+    /// The positions the conv ring alone takes back from its written end
+    /// ([`runtime::stores::conv_cut_reach_for`]).
+    fn conv_reach(&self) -> u32 {
+        u32::try_from(runtime::stores::conv_cut_reach_for(
+            self.d.taps,
+            self.d.ring.pass(),
+        ))
+        .unwrap_or(u32::MAX)
+    }
+
+    /// The lowest position a rollback takes back to by position, with no copy: the conv ring's
+    /// reach below its written end ([`Body::conv_end`], `end` unless a restore put a checkpoint's
+    /// rings back) and the window rings' below theirs ([`Body::restore_floor`]), whichever is
+    /// higher. Nothing at all after a call that failed part-way, until a reset.
     #[must_use]
     pub fn rollback_floor(&self) -> u32 {
         if self.held == u32::MAX {
             return u32::MAX;
         }
-        runtime::stores::rollback_floor(self.end, self.rollback_reach())
+        runtime::stores::rollback_floor(self.conv_end, self.conv_reach()).max(self.restore_floor())
+    }
+
+    /// The lowest checkpoint a restore serves: the window rings keep the keys a pass at the point
+    /// reads only while the written end is at most [`runtime::stores::ring_cut_reach`] past it
+    /// ([`runtime::stores::ring_restore_floor`]); a load whose visits hold planes has none.
+    #[must_use]
+    pub fn restore_floor(&self) -> u32 {
+        runtime::stores::ring_restore_floor(self.end, self.window_rings())
+    }
+
+    /// What a cut to at most `n` of the `pos` positions the model stands at keeps, and why: every
+    /// position, the empty model, `n` itself from [`Body::rollback_floor`] up, else the nearest
+    /// checkpoint at or below `n` that [`Body::restore_floor`] allows ([`Why::Overrun`] names one
+    /// it does not), nothing when none lies there. A call that failed part-way left the stores
+    /// between positions, which no floor describes: only a cut to the end or to 0.
+    ///
+    /// [`Why::Overrun`]: runtime::seqstate::Why::Overrun
+    #[must_use]
+    pub fn kept(&self, n: u32, pos: u32) -> Kept {
+        if self.held != pos {
+            return Kept::rule(n, pos, if n >= pos { pos } else { 0 });
+        }
+        self.ckpt.kept_floored(
+            n,
+            pos,
+            Floors {
+                by_position: self.rollback_floor(),
+                restore: self.restore_floor(),
+            },
+        )
+    }
+
+    /// The checkpoints: their positions, their slots, what they have done.
+    #[must_use]
+    pub fn checkpoints(&self) -> &Checkpoints {
+        &self.ckpt
+    }
+
+    /// A checkpoint at `pos`, the position the model stands at, after any waiting cut: each
+    /// visit's conv ring copied to a host slot, or nothing where one stands. Refused by name when
+    /// the stores hold another position. Waits for the copies.
+    pub(super) fn checkpoint(&mut self, gpu: &Gpu, pos: u32) -> Result<Take, GpuError> {
+        if self.held != pos {
+            return Err(GpuError::shape(
+                ROLLBACK,
+                format!(
+                    "a checkpoint at position {pos} on stores that hold {} (a call failed \
+                     part-way: cut back to a checkpoint or reset first)",
+                    self.held
+                ),
+            ));
+        }
+        let Body { stores, ckpt, .. } = self;
+        let mut rings: Vec<&mut DeviceBuffer<f32>> =
+            stores.iter_mut().map(|s| &mut s.conv).collect();
+        ckpt.take(gpu.stream(), pos, &mut rings)
+    }
+
+    /// The waiting cut carried out: each conv ring from its checkpoint's slot, or zeroed for the
+    /// empty model. Nothing, and no allocation, when no cut waits. Waits for the copies; the
+    /// first device call after a cut runs it (a step's refresh, a pass, a verify).
+    pub(super) fn apply_cut(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
+        if !self.ckpt.pending() {
+            return Ok(());
+        }
+        let Body { stores, ckpt, .. } = self;
+        let mut rings: Vec<&mut DeviceBuffer<f32>> =
+            stores.iter_mut().map(|s| &mut s.conv).collect();
+        ckpt.apply(stream, &mut rings)
+    }
+
+    /// The stores written up to `held`: both written ends move.
+    fn wrote_to(&mut self, held: u32) {
+        self.end = self.end.max(held);
+        self.conv_end = self.conv_end.max(held);
+    }
+
+    /// Back to `pos`, the model's position the caller's ([`GpuModel::rollback`] stands it): by
+    /// position from [`Body::rollback_floor`] up, no device work, the checkpoints past `pos`
+    /// dropped as another branch's; below it the checkpoint at `pos`, its conv rings copied back
+    /// at the next device call, when [`Body::restore_floor`] allows it. Any other position is
+    /// refused by name, nothing moved ([`Body::kept`] says what a cut keeps). A restore stands the
+    /// conv rings at the point: the window rings keep what was written past it, so their end
+    /// stays.
+    pub(super) fn cut_to(&mut self, pos: u32) -> Result<(), GpuError> {
+        if self.held == u32::MAX {
+            return Err(GpuError::shape(
+                ROLLBACK,
+                format!(
+                    "a rollback to position {pos}: the stores stand nowhere (a call that failed \
+                     part-way: reset)"
+                ),
+            ));
+        }
+        if pos > self.held {
+            return Err(GpuError::shape(
+                ROLLBACK,
+                format!(
+                    "a rollback to position {pos} past the {} the stores stand at",
+                    self.held
+                ),
+            ));
+        }
+        let floor = self.rollback_floor();
+        if pos >= floor || pos == self.held {
+            self.ckpt.by_position(pos, self.held)?;
+            self.held = pos;
+            return Ok(());
+        }
+        let restore = self.restore_floor();
+        let why = if !self.ckpt.positions().contains(&pos) {
+            Some(format!(
+                "no checkpoint stands at {pos} (the points are {:?})",
+                self.ckpt.positions()
+            ))
+        } else if pos < restore {
+            Some(format!(
+                "the checkpoint at {pos} cannot be restored: the window rings were written to {} \
+                 and hold the keys it reads only from {restore} up",
+                self.end
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(GpuError::shape(
+                ROLLBACK,
+                format!(
+                    "a rollback to position {pos} from {}: the conv ring holds {} positions \
+                     below the written end, down to {floor}, and {why}",
+                    self.held,
+                    self.rollback_reach()
+                ),
+            ));
+        }
+        self.ckpt.cut(pos, self.held)?;
+        self.held = pos;
+        self.conv_end = pos.saturating_add(self.conv_reach());
+        Ok(())
     }
 
     /// The visits the step walks, in run order: `(stored layer, pass)` each.
@@ -2673,6 +2856,7 @@ impl ChainBody for Body {
                 ),
             ));
         }
+        self.apply_cut(stream)?;
         let tau = state::tau_of(input.pos, self.hp.log_floor, self.hp.log_alpha);
         self.step_in
             .refresh(stream, (input.token, input.pos), (self.ring, tau))?;
@@ -2693,7 +2877,7 @@ impl ChainBody for Body {
             )?;
         }
         self.held = input.pos + 1;
-        self.end = self.end.max(self.held);
+        self.wrote_to(self.held);
         Ok(())
     }
 
@@ -2714,6 +2898,8 @@ impl ChainBody for Body {
         }
         self.held = 0;
         self.end = 0;
+        self.conv_end = 0;
+        self.ckpt.clear();
         Ok(())
     }
 

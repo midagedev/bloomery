@@ -3851,9 +3851,10 @@ pub static BLOOMERY_SERVE_RAON1: &[&Kind] = kinds![
 /// named, a `--hf` repo's resolve lines, what the draft word resolved to
 /// (`draft rule`), the plan, the load and its phases,
 /// the DSpark draft's load, the address, each request's note of the prefix it
-/// kept less of than it shared (the windowed visits' rings keep a prefix only
-/// at the position they stand) and the width chooser's record at a drafted
-/// request's end.
+/// kept less of than it shared (a prefix is kept from the checkpoint at the
+/// chat template's user mark while the tail written past it stays within the
+/// window rings' reach, and named as overrun past it) and the width chooser's
+/// record at a drafted request's end.
 pub static BLOOMERY_SERVE_INKLING2: &[&Kind] = kinds![
     groups::side_seat::SEAT,
     &[&PLACE_UNSET, &DRAFT_RULE, &PLAN, &NEED],

@@ -266,6 +266,23 @@ pub const fn rollback_floor(end: u32, reach: u32) -> u32 {
     end.saturating_sub(reach)
 }
 
+/// The lowest position a copy of a body's conv rings alone restores to, given the end its window
+/// rings were last written to. A restore puts the conv rings back and leaves every window ring as
+/// it stands; the pass at `at` appends row `at` and reads the keys of `[at - window + 1, at)`,
+/// which a ring of `rows` over `window` still holds while the written end is at most
+/// `at + `[`ring_cut_reach`]. A plane (no ring) takes any restore: 0. `rings` are the
+/// `(rows, window)` of the rings alone.
+#[must_use]
+pub fn ring_restore_floor(end: u32, rings: impl IntoIterator<Item = (u64, u64)>) -> u32 {
+    rings
+        .into_iter()
+        .map(|(rows, window)| ring_cut_reach(rows, window))
+        .min()
+        .map_or(0, |reach| {
+            rollback_floor(end, u32::try_from(reach).unwrap_or(u32::MAX))
+        })
+}
+
 /// Rows of a pooled key plane over `ctx` positions in pools of `pool`, the
 /// last pool counted whole. `pool` is at least one.
 #[must_use]
@@ -688,8 +705,9 @@ mod tests {
         conv_ring_rows_for, cut_depth_keeps, delta_carry_bytes, delta_lane_bytes,
         delta_record_bytes, delta_record_words, dense_kv_bytes, index_ring_bytes, index_ring_rows,
         kv_plane_bytes, kv_row_bytes, mamba2_bytes, mamba2_lens, ple_ring_bytes, ple_ring_rows,
-        pooled_rows, recurrent_bytes, ring_cut_reach, ring_rows, rollback_floor, rollback_reach,
-        rollback_reach_for, selecting_bytes, selecting_rows_bytes, window_keep_runs, window_rows,
+        pooled_rows, recurrent_bytes, ring_cut_reach, ring_restore_floor, ring_rows,
+        rollback_floor, rollback_reach, rollback_reach_for, selecting_bytes, selecting_rows_bytes,
+        window_keep_runs, window_rows,
     };
 
     /// A GQA layer's planes over `ctx` positions are `ctx` rows of the layout asked for: f16 K and V,
@@ -1126,6 +1144,50 @@ mod tests {
                 depth <= ring_cut_reach(rows, window),
                 "depth {depth}"
             );
+        }
+    }
+
+    /// A restore of the conv rings alone finds the keys its pass reads while the window rings were
+    /// written at most [`ring_cut_reach`] past it, against a ring simulated write by write
+    /// (position `p` at row `p mod rows`): at every written end and restore position the floor
+    /// grants no position whose keys `[at - window + 1, at)` an overwrite took, and from the
+    /// first position whose keys all exist it grants exactly the ones that survive. Inkling 2's
+    /// ring of 1,536 rows over 1,024 keys, written to 2,071 positions, restores from 1,558 up; a
+    /// plane has no floor; the tightest of two rings binds. Mutants: the slack taken without its
+    /// `+ 1` (`rows - window`), or the conv ring's reach (8) in its place, fails the simulation.
+    #[test]
+    fn a_restore_of_the_conv_rings_alone_is_bounded_by_the_window_rings_slack() {
+        assert_eq!(ring_restore_floor(2071, [(1536, 1024)]), 1558);
+        assert_eq!(ring_restore_floor(2071, []), 0);
+        assert_eq!(ring_restore_floor(300, [(1536, 1024)]), 0);
+        assert_eq!(
+            ring_restore_floor(2071, [(1536, 1024), (1030, 1024)]),
+            2071 - 7
+        );
+        for (rows, window) in [(1536u64, 1024u64), (13, 8), (10, 8), (8, 8), (2, 2)] {
+            for end in 0..3 * rows {
+                // A row holds the highest position written to it; position `p` is intact while
+                // no position `p + rows` was written, below the end.
+                let intact = |p: u64| p + rows >= end;
+                let floor = u64::from(ring_restore_floor(
+                    u32::try_from(end).expect("a position"),
+                    [(rows, window)],
+                ));
+                for at in 0..=end {
+                    let keys = at.saturating_sub(window - 1)..at;
+                    let found = keys.clone().all(intact);
+                    if at >= floor {
+                        assert!(found, "rows {rows} window {window} end {end} at {at}");
+                    }
+                    if at + 1 >= window {
+                        assert_eq!(
+                            at >= floor,
+                            found,
+                            "rows {rows} window {window} end {end} at {at}"
+                        );
+                    }
+                }
+            }
         }
     }
 

@@ -159,6 +159,7 @@ impl Rows for Body {
                 ),
             ));
         }
+        self.apply_cut(stream)?;
         if let Some(t) = self.draft.as_mut() {
             t.plan(tokens.len());
         }
@@ -171,7 +172,7 @@ impl Rows for Body {
         pass.b
             .stage(stream, (tokens, pos, rows), (ring, floor, alpha))?;
         self.held = pos + launch_u32(WHAT, "rows", tokens.len())?;
-        self.end = self.end.max(self.held);
+        self.wrote_to(self.held);
         Ok(())
     }
 
@@ -296,6 +297,7 @@ impl WideRows for Body {
         let end = pos
             .checked_add(launch_u32(WIDE, "rows", m)?)
             .ok_or_else(|| GpuError::shape(WIDE, "the window's positions pass u32"))?;
+        self.apply_cut(gpu.stream())?;
         let pass = self
             .pass
             .as_mut()
@@ -314,7 +316,7 @@ impl WideRows for Body {
             ));
         }
         self.held = end;
-        self.end = self.end.max(end);
+        self.wrote_to(end);
         Ok(ids)
     }
 }

@@ -3,8 +3,9 @@
 //! the family's serve gate. The seat holds the whole model on one card and one sequence, feeds a
 //! prompt by the body's prompt rule (`app::Prompt`), keeps a prefix a request shares with the
 //! slot down to the body's floor (the end it has written to less the conv ring's reach, every
-//! store being positional) and takes a rollback within that reach: a deeper one is refused by
-//! name. A draft's commit is the path that asks a body for one.
+//! store being positional) or at the checkpoint of a user message's opening (the conv rings'
+//! copy), and takes a rollback within that reach: a deeper one is refused by name. A draft's
+//! commit is the path that asks a body for one.
 //!
 //!     gate_inkling2_serve --dir <dir>
 //!
@@ -74,6 +75,23 @@
 //!   request fails and the clause is red.
 //! - `extension_keeps_the_held_sequence`: the prompt resent with its answer appended keeps the
 //!   held positions (`cache_n` above 0): the shared prefix is the whole held sequence.
+//! - `shared_prefix_restarts_at_its_mark`: a conversation's system-and-tools prefix (the oracle
+//!   prompt `e`, 1,038 ids, past the windowed visits' 1,024 keys) followed by a user message's
+//!   opening (`<|message_user|>`, the server's mark) and a long turn, answered with the prompt
+//!   cache; two more long turns after the same prefix each keep exactly the mark (`cache_n` =
+//!   the prefix's length, the conv rings' checkpoint restored) and answer the ids a request with
+//!   no prompt cache gives the same prompt. Its premise first, under its own name: each turn
+//!   leaves the written end past the conv ring's widest reach of the mark (a position would keep
+//!   more, so only the point can keep the mark) and within the window rings' slack. The clause
+//!   pins the wiring (marks, points, keep, cut), not the rings' content: the fixture's ids and
+//!   logits do not move whether the rings are restored, zeroed or left, and the copy's round trip
+//!   is `gate-gpu-lib`'s checkpoint tests.
+//! - `overrun_mark_is_a_named_miss`: after a turn answered at length (the written end more than
+//!   the window rings' slack past the mark: the ring rows of the first keys the mark's pass reads
+//!   now hold later positions), the first turn again keeps nothing (`cache_n` 0), its `cache
+//!   reuse` record says `overrun`, and its ids are the fresh run's: a restore there would read
+//!   keys the ring no longer holds. The premise (the written end past the slack) first, under its
+//!   own name.
 //!
 //! The server stopped, the file's own body on the card, opened as the seat opens it and fed as
 //! the seat feeds it (the body's prompt rule, then a step an id):
@@ -720,6 +738,141 @@ mod gate {
         Ok(resent)
     }
 
+    /// The user message's opening of the Inkling template, the marker the server cuts a prompt
+    /// call at.
+    const USER_START: &str = "<|message_user|>";
+
+    /// The keys a windowed visit's attention reads, the file's `sliding_window_size`.
+    const WINDOW: u64 = 1024;
+
+    /// The tokens of the long answer that moves the written end past the window rings' slack.
+    const LONG: usize = 700;
+
+    /// The widest verify window a load takes (the `window-max-32` clause): the most positions the
+    /// conv ring takes back by position, so a mark further below the written end is kept only by
+    /// its checkpoint.
+    const CONV_REACH_MAX: u64 = 32;
+
+    /// The ids of a conversation: the shared prefix, the user message's opening and `turn`.
+    fn conversation(prefix: &[u32], user: u32, turn: &[u32]) -> Vec<u32> {
+        let mut ids = prefix.to_vec();
+        ids.push(user);
+        ids.extend_from_slice(turn);
+        ids
+    }
+
+    /// What a mark clause's requests gave: the premises, then the verdicts.
+    struct MarkRuns {
+        /// The written end after the first answer stood past the conv ring's widest reach and
+        /// within the window rings' slack of the mark, and the mark lies past the window.
+        within_slack: bool,
+        /// The two later turns each kept the mark and answered the fresh run's ids.
+        restarts: bool,
+        /// The long answer moved the written end past the window rings' slack.
+        past_slack: bool,
+        /// The first turn again kept nothing, named `overrun`, and answered the fresh run's ids.
+        miss_named: bool,
+    }
+
+    /// `shared_prefix_restarts_at_its_mark` and `overrun_mark_is_a_named_miss` (the module
+    /// header) on the server at `err_log`, whose load holds `ctx` positions.
+    fn mark_restart(
+        url: &dyn Fn(&str) -> String,
+        dir: &Path,
+        err_log: &Path,
+        ctx: u64,
+    ) -> Result<MarkRuns, GateError> {
+        let user = tokenized(url, USER_START)?;
+        let [user] = user[..] else {
+            return Err(format!("{USER_START:?} tokenizes to {user:?}, not one id").into());
+        };
+        let prefix = oracle("e")?;
+        let mark = u64::try_from(prefix.len())?;
+        let mut turns = Vec::new();
+        for text in [
+            " Name three primary colours, then say which one of them is the warmest, and explain \
+             in one short sentence why a painter who wants a calm picture would use it sparingly \
+             beside the other two, and finally name one colour that two of them make together.",
+            " List four prime numbers, then say which of them is the largest, and explain in \
+             one short sentence why none of them can be split into two smaller whole factors.",
+            " Spell a short word, then say how many letters it has, and explain in one short \
+             sentence why a reader who sees only its first two letters could still guess the rest.",
+        ] {
+            turns.push(conversation(&prefix, user, &tokenized(url, text)?));
+        }
+        let [a, b, c] = &turns[..] else {
+            return Err("three turns".into());
+        };
+        let n_past = |reply: &Value| -> Result<u64, GateError> {
+            Ok(reply["timings"]["n_past"]
+                .as_u64()
+                .ok_or("/completion: missing or invalid timings.n_past")?)
+        };
+        let (_, first) = greedy(url, a.clone(), N, dir, "mark-a", true)?;
+        let (kept_b, reply_b) = greedy(url, b.clone(), N, dir, "mark-b", true)?;
+        let (kept_c, reply_c) = greedy(url, c.clone(), N, dir, "mark-c", true)?;
+        let rows = runtime::stores::ring_rows(WINDOW, ctx);
+        let slack = runtime::stores::ring_cut_reach(rows, WINDOW);
+        let tail_a = n_past(&first)?.saturating_sub(mark);
+        let tail_b = n_past(&reply_b)?.saturating_sub(mark);
+        let tail_c = n_past(&reply_c)?.saturating_sub(mark);
+        let within_slack = mark > WINDOW
+            && rows < ctx
+            && [tail_a, tail_b, tail_c]
+                .iter()
+                .all(|t| (CONV_REACH_MAX + 1..=slack).contains(t));
+        println!(
+            "mark: the prefix holds {mark} ids, the three turns end {tail_a}, {tail_b} and {tail_c} past \
+             the mark: each more than the conv ring's {CONV_REACH_MAX} and within the {slack} the window \
+             rings of {rows} rows over {WINDOW} keys take: {within_slack}"
+        );
+        let (fresh_b, _) = greedy(url, b.clone(), N, dir, "mark-b-fresh", false)?;
+        let (fresh_c, _) = greedy(url, c.clone(), N, dir, "mark-c-fresh", false)?;
+        let restarts = kept_b.cache_n == mark
+            && kept_c.cache_n == mark
+            && kept_b.tokens == fresh_b.tokens
+            && kept_c.tokens == fresh_c.tokens;
+        println!(
+            "mark: the second turn kept {} and the third {} of the mark {mark}; their ids equal the \
+             fresh runs' {} and {}: {restarts}",
+            kept_b.cache_n,
+            kept_c.cache_n,
+            kept_b.tokens == fresh_b.tokens,
+            kept_c.tokens == fresh_c.tokens
+        );
+        // The long answer, then the second turn again: its mark is overrun.
+        let (_, long) = greedy(url, a.clone(), LONG, dir, "mark-long", true)?;
+        let end = long["timings"]["n_past"]
+            .as_u64()
+            .ok_or("/completion: missing or invalid timings.n_past")?;
+        let past_slack = end.saturating_sub(mark) > slack;
+        println!(
+            "mark: the long answer ends at {end} ({} past the mark, the slack {slack}): {past_slack}",
+            end.saturating_sub(mark)
+        );
+        let (again, _) = greedy(url, b.clone(), N, dir, "mark-overrun", true)?;
+        let records = server_log(err_log, record::BLOOMERY_SERVE_INKLING2)?;
+        let named = records
+            .all(&record::CACHE_REUSE)?
+            .iter()
+            .filter_map(|r| r.text("reason").ok().map(str::to_owned))
+            .filter(|why| why.starts_with("overrun"))
+            .count();
+        let miss_named = again.cache_n == 0 && again.tokens == fresh_b.tokens && named > 0;
+        println!(
+            "mark: the second turn after the long answer kept {} (0 expected), its ids equal the fresh \
+             run's {}, {named} cache reuse record(s) say overrun: {miss_named}",
+            again.cache_n,
+            again.tokens == fresh_b.tokens
+        );
+        Ok(MarkRuns {
+            within_slack,
+            restarts,
+            past_slack,
+            miss_named,
+        })
+    }
+
     /// The clauses on one server: `load_and_listen` through the prefix clauses; `None` when the
     /// server never listened.
     fn served(
@@ -835,6 +988,31 @@ mod gate {
             "extension_keeps_the_held_sequence",
             resent.as_ref().is_some_and(|r| r.cache_n > 0),
         );
+        let marks = mark_restart(&url, &d, &err_log, load.u64("ctx")?).unwrap_or_else(|e| {
+            println!("shared_prefix_restarts_at_its_mark: {e}");
+            MarkRuns {
+                within_slack: false,
+                restarts: false,
+                past_slack: false,
+                miss_named: false,
+            }
+        });
+        check(
+            &mut ok,
+            "shared_prefix_restarts_at_its_mark premise",
+            marks.within_slack,
+        );
+        check(
+            &mut ok,
+            "shared_prefix_restarts_at_its_mark",
+            marks.restarts,
+        );
+        check(
+            &mut ok,
+            "overrun_mark_is_a_named_miss premise",
+            marks.past_slack,
+        );
+        check(&mut ok, "overrun_mark_is_a_named_miss", marks.miss_named);
         println!("server stopped: {}", s.stop()?);
         runs.push(turn_answer);
         Ok((
@@ -1589,8 +1767,9 @@ mod gate {
             "PASSED: gate_inkling2_serve the seat plans its default and says so, refuses a second \
              slot, loads at the context it named, tokenizes the oracle prompts to the reference's \
              ids, renders the chat template, parses a forced call and reads none at none, answers \
-             the body's ids, keeps a prefix down to the body's floor, takes a rollback within the conv \
-             ring's reach and refuses a deeper one by name, answers the plain run's ids under \
+             the body's ids, keeps a prefix down to the body's floor, restarts a shared conversation at \
+             its user message's mark and names a mark the window rings cannot serve, takes a \
+             rollback within the conv ring's reach and refuses a deeper one by name, answers the plain run's ids under \
              the lookup, the recall and the DSpark drafts, and names what the draft word resolved to"
         );
         Ok(())
