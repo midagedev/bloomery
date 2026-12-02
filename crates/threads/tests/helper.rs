@@ -46,7 +46,7 @@ fn helper_mask(name: &str, opener: Vec<usize>, asked: Placement) -> (Vec<usize>,
 /// mask holds one cpu cannot tell the float from the pin and skips by name.
 #[cfg_attr(
     not(any(target_os = "linux", windows)),
-    ignore = "the Linux fact it reads: a thread's own affinity mask"
+    ignore = "the Linux and Windows fact it reads: a thread's own affinity mask"
 )]
 #[test]
 fn a_helper_leaves_its_openers_one_cpu_mask() {
@@ -110,7 +110,7 @@ fn a_helper_leaves_its_openers_one_cpu_mask() {
 /// float from the pin and skips by name.
 #[cfg_attr(
     not(any(target_os = "linux", windows)),
-    ignore = "the Linux fact it reads: a thread's own affinity mask"
+    ignore = "the Linux and Windows fact it reads: a thread's own affinity mask"
 )]
 #[test]
 fn a_scoped_thread_floats_off_its_openers_one_cpu_mask() {
@@ -157,7 +157,7 @@ fn a_scoped_thread_floats_off_its_openers_one_cpu_mask() {
 /// this machine has participants, and that count's source.
 #[cfg_attr(
     not(any(target_os = "linux", windows)),
-    ignore = "the Linux fact it reads: the process's cpu mask and topology"
+    ignore = "the Linux and Windows fact it reads: the process's cpu mask and topology"
 )]
 #[test]
 fn a_parted_helper_is_listed_with_the_pools_threads() {

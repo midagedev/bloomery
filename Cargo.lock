@@ -140,7 +140,6 @@ dependencies = [
  "bloomery-gguf",
  "bloomery-os",
  "bloomery-threads",
- "libc",
  "memmap2",
  "thiserror",
 ]

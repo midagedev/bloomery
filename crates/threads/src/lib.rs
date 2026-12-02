@@ -837,7 +837,7 @@ mod tests {
     /// the whole mask, the topology whole and no cut.
     #[cfg_attr(
         not(any(target_os = "linux", windows)),
-        ignore = "the Linux fact it reads: a thread's own affinity mask"
+        ignore = "the Linux and Windows fact it reads: a thread's own affinity mask"
     )]
     #[test]
     fn the_pool_plans_inside_the_threads_mask() {
@@ -881,7 +881,7 @@ mod tests {
     /// built on a one-cpu thread pins its workers inside that mask.
     #[cfg_attr(
         not(any(target_os = "linux", windows)),
-        ignore = "the Linux fact it reads: a thread's own affinity mask"
+        ignore = "the Linux and Windows fact it reads: a thread's own affinity mask"
     )]
     #[test]
     fn a_built_pool_is_the_plan() {

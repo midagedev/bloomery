@@ -1674,7 +1674,6 @@ pub enum Advice {
     DontNeed,
 }
 
-#[cfg(windows)]
 impl Advice {
     /// The Linux call that names this advice, which a refusal by name carries.
     fn call(self) -> &'static str {
@@ -1715,7 +1714,7 @@ pub unsafe fn advise_mapped(
     if unsafe { libc::madvise(addr, len, flag) } == 0 {
         Ok(())
     } else {
-        Err(OsError::Io(std::io::Error::last_os_error()))
+        Err(refused_by(advice.call(), std::io::Error::last_os_error()))
     }
 }
 
@@ -1928,12 +1927,17 @@ pub struct FileId {
 /// serial number and file index of `GetFileInformationByHandle`.
 #[cfg(unix)]
 pub fn file_id(file: &File) -> Result<FileId, OsError> {
+    file.metadata().map(|m| unix_id(&m)).map_err(OsError::Io)
+}
+
+/// The id a Unix `stat` names: its device and inode.
+#[cfg(unix)]
+fn unix_id(m: &std::fs::Metadata) -> FileId {
     use std::os::unix::fs::MetadataExt;
-    let m = file.metadata().map_err(OsError::Io)?;
-    Ok(FileId {
+    FileId {
         volume: m.dev(),
         index: m.ino(),
-    })
+    }
 }
 
 /// The id of the open `file`.
@@ -1959,20 +1963,32 @@ pub fn file_id(file: &File) -> Result<FileId, OsError> {
 }
 
 /// The id of the file `path` names, a symbolic link followed.
+///
+/// Linux and macOS: a `stat`, so a file the process may not open still has an
+/// id. Windows: a handle opened with no access, the one call that reads an
+/// id.
+#[cfg(unix)]
 pub fn path_id(path: &Path) -> Result<FileId, OsError> {
-    #[cfg(unix)]
-    let file = File::open(path).map_err(OsError::Io)?;
-    #[cfg(windows)]
-    let file = {
-        use std::os::windows::fs::OpenOptionsExt;
-        // No access asked: the handle only names the file, and the backup
-        // flag lets a directory open as well.
-        std::fs::OpenOptions::new()
-            .access_mode(0)
-            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)
-            .map_err(OsError::Io)?
-    };
+    std::fs::metadata(path)
+        .map(|m| unix_id(&m))
+        .map_err(OsError::Io)
+}
+
+/// The id of the file `path` names, a symbolic link followed.
+///
+/// Linux and macOS: a `stat`, so a file the process may not open still has an
+/// id. Windows: a handle opened with no access, the one call that reads an
+/// id.
+#[cfg(windows)]
+pub fn path_id(path: &Path) -> Result<FileId, OsError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // No access asked: the handle only names the file, and the backup flag
+    // lets a directory open as well.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(OsError::Io)?;
     file_id(&file)
 }
 
@@ -2365,13 +2381,7 @@ pub unsafe fn drop_mapped_pages(addr: *const std::ffi::c_void, len: usize) -> Re
     #[cfg(unix)]
     // SAFETY: the caller's contract above; MADV_DONTNEED on a file mapping
     // drops page-table entries only.
-    let dropped = match unsafe { libc::madvise(addr.cast_mut(), len, libc::MADV_DONTNEED) } {
-        0 => Ok(()),
-        _ => Err(refused_by(
-            "madvise(MADV_DONTNEED)",
-            std::io::Error::last_os_error(),
-        )),
-    };
+    let dropped = unsafe { advise_mapped(addr.cast_mut(), len, Advice::DontNeed) };
     #[cfg(windows)]
     let dropped = {
         use windows_sys::Win32::Foundation::ERROR_NOT_LOCKED;
@@ -2425,7 +2435,8 @@ pub struct Library {
 // SAFETY: the handle names a library the process keeps for good; looking a
 // symbol up in it reads the loader's tables, which the loader orders.
 unsafe impl Send for Library {}
-// SAFETY: as for Send.
+// SAFETY: a symbol lookup through a shared handle reads the loader's tables,
+// which the loader orders, and the library is never unloaded under a reader.
 unsafe impl Sync for Library {}
 
 impl Library {
@@ -3782,6 +3793,8 @@ mod tests {
                 matches!(&e, OsError::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput),
                 "{e}"
             );
+            #[cfg(target_os = "linux")]
+            assert!(e.to_string().contains("madvise(MADV_DONTNEED)"), "{e}");
         }
         #[cfg(target_os = "macos")]
         drop(refused);
@@ -4009,16 +4022,19 @@ mod tests {
 
     /// A mapped file's pages take the advice the platform has for them and
     /// still read the file's bytes; the platform with no advice for a read
-    /// pattern refuses it by name.
+    /// pattern refuses it by name, and a refused advice names its call.
     #[test]
     fn mapped_pages_take_advice() {
         use super::Advice;
         let (p, map) = mapped("advise-mapped", 4 * 4096, 0x5A);
         let (at, len) = (map.as_ptr().cast_mut().cast(), map.len());
-        let took = |advice| {
-            // SAFETY: the whole of the live read-only file mapping.
+        let took_over = |len, advice| {
+            // SAFETY: the whole of the live read-only file mapping, or a
+            // range that wraps the address space, which is refused before any
+            // page is touched.
             unsafe { super::advise_mapped(at, len, advice) }
         };
+        let took = |advice| took_over(len, advice);
         for advice in [Advice::WillNeed, Advice::DontNeed] {
             took(advice).unwrap_or_else(|e| panic!("{advice:?}: {e}"));
         }
@@ -4030,6 +4046,12 @@ mod tests {
                 matches!(took(advice), Err(OsError::Unsupported { .. })),
                 "{advice:?}"
             );
+        }
+        #[cfg(unix)]
+        {
+            let e = took_over(usize::MAX - 4095, Advice::DontNeed)
+                .expect_err("a range that wraps the address space is refused");
+            assert!(e.to_string().contains("madvise(MADV_DONTNEED)"), "{e}");
         }
         let same = map.iter().all(|&b| b == 0x5A);
         drop(map);

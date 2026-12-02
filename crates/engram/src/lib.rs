@@ -587,9 +587,14 @@ impl Site {
 }
 
 /// `posix_fadvise(DONTNEED)` over `at .. at + len` of `file`: the page-cache
-/// half of an eviction, after the mapping's own entries are dropped.
+/// half of an eviction, after the mapping's own entries are dropped. A
+/// platform with no such call (macOS, Windows) keeps its cache pages: the
+/// refusal is the platform saying so, and the eviction is the mapping's half.
 fn fadvise_dontneed(file: &File, at: usize, len: usize) -> Result<(), std::io::Error> {
-    os::fadvise_dontneed(file, at as u64, len as u64).map_err(std::io::Error::from)
+    match os::fadvise_dontneed(file, at as u64, len as u64) {
+        Err(os::OsError::Unsupported { .. }) => Ok(()),
+        dropped => dropped.map_err(std::io::Error::from),
+    }
 }
 
 /// `ids` as runs of adjacent rows, each `(first, last)` inclusive, sorted and
@@ -986,6 +991,9 @@ impl Engram {
     }
 }
 
+/// The page faults a process or a thread has taken, major and minor.
+pub use os::FaultCounts as Faults;
+
 /// Faults this process has taken, from `getrusage(RUSAGE_SELF)`.
 ///
 /// One syscall, no allocation — cheap enough to sample around a batch.
@@ -994,13 +1002,9 @@ impl Engram {
 /// advise put the folio in the page cache with its read in flight, and the
 /// later touch waits on it and is counted **minor**. Major faults alone would
 /// say a prefetched arm did no IO at all.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Faults {
-    pub major: u64,
-    pub minor: u64,
-}
-
-/// This process's fault counts right now.
+///
+/// Windows keeps one count with no major and minor split: it refuses the pair,
+/// and that panics by name.
 pub fn faults() -> Faults {
     faults_of(os::FaultScope::Process)
 }
@@ -1011,18 +1015,15 @@ pub fn faults() -> Faults {
 /// say which thread paid for a fault, and the whole claim of moving the read
 /// off the step thread is that the step thread stops taking them. Sample it on
 /// the thread it describes — a thread cannot ask for another's. Linux only: a
-/// kernel without `RUSAGE_THREAD` (macOS) refuses it, and that panics by name.
+/// platform without a per-thread count (macOS, Windows) refuses it, and that
+/// panics by name.
 pub fn faults_thread() -> Faults {
     faults_of(os::FaultScope::Thread)
 }
 
 fn faults_of(scope: os::FaultScope) -> Faults {
-    let counts = os::fault_counts(scope)
-        .unwrap_or_else(|e| panic!("the fault counts of {scope:?} are refused: {e}"));
-    Faults {
-        major: counts.major,
-        minor: counts.minor,
-    }
+    os::fault_counts(scope)
+        .unwrap_or_else(|e| panic!("the fault counts of {scope:?} are refused: {e}"))
 }
 
 #[cfg(test)]
@@ -1112,6 +1113,38 @@ mod tests {
                     assert!(MADVISE_CALLS.with_borrow(Vec::is_empty));
                 }
             }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// An eviction drops the mapping's entries and, where the platform has
+    /// the call, the page cache's pages, and goes on where it has none; the
+    /// next read of an evicted row is the file's bytes. Mutant: the page-cache
+    /// half's refusal returned as the eviction's error fails on macOS and
+    /// Windows, where the platform has no such call.
+    #[test]
+    fn an_eviction_goes_on_where_the_platform_keeps_its_cache_pages() {
+        let page = super::page_size();
+        let rows = 8usize;
+        let path = std::env::temp_dir().join(format!("engram-evict-{}", std::process::id()));
+        let mut bytes = vec![0u8; page + rows * page];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i / page) as u8;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let tensor = RawTensorInfo {
+            name: "blk.1.engram_embd.weight".to_string(),
+            dims: vec![(page / 4) as u64, rows as u64],
+            type_id: 0,
+            offset: 0,
+            nbytes: Some((rows * page) as u64),
+        };
+        let site = Site::open(&path, (page as u64, bytes.len() as u64), &tensor, (0, 8)).unwrap();
+        site.evict_rows(&[1, 2, 5]).expect("the rows evict");
+        site.evict().expect("the table evicts");
+        for id in 0..rows as u32 {
+            let row = site.row(id).expect("the row reads");
+            assert!(row.iter().all(|&b| b == (id + 1) as u8), "row {id}");
         }
         std::fs::remove_file(&path).unwrap();
     }
