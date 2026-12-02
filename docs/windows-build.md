@@ -3,12 +3,15 @@
 `docs/BUILD.md` is the main build page. This page lists what is different on native Windows.
 
 What works: the pinned cuda-oxide rev builds kernels and launches them on Windows. Its own examples run (vecadd,
-atomics, shared and dynamic shared memory, warp reductions, ldmatrix, CUDA graphs), and so do four of `crates/gpu`'s
-kernel modules copied into a scratch crate: shared tiles, PTX `red.global` atomics, a cooperative launch with a grid
-barrier, and the round-to-nearest float intrinsics, all bit-identical to the host. The host crates build and test,
-and `bloomery-gpu` builds with its kernels: every OS call it makes goes through `crates/os`, and a call Windows does
-not have (`SO_BUSY_POLL`, `/proc/net/route`, a parent-death signal, a thread's own fault counts) is refused by name.
-RDMA (`crates/verbs`) stays Linux-only behind its named refusal.
+atomics, shared and dynamic shared memory, warp reductions, ldmatrix, CUDA graphs). So do four of `crates/gpu`'s kernel
+modules, copied into a scratch crate that is not in this repository: shared tiles, PTX `red.global` atomics, a
+cooperative launch with a grid barrier, and the round-to-nearest float intrinsics. Their float outputs equalled the
+host's bit for bit, and the grid-barrier kernels' own output checks passed. That was one RTX 5090 (compute capability
+12.0, driver 621.24), Windows 11, CUDA 13.3, cuda-rust rev `ab2b673`, and `--arch sm_120a` for the kernel modules; it
+reports a run, and this repository holds no command that repeats it. The host crates build and test, and
+`bloomery-gpu` builds with its kernels: every OS call it makes goes through `crates/os`, and a call Windows does not
+have (`SO_BUSY_POLL`, `/proc/net/route`, a parent-death signal, a thread's own fault counts) is refused by name. RDMA
+(`crates/verbs`) stays Linux-only behind its named refusal.
 
 Run every command below in Git Bash. Paths use drive letters with forward slashes (`C:/...`).
 
@@ -210,9 +213,9 @@ attributes and need AVX2 and FMA in any case. The table is in [BUILD.md](BUILD.m
   `x & 0x03030303` shifted, so every byte has bit 7 clear, and `x | 0x80808080` equals `x + 0x80808080` for every
   such `x`: the two programs give the same bits. `gate_gemm --case bf16_store`, which builds and runs on Windows,
   passes for Q3_K at m = 7 and m = 300: the BF16 store equals the F32 store rounded to nearest even.
-- Under WDDM a device allocation past the free bytes the driver reports is not refused: with all but six pages of
-  the free bytes held, a room still backs sixteen more pages. A plan sized from the free bytes is unaffected, but
-  `room::tests::hw_held_a_fit_past_the_free_bytes_is_refused_by_name` fails.
+- Under WDDM the driver does not refuse a device allocation past the free bytes it reports: it backs it with shared
+  system memory. `cuMemGetInfo`'s free bytes are the process's video memory budget less its usage. A room refuses a
+  card page past the free bytes by name, and a spill room backs it on the host.
 - Nor is another process's allocation refused when the server holds the card: Windows moves part of the server's
   memory to host memory instead, as a browser, a game or an image tool holding the card would. A Qwen3.8-Flash-Next
   server planned its card bytes from the 32.5 GB free at its start; another process then took the card during the
@@ -227,21 +230,12 @@ attributes and need AVX2 and FMA in any case. The table is in [BUILD.md](BUILD.m
   mapping follows at once, but faults the same way on an address left unmapped, and the CUDA documentation promises no
   order either way. So a room moves a page's mapping only when no work in flight reaches the page, and it waits for the
   zeroing of the device's spare page, which runs through the page a room's first fit maps next.
-- An NVMe tier cannot give an evicted slot's pages back: `AnonMap::dontneed` (`crates/engram`) is refused by name,
-  so the tier's release fails at its first eviction.
-- The host's cost key reads `/proc/cpuinfo`, so a path that needs it fails with "read /proc/cpuinfo": the
-  cross-stream fallback copy, and every load that puts experts on the host (`host::costs`), such as Qwen3.8-Flash-Next
-  at its default plan on one 32 GB card, at the end of its load.
-- `--recommend` writes each catalog model's header into the cache with `set_len` of the file's full size
-  (`crates/model-hf/src/remote.rs`). Linux leaves the unwritten span sparse; NTFS allocates it, so one `--recommend`
-  took 741 GiB of disk before it failed with os error 112. With `os::set_len_sparse` at those three calls the same
-  cache takes 0.29 GiB on disk.
-- The Qwen3.8-Flash-Next load above failed in 6 of 10 starts, about one second into its load phase, before the
-  host tier's load lines: `cuMemsetD8Async: DriverError(700, "an illegal memory access was encountered")`. It failed
-  on a card no other process held, and with the draft off, the K/V planes on the card alone or a context of 8192.
-  With `CUDA_LAUNCH_BLOCKING=1` the load passes, but the first request then stops the engine (the residency machine
-  waits on staging copies that do not land). The error is reported as exit code 1 (`refused`), where an engine
-  failure is exit code 70.
+- An NVMe tier gives an evicted slot's pages back with `VirtualFree(MEM_DECOMMIT)` and a recommit; the next touch reads
+  zeroes. The host's cost key names the CPU from CPUID's brand string.
+- The hub header cache is sparse (`os::set_len_sparse`): one `--recommend` over the catalog writes 98 header files of
+  1.43 TB logical size in 0.29 GiB on disk. NTFS allocates a plain `set_len` in full.
+- With `CUDA_LAUNCH_BLOCKING=1` a Qwen3.8-Flash-Next server loads, but its first request stops the engine (the
+  residency machine waits on staging copies that do not land). Do not set it for serving.
 - `CUDA_SCALE_LAUNCH_QUEUES` cannot be set by the process itself: Windows has loader threads running before `main`, so
   the server prints that the lever was not set. Set it in the environment.
 - The Linux sm_120a archive keeps its PTX in an ELF section that `objcopy --rename-section` makes. `llvm-objcopy`
