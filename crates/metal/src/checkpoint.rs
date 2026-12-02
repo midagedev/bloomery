@@ -552,3 +552,441 @@ fn zero<T: Elem>(dst: &mut MetalBuffer<T>, runs: &[Range<usize>], zero: T) -> Re
     }
     Ok(())
 }
+
+/// These tests make buffers on the machine's Metal device, which a take's slots and a restore's
+/// stores are made of, so they run on an Apple Silicon Mac (`just lab-metal`).
+#[cfg(test)]
+mod tests {
+    use objc2_metal::MTLCreateSystemDefaultDevice;
+    use runtime::stores::window_keep_runs;
+
+    use super::*;
+
+    fn device() -> Handle<dyn MTLDevice> {
+        Handle(
+            MTLCreateSystemDefaultDevice().expect(
+                "a Metal device: the checkpoint tests make buffers on one (`just lab-metal`)",
+            ),
+        )
+    }
+
+    fn buffer<T: Elem>(device: &Handle<dyn MTLDevice>, words: &[T]) -> MetalBuffer<T> {
+        let mut buffer = MetalBuffer::new(device, Elems(words.len())).expect("a buffer");
+        buffer.write(words).expect("the lengths match");
+        buffer
+    }
+
+    /// `n` f32 words of arbitrary bits: a quiet NaN with a payload, a negative zero and a
+    /// subnormal among them, which only a bit copy keeps.
+    fn f32_words(seed: u32, n: usize) -> Vec<f32> {
+        let mut words: Vec<f32> = (0..n)
+            .map(|i| {
+                let i = u32::try_from(i).expect("a small index");
+                f32::from_bits(seed.wrapping_mul(0x9E37_79B9) ^ i.wrapping_mul(0x85EB_CA6B))
+            })
+            .collect();
+        let special = [f32::from_bits(0x7fc0_1234), -0.0, f32::from_bits(1)];
+        for (word, special) in words.iter_mut().zip(special) {
+            *word = special;
+        }
+        words
+    }
+
+    fn u16_words(seed: u16, n: usize) -> Vec<u16> {
+        (0..n)
+            .map(|i| {
+                u16::try_from(i)
+                    .expect("a small index")
+                    .wrapping_mul(0x9E37)
+                    ^ seed
+            })
+            .collect()
+    }
+
+    fn bits(words: &[f32]) -> Vec<u32> {
+        words.iter().map(|w| w.to_bits()).collect()
+    }
+
+    fn f32_bits(buffer: &MetalBuffer<f32>) -> Vec<u32> {
+        bits(&buffer.pages().to_vec())
+    }
+
+    /// `base` with the words of `over` at `ranges`: a store after a restore of a copy taken from
+    /// `over`, every word outside the ranges as the run left it.
+    fn overlaid<T: Copy>(base: &[T], over: &[T], ranges: &[Range<usize>]) -> Vec<T> {
+        let mut out = base.to_vec();
+        for r in ranges {
+            out[r.clone()].copy_from_slice(&over[r.clone()]);
+        }
+        out
+    }
+
+    /// One run: a store whole from its start.
+    fn whole(len: usize) -> Vec<Range<usize>> {
+        let run = 0..len;
+        vec![run]
+    }
+
+    /// `base` with `ranges` set to `zero`.
+    fn zeroed<T: Copy>(base: &[T], ranges: &[Range<usize>], zero: T) -> Vec<T> {
+        let mut out = base.to_vec();
+        for r in ranges {
+            out[r.clone()].fill(zero);
+        }
+        out
+    }
+
+    /// A delta layer's two stores as the qwen session restores them: the state's lane at its
+    /// offset and the conv ring whole from its start.
+    fn lane_and_ring<'a>(
+        state: &'a mut MetalBuffer<f32>,
+        lane_at: usize,
+        ring: &'a mut MetalBuffer<f32>,
+    ) -> [Restore<'a>; 2] {
+        [
+            Restore {
+                buf: state,
+                at: Elems(lane_at),
+            },
+            Restore {
+                buf: ring,
+                at: Elems(0),
+            },
+        ]
+    }
+
+    /// A delta layer's stores as the qwen session takes and restores them: a state lane (one
+    /// slice of the state's three lanes, written back at the lane's offset) and a conv ring
+    /// (whole, from its start). Each restore puts the bits of the take back over exactly the
+    /// words the take read, and the words beside them stay as the run left them.
+    ///
+    /// Mutants: `Checkpoints::cut`'s `let whole = d.at.get()..d.at.get() + want;` as `0..want`,
+    /// and the f32 arm of the cut to 0 (`zero(buf, runs, 0.0)`) as `zero(buf, runs, 1.0)`.
+    #[test]
+    fn a_whole_f32_store_comes_back_bit_for_bit_at_its_offset() {
+        const LANE: usize = 6;
+        const LANES: usize = 3;
+        const RING: usize = 10;
+        let dev = device();
+        let mut points =
+            Checkpoints::open(dev.clone(), vec![LANE, RING], 20, 8).expect("room for points");
+        assert_eq!(points.capacity(), 4);
+        let (state8, ring8) = (f32_words(1, LANES * LANE), f32_words(2, RING));
+        let (state16, ring16) = (f32_words(3, LANES * LANE), f32_words(4, RING));
+        let lane8 = 2 * LANE..3 * LANE;
+        points
+            .take(8, &[&state8[lane8.clone()], ring8.as_slice()])
+            .expect("a take at 8");
+        points
+            .take(16, &[&state16[LANE..2 * LANE], ring16.as_slice()])
+            .expect("a take at 16");
+        assert_eq!(points.positions(), [8, 16]);
+
+        // The run went on to 20 and wrote both stores.
+        let (state_run, ring_run) = (f32_words(5, LANES * LANE), f32_words(6, RING));
+        let (mut state, mut ring) = (buffer(&dev, &state_run), buffer(&dev, &ring_run));
+        points
+            .cut(
+                8,
+                20,
+                &mut lane_and_ring(&mut state, lane8.start, &mut ring),
+            )
+            .expect("a cut to the point at 8");
+        assert_eq!(
+            f32_bits(&state),
+            bits(&overlaid(&state_run, &state8, std::slice::from_ref(&lane8))),
+            "the lane at 8 back at its offset, the other lanes as the run left them"
+        );
+        assert_eq!(f32_bits(&ring), bits(&ring8), "the ring whole");
+        assert_eq!(
+            points.positions(),
+            [8],
+            "the point at 16 is another branch's"
+        );
+
+        // A cut to the position it stands at writes nothing and leaves no cut waiting: a take
+        // at the next position is not refused.
+        let (state_again, ring_again) = (f32_words(7, LANES * LANE), f32_words(8, RING));
+        state.write(&state_again).expect("the lengths match");
+        ring.write(&ring_again).expect("the lengths match");
+        points
+            .cut(8, 8, &mut lane_and_ring(&mut state, lane8.start, &mut ring))
+            .expect("a cut to the held position");
+        assert_eq!(f32_bits(&state), bits(&state_again));
+        assert_eq!(f32_bits(&ring), bits(&ring_again));
+        let (state12, ring12) = (f32_words(9, LANES * LANE), f32_words(10, RING));
+        points
+            .take(12, &[&state12[..LANE], ring12.as_slice()])
+            .expect("a take at 12");
+
+        // The same point restores twice: a restore leaves its slot as it was.
+        points
+            .cut(
+                8,
+                12,
+                &mut lane_and_ring(&mut state, lane8.start, &mut ring),
+            )
+            .expect("a second cut to the point at 8");
+        assert_eq!(
+            f32_bits(&state),
+            bits(&overlaid(
+                &state_again,
+                &state8,
+                std::slice::from_ref(&lane8)
+            ))
+        );
+        assert_eq!(f32_bits(&ring), bits(&ring8));
+        assert_eq!(points.positions(), [8]);
+
+        // A cut to 0 zeroes the words a restore would write, and none beside them.
+        let (state_last, ring_last) = (f32_words(11, LANES * LANE), f32_words(12, RING));
+        state.write(&state_last).expect("the lengths match");
+        ring.write(&ring_last).expect("the lengths match");
+        points
+            .cut(0, 8, &mut lane_and_ring(&mut state, lane8.start, &mut ring))
+            .expect("a cut to 0");
+        assert_eq!(
+            f32_bits(&state),
+            bits(&zeroed(&state_last, &[lane8], 0.0)),
+            "the lane's words zero, the other lanes as the run left them"
+        );
+        assert_eq!(f32_bits(&ring), bits(&[0.0; RING]));
+        assert!(points.positions().is_empty());
+    }
+
+    const HEADS: usize = 2;
+    const ROWS: usize = 8;
+    const HEAD: usize = 4;
+    const WINDOW: usize = 5;
+    const PLANE: usize = HEADS * ROWS * HEAD;
+    /// The words of the `WINDOW - 1` keys below a position, every head's.
+    const KEPT: usize = HEADS * (WINDOW - 1) * HEAD;
+
+    /// The element ranges of a plane (`[head][row][HEAD]`, `ROWS` rows to a head) that a point at
+    /// `at` copies: every head's, a head's rows one run of its ring or two where the window wraps
+    /// it, as the Inkling session builds them.
+    fn window_ranges(at: u32) -> Vec<Range<usize>> {
+        let rows = u64::try_from(ROWS).expect("a small ring");
+        let window = u64::try_from(WINDOW).expect("a small window");
+        let runs = window_keep_runs(u64::from(at), window, rows);
+        let mut ranges = Vec::new();
+        for head in 0..HEADS {
+            for run in runs.iter().filter(|r| !r.is_empty()) {
+                let first = usize::try_from(run.start).expect("a row of the ring");
+                let end = usize::try_from(run.end).expect("a row of the ring");
+                ranges.push((head * ROWS + first) * HEAD..(head * ROWS + end) * HEAD);
+            }
+        }
+        assert_eq!(ranges.iter().map(|r| r.len()).sum::<usize>(), KEPT);
+        ranges
+    }
+
+    /// `plane`'s words at `ranges`, one run each, as a take reads them.
+    fn runs<'a>(plane: &'a [u16], ranges: &[Range<usize>]) -> Vec<&'a [u16]> {
+        ranges.iter().map(|r| &plane[r.clone()]).collect()
+    }
+
+    /// A windowed visit's three stores restored at position `n`: the conv ring whole and the K
+    /// and V planes over `window_ranges(n)`.
+    fn visit<'a>(
+        ring: &'a mut MetalBuffer<f32>,
+        k: &'a mut MetalBuffer<u16>,
+        v: &'a mut MetalBuffer<u16>,
+        n: u32,
+    ) -> [Dst<'a>; 3] {
+        let len = ring.pages().len().get();
+        [
+            Dst::F32(ring, whole(len)),
+            Dst::U16(k, window_ranges(n)),
+            Dst::U16(v, window_ranges(n)),
+        ]
+    }
+
+    /// A windowed Inkling visit's stores: the conv ring whole and the K and V planes' window
+    /// rows, a head's rows one run of its ring or two where the window wraps it. A take holds
+    /// the runs end to end; a restore writes them back over the same ranges in the same order,
+    /// and the planes' other rows stay as the run left them.
+    ///
+    /// Mutants: `gather`'s `at += run.len();` as `at += 0;`, `scatter`'s `from += r.len();` as
+    /// `from += 0;`, and the u16 arm of the cut to 0 (`zero(buf, runs, 0)`) as `zero(buf, runs, 1)`.
+    #[test]
+    fn a_window_ring_comes_back_over_its_rows_in_the_order_they_were_taken() {
+        const RING: usize = 6;
+        // 10 wraps the 8 rows (rows 6..8 then 0..2, two runs a head); 13 does not (rows 1..5).
+        assert_eq!(window_ranges(10).len(), 2 * HEADS);
+        assert_eq!(window_ranges(13).len(), HEADS);
+
+        let dev = device();
+        let stores = vec![Store::F32(RING), Store::U16(KEPT), Store::U16(KEPT)];
+        let mut points = Checkpoints::open_stores(dev.clone(), stores, 24, 8).expect("room");
+        let copy = |at: u16| {
+            (
+                f32_words(u32::from(at), RING),
+                u16_words(at, PLANE),
+                u16_words(0x5a5a ^ at, PLANE),
+            )
+        };
+        let (copy10, copy13) = (copy(10), copy(13));
+        for (at, (ring, k, v)) in [(10, &copy10), (13, &copy13)] {
+            let ranges = window_ranges(at);
+            let src = [
+                Src::F32(vec![ring.as_slice()]),
+                Src::U16(runs(k, &ranges)),
+                Src::U16(runs(v, &ranges)),
+            ];
+            points.take_runs(at, &src).expect("a take");
+        }
+        assert_eq!(points.positions(), [10, 13]);
+
+        // The run stood at 16 and wrote every store since. The cut to 13 restores one run a head.
+        let (ring_run, k_run, v_run) = (
+            f32_words(20, RING),
+            u16_words(21, PLANE),
+            u16_words(22, PLANE),
+        );
+        let (mut ring, mut k, mut v) = (
+            buffer(&dev, &ring_run),
+            buffer(&dev, &k_run),
+            buffer(&dev, &v_run),
+        );
+        points
+            .cut_runs(13, 16, &mut visit(&mut ring, &mut k, &mut v, 13))
+            .expect("a cut to 13");
+        let ranges13 = window_ranges(13);
+        assert_eq!(f32_bits(&ring), bits(&copy13.0));
+        assert_eq!(k.pages().to_vec(), overlaid(&k_run, &copy13.1, &ranges13));
+        assert_eq!(v.pages().to_vec(), overlaid(&v_run, &copy13.2, &ranges13));
+        assert_eq!(points.positions(), [10, 13]);
+
+        // The run went on to 16 again and wrote the planes: the cut to 10 restores the wrapped
+        // rows, from the slot the copy at 13 did not touch.
+        let (ring_run, k_run, v_run) = (
+            f32_words(23, RING),
+            u16_words(24, PLANE),
+            u16_words(25, PLANE),
+        );
+        ring.write(&ring_run).expect("the lengths match");
+        k.write(&k_run).expect("the lengths match");
+        v.write(&v_run).expect("the lengths match");
+        points
+            .cut_runs(10, 16, &mut visit(&mut ring, &mut k, &mut v, 10))
+            .expect("a cut to 10");
+        let ranges10 = window_ranges(10);
+        assert_eq!(f32_bits(&ring), bits(&copy10.0));
+        assert_eq!(k.pages().to_vec(), overlaid(&k_run, &copy10.1, &ranges10));
+        assert_eq!(v.pages().to_vec(), overlaid(&v_run, &copy10.2, &ranges10));
+        assert_eq!(points.positions(), [10]);
+
+        // A cut to 0 zeroes the ring and the rows the ranges name, and no other row.
+        let (ring_last, k_last, v_last) = (
+            f32_words(26, RING),
+            u16_words(27, PLANE),
+            u16_words(28, PLANE),
+        );
+        ring.write(&ring_last).expect("the lengths match");
+        k.write(&k_last).expect("the lengths match");
+        v.write(&v_last).expect("the lengths match");
+        points
+            .cut_runs(0, 10, &mut visit(&mut ring, &mut k, &mut v, 0))
+            .expect("a cut to 0");
+        let ranges0 = window_ranges(0);
+        assert_eq!(f32_bits(&ring), bits(&[0.0; RING]));
+        assert_eq!(k.pages().to_vec(), zeroed(&k_last, &ranges0, 0));
+        assert_eq!(v.pages().to_vec(), zeroed(&v_last, &ranges0, 0));
+        assert!(points.positions().is_empty());
+    }
+
+    fn shape(got: Result<(), Error>, what: &str) {
+        assert!(matches!(got, Err(Error::Shape { .. })), "{what}: {got:?}");
+    }
+
+    /// A store list that is not the one the checkpoints were made for is refused by name before
+    /// the ledger moves, whether a take's or a restore's: a count, a kind, a store's words, a
+    /// range past its buffer. The points stand and no cut waits.
+    ///
+    /// Mutant: `cut_runs`'s `self.check_stores("restore", ...)?;` removed.
+    #[test]
+    fn a_store_list_the_checkpoints_were_not_made_for_is_refused_and_moves_nothing() {
+        let dev = device();
+        let stores = vec![Store::F32(4), Store::U16(6)];
+        let mut points = Checkpoints::open_stores(dev.clone(), stores, 20, 8).expect("room");
+        let (ring, plane) = (f32_words(1, 4), u16_words(1, 6));
+        shape(
+            points.take_runs(8, &[Src::F32(vec![&ring[..3]]), Src::U16(vec![&plane])]),
+            "a store short of its words",
+        );
+        shape(
+            points.take_runs(8, &[Src::U16(vec![&plane[..4]]), Src::U16(vec![&plane])]),
+            "a store of another kind",
+        );
+        shape(
+            points.take_runs(8, &[Src::F32(vec![&ring])]),
+            "a store missing",
+        );
+        assert!(
+            points.positions().is_empty(),
+            "no refused take left a point"
+        );
+        for at in [8, 12] {
+            let planes = vec![&plane[..2], &plane[2..]];
+            points
+                .take_runs(at, &[Src::F32(vec![&ring]), Src::U16(planes)])
+                .expect("a take");
+        }
+
+        let (ring_run, plane_run) = (f32_words(2, 4), u16_words(2, 6));
+        let (mut ring_b, mut plane_b) = (buffer(&dev, &ring_run), buffer(&dev, &plane_run));
+        let refused = |points: &mut Checkpoints, dst: &mut [Dst<'_>], what: &str| {
+            shape(points.cut_runs(8, 12, dst), what);
+            assert_eq!(
+                points.positions(),
+                [8, 12],
+                "{what}: the cut dropped a point"
+            );
+        };
+        refused(
+            &mut points,
+            &mut [
+                Dst::F32(&mut ring_b, whole(4)),
+                Dst::U16(&mut plane_b, vec![0..3, 4..7]),
+            ],
+            "a range past its buffer",
+        );
+        refused(
+            &mut points,
+            &mut [
+                Dst::F32(&mut ring_b, whole(4)),
+                Dst::U16(&mut plane_b, vec![0..3, 3..5]),
+            ],
+            "ranges short of the store's words",
+        );
+        refused(
+            &mut points,
+            &mut [Dst::F32(&mut ring_b, whole(4))],
+            "a store missing",
+        );
+        assert_eq!(
+            f32_bits(&ring_b),
+            bits(&ring_run),
+            "a refused cut wrote nothing"
+        );
+        assert_eq!(plane_b.pages().to_vec(), plane_run);
+
+        // No cut waits: the ledger takes a point past the held position, and restores 8.
+        points
+            .take_runs(16, &[Src::F32(vec![&ring]), Src::U16(vec![&plane])])
+            .expect("a take after the refusals");
+        points
+            .cut_runs(
+                8,
+                16,
+                &mut [
+                    Dst::F32(&mut ring_b, whole(4)),
+                    Dst::U16(&mut plane_b, vec![0..3, 3..6]),
+                ],
+            )
+            .expect("a cut after the refusals");
+        assert_eq!(f32_bits(&ring_b), bits(&ring));
+        assert_eq!(plane_b.pages().to_vec(), plane);
+    }
+}
