@@ -10,6 +10,7 @@ use std::path::Path;
 use gguf::Split;
 
 use super::check::{Checked, Outcome, Refusal, check, check_room};
+use super::session::CHECKPOINT_EVERY;
 use crate::plan::{
     Fits, Header, HostMemory, Item, Printed, Unasked, Unfit, Verdict, device_room, past_limit,
     render, trained_ctx,
@@ -28,7 +29,9 @@ impl Verdict for Outcome {
     }
 
     fn checked_bytes(&self) -> Option<Result<Bytes, String>> {
-        self.checked.as_ref().map(|c| Ok(c.bytes()))
+        self.checked
+            .as_ref()
+            .map(|c| c.bytes_at(CHECKPOINT_EVERY).map_err(|e| e.to_string()))
     }
 }
 
@@ -43,8 +46,8 @@ impl SessionBytes for File<'_> {
         check(self.0, rows).checked
     }
 
-    fn bytes_at(checked: &Checked, _every: u32) -> Result<Bytes, Refusal> {
-        Ok(checked.bytes())
+    fn bytes_at(checked: &Checked, every: u32) -> Result<Bytes, Refusal> {
+        checked.bytes_at(every)
     }
 
     fn ctx(checked: &Checked) -> usize {
@@ -72,7 +75,7 @@ pub fn unasked_ctx_at(
 ) -> Result<Unasked, String> {
     let default = cap.min(trained_ctx(split, model)?);
     let ctx = free.map_or(default, |free| {
-        crate::session::room::unasked_ctx(&File(split), default, 0, free)
+        crate::session::room::unasked_ctx(&File(split), default, CHECKPOINT_EVERY, free)
     });
     Ok(Unasked { ctx, default, free })
 }
@@ -104,8 +107,12 @@ pub fn fit_at(
     let checked = check(split, ctx)
         .checked_or_first()
         .map_err(|e| Unfit::Unsupported(format!("{}: {e}", model.display())))?;
-    let held_bytes = checked.bytes().held().requested;
-    match room::room(&File(split), &checked, 0, free) {
+    let held_bytes = checked
+        .bytes_at(CHECKPOINT_EVERY)
+        .map_err(|e| Unfit::Unsupported(format!("{}: {e}", model.display())))?
+        .held()
+        .requested;
+    match room::room(&File(split), &checked, CHECKPOINT_EVERY, free) {
         Ok(()) => Ok(Fits {
             ctx,
             held_bytes,
@@ -114,7 +121,7 @@ pub fn fit_at(
         Err(e) => Err(Unfit::NoFit {
             message: format!("{}: {e}", model.display()),
             need: Some(held_bytes),
-            largest_ctx: room::largest_ctx_of(&File(split), ctx, 0, free),
+            largest_ctx: room::largest_ctx_of(&File(split), ctx, CHECKPOINT_EVERY, free),
         }),
     }
 }

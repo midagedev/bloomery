@@ -17,7 +17,11 @@ use gguf::quant::GgmlType;
 use gguf::{Place, Split};
 use model::arch::models::{Act, Ffn, Mixer, ModelSpec};
 
-use crate::inkling2_geom::MIX_VECS;
+use runtime::seqstate::Price;
+
+use super::session::CHECKPOINT_EVERY;
+use crate::checkpoint::{self, Store};
+use crate::inkling2_geom::{HEAD, KV_HEADS, MIX_VECS};
 use crate::kernels::{NvfpLayout, Quant};
 use crate::plan::Item;
 use crate::session::room::{Bytes, Tally};
@@ -385,13 +389,24 @@ pub fn check_with(split: &Split, ctx: usize, mx8: NvfpLayout) -> Outcome {
     }
 }
 
-/// [`check`], then the room rule's refusal appended when the session's bytes
-/// pass `free` (the device's free bytes, or why there is no reading).
+/// [`check`], then the room rule's refusal appended when the session's bytes,
+/// its checkpoints every [`CHECKPOINT_EVERY`] among them, pass `free` (the
+/// device's free bytes, or why there is no reading).
 #[must_use]
 pub fn check_room(split: &Split, ctx: usize, free: Result<u64, String>) -> Outcome {
     let mut outcome = check(split, ctx);
     if let (Some(checked), Ok(free)) = (&outcome.checked, free) {
-        let held = checked.bytes().held().requested;
+        let held = match checked.bytes_at(CHECKPOINT_EVERY) {
+            Ok(b) => b.held().requested,
+            Err(e) => {
+                outcome.items.push(Item {
+                    layer: None,
+                    error: e,
+                });
+                outcome.checked = None;
+                return outcome;
+            }
+        };
         if held > free {
             outcome.items.push(Item {
                 layer: None,
@@ -842,6 +857,57 @@ impl Checked {
             rows: super::pass::tally(self),
             ..Bytes::default()
         }
+    }
+
+    /// The stores one checkpoint copies, in the order a take reads them: each
+    /// visit's conv ring whole, then, where the visit is windowed and its K
+    /// and V planes are a ring the cache outruns, the K rows and the V rows of
+    /// the `window − 1` keys below the position, every key head's. A plane of
+    /// a row a position (a windowless visit's, or a ring of the cache's rows)
+    /// holds every position below a cut as it is, and a pass appends its rows
+    /// before it reads, overwriting none of those keys.
+    #[must_use]
+    pub(crate) fn checkpoint_stores(&self) -> Vec<Store> {
+        let wraps = self.ring_rows < self.ctx;
+        let window_rows = KV_HEADS * (self.window - 1) * HEAD;
+        let mut stores = Vec::with_capacity(3 * self.visits.len());
+        for v in &self.visits {
+            stores.push(Store::F32((self.taps - 1) * CONV_CHANNELS));
+            if v.windowed && wraps {
+                stores.extend([Store::U16(window_rows), Store::U16(window_rows)]);
+            }
+        }
+        stores
+    }
+
+    /// [`Checked::bytes`] with the copies a session with checkpoints every
+    /// `every` positions makes after the open ([`Bytes::copies`]): a buffer a
+    /// store a point ([`Checked::checkpoint_stores`]), for the points
+    /// [`Price::budget`] grants at the cache's rows. The room rule's figure;
+    /// the open's own tally ([`Checked::bytes`]) holds none, since a point's
+    /// buffers are made when it is first taken.
+    ///
+    /// # Errors
+    /// A budget that holds no point at the cache's rows, by name.
+    pub fn bytes_at(&self, every: u32) -> Result<Bytes, Refusal> {
+        let stores = self.checkpoint_stores();
+        let point = checkpoint::point_bytes(&stores).map_err(|e| Refusal(e.to_string()))?;
+        let budget = Price {
+            point_bytes: point,
+            every,
+        }
+        .budget(self.ctx as u64)
+        .map_err(|e| Refusal(format!("the checkpoints at {} rows: {e}", self.ctx)))?;
+        let mut copies = Tally::default();
+        for _ in 0..budget / point {
+            for &store in &stores {
+                copies.add(store.bytes());
+            }
+        }
+        Ok(Bytes {
+            copies,
+            ..self.bytes()
+        })
     }
 
     /// The message banks the step keeps: one a pass the loop runs again, and

@@ -171,6 +171,33 @@ pub const fn ring_cut_reach(rows: u64, window: u64) -> u64 {
     rows.saturating_sub(window).saturating_add(1)
 }
 
+/// The ring rows a copy taken at `at` keeps of a window ring of `rows` rows over `window` keys
+/// (position `p` at row `p mod rows`): the rows of the `window - 1` positions below `at`, which
+/// the pass at `at` reads (`[at - window + 1, at)`, [`cut_depth_keeps`]'s), as two runs of rows in
+/// position order, the second empty unless the span wraps the ring. A position below 0 is the row
+/// it wraps to, so every copy is `window - 1` rows long whatever `at` is; a later pass never reads
+/// those rows. A copy of these rows, written back at the same rows, gives a pass at `at` every key
+/// it reads below `at` however far past `at` the ring was written since.
+///
+/// # Panics
+///
+/// On a window of no key, or a window past the ring's rows, by name.
+#[must_use]
+pub fn window_keep_runs(at: u64, window: u64, rows: u64) -> [std::ops::Range<u64>; 2] {
+    assert!(
+        window >= 1 && window <= rows,
+        "window_keep_runs: a window of {window} keys over a ring of {rows} rows"
+    );
+    let keep = window - 1;
+    let start = (at % rows + rows - keep) % rows;
+    let end = start + keep;
+    if end <= rows {
+        [start..end, 0..0]
+    } else {
+        [start..rows, 0..end - rows]
+    }
+}
+
 /// The positions a recurrent conv ring of [`conv_ring_rows`] rows takes back, from the end the
 /// ring was last written to. A step at `q` reads the inputs of `q - (conv - 1) .. q - 1`, each in
 /// slot `p mod rows`; the slot of the oldest is next written by `q - (conv - 1) + rows`, so the
@@ -662,7 +689,7 @@ mod tests {
         delta_record_bytes, delta_record_words, dense_kv_bytes, index_ring_bytes, index_ring_rows,
         kv_plane_bytes, kv_row_bytes, mamba2_bytes, mamba2_lens, ple_ring_bytes, ple_ring_rows,
         pooled_rows, recurrent_bytes, ring_cut_reach, ring_rows, rollback_floor, rollback_reach,
-        rollback_reach_for, selecting_bytes, selecting_rows_bytes, window_rows,
+        rollback_reach_for, selecting_bytes, selecting_rows_bytes, window_keep_runs, window_rows,
     };
 
     /// A GQA layer's planes over `ctx` positions are `ctx` rows of the layout asked for: f16 K and V,
@@ -1100,6 +1127,40 @@ mod tests {
                 "depth {depth}"
             );
         }
+    }
+
+    /// The rows a window copy keeps are the rows of the `window - 1` positions below `at`, in
+    /// position order (a position below 0 at the row it wraps to), against an oracle that maps
+    /// each position to its row one by one; Inkling 2's ring of 1,536 rows over 1,024 keys at the
+    /// prefix mark 1,850 wraps. Mutant: `window` rows kept, the span started at `at - window`, or
+    /// the wrapped run's rows taken from the ring's end.
+    #[test]
+    fn a_window_copy_keeps_the_rows_of_the_keys_below_its_position() {
+        assert_eq!(window_keep_runs(1850, 1024, 1536), [827..1536, 0..314]);
+        assert_eq!(window_keep_runs(1023, 1024, 1536), [0..1023, 0..0]);
+        for rows in [1u64, 2, 5, 8, 13] {
+            for window in 1..=rows {
+                for at in 0..3 * rows {
+                    let runs = window_keep_runs(at, window, rows);
+                    let got: Vec<u64> = runs.iter().flat_map(Clone::clone).collect();
+                    let want: Vec<u64> = (0..window - 1)
+                        .map(|i| {
+                            let p = i128::from(at) - i128::from(window) + 1 + i128::from(i);
+                            u64::try_from(p.rem_euclid(i128::from(rows))).expect("a row")
+                        })
+                        .collect();
+                    assert_eq!(got, want, "at {at} window {window} rows {rows}");
+                    assert!(runs[1].is_empty() || runs[0].end == rows, "{runs:?}");
+                }
+            }
+        }
+    }
+
+    /// A window copy of a window wider than its ring is refused by name.
+    #[test]
+    #[should_panic(expected = "a window of 9 keys over a ring of 8 rows")]
+    fn a_window_past_its_ring_is_refused() {
+        let _ = window_keep_runs(0, 9, 8);
     }
 
     /// The pooled plane counts a partial last pool whole and nothing past it.

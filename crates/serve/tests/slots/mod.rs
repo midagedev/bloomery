@@ -16,9 +16,11 @@
 //! the engine does not hold leaving the engine's slot and moving no state,
 //! a parked idle state taken into the prompt cache without a copy, and the
 //! idle states the turns stop parking taken into it too. A prompt run a call a
-//! round beside the decoding slots is [`yields`]'s.
+//! round beside the decoding slots is [`yields`]'s; a target whose recurrent
+//! state keeps a conversation only at its marks is [`recurrent`]'s.
 
 mod kvsave;
+mod recurrent;
 mod yields;
 
 use std::io::{Read, Write};

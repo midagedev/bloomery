@@ -445,10 +445,13 @@ mod cli {
             drop(file);
             eprintln!(
                 "bloomery-serve-metal: opened {} in {:.1} s, ctx {ctx}, prompt passes of up to \
-                 {} rows, no checkpoints (a cut keeps the whole sequence or nothing)",
+                 {} rows, checkpoints every {} ({} bytes a point, capacity {})",
                 path.display(),
                 t0.elapsed().as_secs_f64(),
-                session.pass_rows()
+                session.pass_rows(),
+                session.checkpoint_every(),
+                session.checkpoint_bytes(),
+                session.checkpoint_capacity()
             );
             let head_rows = session.vocab_cut();
             let engine: Box<dyn serve::Engine> = Box::new(TargetEngine::new(

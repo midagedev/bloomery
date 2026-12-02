@@ -18,6 +18,11 @@ pub struct Vocab {
     user_start: Vec<u32>,
 }
 
+/// The markers a chat template opens a user turn with, by family: ChatML's message start (every
+/// message's, the user's among them) and Inkling's user message. A prompt call's marks are where
+/// one begins, so a request that shares a conversation's messages up to one starts from there.
+pub const MESSAGE_STARTS: [&str; 2] = ["<|im_start|>", "<|message_user|>"];
+
 impl Vocab {
     /// Wraps a loaded vocabulary; refused when it names no EOS. A BOS it does not name stays
     /// none (the tokenizer itself refuses a vocabulary that adds a BOS without one).
@@ -50,19 +55,22 @@ impl Vocab {
         Ok(self)
     }
 
-    /// Registers ChatML's message start when both the template and vocabulary carry it.
+    /// Registers the marker a chat template opens a user turn with, the first of
+    /// [`MESSAGE_STARTS`] the template carries and the vocabulary holds as a special token;
+    /// none when no marker is both.
     pub fn with_chat_template(self, template: &str) -> Result<Vocab, String> {
-        const MESSAGE_START: &str = "<|im_start|>";
-        if template.contains(MESSAGE_START)
-            && self
-                .tok
+        let special = |marker: &str| {
+            self.tok
                 .special_tokens()
                 .iter()
-                .any(|&id| self.tok.text(id) == Some(MESSAGE_START))
+                .any(|&id| self.tok.text(id) == Some(marker))
+        };
+        match MESSAGE_STARTS
+            .into_iter()
+            .find(|&m| template.contains(m) && special(m))
         {
-            self.with_user_start(MESSAGE_START)
-        } else {
-            Ok(self)
+            Some(marker) => self.with_user_start(marker),
+            None => Ok(self),
         }
     }
 
@@ -310,6 +318,9 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// ChatML's message start and Inkling's user message register where the template carries
+    /// the marker and the vocabulary holds it as a special token, and nowhere else. Mutant: a
+    /// list of ChatML's marker alone (Inkling's prompt calls get no mark).
     #[test]
     fn chat_templates_register_only_a_special_message_start() {
         use gguf::Value;
@@ -319,6 +330,19 @@ mod tests {
             ("<|im_start|>", 3, "{{ messages }}", vec![]),
             ("<|im_start|>", 1, "<|im_start|>user", vec![]),
             ("other", 3, "<|im_start|>user", vec![]),
+            (
+                "<|message_user|>",
+                3,
+                "<|message_user|><|content_text|>",
+                vec![2],
+            ),
+            (
+                "<|message_user|>",
+                1,
+                "<|message_user|><|content_text|>",
+                vec![],
+            ),
+            ("<|message_user|>", 3, "<|im_start|>user", vec![]),
         ] {
             let tok = tokenizer::Tokenizer::from_keys(&[
                 ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),

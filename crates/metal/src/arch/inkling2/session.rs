@@ -10,14 +10,24 @@
 //! keeps the pass's blocks for the next pass's messages. A prompt runs
 //! through the common prompt call (`target.rs`) as passes of rows
 //! ([`Session::pass`], `pass.rs`), a batch of a few ids as steps.
+//!
+//! Two stores are written in place and hold no earlier position: each visit's
+//! conv ring and each windowed visit's K and V ring. A cut back into the
+//! sequence restores them from a checkpoint ([`crate::checkpoint`] over the
+//! ledger of `runtime::seqstate`), taken at the prompt call's marks: a ring
+//! whole, a window's keys below the position ([`Checked::checkpoint_stores`]).
+//! The windowless visits' planes hold every position and are kept as they are.
 
 use std::fmt;
+use std::ops::Range;
 
 use bloomery_device::fault::{Fault, FaultWord};
-use bloomery_device::{DeviceError, Elems};
+use bloomery_device::{DeviceError, Elems, Stream};
 use model_hf::ModelFile;
 
 use runtime::prompt::PrefillMode;
+use runtime::seqstate::Kept;
+use runtime::stores::window_keep_runs;
 
 use super::arena::Arena;
 use super::check::{self, Checked, Refusal};
@@ -27,7 +37,9 @@ use super::pass::{self as rows, Pass, PassBufs, PassRoutes};
 use super::plan::File;
 use super::profile::ProfileGroup;
 use crate::agent::fit::{Judged, room_at_open};
+use crate::checkpoint::{self, Checkpoints, Dst, Src};
 use crate::device::MetalDevice;
+use crate::inkling2_geom::{HEAD, KV_HEADS};
 use crate::instance::{INKLING2_MINI, Instance};
 use crate::kernels::{Kernels, NvfpLayout};
 use crate::library::Library;
@@ -39,6 +51,13 @@ use crate::stream::MetalStream;
 
 /// The family's name in an error.
 const WHAT: &str = "inkling2 session";
+
+/// The spacing of a prompt call's inner checkpoints. With a spacing the
+/// ledger's first point leaves last, so the mark at the end of a job's shared
+/// prefix (its first point when the prefix is shorter) outlives the later
+/// points of a long conversation; the budget grants the points a whole prompt
+/// takes and one more ([`runtime::seqstate::Price::budget`]).
+pub const CHECKPOINT_EVERY: u32 = 4096;
 
 /// Why a session refused or failed.
 #[derive(Debug)]
@@ -183,8 +202,8 @@ pub struct Session {
     prefill: PrefillMode,
     pos: u32,
     poisoned: Option<Fault>,
-    /// The last call was a pass that ran no head: the logits row is an
-    /// earlier position's.
+    /// The last call ran no head (a pass without one, or a cut): the logits
+    /// row is another position's.
     headless: bool,
     /// The last step's logits after the epilogue, read on request.
     logits: Vec<f32>,
@@ -193,6 +212,8 @@ pub struct Session {
     logit_scale: f32,
     /// The step clock, when a run asked for it.
     clock: Option<StepClock>,
+    /// The points a cut back into the sequence restores.
+    checkpoints: Checkpoints,
 }
 
 impl Session {
@@ -279,7 +300,7 @@ impl Session {
         let checked = check::check_with(split, ctx, mx8)
             .checked_or_first()
             .map_err(SessionError::Refused)?;
-        room_at_open(judged, &File(split), &checked, 0, || {
+        room_at_open(judged, &File(split), &checked, CHECKPOINT_EVERY, || {
             crate::plan::device_room()
                 .map(|d| d.free)
                 .map_err(|e| Refusal(format!("the device's free bytes could not be read: {e}")))
@@ -309,6 +330,13 @@ impl Session {
         let arena = Arena::open(alloc, split, &weights, &checked)?;
         let rows = PassBufs::open(alloc, &checked)?;
         staged.commit();
+        let checkpoints = Checkpoints::open_stores(
+            device.handle().clone(),
+            checked.checkpoint_stores(),
+            checked.ctx as u64,
+            CHECKPOINT_EVERY,
+        )
+        .map_err(checkpoint_error)?;
         let prefill = if rows::serves(&checked) {
             PrefillMode::Batch
         } else {
@@ -329,6 +357,7 @@ impl Session {
             logits_fresh: false,
             logit_scale,
             clock: None,
+            checkpoints,
         })
     }
 
@@ -634,7 +663,9 @@ impl Session {
             return Err(refuse("the logits of no step"));
         }
         if self.headless {
-            return Err(refuse("the logits of a pass that ran no head"));
+            return Err(refuse(
+                "the logits of a call that ran no head (a pass without one, or a cut)",
+            ));
         }
         if !self.logits_fresh {
             self.arena
@@ -655,12 +686,14 @@ impl Session {
         Ok(&self.logits)
     }
 
-    /// Empty caches at position 0, the fault word clean.
+    /// Empty caches at position 0, the fault word clean, every checkpoint
+    /// dropped.
     ///
     /// # Errors
     /// The device's error.
     pub fn reset(&mut self) -> Result<(), SessionError> {
         self.arena.faults.clear(&self.stream)?;
+        self.checkpoints.clear();
         self.poisoned = None;
         self.pos = 0;
         self.logits_fresh = false;
@@ -668,26 +701,181 @@ impl Session {
         Ok(())
     }
 
-    /// The positions a cut to `n` keeps: every visit's conv ring holds only
-    /// the last inputs, so a cut keeps the whole sequence or nothing.
+    /// The positions a prompt call from `from` to `to` takes a checkpoint at:
+    /// its start when the session stands past 0, every [`CHECKPOINT_EVERY`]
+    /// inside, and its end.
     #[must_use]
-    pub fn keepable(&self, n: u32) -> u32 {
-        if n >= self.pos { self.pos } else { 0 }
+    pub fn checkpoint_marks(&self, from: u32, to: u32) -> Vec<u32> {
+        self.checkpoints.marks(from, to)
     }
 
-    /// Take back the positions from `n` on: refused by name unless
-    /// [`Session::keepable`] grants `n` whole.
+    /// The checkpoints' positions, ascending.
+    #[must_use]
+    pub fn checkpoint_positions(&self) -> Vec<u32> {
+        self.checkpoints.positions()
+    }
+
+    /// The bytes one checkpoint copies.
+    #[must_use]
+    pub fn checkpoint_bytes(&self) -> u64 {
+        self.checkpoints.point_bytes()
+    }
+
+    /// The checkpoints the budget holds.
+    #[must_use]
+    pub fn checkpoint_capacity(&self) -> usize {
+        self.checkpoints.capacity()
+    }
+
+    /// The spacing of a prompt call's inner checkpoints.
+    #[must_use]
+    pub fn checkpoint_every(&self) -> u32 {
+        self.checkpoints.every()
+    }
+
+    /// What a cut to at most `n` keeps of the position the session stands at:
+    /// the position itself, 0, or the nearest checkpoint below.
+    #[must_use]
+    pub fn kept(&self, n: u32) -> Kept {
+        self.checkpoints.kept(n, self.pos)
+    }
+
+    /// The positions a cut to `n` keeps ([`Session::kept`]).
+    #[must_use]
+    pub fn keepable(&self, n: u32) -> u32 {
+        self.kept(n).at
+    }
+
+    /// A checkpoint at the position the session stands at: each visit's conv
+    /// ring whole and, where [`Checked::checkpoint_stores`] names them, a
+    /// windowed visit's K and V rows of the keys the next position reads
+    /// below it, a head's rows one run or two of its ring. The stream is
+    /// waited out first (a step's and a pass's fault read already did).
+    /// Refused while the session is poisoned.
     ///
     /// # Errors
-    /// A cut inside the sequence.
-    pub fn cut(&mut self, n: u32) -> Result<(), SessionError> {
-        match n {
-            0 => self.reset(),
-            n if n == self.pos => Ok(()),
-            n => Err(refuse(format!(
-                "a cut to {n} of {} positions: the conv rings keep no earlier point",
-                self.pos
-            ))),
+    /// The poison, the device's error, or the checkpoints' refusal by name.
+    pub fn checkpoint(&mut self) -> Result<(), SessionError> {
+        if let Some(f) = self.poisoned {
+            return Err(SessionError::Poisoned(f));
         }
+        self.stream.sync()?;
+        let at = self.pos;
+        let window = self.window_ranges(at);
+        let stores = self.checked.checkpoint_stores().len();
+        let mut src: Vec<Src<'_>> = Vec::with_capacity(stores);
+        for (v, bufs) in self.checked.visits.iter().zip(&self.arena.visits) {
+            // SAFETY: the stream is idle (synced above), and the arena's
+            // device work and host writes all go through `&mut self`, which
+            // this borrow holds until the take below has copied the pages:
+            // nothing writes them while they are read.
+            let (ring, planes) = unsafe {
+                (
+                    bufs.ring.pages().as_slice(),
+                    [
+                        bufs.cache_k.pages().as_slice(),
+                        bufs.cache_v.pages().as_slice(),
+                    ],
+                )
+            };
+            src.push(Src::F32(vec![ring]));
+            if let (true, Some(ranges)) = (v.windowed, &window) {
+                for pages in planes {
+                    let runs = ranges
+                        .iter()
+                        .map(|r| {
+                            pages.get(r.clone()).ok_or_else(|| {
+                                refuse(format!("a window copy of rows {r:?} lies past its plane"))
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    src.push(Src::U16(runs));
+                }
+            }
+        }
+        self.checkpoints
+            .take_runs(at, &src)
+            .map_err(checkpoint_error)
+    }
+
+    /// The element ranges of a windowed visit's plane a point at `at` copies
+    /// and a restore writes back, every key head's in order: none when the
+    /// planes hold a row a position ([`Checked::checkpoint_stores`]).
+    fn window_ranges(&self, at: u32) -> Option<Vec<Range<usize>>> {
+        let c = &self.checked;
+        if c.ring_rows >= c.ctx {
+            return None;
+        }
+        let rows = c.ring_rows;
+        let runs = window_keep_runs(u64::from(at), c.window as u64, rows as u64);
+        let mut ranges = Vec::with_capacity(2 * KV_HEADS);
+        for h in 0..KV_HEADS {
+            for r in runs.iter().filter(|r| !r.is_empty()) {
+                // The ring's rows are below `rows`, a usize: the casts hold.
+                let (a, e) = (r.start as usize, r.end as usize);
+                ranges.push((h * rows + a) * HEAD..(h * rows + e) * HEAD);
+            }
+        }
+        Some(ranges)
+    }
+
+    /// Take back the positions from `n` on. A cut to 0 resets; a cut to the
+    /// position does nothing; a cut to a checkpoint copies its stores back
+    /// over each visit's conv ring and a windowed visit's window rows, and
+    /// stands at `n`: the windowless planes hold every position below it, and
+    /// the next call writes the rows past it before it reads them. Any other
+    /// `n` is the ledger's refusal, by name, the position and every store as
+    /// they were. A copy back that fails partway resets the session before
+    /// the error returns. Refused while the session is poisoned.
+    ///
+    /// # Errors
+    /// The poison, the ledger's refusal, or the device's error.
+    pub fn cut(&mut self, n: u32) -> Result<(), SessionError> {
+        if let Some(f) = self.poisoned {
+            return Err(SessionError::Poisoned(f));
+        }
+        if n == 0 {
+            return self.reset();
+        }
+        if n == self.pos {
+            return Ok(());
+        }
+        self.stream.sync()?;
+        let window = self.window_ranges(n);
+        let mut dst: Vec<Dst<'_>> = Vec::new();
+        for (v, bufs) in self.checked.visits.iter().zip(self.arena.visits.iter_mut()) {
+            let whole = 0..bufs.ring.pages().len().get();
+            dst.push(Dst::F32(&mut bufs.ring, vec![whole]));
+            if let (true, Some(ranges)) = (v.windowed, &window) {
+                dst.push(Dst::U16(&mut bufs.cache_k, ranges.clone()));
+                dst.push(Dst::U16(&mut bufs.cache_v, ranges.clone()));
+            }
+        }
+        match self.checkpoints.cut_runs(n, self.pos, &mut dst) {
+            Ok(()) => {}
+            // A copy that stopped midway leaves some visits at `n` and the
+            // rest where they were: reset, so no step runs on mixed state.
+            Err(e @ checkpoint::Error::Device(_)) => {
+                let e = checkpoint_error(e);
+                return Err(match self.reset() {
+                    Ok(()) => e,
+                    Err(r) => refuse(format!("{e}; and the reset after it failed: {r}")),
+                });
+            }
+            Err(e) => return Err(checkpoint_error(e)),
+        }
+        self.pos = n;
+        self.logits_fresh = false;
+        self.headless = true;
+        Ok(())
+    }
+}
+
+/// The checkpoints' error in the session's words: the device's as it is,
+/// every other by name.
+fn checkpoint_error(e: checkpoint::Error) -> SessionError {
+    match e {
+        checkpoint::Error::Device(e) => SessionError::Device(e),
+        other => refuse(other.to_string()),
     }
 }
