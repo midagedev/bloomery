@@ -387,16 +387,13 @@ static LIB: OnceLock<Verbs> = OnceLock::new();
 ///
 /// # Safety
 ///
-/// `lib` is a live handle from `dlopen`, and `F` is an `unsafe extern "C"
-/// fn` type whose signature is `name`'s C prototype.
-unsafe fn entry<F: Copy>(lib: *mut c_void, name: &CStr) -> Result<F, VerbsError> {
+/// `F` is the C function pointer type of `name`'s prototype, its ABI and
+/// signature both.
+unsafe fn entry<F: Copy>(lib: &os::Library, name: &CStr) -> Result<F, VerbsError> {
     const { assert!(size_of::<F>() == size_of::<*mut c_void>()) };
-    // SAFETY: `lib` is a live handle from dlopen (the caller's contract) and
-    // `name` a NUL-terminated string.
-    let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
-    if p.is_null() {
-        return Err(format!("libibverbs.so.1 has no {name:?}").into());
-    }
+    let p = lib
+        .symbol(name)
+        .map_err(|e| format!("libibverbs.so.1 has no {name:?}: {e}"))?;
     // SAFETY: `p` is the exported symbol `name`, a function whose C
     // prototype `F` is (the caller's contract), and `F` is a pointer's size
     // (asserted above).
@@ -415,47 +412,46 @@ impl Verbs {
     }
 
     fn open() -> Result<Verbs, VerbsError> {
-        // SAFETY: the name is a NUL-terminated string; the library's
-        // initializers are rdma-core's own.
-        let lib = unsafe { libc::dlopen(c"libibverbs.so.1".as_ptr(), libc::RTLD_NOW) };
-        if lib.is_null() {
-            return Err("cannot load libibverbs.so.1: is rdma-core installed?".into());
-        }
+        // SAFETY: the library's initializers are rdma-core's own. A platform
+        // with no rdma-core (Windows) has no such file, and the load is refused.
+        let lib = unsafe { os::Library::open(c"libibverbs.so.1") }
+            .map_err(|e| format!("cannot load libibverbs.so.1: is rdma-core installed? ({e})"))?;
+        let lib = &lib;
         Ok(Verbs {
             f: Fns {
-                // SAFETY: `lib` is open; the field's type is `ibv_get_device_list`'s prototype.
+                // SAFETY: the field's type is `ibv_get_device_list`'s prototype.
                 get_device_list: unsafe { entry(lib, c"ibv_get_device_list")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_free_device_list`'s prototype.
+                // SAFETY: the field's type is `ibv_free_device_list`'s prototype.
                 free_device_list: unsafe { entry(lib, c"ibv_free_device_list")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_get_device_name`'s prototype.
+                // SAFETY: the field's type is `ibv_get_device_name`'s prototype.
                 get_device_name: unsafe { entry(lib, c"ibv_get_device_name")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_open_device`'s prototype.
+                // SAFETY: the field's type is `ibv_open_device`'s prototype.
                 open_device: unsafe { entry(lib, c"ibv_open_device")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_close_device`'s prototype.
+                // SAFETY: the field's type is `ibv_close_device`'s prototype.
                 close_device: unsafe { entry(lib, c"ibv_close_device")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_query_port`'s prototype.
+                // SAFETY: the field's type is `ibv_query_port`'s prototype.
                 query_port: unsafe { entry(lib, c"ibv_query_port")? },
-                // SAFETY: `lib` is open; the field's type is `_ibv_query_gid_ex`'s prototype.
+                // SAFETY: the field's type is `_ibv_query_gid_ex`'s prototype.
                 query_gid_ex: unsafe { entry(lib, c"_ibv_query_gid_ex")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_alloc_pd`'s prototype.
+                // SAFETY: the field's type is `ibv_alloc_pd`'s prototype.
                 alloc_pd: unsafe { entry(lib, c"ibv_alloc_pd")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_dealloc_pd`'s prototype.
+                // SAFETY: the field's type is `ibv_dealloc_pd`'s prototype.
                 dealloc_pd: unsafe { entry(lib, c"ibv_dealloc_pd")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_reg_mr`'s prototype.
+                // SAFETY: the field's type is `ibv_reg_mr`'s prototype.
                 reg_mr: unsafe { entry(lib, c"ibv_reg_mr")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_dereg_mr`'s prototype.
+                // SAFETY: the field's type is `ibv_dereg_mr`'s prototype.
                 dereg_mr: unsafe { entry(lib, c"ibv_dereg_mr")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_create_cq`'s prototype.
+                // SAFETY: the field's type is `ibv_create_cq`'s prototype.
                 create_cq: unsafe { entry(lib, c"ibv_create_cq")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_destroy_cq`'s prototype.
+                // SAFETY: the field's type is `ibv_destroy_cq`'s prototype.
                 destroy_cq: unsafe { entry(lib, c"ibv_destroy_cq")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_create_qp`'s prototype.
+                // SAFETY: the field's type is `ibv_create_qp`'s prototype.
                 create_qp: unsafe { entry(lib, c"ibv_create_qp")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_destroy_qp`'s prototype.
+                // SAFETY: the field's type is `ibv_destroy_qp`'s prototype.
                 destroy_qp: unsafe { entry(lib, c"ibv_destroy_qp")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_modify_qp`'s prototype.
+                // SAFETY: the field's type is `ibv_modify_qp`'s prototype.
                 modify_qp: unsafe { entry(lib, c"ibv_modify_qp")? },
-                // SAFETY: `lib` is open; the field's type is `ibv_wc_status_str`'s prototype.
+                // SAFETY: the field's type is `ibv_wc_status_str`'s prototype.
                 wc_status_str: unsafe { entry(lib, c"ibv_wc_status_str")? },
             },
         })

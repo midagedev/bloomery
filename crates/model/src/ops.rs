@@ -8073,17 +8073,10 @@ mod ccd_tests {
         }
     }
 
-    /// The cpu the calling thread runs on: field 39 of its
-    /// `/proc/thread-self/stat`, counted from the fields after `comm`'s closing
-    /// parenthesis, which may itself hold spaces.
+    /// The cpu the calling thread runs on.
     fn running_cpu() -> i32 {
-        let stat = std::fs::read_to_string("/proc/thread-self/stat").expect("a Linux thread");
-        let rest = stat.rsplit_once(')').expect("comm is parenthesised").1;
-        let field = rest
-            .split_whitespace()
-            .nth(36)
-            .expect("the processor field");
-        field.parse().expect("a cpu number")
+        let cpu = os::running_cpu().expect("the running cpu is read");
+        i32::try_from(cpu).expect("a cpu number fits an i32")
     }
 
     /// The sets the cut is held to: pairs of one size with costs that differ
@@ -8391,8 +8384,8 @@ mod ccd_tests {
     /// a lane that also fails far above it must not outrank another lane's
     /// failure in between. Nothing steals; both error channels.
     #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "the Linux fact it reads: the calling thread's cpu id"
+        not(any(target_os = "linux", windows)),
+        ignore = "the Linux and Windows fact it reads: the processor topology"
     )]
     #[test]
     fn a_ccd_dispatch_returns_the_error_of_the_lowest_failing_run() {
@@ -8431,8 +8424,8 @@ mod ccd_tests {
     /// which is not participant order, so a table by sorted position puts the
     /// time under another index.
     #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "the Linux fact it reads: the calling thread's cpu id"
+        not(any(target_os = "linux", windows)),
+        ignore = "the Linux and Windows fact it reads: the processor topology"
     )]
     #[test]
     fn a_profiled_ccd_dispatch_counts_busy_time_by_participant() {

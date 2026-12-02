@@ -270,7 +270,12 @@ impl Kind {
             }
             Kind::FileAt => {
                 let (path, at) = v.rsplit_once(':').ok_or_else(|| refused(None))?;
-                if path.contains(':') {
+                // On Windows a drive's own colon (`C:`) is part of the path.
+                let drive = match path.as_bytes() {
+                    [letter, b':', ..] if cfg!(windows) && letter.is_ascii_alphabetic() => 2,
+                    _ => 0,
+                };
+                if path[drive..].contains(':') {
                     return Err(refused(Some("the path holds a ':'")));
                 }
                 if !Path::new(path).is_file() {
@@ -3845,29 +3850,26 @@ pub(crate) fn launch_queues(set: Option<&OsStr>) -> Result<Option<&'static str>,
 }
 
 /// Writes `scale` as [`LAUNCH_QUEUES`] into the process environment when the
-/// process has one thread (Linux, `/proc/self/task`), so no other thread can
+/// process has one thread (`os::thread_count`), so no other thread can
 /// read the environment while it is written. Otherwise it
 /// writes nothing and returns the line that says so; a card opened then runs
-/// at the driver's default depth.
-#[cfg(target_os = "linux")]
+/// at the driver's default depth. A platform that cannot count its threads
+/// opens no CUDA card (macOS), so the scale is not written and nothing is said.
 fn set_launch_queues(scale: &'static str) -> Option<String> {
-    let threads = std::fs::read_dir("/proc/self/task").map(Iterator::count);
-    if matches!(threads, Ok(1)) {
-        // SAFETY: the process has one thread, this one, so no other thread
-        // reads or writes the environment while it is written.
-        unsafe { std::env::set_var(LAUNCH_QUEUES, scale) };
-        return None;
+    let threads = os::thread_count();
+    match threads {
+        Ok(1) => {
+            // SAFETY: the process has one thread, this one, so no other thread
+            // reads or writes the environment while it is written.
+            unsafe { std::env::set_var(LAUNCH_QUEUES, scale) };
+            None
+        }
+        Err(os::OsError::Unsupported { .. }) => None,
+        other => Some(format!(
+            "{LAUNCH_QUEUES} is not set to {scale}: the process already runs more than one thread \
+             ({other:?} counted) when the levers are read; set it in the environment"
+        )),
     }
-    Some(format!(
-        "{LAUNCH_QUEUES} is not set to {scale}: the process already runs more than one thread \
-         ({threads:?} under /proc/self/task) when the levers are read; set it in the environment"
-    ))
-}
-
-/// Off Linux no CUDA card is opened, so the scale is not written.
-#[cfg(not(target_os = "linux"))]
-fn set_launch_queues(_scale: &'static str) -> Option<String> {
-    None
 }
 
 /// The worker pool's two levers ([`THREADS`], [`SPIN`]), read where the

@@ -1084,7 +1084,7 @@ impl Q5kCase {
 }
 
 fn load_q5k(rows: usize) -> Q5kCase {
-    use std::os::unix::fs::FileExt;
+    use os::FileExt;
     // The V4.1 set whose first shard is [`gguf::v41::model`]; `BLOOMERY_Q5K_MODEL` overrides it. The
     // scan walks the set's shards in order, as `tools/ref/q5k_x4_ref.cpp` does.
     let first = std::env::var("BLOOMERY_Q5K_MODEL").unwrap_or_else(|_| gguf::v41::model());
@@ -1352,7 +1352,7 @@ struct FileCase {
 
 impl FileCase {
     fn load(ty: GgmlType, rows: usize) -> FileCase {
-        use std::os::unix::fs::FileExt;
+        use os::FileExt;
         let (gran, block): (usize, usize) = match ty {
             GgmlType::IQ3_XXS => (256, 98),
             GgmlType::MXFP4 => (32, 17),
@@ -5323,7 +5323,7 @@ fn split_rows(
     prefer: &str,
     rows: usize,
 ) -> (String, usize, usize, Vec<u8>) {
-    use std::os::unix::fs::FileExt;
+    use os::FileExt;
     let shards = shard_paths(first);
     for path in &shards {
         let inv = gguf::inventory_of(path).unwrap_or_else(|e| panic!("{path}: {e}"));

@@ -42,10 +42,10 @@ impl Original {
         Writer::new(file, layout)
             .and_then(Writer::finish)
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        Original {
-            root,
-            first: path.display().to_string(),
-        }
+        // The path as the tree spells it, which the dumped line must name.
+        let first = crate::fixture::with_root(&root, || crate::fixture::first_shard("glm5next"))
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Original { root, first }
     }
 
     /// The `# fixture` line the dumpers write for this file.

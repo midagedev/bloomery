@@ -104,6 +104,13 @@ mac-test:
 lab-metal:
     cargo test -p bloomery-metal --lib --features encode-trace && cargo test -p bloomery-metal --features pipeline-scan,encode-trace --bin metal_scan && cargo test -p bloomery-metal --bin metal_attention_time --bin metal_gemm_time --bin metal_matvec_time --bin generate_metal --bin gate_metal_qwen35moe_kernels --bin bloomery-serve-metal && cargo build --release -p bloomery-metal --bin gate_metal_device --bin gate_metal_qwen35moe_kernels && ./tools/mac-gate.sh gate_metal_device && BLOOMERY_GATE_BOUND=1800 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels && BLOOMERY_GATE_BOUND=8400 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels --mutants-all
 
+# The host crates' tests on an x86_64 Windows host under Git Bash, their cfg(windows) arms with them: tools/win-gate.sh
+# refuses any other host by name and hands the call to tools/gate.sh (the build and run bounds, the exit code). Plain
+# cargo, so no device crate. A lab-, not gate-, recipe: the box runs Linux, so no landing selects it. tools/recipes.py
+# reads its tests under x86_64-pc-windows-msvc's cfg: a cfg(windows) test in a crate this list leaves out is an orphan.
+lab-windows:
+    BLOOMERY_GATE_BOUND=1800 ./tools/win-gate.sh -p bloomery-decision -p bloomery-device -p bloomery-embed -p bloomery-engram -p bloomery-gguf -p bloomery-hf -p bloomery-jinja -p bloomery-levers -p bloomery-model -p bloomery-model-hf -p bloomery-models -p bloomery-os -p bloomery-placement -p bloomery-qdot -p bloomery-quantize -p bloomery-record -p bloomery-refset -p bloomery-runtime -p bloomery-safetensors -p bloomery-sampler -p bloomery-threads -p bloomery-tokenizer -p bloomery-verbs -p bloomery-vision
+
 # Inkling 2 Mini's MLX folder read back on an Apple Silicon Mac: every tensor's span summed per shard and in all, against
 # the resident bytes the Metal plan names. It reads the machine's own copy of the folder, `$BLOOMERY_REF_MODEL`, after
 # the device gate holds the Metal lock's checks (tools/mac-gate.sh). Unset, the test fails naming the variable.

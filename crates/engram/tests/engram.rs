@@ -6,8 +6,8 @@
 //! `hw_` prefix: these need the box and the V4.1 split. They do not need the
 //! oracle — the reference here is the file itself, read a second way.
 
+use os::FileExt;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use engram::rows::{PageAdvice, SplitTable};
@@ -1069,29 +1069,35 @@ fn hw_engram_expert_stack_evicts_and_reads_back() {
     ignore = "hw: the box's disk-backed target directory"
 )]
 #[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the Linux fact it reads: the open flags in /proc/self/fdinfo"
+    not(any(target_os = "linux", windows)),
+    ignore = "the platform has no direct-open flag to read back"
 )]
 #[test]
 fn hw_engram_open_direct_reads_the_files_bytes() {
-    use std::os::fd::AsRawFd;
     let scratch = Scratch::new("direct");
     let (path, _) = write_synthetic(&scratch.0);
     let direct = engram::open_direct(&path).expect("a file on a disk opens for direct reads");
 
-    let fdinfo =
-        std::fs::read_to_string(format!("/proc/self/fdinfo/{}", direct.as_raw_fd())).unwrap();
-    let flags = fdinfo
-        .lines()
-        .find_map(|l| l.strip_prefix("flags:"))
-        .map(|v| u32::from_str_radix(v.trim(), 8).unwrap())
-        .expect("fdinfo names the open flags");
-    let direct_flag = os::DIRECT_FLAG.expect("this platform has a direct-open flag");
-    assert_ne!(
-        flags & direct_flag,
-        0,
-        "the handle carries the direct flag: flags {flags:o}"
-    );
+    // Linux names a descriptor's open flags in /proc/self/fdinfo; Windows has
+    // no read-back, and its unbuffered handle is proved by the aligned read
+    // below, which an unaligned one would refuse.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fdinfo =
+            std::fs::read_to_string(format!("/proc/self/fdinfo/{}", direct.as_raw_fd())).unwrap();
+        let flags = fdinfo
+            .lines()
+            .find_map(|l| l.strip_prefix("flags:"))
+            .map(|v| u32::from_str_radix(v.trim(), 8).unwrap())
+            .expect("fdinfo names the open flags");
+        let direct_flag = os::DIRECT_FLAG.expect("this platform has a direct-open flag");
+        assert_ne!(
+            flags & direct_flag,
+            0,
+            "the handle carries the direct flag: flags {flags:o}"
+        );
+    }
 
     let align = engram::DIRECT_ALIGN;
     let mut backing = vec![0u8; 2 * align];

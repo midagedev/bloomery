@@ -1,11 +1,12 @@
 //! Helper threads' placement: the one owner of where a thread the engine
 //! spawns beside its step thread runs.
 //!
-//! A thread inherits its spawner's affinity mask. A binary that pins its step
-//! thread to one cpu ([`crate::Pool::pin_caller`]) would hand every helper it
-//! spawns later that one cpu, and the helper's work would take turns with the
-//! step on it. [`spawn_helper`] places the new thread before its body runs, as
-//! its [`Placement`] says: on a cpu, on the SMT sibling of a cpu (the pool
+//! On Linux a thread inherits its spawner's affinity mask (Windows starts a
+//! thread on the process's mask, [`os::THREAD_INHERITS_AFFINITY`]). A binary
+//! that pins its step thread to one cpu ([`crate::Pool::pin_caller`]) would
+//! hand every helper it spawns later that one cpu, and the helper's work would
+//! take turns with the step on it. [`spawn_helper`] places the new thread
+//! before its body runs, as its [`Placement`] says: on a cpu, on the SMT sibling of a cpu (the pool
 //! runs one thread a physical core, so each core's other logical cpu idles),
 //! or floating. A pin the kernel refuses, or a sibling a core does not have,
 //! floats instead, and the list says so; floating off an inherited one-cpu
@@ -265,6 +266,20 @@ pub fn sibling_of(cpu: usize) -> Option<usize> {
     ))
     .ok()?;
     cpu_list(&list).find(|&c| c != cpu)
+}
+
+/// The other logical cpu of `cpu`'s core, from the processor information the
+/// system lists; `None` for a core without SMT or a machine that lists none.
+#[cfg(windows)]
+#[must_use]
+pub fn sibling_of(cpu: usize) -> Option<usize> {
+    let cpu = u32::try_from(cpu).ok()?;
+    let groups = os::l3_groups().ok()?;
+    let core = groups
+        .iter()
+        .flat_map(|group| &group.cores)
+        .find(|core| core.contains(&cpu))?;
+    core.iter().copied().find(|&c| c != cpu).map(|c| c as usize)
 }
 
 /// No sysfs SMT sibling is available on macOS.

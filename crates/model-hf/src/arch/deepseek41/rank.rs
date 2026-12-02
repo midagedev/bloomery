@@ -284,9 +284,9 @@ mod tests {
             "tokenizer_config.json",
         ] {
             std::fs::rename(out.join(name), linked.join(name)).unwrap();
-            std::os::unix::fs::symlink(linked.join(name), out.join(name)).unwrap();
+            os::symlink(&linked.join(name), &out.join(name)).unwrap();
         }
-        std::os::unix::fs::symlink(root.join("gone"), out.join("dangling")).unwrap();
+        os::symlink(&root.join("gone"), &out.join("dangling")).unwrap();
         let opened = folder::open(&out).unwrap();
         let (hp, u, hash) = super::facts(&opened).unwrap();
         let hash = hash.unwrap();
@@ -358,7 +358,7 @@ mod tests {
                 }
             }
             for (path, r) in reads {
-                use std::os::unix::fs::FileExt;
+                use os::FileExt;
                 let from = std::fs::File::open(&path).unwrap();
                 let to = std::fs::OpenOptions::new()
                     .create(true)
@@ -387,7 +387,7 @@ mod tests {
             // The rows of the rank's hash columns, both planes, read back from the sparse folder.
             let cols = super::engram_cols(&u, rank, ranks).unwrap();
             let bytes = |path: &Path, r: &Range<u64>| {
-                use std::os::unix::fs::FileExt;
+                use os::FileExt;
                 let mut buf = vec![0u8; (r.end - r.start) as usize];
                 std::fs::File::open(path)
                     .unwrap()

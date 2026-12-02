@@ -414,8 +414,7 @@ fn stage_shell(
             .write(true)
             .open(&path)
             .map_err(|e| io(&path, e))?;
-        file.set_len((head.len() + data) as u64)
-            .map_err(|e| io(&path, e))?;
+        os::set_len_sparse(&file, (head.len() + data) as u64).map_err(|e| io(&path, e.into()))?;
     }
     Ok(())
 }

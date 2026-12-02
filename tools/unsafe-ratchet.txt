@@ -45,7 +45,10 @@ embed 0 0 0
 # whole pages of a read-only file mapping to libc::madvise, one block with its SAFETY line.
 engram 12 1 0
 engram-lab 0 0 0
-gguf 7 2 0
+# PIN(2026-12-01): gguf 6 -> 8 blocks, new code, not old code relaxed: an open's populate and huge-page advice go
+# through os's calls over the mapping's raw span (two blocks, each with its SAFETY line) in place of memmap2's advice,
+# which the open took on Linux only.
+gguf 8 2 0
 # PIN(2026-10-01): gpu 1354 -> 1356, a new kernel entry, not old code relaxed: kda_delta_lanes (GLM's two-row
 # verify, one state lane per row) adds its launcher's and its kernel's decay-row blocks, each with its SAFETY line.
 # PIN(2026-10-01): gpu 1356 -> 1363 blocks, 143 -> 144 fns, a new kernel entry, not old code relaxed:
@@ -1193,7 +1196,7 @@ metal 28 7 12
 # PIN(2026-11-18): model 110 -> 112 blocks, new code, not old code relaxed: the host-grow yield (placement/host_lock.rs)
 # unlocks a yielded expert's span (munlock) and hands its mapping to FileMapping::new to drop the pages, each with its
 # SAFETY line.
-model 112 32 13
+model 106 32 13
 # model-hf: the four blocks that left model (119 -> 115) with the fixture bin and its test, the page-fault reads (`getrusage`),
 # each with its SAFETY line; no new unsafe.
 # PIN(2026-10-22): model-hf 0 -> 1 block, new code, not old code relaxed: Checkpoint::release calls
@@ -1215,7 +1218,13 @@ models 0 0 0
 # PIN(2026-11-28): os 33 -> 38 blocks, new code, not old code relaxed: advise_willneed (the madvise(MADV_WILLNEED) over a
 # mapped span, one block) and its test's four (the file's read-only mapping, the mincore of its pages, the slice over the
 # mapping, the unmap), each with its SAFETY line.
-os 38 7 0
+# PIN(2026-12-01): os 38 -> 86 blocks, 7 -> 17 fns, 0 -> 2 impls, code moved in and new code, not old code relaxed: os
+# is the one owner of the host crates' OS calls. The Unix calls the host crates made moved in (the shared-library
+# handle from verbs with its Send and Sync impls); the Windows arm adds its Win32 calls (30 blocks: affinity, files,
+# memory and the job object, page locks and the working set, positional reads, the processor topology, the thread
+# count) and the tests over both. Each block has its SAFETY line; C structs are built with Default, a Toolhelp walk
+# and a processor record are one block each, and the tests' spans are safe aligned vectors.
+os 86 17 2
 placement 0 0 0
 # PIN(2026-10-02): qdot 69 -> 77 blocks, 36 -> 41 fns, new kernels, not old code relaxed: the Q4_K/Q5_K row
 # lanes (pack_lanes_avx2, dot_lanes_avx2 and their helpers transpose8_epi32, transpose8_ps, lane_codes: five
@@ -1361,5 +1370,5 @@ tokenizer 0 0 0
 # after the call; the impls are Send and Sync for the raw handles the owned types hold.
 # PIN(2026-10-15): verbs 57 -> 56 blocks, shared code: gid_entry owns the GID entry initialization and extended
 # query for discovery and Nic::open, one block with its SAFETY line in place of their two.
-verbs 56 22 2
+verbs 55 22 2
 vision 0 0 0

@@ -297,7 +297,7 @@ fn link_folder(src: &Path, dst: &Path, skip: &[&str]) {
         let p = e.unwrap().path();
         let name = p.file_name().unwrap().to_str().unwrap().to_string();
         if !skip.contains(&name.as_str()) {
-            std::os::unix::fs::symlink(&p, dst.join(&name)).unwrap();
+            os::symlink(&p, &dst.join(&name)).unwrap();
         }
     }
 }

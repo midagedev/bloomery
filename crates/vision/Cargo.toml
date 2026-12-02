@@ -18,6 +18,8 @@ path = "src/bin/fixture_mmproj.rs"
 
 [dependencies]
 bloomery-gguf = { path = "../gguf" }
+# The fixture writer's directory sync.
+bloomery-os.workspace = true
 # PNG and JPEG decode. Pinned exactly: the preprocessing gate compares against the reference's
 # decoded pixels, so the decoders are part of what it proves. zune-core holds the JPEG decoder's
 # options and its SIMD dispatch, and is pinned to the release that decoder was published against.

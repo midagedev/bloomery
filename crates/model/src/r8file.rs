@@ -25,14 +25,13 @@ use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::ops::Range;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 use gguf::write::{Layout, TensorDecl, Writer};
 use gguf::{GENERAL_ARCHITECTURE, GgmlType, Gguf, PrivateType, Split, TensorInfo, Value, Weights};
+use os::FileExt;
 use qdot::{Q3K_R8_LAYOUT, Q3K_R8_ROWS};
 
 use crate::ModelError;
@@ -494,22 +493,10 @@ fn repack(s: &Stack<'_>, src: &[u8], dst: &mut [u8], threads: usize) -> Result<(
     Ok(())
 }
 
-/// A file offset or length as the page-cache calls take it.
-fn off(path: &Path, v: u64) -> Result<libc::off_t, ModelError> {
-    libc::off_t::try_from(v).map_err(|_| {
-        io_err(
-            path,
-            "offset",
-            io::Error::new(io::ErrorKind::InvalidInput, format!("{v} passes off_t")),
-        )
-    })
-}
-
 /// Written bytes `range` of `file` out to the drive, then out of the page
 /// cache.
 fn sync_and_drop(file: &File, path: &Path, range: Range<u64>) -> Result<(), ModelError> {
-    let (at, len) = (off(path, range.start)?, off(path, range.end - range.start)?);
-    os::sync_range(file.as_raw_fd(), at, len)
+    os::sync_range(file, range.start, range.end - range.start)
         .map_err(|e| io_err(path, "sync_file_range", e.into()))?;
     drop_cached(file, path, range)
 }
@@ -518,8 +505,7 @@ fn sync_and_drop(file: &File, path: &Path, range: Range<u64>) -> Result<(), Mode
 /// that lie wholly inside it and no process maps. A platform with no such
 /// call keeps its pages, and the drop goes on.
 fn drop_cached(file: &File, path: &Path, range: Range<u64>) -> Result<(), ModelError> {
-    let (at, len) = (off(path, range.start)?, off(path, range.end - range.start)?);
-    crate::placement::host_lock::drop_cached_pages(file.as_raw_fd(), at, len)
+    crate::placement::host_lock::drop_cached_pages(file, range.start, range.end - range.start)
         .map_err(|e| io_err(path, "posix_fadvise(DONTNEED)", e.into()))
 }
 
@@ -530,9 +516,9 @@ fn drop_cached(file: &File, path: &Path, range: Range<u64>) -> Result<(), ModelE
 fn publish(lock: PartLock, part: &Path, out: &Path, dir: &Path) -> Result<(), ModelError> {
     let file = lock.file();
     file.sync_all().map_err(|e| io_err(part, "fsync", e))?;
-    let ours = file.metadata().map_err(|e| io_err(part, "stat", e))?;
-    let named = std::fs::metadata(part).map_err(|e| io_err(part, "stat", e))?;
-    if (ours.dev(), ours.ino()) != (named.dev(), named.ino()) {
+    let ours = os::file_id(file).map_err(|e| io_err(part, "stat", e.into()))?;
+    let named = os::path_id(part).map_err(|e| io_err(part, "stat", e.into()))?;
+    if ours != named {
         return Err(R8Error::Busy {
             path: part.to_path_buf(),
         }
@@ -546,9 +532,7 @@ fn publish(lock: PartLock, part: &Path, out: &Path, dir: &Path) -> Result<(), Mo
         _ => io_err(out, "link", e),
     })?;
     std::fs::remove_file(part).map_err(|e| io_err(part, "remove", e))?;
-    File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| io_err(dir, "fsync", e))?;
+    os::sync_dir(dir).map_err(|e| io_err(dir, "fsync", e.into()))?;
     drop(lock);
     Ok(())
 }
@@ -564,7 +548,7 @@ pub struct Sidecar {
     /// What the check this sidecar passed read of its source ([`Inputs`]).
     seen: Seen,
     /// The file at `path` when it was opened: device and inode.
-    id: (u64, u64),
+    id: os::FileId,
 }
 
 impl Sidecar {
@@ -1076,10 +1060,9 @@ fn tensor_names(g: &Gguf) -> impl Iterator<Item = &str> {
     g.iter_tensors().map(|t| t.name.as_str())
 }
 
-/// The file at `path`: its device and inode.
-fn file_id(path: &Path) -> Result<(u64, u64), ModelError> {
-    let m = std::fs::metadata(path).map_err(|e| io_err(path, "stat", e))?;
-    Ok((m.dev(), m.ino()))
+/// The file at `path`: its volume and number on it.
+fn file_id(path: &Path) -> Result<os::FileId, ModelError> {
+    os::path_id(path).map_err(|e| io_err(path, "stat", e.into()))
 }
 
 /// A sidecar a holder keeps open, and the path it was opened from.

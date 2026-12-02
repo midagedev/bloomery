@@ -74,7 +74,7 @@ impl Headers {
                 path: path.clone(),
                 source: e,
             })?);
-            file.set_len(len).map_err(|e| io_err(&path, "extend", e))?;
+            os::set_len_sparse(&file, len).map_err(|e| io_err(&path, "extend", e.into()))?;
             first_path.get_or_insert(path);
         }
         let first_path = first_path.ok_or_else(|| {

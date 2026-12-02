@@ -203,7 +203,11 @@ fn mistrallarge4_header() {
     if !read.defaults.is_empty() {
         bad.push(format!("defaults {:?}", read.defaults));
     }
-    if unread != ["general.sampling.temp", "general.sampling.top_p"] {
+    // The keys come in the table's order, which another crate in the same build can turn from
+    // sorted into file order (serde_json's `preserve_order`).
+    let mut unread_sorted = unread.clone();
+    unread_sorted.sort();
+    if unread_sorted != ["general.sampling.temp", "general.sampling.top_p"] {
         bad.push(format!("unread keys {unread:?}"));
     }
     if s.chat.pre != "tekken-num3"

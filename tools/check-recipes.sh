@@ -349,6 +349,9 @@ blk_sweep() { tool_selftest sweep.sh; }
 # mac-gate.sh runs the Metal gate on a Mac: the refusals (another host, a box card name, a macOS below the floor, no device), the
 # bound and the lock, on a stub gate binary, on any host.
 blk_macgate() { tool_selftest mac-gate.sh; }
+# win-gate.sh runs the host crates' tests on Windows: the refusals (another host, Windows on Arm, Cygwin, --gpu and --oxide,
+# no arguments) and the hand-over of every word to tools/gate.sh with its exit code, on a stub gate runner, on any host.
+blk_wingate() { tool_selftest win-gate.sh; }
 # check-bounded.sh: the scan reads the tree, its self-test reads fixtures (path composed, see blk_scancheck).
 blk_boundedscan() { local c=bounded; bash "$(dirname "$0")/check-$c.sh" > /dev/null && blk_scancheck "$c"; }
 # gate-bound.sh's own self-test: the owner's cancellation table on stub timeouts (no card, no lock).
@@ -1351,7 +1354,7 @@ proc_leg_gpu() {
 
 BLOCKS=(prelude recipescheck gateclass selftest smoke cardorder cardtests lease boxtracks unsafecount archscan loadscan commentscan leverscan loadgroups lcppfit coldblocks leverarms slotsarm binlabel lcppwarm q38srv
   maccheck gatebatch gpugate stackwatch ptxscan ptxspill scanargs wholemanifests narrowscan canoncheck ptxcompare ldsscan mutantrun macstatic macsetup roundcheck macremote boxsh oxidehost oxidebackend seedtarget carry releasebuild releaseinstall releasepublish nightlyreal releasesitting releasepick releasebuildmac pytools boxqcodes fixturevariants fixturedirs dsparkread
-  refsetpublish orphan archowner treecommit archivepipe fnowner wt sweep macgate boundedscan gatebound dumpdequant tokoracle ikpintree qdotrefargs needtree quantmeasure)
+  refsetpublish orphan archowner treecommit archivepipe fnowner wt sweep macgate wingate boundedscan gatebound dumpdequant tokoracle ikpintree qdotrefargs needtree quantmeasure)
 # blk_keyspec NAME: what a block's input key reads (tools/recipes.py static-key). Every block's is the whole tree: a
 # narrower key needs proof that the block reads nothing outside it, and a green run on a copy whose other files are
 # missing or empty is no proof (a scan of the justfile or crates/ passes on empty input). procleg is never skipped.

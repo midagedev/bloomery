@@ -96,6 +96,17 @@ pub struct HeaderStat {
     pub reads: u32,
 }
 
+/// Extend the header file `dest` to the listed `size` with the bytes past
+/// its header a hole ([`os::set_len_sparse`]): they are never written, so the
+/// drive holds none of them, however large the model the file stands for.
+fn extend_listed(dest: &Path, size: u64) -> Result<(), RemoteError> {
+    OpenOptions::new()
+        .write(true)
+        .open(dest)
+        .and_then(|f| os::set_len_sparse(&f, size).map_err(io::Error::from))
+        .map_err(|e| io_err(dest, "extend to the listed size", e))
+}
+
 fn io_err(path: &Path, op: &'static str, source: io::Error) -> RemoteError {
     RemoteError::Io {
         path: path.to_path_buf(),
@@ -155,11 +166,7 @@ pub fn sparse_shard(
             // A tensor of ggml's ambiguous type id 43 takes its meaning from its extent in the file, which a prefix does not
             // have; the error comes after the header parsed whole, so the listed size, as a hole, is the extent the file will have.
             Err(LoadError::AmbiguousType { .. }) if want < size => {
-                OpenOptions::new()
-                    .write(true)
-                    .open(dest)
-                    .and_then(|f| f.set_len(size))
-                    .map_err(|e| io_err(dest, "extend to the listed size", e))?;
+                extend_listed(dest, size)?;
                 match Gguf::open_split_shard(dest) {
                     Ok(g) => break g.data_base(),
                     Err(LoadError::OutOfBounds { base, .. }) => break base,
@@ -206,11 +213,7 @@ pub fn sparse_shard(
     }
     have.truncate(header as usize);
     fs::write(dest, &have).map_err(|e| io_err(dest, "write the header", e))?;
-    OpenOptions::new()
-        .write(true)
-        .open(dest)
-        .and_then(|f| f.set_len(size))
-        .map_err(|e| io_err(dest, "extend to the listed size", e))?;
+    extend_listed(dest, size)?;
     check_size(dest, file, size)?;
     Ok(HeaderStat { header, reads })
 }
@@ -482,11 +485,7 @@ pub fn sparse_safetensors(
     }
     let header = read_exactly(read, file, 0, end)?;
     fs::write(dest, &header).map_err(|e| io_err(dest, "write the header", e))?;
-    OpenOptions::new()
-        .write(true)
-        .open(dest)
-        .and_then(|f| f.set_len(size))
-        .map_err(|e| io_err(dest, "extend to the listed size", e))?;
+    extend_listed(dest, size)?;
     Ok(HeaderStat {
         header: end,
         reads: 2,
@@ -866,6 +865,43 @@ mod tests {
         let real = gguf::Gguf::open(d.join("m-00002-of-00002.gguf")).expect("shard");
         assert_eq!(real.mapping().len() as u64, files[1].len() as u64);
         assert!(real.data(info).expect("data").iter().all(|&b| b == 0));
+    }
+
+    /// A header file stands at the listed size with only its header held on
+    /// the drive: the rest is a hole, so the headers of a large model take
+    /// the room of their headers, not of the model.
+    #[test]
+    fn a_header_file_holds_only_its_header_on_the_drive() {
+        const DATA: u64 = 64 << 20;
+        let d = scratch("hole");
+        let kvs = vec![(
+            GENERAL_ARCHITECTURE.to_string(),
+            Value::String("llama".into()),
+        )];
+        let decls = vec![TensorDecl {
+            name: "big".into(),
+            dims: vec![DATA / 4],
+            type_id: 0,
+            nbytes: DATA,
+        }];
+        let mut w =
+            Writer::new(Vec::new(), Layout::new(&kvs, decls).expect("layout")).expect("writer");
+        w.tensor("big", &vec![1u8; DATA as usize]).expect("tensor");
+        let file = w.finish().expect("finish");
+        let listed = file.len() as u64;
+        let dest = d.join("m.gguf");
+        let log = RefCell::new(Vec::new());
+        let read = sparse_shard(&dest, "m.gguf", listed, 4096, &mut reader(&file, &log));
+        let len = fs::metadata(&dest).map(|m| m.len());
+        let held = os::allocated_bytes(&dest);
+        let _ = fs::remove_dir_all(&d);
+        let header = read.expect("the header is read").header;
+        assert_eq!(len.expect("the file has a size"), listed);
+        let held = held.expect("the drive's bytes for the file read");
+        assert!(
+            held < 16 << 20,
+            "{held} bytes held on the drive for a header of {header} bytes in a file of {listed}"
+        );
     }
 
     /// A header an earlier read left whole at a commit is kept: the second read makes no request.

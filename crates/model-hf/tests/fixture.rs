@@ -274,7 +274,7 @@ fn header_only(p: &FilePlan, d: &Path) -> PathBuf {
         let file = File::create(&path).unwrap();
         let len = layout.file_len();
         drop(Writer::new(&file, layout).unwrap());
-        file.set_len(len).unwrap();
+        os::set_len_sparse(&file, len).unwrap();
     }
     d.join(&p.files[0])
 }
@@ -282,7 +282,7 @@ fn header_only(p: &FilePlan, d: &Path) -> PathBuf {
 /// `bytes` over tensor `name` of the fixture whose first shard is `first`
 /// (a header-only file's hole, or a written one's tensor).
 fn put(first: &Path, name: &str, bytes: &[u8]) {
-    use std::os::unix::fs::FileExt;
+    use os::FileExt;
     let fx = Split::open(first).unwrap();
     let (s, info) = fx.find(name).unwrap_or_else(|| panic!("no {name}"));
     assert_eq!(bytes.len() as u64, info.nbytes, "{name}");
@@ -638,8 +638,14 @@ fn hw_fixture_plan() {
     let real_bytes: u64 = std::fs::read_dir(dd)
         .unwrap()
         .map(|e| {
-            use std::os::unix::fs::MetadataExt;
-            e.unwrap().metadata().unwrap().blocks() * 512
+            let m = e.unwrap().metadata().unwrap();
+            // The bytes the drive holds for a header-only file: the blocks a
+            // Unix file system allocated, the length where it has no such count.
+            #[cfg(unix)]
+            let held = std::os::unix::fs::MetadataExt::blocks(&m) * 512;
+            #[cfg(not(unix))]
+            let held = m.len();
+            held
         })
         .sum();
     println!(
@@ -1807,12 +1813,8 @@ fn fixture_reads_only_the_sources_header() {
     let sparse_path = sparse_dir.join("toy-00001-of-00001.gguf");
     let write_sparse = |path: &Path, header: &[u8]| {
         std::fs::write(path, header).unwrap();
-        File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_len(g.mapping().len() as u64)
-            .unwrap();
+        let file = File::options().write(true).open(path).unwrap();
+        os::set_len_sparse(&file, g.mapping().len() as u64).unwrap();
         Split::open(path).unwrap()
     };
     let sparse = write_sparse(&sparse_path, &header);
@@ -2482,7 +2484,7 @@ fn edited_header(
     let len = layout.file_len();
     let file = File::create(&path).unwrap();
     drop(Writer::new(&file, layout).unwrap());
-    file.set_len(len).unwrap();
+    os::set_len_sparse(&file, len).unwrap();
     Split::open(&path).unwrap()
 }
 

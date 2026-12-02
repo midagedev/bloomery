@@ -30,6 +30,8 @@ bloomery-runtime = { path = "../runtime" }
 # The coverage check asks the tokenizer which pre-tokenizers it runs.
 bloomery-tokenizer = { path = "../tokenizer" }
 libc = { workspace = true }
+# The host bench maps anonymous memory for its huge-page copy.
+memmap2 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

@@ -16,4 +16,5 @@ bloomery-gguf = { path = "../gguf" }
 bloomery-threads = { path = "../threads" }
 
 [dev-dependencies]
+bloomery-os.workspace = true
 bloomery-refset = { path = "../refset" }

@@ -7,3 +7,6 @@ license = "MIT"
 
 [lints]
 workspace = true
+
+[dependencies]
+bloomery-os.workspace = true

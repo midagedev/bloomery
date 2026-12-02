@@ -66,6 +66,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use memmap2::{Mmap, MmapMut};
 
@@ -382,24 +383,18 @@ impl Gguf {
         let tensors = strict_tensors(h.tensors, h.data_base, len, private, own)?;
         let map = match weights {
             Weights::Mapped { populate } => {
-                #[cfg(target_os = "linux")]
                 if populate {
-                    file_map.advise(memmap2::Advice::PopulateRead)?;
+                    populate_mapping(&file_map)?;
                 }
-                #[cfg(not(target_os = "linux"))]
-                let _ = populate;
                 Backing::File(file_map)
             }
             Weights::Resident { huge } => {
                 let mut anon = memmap2::MmapOptions::new().len(len as usize).map_anon()?;
                 // Before the first touch: a page faulted in small stays small
                 // until khugepaged gets to it.
-                #[cfg(target_os = "linux")]
                 if huge {
-                    anon.advise(memmap2::Advice::HugePage)?;
+                    advise_huge_mapping(&mut anon)?;
                 }
-                #[cfg(not(target_os = "linux"))]
-                let _ = huge;
                 anon.copy_from_slice(&file_map);
                 Backing::Anon(anon)
             }
@@ -1312,6 +1307,46 @@ fn map_read_only(file: &File) -> std::io::Result<Mmap> {
     // a concurrent truncation would surface as SIGBUS, the same contract
     // ik_llama.cpp's own mmap loader accepts.
     unsafe { memmap2::MmapOptions::new().map(file) }
+}
+
+/// Fault every page of `map` in: the platform's populate advice, else a
+/// read of one byte a page ([`os::populate_span`]), which the first open to
+/// take it says once.
+fn populate_mapping(map: &Mmap) -> Result<(), LoadError> {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let page = os::page_bytes().map_err(std::io::Error::from)?;
+    let (at, len) = (map.as_ptr().cast_mut().cast(), map.len());
+    // SAFETY: `at .. at + len` is the whole of the live read-only file
+    // mapping `map`, which starts on a page; the advice and the reads that
+    // stand in for it read its pages and write none.
+    let how = unsafe { os::populate_span(at, len, page, || os::advise_populate(at, len)) }
+        .map_err(std::io::Error::from)?;
+    if how == os::Populated::Touched && !SAID.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "gguf open: madvise(MADV_POPULATE_READ) is not here (a kernel before Linux 5.14, \
+             macOS or Windows), so the open reads one byte a page instead"
+        );
+    }
+    Ok(())
+}
+
+/// The huge-page advice over the whole of `anon` ([`os::advise_huge`]); a
+/// platform without it leaves base pages, which the first open to meet it
+/// says once.
+fn advise_huge_mapping(anon: &mut MmapMut) -> Result<(), LoadError> {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    // SAFETY: `anon` is the whole of a private anonymous mapping this open
+    // owns; the advice changes how its pages are backed, not what they hold.
+    match unsafe { os::advise_huge(anon.as_mut_ptr().cast(), anon.len()) } {
+        Ok(()) => Ok(()),
+        Err(e @ os::OsError::Unsupported { .. }) => {
+            if !SAID.swap(true, Ordering::Relaxed) {
+                eprintln!("gguf open: {e}, so the resident copy takes base pages");
+            }
+            Ok(())
+        }
+        Err(e) => Err(std::io::Error::from(e).into()),
+    }
 }
 
 /// The strict open of one shard, its error naming the file.
@@ -2323,7 +2358,8 @@ mod split_tests {
 
     /// Page faults the calling thread has taken, minor and major.
     fn thread_faults() -> u64 {
-        os::thread_faults().expect("getrusage(RUSAGE_THREAD)")
+        let n = os::fault_counts(os::FaultScope::Thread).expect("the thread's fault counts");
+        n.major + n.minor
     }
 
     /// A file refused by the strict pass costs a populating open its header's
@@ -2355,9 +2391,8 @@ mod split_tests {
             matches!(r, Err(LoadError::UnsupportedType { .. })),
             "the file must be refused by the strict pass"
         );
-        // SAFETY: `sysconf` reads a static system value and touches no memory of ours.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let pages = u64::try_from(DATA).unwrap() / u64::try_from(page).unwrap();
+        let page = os::page_bytes().expect("the base page reads");
+        let pages = u64::try_from(DATA).unwrap() / page;
         println!(
             "populating open of a refused file: {faults} page faults, data section {pages} pages"
         );
@@ -3146,6 +3181,8 @@ mod located_tests {
         let m = s.matrix("t.weight", 1).unwrap();
         assert_eq!(m.codes, &file_bytes(1)[48..60]);
         assert!(m.block_scales.is_empty());
+        // The files are written again below, which Windows refuses while they are mapped.
+        drop(s);
         let e = refused(&d, places()[..3].to_vec());
         assert!(e.contains("3 places for the header's 5 tensors"), "{e}");
         let fs = files(&d);

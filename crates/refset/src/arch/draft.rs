@@ -629,12 +629,11 @@ mod tests {
         }
 
         /// `links/<name>`, a symlink to `real`.
-        #[cfg(unix)]
         fn link(&self, real: &Path) -> PathBuf {
             let d = self.0.join("links");
             std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display()));
             let p = d.join(real.file_name().expect("a shard names a file"));
-            std::os::unix::fs::symlink(real, &p)
+            os::symlink(real, &p)
                 .unwrap_or_else(|e| panic!("{} -> {}: {e}", p.display(), real.display()));
             p
         }
@@ -657,9 +656,11 @@ mod tests {
 
     /// `-m` a symlink whose directory holds no draft: the draft beside the
     /// real shard is the run's, as the real directory spells it.
-    #[cfg(unix)]
     #[test]
     fn a_symlinked_target_finds_the_draft_beside_the_real_shard() {
+        if !os::symlinks_or_skip("a_symlinked_target_finds_the_draft_beside_the_real_shard") {
+            return;
+        }
         let s = Scratch::new("link-real");
         let shard = s.file("real", "shard-00001.gguf");
         s.file("real", ROW_NAME);
@@ -672,9 +673,11 @@ mod tests {
 
     /// A draft in the link's own directory is found first: the unresolved
     /// directory is the user's word, the resolved one the fallback.
-    #[cfg(unix)]
     #[test]
     fn a_draft_beside_the_link_wins_over_one_beside_the_real_shard() {
+        if !os::symlinks_or_skip("a_draft_beside_the_link_wins_over_one_beside_the_real_shard") {
+            return;
+        }
         let s = Scratch::new("link-first");
         let shard = s.file("real", "shard-00001.gguf");
         s.file("real", ROW_NAME);
@@ -685,9 +688,11 @@ mod tests {
 
     /// A symlink whose real directory holds no draft either is the family's
     /// path.
-    #[cfg(unix)]
     #[test]
     fn a_symlink_with_no_draft_beside_either_shard_is_the_family_path() {
+        if !os::symlinks_or_skip("a_symlink_with_no_draft_beside_either_shard_is_the_family_path") {
+            return;
+        }
         let s = Scratch::new("link-none");
         let shard = s.file("real", "shard-00001.gguf");
         let target = s.link(&shard);
@@ -713,14 +718,15 @@ mod tests {
 
     /// A plain shard opened through a symlinked directory sits in one
     /// directory however it is spelled, so the off line names it once.
-    #[cfg(unix)]
     #[test]
     fn a_target_under_a_symlinked_directory_names_its_directory_once() {
+        if !os::symlinks_or_skip("a_target_under_a_symlinked_directory_names_its_directory_once") {
+            return;
+        }
         let s = Scratch::new("dir-link");
         s.file("real", "shard-00001.gguf");
         let dir = s.0.join("dir");
-        std::os::unix::fs::symlink(s.real_dir("real"), &dir)
-            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        os::symlink(&s.real_dir("real"), &dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
         let target = dir.join("shard-00001.gguf");
         assert_eq!(
             ROW.places(&target),
@@ -749,9 +755,11 @@ mod tests {
 
     /// A symlink is looked at in the link's directory and then beside the
     /// real shard, and the family's path is last. The off line names all three.
-    #[cfg(unix)]
     #[test]
     fn places_names_the_link_the_real_shard_and_the_family_path() {
+        if !os::symlinks_or_skip("places_names_the_link_the_real_shard_and_the_family_path") {
+            return;
+        }
         let s = Scratch::new("places");
         let shard = s.file("real", "shard-00001.gguf");
         let target = s.link(&shard);
@@ -867,6 +875,9 @@ mod tests {
     /// anything else refused by name.
     #[test]
     fn the_dspark_draft_beside_a_target_is_the_one_of_its_name() {
+        if !os::symlinks_or_skip("the_dspark_draft_beside_a_target_is_the_one_of_its_name") {
+            return;
+        }
         let root =
             std::env::temp_dir().join(format!("bloomery-dspark-beside-{}", std::process::id()));
         let at = |p: &Path| p.display().to_string();
@@ -895,13 +906,11 @@ mod tests {
         );
         assert_eq!(DsparkForm::of(&draft), Ok(DsparkForm::Gguf(draft.clone())));
 
-        #[cfg(unix)]
         {
             let linked = root.join("linked");
             mk(&linked);
             let link = linked.join("Model-UD-Q4_K_XL.gguf");
-            std::os::unix::fs::symlink(&target, &link)
-                .unwrap_or_else(|e| panic!("{}: {e}", at(&link)));
+            os::symlink(&target, &link).unwrap_or_else(|e| panic!("{}: {e}", at(&link)));
             let found = dspark_beside(&link)
                 .expect("one draft")
                 .expect("beside the real file");

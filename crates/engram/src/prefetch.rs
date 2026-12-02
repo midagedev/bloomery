@@ -850,6 +850,10 @@ mod tests {
     /// counted once; a token too small to split fills the same way. Each
     /// part's own run of ids and its own slot are what make the bytes land
     /// where one read puts them. A helper of no workers is refused by name.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the helper counts its own thread's faults, which only Linux reports"
+    )]
     #[test]
     fn a_token_read_in_parts_fills_as_one_read() {
         let dir = std::env::temp_dir().join(format!("engram-parts-{}", std::process::id()));
@@ -889,6 +893,10 @@ mod tests {
     /// splits is copied by the helper and its part threads, never by the
     /// caller. While a token is in flight it is refused by name, and a
     /// token of no rows fills nothing.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the helper counts its own thread's faults, which only Linux reports"
+    )]
     #[test]
     fn read_now_copies_a_token_the_helper_reads_alone_on_the_calling_thread() {
         let dir = std::env::temp_dir().join(format!("engram-now-{}", std::process::id()));

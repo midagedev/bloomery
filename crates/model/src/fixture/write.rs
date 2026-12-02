@@ -109,9 +109,7 @@ pub fn generate(
     let written = write_files(&sets, files, &tmp, opts.seed, progress)
         .and_then(|stats| rename_new(&tmp, out).map(|()| stats))
         .and_then(|stats| {
-            File::open(parent)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| io_err(parent, "fsync", e))?;
+            os::sync_dir(parent).map_err(|e| io_err(parent, "fsync", e.into()))?;
             Ok(stats)
         });
     let w = match written {

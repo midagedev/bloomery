@@ -109,6 +109,26 @@ pub(crate) fn detect_topology() -> Topology {
     }
 }
 
+/// The machine's L3 topology from the processor information the system
+/// lists: one group per shared L3, its cores' cpus and its size. A system
+/// that lists no L3 (a virtual machine) reads as no topology, which
+/// [`Shape::of`] stands the mask's cpus in for.
+#[cfg(windows)]
+pub(crate) fn detect_topology() -> Topology {
+    let groups = os::l3_groups().unwrap_or_else(|e| panic!("the processor topology: {e}"));
+    let groups: Vec<CcdGroup> = groups
+        .into_iter()
+        .map(|group| CcdGroup {
+            cores: group.cores,
+            l3_bytes: group.bytes,
+        })
+        .collect();
+    Topology {
+        read: !groups.is_empty(),
+        groups,
+    }
+}
+
 /// [`detect_topology`] over `read`, the reader of a sysfs file.
 #[cfg(any(target_os = "linux", test))]
 fn detect_with(read: &dyn Fn(&str) -> std::io::Result<String>) -> Topology {
@@ -939,6 +959,15 @@ mod tests {
         {
             let topology = detect_topology();
             assert_eq!(topology.read, !topology.groups.is_empty());
+        }
+        #[cfg(windows)]
+        {
+            let topology = detect_topology();
+            assert_eq!(topology.read, !topology.groups.is_empty());
+            for group in &topology.groups {
+                assert!(group.l3_bytes > 0, "the L3 has a size");
+                assert!(!group.cores.is_empty(), "the L3 is shared by a core");
+            }
         }
         #[cfg(target_os = "macos")]
         {

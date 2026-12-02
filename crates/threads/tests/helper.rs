@@ -45,8 +45,8 @@ fn helper_mask(name: &str, opener: Vec<usize>, asked: Placement) -> (Vec<usize>,
 /// the cpu asked for, from an opener pinned to that cpu. A test thread whose own
 /// mask holds one cpu cannot tell the float from the pin and skips by name.
 #[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the Linux fact it reads: a thread's own affinity mask"
+    not(any(target_os = "linux", windows)),
+    ignore = "the Linux and Windows fact it reads: a thread's own affinity mask"
 )]
 #[test]
 fn a_helper_leaves_its_openers_one_cpu_mask() {
@@ -77,7 +77,17 @@ fn a_helper_leaves_its_openers_one_cpu_mask() {
 
     let (seen, pinned) = helper_mask("helper-test-pair", pair.clone(), Placement::Float);
     assert_eq!(pinned, None);
-    assert_eq!(seen, pair, "a mask of two cpus floats already and is kept");
+    // Where a thread inherits its opener's mask a two-cpu mask floats already and is
+    // kept; where a new thread starts on the process's mask the helper has all of it.
+    let kept = if os::THREAD_INHERITS_AFFINITY {
+        pair
+    } else {
+        wide.clone()
+    };
+    assert_eq!(
+        seen, kept,
+        "a helper's mask is its opener's, or the process's"
+    );
 
     let (seen, pinned) = helper_mask("helper-test-pin", wide.clone(), Placement::Pin(c));
     assert_eq!(pinned, Some(c), "cpu {c} asked for");
@@ -99,8 +109,8 @@ fn a_helper_leaves_its_openers_one_cpu_mask() {
 /// opener's cpu. A test thread whose own mask holds one cpu cannot tell the
 /// float from the pin and skips by name.
 #[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the Linux fact it reads: a thread's own affinity mask"
+    not(any(target_os = "linux", windows)),
+    ignore = "the Linux and Windows fact it reads: a thread's own affinity mask"
 )]
 #[test]
 fn a_scoped_thread_floats_off_its_openers_one_cpu_mask() {
@@ -127,10 +137,14 @@ fn a_scoped_thread_floats_off_its_openers_one_cpu_mask() {
     })
     .join()
     .expect("the opener");
+    let starts_on = if os::THREAD_INHERITS_AFFINITY {
+        vec![c]
+    } else {
+        wide
+    };
     assert_eq!(
-        inherited,
-        vec![c],
-        "the scoped thread inherits cpu {c} alone"
+        inherited, starts_on,
+        "the scoped thread starts on its opener's mask or on the process's"
     );
     assert!(
         floated.len() > 1,
@@ -142,8 +156,8 @@ fn a_scoped_thread_floats_off_its_openers_one_cpu_mask() {
 /// ([`Parts::pool`]) is listed with as many threads as the pool's plan on
 /// this machine has participants, and that count's source.
 #[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the Linux fact it reads: the process's cpu mask and topology"
+    not(any(target_os = "linux", windows)),
+    ignore = "the Linux and Windows fact it reads: the process's cpu mask and topology"
 )]
 #[test]
 fn a_parted_helper_is_listed_with_the_pools_threads() {

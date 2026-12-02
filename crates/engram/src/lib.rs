@@ -49,11 +49,10 @@
 //! its own mapping are all it needs.
 
 use std::fs::File;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use gguf::{Inventory, LoadError, RawTensorInfo, ggml_type_info, inventory_of};
-use memmap2::{Advice, Mmap, UncheckedAdvice};
+use memmap2::Mmap;
 
 pub mod direct;
 pub mod hash;
@@ -247,12 +246,6 @@ pub enum EngramError {
     Prefetch(&'static str),
 }
 
-/// A byte count as `posix_fadvise` takes it. The mapping is far under
-/// `off_t::MAX`, so this cannot fail on any host that mapped the file.
-fn fadvise_off(n: usize) -> libc::off_t {
-    libc::off_t::try_from(n).expect("a span inside a mapping fits an off_t")
-}
-
 /// One engram site's table: a row store mapped where it lies in its shard,
 /// the site's rows of the tensor that holds them ([`gguf::engram::SiteTable`]:
 /// a whole per-site tensor, or the site's run of a concatenated one).
@@ -359,7 +352,18 @@ impl Site {
         // Random: `do_sync_mmap_readahead` returns early on VM_RAND_READ, so each
         // fault reads one page instead of 128 KiB around it. Every row of this
         // table is somewhere else; read-around would be 32x the bytes for nothing.
-        map.advise(Advice::Random).map_err(io("madvise(RANDOM)"))?;
+        // A platform with no read-pattern advice for a live mapping reads without it.
+        // SAFETY: `map` is the whole of the read-only file mapping made above, live here.
+        match unsafe {
+            os::advise_mapped(
+                map.as_ptr().cast_mut().cast(),
+                map.len(),
+                os::Advice::Random,
+            )
+        } {
+            Ok(()) | Err(os::OsError::Unsupported { .. }) => {}
+            Err(e) => return Err(io("madvise(RANDOM)")(e.into())),
+        }
 
         Ok(Site {
             name: t.name.clone(),
@@ -565,15 +569,17 @@ impl Site {
     fn evict_range(&self, at: u64, len: u64) -> Result<(), EngramError> {
         let (first, span) = self.page_span(at, len);
 
-        // SAFETY: `map` is a read-only `MAP_SHARED` view of a file. MADV_DONTNEED
-        // on such a mapping drops the page-table entries only — the next touch
-        // re-faults the same file bytes. memmap2 calls it unchecked because on an
-        // anonymous mapping it would zero the range instead; this mapping is never
-        // anonymous.
+        // SAFETY: `map` is a read-only shared view of a file, and `first .. first + span`
+        // lies inside it. The drop takes the page-table entries only — the next touch
+        // re-faults the same file bytes. It would zero an anonymous mapping instead;
+        // this mapping is never anonymous.
         unsafe {
-            self.map
-                .unchecked_advise_range(UncheckedAdvice::DontNeed, first, span)
-                .map_err(|e| self.io_err("madvise(DONTNEED)", e))?;
+            os::advise_mapped(
+                self.map.as_ptr().wrapping_add(first).cast_mut().cast(),
+                span,
+                os::Advice::DontNeed,
+            )
+            .map_err(|e| self.io_err("madvise(DONTNEED)", e.into()))?;
         }
         fadvise_dontneed(&self.file, first, span)
             .map_err(|e| self.io_err("posix_fadvise(DONTNEED)", e))
@@ -581,10 +587,14 @@ impl Site {
 }
 
 /// `posix_fadvise(DONTNEED)` over `at .. at + len` of `file`: the page-cache
-/// half of an eviction, after the mapping's own entries are dropped.
+/// half of an eviction, after the mapping's own entries are dropped. A
+/// platform with no such call (macOS, Windows) keeps its cache pages: the
+/// refusal is the platform saying so, and the eviction is the mapping's half.
 fn fadvise_dontneed(file: &File, at: usize, len: usize) -> Result<(), std::io::Error> {
-    os::fadvise_dontneed(file.as_raw_fd(), fadvise_off(at), fadvise_off(len))
-        .map_err(std::io::Error::from)
+    match os::fadvise_dontneed(file, at as u64, len as u64) {
+        Err(os::OsError::Unsupported { .. }) => Ok(()),
+        dropped => dropped.map_err(std::io::Error::from),
+    }
 }
 
 /// `ids` as runs of adjacent rows, each `(first, last)` inclusive, sorted and
@@ -613,12 +623,10 @@ fn adjacent_runs(ids: &[u32]) -> Vec<(u32, u32)> {
 /// Pages one `mincore` call covers.
 const MINCORE_PAGES: usize = 8;
 
-/// `sysconf(_SC_PAGESIZE)`: the unit a row's pages round to.
+/// The host's base page: the unit a row's pages round to.
 fn page_size() -> usize {
-    // SAFETY: `sysconf` reads a static system value and touches no memory of
-    // ours; a negative return means the name is unknown, which _SC_PAGESIZE
-    // never is on the platforms this crate builds for.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize
+    let page = os::page_bytes().unwrap_or_else(|e| panic!("the base page: {e}"));
+    usize::try_from(page).expect("a base page fits usize")
 }
 
 /// One row-gathered table's bytes in a file mapping and the row reads over
@@ -689,12 +697,7 @@ impl TableBytes<'_> {
     }
 
     /// One `madvise(advice)` per distinct page run, `op` naming a refusal.
-    fn advise(
-        &self,
-        ids: &[u32],
-        advice: libc::c_int,
-        op: &'static str,
-    ) -> Result<(), EngramError> {
+    fn advise(&self, ids: &[u32], advice: os::Advice, op: &'static str) -> Result<(), EngramError> {
         for (first, len) in self.page_runs(ids)? {
             self.advise_pages(first, len, advice, op)?;
         }
@@ -703,7 +706,7 @@ impl TableBytes<'_> {
 
     /// `madvise(advice)` over the whole pages that hold the table: once at a
     /// load ([`rows::SplitTable::open`]).
-    fn advise_all(&self, advice: libc::c_int, op: &'static str) -> Result<(), EngramError> {
+    fn advise_all(&self, advice: os::Advice, op: &'static str) -> Result<(), EngramError> {
         let start = self.bytes.as_ptr() as usize;
         let first = start / self.page * self.page;
         let end = (start + self.bytes.len()).div_ceil(self.page) * self.page;
@@ -716,13 +719,13 @@ impl TableBytes<'_> {
         &self,
         first: usize,
         len: usize,
-        advice: libc::c_int,
+        advice: os::Advice,
         op: &'static str,
     ) -> Result<(), EngramError> {
         #[cfg(test)]
         use crate::tests::recording_madvise as madvise;
         #[cfg(not(test))]
-        use libc::madvise;
+        use os::advise_mapped as madvise;
 
         // SAFETY: every caller supplies whole pages inside the file mapping
         // `bytes` lies in; madvise reads and writes no memory of ours
@@ -733,24 +736,24 @@ impl TableBytes<'_> {
         // files and nothing else), where it drops the page-table entries and
         // the next touch reads the file's bytes again. A run table's
         // (`rows::RunTable`) maps its files read-only too.
-        let rc = unsafe { madvise(first as *mut libc::c_void, len, advice) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(self.io(op, std::io::Error::last_os_error()))
+        match unsafe { madvise(first as *mut std::ffi::c_void, len, advice) } {
+            Ok(()) => Ok(()),
+            // An advice is a hint: a platform with none for it reads without it.
+            Err(os::OsError::Unsupported { .. }) => Ok(()),
+            Err(e) => Err(self.io(op, e.into())),
         }
     }
 
     /// [`Site::prefetch`]'s read: `WILLNEED` over the distinct page runs.
     fn prefetch(&self, ids: &[u32]) -> Result<(), EngramError> {
-        self.advise(ids, libc::MADV_WILLNEED, "madvise(WILLNEED)")
+        self.advise(ids, os::Advice::WillNeed, "madvise(WILLNEED)")
     }
 
     /// [`Site::populate`]'s read: `POPULATE_READ` over the distinct page runs.
     fn populate(&self, ids: &[u32]) -> Result<(), EngramError> {
         let page = u64::try_from(self.page).expect("a page size fits a u64");
         for (first, len) in self.page_runs(ids)? {
-            let addr = first as *mut libc::c_void;
+            let addr = first as *mut std::ffi::c_void;
             // SAFETY: page_runs joins only overlapping or adjacent whole
             // pages inside the same file mapping.
             unsafe { os::populate_span(addr, len, page, || os::advise_populate(addr, len)) }
@@ -809,7 +812,7 @@ impl TableBytes<'_> {
         // rounds a row out to the mapping's own pages), and `vec` holds one
         // byte for each of the at most `MINCORE_PAGES` pages of that range.
         // SAFETY: the caller's contract above.
-        unsafe { os::mincore(at as *mut libc::c_void, len, &mut vec) }
+        unsafe { os::mincore(at as *mut std::ffi::c_void, len, &mut vec) }
             .map_err(|e| self.io("mincore", e.into()))?;
         Ok(vec)
     }
@@ -988,6 +991,9 @@ impl Engram {
     }
 }
 
+/// The page faults a process or a thread has taken, major and minor.
+pub use os::FaultCounts as Faults;
+
 /// Faults this process has taken, from `getrusage(RUSAGE_SELF)`.
 ///
 /// One syscall, no allocation — cheap enough to sample around a batch.
@@ -996,19 +1002,11 @@ impl Engram {
 /// advise put the folio in the page cache with its read in flight, and the
 /// later touch waits on it and is counted **minor**. Major faults alone would
 /// say a prefetched arm did no IO at all.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Faults {
-    pub major: u64,
-    pub minor: u64,
-}
-
-/// glibc `bits/resource.h` defines `RUSAGE_THREAD` as 1; the `libc` crate
-/// exposes it for uclibc and emscripten but not for linux-gnu.
-const RUSAGE_THREAD: libc::c_int = 1;
-
-/// This process's fault counts right now.
+///
+/// Windows keeps one count with no major and minor split: it refuses the pair,
+/// and that panics by name.
 pub fn faults() -> Faults {
-    faults_of(libc::RUSAGE_SELF)
+    faults_of(os::FaultScope::Process)
 }
 
 /// The **calling thread's** fault counts right now.
@@ -1017,29 +1015,15 @@ pub fn faults() -> Faults {
 /// say which thread paid for a fault, and the whole claim of moving the read
 /// off the step thread is that the step thread stops taking them. Sample it on
 /// the thread it describes — a thread cannot ask for another's. Linux only: a
-/// kernel without `RUSAGE_THREAD` (macOS) refuses it, and that panics by name.
+/// platform without a per-thread count (macOS, Windows) refuses it, and that
+/// panics by name.
 pub fn faults_thread() -> Faults {
-    faults_of(RUSAGE_THREAD)
+    faults_of(os::FaultScope::Thread)
 }
 
-fn faults_of(who: libc::c_int) -> Faults {
-    // SAFETY: `usage` is a live, writable `rusage` for the duration of the call
-    // and `getrusage` fills it or leaves it untouched.
-    let (rc, usage) = unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        let rc = libc::getrusage(who, &mut usage);
-        (rc, usage)
-    };
-    assert_eq!(
-        rc,
-        0,
-        "getrusage({who}) refused: {}",
-        std::io::Error::last_os_error()
-    );
-    Faults {
-        major: usage.ru_majflt.max(0) as u64,
-        minor: usage.ru_minflt.max(0) as u64,
-    }
+fn faults_of(scope: os::FaultScope) -> Faults {
+    os::fault_counts(scope)
+        .unwrap_or_else(|e| panic!("the fault counts of {scope:?} are refused: {e}"))
 }
 
 #[cfg(test)]
@@ -1047,20 +1031,20 @@ mod tests {
     use super::{EngramError, RawTensorInfo, Site, adjacent_runs};
 
     std::thread_local! {
-        static MADVISE_CALLS: std::cell::RefCell<Vec<(usize, usize, libc::c_int)>> =
+        static MADVISE_CALLS: std::cell::RefCell<Vec<(usize, usize, os::Advice)>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// # Safety
     /// `addr` and `len` must name whole pages inside a read-only file mapping.
     pub(super) unsafe fn recording_madvise(
-        addr: *mut libc::c_void,
+        addr: *mut std::ffi::c_void,
         len: usize,
-        advice: libc::c_int,
-    ) -> libc::c_int {
+        advice: os::Advice,
+    ) -> Result<(), os::OsError> {
         // SAFETY: the caller supplies whole pages in a read-only file mapping.
-        let rc = unsafe { libc::madvise(addr, len, advice) };
-        if rc == 0 {
+        let rc = unsafe { os::advise_mapped(addr, len, advice) };
+        if rc.is_ok() {
             MADVISE_CALLS.with_borrow_mut(|calls| calls.push((addr as usize, len, advice)));
         }
         rc
@@ -1107,7 +1091,7 @@ mod tests {
                             at.is_multiple_of(page)
                                 && len > 0
                                 && len.is_multiple_of(page)
-                                && advice == libc::MADV_WILLNEED
+                                && advice == os::Advice::WillNeed
                         }),
                         "prefetch must use WILLNEED over whole pages"
                     );
@@ -1129,6 +1113,38 @@ mod tests {
                     assert!(MADVISE_CALLS.with_borrow(Vec::is_empty));
                 }
             }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// An eviction drops the mapping's entries and, where the platform has
+    /// the call, the page cache's pages, and goes on where it has none; the
+    /// next read of an evicted row is the file's bytes. Mutant: the page-cache
+    /// half's refusal returned as the eviction's error fails on macOS and
+    /// Windows, where the platform has no such call.
+    #[test]
+    fn an_eviction_goes_on_where_the_platform_keeps_its_cache_pages() {
+        let page = super::page_size();
+        let rows = 8usize;
+        let path = std::env::temp_dir().join(format!("engram-evict-{}", std::process::id()));
+        let mut bytes = vec![0u8; page + rows * page];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i / page) as u8;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let tensor = RawTensorInfo {
+            name: "blk.1.engram_embd.weight".to_string(),
+            dims: vec![(page / 4) as u64, rows as u64],
+            type_id: 0,
+            offset: 0,
+            nbytes: Some((rows * page) as u64),
+        };
+        let site = Site::open(&path, (page as u64, bytes.len() as u64), &tensor, (0, 8)).unwrap();
+        site.evict_rows(&[1, 2, 5]).expect("the rows evict");
+        site.evict().expect("the table evicts");
+        for id in 0..rows as u32 {
+            let row = site.row(id).expect("the row reads");
+            assert!(row.iter().all(|&b| b == (id + 1) as u8), "row {id}");
         }
         std::fs::remove_file(&path).unwrap();
     }
