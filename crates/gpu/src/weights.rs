@@ -1768,7 +1768,9 @@ impl SegmentLoad {
 
     /// The weights uploaded, once the ring's copies have ended.
     pub(crate) fn finish(self, stream: &CudaStream) -> Result<Weights, GpuError> {
-        let SegmentLoad { ring, weights, .. } = self;
+        let SegmentLoad {
+            mut ring, weights, ..
+        } = self;
         let done = ring.finish(stream);
         drop(ring);
         done.map(|()| weights)

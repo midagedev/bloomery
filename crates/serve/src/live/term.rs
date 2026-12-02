@@ -257,8 +257,8 @@ pub(super) fn restore(cap: Option<Capture>, utf8: bool) -> io::Result<()> {
     left
 }
 
-/// The terminal back without a lock or an allocation, for a signal handler
-/// and a panic: stderr and the main screen when the view is open, then the
+/// The terminal back for a signal handler and a panic, on Unix without a lock
+/// or an allocation: stderr and the main screen when the view is open, then the
 /// settings. The lines the view held stay held.
 pub(super) fn restore_raw() {
     let Some(tty) = TTY.get() else {

@@ -68,7 +68,7 @@ pub(crate) struct UploadRing {
 /// What a counting ring told [`load_progress`] it would place, and what it has staged.
 struct Counted {
     budget: u64,
-    staged: std::cell::Cell<u64>,
+    staged: u64,
 }
 
 /// Whether a piece of a file mapping is read from the file into its slot instead of copied
@@ -157,17 +157,14 @@ impl UploadRing {
     pub(crate) fn report_load(&mut self, budget: usize) {
         let budget = u64::try_from(budget).unwrap_or(u64::MAX);
         load_progress::expect(budget);
-        self.counted = Some(Counted {
-            budget,
-            staged: std::cell::Cell::new(0),
-        });
+        self.counted = Some(Counted { budget, staged: 0 });
     }
 
     /// `bytes` staged: the load's progress moves by them when this ring counts.
-    fn staged(&self, bytes: usize) {
-        if let Some(c) = &self.counted {
+    fn staged(&mut self, bytes: usize) {
+        if let Some(c) = &mut self.counted {
             let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-            c.staged.set(c.staged.get().saturating_add(bytes));
+            c.staged = c.staged.saturating_add(bytes);
             load_progress::placed(bytes);
         }
     }
@@ -322,10 +319,13 @@ impl UploadRing {
 
     /// Wait for every copy this ring enqueued: the load's one synchronize,
     /// which the caller owes before anything it staged is read or released.
-    pub(crate) fn finish(&self, stream: &CudaStream) -> Result<(), GpuError> {
+    pub(crate) fn finish(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
         stream.synchronize()?;
-        if let Some(c) = &self.counted {
-            load_progress::placed(c.budget.saturating_sub(c.staged.replace(c.budget)));
+        if let Some(c) = &mut self.counted {
+            load_progress::placed(
+                c.budget
+                    .saturating_sub(std::mem::replace(&mut c.staged, c.budget)),
+            );
         }
         Ok(())
     }

@@ -1381,6 +1381,11 @@ models (the --model word is optional with a model file: the file's architecture 
                 },
             );
         });
+        // The machine's own census failing is no row's verdict: every row would read it as its
+        // probe refusal, so it ends the recommendation as the machine read does.
+        if let Some(Err(why)) = given.get() {
+            return refuse(Code::NoDevice, why.clone().into());
+        }
         if let Some(e) = failed {
             return refuse(Code::Refused, e.into());
         }
