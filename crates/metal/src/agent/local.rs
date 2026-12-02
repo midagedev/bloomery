@@ -26,7 +26,7 @@ use serve::listener::Listener;
 use super::drive::World;
 use super::fit::{self, CTX_DEFAULT, Fits, Unfit, Wants};
 use super::flags::Args;
-use super::pick::{Machine, Plan, PlanRefusal, REVISION, Row};
+use super::pick::{Machine, Plan, PlanRefusal, REVISION, Row, estimate};
 use super::refuse::{self, NAME, Refusal};
 use crate::census::MetalCensus;
 use crate::model_arg::{self, Model, ResolveError};
@@ -123,6 +123,19 @@ impl Hub {
                 index.as_deref(),
             )),
         }
+    }
+
+    /// The bytes of all of `row`'s files in the listing, those the cache holds included: what a
+    /// load of the set takes, whatever is still to fetch.
+    fn set_bytes(&mut self, row: &Row) -> Result<u64, String> {
+        let root = self.root.clone();
+        let repo = self.repo(row.repo).map_err(|e| e.to_string())?;
+        let entries: &[Entry] = repo.listed.as_deref().unwrap_or(&repo.cached);
+        let index = repo.index(row, &root).map_err(|e| e.to_string())?;
+        let files = catalog::row_files(row.files(), entries, index.as_deref())
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("{}: the listing lacks {}", row.repo, row.variant))?;
+        Ok(files.iter().map(|file| file.size).sum())
     }
 
     /// The file or folder the plan of `row` reads: the cache's own when it holds the whole set,
@@ -259,6 +272,28 @@ where
     }
 
     fn plan(&mut self, row: &'static Row, wants: &Wants, free: u64) -> Result<Plan, PlanRefusal> {
+        if !row.plans_from_header() {
+            // The cache's own folder is planned as any other; the files still to come are not.
+            let held = self.hub().and_then(|hub| {
+                let avail = hub.avail(row).map_err(|e| refuse::hf_refusal(&e))?;
+                match avail {
+                    Avail::Present { download_bytes: 0 } => Ok(None),
+                    Avail::Present { .. } => hub
+                        .set_bytes(row)
+                        .map(Some)
+                        .map_err(|why| Refusal::new(Code::Refused, why)),
+                    Avail::NotInRepo | Avail::OfflineUncached => Ok(None),
+                }
+            });
+            match held {
+                Ok(Some(bytes)) => return estimate(bytes, free),
+                Ok(None) => {}
+                Err(refusal) => {
+                    eprintln!("{NAME}: pick: {}:{}: {refusal}", row.repo, row.variant);
+                    return Err(PlanRefusal::header());
+                }
+            }
+        }
         let path = match self.hub().map(|hub| hub.header(row)) {
             Ok(Ok(path)) => path,
             Ok(Err(why)) => {
@@ -272,7 +307,7 @@ where
         };
         match fit::of_path(&path, wants, CTX_DEFAULT, free) {
             Ok(fits) => Ok(Plan {
-                ctx: u64::try_from(fits.ctx).unwrap_or(u64::MAX),
+                ctx: Some(u64::try_from(fits.ctx).unwrap_or(u64::MAX)),
                 fit: catalog::Fit::Planned,
             }),
             Err(unfit) => {
@@ -544,7 +579,7 @@ mod tests {
         assert_eq!(
             plan,
             Plan {
-                ctx: 4096,
+                ctx: Some(4096),
                 fit: catalog::Fit::Planned
             }
         );
@@ -555,6 +590,68 @@ mod tests {
                 .expect("the cache")
                 .is_empty()
         );
+    }
+
+    /// A folder the seat plans only from its whole files (Inkling 2 Mini's, whose NVFP4 global
+    /// scales are tensor data) is decided on its bytes while the cache lacks it: no header is read
+    /// and nothing is written under the cache's `headers`, a room under the bytes is `no-fit`
+    /// naming them (the whole set's, the cache's part of it included), and once the cache holds the folder whole the plan reads the cache's own
+    /// folder (the synthetic folder here is refused as a file the seat does not run, which an
+    /// estimate would not be). Mutant: a plan that reads a header-only copy of such a folder.
+    #[test]
+    fn a_folder_planned_only_from_its_whole_files_is_an_estimate_until_it_is_cached() {
+        let row: &'static Row = crate::agent::pick::models()
+            .iter()
+            .find(|model| model.name == "inkling-2-mini")
+            .and_then(|model| model.rows.first())
+            .expect("the Inkling row");
+        let dir = scratch("estimate");
+        let index = br#"{"weight_map":{"t0":"a.safetensors"}}"#;
+        let files: [(&str, &[u8]); 3] = [
+            ("model.safetensors.index.json", index),
+            ("a.safetensors", b"aaaa"),
+            ("config.json", b"{}"),
+        ];
+        let client = hub(&dir, row.repo, &files, &[], &[]);
+        let root = client.root.clone();
+        let mut local = world(client.clone());
+        let total: u64 = files.iter().map(|(_, body)| body.len() as u64).sum();
+        let held = local
+            .plan(row, &Wants::default(), total)
+            .expect("the folder holds on its bytes");
+        assert_eq!(
+            held,
+            Plan {
+                ctx: None,
+                fit: catalog::Fit::Estimate
+            }
+        );
+        assert!(
+            !remote::headers_dir(&root, row.repo, REVISION).exists(),
+            "an estimate reads no header"
+        );
+        let short = local
+            .plan(row, &Wants::default(), total - 1)
+            .expect_err("a room under the bytes");
+        assert_eq!(
+            (short.code.as_str(), short.need_bytes),
+            ("no-fit", Some(total))
+        );
+        // A folder the cache holds in part still takes all its bytes: the room is judged on the set.
+        cache(&client, row.repo, &["config.json"]);
+        let part = world(client.clone())
+            .plan(row, &Wants::default(), total - 1)
+            .expect_err("a room under the whole set's bytes");
+        assert_eq!(
+            (part.code.as_str(), part.need_bytes),
+            ("no-fit", Some(total))
+        );
+        let paths: Vec<&str> = files.iter().map(|(path, _)| *path).collect();
+        cache(&client, row.repo, &paths);
+        let refused = world(client)
+            .plan(row, &Wants::default(), total)
+            .expect_err("the cache's own folder is read, and this one is no model");
+        assert_eq!(refused.code, "unsupported");
     }
 
     /// A row whose header cannot be read is the plan's refusal `header`, which `rejected` names, not

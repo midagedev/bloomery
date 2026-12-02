@@ -11,9 +11,18 @@ use super::pick::{Model, Row};
 const MLX_GATE: &str =
     "an MLX 4-bit folder of a shape the Metal gate checks on its 4-layer fixture split";
 
+const INKLING_GATE: &str =
+    "an MLX 4-bit folder whose cut the Metal gate checks against mlx-lm's own modules";
+
 const RUNS: Status = Status::Unverified {
     why: "the file runs; no gate checks its shape",
 };
+
+/// The folders whose plan reads tensor data, not only the header: a header-only copy holds zeros
+/// where the data is, and the seat refuses a zero scale. Such a folder is planned from its whole
+/// files, so a pick whose cache lacks them decides it from its bytes alone ([`super::pick::estimate`]).
+/// Inkling 2 Mini's NVFP4 experts carry a global scale each as a tensor.
+pub(super) static WHOLE_FILES: &[&str] = &["mlx-community/Inkling-2-Mini-4bit"];
 
 pub(super) static MODELS: &[Model] = &[
     Model {
@@ -94,6 +103,19 @@ pub(super) static MODELS: &[Model] = &[
             repo: "LiquidAI/LFM3-1.7B-MLX-4bit",
             bytes: 991_133_347,
             status: Status::Verified { evidence: MLX_GATE },
+        }],
+    },
+    Model {
+        name: "inkling-2-mini",
+        aliases: &["inkling2"],
+        rows: &[Row {
+            variant: "mlx-4bit",
+            kind: Kind::Folder,
+            repo: "mlx-community/Inkling-2-Mini-4bit",
+            bytes: 17_334_682_159,
+            status: Status::Verified {
+                evidence: INKLING_GATE,
+            },
         }],
     },
     Model {
@@ -206,6 +228,29 @@ mod tests {
         doc.sort();
         data.sort();
         assert_eq!(doc, data);
+    }
+
+    /// The folders planned only from their whole files are rows of the table, and a GGUF set is
+    /// planned from its header whatever it is. Mutant: a repo listed here that no row names.
+    #[test]
+    fn the_whole_files_folders_are_rows_of_the_table() {
+        for repo in WHOLE_FILES {
+            let row = MODELS
+                .iter()
+                .flat_map(|model| model.rows)
+                .find(|row| row.repo == *repo)
+                .unwrap_or_else(|| panic!("{repo} names no row"));
+            assert_eq!(row.kind, Kind::Folder, "{repo}");
+            assert!(!row.plans_from_header(), "{repo}");
+        }
+        for row in MODELS.iter().flat_map(|model| model.rows) {
+            assert_eq!(
+                row.plans_from_header(),
+                !WHOLE_FILES.contains(&row.repo),
+                "{}",
+                row.repo
+            );
+        }
     }
 
     /// A model's rows are in rank order: every verified row before any unverified one, so the

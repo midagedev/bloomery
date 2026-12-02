@@ -10,12 +10,16 @@
 //! Every row the pick asks about is planned from its header (`fit: planned`, [`super::fit`]): the
 //! cache's own file when it holds the set whole, else a header-only copy read from the hub by
 //! range. A row whose header cannot be read is rejected as `plan:header`, with the cause on stderr.
+//! A folder whose plan reads tensor data ([`super::rows::WHOLE_FILES`]) has no header-only plan:
+//! with its set not whole in the cache it is decided from its bytes alone (`fit: estimate`,
+//! [`estimate`]), and the start plans the folder once it is downloaded.
 
 use std::path::PathBuf;
 
 use bloomery_placement::placement::devices::DeviceInfo;
 use hf::catalog::{Avail, CatalogError, Files, Fit, Kind, Reason, Status};
 use serde_json::{Map, Value, json};
+use serve::exit::Code;
 
 use super::fit::Unfit;
 
@@ -44,6 +48,13 @@ pub struct Row {
 }
 
 impl Row {
+    /// Whether the seat plans this row from a header-only copy of its files; a folder in
+    /// [`super::rows::WHOLE_FILES`] is planned only from its whole files.
+    #[must_use]
+    pub fn plans_from_header(&self) -> bool {
+        !(self.kind == Kind::Folder && super::rows::WHOLE_FILES.contains(&self.repo))
+    }
+
     /// What names this row's files in its repo, as the hub's helpers read it.
     #[must_use]
     pub fn files(&self) -> Files<'_> {
@@ -200,9 +211,31 @@ impl Machine {
 /// The plan of one row, when it holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// The cache rows the start serves.
-    pub ctx: u64,
+    /// The cache rows the start serves; `None` for an estimate, which reads no header.
+    pub ctx: Option<u64>,
     pub fit: Fit,
+}
+
+/// The verdict on a row the seat plans only from its whole files ([`Row::plans_from_header`])
+/// while the cache holds not all of them: the bytes of its whole set, the cache's part included
+/// (what a load takes), against the `free` bytes of the device, no header read. The files then come to a start whole, and the start's own
+/// fit check of them is the plan, with its `ctx` and the flags it judges.
+///
+/// # Errors
+/// [`PlanRefusal`] `no-fit`, naming the bytes, when they exceed `free`.
+pub fn estimate(set_bytes: u64, free: u64) -> Result<Plan, PlanRefusal> {
+    if set_bytes > free {
+        return Err(PlanRefusal {
+            code: Code::NoFit.name().to_owned(),
+            need_bytes: Some(set_bytes),
+            ctx_offer: None,
+            cause: String::new(),
+        });
+    }
+    Ok(Plan {
+        ctx: None,
+        fit: Fit::Estimate,
+    })
 }
 
 /// The refusal of one row: the plan's code word, the bytes it asked where it says, the count
@@ -599,7 +632,7 @@ mod tests {
                 });
             }
             Ok(Plan {
-                ctx: 4096,
+                ctx: Some(4096),
                 fit: Fit::Planned,
             })
         }
@@ -618,6 +651,30 @@ mod tests {
             .iter()
             .map(|r| (r.row.variant, r.why.to_string()))
             .collect()
+    }
+
+    /// An estimate holds on its bytes alone and says so: `fit` `estimate` and a `ctx` of null,
+    /// where a plan's is a number; a room under the bytes is `no-fit` naming them. Mutant: an
+    /// estimate that carries a `ctx` or passes a room under its bytes.
+    #[test]
+    fn an_estimate_is_decided_on_bytes_and_has_no_ctx() {
+        assert_eq!(
+            estimate(100, 100).expect("holds"),
+            estimate(1, 100).expect("holds")
+        );
+        let refused = estimate(101, 100).expect_err("short");
+        assert_eq!(
+            (refused.code.as_str(), refused.need_bytes),
+            ("no-fit", Some(101))
+        );
+        let picked = Picked {
+            row: &MODEL.rows[0],
+            plan: estimate(1, 100).expect("holds"),
+            download_bytes: 1,
+        };
+        let fields = pick_fields(&picked);
+        assert_eq!(fields["fit"], "estimate");
+        assert_eq!(fields["ctx"], Value::Null);
     }
 
     /// The best-ranked verified row that holds is picked; the row below it is never asked and the
@@ -716,7 +773,7 @@ mod tests {
 
             fn probe(&mut self, _: &'static Row) -> Result<Plan, PlanRefusal> {
                 Ok(Plan {
-                    ctx: 4096,
+                    ctx: Some(4096),
                     fit: Fit::Planned,
                 })
             }
