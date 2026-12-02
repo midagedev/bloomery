@@ -21,14 +21,23 @@
 //!
 //! - The body holds one sequence: its visits' stores of one context and their convolution
 //!   rings. It has no slot rows, so `--parallel` above 1 is refused by name before any plan.
-//! - Every store of the body is positional, so it takes positions back as far as its conv ring
-//!   holds them: a rollback is at most [`Body::rollback_reach`] positions below the end the
-//!   body has written to, and `Rollback for Body` refuses a deeper one by name. A request keeps
-//!   the prefix it shares with what the slot holds down to that floor
-//!   ([`Body::rollback_floor`]); a shorter shared prefix is kept 0, the slot reset and the
-//!   prompt fed again. The draft is the other path that asks a body for a rollback: a verify
-//!   writes its rows' end, and the commit of its kept rows takes back at most a draft block's
-//!   rows less one, inside the reach. The seat runs no prompt cache and takes no snapshot.
+//! - Every store of the body is positional but its conv rings, so it takes positions back as
+//!   far as its conv ring holds them: a rollback is at most [`Body::rollback_reach`] positions
+//!   below the end the body has written to, and `Rollback for Body` refuses a deeper one by
+//!   name. A request keeps the prefix it shares with what the slot holds down to that floor
+//!   ([`Body::rollback_floor`]); below it, the nearest checkpoint ([`Body::kept`]): a copy of
+//!   the conv rings alone, taken where a prompt call ends. The server's marks (where a user
+//!   message opens) cut a call ([`Seat::splits`]), so a point stands at each mark, and a
+//!   request that shares a conversation up to one restarts there instead of at 0. A restore
+//!   leaves each windowed visit's K/V ring as it stands, and a ring of 1,536 rows over a
+//!   1,024-key window keeps the keys a pass at the point reads only while the written end is at
+//!   most 513 positions past it ([`Body::restore_floor`]): a mark followed by a longer tail (the
+//!   prompt after it and the reply) is a named miss (`overrun` in the keep sentence), the
+//!   request runs from 0. Copying the window rows as well would lift that bound. A shorter
+//!   shared prefix with no point is kept 0, the slot reset and the prompt fed again. The draft
+//!   is the other path that asks a body for a rollback: a verify writes its rows' end, and the
+//!   commit of its kept rows takes back at most a draft block's rows less one, inside the
+//!   reach. The seat runs no prompt cache and takes no snapshot.
 //! - The prompt runs by the body's prompt rule (`app::Prompt`): whatever the session does
 //!   with the ids, the seat does the same, and the first id of the answer is a step of the
 //!   last prompt id.
@@ -97,7 +106,7 @@ use std::time::Instant;
 use super::folder;
 use super::recalled::{RECALL_ROWS, RECALL_WIDTH};
 use super::served::ServedDraft;
-use app::{Keep, Prompt, Session};
+use app::{Prompt, Session};
 use bloomery_gpu::arch::inkling2::Body;
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::model::{ChainBody, Rows, StepMode};
@@ -182,10 +191,6 @@ pub const ACTS_ON: &[&str] = &[
 
 /// Why the seat takes no sequence state: it runs no prompt cache.
 const NO_CACHE: &str = "the inkling2 seat runs no prompt cache";
-
-/// Why a prefix further below the written end than the conv ring holds is not kept.
-const PAST_REACH: &str = "the conv ring holds a pass of positions: a prefix is kept only down to the written end \
-     less that";
 
 /// A verify of a proposal: the token at the target's position, then the draft's 7 ids.
 const VERIFY_ROWS: usize = 8;
@@ -694,12 +699,12 @@ impl Inkling2 {
         })
     }
 
-    /// The body's keep rule ([`Keep::keepable`]): `n` from the body's floor up to the held
-    /// sequence, else nothing.
+    /// The body's keep rule ([`Session::keep_query`]): `n` from the body's floor up to the held
+    /// sequence, else the nearest checkpoint at or below `n` that the window rings still serve,
+    /// else nothing; the sentence names the rule that kept less (a checkpoint the written end
+    /// has passed is `overrun`).
     fn body_keep(&self, n: usize) -> (usize, Option<String>) {
-        let at = u32::try_from(n).unwrap_or(u32::MAX);
-        let kept = <Body as Keep>::keepable(self.s.model(), at) as usize;
-        (kept, (kept < n).then(|| PAST_REACH.to_owned()))
+        self.s.keep_query(n)
     }
 }
 
@@ -898,8 +903,9 @@ impl Seat for Inkling2 {
     }
 
     /// Asked only for a position [`Seat::keep`] granted: the draft no longer follows the
-    /// sequence ([`ServedDraft::moved`]), and the session's cut is the body's rollback, refused
-    /// by name below its floor (`inkling2::Body::rollback`).
+    /// sequence ([`ServedDraft::moved`]), and the session's cut is the body's rollback, by
+    /// position from its floor up or from the checkpoint at `pos`, refused by name elsewhere
+    /// (`inkling2::Body::rollback`).
     fn rollback(&mut self, pos: u32) -> Result<(), GateError> {
         self.draft.moved();
         Ok(self.s.cut(pos)?)
@@ -913,9 +919,16 @@ impl Seat for Inkling2 {
             .keep(n, self.s.model().pos(), |m| self.body_keep(m))
     }
 
-    /// Nowhere: no prompt call is cut for a prefix a later request keeps.
-    fn splits(&self, _first: usize, _end: usize, _marks: &[usize]) -> Vec<usize> {
-        Vec::new()
+    /// At every mark inside the call: the body takes a checkpoint where a prompt call ends
+    /// ([`app::Prompt`]), so a call cut at a mark leaves the point a later request that shares
+    /// the conversation up to it restarts from. The body keeps two points (its budget at no
+    /// inner spacing): the newest mark and the call's end.
+    fn splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
+        marks
+            .iter()
+            .copied()
+            .filter(|&mark| first < mark && mark < end)
+            .collect()
     }
 
     /// Never asked: the seat's prompt cache budget is 0.
@@ -1526,7 +1539,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         }),
     };
     let device = card.name.clone();
-    let vocab = Arc::new(Vocab::new(tok)?);
+    let vocab = Arc::new(Vocab::new(tok)?.with_chat_template(&chat.template)?);
     let engine = SeatEngine::spawn(
         move || Inkling2::open(open),
         slot_ctx,

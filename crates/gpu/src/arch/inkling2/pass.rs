@@ -561,8 +561,9 @@ impl GpuModel<Body> {
                     ),
                 ));
             }
-            body.held = u32::MAX;
             let rows = pass.rows;
+            body.apply_cut(gpu.stream())?;
+            body.held = u32::MAX;
             let passes = ids.len().div_ceil(rows);
             for (i, chunk) in ids.chunks(rows).enumerate() {
                 let first = i * rows;
@@ -586,7 +587,7 @@ impl GpuModel<Body> {
                 }
             }
             body.held = pos + n;
-            body.end = body.end.max(body.held);
+            body.wrote_to(body.held);
             Ok(true)
         })?;
         let token =

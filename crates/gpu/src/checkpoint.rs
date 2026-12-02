@@ -49,7 +49,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer, sys};
-use runtime::seqstate::{self, Cut, Kept, Ledger, Price, Stats, Take, Why};
+use runtime::seqstate::{self, Cut, Floors, Kept, Ledger, Price, Stats, Take, Why};
 
 use crate::graph::cu;
 use crate::model::ChainBody;
@@ -289,6 +289,18 @@ impl Checkpoints {
         }
     }
 
+    /// [`Checkpoints::kept`] for a body that also takes a cut back by position, with no copy
+    /// ([`Ledger::keep_floored`]): `floors` say from where it does and from which checkpoint a
+    /// restore is sound. With no store to copy ([`Checkpoints::stateless`]) it is
+    /// [`Checkpoints::kept`].
+    #[must_use]
+    pub fn kept_floored(&self, n: u32, held: u32, floors: Floors) -> Kept {
+        match &self.ledger {
+            Some(ledger) => ledger.keep_floored(n, held, floors),
+            None => self.kept(n, held),
+        }
+    }
+
     /// A prompt call begins at `from`, the position the model stands at,
     /// ahead of its takes ([`Ledger::call`]): a call that begins after steps,
     /// a reply's own, takes points that leave before the end of the request's
@@ -335,6 +347,23 @@ impl Checkpoints {
         if cut != Cut::Stay {
             self.points.retain(|&(p, _)| p <= n);
         }
+        Ok(())
+    }
+
+    /// A cut to `n` of the `held` positions that the body takes by position, its copied stores
+    /// holding what a step at `n` reads ([`Ledger::by_position`]): every point past `n` is
+    /// dropped as another branch's, nothing is planned, and a restore already waiting stays.
+    /// Refused by name past `held`.
+    pub fn by_position(&mut self, n: u32, held: u32) -> Result<(), GpuError> {
+        let Some(ledger) = self.ledger.as_mut() else {
+            return if n > held {
+                Err(refused(seqstate::CheckpointError::Past { n, held }))
+            } else {
+                Ok(())
+            };
+        };
+        ledger.by_position(n, held).map_err(refused)?;
+        self.points.retain(|&(p, _)| p <= n);
         Ok(())
     }
 

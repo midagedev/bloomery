@@ -215,6 +215,10 @@ pub enum Why {
     Missed { lost: Option<u32> },
     /// A body's own rule, which states no reason of its own.
     Rule,
+    /// The checkpoint at `point` lies at or below `asked`, but the body's window rings were
+    /// written on past the keys a restore there reads ([`Floors::restore`]): the cut keeps
+    /// nothing.
+    Overrun { point: u32 },
 }
 
 impl Why {
@@ -228,6 +232,7 @@ impl Why {
             Why::Missed { lost: None } => "no-checkpoint",
             Why::Missed { lost: Some(_) } => "evicted",
             Why::Rule => "rule",
+            Why::Overrun { .. } => "overrun",
         }
     }
 }
@@ -274,8 +279,23 @@ impl fmt::Display for Kept {
                  none lies below it; the recurrent state stands at {held}"
             ),
             Why::Rule => write!(f, "the body's rule keeps {at} of {asked} (held {held})"),
+            Why::Overrun { point } => write!(
+                f,
+                "the checkpoint at {point} (at or below {asked}) cannot be restored: the window \
+                 rings were written on past the keys it reads; the state stands at {held}"
+            ),
         }
     }
+}
+
+/// The two floors of a body that takes positions back by position and from checkpoints
+/// ([`Ledger::keep_floored`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Floors {
+    /// The lowest position a cut takes back to by position.
+    pub by_position: u32,
+    /// The lowest checkpoint a cut restores from.
+    pub restore: u32,
 }
 
 /// What a cut does to the stores the ledger copies.
@@ -556,6 +576,38 @@ impl Ledger {
             Some(p) => at(p, Why::Checkpoint { lost }),
             None => at(0, Why::Missed { lost }),
         }
+    }
+
+    /// [`Ledger::keep`] for a body that takes a position back two ways: by position, with no
+    /// copy, from `floors.by_position` up to `held` (`Why::Rule`), and from a checkpoint at or
+    /// above `floors.restore`. A checkpoint below that floor is no checkpoint: the nearest one
+    /// at or below `n` being the highest candidate, the cut keeps nothing and says so
+    /// ([`Why::Overrun`]).
+    #[must_use]
+    pub fn keep_floored(&self, n: u32, held: u32, floors: Floors) -> Kept {
+        let kept = self.keep(n, held);
+        match kept.why {
+            Why::Current | Why::Empty => kept,
+            _ if n >= floors.by_position => Kept::rule(n, held, n),
+            Why::Checkpoint { .. } if kept.at < floors.restore => Kept {
+                at: 0,
+                why: Why::Overrun { point: kept.at },
+                ..kept
+            },
+            _ => kept,
+        }
+    }
+
+    /// A cut to `n` of the `held` the model stands at that the body takes by position, the
+    /// copied stores holding what a step at `n` reads: every point past `n` is dropped as
+    /// another branch's, and no copy waits for it. A cut already waiting stays. Refused by name
+    /// past `held`.
+    pub fn by_position(&mut self, n: u32, held: u32) -> Result<(), CheckpointError> {
+        if n > held {
+            return Err(CheckpointError::Past { n, held });
+        }
+        self.drop_past(n);
+        Ok(())
     }
 
     /// Plan a cut to `n` of the `held` the model stands at: nothing at
@@ -1744,6 +1796,98 @@ mod tests {
             "no-checkpoint: the recurrent state stands at 700 and no checkpoint lies at or below \
              511"
         );
+    }
+
+    /// A body that takes positions back by position and from checkpoints keeps `n` from its
+    /// position floor up, else the nearest checkpoint at or above its restore floor, and a
+    /// checkpoint below that floor keeps nothing and names why. Inkling 2's shape on a
+    /// coding job: points at the prefix mark 1,817 and the call's end 1,977, the conv ring taking back
+    /// 8 positions of 2,071 written (floor 2,063), its window rings 513 (restore floor 1,558);
+    /// after a long reply (2,400 written) the restore floor is 1,887 and the mark is overrun.
+    /// Mutants: the restore floor not applied (the 2,400 row keeps 1,817), or the position floor
+    /// not applied (2,065 keeps the point at 1,977).
+    #[test]
+    fn a_floored_keep_grants_a_position_or_a_checkpoint_the_window_rings_still_serve() {
+        let mut l = Ledger::new(2, 0).unwrap();
+        copy(l.take(1_817).unwrap());
+        copy(l.take(1_977).unwrap());
+        let near = Floors {
+            by_position: 2_063,
+            restore: 1_558,
+        };
+        let k = |n, held, floors| l.keep_floored(n, held, floors);
+        assert_eq!(
+            (k(2_071, 2_071, near).at, k(2_071, 2_071, near).why),
+            (2_071, Why::Current)
+        );
+        assert_eq!(
+            (k(2_065, 2_071, near).at, k(2_065, 2_071, near).why),
+            (2_065, Why::Rule)
+        );
+        assert_eq!(
+            (k(2_063, 2_071, near).at, k(2_063, 2_071, near).why),
+            (2_063, Why::Rule)
+        );
+        assert_eq!(k(2_062, 2_071, near).at, 1_977);
+        assert_eq!(k(1_900, 2_071, near).at, 1_817);
+        assert_eq!(k(1_900, 2_071, near).why, Why::Checkpoint { lost: None });
+        assert_eq!(
+            (k(1_700, 2_071, near).at, k(1_700, 2_071, near).why),
+            (0, Why::Missed { lost: None })
+        );
+        assert_eq!(
+            (k(0, 2_071, near).at, k(0, 2_071, near).why),
+            (0, Why::Empty)
+        );
+        let far = Floors {
+            by_position: 2_392,
+            restore: 1_887,
+        };
+        let over = k(1_900, 2_400, far);
+        assert_eq!((over.at, over.why), (0, Why::Overrun { point: 1_817 }));
+        assert_eq!(over.why.code(), "overrun");
+        assert_eq!(
+            over.to_string(),
+            "overrun: the checkpoint at 1817 (at or below 1900) cannot be restored: the window \
+             rings were written on past the keys it reads; the state stands at 2400"
+        );
+        assert_eq!(k(2_000, 2_400, far).at, 1_977);
+        assert_eq!(k(2_395, 2_400, far).at, 2_395);
+    }
+
+    /// A cut by position drops the points past it as another branch's and leaves the ones at or
+    /// below, so the take that follows is not refused as behind a point; it plans no copy and
+    /// leaves a restore already waiting. Past the held position it is refused by name. Mutant: no
+    /// point dropped, and the take at 1,990 is refused.
+    #[test]
+    fn a_cut_by_position_drops_the_points_past_it() {
+        let mut l = Ledger::new(3, 0).unwrap();
+        copy(l.take(1_817).unwrap());
+        copy(l.take(1_977).unwrap());
+        l.by_position(1_990, 2_000).unwrap();
+        assert_eq!(l.positions(), [1_817, 1_977]);
+        l.by_position(1_970, 2_000).unwrap();
+        assert_eq!(l.positions(), [1_817]);
+        assert_eq!(l.pending(), None);
+        assert!(
+            matches!(l.take(1_990), Ok(Take::Copy { .. })),
+            "{:?}",
+            l.positions()
+        );
+        assert_eq!(l.stats().dropped, 1);
+        assert_eq!(
+            l.by_position(2_001, 2_000),
+            Err(CheckpointError::Past {
+                n: 2_001,
+                held: 2_000
+            })
+        );
+        let mut w = Ledger::new(3, 0).unwrap();
+        copy(w.take(100).unwrap());
+        copy(w.take(200).unwrap());
+        assert_eq!(w.cut(100, 200), Ok(Cut::Restore { slot: 0, at: 100 }));
+        w.by_position(100, 100).unwrap();
+        assert_eq!(w.pending(), Some(Cut::Restore { slot: 0, at: 100 }));
     }
 
     /// A take where one stands copies nothing; at 0 nothing; slots are made
