@@ -71,6 +71,7 @@ use serde_json::{Map, Value, json};
 
 use crate::admit;
 use crate::callstream::CallPiece;
+use crate::caps::TemplateCaps;
 use crate::constrain;
 use crate::dsml::{ChatParser, MarkupError, Message, ToolCall, ToolFormat, Tools, parses_tools};
 use crate::embed::Embed;
@@ -417,6 +418,8 @@ impl Server {
         let thinking_off = probe_thinking_off(&template)?;
         let tool_format = ToolFormat::of_chat_template(&template);
         let answer_open = probe_answer_open(&template, tool_format);
+        let object_arguments = needs_object_arguments(&template);
+        let caps = TemplateCaps::probe(&template, tool_format, object_arguments);
         if let Some(dir) = config.slot_save_path.as_ref().filter(|d| !d.is_dir()) {
             return Err(ServeError::SlotSavePath(dir.clone()));
         }
@@ -455,7 +458,17 @@ impl Server {
                  answer block, except on a request whose output is scanned for tool calls: the \
                  answer block takes the slot where the model opens a call, so that prompt is the \
                  template's own effort-0 render, the model may think before it calls and its \
-                 thinking comes back as reasoning_content"
+                 thinking comes back as reasoning_content (/props thinking_off_with_tools: \
+                 may_think)"
+            );
+        } else if tool_format == ToolFormat::Inkling {
+            eprintln!(
+                "bloomery-serve: chat template: no generation prompt and an assistant turn that is \
+                 not an answer block; reasoning_effort \"none\", enable_thinking false and \
+                 reasoning_budget 0 are refused, except on a request whose output is scanned for \
+                 tool calls: that prompt is the template's own effort-0 render, the model may \
+                 think before it calls and its thinking comes back as reasoning_content \
+                 (/props thinking_off_with_tools: may_think)"
             );
         }
         let vocab = Arc::new(constrain::Vocab::read(&*tok));
@@ -467,7 +480,8 @@ impl Server {
             vocab,
             fatal_linger: config.fatal_linger,
             tool_format,
-            object_arguments: needs_object_arguments(&template),
+            caps,
+            object_arguments,
             typed_content: keeps_typed_content(template.source()),
             thinking_off,
             answer_open,
@@ -755,6 +769,9 @@ struct State {
     template: ChatTemplate,
     /// The tool-call markup the template teaches, read from its source once.
     tool_format: ToolFormat,
+    /// What the template takes ([`TemplateCaps::probe`]), decided once: `/props`'
+    /// `chat_template_caps` and `/api/show`'s `capabilities` both state it.
+    caps: TemplateCaps,
     /// Whether the template reads a tool call's `arguments` as an object
     /// ([`needs_object_arguments`]), decided once.
     object_arguments: bool,
@@ -2520,7 +2537,7 @@ fn show(state: &State, b: &Map<String, Value>) -> Result<Value, ApiError> {
         info.insert(format!("{arch}.context_length"), json!(state.info.ctx_max));
     }
     let mut capabilities = vec!["completion"];
-    if !matches!(state.tool_format, ToolFormat::Unparsed) {
+    if state.caps.tools() {
         capabilities.push("tools");
     }
     if state.media.is_some() {
@@ -2544,7 +2561,8 @@ fn props(state: &State) -> Value {
         "total_slots": state.parallel,
         "chat_template": state.template.source(),
         "thinking_off": state.thinking_off.word(),
-        "chat_template_caps": {},
+        "thinking_off_with_tools": thinking_off_with_tools(state.tool_format),
+        "chat_template_caps": state.caps.props(),
         "bos_token": state.info.bos_text,
         "eos_token": state.info.eos_text,
         "modalities": {
@@ -3529,6 +3547,22 @@ impl ThinkingOff {
             ),
             ThinkingOff::Switch { .. } | ThinkingOff::Neither => None,
         }
+    }
+}
+
+/// What `/props`' `thinking_off_with_tools` says of a request for no thinking whose output is
+/// scanned for tool calls ([`parses_tools`]): `"same"` when it gets what `thinking_off` names,
+/// and `"may_think"` on Inkling 2's template, where the request keeps the template's own effort-0
+/// prompt (the answer block [`thinking_off_prompt`] ends the other requests' prompts with takes
+/// the slot where the model opens its call) and the model, which opens a thinking block at effort
+/// 0 whatever the prompt, may think before it calls: its thinking comes back as
+/// `reasoning_content`. A prompt that makes it write no thinking before a call does not exist
+/// for that model: a banned thinking opener leaves it writing broken blocks, and a closed empty
+/// thinking block in the prompt is followed by one it opens itself.
+fn thinking_off_with_tools(format: ToolFormat) -> &'static str {
+    match format {
+        ToolFormat::Inkling => "may_think",
+        _ => "same",
     }
 }
 
@@ -5550,10 +5584,13 @@ mod tests {
         argv_redacted, carries_media, check_slots, content_text, deny_line, engine_object, id_half,
         media_error, needs_object_arguments, probe_thinking_off, shutdown_allowed,
     };
+    use crate::caps::TemplateCaps;
+    use crate::dsml::ToolFormat;
     use crate::engine::{
         AutotuneProps, DeviceProps, PickProps, PlacementProps, SamplerRefused, SamplingParams,
     };
     use crate::flag::{ApiKeys, Denied};
+    use crate::inkling;
     use crate::media::{ExpandError, MediaError};
     use crate::reasoning::ThinkTags;
     use jinja::ChatTemplate;
@@ -7219,6 +7256,214 @@ mod tests {
             assert_eq!(status, 200, "{body}");
             let props: Value = serde_json::from_str(&body).expect("/props is JSON");
             assert_eq!(props["thinking_off"], want, "{body}");
+        }
+    }
+
+    /// What each chat template takes ([`TemplateCaps::probe`]), read from its renders with the
+    /// object-argument flag the server derives for it: every template whose markup the server
+    /// parses renders a history call, two calls and a system message, and Minimax's, whose markup
+    /// no scan reads, is refused its tools and so its parallel calls.
+    #[test]
+    fn the_templates_name_what_they_take() {
+        macro_rules! template {
+            ($name:literal) => {
+                (
+                    $name,
+                    include_str!(concat!("../tests/fixtures/", $name, "-chat-template.jinja")),
+                )
+            };
+        }
+        let more = [
+            template!("inkling2-mini"),
+            template!("musespark"),
+            template!("mistral-large4"),
+            template!("hy4"),
+            template!("minimaxm31"),
+        ];
+        for (name, source) in FIXTURE_TEMPLATES.iter().chain(&more) {
+            let t = ChatTemplate::parse(source).expect("a template");
+            let format = ToolFormat::of_chat_template(&t);
+            let caps = TemplateCaps::probe(&t, format, needs_object_arguments(&t));
+            let parsed = *name != "minimaxm31";
+            assert_eq!(
+                caps.props(),
+                json!({
+                    "supports_tools": parsed,
+                    "supports_tool_calls": true,
+                    "supports_parallel_tool_calls": parsed,
+                    "supports_system_role": true,
+                }),
+                "{name}: {format:?}"
+            );
+            assert_eq!(caps.tools(), parsed, "{name}");
+        }
+        let mock = ChatTemplate::parse(super::testserve::TEMPLATE).expect("a template");
+        assert_eq!(
+            TemplateCaps::probe(&mock, ToolFormat::Unparsed, false).props(),
+            json!({
+                "supports_tools": false,
+                "supports_tool_calls": false,
+                "supports_parallel_tool_calls": false,
+                "supports_system_role": true,
+            }),
+            "mock: its template prints a message's content and nothing of a call"
+        );
+    }
+
+    /// Each key is false where the template does not take what it names, and no other key moves
+    /// with it: a template that drops the system message, one that writes only a message's first
+    /// call, one that refuses the `tool` role, and one whose calls are not a markup the server
+    /// reads.
+    #[test]
+    fn a_key_is_false_where_the_template_does_not_take_it() {
+        // A Hermes template: each call a `<tool_call>` around a JSON object.
+        let template = |system: &str, calls: &str, tool: &str| {
+            format!(
+                "{{%- for m in messages -%}}{system}{tool}{{{{ '<' ~ m.role ~ '>' ~ m.content }}}}\
+                 {{%- for c in m.tool_calls or [] -%}}{calls}{{%- endfor -%}}{{%- endfor -%}}\
+                 {{%- for f in tools or [] -%}}{{{{ f.function.name }}}}{{%- endfor -%}}"
+            )
+        };
+        let call = r#"<tool_call>{"name": "{{ c.function.name }}", "arguments": {{ c.function.arguments | tojson }}}</tool_call>"#;
+        let first = format!("{{%- if loop.first -%}}{call}{{%- endif -%}}");
+        let system = "{%- if m.role == 'system' -%}{%- continue -%}{%- endif -%}";
+        let tool = "{%- if m.role == 'tool' -%}{{ raise_exception('no tool role') }}{%- endif -%}";
+        let plain_call = "{{ c.function.name }} {{ c.function.arguments | tojson }}";
+        let cases = [
+            ("all four", template("", call, ""), [true, true, true, true]),
+            (
+                "no system",
+                template(system, call, ""),
+                [true, true, true, false],
+            ),
+            (
+                "one call",
+                template("", &first, ""),
+                [true, true, false, true],
+            ),
+            (
+                "no tool role",
+                template("", call, tool),
+                [true, false, false, true],
+            ),
+            (
+                "no markup",
+                template("", plain_call, ""),
+                [false, true, false, true],
+            ),
+        ];
+        for (name, source, [tools, tool_calls, parallel, system_role]) in cases {
+            let t = ChatTemplate::parse(&source).expect("a template");
+            let format = ToolFormat::of_chat_template(&t);
+            assert_eq!(
+                format == ToolFormat::Hermes,
+                name != "no markup",
+                "{name}: {format:?}"
+            );
+            let caps = TemplateCaps::probe(&t, format, needs_object_arguments(&t));
+            assert_eq!(
+                caps.props(),
+                json!({
+                    "supports_tools": tools,
+                    "supports_tool_calls": tool_calls,
+                    "supports_parallel_tool_calls": parallel,
+                    "supports_system_role": system_role,
+                }),
+                "{name}"
+            );
+        }
+    }
+
+    /// `/props`' `chat_template_caps` and `/api/show`'s `capabilities` state one answer: a
+    /// template whose markup the server reads lists `tools` there and `supports_tools` here, and
+    /// one it does not read, neither, which is the request's 501 told before the request.
+    #[test]
+    fn props_and_show_state_one_answer_about_tools() {
+        for (template, tools) in [
+            (
+                include_str!("../tests/fixtures/qwen3-chat-template.jinja"),
+                true,
+            ),
+            (super::testserve::TEMPLATE, false),
+        ] {
+            let (addr, state, _ended) =
+                super::testserve::spawn(Box::new(crate::MockEngine::new(64)), templated(template));
+            let (status, body) = roundtrip(addr, "GET", "/props", "");
+            assert_eq!(status, 200, "{body}");
+            let props: Value = serde_json::from_str(&body).expect("/props is JSON");
+            assert_eq!(props["chat_template_caps"], state.caps.props(), "{body}");
+            assert_eq!(
+                props["chat_template_caps"]["supports_tools"], tools,
+                "{body}"
+            );
+            let (status, body) = roundtrip(addr, "POST", "/api/show", r#"{"model":"mock"}"#);
+            assert_eq!(status, 200, "{body}");
+            let show: Value = serde_json::from_str(&body).expect("/api/show is JSON");
+            let listed = show["capabilities"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|v| v == "tools"));
+            assert_eq!(listed, tools, "{body}");
+            let tool_request = roundtrip(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,
+                    "tools":[{"type":"function","function":{"name":"f","parameters":{}}}]}"#,
+            );
+            assert_eq!(tool_request.0 != 501, tools, "{}", tool_request.1);
+        }
+    }
+
+    /// `/props`' `thinking_off_with_tools` says what a request for no thinking gets when its
+    /// output is scanned for tool calls: `"may_think"` on Inkling 2's template, whose such
+    /// request keeps the template's effort-0 prompt where the same request with no tools ends
+    /// its prompt in the answer block, and `"same"` on every other.
+    #[test]
+    fn props_names_what_thinking_off_does_with_tools() {
+        let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {}}}]);
+        for (template, want) in [
+            (
+                include_str!("../tests/fixtures/inkling2-mini-chat-template.jinja"),
+                "may_think",
+            ),
+            (
+                include_str!("../tests/fixtures/qwen38-chat-template.jinja"),
+                "same",
+            ),
+            (
+                include_str!("../tests/fixtures/musespark-chat-template.jinja"),
+                "same",
+            ),
+            (super::testserve::TEMPLATE, "same"),
+        ] {
+            let (addr, _state, _ended) =
+                super::testserve::spawn(Box::new(crate::MockEngine::new(64)), templated(template));
+            let (status, body) = roundtrip(addr, "GET", "/props", "");
+            assert_eq!(status, 200, "{body}");
+            let props: Value = serde_json::from_str(&body).expect("/props is JSON");
+            assert_eq!(props["thinking_off_with_tools"], want, "{body}");
+            let prompt = |extra: Value| {
+                let mut body = json!({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning_effort": "none",
+                });
+                body.as_object_mut()
+                    .expect("an object")
+                    .extend(extra.as_object().expect("an object").clone());
+                let (status, answer) = applied(addr, &body);
+                assert_eq!(status, 200, "{answer}");
+                applied_prompt(&answer)
+            };
+            let answer_block = |p: &str| p.ends_with(inkling::ANSWER);
+            if want == "may_think" {
+                assert!(answer_block(&prompt(json!({}))), "{template:.40}");
+                assert!(
+                    !answer_block(&prompt(json!({"tools": tools}))),
+                    "a request that scans for calls keeps the template's own prompt"
+                );
+            } else {
+                assert!(!answer_block(&prompt(json!({}))));
+            }
         }
     }
 

@@ -831,6 +831,15 @@ maximum absolute difference; the tool applies no acceptance band. The gates are 
   architecture and quant, the served context as `<arch>.context_length` and its `capabilities` (`completion`,
   `tools`, `vision`; `embedding` for the embedding model). A decision model's server answers `/api/tags` and the
   lookup but not `/api/show`. Ollama's other routes are not served.
+- **`chat_template_caps`** on `GET /props` states what the chat template takes, in llama-server's keys
+  (`common/jinja/caps.h`), read once when the server binds and the same answer `/api/show` lists `tools` from.
+  `supports_tools` is true when a request with `tools` is accepted and its calls parsed (the template teaches a markup
+  this server reads; any other template answers that request with a 501), `supports_tool_calls` when the template
+  renders an assistant message's `tool_calls` and the `tool` message that answers it, `supports_parallel_tool_calls`
+  when the server takes tools and the template renders a message with two calls, and `supports_system_role` when a
+  system message's text reaches the model. The server renders those probe conversations itself, so a key is false where
+  the render does not show the part, never a guess. The keys llama-server reports about content shapes and reasoning
+  are not reported.
 - **`/v1/systemone` on a generative seat**: the decision models' request, answered by the general model. The schema
   text goes in the system message and the state in the user message, and the reply is held to a JSON object by the
   structured-output path. Each question's scores are the logits of the token its options start with, read where the
@@ -963,7 +972,13 @@ template uses is read from the call it renders, and a `tool_choice` that forces 
   says so. A request with `tool_choice: "none"` or no tools keeps the answer block. A template whose assistant
   turn is not that block refuses the request by name.
   `/props`' `thinking_off` names the template's case: `"switch"`, `"low_effort"`, `"off_word"`, `"neither"` or
-  `"fixed"`. Unlike llama-server, a request that names neither field keeps the template's own default (thinking is off
+  `"fixed"`, and `thinking_off_with_tools` what a request whose output is scanned for tool calls gets: `"same"`, or
+  `"may_think"` on Inkling 2, where the model opens a thinking block at effort 0 whatever the prompt. No prompt turns
+  that off for a request that can call. On 8 prompts that need a web tool and 3 that do not (Inkling 2 Mini MLX
+  4-bit, one run each): the effort-0 prompt called on 8 of 8 and thought on 11 of 11; a prompt that ends in the
+  answer block called on 4 of 8; a banned thinking opener wrote broken blocks and called on 2 of 8; a prompt with a
+  closed empty thinking block was followed by a thinking block the model opened itself on 11 of 11. Unlike
+  llama-server, a request that names neither field keeps the template's own default (thinking is off
   for V4.1).
 - **`developer` messages** reach the template as `system`, as llama-server maps them, except on GPT-OSS's template.
 

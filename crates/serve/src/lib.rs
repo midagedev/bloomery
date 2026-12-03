@@ -28,6 +28,7 @@ mod api;
 pub use api::embeddings;
 pub use api::listener::{self, Listener};
 pub mod callstream;
+mod caps;
 mod constrain;
 pub mod decide;
 pub mod dsml;
