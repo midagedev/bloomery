@@ -465,6 +465,32 @@ mod tests {
         );
     }
 
+    /// A tool message's block holds any number of invokes: two are two calls, in order, one
+    /// message's worth (`/props`' `supports_parallel_tool_calls` rests on it).
+    #[test]
+    fn two_invokes_in_one_block_are_two_calls() {
+        let m = scan(
+            " to=special_function<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"special_function\">\n\
+             <atem:parameter name=\"arg1\">1</atem:parameter>\n</atem:invoke>\n\
+             <atem:invoke name=\"other_function\">\n\
+             <atem:parameter name=\"arg2\">two</atem:parameter>\n</atem:invoke>\n\
+             </atem:function_calls>",
+        );
+        let calls: Vec<_> = m
+            .calls
+            .iter()
+            .map(|c| (c.index, c.name.as_str(), c.arguments.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (0, "special_function", "{\"arg1\":1}"),
+                (1, "other_function", "{\"arg2\":\"two\"}"),
+            ]
+        );
+    }
+
     /// Reasoning still reaches the reasoning channel with commentary in the
     /// picture: the `to=self` span is the reasoning and nothing else is.
     #[test]
