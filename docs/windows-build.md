@@ -157,6 +157,23 @@ packs `target/release-dist/bloomery-<version>-windows-x86_64-cuda-sm120a.zip` wi
 the Linux tarball's layout: `bin/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `serving.md`, `README.md`
 (`tools/release/README.release-windows.md`), `VERSION`, and a `SHA256SUMS` of the other files.
 
+- Before it builds, the script runs `tools/oxide-host.sh`, as every `cargo oxide` build here does. That writes
+  `.cargo/cuda-oxide.toml` (the CPU flags, the `/STACK` link-arg and the backend) and refuses by name an llc of another
+  major, a backend of another rev and a `rustc_codegen_cuda.dll` built without the patch; a refusal ends the script with
+  the host check's own code before anything is built. It needs the environment above (`CUDA_OXIDE_LLC`, a `python3` that
+  runs). Without that file `cargo oxide` takes its default backend, which never runs `opt` on `bloomery-gpu`'s device IR
+  on Windows, finishes green and gives binaries with the linker's default 1 MiB stack: a look of one RTX 5090 (driver
+  621.24, Inkling 2 Mini, draft off) read a plain decode step at 14.3 to 14.7 ms on such a build and 5.26 to 5.41 ms on
+  a build with the patched backend.
+- After the build, before anything is packed, three checks refuse the archive by name:
+  - Every `*.linked.ll` in the device codegen's output (`target/portable-windows-sm120a/oxide-out`) has its
+    `*.linked.opt.ll` beside it, which is the proof that `opt` ran, and `bloomery_gpu`'s is among them. The small crates'
+    modules pass without the patch; the big one does not.
+  - Each binary's embedded PTX holds at most 64 `.func` declarations. Optimized IR inlines its helpers and leaves a
+    handful; unoptimized IR keeps thousands. This reads the shipped file, so a stale or foreign output directory cannot
+    pass it.
+  - Each binary's PE header has the stack reserve that the `/STACK` link-arg of `.cargo/config.toml`'s Windows rustflags
+    asks for (read through `tools/oxide-host.sh --flags`, so the number has one owner).
 - The commit is the tree's HEAD (`git rev-parse --short=12 HEAD`); a `<commit>` that names another is refused, and so is
   a tree with uncommitted changes to tracked files unless `--allow-dirty` is given. A tree with no `.git` (a synced
   copy) takes the commit from the command line. Each binary's `--version` must be exactly
@@ -173,9 +190,10 @@ the Linux tarball's layout: `bin/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `servin
 - The GPU code stays sm_120a PTX in the binary's `.oxart` section. The driver compiles it on the first start and caches
   it, as for the Linux sm_86 archive. The Linux sm_120a archive packs cubins with `objcopy`, which renames an ELF
   section; a PE file cannot take that step.
-- `tools/release/build-windows.sh --self-test` runs the binary checks and the argument rules on stub tools and a
-  scratch git tree, on any host. `--check <dir>` runs the binary checks alone on `<dir>/<bin>.exe`, with the PDB each
-  names.
+- `tools/release/build-windows.sh --self-test` runs the binary checks, the output checks, the argument rules and the
+  whole script's order (host check, then `cargo oxide`, then the refusals) on stub tools and a scratch git tree, on any
+  host. `--check <dir> [<oxide-out>]` runs the binary checks alone on `<dir>/<bin>.exe`, with the PDB each names, and the
+  output check on `<oxide-out>` when it is given.
 - Unpacked into a new directory and started with a `PATH` that holds no CUDA toolkit, LLVM or vcpkg directory, the
   server loads `VCRUNTIME140.dll` from the archive's `bin/` and the driver's `nvcuda.dll`, and Inkling 2 Mini starts,
   answers and stops as above (Ctrl-Break and `POST /shutdown`, exit code 0 each). The 0.3.19 zip was 32,694,647 bytes.
