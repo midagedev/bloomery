@@ -431,6 +431,9 @@ blk_releasepick() { tool_selftest release/pick.sh; }
 # build-mac.sh's refusals on a temporary repository, on any OS: a HEAD that is not the release's commit (the tag's, or --commit's before
 # the tag exists), a tag that names another commit, a dirty tracked file and an archive that would be unsigned, then a mutant of each guard.
 blk_releasebuildmac() { tool_selftest release/build-mac.sh; }
+# build-windows.sh's refusals with stub tools, on any OS: a backend oxide-host.sh refuses stops the build before cargo, and an
+# output with no optimised device module, an unoptimised embedded PTX or a default stack reserve is no archive, then a mutant of each.
+blk_releasebuildwin() { tool_selftest release/build-windows.sh; }
 # Every Python tool's own tests, on the Mac and the Linux host nightly (seconds in all): a self-test that no check runs rots. A tool
 # that grows one is listed here, and the comparison (unit pytools.list) fails on one that is not. Each tool is a unit of its own
 # (pytools.K, the K-th line, run from the repository root), so the scheduler bounds them with every other unit.
@@ -1355,7 +1358,7 @@ proc_leg_gpu() {
 }
 
 BLOCKS=(prelude recipescheck gateclass selftest smoke cardorder cardtests lease boxtracks unsafecount archscan loadscan commentscan leverscan loadgroups lcppfit coldblocks leverarms slotsarm binlabel lcppwarm q38srv
-  maccheck gatebatch gpugate stackwatch ptxscan ptxspill scanargs wholemanifests narrowscan canoncheck ptxcompare ldsscan mutantrun macstatic macsetup roundcheck macremote boxsh oxidehost oxidebackend seedtarget carry releasebuild releaseinstall releasepublish nightlyreal releasesitting releasepick releasebuildmac pytools boxqcodes fixturevariants fixturedirs dsparkread
+  maccheck gatebatch gpugate stackwatch ptxscan ptxspill scanargs wholemanifests narrowscan canoncheck ptxcompare ldsscan mutantrun macstatic macsetup roundcheck macremote boxsh oxidehost oxidebackend seedtarget carry releasebuild releaseinstall releasepublish nightlyreal releasesitting releasepick releasebuildmac releasebuildwin pytools boxqcodes fixturevariants fixturedirs dsparkread
   refsetpublish orphan archowner treecommit archivepipe fnowner wt sweep macgate wingate boundedscan gatebound dumpdequant tokoracle ikpintree qdotrefargs needtree quantmeasure)
 # blk_keyspec NAME: what a block's input key reads (tools/recipes.py static-key). Every block's is the whole tree: a
 # narrower key needs proof that the block reads nothing outside it, and a green run on a copy whose other files are
