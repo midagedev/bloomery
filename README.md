@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.3.18">0.3.18 release notes</a> ·
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.1">0.4.1 release notes</a> ·
   <a href="docs/models.md">Models</a> ·
   <a href="docs/serving.md">Serving</a> ·
   <a href="docs/agents.md">Agents</a> ·
@@ -27,8 +27,9 @@ curl -fsSL https://raw.githubusercontent.com/midagedev/bloomery/main/tools/relea
 
 These two commands install the latest release on Linux x86-64 with an NVIDIA GPU (or on Windows inside WSL2) and
 serve Qwen3-30B-A3B on port 8080; [Use](#use) sends it a first request. The same installer takes the GB10 archive on a
-DGX Spark ([DGX Spark](#dgx-spark-and-other-gb10-machines)), and an Apple Silicon Mac runs `bloomery-serve-metal`
-([Apple Silicon](#apple-silicon)). Homebrew, Docker and the plain tarball are under [Install](#install).
+DGX Spark ([DGX Spark](#dgx-spark-and-other-gb10-machines)), an Apple Silicon Mac runs `bloomery-serve-metal`
+([Apple Silicon](#apple-silicon)), and an RTX 50 series card on Windows runs the Windows archive's `bloomery-serve.exe`
+([Windows](#windows-native)). Homebrew, Docker and the plain tarball are under [Install](#install).
 
 **From an agent.** Hand Claude Code, Codex or a script [`docs/agents.md`](docs/agents.md). The agent asks the machine
 what fits, then starts the model by its name. stdout carries JSON, and every refusal ends with a named exit code and
@@ -58,6 +59,9 @@ fast card set, see [Which coding agent](docs/agents.md#which-coding-agent).
   mlx-community's 4-bit folders as downloaded. Q4_K_M GGUF files run, unverified (Qwen3.6 also from `UD-Q4_K_XL`).
   Ornith-1.5-35B and MiniCPM-V 4.7 35B-A3B (Q4_K_M, text only) run, unverified. Prompts run in batched passes, and a
   follow-up turn reads only its new messages ([below](#apple-silicon)).
+- **Native Windows and a desktop app.** An RTX 50 series card runs `bloomery-serve.exe` from the Windows zip, and an
+  app for Windows and Apple Silicon starts the engine and chats with it ([Windows](#windows-native),
+  [Desktop app](#desktop-app)). Both are first releases.
 - **A quantizer that writes the final set.** `bloomery-quantize` writes a GGUF set's routed-expert stacks as IQ1_S or
   IQ2_XXS on the card and every other tensor by the host's K-quant rules, the metadata and shard layout as
   `llama-quantize` writes them, byte-identical to its output for the same input and options ([`docs/quantize.md`](docs/quantize.md)).
@@ -120,12 +124,12 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # or the plain tarball
-tar -xzf bloomery-0.3.18-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.3.18-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.1-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.1-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
 The tarballs are on the [releases page](https://github.com/midagedev/bloomery/releases)
-([0.3.18](https://github.com/midagedev/bloomery/releases/tag/v0.3.18)).
+([0.4.1](https://github.com/midagedev/bloomery/releases/tag/v0.4.1)).
 
 From 0.3.11 the release carries an archive for the RTX 50 series (`linux-x86_64-cuda-sm120a`, compute capability 12.0:
 the RTX 5090 and the RTX PRO Blackwell cards), built for the Blackwell FP4 and FP8 tensor cores. The installer takes it
@@ -137,10 +141,45 @@ before FP4 folders. On a 12.0 card take the sm_120a archive: the installer does,
 RTX 5090 (compute capability 12.0). To take the sm_86 archive on such a card, download it by name from the releases
 page.
 
+### Windows (native)
+
+From 0.4.1 the release carries a Windows archive, `bloomery-0.4.1-windows-x86_64-cuda-sm120a.zip`, on the
+[releases page](https://github.com/midagedev/bloomery/releases/tag/v0.4.1) with its `.sha256`. It is a preview: it has
+run on one RTX 5090 (driver 621.24, Windows 11) and loads on no other kind of card.
+
+The machine needs Windows 10 or 11 on x86-64 with AVX2 and FMA, an NVIDIA card of compute capability 12.0 (the RTX 50
+series and the RTX PRO Blackwell cards) and a driver for CUDA 13.1 or newer (an older one is refused at the start). The
+archive carries its own Visual C++ runtime DLL, and no CUDA toolkit is needed. The installer, Homebrew and Docker do not
+take this archive: unpack the zip.
+
+```powershell
+Expand-Archive bloomery-0.4.1-windows-x86_64-cuda-sm120a.zip -DestinationPath .
+cd bloomery-0.4.1-windows-x86_64-cuda-sm120a
+bin\bloomery-serve.exe --recommend --json                    # what this machine can serve
+bin\bloomery-serve.exe --model inkling-2-mini --port 8080    # or -m C:\models\model.gguf for a file you have
+```
+
+The server prints one JSON event a line (`bound`, `ready`, `stopped`, or `error` with its exit code), and `GET /health`
+answers 503 with the load's phase until it is ready. Ctrl-Break or `POST /shutdown` stops it with exit code 0. What
+differs from Linux:
+
+- The archive carries the GPU code as PTX. The driver compiles it for the card at the first start and caches it, so the
+  first start is the slow one; `CUDA_CACHE_DISABLE=1` makes every start compile again.
+- The card runs under the Windows display driver (WDDM). Windows resets a card whose kernel runs past its timeout
+  (System event 4101); bloomery's kernels are short, and a reset is a bug to report. Another program's use of the card
+  is not refused either: Windows moves part of the server's memory to host memory, and the server slows down with
+  no record of it. Give a large model the card alone.
+- The caches are under `%USERPROFILE%\.cache\bloomery`. The RDMA expert tier is Linux only, and a TCP tier link runs
+  without busy polling.
+- No Windows timing sitting has run: no number in this README is a Windows number.
+
+[`docs/windows-build.md`](docs/windows-build.md) has what was run on it, the limits and how to build it.
+
 ### Windows (WSL2)
 
 Run the Linux x86-64 release inside WSL2: `wsl --install` from an administrator PowerShell, reboot, then run the
-Linux x86-64 commands above in the WSL shell. The binary reaches the GPU through the Windows driver.
+Linux x86-64 commands above in the WSL shell. The binary reaches the GPU through the Windows driver. WSL2 is also the
+way to run on a card older than the RTX 50 series under Windows.
 
 ### Apple Silicon
 
@@ -151,7 +190,7 @@ The Mac needs macOS 26.2 or newer; the binaries are signed and notarized. The se
 brew install midagedev/tap/bloomery
 bloomery-serve-metal -m PATH/Qwen3.6-35B-A3B-Q4_K_M.gguf
 
-# or the same installer as on Linux (bloomery-0.3.18-macos-arm64-metal.tar.gz on the releases page)
+# or the same installer as on Linux (bloomery-0.4.1-macos-arm64-metal.tar.gz on the releases page)
 curl -fsSL https://raw.githubusercontent.com/midagedev/bloomery/main/tools/release/install.sh | sh
 ~/.local/bin/bloomery-serve-metal -m PATH/Qwen3.6-35B-A3B-Q4_K_M.gguf
 ```
@@ -161,6 +200,20 @@ Q4_K_M GGUF files, one slot, text only. From 0.3.11 an mlx-community 4-bit folde
 (`--hf mlx-community/<repo>` or `-m <folder>`; 0.3.10 converted it once with `bloomery-prepare`), and the MLX folders
 of LFM3-1.7B, the dense Qwen3.8-27B and Qwen3-Coder-30B-A3B run too. Every file that runs,
 the flags and the limits: [`docs/mac.md`](docs/mac.md).
+
+### Desktop app
+
+0.4.1 also has a desktop app for Windows (x64) and Apple Silicon Macs, a separate download on the
+[release page](https://github.com/midagedev/bloomery/releases/tag/v0.4.1) and a first release. It carries the engine
+(`bloomery-serve.exe` or `bloomery-serve-metal`) and starts it: on the first run it plans every model of the catalog for
+the machine, and one button downloads and starts one. A chat window sits over the running engine, with the engine's own
+rates under each answer and a pane that shows where the model runs. An assistant works from a request: it browses the
+web in a clean browser of its own, shows each step and ends with an answer that names its sources, and on Windows it can
+also work other apps' windows (Notepad, Calculator, File Explorer folders, some Settings pages) through their
+accessibility controls. Risky steps are asked first: anything that sends something out, a change in Settings, the
+wallpaper, a file dialog's commit. The app reaches the engine over loopback only, sends no usage data and has no
+updater. On Windows its engine is the archive above, so it needs the same cards and driver
+([Windows (native)](#windows-native)); on a Mac it needs what [Apple Silicon](#apple-silicon) lists.
 
 ## Use
 
@@ -242,20 +295,23 @@ What each platform needs is under [Install](#install), and what each model needs
 
 | What runs | Run here | Run by users |
 |---|---|---|
-| NVIDIA cards | RTX 5090 (the RTX 3090 and RTX A6000 ran here through 0.3.14: [`docs/numbers.md`](docs/numbers.md)), RTX 3060 (WSL2) | RTX 5090 ([#2](https://github.com/midagedev/bloomery/issues/2)), DGX Spark (GB10: [`docs/dgx-spark.md`](docs/dgx-spark.md)), one model across several Sparks |
+| NVIDIA cards | RTX 5090 (also on native Windows: [`docs/windows-build.md`](docs/windows-build.md); the RTX 3090 and RTX A6000 ran here through 0.3.14: [`docs/numbers.md`](docs/numbers.md)), RTX 3060 (WSL2) | RTX 5090 ([#2](https://github.com/midagedev/bloomery/issues/2)), DGX Spark (GB10: [`docs/dgx-spark.md`](docs/dgx-spark.md)), one model across several Sparks |
 | Apple Silicon | M1 Pro, M4 Pro 48 GB | M3 Ultra, M5 Ultra ([#593](https://github.com/midagedev/bloomery/issues/593)) |
 
 Ada cards (sm_89) have no report yet, and AMD GPUs are not supported yet. On an M5 the device picks the neural
 accelerators for the prompt's GEMMs. What each part of the machine costs in a decode step:
 [`docs/HARDWARE.md`](docs/HARDWARE.md).
 
-## Status (0.3.18)
+## Status (0.4.1)
 
 Four common machines, one table each, tok/s. Every other record (two cards, the RTX 3090 and RTX A6000 that left our
 workstation, older releases, other cards and Macs, the reference engines) is in [`docs/numbers.md`](docs/numbers.md),
 with its machine and conditions. Each table names the release or commit it was measured on; the rows this table carried
 through 0.3.17 (the 0.3.15, 0.3.16 and 0.3.17 binaries) are in the
 [0.3.17 README](https://github.com/midagedev/bloomery/blob/v0.3.17/README.md#status-0317).
+
+0.4.1 re-measured nothing: the one-card table below is the 0.3.18 binary's, and every other table names the commit or
+release it was measured on.
 
 **One RTX 5090 32 GB**, on our workstation (32-core AVX2 host, 256 GB of RAM, the card at its 600 W limit): the 0.3.18
 binary (the `sm120a` archive's `bloomery-serve`, in the release's sitting) at the serving defaults (`--place` unset,
@@ -373,8 +429,27 @@ release's check:
 Output is checked layer by layer against ik_llama.cpp (V4.1: PPL 2.2401 against 2.2378, same top token 97.46 %), and
 every gate is shown to fail on its defect before the fix lands ([how](docs/performance.md#how-it-is-verified)).
 
-## Known limits (0.3.18)
+## Known limits (0.4.1)
 
+- Native Windows is a preview. The zip loads on compute capability 12.0 cards only (older cards run the Linux archive in
+  WSL2). Its recorded runs are on one RTX 5090 with Inkling 2 Mini and Qwen3.8-Flash-Next
+  ([`docs/windows-build.md`](docs/windows-build.md)); this repository records no run of another model there. A look
+  at prefill on one RTX 5090 read slower under Windows than on Linux, and the cause is not found.
+  Another program's use of the card slows a running server without a refusal (WDDM). The RDMA expert tier is Linux only.
+- The desktop app is a first release. A Mac has the web assistant and chat only; working other apps' windows is
+  Windows only, and its runs are on one Windows 11 machine at a 1024x768 desktop with Inkling 2 Mini. Windows does not
+  let a background app bring itself forward, so while a question waits behind another window the app flashes its
+  taskbar button instead. A web lookup that needs many page scrolls can run out of turns: the package-lookup example
+  completed in 0 of 10 runs on that machine. The rule that asks before a delete in File Explorer reads the control's
+  id and was not checked against a recorded Explorer window. The Windows installer is not signed (Windows shows its
+  unknown-publisher warning), and a Microsoft Store build is not up yet.
+- Inkling 2 on CUDA restarts from a shared conversation prefix at the chat template's user mark only while the shipped
+  DSpark draft is not attached; with it attached, the one request pair measured read the whole prompt again each time.
+  On a Mac the seat has no draft and restarts from the mark.
+- A request with tools to Inkling 2 can ask thinking off but cannot bound it: a turn can reason up to the token limit.
+- A tool call the server cannot read (bad arguments, a block with no close) ends in HTTP 500 and the client loses the
+  generation; the one case returned as content instead is an Inkling 2 block that names no function
+  ([`serving.md` 11.3](docs/serving.md#113-tool-calls-and-reasoning)).
 - Inkling 2 Mini's draft serves greedy requests only (temperature 0, no `logit_bias`, no `ignore_eos`, no
   `logprobs`). A sampled request takes the draft-less path, about 3 % slower than `BLOOMERY_DRAFT=off` on one RTX 5090
   while the draft is loaded. The draft is CUDA only; on a Mac the model serves without one.
@@ -456,7 +531,7 @@ start screen), [@Burntgogi](https://github.com/Burntgogi) (the common owners eve
 | [`docs/performance.md`](docs/performance.md) | Number conditions, why it is fast, verification, recorded sessions |
 | [`docs/dgx-spark.md`](docs/dgx-spark.md) | DGX Spark (GB10): install, Qwen3.8's checkpoint folders, slots, context and memory, speed |
 | [`docs/mac.md`](docs/mac.md) | Apple Silicon: build, open an MLX folder, serve, limits |
-| [`docs/BUILD.md`](docs/BUILD.md), [`docs/cuda-oxide.md`](docs/cuda-oxide.md) | Building from source; the kernels in Rust |
+| [`docs/BUILD.md`](docs/BUILD.md), [`docs/windows-build.md`](docs/windows-build.md), [`docs/cuda-oxide.md`](docs/cuda-oxide.md) | Building from source, on native Windows too; what ran on Windows and its limits; the kernels in Rust |
 | [`docs/upstream/`](docs/upstream/) | The toolchain-defect ledger; our upstream pull-request drafts are in [rig-log](https://github.com/midagedev/rig-log/tree/main/docs/bloomery/upstream) |
 | [`docs/README.md`](docs/README.md) | Every other page and the design records |
 
