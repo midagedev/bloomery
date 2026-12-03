@@ -192,7 +192,8 @@ impl TierParts {
         hybrid.enqueue_download_tiered(gpu.stream(), [normed, weights], ids, &[tb.places()], key)
     }
 
-    /// Layer `l`'s join of a tier layer over a unit's `m` rows, once the host leg has landed the
+    /// Layer `l`'s join of a tier layer over a unit's `m` rows, `n_tier` the experts the batch
+    /// routes to the tier ([`CardExperts::batch_tier_k`]), once the host leg has landed the
     /// tier's rows `trows` ([`bloomery_gpu::host::BatchLeg::join_tiered`]): the common join
     /// ([`tier_join::enqueue_join`]) of every token's slots from the stage card's downs (`cb`'s,
     /// at its places) or the tier's rows, at the weights and places [`TierBatch::keep`]
@@ -201,11 +202,11 @@ impl TierParts {
     pub(crate) fn enqueue_join_rows(
         &self,
         gpu: &Gpu,
-        (card, l, m): (&CardExperts, usize, usize),
+        (card, l, m, n_tier): (&CardExperts, usize, usize, usize),
         (cb, tb): (&mut CardBatch, &TierBatch),
         (trows, x1): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
     ) -> Result<(), GpuError> {
-        let slots = tb.slots(self.n, (card.n_card(l), card.tier_k(l), N_USED));
+        let slots = tb.slots(self.n, (card.n_card(l), n_tier, N_USED));
         tier_join::enqueue_join(
             gpu,
             (gpu.stream(), &self.kernels),

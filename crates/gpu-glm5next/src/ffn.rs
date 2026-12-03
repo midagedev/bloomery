@@ -329,11 +329,6 @@ impl CardExperts {
         self.tier.as_ref().map_or(0, |t| t.k(l))
     }
 
-    /// Layer `l` has a card sum: card experts on the stage card or the tier.
-    pub(crate) fn sums(&self, l: usize) -> bool {
-        self.has(l) || self.tier_k(l) > 0
-    }
-
     /// The stage card's side of the tier layers, on a load with a tier card.
     pub(crate) fn tier(&self) -> Option<&TierSide> {
         self.tier.as_ref()
