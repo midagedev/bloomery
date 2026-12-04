@@ -1218,6 +1218,8 @@ mod tests {
         );
         // PIN(2026-10-25): and the four i-quants whose layout is now the file's
         // blocks; PIN(2026-11-14): and Q2_0, a down read in the file's blocks.
+        // PIN(2026-12-05): and IQ4_NL, whose matrices keep their file blocks since
+        // 942b71302 (Qwen4's unsloth files; `embed_rows_iq4nl`).
         assert_eq!(
             held(CardFormat::Bf16AsF32),
             [
@@ -1230,6 +1232,7 @@ mod tests {
                 GgmlType::IQ2_XXS,
                 GgmlType::IQ2_XS,
                 GgmlType::IQ1_S,
+                GgmlType::IQ4_NL,
                 GgmlType::IQ2_S,
                 GgmlType::IQ4_XS,
                 GgmlType::IQ1_M,

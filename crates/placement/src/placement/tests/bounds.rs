@@ -903,16 +903,16 @@ fn host_only_reasons_follow_the_program_and_part_in_file_order() {
             (3, "ffn_up_exps.weight"),
         ]
     );
+    // PIN(2026-12-05): `qwen38_down` takes the K-quant downs (Q4_K, Q5_K, Q6_K)
+    // since 942b71302, so only the MXFP4 down and the parts outside its contract
+    // stay on the host — the same rows as the Qwen3.5 body.
     assert_eq!(
         rows(Program::Qwen38Body),
         [
-            (0, "ffn_down_exps.weight"),
             (1, "ffn_down_exps.weight"),
             (2, "ffn_gate_exps.weight"),
             (2, "ffn_up_exps.weight"),
-            (2, "ffn_down_exps.weight"),
             (3, "ffn_up_exps.weight"),
-            (3, "ffn_down_exps.weight"),
         ]
     );
     // The reason names the failing kernel contract: an unsupported part
