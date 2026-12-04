@@ -12,12 +12,13 @@ so the Mac archive has no binary of it (`--cpu` included).
 
 ## Scope
 
-The architectures are `kimi-k3`, `exaone-moe`, `deepseek41` and `ernie5_5`; the file types are Q3_K_M, Q4_K_M, Q5_K_M, Q6_K,
-Q8_0, IQ2_XXS and IQ1_S. Any other architecture, type, or a type resolution that lands on a type not ported (Q2_K, ...) is
-refused by name before anything is written. Q3_K is also a rule type: a `--tensor-type-file` rule,
-`--output-tensor-type` or `--token-embedding-type` may name it (ggml's `quantize_row_q3_K_ref` without an importance
-matrix, `_impl` with one). A rule may also name a type the quantizer copies and does not write (F16, BF16, MXFP4,
-FP8_B128): a tensor already in it is copied, any other is refused by name (ERNIE 5.5's lossless file, below).
+The architectures are `kimi-k3`, `exaone-moe`, `deepseek41`, `ernie5_5` and `qwen4exp`; the file types are Q3_K_M,
+Q4_K_M, Q5_K_M, Q6_K, Q8_0, IQ2_XXS and IQ1_S. Any other architecture, type, or a type resolution that lands on a type
+not ported (Q2_K, ...) is refused by name before anything is written. Q3_K is also a rule type: `--tensor-type-file`
+rules, `--output-tensor-type` or `--token-embedding-type` may name it (ggml's `quantize_row_q3_K_ref` without an
+importance matrix, `_impl` with one). A rule may also name a type the quantizer copies and does not write (F16, BF16,
+MXFP4, FP8_B128, IQ4_NL): a tensor already in it is copied, any other is refused by name (the ERNIE 5.5 and Qwen4
+sections, below).
 
 Q3_K_M is `llama_tensor_get_type_impl`'s Q3_K_M branches, and a rules file is not needed to reach them: the first two
 `attn_v`-like tensors Q5_K and the rest Q4_K (Q8_0 at eight experts), `attn_output` Q4_K (Q5_K at eight experts),
@@ -124,6 +125,62 @@ folder, and the lossless file's every tensor the loader's. The released folder's
 `--allow-requantize --keep-split --resume --cpu` (`--keep-split`: one output shard a shard of the split `--hf-shard-gib`
 plans; the box's NVMe): 4 shards, 155.08 GB, 0 tensors converted, the tool's summary `done in 384 s`; a later run of the
 same plan keeps every whole shard (`--resume`).
+
+## Qwen4 (`qwen4exp`)
+
+No line of `llama-quant.cpp` keys to the architecture (upstream 7bcbc04, the tree the port's lines are from, names it in
+`llama-arch.h` alone), so a set of it takes the arch-free checks and the standard logic: the router (`ffn_gate_inp`), its
+shared gate, the GDN conv and the indexer projections stay as converted; `attn_qkv_gate` is attn_v-like;
+`hc_ffn_down_inject` and `hc_ffn_up` are `ffn_down` and `ffn_up` as the expert stacks and the shared expert are;
+`ssm_out`, `ssm_beta_alpha`, `hc_attn_*`, `output_hc_*`, `nextn.*` and the PLE key and value are OTHER. Every other
+quantizable tensor takes the file type, so a tensor the file holds in another type stays only behind a rule naming that
+type: the IQ4_NL embeddings and the per-layer table (`iq4_nl`), the BF16 and F16 tensors, the head, the expert stacks by
+layer class. A rule naming IQ4_NL for a tensor of another type is refused by name (the port writes none).
+`tests/resolve.rs` holds a set shaped like the file under its rules: a stored-type rule's tensor is `Copy`, the writer's
+bytes are the input's, `--allow-requantize` beside the rule or not.
+
+Qwen4-35B-A3B (the UD-Q4_K_XL file) holds the trunk's dense projections Q8_0, and Q6_K on them does not pass a model
+file's quality check (top-1 agreement and mean KL against the file over the same teacher-forced ids: 68 prompts of 512
+tokens, and 16 x 512 tokens of prose and code; `generate_metal --ids --logits-dump` and `tools/logits-kld.py`):
+
+| Q6_K on | tensors | MB less a token | prompts | prose and code |
+|---|---|---|---|---|
+| every dense projection | 262 | 392.7 | 96.4 %, 0.0174 | 91.3 %, 0.0338 |
+| `ssm_out`, `attn_output`, `hc_*`, `output_hc_*` | 202 | 164.2 | 96.7 %, 0.0168 | 91.2 %, 0.0341 |
+| `attn_qkv_gate`, `attn_q`, `attn_k`, `attn_v` | 60 | 228.6 | 97.3 %, 0.0111 | 92.6 %, 0.0236 |
+
+(the cells: top-1 agreement, mean KL(variant ‖ file) in nats.) So no Q6_K variant of the file is a Mac file.
+
+The bytes come back as little speed. `generate_metal --ctx 8192 -n 64 --repeat 6` on an M4 Pro (development-loop
+numbers, no lease; the runs after the first of a process, whose per-layer table rows are resident): the file decodes at
+50.5 tok/s on a Korean prompt and 51.1 on an English one. The last row's Q6_K reads 52.2 (1 to 6 % over a round) and
+51.3 (2 % under to 3 % over), the middle row's 0.4 to 2.1 % under the file (less to read, more time), and all three rows
+together 1 % and 2 % over in one round. A 512-token prompt is within 1.1 % for each.
+
+Whatever the rules say, two tensors stay Q8_0: the shared expert, which the Metal engine's expert kernels read in a
+type of its own only as Q8_0 beside the stacks (`crates/metal/src/kernels/experts.rs`, `APART_GATE_UP` and
+`APART_DOWN`: a Q6_K one is refused at the open), and `ssm_beta_alpha`, whose 64 columns are no whole K-quant block.
+A variant is one command (the file type is Q8_0 because a rule types every tensor the file type would move; the first
+rule that matches wins, so the holds come first), here the last row's rules, one a line:
+
+    bloomery-quantize --allow-requantize --tensor-type-file RULES --keep-split \
+        Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf PREFIX Q8_0
+
+    ^blk\.(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15)\.ffn_(gate|up)_exps\.weight$=q4_k
+    ^blk\.(1[6-9]|2[0-3])\.ffn_(gate|up)_exps\.weight$=q4_k
+    ^blk\.(2[4-9]|3[0-9])\.ffn_(gate|up)_exps\.weight$=q5_k
+    ^blk\.40\.ffn_(gate|up)_exps\.weight$=q5_k
+    ^blk\.(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15)\.ffn_down_exps\.weight$=q5_k
+    ^blk\.(1[6-9]|2[0-9]|3[0-9])\.ffn_down_exps\.weight$=q6_k
+    ^blk\.40\.ffn_down_exps\.weight$=q5_k
+    ^output\.weight$=q6_k
+    ^token_embd\.weight$=iq4_nl
+    ^per_layer_token_embd\.weight$=iq4_nl
+    ^blk\.\d+\.ple_(key|value)\.weight$=bf16
+    ^blk\.\d+\.ple_conv1d\.weight$=f16
+    ^blk\.40\.(attn_(q|k|v|output)|ffn_(gate|up|down)_shexp|hc_(attn|ffn)_(down_inject|up)|nextn\.(eh_proj|hc_head_(down|up)))\.weight$=q5_k
+    ^blk\.\d+\.attn_qkv_gate\.weight$=q6_k
+    ^blk\.\d+\.attn_(q|k|v)\.weight$=q6_k
 
 ## The importance matrix's slabs
 

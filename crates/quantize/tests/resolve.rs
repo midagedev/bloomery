@@ -231,7 +231,13 @@ fn the_architecture_rows_read_their_sets_and_refuse_another() {
             (format!("{arch}.expert_count"), gguf::Value::U32(256)),
         ])
     };
-    for arch in ["kimi-k3", "exaone-moe", "deepseek41", "ernie5_5"] {
+    for arch in [
+        "kimi-k3",
+        "exaone-moe",
+        "deepseek41",
+        "ernie5_5",
+        "qwen4exp",
+    ] {
         let m = Model::read(&set(arch)).unwrap();
         assert_eq!(
             (m.arch, m.n_layer_all, m.n_expert),
@@ -245,7 +251,8 @@ fn the_architecture_rows_read_their_sets_and_refuse_another() {
             && e.contains("kimi-k3")
             && e.contains("exaone-moe")
             && e.contains("deepseek41")
-            && e.contains("ernie5_5"),
+            && e.contains("ernie5_5")
+            && e.contains("qwen4exp"),
         "{e}"
     );
 }
@@ -316,13 +323,17 @@ fn a_copied_type_names_a_tensor_already_in_it() {
         ("bf16", B),
         ("mxfp4", MXFP4),
         ("FP8_B128", FP8_B128),
+        ("iq4_nl", IQ4_NL),
     ] {
         assert_eq!(quantize::resolve::parse_type(s).unwrap(), ty, "{s}");
     }
     let e = quantize::resolve::parse_type("q2_k")
         .unwrap_err()
         .to_string();
-    assert!(e.contains("copies F16, BF16, MXFP4 and FP8_B128"), "{e}");
+    assert!(
+        e.contains("copies F16, BF16, MXFP4, FP8_B128 and IQ4_NL"),
+        "{e}"
+    );
     // A rule naming a stored type keeps the tensor that is in it: the FP8 projection stays FP8_B128
     // where the file type alone would write it Q8_0 (the plan refuses the rule for a tensor of
     // another type: no writer converts to a copied type).
@@ -489,6 +500,96 @@ fn a_deepseek41_set_under_q3_k_m_types_as_the_q3_k_m_file_does() {
             Q5_K, Q4_K, Q4_K, Q3_K, F32, B, B, Q4_K
         ]
     );
+}
+
+/// A Qwen4 (`qwen4exp`) set at the released file's counts (41 blocks, 256 experts) under Q4_K_M with no rule: no
+/// line of `llama-quant.cpp` keys to the architecture, so the arch-free checks and the standard logic type it.
+/// `attn_qkv_gate` is attn_v-like (the second of two attn_v-like tensors takes `use_more_bits`' Q6_K, as `attn_v`
+/// does), `attn_q`, `attn_k` and `attn_output` the default, the router, its shared gate, the GDN conv and the
+/// indexer projection stay as converted, `hc_ffn_down_inject` is `ffn_down` (Q6_K at block 0) and `hc_ffn_up`
+/// `ffn_up` by the substring rule, the routed and shared `ffn_down` Q6_K where `use_more_bits` holds for the block
+/// the name spells (0, 7, 35, 40) and Q4_K elsewhere (6), and `ssm_out`, `ssm_beta_alpha`, `hc_attn_*`,
+/// `output_hc_down`, the PLE key and `nextn.eh_proj` OTHER, the default. Under Q8_0 every quantizable tensor is
+/// Q8_0, `output.weight` among them. Mutant (red at the `hc_ffn_down_inject` row): the category read as OTHER.
+#[test]
+fn a_qwen4exp_set_types_as_llama_quantize_types_it() {
+    use GgmlType::*;
+    let m = Model {
+        arch: "qwen4exp",
+        n_layer_all: 41,
+        n_expert: 256,
+    };
+    let stack: &[u64] = &[512, 4, 8];
+    let names = [
+        ("token_embd.weight", D, B),
+        ("output.weight", D, B),
+        ("blk.0.attn_qkv_gate.weight", D, B),
+        ("blk.3.attn_q.weight", D, B),
+        ("blk.3.attn_k.weight", D, B),
+        ("blk.3.attn_v.weight", D, B),
+        ("blk.3.attn_output.weight", D, B),
+        ("blk.3.indexer.q_proj.weight", D, B),
+        ("blk.0.ssm_out.weight", D, B),
+        ("blk.0.ssm_beta_alpha.weight", D, B),
+        ("blk.0.ssm_conv1d.weight", D, B),
+        ("blk.0.hc_attn_down_inject.weight", D, B),
+        ("blk.0.hc_ffn_down_inject.weight", D, B),
+        ("blk.0.hc_attn_up.weight", D, B),
+        ("blk.0.hc_ffn_up.weight", D, B),
+        ("output_hc_down.weight", D, B),
+        ("blk.0.ffn_gate_inp.weight", D, F32),
+        ("blk.0.ffn_gate_inp_shexp.weight", &[2048][..], F32),
+        ("blk.0.ffn_gate_exps.weight", stack, B),
+        ("blk.0.ffn_up_exps.weight", stack, B),
+        ("blk.0.ffn_down_exps.weight", stack, B),
+        ("blk.6.ffn_down_exps.weight", stack, B),
+        ("blk.7.ffn_down_exps.weight", stack, B),
+        ("blk.35.ffn_down_exps.weight", stack, B),
+        ("blk.40.ffn_down_exps.weight", stack, B),
+        ("blk.0.ffn_gate_shexp.weight", D, B),
+        ("blk.0.ffn_down_shexp.weight", D, B),
+        ("blk.0.ple_key.weight", D, B),
+        ("blk.40.nextn.eh_proj.weight", D, B),
+    ];
+    assert_eq!(
+        run(&names, "", &m, &opts(Ftype::Q4KM)).unwrap(),
+        [
+            Q4_K, Q6_K, Q4_K, Q4_K, Q4_K, Q6_K, Q4_K, B, Q4_K, Q4_K, B, Q4_K, Q6_K, Q4_K, Q4_K,
+            Q4_K, F32, F32, Q4_K, Q4_K, Q6_K, Q4_K, Q6_K, Q6_K, Q6_K, Q4_K, Q6_K, Q4_K, Q4_K
+        ]
+    );
+    let t = run(&names, "", &m, &opts(Ftype::Q8_0)).unwrap();
+    for (i, ty) in t.iter().enumerate() {
+        // under Q8_0 every quantizable tensor is Q8_0, the output among them; the four the checks keep are as stored
+        let want = match i {
+            7 | 10 => B,
+            16 | 17 => F32,
+            _ => Q8_0,
+        };
+        assert_eq!(*ty, want, "{}", names[i].0);
+    }
+    // an IQ type's first eighth of ffn_down is Q2_K: refused by name, the layer read from the name
+    let e = run(
+        &[("blk.0.ffn_down_exps.weight", stack, B)],
+        "",
+        &m,
+        &opts(Ftype::Iq1S),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e.contains("blk.0.ffn_down_exps.weight") && e.contains("Q2_K"),
+        "{e}"
+    );
+    let e = run(
+        &[("blk.41.ffn_down_exps.weight", stack, B)],
+        "",
+        &m,
+        &opts(Ftype::Q4KM),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("Bad layer 41"), "{e}");
 }
 
 /// The DeepSeek-V4.1 header facts `Plan::build` reads, over synthetic files and a host run.
@@ -762,6 +863,274 @@ mod grouped {
             .unwrap_err()
             .to_string();
         assert!(e.contains(name) && e.contains("2-D"), "{e}");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}
+
+/// A rule that names a tensor's stored type holds the tensor: the plan's fate is `Copy`, the writer writes the input's
+/// bytes, and `--allow-requantize` beside the rule changes nothing. A Qwen4-shaped two-shard set, host only (`--cpu`):
+/// the IQ4_NL embedding on the first shard and the per-layer table on the second, a Q6_K and a Q5_K expert stack, and
+/// one Q8_0 projection a rule moves to Q6_K — the Mac file's rules in little (`docs/quantize.md`). The controls: the
+/// same stack under a rule naming another type is refused without the flag and converted with it, and a copied type
+/// named for a tensor not stored in it is refused. Mutant (red at the first assert): `decide`'s stored-type test moved
+/// below the requantize check, or a stored-type rule made to convert.
+mod stored {
+    use super::*;
+    use common::{Rng, SetTensor, scratch, write_gguf};
+    use gguf::kquant::KType;
+    use quantize::host::HostBackend;
+    use quantize::plan::{Fate, Target};
+
+    /// One expert: three rows of 256 values.
+    const STACK: &[u64] = &[256, 3, 2];
+    const HELD: &str = "^token_embd\\.weight$=iq4_nl ^per_layer_token_embd\\.weight$=iq4_nl \
+                        ^blk\\.0\\.ffn_down_exps\\.weight$=q6_k ^blk\\.1\\.ffn_down_exps\\.weight$=q5_k";
+
+    /// `rows` Q6_K rows of seeded bytes whose scale (a block's last two bytes, an f16) is 1.0: any bytes are a stored
+    /// row, and the values they decode to stay finite for the control that requantizes them.
+    fn q6_k(rng: &mut Rng, rows: usize) -> Vec<u8> {
+        let mut b = Vec::with_capacity(rows * 210);
+        for _ in 0..rows {
+            b.extend((0..208).map(|_| rng.below(256) as u8));
+            b.extend_from_slice(&[0x00, 0x3c]);
+        }
+        b
+    }
+
+    /// Q5_K rows: `d` 1.0, `dmin` 0, the rest seeded.
+    fn q5_k(rng: &mut Rng, rows: usize) -> Vec<u8> {
+        let mut b = Vec::with_capacity(rows * 176);
+        for _ in 0..rows {
+            b.extend_from_slice(&[0x00, 0x3c, 0x00, 0x00]);
+            b.extend((0..172).map(|_| rng.below(256) as u8));
+        }
+        b
+    }
+
+    /// Q8_0 rows: eight blocks of `d` 1.0 and 32 seeded quarters.
+    fn q8_0(rng: &mut Rng, rows: usize) -> Vec<u8> {
+        let mut b = Vec::with_capacity(rows * 272);
+        for _ in 0..rows {
+            for _ in 0..8 {
+                b.extend_from_slice(&[0x00, 0x3c]);
+                b.extend((0..32).map(|_| rng.below(256) as u8));
+            }
+        }
+        b
+    }
+
+    /// IQ4_NL rows of seeded bytes: copied, never decoded.
+    fn iq4_nl(rng: &mut Rng, rows: usize) -> Vec<u8> {
+        (0..rows * 144).map(|_| rng.below(256) as u8).collect()
+    }
+
+    /// The two-shard set: the qwen4exp header on the first shard and the per-layer table alone on the second, as the
+    /// released file splits them.
+    fn write_set(work: &Path, shard1: &[SetTensor], table: &SetTensor) {
+        let dir = work.join("in");
+        std::fs::create_dir_all(&dir).unwrap();
+        let split = |no: u16| {
+            vec![
+                ("split.no".to_string(), Value::U16(no)),
+                ("split.count".to_string(), Value::U16(2)),
+                (
+                    "split.tensors.count".to_string(),
+                    Value::I32((shard1.len() + 1) as i32),
+                ),
+            ]
+        };
+        let mut kvs = vec![
+            (
+                gguf::GENERAL_ARCHITECTURE.to_string(),
+                Value::String("qwen4exp".to_string()),
+            ),
+            ("qwen4exp.block_count".to_string(), Value::U32(2)),
+            ("qwen4exp.expert_count".to_string(), Value::U32(2)),
+        ];
+        kvs.extend(split(0));
+        write_gguf(&dir.join("in-00001-of-00002.gguf"), &kvs, shard1);
+        write_gguf(
+            &dir.join("in-00002-of-00002.gguf"),
+            &split(1),
+            std::slice::from_ref(table),
+        );
+    }
+
+    #[derive(Debug)]
+    struct Ran {
+        /// Per tensor in output order: name, type, fate, bytes out.
+        fates: Vec<(String, GgmlType, Fate, u64)>,
+        /// The written tensors in output order: name, type, bytes.
+        out: Vec<(String, GgmlType, Vec<u8>)>,
+    }
+
+    /// `Q8_0` over the set under `rules` (`--cpu --keep-split`), `--allow-requantize` when `allow`: the plan's fates
+    /// and the written tensors, or the refusal.
+    fn quantize(work: &Path, tag: &str, rules: &str, allow: bool) -> Result<Ran> {
+        let rules_path = work.join(format!("{tag}.rules"));
+        std::fs::write(&rules_path, rules).unwrap();
+        std::fs::create_dir_all(work.join(tag)).unwrap();
+        let mut argv = vec![
+            "--cpu".to_string(),
+            "--keep-split".to_string(),
+            "--tensor-type-file".to_string(),
+            rules_path.display().to_string(),
+        ];
+        if allow {
+            argv.push("--allow-requantize".to_string());
+        }
+        let out = work.join(tag).join("out");
+        argv.extend([
+            work.join("in/in-00001-of-00002.gguf").display().to_string(),
+            out.display().to_string(),
+            "Q8_0".to_string(),
+        ]);
+        let Parsed::Run(a) = parse(argv).unwrap() else {
+            panic!("a run");
+        };
+        let prep = quantize::run::prepare(&a)?;
+        let fates = prep
+            .plan
+            .items
+            .iter()
+            .map(|i| (i.name.clone(), i.dst, i.fate, i.bytes_out))
+            .collect();
+        quantize::run(&a, prep, &mut HostBackend::new(), &mut |_| {})?;
+        let mut written = Vec::new();
+        for no in 1..=2 {
+            let g =
+                gguf::Gguf::open(out.with_file_name(format!("out-{no:05}-of-00002.gguf"))).unwrap();
+            written.extend(
+                g.iter_tensors()
+                    .map(|t| (t.name.clone(), t.ty, g.data(t).unwrap().to_vec())),
+            );
+        }
+        Ok(Ran {
+            fates,
+            out: written,
+        })
+    }
+
+    #[test]
+    fn a_rule_naming_the_stored_type_copies_the_tensor() {
+        let work = scratch("stored");
+        let mut rng = Rng(0x5eed_0004);
+        let shard1 = [
+            (
+                "token_embd.weight".to_string(),
+                vec![256, 2],
+                GgmlType::IQ4_NL,
+                iq4_nl(&mut rng, 2),
+            ),
+            (
+                "blk.0.ffn_down_exps.weight".to_string(),
+                STACK.to_vec(),
+                GgmlType::Q6_K,
+                q6_k(&mut rng, 6),
+            ),
+            (
+                "blk.1.ffn_down_exps.weight".to_string(),
+                STACK.to_vec(),
+                GgmlType::Q5_K,
+                q5_k(&mut rng, 6),
+            ),
+            (
+                "blk.0.ssm_out.weight".to_string(),
+                vec![256, 4],
+                GgmlType::Q8_0,
+                q8_0(&mut rng, 4),
+            ),
+        ];
+        let table = (
+            "per_layer_token_embd.weight".to_string(),
+            vec![256, 2],
+            GgmlType::IQ4_NL,
+            iq4_nl(&mut rng, 2),
+        );
+        // the input, in output order: name, type, bytes
+        let input: Vec<(String, GgmlType, Vec<u8>)> = shard1
+            .iter()
+            .chain(std::iter::once(&table))
+            .map(|(n, _, ty, b)| (n.clone(), *ty, b.clone()))
+            .collect();
+        write_set(&work, &shard1, &table);
+        let moved = format!("{HELD} ^blk\\.0\\.ssm_out\\.weight$=q6_k");
+
+        // The rules that hold and one that moves: the flag is the moved tensor's, and it makes no held tensor convert.
+        let ran = quantize(&work, "moved", &moved, true).unwrap();
+        assert_eq!(
+            ran.fates.iter().map(|f| f.2).collect::<Vec<_>>(),
+            [
+                Fate::Copy,
+                Fate::Copy,
+                Fate::Copy,
+                Fate::Convert(Target::K(KType::Q6K)),
+                Fate::Copy
+            ],
+            "one conversion, every held tensor a copy"
+        );
+        assert_eq!(ran.fates[3].3, 4 * 210, "the moved tensor's bytes out");
+        assert_eq!(ran.out.len(), 5, "both shards written");
+        for (name, ty, bytes) in &ran.out {
+            let (_, want_ty, want) = input.iter().find(|w| &w.0 == name).unwrap();
+            if name == "blk.0.ssm_out.weight" {
+                assert_eq!((*ty, bytes.len()), (GgmlType::Q6_K, 4 * 210));
+                assert_ne!(bytes, want, "the rule moved it: a conversion, not a copy");
+            } else {
+                assert_eq!(
+                    (*ty, bytes.as_slice()),
+                    (*want_ty, want.as_slice()),
+                    "{name} is copied byte for byte"
+                );
+            }
+        }
+
+        // A plan that only holds needs no flag, and writes the input's every tensor back: the projection with no
+        // rule takes the file type, which is its stored type.
+        let held = quantize(&work, "held", HELD, false).unwrap();
+        assert!(held.fates.iter().all(|f| f.2 == Fate::Copy));
+        assert_eq!(held.out, input);
+
+        // The control: a rule naming another type for a stored tensor is a requantization.
+        let requant = "^token_embd\\.weight$=iq4_nl ^per_layer_token_embd\\.weight$=iq4_nl \
+                       ^blk\\.1\\.ffn_down_exps\\.weight$=q5_k ^blk\\.0\\.ffn_down_exps\\.weight$=q5_k";
+        let e = quantize(&work, "refused", requant, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("blk.0.ffn_down_exps.weight")
+                && e.contains("requantizing from type Q6_K")
+                && e.contains("--allow-requantize"),
+            "{e}"
+        );
+        let ran = quantize(&work, "requant", requant, true).unwrap();
+        assert_eq!(ran.fates[1].2, Fate::Convert(Target::K(KType::Q5K)));
+        let (name, ty, bytes) = &ran.out[1];
+        assert_eq!(
+            (name.as_str(), *ty, bytes.len()),
+            ("blk.0.ffn_down_exps.weight", GgmlType::Q5_K, 6 * 176)
+        );
+        assert_ne!(bytes, &held.out[1].2, "requantized: not the stored bytes");
+        assert_eq!(
+            ran.out[2].2, held.out[2].2,
+            "the Q5_K stack beside it is held"
+        );
+
+        // A copied type named for a tensor not stored in it is refused: the port writes no IQ4_NL.
+        let e = quantize(
+            &work,
+            "nowriter",
+            &format!("{HELD} ^blk\\.0\\.ssm_out\\.weight$=iq4_nl"),
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("blk.0.ssm_out.weight")
+                && e.contains("IQ4_NL")
+                && e.contains("not one this quantizer writes"),
+            "{e}"
+        );
         let _ = std::fs::remove_dir_all(&work);
     }
 }

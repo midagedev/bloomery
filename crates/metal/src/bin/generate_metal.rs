@@ -183,6 +183,20 @@
 //! the same bits print the same lines, so a bit-identical change's end to
 //! end proof is one compare of the two lists (`grep '^logits_hash '`).
 //!
+//! `--ids FILE --logits-dump FILE` (a `qwen4exp` file only) is the quality
+//! instrument of a model file: every sequence of FILE (one a line, the
+//! `--tokens` spelling; a blank line or one opening with `#` is skipped) runs
+//! teacher-forced through a reset session, one step a position, each
+//! position's logits row read back. The dump takes one `seq` line a sequence
+//! (its ids as run) and one `pos` line a position: `pos <sequence> <position>
+//! id=<argmax> lse=<the row's log-sum-exp> top=<id>:<logit>`, the 32 largest
+//! (a tie by the smaller id). The row is the one after the id of that position,
+//! so it predicts the next. `--extend-to N` goes on past a sequence's last id
+//! with the session's own picks to N ids, past any end-of-generation id;
+//! `--ids-out FILE` writes the sequences as run, so a second file scores the
+//! same ids. `tools/logits-kld.py` reads two dumps: top-1 agreement and
+//! KL(first ‖ second), by position bucket.
+//!
 //! The wall and rate lines are development-loop numbers: no lease, no
 //! witness, this Mac whatever else it runs. The `prof` lines are too: the
 //! profiled token runs one command buffer a group, waited, which the real
@@ -293,6 +307,7 @@ mod cli {
     const USAGE: &str = "\
 generate_metal [-m PATH | --hf REPO] (--prompt <text> | --tokens a,b,c) [-n N] [--ctx C] [--print-ids] [--ignore-eos] [--repeat N] [--profile [N]] [--profile-layers] [--step-times [N]] [--prefill batch|steps] [--pass-times U[,U…]] [--logits-hash [N]] [--draft lookup|mtp] [--mtp SIDECAR [--mtp-hidden pre|post] [--draft-step-times [N]]]
 generate_metal [-m PATH | --hf REPO] --mtp SIDECAR --mtp-check DIR/FAMILY [--ctx C]
+generate_metal [-m PATH | --hf REPO] --ids FILE --logits-dump FILE [--extend-to N] [--ids-out FILE] [--ctx C]
 generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
   the model is a GGUF file (its first shard) or a checkpoint folder, named by -m,
   by --hf (fetched into the cache) or by $BLOOMERY_REF_MODEL; defaults N 32, --ctx the smaller of 4096
@@ -319,7 +334,10 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
   --mtp SIDECAR opens the MTP draft layer's folder beside the model, --draft-step-times [N]
   (default 32) times N draft steps over it, --mtp-hidden pre|post (default post) names the hidden
   row the draft joins; --mtp-check DIR/FAMILY runs the draft step against the reference dump of
-  tools/mlx-logits.py mtp-dump (no prompt)";
+  tools/mlx-logits.py mtp-dump (no prompt);
+  --ids FILE --logits-dump FILE (a qwen4exp file): every sequence of FILE teacher-forced, one step a
+  position, each position's argmax, log-sum-exp and top-32 (id, logit) written to the dump;
+  --extend-to N goes on with the session's own picks to N ids; --ids-out FILE writes the ids as run";
 
     /// The flags that take a value.
     const VALUE_FLAGS: &[&str] = &[
@@ -336,6 +354,10 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         "--mtp",
         "--mtp-hidden",
         "--mtp-check",
+        "--ids",
+        "--logits-dump",
+        "--extend-to",
+        "--ids-out",
         #[cfg(feature = "encode-trace")]
         "--encode-trace",
     ];
@@ -356,6 +378,8 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
     enum Prompt {
         Text(String),
         Ids(Vec<u32>),
+        /// `--ids FILE`: the teacher-forced sequences ([`Args::ids`]), not a prompt.
+        Sequences,
     }
 
     /// The draft a run's loop proposes with: none, the lookup's or the MTP
@@ -428,6 +452,18 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         /// `--pass-times U[,U…]`: the rows of each pass whose ops are timed
         /// alone.
         pass_times: Option<Vec<usize>>,
+        /// `--ids FILE`: the teacher-forced sequences, one a line.
+        ids: Option<std::path::PathBuf>,
+        /// `--logits-dump FILE`: with `--ids`, each position's argmax,
+        /// log-sum-exp and top-32 (id, logit).
+        logits_dump: Option<std::path::PathBuf>,
+        /// `--extend-to N`: with `--ids`, a sequence goes on with the
+        /// session's own picks to N ids.
+        extend_to: Option<usize>,
+        /// `--ids-out FILE`: with `--ids`, the sequences as run.
+        ids_out: Option<std::path::PathBuf>,
+        /// Whether `-n` stood on the command line (the ids run takes no count).
+        n_asked: bool,
         /// `--encode-trace FILE`: where the run's encode trace is written.
         #[cfg(feature = "encode-trace")]
         encode_trace: Option<PathBuf>,
@@ -539,14 +575,49 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             return Err("give --prompt or --tokens, not both".into());
         }
         let mtp_check = flag("--mtp-check")?.map(std::path::PathBuf::from);
-        let prompt = match (&text, &tokens) {
-            (Some(t), _) => Prompt::Text(t.clone()),
-            (_, Some(s)) => Prompt::Ids(ids_of(s)?),
+        let ids = flag("--ids")?.map(std::path::PathBuf::from);
+        if ids.is_some() && (text.is_some() || tokens.is_some()) {
+            return Err("give --ids or one of --prompt and --tokens, not both".into());
+        }
+        let logits_dump = flag("--logits-dump")?.map(std::path::PathBuf::from);
+        let extend_to = match flag("--extend-to")? {
+            None => None,
+            Some(s) => {
+                let n: usize = s.parse().map_err(|e| format!("--extend-to {s}: {e}"))?;
+                if n == 0 {
+                    return Err(
+                        "--extend-to 0: a sequence of no ids; drop the flag to run the ids as given"
+                            .into(),
+                    );
+                }
+                Some(n)
+            }
+        };
+        let ids_out = flag("--ids-out")?.map(std::path::PathBuf::from);
+        if ids.is_none() {
+            for (on, name) in [
+                (logits_dump.is_some(), "--logits-dump"),
+                (extend_to.is_some(), "--extend-to"),
+                (ids_out.is_some(), "--ids-out"),
+            ] {
+                if on {
+                    return Err(format!(
+                        "{name} needs --ids FILE, the teacher-forced sequences"
+                    ));
+                }
+            }
+        }
+        let prompt = match (&text, &tokens, &ids) {
+            (_, _, Some(_)) => Prompt::Sequences,
+            (Some(t), _, _) => Prompt::Text(t.clone()),
+            (_, Some(s), _) => Prompt::Ids(ids_of(s)?),
             // The check runs the dump's ids, not a prompt.
             _ if mtp_check.is_some() => Prompt::Ids(vec![0]),
             _ => return Err("give one of --prompt or --tokens".to_string()),
         };
-        let n_gen: usize = match flag("-n")? {
+        let n_flag = flag("-n")?;
+        let n_asked = n_flag.is_some();
+        let n_gen: usize = match n_flag {
             None => 32,
             Some(s) => s.parse().map_err(|e| format!("-n {s}: {e}"))?,
         };
@@ -684,6 +755,11 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             mtp_check,
             draft_step_times,
             pass_times,
+            ids,
+            logits_dump,
+            extend_to,
+            ids_out,
+            n_asked,
             #[cfg(feature = "encode-trace")]
             encode_trace,
             model,
@@ -1636,6 +1712,7 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
                 (a.logits_hash.is_some(), "--logits-hash"),
                 (a.draft_step_times.is_some(), "--draft-step-times"),
                 (a.repeat > 1, "--repeat"),
+                (a.ids.is_some(), "--ids"),
             ];
             if let Some((_, flag)) = other.iter().find(|(on, _)| *on) {
                 return Err(format!(
@@ -1654,6 +1731,7 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
                 (Prompt::Text(t), Some(tok)) => tok.encode(t, true, false),
                 (Prompt::Ids(v), _) => v.clone(),
                 (Prompt::Text(_), None) => return Err("a text prompt with no tokenizer".into()),
+                (Prompt::Sequences, _) => unreachable!("--ids is refused above"),
             };
             if prompt.is_empty() {
                 return Err("the prompt has no ids".into());
@@ -1927,17 +2005,50 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
     /// The Qwen4 (`qwen4exp`) family's run on Metal: batched prompt prefill and
     /// greedy decode over its own session, with host-resident PLE embeddings.
     mod qwen4 {
+        use std::io::Write as _;
         use std::time::Instant;
 
-        use bloomery_metal::arch::qwen4exp::{ARCH as QWEN4_ARCH, Session, generate::greedy};
+        use bloomery_metal::arch::qwen4exp::{
+            ARCH as QWEN4_ARCH, Session,
+            generate::{Generated, greedy},
+        };
         use bloomery_metal::device::MetalDevice;
         use model_hf::ModelFile;
+        use runtime::prompt::PrefillMode;
+        use std::time::Duration;
 
         use super::{Args, CTX_DEFAULT, Draft, Prompt, Stream, fit};
 
         pub const ARCH: &str = QWEN4_ARCH;
 
+        /// The ids each position's line of `--logits-dump` carries.
+        const TOP: usize = 32;
+
+        /// The session of `file` at the run's cache rows, the open's checks and the room
+        /// rule among them: the device, the session, its rows and the open's wall.
+        fn open(
+            a: &Args,
+            path: &std::path::Path,
+            file: &ModelFile,
+        ) -> Result<(MetalDevice, Session, usize, f64), String> {
+            let judged =
+                fit::at_open(file.header(), path, a.ctx, CTX_DEFAULT).map_err(|e| e.message)?;
+            if let Some(note) = judged.note() {
+                eprintln!("generate_metal: {note}");
+            }
+            let ctx = judged.ctx();
+            let instance = Session::instance_of(file, ctx).map_err(|e| e.to_string())?;
+            let device = MetalDevice::open(instance).map_err(|e| e.to_string())?;
+            let t0 = Instant::now();
+            let session = Session::open(&device, device.library(), path, ctx, Some(&judged))
+                .map_err(|e| e.to_string())?;
+            Ok((device, session, ctx, t0.elapsed().as_secs_f64()))
+        }
+
         pub fn generate(a: &Args, path: &std::path::Path, file: ModelFile) -> Result<(), String> {
+            if a.ids.is_some() {
+                return ids_run(a, path, file);
+            }
             let other = [
                 (a.draft != Draft::None, "--draft"),
                 (a.mtp.is_some(), "--mtp"),
@@ -1945,7 +2056,6 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
                 (a.pass_times.is_some(), "--pass-times"),
                 (a.logits_hash.is_some(), "--logits-hash"),
                 (a.draft_step_times.is_some(), "--draft-step-times"),
-                (a.repeat > 1, "--repeat"),
             ];
             if let Some((_, flag)) = other.iter().find(|(on, _)| *on) {
                 return Err(format!(
@@ -1962,45 +2072,39 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
                 (Prompt::Text(t), Some(tok)) => tok.encode(t, true, false),
                 (Prompt::Ids(v), _) => v.clone(),
                 (Prompt::Text(_), None) => return Err("a text prompt with no tokenizer".into()),
+                (Prompt::Sequences, _) => unreachable!("--ids is refused above"),
             };
             if prompt.is_empty() {
                 return Err("the prompt has no ids".into());
             }
-            let judged =
-                fit::at_open(file.header(), path, a.ctx, CTX_DEFAULT).map_err(|e| e.message)?;
-            if let Some(note) = judged.note() {
-                eprintln!("generate_metal: {note}");
-            }
-            let ctx = judged.ctx();
-            let instance = Session::instance_of(&file, ctx).map_err(|e| e.to_string())?;
-            let device = MetalDevice::open(instance).map_err(|e| e.to_string())?;
-            let t0 = Instant::now();
-            let mut session = Session::open(&device, device.library(), path, ctx, Some(&judged))
-                .map_err(|e| e.to_string())?;
+            let (device, mut session, ctx, open_s) = open(a, path, &file)?;
             drop(file);
-            let open_s = t0.elapsed().as_secs_f64();
             let allocated = device.allocated_bytes().map_err(|e| e.to_string())?;
             let eog: &[u32] = match (&tok, a.ignore_eos) {
                 (Some(tok), false) => tok.eog(),
                 _ => &[],
             };
-            let mut stream = Stream {
-                decoder: tok
-                    .as_ref()
-                    .filter(|_| !a.print_ids)
-                    .map(|tok| tokenizer::Decoder::new(tok, true)),
+            // One run of the prompt, its text or ids on stdout as they are picked.
+            let run_once = |session: &mut Session| -> Result<Generated, String> {
+                let mut stream = Stream {
+                    decoder: tok
+                        .as_ref()
+                        .filter(|_| !a.print_ids)
+                        .map(|tok| tokenizer::Decoder::new(tok, true)),
+                };
+                let out = greedy(session, &prompt, a.n, eog, |id| stream.id(id))
+                    .map_err(|e| e.to_string())?;
+                if a.print_ids {
+                    let ids: Vec<String> = out.ids.iter().map(u32::to_string).collect();
+                    println!("{}", ids.join(","));
+                } else {
+                    stream.finish();
+                    if a.repeat > 1 {
+                        println!();
+                    }
+                }
+                Ok(out)
             };
-            let out = greedy(&mut session, &prompt, a.n, eog, |id| stream.id(id))
-                .map_err(|e| e.to_string())?;
-            if a.print_ids {
-                let ids: Vec<String> = out.ids.iter().map(u32::to_string).collect();
-                println!("{}", ids.join(","));
-            } else {
-                stream.finish();
-                println!();
-            }
-            let prompt_s = out.prompt_wall.as_secs_f64();
-            let decode_s = out.decode_wall.as_secs_f64();
             eprintln!("# development-loop numbers: no lease, no witness");
             eprintln!("model={}", path.display());
             eprintln!("ctx={ctx}");
@@ -2010,9 +2114,34 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
                 eprintln!("planned_bytes={}", bytes.held().requested);
             }
             eprintln!("prompt_ids={}", prompt.len());
+            eprintln!("repeat={}", a.repeat);
+            let first = (a.repeat > 1).then_some(1);
+            let mut out = run_once(&mut session)?;
+            print_run(&out, prompt.len(), first);
+            let first_ids = out.ids.clone();
+            for run in 2..=a.repeat {
+                session.reset().map_err(|e| e.to_string())?;
+                out = run_once(&mut session)?;
+                super::same_ids(&first_ids, &out.ids, run)?;
+                print_run(&out, prompt.len(), Some(run));
+            }
+            Ok(())
+        }
+
+        /// One run's summary block, on the generic path's line names: the prompt's wall and
+        /// rate, the decode's tokens, passes, wall and rate, why the run stopped, and the
+        /// first pass's wall beside the mean of the rest. `run` is the run's place when
+        /// `--repeat` asked for several, and opens the block.
+        fn print_run(out: &Generated, prompt_ids: usize, run: Option<usize>) {
+            let prompt_s = out.prompt_wall.as_secs_f64();
+            let decode_s = out.decode_wall.as_secs_f64();
+            if let Some(run) = run {
+                eprintln!("run={run}");
+            }
             eprintln!("prompt_s={prompt_s:.3}");
-            eprintln!("prompt_tok_s={:.1}", prompt.len() as f64 / prompt_s);
+            eprintln!("prompt_tok_s={:.1}", prompt_ids as f64 / prompt_s);
             eprintln!("decode_tokens={}", out.tokens());
+            eprintln!("decode_passes={}", out.passes);
             eprintln!("decode_s={decode_s:.3}");
             if out.tokens() > 1 && decode_s > 0.0 {
                 eprintln!(
@@ -2022,7 +2151,307 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             } else {
                 eprintln!("decode_tok_s=none");
             }
+            eprintln!("stop={}", out.stop.name());
+            if let Some((first, rest)) = out.pass_walls.split_first() {
+                eprintln!("decode_first_ms={:.2}", first.as_secs_f64() * 1e3);
+                if !rest.is_empty() {
+                    let mean =
+                        rest.iter().map(Duration::as_secs_f64).sum::<f64>() / rest.len() as f64;
+                    eprintln!("decode_rest_ms={:.2}", mean * 1e3);
+                }
+            }
+        }
+
+        /// `--ids FILE --logits-dump FILE`: every sequence of the file teacher-forced through a reset session, one step
+        /// a position, each position's row read back and its line written. `--extend-to` goes on past a sequence's last
+        /// id with the session's own picks; `--ids-out` writes the sequences as run. A generation flag beside `--ids`
+        /// names what this run does not do, and is refused.
+        fn ids_run(a: &Args, path: &std::path::Path, file: ModelFile) -> Result<(), String> {
+            let ids_path = a.ids.as_deref().ok_or("--ids FILE names the sequences")?;
+            let dump_path = a.logits_dump.as_deref().ok_or(
+                "--ids needs --logits-dump FILE: each position's pick and top-32 go there",
+            )?;
+            if let Some(flag) = ids_refused(a) {
+                return Err(format!(
+                    "an --ids run feeds the file's ids a step each and reads logits back: it takes no {flag}"
+                ));
+            }
+            let mut sequences = read_ids(ids_path)?;
+            let (_device, mut session, ctx, open_s) = open(a, path, &file)?;
+            drop(file);
+            check_sequences(a, ids_path, &sequences, session.vocab_cut(), ctx)?;
+            let dump_at = |e: std::io::Error| format!("--logits-dump {}: {e}", dump_path.display());
+            let mut dump =
+                std::io::BufWriter::new(std::fs::File::create(dump_path).map_err(dump_at)?);
+            writeln!(
+                dump,
+                "# logits-dump 1 arch={ARCH} model={} vocab={} top={TOP} sequences={} extend_to={:?} ctx={ctx}",
+                path.display(),
+                session.vocab_cut(),
+                sequences.len(),
+                a.extend_to
+            )
+            .map_err(dump_at)?;
+            let t0 = Instant::now();
+            let (mut positions, mut extended) = (0usize, 0usize);
+            for (k, ids) in sequences.iter_mut().enumerate() {
+                let given = ids.len();
+                let last = run_to(a, given);
+                let t1 = Instant::now();
+                let lines = dump_sequence(k, ids, last, &mut session)?;
+                writeln!(
+                    dump,
+                    "seq {k} n={} given={given} ids={}",
+                    ids.len(),
+                    id_list(ids)
+                )
+                .map_err(dump_at)?;
+                dump.write_all(lines.as_bytes()).map_err(dump_at)?;
+                positions += last;
+                extended += usize::from(ids.len() > given);
+                eprintln!(
+                    "ids_seq k={k} n={} given={given} steps_s={:.3}",
+                    ids.len(),
+                    t1.elapsed().as_secs_f64()
+                );
+            }
+            dump.flush().map_err(dump_at)?;
+            if let Some(out) = &a.ids_out {
+                write_ids_out(out, &sequences)?;
+            }
+            eprintln!("# development-loop numbers: no lease, no witness");
+            eprintln!("model={}", path.display());
+            eprintln!("ctx={ctx}");
+            eprintln!("open_s={open_s:.3}");
+            eprintln!(
+                "logits_dump sequences={} positions={} extended_sequences={} top={TOP} dump_s={:.3} file={}",
+                sequences.len(),
+                positions,
+                extended,
+                t0.elapsed().as_secs_f64(),
+                dump_path.display()
+            );
             Ok(())
+        }
+
+        /// The generation flag beside `--ids` that the run does not take, if one stands.
+        fn ids_refused(a: &Args) -> Option<&'static str> {
+            [
+                (a.draft != Draft::None, "--draft"),
+                (a.mtp.is_some(), "--mtp"),
+                (a.mtp_check.is_some(), "--mtp-check"),
+                (a.pass_times.is_some(), "--pass-times"),
+                (a.profile.is_some(), "--profile"),
+                (a.step_times.is_some(), "--step-times"),
+                (a.prefill != PrefillMode::Batch, "--prefill"),
+                (a.logits_hash.is_some(), "--logits-hash"),
+                (a.draft_step_times.is_some(), "--draft-step-times"),
+                (a.repeat > 1, "--repeat"),
+                (a.print_ids, "--print-ids"),
+                (a.ignore_eos, "--ignore-eos"),
+                (a.n_asked, "-n"),
+            ]
+            .into_iter()
+            .find_map(|(on, flag)| on.then_some(flag))
+        }
+
+        /// The ids a sequence of `given` runs: as given, or `--extend-to`'s count where that is more.
+        fn run_to(a: &Args, given: usize) -> usize {
+            a.extend_to.map_or(given, |n| n.max(given))
+        }
+
+        /// Before the first step: every sequence as it will run fits the cache, and each of its ids is the
+        /// vocabulary's.
+        fn check_sequences(
+            a: &Args,
+            ids_path: &std::path::Path,
+            sequences: &[Vec<u32>],
+            vocab: usize,
+            ctx: usize,
+        ) -> Result<(), String> {
+            for (k, ids) in sequences.iter().enumerate() {
+                if run_to(a, ids.len()) > ctx {
+                    return Err(format!(
+                        "--ids {} sequence {k}: {} ids pass the cache's {ctx} rows",
+                        ids_path.display(),
+                        run_to(a, ids.len())
+                    ));
+                }
+                if let Some(&id) = ids.iter().find(|&&id| id as usize >= vocab) {
+                    return Err(format!(
+                        "--ids {} sequence {k}: id {id} is outside the vocabulary's {vocab} ids",
+                        ids_path.display()
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        /// One sequence's `pos` lines: `last` steps from a reset session, `ids` fed a step each and, past the ids the
+        /// file gave, grown by the session's own picks.
+        fn dump_sequence(
+            k: usize,
+            ids: &mut Vec<u32>,
+            last: usize,
+            session: &mut Session,
+        ) -> Result<String, String> {
+            session.reset().map_err(|e| e.to_string())?;
+            let mut lines = String::new();
+            for p in 0..last {
+                let pick = session.step_counted(ids[p]).map_err(|e| e.to_string())?.id;
+                let row = session.logits_row().map_err(|e| e.to_string())?;
+                let (lse, top) = top_of(row);
+                if top[0].0 != pick {
+                    return Err(format!(
+                        "sequence {k} position {p}: the session's pick {pick} is not the row's largest, id {} (logit {})",
+                        top[0].0, top[0].1
+                    ));
+                }
+                lines.push_str(&pos_line(k, p, pick, lse, &top));
+                lines.push('\n');
+                if p + 1 < last && p + 1 == ids.len() {
+                    // the extension: the session's own pick is the next id
+                    ids.push(pick);
+                }
+            }
+            Ok(lines)
+        }
+
+        /// `--ids-out`: the sequences as run, one a line in the `--tokens` spelling.
+        fn write_ids_out(path: &std::path::Path, sequences: &[Vec<u32>]) -> Result<(), String> {
+            let lists = sequences.iter().map(|ids| id_list(ids)).collect::<Vec<_>>();
+            let text = format!("{}\n", lists.join("\n"));
+            std::fs::write(path, text).map_err(|e| format!("--ids-out {}: {e}", path.display()))
+        }
+
+        /// The sequences of the ids file: one a line in the `--tokens` spelling (ids separated by commas or blanks); a
+        /// blank line or one opening with `#` carries none. A word that is not an id is refused by its line and itself.
+        fn read_ids(path: &std::path::Path) -> Result<Vec<Vec<u32>>, String> {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("--ids {}: {e}", path.display()))?;
+            let mut out = Vec::new();
+            for (i, line) in text.lines().enumerate() {
+                let ids = ids_of_line(line)
+                    .map_err(|e| format!("--ids {} line {}: {e}", path.display(), i + 1))?;
+                if !ids.is_empty() {
+                    out.push(ids);
+                }
+            }
+            if out.is_empty() {
+                return Err(format!("--ids {}: no sequence in the file", path.display()));
+            }
+            Ok(out)
+        }
+
+        /// One line's ids; a blank line or one opening with `#` is none.
+        fn ids_of_line(line: &str) -> Result<Vec<u32>, String> {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return Ok(Vec::new());
+            }
+            line.split([',', ' ', '\t'])
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    w.parse::<u32>()
+                        .map_err(|e| format!("{w:?} is not an id: {e}"))
+                })
+                .collect()
+        }
+
+        /// The ids in the `--tokens` spelling, a comma between them.
+        fn id_list(ids: &[u32]) -> String {
+            ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+        }
+
+        /// The row's log-sum-exp and its [`TOP`] largest (id, logit), a tie by the smaller id; a row shorter than that
+        /// gives all of it.
+        #[must_use]
+        fn top_of(row: &[f32]) -> (f32, Vec<(u32, f32)>) {
+            let Some(&first) = row.first() else {
+                return (f32::NEG_INFINITY, Vec::new());
+            };
+            let max = row.iter().copied().fold(first, f32::max);
+            let sum: f64 = row.iter().map(|&x| f64::from(x - max).exp()).sum();
+            let mut pairs: Vec<(f32, u32)> = row
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| (l, i as u32))
+                .collect();
+            let at = TOP.min(pairs.len());
+            pairs.select_nth_unstable_by(at - 1, |x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
+            pairs[..at].sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
+            (
+                max + (sum as f32).ln(),
+                pairs[..at].iter().map(|&(l, i)| (i, l)).collect(),
+            )
+        }
+
+        /// One position's `pos` line of the dump.
+        #[must_use]
+        fn pos_line(k: usize, p: usize, pick: u32, lse: f32, top: &[(u32, f32)]) -> String {
+            let mut s = format!("pos {k} {p} id={pick} lse={lse} top=");
+            for (i, &(id, l)) in top.iter().enumerate() {
+                if i > 0 {
+                    s.push(' ');
+                }
+                s.push_str(&format!("{id}:{l}"));
+            }
+            s
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::{TOP, ids_of_line, pos_line, top_of};
+
+            #[test]
+            fn a_line_is_ids_in_the_tokens_spelling_or_no_sequence() {
+                assert_eq!(
+                    ids_of_line("1,2, 3").unwrap(),
+                    [1, 2, 3],
+                    "commas and blanks separate ids"
+                );
+                assert!(
+                    ids_of_line("  ").unwrap().is_empty()
+                        && ids_of_line("# a comment").unwrap().is_empty(),
+                    "a blank line and one opening with # carry no sequence"
+                );
+                let e = ids_of_line("1 x,2").unwrap_err();
+                assert!(e.contains("\"x\" is not an id"), "{e}");
+            }
+
+            /// The top is the row's largest first, a tie by the smaller id, beside the row's log-sum-exp.
+            /// Mutant (red at the tie): the id comparison dropped or reversed.
+            #[test]
+            fn the_top_is_the_largest_first_and_a_tie_by_the_smaller_id() {
+                let (lse, top) = top_of(&[0.5, 2.0, 2.0, -1.0, 2.0]);
+                assert_eq!(
+                    top.iter().map(|t| t.0).collect::<Vec<_>>(),
+                    [1, 2, 4, 0, 3],
+                    "three equal logits by id, then the rest"
+                );
+                let want = (0.5f64.exp() + 3.0 * 2.0f64.exp() + (-1.0f64).exp()).ln();
+                assert!(
+                    (f64::from(lse) - want).abs() < 1e-5,
+                    "the log-sum-exp over the whole row: {lse} against {want}"
+                );
+                let (lse, top) = top_of(&[]);
+                assert!(
+                    top.is_empty() && lse == f32::NEG_INFINITY,
+                    "no row gives no ids"
+                );
+                let (_, top) = top_of(&[3.0; TOP + 5]);
+                assert_eq!(
+                    top.len(),
+                    TOP,
+                    "the TOP ids of a longer row, each 3.0: by id"
+                );
+            }
+
+            #[test]
+            fn a_position_line_names_its_sequence_position_pick_and_top() {
+                let s = pos_line(3, 7, 11, 1.5, &[(11, 1.5), (4, 0.25)]);
+                assert_eq!(s, "pos 3 7 id=11 lse=1.5 top=11:1.5 4:0.25");
+            }
         }
     }
 
@@ -2034,6 +2463,13 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         }
         if file.header().architecture() == Some(qwen4::ARCH) {
             return qwen4::generate(a, &model.path, file);
+        }
+        if let Some(p) = &a.ids {
+            return Err(format!(
+                "--ids {}: the teacher-forced dump runs a {} file; this file's family has it not",
+                p.display(),
+                qwen4::ARCH
+            ));
         }
         if let Some(w) = a.mx8 {
             return Err(format!(
@@ -2049,6 +2485,7 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         let prompt = match &a.prompt {
             Prompt::Text(t) => tok.encode(t, true, false),
             Prompt::Ids(v) => v.clone(),
+            Prompt::Sequences => unreachable!("--ids is refused above"),
         };
         if prompt.is_empty() {
             return Err("the prompt has no ids".into());

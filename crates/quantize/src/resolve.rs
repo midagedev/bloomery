@@ -17,9 +17,9 @@ use gguf::quant::GgmlType;
 /// to an architecture (`tensor_allows_quantization`'s rows at `:337-410`,
 /// `llama_tensor_get_type_impl`'s at `:534-573`, FALCON's at `:574,705-740`) applies to a set of
 /// the row beyond what the port already carries (ernie5_5's in [`ARCH_KEPT`], deepseek41's among
-/// the arch-free exclusions, kimi-k3's and exaone-moe's in none), and a tensor that reaches a
-/// branch the port does not (an `n_expert` below four's head-count ratio under an IQ type, the
-/// first eighth of `ffn_down` under one) is refused by name.
+/// the arch-free exclusions, kimi-k3's, exaone-moe's and qwen4exp's in none), and a tensor that
+/// reaches a branch the port does not (an `n_expert` below four's head-count ratio under an IQ
+/// type, the first eighth of `ffn_down` under one) is refused by name.
 pub const ARCHS: &[(&str, &str)] = &[
     (
         "kimi-k3",
@@ -50,6 +50,20 @@ pub const ARCHS: &[(&str, &str)] = &[
          the mHC mixers, the VHA head mix, the compressor's position table and the indexer stay \
          as converted. No branch of `llama_tensor_get_type_impl` is keyed to it, and its \
          projections take the standard logic",
+    ),
+    (
+        "qwen4exp",
+        "the tree the port's lines are from (llama.cpp 7bcbc04, 2026-11-11) names the architecture \
+         in `llama-arch.h:53` and no line of `llama-quant.cpp` keys to it: the rows keyed to an \
+         architecture are other architectures' alone, so a set of it takes the arch-free checks \
+         and the standard logic. `attn_qkv_gate` is attn_v-like (the attn_v branch types it; the \
+         ATTENTION_QKV row after `attn_output`'s, `:758-764`, never runs: every file type takes \
+         the category in an arm before it), `hc_ffn_down_inject` and `hc_ffn_up` are `ffn_down` \
+         and `ffn_up` by the substring rule, as the expert stacks and the shared expert are, and \
+         `ssm_out`, `ssm_beta_alpha`, `hc_attn_*`, `output_hc_*`, `nextn.*` and the PLE key and \
+         value are OTHER, the file type's type. A tensor the file holds in a type the file type \
+         would move (IQ4_NL embeddings, BF16, the expert stacks) stays only behind a rule naming \
+         that type",
     ),
 ];
 
@@ -156,8 +170,9 @@ impl Ftype {
 }
 
 /// The type a flag or a rule names: one the port writes, or a source type the port copies (F16,
-/// BF16, MXFP4, FP8_B128): a tensor that already is in a copied type stays as it is, and one that
-/// is not is refused by name ([`Target::of`] has no writer for it).
+/// BF16, MXFP4, FP8_B128, IQ4_NL): a tensor that already is in a copied type stays as it is, and
+/// one that is not is refused by name ([`Target::of`] has no writer for it). IQ4_NL is how the
+/// Qwen4-35B-A3B UD file stores its embeddings: a rule naming it holds them as the file has them.
 pub fn parse_type(s: &str) -> Result<GgmlType> {
     Ok(match s.to_ascii_uppercase().as_str() {
         "F32" => GgmlType::F32,
@@ -168,13 +183,14 @@ pub fn parse_type(s: &str) -> Result<GgmlType> {
         "Q8_0" => GgmlType::Q8_0,
         "IQ1_S" => GgmlType::IQ1_S,
         "IQ2_XXS" => GgmlType::IQ2_XXS,
+        "IQ4_NL" => GgmlType::IQ4_NL,
         "F16" => GgmlType::F16,
         "BF16" => GgmlType::BF16,
         "MXFP4" => GgmlType::MXFP4,
         "FP8_B128" => GgmlType::FP8_B128,
         o => {
             return Err(Error::refused(format!(
-                "type {o}: the quantizer writes F32, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ1_S and IQ2_XXS, and copies F16, BF16, MXFP4 and FP8_B128"
+                "type {o}: the quantizer writes F32, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ1_S and IQ2_XXS, and copies F16, BF16, MXFP4, FP8_B128 and IQ4_NL"
             )));
         }
     })
