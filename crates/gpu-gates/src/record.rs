@@ -3849,8 +3849,9 @@ pub static BLOOMERY_SERVE_RAON1: &[&Kind] = kinds![
 /// What the inkling2 seat of `bloomery-serve` prints, all on stderr: the
 /// placement and why (`place unset`), the embedding side seat when one is
 /// named, a `--hf` repo's resolve lines, what the draft word resolved to
-/// (`draft rule`), the plan, the load and its phases,
-/// the DSpark draft's load, the address, each request's note of the prefix it
+/// (`draft rule`), the plan, the image encoder's `vision_seat` record under
+/// `--mmproj`, the load and its phases, the DSpark draft's load, the encoder's
+/// `vision` record, the address, each request's note of the prefix it
 /// kept less of than it shared (a prefix is kept from the checkpoint at the
 /// chat template's user mark while the tail written past it stays within the
 /// window rings' reach, and named as overrun past it) and the width chooser's
@@ -3860,6 +3861,7 @@ pub static BLOOMERY_SERVE_INKLING2: &[&Kind] = kinds![
     &[&PLACE_UNSET, &DRAFT_RULE, &PLAN, &NEED],
     groups::fetch::FETCH,
     groups::fetch::SET,
+    groups::vision_seat::RECORDS,
     &[
         &LOAD_INKLING2,
         &LOAD_PHASES,
@@ -5244,9 +5246,9 @@ mod tests {
 
     /// Every seat that takes images calls `vision_seat::Flags::encoder` on its start (the GLM
     /// seat at `glm.rs`, V4.1 at `ds41.rs`, Qwen3 at `qwen3.rs`, Qwen3.8 at `qwen38.rs`, the
-    /// decision seat at `decide.rs`, the hybrid seat at `tiered.rs` for a family that names a
-    /// projector), which requires the vision records and the fetch lines of the `--hf`
-    /// projector: each of those seats registers them.
+    /// decision seat at `decide.rs`, the Inkling 2 seat at `inkling2.rs`, the hybrid seat at
+    /// `tiered.rs` for a family that names a projector), which requires the vision records and
+    /// the fetch lines of the `--hf` projector: each of those seats registers them.
     #[test]
     fn the_seats_that_take_images_register_the_vision_record() {
         for (seat, list) in [
@@ -5256,6 +5258,7 @@ mod tests {
             ("qwen38", BLOOMERY_SERVE_QWEN38),
             ("glm", BLOOMERY_SERVE_GLM),
             ("decide", BLOOMERY_SERVE_DECIDE),
+            ("inkling2", BLOOMERY_SERVE_INKLING2),
         ] {
             assert_eq!(
                 missing(list, groups::vision_seat::RECORDS),
@@ -5450,12 +5453,13 @@ mod tests {
                 ],
             ),
             (
-                "inkling2 seat: Side::seat, print_widths, bind::spawn",
+                "inkling2 seat: Side::seat, Flags::encoder, print_widths, bind::spawn",
                 BLOOMERY_SERVE_INKLING2,
                 &[
                     side_seat::SEAT,
                     fetch::FETCH,
                     fetch::SET,
+                    vision_seat::RECORDS,
                     drafted::WIDTH,
                     bind::CACHE,
                 ],

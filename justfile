@@ -5240,6 +5240,20 @@ gate-inkling2-pp:
     BLOOMERY_MODEL=inkling2 ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_pp && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_pp'
 
 # --- end inkling2-pp ---
+# --- inkling2-media ---
+
+# Inkling 2's image input on the CUDA text body (gate_inkling2_media's doc): a media prompt call whose spans' rows (seeded bf16,
+# no tower) enter the prompt pass after the embedding norm. The stream rows of every position (the media tap) against the spans'
+# rows widened (bit for bit: never normed) and against the plain call's rows (the text beside an image), the key and value rows of
+# the positions before the first image, the call with no span against the text load's plain call, a second call at a position past
+# 0 (the staging rewritten and grown, the absolute positions), the by-name refusals (a text load, a draft, bad spans), and an image
+# kept whole or not at all under a rollback and the keep rule. Fixture-only (tools/ref/fixture-only.sh): the fixture is the file
+# that holds the whole model on the fixture tier's card room. Wall [measured, RTX 5090, 2026-12-04]: the gate 50 s at the first
+# start of a new binary's GPU code and 4 s at the next; a cold build of the gate 4 min 26 s.
+gate-inkling2-media:
+    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-inkling2-media && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_media && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_media'
+
+# --- end inkling2-media ---
 # --- inkling2serve ---
 
 # The Inkling 2 seat of bloomery-serve on the Inkling 2 fixture (gate_inkling2_serve's doc): the whole model on one card, one sequence, the

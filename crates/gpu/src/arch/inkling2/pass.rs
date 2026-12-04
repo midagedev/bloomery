@@ -66,6 +66,7 @@ use super::{
     tap_widths,
 };
 use crate::arch::hybrid::{Site, WideCx, WideGroup, project_wide_groups, project_wide_on};
+use crate::arch::inkling2::seat::MediaStage;
 use crate::attn_res::{AttnResKernels, AttnResNormedArgs};
 use crate::attn_res_step::{AttnResStepKernels, MixStepScratch};
 use crate::card_leg::{LegStacks, RouteIo};
@@ -578,6 +579,12 @@ impl GpuModel<Body> {
                         .map(|r| r - first)
                         .collect(),
                 };
+                if let Some(media) = body.media.as_mut() {
+                    // The pass's positions: the rows of a media span inside them are copied over
+                    // the stream the embedding norm writes ([`RowWalk::embed_norm`]).
+                    let first = at.pos0 as usize;
+                    media.stage.plan(first..first + chunk.len());
+                }
                 body.run_pass(gpu, w, head, &at, &mut kept)?;
                 if let Some((window, sink)) = tap.as_mut() {
                     let handed = chunk.len().min(*window);
@@ -724,6 +731,7 @@ impl Body {
             s,
             verify,
             placed,
+            media,
             ..
         } = self;
         let Pass {
@@ -788,6 +796,11 @@ impl Body {
             n_msg: 0,
             banked: false,
             loopcd: *loopcd,
+            // Only a prompt pass carries a media call's rows.
+            media: match &tail {
+                Tail::Pass { .. } => media.as_mut().map(|m| &mut m.stage),
+                Tail::Wide(_) | Tail::Verify => None,
+            },
         };
         let core = hp.loop_.filter(|lp| lp.passes > 1);
         match placed.as_mut() {
@@ -1084,6 +1097,9 @@ struct RowWalk<'a> {
     /// LoopCD-Hidden at the loop→coda boundary ([`RowWalk::pass_edge`],
     /// [`RowWalk::loop_boundary`]); `None` off.
     loopcd: Option<LoopCd>,
+    /// A media call's staged rows, copied over the stream by [`RowWalk::embed_norm`]; `None` on a
+    /// text load and on a walk that is not a prompt pass.
+    media: Option<&'a mut MediaStage>,
 }
 
 /// `src`'s values `[from, from + len)` into `dst` from `to`, one copy; nothing for none.
@@ -1188,7 +1204,10 @@ impl<'a> RowWalk<'a> {
     }
 
     /// The rows' embeddings (`o`, from the card's table or the host's) normed by the embedding
-    /// norm into the stream; the dense table over the rows.
+    /// norm into the stream, then the rows of a media call's spans over the stream's rows of
+    /// their positions, the one copy they take, behind the norm on the stream: an image row
+    /// enters after the norm and is never normed (the reference norms the token ids' embeddings
+    /// and scatters the tower's rows over them). The dense table over the rows.
     fn embed_norm(&mut self) -> Result<(), GpuError> {
         let (gpu, w, m, n) = (self.gpu, self.w, self.m, self.d.n);
         let b = &mut *self.b;
@@ -1201,6 +1220,10 @@ impl<'a> RowWalk<'a> {
             m,
             &mut b.x,
         )?;
+        if let Some(media) = self.media.as_mut() {
+            media.write(gpu.stream(), &mut b.x)?;
+            media.tap(gpu.stream(), &b.x)?;
+        }
         if self.verify.is_some() {
             return Ok(());
         }

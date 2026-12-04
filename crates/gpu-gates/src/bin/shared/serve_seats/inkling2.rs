@@ -8,6 +8,7 @@
 //!                    [--host 127.0.0.1] [--port 8080] [--ctx C] [--alias NAME]
 //!                    [--chat-template-file PATH] [--place W] [--plan]
 //!                    [--queue-depth Q] [--slot-save-path DIR]
+//!                    [--mmproj FILE] [--image-min-tokens N] [--image-max-tokens N]
 //!                    [--api-key KEY] [--api-key-file FNAME]
 //!
 //! The flags are the nemotron seat's, read the same way: the model's first shard gives the
@@ -85,6 +86,20 @@
 //! DSpark draft a cut anywhere but where the draft stands keeps nothing and the prompt is fed
 //! again through the draft ([`ServedDraft::keep`]).
 //!
+//! `--mmproj FILE` gives the seat image input (behind the `vision` feature): the `inkling2v`
+//! tower, held against the text model's width and its image ids (`[content_image]` and the pad
+//! id, `vision_seat::rules`) before anything is planned ([`vision_seat::open_seat`]), seated
+//! where the placement leaves room (a card the plan leaves off, else a reserve of the stage
+//! card). An image's rows are one position a row of its span, no delimiter between them: the
+//! prompt call takes them over the stream after the embedding norm, which they never pass
+//! ([`Seat::prefill_media`], `Body::prefill_media`). The load is a media load
+//! (`GpuModel::enable_media`) and holds the images' positions, so a cut or a keep inside an image
+//! is the body's named refusal or its fall back to the image's first row. An image with a draft
+//! is refused by name: `--mmproj` beside `BLOOMERY_DRAFT=lookup|recall|dspark` stops before any
+//! plan, and the unset word serves the plain path under `--mmproj` (the `draft rule` record
+//! says so). `--no-mmproj` is refused: this seat picks no `--hf` repo's projector, so `--mmproj`
+//! is the one source.
+//!
 //! `--embd-model` is taken before this seat parses. The side model is seated before the plan;
 //! the stage card holds its bytes. It loads after the chat model, and the server answers its
 //! embeddings routes from it.
@@ -92,9 +107,11 @@
 //! The records on stderr, in order: `place unset`, the `embedding_seat` record when one is
 //! named, the `draft rule` record (`record::DRAFT_RULE`), one `ctx` line (plus the stage
 //! card's reserve note when it holds the embedding
-//! model), the `plan` record, the `parallel` line, then the `load` record
+//! model), the `plan` record, the `vision_seat` record under `--mmproj`, the `parallel` line,
+//! then the `load` record
 //! (`record::LOAD_INKLING2`), the load's phases, the DSpark draft's `load draft=dspark` record
-//! (`record::LOAD_DRAFT`) when one loads, the width chooser's `mtp width` record at each
+//! (`record::LOAD_DRAFT`) when one loads, the `vision` record under `--mmproj`, the width
+//! chooser's `mtp width` record at each
 //! drafted request's end (`record::MTP_WIDTH`) and, once the port is bound, the `listening`
 //! record (`record::BLOOMERY_SERVE_INKLING2`). `--plan` ends the process after the `parallel`
 //! line, nothing loaded.
@@ -122,6 +139,7 @@ use bloomery_gpu_gates::need;
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::start;
+use bloomery_gpu_gates::vision_seat::{self, PleImage, TextFacts};
 use bloomery_gpu_gates::{GateError, gpu_census, ref_model_path};
 use bloomery_levers::{DraftWord, HostCfg, Ink2PassAct, Levers, RECALL_WIDE_MAX, RecallWide};
 use gguf::Split;
@@ -135,8 +153,11 @@ use model::placement::workstation::{DeviceId, draft_reserve};
 use model::placement::{Device, Machine, PlacementError, Plan, PlanLevers, Role};
 use runtime::Target as _;
 use runtime::width::Mode as WidthMode;
+#[cfg(feature = "vision")]
+use serve::media::{MediaFeed, SharedMediaModel};
 use serve::{CacheNote, Drafted, EngineProps, Saved, ServeError};
 use tokenizer::Tokenizer;
+use vision::arch::inkling2v;
 
 // The open's and the verify capture's log ([`Quiet`]), by path as the seats of binaries whose
 // root holds no `quiet` module read it; a binary whose root holds it too reaches the file twice.
@@ -165,6 +186,7 @@ const NAME: &str = "bloomery-serve-inkling2";
 const USAGE: &str = "usage: bloomery-serve --model inkling2 [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] \
+                     [--mmproj FILE] [--image-min-tokens N] [--image-max-tokens N] \
                      [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget, the start screen, how a
@@ -406,7 +428,15 @@ enum Weights {
     Folder(Box<folder::Opened>),
     /// A GGUF file's header, which the engine thread takes over, and the vocabulary's tokenizer
     /// being built from the file beside the plan.
-    File(Box<Split>, TokenizerBuild),
+    File(Box<Split>, Vocabulary),
+}
+
+/// A file's tokenizer: being built beside the plan, or built before it where the plan's inputs
+/// read tokens (`--mmproj` holds the projector's image ids against the vocabulary,
+/// [`Weights::with_vocabulary`]).
+enum Vocabulary {
+    Building(TokenizerBuild),
+    Built(Box<Tokenizer>),
 }
 
 /// The tokenizer a file's vocabulary is built into, on a thread of its own: its build reads the
@@ -491,7 +521,33 @@ impl Weights {
         let tokenizer = Helper::start("tokenizer", move || {
             Tokenizer::from_gguf(&file).map_err(|e| e.to_string())
         })?;
-        Ok(Weights::File(Box::new(header), tokenizer))
+        Ok(Weights::File(
+            Box::new(header),
+            Vocabulary::Building(tokenizer),
+        ))
+    }
+
+    /// The weights with a file's vocabulary built now, which [`Weights::token_text`] reads; a
+    /// folder's is built at its open.
+    fn with_vocabulary(self) -> Result<Weights, GateError> {
+        match self {
+            Weights::File(header, Vocabulary::Building(build)) => Ok(Weights::File(
+                header,
+                Vocabulary::Built(Box::new(build.wait()??)),
+            )),
+            built => Ok(built),
+        }
+    }
+
+    /// Token `id`'s text in the vocabulary; `None` for an id outside it, and for a file's
+    /// vocabulary that is still being built ([`Weights::with_vocabulary`]).
+    fn token_text(&self, id: u32) -> Option<String> {
+        let tokenizer = match self {
+            Weights::Folder(f) => &f.tokenizer,
+            Weights::File(_, Vocabulary::Built(t)) => t,
+            Weights::File(_, Vocabulary::Building(_)) => return None,
+        };
+        tokenizer.text(id).map(str::to_owned)
     }
 
     /// The header the plan is made from: a split's, a folder's located header.
@@ -515,8 +571,11 @@ impl Weights {
                 let open: OpenModel = Box::new(move || folder::model(header, source));
                 Ok((tokenizer, open))
             }
-            Weights::File(header, build) => {
-                let tokenizer = build.wait()??;
+            Weights::File(header, vocabulary) => {
+                let tokenizer = match vocabulary {
+                    Vocabulary::Building(build) => build.wait()??,
+                    Vocabulary::Built(tokenizer) => *tokenizer,
+                };
                 let open: OpenModel = Box::new(move || Ok((*header).into()));
                 Ok((tokenizer, open))
             }
@@ -603,6 +662,10 @@ struct OpenSeat {
     window: Option<place::WideVerify>,
     /// The placed load's inputs, for a file whose experts the card leg does not run.
     placed: Option<PlacedOpen>,
+    /// The image encoder `--mmproj` seated for the plan: its presence makes the load a media
+    /// load, and its tower loads after the model's captures.
+    #[cfg(feature = "vision")]
+    vision: Option<vision_seat::Opened>,
 }
 
 /// The model's session, in graph mode with its step captured, and the draft beside it.
@@ -614,6 +677,9 @@ struct Inkling2 {
     ctx: usize,
     /// The buffer the head's padded logits row is read into.
     row: std::cell::RefCell<Vec<f32>>,
+    /// The resident image encoder under `--mmproj`.
+    #[cfg(feature = "vision")]
+    vision: Option<vision_seat::Resident>,
 }
 
 impl Inkling2 {
@@ -645,6 +711,13 @@ impl Inkling2 {
             m.set_loopcd(omega, reference)?;
         }
         m.set_pass_act(a.pass_act)?;
+        // An image input makes the load a media load before the first capture: its staging and
+        // its record of the images are the body's, and a draft's taps are refused on it, so the
+        // seat opens no draft beside an encoder ([`draft_of`]).
+        #[cfg(feature = "vision")]
+        if a.vision.is_some() {
+            m.enable_media()?;
+        }
         // The draft's taps before the first capture: a capture made before them would not write
         // them.
         let taps = match &a.draft {
@@ -670,6 +743,9 @@ impl Inkling2 {
             .eprint();
         record::eprint_load_phases(&m, total, opened);
         let padded = m.n_vocab()?;
+        // The encoder after the model's captures: its tower loads on the card the plan seated.
+        #[cfg(feature = "vision")]
+        let vision = vision_seat::open_resident(m.gpu().context(), a.vision)?;
         let mut s = Session::from_model(m, u32::try_from(a.ctx)?);
         let draft = match a.draft.as_ref() {
             None => ServedDraft::off(),
@@ -696,6 +772,8 @@ impl Inkling2 {
             s,
             ctx: a.ctx,
             row: std::cell::RefCell::new(vec![0.0; padded]),
+            #[cfg(feature = "vision")]
+            vision,
         })
     }
 
@@ -843,6 +921,38 @@ impl Seat for Inkling2 {
     fn prefill_next(&mut self, ids: &[u32], row: Option<&mut [f32]>) -> Result<u32, GateError> {
         let closes = self.s.model().body(NAME)?.pass_rows() > 0;
         prefill_closing(self, ids, row, closes)
+    }
+
+    /// The resident encoder's media description ([`vision_seat::Resident::media`]); `None`
+    /// without `--mmproj`, a seat that takes no image.
+    #[cfg(feature = "vision")]
+    fn media_model(&self) -> Option<SharedMediaModel> {
+        self.vision.as_ref().map(vision_seat::Resident::media)
+    }
+
+    /// Each feed's image encoded on the resident encoder and read back as bf16, one row a
+    /// position of its span ([`vision_seat::Resident::encode_whole`]), then one prompt call with
+    /// the rows in place of their positions' embeddings ([`vision_seat::Encoded::prompt`],
+    /// `Body::prefill_media`). The encode binds the model's card back before the prompt call. The
+    /// seat opens no draft beside an encoder, so [`ServedDraft::prefill_media`] is the plain
+    /// call here.
+    #[cfg(feature = "vision")]
+    fn prefill_media(&mut self, ids: &[u32], feeds: &[MediaFeed]) -> Result<u32, GateError> {
+        let Inkling2 {
+            s, vision, draft, ..
+        } = self;
+        let Some(v) = vision.as_mut() else {
+            return Err("no --mmproj: this seat serves no image".into());
+        };
+        draft.prefill_media(s, ids, |s| {
+            let encoded = v.encode_whole(
+                s.model().gpu().context(),
+                feeds
+                    .iter()
+                    .map(|f| vision_seat::Image::of(f.at, &f.prepared)),
+            )?;
+            encoded.prompt::<Body, _>(s, ids, |rows| rows.media_spans())
+        })
     }
 
     /// One plain step, which the draft takes in ([`ServedDraft::stepped`]: the lookup's context
@@ -1018,6 +1128,23 @@ impl DraftRule {
     }
 }
 
+/// `word` with an image input: a draft word is refused by name (an image's rows stand in for the
+/// ids and the features of their positions, which every draft reads), `off` and unset serve the
+/// plain path ([`draft_of`]).
+fn images_refuse_draft(word: Option<DraftWord>, images: bool) -> Result<(), GateError> {
+    match word {
+        Some(w @ (DraftWord::Lookup | DraftWord::Recall | DraftWord::Dspark)) if images => {
+            Err(format!(
+                "BLOOMERY_DRAFT={w} with --mmproj: an image with a draft is refused (an image's \
+                 rows stand in for the ids and the features of their positions, which a draft \
+                 reads); unset BLOOMERY_DRAFT or set it to off, or serve no image"
+            )
+            .into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The draft the seat serves, as `BLOOMERY_DRAFT`, the width chooser's mode and the files
 /// decide before any plan. `lookup` and `recall` need no file; `dspark` reads its folder or GGUF file
 /// ([`dspark_source_of`]) and holds the draft's taps against the target's visits
@@ -1030,8 +1157,21 @@ fn draft_of(
     levers: &Levers,
     (path, hp): (&Path, &Hparams),
     (shape, dense): (Shape, (bool, Option<usize>)),
+    images: bool,
 ) -> Result<DraftRule, GateError> {
     let (word, width) = draft_asked(levers)?;
+    if images {
+        images_refuse_draft(word, true)?;
+        return DraftRule::plain(
+            levers,
+            match word {
+                Some(DraftWord::Off) => "BLOOMERY_DRAFT=off".to_owned(),
+                _ => "unset: --mmproj serves the plain path (an image with a draft is refused by \
+                      name)"
+                    .to_owned(),
+            },
+        );
+    }
     let word = match word {
         Some(DraftWord::Off) => return DraftRule::plain(levers, "BLOOMERY_DRAFT=off".to_owned()),
         None if !UNSET_SERVES_DSPARK => {
@@ -1269,19 +1409,76 @@ impl OpenDraft {
     }
 }
 
+/// The seat's flags: the common set ([`SeatFlags`]) and the image input's.
+pub struct Args {
+    seat: SeatFlags,
+    vision: vision_seat::Flags,
+}
+
+/// What `--no-mmproj` is told: the shared flag parser hands every flag a value, which this
+/// valueless one has none of, and the seat picks no `--hf` repo's projector for it to turn off.
+const NO_MMPROJ: &str = "--no-mmproj: the inkling2 seat picks no --hf repo's projector, so it takes images \
+                         only by --mmproj FILE; drop the flag";
+
+/// The flags of `args`: the common set for a one-sequence body ([`SeatFlags::parse`], its
+/// `--parallel` and `--place` rules of [`SeatFlags::parse_one_sequence`]) and the image input's
+/// ([`vision_seat::Flags`]).
+fn parse_args(args: &[String]) -> Result<Args, GateError> {
+    let mut vision = vision_seat::Flags::default();
+    let seat = SeatFlags::parse(args, USAGE, |flag, value| {
+        if flag == "--no-mmproj" {
+            return Err(NO_MMPROJ.into());
+        }
+        vision.take(flag, &mut std::iter::once(value))
+    })?;
+    seat.one_sequence("inkling2")?;
+    if let Some(place) = seat.place {
+        place.serves("inkling2", 0)?;
+    }
+    Ok(Args { seat, vision })
+}
+
 /// The levers (unless `read_levers` is false) and flags [`run`] reads first, checked before the
 /// model is fetched ([`bloomery_gpu_gates::bind::check_seat`]).
 pub fn check(
     args: &[String],
     read_levers: bool,
-) -> Result<bloomery_gpu_gates::bind::CheckedSeat<SeatFlags>, GateError> {
+) -> Result<bloomery_gpu_gates::bind::CheckedSeat<Args>, GateError> {
     bloomery_gpu_gates::bind::check_seat(read_levers.then_some(ACTS_ON), args, |args, levers| {
-        let a = SeatFlags::parse_one_sequence(args, USAGE, "inkling2")?;
+        let a = parse_args(args)?;
+        // The seat's only encoder source is `--mmproj`: no `--hf` repo's projector is picked.
+        a.vision.check_before_model(false)?;
         if let Some(levers) = levers {
-            draft_asked(levers)?;
+            let (word, _) = draft_asked(levers)?;
+            images_refuse_draft(word, a.vision.mmproj()?.is_some())?;
         }
         Ok(a)
     })
+}
+
+/// What `--mmproj` opened for the plan ([`vision_seat::open_seat`]): the encoder file held
+/// against the text model's width and the image ids of its projector type in the vocabulary
+/// (`weights` built, [`Weights::with_vocabulary`]), seated for `place`. `None` serves no image.
+/// A build without the `vision` feature refuses the flag by name before this
+/// ([`vision_seat::Flags::check_before_model`]).
+fn vision_of(
+    vision: &vision_seat::Flags,
+    place: bloomery_gpu_gates::generate::Place,
+    n_embd: usize,
+    weights: &Weights,
+) -> Result<Option<vision_seat::Opened>, GateError> {
+    vision_seat::open_seat(
+        vision,
+        vision.encoder(false)?.as_deref(),
+        place,
+        &[inkling2v::PROJECTOR_TYPE],
+        &TextFacts {
+            n_embd,
+            imrope: None,
+            ple: PleImage::Absent,
+        },
+        &|id| weights.token_text(id),
+    )
 }
 
 /// Loads the model, and the embedding model `side` names beside it, and serves until the listener
@@ -1290,13 +1487,26 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     record::at_main_with_flags(NAME, record::BLOOMERY_SERVE_INKLING2, |flag| {
         bloomery_gpu_gates::llama_launch::serve_option(args, flag)
     });
-    let (a, levers) = check(args, true)?.run();
+    let (
+        Args {
+            seat: a,
+            vision: vision_flags,
+        },
+        levers,
+    ) = check(args, true)?.run();
 
     arm_screen(levers.screen());
     let path = ref_model_path()?;
     // A directory is the official checkpoint folder, opened once here: its located header plans as
     // a split does, and the header and part source go to the engine thread.
     let weights = Weights::open(&path, levers.ink2_dense_q8(), levers.ink2_passes())?;
+    // `--mmproj` holds the projector's image ids against the vocabulary before the plan, so a
+    // file's tokenizer is built now rather than beside the plan.
+    let weights = if vision_flags.mmproj()?.is_some() {
+        weights.with_vocabulary()?
+    } else {
+        weights
+    };
     let split = weights.header();
     let first = split
         .shard(0)
@@ -1332,11 +1542,14 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let chosen = Place::choose_untiered(a.place, &census, "inkling2")?;
     chosen.record().eprint();
     let place = chosen.place;
+    // The image encoder before the plan: its bytes are a reserve of the stage card unless it sits
+    // on a card the placement leaves off the plan.
+    let vision = vision_of(&vision_flags, place, hp.n_embd, &weights)?;
     // The side model's seat before the plan, which holds its bytes when it sits on the stage card.
     let side = side.read()?;
     let side_seat = side.as_ref().map(|s| s.seat(place)).transpose()?;
     let held = Beside {
-        image: None,
+        image: vision.as_ref().and_then(|v| v.seat.reserve),
         embedding: side_seat.as_ref().and_then(|s| s.reserve),
     };
     let make_machine = place.machine_untiered()?;
@@ -1357,6 +1570,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         &levers,
         (&path, &hp),
         (shape, (levers.ink2_dense_q8(), levers.ink2_passes())),
+        vision.is_some(),
     )?;
     let why_base = rule.why.len();
     let (mut window, mut inputs) = recall_window(
@@ -1485,6 +1699,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         asked.slot_ctx,
     )?;
     record::plan(place.name(), &machine, &plan).eprint();
+    vision_seat::print_seat(vision.as_ref());
     if shape == Shape::Mixed {
         eprintln!(
             "mixed n_l={:?} of {} experts a layer, host_expert_bytes={}",
@@ -1537,6 +1752,8 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             levers: plan_levers.clone(),
             host: levers.host(),
         }),
+        #[cfg(feature = "vision")]
+        vision,
     };
     let device = card.name.clone();
     let vocab = Arc::new(Vocab::new(tok)?.with_chat_template(&chat.template)?);
@@ -1557,4 +1774,70 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         .w("addr", server.local_addr()?)
         .eprint();
     Ok(server.run())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Args, DraftWord, images_refuse_draft, parse_args};
+
+    fn args(flags: &[&str]) -> Vec<String> {
+        flags.iter().map(|f| (*f).to_owned()).collect()
+    }
+
+    fn parsed(flags: &[&str]) -> Result<Args, String> {
+        parse_args(&args(flags)).map_err(|e| e.to_string())
+    }
+
+    /// An image with a draft is refused by name for each draft word the seat serves, and a load
+    /// with no image takes every word. `off` and the unset word are the plain path, which an image
+    /// is served on. Mutants: leave one word out of the refused set, or refuse without `images`.
+    #[test]
+    fn an_image_with_a_draft_word_is_refused_by_name() {
+        for word in [DraftWord::Lookup, DraftWord::Recall, DraftWord::Dspark] {
+            let e = images_refuse_draft(Some(word), true).expect_err("a draft beside an image");
+            assert!(
+                e.to_string()
+                    .starts_with(&format!("BLOOMERY_DRAFT={word} with --mmproj: ")),
+                "{e}"
+            );
+            assert!(images_refuse_draft(Some(word), false).is_ok(), "{word}");
+        }
+        for word in [None, Some(DraftWord::Off)] {
+            assert!(images_refuse_draft(word, true).is_ok(), "{word:?}");
+            assert!(images_refuse_draft(word, false).is_ok(), "{word:?}");
+        }
+    }
+
+    /// The image flags ride the common parser as flags with a value: `--mmproj FILE` and the
+    /// token limits are taken beside the common set, and `--no-mmproj`, which has no value and
+    /// would swallow the flag after it, is refused by name. Mutant: take `--no-mmproj` in `own`.
+    #[test]
+    fn the_image_flags_are_taken_beside_the_common_set_and_no_mmproj_is_refused() {
+        let a = parsed(&[
+            "--port",
+            "8099",
+            "--mmproj",
+            "/m/mmproj.gguf",
+            "--image-max-tokens",
+            "1024",
+            "--ctx",
+            "4096",
+        ])
+        .expect("the image flags beside the common ones");
+        assert_eq!((a.seat.port, a.seat.ctx), (8099, Some(4096)));
+        assert_eq!(
+            a.vision.mmproj().expect("one source").map(|p| p.to_owned()),
+            Some("/m/mmproj.gguf".into())
+        );
+        assert!(a.vision.sets_limits());
+        let e = parsed(&["--no-mmproj", "--port", "8099"])
+            .err()
+            .expect("refused");
+        assert!(
+            e.starts_with("--no-mmproj: the inkling2 seat picks no --hf repo's projector"),
+            "{e}"
+        );
+        let plain = parsed(&["--port", "8099"]).expect("no image flag");
+        assert!(plain.vision.mmproj().expect("no conflict").is_none());
+    }
 }

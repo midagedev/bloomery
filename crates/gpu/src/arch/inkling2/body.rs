@@ -47,6 +47,7 @@
 //! up to [`place::PASS_ROWS`] rows a launch, the stores left where that many steps leave them.
 
 use super::route::{self, N_USED, Route, RouteOut};
+use super::seat::Media;
 use super::state::{self, StepIn, VisitStore, WORD_POS, WORD_RING, WORD_TOKEN};
 use crate::arch::hybrid::{Acts, DecodeInput, GqaCx, Site};
 use crate::attn_res::{AttnResKernels, AttnResNormedArgs, MAX_NQ, MAX_VECS};
@@ -593,6 +594,9 @@ pub struct Body {
     /// The host tier and the host embedding of a placed load ([`placed`]); `None` on the
     /// whole-card load.
     placed: Option<Placed>,
+    /// A media load's staging of a call's rows and its record of the images the sequence holds
+    /// ([`GpuModel::enable_media`], [`super::seat`]); `None` on a text load.
+    pub(super) media: Option<Media>,
 }
 
 impl GpuModel<Body> {
@@ -611,6 +615,12 @@ impl GpuModel<Body> {
             return Err(GpuError::state(
                 WHAT_S,
                 "a whole-card load (a placed step carries no taps)",
+            ));
+        }
+        if body.media.is_some() && !visits.is_empty() {
+            return Err(GpuError::state(
+                WHAT_S,
+                "a text load (an image with a draft is refused: a media load takes no draft's taps)",
             ));
         }
         body.draft = None;
@@ -1345,6 +1355,7 @@ impl Body {
             stores,
             acts,
             hp,
+            media: None,
         })
     }
 
@@ -1445,8 +1456,23 @@ impl Body {
     /// between positions, which no floor describes: only a cut to the end or to 0.
     ///
     /// [`Why::Overrun`]: runtime::seqstate::Why::Overrun
+    ///
+    /// On a media load a grant strictly inside an image is asked again at the image's first row,
+    /// until the grant stands outside every image: an image is kept whole or not at all.
     #[must_use]
     pub fn kept(&self, n: u32, pos: u32) -> Kept {
+        let mut kept = self.kept_by_rule(n, pos);
+        while let Some(image) = self.image_around(kept.at) {
+            kept = Kept {
+                asked: n,
+                ..self.kept_by_rule(image.start, pos)
+            };
+        }
+        kept
+    }
+
+    /// [`Body::kept`] before the images' record is held against it.
+    fn kept_by_rule(&self, n: u32, pos: u32) -> Kept {
         if self.held != pos {
             return Kept::rule(n, pos, if n >= pos { pos } else { 0 });
         }
@@ -1458,6 +1484,16 @@ impl Body {
                 restore: self.restore_floor(),
             },
         )
+    }
+
+    /// The values of a row of the stream: the model's width.
+    pub(super) fn width(&self) -> usize {
+        self.d.n
+    }
+
+    /// Whether a draft's taps are set ([`GpuModel::set_draft_taps`]).
+    pub(super) fn draft_set(&self) -> bool {
+        self.draft.is_some()
     }
 
     /// The checkpoints: their positions, their slots, what they have done.
@@ -1512,7 +1548,32 @@ impl Body {
     /// refused by name, nothing moved ([`Body::kept`] says what a cut keeps). A restore stands the
     /// conv rings at the point: the window rings keep what was written past it, so their end
     /// stays.
+    ///
+    /// On a media load a position strictly inside an image is refused by name, nothing moved:
+    /// the stores hold the image whole ([`Body::kept`] grants none inside one). The images that
+    /// start at or past `pos` go from the record.
     pub(super) fn cut_to(&mut self, pos: u32) -> Result<(), GpuError> {
+        if self.held != u32::MAX
+            && let Some(image) = self.image_around(pos)
+        {
+            return Err(GpuError::shape(
+                ROLLBACK,
+                format!(
+                    "a rollback to position {pos} inside the image at rows {}..{}: the stores \
+                     hold the image whole; cut back to {} or reset first",
+                    image.start, image.end, image.start
+                ),
+            ));
+        }
+        self.cut_stores_to(pos)?;
+        if let Some(media) = self.media.as_mut() {
+            media.images.cut(pos);
+        }
+        Ok(())
+    }
+
+    /// [`Body::cut_to`] over the stores alone.
+    fn cut_stores_to(&mut self, pos: u32) -> Result<(), GpuError> {
         if self.held == u32::MAX {
             return Err(GpuError::shape(
                 ROLLBACK,
@@ -2902,6 +2963,10 @@ impl ChainBody for Body {
         self.end = 0;
         self.conv_end = 0;
         self.ckpt.clear();
+        if let Some(media) = self.media.as_mut() {
+            media.images.clear();
+            media.stage.end();
+        }
         Ok(())
     }
 

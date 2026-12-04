@@ -58,7 +58,7 @@ use model::placement::workstation::{CardSpec, DeviceInfo};
 use vision::arch::card::CardBytes;
 use vision::arch::minicpmv::{self, Group};
 pub(crate) use vision::arch::qwen3vl::TokenLimits;
-use vision::arch::{deepseek41v, gemma4v, glm5v, hy4v, pixtral, qwen3vl};
+use vision::arch::{deepseek41v, gemma4v, glm5v, hy4v, inkling2v, pixtral, qwen3vl};
 use vision::mrope::Canvas;
 use vision::{EncoderInput, MediaModel, Patches, Prepared, VisionError};
 
@@ -333,6 +333,24 @@ pub fn rules() -> &'static [Rule] {
             takes_limits: true,
             out_dim: |f| Ok(hy4v::Hparams::read(f)?.out_dim),
             default_limits: |f| hy4v::Hparams::read(f)?.default_limits(),
+            cap: |_, limits| Ok(limits.max()),
+        },
+        Rule {
+            projector: inkling2v::PROJECTOR_TYPE,
+            // The prompt holds the template's image mark and, after it, the pad id (expanded to
+            // one copy per merged token): no delimiter or newline row sits between the rows, and
+            // the text rotates by no sections of its own (an image row takes the next position).
+            ids: &[
+                (
+                    inkling2v::media::CONTENT_IMAGE_ID,
+                    inkling2v::media::CONTENT_IMAGE,
+                ),
+                (inkling2v::media::IMAGE_PAD_ID, inkling2v::media::IMAGE_PAD),
+            ],
+            text_rope: None,
+            takes_limits: true,
+            out_dim: |f| Ok(inkling2v::Hparams::read(f)?.out_dim),
+            default_limits: |f| inkling2v::Hparams::read(f)?.default_limits(),
             cap: |_, limits| Ok(limits.max()),
         },
     ];
@@ -1963,6 +1981,67 @@ mod tests {
             e.to_string(),
             "--mmproj /m/mmproj.gguf: the deepseek41v projector's image id 129264 is \
              \"<｜deepseek_image｜>\", and the model's vocabulary holds no such token"
+        );
+    }
+
+    /// The vocabulary of Inkling 2's text model, for the two ids its projector places.
+    fn inkling_vocab(id: u32) -> Option<String> {
+        match id {
+            200_005 => Some("<|content_image|>".to_owned()),
+            200_054 => Some("<|unused_200054|>".to_owned()),
+            _ => None,
+        }
+    }
+
+    /// Inkling 2's type is the last row: the template's image mark and the pad id, no rope
+    /// sections asked of the text (an image row takes the next position), the limits steering
+    /// the plan; the text is held to both ids, each refused by name, to the row width, and to no
+    /// per-layer embedding site.
+    #[test]
+    fn an_inkling2v_projector_is_held_by_its_two_ids() {
+        let row = rules().last().expect("the table holds rows");
+        assert_eq!(row.projector, "inkling2v");
+        assert_eq!(
+            row.ids,
+            [
+                (200_005, "<|content_image|>"),
+                (200_054, "<|unused_200054|>")
+            ]
+        );
+        assert_eq!((row.text_rope, row.takes_limits), (None, true));
+        let p = projector(rules().len() - 1, 2304, 200_054);
+        p.check_text(&facts(2304, None, PleImage::Absent), &inkling_vocab)
+            .unwrap();
+        let said = |t: TextFacts, v: &dyn Fn(u32) -> Option<String>| {
+            p.check_text(&t, v).unwrap_err().to_string()
+        };
+        assert_eq!(
+            said(facts(4096, None, PleImage::Absent), &inkling_vocab),
+            "--mmproj /m/mmproj.gguf: the encoder's aligner rows are 2304 wide, the model's \
+             embedding is 4096"
+        );
+        assert_eq!(
+            said(facts(2304, None, PleImage::Absent), &|id| {
+                (id != 200_054).then(|| inkling_vocab(id)).flatten()
+            }),
+            "--mmproj /m/mmproj.gguf: the inkling2v projector's image id 200054 is \
+             \"<|unused_200054|>\", and the model's vocabulary holds no such token"
+        );
+        assert_eq!(
+            said(facts(2304, None, PleImage::Absent), &|id| {
+                if id == 200_005 {
+                    Some("<|content_video|>".to_owned())
+                } else {
+                    inkling_vocab(id)
+                }
+            }),
+            "--mmproj /m/mmproj.gguf: the inkling2v projector's image id 200005 is \
+             \"<|content_image|>\", and the model's vocabulary holds \"<|content_video|>\""
+        );
+        assert_eq!(
+            said(facts(2304, None, PleImage::NoKey), &inkling_vocab),
+            "--mmproj /m/mmproj.gguf: the text model carries per-layer embeddings and no \
+             ple.image_token_id, which must be the projector's image token"
         );
     }
 
