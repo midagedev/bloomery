@@ -102,9 +102,12 @@
 //! (`GpuModel::enable_media`) and holds the images' positions, so a cut or a keep inside an image
 //! is the body's named refusal or its fall back to the image's first row. An image with a draft
 //! is refused by name: `--mmproj` beside `BLOOMERY_DRAFT=lookup|recall|dspark` stops before any
-//! plan, and the unset word serves the plain path under `--mmproj` (the `draft rule` record
-//! says so). `--no-mmproj` is refused: this seat picks no `--hf` repo's projector, so `--mmproj`
-//! is the one source.
+//! plan. A media load takes no DSpark draft, whose taps the body refuses on it, so under
+//! `--mmproj` the unset word serves the recall draft for the requests that carry no image, and
+//! a request that carries one runs plain steps, its draft told of each ([`Inkling2::pass`]);
+//! where the recall draft's plan does not hold, the plain path (the `draft rule` record says
+//! which and why). `--no-mmproj` is refused: this seat picks no `--hf` repo's projector, so
+//! `--mmproj` is the one source.
 //!
 //! `--embd-model` is taken before this seat parses. The side model is seated before the plan;
 //! the stage card holds its bytes. It loads after the chat model, and the server answers its
@@ -715,6 +718,18 @@ struct Inkling2 {
     ctx: usize,
     /// The buffer the head's padded logits row is read into.
     row: std::cell::RefCell<Vec<f32>>,
+    /// The request being served carries an image in its prompt: its steps are plain
+    /// ([`Inkling2::pass`]) while the draft is told of each. Set by a prompt call that feeds an
+    /// image, and by a call that finds one in the sequence it extends (a request whose image sits
+    /// in the prefix the cache kept feeds none, its call is text; the body's record of the images
+    /// the sequence holds says it carries one, [`Inkling2::prefill`]). A request's prompt is
+    /// several calls (the server cuts it at its marks, so the text after an image is a text
+    /// call), so it is cleared by a text call that follows a decode ([`Inkling2::decoded`]): the
+    /// next request's.
+    plain: bool,
+    /// Whether a step or a pass ran since the last prompt call: the next prompt call opens a
+    /// request.
+    decoded: bool,
     /// The resident image encoder under `--mmproj`.
     #[cfg(feature = "vision")]
     vision: Option<vision_seat::Resident>,
@@ -751,7 +766,8 @@ impl Inkling2 {
         m.set_pass_act(a.pass_act)?;
         // An image input makes the load a media load before the first capture: its staging and
         // its record of the images are the body's, and a draft's taps are refused on it, so the
-        // seat opens no draft beside an encoder ([`draft_of`]).
+        // seat opens no DSpark draft beside an encoder ([`draft_of`]); the recall draft, which
+        // taps nothing, it may.
         #[cfg(feature = "vision")]
         if a.vision.is_some() {
             m.enable_media()?;
@@ -810,6 +826,8 @@ impl Inkling2 {
             s,
             ctx: a.ctx,
             row: std::cell::RefCell::new(vec![0.0; padded]),
+            plain: false,
+            decoded: false,
             #[cfg(feature = "vision")]
             vision,
         })
@@ -948,6 +966,15 @@ impl Seat for Inkling2 {
     /// ([`ServedDraft::prefill`]: the DSpark draft's own call takes the call's tapped rows, the
     /// lookup the call's ids).
     fn prefill(&mut self, ids: &[u32]) -> Result<u32, GateError> {
+        if self.decoded {
+            self.plain = false;
+            self.decoded = false;
+        }
+        // The sequence this call extends holds an image: the request carries it, though its own
+        // call feeds none (the cache kept the image's rows with the prefix).
+        if !self.s.model().image_rows()?.is_empty() {
+            self.plain = true;
+        }
         self.draft.prefill(&mut self.s, ids, |s| {
             Ok(<Body as Prompt>::prompt(s.model_mut(), ids)?)
         })
@@ -971,11 +998,14 @@ impl Seat for Inkling2 {
     /// Each feed's image encoded on the resident encoder and read back as bf16, one row a
     /// position of its span ([`vision_seat::Resident::encode_whole`]), then one prompt call with
     /// the rows in place of their positions' embeddings ([`vision_seat::Encoded::prompt`],
-    /// `Body::prefill_media`). The encode binds the model's card back before the prompt call. The
-    /// seat opens no draft beside an encoder, so [`ServedDraft::prefill_media`] is the plain
-    /// call here.
+    /// `Body::prefill_media`). The encode binds the model's card back before the prompt call.
+    /// The request runs plain steps from here ([`Inkling2::plain`]): an image is never drafted,
+    /// and the recall draft is fed the call's ids beside the plain call
+    /// ([`ServedDraft::prefill_media`]).
     #[cfg(feature = "vision")]
     fn prefill_media(&mut self, ids: &[u32], feeds: &[MediaFeed]) -> Result<u32, GateError> {
+        self.plain = !feeds.is_empty();
+        self.decoded = false;
         let Inkling2 {
             s, vision, draft, ..
         } = self;
@@ -996,6 +1026,7 @@ impl Seat for Inkling2 {
     /// One plain step, which the draft takes in ([`ServedDraft::stepped`]: the lookup's context
     /// gains the position, the DSpark draft the step's tapped row).
     fn step(&mut self, last: u32) -> Result<u32, GateError> {
+        self.decoded = true;
         let next = self.s.model_mut().step(&[last])?;
         self.draft.stepped(&mut self.s, last, next)?;
         Ok(next)
@@ -1003,8 +1034,14 @@ impl Seat for Inkling2 {
 
     /// One pass from `last` through the draft ([`ServedDraft::pass`]): the proposal verified by
     /// the body's pass, the rows the target agrees with kept and the rest taken back; the plain
-    /// step without one.
+    /// step without one, and the plain step for a request that carries an image, whose positions
+    /// a draft is never given.
     fn pass(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, GateError> {
+        self.decoded = true;
+        if self.plain {
+            out.push(self.step(last)?);
+            return Ok(Drafted::default());
+        }
         match self.draft.pass(&mut self.s, last, out)? {
             Some(counts) => Ok(counts),
             None => {
@@ -1111,6 +1148,12 @@ impl Seat for Inkling2 {
 /// does.
 const UNSET_SERVES_DSPARK: bool = true;
 
+/// Why the unset word serves the recall draft under `--mmproj` ([`draft_of`]).
+#[cfg(feature = "dspark-hf")]
+const UNSET_UNDER_MMPROJ: &str = "unset: --mmproj serves the recall draft for the requests \
+     without an image and the plain path for those with one (a media load takes no DSpark \
+     draft: its taps are refused on it, and a media call hands it no features)";
+
 /// What `BLOOMERY_DRAFT` resolved to before the plan ([`draft_of`]): the draft the load opens,
 /// `None` for the plain path, and the `draft rule` record's why.
 struct DraftRule {
@@ -1167,8 +1210,8 @@ impl DraftRule {
 }
 
 /// `word` with an image input: a draft word is refused by name (an image's rows stand in for the
-/// ids and the features of their positions, which every draft reads), `off` and unset serve the
-/// plain path ([`draft_of`]).
+/// ids and the features of their positions, which a draft would read), and `off` and the unset
+/// word pass ([`draft_of`]).
 fn images_refuse_draft(word: Option<DraftWord>, images: bool) -> Result<(), GateError> {
     match word {
         Some(w @ (DraftWord::Lookup | DraftWord::Recall | DraftWord::Dspark)) if images => {
@@ -1190,7 +1233,9 @@ fn images_refuse_draft(word: Option<DraftWord>, images: bool) -> Result<(), Gate
 /// takes the DSpark draft as `dspark` would ([`UNSET_SERVES_DSPARK`]), and each miss — no
 /// folder or file, two candidates, a GGUF draft of another model, a build without the draft's
 /// reader, taps past the visits — is the recall draft with its why instead of a refusal; a load
-/// the verify does not run on is the plain path with its why.
+/// the verify does not run on is the plain path with its why. With an image input (`images`) a
+/// set draft word is refused by name ([`images_refuse_draft`]), and the unset word serves the
+/// recall draft: a DSpark draft is never opened beside an encoder.
 fn draft_of(
     levers: &Levers,
     (path, hp): (&Path, &Hparams),
@@ -1198,18 +1243,7 @@ fn draft_of(
     images: bool,
 ) -> Result<DraftRule, GateError> {
     let (word, width) = draft_asked(levers)?;
-    if images {
-        images_refuse_draft(word, true)?;
-        return DraftRule::plain(
-            levers,
-            match word {
-                Some(DraftWord::Off) => "BLOOMERY_DRAFT=off".to_owned(),
-                _ => "unset: --mmproj serves the plain path (an image with a draft is refused by \
-                      name)"
-                    .to_owned(),
-            },
-        );
-    }
+    images_refuse_draft(word, images)?;
     let word = match word {
         Some(DraftWord::Off) => return DraftRule::plain(levers, "BLOOMERY_DRAFT=off".to_owned()),
         None if !UNSET_SERVES_DSPARK => {
@@ -1264,6 +1298,18 @@ fn draft_of(
             why: named,
             unset: false,
         });
+    }
+    // A media load takes no DSpark draft: the body refuses its taps on one
+    // (`GpuModel::enable_media`), and a media call hands that draft no features
+    // ([`ServedDraft::prefill_media`]). So under `--mmproj` the unset word, the only one left
+    // there, serves the recall draft.
+    #[cfg(feature = "dspark-hf")]
+    if images {
+        return Ok(DraftRule::unset_recall(
+            width,
+            dense,
+            UNSET_UNDER_MMPROJ.to_owned(),
+        ));
     }
     #[cfg(feature = "dspark-hf")]
     {
@@ -1848,8 +1894,9 @@ mod tests {
     }
 
     /// An image with a draft is refused by name for each draft word the seat serves, and a load
-    /// with no image takes every word. `off` and the unset word are the plain path, which an image
-    /// is served on. Mutants: leave one word out of the refused set, or refuse without `images`.
+    /// with no image takes every word. `off` and the unset word pass with an image: the plain
+    /// path, and the recall draft for the requests without one. Mutants: leave one word out of
+    /// the refused set, or refuse without `images`.
     #[test]
     fn an_image_with_a_draft_word_is_refused_by_name() {
         for word in [DraftWord::Lookup, DraftWord::Recall, DraftWord::Dspark] {

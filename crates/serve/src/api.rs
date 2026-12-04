@@ -3164,8 +3164,12 @@ impl Rendered {
 }
 
 /// Renders the chat template for an OpenAI `messages` body. An array content
-/// becomes one text: on an engine that takes images, its parts flattened by
-/// the model's rule ([`media::flatten`]), each image the model's placeholder,
+/// becomes one text, or stays the list sent where the template renders each
+/// part as a block of its own ([`keeps_typed_content`]): on an engine that takes no image, its
+/// text parts one block each; on one whose image input is such blocks too
+/// ([`media::PartJoin::Blocks`]), the list as [`media::typed_parts`] makes it, each image the
+/// block the template writes for its part. On an engine that takes images any
+/// other way, the parts are flattened by the model's rule ([`media::flatten`]), each image the model's placeholder,
 /// numbered by its place among the request's images, across messages
 /// (`media`, in the order of the placeholders, holds them), and each clip
 /// probed and planned under the context the request's text leaves
@@ -3238,19 +3242,42 @@ fn render_chat(state: &State, b: &Map<String, Value>) -> Result<Rendered, ApiErr
         // An assistant message's content is the model's own output, sent back as it came: its
         // special tokens' spellings are their tokens.
         let client = role != "assistant";
+        // The template that renders each part as a block of its own reads the parts as the list
+        // sent ([`keeps_typed_content`]): an engine that takes no image leaves each a text part,
+        // and one whose image input is such a list of blocks too ([`media::PartJoin::Blocks`])
+        // leaves an image its part ([`media::typed_parts`]). Any other image input joins the
+        // parts into one text, as a template that reads one text does.
         match m.get("content") {
-            Some(Value::Array(parts)) if state.media.is_none() && state.typed_content => {
-                // The template renders each part as a block of its own: the parts stay a list
-                // (the same refusals as the joined text, [`content_text`]).
-                content_text(parts).map_err(|e| e.at("messages"))?;
-                let typed = parts
-                    .iter()
-                    .map(|p| {
-                        let text = p.get("text").and_then(Value::as_str).unwrap_or_default();
-                        json!({"type": "text", "text": guard.text_if(client, text)})
-                    })
-                    .collect();
-                flat.insert("content".into(), Value::Array(typed));
+            Some(Value::Array(parts))
+                if state.typed_content
+                    && state
+                        .media
+                        .as_ref()
+                        .is_none_or(|m| m.part_join() == media::PartJoin::Blocks) =>
+            {
+                match &state.media {
+                    None => {
+                        // The same refusals as the joined text, [`content_text`].
+                        content_text(parts).map_err(|e| e.at("messages"))?;
+                        let typed = parts
+                            .iter()
+                            .map(|p| {
+                                let text =
+                                    p.get("text").and_then(Value::as_str).unwrap_or_default();
+                                json!({"type": "text", "text": guard.text_if(client, text)})
+                            })
+                            .collect();
+                        flat.insert("content".into(), Value::Array(typed));
+                    }
+                    Some(model) => {
+                        let typed = media::typed_parts(role, parts, &**model, &|t| {
+                            guard.text_if(client, t)
+                        })
+                        .map_err(|e| media_error(&e, "messages"))?;
+                        media.extend(typed.media);
+                        flat.insert("content".into(), Value::Array(typed.parts));
+                    }
+                }
             }
             Some(Value::Array(parts)) => {
                 let text = match &state.media {
@@ -12334,6 +12361,68 @@ mod tests {
             })
             .collect();
         assert_eq!(urls, ["data:a", "data:b"]);
+    }
+
+    /// A template that renders each part as a block of its own (Inkling 2's) over an engine whose
+    /// image input is such blocks too (Inkling 2 Mini's own, `vision::arch::inkling2v::Media`):
+    /// an image part and a text part reach the template as the list sent, it writes each its
+    /// block and the image's from the part's type alone, and the media follow their parts' order;
+    /// `/apply-template` answers the same render. [FAIL-first: a server that joins such a model's
+    /// parts into one text writes the placeholder inside a text block.]
+    #[test]
+    fn a_blocks_model_hands_its_template_the_parts_as_sent() {
+        use vision::arch::inkling2v::{Media, SizeRule, TokenLimits};
+        use vision::preprocess::ChannelStats;
+
+        let spawn = || {
+            let media = Arc::new(Media::new(
+                SizeRule::new(20, 2, TokenLimits::new(1, 4096).expect("limits")).expect("rule"),
+                ChannelStats::HALF,
+            ));
+            super::testserve::spawn(
+                Box::new(MediaEngine(crate::MockEngine::new(64), media)),
+                templated(include_str!(
+                    "../tests/fixtures/inkling2-mini-chat-template.jinja"
+                )),
+            )
+        };
+        let url = "data:image/png;base64,iVBORw0KGgo=";
+        let ask = "Describe the image in one sentence and quote any text you see.";
+        let Value::Object(body) = json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": ask},
+        ]}]}) else {
+            unreachable!("an object literal")
+        };
+        let (_addr, state, _ended) = spawn();
+        let rendered =
+            super::render_chat(&state, &body).unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(
+            rendered.text,
+            format!(
+                "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+                 <|message_user|><|content_image|><|unused_200054|><|end_message|>\
+                 <|message_user|><|content_text|>{ask}<|end_message|>"
+            )
+        );
+        let urls: Vec<&str> = rendered
+            .media
+            .iter()
+            .filter_map(|m| match m {
+                super::Medium::Image(url) => Some(url.as_str()),
+                super::Medium::Video(_) => None,
+            })
+            .collect();
+        assert_eq!(urls, [url]);
+        let (addr, _state, _ended) = spawn();
+        let (status, answer) = roundtrip(
+            addr,
+            "POST",
+            "/apply-template",
+            &Value::Object(body).to_string(),
+        );
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(applied_prompt(&answer), rendered.text);
     }
 
     /// A server over `engine` whose video is `video`: the address, state and end channel.

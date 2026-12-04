@@ -5296,6 +5296,22 @@ gate-inkling2-serve:
     BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-inkling2-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_inkling2_serve && D=target/inkling2-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=600 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_serve --dir $D'
 
 # --- end inkling2serve ---
+# --- inkling2vserve ---
+
+# Inkling 2's image input served (gate_inkling2v_serve's doc): the Inkling 2 seat of bloomery-serve under --mmproj on the Mini's real
+# file and its real encoder (the profile's /models/Inkling-2-Mini-GGUF/mmproj-BF16.gguf). A draft word beside --mmproj stops before any
+# plan, the unset word plans the recall draft (a media load takes no DSpark draft); one server under --mmproj 8192 renders the oracle's
+# 192 chat ids (ref_inkling2_vis_chatids_i1) for the picture's request, answers it at usage.prompt_tokens 192 three times at temperature 0
+# with the shapes named, answers the same count on /v1/messages (count_tokens and the usage's sum), keeps a shared prefix whole (a second
+# turn keeps the first prompt, the picture's span with it) and keeps none of another picture's span, drafts its text requests (one `mtp
+# width` record a text request) and never an image request. Real-only (tools/ref/real-only.sh): the fixture tier holds no encoder file and
+# gate-inkling2-serve stays the seat's text gate there. The pictures are the oracle set's own, read from the tree. One card (any idle
+# one). Predicted wall [derived: a warm build of the two bins, one load of the 17.6 GB file and the 0.64 GB encoder, two plan runs, two
+# refused starts, about twelve requests of 192 to 500 prompt ids and up to 400 generated ids]: under 8 min after a warm build.
+gate-inkling2v-serve:
+    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-inkling2v-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_inkling2v_serve && D=target/inkling2v-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=1200 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2v_serve --dir $D'
+
+# --- end inkling2vserve ---
 # --- hy4serve ---
 
 # The Hy4-flash seat of bloomery-serve on the Hy4 fixture (gate_hy4_serve's doc): the hybrid owner's seat over the placed body. `--parallel 2`

@@ -988,6 +988,30 @@ fn preflight_explicit_projector_feed() {
     }
 }
 
+/// The Inkling 2 seat refuses `--mmproj` beside a draft word by name before any model path runs: an image with a
+/// draft is refused, and the seat says so at its check, before the plan and before a card. `lookup` and `recall`
+/// are its own refusal, naming the lever and the flag; `dspark` is refused by name too (the same refusal where the
+/// build reads the draft, the missing reader where it does not). The unset word and `off` pass the check: the
+/// gate of the served seat holds that (`gate_inkling2v_serve`).
+#[test]
+fn preflight_inkling2_mmproj_draft() {
+    let args = ["--model", "inkling2", "--hf", "o/r", "--mmproj", "p.gguf"];
+    for word in ["lookup", "recall"] {
+        checked_refusal(
+            &format!("inkling2-mmproj-{word}"),
+            &args,
+            &[("BLOOMERY_DRAFT", word)],
+            &format!("BLOOMERY_DRAFT={word} with --mmproj: an image with a draft is refused"),
+        );
+    }
+    checked_refusal(
+        "inkling2-mmproj-dspark",
+        &args,
+        &[("BLOOMERY_DRAFT", "dspark")],
+        "BLOOMERY_DRAFT=dspark",
+    );
+}
+
 #[test]
 fn preflight_glm_off_width() {
     checked_refusal(

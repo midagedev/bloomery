@@ -436,6 +436,15 @@ required-features = ["deepseek41", "ernie55"]
 name = "gate_inkling2_serve"
 required-features = ["deepseek41"]
 
+# inkling2v-serve: the Inkling 2 seat of bloomery-serve under --mmproj over the Mini's real file and its real encoder
+# (gate_inkling2v_serve's doc): a draft word beside --mmproj refused by name, the recall draft planned for the unset word, the
+# oracle's 192 chat ids for the picture's request, the picture answered at 192 prompt tokens on the chat and the messages
+# routes, a shared prefix kept whole and another picture's span kept apart, text requests drafted and image requests never.
+# Real tier only.
+[[bin]]
+name = "gate_inkling2v_serve"
+required-features = ["deepseek41", "vision"]
+
 # inkling2-recall: the recall draft on the Inkling 2 seat over the Mini's real file (gate_inkling2_recall's doc): a repeating
 # prompt's proposals verified in a window of the body's whole pass, a rejected one taken back, the ids the off server's. Real tier only.
 [[bin]]

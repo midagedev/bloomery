@@ -30,8 +30,9 @@ pub enum PartJoin {
     /// part, text or image, in a block with its own header and end mark, so nothing is written
     /// between parts and the template is handed the parts typed, not one flattened text. The
     /// image part's text is whatever the template writes for it, which
-    /// [`MediaModel::image_placeholder`] states. A reader that flattens a message's parts into one
-    /// string (`serve::media::flatten_with`) has no arm for this join yet.
+    /// [`MediaModel::image_placeholder`] states. A reader that joins a message's parts into one
+    /// string (`serve::media::flatten_with`) refuses this join by name; the server hands the
+    /// parts to the template as the list sent (`serve::media::typed_parts`).
     Blocks,
 }
 

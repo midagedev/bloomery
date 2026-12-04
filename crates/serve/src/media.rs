@@ -1,7 +1,9 @@
 //! The server's media part, the same for every model: a message's image parts, the checks an image
 //! file passes before it is decoded, its cache key, and the expansion of each image's placeholder
 //! token into the image's span. What a model contributes is a [`MediaModel`] (`crates/vision`):
-//! the placeholder text and its token, how flattened parts join ([`PartJoin`]), and one prepare.
+//! the placeholder text and its token, how a message's parts reach its chat template
+//! ([`PartJoin`]: joined into one text by [`flatten`], or a list of blocks by [`typed_parts`]),
+//! and one prepare.
 //!
 //! What a prompt, a slot or a cached state holds is a [`Held`]: the ids and the spans of the
 //! images among them. [`common_prefix`] reads both, so two prompts that differ only in their
@@ -26,7 +28,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub use vision::media::ExpandError;
@@ -672,6 +674,21 @@ pub enum MediaError {
     /// A prompt whose last position is an image's: the reply is read after a text position.
     #[error("the prompt ends with an image; its last position must be text")]
     ImageLast,
+    /// A message's parts of a model whose chat template renders each part as a block of its own
+    /// ([`PartJoin::Blocks`]), asked to be joined into one text: they reach that template as a
+    /// list ([`typed_parts`]).
+    #[error(
+        "this model's chat template renders each content part as a block of its own: the parts \
+         are handed to it as a list, never joined into one text"
+    )]
+    NotOneText,
+    /// A message's parts of a model whose join is another, asked for as a list ([`typed_parts`]):
+    /// only a model whose parts are each a block of its own renders them so.
+    #[error(
+        "this model's image input joins the parts of a message into one text ({join:?}): they \
+         are not handed to its template as a list"
+    )]
+    NotBlocks { join: PartJoin },
     /// A numbered placeholder whose number in the prompt's ids is not its image's position: the
     /// ids before image `index`'s token are not [`MediaModel::image_head`]`(index)`.
     #[error(
@@ -782,7 +799,9 @@ pub fn parse_part(part: &Value) -> Result<Part<'_>, MediaError> {
 /// the model's placeholder and each clip as the model's text for it with one placeholder a group,
 /// joined by the model's [`PartJoin`]: the same separator between every two parts, or
 /// llama-server's rule (a `\n` before a text part unless it is the first text or follows a
-/// placeholder, and none around a placeholder). Only a `user` message carries media: the template
+/// placeholder, and none around a placeholder). A model whose parts are each a block of its own
+/// is refused by name: its template reads the parts as a list ([`typed_parts`]). Only a `user`
+/// message carries media: the template
 /// may move other roles' text (V4.1's gathers system messages first), and the i-th placeholder of
 /// the prompt must be the i-th medium. `first_image` is the index of the first image this message
 /// places, the count of the images the messages before it placed; the model writes each image's
@@ -803,6 +822,9 @@ pub fn flatten(
 
 /// [`flatten`] with `text` applied to each text part after the marker check: the text the template
 /// gets for it. The placeholders and a clip's text are the server's and are not passed through it.
+/// A model whose parts are each a block of its own ([`PartJoin::Blocks`]) is refused by name
+/// before any part is read: its parts reach its template as a list ([`typed_parts`]), and one text
+/// would put its placeholder inside a text block.
 pub(crate) fn flatten_with(
     role: &str,
     parts: &[Value],
@@ -811,7 +833,7 @@ pub(crate) fn flatten_with(
     video: &mut VideoCtx,
     text_of: &dyn for<'t> Fn(&'t str) -> Cow<'t, str>,
 ) -> Result<Flat, MediaError> {
-    let join = model.part_join();
+    let join = OneText::of(model.part_join())?;
     let mut text = String::new();
     let mut media = Vec::new();
     let mut images = 0;
@@ -837,16 +859,94 @@ pub(crate) fn flatten_with(
             }
         };
         match join {
-            PartJoin::Uniform(sep) if i > 0 => text.push_str(sep),
-            PartJoin::LlamaServer if !is_media && !after_media && !text.is_empty() => {
+            OneText::Sep(sep) if i > 0 => text.push_str(sep),
+            OneText::Sep(_) => {}
+            OneText::LlamaServer if !is_media && !after_media && !text.is_empty() => {
                 text.push('\n');
             }
-            _ => {}
+            OneText::LlamaServer => {}
         }
         text.push_str(&piece);
         after_media = is_media;
     }
     Ok(Flat { text, media })
+}
+
+/// How [`flatten_with`] writes one part of a message after another: the two joins whose parts
+/// become one text.
+#[derive(Clone, Copy)]
+enum OneText {
+    /// The same separator between every two parts, an image's placeholder included.
+    Sep(&'static str),
+    /// llama-server's rule: a `\n` before a text part once any text is written and the part before
+    /// it is not a placeholder, and none before or after a placeholder.
+    LlamaServer,
+}
+
+impl OneText {
+    /// The join of a model whose parts are joined into one text; a model whose parts are each a
+    /// block of its own is refused by name. The one place a new [`PartJoin`] must be taken.
+    fn of(join: PartJoin) -> Result<OneText, MediaError> {
+        match join {
+            PartJoin::Uniform(sep) => Ok(OneText::Sep(sep)),
+            PartJoin::LlamaServer => Ok(OneText::LlamaServer),
+            PartJoin::Blocks => Err(MediaError::NotOneText),
+        }
+    }
+}
+
+/// A message's content parts for a template that renders each part as a block of its own.
+#[derive(Debug)]
+pub struct Typed {
+    /// The parts in the order sent: each text part `{"type":"text","text":…}` with its text the
+    /// one `text_of` gives, and each image `{"type":"image_url"}`.
+    pub parts: Vec<Value>,
+    /// The media, in the order of their parts.
+    pub media: Vec<Medium>,
+}
+
+/// A message's content array as a template that renders each part as a block of its own reads it
+/// ([`PartJoin::Blocks`]): the parts stay a list, nothing is written between them, and the image
+/// part is its type alone, for such a template reads that and writes the image's block itself
+/// ([`MediaModel::image_placeholder`] states the text it writes). The template's render is checked
+/// against the media after all the messages ([`expand_prompt`]): a placeholder it did not write
+/// pairs with no image. Each text part is [`check_text`]'d and then `text_of`'s; an image or a
+/// clip in a message whose role is not `user` is refused, as in [`flatten`]. A clip is refused by
+/// name: a template that takes each part as a block of its own is handed none. A model whose join
+/// is another is refused by name too: its parts are joined into one text ([`flatten`]).
+pub fn typed_parts(
+    role: &str,
+    parts: &[Value],
+    model: &dyn MediaModel,
+    text_of: &dyn for<'t> Fn(&'t str) -> Cow<'t, str>,
+) -> Result<Typed, MediaError> {
+    if model.part_join() != PartJoin::Blocks {
+        return Err(MediaError::NotBlocks {
+            join: model.part_join(),
+        });
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    let mut media = Vec::new();
+    for part in parts {
+        match parse_part(part)? {
+            Part::Text(t) => {
+                check_text(t, model)?;
+                out.push(json!({ "type": "text", "text": text_of(t) }));
+            }
+            Part::Image(url) if role == "user" => {
+                media.push(Medium::Image(url.to_owned()));
+                out.push(json!({ "type": "image_url" }));
+            }
+            Part::Image(_) => return Err(MediaError::ImageRole(short(role))),
+            Part::Video(_) if role == "user" => {
+                return Err(MediaError::Video(VisionError::Video(
+                    "a clip is not taken by a model whose parts are each a block of its own".into(),
+                )));
+            }
+            Part::Video(_) => return Err(MediaError::VideoRole(short(role))),
+        }
+    }
+    Ok(Typed { parts: out, media })
 }
 
 /// One clip part, probed and planned under what the request's context has left: the clip's text
@@ -1341,7 +1441,7 @@ mod tests {
         ExpandError, FileKind, Held, ImageKey, MediaError, MediaModel, MediaSpan, Medium,
         NumberedMedia, PREPARED_IMAGE_BYTES, Part, PartJoin, Prepared, PreparedImages, Rgb8,
         VideoCtx, VisionError, common_prefix, encode_base64, expand_prompt, expand_prompt_with,
-        flatten, keep_whole_spans, load, parse_part, prepare, prepared_bytes,
+        flatten, keep_whole_spans, load, parse_part, prepare, prepared_bytes, typed_parts,
     };
 
     /// A 2×1 RGB PNG of the colour (200, 100, 50).
@@ -1515,6 +1615,103 @@ mod tests {
             let n = parts.iter().filter(|&&p| p == "<img>").count();
             assert_eq!(flat.images().len(), n, "{parts:?}");
         }
+    }
+
+    const BLOCKS: Stub = Stub {
+        join: PartJoin::Blocks,
+    };
+
+    /// A model whose parts are each a block of its own is never flattened: the flattener refuses
+    /// it by name before it reads a part, with no part at all too, where nothing afterwards would
+    /// tell that such a model's parts had been joined like any other's. Mutant: an arm that lets
+    /// the loop run writes the placeholder and the text into one string.
+    #[test]
+    fn a_blocks_join_is_never_flattened() {
+        let parts = [
+            json!({"type": "image_url", "image_url": "data:a"}),
+            json!({"type": "text", "text": "look"}),
+        ];
+        for parts in [&parts[..], &[][..]] {
+            match err(flatten("user", parts, &BLOCKS, 0, &mut VideoCtx::none())) {
+                MediaError::NotOneText => {}
+                e => panic!("{parts:?}: {e}"),
+            }
+        }
+    }
+
+    /// The parts of a blocks model as its template reads them: the list sent, each text part's
+    /// text the one `text_of` gives, each image its type alone and nothing between the parts, and
+    /// the media in the order of their parts. Mutant: a placeholder written for the image, or a
+    /// separator between the parts, changes the list.
+    #[test]
+    fn the_parts_of_a_blocks_model_stay_the_list_sent() {
+        let parts = [
+            json!({"type": "image_url", "image_url": {"url": "data:a"}}),
+            json!({"type": "text", "text": "look"}),
+            json!({"type": "image_url", "image_url": "data:b"}),
+        ];
+        let typed =
+            typed_parts("user", &parts, &BLOCKS, &|t| Cow::Owned(format!("[{t}]"))).unwrap();
+        assert_eq!(
+            typed.parts,
+            [
+                json!({"type": "image_url"}),
+                json!({"type": "text", "text": "[look]"}),
+                json!({"type": "image_url"}),
+            ]
+        );
+        fn kinds(media: &[Medium]) -> Vec<&str> {
+            media
+                .iter()
+                .map(|m| match m {
+                    Medium::Image(url) => url.as_str(),
+                    Medium::Video(_) => "a clip",
+                })
+                .collect()
+        }
+        assert_eq!(kinds(&typed.media), ["data:a", "data:b"]);
+    }
+
+    /// The typed parts of a blocks model keep the flattener's refusals, each by name: an image or
+    /// a clip in a message whose role is not `user`, and message text that carries the image
+    /// marker. A clip is refused there in a `user` message too, and a model whose join is another
+    /// is refused with its join named. Mutant: one refusal dropped lets a request through that
+    /// the template renders as a block nothing pairs with.
+    #[test]
+    fn typed_part_refusals_are_named() {
+        let image = [json!({"type": "image_url", "image_url": "data:a"})];
+        for role in ["system", "assistant", "tool"] {
+            match err(typed_parts(role, &image, &BLOCKS, &|t| Cow::Borrowed(t))) {
+                MediaError::ImageRole(r) => assert_eq!(r, role),
+                e => panic!("{role}: {e}"),
+            }
+        }
+        let marker = [json!({"type": "text", "text": "an <img> by hand"})];
+        assert!(matches!(
+            err(typed_parts("user", &marker, &BLOCKS, &|t| Cow::Borrowed(t))),
+            MediaError::PlaceholderInText(_)
+        ));
+        let clip =
+            [json!({"type": "input_video", "input_video": {"data": "AAAA", "format": "mp4"}})];
+        for role in ["user", "assistant"] {
+            let e = err(typed_parts(role, &clip, &BLOCKS, &|t| Cow::Borrowed(t)));
+            if role == "user" {
+                assert_eq!(
+                    e.to_string(),
+                    "video: a clip is not taken by a model whose parts are each a block of its own"
+                );
+            } else {
+                assert!(
+                    matches!(e, MediaError::VideoRole(ref r) if r == "assistant"),
+                    "{e}"
+                );
+            }
+        }
+        assert_eq!(
+            err(typed_parts("user", &image, &PLAIN, &|t| Cow::Borrowed(t))).to_string(),
+            "this model's image input joins the parts of a message into one text (Uniform(\"\\n\")): \
+             they are not handed to its template as a list"
+        );
     }
 
     /// A toy template and tokenizer for the hand cases: a message is `role:content;`, the stub's
