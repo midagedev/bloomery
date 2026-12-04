@@ -2858,9 +2858,14 @@ dump-ref-quant:
 gate BASE='origin/main':
     ./tools/contrib-check.sh --tier t0 --base {{BASE}}
 
-# 단일 경량 GPU 스모크 게이트 (fixture, ~15~30초): 머지 트레인/배치 없이 단일 바이너리 1회만 실행.
+# The one fast GPU smoke (AGENTS.md "Fast Verification"): the qwen35moe whole-chain gate on the family's fixture, one run.
+# The fixture tier needs a gate whose family has a fixture directory in tools/fixture-dirs.tsv. `gate-gpu-e2e` has none: its
+# deepseek2 row is `self`, so under BLOOMERY_TIER=fixture it opens the real file and the gate fence (Tier::check_file) refuses it.
+# qwen35moe's fixture is the one `fixture fetch qwen35moe` writes, and its fx_ sets are in the published reference-set dataset
+# (tools/refset-publish/sources.tsv). tools/check-recipes.sh reads this one line and refuses a gate the fixture tier cannot
+# run (a `self` or missing fixture row, a real-only.sh recipe).
 smoke:
-    BLOOMERY_TIER=fixture just gate-gpu-e2e
+    BLOOMERY_TIER=fixture just gate-gpu-qwen35moe-e2e
 
 # B0b V4.1 인벤토리: 분할 GGUF의 헤더만 읽어 텐서 표를 뽑는다(임대 불필요, 텐서 바이트 미접촉).
 # 표는 박스의 /tmp에 쓰고 scp로 회수한다 — 박스 작업 트리에 쓰면 다음 box.sh의 rsync --delete가 지운다.

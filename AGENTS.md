@@ -46,7 +46,7 @@ Verification is split strictly into a **fast synchronous loop (seconds to ~1 min
     just contrib-check --tier t0    # off-box check: fmt + check-recipes + pure-crate tests (--base REF scopes to diff)
     just affected [BASE]            # <0.1 s diff-to-crate summary and suggested test command (tools/verify.py)
     just gate [BASE]                # fast pre-commit check (contrib-check --tier t0 --base BASE)
-    just smoke                      # single fast GPU fixture smoke (BLOOMERY_TIER=fixture just gate-gpu-e2e)
+    just smoke                      # single fast GPU fixture smoke (BLOOMERY_TIER=fixture just gate-gpu-qwen35moe-e2e)
     just gate-<name>                # run one specific subsystem/model gate by name on the box
     just check / lint / fmt         # workspace check (refreshes Cargo.lock), clippy, pinned rustfmt
     just mac-check / mac-lint / mac-test  # Mac cross-check, cross-lint, native pure-crate tests
