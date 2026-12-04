@@ -743,6 +743,70 @@ impl Rope128Kernels {
     }
 }
 
+// ------------------------------------- adjacent pairs of a head of 64 (the Inkling 2 tower)
+
+/// The value of the file's head of 64 that value `r` of the card's head holds. The Inkling 2 ViT
+/// turns adjacent pairs `(2i, 2i + 1)` of the whole head (HF's `rotate_half` over a
+/// `repeat_interleave(2)`d angle row, llama.cpp's NORM-mode rope); the kernel turns
+/// `(j, j + 32)`. So the card's value `j` holds the first of file pair `j` and `j + 32` its
+/// second. The query's and key's rows and biases are permuted by it at load (the same permutation
+/// on both leaves `q · k` unchanged; the value rows are not touched) and
+/// [`RopeTable::axial_adjacent`]'s pairs are in file-pair order to match.
+#[must_use]
+pub const fn adjacent_source(r: usize) -> usize {
+    if r < PAIRS {
+        2 * r
+    } else {
+        2 * (r - PAIRS) + 1
+    }
+}
+
+impl RopeTable {
+    /// The table of the Inkling 2 ViT's `1 + n_h · n_w` rows: the class row first, then the patches
+    /// of an `n_h × n_w` grid in merge order (groups of `merge × merge` in raster order, a group's
+    /// patches in raster order). The reference gives position 0 to the class row and positions from
+    /// 1 to the patches, and turns the first sixteen pairs of a head by the patch's column and the
+    /// last sixteen by its row (`[w | h]`, `repeat_interleave(2)`): patch `(y, x)` takes
+    /// `(a, b) = (x + 1, y + 1)` where [`RopeTable::in_order`]'s `(row, column)` slots are, the
+    /// class row `(0, 0)`. Each pair's angle is `in_order`'s (`pos as f32 · f_i`, `f_i = 1 /
+    /// theta^(2i/32)`); the cosine and sine of an angle are computed once per position and axis,
+    /// not once per row. `n_h` and `n_w` of the table are `1` and the row count.
+    #[must_use]
+    pub fn axial_adjacent(n_h: usize, n_w: usize, merge: usize, theta: f32) -> RopeTable {
+        let freq: Vec<f32> = (0..PER_AXIS)
+            .map(|i| {
+                let e = (2 * i) as f32 / PAIRS as f32;
+                1.0 / (f64::from(theta).powf(f64::from(e)) as f32)
+            })
+            .collect();
+        // The `(cos, sin)` of every angle of one axis position: `2·PER_AXIS` values, pair-major.
+        let axis_row = |pos: usize| -> Vec<f32> {
+            freq.iter()
+                .flat_map(|f| {
+                    let a = pos as f32 * f;
+                    [f64::from(a).cos() as f32, f64::from(a).sin() as f32]
+                })
+                .collect()
+        };
+        let mut memo: Vec<Option<Vec<f32>>> = vec![None; n_h.max(n_w) + 2];
+        let mut cs = Vec::with_capacity((1 + n_h * n_w) * 2 * PAIRS);
+        let mut push = |a: usize, b: usize| {
+            for pos in [a, b] {
+                cs.extend_from_slice(memo[pos].get_or_insert_with(|| axis_row(pos)));
+            }
+        };
+        push(0, 0);
+        for (y, x) in merge_order(n_h, n_w, merge) {
+            push(x + 1, y + 1);
+        }
+        RopeTable {
+            n_h: 1,
+            n_w: 1 + n_h * n_w,
+            cs,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests_128 {
     use super::{HEAD_DIM_128, PAIRS_128, RopeTable128, rope_128_ref, rope_source_128};
@@ -796,6 +860,77 @@ mod tests_128 {
         }
         for (r, &got) in card.iter().enumerate() {
             assert_eq!(got, want[rope_source_128(r)], "value {r}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_adjacent {
+    use super::{HEAD_DIM, PAIRS, RopeTable, adjacent_source, merge_order, rope_ref};
+
+    /// The permutation sends the file's pair `i` to the card's `(i, i + 32)`, is a bijection on a head,
+    /// and fixes nothing it should not.
+    #[test]
+    fn the_permutation_maps_adjacent_pairs_onto_the_kernels() {
+        for i in 0..PAIRS {
+            assert_eq!(adjacent_source(i), 2 * i);
+            assert_eq!(adjacent_source(i + PAIRS), 2 * i + 1);
+        }
+        let mut seen = [false; HEAD_DIM];
+        for r in 0..HEAD_DIM {
+            seen[adjacent_source(r)] = true;
+        }
+        assert!(seen.iter().all(|&v| v));
+    }
+
+    /// The memoized table is [`RopeTable::in_order`]'s over the coordinates the module states.
+    #[test]
+    fn the_axial_table_is_in_order_over_the_swapped_one_indexed_coordinates() {
+        let (n_h, n_w) = (6usize, 10usize);
+        let coords =
+            std::iter::once((0, 0)).chain(merge_order(n_h, n_w, 2).map(|(y, x)| (x + 1, y + 1)));
+        let want = RopeTable::in_order(1, 1 + n_h * n_w, coords, 10_000.0);
+        assert_eq!(RopeTable::axial_adjacent(n_h, n_w, 2, 10_000.0), want);
+    }
+
+    /// The permuted card turn is the file's adjacent-pair turn: HF's `x·cos + rotate_half(x)·sin`
+    /// with the angle row `[w | h]` repeated per pair, from one patch's `(y, x)`.
+    #[test]
+    fn the_permuted_turn_is_the_adjacent_pair_turn() {
+        let (n_h, n_w) = (4usize, 6usize);
+        let table = RopeTable::axial_adjacent(n_h, n_w, 2, 10_000.0);
+        // patch (y, x) = (3, 5) sits at merge-order row 1 + ((3/2)*(6/2) + 5/2)*4 + (3%2)*2 + 5%2.
+        let (y, x) = (3usize, 5usize);
+        let row = 1 + (((y / 2) * (n_w / 2) + x / 2) * 4 + (y % 2) * 2 + x % 2);
+        let file: Vec<u16> = (0..HEAD_DIM)
+            .map(|i| crate::f32_bf16(((i * 37 % 101) as f32 - 50.0) / 16.0))
+            .collect();
+        let mut card: Vec<u16> = (0..HEAD_DIM).map(|r| file[adjacent_source(r)]).collect();
+        // the one row of the table, as a one-patch table for `rope_ref`
+        let one = RopeTable {
+            n_h: 1,
+            n_w: 1,
+            cs: table.cs[row * 2 * PAIRS..(row + 1) * 2 * PAIRS].to_vec(),
+        };
+        rope_ref(&mut card, HEAD_DIM, 0, 1, &one);
+        let f: Vec<f32> = (0..16)
+            .map(|i| 1.0 / (10_000f64.powf(f64::from((2 * i) as f32 / 32.0)) as f32))
+            .collect();
+        let mut want = file.clone();
+        for p in 0..PAIRS {
+            // pairs 0..16 turn by the column + 1, pairs 16..32 by the row + 1
+            let pos = if p < 16 { x + 1 } else { y + 1 };
+            let a = pos as f32 * f[p % 16];
+            let (c, s) = (f64::from(a).cos() as f32, f64::from(a).sin() as f32);
+            let (x0, x1) = (
+                crate::bf16_f32(file[2 * p]),
+                crate::bf16_f32(file[2 * p + 1]),
+            );
+            want[2 * p] = crate::f32_bf16(x0 * c - x1 * s);
+            want[2 * p + 1] = crate::f32_bf16(x1 * c + x0 * s);
+        }
+        for (r, &got) in card.iter().enumerate() {
+            assert_eq!(got, want[adjacent_source(r)], "value {r}");
         }
     }
 }

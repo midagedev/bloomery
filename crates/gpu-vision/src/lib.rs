@@ -26,6 +26,10 @@
 //!   GELU-tanh MLP, no RoPE, learned 128×128 positions resampled by HunyuanVL's rule) with an RMS
 //!   norm, a 2×2 strided convolution, an erf GELU, a 1×1 convolution to the text model's width
 //!   and the newline row after every grid row ([`hy4v`]).
+//! * `inkling2v` — Inkling 2 Mini's ViT (23 blocks of heads of 64, LayerNorm with bias, an exact-GELU
+//!   MLP, a class row, learned 32×32 positions resampled to the grid, 2D RoPE of adjacent pairs, a
+//!   LayerScale on both residual branches of an f32 stream) with a 2×2 merger and two linear layers
+//!   to the text model's width ([`inkling2v`]).
 //!
 //! [`open`] reads the file's projector type and loads the tower; [`Tower`] is what a seat holds.
 //!
@@ -63,8 +67,8 @@
 //! * [`relu_sq`] — ReLU squared in place, the RADIO projector's activation.
 //! * [`aligner`] — the 3×3 unfold of V4.1's ViT grid into the aligner's input rows.
 //! * [`chain`] — what both chains share: weight reading, taps, the rows an encode returns.
-//! * [`encoder`], [`qwen3vl`], [`glm5v`], [`minicpmv`], [`radio`], [`pixtral`], [`hy4v`] — each tower's
-//!   weights on the card and whole chain.
+//! * [`encoder`], [`qwen3vl`], [`glm5v`], [`minicpmv`], [`radio`], [`pixtral`], [`hy4v`], [`inkling2v`] —
+//!   each tower's weights on the card and whole chain.
 //!
 //! Like `bloomery-gpu`, this crate is built with `cargo oxide` only.
 
@@ -82,6 +86,8 @@ pub mod gemma4v;
 pub mod glm5v;
 #[path = "arch/hy4v.rs"]
 pub mod hy4v;
+#[path = "arch/inkling2v.rs"]
+pub mod inkling2v;
 pub mod layer_norm;
 pub mod mean_groups;
 pub mod minicpmv;
@@ -121,8 +127,9 @@ use std::sync::Arc;
 use vision::Patches;
 use vision::arch::qwen3vl::TokenLimits;
 use vision::arch::{
-    deepseek41v, glm5v as glm5v_host, hy4v as hy4v_host, minicpmv as minicpmv_host,
-    pixtral as pixtral_host, qwen3vl as qwen3vl_host, radio as radio_host,
+    deepseek41v, glm5v as glm5v_host, hy4v as hy4v_host, inkling2v as inkling2v_host,
+    minicpmv as minicpmv_host, pixtral as pixtral_host, qwen3vl as qwen3vl_host,
+    radio as radio_host,
 };
 
 /// One media tower on the card, whichever projector type its file declares. A call takes
@@ -217,10 +224,13 @@ pub fn open(
         Some(hy4v_host::PROJECTOR_TYPE) => {
             Ok(Box::new(hy4v::Encoder::load(ctx, stream, file, limits)?))
         }
+        Some(inkling2v_host::PROJECTOR_TYPE) => Ok(Box::new(inkling2v::Encoder::load(
+            ctx, stream, file, limits,
+        )?)),
         other => Err(GpuError::Shape {
             what: "gpu_vision::open",
             detail: format!(
-                "clip.projector_type is {other:?}; this build has a tower for \"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\" and \"{}\"",
+                "clip.projector_type is {other:?}; this build has a tower for \"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\" and \"{}\"",
                 vision::arch::gemma4v::PROJECTOR_TYPE,
                 deepseek41v::PROJECTOR_TYPE,
                 glm5v_host::PROJECTOR_TYPE,
@@ -228,7 +238,8 @@ pub fn open(
                 minicpmv_host::PROJECTOR_TYPE,
                 radio_host::PROJECTOR_TYPE,
                 pixtral_host::PROJECTOR_TYPE,
-                hy4v_host::PROJECTOR_TYPE
+                hy4v_host::PROJECTOR_TYPE,
+                inkling2v_host::PROJECTOR_TYPE
             ),
         }),
     }

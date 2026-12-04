@@ -5308,3 +5308,19 @@ gate-gpu-hy4v-tower:
     ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-hy4v-tower && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features vision --release --bin gate_hy4v_tower && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_hy4v_tower'
 
 # --- end hy4vis ---
+
+# --- ivis2 ---
+# Inkling 2 Mini's image tower on the card (the `inkling2v` mmproj: 23 ViT blocks of heads of 64, LayerNorm with bias, an exact-GELU MLP, a
+# class row, a learned 32x32 position table resampled to the grid, 2D RoPE of adjacent pairs, a LayerScale on both residual branches of an f32
+# stream, a 2x2 merger and two linear layers) against the inkling2 vision seat's sets (ref_inkling2_vis_taps and its CPU twin: mtmd's 27
+# nodes of five images, a CUDA run of llama.cpp mainline). Every node is held to its pin (`band` in the gate: the front nodes 0.003, a block
+# output on a line from 0.006 to 0.05, `projected` 0.05, the class row's own 0.0015 at every block output, the least row cosine of `projected`
+# 0.98), the controls printed beside it. One image's embedding, norms, GEMMs, scaled residuals, GELUs and merger are held to their host
+# rules (the f32 norms and the sums bit for bit, the GEMMs inside the accumulation-order bound). Also the card bytes (weights 639,324,160 B,
+# scratch 565,733,632 B at 4,096 tokens, both printed by the first card run, 2026-12-04), 191 launches an image, two eager encodes bit-identical and reuse after the largest
+# image bit for bit. Real file only; the gate lock. [predicted wall: a 0.64 GB load and five images, three encodes each; under 3 min after a
+# warm build]
+gate-gpu-inkling2v-tower:
+    ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-inkling2v-tower && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features vision --release --bin gate_inkling2v_tower && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2v_tower'
+
+# --- end ivis2 ---

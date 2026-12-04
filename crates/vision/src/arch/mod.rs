@@ -366,7 +366,7 @@ mod tests {
             let (card, media) = open_at(&t, "clip", limits(1, max)).expect("open");
             let want = crate::arch::inkling2v::card::of(&hp, limits(1, max));
             assert_eq!((card.weights, card.scratch), (want.weights, want.scratch));
-            assert_eq!(card.weights, 637_227_008, "{max}");
+            assert_eq!(card.weights, 639_324_160, "{max}");
             assert_eq!(media.image_token(), Some(200_054));
             assert_eq!(media.part_join(), PartJoin::Blocks);
         }

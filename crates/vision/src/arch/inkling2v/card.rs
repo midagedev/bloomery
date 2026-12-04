@@ -1,14 +1,16 @@
 //! The tower's bytes on its card, from the hyperparameters and the token limits alone — the one
 //! figure the loaded tower and a plan that reserves room for it both read. Every figure here is
-//! derived from the file's table and from the layout below, not measured on a card; the tower
-//! (`gpu_vision`'s `inkling2v`) states the layout it allocates and re-pins this figure to it.
+//! derived from the file's table and from the layout below; the tower (`gpu_vision`'s
+//! `inkling2v`) allocates that layout and refuses a load whose uploads or buffers differ, and the
+//! figures were re-pinned on 2026-12-04 from its first card run (the gate's `load:` line, RTX 5090).
 //!
 //! * the weights: the file's tensors as the card holds them ([`weights`]). Every matrix is bf16,
-//!   the f32 patch kernel and position table narrowed to it (each only when every value
-//!   round-trips through bf16, which the load checks by name); a block's query, key and value
-//!   matrices are one `[3·dim, dim]` matrix with one `3·dim` bias; every norm gain, norm bias,
-//!   linear bias and residual scale (`ls1`, `ls2`, applied by the epilogue of the GEMM that
-//!   closes each branch) stays f32, as do the class row's two vectors. No width needs padding:
+//!   the f32 patch kernel narrowed to it (only when every value round-trips through bf16, which
+//!   the load checks by name); a block's query, key and value matrices are one `[3·dim, dim]`
+//!   matrix with one `3·dim` bias; the position table (the position kernel resamples it from f32,
+//!   as the file holds it), every norm gain, norm bias, linear bias and residual scale (`ls1`,
+//!   `ls2`, applied by the epilogue of the GEMM that closes each branch) stay f32, as do the
+//!   class row's two vectors. No width needs padding:
 //!   every output width (1,024, 3,072, 4,096, 2,304) is a multiple of the GEMM's tile
 //!   ([`super::hparams::TILE_N`]).
 //! * the activations: the buffers of the largest image the limits allow ([`ScratchLens`]), which
@@ -51,8 +53,8 @@ pub fn weights(hp: &Hparams) -> u64 {
     let block_mats = 3 * dim * dim + dim * dim + 2 * ff * dim;
     // ln1 and ln2 (gain, bias), ls1 and ls2, the q, k, v and output biases, then the MLP's two
     let block_vecs = 4 * dim + 2 * dim + 4 * dim + ff + dim;
-    2 * (d(hp.n_layer) * block_mats + dim * k_patch + pos + merged * merged + merged * out)
-        + 4 * (d(hp.n_layer) * block_vecs + 2 * dim + 2 * dim)
+    2 * (d(hp.n_layer) * block_mats + dim * k_patch + merged * merged + merged * out)
+        + 4 * (d(hp.n_layer) * block_vecs + 2 * dim + 2 * dim + pos)
 }
 
 /// The values each activation buffer of the tower holds, for the largest image `limits` allow:
@@ -142,18 +144,28 @@ mod tests {
     use crate::size::TokenLimits;
 
     /// The weights are the file's bytes less what the card holds narrower: the f32 patch kernel
-    /// and position table at half their bytes. The file's bytes are the table's, 641,781,760.
+    /// at half its bytes (the position table stays f32). The file's bytes are the table's,
+    /// 641,781,760.
+    // PIN(2026-12-04): 639,324,160 replaces R1's 637,227,008. R1 derived the position table
+    // narrowed to bf16; the tower (`gpu_vision::inkling2v`) keeps it f32, because the resampler
+    // (`vis_pos_half`) reads an f32 table and a narrowed one would round every position row twice.
+    // The difference is the table's 32·32·1,024 values at 2 B = 2,097,152 B. Measured: the gate's
+    // `load:` line on the RTX 5090 (specs/ivis2/out/gate-run-1.log, 2026-12-04) printed `weights on
+    // the card 639324160 B`, and the load refuses an upload that differs from this figure.
     #[test]
     fn inkling2v_the_weights_are_the_files_tensors_as_the_card_holds_them() {
         let hp = tests_hp();
         let file: u64 = expected(&hp).iter().map(|e| e.bytes()).sum();
-        let narrowed: u64 = (1024 * 1200 + 1024 * 1024) * 2;
+        let narrowed: u64 = 1024 * 1200 * 2;
         assert_eq!(weights(&hp), file - narrowed);
-        assert_eq!(weights(&hp), 637_227_008);
+        assert_eq!(weights(&hp), 639_324_160);
     }
 
     /// At mtmd's own budget (4,096 tokens, 16,384 patches and a class row) the activations are
     /// the derived sum, and the figure grows with the limit.
+    // PIN(2026-12-04): 565,733,632 B and the 1,205,057,792 B sum below, measured: the same card
+    // run printed `activations 565733632 B at 4096 tokens`; the figure is R1's, unchanged, because
+    // the tower's buffers are `ScratchLens`' (the load refuses a difference).
     #[test]
     fn inkling2v_the_scratch_is_the_largest_images_buffers() {
         let hp = tests_hp();
@@ -177,6 +189,6 @@ mod tests {
         assert_eq!(l.bytes(), 565_733_632);
         assert!(at(1024).bytes() < l.bytes());
         let card = of(&hp, TokenLimits::new(1, 4096).expect("limits"));
-        assert_eq!(card.weights + card.scratch, 1_202_960_640);
+        assert_eq!(card.weights + card.scratch, 1_205_057_792);
     }
 }

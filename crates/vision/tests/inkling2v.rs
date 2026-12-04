@@ -235,7 +235,7 @@ fn inkling2v_the_real_mmproj_checks_all_422_rows() {
     assert_eq!(gguf.tensor_count(), 422);
     let limits = hp.default_limits().expect("limits");
     let (card, media) = vision::arch::open(&gguf, limits).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(card.weights, 637_227_008);
+    assert_eq!(card.weights, 639_324_160);
     assert_eq!(media.image_token(), Some(inkling2v::media::IMAGE_PAD_ID));
     println!(
         "inkling2v mmproj {}: sha256 {MMPROJ_SHA256}, {n} tensor rows checked at their names, shapes and types, card {} B weights + {} B scratch at {}..{} tokens",

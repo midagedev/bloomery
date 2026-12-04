@@ -27,6 +27,13 @@
 //! Step 4 applied to the bf16 `y` of step 3 is what makes an epilogue exact: a GEMM with an
 //! epilogue returns bit for bit the epilogue of the same GEMM without it ([`epilogue_ref`] on
 //! the no-epilogue output), which the gate checks.
+//!
+//! Scaled residual ([`GemmKernels::enqueue_scaled`], entry `vis_gemm_bf16_scaled_f32`): a branch
+//! that closes onto an f32 residual stream with a per-channel scale (a LayerScale), its own entry
+//! so the others' PTX stays as it is. It has no bf16 rounding of its own: `v = acc + bias[j]`,
+//! `t = scale[j] · v`, `out = resid + t` in f32, each op rounded on its own ([`scaled_ref`]). The
+//! accumulator is the other entries', so on the same operands it equals the unbiased F32 store's
+//! (`vis_gemm_bf16_f32`) bit for bit, which the gate checks.
 
 use bloomery_gpu::{GpuError, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
@@ -331,6 +338,63 @@ mod gemm_kernels {
             f += 1;
         }
     }
+    /// The LayerScale residual of a branch: `c = resid + scale ⊙ (A·Bᵀ + bias)` on an f32 stream,
+    /// the same accumulator walk as the other two entries and the epilogue the module rule's
+    /// "Scaled residual" states (no bf16 rounding between its ops). `bias`, `scale` hold `n` f32,
+    /// `resid` and `c` `m` rows of `n` f32 (two different buffers). Same geometry and host checks
+    /// as `vis_gemm_bf16`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(domain = 1, block = (128, 1, 1),
+        requires = (a.len() >= m * k, b.len() >= n * k, bias.len() >= n, scale.len() >= n,
+            resid.len() >= m * n, c.len() >= m * n))]
+    pub fn vis_gemm_bf16_scaled_f32(
+        a: &[u16],
+        b: &[u16],
+        bias: &[f32],
+        scale: &[f32],
+        resid: &[f32],
+        m: u32,
+        n: u32,
+        k: u32,
+        mut c: DisjointSlice<f32>,
+    ) {
+        bf16_accumulate!(a, b, m, n, k; acc, rows, cols, tm, tn, lane, wm, wn, AS, BS);
+
+        let group = lane / 4;
+        let t4 = lane % 4;
+        let mut f = 0usize;
+        while f < 8 {
+            cuda_device::thread::__unroll_config::<0>();
+            let mi = f / 4;
+            let ni = f % 4;
+            let mut j = 0usize;
+            while j < 4 {
+                cuda_device::thread::__unroll_config::<0>();
+                let row = tm * TILE_M + wm * 32 + mi * 16 + group + 8 * (j / 2);
+                let col = tn * TILE_N + wn * 32 + ni * 8 + 2 * t4 + (j % 2);
+                if row < rows {
+                    // SAFETY: col < n, so bias.len() and scale.len() >= n (contract).
+                    let (bv, sv) = unsafe { (*bias.get_unchecked(col), *scale.get_unchecked(col)) };
+                    // SAFETY: row < m and col < n bound the index below m·n <= resid.len() (contract).
+                    let r = unsafe { *resid.get_unchecked(row * cols + col) };
+                    let y = add_rn_f32(r, mul_rn_f32(sv, add_rn_f32(acc[f][j], bv)));
+                    // SAFETY: row < m and col < n bound the index below m·n <= c.len(); each
+                    // (row, col) of the tile has exactly one owner lane.
+                    unsafe {
+                        *c.get_unchecked_mut(row * cols + col) = y;
+                    }
+                }
+                j += 1;
+            }
+            f += 1;
+        }
+    }
+
     /// Unbiased BF16 operands with the same tensor-core accumulation, stored in F32.
     #[kernel]
     #[launch_bounds(128)]
@@ -391,6 +455,20 @@ pub struct GemmArgs<'a> {
 pub(crate) struct FloatGemmArgs<'a> {
     pub a: &'a DeviceBuffer<u16>,
     pub b: &'a DeviceBuffer<u16>,
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub c: &'a mut DeviceBuffer<f32>,
+}
+
+/// A scaled residual GEMM ([`GemmKernels::enqueue_scaled`]): `c = resid + scale ⊙ (a·bᵀ + bias)` over
+/// `m` rows, `n` columns and `k` values, `bias` and `scale` `n` f32, `resid` and `c` `m · n` f32.
+pub struct ScaledArgs<'a> {
+    pub a: &'a DeviceBuffer<u16>,
+    pub b: &'a DeviceBuffer<u16>,
+    pub bias: &'a DeviceBuffer<f32>,
+    pub scale: &'a DeviceBuffer<f32>,
+    pub resid: &'a DeviceBuffer<f32>,
     pub m: usize,
     pub n: usize,
     pub k: usize,
@@ -464,6 +542,82 @@ impl GemmKernels {
             launch_u32(what, "n", a.n)?,
             launch_u32(what, "k", a.k)?,
             a.c,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue a scaled residual GEMM ([`ScaledArgs`]): the module rule's "Scaled residual".
+    /// `n` a multiple of [`TILE_N`], `k` even and non-zero, `m` non-zero. Asynchronous,
+    /// allocation-free.
+    pub fn enqueue_scaled(
+        &self,
+        stream: &CudaStream,
+        args: ScaledArgs<'_>,
+    ) -> Result<(), GpuError> {
+        let what = "GemmKernels::enqueue_scaled";
+        let ScaledArgs {
+            a,
+            b,
+            bias,
+            scale,
+            resid,
+            m,
+            n,
+            k,
+            c,
+        } = args;
+        if m == 0 || n == 0 || !n.is_multiple_of(TILE_N) || k == 0 || !k.is_multiple_of(2) {
+            return Err(GpuError::Shape {
+                what,
+                detail: format!(
+                    "need m >= 1, n a positive multiple of {TILE_N}, k even and >= 2; got m={m} n={n} k={k}"
+                ),
+            });
+        }
+        let extent = |x: usize, y| {
+            x.checked_mul(y)
+                .ok_or_else(|| GpuError::shape(what, "extent overflows"))
+        };
+        let (mk, nk, mn) = (extent(m, k)?, extent(n, k)?, extent(m, n)?);
+        for count in [mk, nk, mn] {
+            launch_u32(what, "element count", count)?;
+        }
+        let short = |name: &str, len: usize, need: usize| {
+            (len < need).then(|| format!("{name}.len() {len} < {need}"))
+        };
+        let problems: Vec<String> = [
+            short("a", a.len(), mk),
+            short("b", b.len(), nk),
+            short("bias", bias.len(), n),
+            short("scale", scale.len(), n),
+            short("resid", resid.len(), mn),
+            short("c", c.len(), mn),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !problems.is_empty() {
+            return Err(GpuError::Shape {
+                what,
+                detail: problems.join(", "),
+            });
+        }
+        let grid = launch_u32(what, "grid", m.div_ceil(TILE_M) * (n / TILE_N))?;
+        let prep = self
+            .module
+            .prepare_vis_gemm_bf16_scaled_f32(LaunchConfig1D::new(grid, THREADS_U32, 0))?;
+        self.module.vis_gemm_bf16_scaled_f32(
+            stream,
+            &prep,
+            a,
+            b,
+            bias,
+            scale,
+            resid,
+            launch_u32(what, "m", m)?,
+            launch_u32(what, "n", n)?,
+            launch_u32(what, "k", k)?,
+            c,
         )?;
         Ok(())
     }
@@ -610,6 +764,24 @@ pub fn epilogue_ref(y: u16, epilogue: Epilogue, r: u16) -> u16 {
         Epilogue::Gelu => crate::f32_bf16(gelu_erf(crate::bf16_f32(y))),
         Epilogue::Residual => crate::f32_bf16(crate::bf16_f32(y) + crate::bf16_f32(r)),
     }
+}
+
+/// The scaled residual's epilogue on the host ([`GemmKernels::enqueue_scaled`]): `acc` the
+/// accumulator, the three f32 ops each rounded on its own, none fused.
+#[must_use]
+pub fn scaled_ref(acc: f32, bias: f32, scale: f32, resid: f32) -> f32 {
+    resid + scale * (acc + bias)
+}
+
+/// The widest distance the scaled residual's f32 result can be from the exact
+/// `resid + scale·(Σ + bias)`: the accumulation's [`order_bound`] of the product sum scaled by
+/// `|scale|`, plus three f32 roundings (the bias add, the product, the residual add) of values no
+/// larger than `|resid| + |scale|·(mag + |bias|)` at half an ulp (`2⁻²⁴`) each, doubled. `mag` is
+/// `Σ|a·b|` over the `k` products.
+#[must_use]
+pub fn scaled_bound(k: usize, mag: f64, bias: f64, scale: f64, resid: f64) -> f64 {
+    let big = resid.abs() + scale.abs() * (mag + bias.abs());
+    scale.abs() * mag * order_bound(k) + 6.0 * big * f64::powi(2.0, -24)
 }
 
 /// The exact value of output `(i, j)` before the rounding: `Σ_k a[i,k]·b[j,k] + bias[j]` in f64

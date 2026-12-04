@@ -1,0 +1,18 @@
+# Inkling 2 Mini's image tower on the card: one 1280x720 image (2,305 rows with the class row) through 23 blocks.
+# Written 2026-12-04 before the sitting. Decomposition [derived]: the GEMMs of a block are 58.0 GFLOP (qkv 14.5, out 4.8, up 19.3, down 19.3),
+# 1.334 TFLOP over 23 blocks; the attention is 4·S²·dim = 21.8 GFLOP a block, 0.501 TFLOP over 23. At 35..60 TFLOPS on the GEMMs
+# that is 22..38 ms, at 25..45 TFLOPS on the attention 11..20 ms, the norms, RoPE, embedding and merger about 1..2 ms, one stream, so
+# the wall is the sum and no resource hides another (host and PCIe under 1 ms: 191 launches, one 5.5 MB patch copy).
+kind: profile
+question: how long does the tower take for one 1280x720 image (576 merged tokens, S = 2,305), and which of the GEMMs or the attention carries it
+term: tower wall ms, median of 20 synchronized encodes after 3 warm-ups, free-1280x720 (S = 2,305), 23 blocks, f32 stream, RTX 5090, gate_inkling2v_tower --time
+unit: ms
+predict: 30..70
+condition: tools/ref/time-gate.sh gate_inkling2v_tower --time on the 5090 after the recipe built the binary, under the lease (witness blocks
+  before and after name the card, its power limit and any other compute process); no hold file and no compute process on the card at the start;
+  the 20 timed encodes follow 3 untimed ones, so no cold-clock or load cost sits in the window; the same run prints the 191 launches per image
+  and the GEMM shapes' and the attention's own ms, so the tower's median is read beside their sum
+decide-in: ship the number with its witness block; the criterion is at most 100 ms, and the GEMM and attention lines say which term a later lever aims at
+decide-below: under 30 ms: read the launch count and the witness (a skipped block or a boosted idle card) before crediting it
+decide-above: over 70 ms: the GEMM TFLOPS and the attention TFLOPS lines say which term moved; between 70 and 100 ms the tower ships and the larger term is
+  the next round; over 100 ms the criterion fails, and over 150 ms run ncu (tools/ref/ncu-gpu.sh) on that term before anything ships

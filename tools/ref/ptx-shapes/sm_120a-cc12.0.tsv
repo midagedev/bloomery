@@ -668,6 +668,10 @@ gate_qwen3vl_tower vis_gemm_bf16 0 0
 gate_qwen3vl_tower vis_gemm_bf16_f32 0 0
 gate_qwen3vl_tower vis_head_rms_norm 0 0
 gate_qwen3vl_tower vis_layer_norm 0 0
+gate_qwen3vl_tower vis_embed_rows 0 0
+gate_qwen3vl_tower vis_gemm_bf16_scaled_f32 0 0
+gate_qwen3vl_tower vis_layer_norm_f32 0 0
+gate_qwen3vl_tower vis_narrow_f32 0 0
 gate_qwen3vl_tower vis_mean_groups 0 0
 gate_qwen3vl_tower vis_pool_order_f32 0 0
 gate_qwen3vl_tower vis_pos_bilinear 0 0

@@ -888,6 +888,10 @@ name = "gate_hy4v_tower"
 required-features = ["vision"]
 
 [[bin]]
+name = "gate_inkling2v_tower"
+required-features = ["vision"]
+
+[[bin]]
 name = "gate_minicpmv_tower"
 required-features = ["vision"]
 
