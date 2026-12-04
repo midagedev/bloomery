@@ -18,6 +18,7 @@ use model::{Tensor2, Tensor2View};
 
 use super::HostExperts;
 use super::census::HostReads;
+use super::page_hint::{self, Hinter, Span};
 use crate::GpuError;
 
 use super::nvtier::NvTier;
@@ -37,6 +38,10 @@ pub struct HostWidths {
 /// Every layer of the host run with its routed stacks, the one-column
 /// scratch a step service writes, and a batch service's union scratch.
 pub struct HostRun {
+    /// The read-ahead hints' thread ([`page_hint`]), started with the run
+    /// when a hint lever is on: declared first, so the run's drop joins it
+    /// before the mappings its jobs read go.
+    hint: Option<Hinter>,
     /// The file and the r8 reading its layers were built from; every call
     /// reads through this pair.
     file: R8Pair,
@@ -181,6 +186,7 @@ impl HostRun {
             layers[l] = Some(view);
         }
         Ok(HostRun {
+            hint: None,
             file,
             layers,
             scratch,
@@ -190,6 +196,64 @@ impl HostRun {
             tier: None,
             reads: HostReads::default(),
         })
+    }
+
+    /// Start the read-ahead hints' thread ([`page_hint`]) when the plan
+    /// pages routed experts through the file mapping alone (`paged`, from
+    /// `HostTotals::pages_through_mapping`: the plan pages some, and no NVMe
+    /// tier arena took them, [`HostRun::attach_tier`], which is why a `paged`
+    /// run with an arena is refused by name) and `BLOOMERY_HINT_STEP` is on
+    /// (the default on Linux). A plan that pages nothing finds its experts in
+    /// the page cache, and an arena reads its own: neither starts a thread,
+    /// and their calls hint nothing. Load-time only, after the tier; the
+    /// thread starts here, so a process shows it (`hint-host`) before its
+    /// first call.
+    ///
+    /// A process Linux answers `mincore` falsely for (it neither owns a
+    /// mapped file, holds `CAP_FOWNER` nor may write it: a model directory
+    /// owned by root, a read-only container volume, [`os::mincore_truthful`])
+    /// reads every page as resident, so the thread would run and queue
+    /// nothing. It is not started, and one named line says so. The other way
+    /// out, `MADV_WILLNEED` over every routed span of every step, pays a
+    /// page-cache lookup for each resident page where `mincore` reads a page
+    /// this process maps off its page table, with no lookup
+    /// (`mm/mincore.c`, `pte_present`); that cost is unmeasured and falls on
+    /// the hosts with the fewest cores, so it waits for a row that prices it.
+    /// A thread that cannot be made gets a named line too: the reads go on
+    /// without hints.
+    pub fn start_hints(&mut self, paged: bool) -> Result<(), GpuError> {
+        const WHAT: &str = "HostRun::start_hints";
+        if !paged || self.hint.is_some() || !page_hint::step_hint() {
+            return Ok(());
+        }
+        if self.tier.is_some() {
+            return Err(GpuError::plan(
+                WHAT,
+                "a plan that pages through the mapping alone was given a run with an NVMe tier's arena",
+            ));
+        }
+        let maps = self.file.split().file_maps().map(|(_, p)| p);
+        let sidecar = self.file.r8().sidecar().map(|s| s.path());
+        let blind = first_blind(maps.chain(sidecar), os::mincore_truthful)
+            .map_err(|e| GpuError::plan(WHAT, e.to_string()))?;
+        if let Some(path) = blind {
+            eprintln!(
+                "page hint hint-host: not started: {} is a file this process neither owns, \
+                 holds CAP_FOWNER for nor may write, so Linux answers every page of it \
+                 resident to mincore (mm/mincore.c, can_do_mincore) and a hint would queue \
+                 nothing; the paged host experts are read as they fault (run as the file's \
+                 owner for the hint)",
+                path.display()
+            );
+            return Ok(());
+        }
+        match Hinter::start("hint-host") {
+            Ok(h) => self.hint = Some(h),
+            Err(e) => {
+                eprintln!("page hint hint-host: not started: {e}; the reads go on without hints")
+            }
+        }
+        Ok(())
     }
 
     /// Give the run the NVMe expert tier's arena, and each layer the run
@@ -427,6 +491,39 @@ impl HostRun {
         Ok(())
     }
 
+    /// Hand the spans a decode step's call is about to read of layer
+    /// `layer`'s `ids` to the hint thread ([`page_hint`]), which runs only
+    /// for a plan that pages through the mapping ([`HostRun::start_hints`]);
+    /// a prompt batch's call (`step` false) hints nothing: its reads are the
+    /// whole paged set, which a hint did not speed (round q4page). Only a
+    /// run that reads the file mapping alone hints: a tier's arena
+    /// fills its own slots. The spans are each id's matrices as the call
+    /// reads them ([`HostLayer::warm_spans`]); the job keeps the file mapped.
+    fn hint(
+        &self,
+        layer: usize,
+        ids: impl Iterator<Item = u32>,
+        step: bool,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "HostRun::hint";
+        let Some(h) = self.hint.as_ref().filter(|_| step && self.tier.is_none()) else {
+            return Ok(());
+        };
+        let mut ids: Vec<u32> = ids.collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let view = view_of(&self.layers, layer, WHAT)?;
+        let mut spans = Vec::with_capacity(3 * ids.len());
+        view.warm_spans(self.file.source(), &ids, &mut spans)?;
+        let runs: Vec<Span> = spans.iter().map(|s| Span::of(s.bytes)).collect();
+        let keep = Arc::clone(self.file.split());
+        h.send(Box::new(move |t| {
+            page_hint::hint_spans("host", &runs, t);
+            drop(keep);
+        }));
+        Ok(())
+    }
+
     /// The union call of layer `layer` (`step`: the step port's form, whose
     /// NVMe ids read from the arena; `tap`: the batch form that sums the rows
     /// the downs read, which a step never takes).
@@ -447,6 +544,11 @@ impl HostRun {
         if self.zero_sum(layer, lists, (x.ne0(), x.ne1()), out, what)? {
             return Ok(());
         }
+        self.hint(
+            layer,
+            lists.iter().flat_map(|l| l.iter().map(|&(id, _)| id)),
+            step,
+        )?;
         let (view, src, scratch) = self.union_of(layer, what)?;
         match (step, tap) {
             (true, _) => view.experts_step_union_into(src, x, lists, out, scratch)?,
@@ -465,6 +567,21 @@ impl HostRun {
         );
         Ok(())
     }
+}
+
+/// The first of the mapped files `paths` whose page cache `mincore` does not show this process
+/// (`truthful` says it, [`os::mincore_truthful`]): one such file blinds every hint over it, so the
+/// run starts no hint thread. A refusal to answer is the caller's.
+fn first_blind<'p>(
+    paths: impl Iterator<Item = &'p std::path::Path>,
+    truthful: impl Fn(&std::path::Path) -> Result<bool, os::OsError>,
+) -> Result<Option<&'p std::path::Path>, os::OsError> {
+    for path in paths {
+        if !truthful(path)? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 impl HostExperts for HostRun {
@@ -508,6 +625,7 @@ impl HostExperts for HostRun {
             reads.arena_or_file(tier.as_deref(), layer, experts.iter().map(|&(id, _)| id));
             return Ok(());
         }
+        self.hint(layer, experts.iter().map(|&(id, _)| id), true)?;
         let view = view_of(&self.layers, layer, WHAT)?;
         view.experts_into_on(
             model::ops::Lanes::host_tier(),
@@ -562,7 +680,10 @@ impl HostExperts for HostRun {
     }
 
     fn reads(&self) -> Option<HostReads> {
-        Some(self.reads)
+        Some(HostReads {
+            hint: self.hint.as_ref().map(Hinter::counts).unwrap_or_default(),
+            ..self.reads
+        })
     }
 }
 
@@ -714,6 +835,75 @@ mod tests {
 
     fn stack_names(view: &HostLayer) -> [String; 3] {
         view.stacks().map(|s| s.info().name.clone())
+    }
+
+    /// The step hint runs for a plan that pages through the mapping alone
+    /// ([`HostRun::start_hints`]): a run whose plan pages nothing starts no
+    /// hint thread, and a paging plan's run (the lever on by default) hands
+    /// each step call's experts to its thread, which walks their spans; the
+    /// counts are the thread's own, read after its join. Mutants (FAIL-first,
+    /// round q4page): `paged` ignored (the unpaged run hints), or the step
+    /// call's hint dropped (no job reaches the thread).
+    #[test]
+    fn the_step_hint_runs_for_a_paging_plan_alone() {
+        const SET: [usize; 2] = [1, 2];
+        with_file(&SET, |file| {
+            let build = |file: Arc<Split>| {
+                HostRun::build_at(file, SET, false, WIDTHS, |src| views(src, &SET)).unwrap()
+            };
+            let x = Tensor2 {
+                ne0: WIDTH,
+                ne1: 1,
+                data: vec![0.5; WIDTH],
+            };
+            let mut out = vec![0.0f32; WIDTH];
+            let mut unpaged = build(Arc::clone(&file));
+            unpaged.start_hints(false).unwrap();
+            unpaged
+                .experts_into(1, &x, &[(0, 1.0)], &mut out, 1)
+                .unwrap();
+            assert!(
+                unpaged.hint.is_none(),
+                "a plan that pages nothing starts no hint thread"
+            );
+            let mut paged = build(file);
+            paged.start_hints(true).unwrap();
+            paged.experts_into(1, &x, &[(0, 1.0)], &mut out, 1).unwrap();
+            let c = paged
+                .hint
+                .take()
+                .expect("a paging plan's run hints")
+                .finish();
+            assert_eq!((c.jobs, c.dropped, c.failed), (1, 0, 0), "{c:?}");
+            assert!(
+                c.queued + c.resident > 0,
+                "the step's spans are walked: {c:?}"
+            );
+        });
+    }
+
+    /// A hint blinded by the kernel is a named line and no thread, never a thread that queues
+    /// nothing (round q4pagefix, the review's M1): the first mapped file `mincore` is false for
+    /// is the one named, a file list it is true for names none, and a refusal to answer is
+    /// returned. Mutant: the answer ignored (the first path never named).
+    #[test]
+    fn a_run_names_the_first_file_mincore_cannot_see() {
+        use std::path::Path;
+        let files = [
+            Path::new("a.gguf"),
+            Path::new("b.gguf"),
+            Path::new("c.gguf"),
+        ];
+        let blind_b = |p: &Path| Ok(p != Path::new("b.gguf"));
+        assert_eq!(
+            first_blind(files.into_iter(), blind_b).unwrap(),
+            Some(Path::new("b.gguf"))
+        );
+        assert_eq!(first_blind(files.into_iter(), |_| Ok(true)).unwrap(), None);
+        let refused = first_blind(files.into_iter(), |_| {
+            Err(os::OsError::Unsupported { call: "test" })
+        });
+        assert!(refused.is_err(), "a refusal is not an answer");
     }
 
     /// A layer with no host share reading another layer's experts: a set with

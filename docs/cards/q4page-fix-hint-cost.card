@@ -1,0 +1,34 @@
+# Round q4pagefix, row M2 (the review of commit 16dadf249): what the step hint thread costs and whether it keeps up. The
+# thread (crates/gpu/src/host/page_hint.rs) is on by default for a plan that pages through the file mapping and its
+# counters were printed only when the run dropped; they are now the `hint_*` fields of the `tier census` record a call.
+# Derivation [derived] for the placement of q4page's final 12G coding row (Qwen4-35B-A3B UD-IQ4_NL, RTX 5090, placement
+# (c): card 3,441 / host 6,799 experts, 6,079,774,720 B paged through the mapping): the default arm runs 15.3 ms a token
+# (tg 65.31, sitting-2.log); a layer's budget for its hint job is 15.3 / 40 = 0.38 ms [40 layers = 10,240 / 256 experts].
+# Per token the thread (1) walks 480..960 spans of 144 pages with mincore (3 matrices of the 4..8 host experts a layer
+# hands it): a present PTE answers without a page-cache lookup (mm/mincore.c, pte_present), about 1 us a call including
+# the syscall, 0.5..1 ms; (2) queues the absent runs the io column measured at 5.0..5.8 MB a token (hint read, q4page final
+# sitting r1/r2): ~1,300..1,400 pages at ~2 us each (folio, memcg charge, xarray, bio) = 2.6..2.8 ms, plus the share of the
+# memcg's reclaim (pgscan 4,500 a token) it pays, 0..2 ms. Sum 2.5..8 ms a token, 16..52 % of the wall. A layer that misses
+# 3 experts costs the thread ~2.6 ms to queue, but its lanes wait out the reads too (~1 ms), so the thread keeps up on
+# average: a job replaced unrun before it ran (hint_dropped) is expected under 5 % of the jobs. The cost of each page
+# in the kernel is the term this derivation cannot close; this row reads it.
+kind: profile
+question: does the hint thread keep up with a capped decode step, and what share of a core does it take?
+term: hint thread busy ms a decode token (hint_busy_ns summed over the request's tier census records / 127 steps),
+  with hint_dropped / (hint_jobs + hint_dropped) and the io column's hint thread cpu share, @ D=4032, n=128, coding
+  prompt, Qwen4-35B-A3B UD-IQ4_NL, RTX 5090, placement (c) (BLOOMERY_CARD_BUDGET=11G BLOOMERY_HOST_ROOM=10G, draft off,
+  -ub 512) under DEPTH_SERVE_MEMMAX=12G, the default arm (hint on)
+unit: ms
+predict: 2.5..8
+condition: one lease, tools/ref/depth-serve.sh with DEPTH_SERVE_MEMMAX=12G (a systemd-run scope of MemoryMax=12G around
+  the server, both shards' pages dropped before it starts, the io columns on with the hint thread's cpu), one arm the default
+  (hint on), this tree's bloomery-serve, BLOOMERY_AB_ROUNDS=1 so one row; the row is [capped] and carries no [cpu-busy]
+  or [other-busy] tag; the server's log holds a `tier census` record with hint_jobs above 0
+decide-in: the thread keeps up on a cap and costs a third of a core at most: land the step hint as built, put the row's
+  busy ms a token, dropped share and cpu share on the card of the commit; no pin or priority change
+decide-below: under 2.5 ms: the thread is cheaper than derived (the page cost in the kernel is small): record it; the
+  unconditional MADV_WILLNEED route for a host mincore cannot see (page_hint, start_hints) is then priceable from
+  the resident pages a token and becomes the next round
+decide-above: over 8 ms a token or over 5 % of the jobs dropped: the thread cannot keep up on this host: say so plainly in
+  the report; read the io column's cpu share against busy ms (equal: the thread is cpu-bound, cut its mincore walks to
+  one a layer; cpu well under busy: it waits on the memcg's reclaim, lower what it queues) before the commit lands

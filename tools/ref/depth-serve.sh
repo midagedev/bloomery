@@ -156,6 +156,20 @@
 #                            server for the idle card when that server's memory is still being released; the sitting's
 #                            baseline is the one the whole sitting is held to. Every timing card of the call must be named
 #                            (rc 64 otherwise); unset: this call reads its own
+#   DEPTH_SERVE_MEMMAX       a memory cap, `<n>[K|M|G]`: every server (and its user-plan probe) runs in a transient scope of
+#                            that `MemoryMax` (`systemd-run --scope -p MemoryMax=`), the host of a user whose RAM holds less
+#                            than the box's, and the model's shards (the file's `-NNNNN-of-NNNNN` siblings) leave the page
+#                            cache (posix_fadvise DONTNEED) before each server starts, so its pages are charged to its own
+#                            cap and none is served from a cache another process filled. Every row of such a call ends
+#                            ` [capped]` and stays in the means: its faults are the placement's, not a cold start's, so no
+#                            row is [cold]. DEPTH_SERVE_IO is on. Linux with cgroup v2 and systemd-run only (refused, 64)
+#   DEPTH_SERVE_IO           `1`: every timed request carries the server's drive reads, sampled every 20 ms around it
+#                            (tools/ref/io-sample.py: /proc/<pid>/io, the model drive's /sys stat, the hint threads', and,
+#                            under MEMMAX, the scope's memory.stat and memory.pressure) and split at the prompt's end by
+#                            timings.prompt_ms: the row's ` | io <prompt MB>/<decode MB a token>` column after majflt
+#                            (the process's read_bytes; a token is one of the N - 1 decode steps), an `[io]` line with
+#                            every counter of both spans, and the per-arm means of both in the tables. Default: on under
+#                            DEPTH_SERVE_MEMMAX, else off. Linux only (refused, 64)
 #
 # Refused before the lease, by name: no model, an arm that does not parse, a tree or its binary missing (rc 2), a
 # binary older than the Cargo files and sources its dep-info lists (rc 3, timing-card.sh's assert_fresh_binary; a
@@ -260,6 +274,7 @@ spec = importlib.util.spec_from_file_location('card', sys.argv[1])
 card = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(card)
 ROW = re.compile(r'^ROW r(\d+) (\S+) D=(\d+) \| tg_tok/s (\S+) \| pp_tok/s (\S+) \| load_s (\d+) \| majflt (\d+)(.*)$')
+IO = re.compile(r' \| io ([0-9.]+)/([0-9.]+)')
 arms, order, rounds = {}, [], set()
 for line in open(sys.argv[2], errors='replace'):
     m = ROW.match(line.rstrip('\n'))
@@ -306,7 +321,15 @@ for label, dep in order:
     maj = sum(x['maj'] for x in rs)
     if not warm:
         parts = [f'no warm row: every one of its {n} row(s) is [cold]']
-    print(f'mean {label} D={dep} | ' + ' | '.join(parts) + f' | load {load:.1f} s | majflt {maj} | [cpu-busy {cpu}/{n}] [other-busy {other}/{n}] [cold {cold}/{n}]')
+    # DEPTH_SERVE_IO's column: the drive reads a prompt and a decode token, over the warm rows that carry it.
+    io = [m.groups() for m in (IO.search(x['tags']) for x in warm) if m]
+    io_part = ''
+    if io:
+        io_part = (f' | io {statistics.mean(float(a) for a, _ in io):.0f} MB a prompt, '
+                   f'{statistics.mean(float(b) for _, b in io):.2f} MB a token (n={len(io)})')
+    capped = sum('[capped]' in x['tags'] for x in rs)
+    capped_part = f' [capped {capped}/{n}]' if capped else ''
+    print(f'mean {label} D={dep} | ' + ' | '.join(parts) + f'{io_part} | load {load:.1f} s | majflt {maj} | [cpu-busy {cpu}/{n}] [other-busy {other}/{n}] [cold {cold}/{n}]{capped_part}')
 
 print('=== difference against the first arm of each D (arm - first; 95 % interval: card.py half_width, pooled SD, df 2n - 2) ===')
 firsts = {}
@@ -605,7 +628,11 @@ ds_resolve_bins() {
 # ds_server_cmd <arm index>: SRV_CMD, the arm's server command: the serving defaults beside the placement and the context
 # the caller asked for.
 ds_server_cmd() {
-  SRV_CMD=("${A_BIN[$1]}" -m "$MODEL" --host 127.0.0.1 --port "$PORT")
+  SRV_CMD=()
+  # Under DEPTH_SERVE_MEMMAX the server is the scope's process itself: systemd-run --scope execs it (same pid, the
+  # caller's environment), so the runner's pid, its log and its stop are the server's as without the cap.
+  [ -z "${MEMMAX:-}" ] || SRV_CMD=(systemd-run --scope --quiet -p "MemoryMax=$MEMMAX" --)
+  SRV_CMD+=("${A_BIN[$1]}" -m "$MODEL" --host 127.0.0.1 --port "$PORT")
   [ -z "$PLACE" ] || SRV_CMD+=(--place "$PLACE")
   [ -z "$CTX" ] || SRV_CMD+=(--ctx-size "$CTX")
 }
@@ -1002,6 +1029,146 @@ ds_mem_wait() {
   done
 }
 
+# ds_memmax_can: whether this host can cap a server (DEPTH_SERVE_MEMMAX): cgroup v2 and systemd-run; else MEMMAX_WHY.
+ds_memmax_can() {
+  MEMMAX_WHY=''
+  if [ ! -r /sys/fs/cgroup/cgroup.controllers ]; then
+    MEMMAX_WHY="no cgroup v2 here (/sys/fs/cgroup/cgroup.controllers is not readable): the cap is a Linux scope's MemoryMax"
+  elif ! command -v systemd-run > /dev/null; then
+    MEMMAX_WHY="no systemd-run on PATH: the cap is a transient scope's"
+  fi
+  [ -z "$MEMMAX_WHY" ]
+}
+
+# ds_io_can: whether this host gives a process's drive reads (DEPTH_SERVE_IO): /proc/<pid>/io; else IO_WHY.
+ds_io_can() {
+  IO_WHY=''
+  [ -r /proc/self/io ] || IO_WHY="/proc/self/io is not readable here: the reads are Linux's per-process counters"
+  [ -z "$IO_WHY" ]
+}
+
+# ds_memmax_shards: the model's files, one a line: the -NNNNN-of-NNNNN siblings of a split file, else the file alone.
+ds_memmax_shards() {
+  local base n k
+  if [[ $MODEL =~ ^(.*)-[0-9]{5}-of-([0-9]{5})\.gguf$ ]]; then
+    base=${BASH_REMATCH[1]} n=$((10#${BASH_REMATCH[2]}))
+    for ((k = 1; k <= n; k++)); do printf '%s-%05d-of-%05d.gguf\n' "$base" "$k" "$n"; done
+  else
+    echo "$MODEL"
+  fi
+}
+
+# ds_cached_bytes <file>...: the page cache the files hold (mincore over a read-only mapping of each), or why it is not
+# known. Linux answers mincore "every page resident" to a process that neither owns the file, holds CAP_FOWNER (root)
+# nor may write it (mm/mincore.c, can_do_mincore, `file_owner_or_capable(...) || file_permission(..., MAY_WRITE) == 0`),
+# so a file this user does not own and cannot write is "unknown", never the file's size.
+ds_cached_bytes() {
+  python3 -I -c '
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+pg, tot, euid = os.sysconf("SC_PAGE_SIZE"), 0, os.geteuid()
+for p in sys.argv[1:]:
+    if not (os.stat(p).st_uid == euid or euid == 0 or os.access(p, os.W_OK)):
+        print("unknown (%s is a file this user neither owns nor may write: the kernel answers mincore \"resident\" for every page of it)" % p)
+        sys.exit(0)
+    n = os.path.getsize(p)
+    if n == 0:
+        continue
+    fd = os.open(p, os.O_RDONLY)
+    try:
+        a = libc.mmap(None, n, 1, 1, fd, 0)  # PROT_READ, MAP_SHARED
+        if a in (None, ctypes.c_void_p(-1).value):
+            raise OSError(ctypes.get_errno(), "mmap " + p)
+        vec = ctypes.create_string_buffer((n + pg - 1) // pg)
+        try:
+            if libc.mincore(a, n, vec) != 0:
+                raise OSError(ctypes.get_errno(), "mincore " + p)
+            tot += sum(b & 1 for b in vec.raw) * pg
+        finally:
+            libc.munmap(a, n)
+    finally:
+        os.close(fd)
+print("%.2f GiB still cached" % (tot / 2**30))
+' "$@" 2>&1 || echo "unknown (the residency read failed)"
+}
+
+# ds_memmax_drop <round> <index>: the model's files out of the page cache before a capped server starts
+# (posix_fadvise DONTNEED; the last server is gone, so no mapping holds them), so the cap charges every page the server
+# reads and none is served from a cache another process filled; what stays cached is printed. A file missing, or a drop
+# that fails, fails the arm.
+ds_memmax_drop() {
+  local out
+  local -a shards
+  mapfile -t shards < <(ds_memmax_shards)
+  out=$(python3 -I -c '
+import os, sys
+for p in sys.argv[1:]:
+    fd = os.open(p, os.O_RDONLY)
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
+' "${shards[@]}" 2>&1) || ds_fail "$1" "$2" "the model's page cache did not drop before the capped server: $out"
+  echo "[memmax] r$1 ${A_LABEL[$2]} D=${A_DEP[$2]}: ${#shards[@]} file(s) of the model dropped from the page cache, $(ds_cached_bytes "${shards[@]}"); the server runs under MemoryMax=$MEMMAX"
+}
+
+# ds_server_pid: the server's own pid, the child of its timeout (SRV_PID): env, and systemd-run --scope under
+# DEPTH_SERVE_MEMMAX, exec it in place. None when the timeout has no child whose reads are readable.
+ds_server_pid() {
+  local c
+  c=$(cat "/proc/$SRV_PID/task/$SRV_PID/children" 2> /dev/null) || return 1
+  c=${c%% *}
+  [ -n "$c" ] && [ -r "/proc/$c/io" ] || return 1
+  echo "$c"
+}
+
+# ds_io_start <round> <index>: the drive-read sampler (tools/ref/io-sample.py watch) on the server, before its timed
+# request: its pid captured here is the only one ds_io_stop signals, and IO_T0 is the epoch second the request goes out
+# at. A sampler that cannot read a counter fails the arm before the request.
+ds_io_start() {
+  local k srv
+  srv=$(ds_server_pid) || ds_fail "$1" "$2" "the server's own pid is not readable under its timeout (pid $SRV_PID): its reads cannot be sampled"
+  IO_FILE=$LOGDIR/io-r$1-$(echo "${A_LABEL[$2]}" | tr -c 'A-Za-z0-9._\n-' _)-D${A_DEP[$2]}.tsv
+  python3 -I "$HERE/io-sample.py" watch "$srv" "$MODEL" "$IO_FILE" ${MEMMAX:+--cg} 2> "$IO_FILE.err" &
+  IO_PID=$!
+  for ((k = 0; k < 200; k++)); do
+    [ "$({ wc -l < "$IO_FILE"; } 2> /dev/null || echo 0)" -ge 2 ] && break
+    if ! kill -0 "$IO_PID" 2> /dev/null; then
+      ds_io_stop
+      ds_fail "$1" "$2" "the drive sampler stopped before the request: $(cat "$IO_FILE.err")"
+    fi
+    sleep 0.05
+  done
+  [ "$({ wc -l < "$IO_FILE"; } 2> /dev/null || echo 0)" -ge 2 ] || { ds_io_stop; ds_fail "$1" "$2" "the drive sampler wrote no sample in 10 s"; }
+  IO_T0=$(date +%s.%N)
+}
+
+# ds_io_stop: the sampler stopped (TERM to the pid ds_io_start captured) and reaped.
+ds_io_stop() {
+  if [ -n "${IO_PID:-}" ]; then
+    kill "$IO_PID" 2> /dev/null
+    wait "$IO_PID" 2> /dev/null
+    IO_PID=''
+  fi
+}
+
+# ds_io_end <round> <index>: the sampler stopped after the request (one more sample past its end), and the request's two
+# spans (io-sample.py span, split at timings.prompt_ms): IO_COL for the row and the `[io]` line.
+ds_io_end() {
+  local out col
+  sleep 0.05
+  ds_io_stop
+  out=$(python3 -I "$HERE/io-sample.py" span "$IO_FILE" "$IO_T0" "$SRV_PROMPT_MS" "$SRV_PRED_MS" "$SRV_PRED_N" 2>&1) ||
+    ds_fail "$1" "$2" "the request's drive reads: $out"
+  col=$(sed -n 's/^COL //p' <<< "$out")
+  IO_COL=" | io ${col% *}/${col#* }"
+  echo "[io] r$1 ${A_LABEL[$2]} D=${A_DEP[$2]}: $(sed -n 's/^IO //p' <<< "$out")"
+}
+
 # ds_hook_run <round> <index>: DEPTH_SERVE_AFTER on the server that has just answered its timed request, under the lease
 # (lease_bounded). Its first request must never be a functional one: the hook runs after the timed request of this
 # very server (SRV_TIMED_PID) or is refused (70).
@@ -1087,6 +1254,7 @@ ds_server_start() {
   envs=()
   [ -z "${A_ENV[$i]}" ] || IFS=, read -r -a envs <<< "${A_ENV[$i]}"
   SRV_LOG=$(ds_log_name "$r" "$label" "$dep" r)
+  [ -z "$MEMMAX" ] || ds_memmax_drop "$r" "$i"
   t0=$(date +%s)
   lcpp_srv_start "$LEASE_ARM_BOUND" "$SRV_LOG" -u BLOOMERY_REF_MODEL ${envs[@]+"${envs[@]}"} ||
     ds_fail "$r" "$i" "$SRV_WHY"
@@ -1126,19 +1294,28 @@ ds_serve_request() {
   ids=$(ds_ids "$dep")
   row=$(ds_row_label "$i")
   witness "pre r$r $label D=$dep"
+  IO_COL='' CAPPED_TAG=''
+  [ -z "$IO" ] || ds_io_start "$r" "$i"
   if ! lcpp_srv_request "$ids" "$N" "$REQ_BOUND"; then
+    [ -z "$IO" ] || ds_io_stop
     witness "post r$r $label D=$dep (request failed)"
     ds_fail "$r" "$i" "$SRV_WHY"
   fi
+  [ -z "$IO" ] || ds_io_end "$r" "$i"
   SRV_TIMED_PID=$SRV_PID
   witness "post r$r $label D=$dep"
   guard_cpu "post r$r $label D=$dep"
   maj=$((SRV_F1 - SRV_F0))
   win=$(awk -v a="$SRV_PROMPT_MS" -v b="$SRV_PRED_MS" 'BEGIN { printf "%.2f", (a + b) / 1000 }')
   cold_check "$maj" "$win"
-  if [ -n "$COLD_TAG" ]; then
+  if [ -n "$COLD_TAG" ] && [ -n "$MEMMAX" ]; then
+    # A capped placement pages by design: its faults are the measurement, not a cold start's, so the row stays in the means.
+    echo "[capped] r$r $label D=$dep: $maj major faults over the $win s window under MemoryMax=$MEMMAX: the row is the cap's and stays in the means"
+    COLD_TAG=''
+  elif [ -n "$COLD_TAG" ]; then
     echo "[cold] r$r $label D=$dep: $maj major faults x $COLD_US us could cost up to $MAJ_BOUND % of the $win s window: the row is out of the headline mean"
   fi
+  [ -z "$MEMMAX" ] || CAPPED_TAG=' [capped]'
   tg=$(awk -v v="$SRV_PRED_TPS" 'BEGIN { printf "%.2f", v }')
   pp=$(awk -v v="$SRV_PROMPT_TPS" 'BEGIN { printf "%.2f", v }')
   if ! awk -v v="$tg" 'BEGIN { exit !(v > 0) }'; then
@@ -1147,7 +1324,7 @@ ds_serve_request() {
   # A request whose server proposed nothing carries no draft counts (lcpp_srv_request sets both to 0): no column.
   draft=''
   if [ "${SRV_DRAFT_N:-0}" -gt 0 ]; then draft=" | draft $SRV_DRAFT_N/$SRV_DRAFT_ACC"; fi
-  ROWS_PENDING+=("ROW r$r $row D=$dep | tg_tok/s $tg | pp_tok/s $pp | load_s $LOAD_S | majflt $maj${draft}${CPU_BUSY_TAG:-}${OTHER_BUSY_TAG:-}${COLD_TAG:-}${PLAN_TAG:-}$shared")
+  ROWS_PENDING+=("ROW r$r $row D=$dep | tg_tok/s $tg | pp_tok/s $pp | load_s $LOAD_S | majflt $maj${draft}${IO_COL}${CPU_BUSY_TAG:-}${OTHER_BUSY_TAG:-}${COLD_TAG:-}${CAPPED_TAG}${PLAN_TAG:-}$shared")
   if [ -n "$TAPE" ] && [ "$r" = 1 ]; then ds_tape_run "$r" "$i"; fi
   if [ -n "$AFTER" ] && [ "$r" = 1 ] && [ "${A_HOOK[$i]}" = 1 ]; then ds_hook_run "$r" "$i"; fi
 }
@@ -1183,7 +1360,7 @@ ds_main() {
   # Local mode refused (timing-card.sh printed why as this file sourced it) ends the run here, dry or not.
   [ -z "$TIMING_LOCAL" ] || [ -z "$TIMING_CARDS_WHY" ] || exit 64
   for v in $(compgen -v BLOOMERY_SERVE_); do
-    ds_refuse 64 "$v is set, and nothing reads it: this runner's knobs are DEPTH_SERVE_CTX, DEPTH_SERVE_PLACE, DEPTH_SERVE_N, DEPTH_SERVE_PORT, DEPTH_SERVE_REQ_BOUND, DEPTH_SERVE_IDS, DEPTH_SERVE_LOAD_EST, DEPTH_SERVE_TARBALL, DEPTH_SERVE_AFTER, DEPTH_SERVE_AFTER_BOUND, DEPTH_SERVE_TAPE, DEPTH_SERVE_TAPE_BOUND, DEPTH_SERVE_FOLD, DEPTH_SERVE_USER_PLAN, DEPTH_SERVE_PORT_WAIT_S, DEPTH_SERVE_MEM_WAIT_S, DEPTH_SERVE_MEM_SLACK_MIB and DEPTH_SERVE_MEM_BASELINE (a BLOOMERY_ name would have to be a row of the lever registry)"
+    ds_refuse 64 "$v is set, and nothing reads it: this runner's knobs are DEPTH_SERVE_CTX, DEPTH_SERVE_PLACE, DEPTH_SERVE_N, DEPTH_SERVE_PORT, DEPTH_SERVE_REQ_BOUND, DEPTH_SERVE_IDS, DEPTH_SERVE_LOAD_EST, DEPTH_SERVE_TARBALL, DEPTH_SERVE_AFTER, DEPTH_SERVE_AFTER_BOUND, DEPTH_SERVE_TAPE, DEPTH_SERVE_TAPE_BOUND, DEPTH_SERVE_FOLD, DEPTH_SERVE_USER_PLAN, DEPTH_SERVE_PORT_WAIT_S, DEPTH_SERVE_MEM_WAIT_S, DEPTH_SERVE_MEM_SLACK_MIB, DEPTH_SERVE_MEM_BASELINE, DEPTH_SERVE_MEMMAX and DEPTH_SERVE_IO (a BLOOMERY_ name would have to be a row of the lever registry)"
   done
   DRY=${BLOOMERY_DRY:-}
   ROUNDS=${BLOOMERY_AB_ROUNDS:-4}
@@ -1202,6 +1379,9 @@ ds_main() {
   MEM_WAIT_S=${DEPTH_SERVE_MEM_WAIT_S:-60}
   MEM_SLACK_MIB=${DEPTH_SERVE_MEM_SLACK_MIB:-128}
   MEM_BASELINE=${DEPTH_SERVE_MEM_BASELINE:-}
+  MEMMAX=${DEPTH_SERVE_MEMMAX:-}
+  IO=${DEPTH_SERVE_IO:-}
+  [ -z "$MEMMAX" ] || IO=${IO:-1}
   PLAN_PROBE_BOUND=120
   ds_posint BLOOMERY_AB_ROUNDS "$ROUNDS" 1
   ds_posint DEPTH_SERVE_N "$N" 2
@@ -1221,6 +1401,14 @@ ds_main() {
   case $PLACE in '' | a | bp) ;; *) ds_refuse 64 "DEPTH_SERVE_PLACE is a or bp (unset: the plan's own pick), got '$PLACE'" ;; esac
   case $USER_PLAN in check | note | off) ;; *) ds_refuse 64 "DEPTH_SERVE_USER_PLAN is check, note or off, got '$USER_PLAN'" ;; esac
   case $FOLD in off | depths) ;; *) ds_refuse 64 "DEPTH_SERVE_FOLD is off or depths, got '$FOLD'" ;; esac
+  if [ -n "$MEMMAX" ]; then
+    [[ $MEMMAX =~ ^[1-9][0-9]*[KMG]?$ ]] || ds_refuse 64 "DEPTH_SERVE_MEMMAX is a memory cap, <n>[K|M|G] above 0 (systemd's MemoryMax=), got '$MEMMAX'"
+    ds_memmax_can || ds_refuse 64 "DEPTH_SERVE_MEMMAX=$MEMMAX: $MEMMAX_WHY"
+  fi
+  case $IO in '' | 0) IO='' ;; 1) ds_io_can || ds_refuse 64 "DEPTH_SERVE_IO=1: $IO_WHY" ;; *) ds_refuse 64 "DEPTH_SERVE_IO is 1 or 0, got '$IO'" ;; esac
+  if [ -n "$MEMMAX" ] && [ -z "$IO" ]; then
+    ds_refuse 64 "DEPTH_SERVE_MEMMAX=$MEMMAX beside DEPTH_SERVE_IO=0: a capped row's drive reads are its point"
+  fi
   if [ -n "$AFTER" ] && [ "$AFTER_BOUND" -ge "$LEASE_ARM_BOUND" ]; then
     ds_refuse 64 "DEPTH_SERVE_AFTER_BOUND $AFTER_BOUND s must be under BLOOMERY_ARM_BOUND $LEASE_ARM_BOUND s: the server's bound covers its load, its request and the hook"
   fi
@@ -1262,7 +1450,7 @@ ds_main() {
   ROWS_FILE=$LOGDIR/rows.txt
   : > "$ROWS_FILE"
   G_KEY=() G_FIRST=() UP_KEY=() HOOK_FAILS=0 HOOK_RUNS=0 TAPE_FAILS=0 TAPE_RUNS=0 SRV_TIMED_PID=''
-  echo "[config] model=$MODEL_NAME n=$N ctx=${CTX:-unset} port=$PORT rounds=$ROUNDS place=${PLACE:-unset} arm_bound=${LEASE_ARM_BOUND}s req_bound=${REQ_BOUND}s timing_gpu=$TIMING_GPU other_gpu=$OTHER_GPU CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES logs=$LOGDIR"
+  echo "[config] model=$MODEL_NAME n=$N ctx=${CTX:-unset} port=$PORT rounds=$ROUNDS place=${PLACE:-unset} memmax=${MEMMAX:-unset} io=${IO:-0} arm_bound=${LEASE_ARM_BOUND}s req_bound=${REQ_BOUND}s timing_gpu=$TIMING_GPU other_gpu=$OTHER_GPU CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES logs=$LOGDIR"
   echo "[config] arms=$* (the server at the serving defaults beside --ctx-size and --place when named, no warm-up request, fold=$FOLD: $([ "$FOLD" = depths ] && echo "one fresh server an arm group and round, its depths one after the other" || echo "one fresh server a row"))"
   # The witness blocks' binary line (timing-card.sh's card field) names BIN_PATH and BIN_SHA: the first arm's for the
   # sitting's first block, each arm's own in its blocks.
@@ -1527,6 +1715,19 @@ WRAP
           [ "$v" = none ] || echo "$v"
         fi
       }
+      # ST_CAPPED: a host with cgroup v2 and /proc/<pid>/io in this case's stubs: the drop and the sampler print markers,
+      # and the io column is 100 MB a prompt and 5.00 MB a token in round 1, 104 and 5.40 after (systemd-run is the case's
+      # own stub).
+      if [ -n "${ST_CAPPED:-}" ]; then
+        ds_memmax_can() { :; }
+        ds_io_can() { :; }
+        ds_memmax_drop() { echo "[memmax-stub] r$1 ${A_LABEL[$2]}"; }
+        ds_io_start() { echo "[io-start-stub] r$1"; }
+        ds_io_end() {
+          if [ "$1" = 1 ]; then IO_COL=" | io 100/5.00"; else IO_COL=" | io 104/5.40"; fi
+          echo "[io-stub] r$1"
+        }
+      fi
       ds_main "$@"
     ) > "$C/out" 2>&1
     RC=$?
@@ -1991,6 +2192,55 @@ time.sleep(60)  # port-holder' "$ST_PORT" "$C/listener-pid" &
   st_check cold-row 0 "| majflt 34323 [cold]" "[cold] r1 w D=512: 34323 major faults x 75 us" "of the 6.45 s window" "ROW r2 w/place=a/ctx=4300 D=512 | tg_tok/s 20.54 | pp_tok/s 5120.00 | load_s"
   st_check cold-mean 0 "mean w/place=a/ctx=4300 D=512 | tg 20.54 tok/s (n=1) | pp 5120.00 tok/s (n=1)" "[cold 1/2]"
   [ "$(grep '^ROW r2 ' "$C/out" | grep -c '\[cold\]')" = 0 ] && ok cold-warm-row-untagged || bad cold-warm-row-untagged "round 2's row is tagged"
+
+  # --- the cap (DEPTH_SERVE_MEMMAX): the q4iq4 round's capped mirror read every row [cold] (a paged placement faults by
+  # design), which left no mean. Under the cap the same faults leave the row [capped] and in the means, every server runs
+  # in the scope (the stub systemd-run records its words and execs the server after --), the model's cache drops before
+  # each server, and the io column is on the row and its mean in the tables.
+  st_case capped
+  st_tree w 22.18
+  printf '#!/bin/sh\necho "$*" >> "%s/systemd-run.args"\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n' "$C" > "$C/bin/systemd-run"
+  chmod +x "$C/bin/systemd-run"
+  printf '0\n0\n34323\n34323\n34325\n' > "$C/mf.seq"
+  ST_ENV=(BLOOMERY_AB_ROUNDS=2 "ST_TPSSEQ=22.18 20.54" DEPTH_SERVE_CTX=4300 DEPTH_SERVE_MEMMAX=12G ST_CAPPED=1)
+  st_run w:512
+  st_check capped-row 0 "| majflt 34323 | io 100/5.00 [capped]" "[capped] r1 w D=512: 34323 major faults over the 6.45 s window under MemoryMax=12G" \
+    "ROW r2 w/place=a/ctx=4300 D=512 | tg_tok/s 20.54 | pp_tok/s 5120.00 | load_s" "| io 104/5.40 [capped]" "memmax=12G io=1"
+  st_check capped-mean 0 "mean w/place=a/ctx=4300 D=512 | tg 21.36 tok/s" "(n=2)" "| io 102 MB a prompt, 5.20 MB a token (n=2)" "[cold 0/2] [capped 2/2]"
+  st_absent capped-not-cold "[cold] r1"
+  st_before capped-drop-before-load "[memmax-stub] r1 w" "[server] r1 w"
+  [ "$(grep -c -- '--scope --quiet -p MemoryMax=12G -- ' "$C/systemd-run.args" 2> /dev/null)" = 3 ] && ok capped-servers-and-probe-in-scope ||
+    bad capped-servers-and-probe-in-scope "the stub systemd-run did not run the probe and both servers under MemoryMax=12G: $(cat "$C/systemd-run.args" 2> /dev/null)"
+  # ds_cached_bytes answers for a file this user owns and refuses, by name, one it neither owns nor may write: Linux
+  # tells such a process every page is resident (round q4pagefix, the review's M1). The refusal case needs a user that
+  # is not root, and a file of another user's, /etc/passwd; root reads every file, so there it is not run (and not counted).
+  printf 'x%.0s' $(seq 1 4096) > "$C/cached-own"
+  case $(ds_cached_bytes "$C/cached-own") in
+    *" GiB still cached") ok cached-bytes-own-file ;;
+    *) bad cached-bytes-own-file "$(ds_cached_bytes "$C/cached-own")" ;;
+  esac
+  if [ "$(id -u)" != 0 ] && [ -f /etc/passwd ] && [ ! -w /etc/passwd ]; then
+    case $(ds_cached_bytes "$C/cached-own" /etc/passwd) in
+      "unknown (/etc/passwd is a file this user neither owns nor may write"*) ok cached-bytes-foreign-file-unknown ;;
+      *) bad cached-bytes-foreign-file-unknown "$(ds_cached_bytes "$C/cached-own" /etc/passwd)" ;;
+    esac
+  else
+    echo "self-test: cached-bytes-foreign-file-unknown not run (root, or no foreign file)"
+  fi
+  # io-sample.py span reads a sample file by its header's names: a request of 1 s of prompt and 2 s of decode over 2
+  # steps, 1 MB read in the prompt and 4 MB in the decode, the hint thread on the CPU for 100 ticks (1 s at 100 ticks a
+  # second) of the decode: 2.00 MB and 500 ms a token, half a core.
+  printf '# dev=x cgroup=- hint_threads=1 t proc_read majflt dev_reads dev_sectors dev_rticks dev_ioticks hint_read hint_cpu\n' > "$C/io.tsv"
+  for row in "100.0 0 0" "101.0 1000000 10" "102.0 3000000 60" "103.0 5000000 110"; do
+    # shellcheck disable=SC2086
+    printf '%s\t%s\t0\t0\t0\t0\t0\t0\t%s\n' $row >> "$C/io.tsv"
+  done
+  python3 -I "$HERE/io-sample.py" span "$C/io.tsv" 100.0 1000 2000 3 > "$C/io.span" 2>&1
+  if grep -qx 'COL 1 2.00' "$C/io.span" && grep -qF 'hint thread cpu 500.00 ms/token (50 % of a core)' "$C/io.span"; then
+    ok io-sample-span-hint-cpu
+  else
+    bad io-sample-span-hint-cpu "$(cat "$C/io.span")"
+  fi
   st_case tables-cold
   cat > "$C/rows" << 'ROWS'
 ROW r1 rel0310 D=512 | tg_tok/s 22.18 | pp_tok/s 78.50 | load_s 39 | majflt 34323 [cold]
@@ -2118,6 +2368,20 @@ HOOK
   ST_ENV=(DEPTH_SERVE_FOLD=sometimes)
   st_run a:6
   st_check refuse-fold-mode 64 "DEPTH_SERVE_FOLD is off or depths, got 'sometimes'"
+  ST_ENV=(DEPTH_SERVE_MEMMAX=12X)
+  st_run a:6
+  st_check refuse-memmax-word 64 "DEPTH_SERVE_MEMMAX is a memory cap, <n>[K|M|G] above 0 (systemd's MemoryMax=), got '12X'"
+  ST_ENV=(DEPTH_SERVE_IO=2)
+  st_run a:6
+  st_check refuse-io-word 64 "DEPTH_SERVE_IO is 1 or 0, got '2'"
+  ST_ENV=(DEPTH_SERVE_MEMMAX=12G DEPTH_SERVE_IO=0 ST_CAPPED=1)
+  st_run a:6
+  st_check refuse-memmax-without-io 64 "DEPTH_SERVE_MEMMAX=12G beside DEPTH_SERVE_IO=0: a capped row's drive reads are its point"
+  if [ ! -r /sys/fs/cgroup/cgroup.controllers ] || ! command -v systemd-run > /dev/null; then
+    ST_ENV=(DEPTH_SERVE_MEMMAX=12G)
+    st_run a:6
+    st_check refuse-memmax-without-a-scope 64 "DEPTH_SERVE_MEMMAX=12G: no "
+  fi
   cat > "$C/hook.sh" << 'HOOK'
 echo "hook-ran last=$(tail -n 1 "$TMPDIR/stub-srv-reqs" | cut -d' ' -f1-2) health=$(curl -s -o /dev/null -w '%{http_code}' "$BLOOMERY_SESSION_URL/health")"
 HOOK

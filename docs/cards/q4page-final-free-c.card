@@ -1,0 +1,17 @@
+# Round q4page, final call F6: placement (c) with memory free and the shards read into the page cache before the call:
+# what the step hint costs or gives when its mincore walks find everything resident. Probe P4 (rows [cold], the cache
+# then cold): the hint arm (step and the killed prompt hint) tg 127.6-129.7 against base 121.8-126.7, majflt 350-675
+# against 7,100. With the cache warm both arms fault little; the hint's own cost is a mincore walk and a wake a layer
+# [derived: ~0.1 ms a token of 8 ms], so -2..+5 %.
+kind: calibration
+question: what does placement (c) read with memory free and a warm cache, the step hint built beside it off?
+term: tg tok/s of the default arm @ D=4032, n=128, Korean prompt, Qwen4-35B-A3B UD-IQ4_NL, RTX 5090, placement (c)
+  (BLOOMERY_CARD_BUDGET=11G BLOOMERY_HOST_ROOM=10G, draft off, -ub 512), memory free, shards pre-read
+unit: tok/s
+predict: 118..135
+condition: one lease, both shards read twice (cat to /dev/null) right before the call, tools/ref/depth-serve.sh with
+  DEPTH_SERVE_IO=1, arms BLOOMERY_HINT_STEP=0 and the default, this tree's bloomery-serve, BLOOMERY_AB_ROUNDS=3
+reason: sets the final table's uncapped (c) rows; why now: P4's rows were all [cold], so the uncapped paging row is unset
+decide-in: (c) uncapped lands; the diff reads the hint's cost on a warm cache
+decide-below: under 118: the cache was not warm (rows [cold] again): report the majflt and pre-read state, no claim
+decide-above: over 135: (c) reads above q4iq4's free rows: read the plan record before comparing

@@ -1,0 +1,27 @@
+# Round q4page, call P4: does a checkpoint budget that yields to the room give the churn pool its share?
+# Measured (q4iq4 report, memory free): placement (c) tg 125.5/126.4 Korean with churn pool 0 (headroom 599,008 B) and
+# the checkpoint store at 3.86 GB of the 10G room (runtime::seqstate::HOST_BUDGET 4 GiB); placement (b) (no room)
+# 181.7 with a churn pool of 3,286 experts (5.86 GB). Derivation [derived]: BLOOMERY_CKPT_BUDGET=1G frees ~2.8 GB of
+# the room; if the plan hands it to the churn pool, ~1,570 experts of 1.78 MB, 48 % of (b)'s pool: linear in the pool
+# tg ~152 (+21 %); the hottest experts churn first, so more than linear, up to +40 %; if the plan gives the freed room
+# to host-held experts instead, the churn pool stays small and the gain is the misses alone, +5 %. Band +5..+40.
+# The hint arm (STEP=1 and PROMPT=1 together) rides here with nothing paged out of the cache: its cost (mincore walks
+# and a wake a layer on a hint thread) is predicted -2..0 %, read from its row, not decided by this card.
+kind: ab
+question: does capping the checkpoint store at 1 GiB in a room-bound placement lift decode by the churn pool it frees?
+term: tg tok/s @ D=4032, n=128, Korean prompt, Qwen4-35B-A3B UD-IQ4_NL, RTX 5090, placement (c) (BLOOMERY_CARD_BUDGET=11G
+  BLOOMERY_HOST_ROOM=10G, draft off, -ub 512), memory free: (BLOOMERY_CKPT_BUDGET=1G - base) / base
+unit: %
+predict: +5..+40
+rounds: 3
+sd: 0.6 % AGENTS.md default; q4iq4 (c) rows 125.52 and 126.43 tok/s in two rounds (0.5 %)
+condition: one lease, tools/ref/depth-serve.sh without MEMMAX and with DEPTH_SERVE_IO=1, arms base,
+  BLOOMERY_CKPT_BUDGET=1G and BLOOMERY_HINT_STEP=1 + BLOOMERY_HINT_PROMPT=1 on this tree's bloomery-serve,
+  BLOOMERY_AB_ROUNDS=3 with the runner's rotating order; each arm's plan record read (churn pool, checkpoint bytes);
+  no row [cpu-busy] or [other-busy]
+decide-in: keep the budget rule: when a plan pages, the checkpoint store's share comes after the experts and the churn
+  pool (the room rule in crates/placement), default on, with a gate clause and FAIL-first
+decide-below: under +5 %: read the plan record: churn pool unchanged means the plan gives the freed room elsewhere;
+  report (c) as design with the plan's split, build nothing
+decide-above: over +40 %: the freed room moved more than the churn pool (the host/paged split changed): read the plan's
+  paged bytes before crediting the checkpoint budget

@@ -7,7 +7,8 @@
 //! them, the tier's drops of the mapping's pages, and the pool's dispatches
 //! that waited for another caller's job. Each term is read from its owner:
 //! the services' columns and host slots ([`super::HybridStats`]), the host
-//! computation's reads by source ([`HostReads`]), the arena's counters
+//! computation's reads by source ([`HostReads`]) and the read-ahead hint
+//! thread's counts ([`HintCounts`], also in [`HostReads`]), the arena's counters
 //! ([`super::nvtier::NvTierStats`]), the machine's map words
 //! ([`super::swap::SwapMachine::moved_bytes`]) and the pool's
 //! ([`threads::PoolStats`]). The counts run from the load on; a span is the
@@ -18,6 +19,7 @@
 
 use super::HybridStats;
 use super::nvtier::{NvTier, NvTierStats};
+use super::page_hint::HintCounts;
 
 /// The host computation's routed picks by where it read their bytes,
 /// counted a pick — a slot of a column's host list — whatever the call
@@ -29,6 +31,9 @@ pub struct HostReads {
     /// Picks read through the model file's mapping: the plan's host
     /// segment's, and every pick of a union that reads the mapping alone.
     pub file: u64,
+    /// The read-ahead hint thread's counts since the load ([`HintCounts`]);
+    /// zero for a run that started none.
+    pub hint: HintCounts,
 }
 
 impl HostReads {
@@ -95,6 +100,11 @@ pub struct TierCensus {
     /// wait (ns).
     pub dispatch_waits: u64,
     pub dispatch_wait_ns: u64,
+    /// The read-ahead hint thread's counts over the span ([`HintCounts`]):
+    /// jobs it ran, jobs a newer one replaced unrun, the bytes it queued and
+    /// found resident, its failures and its busy wall (ns). All zero when the
+    /// run started no thread.
+    pub hint: HintCounts,
 }
 
 impl TierCensus {
@@ -131,6 +141,7 @@ impl TierCensus {
             drop_ns: tier.drop_ns,
             dispatch_waits: pool.dispatch_waits,
             dispatch_wait_ns: pool.dispatch_wait_ns,
+            hint: reads.hint,
         }
     }
 
@@ -152,6 +163,14 @@ impl TierCensus {
             drop_ns: d(self.drop_ns, before.drop_ns),
             dispatch_waits: d(self.dispatch_waits, before.dispatch_waits),
             dispatch_wait_ns: d(self.dispatch_wait_ns, before.dispatch_wait_ns),
+            hint: HintCounts {
+                jobs: d(self.hint.jobs, before.hint.jobs),
+                dropped: d(self.hint.dropped, before.hint.dropped),
+                queued: d(self.hint.queued, before.hint.queued),
+                resident: d(self.hint.resident, before.hint.resident),
+                failed: d(self.hint.failed, before.hint.failed),
+                busy_ns: d(self.hint.busy_ns, before.hint.busy_ns),
+            },
         }
     }
 
@@ -164,7 +183,7 @@ impl TierCensus {
 
     /// The census's values in the `tier census` record's order, by name.
     #[must_use]
-    pub fn fields(&self) -> [(&'static str, u64); 13] {
+    pub fn fields(&self) -> [(&'static str, u64); 19] {
         [
             ("tokens", self.tokens),
             ("picks", self.picks),
@@ -179,13 +198,19 @@ impl TierCensus {
             ("drop_ns", self.drop_ns),
             ("dispatch_waits", self.dispatch_waits),
             ("dispatch_wait_ns", self.dispatch_wait_ns),
+            ("hint_jobs", self.hint.jobs),
+            ("hint_dropped", self.hint.dropped),
+            ("hint_queued_bytes", self.hint.queued),
+            ("hint_resident_bytes", self.hint.resident),
+            ("hint_failed", self.hint.failed),
+            ("hint_busy_ns", self.hint.busy_ns),
         ]
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{HostReads, TierCensus};
+    use super::{HintCounts, HostReads, HybridStats, NvTierStats, TierCensus};
 
     /// A span's census sums when the host computation read every host slot
     /// the services listed once, and not when a reader left its picks
@@ -224,8 +249,72 @@ mod tests {
         r.file(2);
         assert_eq!(
             r,
-            HostReads { arena: 0, file: 4 },
+            HostReads {
+                arena: 0,
+                file: 4,
+                ..HostReads::default()
+            },
             "no tier: every pick the mapping's"
         );
+    }
+
+    /// The hint thread's counts reach the census from the host computation's
+    /// reads, and a span's are the difference of two reads, each term by name
+    /// in the record's fields (round q4pagefix, the review's M2: the counts
+    /// were printed only when the run dropped). Mutant: `of` leaving the
+    /// counts out, or `since` keeping the later read's.
+    #[test]
+    fn a_span_carries_the_hint_threads_counts() {
+        let counts = |jobs: u64, dropped, busy_ns| HintCounts {
+            jobs,
+            dropped,
+            queued: 1000 * jobs,
+            resident: 5000 * jobs,
+            failed: 0,
+            busy_ns,
+        };
+        let at = |c: HintCounts| {
+            TierCensus::of(
+                &HybridStats::default(),
+                8,
+                40,
+                HostReads {
+                    hint: c,
+                    ..HostReads::default()
+                },
+                &NvTierStats::default(),
+                (0, 0),
+                &threads::PoolStats {
+                    dispatches: 0,
+                    dispatcher_parks: 0,
+                    worker_parks: 0,
+                    dispatch_waits: 0,
+                    dispatch_wait_ns: 0,
+                },
+            )
+        };
+        let span = at(counts(500, 30, 9_000_000)).since(&at(counts(100, 10, 4_000_000)));
+        assert_eq!(
+            span.hint,
+            HintCounts {
+                jobs: 400,
+                dropped: 20,
+                queued: 400_000,
+                resident: 2_000_000,
+                failed: 0,
+                busy_ns: 5_000_000
+            }
+        );
+        let fields = span.fields();
+        for (name, v) in [
+            ("hint_jobs", 400),
+            ("hint_dropped", 20),
+            ("hint_queued_bytes", 400_000),
+            ("hint_resident_bytes", 2_000_000),
+            ("hint_failed", 0),
+            ("hint_busy_ns", 5_000_000),
+        ] {
+            assert!(fields.contains(&(name, v)), "{name} {v} in {fields:?}");
+        }
     }
 }

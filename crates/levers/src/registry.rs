@@ -138,6 +138,7 @@ const R03: &str = "[03]";
 const V2FENCE: &str = "v2fence";
 const SESSION: &str = "session";
 const ISA_OWNER: &str = "isa-owner";
+const Q4PAGE: &str = "q4page";
 
 const OPS: &str = "crates/model/src/ops.rs";
 const METAL_STREAM: &str = "crates/metal/src/stream.rs";
@@ -146,6 +147,8 @@ const ATTN: &str = "crates/model/src/arch/deepseek2/attn.rs";
 const HYBRID: &str = "crates/gpu/src/hybrid.rs";
 const DECODE: &str = "crates/model/src/bin/bloomery-decode.rs";
 const QDOT: &str = "crates/qdot/src/lib.rs";
+const PAGE_HINT: &str = "crates/gpu/src/host/page_hint.rs";
+const SEQSTATE: &str = "crates/runtime/src/seqstate.rs";
 
 /// What an unset name that is no lever means.
 const OWNERS: Unset = Unset::Means("its owner's default");
@@ -2145,6 +2148,53 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
             }],
             phase: Phase::Load,
             by: Readers::Named,
+        },
+    },
+    LeverSpec {
+        name: "BLOOMERY_HINT_STEP",
+        class: Class::A,
+        kind: Kind::Flag,
+        default: Unset::Means(
+            "1 on Linux, 0 elsewhere (`STEP_HINT_DEFAULT` in `page_hint.rs`, the one owner)",
+        ),
+        doc: "Host run of a plan that pages routed experts through the file mapping (paged \
+              bytes, no NVMe arena), a decode step's call: `1` hands the call's experts' spans \
+              to a hint thread, which queues the pages the cache lacks (`mincore`, then \
+              `MADV_WILLNEED` over the absent runs) while the lanes compute; `0` reads them as \
+              they fault. Unset it is on where the advice is measured (Linux) and off elsewhere \
+              (Windows runs `PrefetchVirtualMemory` over every span, unpriced). A plan that \
+              pages nothing starts no thread either way, and neither does a process Linux \
+              answers `mincore` falsely for (it neither owns the model file nor may write it): \
+              one line says so at the load. The thread's counts are in the `tier census` \
+              record (`hint_*`).",
+        site: Site::Direct {
+            at: &[InPlace {
+                file: PAGE_HINT,
+                round: Q4PAGE,
+            }],
+            phase: Phase::Load,
+            by: Readers::Every,
+        },
+    },
+    LeverSpec {
+        name: "BLOOMERY_CKPT_BUDGET",
+        class: Class::C,
+        kind: Kind::Bytes,
+        default: Unset::Means("4 GiB (`runtime::seqstate::HOST_BUDGET`)"),
+        doc: "Checkpoints: the host bytes one sequence's checkpoints may hold (`M` and `G` \
+              binary units), in place of the 4 GiB default, for every price of the process, \
+              so the plan's reserve and the body's ledger take the same figure; a smaller \
+              budget keeps fewer inner points of a long context and leaves the room to the \
+              plan's experts and its context (round q4page, Qwen4-35B-A3B UD-IQ4_NL at \
+              `BLOOMERY_CARD_BUDGET=11G BLOOMERY_HOST_ROOM=10G`, `1G`: the paged bytes 6.08 → \
+              3.24 GB and the context 122,880 → 266,240, the churn pool still 0).",
+        site: Site::Direct {
+            at: &[InPlace {
+                file: SEQSTATE,
+                round: Q4PAGE,
+            }],
+            phase: Phase::Load,
+            by: Readers::Every,
         },
     },
     LeverSpec {

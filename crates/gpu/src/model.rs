@@ -2582,8 +2582,9 @@ fn sidecar_unread_note(
 /// that carry a host share, ascending, contiguous or not) built by `layers`,
 /// given the NVMe tier's arena `arena` grants when the plan pages routed
 /// experts and reserved one, on `ctx`'s card ([`nvme_tier`], then
-/// [`HostRun::build_at`], then [`HostRun::attach_tier`]). The one owner of a
-/// body's host-run build.
+/// [`HostRun::build_at`], then [`HostRun::attach_tier`], then
+/// [`HostRun::start_hints`] for a plan that pages through the mapping). The
+/// one owner of a body's host-run build.
 #[allow(
     clippy::too_many_arguments,
     reason = "the run's plan, file, layer set, widths and layers, and its tier's card, r8 lever and arena, each named"
@@ -2602,8 +2603,11 @@ where
     E: std::error::Error + Send + Sync + 'static,
 {
     let arena = nvme_tier(ctx, plan, file, r8, arena)?;
+    let arena_granted = arena.is_some();
     let mut run = HostRun::build_at(Arc::clone(file), set, r8, widths, layers)?;
     run.attach_tier(arena)?;
+    // Paged experts no arena took are read through the mapping: the read-ahead hints serve them.
+    run.start_hints(plan.host.pages_through_mapping(arena_granted))?;
     Ok(run)
 }
 

@@ -41,6 +41,44 @@ use crate::stores::PASS_ROWS;
 /// another budget: exllamav3's recurrent cache default.
 pub const HOST_BUDGET: u64 = 4 << 30;
 
+/// The checkpoint budget's lever: bytes (`M` and `G` binary units) in place
+/// of [`HOST_BUDGET`] for every price of this process ([`host_budget`]).
+pub const CKPT_BUDGET: &str = "BLOOMERY_CKPT_BUDGET";
+
+/// The host bytes one sequence's checkpoints may hold: `BLOOMERY_CKPT_BUDGET`
+/// when set, else [`HOST_BUDGET`], read once a process, so the plan's reserve
+/// and the body's ledger, which both price through [`Price`], take the same
+/// figure. A value that is no byte count, or 0, is a named panic.
+#[must_use]
+pub fn host_budget() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| match std::env::var(CKPT_BUDGET) {
+        Err(std::env::VarError::NotPresent) => HOST_BUDGET,
+        Ok(v) => budget_bytes(&v).unwrap_or_else(|| {
+            panic!("{CKPT_BUDGET}={v:?}: expected bytes above 0, a count with an optional M or G")
+        }),
+        Err(e) => panic!("{CKPT_BUDGET}: {e}"),
+    })
+}
+
+/// `v` as bytes: digits, optionally followed by `M` (MiB) or `G` (GiB); none
+/// for anything else and for 0.
+fn budget_bytes(v: &str) -> Option<u64> {
+    let (digits, unit) = match (v.strip_suffix('G'), v.strip_suffix('M')) {
+        (Some(d), _) => (d, 1u64 << 30),
+        (_, Some(d)) => (d, 1u64 << 20),
+        _ => (v, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .filter(|&b| b > 0)
+}
+
 /// The positions a prompt call from `from` to `to` (`to` > `from`) takes a
 /// checkpoint at, ascending: its start when the model holds any position
 /// there, every multiple of `every` inside it (none when `every` is 0), and
@@ -127,14 +165,14 @@ impl Price {
         let below = positions.saturating_sub(1);
         let multiples = below.checked_div(u64::from(self.every)).unwrap_or(0);
         let anchors = multiples.checked_ilog2().map_or(0, |n| u64::from(n) + 1);
-        let fit = HOST_BUDGET.checked_div(self.point_bytes).unwrap_or(0);
+        let fit = host_budget().checked_div(self.point_bytes).unwrap_or(0);
         below.min(anchors + 2).min(fit)
     }
 
     /// The host bytes one sequence's checkpoints hold at most in a load of
     /// `ctx` positions: the points one prompt call over the whole context
     /// takes ([`marks`] from 0 to `ctx`) and one more, no more than
-    /// [`HOST_BUDGET`] fits ([`capacity`]). The one more keeps the previous
+    /// [`host_budget`] fits ([`capacity`]). The one more keeps the previous
     /// call's end: two calls that share the context take at most the inner
     /// multiples below `ctx` (one fewer than the whole call's points) and the
     /// two ends, so the point a resumed prefix needs, where the call before
@@ -152,7 +190,7 @@ impl Price {
 
 /// [`Price::budget`] over a context of `ctx` u32 positions.
 fn budget_for(ctx: u32, every: u32, point_bytes: u64) -> Result<u64, CheckpointError> {
-    let fit = capacity(HOST_BUDGET, point_bytes)?;
+    let fit = capacity(host_budget(), point_bytes)?;
     let whole = marks(0, ctx, every).len();
     let held = if whole == 0 { 0 } else { fit.min(whole + 1) };
     u64::try_from(held)
@@ -1094,6 +1132,27 @@ impl<H> Rewind<H> {
 
 #[cfg(test)]
 mod tests {
+    /// The checkpoint budget's lever reads bytes, MiB and GiB, and refuses
+    /// the rest and 0 (a named panic at [`super::host_budget`]). Mutant: a
+    /// unit dropped (`1G` read as 1) or 0 taken.
+    #[test]
+    fn the_budget_lever_reads_bytes() {
+        for (v, want) in [
+            ("1G", Some(1u64 << 30)),
+            ("512M", Some(512u64 << 20)),
+            ("4096", Some(4096)),
+            ("0", None),
+            ("0G", None),
+            ("", None),
+            ("G", None),
+            ("1.5G", None),
+            ("-1G", None),
+            ("1T", None),
+        ] {
+            assert_eq!(super::budget_bytes(v), want, "{v:?}");
+        }
+    }
+
     use super::*;
 
     fn lanes(n: usize) -> Lanes {

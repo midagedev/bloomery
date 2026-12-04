@@ -1,0 +1,16 @@
+# Round q4page, final call F3-code: the MemoryMax=16G rows before (BLOOMERY_HINT_STEP=0) and after (default). q4iq4 measured
+# at 16G tg 97-120, pp 1,333-2,340, 2.25-2.69 MB a decode token (both prompts); fewer misses than at 12G, so the step
+# hint's gain is smaller [derived: the 12G gain scales with MB a token, 2.5 of 9.9 MB -> +6 % on coding].
+kind: baseline
+question: what do the 16G rows read with the step hint built, beside it off?
+term: tg tok/s of the BLOOMERY_HINT_STEP=0 arm @ D=4032, n=128, coding prompt, Qwen4-35B-A3B UD-IQ4_NL, RTX 5090, placement (c)
+  (BLOOMERY_CARD_BUDGET=11G BLOOMERY_HOST_ROOM=10G, draft off, -ub 512) under DEPTH_SERVE_MEMMAX=16G
+unit: tok/s
+predict: 95..125
+condition: one lease, tools/ref/depth-serve.sh with DEPTH_SERVE_MEMMAX=16G (shards dropped before each server, io
+  columns on), arms BLOOMERY_HINT_STEP=0 and the default, this tree's bloomery-serve, BLOOMERY_AB_ROUNDS=3, rotating
+  order; every row [capped]
+reason: sets the final table's 16G rows; why now: the step hint is built default-on, and the spec's table asks 16G
+decide-in: the 16G rows land as measured beside the 12G ones
+decide-below: under 95: the 16G cap pages more than q4iq4 saw: read the io column's MB a token and cg file at start
+decide-above: over 125: 16G holds the working set: the row is the near-uncapped one; report it as such

@@ -1,0 +1,20 @@
+# Round q4page, final call F1: the step hint built (default on for a plan that pages through the mapping) against it
+# off (BLOOMERY_HINT_STEP=0), coding prompt under MemoryMax=12G. Measured in the probe sitting (P1, same placement and
+# prompt, 4 rounds): +23.6 % +- 11.1 % (base sd 5.5 %, step arm sd 5.9 %). The build changed nothing on the step path
+# but the start gate (a paging plan) and the removal of the prompt hint, so the band is P1's interval.
+# A third arm rides: the default plus BLOOMERY_CKPT_BUDGET=1G, the lever the paged-experts start line now names.
+kind: ab
+question: does the built step hint keep P1's decode gain on the capped coding row?
+term: tg tok/s @ D=4032, n=128, coding prompt, Qwen4-35B-A3B UD-IQ4_NL, RTX 5090, placement (c) (BLOOMERY_CARD_BUDGET=11G
+  BLOOMERY_HOST_ROOM=10G, draft off, -ub 512) under DEPTH_SERVE_MEMMAX=12G: (default - BLOOMERY_HINT_STEP=0) / BLOOMERY_HINT_STEP=0
+unit: %
+predict: +12..+35
+rounds: 4
+sd: 5.9 % this round's probe sitting P1 (2026-12-05), the step arm's tg sd over 4 capped rounds (base 5.5 %)
+condition: one lease, tools/ref/depth-serve.sh with DEPTH_SERVE_MEMMAX=12G (shards dropped before each server, io
+  columns on), arms BLOOMERY_HINT_STEP=0, the default, and the default with BLOOMERY_CKPT_BUDGET=1G, this tree's
+  bloomery-serve, BLOOMERY_AB_ROUNDS=4, rotating order; every row [capped]; no row [cpu-busy] or [other-busy]
+decide-in: the step hint lands as built; the final table's 12G coding row is this call's
+decide-below: under +12 %: the build lost part of P1's gain: diff the step path against the probe tree and read the io
+  column's majflt a token before landing
+decide-above: over +35 %: more than P1 measured: read both arms' cg file at start before crediting the hint

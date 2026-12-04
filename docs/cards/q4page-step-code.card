@@ -1,0 +1,32 @@
+# Round q4page, call P1: does the decode step hint (BLOOMERY_HINT_STEP=1) cut the fault chain of a capped host?
+# Placement (c) of q4iq4 (Qwen4-35B-A3B UD-IQ4_NL, RTX 5090, BLOOMERY_CARD_BUDGET=11G BLOOMERY_HOST_ROOM=10G, draft off,
+# -ub 512, D=4032, n=128): card 3,441 / host 6,799 experts, 6,079,774,720 B paged through the file mapping, arena 0.
+# Measured (q4iq4 report): coding tg 46 under MemoryMax=12G (21.7 ms a token) against 115.4 with memory free (8.67 ms),
+# 8.30 MB read from the drive a decode token. Derivation [derived]: 13.1 ms for 8.30 MB = 1.58 ms/MB, ~4.7 missed
+# experts of 1.78 MB a token at ~2.8 ms each: about 22 read-arounds of 80-128 KiB at ~0.13 ms each, in series on the
+# lane that faults them. The hint queues a layer's absent expert ranges at the layer's call (mincore, then one
+# MADV_WILLNEED per absent run, on the hint-host thread): at queue depth 8-16 the drive reads 4.4-6.77 GB/s (rig-log
+# 2026-10-11, O_DIRECT curve on this drive), so a missed expert lands 0.3-0.5 ms after its first fault: 2.8 -> 0.4-1.0
+# ms a miss, 8.5-11 ms saved of 21.7, tg 75-94 (+63..+105 %). The hint has no lead time (the lanes start faulting at
+# the same instant) and its thread pays the memcg reclaim of what it reads: half the saving kept gives +30 %.
+# The prompt-hint and checkpoint-budget arms ride in this call; their decisions are calls P2 and P4.
+kind: ab
+question: does hinting a decode step's absent host-expert ranges at the layer's call turn the capped host's serial
+  fault chain into overlapped reads?
+term: tg tok/s @ D=4032, n=128, coding prompt, Qwen4-35B-A3B UD-IQ4_NL, RTX 5090, placement (c) (BLOOMERY_CARD_BUDGET=11G
+  BLOOMERY_HOST_ROOM=10G, draft off, -ub 512) under DEPTH_SERVE_MEMMAX=12G: (BLOOMERY_HINT_STEP=1 - base) / base
+unit: %
+predict: +30..+100
+rounds: 4
+sd: 8.4 % q4iq4 report (2026-12-05) item 4, 12G Korean tg 71 and 80 in two calls: two runs' SD 6.4 over a mean of 75.5
+condition: one lease, tools/ref/depth-serve.sh with DEPTH_SERVE_MEMMAX=12G (a systemd-run scope of MemoryMax=12G around
+  each server, both shards' pages dropped before each start) and the io columns on, arms base, BLOOMERY_HINT_STEP=1,
+  BLOOMERY_HINT_PROMPT=1 and BLOOMERY_CKPT_BUDGET=1G on this tree's bloomery-serve, BLOOMERY_AB_ROUNDS=4 with the
+  runner's rotating order; every row [capped] with its io column; no row [cpu-busy] or [other-busy]
+decide-in: keep the step hint: build it default-on at the host run for a plan that pages through the mapping, with a
+  gate clause and FAIL-first, and put it in the final before/after table
+decide-below: under +30 %: read the step arm's io column: majflt a token unchanged and hint MB near 0 means the hint
+  lands after the faults (no lead time): kill (a) as built and report the lead term; psi full a token risen means memcg
+  reclaim is the cost (the spec's kill condition): kill (a) and report it
+decide-above: over +100 %: more than the fault chain moved (the cap's file share at start, or prompt residue): read
+  both arms' cg file/anon at start and the decode MB a token before crediting the step hint

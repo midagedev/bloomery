@@ -1,0 +1,17 @@
+# Round q4page, final call F2: the Korean capped row before (BLOOMERY_HINT_STEP=0) and after (default). Probe P2 measured
+# +8.0 % +- 10.2 % (holds 0): the base arm's tg sd was 8.3 %, the step arm's 0.8 % (94.4 tok/s over 4 rounds), so an ab
+# card cannot resolve the Korean effect at 4 rounds; this call sets the row and reads the after arm's level.
+kind: calibration
+question: what does the Korean capped row read with the step hint built, beside it off?
+term: tg tok/s of the default arm @ D=4032, n=128, Korean prompt, Qwen4-35B-A3B UD-IQ4_NL, RTX 5090, placement (c)
+  (BLOOMERY_CARD_BUDGET=11G BLOOMERY_HOST_ROOM=10G, draft off, -ub 512) under DEPTH_SERVE_MEMMAX=12G
+unit: tok/s
+predict: 88..100
+condition: one lease, tools/ref/depth-serve.sh with DEPTH_SERVE_MEMMAX=12G (shards dropped before each server, io
+  columns on), arms BLOOMERY_HINT_STEP=0, the default, and the default with BLOOMERY_CKPT_BUDGET=1G, this tree's
+  bloomery-serve, BLOOMERY_AB_ROUNDS=4, rotating order; every row [capped]
+reason: sets the final table's 12G Korean rows; why now: the step hint is built default-on and the probe's Korean
+  effect sat inside its ruler
+decide-in: the after arm holds P2's level: the Korean row lands as measured, the effect reported with its interval
+decide-below: under 88: the built hint lost P2's step arm level: read majflt a token and the hint MB against P2's
+decide-above: over 100: the Korean row moved beyond P2: read the cg file at start before crediting the hint

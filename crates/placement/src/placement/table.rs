@@ -333,6 +333,19 @@ pub struct HostTotals {
 }
 
 impl HostTotals {
+    /// Whether the host leg reads routed experts through the model file's
+    /// mapping, the page cache keeping them as far as the machine's memory
+    /// reaches: the plan pages some ([`HostTotals::nvme_expert_bytes`]) and no
+    /// NVMe tier arena took them (`arena_granted`, the load's reading: the
+    /// arena the tier was granted, which is the plan's
+    /// [`HostTotals::nvme_arena_bytes`] only if the load got it). The one rule
+    /// for what such a plan starts at its load, the read-ahead hint thread
+    /// (`HostRun::start_hints`).
+    #[must_use]
+    pub fn pages_through_mapping(&self, arena_granted: bool) -> bool {
+        self.nvme_expert_bytes > 0 && !arena_granted
+    }
+
     /// Counts `slots` resident sequences stepped as one pass of one row each
     /// into the arena's floor: their columns, to the step port's `port`
     /// width. Refused by name: no slot, or a port of no column.

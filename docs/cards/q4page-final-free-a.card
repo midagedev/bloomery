@@ -1,0 +1,14 @@
+# Round q4page, final call F5: the 5090 default placement (all experts on the card, host 0), memory free: no host run
+# pages, so the step hint starts no thread [by construction]. q4iq4 measured (a) tg 240.2-247.0, pp 7,469-7,549 Korean.
+kind: baseline
+question: does the default placement read the same with the step hint built as with it off?
+term: tg tok/s of the BLOOMERY_HINT_STEP=0 arm @ D=4032, n=128, Korean prompt, Qwen4-35B-A3B UD-IQ4_NL, RTX 5090,
+  default placement (draft off, -ub 512), memory free
+unit: tok/s
+predict: 235..250
+condition: one lease, tools/ref/depth-serve.sh with DEPTH_SERVE_IO=1, arms BLOOMERY_HINT_STEP=0 and the default, this
+  tree's bloomery-serve, BLOOMERY_AB_ROUNDS=3, rotating order; no row [cpu-busy] or [other-busy]
+reason: sets the final table's default rows and checks the construction; why now: the step hint is built default-on
+decide-in: the default lands unchanged: the diff holds 0 and the io headers show no hint thread
+decide-below: under 235: the default moved since q4iq4: read the plan record before comparing
+decide-above: over 250: the default moved up since q4iq4: the before/after diff still decides

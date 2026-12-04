@@ -1278,7 +1278,7 @@ pub static NVTIER_SITTING: Kind = Kind {
 pub static TIER_CENSUS: Kind = Kind {
     name: "tier_census",
     head: "tier census",
-    doc: "One span of a load whose host serves routed experts: its phase (a gate's prompt, steps or slots phase; a server's call, or its prompt and the steps before it), the tokens its host services carried, the routed picks they saw and of them those served by a card (the stage card, a tier card, a prompt's host slots left to the card route, or the NVMe tier's ids the step port's card leg read from the arena's slots), of the card's those a prompt's host slots the expert stream copied onto the card (streamed; card - streamed the card's own hits), read from the NVMe tier's RAM arena (0 with no tier), or read through the model file's mapping (card + arena + file = picks when every host slot was read once); the bytes the arena's fills read, the bytes of the experts the residency machine put on the stage card and sent back to the host; the tier's drops of the mapping's pages and their wall on the dropper's thread; and the worker pool's dispatches that waited for another caller's job, with their wait.",
+    doc: "One span of a load whose host serves routed experts: its phase (a gate's prompt, steps or slots phase; a server's call, or its prompt and the steps before it), the tokens its host services carried, the routed picks they saw and of them those served by a card (the stage card, a tier card, a prompt's host slots left to the card route, or the NVMe tier's ids the step port's card leg read from the arena's slots), of the card's those a prompt's host slots the expert stream copied onto the card (streamed; card - streamed the card's own hits), read from the NVMe tier's RAM arena (0 with no tier), or read through the model file's mapping (card + arena + file = picks when every host slot was read once); the bytes the arena's fills read, the bytes of the experts the residency machine put on the stage card and sent back to the host; the tier's drops of the mapping's pages and their wall on the dropper's thread; and the worker pool's dispatches that waited for another caller's job, with their wait. The read-ahead hint thread's counts over the span (hint_*: the jobs it ran, the jobs a newer job replaced in its slot unrun, the bytes it queued for reading and found resident, its failures, and its busy wall) are 0 on a load whose run started no thread, and absent on a line older than the lever.",
     parts: &[
         key("phase", Word, ""),
         key("tokens", U64, ""),
@@ -1294,6 +1294,12 @@ pub static TIER_CENSUS: Kind = Kind {
         key("drop_ns", U64, "ns"),
         key("dispatch_waits", U64, ""),
         key("dispatch_wait_ns", U64, "ns"),
+        opt("hint_jobs", U64, ""),
+        opt("hint_dropped", U64, ""),
+        opt("hint_queued_bytes", U64, "B"),
+        opt("hint_resident_bytes", U64, "B"),
+        opt("hint_failed", U64, ""),
+        opt("hint_busy_ns", U64, "ns"),
     ],
 };
 
@@ -4213,7 +4219,11 @@ pub fn paged_experts(plan: &Plan<'_>) -> Option<Record> {
 fn paged_experts_of(u: model::placement::ctx_ask::Unpaged, arena: u64) -> Record {
     let path = if arena == 0 {
         "through the file mapping: the page cache keeps them only as far as the machine's free \
-         memory reaches (a WSL VM's or a cgroup's limit included)"
+         memory reaches (a WSL VM's or a cgroup's limit included), and a decode step queues the \
+         reads of its misses at its call (BLOOMERY_HINT_STEP: on by default on Linux, 0 off); \
+         every pinned host byte, the checkpoint store's among them, is a byte that cache lacks \
+         (BLOOMERY_CKPT_BUDGET, e.g. 1G, shrinks the store and leaves the room to the experts \
+         and the context)"
             .to_owned()
     } else {
         format!("into the NVMe tier's RAM arena of {arena} B")
@@ -5343,6 +5353,18 @@ mod tests {
                 why.contains("file mapping"),
                 arena == 0,
                 "the path follows the arena: {why}"
+            );
+            // The mapping path's advice names the lever that gives the cache the checkpoint
+            // store's pinned share (round q4page: under a 12G cgroup, pp +80..+98 %).
+            assert_eq!(
+                why.contains("BLOOMERY_CKPT_BUDGET"),
+                arena == 0,
+                "the mapping path names the checkpoint budget: {why}"
+            );
+            assert_eq!(
+                why.contains("BLOOMERY_HINT_STEP: on by default on Linux, 0 off"),
+                arena == 0,
+                "the mapping path says the step hint's default and its off switch: {why}"
             );
         }
     }

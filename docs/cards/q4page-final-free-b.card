@@ -1,0 +1,16 @@
+# Round q4page, final call F4: placement (b) (BLOOMERY_CARD_BUDGET=11G, no room), memory free: the plan pages nothing, so
+# the step hint starts no thread (HostRun::start_hints, model::host_run) and both arms run one code path [by
+# construction]. q4iq4 measured (b) tg 174.4-183.0, pp 2,605-2,973 Korean. The io header's hint_threads reads 0 on both.
+kind: baseline
+question: does the unpaged 11G placement read the same with the step hint built as with it off?
+term: tg tok/s of the BLOOMERY_HINT_STEP=0 arm @ D=4032, n=128, Korean prompt, Qwen4-35B-A3B UD-IQ4_NL, RTX 5090,
+  placement (b) (BLOOMERY_CARD_BUDGET=11G, draft off, -ub 512), memory free
+unit: tok/s
+predict: 170..190
+condition: one lease, tools/ref/depth-serve.sh with DEPTH_SERVE_IO=1, arms BLOOMERY_HINT_STEP=0 and the default, this
+  tree's bloomery-serve, BLOOMERY_AB_ROUNDS=3, rotating order; no row [cpu-busy] or [other-busy]
+reason: sets the final table's uncapped (b) rows and checks the construction (no hint thread, equal arms); why now: the
+  step hint is built default-on
+decide-in: (b) lands unchanged: the diff holds 0 and the io headers show no hint thread
+decide-below: under 170: (b) itself moved since q4iq4 (another round's change): read the plan record before comparing
+decide-above: over 190: (b) moved up since q4iq4: read the plan record; the before/after diff still decides

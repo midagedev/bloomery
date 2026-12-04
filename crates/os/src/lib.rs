@@ -1568,6 +1568,162 @@ pub fn advise_willneed(span: &[u8]) -> Result<u64, OsError> {
     Ok(len as u64)
 }
 
+/// What [`advise_absent`] did over a span: the bytes of the whole pages it queued for reading, and
+/// those of the whole pages the page cache already held, which it left alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Absent {
+    pub queued: u64,
+    pub resident: u64,
+}
+
+/// The pages one `mincore` call of [`advise_absent`] covers: 2 MiB of base pages, a stack vector.
+#[cfg(unix)]
+const ABSENT_CHUNK: usize = 512;
+
+/// Queue for reading the pages of `span` the page cache does not hold, and only those: `mincore`
+/// over the span's whole pages, [`ABSENT_CHUNK`] pages a call, then [`advise_willneed`]'s queueing
+/// over each run of absent pages. A span the cache holds whole costs the `mincore` calls alone (a
+/// page-table walk), where the advice over it would look each page up in the cache. A page being
+/// read in is not yet resident, so its run is queued again, which the kernel skips. A refusal names
+/// the call; the runs before it stay queued.
+#[cfg(unix)]
+pub fn advise_absent(span: &[u8]) -> Result<Absent, OsError> {
+    let mut out = Absent::default();
+    if span.is_empty() {
+        return Ok(out);
+    }
+    let page = usize::try_from(page_bytes()?).map_err(|_| {
+        OsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the base page does not fit usize",
+        ))
+    })?;
+    let head = span.as_ptr().addr() % page;
+    let start = span.as_ptr().wrapping_sub(head);
+    let pages = (head + span.len()).div_ceil(page);
+    let queue = |from: usize, to: usize, out: &mut Absent| -> Result<(), OsError> {
+        let len = (to - from) * page;
+        queue_willneed(span, start.wrapping_add(from * page), len)?;
+        out.queued += len as u64;
+        Ok(())
+    };
+    let mut vec = [0u8; ABSENT_CHUNK];
+    let mut run: Option<usize> = None;
+    let mut at = 0;
+    while at < pages {
+        let n = (pages - at).min(ABSENT_CHUNK);
+        // SAFETY: every page of the span's page-rounded range holds a byte of `span`, a live
+        // borrow, so the range lies in live mappings; `vec` holds a byte for each of its `n`
+        // pages, and mincore writes only `vec`.
+        unsafe {
+            mincore(
+                start.wrapping_add(at * page).cast_mut().cast(),
+                n * page,
+                &mut vec[..n],
+            )
+        }
+        .map_err(|e| {
+            OsError::Io(std::io::Error::other(format!(
+                "mincore of {} bytes at {:#x} (the span: {} bytes at {:#x}): {e}",
+                n * page,
+                start.addr() + at * page,
+                span.len(),
+                span.as_ptr().addr()
+            )))
+        })?;
+        for (k, b) in vec[..n].iter().enumerate() {
+            if b & 1 == 1 {
+                out.resident += page as u64;
+                if let Some(from) = run.take() {
+                    queue(from, at + k, &mut out)?;
+                }
+            } else if run.is_none() {
+                run = Some(at + k);
+            }
+        }
+        at += n;
+    }
+    if let Some(from) = run {
+        queue(from, pages, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Whether Linux answers `mincore` over a mapping of a file from what the page cache holds, for
+/// a process that is the file's owner (`owner`), holds `CAP_FOWNER` (`fowner`) or may open the
+/// file for writing (`may_write`); a process that is none of the three is told every page is
+/// resident. The kernel's rule (torvalds/linux master, fetched 2026-12-05, `mm/mincore.c:229`:
+/// `return file_owner_or_capable(vma->vm_file) || file_permission(vma->vm_file, MAY_WRITE) == 0;`,
+/// and its refusal at 254-257: `memset(vec, 1, pages)`), kept as one function so a test can hold
+/// it; the live check is the test `mincore_lies_to_a_process_the_rule_leaves_out`.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn mincore_answers(owner: bool, fowner: bool, may_write: bool) -> bool {
+    owner || fowner || may_write
+}
+
+/// Whether `mincore` over a mapping of the file at `path` tells this process the truth
+/// ([`mincore_answers`]): the file's owner is the effective user, the effective capabilities hold
+/// `CAP_FOWNER` (`/proc/self/status`), or `faccessat(W_OK, AT_EACCESS)` says the file may be
+/// written. A process the rule leaves out (a model directory owned by root, a read-only container
+/// volume of another user's files) reads every page as resident, so [`advise_absent`] over its
+/// mappings finds nothing to queue and says nothing. A refusal to read the file's owner or the
+/// capabilities is the caller's, by name. Other platforms answer for any mapping: `true`.
+#[cfg(target_os = "linux")]
+pub fn mincore_truthful(path: &Path) -> Result<bool, OsError> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata(path)
+        .map_err(|e| {
+            OsError::Io(std::io::Error::new(
+                e.kind(),
+                format!("the owner of {}: {e}", path.display()),
+            ))
+        })?
+        .uid();
+    // SAFETY: geteuid reads this process's effective user id.
+    let owner = uid == unsafe { libc::geteuid() };
+    let c = c_path(path)?;
+    // SAFETY: `c` is a NUL-terminated path that outlives the call; faccessat writes nothing.
+    let may_write =
+        unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::W_OK, libc::AT_EACCESS) } == 0;
+    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| {
+        OsError::Io(std::io::Error::new(
+            e.kind(),
+            format!("the capabilities in /proc/self/status: {e}"),
+        ))
+    })?;
+    Ok(mincore_answers(owner, cap_eff_has(&status, 3), may_write))
+}
+
+/// Whether the `CapEff` line of a `/proc/<pid>/status` text holds capability number `cap` (3 is
+/// `CAP_FOWNER`); a text with no such line holds none.
+#[cfg(target_os = "linux")]
+fn cap_eff_has(status: &str, cap: u32) -> bool {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+        .is_some_and(|set| (set >> cap) & 1 == 1)
+}
+
+/// Whether `mincore` over a mapping of the file at `path` tells this process the truth: every
+/// other platform answers for any mapping.
+#[cfg(not(target_os = "linux"))]
+pub fn mincore_truthful(_path: &Path) -> Result<bool, OsError> {
+    Ok(true)
+}
+
+/// Queue for reading the pages of `span` the page cache does not hold: Windows has no answer for
+/// the cache of a mapping this process has not touched (its `mincore` reads the working set), so
+/// the whole pages are queued ([`advise_willneed`]), which the system skips where it holds them.
+#[cfg(windows)]
+pub fn advise_absent(span: &[u8]) -> Result<Absent, OsError> {
+    Ok(Absent {
+        queued: advise_willneed(span)?,
+        resident: 0,
+    })
+}
+
 /// The queueing of [`advise_willneed`]: `madvise(MADV_WILLNEED)` over the `len` bytes from `start`,
 /// in calls of at most [`WILLNEED_CHUNK`].
 #[cfg(unix)]
@@ -3934,6 +4090,8 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::{OsError, Populated};
+    #[cfg(target_os = "linux")]
+    use std::path::Path;
     use std::path::PathBuf;
 
     /// A scratch file of this process's own making, removed when the test
@@ -4411,6 +4569,201 @@ mod tests {
                 "the advice queued the file's pages: {before} resident before, {now} of {pages} after"
             );
         }
+    }
+
+    /// The absent-page advice queues only what the cache does not hold: an empty span is none; a
+    /// mapped file whose every page was read is resident whole and queues nothing (the count the
+    /// step hint's cost on a warm cache rests on, `bloomery_gpu`'s page hint); on Linux, once the
+    /// cache let go of the file, it queues the dropped pages and they come back. Mutant: a run
+    /// queued on every page (queued over a resident span), or the resident count dropped.
+    #[cfg(unix)]
+    #[test]
+    fn absent_advice_queues_only_what_the_cache_lacks() {
+        assert_eq!(
+            super::advise_absent(&[]).expect("an empty span"),
+            super::Absent::default()
+        );
+        let page = super::page_bytes().expect("the base page") as usize;
+        let len = 3 * (1 << 20) + 123;
+        let (p, map) = mapped("absent", len, 9);
+        let whole = (len.div_ceil(page) * page) as u64;
+        let sum: u64 = map.iter().step_by(page).map(|&b| u64::from(b)).sum();
+        assert_eq!(sum, 9 * len.div_ceil(page) as u64, "every page is read");
+        let warm = super::advise_absent(&map[10..]).expect("the advice is taken");
+        assert_eq!(
+            warm,
+            super::Absent {
+                queued: 0,
+                resident: whole
+            },
+            "a span the cache holds whole queues nothing"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&p)
+                .expect("the file opens");
+            // A page the write left dirty does not drop: write them out first.
+            file.sync_all().expect("the pages are written out");
+            // The pages are mapped: drop them from the mapping, then from the cache.
+            // SAFETY: the whole of the live read-only file mapping, whose bytes no borrow reads.
+            unsafe {
+                super::advise_mapped(
+                    map.as_ptr().cast_mut().cast(),
+                    map.len(),
+                    super::Advice::DontNeed,
+                )
+            }
+            .expect("the mapping lets go");
+            super::fadvise_dontneed(&file, 0, 0).expect("the clean pages drop");
+            let cold = super::advise_absent(&map).expect("the advice is taken");
+            assert!(
+                cold.queued > 0 && cold.queued + cold.resident == whole,
+                "the dropped pages are queued and every page is counted once: {cold:?} of {whole}"
+            );
+            let t0 = std::time::Instant::now();
+            let mut again = super::advise_absent(&map).expect("the advice is taken");
+            while again.resident < whole && t0.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                again = super::advise_absent(&map).expect("the advice is taken");
+            }
+            assert_eq!(
+                again.resident, whole,
+                "the queued pages came back: {again:?}"
+            );
+        }
+        drop(map);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// The kernel's rule for answering `mincore` over a file mapping is the owner, `CAP_FOWNER` or
+    /// write access, and a process with none reads every page as resident: the table, the
+    /// capability bit read from a `/proc/<pid>/status` text, and a file this process wrote itself
+    /// (its owner is the effective user, so it is told the truth). Mutant (FAIL-first, round
+    /// q4pagefix): `mincore_answers` returning `true`, or the capability bit read at another
+    /// position.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mincore_is_answered_to_the_owner_the_capable_and_the_writer_alone() {
+        for (owner, fowner, may_write, truth) in [
+            (false, false, false, false),
+            (true, false, false, true),
+            (false, true, false, true),
+            (false, false, true, true),
+        ] {
+            assert_eq!(
+                super::mincore_answers(owner, fowner, may_write),
+                truth,
+                "owner {owner}, CAP_FOWNER {fowner}, may write {may_write}"
+            );
+        }
+        let status =
+            |cap_eff: &str| format!("Name:\tx\nCapEff:\t{cap_eff}\nCapBnd:\tffffffffffffffff\n");
+        assert!(super::cap_eff_has(&status("0000000000000008"), 3));
+        assert!(!super::cap_eff_has(&status("fffffffffffffff7"), 3));
+        assert!(
+            !super::cap_eff_has("Name:\tx\n", 3),
+            "no CapEff line holds none"
+        );
+        let (p, _map) = mapped("truthful", 4096, 1);
+        assert!(
+            super::mincore_truthful(&p).expect("this process's own file reads"),
+            "the file's owner is told the truth"
+        );
+        let missing = std::env::temp_dir().join("bloomery-os-no-such-file");
+        let e = super::mincore_truthful(&missing).expect_err("a missing file is refused by name");
+        assert!(e.to_string().contains("bloomery-os-no-such-file"), "{e}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// The live kernel agrees with the rule (round q4pagefix, the review's M1): a process that
+    /// neither owns a file nor may write it (uid 65534 on a root-owned file of mode 0644) reads
+    /// every page of its mapping as resident after the cache let the pages go, where the root
+    /// that wrote it reads them as absent, and [`super::mincore_truthful`] says so for that
+    /// process. The probe is this test's binary, copied where that user can run it, started as
+    /// that user with the file named in the environment; a run that is not root cannot start it
+    /// and prints that it did not (the rule's table above is the part that always runs).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mincore_lies_to_a_process_the_rule_leaves_out() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        const NAME: &str = "mincore_lies_to_a_process_the_rule_leaves_out";
+        const FILE: &str = "BLOOMERY_OS_MINCORE_PROBE";
+        let resident = |p: &Path| {
+            let file = std::fs::File::open(p).expect("the file opens");
+            // SAFETY: the file is this test's own, and nothing writes it while the mapping lives.
+            let map = unsafe { memmap2::Mmap::map(&file) }.expect("the file maps");
+            let pages = map.len().div_ceil(4096);
+            let mut vec = vec![0u8; pages];
+            // SAFETY: `map` is a live mapping of whole pages and `vec` holds a byte for each.
+            unsafe { super::mincore(map.as_ptr().cast_mut().cast(), map.len(), &mut vec) }
+                .expect("the pages are counted");
+            (vec.iter().filter(|b| **b & 1 == 1).count(), pages)
+        };
+        // The probe half: runs as the stranger, reports what it saw on one line, ends.
+        if let Ok(path) = std::env::var(FILE) {
+            let path = PathBuf::from(path);
+            let truthful = super::mincore_truthful(&path).expect("the file reads");
+            let (seen, pages) = resident(&path);
+            println!("PROBE truthful={truthful} resident={seen} pages={pages}");
+            std::process::exit(0);
+        }
+        // SAFETY: geteuid reads this process's effective user id.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("{NAME}: not run: starting a probe as another user needs root");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("bloomery-os-mincore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("the directory is made");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("0755");
+        let data = dir.join("data");
+        std::fs::write(&data, vec![5u8; 1 << 20]).expect("the file is written");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o644)).expect("0644");
+        let probe = dir.join("probe");
+        std::fs::copy(std::env::current_exe().expect("this binary"), &probe).expect("the copy");
+        let drop_pages = || {
+            let file = std::fs::File::open(&data).expect("the file opens");
+            file.sync_all().expect("the pages are written out");
+            super::fadvise_dontneed(&file, 0, 0).expect("the clean pages drop");
+        };
+        drop_pages();
+        let (root_sees, pages) = resident(&data);
+        drop_pages();
+        let out = std::process::Command::new(&probe)
+            .args([NAME, "--nocapture", "--test-threads=1"])
+            .env(FILE, &data)
+            .current_dir(&dir)
+            .uid(65534)
+            .gid(65534)
+            .output()
+            .expect("the probe starts");
+        let said = String::from_utf8_lossy(&out.stdout);
+        // The harness prints `test <name> ... ` without a newline before the body runs, so the
+        // probe's line follows that text on the same line: take it from its marker on.
+        let line = said
+            .lines()
+            .find_map(|l| l.find("PROBE ").map(|at| &l[at..]))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the probe printed no line: rc {:?}, stdout {said}, stderr {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            root_sees < pages,
+            "the owner reads the dropped pages as absent: {root_sees} of {pages} resident (a cache that does not drop, as tmpfs, proves nothing)"
+        );
+        assert_eq!(
+            line,
+            format!("PROBE truthful=false resident={pages} pages={pages}"),
+            "a stranger is told every page is resident, and the rule says so"
+        );
     }
 
     /// The resident pages of a span are counted, a byte a page.

@@ -102,6 +102,39 @@ fn a_reading_past_the_figure_and_short_of_the_leg_still_pages() {
     assert_eq!(host_over(&plan), Vec::<String>::new());
 }
 
+/// A plan pages through the model file's mapping when its room leaves routed experts to the
+/// drive and no arena took them: the leg held whole pages nothing, a room under the leg pages
+/// through the mapping at arena 0, and the same plan with an arena granted pages through the
+/// arena (round q4pagefix, the review's M4: the start condition of the page hint was a line no
+/// test passed). Mutant: the function returning `true`.
+#[test]
+fn a_plan_pages_through_the_mapping_when_experts_are_paged_and_no_arena_took_them() {
+    let (model, machine) = leg(4, 80_000_000_000, None);
+    let planned = |room: u64| {
+        let mut plan = plan_with(&model, &machine, 4096, &NoKv, None).expect("the plan");
+        expert_nvme_tier(&mut plan, room, None).expect("the split");
+        plan.host
+    };
+    let whole = planned(500_000_000_000);
+    assert_eq!(whole.nvme_expert_bytes, 0, "the room holds the leg");
+    let paged = planned(300_000_000_000);
+    assert!(paged.nvme_expert_bytes > 0, "the room is under the leg");
+    for arena in [false, true] {
+        assert!(
+            !whole.pages_through_mapping(arena),
+            "a plan that pages nothing starts no hint (arena {arena})"
+        );
+    }
+    assert!(
+        paged.pages_through_mapping(false),
+        "the mapping serves the paged bytes"
+    );
+    assert!(
+        !paged.pages_through_mapping(true),
+        "an arena that took them reads its own slots"
+    );
+}
+
 /// A room the caller gave past the figure is the plan room as given, up to
 /// any size, and the split reads that room: the leg and two layers' reads
 /// (480 GB) fit 500 GB whole, and 400 GB pages less than the figure's 263 GB.
