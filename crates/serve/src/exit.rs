@@ -59,7 +59,7 @@ macro_rules! codes {
 }
 
 codes! {
-    Ok = 0, "ok", "", "Success, an orderly stop, or a request that only prints.";
+    Ok = 0, "ok", "", "Success, an orderly stop, a start stopped before `ready`, or a request that only prints.";
     Refused = 1, "refused", "read the message", "A refusal no other code names yet.";
     Usage = 64, "usage",
         "run with --help; the message names the flag or value; for a model with no automatic row, \

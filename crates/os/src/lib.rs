@@ -46,7 +46,10 @@ pub use net::{connection_error, reset_on_close, try_clone};
 pub use process::{output, own_group, spawn};
 #[cfg(unix)]
 pub use stop::handle_signal;
-pub use stop::{SecondStop, StopCause, at_exit, exit_now, on_stop, request_stop};
+pub use stop::{
+    SecondStop, StopCause, at_exit, block_stop_signals, commit_stop_exit, exit_now, on_stop,
+    request_stop,
+};
 pub use tty::{Terminal, take_escape_sequences, terminal_size};
 
 /// A refusal by the platform: a call it does not have, or one the kernel

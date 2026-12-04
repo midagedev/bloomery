@@ -3,7 +3,9 @@
 //! it answers every request with a 503 `loading` that says which [`Phase`] the start is in and how
 //! far its download is ([`Progress`]), in the error shape llama-server answers while it loads, so a
 //! client that reads only the status keeps working. A port that is taken is found here, before the
-//! download, and the start is visible from its first second.
+//! download, and the start is visible from its first second. In a process that prints its events
+//! the stop handlers are armed here too, so a stop request during the fetch, the plan or the load
+//! ends the start with its `stopped` event ([`Listener::early`]).
 //!
 //! One accept loop serves the socket throughout: the server's handler is installed into it, so no
 //! connection is refused or dropped at the cut-over and the port never unbinds.
@@ -168,9 +170,19 @@ impl Listener {
     }
 
     /// Binds `addr` and answers every request 503 `loading` until a server takes the listener over.
+    /// A process that prints its events ([`crate::event::enable`]) takes its stop requests from
+    /// here on: one that arrives before a server runs ends the start with the `stopped` event and
+    /// success ([`super::arm_signals`]).
+    ///
+    /// # Panics
+    ///
+    /// When the stop handlers cannot be installed in such a process.
     pub fn early(addr: impl ToSocketAddrs) -> io::Result<Listener> {
         let mut listener = Listener::bind(addr)?;
         listener.accepting();
+        if crate::event::enabled() {
+            super::arm_signals();
+        }
         Ok(listener)
     }
 

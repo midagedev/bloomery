@@ -515,9 +515,10 @@ runs the built-in rule with no timing and no store.
 ### 8.3 Stopping
 
 `SIGINT` or `SIGTERM` admits no new request, ends the engine between its calls and exits 0 after one stderr line naming
-the cause; a second signal ends it at once. `POST /shutdown` does the same over HTTP, accepted only from a loopback
-peer. Use it under WSL2, where signalling a GPU process has locked the host up. An engine error ends the process with
-exit code 70 after the request gets a 500.
+the cause; a second signal ends it at once. While `bloomery-serve` is still fetching or loading its model, the signal
+ends the start at once, with exit 0 as well. `POST /shutdown` does the same as the signal over HTTP once the server is
+ready, accepted only from a loopback peer. Use it under WSL2, where signalling a GPU process has locked the host up.
+An engine error ends the process with exit code 70 after the request gets a 500.
 
 ### 8.4 Starting under a broker
 

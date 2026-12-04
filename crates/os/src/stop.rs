@@ -9,7 +9,7 @@
 
 use std::io;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::OsError;
 
@@ -115,9 +115,29 @@ pub fn request_stop(pid: u32, cause: StopCause) -> Result<(), OsError> {
     sys::request_stop(pid, cause)
 }
 
+/// Commits `code` as the process's exit status once the first stop request has
+/// printed its final event: a second stop request then ends the process at
+/// once with `code` instead of writing [`SecondStop::line`] and exiting with
+/// [`SecondStop::code`].
+pub fn commit_stop_exit(code: i32) {
+    if let Some(t) = TAKEN.get() {
+        t.committed_exit.store(code, Ordering::SeqCst);
+    }
+}
+
+/// Blocks `SIGINT` and `SIGTERM` on the calling thread so a process-level stop
+/// signal cannot preempt it (for example, a stop watchdog thread). No-op on
+/// Windows, where console control events run on a system thread of their own.
+pub fn block_stop_signals() {
+    sys::block_stop_signals();
+}
+
 /// The stop's state both arms share, set once by [`on_stop`].
 struct Taken {
     taken: AtomicBool,
+    /// Non-negative once [`commit_stop_exit`] committed the exit status of the
+    /// final event already printed.
+    committed_exit: AtomicI32,
     second: SecondStop,
 }
 
@@ -135,22 +155,76 @@ mod sys {
     /// The pipe end a first signal writes one byte to.
     static WRITE_END: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+    /// This thread's `errno` slot, async-signal-safe.
+    #[cfg(target_os = "linux")]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        // SAFETY: `__errno_location` returns a valid pointer to this thread's errno.
+        unsafe { libc::__errno_location() }
+    }
+
+    /// This thread's `errno` slot, async-signal-safe.
+    #[cfg(target_os = "macos")]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        // SAFETY: `__error` returns a valid pointer to this thread's errno.
+        unsafe { libc::__error() }
+    }
+
+    /// Creates a close-on-exec pipe so children spawned after [`on_stop`] do
+    /// not inherit the signal pipe descriptors.
+    fn cloexec_pipe() -> Result<[libc::c_int; 2], OsError> {
+        let mut fds = [0 as libc::c_int; 2];
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `fds` is a valid two-int array the call may write to.
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                return Err(OsError::Io(io::Error::last_os_error()));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: `fds` is a valid two-int array the call may write to.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(OsError::Io(io::Error::last_os_error()));
+            }
+            for fd in fds {
+                // SAFETY: `fd` is an open descriptor returned by `pipe`.
+                if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                    let err = io::Error::last_os_error();
+                    // SAFETY: closing both descriptors opened by `pipe` on failure.
+                    unsafe {
+                        libc::close(fds[0]);
+                        libc::close(fds[1]);
+                    }
+                    return Err(OsError::Io(err));
+                }
+            }
+        }
+        Ok(fds)
+    }
+
+    pub(super) fn block_stop_signals() {
+        // SAFETY: `set` is initialized before `sigaddset` and `pthread_sigmask`.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut set);
+            libc::sigaddset(&raw mut set, libc::SIGINT);
+            libc::sigaddset(&raw mut set, libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
+        }
+    }
+
     pub(super) fn on_stop(
         first: impl Fn(StopCause) + Send + 'static,
         second: SecondStop,
     ) -> Result<(), OsError> {
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `fds` is a valid two-int array the call may write to.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(OsError::Io(io::Error::last_os_error()));
-        }
-        let [read_end, write_end] = fds;
+        let [read_end, write_end] = cloexec_pipe()?;
         WRITE_END.store(write_end, Ordering::SeqCst);
         let _ = TAKEN.set(Taken {
             taken: std::sync::atomic::AtomicBool::new(false),
+            committed_exit: std::sync::atomic::AtomicI32::new(-1),
             second,
         });
-        thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name("os-stop".to_owned())
             .spawn(move || {
                 let mut byte = [0u8; 1];
@@ -174,20 +248,38 @@ mod sys {
                     }
                 }
             })
-            .map_err(OsError::Io)?;
+        {
+            // SAFETY: thread spawn failed, so neither descriptor is used.
+            unsafe {
+                libc::close(read_end);
+                libc::close(write_end);
+            }
+            return Err(OsError::Io(e));
+        }
         super::handle_signal(libc::SIGINT, on_signal as *const () as usize);
         super::handle_signal(libc::SIGTERM, on_signal as *const () as usize);
         Ok(())
     }
 
     /// The handler: the first signal writes its number on the pipe for the
-    /// reader thread; a second ends the process as [`SecondStop`] says.
-    /// Async-signal-safe only: atomics, two `write`s and `_exit`.
+    /// reader thread; a second ends the process as [`SecondStop`] says, or
+    /// with the status committed by [`super::commit_stop_exit`] once the final
+    /// event is already printed. Async-signal-safe only: atomics, `errno`
+    /// save/restore, `write` and `_exit`.
     extern "C" fn on_signal(sig: libc::c_int) {
+        // SAFETY: reading this thread's errno slot is async-signal-safe.
+        let saved_errno = unsafe { *errno_ptr() };
         let Some(t) = TAKEN.get() else {
+            // SAFETY: restoring this thread's errno slot.
+            unsafe { *errno_ptr() = saved_errno };
             return;
         };
         if t.taken.swap(true, Ordering::SeqCst) {
+            let committed = t.committed_exit.load(Ordering::SeqCst);
+            if committed >= 0 {
+                // SAFETY: `_exit` is async-signal-safe and does not return.
+                unsafe { libc::_exit(committed) };
+            }
             (t.second.before)();
             // SAFETY: `write` and `_exit` are async-signal-safe; the line is
             // a static buffer, not touched again.
@@ -210,6 +302,7 @@ mod sys {
                 std::ptr::from_ref(&byte).cast(),
                 1,
             );
+            *errno_ptr() = saved_errno;
         }
     }
 
@@ -287,6 +380,8 @@ mod sys {
         }
     }
 
+    pub(super) fn block_stop_signals() {}
+
     pub(super) fn on_stop(
         first: impl Fn(StopCause) + Send + 'static,
         second: SecondStop,
@@ -294,6 +389,7 @@ mod sys {
         let (tx, rx) = mpsc::channel();
         let _ = TAKEN.set(Taken {
             taken: AtomicBool::new(false),
+            committed_exit: std::sync::atomic::AtomicI32::new(-1),
             second,
         });
         let _ = TO_READER.set(Mutex::new(tx));
@@ -324,6 +420,10 @@ mod sys {
             return 0;
         };
         if t.taken.swap(true, Ordering::SeqCst) {
+            let committed = t.committed_exit.load(Ordering::SeqCst);
+            if committed >= 0 {
+                exit_now(committed);
+            }
             (t.second.before)();
             write_stderr(t.second.line);
             exit_now(t.second.code);
@@ -513,5 +613,50 @@ mod tests {
             matches!(e, crate::OsError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
             "{e}"
         );
+    }
+
+    /// The pipe `on_stop` opens carries `FD_CLOEXEC`, so children spawned after
+    /// the handlers are armed do not inherit it.
+    #[cfg(unix)]
+    #[test]
+    fn on_stop_pipe_is_close_on_exec() {
+        const NAME: &str = "stop::tests::on_stop_pipe_is_close_on_exec";
+        if crate::fresh::case().is_some() {
+            let open_fds = || -> Vec<libc::c_int> {
+                (3..64)
+                    .filter(|&fd| {
+                        // SAFETY: `fcntl(F_GETFD)` inspects whether `fd` is open.
+                        unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
+                    })
+                    .collect()
+            };
+            let before = open_fds();
+            let second = super::SecondStop {
+                before: || {},
+                line: b"",
+                code: 1,
+            };
+            super::on_stop(|_| {}, second).expect("on_stop");
+            let added: Vec<libc::c_int> = open_fds()
+                .into_iter()
+                .filter(|fd| !before.contains(fd))
+                .collect();
+            assert!(
+                added.len() >= 2,
+                "expected the stop pipe's two descriptors, saw {added:?}"
+            );
+            for fd in added {
+                // SAFETY: `fd` is open (observed by `open_fds` above).
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                assert!(
+                    flags >= 0 && (flags & libc::FD_CLOEXEC) != 0,
+                    "descriptor {fd} lacks FD_CLOEXEC (flags={flags:#x})"
+                );
+            }
+            return;
+        }
+        let out = crate::fresh::run(NAME, "cloexec");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{}: {err}", out.status);
     }
 }

@@ -9,12 +9,13 @@
 //! lines stay on stderr.
 //!
 //! The library prints `ready` and `stopped` for the server that runs, so no seat adds code for
-//! them; a process that wants them calls [`enable`] first, and a process that does not (a test,
-//! another server) prints nothing here.
+//! them, and `stopped` for a start that bound its listener early and that a stop request ends
+//! before it serves ([`crate::listener::Listener::early`]); a process that wants them calls
+//! [`enable`] first, and a process that does not (a test, another server) prints nothing here.
 
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use serde_json::{Map, Value, json};
 
@@ -25,16 +26,32 @@ pub const SCHEMA: &str = "bloomery.event/1";
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// The exit status of the `error` event the process printed, 0 while it printed none: with one it
+/// is ending with that refusal. Written with stdout held, and read so by [`emit_last`], so the two
+/// agree on which came first.
+static REFUSED: AtomicU8 = AtomicU8::new(0);
+
 /// Turns the events on for this process: [`emit`] prints from here on. A binary calls it first
 /// thing in `main`.
 pub fn enable() {
     ENABLED.store(true, Ordering::SeqCst);
 }
 
+/// Whether the process [`enable`]d the events.
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Ordering::SeqCst)
+}
+
+/// The exit status of the `error` event the process printed, `None` while it printed none.
+pub(crate) fn refused() -> Option<u8> {
+    Some(REFUSED.load(Ordering::SeqCst)).filter(|&status| status != 0)
+}
+
 /// Why a running server stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
-    /// The first `SIGINT` or `SIGTERM`: the orderly stop.
+    /// The first `SIGINT` or `SIGTERM`: the orderly stop, or the end of a start that did not
+    /// serve yet.
     Signal,
     /// A `POST /shutdown`: the orderly stop.
     Shutdown,
@@ -233,14 +250,66 @@ pub fn render(event: &Event<'_>) -> String {
 /// Prints `event` as one line on stdout, if the process [`enable`]d the events. A stdout that
 /// cannot be written (a reader that went away) is named on stderr and the server goes on.
 pub fn emit(event: &Event<'_>) {
-    if !ENABLED.load(Ordering::SeqCst) {
+    if !enabled() {
         return;
     }
     let line = render(event);
     let mut out = io::stdout().lock();
+    if let Event::Error { code, .. } = event {
+        REFUSED.store(code.status(), Ordering::SeqCst);
+    }
     if let Err(e) = writeln!(out, "{line}").and_then(|()| out.flush()) {
         eprintln!("bloomery-serve: stdout: {e}");
     }
+}
+
+/// Writes `line` plus a newline to `out` and flushes it, retrying transient
+/// `Interrupted` and `WouldBlock` errors (for a non-blocking stdout pipe whose
+/// reader drains shortly after) while giving up at once on a broken pipe or
+/// any other error.
+fn write_event_line(out: &mut io::StdoutLock<'static>, line: &str) {
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    let mut written = 0;
+    while written < buf.len() {
+        match out.write(&buf[written..]) {
+            Ok(0) => return,
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return,
+        }
+    }
+    loop {
+        match out.flush() {
+            Ok(()) => return,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// [`emit`] for the event a process ends on from another thread than the one that prints its
+/// events: `event` is printed and stdout comes back held, so an [`emit`] elsewhere waits behind it
+/// and the caller ends the process with no line after this one. `None`, with nothing printed, when
+/// the process already printed its `error` event: it is ending with that refusal. A non-blocking
+/// stdout that is momentarily full is retried until written (bounded by the caller's watchdog); a
+/// broken pipe is ignored because the process is ending and its reader went away.
+pub(crate) fn emit_last(event: &Event<'_>) -> Option<io::StdoutLock<'static>> {
+    let mut out = io::stdout().lock();
+    if refused().is_some() {
+        return None;
+    }
+    if enabled() {
+        write_event_line(&mut out, &render(event));
+    }
+    Some(out)
 }
 
 /// The URL a client reaches a server bound to `addr` at: an unspecified address (`0.0.0.0`, `::`)
