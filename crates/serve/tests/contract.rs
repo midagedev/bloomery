@@ -249,18 +249,52 @@ fn hw_a_refusal_exits_with_its_code_and_prints_one_error_event() {
     }
 }
 
-/// A stop request ends the server in order, as a terminal's Ctrl-C or a supervisor's stop does:
-/// a `stopped` event naming the cause `signal`, then exit 0. Unix asks with `SIGINT` and with
-/// `SIGTERM`; Windows has the one console event, Ctrl-Break, sent to the group the server leads.
-#[test]
-#[ignore = "gate: just gate-serve"]
-fn hw_a_stop_request_ends_the_server_with_the_stopped_event_and_exit_0() {
-    let causes: &[os::StopCause] = if cfg!(windows) {
+/// The stop requests a gate can make of the mock: Unix asks with `SIGINT` and with `SIGTERM`;
+/// Windows has the one console event, Ctrl-Break, sent to the group the server leads.
+fn stop_causes() -> &'static [os::StopCause] {
+    if cfg!(windows) {
         &[os::StopCause::Interrupt]
     } else {
         &[os::StopCause::Interrupt, os::StopCause::Terminate]
+    }
+}
+
+/// The mock asked to stop with `cause` ends in order: its next stdout line is the `stopped` event
+/// naming the cause `signal`, its last, and the process exits 0 within ten seconds.
+fn assert_stops_in_order(mock: &mut Reaped, lines: &mpsc::Receiver<String>, cause: os::StopCause) {
+    os::request_stop(mock.0.id(), cause).expect("the stop request");
+    let stopped = next_event(lines, "stopped", Duration::from_secs(10));
+    assert_eq!(
+        (&stopped["cause"], &stopped["exit"]),
+        (&json!("signal"), &json!(0)),
+        "{cause:?}: {stopped}"
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = mock.0.try_wait().expect("wait on the mock") {
+            break status;
+        }
+        assert!(
+            Instant::now() < until,
+            "{cause:?}: the server still ran 10 s after its stop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     };
-    for &cause in causes {
+    assert_eq!(status.code(), Some(0), "{cause:?}: {status:?}");
+    let after = lines.recv_timeout(Duration::from_secs(10));
+    assert_eq!(
+        after,
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "{cause:?}: a line after `stopped`"
+    );
+}
+
+/// A stop request ends the server in order, as a terminal's Ctrl-C or a supervisor's stop does:
+/// a `stopped` event naming the cause `signal`, then exit 0.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_stop_request_ends_the_server_with_the_stopped_event_and_exit_0() {
+    for &cause in stop_causes() {
         let mut command = Command::new(MOCK);
         command.args(["--port", "0", "--mock-load-ms", "100"]);
         os::own_group(&mut command);
@@ -270,24 +304,23 @@ fn hw_a_stop_request_ends_the_server_with_the_stopped_event_and_exit_0() {
         let (status, health) = get(addr_of(&bound), "/health").expect("/health before the stop");
         assert_eq!((status, &health["status"]), (200, &json!("ok")), "{health}");
 
-        os::request_stop(mock.0.id(), cause).expect("the stop request");
-        let stopped = next_event(&lines, "stopped", Duration::from_secs(10));
-        assert_eq!(
-            (&stopped["cause"], &stopped["exit"]),
-            (&json!("signal"), &json!(0)),
-            "{cause:?}: {stopped}"
-        );
-        let until = Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            if let Some(status) = mock.0.try_wait().expect("wait on the mock") {
-                break status;
-            }
-            assert!(
-                Instant::now() < until,
-                "{cause:?}: the server still ran 10 s after its stop"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        assert_eq!(status.code(), Some(0), "{cause:?}: {status:?}");
+        assert_stops_in_order(&mut mock, &lines, cause);
+    }
+}
+
+/// A stop request during the load ends the start in order too: from `bound` on the server owes its
+/// `stopped` event, so one that never became ready prints it, with the cause `signal` and no
+/// `ready` before it, and exits 0.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_stop_request_during_the_load_ends_the_start_with_the_stopped_event_and_exit_0() {
+    for &cause in stop_causes() {
+        let mut command = Command::new(MOCK);
+        command.args(["--port", "0", "--mock-load-ms", "60000"]);
+        os::own_group(&mut command);
+        let (mut mock, lines) = started(&mut command);
+        let bound = next_event(&lines, "bound", Duration::from_secs(10));
+        assert_loading(addr_of(&bound));
+        assert_stops_in_order(&mut mock, &lines, cause);
     }
 }

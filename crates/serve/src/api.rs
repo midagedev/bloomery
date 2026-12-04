@@ -60,7 +60,7 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -612,8 +612,9 @@ impl Server {
     /// view takes its keys where it can ([`crate::live`]); the `stopped` event
     /// is printed before `run` returns or the process exits.
     pub fn run(mut self) -> ServeError {
-        // The signals are installed before the listener serves: from the
-        // first answer on, Ctrl+C or a kill stops the server the orderly way.
+        // The stop requests are this server's before the listener serves:
+        // from the first answer on, Ctrl+C or a kill stops the server the
+        // orderly way.
         install_signals({
             let shared = Arc::clone(&self.state.shared);
             move |stop| {
@@ -1116,10 +1117,20 @@ pub(crate) fn emit_stopped(e: &ServeError) {
 /// process exit ([`crate::worker::serve`]).
 const ENGINE_STOP: Duration = Duration::from_secs(5);
 
-/// Whether the stop handlers were installed: once a process. The first
-/// server to `run` owns them; a later one's `run` leaves them as they are, so
-/// its own stop is not asked for by them.
-static SIGNALS_ARMED: AtomicBool = AtomicBool::new(false);
+/// Whether the stop handlers were installed: once a process. `Once` makes
+/// concurrent callers wait until [`os::on_stop`] finishes installing them.
+static SIGNALS_ARMED: std::sync::Once = std::sync::Once::new();
+
+/// What a running server does with the first stop request.
+type OnStop = Box<dyn Fn(Stop) + Send>;
+
+/// The running server's orderly stop, which the first stop request is handed
+/// to; none while the process is still in its start. The first server to
+/// `run` takes the requests; a later one's `run` leaves them with it, so its
+/// own stop is not asked for by them. Held while a request is handed on, and
+/// so through a start's end ([`stop_start`]): no server takes the requests,
+/// and prints its `ready`, after a start's `stopped`.
+static STOP_TAKER: Mutex<Option<OnStop>> = Mutex::new(None);
 
 /// What the second stop request writes before the process ends at once.
 const SECOND_INTERRUPT: &[u8] =
@@ -1127,31 +1138,95 @@ const SECOND_INTERRUPT: &[u8] =
 
 /// Installs the stop handlers, llama-server's shape: the first stop request
 /// (`SIGINT` or `SIGTERM`; on Windows Ctrl-C, Ctrl-Break, the console closing
-/// or a shutdown) becomes the server's orderly stop through `on_first`; a
-/// second one terminates the process at once, in case the stop hangs.
-/// `on_first` runs on a thread of its own, never inside a handler
-/// ([`os::on_stop`]).
+/// or a shutdown) becomes the running server's orderly stop
+/// ([`install_signals`]) or, before one runs, the start's end
+/// ([`stop_start`]); a second one terminates the process at once, in case the
+/// stop hangs. The first request is acted on from a thread of its own, never
+/// inside a handler ([`os::on_stop`]).
+pub(crate) fn arm_signals() {
+    SIGNALS_ARMED.call_once(|| {
+        let second = os::SecondStop {
+            before: crate::live::restore_from_signal,
+            line: SECOND_INTERRUPT,
+            code: 1,
+        };
+        let installed = os::on_stop(
+            move |cause| {
+                let stop = match cause {
+                    os::StopCause::Interrupt => Stop::Sigint,
+                    os::StopCause::Terminate => Stop::Sigterm,
+                };
+                // The taker stays locked through either arm ([`STOP_TAKER`]).
+                match &*relock(&STOP_TAKER) {
+                    Some(on_first) => on_first(stop),
+                    None => stop_start(&stop),
+                }
+            },
+            second,
+        );
+        if let Err(e) = installed {
+            panic!("cannot install the stop handlers: {e}");
+        }
+    });
+}
+
+/// Makes `on_first` the running server's orderly stop, unless an earlier
+/// server's already is, and installs the stop handlers ([`arm_signals`]) if
+/// the start did not.
 pub(crate) fn install_signals(on_first: impl Fn(Stop) + Send + 'static) {
-    if SIGNALS_ARMED.swap(true, Ordering::SeqCst) {
-        return;
+    relock(&STOP_TAKER).get_or_insert_with(|| Box::new(on_first));
+    arm_signals();
+}
+
+/// How long the end of a start waits on a blocked stdout or stderr write
+/// before the watchdog ends the process without them ([`stop_start`]).
+const START_STOP: Duration = Duration::from_secs(2);
+
+/// The end of a start a stop request reached before a server ran: the
+/// `stopped` event with the cause `signal`, one stderr line, and the process
+/// ends at once with success. Nothing is torn down, as after an orderly
+/// stop's wait that ran out ([`exit_shutdown`]): the start's thread can be
+/// inside a device driver call, the load's, and the driver torn down beside it
+/// can corrupt the heap. A start that already printed its `error` event is
+/// ending with that refusal: the watchdog is cancelled so its teardown runs
+/// to completion, and no `stopped` is printed.
+///
+/// The end does not hang on the lines: a reader that went away fails the
+/// writes, which is ignored, and one that stopped reading blocks them, so a
+/// signal-masked watchdog thread ends the process once [`START_STOP`] runs
+/// out, with the refusal's status if one was printed or 0 otherwise. Once
+/// `stopped` is written, [`os::commit_stop_exit`] keeps a second signal from
+/// overwriting exit 0 with exit 1 while stderr is being written.
+fn stop_start(cause: &Stop) {
+    use std::io::Write as _;
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let bound = thread::Builder::new()
+        .name("serve-stop-bound".to_owned())
+        .spawn(move || {
+            os::block_stop_signals();
+            if done_rx.recv_timeout(START_STOP) == Err(mpsc::RecvTimeoutError::Timeout) {
+                os::exit_now(event::refused().map_or(0, i32::from));
+            }
+        });
+    if let Err(e) = bound {
+        // With no bound the end still comes when the writes return.
+        let _ = writeln!(io::stderr(), "bloomery-serve: the stop's bound: {e}");
     }
-    let second = os::SecondStop {
-        before: crate::live::restore_from_signal,
-        line: SECOND_INTERRUPT,
-        code: 1,
+    let stopped = event::Event::Stopped {
+        cause: event::Cause::Signal,
+        exit: Code::Ok,
     };
-    let installed = os::on_stop(
-        move |cause| {
-            on_first(match cause {
-                os::StopCause::Interrupt => Stop::Sigint,
-                os::StopCause::Terminate => Stop::Sigterm,
-            });
-        },
-        second,
+    let Some(_stdout) = event::emit_last(&stopped) else {
+        drop(done_tx);
+        return;
+    };
+    os::commit_stop_exit(0);
+    let _ = writeln!(
+        io::stderr(),
+        "bloomery-serve: shutdown ({cause}) before the server was ready"
     );
-    if let Err(e) = installed {
-        panic!("cannot install the stop handlers: {e}");
-    }
+    let _ = done_tx;
+    os::exit_now(0)
 }
 
 /// How the orderly stop's wait ended ([`Shared::wait_stop`],
@@ -9756,7 +9831,7 @@ mod tests {
     /// spending its seconds. The servers start the way `run` starts them
     /// ([`Server::start`]); the engines are mocks owned by these gates alone.
     mod stop_wait {
-        use std::io::Read;
+        use std::io::{BufRead, BufReader, Read};
         use std::net::{SocketAddr, TcpStream};
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9769,6 +9844,7 @@ mod tests {
             FATAL_LINGER, Server, ServerConfig, Shared, State, Stop, Waited, exit_shutdown,
             refused, relock, stop_line, stopping, stopping_message, testserve,
         };
+        use crate::exit::Code;
         use crate::genloop::Slot;
         use crate::sched::{Reserve, Use};
         use crate::swap::Turn;
@@ -10487,6 +10563,432 @@ mod tests {
                     out.status
                 );
                 assert_eq!(err.contains(TORN), torn_down, "{case}: {err}");
+            }
+        }
+
+        /// A stop request that reaches a start, its listener bound early and
+        /// no server running yet, ends the process at once: the `stopped`
+        /// event naming the cause `signal`, the stop's stderr line, success,
+        /// and no teardown (no exit handler runs). A start that printed its
+        /// `error` event first ends with that refusal: no `stopped` follows
+        /// it and the status is the refusal's. A start whose stdout and
+        /// stderr lost their reader ends with success all the same. Each
+        /// case is a process of its own that asks itself to stop. Unix only:
+        /// Windows' request goes to a group on a console, which the contract
+        /// gate's server has.
+        #[cfg(unix)]
+        #[test]
+        fn a_stop_during_the_start_ends_it_with_the_stopped_event_unless_it_was_refused() {
+            const NAME: &str = "api::tests::stop_wait::\
+                                a_stop_during_the_start_ends_it_with_the_stopped_event_unless_it_was_refused";
+            // The fresh process's own argument: a filter no test's name is.
+            const FRESH: &str = "a-fresh-process-for-the-start-stop";
+            const TORN: &str = "an exit handler ran";
+            const STARTED: &str = "the start is under way";
+            const REFUSAL: Code = Code::NoModel;
+            extern "C" fn torn() {
+                eprintln!("{TORN}");
+            }
+            if let Some(case) = std::env::args().skip_while(|a| a != FRESH).nth(1) {
+                os::at_exit(torn).expect("the exit handler");
+                crate::event::enable();
+                let _listener =
+                    crate::listener::Listener::early("127.0.0.1:0").expect("the early listener");
+                let wait = match case.as_str() {
+                    // The stop ends this process long before the wait runs out.
+                    "loading" => Duration::from_secs(30),
+                    "refused" => {
+                        let _ = crate::exit::refused(REFUSAL, "the start's refusal", &[]);
+                        Duration::from_millis(500)
+                    }
+                    "unread" => {
+                        // The parent closes its ends of the two pipes on this line.
+                        println!("{STARTED}");
+                        std::thread::sleep(Duration::from_millis(500));
+                        Duration::from_secs(30)
+                    }
+                    other => panic!("no start ends as {other}"),
+                };
+                os::request_stop(std::process::id(), os::StopCause::Terminate)
+                    .expect("the stop request");
+                std::thread::sleep(wait);
+                std::process::exit(i32::from(REFUSAL.status()));
+            }
+            let exe = std::env::current_exe().expect("the test binary");
+            let fresh = |case: &str| {
+                let mut command = std::process::Command::new(&exe);
+                command
+                    .args(["--exact", NAME, FRESH, case, "--nocapture"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                os::spawn(&mut command).expect("the fresh process")
+            };
+            for (case, status, event, torn_down) in [
+                ("loading", 0, "stopped", false),
+                ("refused", i32::from(REFUSAL.status()), "error", true),
+            ] {
+                let out = fresh(case)
+                    .wait_with_output()
+                    .expect("the fresh process's end");
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(status), "{case}: {err}");
+                let text = String::from_utf8_lossy(&out.stdout);
+                let events: Vec<Value> = text
+                    .lines()
+                    .filter(|l| l.starts_with('{'))
+                    .map(json_of)
+                    .collect();
+                assert_eq!(events.len(), 1, "{case}: one event: {text}");
+                assert_eq!(events[0]["event"], event, "{case}: {text}");
+                assert_eq!(
+                    err.contains("bloomery-serve: shutdown (SIGTERM) before the server was ready"),
+                    !torn_down,
+                    "{case}: {err}"
+                );
+                assert_eq!(err.contains(TORN), torn_down, "{case}: {err}");
+                if !torn_down {
+                    assert_eq!(
+                        (&events[0]["cause"], &events[0]["exit"]),
+                        (&json!("signal"), &json!(0)),
+                        "{case}: {text}"
+                    );
+                }
+            }
+            let mut unread = fresh("unread");
+            let stdout = unread.stdout.take().expect("the piped stdout");
+            let started = BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line == STARTED);
+            assert!(started, "unread: the start's line never came");
+            drop(unread.stderr.take());
+            let until = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                if let Some(status) = unread.try_wait().expect("wait on the fresh process") {
+                    break status;
+                }
+                if Instant::now() >= until {
+                    let _ = unread.kill();
+                    let _ = unread.wait();
+                    panic!("unread: the start still ran 10 s after its stop");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(status.code(), Some(0), "unread: {status:?}");
+        }
+
+        /// Regression tests for start-stop edge cases:
+        /// - a second `SIGTERM` after `stopped` (`exit: 0`) is printed (while
+        ///   stderr is full) still exits 0, agreeing with the event;
+        /// - a non-blocking stdout pipe that is full when `SIGTERM` arrives and
+        ///   drained shortly after still delivers `stopped` (`exit: 0`) intact;
+        /// - a permanently full blocking stdout pipe still ends within the
+        ///   watchdog bound instead of hanging;
+        /// - a refused start whose teardown outlasts `START_STOP` is not killed
+        ///   by the watchdog when a `SIGTERM` arrives after its `error` event.
+        #[cfg(unix)]
+        #[test]
+        fn a_start_stop_handles_full_pipes_repeated_signals_and_slow_refusal() {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            use std::process::Stdio;
+
+            const NAME: &str = "api::tests::stop_wait::\
+                                a_start_stop_handles_full_pipes_repeated_signals_and_slow_refusal";
+            const FRESH: &str = "a-fresh-process-for-start-stop-edges";
+            const TORN: &str = "an exit handler ran";
+            const READY_LINE: &str = "armed-for-edge-test";
+            const REFUSAL: Code = Code::NoModel;
+
+            extern "C" fn torn() {
+                eprintln!("{TORN}");
+            }
+
+            if let Some(case) = std::env::args().skip_while(|a| a != FRESH).nth(1) {
+                os::at_exit(torn).expect("the exit handler");
+                crate::event::enable();
+                let _listener =
+                    crate::listener::Listener::early("127.0.0.1:0").expect("the early listener");
+                match case.as_str() {
+                    "wait-on-stdout" => {
+                        println!("{READY_LINE}");
+                        std::thread::sleep(Duration::from_secs(30));
+                    }
+                    "wait-on-stderr" => {
+                        eprintln!("{READY_LINE}");
+                        std::thread::sleep(Duration::from_secs(30));
+                    }
+                    "refused-slow" => {
+                        let _ = crate::exit::refused(REFUSAL, "the start's refusal", &[]);
+                        os::request_stop(std::process::id(), os::StopCause::Terminate)
+                            .expect("the stop request");
+                        std::thread::sleep(Duration::from_millis(2500));
+                        std::process::exit(i32::from(REFUSAL.status()));
+                    }
+                    other => panic!("no edge case {other}"),
+                }
+                return;
+            }
+
+            let set_nonblocking = |fd: libc::c_int, nonblock: bool| {
+                // SAFETY: `fd` is a valid open pipe descriptor owned by this test.
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                assert!(flags >= 0, "F_GETFL failed");
+                let next = if nonblock {
+                    flags | libc::O_NONBLOCK
+                } else {
+                    flags & !libc::O_NONBLOCK
+                };
+                // SAFETY: `fd` is valid and `next` preserves existing status flags.
+                assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, next) }, 0);
+            };
+            let make_pipe = || -> (OwnedFd, OwnedFd) {
+                let mut fds = [0 as libc::c_int; 2];
+                // SAFETY: `fds` is a valid two-int array.
+                assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+                for fd in fds {
+                    // SAFETY: `fd` is an open pipe descriptor returned by `pipe`.
+                    let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                    assert_eq!(rc, 0);
+                }
+                // SAFETY: `pipe` returned two fresh owned descriptors.
+                unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+            };
+            let fill_pipe = |w: &OwnedFd, keep_nonblocking: bool| -> usize {
+                set_nonblocking(w.as_raw_fd(), true);
+                let chunk = [b'\n'; 4096];
+                let mut total = 0usize;
+                loop {
+                    // SAFETY: `w` is open and `chunk` is a live buffer.
+                    let n =
+                        unsafe { libc::write(w.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
+                    if n > 0 {
+                        total += usize::try_from(n).unwrap_or(0);
+                    } else {
+                        break;
+                    }
+                }
+                loop {
+                    let b = b'\n';
+                    // SAFETY: `w` is open and `b` is a live 1-byte buffer.
+                    let n = unsafe { libc::write(w.as_raw_fd(), std::ptr::from_ref(&b).cast(), 1) };
+                    if n == 1 {
+                        total += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !keep_nonblocking {
+                    set_nonblocking(w.as_raw_fd(), false);
+                }
+                total
+            };
+            let drain_nonblocking = |r: &OwnedFd| -> Vec<u8> {
+                set_nonblocking(r.as_raw_fd(), true);
+                let mut out = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    // SAFETY: `r` is open and `buf` is a live mutable buffer.
+                    let n =
+                        unsafe { libc::read(r.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                    if n > 0 {
+                        out.extend_from_slice(&buf[..usize::try_from(n).unwrap_or(0)]);
+                    } else {
+                        break;
+                    }
+                }
+                out
+            };
+            let wait_child = |child: &mut std::process::Child, bound: Duration, label: &str| {
+                let until = Instant::now() + bound;
+                loop {
+                    if let Some(status) = child.try_wait().expect("try_wait") {
+                        return status;
+                    }
+                    if Instant::now() >= until {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("{label}: still alive after {bound:?}");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+
+            let exe = std::env::current_exe().expect("the test binary");
+
+            // 1. Repeated SIGTERM after `stopped` (exit: 0) with full stderr:
+            //    exit status must agree with the event (0, never 1).
+            for round in 0..10 {
+                let (err_r, err_w) = make_pipe();
+                fill_pipe(&err_w, false);
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.args(["--exact", NAME, FRESH, "wait-on-stdout", "--nocapture"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::from(err_w));
+                let mut child = os::spawn(&mut cmd).expect("spawn double-signal");
+                drop(cmd);
+                let mut out = BufReader::new(child.stdout.take().expect("stdout"));
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert!(out.read_line(&mut line).expect("read") > 0, "no ready line");
+                    if line.trim() == READY_LINE {
+                        break;
+                    }
+                }
+                os::request_stop(child.id(), os::StopCause::Terminate).expect("1st SIGTERM");
+                line.clear();
+                loop {
+                    line.clear();
+                    assert!(
+                        out.read_line(&mut line).expect("read stopped") > 0,
+                        "round {round}: no stopped line"
+                    );
+                    if line.starts_with('{') {
+                        break;
+                    }
+                }
+                let ev = json_of(line.trim());
+                assert_eq!(
+                    (&ev["event"], &ev["cause"], &ev["exit"]),
+                    (&json!("stopped"), &json!("signal"), &json!(0)),
+                    "round {round}: {ev}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+                let _ = os::request_stop(child.id(), os::StopCause::Terminate);
+                std::thread::sleep(Duration::from_millis(10));
+                let _ = drain_nonblocking(&err_r);
+                let status = wait_child(&mut child, Duration::from_secs(5), "double-signal");
+                assert_eq!(
+                    status.code(),
+                    Some(0),
+                    "round {round}: event said exit 0, process exited {status:?}"
+                );
+            }
+
+            // 2. Non-blocking full stdout drained after 100 ms: `stopped` must
+            //    not be dropped on WouldBlock.
+            {
+                let (out_r, out_w) = make_pipe();
+                let child_out = out_w.try_clone().expect("clone stdout write end");
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.args(["--exact", NAME, FRESH, "wait-on-stderr", "--nocapture"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(child_out))
+                    .stderr(Stdio::piped());
+                let mut child = os::spawn(&mut cmd).expect("spawn nonblocking-full-stdout");
+                drop(cmd);
+                let mut err = BufReader::new(child.stderr.take().expect("stderr"));
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert!(err.read_line(&mut line).expect("read") > 0, "no ready line");
+                    if line.trim() == READY_LINE {
+                        break;
+                    }
+                }
+                // Fill stdout after libtest's startup banner and arming are done.
+                let pad = fill_pipe(&out_w, true);
+                drop(out_w);
+                os::request_stop(child.id(), os::StopCause::Terminate).expect("SIGTERM");
+                std::thread::sleep(Duration::from_millis(100));
+                // Drain in a thread while child finishes writing `stopped` and exits.
+                let drain = std::thread::spawn(move || {
+                    let mut all = Vec::new();
+                    let mut file = std::fs::File::from(out_r);
+                    let _ = file.read_to_end(&mut all);
+                    all
+                });
+                let status = wait_child(
+                    &mut child,
+                    Duration::from_secs(5),
+                    "nonblocking-full-stdout",
+                );
+                let raw = drain.join().expect("drain stdout");
+                assert_eq!(
+                    status.code(),
+                    Some(0),
+                    "nonblocking-full-stdout: {status:?}"
+                );
+                assert!(raw.len() >= pad, "missing pad bytes");
+                let text = String::from_utf8_lossy(&raw);
+                let events: Vec<Value> = text
+                    .lines()
+                    .filter(|l| l.starts_with('{'))
+                    .map(json_of)
+                    .collect();
+                assert_eq!(
+                    events.len(),
+                    1,
+                    "nonblocking-full-stdout: expected stopped event, got tail {:?}",
+                    &text[text.len().saturating_sub(200)..]
+                );
+                assert_eq!(
+                    (&events[0]["event"], &events[0]["cause"], &events[0]["exit"]),
+                    (&json!("stopped"), &json!("signal"), &json!(0)),
+                    "nonblocking-full-stdout: {events:?}"
+                );
+            }
+
+            // 3. Permanently full blocking stdout: must still terminate within
+            //    the watchdog bound instead of hanging.
+            {
+                let (_out_r, out_w) = make_pipe();
+                let child_out = out_w.try_clone().expect("clone stdout write end");
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.args(["--exact", NAME, FRESH, "wait-on-stderr", "--nocapture"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(child_out))
+                    .stderr(Stdio::piped());
+                let mut child = os::spawn(&mut cmd).expect("spawn blocking-full-stdout");
+                drop(cmd);
+                let mut err = BufReader::new(child.stderr.take().expect("stderr"));
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert!(err.read_line(&mut line).expect("read") > 0, "no ready line");
+                    if line.trim() == READY_LINE {
+                        break;
+                    }
+                }
+                fill_pipe(&out_w, false);
+                drop(out_w);
+                os::request_stop(child.id(), os::StopCause::Terminate).expect("SIGTERM");
+                let status = wait_child(&mut child, Duration::from_secs(6), "blocking-full-stdout");
+                assert_eq!(status.code(), Some(0), "blocking-full-stdout: {status:?}");
+            }
+
+            // 4. Slow refusal teardown (> START_STOP) after SIGTERM: watchdog
+            //    must not kill teardown before exit handlers run.
+            {
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.args(["--exact", NAME, FRESH, "refused-slow", "--nocapture"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let out = os::spawn(&mut cmd)
+                    .expect("spawn refused-slow")
+                    .wait_with_output()
+                    .expect("wait refused-slow");
+                let err = String::from_utf8_lossy(&out.stderr);
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert_eq!(
+                    out.status.code(),
+                    Some(i32::from(REFUSAL.status())),
+                    "refused-slow: {err}"
+                );
+                let events: Vec<Value> = text
+                    .lines()
+                    .filter(|l| l.starts_with('{'))
+                    .map(json_of)
+                    .collect();
+                assert_eq!(events.len(), 1, "refused-slow: {text}");
+                assert_eq!(events[0]["event"], "error", "refused-slow: {text}");
+                assert!(
+                    err.contains(TORN),
+                    "refused-slow: watchdog killed teardown before exit handlers ran: {err}"
+                );
             }
         }
 

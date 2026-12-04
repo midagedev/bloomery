@@ -193,7 +193,7 @@ Read stdout line by line. Every line has `"schema":"bloomery.event/1"`; refuse a
 | `{"event":"plan","place":"a","tiers":[...]}` | once, after the plan and before `ready`: where the load puts the weights (below); a seat whose plan states no tiers prints none |
 | `{"event":"ready","url":"http://H:P","model":...,"ctx":...,"slots":...,"place":...}` | requests are served: send them now; `model` is the name the server answers to, and `/v1/models` lists it |
 | `{"event":"error","exit":N,"code":"...","message":"...","hint":"...","next":[[...]]}` | before every non-zero exit |
-| `{"event":"stopped","cause":"...","exit":N}` | the server ended |
+| `{"event":"stopped","cause":"...","exit":N}` | the server ended, or a stop request ended its start |
 
 A start by name whose target asks one row (`--model NAME:VARIANT`, or a name with one automatic row) runs no plan child
 when the cache holds that row's whole set, each file with its `.verified` marker, by the listing kept at the row's pinned
@@ -207,7 +207,8 @@ not the plan's (a file beside the row that fails to download, a path that cannot
 a pick, with its own exit code and no `pick` event.
 
 **Wait for the `ready` line, or for `GET /health` to answer 200.** Not before. `cause` is `signal` (SIGINT or SIGTERM,
-the orderly stop, exit 0), `shutdown` (`POST /shutdown`, exit 0), `engine` (exit 70) or `listener`.
+exit 0: the orderly stop, or a start stopped before `ready`), `shutdown` (`POST /shutdown`, exit 0), `engine` (exit 70)
+or `listener`.
 
 Until `ready`, every route answers 503, and `GET /health` says where the start is:
 
@@ -251,21 +252,25 @@ A catalog name is a start by name. A `--model` value that is an existing path is
 names `-m`: a file you already have starts with `-m PATH` or `--hf REPO[:QUANT]`. The automatic pick never takes
 Q8_0, Q6_K or Q5_K_M or a row with `"verified":false`; name one to start it (`--model NAME:Q8_0`).
 
-Stop the server with SIGTERM to the pid you started, then wait for `stopped` and exit 0. The orderly stop holds from
-`ready` on: the handlers are armed when the server begins to serve, so a SIGTERM or SIGINT while the model is still
-being fetched, planned or loaded takes the default action and ends the process with no `stopped` and no `error` event.
-That holds for `bloomery-serve` and `bloomery-serve-metal` alike. Before `ready`, stop by the pid and treat the missing
-event as the stop. An orderly stop at any phase would need the handler armed in `main`, before the fetch, with the
-fetch and the load checking a stop flag between files; neither server does that.
+Stop the server with SIGTERM to the pid you started, then wait for `stopped` and exit 0. `bloomery-serve` and
+`bloomery-serve-metal` answer the stop from the moment the port is bound, just before `bound`: the handlers are armed
+there, before the pick, the fetch, the plan and the load. A SIGTERM or SIGINT that reaches the start before its server
+takes over, moments before `ready`, ends it at once: `stopped` (`cause` `signal`, exit 0) is the last line on stdout
+and no `ready` comes before it. Nothing was served yet, so nothing is waited for, and a download it interrupts is left
+as a killed process leaves it. From there on the request is the orderly stop, which waits for the answers in flight. A
+start that already printed its `error` event ends with that refusal and prints no `stopped`. Two signals sent back to
+back can end the start with exit 1 and no event: the second ends the process at once, as it does after `ready`. Before
+the port is bound (the arguments, the driver's check) a signal takes the default action.
 
 `bloomery-serve-ds41` and `bloomery-serve-qwen38`, the binaries of one seat each, speak the same events and exit
-codes. A start by name is `bloomery-serve`'s and `bloomery-serve-metal`'s.
+codes. They bind their port once the model is loaded, so a signal before their `ready` takes the default action: no
+`stopped`, and the signal's status. A start by name is `bloomery-serve`'s and `bloomery-serve-metal`'s.
 
 ## Exit codes
 
 | Exit | Code | Meaning | Next |
 |---|---|---|---|
-| 0 | `ok` | Success, an orderly stop, or a request that only prints. | - |
+| 0 | `ok` | Success, an orderly stop, a start stopped before `ready`, or a request that only prints. | - |
 | 1 | `refused` | A refusal no other code names yet. | read the message |
 | 64 | `usage` | A flag, a value, a name or a combination the server refuses; a model whose every row is unverified or explicit-only, started by its name alone. | run with --help; the message names the flag or value; for a model with no automatic row, `next` lists `--model NAME:VARIANT` for each row |
 | 65 | `unsupported` | A model or file no seat of the server serves, among them an `--embd-model` file of an architecture no side seat serves; a start by name whose every row the seat's plan refuses as unsupported. | run with --recommend --json for what this machine serves |

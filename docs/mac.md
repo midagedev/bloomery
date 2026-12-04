@@ -179,8 +179,7 @@ are read again on every pick. Inkling 2 Mini's folder is the one exception to a 
 are tensors, so a header-only copy cannot be planned. While the cache lacks it, the pick decides it from its bytes
 against the free memory (`fit: estimate`, `ctx` null), and the start plans the folder once it is downloaded, judging
 `--ctx` and `--draft` then. The events, the `/health` phases and the exit codes are the CUDA server's, and
-[`agents.md`](agents.md#on-a-mac) says how an agent reads them, the orderly stop's limit (it holds from `ready` on)
-included.
+[`agents.md`](agents.md#on-a-mac) says how an agent reads them, a stop before `ready` included.
 
 The flags it takes: `--model NAME[:VARIANT]` (a catalog name, never a path), `-m`/`--model-file` or `--hf` (one of the
 three), `--recommend`, `--dry-run`, `--json`, `--host`, `--port`, `--ctx` (also `--ctx-size` and `-c`; unset, the

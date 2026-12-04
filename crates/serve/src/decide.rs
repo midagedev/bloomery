@@ -744,9 +744,9 @@ impl DecideServer {
             ctx,
         } = self;
         let url = event::url(listener.local_addr());
-        // The signals are installed before the listener serves, the generative
-        // server's owner of them: the first SIGINT/SIGTERM is this server's
-        // orderly stop too.
+        // The stop requests are this server's before the listener serves,
+        // through the generative server's owner of them: the first
+        // SIGINT/SIGTERM is this server's orderly stop too.
         install_signals({
             let shared = Arc::clone(&shared);
             move |stop| {
