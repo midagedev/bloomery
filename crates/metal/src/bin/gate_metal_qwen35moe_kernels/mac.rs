@@ -20,7 +20,10 @@
 //! flag it runs every row in order, each on a device opened at its own
 //! instance, dropped before the next row opens. A row's clauses size every
 //! launch from the geometry its kernels hold (`Harness::geom`), never from a
-//! build's host.
+//! build's host. A row whose delta layer gates with a sigmoid defers the
+//! step's clauses the shared referee judges through that gate
+//! ([`Table::DeltaGate`]): each prints `SKIP` naming the referee, and is
+//! neither run nor counted.
 //!
 //! `--instance NAME` runs one row (an unknown name is refused by name, with
 //! the rows); `--fixture PATH` names the fixture's trunk file (the Mac's
@@ -47,7 +50,8 @@ use bloomery_metal::device::MetalDevice;
 use bloomery_metal::instance::{
     self, INKLING2_MINI, Instance, LFM3_ATTN, LLAMA_ATTN, LLAMA_ATTN_GQA3, LLAMA_ATTN_H64,
     NEOX_ATTN_GQA5, NEOX_ATTN_GQA6, NEOX_ATTN_GQA7, NEOX_ATTN_H64_GQA7, QWEN3_ATTN_GQA2,
-    QWEN3MOE_A3B, QWEN35MOE_A3B, QWEN35MOE_GDN48, QWEN35MOE_GQA4, QWEN35MOE_GQA6, REGISTERED,
+    QWEN3MOE_A3B, QWEN4_35B_A3B, QWEN35MOE_A3B, QWEN35MOE_GDN48, QWEN35MOE_GQA4, QWEN35MOE_GQA6,
+    REGISTERED,
 };
 use bloomery_metal::kernels::{
     Geometry, HeadNormParams, Kernels, LoadNorm, MatvecParams, Mode, NormOnLoad, Quant,
@@ -557,6 +561,20 @@ enum Table {
         kept: &'static [&'static str],
         own: &'static [&'static [mutants::Mutant]],
     },
+    /// The delta row's clauses at an instance that is another registered
+    /// instance's but for the gate of its delta layer, a sigmoid: every other
+    /// axis is a row's that has a fixture. The step's clauses the shared
+    /// referee judges through the gate ([`STEP_REFEREE_CLAUSES`]) are
+    /// deferred, each `SKIP` naming the referee, because `oracle_delta.rs`
+    /// applies the SiLU at every instance; the rest (the prompt pass's rows,
+    /// held to the step's bits, the step's refusal table, the head-normed
+    /// mat-vecs and the head norm over rows) run as the delta row's do. The
+    /// mutants of the clauses that run in both tables (`kept`) and the
+    /// instance's own (`own`).
+    DeltaGate {
+        kept: &'static [&'static str],
+        own: &'static [&'static [mutants::Mutant]],
+    },
     /// The clauses of the attention kernels an instance's group size and head
     /// width shape (the decode flash, the rows flash and the prefill flash, the
     /// NaN and refusal clauses) on its own geometry: an instance that is another
@@ -605,6 +623,18 @@ const INSTANCE_ROWS: &[InstanceRow] = &[
         instance: &QWEN35MOE_A3B,
         fixture: "qwen35moe",
         table: Table::Whole,
+    },
+    // Qwen4-35B-A3B is Qwen3.6's shape but for the sigmoid output gate of its
+    // delta layer. Its clauses draw their parameters and read no fixture; the
+    // one named is the base instance's, which the gate opens where it runs and
+    // names in the row's header. A Qwen4 layer's own tensors are not covered.
+    InstanceRow {
+        instance: &QWEN4_35B_A3B,
+        fixture: "qwen35moe",
+        table: Table::DeltaGate {
+            kept: mutants::QWEN4_KEPT,
+            own: &[mutants::QWEN4_MUTANTS],
+        },
     },
     InstanceRow {
         instance: &QWEN3MOE_A3B,
@@ -747,7 +777,9 @@ const INSTANCE_ROWS: &[InstanceRow] = &[
 
 /// Every instance of `registry` has exactly one of `rows`, and every row is
 /// of a registered instance: a row the gate does not run is an instance whose
-/// launches no clause sizes.
+/// launches no clause sizes. A row kind an instance's own property picks (its
+/// own kernels: [`Table::Twin`]; a sigmoid delta gate: [`Table::DeltaGate`])
+/// is exactly the instances that have it.
 fn rows_cover_registry(rows: &[InstanceRow], registry: &[Instance]) -> Result<(), String> {
     for inst in registry {
         match rows.iter().filter(|r| *r.instance == *inst).count() {
@@ -762,6 +794,15 @@ fn rows_cover_registry(rows: &[InstanceRow], registry: &[Instance]) -> Result<()
     {
         return Err(format!(
             "instance {}: a twin row is exactly an instance that brings its own kernels",
+            row.instance.name
+        ));
+    }
+    if let Some(row) = rows.iter().find(|r| {
+        r.instance.key.delta.is_some_and(|d| d.sigmoid_gate)
+            != matches!(r.table, Table::DeltaGate { .. })
+    }) {
+        return Err(format!(
+            "instance {}: a delta-gate row is exactly an instance whose delta layer gates with a sigmoid",
             row.instance.name
         ));
     }
@@ -1173,6 +1214,41 @@ fn run_row(args: &[String], row: &InstanceRow) -> Row {
     if failed { Row::Failed } else { Row::Passed }
 }
 
+/// The clauses of the step whose numerator the shared referee judges through
+/// the delta layer's output gate. `shared/oracle_delta.rs` applies the SiLU at
+/// every instance, whatever gate the layer's axes name, so at a sigmoid gate
+/// each of these is red on a correct kernel: a [`Table::DeltaGate`] row
+/// defers them. A clause of `clauses_delta::wide` the list does not name is
+/// not deferred: it runs there.
+const STEP_REFEREE_CLAUSES: [&str; 5] = [
+    "delta_step",
+    "delta_roll",
+    "delta_ring",
+    "delta_partial",
+    "delta_nan",
+];
+
+/// The delta row's clause `name`: the clause itself, but at a
+/// [`Table::DeltaGate`] row, for a clause the step's referee judges through
+/// the gate ([`STEP_REFEREE_CLAUSES`]), a `SKIP` that names the referee. The
+/// clause is then neither run nor counted as passed.
+fn deferred_at_a_sigmoid_gate<'a>(
+    row: &InstanceRow,
+    name: &'static str,
+    run: ClauseRun<'a>,
+) -> (&'static str, ClauseRun<'a>) {
+    if matches!(row.table, Table::DeltaGate { .. }) && STEP_REFEREE_CLAUSES.contains(&name) {
+        let why = format!(
+            "deferred at {}: the step's referee (crates/metal/src/bin/shared/oracle_delta.rs) \
+             applies the SiLU output gate at every instance, so the numerator this clause judges \
+             through the layer's sigmoid gate is not judged here",
+            row.instance.name
+        );
+        return (name, Box::new(move || Ok(Verdict::Skip(why.clone()))));
+    }
+    (name, run)
+}
+
 /// The row's clauses in the order the gate runs them. The mat-vec, norm,
 /// embed, seg and head-norm families come in gate order, then the token's
 /// kernels in the token DAG's. A new kernel adds one line.
@@ -1195,9 +1271,10 @@ fn clause_table<'a>(
                 Box::new(move || twin_units(row, of)) as ClauseRun<'a>,
             )))
             .collect(),
-        Table::Delta { .. } => instances()
+        Table::Delta { .. } | Table::DeltaGate { .. } => instances()
             .chain(clauses_delta::wide(ctx))
             .chain(clauses_rows::wide(ctx))
+            .map(|(name, run)| deferred_at_a_sigmoid_gate(row, name, run))
             .collect(),
         Table::Attention { .. } => instances()
             .chain(clauses_attention::table(ctx))
@@ -1412,6 +1489,8 @@ pub fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use bloomery_metal::kernels::HeadMap;
+
     use super::*;
 
     /// Every mutant of every row's table edits the row's instance source as
@@ -1434,6 +1513,136 @@ mod tests {
             "{} mutants do not apply:\n{}",
             bad.len(),
             bad.join("\n")
+        );
+    }
+
+    /// The gate's rows cover the registry, and a row that misstates its delta
+    /// gate is refused by name: the sigmoid-gate instance on the delta row
+    /// (the five clauses the referee judges through the gate would be red on
+    /// a correct kernel) and a SiLU-gate one on the delta-gate row (five
+    /// clauses deferred that could run). No device is opened.
+    #[test]
+    fn a_delta_gate_row_is_exactly_a_sigmoid_gate_instance() {
+        rows_cover_registry(INSTANCE_ROWS, REGISTERED).expect("the gate's rows cover the registry");
+        let gate_row = INSTANCE_ROWS
+            .iter()
+            .position(|r| matches!(r.table, Table::DeltaGate { .. }))
+            .expect("a delta-gate row");
+        let delta_row = INSTANCE_ROWS
+            .iter()
+            .position(|r| matches!(r.table, Table::Delta { .. }))
+            .expect("a delta row");
+        for (at, table, name) in [
+            (
+                gate_row,
+                Table::Delta {
+                    kept: &[],
+                    own: &[],
+                },
+                "qwen4_35b_a3b",
+            ),
+            (
+                delta_row,
+                Table::DeltaGate {
+                    kept: &[],
+                    own: &[],
+                },
+                "qwen35moe_gdn48",
+            ),
+        ] {
+            let rows: Vec<InstanceRow> = INSTANCE_ROWS
+                .iter()
+                .enumerate()
+                .map(|(i, r)| InstanceRow {
+                    instance: r.instance,
+                    fixture: r.fixture,
+                    table: if i == at { table } else { r.table },
+                })
+                .collect();
+            assert_eq!(
+                rows_cover_registry(&rows, REGISTERED),
+                Err(format!(
+                    "instance {name}: a delta-gate row is exactly an instance whose delta layer gates with a sigmoid"
+                ))
+            );
+        }
+    }
+
+    /// The numerators the step's referee gives Qwen4's delta layer when every
+    /// column's gate input is `z`, from one drawn lane, conv input and taps.
+    fn refereed_numerators(z: f32) -> Vec<f64> {
+        let delta = Geometry::of(&QWEN4_35B_A3B).delta;
+        let n_k = clauses_delta::KEY_HEADS;
+        let ch = delta.channels(n_k).expect("the key heads' channels fit");
+        let x = oracle::activations(ch, 0x5EED, 0.3);
+        let conv_w = oracle::activations(delta.conv_taps * ch, 0x5EEE, 0.5);
+        let heads = oracle::activations(delta.value_heads, 0x5EEF, 1.0);
+        let decay_slope = vec![-0.5f32; delta.value_heads];
+        let norm_w = oracle::activations(delta.head_cols, 0x5EF0, 0.5);
+        let state = oracle::activations(
+            delta.state_elems(1).expect("one lane of state fits"),
+            0x5EF1,
+            0.04,
+        );
+        let ring = oracle::activations(delta.ring_elems(n_k).expect("the ring fits"), 0x5EF2, 0.05);
+        let z = vec![z; delta.value_heads * delta.head_cols];
+        oracle_delta::step(&oracle_delta::StepIn {
+            delta: &delta,
+            n_k,
+            map: HeadMap::Tiled,
+            lane: 0,
+            lane_out: 0,
+            pos: 4,
+            eps: 1e-6,
+            lanes: 1,
+            x: &x,
+            conv_w: &conv_w,
+            b: &heads,
+            a: &heads,
+            dt: &heads,
+            ssm_a: &decay_slope,
+            z: &z,
+            norm_w: &norm_w,
+            state: &state,
+            ring: &ring,
+        })
+        .expect("the referee's step is finite on finite draws")
+        .g
+    }
+
+    /// [`Table::DeltaGate`] defers [`STEP_REFEREE_CLAUSES`] on one fact: at a
+    /// layer whose axes name a sigmoid gate the step's referee still gates
+    /// with the SiLU. The ratio of the numerators at gate inputs 2 and 1 is
+    /// the two gates' ratio there (`silu(1) == sigmoid(1)`), so it tells the
+    /// gate the referee applied. The day the referee reads the layer's gate
+    /// this is red: the clauses run at the sigmoid-gate row then, and the
+    /// table and the list go. No device is opened.
+    #[test]
+    fn the_step_referee_gates_a_sigmoid_layer_with_the_silu() {
+        let at_one = refereed_numerators(1.0);
+        let at_two = refereed_numerators(2.0);
+        let (e1, e2) = ((-1.0f64).exp(), (-2.0f64).exp());
+        let silu = 2.0 * (1.0 + e1) / (1.0 + e2);
+        let sigmoid = (1.0 + e1) / (1.0 + e2);
+        let mut judged = 0usize;
+        for (one, two) in at_one
+            .iter()
+            .zip(&at_two)
+            .filter(|(one, _)| one.abs() > 1e-3)
+        {
+            judged += 1;
+            let ratio = two / one;
+            assert!(
+                (ratio - silu).abs() < 1e-9 * silu,
+                "the step's referee gates a sigmoid layer by a rule apart from the SiLU: the \
+                 numerator's ratio at gate inputs 2 and 1 is {ratio:e}, the SiLU's {silu:e}, the \
+                 sigmoid's {sigmoid:e}. STEP_REFEREE_CLAUSES are no longer red on a correct \
+                 kernel there: run them at the sigmoid-gate row and drop Table::DeltaGate"
+            );
+        }
+        assert!(
+            judged > 0,
+            "no column's numerator at gate input 1 is apart from zero: the ratio judges nothing"
         );
     }
 }

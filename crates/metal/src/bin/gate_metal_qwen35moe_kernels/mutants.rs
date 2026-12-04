@@ -45,6 +45,7 @@ pub fn all(table: Table) -> Vec<(&'static Mutant, Program)> {
             .collect(),
         Table::Shaped { kept, own }
         | Table::Delta { kept, own }
+        | Table::DeltaGate { kept, own }
         | Table::Attention { kept, own }
         | Table::Window { kept, own }
         | Table::Prologue { kept, own } => {
@@ -386,11 +387,11 @@ pub const GROUP_MUTANTS: &[Mutant] = &[
     Mutant {
         name: "attn_one_gqa_read_as_8",
         clause: "attn_f16",
-        why: "the one-pass flash's query head reads key head head / 8, whatever the group",
+        why: "the one-pass flash's query head (and the selected-token flash's) reads key head head / 8, whatever the group",
         edits: &[(
             "uint kv = head / BLOOMERY_ATTN_GQA;",
             "uint kv = head / 8u;",
-            1,
+            2,
         )],
     },
     Mutant {
@@ -616,11 +617,11 @@ pub const WINDOW_MUTANTS: &[Mutant] = &[
     Mutant {
         name: "window_one_gqa_read_as_8",
         clause: "attn_window",
-        why: "the one-pass flash's query head reads key head head / 8, whatever the group: at group 4 a head attends another key head's window and the last two key heads' rows are never stored",
+        why: "the one-pass flash's query head (and the selected-token flash's) reads key head head / 8, whatever the group: at group 4 a head attends another key head's window and the last two key heads' rows are never stored",
         edits: &[(
             "uint kv = head / BLOOMERY_ATTN_GQA;",
             "uint kv = head / 8u;",
-            1,
+            2,
         )],
     },
     Mutant {
@@ -977,6 +978,62 @@ pub const GDN48_MUTANTS: &[Mutant] = &[
     },
 ];
 
+/// The mutants of the clauses the sigmoid-gate row runs that the 48-value-head
+/// row runs too: the prompt pass's rows' and the head norm over rows'. The
+/// step's seven are not here: that row defers their clauses, because the
+/// step's referee applies the SiLU gate (`mac.rs`, `Table::DeltaGate`).
+pub const QWEN4_KEPT: &[&str] = &[
+    "rows_ring_slot",
+    "snap_row_late",
+    "snap_ring_dropped",
+    "lanes_ring_off_by_one",
+    "lanes_ring_unmoved",
+    "lanes_ring_last_only",
+    "lanes_ring_unchecked",
+    "lanes_commit_reads_write_lane",
+    "rows_lane_parity",
+    "rows_ring_inner",
+    "rows_lane_unchecked",
+    "rows_prep_prev_row",
+    "rows_prep_value_head",
+    "rows_prep_value_flag",
+    "rows_recur_decay_row",
+    "rows_post_partial_block",
+    "rows_post_gate_row",
+    "headnorm_rows_head",
+    "headnorm_rows_no_raise",
+];
+
+/// The defects only a sigmoid output gate shows. The delta layer applies its
+/// gate at two places, the step's row and the prompt pass's state-free half,
+/// and each edit spells one of them out as the SiLU: one function at Qwen3.6's
+/// SiLU gate, so the same program there, and another at Qwen4's, where the two
+/// halves disagree on a row's numerator. The gate function's own body
+/// (`gdn_gate`) has no mutant here: only the step's clauses judge its value,
+/// and the sigmoid-gate row defers them.
+pub const QWEN4_MUTANTS: &[Mutant] = &[
+    Mutant {
+        name: "rows_prep_gate_silu",
+        clause: "delta_rows",
+        why: "the prompt pass's state-free half gates a row with the SiLU, not the layer's output gate: at Qwen4 every row's numerator is not the step's",
+        edits: &[(
+            "gdn_gate(z[(ulong)r * args.z_stride + h * head + tid])",
+            "z[(ulong)r * args.z_stride + h * head + tid] / (1.0f + exp(-z[(ulong)r * args.z_stride + h * head + tid]))",
+            1,
+        )],
+    },
+    Mutant {
+        name: "step_gate_silu",
+        clause: "delta_rows",
+        why: "the step's row gates its numerator with the SiLU, not the layer's output gate: at Qwen4 every row's numerator is not the prompt pass's",
+        edits: &[(
+            "gdn_gate(z_row[h * head + col])",
+            "(z_row[h * head + col] / (1.0f + exp(-z_row[h * head + col])))",
+            1,
+        )],
+    },
+];
+
 const TAIL_STORE_FIND: &str =
     "    for (short row = 0; row < NR0 && first_row + row < rows; ++row) {\n        float sum_all";
 const TAIL_STORE_REPLACE: &str =
@@ -1047,11 +1104,11 @@ pub const MUTANTS: &[Mutant] = &[
     Mutant {
         name: "embed_no_raise",
         clause: "embed",
-        why: "an id past the vocabulary raises nothing (both embeddings')",
+        why: "an id past the vocabulary raises nothing (the Q4_K table, the typed tables and IQ4_NL)",
         edits: &[(
             "raise(faults, args.layer, BLOOMERY_FAULT_SITE_TOKEN_ID);",
             "",
-            2,
+            3,
         )],
     },
     Mutant {
@@ -1141,8 +1198,8 @@ pub const MUTANTS: &[Mutant] = &[
     Mutant {
         name: "router_logit",
         clause: "router_logit",
-        why: "one component of every float4 product is dropped",
-        edits: &[("acc += w.x * h.x", "acc += 0.f", 1)],
+        why: "one component of every float4 product is dropped, in router35 and in the pre-normed router35_plain",
+        edits: &[("acc += w.x * h.x", "acc += 0.f", 2)],
     },
     Mutant {
         name: "router_ids",
@@ -1181,11 +1238,11 @@ pub const MUTANTS: &[Mutant] = &[
     Mutant {
         name: "router_bounds",
         clause: "router_bounds",
-        why: "the last threadgroup does not run the epilogue",
+        why: "the last threadgroup does not run the epilogue, in router35 and in the pre-normed router35_plain",
         edits: &[(
             "if (last_flag == 1u) {\n        route_last(",
             "if (last_flag == 2u) {\n        route_last(",
-            1,
+            2,
         )],
     },
     Mutant {
@@ -1209,8 +1266,8 @@ pub const MUTANTS: &[Mutant] = &[
         clause: "router_norm_nan",
         why: "a norm the threadgroup cannot take raises nothing",
         edits: &[(
-            "raise(faults, args.layer, BLOOMERY_FAULT_SITE_NORM_QUANT);",
-            "",
+            "    if (!rms_usable(total, scale)) {\n        if (tid == 0u) {\n            raise(faults, args.layer, BLOOMERY_FAULT_SITE_NORM_QUANT);",
+            "    if (!rms_usable(total, scale)) {\n        if (tid == 0u) {\n            ",
             1,
         )],
     },
@@ -1670,12 +1727,12 @@ pub const MUTANTS: &[Mutant] = &[
     Mutant {
         name: "attn_score_scale",
         clause: "attn_f16",
-        why: "the score is twice the scaled dot, in the segmented and the one-pass flash",
+        why: "the score is twice the scaled dot, in the segmented flash, in the one-pass flash and in the selected-token flash that copies its loop",
         edits: &[
             (
                 "float score = dot * args.scale;",
                 "float score = dot * args.scale * 2.0f;",
-                1,
+                2,
             ),
             (
                 "float score = (sixteen + simd_shuffle_xor(sixteen, ushort(16))) * args.scale;",
@@ -1695,8 +1752,8 @@ pub const MUTANTS: &[Mutant] = &[
         clause: "attn_fault",
         why: "a live key count of zero or past the cache raises nothing",
         edits: &[(
-            "raise(faults, args.layer, BLOOMERY_FAULT_SITE_KEY_COUNT);",
-            "",
+            "        if (key_bad) {\n            raise(faults, args.layer, BLOOMERY_FAULT_SITE_KEY_COUNT);",
+            "        if (key_bad) {\n            ",
             1,
         )],
     },
@@ -3131,18 +3188,18 @@ pub const MUTANTS: &[Mutant] = &[
     Mutant {
         name: "attn_one_chunk_rescale",
         clause: "attn_f16",
-        why: "a SIMD group of the one-pass flash never rescales its sums when a later chunk raises its maximum",
+        why: "a SIMD group of the one-pass flash (and of the selected-token flash that copies its loop) never rescales its sums when a later chunk raises its maximum",
         edits: &[(
             "float factor = m > -INFINITY ? exp(m - new_m) : 0.0f;",
             "float factor = 1.0f;",
-            1,
+            2,
         )],
     },
     Mutant {
         name: "attn_one_merge_unscaled",
         clause: "attn_f16",
-        why: "the one-pass merge adds each SIMD group's sums at its own maximum, not rescaled to the largest",
-        edits: &[("float f = exp(pm[g] - big);", "float f = 1.0f;", 1)],
+        why: "the one-pass merge (the selected-token flash's too) adds each SIMD group's sums at its own maximum, not rescaled to the largest",
+        edits: &[("float f = exp(pm[g] - big);", "float f = 1.0f;", 2)],
     },
     Mutant {
         name: "attn_one_store_owner",
