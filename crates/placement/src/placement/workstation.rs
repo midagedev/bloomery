@@ -1180,7 +1180,12 @@ pub struct HostNeed {
     pub shadows: u64,
     /// The host's reserves less the part reads ([`HostNeed::read_ahead`]) and less the yields'
     /// bytes past the K/V's: the split's window and the churn pool's room are the cap's room
-    /// those yields leave, taken out of the reserves where the shadows cannot go below 0.
+    /// those yields leave, taken out of the reserves where the shadows cannot go below 0. What
+    /// comes out stops at the window beside the host's named reserves and the row cache, which a
+    /// load holds whatever it yields: the rounding of whole experts a yield list passes the window
+    /// by (under one expert) is not taken from them. A list that passes it by a whole expert or
+    /// more is taken out whole, so these reserves fall under the named terms and
+    /// [`HostNeed::classes`] refuses the need.
     pub reserves: u64,
     pub extra: u64,
     /// Owned part results and their concurrent read/normalization scratch during loading, never
@@ -1227,16 +1232,40 @@ impl HostNeed {
             .saturating_add(totals.stage_kv_bytes)
             .saturating_add(totals.kv_host_bytes);
         let yielded = totals.grow.yield_bytes;
+        // The reserves the host names (the part reads' own term aside) and the row cache are
+        // held at load whatever a yield list frees: only the window beside them is idle.
+        let held = host
+            .reserves
+            .iter()
+            .filter(|(name, _)| name != PART_READS)
+            .map(|(_, bytes)| *bytes)
+            .fold(totals.row_reserve_bytes, u64::saturating_add);
+        let reserves = totals.reserve_bytes.saturating_sub(reads);
+        // The yields past the K/V's bytes (the churn pool's room and the window's, which the
+        // split kept on the host at load) free the window the plan reserves. Whole experts round
+        // a yield list up, so it can pass the window by less than one expert: that excess is
+        // rounding, not the named reserves' or the rows', and the reserves stop at them. An excess
+        // of a whole expert or more is no rounding: it is taken out as it is, the reserves fall
+        // under the named terms, and [`HostNeed::classes`] refuses the need as not the plan's.
+        let freed = yielded.saturating_sub(kv);
+        let window = reserves.saturating_sub(held);
+        let whole_expert = totals
+            .grow
+            .yields
+            .iter()
+            .map(|y| y.bytes)
+            .max()
+            .unwrap_or(0);
+        let freed = if freed.saturating_sub(window) < whole_expert {
+            freed.min(window)
+        } else {
+            freed
+        };
         HostNeed {
             experts: totals.expert_bytes,
             tables: totals.table_bytes,
             shadows: kv.saturating_sub(yielded),
-            // The yields past the K/V's bytes (the churn pool's room and the window's, which
-            // the split kept on the host at load) free the window the plan reserves.
-            reserves: totals
-                .reserve_bytes
-                .saturating_sub(reads)
-                .saturating_sub(yielded.saturating_sub(kv)),
+            reserves: reserves.saturating_sub(freed),
             extra,
             read_ahead: reads,
             arena: totals.nvme_arena_bytes,

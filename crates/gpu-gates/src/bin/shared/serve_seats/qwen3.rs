@@ -2484,6 +2484,7 @@ fn decide_q35(
                 file: path,
                 file_is_there: true,
                 looked: &[],
+                unfit: None,
                 need,
                 ctx: slot_ctx.saturating_mul(slots),
             };

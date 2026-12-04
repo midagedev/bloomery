@@ -24,7 +24,7 @@ use super::{roles, spec};
 use crate::arch::coverage;
 use crate::arch::place_hybrid;
 use crate::placement::accepts::{Program, routed_rule};
-use crate::placement::ctx_ask::{PlanRefusal, Short};
+use crate::placement::ctx_ask::PlanRefusal;
 use crate::placement::heads::{HeadLayout, model_row_heads};
 use crate::placement::workstation::{self, HostRead, TierBatchBytes};
 use bloomery_levers::KvHost;
@@ -143,18 +143,6 @@ impl PlanRefusal for PlaceError {
             Self::Broken(v) => Some(v),
             Self::Placement(_) | Self::BatchOver { .. } => None,
         }
-    }
-
-    /// The common reading ([`PlanRefusal::base_short`]: the card's, and the K/V
-    /// pages past the host's room), and the NVMe tier's floor over the room
-    /// ([`PlacementError::host_room_short`]), which carries the slots' and the
-    /// context's host bytes. A set context over them is a short host with the
-    /// largest share that holds (or that none does), and the default steps
-    /// down to it, where the refusal had stopped the load by its own name
-    /// before the slots' share was asked.
-    fn short(&self) -> Option<Short> {
-        self.base_short()
-            .or_else(|| self.placement()?.host_room_short())
     }
 }
 

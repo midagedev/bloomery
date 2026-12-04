@@ -364,7 +364,9 @@
 //!   `--ctx-size` serves its default one slot with no `paged` line (the
 //!   rule has no count to reduce, and the placement left the draft off) on a
 //!   plan that pages (`paged_default_serves_one_column`, the `cache` line's
-//!   arena), `--parallel 4` serves four requests as one pass, each with its
+//!   arena) and says so once in its `paged experts` record, the room given and
+//!   the arena the `cache` line names (`paged_default_says_it_pages`),
+//!   `--parallel 4` serves four requests as one pass, each with its
 //!   alone ids (`paged_parallel_serves_one_pass`, `paged_parallel_ids_as_alone`), with
 //!   a round of all four slots in one pass (`paged_parallel_rounds_carry_all_slots`), and
 //!   `BLOOMERY_DRAFT=mtp` serves one slot with the draft on
@@ -5132,9 +5134,15 @@ mod gate {
                 .find_map(|w| w.strip_prefix(k)?.strip_prefix('='))
                 .map(str::to_owned)
         };
+        // The paged-slots rule's line. PIN(2026-12-05): the plan that pages host experts prints
+        // its own `paged experts` record at start (`record::PAGED_EXPERTS`), which also begins
+        // `paged `; the clauses below read the rule's line, and that record has a clause of its
+        // own (`paged_default_says_it_pages`). Was every line that begins `paged `, which made
+        // `paged_default_serves_one_column` and `paged_draft_mtp_serves_one_slot` read the
+        // record as the rule's line and fail once the record existed.
         let paged_line = |text: &str| {
             text.lines()
-                .find(|l| l.starts_with("paged "))
+                .find(|l| l.starts_with("paged ") && !l.starts_with(record::PAGED_EXPERTS.head))
                 .map(str::to_owned)
         };
         let listened = |text: &str| -> Result<bool, GateError> {
@@ -5174,6 +5182,22 @@ mod gate {
             &mut ok,
             "paged_default_serves_one_column",
             one && paged.is_none() && arena.is_some_and(|a| a > 0),
+        );
+        // The plan that pages says so once: the record names the room the server was given and
+        // bytes it leaves to the drive, and the arena the cache line's tier reports.
+        let says = record::Log::of(&text, record::BLOOMERY_SERVE_QWEN38)
+            .first(&record::PAGED_EXPERTS)?
+            .map(|l| -> Result<(u64, u64, u64), ReadError> {
+                Ok((l.u64("paged")?, l.u64("room")?, l.u64("arena")?))
+            })
+            .transpose()?;
+        println!("paged: the paged-experts record {says:?}");
+        check(
+            &mut ok,
+            "paged_default_says_it_pages",
+            says.is_some_and(|(paged, room, tier)| {
+                paged > 0 && room == paged_room && Some(tier) == arena
+            }),
         );
         // `off`, set on every server of this clause, reaches the `plan`
         // record: its `residency lever` record names `off` with why `set`
@@ -5579,14 +5603,22 @@ mod gate {
                     ),
             );
         } else {
+            // PIN(2026-12-05): the NVMe tier's floor over the room is a short host for the
+            // default's context search (`PlanRefusal::short` folds `host_room_short`), so the
+            // two-slot default, whose floor at its least context (4096 positions a slot) sits
+            // over this room (the room is under the two-slot floor at one position, and the
+            // floor only rises with the context), ends as the search's common refusal naming
+            // the slots, the host and the room; was the plan's own `HostRoomFloor` words, which
+            // ended the start at the target before the search asked a smaller context.
+            // FAIL-first: a `short` that leaves out `host_room_short` prints those words, red on
+            // `with --ctx unset, 2 slot(s) at 4096 positions`.
             check(
                 &mut ok,
                 "paged_floor_set_parallel_is_refused_by_the_floor",
                 failed
                     && line.is_none()
-                    && text.contains(&format!(
-                        "the host room {room} B is under the NVMe expert tier's floor"
-                    ))
+                    && text.contains("with --ctx unset, 2 slot(s) at 4096 positions")
+                    && text.contains(&format!("on a host that holds {room}:"))
                     && !listened(&text)?,
             );
         }

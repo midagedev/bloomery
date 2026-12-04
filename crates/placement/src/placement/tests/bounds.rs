@@ -1128,6 +1128,61 @@ fn a_host_need_is_held_by_page_class() {
         assert_eq!(with_reads.bytes(), reading.bytes());
         assert_eq!(reading.bytes(), need.bytes() - extra + 17);
     }
+    // Yields past the K/V's bytes free the window the split reserved; whole experts round them
+    // up, so a yield list can pass the window by less than one expert. That excess never comes
+    // out of the host's named reserves or the row cache: the need's reserves stop at them, the
+    // window reads 0, and the classes still account every byte. An excess of a whole expert or
+    // more is no rounding and is not stopped ([`a_yield_excess_of_a_whole_expert_is_not_the_plans`]).
+    // PIN(2026-12-05): the q4fit small-machine mirror ended `the host need is not this plan's`
+    // at every context whose growth yields (reserves 1,179,648 B under the named reserves and the
+    // row cache); the bound is the named reserves + rows, the window the least of the two, and
+    // only for an excess under the list's largest expert.
+    let named: u64 = 100 + 40 + 30 + 20;
+    let kv = plan.host.shadow_bytes + plan.host.stage_kv_bytes + plan.host.kv_host_bytes;
+    // `n` experts of `unit` bytes, the yield list of a split that keeps them on the host.
+    let yielding = |n: u64, unit: u64| {
+        let mut p = plan.clone();
+        p.host.grow.yields = (0..n)
+            .map(|id| Yield {
+                layer: 0,
+                id: id as u32,
+                bytes: unit,
+            })
+            .collect();
+        p.host.grow.yield_bytes = n * unit;
+        p
+    };
+    let how = Hosting {
+        lock: false,
+        arena_pinned: false,
+    };
+    // Five experts of 5 B free kv + window + 3: the window passed by 3 B, under one expert.
+    let rounded = yielding(5, 5);
+    assert_eq!(rounded.host.grow.yield_bytes, kv + window + 3);
+    let tight = HostNeed::of(&rounded, extra);
+    assert_eq!(
+        tight.reserves,
+        named + rows,
+        "the yields past the window stop at the named reserves and the rows"
+    );
+    let classes = tight
+        .classes(&rounded, how)
+        .expect("a need whose yields pass the window by the rounding is still this plan's");
+    assert_eq!(
+        classes.bytes(),
+        tight.bytes(),
+        "the classes sum to the need"
+    );
+    let inside = {
+        let mut p = plan.clone();
+        p.host.grow.yield_bytes = kv + window - 2;
+        HostNeed::of(&p, extra)
+    };
+    assert_eq!(
+        inside.reserves,
+        named + rows + 2,
+        "yields inside the window take exactly their bytes out of it"
+    );
     // The table: each term's class under both holdings.
     let locked = Hosting {
         lock: true,
@@ -1221,6 +1276,83 @@ fn a_host_need_is_held_by_page_class() {
         thin.classes(&plan, loose),
         Err(NeedClassError::NotThePlans { .. })
     ));
+}
+
+/// A yield list passes the window the plan reserves by the rounding of whole experts, under one
+/// expert, and the need's reserves stop at the host's named terms there
+/// ([`a_host_need_is_held_by_page_class`]). An excess of a whole expert or more is no rounding but a
+/// plan whose books do not close: its reserves are taken out as they are, fall under the named
+/// reserves and the row cache, and the classes refuse the need as not this plan's, by name.
+///
+/// FAIL-first: a bound with no limit at the list's largest expert takes an excess of a whole
+/// expert as rounding too: the reserves stop at the named terms and the rows (198 B, where the
+/// plan's books say 187 B) and the classes account a need that is not the plan's.
+#[test]
+fn a_yield_excess_of_a_whole_expert_is_not_the_plans() {
+    use workstation::{
+        CHECKPOINTS_RESERVE, HostNeed, Hosting, NeedClassError, OS_RESERVE, POINT_ROWS_RESERVE,
+        TIER_BATCH_HOST_RESERVE,
+    };
+    let model = layered(3);
+    let machine = Machine {
+        cards: vec![bytes_card("c", HEAD + 6 * EXPERT, 0..3)],
+        tiers: Vec::new(),
+        nodes: vec![Node {
+            host: Host {
+                usable_bytes: 1 << 40,
+                reserves: vec![
+                    (OS_RESERVE.to_string(), 100),
+                    (TIER_BATCH_HOST_RESERVE.to_string(), 40),
+                    (CHECKPOINTS_RESERVE.to_string(), 30),
+                    (POINT_ROWS_RESERVE.to_string(), 20),
+                ],
+            },
+            unified: None,
+        }],
+    };
+    let mut plan = plan_with(&model, &machine, 4096, &NoKv, None).expect("plans");
+    let (named, rows, window, kv) = (190u64, 8u64, 5u64, 17u64);
+    plan.host.row_reserve_bytes = rows;
+    plan.host.reserve_bytes += rows + window;
+    plan.host.shadow_bytes = kv;
+    let held = HostNeed::of(&plan, 0);
+    assert_eq!(held.reserves, named + rows + window, "the plan's own terms");
+    // `n` experts of 11 B, the yield list of a split that keeps them on the host.
+    let yielding = |n: u64| {
+        let mut p = plan.clone();
+        p.host.grow.yields = (0..n)
+            .map(|id| Yield {
+                layer: 0,
+                id: id as u32,
+                bytes: 11,
+            })
+            .collect();
+        p.host.grow.yield_bytes = n * 11;
+        p
+    };
+    let how = Hosting {
+        lock: false,
+        arena_pinned: false,
+    };
+    // Three experts pass kv + window by one whole expert (the boundary: rounding is under one),
+    // four by two.
+    for (n, passed) in [(3u64, 11u64), (4, 22)] {
+        let over = yielding(n);
+        assert_eq!(over.host.grow.yield_bytes, kv + window + passed);
+        let need = HostNeed::of(&over, 0);
+        assert_eq!(
+            need.reserves,
+            named + rows - passed,
+            "{passed} B past the window come out of the reserves as they are"
+        );
+        match need.classes(&over, how) {
+            Err(NeedClassError::NotThePlans { why }) => assert!(
+                why.contains("under the host's named reserves"),
+                "an excess of {passed} B: {why}"
+            ),
+            other => panic!("an excess of {passed} B past the window is not rounding: {other:?}"),
+        }
+    }
 }
 
 /// A card's bytes are every term the plan counts on it but the headroom.

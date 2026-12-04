@@ -583,12 +583,24 @@ fn the_books_close_at_the_floor_and_at_the_cap_with_the_pool_budgeted() {
 
 /// The sums of [`the_books_close_at_the_floor_and_at_the_cap_with_the_pool_budgeted`], over a
 /// plan of the pool model made at `room`.
+///
+/// The cap's sum takes every yield's bytes out of the reserves. [`workstation::HostNeed`] takes
+/// out no more than the window beside the host's named reserves and the row cache, where a yield
+/// list passes the window by the rounding of whole experts (under one expert); there the need
+/// holds that excess more than the sum below, and its headroom is that much under it. The plans
+/// asserted here pass no such window, and the assertion on the reserves says so.
 fn assert_books(plan: &Plan<'_>, room: u64) {
     let (h, g) = (&plan.host, &plan.host.grow);
     let need = workstation::HostNeed::of(plan, 0);
+    let kv = h.shadow_bytes + h.stage_kv_bytes + h.kv_host_bytes;
     assert!(
-        g.yield_bytes > h.shadow_bytes + h.stage_kv_bytes + h.kv_host_bytes,
+        g.yield_bytes > kv,
         "the yields pass the K/V's bytes, the case the sums below are about"
+    );
+    assert_eq!(
+        need.reserves + (g.yield_bytes - kv),
+        h.reserve_bytes - need.read_ahead,
+        "the yields come out of the reserves whole: none passes the window"
     );
     let sum = |terms: &[u64]| terms.iter().map(|&t| i128::from(t)).sum::<i128>();
     let cap_state = sum(&[

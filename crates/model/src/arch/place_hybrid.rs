@@ -573,11 +573,12 @@ impl PlanRefusal for PlaceError {
         }
     }
 
-    /// The common reading ([`PlanRefusal::base_short`]), and the host's: a longer context leaves
-    /// more routed experts to the host, and the body serves no NVMe tier past it
-    /// ([`PlaceError::NoNvmeTier`]), so a smaller context is what that refusal asks for. The host
-    /// held its need less the bytes it paged.
-    fn short(&self) -> Option<Short> {
+    /// The host's: a longer context leaves more routed experts to the host, and the body serves no
+    /// NVMe tier past it ([`PlaceError::NoNvmeTier`]), so a smaller context is what that refusal
+    /// asks for. The host held its need less the bytes it paged. And the card's: a prompt batch
+    /// over what the card has left. The common arms ([`PlanRefusal::short`]) read around these,
+    /// the NVMe tier's floor over the room among them.
+    fn own_short(&self) -> Option<Short> {
         match self {
             Self::NoNvmeTier { paged, need, .. } => Some(Short {
                 on: Side::Host,
@@ -589,7 +590,7 @@ impl PlanRefusal for PlaceError {
                 need: *reserve,
                 room: *left,
             }),
-            _ => self.base_short(),
+            _ => None,
         }
     }
 }
@@ -3045,6 +3046,70 @@ mod tests {
         assert_eq!(chosen.slot_ctx, 4096);
         assert!(
             matches!(chosen.rule, Rule::Fitted { from, short } if from == 16 * 1024 && short.on == Side::Host),
+            "fitted from the target on the host"
+        );
+    }
+
+    /// The NVMe expert tier's floor over the host room is a short host on the hybrid body too, as
+    /// it is on every other family's: [`PlanInputs::plan_with_slots`] splits the tier first (a room
+    /// under the tier's floor is [`PlacementError::HostRoomFloor`], the only host refusal of a
+    /// body that serves the tier: the tiered and inkling2 seats) and tests
+    /// [`PlaceError::NoNvmeTier`] after it (a room over the floor and under the host need), so a
+    /// family that read one of the two would step an unset context down at one room and refuse it
+    /// at the other. FAIL-first: `short` read as the body's own two arms and the common ones
+    /// without the floor (the floor's refusal is `None`, so the first probe at the model's limit
+    /// ends the start as the plan's error and the search never runs).
+    #[test]
+    fn the_nvme_tier_floor_is_a_short_host_on_the_hybrid_body() {
+        use crate::placement::ctx_ask::{Ask, Limit, Rule, Steps, choose, probe_of};
+        const ROOM: u64 = 100 * 1024;
+        const PER_POS: u64 = 10;
+        const STEPS: Steps = Steps {
+            floor: 1024,
+            step: 1024,
+        };
+        const LIMIT: Limit = Limit {
+            positions: 64 * 1024,
+            source: "trained",
+        };
+        let floor_at = |c: u64| {
+            PlaceError::Placement(PlacementError::HostRoomFloor {
+                room: ROOM,
+                floor: c * PER_POS,
+                base: 0,
+                layer: 0,
+                need: c * PER_POS + ROOM,
+                arena: None,
+            })
+        };
+        assert_eq!(
+            floor_at(8192).short(),
+            Some(Short {
+                on: Side::Host,
+                need: 8192 * PER_POS,
+                room: ROOM
+            })
+        );
+        // The floor's arena and draft readings stay no context's: not short.
+        let arena = PlaceError::Placement(PlacementError::NvTierArena {
+            arena: 9,
+            room: 16,
+            floor: 8,
+        });
+        assert_eq!(arena.short(), None);
+        let plan_at = |c: u64| {
+            probe_of(if c * PER_POS <= ROOM {
+                Ok(c)
+            } else {
+                Err(floor_at(c))
+            })
+        };
+        // The room holds 10,240 positions at the floor's bytes, so the largest step is 10,240.
+        let chosen = choose(Ask::Default, 1, LIMIT, STEPS, plan_at)
+            .expect("the default steps down to the largest context the floor holds");
+        assert_eq!(chosen.slot_ctx, 10 * 1024);
+        assert!(
+            matches!(chosen.rule, Rule::Fitted { from, short } if from == 64 * 1024 && short.on == Side::Host),
             "fitted from the target on the host"
         );
     }

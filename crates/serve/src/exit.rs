@@ -87,7 +87,9 @@ codes! {
         "The hub refused the credentials the request carried.";
     Lever = 78, "lever", "the message names the lever and the kind of value it takes",
         "A `BLOOMERY_*` value the server refuses.";
-    NoFit = 80, "no-fit", "choose the next smaller variant, a smaller context or fewer slots",
+    NoFit = 80, "no-fit",
+        "ask the --ctx-size `next` lists where it lists one (the largest that fits); else free the \
+         memory the message names, ask fewer slots, or the next smaller variant",
         "The model does not fit this machine as asked.";
     CardBusy = 81, "card-busy", "retry when the process holding the card ends",
         "A fit refusal on a card another process holds.";
@@ -195,6 +197,26 @@ mod tests {
         }
         assert_eq!(Code::from_status(2), None, "2 is no code of the table");
         assert_eq!(Code::from_name("no-such-code"), None);
+    }
+
+    /// `docs/agents.md` prints each code's status, name and hint as the table has them: a hint
+    /// reworded here and not there tells an agent two things. FAIL-first: the no-fit row of the doc
+    /// left with its old words after the table's hint changed.
+    #[test]
+    fn the_docs_table_prints_every_codes_status_name_and_hint() {
+        const DOC: &str = include_str!("../../../docs/agents.md");
+        for code in Code::ALL.iter().filter(|c| **c != Code::Ok) {
+            let row = format!("| {} | `{}` | ", code.status(), code.name());
+            let line = DOC
+                .lines()
+                .find(|l| l.starts_with(&row))
+                .unwrap_or_else(|| panic!("{code:?}: no row `{row}` in docs/agents.md"));
+            assert!(
+                line.ends_with(&format!(" | {} |", code.hint())),
+                "{code:?}: the docs row's hint is not the table's:\n{line}\n{}",
+                code.hint()
+            );
+        }
     }
 
     /// The table's numbers are the contract an agent keys on: a renumbered code is a break, not a

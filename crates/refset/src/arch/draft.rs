@@ -66,6 +66,18 @@ impl DraftFrom {
     }
 }
 
+impl DraftFrom {
+    /// The file was found by the pick, not named: beside the target, or the family's own path.
+    /// Such a file is a guess about the target (the shared draft of one model sits in a directory
+    /// of another's files), so an unset draft that does not read it is off, never a refusal; the
+    /// row's lever ([`DraftFrom::Lever`]) is the user's word and a checkpoint folder
+    /// ([`DraftFrom::Folder`]) the target's own, and a refusal of either ends the start.
+    #[must_use]
+    pub fn is_found(self) -> bool {
+        matches!(self, DraftFrom::Beside | DraftFrom::Family(_))
+    }
+}
+
 /// One family's beside-file draft.
 #[derive(Debug)]
 pub struct BesideDraft {
@@ -475,6 +487,15 @@ mod tests {
     };
     use crate::arch::all;
     use std::path::{Path, PathBuf};
+
+    /// Only a file the pick found is a guess an unset draft may decline.
+    #[test]
+    fn only_a_found_draft_is_a_guess() {
+        assert!(DraftFrom::Beside.is_found());
+        assert!(DraftFrom::Family(MTP_LEVER).is_found());
+        assert!(!DraftFrom::Lever(MTP_LEVER).is_found());
+        assert!(!DraftFrom::Folder.is_found());
+    }
 
     /// The qwen4exp row, as the function it replaced answered, written out
     /// here with the literals: the file name, the path and the three

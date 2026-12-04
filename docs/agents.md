@@ -276,7 +276,7 @@ codes. A start by name is `bloomery-serve`'s and `bloomery-serve-metal`'s.
 | 75 | `retry` | A refusal that clears by itself: the hub is busy, or the load was held back. | retry later |
 | 77 | `denied` | The hub refused the credentials the request carried. | set HF_TOKEN and accept the repo's licence on its page |
 | 78 | `lever` | A `BLOOMERY_*` value the server refuses. | the message names the lever and the kind of value it takes |
-| 80 | `no-fit` | The model does not fit this machine as asked. | choose the next smaller variant, a smaller context or fewer slots |
+| 80 | `no-fit` | The model does not fit this machine as asked. | ask the --ctx-size `next` lists where it lists one (the largest that fits); else free the memory the message names, ask fewer slots, or the next smaller variant |
 | 81 | `card-busy` | A fit refusal on a card another process holds. | retry when the process holding the card ends |
 | 82 | `disk-short` | The cache's filesystem cannot take the download. | free disk space, or set BLOOMERY_CACHE to a larger drive |
 | 83 | `port-in-use` | The address the server was asked to listen on is taken. | use --port 0 or another port |

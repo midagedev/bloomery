@@ -11,9 +11,12 @@
 //! under it, a multiple of the step and no less than the floor, whose plan
 //! holds. A plan is short when its card cannot hold the load's resident bytes
 //! plus that context's sequence state, when its unified pool no card share
-//! fits, or when its host cannot hold what the card then leaves it where the
-//! body has no tier past the host ([`Probe::Short`]); any other refusal is
-//! the seat's error as it stands. A seat whose unset residency runs on its
+//! fits, or when its host cannot hold what the card then leaves it: the NVMe
+//! expert tier's floor over the room ([`PlacementError::host_room_short`]),
+//! the K/V pages a host-backed room holds, or, on a body that serves no tier
+//! past the host, the experts it would page ([`Probe::Short`]); any other
+//! refusal is the seat's error as it stands (a set arena, or the draft's host
+//! experts, past the room: no context's). A seat whose unset residency runs on its
 //! plan also leaves the default the experts that rule needs: a plan whose
 //! card holds fewer than the rule's least in a layer is short too
 //! ([`card_experts_floor`]), so the card's room is not all spent on context.
@@ -98,9 +101,10 @@ pub enum Side {
     /// state pass its bytes, or leave its experts under the floor
     /// ([`card_experts_floor`]).
     Card,
-    /// The host: the experts the card leaves it pass its room, on a body
-    /// that serves no tier past the host, or the K/V pages it holds pass
-    /// the room with no routed expert left on it
+    /// The host: the NVMe expert tier's floor passes its room
+    /// ([`PlacementError::host_room_short`]), the experts the card leaves it
+    /// pass its room on a body that serves no tier past the host, or the K/V
+    /// pages it holds pass the room with no routed expert left on it
     /// ([`PlacementError::kv_host_short`]).
     Host,
 }
@@ -124,6 +128,26 @@ pub struct Short {
     pub need: u64,
     /// Its bytes for them.
     pub room: u64,
+}
+
+impl Short {
+    /// What to change when `on` is short at the least context tried, over `slots`. The host's
+    /// are those of [`PlacementError::HostRoomFloor`]: free host memory, or a placement whose
+    /// cards hold more of the model, the room's reading and the lever that gives it, and
+    /// fewer slots only where there is more than one to drop. The card's words are the plain two
+    /// (`gate_qwen3_serve` and `gate_qwen38_serve` read them as they are).
+    fn advice(on: Side, slots: usize) -> String {
+        match on {
+            Side::Card => "ask fewer slots or a smaller model file".to_owned(),
+            Side::Host => format!(
+                "free host memory, load by a placement whose cards hold more of the model, {}or \
+                 ask a smaller model file; a room read from the host is the reading less {} B, the \
+                 host bytes the load's own start may take, and BLOOMERY_HOST_ROOM gives one",
+                if slots > 1 { "ask fewer slots, " } else { "" },
+                super::workstation::HOST_DRIFT
+            ),
+        }
+    }
 }
 
 impl<P> From<Short> for Probe<P> {
@@ -206,9 +230,9 @@ impl PlacementError {
     /// room leaves over that floor ([`PlacementError::NvTierArena`]), an arena
     /// under its least ([`PlacementError::NvTierArenaUnder`]), or the draft's
     /// host experts past the room ([`PlacementError::DraftHostRoom`]). Every
-    /// other refusal is `None`. A seat that asks the slots' share before it
-    /// refuses reads the NVMe tier's floor through
-    /// [`PlacementError::host_room_short`] instead.
+    /// other refusal is `None`. [`PlanRefusal::short`] reads only the NVMe
+    /// tier's floor among them, through [`PlacementError::host_room_short`]:
+    /// the others are no context's.
     pub fn host_floor_short(&self) -> Option<Short> {
         let (need, room) = match self {
             Self::HostRoomFloor { floor, room, .. } => (*floor, *room),
@@ -226,10 +250,10 @@ impl PlacementError {
 
     /// This refusal as the host room under the NVMe expert tier's floor
     /// ([`PlacementError::HostRoomFloor`]) at the context the plan was made,
-    /// the numbers those of [`PlacementError::host_floor_short`]. A seat that
-    /// asks the slots' share folds it into [`PlanRefusal::short`] so the
-    /// search names the largest share that holds, or that not even the least
-    /// does, where the plan's own refusal ended the load without it. The
+    /// the numbers those of [`PlacementError::host_floor_short`].
+    /// [`PlanRefusal::short`] folds it, for every family, so the search names
+    /// the largest share that holds, or that not even the least does, where
+    /// the plan's own refusal ended the load without it. The
     /// other floors that reading names (an arena, the draft's experts) are
     /// no share's, and `None` here.
     pub fn host_room_short(&self) -> Option<Short> {
@@ -341,7 +365,7 @@ impl std::error::Error for Unpaged {}
 /// each family's error says which of its variants carry a placement error
 /// and a plan's violations, and the common reading is this one
 /// ([`PlanRefusal::base_short`]); a family whose body serves no tier past
-/// the host adds its host refusal.
+/// the host adds its host refusal through [`PlanRefusal::own_short`].
 pub trait PlanRefusal {
     /// The placement error this refusal carries, if any.
     fn placement(&self) -> Option<&PlacementError>;
@@ -363,10 +387,26 @@ pub trait PlanRefusal {
         self.card_short()
             .or_else(|| self.placement().and_then(PlacementError::kv_host_short))
     }
-    /// This refusal as a short memory, else `None`: [`PlanRefusal::base_short`]
-    /// unless the family's body adds the host's own, which it reads after it.
+    /// A short memory only this family's error carries, else `None`: a host or card refusal its
+    /// body raises itself (a load that serves no NVMe tier past the host, a prompt batch over its
+    /// card). The one place a family adds a reading: [`PlanRefusal::short`] reads it beside the
+    /// common arms, and is not overridden.
+    fn own_short(&self) -> Option<Short> {
+        None
+    }
+    /// This refusal as a short memory, else `None`: [`PlanRefusal::base_short`], the family's own
+    /// ([`PlanRefusal::own_short`]), and the NVMe expert tier's floor over the host room
+    /// ([`PlacementError::host_room_short`]), whose host terms carry the context's K/V pages and
+    /// the slots' saved states, so a smaller context lowers it. A set context over the floor is a
+    /// short host with the largest share that holds (or that none does), and the default steps
+    /// down to it; without this reading the default asked the model's limit and the plan's own
+    /// refusal ended the start before the search began. Every seat folds this one reading; a
+    /// family that overrode it instead of [`PlanRefusal::own_short`] could drop one of these
+    /// arms, and its seats would refuse where the others step down.
     fn short(&self) -> Option<Short> {
         self.base_short()
+            .or_else(|| self.own_short())
+            .or_else(|| self.placement().and_then(PlacementError::host_room_short))
     }
 }
 
@@ -574,8 +614,8 @@ impl<E: fmt::Display> fmt::Display for AskError<E> {
                     ),
                     None => write!(
                         f,
-                        "not even {floor} positions a slot fit; ask fewer slots or a smaller \
-                         model file"
+                        "not even {floor} positions a slot fit; {}",
+                        Short::advice(*on, *slots)
                     ),
                 }
             }
@@ -586,8 +626,8 @@ impl<E: fmt::Display> fmt::Display for AskError<E> {
             } => write!(
                 f,
                 "with --ctx unset, {slots} slot(s) at {floor} positions, the least the default \
-                 tries, take {need} bytes on a {on} that holds {room}: ask fewer slots or a \
-                 smaller model file"
+                 tries, take {need} bytes on a {on} that holds {room}: {}",
+                Short::advice(*on, *slots)
             ),
             Self::Plan(e) => write!(f, "{e}"),
         }
@@ -1301,6 +1341,179 @@ mod tests {
         assert_eq!(host(HostNeed { cards: 0, ..need }).pool_short(), None);
     }
 
+    /// A family refusal that keeps the trait's `short` and carries a placement error.
+    #[derive(Debug)]
+    struct Family(PlacementError);
+
+    impl PlanRefusal for Family {
+        fn placement(&self) -> Option<&PlacementError> {
+            Some(&self.0)
+        }
+
+        fn violations(&self) -> Option<&[Violation]> {
+            None
+        }
+    }
+
+    /// The NVMe tier's floor over the host room is a short host for every family, so an unset
+    /// context steps down to the largest whose floor the room holds, and a set one that does not
+    /// fit names the largest that does. The machine is the 12 GB card with 32 GB of RAM whose
+    /// no-flag start was refused `no-fit` at the model's limit: its room 19,841,970,176 B, the
+    /// floor's heaviest layer 380,108,800 B, and the floor's host terms 26,077,838,272 B at
+    /// 1,048,576 positions beside 1,439,219,520 B at 32,768 (the plan lines of that start and of
+    /// `--ctx-size 32768`); the terms between them are taken as linear in the positions, 24,255 B
+    /// a position [derived], so the largest context under the room is 744,448 [derived]. The
+    /// heaviest layer grows with the context too, so that is the optimistic end: the same
+    /// machine's plan, measured through the start, chose 675,840 (cgroup `MemoryMax` and
+    /// `BLOOMERY_CARD_MARGIN` on the RTX 5090, Qwen4-35B-A3B UD-IQ4_NL).
+    /// FAIL-first: a `short` that reads the card and the K/V pages alone (the refusal ends the
+    /// search at the target as a plan error, `Err(Plan)`).
+    #[test]
+    fn the_nvme_tier_floor_steps_an_unset_context_down_and_names_a_set_ones_largest() {
+        const ROOM: u64 = 19_841_970_176;
+        const HEAVY: u64 = 380_108_800;
+        const STATE_32K: u64 = 1_439_219_520;
+        const PER_POSITION: u64 = 24_255;
+        let limit = Limit {
+            positions: 1_048_576,
+            source: "trained",
+        };
+        let plan = |c: u64| -> Result<Probe<u64>, Family> {
+            let base = STATE_32K + PER_POSITION * c.saturating_sub(32_768);
+            let floor = base + 3 * HEAVY;
+            if floor <= ROOM {
+                return Ok(Probe::Holds(c));
+            }
+            probe_of(Err(Family(PlacementError::HostRoomFloor {
+                room: ROOM,
+                floor,
+                base,
+                layer: HEAVY,
+                need: floor + ROOM,
+                arena: None,
+            })))
+        };
+        let got = choose(Ask::Default, 1, limit, STEPS, plan).map_err(|e| format!("{e:?}"));
+        let got = got.expect("the default steps down to a context the floor holds");
+        assert_eq!(got.slot_ctx, 744_448);
+        let Rule::Fitted { from, short } = got.rule else {
+            panic!("not a fitted default");
+        };
+        assert_eq!((from, short.on, short.room), (1_048_576, Side::Host, ROOM));
+        assert!(short.need > ROOM, "the step above is short by its floor");
+        assert!(got.line().contains("from=1048576 host-short need="));
+        let set = choose(Ask::Set { total: 1_048_576 }, 1, limit, STEPS, plan)
+            .err()
+            .expect("a set context over the floor is refused");
+        assert!(
+            matches!(
+                set,
+                AskError::DoesNotFit {
+                    largest: Some(744_448),
+                    short: Short { on: Side::Host, .. },
+                    ..
+                }
+            ),
+            "{}",
+            match &set {
+                AskError::DoesNotFit { largest, .. } => format!("largest {largest:?}"),
+                other => format!("{other:?}"),
+            }
+        );
+        let nowhere = |c: u64| -> Result<Probe<u64>, Family> {
+            probe_of(Err(Family(PlacementError::HostRoomFloor {
+                room: 1,
+                floor: 2 + c,
+                base: 1,
+                layer: 1,
+                need: 3 + c,
+                arena: None,
+            })))
+        };
+        let least = choose(Ask::Default, 1, limit, STEPS, nowhere)
+            .err()
+            .expect("no context holds");
+        assert!(matches!(least, AskError::FloorShort { floor: 4096, .. }));
+    }
+
+    /// A refusal where not even the least context holds the host keeps the advice of the
+    /// refusal it replaces ([`PlacementError::HostRoomFloor`]): free host memory, a placement
+    /// whose cards hold more of the model, the room's reading and drift, and the lever that gives
+    /// the room; and it says "fewer slots" only over more than one slot, since one slot has none
+    /// to drop. The card's words stay the plain two. FAIL-first: the host's words as the card's
+    /// (a one-slot load told to ask fewer slots, no word of host memory or
+    /// `BLOOMERY_HOST_ROOM`).
+    #[test]
+    fn a_host_short_refusal_keeps_the_floors_advice_and_names_fewer_slots_over_one_only() {
+        let floor = |slots: usize, on: Side| -> String {
+            AskError::<String>::FloorShort {
+                floor: 4096,
+                slots,
+                short: Short {
+                    on,
+                    need: 9,
+                    room: 4,
+                },
+            }
+            .to_string()
+        };
+        let drift = super::super::workstation::HOST_DRIFT;
+        let host_advice = |fewer: &str| {
+            format!(
+                "free host memory, load by a placement whose cards hold more of the model, \
+                 {fewer}or ask a smaller model file; a room read from the host is the reading \
+                 less {drift} B, the host bytes the load's own start may take, and \
+                 BLOOMERY_HOST_ROOM gives one"
+            )
+        };
+        assert_eq!(
+            floor(1, Side::Host),
+            format!(
+                "with --ctx unset, 1 slot(s) at 4096 positions, the least the default tries, \
+                 take 9 bytes on a host that holds 4: {}",
+                host_advice("")
+            )
+        );
+        assert!(
+            floor(2, Side::Host).ends_with(&format!(": {}", host_advice("ask fewer slots, "))),
+            "{}",
+            floor(2, Side::Host)
+        );
+        // A set context no slot holds says the same, after the floor it searched.
+        let does_not_fit = |slots: usize| -> String {
+            AskError::<String>::DoesNotFit {
+                total: 1 << 20,
+                slot_ctx: 1 << 20,
+                slots,
+                short: Short {
+                    on: Side::Host,
+                    need: 9,
+                    room: 4,
+                },
+                largest: None,
+                floor: 4096,
+            }
+            .to_string()
+        };
+        assert!(
+            does_not_fit(1).ends_with(&format!(
+                "not even 4096 positions a slot fit; {}",
+                host_advice("")
+            )),
+            "{}",
+            does_not_fit(1)
+        );
+        assert!(!does_not_fit(1).contains("fewer slots"));
+        assert!(does_not_fit(3).contains("ask fewer slots, or ask a smaller model file"));
+        // The card's words are the seats' gates' (`gate_qwen3_serve`, `gate_qwen38_serve`).
+        assert!(
+            floor(2, Side::Card)
+                .ends_with("on a card that holds 4: ask fewer slots or a smaller model file"),
+            "{}",
+            floor(2, Side::Card)
+        );
+    }
+
     /// The K/V pages the host cannot hold are a short host at the pages' bytes and what the
     /// room leaves them, and only [`PlacementError::kv_host_short`] reads them: the card's and
     /// the host floor's readings leave them `None`, and [`PlanRefusal::base_short`] folds the
@@ -1338,7 +1551,7 @@ mod tests {
     /// reading leaves it `None`. FAIL-first: the arm taking the arena's floors too, the room and
     /// the floor swapped, or the reading on the card's side.
     #[test]
-    fn the_host_room_floor_reads_as_a_short_host_for_a_seat_that_folds_it() {
+    fn the_host_room_floor_reads_as_a_short_host_through_host_room_short_alone() {
         let floor = PlacementError::HostRoomFloor {
             room: 40,
             floor: 100,

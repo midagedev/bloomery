@@ -2997,6 +2997,10 @@ pub struct Draft38At<'a> {
     /// Every path the unset pick checked, in order. Empty means the caller
     /// only has `file`, and the off line names that one path.
     pub looked: &'a [PathBuf],
+    /// Why the draft reader refused `file` as a draft of this target, where the pick found it
+    /// by name (beside the target, the family's path) and no lever named it; `None` when it
+    /// reads, was named, or was not read.
+    pub unfit: Option<&'a str>,
     /// The positions the drafted run's last window needs at most over the
     /// run's arms, and `--ctx`.
     pub need: usize,
@@ -3018,6 +3022,11 @@ pub enum Draft38Off {
     /// Unset, and no regular file at any path the pick checked. The paths are
     /// every place it looked, in order.
     NoFile(Vec<PathBuf>),
+    /// Unset, and the file the pick found (beside the target, or the family's own path) was not
+    /// read as a draft of this target: its reader refused it with `why` (a draft of another model,
+    /// or a file the reader could not open; the reason says which). An explicit draft file
+    /// ([`MTP_DRAFT`]) is never read this way: its refusal ends the start.
+    Mismatch { file: PathBuf, why: String },
     /// Unset, and the last window needs `need` positions of `ctx`.
     Ctx { need: usize, ctx: usize },
     /// Unset on the Qwen3.8 seat, and the target's `name`, a matrix the
@@ -3068,6 +3077,12 @@ impl fmt::Display for Draft38Off {
                     }
                 }
             }
+            Draft38Off::Mismatch { file, why } => write!(
+                f,
+                "unset: the draft file {} found for this target was not read as one of its drafts \
+                 ({why}); set {MTP_DRAFT} to a draft that fits",
+                file.display()
+            ),
             Draft38Off::Ctx { need, ctx } => write!(
                 f,
                 "unset: the last window needs {need} positions, past --ctx {ctx}"
@@ -3097,8 +3112,9 @@ impl fmt::Display for Draft38Off {
 
 /// [`DRAFT`] unset on a qwen4exp file in `generate_qwen3moe`: the MTP draft
 /// (`None`) under `--place a` when its file is there; else why not — the
-/// first of `--place gate`, `--logits`, the route trace, no file and a last
-/// window past `--ctx`. None of them refuses the run: the plain path runs.
+/// first of `--place gate`, `--logits`, the route trace, no file, a file found
+/// by name that is not a draft of the target, and a last window past `--ctx`.
+/// None of them refuses the run: the plain path runs.
 #[must_use]
 pub fn draft38_unset(at: &Draft38At<'_>) -> Option<Draft38Off> {
     if !at.place_a {
@@ -3114,6 +3130,11 @@ pub fn draft38_unset(at: &Draft38At<'_>) -> Option<Draft38Off> {
             at.looked.to_vec()
         };
         Some(Draft38Off::NoFile(paths))
+    } else if let Some(why) = at.unfit {
+        Some(Draft38Off::Mismatch {
+            file: at.file.to_path_buf(),
+            why: why.to_owned(),
+        })
     } else if at.need > at.ctx {
         Some(Draft38Off::Ctx {
             need: at.need,

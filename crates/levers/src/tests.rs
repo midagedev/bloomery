@@ -1760,6 +1760,42 @@ fn residency38_unset_follows_the_plan() {
     );
 }
 
+/// The plan's host headroom is the reference workstation's figure on a read room (the `residency
+/// host` line's `headroom` and `host_usable`, 270 GB class), and the unset residency still takes
+/// the machine's own room: the pool must fit the smaller of the headroom and `mem_left` (the fresh
+/// reading's room past the plan's need). The machine is the 12 GB card with 32 GB of RAM at
+/// `MemAvailable` ~20 GB (the q4sih plan prints): 3,610 card experts over 40 layers (30 of 90 and
+/// 10 of 91), 1,782,380 B an expert, headroom 249,744,285,984 B, `mem_left` 6,204,694,816 B; the
+/// pool at P 0 is 6.43 GB, over `mem_left`, and P 4 (3,450 experts, 6.149 GB, the print's
+/// `mid-p4-s1`) fits it. With the machine's room ample the same headroom keeps P 0. So no choice
+/// reads the reference figure alone; the print is a label (`HOST_FIGURE_REFERENCE`).
+#[test]
+fn residency38_takes_the_machines_room_beside_the_reference_headroom() {
+    const PER_EXPERT: u64 = 1_782_380;
+    const HEADROOM: i128 = 249_744_285_984;
+    let n_l: Vec<u64> = (0..40).map(|l| if l < 30 { 90 } else { 91 }).collect();
+    let pool = |p: usize| {
+        Ok::<u64, ()>(n_l.iter().map(|&n| n.saturating_sub(p as u64)).sum::<u64>() * PER_EXPERT)
+    };
+    let pick = |mem_left: i128| {
+        residency38_at_plan(
+            UnhostedPool::Carried,
+            n_l.iter().copied(),
+            6630,
+            pool,
+            HEADROOM,
+            mem_left,
+        )
+        .expect("no pool error")
+    };
+    let machine = pick(6_204_694_816);
+    assert_eq!(machine.word(), "mid-p4-s1");
+    assert_eq!(pool(4), Ok(3450 * PER_EXPERT));
+    assert!(pool(4).unwrap() <= 6_204_694_816 && pool(3).unwrap() > 6_204_694_816);
+    assert!(pool(0).unwrap() > 6_204_694_816 && i128::from(pool(0).unwrap()) < HEADROOM);
+    assert_eq!(pick(1 << 40).word(), "mid-p0-s1");
+}
+
 /// A paged plan's unset residency resolves by each rule's own terms: its
 /// stacks leave the churn pool empty at every P (a paged stack's victims are
 /// the arena's, `ChurnPool::of`), so the Qwen3.8 word is `mid-p0-s1` while the
@@ -2122,6 +2158,7 @@ fn draft38_unset_follows_the_place_and_the_file() {
         file,
         file_is_there,
         looked: &[],
+        unfit: None,
         need,
         ctx: 4352,
     };
@@ -2152,6 +2189,36 @@ fn draft38_unset_follows_the_place_and_the_file() {
     // A caller that already walked the pick supplies that list. An empty
     // `looked` is the one-path fallback above; this is the other branch.
     let paths = vec![PathBuf::from("/links/mtp.gguf"), file.to_path_buf()];
+    // A file found by name that the draft's reader refuses is off, ahead of the window's
+    // condition and behind the file's absence; FAIL-first: the arm dropped (`Ctx` or `None`).
+    let why = "metadata qwen4exp.block_count: is 49, not the target's 40 layers and the \
+               next-token one";
+    for need in [1, 9999] {
+        assert_eq!(
+            draft38_unset(&Draft38At {
+                unfit: Some(why),
+                ..at(true, false, false, true, need)
+            }),
+            Some(Draft38Off::Mismatch {
+                file: file.to_path_buf(),
+                why: why.to_owned()
+            })
+        );
+    }
+    assert_eq!(
+        draft38_unset(&Draft38At {
+            unfit: Some(why),
+            ..at(true, false, false, false, 1)
+        }),
+        Some(Draft38Off::NoFile(vec![file.to_path_buf()]))
+    );
+    assert_eq!(
+        draft38_unset(&Draft38At {
+            unfit: Some(why),
+            ..at(false, false, false, true, 1)
+        }),
+        Some(Draft38Off::Gate)
+    );
     assert_eq!(
         draft38_unset(&Draft38At {
             looked: &paths,
@@ -2340,6 +2407,12 @@ fn a_paged_plan_turns_only_an_unset_draft_off() {
             name: "output.weight".to_string(),
             ty: "f16".to_string(),
         },
+        Draft38Off::Mismatch {
+            file: file.to_path_buf(),
+            why: "metadata qwen4exp.block_count: is 49, not the target's 40 layers and the \
+                  next-token one"
+                .to_string(),
+        },
     ] {
         assert_eq!(
             paged_draft(&at(arena, false, false), Some(stays.clone())),
@@ -2347,6 +2420,15 @@ fn a_paged_plan_turns_only_an_unset_draft_off() {
             "{stays:?}"
         );
     }
+    assert_eq!(
+        Draft38Off::Mismatch {
+            file: file.to_path_buf(),
+            why: "block_count is 49".to_string(),
+        }
+        .to_string(),
+        "unset: the draft file /models/q/mtp.gguf found for this target was not read as one of its \
+         drafts (block_count is 49); set BLOOMERY_MTP_DRAFT to a draft that fits"
+    );
     assert_eq!(
         Draft38Off::Paged { arena }.to_string(),
         "unset: the plan pages host experts through the NVMe tier's 23434203136 B RAM arena, \

@@ -1080,7 +1080,7 @@ def rows_of(ids, gaps=None):
 
 
 GLM_UNSET = """residency unset residency=mid-p0-s1 why=unset: --place a or bp read=MemAvailable room=260623720448 plan_room=260086849536 mem_left=82845655040
-residency host residency=mid-p0-s1 hosted=hosted pinned=0 churn_experts=850 churn_bytes=13036814336 headroom=86135177216 headroom_after=73098362880 host_figure=nominal-A6000-workstation host_usable=270071001088
+residency host residency=mid-p0-s1 hosted=hosted pinned=0 churn_experts=850 churn_bytes=13036814336 headroom=86135177216 headroom_after=73098362880 host_figure=reference-host-not-this-machine host_usable=270071001088
 """
 LEVER_MID = "residency lever residency=mid-p0-s1 why=place\n"
 HOST_ONLY = GLM_UNSET.splitlines(True)[1]

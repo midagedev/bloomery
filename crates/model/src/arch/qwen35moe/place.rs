@@ -5142,7 +5142,14 @@ mod tests {
         };
         assert_eq!((short.on, largest), (Side::Host, Some(held)));
 
-        // A room under the floor's own need is no context's: the plan's refusal.
+        // A room under the floor's own need is no context's: the default's floor is short on the
+        // host, reported as a short with its need and room. PIN(2026-12-05): this was the plan's
+        // own refusal (`host_floor_short`, never retried). The NVMe tier's floor holds K/V pages
+        // and sequence states, so a smaller context lowers it: an unset context steps down to the
+        // largest the room holds instead of refusing at the target (q4fit: a 12 GB card + 20 GB
+        // room start was refused at 1,048,576 positions). FAIL-first: a `short` that leaves out
+        // `host_room_short` ends the search at the target as `AskError::Plan`, red on the
+        // `FloorShort` match below.
         inputs.room = (floor_room - 1, HostRead::Given);
         let plan_at =
             |c: u64| probe_of(inputs.plan_with(&machine, (c, 8), &levers, card).map(|_| c));
@@ -5152,9 +5159,10 @@ mod tests {
         assert!(
             matches!(
                 &refused,
-                AskError::Plan(PlaceError::Placement(e)) if e.host_floor_short().is_some()
+                AskError::FloorShort { floor, slots: 1, short }
+                    if *floor == STEPS.floor && short.on == Side::Host && short.need > short.room
             ),
-            "the NVMe tier's floor is the plan's own: {refused}"
+            "the floor is short on the host: {refused}"
         );
     }
 

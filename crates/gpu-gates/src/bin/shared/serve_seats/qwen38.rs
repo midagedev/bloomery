@@ -1140,8 +1140,7 @@ fn draft38(
     levers: &bloomery_levers::Levers,
     place: Place38,
     (ctx, slots): (usize, usize),
-    file: &Path,
-    looked: &[std::path::PathBuf],
+    (file, looked, unfit): (&Path, &[std::path::PathBuf], Option<&str>),
     inputs: &PlanInputs,
 ) -> Result<(bool, Option<Draft38Off>), GateError> {
     match draft_asked(levers)? {
@@ -1159,6 +1158,7 @@ fn draft38(
                 file,
                 file_is_there: file.is_file() || file.is_dir(),
                 looked,
+                unfit,
                 need: window_positions(slots),
                 ctx,
             };
@@ -1989,12 +1989,25 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // at any context the default rule grants, which each slot gets [`CTX`]
     // of; a set `--ctx-size` is the total the slots split. It is asked again
     // at the final context below.
+    //
+    // An unset draft takes the file the pick found (beside the target, the family's path) only
+    // where the draft's reader takes it for this target: the shared draft of one model sits in
+    // directories of another's files (the 49-block sidecar of Qwen3.8-Flash-Next beside a
+    // 40-layer Qwen4-35B-A3B), and an unset draft never refuses a start. A file a lever names
+    // is the user's word and its refusal ends the start at the load.
+    let unfit = (draft_from.is_found() && draft_asked(&levers)?.is_none() && draft_path.is_file())
+        .then(|| {
+            open_draft(&draft_path, draft_from)
+                .and_then(|d| Ok(MtpInputs::read(&d, &split, &inputs, HeadSet::Full)?))
+                .err()
+                .map(|e| e.to_string())
+        })
+        .flatten();
     let (mtp, draft_off) = draft38(
         &levers,
         draft_at,
         (a.ctx.unwrap_or(CTX.saturating_mul(slots)), slots),
-        &draft_path,
-        &draft_looked,
+        (&draft_path, &draft_looked, unfit.as_deref()),
         &inputs,
     )?;
     // The folder's own MTP layer drafts when the draft's reader takes it, whatever head the
@@ -2011,31 +2024,6 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             draft_asked(&levers)?,
             (mtp, draft_off),
         )?,
-        None if mtp
-            && draft_asked(&levers)?.is_none()
-            && matches!(draft_from, DraftFrom::Family(_)) =>
-        {
-            // The family fallback path names Qwen3.8-Flash-Next's 49-block MTP sidecar;
-            // another qwen4exp model (e.g. 40-layer Qwen4-35B-A3B) whose directory holds
-            // no sidecar of its own must not crash on a mismatched family fallback when
-            // `BLOOMERY_DRAFT` is unset.
-            let fits = open_draft(&draft_path, draft_from)
-                .and_then(|d| {
-                    MtpInputs::read(&d, &split, &inputs, HeadSet::Full)?;
-                    Ok(())
-                })
-                .is_ok();
-            if fits {
-                (true, None)
-            } else {
-                let beside: Vec<PathBuf> = draft_looked
-                    .iter()
-                    .filter(|p| p.as_path() != draft_path.as_path())
-                    .cloned()
-                    .collect();
-                (false, Some(Draft38Off::NoFile(beside)))
-            }
-        }
         None => (mtp, draft_off),
     };
     // The folder's own MTP layer, opened with the folder above, is the draft both threads read:
@@ -2745,7 +2733,10 @@ pub fn setup38(
     let draft = match off.filter(|_| !mtp && !lookup) {
         // These reasons name their own setting, or a set draft is refused beside them.
         Some(
-            why @ (Draft38Off::Paged { .. } | Draft38Off::Folder | Draft38Off::FolderMtp { .. }),
+            why @ (Draft38Off::Paged { .. }
+            | Draft38Off::Folder
+            | Draft38Off::FolderMtp { .. }
+            | Draft38Off::Mismatch { .. }),
         ) => format!("the draft is off, {why}"),
         Some(why) => format!("the draft is off, {why}; {draft}"),
         None => draft.to_string(),
@@ -5091,16 +5082,22 @@ mod tests {
         super::ctx38(&seat_plans(&inputs, place, &levers, None, None), None)
             .expect("the plain default holds");
         let drafted = seat_plans(&inputs, place, &levers, Some(&mtp), None);
+        // PIN(2026-12-05): the NVMe tier's floor over the room is a short host for the default's
+        // search (`PlanRefusal::short` folds `host_room_short`), so a drafted default whose least
+        // context (here its only one: `ctx_train` 4096) passes the floor ends as the common
+        // `FloorShort` naming the host, which `holds_no_ctx` reads for the draft's yield below;
+        // was the plan's own `HostRoomFloor` refusal, which ended the start before any context
+        // below the target was asked. FAIL-first: a `short` that leaves out `host_room_short`
+        // returns that refusal (`PlaceError`), red on the `FloorShort` downcast.
         let e = super::ctx38(&drafted, None)
             .err()
             .expect("the drafted default passes the host floor");
         assert!(
-            matches!(
-                e.downcast_ref::<super::PlaceError>(),
-                Some(super::PlaceError::Placement(
-                    PlacementError::HostRoomFloor { .. }
-                ))
-            ),
+            e.downcast_ref::<bloomery_gpu_gates::generate::FloorShort>()
+                .is_some_and(|f| {
+                    f.short.on == model::placement::ctx_ask::Side::Host
+                        && f.short.need > f.short.room
+                }),
             "{e}"
         );
         assert_eq!(

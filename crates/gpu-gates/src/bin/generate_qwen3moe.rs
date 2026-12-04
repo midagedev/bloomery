@@ -2474,6 +2474,25 @@ mod cli {
         }
     }
 
+    /// Why the draft file `draft` is not a draft of the target at `target`, as the draft's reader
+    /// says it ([`MtpInputs::read`]); `None` where it reads. The target's header is read here
+    /// alone, for the rule before the plan.
+    fn unfit_draft(target: &Path, draft: &Path) -> Option<String> {
+        let read = || -> Result<(), GateError> {
+            let split = Split::open(target)?;
+            let inputs = PlanInputs::describe(&split)?;
+            let draft = Split::open(draft)?;
+            MtpInputs::read(
+                &draft,
+                &split,
+                &inputs,
+                model::arch::models::headpick::HeadSet::Full,
+            )?;
+            Ok(())
+        };
+        read().err().map(|e| e.to_string())
+    }
+
     /// `BLOOMERY_DRAFT` on a qwen4exp file run at `place` over `arms` with
     /// `--ctx` `ctx`: `mtp` the MTP draft, `lookup` the n-gram lookup on the
     /// plain load, `off` the plain path; unset, the rule's
@@ -2498,8 +2517,14 @@ mod cli {
             .into()),
             None => {
                 let target = ref_model_path()?;
-                let (file, _) = draft_file(levers.mtp_draft(), &target);
+                let (file, from) = draft_file(levers.mtp_draft(), &target);
                 let looked = draft_places(&target);
+                // A file the pick found by name must be a draft of this target (the shared
+                // draft of one model sits beside another's files); an unset draft never
+                // refuses a run, so a file the draft's reader declines is off with its why.
+                let unfit = (from.is_found() && file.is_file())
+                    .then(|| unfit_draft(&target, &file))
+                    .flatten();
                 // The generation loop runs a window of ROWS rows only while
                 // they fit (`runtime::Stop::check`): at `e` tokens emitted the
                 // target stands at depth + e − 1, and the last check before
@@ -2517,6 +2542,7 @@ mod cli {
                     file: &file,
                     file_is_there: file.is_file(),
                     looked: &looked,
+                    unfit: unfit.as_deref(),
                     need,
                     ctx,
                 };

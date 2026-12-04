@@ -1632,10 +1632,11 @@ pub static RESIDENCY_HOST: Kind = Kind {
           a layer kept on the stage card, the churn pool (the stage card's experts past them) and \
           its bytes, and the plan's host headroom before and after a hosted pool and any bytes \
           the load hosts beside the plan. Headroom is plan arithmetic, not free RAM. host_figure \
-          names the host figure's source: nominal-A6000-workstation is the reference \
-          workstation's declared host, machine is the plan machine's own figure; host_usable \
-          is that figure before reserves. A read room binds the load separately. Older records \
-          omit the figure fields.",
+          names the host figure's source: reference-host-not-this-machine is the plan's declared \
+          reference workstation, a cost-model figure that is not this machine's memory, machine \
+          is the plan machine's own figure; host_usable is that figure before reserves. A read \
+          room (the residency unset line's room) is this machine's memory and binds the choice \
+          and the load separately. Older records omit the figure fields.",
     parts: &[
         key("residency", Word, ""),
         key("hosted", Word, ""),
@@ -4847,6 +4848,14 @@ pub fn residency_host(
     residency_host_beside(residency, ChurnHosting::Hosted, pool, plan, 0)
 }
 
+/// The `host_figure` word of a plan made on the declared reference workstation's host figure
+/// ([`model::placement::workstation::host`], 270 GB class): plan arithmetic for a cost model,
+/// kept for a read room at or under it until a tier splits the plan (`Plan::plan_at`), and never
+/// this machine's memory. The choice and the load read the machine's room beside it: the unset
+/// climb takes the smaller of the headroom and `mem_left` (`room_for`), the load's own check
+/// the room (`HostNeed::check`).
+pub const HOST_FIGURE_REFERENCE: &str = "reference-host-not-this-machine";
+
 /// [`residency_host`] of a load that hosts the pool as `hosting` says and
 /// whose host set also holds `beside` bytes the plan does not count (a draft
 /// layer's experts hosted beside the plan's own): `headroom_after` is the
@@ -4882,7 +4891,7 @@ pub fn residency_host_beside(
         .w(
             "host_figure",
             if nominal {
-                "nominal-A6000-workstation"
+                HOST_FIGURE_REFERENCE
             } else {
                 "machine"
             },
@@ -6749,8 +6758,8 @@ mod tests {
         let mut reserved = workstation::host();
         reserved.reserves.push(("pins".to_string(), 1 << 30));
         for (host, unified, source) in [
-            (workstation::host(), None, "nominal-A6000-workstation"),
-            (reserved, None, "nominal-A6000-workstation"),
+            (workstation::host(), None, HOST_FIGURE_REFERENCE),
+            (reserved, None, HOST_FIGURE_REFERENCE),
             (
                 Host {
                     usable_bytes: 64 << 30,
