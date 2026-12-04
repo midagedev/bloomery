@@ -2,6 +2,8 @@
 //! Qwen4 (`qwen4exp`) on Metal.
 
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use bloomery_device::Elems;
 use engram::Hash;
@@ -127,6 +129,16 @@ pub struct LayerBufs {
     pub moe: MoeBufs,
 }
 
+/// The threads a gather reads its rows on once one has to be paged in, the calling thread
+/// among them: a decode step gathers 16 rows, a pass of 64 tokens 1,024.
+const GATHER_THREADS: usize = 16;
+
+/// A row whose read takes longer than this is a page-in. The table is a file mapping, and the
+/// kernel reads a row's page in where its first touch finds it: on an M4 Pro (2026-12-04) a
+/// resident row dequantizes in under 2 µs and one paged in takes 100–400 µs, so the two do not
+/// meet at this line.
+const PAGE_IN: Duration = Duration::from_micros(50);
+
 /// Host-resident PLE n-gram table and history.
 pub struct PleHost {
     file: Arc<Split>,
@@ -139,6 +151,127 @@ pub struct PleHost {
     pub hist: History,
     ids: Vec<u32>,
     decoded: Vec<f32>,
+    /// The last gather met a page-in. Text that made the kernel read rows in stays fresh, so
+    /// the next gather reads on threads from its first row; one whose rows were all resident
+    /// clears it.
+    page_ins: bool,
+}
+
+/// The rows of one gather: the table as it is mapped, and where each row's values go.
+struct Rows<'a> {
+    ty: GgmlType,
+    data: &'a [u8],
+    row_bytes: usize,
+    width: usize,
+    /// Table row `ids[i]` is gather row `i`.
+    ids: &'a [u32],
+    /// `ids.len() * width` values: gather row `i`'s at `i * width`.
+    decoded: &'a mut [f32],
+}
+
+impl Rows<'_> {
+    /// Dequantize gather row `i` into `decoded`; whether reading it was a page-in ([`PAGE_IN`]).
+    fn read(&mut self, i: usize) -> Result<bool, SessionError> {
+        let row_id = self.ids[i];
+        let src_off = row_id as usize * self.row_bytes;
+        let dst_off = i * self.width;
+        let t = Instant::now();
+        dequant_row(
+            self.ty,
+            &self.data[src_off..src_off + self.row_bytes],
+            &mut self.decoded[dst_off..dst_off + self.width],
+        )
+        .map_err(|e| refuse(format!("PLE dequant row {row_id}: {e}")))?;
+        Ok(t.elapsed() > PAGE_IN)
+    }
+
+    /// Every row through [`Rows::read`]: [`Rows::read_rows`].
+    fn read_all(&mut self, page_ins: bool) -> Result<bool, SessionError> {
+        self.read_rows(page_ins, |rows, i| rows.read(i))
+    }
+
+    /// Every row through `read`, which says of each whether it was a page-in: on this thread
+    /// until one is, unless `page_ins` says the last gather met one, and the rest on threads
+    /// ([`in_threads`]). Whether one was met by this gather, which is the next gather's
+    /// `page_ins`.
+    fn read_rows(
+        &mut self,
+        page_ins: bool,
+        read: impl Fn(&mut Rows<'_>, usize) -> Result<bool, SessionError> + Sync,
+    ) -> Result<bool, SessionError> {
+        let mut met = false;
+        let mut read_rows = 0;
+        if !page_ins {
+            while read_rows < self.ids.len() && !met {
+                met = read(self, read_rows)?;
+                read_rows += 1;
+            }
+        }
+        let (ty, data, row_bytes, width) = (self.ty, self.data, self.row_bytes, self.width);
+        Ok(met
+            | in_threads(
+                &self.ids[read_rows..],
+                &mut self.decoded[read_rows * width..],
+                width,
+                |run, out| {
+                    let mut rows = Rows {
+                        ty,
+                        data,
+                        row_bytes,
+                        width,
+                        ids: run,
+                        decoded: out,
+                    };
+                    let mut met = false;
+                    for i in 0..run.len() {
+                        met |= read(&mut rows, i)?;
+                    }
+                    Ok(met)
+                },
+            )?)
+    }
+}
+
+/// `run` over `ids` in near-equal runs on up to [`GATHER_THREADS`] threads, the calling
+/// thread taking the first; a run gets its table rows and `decoded`'s values at `width` a row
+/// (`decoded` holds `ids.len() * width`). Whether a run said so. A run's refusal is the one a
+/// run of the rows in order returns: the lowest row's, and of two runs the lower's, whichever
+/// refused first.
+fn in_threads(
+    ids: &[u32],
+    decoded: &mut [f32],
+    width: usize,
+    run: impl Fn(&[u32], &mut [f32]) -> Result<bool, SessionError> + Sync,
+) -> Result<bool, SessionError> {
+    debug_assert_eq!(
+        decoded.len(),
+        ids.len() * width,
+        "a gather's decoded holds one row's width a table row"
+    );
+    let threads = GATHER_THREADS.min(ids.len());
+    if threads <= 1 {
+        return run(ids, decoded);
+    }
+    let per = ids.len().div_ceil(threads);
+    let (first, rest) = ids.split_at(per);
+    let (first_out, rest_out) = decoded.split_at_mut(per * width);
+    thread::scope(|s| {
+        let spawned: Vec<_> = rest
+            .chunks(per)
+            .zip(rest_out.chunks_mut(per * width))
+            .map(|(run_ids, run_out)| {
+                let run = &run;
+                s.spawn(move || run(run_ids, run_out))
+            })
+            .collect();
+        let mut any = run(first, first_out)?;
+        for handle in spawned {
+            any |= handle
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p))?;
+        }
+        Ok(any)
+    })
 }
 
 impl PleHost {
@@ -176,6 +309,7 @@ impl PleHost {
             hist,
             ids: Vec::with_capacity(PASS_ROWS * per_token),
             decoded: Vec::with_capacity(PASS_ROWS * hidden),
+            page_ins: false,
         })
     }
 
@@ -184,11 +318,16 @@ impl PleHost {
             .hash
             .new_history()
             .map_err(|e| refuse(format!("PLE history reset: {e}")))?;
+        self.page_ins = false;
         Ok(())
     }
 
     /// Gather and dequantize PLE embeddings for `tokens` starting at `pos0`
     /// into `[tokens.len()][hidden]` f32 slice, advancing `self.hist`.
+    ///
+    /// The table stays behind its file mapping, so a row the kernel has not read in yet is a
+    /// page-in, and a gather meets one a row at a time on fresh text: the rows are read on
+    /// threads then ([`Rows::read_all`]), each where the same row read in order would put it.
     pub fn gather(&mut self, pos0: u32, tokens: &[u32]) -> Result<&[f32], SessionError> {
         let m = tokens.len();
         let need_ids = m * self.per_token;
@@ -203,16 +342,15 @@ impl PleHost {
             .data(&self.info)
             .map_err(|e| refuse(format!("PLE data: {e}")))?;
         self.decoded.resize(need_ids * self.width, 0.0);
-        for (i, &row_id) in self.ids.iter().enumerate() {
-            let src_off = row_id as usize * self.row_bytes;
-            let dst_off = i * self.width;
-            dequant_row(
-                self.info.ty,
-                &data[src_off..src_off + self.row_bytes],
-                &mut self.decoded[dst_off..dst_off + self.width],
-            )
-            .map_err(|e| refuse(format!("PLE dequant row {row_id}: {e}")))?;
-        }
+        let mut rows = Rows {
+            ty: self.info.ty,
+            data,
+            row_bytes: self.row_bytes,
+            width: self.width,
+            ids: &self.ids,
+            decoded: &mut self.decoded,
+        };
+        self.page_ins = rows.read_all(self.page_ins)?;
         Ok(&self.decoded)
     }
 }
@@ -733,4 +871,365 @@ fn alloc_scratch(
         step_id: zeroed(alloc, 1)?,
         fault,
     })
+}
+
+#[cfg(test)]
+mod gather_tests {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::thread::{self, ThreadId};
+
+    use super::{GATHER_THREADS, GgmlType, Rows, dequant_row, in_threads, refuse};
+    use crate::arch::qwen4exp::session::SessionError;
+
+    /// A table of `rows` rows of `ty`, `width` values a row, every row its own blocks: Q8_0's
+    /// block is an f16 scale then its 32 int8 values. A row's bytes, and the bytes.
+    fn table(ty: GgmlType, rows: usize, width: usize) -> (usize, Vec<u8>) {
+        let blck = ty.blck_size().expect("Q8_0 is a named type") as usize;
+        let size = ty.type_size().expect("Q8_0 is a named type") as usize;
+        let row_bytes = width / blck * size;
+        let mut data = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..width / blck {
+                let at = r * row_bytes + b * size;
+                let scale = (0x3c00 + ((r + b) % 8) as u16).to_le_bytes();
+                data[at..at + 2].copy_from_slice(&scale);
+                for k in 0..blck {
+                    data[at + 2 + k] = (r * 7 + b * 3 + k * 5) as u8;
+                }
+            }
+        }
+        (row_bytes, data)
+    }
+
+    /// The values of `ids`' rows as a read in order dequantizes them, as their bits.
+    fn in_order(
+        ty: GgmlType,
+        data: &[u8],
+        row_bytes: usize,
+        width: usize,
+        ids: &[u32],
+    ) -> Vec<u32> {
+        let mut out = vec![0.0f32; ids.len() * width];
+        for (i, &id) in ids.iter().enumerate() {
+            let src = id as usize * row_bytes;
+            dequant_row(
+                ty,
+                &data[src..src + row_bytes],
+                &mut out[i * width..][..width],
+            )
+            .expect("a row of the table decodes");
+        }
+        bits(&out)
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|f| f.to_bits()).collect()
+    }
+
+    fn rows_of<'a>(
+        ty: GgmlType,
+        data: &'a [u8],
+        row_bytes: usize,
+        ids: &'a [u32],
+        decoded: &'a mut [f32],
+        width: usize,
+    ) -> Rows<'a> {
+        Rows {
+            ty,
+            data,
+            row_bytes,
+            width,
+            ids,
+            decoded,
+        }
+    }
+
+    /// The runs put every row where a read in order puts it. A thread a row up to the cap and
+    /// none beside the caller for a row alone; past the cap as many threads as the rows make
+    /// runs of near-equal size (17 rows are nine runs of two rows or one, 1,024 are sixteen of
+    /// 64), no run more than a row longer than another.
+    ///
+    /// Mutant: a run written from its run's first row, or every run left to the caller.
+    #[test]
+    fn the_runs_read_every_row_where_a_read_in_order_does() {
+        let (ty, rows, width) = (GgmlType::Q8_0, 1_024, 128);
+        let (row_bytes, data) = table(ty, rows, width);
+        let order: Vec<u32> = (0..rows as u32).rev().collect();
+        for (n, threads) in [
+            (1, 1),
+            (2, 2),
+            (GATHER_THREADS - 1, GATHER_THREADS - 1),
+            (GATHER_THREADS, GATHER_THREADS),
+            (GATHER_THREADS + 1, 9),
+            (33, 11),
+            (rows, GATHER_THREADS),
+        ] {
+            let ids = &order[..n];
+            let mut decoded = vec![f32::NAN; n * width];
+            let read_on = Mutex::new((HashSet::<ThreadId>::new(), Vec::new()));
+            let any = in_threads(ids, &mut decoded, width, |run, out| {
+                read_on
+                    .lock()
+                    .expect("no run panics while holding the lock")
+                    .0
+                    .insert(thread::current().id());
+                for (k, &id) in run.iter().enumerate() {
+                    let src = id as usize * row_bytes;
+                    dequant_row(
+                        ty,
+                        &data[src..src + row_bytes],
+                        &mut out[k * width..][..width],
+                    )
+                    .expect("a row of the table decodes");
+                }
+                read_on
+                    .lock()
+                    .expect("no run panics while holding the lock")
+                    .1
+                    .push(run.len());
+                Ok(true)
+            })
+            .expect("no run refuses");
+            assert!(any, "{n} rows: every run says so, so the gather does");
+            assert_eq!(
+                bits(&decoded),
+                in_order(ty, &data, row_bytes, width, ids),
+                "{n} rows: each row's values sit at the row's place"
+            );
+            let (used, run_lens) = read_on.into_inner().expect("no run panicked");
+            assert_eq!(
+                used.len(),
+                threads,
+                "{n} rows read on {threads} threads, the caller among them"
+            );
+            assert_eq!(
+                run_lens.iter().sum::<usize>(),
+                n,
+                "{n} rows: every row is in a run"
+            );
+            let mut by_len = run_lens.clone();
+            by_len.sort_unstable();
+            assert!(
+                by_len
+                    .last()
+                    .zip(by_len.first())
+                    .is_some_and(|(long, short)| long - short <= 1),
+                "{n} rows: no run is more than a row longer than another, {:?}",
+                run_lens
+            );
+        }
+    }
+
+    /// A refusal is the lowest refusing row's: the caller's run's over a spawned run's that
+    /// refused long before it, and of two spawned runs the lower's though it refused last.
+    ///
+    /// Mutant: the refusal that came first in time returned.
+    #[test]
+    fn the_refusal_is_the_lowest_row_whichever_run_refused_first() {
+        // Sixteen runs of four rows, a thread a run; the first three refuse.
+        const PER: usize = 4;
+        let ids: Vec<u32> = (0..(GATHER_THREADS * PER) as u32).collect();
+        let refuse_row = |run: &[u32]| {
+            let first = usize::try_from(run[0]).expect("a row id fits") / PER;
+            match first {
+                0 => {
+                    thread::sleep(std::time::Duration::from_millis(40));
+                    refuse("the caller's run: its last row")
+                }
+                1 => {
+                    thread::sleep(std::time::Duration::from_millis(20));
+                    refuse("the second run: its last row")
+                }
+                _ => refuse("the third run: its last row"),
+            }
+        };
+        for (refusing, want) in [
+            (vec![0, 1, 2], "the caller's run: its last row"),
+            (vec![1, 2], "the second run: its last row"),
+            (vec![2], "the third run: its last row"),
+        ] {
+            let mut decoded = vec![0.0; ids.len()];
+            let err = in_threads(&ids, &mut decoded, 1, |run, _| {
+                let first = usize::try_from(run[0]).expect("a row id fits") / PER;
+                match refusing.contains(&first) {
+                    true => Err(refuse_row(run)),
+                    false => Ok(false),
+                }
+            })
+            .expect_err("a run refuses");
+            let SessionError::Shape { detail, .. } = err else {
+                panic!("a run's refusal is the session's: {err:?}");
+            };
+            assert_eq!(detail, want, "runs {refusing:?} refuse");
+        }
+    }
+
+    /// Rows read on threads hold what a read in order puts there, a row a thread up to the cap
+    /// and a run of rows to a thread past it.
+    #[test]
+    fn the_rows_read_on_threads_hold_what_a_read_in_order_puts_there() {
+        let (ty, rows, width) = (GgmlType::Q8_0, 64, 128);
+        let (row_bytes, data) = table(ty, rows, width);
+        let order: Vec<u32> = (0..rows as u32).map(|r| (r * 13) % rows as u32).collect();
+        for n in [1, 2, GATHER_THREADS, GATHER_THREADS + 1, rows] {
+            let ids = &order[..n];
+            let mut decoded = vec![f32::NAN; n * width];
+            rows_of(ty, &data, row_bytes, ids, &mut decoded, width)
+                .read_all(true)
+                .expect("every row decodes");
+            assert_eq!(
+                bits(&decoded),
+                in_order(ty, &data, row_bytes, width, ids),
+                "{n} rows: each row's values sit at the row's place"
+            );
+        }
+    }
+
+    /// A row's read is a page-in when it runs past [`super::PAGE_IN`] and is not on a short
+    /// read: the wide row's every time (four million values, over half a millisecond even in a
+    /// release build), the narrow one's on some of many — a short read can be preempted, so no
+    /// single one of them is held to it.
+    ///
+    /// Mutant: a read's line moved where no dequant crosses it.
+    #[test]
+    fn a_read_past_the_page_in_line_is_one_and_a_short_read_is_not() {
+        let (ty, rows, width) = (GgmlType::Q8_0, 4, 1 << 22);
+        let ids: Vec<u32> = (0..rows as u32).collect();
+        let (row_bytes, data) = table(ty, rows, width);
+        let mut decoded = vec![0.0; rows * width];
+        let mut wide = rows_of(ty, &data, row_bytes, &ids, &mut decoded, width);
+        for i in 0..rows {
+            assert!(
+                wide.read(i).expect("a wide row decodes"),
+                "row {i}: {width} values take longer than a page-in's line"
+            );
+        }
+        let width = 128;
+        let (row_bytes, data) = table(ty, rows, width);
+        let mut decoded = vec![0.0; rows * width];
+        let mut narrow = rows_of(ty, &data, row_bytes, &ids, &mut decoded, width);
+        let short = (0..256)
+            .map(|i| narrow.read(i % rows).expect("a narrow row decodes"))
+            .any(|page_in| !page_in);
+        assert!(
+            short,
+            "some of 256 reads of 128 values finish inside a page-in's line"
+        );
+    }
+
+    /// A gather reads its rows on the caller until one is a page-in, then the rest on threads
+    /// (the caller keeping the first of their runs), and says it met one; a gather of rows that
+    /// are no page-ins stays on the caller and says so; told the gather before met one, the
+    /// gather reads every row on threads. The rows are where a read in order puts them either
+    /// way.
+    ///
+    /// Mutant: the rest of the rows read on the caller, or the gather before forgotten.
+    #[test]
+    fn after_a_page_in_the_rest_of_the_gather_is_read_on_threads() {
+        const ROWS: usize = 2 * GATHER_THREADS;
+        const WIDTH: usize = 128;
+        let ty = GgmlType::Q8_0;
+        let (row_bytes, data) = table(ty, ROWS, WIDTH);
+        let ids: Vec<u32> = (0..ROWS as u32).collect();
+        let caller = thread::current().id();
+        let range = |rows: std::ops::Range<usize>| rows.map(|r| r as u32).collect::<Vec<_>>();
+        #[derive(Debug)]
+        struct Case {
+            /// The rows whose read is a page-in.
+            page_ins: Vec<u32>,
+            /// Whether the gather before met one.
+            fresh: bool,
+            /// The threads that read, the caller among them.
+            threads: usize,
+            /// The rows the caller reads: those before the first page-in and it, then the
+            /// first run of the rest.
+            on_caller: Vec<u32>,
+        }
+        let cases = [
+            Case {
+                page_ins: Vec::new(),
+                fresh: false,
+                threads: 1,
+                on_caller: range(0..ROWS),
+            },
+            Case {
+                page_ins: range(0..1),
+                fresh: false,
+                threads: GATHER_THREADS,
+                on_caller: range(0..3),
+            },
+            // 26 rows are left; two a run over 13 threads, the caller's the first two.
+            Case {
+                page_ins: range(5..6),
+                fresh: false,
+                threads: 13,
+                on_caller: range(0..8),
+            },
+            Case {
+                page_ins: range(ROWS - 1..ROWS),
+                fresh: false,
+                threads: 1,
+                on_caller: range(0..ROWS),
+            },
+            Case {
+                page_ins: Vec::new(),
+                fresh: true,
+                threads: GATHER_THREADS,
+                on_caller: range(0..2),
+            },
+            Case {
+                page_ins: range(9..10),
+                fresh: true,
+                threads: GATHER_THREADS,
+                on_caller: range(0..2),
+            },
+        ];
+        for case in &cases {
+            let mut decoded = vec![f32::NAN; ROWS * WIDTH];
+            let mut rows = rows_of(ty, &data, row_bytes, &ids, &mut decoded, WIDTH);
+            let read_on = Mutex::new(vec![None; ROWS]);
+            let met = rows
+                .read_rows(case.fresh, |rows, i| {
+                    // The row is read for its values; whether it is a page-in is the case's.
+                    let id = rows.ids[i];
+                    read_on
+                        .lock()
+                        .expect("no run panics while holding the lock")[id as usize] =
+                        Some(thread::current().id());
+                    rows.read(i).map(|_| case.page_ins.contains(&id))
+                })
+                .expect("every row decodes");
+            assert_eq!(
+                met,
+                !case.page_ins.is_empty(),
+                "{case:?}: the gather says whether it met a page-in"
+            );
+            assert_eq!(
+                bits(&decoded),
+                in_order(ty, &data, row_bytes, WIDTH, &ids),
+                "{case:?}: each row's values sit at the row's place"
+            );
+            let read_on = read_on.into_inner().expect("no run panicked");
+            let on_caller = read_on
+                .iter()
+                .zip(&ids)
+                .filter(|(on, _)| **on == Some(caller))
+                .map(|(_, &id)| id)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                on_caller, case.on_caller,
+                "{case:?}: the rows the caller reads"
+            );
+            let threads = read_on
+                .iter()
+                .filter_map(Option::as_ref)
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                threads.len(),
+                case.threads,
+                "{case:?}: the threads that read, the caller among them"
+            );
+        }
+    }
 }
