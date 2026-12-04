@@ -79,7 +79,14 @@ fn the_family_holds_the_dump_recipes_sets() {
     let names: Vec<&str> = crate::arch::families(ARCH).iter().map(|f| f.name).collect();
     assert_eq!(
         names,
-        ["lcpp-inkling2", "fx-lcpp-inkling2", "lcpp-inkling2s"]
+        [
+            "lcpp-inkling2",
+            "fx-lcpp-inkling2",
+            "lcpp-inkling2s",
+            "inkling2-vis-preproc",
+            "inkling2-vis-taps",
+            "inkling2-vis-chatids"
+        ]
     );
     assert_eq!(
         crate::arch::node_dumps(ARCH).map(|f| f.name),
@@ -152,7 +159,14 @@ fn the_small_family_holds_its_own_sets() {
     let names: Vec<&str> = crate::arch::families(ARCH).iter().map(|f| f.name).collect();
     assert_eq!(
         names,
-        ["lcpp-inkling2", "fx-lcpp-inkling2", "lcpp-inkling2s"]
+        [
+            "lcpp-inkling2",
+            "fx-lcpp-inkling2",
+            "lcpp-inkling2s",
+            "inkling2-vis-preproc",
+            "inkling2-vis-taps",
+            "inkling2-vis-chatids"
+        ]
     );
     assert_eq!(
         crate::arch::node_dumps(ARCH).map(|f| f.name),

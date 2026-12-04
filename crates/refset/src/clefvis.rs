@@ -1,7 +1,7 @@
 //! The image-input oracle sets of the seats whose tower llama.cpp mainline's mtmd runs
 //! (`tools/ref/clefvis/dump_mtmd.cpp`): the Qwen3-VL seats' `qwen3vl_merger` (Clef-Flash's qwen35 on
 //! its Q8_0 file, Qwen3.6's qwen35moe, Qwen3.8's qwen4exp), GLM-5.3-Flash's `glm5v`, Nemotron 3.5 Bolt's
-//! `nemotron_omni` and Mistral Large 4's `pixtral`, each with its
+//! `nemotron_omni`, Mistral Large 4's `pixtral` and Inkling 2's `inkling2v`, each with its
 //! text model, written in the node-dump set format (`tools/ref/dump_ref.cpp`), so a family's identity
 //! check ([`crate::arch::qwen35::clefvis`], [`crate::arch::qwen35moe::vis`],
 //! [`crate::arch::qwen4exp::vis`], [`crate::arch::glm5next::vis`], through [`RefManifest::open`])
@@ -125,6 +125,12 @@ pub enum ProjectorKind {
     /// merge-size pixel tokens, normal positions, the file's newline row after each of an image's rows of tokens, its
     /// last one included ([`ProjectorKind::rows`]), the [`HY4V_VIT_OUT`] output end.
     HyV4Flash,
+    /// mtmd's `inkling2v` (Inkling 2's ViT, a class row and learned positions, 2-D RoPE, LayerScale, a 2x2 merge): patch-size
+    /// times merge-size (40) pixel tokens, normal positions, no output-end nodes but [`EMBD`]; a tower tapped in full holds
+    /// [`INKLING_PATCH_EMBD`], [`INKLING_EMBEDDINGS`], [`INKLING_PRE_LN`], every block's [`INKLING_LAYER_OUT`] and
+    /// [`INKLING_PROJECTED`], whose rows are the patches in the raster order of the patch grid, the class row first in all
+    /// but [`INKLING_PATCH_EMBD`] and [`INKLING_PROJECTED`] ([`inkling_block_row`] maps a raster row to HF's merge-block one).
+    Inkling2v,
 }
 
 /// How the decoder numbers the rows of a prompt.
@@ -156,6 +162,7 @@ impl ProjectorKind {
             ProjectorKind::NemotronOmni => "nemotron_omni",
             ProjectorKind::Pixtral => "pixtral",
             ProjectorKind::HyV4Flash => "hy_v4_flash",
+            ProjectorKind::Inkling2v => "inkling2v",
         }
     }
 
@@ -167,7 +174,8 @@ impl ProjectorKind {
             ProjectorKind::Glm5v
             | ProjectorKind::NemotronOmni
             | ProjectorKind::Pixtral
-            | ProjectorKind::HyV4Flash => PositionKind::Normal,
+            | ProjectorKind::HyV4Flash
+            | ProjectorKind::Inkling2v => PositionKind::Normal,
         }
     }
 
@@ -179,6 +187,7 @@ impl ProjectorKind {
             ProjectorKind::NemotronOmni => "<image>",
             ProjectorKind::Pixtral => "[IMG]",
             ProjectorKind::HyV4Flash => "<｜hy_image▁pad:6124c78e｜>",
+            ProjectorKind::Inkling2v => "<|unused_200054|>",
         }
     }
 
@@ -190,9 +199,10 @@ impl ProjectorKind {
         match self {
             ProjectorKind::Pixtral => nx * ny + ny.saturating_sub(1),
             ProjectorKind::HyV4Flash => (nx + 1) * ny,
-            ProjectorKind::Qwen3vlMerger | ProjectorKind::Glm5v | ProjectorKind::NemotronOmni => {
-                nx * ny
-            }
+            ProjectorKind::Qwen3vlMerger
+            | ProjectorKind::Glm5v
+            | ProjectorKind::NemotronOmni
+            | ProjectorKind::Inkling2v => nx * ny,
         }
     }
 
@@ -202,7 +212,7 @@ impl ProjectorKind {
         match self {
             ProjectorKind::Qwen3vlMerger => &[POST_LN],
             ProjectorKind::Glm5v => &[VIT_OUT, AFTER_FC_PROJ, AFTER_FFN_PROJ],
-            ProjectorKind::NemotronOmni => &[],
+            ProjectorKind::NemotronOmni | ProjectorKind::Inkling2v => &[],
             ProjectorKind::Pixtral => &[PIXTRAL_VIT_OUT],
             ProjectorKind::HyV4Flash => &[HY4V_VIT_OUT],
         }
@@ -212,17 +222,19 @@ impl ProjectorKind {
     fn taps_inside(self) -> bool {
         matches!(
             self,
-            ProjectorKind::Qwen3vlMerger | ProjectorKind::NemotronOmni
+            ProjectorKind::Qwen3vlMerger | ProjectorKind::NemotronOmni | ProjectorKind::Inkling2v
         )
     }
 
     /// The nodes of a tower tapped [`TapScope::Full`] besides [`EMBD`], in the order the dump writes them: [`tap_names`] for
-    /// the `qwen3vl_merger` layout, [`radio_tap_names`] for `nemotron_omni`; none for a layout tapped at its output end only.
+    /// the `qwen3vl_merger` layout, [`radio_tap_names`] for `nemotron_omni`, [`inkling_tap_names`] for `inkling2v`; none for a layout
+    /// tapped at its output end only.
     #[must_use]
     pub fn full_taps(self) -> Vec<String> {
         match self {
             ProjectorKind::Qwen3vlMerger => tap_names(),
             ProjectorKind::NemotronOmni => radio_tap_names(),
+            ProjectorKind::Inkling2v => inkling_tap_names(),
             ProjectorKind::Glm5v | ProjectorKind::Pixtral | ProjectorKind::HyV4Flash => Vec::new(),
         }
     }
@@ -377,6 +389,55 @@ pub fn radio_tap_names() -> Vec<String> {
     v
 }
 
+/// The width of the `inkling2v` tower: every node but [`INKLING_PROJECTED`] has this many values a row.
+pub const INKLING_WIDTH: u64 = 1024;
+
+/// The blocks of the `inkling2v` tower of Inkling 2 Mini's file (`clip.vision.block_count`).
+pub const INKLING_BLOCKS: u32 = 23;
+
+/// The patch convolution's output, `[1024, patches]`, the patches in the raster order of the patch grid.
+pub const INKLING_PATCH_EMBD: &str = "patch_embd";
+
+/// The patch rows with the learned positions added and the class row put first, `[1024, 1 + patches]`.
+pub const INKLING_EMBEDDINGS: &str = "embeddings";
+
+/// The pre-layernorm's output, `[1024, 1 + patches]`.
+pub const INKLING_PRE_LN: &str = "pre_ln";
+
+/// A block's output, the residual stream after both LayerScale epilogues, `[1024, 1 + patches]`; a node is `layer_out-<block>`.
+pub const INKLING_LAYER_OUT: &str = "layer_out";
+
+/// The merged projector's output before the text model, `[n_embd, tokens]`: the same node as [`EMBD`], tapped by its name.
+pub const INKLING_PROJECTED: &str = "projected";
+
+/// The nodes set B holds for an `inkling2v` image tapped in full, in the order the dump writes them: [`INKLING_PATCH_EMBD`],
+/// [`INKLING_EMBEDDINGS`], [`INKLING_PRE_LN`], each block's [`INKLING_LAYER_OUT`] and [`INKLING_PROJECTED`]: 27 nodes.
+#[must_use]
+pub fn inkling_tap_names() -> Vec<String> {
+    let mut v = vec![
+        INKLING_PATCH_EMBD.to_string(),
+        INKLING_EMBEDDINGS.to_string(),
+        INKLING_PRE_LN.to_string(),
+    ];
+    v.extend((0..INKLING_BLOCKS).map(|b| format!("{INKLING_LAYER_OUT}-{b}")));
+    v.push(INKLING_PROJECTED.to_string());
+    v
+}
+
+/// The merge-block row of the patch at raster position (`y`, `x`) of a grid `patch_cols` patches wide (even), without the class
+/// row. mtmd's encoder runs the patches in raster order and merges only after the last block; HF, the numpy tower and the
+/// device chains run them in merge-block order (each 2x2 block of patches contiguous, the blocks in raster order), the order
+/// their `projected` rows come out in. A node of the two orders holds the same rows at these two positions, so the comparison
+/// of any node but [`INKLING_PROJECTED`] maps one through this; the class row is row 0 in both and is not mapped.
+#[must_use]
+pub fn inkling_block_row(patch_cols: usize, y: usize, x: usize) -> usize {
+    assert!(
+        patch_cols.is_multiple_of(2) && x < patch_cols,
+        "a patch grid is an even number of columns wide, patch ({y}, {x}) of {patch_cols} columns"
+    );
+    (((y >> 1) * (patch_cols >> 1) + (x >> 1)) << 2) + ((y & 1) << 1) + (x & 1)
+}
+
 /// What a set holds, as its `# clefvis` line spells it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -444,10 +505,11 @@ pub struct Image {
     pub rgb8_sha256: String,
     pub w: usize,
     pub h: usize,
-    /// The planned size (mtmd's `calc_size_preserved_ratio`): a multiple of 32 a side.
+    /// The planned size (mtmd's `calc_size_preserved_ratio`, or the pad of `inkling2v`): a multiple of
+    /// the projector's align a side (32, or 40 for `inkling2v`).
     pub best_w: usize,
     pub best_h: usize,
-    /// The merged token grid: `best_w / 32` by `best_h / 32`.
+    /// The merged token grid: `best_w / align` by `best_h / align`.
     pub nx: usize,
     pub ny: usize,
     pub n_tokens: usize,
@@ -1072,7 +1134,8 @@ impl ClefvisSet {
     /// Node `n` of image `i` has the shape its layout gives it: a whole row per patch in a `qwen3vl_merger` tower, in a
     /// `glm5v` one `merge * merge` rows a token for [`VIT_OUT`] and `[n_embd, tokens]` for the merged nodes, and in a
     /// `pixtral` or `hy_v4_flash` one `merge * merge` rows a token of the `nx` by `ny` grid (its break and newline rows
-    /// are no patches') for [`PIXTRAL_VIT_OUT`] and [`HY4V_VIT_OUT`].
+    /// are no patches') for [`PIXTRAL_VIT_OUT`] and [`HY4V_VIT_OUT`], and in an `inkling2v` one the patches (and the class row before them,
+    /// but for [`INKLING_PATCH_EMBD`]) of its width and `[n_embd, tokens]` for [`INKLING_PROJECTED`].
     fn check_tap_shape(&self, i: &Image, n: &str, ne: [u64; 4]) -> Result<(), RefError> {
         let tokens = i.n_tokens as u64;
         let patches = (self.projector.merge as u64).pow(2) * (i.nx * i.ny) as u64;
@@ -1116,6 +1179,21 @@ impl ClefvisSet {
             (ProjectorKind::HyV4Flash, _) => (
                 ne == [n_embd, tokens, 1, 1],
                 format!("want [{n_embd}, {tokens}, 1, 1]"),
+            ),
+            (ProjectorKind::Inkling2v, INKLING_PATCH_EMBD) => (
+                ne == [INKLING_WIDTH, patches, 1, 1],
+                format!("want [{INKLING_WIDTH}, {patches}, 1, 1]"),
+            ),
+            (ProjectorKind::Inkling2v, INKLING_PROJECTED) => (
+                ne == [n_embd, tokens, 1, 1],
+                format!("want [{n_embd}, {tokens}, 1, 1]"),
+            ),
+            (ProjectorKind::Inkling2v, _) => (
+                ne == [INKLING_WIDTH, patches + 1, 1, 1],
+                format!(
+                    "want [{INKLING_WIDTH}, {}, 1, 1] (the class row and {patches} patches)",
+                    patches + 1
+                ),
             ),
         };
         if ok {
@@ -1369,9 +1447,10 @@ fn read_projector(man: &RefManifest) -> Result<Option<Projector>, RefError> {
         "nemotron_omni" => ProjectorKind::NemotronOmni,
         "pixtral" => ProjectorKind::Pixtral,
         "hy_v4_flash" => ProjectorKind::HyV4Flash,
+        "inkling2v" => ProjectorKind::Inkling2v,
         other => {
             return Err(bad(&format!(
-                "{other:?} is none of qwen3vl_merger, glm5v, nemotron_omni, pixtral and hy_v4_flash"
+                "{other:?} is none of qwen3vl_merger, glm5v, nemotron_omni, pixtral, hy_v4_flash and inkling2v"
             )));
         }
     };

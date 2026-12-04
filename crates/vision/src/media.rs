@@ -26,6 +26,13 @@ pub enum PartJoin {
     /// preceded by `\n` unless no text has been written yet or the part before it is a
     /// placeholder; a placeholder is never preceded by one.
     LlamaServer,
+    /// Every content part is a message block of its own: the model's chat template wraps each
+    /// part, text or image, in a block with its own header and end mark, so nothing is written
+    /// between parts and the template is handed the parts typed, not one flattened text. The
+    /// image part's text is whatever the template writes for it, which
+    /// [`MediaModel::image_placeholder`] states. A reader that flattens a message's parts into one
+    /// string (`serve::media::flatten_with`) has no arm for this join yet.
+    Blocks,
 }
 
 /// One image made ready for a model: the positions it takes in the prompt and the encoder's input.

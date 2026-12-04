@@ -202,6 +202,47 @@ impl SizeRule {
         Ok((w_bar as usize, h_bar as usize))
     }
 
+    /// The pixel size `(w̄, h̄)` of a projector that pads an image and never resizes it
+    /// (`mtmd_image_preprocessor_inkling2v`): each side is raised to the next multiple of
+    /// [`SizeRule::align`] (`MTMD_ALIGN`, at least one), the added pixels being the projector's own
+    /// fill. An image whose padded size takes more than `max` tokens is refused by name, the one
+    /// case where mtmd resizes; so is one under `min` tokens, which mtmd encodes as it is (the
+    /// limits' `min` of such a projector is 1, and no image is under it).
+    pub fn padded(&self, width: usize, height: usize) -> Result<(usize, usize), VisionError> {
+        let size_err = |detail: String| VisionError::Size {
+            width,
+            height,
+            detail,
+        };
+        if width == 0 || height == 0 {
+            return Err(size_err(
+                "an image with no pixels has no size to plan".into(),
+            ));
+        }
+        let align = self.align();
+        let side = |n: usize| n.div_ceil(align).checked_mul(align);
+        let (Some(w_bar), Some(h_bar)) = (side(width), side(height)) else {
+            return Err(size_err(format!(
+                "a side that does not fit a multiple of {align} pixels"
+            )));
+        };
+        let tokens = (w_bar / align) as u128 * (h_bar / align) as u128;
+        let (min, max) = (self.limits.min as u128, self.limits.max as u128);
+        if tokens > max {
+            return Err(size_err(format!(
+                "padded to {w_bar}x{h_bar} it takes {tokens} tokens of {align}x{align} pixels, \
+                 over the limit of {max}; this projector pads an image and does not resize it"
+            )));
+        }
+        if tokens < min {
+            return Err(size_err(format!(
+                "padded to {w_bar}x{h_bar} it takes {tokens} tokens of {align}x{align} pixels, \
+                 under the limit of {min}; this projector pads an image and does not resize it"
+            )));
+        }
+        Ok((w_bar, h_bar))
+    }
+
     /// The merged-token grid `(nx, ny)` of an image planned at `w_bar`×`h_bar` pixels: one token
     /// per `align`×`align` block.
     #[must_use]
@@ -338,6 +379,67 @@ mod tests {
             (1024, 1024)
         );
         assert_eq!(rule(8, 100).aligned(448, 448).expect("plan"), (320, 320));
+    }
+
+    /// Inkling's rule: 20-pixel patches merged 2×2 (a 40-pixel token), 1 to 4,096 tokens.
+    fn pad_rule(min: usize, max: usize) -> SizeRule {
+        SizeRule::new(20, 2, TokenLimits::new(min, max).expect("limits")).expect("rule")
+    }
+
+    /// A padding plan raises each side to the next multiple of 40 and never rounds down: the five
+    /// images of the R0 set (`tools/ref/clefvis/images-inkling2.tsv`) plan to the `best_w`×`best_h`
+    /// of the oracle's `# image` lines, where `aligned` would round 641×401 to 640×400.
+    #[test]
+    fn padded_plans_are_the_oracles_inkling2v() {
+        let r = pad_rule(1, 4096);
+        for ((w, h), want, tokens) in [
+            ((640, 400), (640, 400), 160),
+            ((641, 401), (680, 440), 187),
+            ((320, 200), (320, 200), 40),
+            ((1280, 720), (1280, 720), 576),
+            ((70, 1500), (80, 1520), 76),
+            ((1, 1), (40, 40), 1),
+            ((2560, 2560), (2560, 2560), 4096),
+        ] {
+            let got = r.padded(w, h).expect("plan");
+            assert_eq!(got, want, "{w}x{h}");
+            let (nx, ny) = r.grid(got.0, got.1);
+            assert_eq!(nx * ny, tokens, "{w}x{h} tokens");
+        }
+        assert_eq!(r.aligned(641, 401).expect("plan"), (640, 400));
+    }
+
+    /// An image over the token limit, one under it, and one with no pixels are each refused by
+    /// name, the limit and the padded size stated; a padded image at the limit is not.
+    #[test]
+    fn padded_refusals_name_the_limit() {
+        let r = pad_rule(1, 4096);
+        let e = r.padded(2561, 2560).expect_err("over").to_string();
+        assert_eq!(
+            e,
+            "image size 2561x2560: padded to 2600x2560 it takes 4160 tokens of 40x40 pixels, \
+             over the limit of 4096; this projector pads an image and does not resize it"
+        );
+        assert!(r.padded(163_840, 40).is_ok());
+        assert!(r.padded(163_841, 40).is_err());
+        let e = pad_rule(4, 4096)
+            .padded(10, 10)
+            .expect_err("under")
+            .to_string();
+        assert!(
+            e.contains("1 tokens") && e.contains("under the limit of 4"),
+            "{e}"
+        );
+        for (w, h) in [(0, 5), (5, 0)] {
+            assert!(
+                matches!(r.padded(w, h), Err(VisionError::Size { .. })),
+                "{w}x{h}"
+            );
+        }
+        assert!(matches!(
+            r.padded(usize::MAX, 1),
+            Err(VisionError::Size { .. })
+        ));
     }
 
     /// Every plan is a positive multiple of the alignment, over a sweep of sizes.

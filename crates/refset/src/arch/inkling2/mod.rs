@@ -36,9 +36,12 @@
 
 pub mod fixture;
 pub mod small;
+pub mod vis;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vis_tests;
 
 use crate::RefError;
 use crate::family::{Build, Family, Identity};
@@ -104,5 +107,13 @@ pub static LCPP: Family = Family {
     consumers: &[],
 };
 
-/// The architecture's families, in the order `refset-check` lists them: the Mini's real file's, the fixture's, then the Small's.
-pub static FAMILIES: &[&Family] = &[&LCPP, &fixture::LCPP, &small::LCPP];
+/// The architecture's families, in the order `refset-check` lists them: the Mini's real file's, the fixture's, the Small's, then the
+/// image input's ([`vis`]).
+pub static FAMILIES: &[&Family] = &[
+    &LCPP,
+    &fixture::LCPP,
+    &small::LCPP,
+    &vis::PREPROC,
+    &vis::TAPS,
+    &vis::CHATIDS,
+];

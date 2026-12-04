@@ -19,6 +19,7 @@ pub mod gemma4v;
 pub mod glm5v;
 pub(crate) mod header;
 pub mod hy4v;
+pub mod inkling2v;
 pub mod merger;
 pub mod minicpmv;
 pub(crate) mod naming;
@@ -46,12 +47,15 @@ pub type Opened = (CardBytes, Arc<dyn MediaModel + Send + Sync>);
 /// Open an encoder file by its projector type: read the header, refuse by name any value or
 /// projector this crate does not run, and state the tower's bytes on its card and the model's
 /// image input. `limits` bound an image's tokens for the projectors whose plan they steer
-/// (`qwen3vl_merger`, `glm5v`, `nemotron_omni`, `pixtral`, `hy_v4_flash`); V4.1's plan is the file's own. A
+/// (`qwen3vl_merger`, `glm5v`, `nemotron_omni`, `pixtral`, `hy_v4_flash`); V4.1's plan is the file's own;
+/// `inkling2v` pads and never resizes, so its limits only refuse (an image over `max` tokens is
+/// refused by name). A
 /// caller with no limit given takes them from the projector: [`TokenLimits::DEFAULT`] for
 /// `qwen3vl_merger`, the file's own budget ([`glm5v::Hparams::default_limits`],
 /// [`radio::Hparams::default_limits`]) for `glm5v` and `nemotron_omni`, mtmd's
 /// ([`pixtral::Hparams::default_limits`]) for `pixtral`, the file's own budget
-/// ([`hy4v::Hparams::default_limits`]) for `hy_v4_flash`.
+/// ([`hy4v::Hparams::default_limits`]) for `hy_v4_flash`, mtmd's ([`inkling2v::Hparams::default_limits`])
+/// for `inkling2v`.
 ///
 /// A `minicpmv4_7` file is read (its header refused by name when it is not the one this crate
 /// runs) and then refused: its group's ids come from the text model's tokenizer, which the
@@ -103,6 +107,11 @@ pub fn open(file: &Gguf, limits: TokenLimits) -> Result<Opened, VisionError> {
             let media = hy4v::Media::new(hp.size_rule(limits)?, hp.stats);
             Ok((hy4v::card::of(&hp, limits), Arc::new(media)))
         }
+        Projector::Inkling2v => {
+            let hp = inkling2v::Hparams::read(file)?;
+            let media = inkling2v::Media::new(hp.size_rule(limits)?, hp.stats);
+            Ok((inkling2v::card::of(&hp, limits), Arc::new(media)))
+        }
         Projector::Minicpmv47 => {
             minicpmv::Hparams::read(file)?;
             Err(refusal(
@@ -142,6 +151,7 @@ enum Projector {
     NemotronOmni,
     Pixtral,
     Hy4v,
+    Inkling2v,
 }
 
 /// The file's `clip.projector_type`, refused by name when it is a tower this crate does not run.
@@ -156,14 +166,16 @@ fn projector(m: &impl Meta) -> Result<Projector, VisionError> {
         Some(radio::PROJECTOR_TYPE) => Ok(Projector::NemotronOmni),
         Some(pixtral::PROJECTOR_TYPE) => Ok(Projector::Pixtral),
         Some(hy4v::PROJECTOR_TYPE) => Ok(Projector::Hy4v),
+        Some(inkling2v::PROJECTOR_TYPE) => Ok(Projector::Inkling2v),
         Some(other) => Err(refusal(
             KEY_PROJECTOR,
             format!(
-                "is \"{other}\"; this crate reads \"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\" and \"{}\"",
+                "is \"{other}\"; this crate reads \"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\" and \"{}\"",
                 deepseek41v::PROJECTOR_TYPE,
                 gemma4v::PROJECTOR_TYPE,
                 glm5v::PROJECTOR_TYPE,
                 hy4v::PROJECTOR_TYPE,
+                inkling2v::PROJECTOR_TYPE,
                 minicpmv::PROJECTOR_TYPE,
                 radio::PROJECTOR_TYPE,
                 pixtral::PROJECTOR_TYPE,
@@ -220,10 +232,14 @@ mod tests {
         assert_eq!(projector(&table("pixtral")).unwrap(), Projector::Pixtral);
         assert_eq!(projector(&table("hy_v4_flash")).unwrap(), Projector::Hy4v);
         assert_eq!(
+            projector(&table("inkling2v")).unwrap(),
+            Projector::Inkling2v
+        );
+        assert_eq!(
             projector(&table("qwen2vl_merger")).unwrap_err().to_string(),
             "metadata clip.projector_type: is \"qwen2vl_merger\"; this crate reads \
-             \"deepseek41v\", \"gemma4v\", \"glm5v\", \"hy_v4_flash\", \"minicpmv4_7\", \
-             \"nemotron_omni\", \"pixtral\" and \"qwen3vl_merger\""
+             \"deepseek41v\", \"gemma4v\", \"glm5v\", \"hy_v4_flash\", \"inkling2v\", \
+             \"minicpmv4_7\", \"nemotron_omni\", \"pixtral\" and \"qwen3vl_merger\""
         );
         assert_eq!(
             projector(&clef().with("clip.projector_type", Value::U32(7)))
@@ -336,6 +352,37 @@ mod tests {
         );
     }
 
+    /// Inkling 2 Mini's file opens to its own card figure at the limits it is opened with, to the
+    /// pad token as its image token and to one message block a part; an image's span is its merged
+    /// tokens, and an image over the limits' maximum is refused by name.
+    #[test]
+    fn an_inkling2v_file_opens_to_its_figures() {
+        let limits = |min, max| TokenLimits::new(min, max).expect("limits");
+        let t = crate::arch::inkling2v::hparams::tests::ink();
+        let file = t.write("clip");
+        let hp = crate::arch::inkling2v::Hparams::read(&Gguf::open(&file.0).expect("opens"))
+            .expect("read");
+        for max in [4096, 1024] {
+            let (card, media) = open_at(&t, "clip", limits(1, max)).expect("open");
+            let want = crate::arch::inkling2v::card::of(&hp, limits(1, max));
+            assert_eq!((card.weights, card.scratch), (want.weights, want.scratch));
+            assert_eq!(card.weights, 637_227_008, "{max}");
+            assert_eq!(media.image_token(), Some(200_054));
+            assert_eq!(media.part_join(), PartJoin::Blocks);
+        }
+        let (card, _) = open_at(&t, "clip", limits(1, 4096)).expect("open");
+        assert_eq!(card.scratch, 565_733_632);
+        let (_, media) = open_at(&t, "clip", limits(1, 1024)).expect("open");
+        let image = crate::Rgb8::filled(640, 400, [90, 120, 30]);
+        assert_eq!(media.prepare(&image).expect("prepare").span_len, 160);
+        let image = crate::Rgb8::filled(2000, 1000, [90, 120, 30]);
+        let e = media.prepare(&image).expect_err("1,250 tokens").to_string();
+        assert!(
+            e.contains("takes 1250 tokens") && e.contains("over the limit of 1024"),
+            "{e}"
+        );
+    }
+
     /// GLM's file opens to its own card figure at the limits it is opened with — the tower's
     /// weights, and activations for the most tokens an image may take — and to its own data and
     /// llama-server's join rule; the limits are the plan's, so an image of 1000×600 pixels takes
@@ -427,8 +474,8 @@ mod tests {
         assert_eq!(
             refused(&table("qwen2vl_merger"), "clip"),
             "metadata clip.projector_type: is \"qwen2vl_merger\"; this crate reads \
-             \"deepseek41v\", \"gemma4v\", \"glm5v\", \"hy_v4_flash\", \"minicpmv4_7\", \
-             \"nemotron_omni\", \"pixtral\" and \"qwen3vl_merger\""
+             \"deepseek41v\", \"gemma4v\", \"glm5v\", \"hy_v4_flash\", \"inkling2v\", \
+             \"minicpmv4_7\", \"nemotron_omni\", \"pixtral\" and \"qwen3vl_merger\""
         );
         assert!(refused(&table("qwen3vl_merger"), "llama").starts_with("metadata architecture:"));
         let huge = TokenLimits::new(16, 3_000_000).expect("limits");

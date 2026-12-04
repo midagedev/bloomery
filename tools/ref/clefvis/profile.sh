@@ -4,7 +4,7 @@
 # the machine. Sourced after tools/ref/ref-paths.sh, which has picked the model profile (BLOOMERY_MODEL); never executed,
 # and it exports nothing. A seat is a family of the Qwen3-VL tower (mtmd `qwen3vl_merger`) and its text model, of the GLM
 # tower (`glm5v`) and its, of the MiniCPM-V 4.7 tower (`minicpmv4_7`) and its, of the RADIO tower (`nemotron_omni`), the
-# Pixtral tower (`pixtral`) or the Hy4-flash tower (`hy_v4_flash`) and the vocabulary of its text model, or EmbeddingGemma 2
+# Pixtral tower (`pixtral`), the Hy4-flash tower (`hy_v4_flash`) or the Inkling 2 tower (`inkling2v`) and the vocabulary of its text model, or EmbeddingGemma 2
 # (`gemma4v` and the encoder), which has a dumper of its own:
 #
 #   qwen35     Clef-Flash         sets ref_clefvis_*             mainline 53ed051ce (the model profile's LCPP)
@@ -21,6 +21,8 @@
 #                                 are the CPU run, the tower arm only (preproc and taps, the output end)
 #   hy_v4_flash  Hy4-flash        sets ref_hy4_vis_*             PR #32517's head 0a054d0b0 (the model profile's LCPP), a CPU build: the
 #                                 sets are the CPU run, the tower arm only (preproc and taps, the output end)
+#   inkling2    Inkling 2 Mini    sets ref_inkling2_vis_*        mainline 59b716523 (INK2V_LCPP), a CUDA build: the tower arm in full (preproc, taps, and
+#                                 the twin) and the chat ids (`--ids`) of tools/ref/clefvis/requests-inkling2.jsonl
 #
 # The row is picked by BLOOMERY_MODEL, the model profile's name: MiniCPM-V 4.7's text profile (models/minicpmv47.sh) is a
 # qwen35moe file and says MODEL_NAME=qwen35moe, which is Qwen3.6's row. The Qwen seats and the GLM seat share the mainline tree
@@ -70,6 +72,10 @@
 # The nemotron_h_moe profile's tree: mainline at cd0a5b6a1 (a CPU build; its `nemotron_omni` projector, the RADIO tower of Nemotron
 # 3.5 Bolt, is in mainline from that commit)
 : "${L5_LCPP:=/home/user/llama.cpp-mainline-bolt}"
+# The inkling2 profile's tower and chat-template tree: mainline at 59b716523, the first one with mtmd's `inkling2v`; the Mini's text file is
+# opened vocabulary-only (its tensor layout is the PR tree's, mainline's loader refuses a full load). A CUDA build. On the 5090 workstation
+# the tree is /root/lcpp-qwen4: set INK2V_LCPP there (BLOOMERY_BOX_ENV).
+: "${INK2V_LCPP:=/home/user/llama.cpp-59b71652}"
 DATA=${BLOOMERY_DATA:-/root/bloomery-data}
 # CLEFVIS_OUT moves the binary's directory, as build-clefvis.sh reads it (a scratch build under test).
 BINDIR=${CLEFVIS_OUT:-$DATA/bin}
@@ -193,8 +199,23 @@ case ${BLOOMERY_MODEL:-} in
     IMAGES_LIST=${HY4VIS_IMAGES:-tools/ref/clefvis/images-hy4.tsv}
     THREADS=${HY4VIS_THREADS:-16}
     ;;
+  inkling2)
+    # The ViT of Inkling 2 Mini's mmproj (mtmd's `inkling2v`: patch 20, merge 2, align 40, an image 1,600 to 6,553,600 pixels = 1..4096 tokens, normal
+    # positions, the image token `<|unused_200054|>`, id 200054, no resize inside the budget, a -1.0 pad right and below). The text model is read for
+    # its vocabulary and chat template only (the tower and chat arms), so the 17.6 GB file is not loaded; the oracle tree is a CUDA build, so the
+    # base sets are the card run and `--cpu-twin` writes the twin. The tower arm taps every block (TAPS=full: patch_embd, embeddings, pre_ln,
+    # layer_out of the 23 blocks, projected). The sets: preproc and taps (with the twin) and the chat ids of requests-inkling2.jsonl (`--ids`).
+    FAMILY=qvis TAPS=full PREPROC=1 ARMS="" SEAT=inkling2v SETPFX=ref_inkling2_vis ORACLE=$INK2V_LCPP BIN=$BINDIR/dump_mtmd_ink2v
+    IMAGE_PAD_ID=200054 STAGE_NAME=inkling2 REF=${INK2VIS_REF:-$DATA/qvis/inkling2}
+    MMPROJ=/models/Inkling-2-Mini-GGUF/mmproj-BF16.gguf
+    MMPROJ_SHA256=2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7
+    TEXT=$MODEL
+    IMAGES_LIST=${INK2VIS_IMAGES:-tools/ref/clefvis/images-inkling2.tsv}
+    REQUESTS=tools/ref/clefvis/requests-inkling2.jsonl
+    THREADS=${INK2VIS_THREADS:-16}
+    ;;
   *)
-    echo "profile.sh: no image-input seat for BLOOMERY_MODEL='${BLOOMERY_MODEL:-}' (qwen35, qwen35moe, qwen4exp, glm5next, minicpmv47, nemotron_h_moe, mistral-large4, hy_v4_flash or gemma-embedding2)" >&2
+    echo "profile.sh: no image-input seat for BLOOMERY_MODEL='${BLOOMERY_MODEL:-}' (qwen35, qwen35moe, qwen4exp, glm5next, minicpmv47, nemotron_h_moe, mistral-large4, hy_v4_flash, inkling2 or gemma-embedding2)" >&2
     exit 2
     ;;
 esac

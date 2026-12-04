@@ -1,0 +1,7 @@
+# name	w	h	branch of mtmd inkling2v preprocessing (align 40, 1..4096 tokens, no resize inside the budget, a -1.0 pad right and below before the fused normalize); the file is images/<name>.png
+# The inkling2 seat's tower arm follows this file. The grids and tokens below are derived from the preprocess source (mtmd_image_preprocessor_inkling2v: ceil(w / 40) x ceil(h / 40)); the set's own `# image` lines are the measured ones.
+vis-640x400	640	400	a multiple of 40: 16x10 = 160 tokens, no pad (the picture the reference answered: a red circle, a blue square, "BLOOMERY 2026")
+pad-641x401	641	401	one pixel over a multiple of 40: 17x11 = 187 tokens, 39 padded columns right and 39 padded rows below (the padding value)
+rgba-320x200	320	200	an RGBA PNG, alpha ramping 0..255 along x: 8x5 = 40 tokens, no pad (stb_image drops the alpha channel; the Hugging Face processor composites it)
+free-1280x720	1280	720	a multiple of 40: 32x18 = 576 tokens, 2,305 rows with the class row, no pad
+tall-70x1500	70	1500	the extreme aspect: 2x38 = 76 tokens, padded to 80x1520

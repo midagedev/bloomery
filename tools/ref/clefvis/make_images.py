@@ -38,6 +38,20 @@ One more is for the MiniCPM-V 4.7 seat only (images-minicpmv47.tsv, which also n
 from above): small-200x200.png, 200x200, below one 448 slice, so mtmd's minicpmv preprocess keeps the overview alone and stretches
 it to 448x448. Neither images.tsv nor images-glm5v.tsv lists it.
 
+Five more are for the Inkling 2 seat only (images-inkling2.tsv; mtmd's `inkling2v` preprocess aligns to 40 pixels and pads the
+bottom and right with -1.0 on the 0..255 scale, it does not resize inside the token budget; `INKLING_IMAGES` below, written to the same
+directory, 100 KiB at most beside the 200 KiB of the images above):
+
+  vis-640x400.png       640x400     COMMITTED, not written here: a drawn picture (a red circle, a blue square, the words BLOOMERY 2026),
+                                    the one the llama.cpp reference answered ("A red circle ... blue square ... BLOOMERY 2026");
+                                    16x10 = 160 tokens, no pad. Its font makes the bytes a function of the machine that drew it,
+                                    so it is a file of the repository, sha256 bb909b2325227682e3a90996c6e97f3a5f99b080833166367e959d49c51296f4
+  pad-641x401.png       641x401     aligns to 680x440 (17x11 = 187 tokens): 39 padded columns on the right, 39 padded rows below
+  rgba-320x200.png      320x200     an RGBA PNG whose alpha ramps 0..255 along x: 8x5 = 40 tokens, no pad. stb_image (mtmd's decoder) drops
+                                    the alpha channel, the Inkling Hugging Face processor composites it onto a checkerboard
+  free-1280x720.png     1280x720    32x18 = 576 tokens, no pad: the tower's 2,305-row case
+  tall-70x1500.png      70x1500     aligns to 80x1520 (2x38 = 76 tokens): the extreme aspect, padded right and below
+
 The content is smooth colour ramps, rings and coarse checkers, so each file compresses to a few
 kilobytes and a resize still meets edges and every one of the 256 levels.
 """
@@ -144,6 +158,20 @@ IMAGES = {
     "cap-3000x2200.png": lambda: mixed(3000, 2200, 150, 800000),
     "small-200x200.png": lambda: mixed(200, 200, 25, 3000),
 }
+def rgba(w, h, cell, step):
+    """`mixed` colour with an alpha channel that ramps 0..255 along x: every alpha level occurs."""
+    ys, xs = np.mgrid[0:h, 0:w].astype(np.int64)
+    alpha = xs * 255 // max(w - 1, 1)
+    return np.concatenate([mixed(w, h, cell, step), alpha[..., None]], axis=-1)
+
+
+INKLING_IMAGES = {
+    "pad-641x401.png": lambda: mixed(641, 401, 41, 9000),
+    "rgba-320x200.png": lambda: rgba(320, 200, 20, 3000),
+    "free-1280x720.png": lambda: mixed(1280, 720, 80, 150000),
+    "tall-70x1500.png": lambda: mixed(70, 1500, 10, 2000),
+}
+INKLING_ALIGN = 40
 GLM_ONLY = {"cap-3000x2200.png"}
 MC_ONLY = {"small-200x200.png"}
 
@@ -169,7 +197,20 @@ def main():
         print(f"{name}\t{w}x{h}\t{path.stat().st_size} B\t-> {w_bar}x{h_bar} ({w_bar // ALIGN}x{h_bar // ALIGN} tokens)"
               f" {'copied' if (w, h) == (w_bar, h_bar) else 'stretched'}")
     print(f"total\t{total} B")
-    return 0 if total < 200 * 1024 else 1
+    ink_total = 0
+    for name, make in INKLING_IMAGES.items():
+        a = np.clip(make(), 0, 255).astype(np.uint8)
+        img = Image.fromarray(a)
+        assert img.mode == ("RGBA" if a.shape[2] == 4 else "RGB"), img.mode
+        w, h = img.size
+        assert name[: -len(".png")].endswith(f"{w}x{h}"), (name, w, h)
+        path = OUT / name
+        img.save(path, optimize=True)
+        ink_total += path.stat().st_size
+        nx, ny = -(-w // INKLING_ALIGN), -(-h // INKLING_ALIGN)
+        print(f"{name}\t{w}x{h}\t{path.stat().st_size} B\t-> {nx * INKLING_ALIGN}x{ny * INKLING_ALIGN} ({nx}x{ny} tokens) (inkling2v only)")
+    print(f"inkling total\t{ink_total} B")
+    return 0 if total < 200 * 1024 and ink_total < 100 * 1024 else 1
 
 
 if __name__ == "__main__":

@@ -39,6 +39,12 @@
 //                   spatial_merge_size, direct Lanczos resize, no pad, the file's pixel bounds); an image's rows are its nx * ny
 //                   tokens and the newline row after each of its ny rows of tokens (n_tokens = (nx + 1) * ny); the tower arm taps
 //                   the last block's `layer_out` as the pixtral seat does (`--taps final` only).
+//   inkling2v       Inkling 2's ViT (mainline mtmd `inkling2v`: a class row, learned positions, 2-D RoPE, LayerScale): normal
+//                   positions as glm5v (n_pos == n_tokens, the canvas read from `inp_raw`), the image token `<|unused_200054|>`,
+//                   align patch_size * spatial_merge_size = 40, no resize inside the token budget (the file states no pixel
+//                   bounds: mtmd's set_limit_image_tokens(1, 4096) in pixels), a bottom-right pad of -1.0 on the 0..255 scale before the
+//                   fused normalize; the tower arm taps `patch_embd`, `embeddings`, `pre_ln`, every block's `layer_out` and
+//                   `projected` (`--taps full` only), a node's rows the class row and then the patches in raster order.
 // A set of a Qwen seat is byte-identical to what this tool wrote before the glm5v seat existed.
 //
 //   dump_mtmd tower  --mmproj <gguf> -m <text gguf> --image <name>=<png> ... [--out-preproc <dir>] --out-taps <dir>
@@ -244,12 +250,14 @@ static const seat_t SEATS[] = {
     {"nemotron_omni",  "<image>",       false, false},
     {"pixtral",        "[IMG]",         false, false},
     {"hy_v4_flash",    "<｜hy_image▁pad:6124c78e｜>", false, false},
+    {"inkling2v",      "<|unused_200054|>", false, false},
 };
 static const seat_t * g_seat  = nullptr;
 static int            g_align = 32;
 
 static bool is_pixtral() { return g_seat && strcmp(g_seat->projector, "pixtral") == 0; }
 static bool is_hy4() { return g_seat && strcmp(g_seat->projector, "hy_v4_flash") == 0; }
+static bool is_ink() { return g_seat && strcmp(g_seat->projector, "inkling2v") == 0; }
 // The seats whose `--taps final` is the last block's `layer_out` alone.
 static bool taps_vit_out() { return is_pixtral() || is_hy4(); }
 
@@ -310,7 +318,9 @@ static uint32_t merge_size(const std::string & mmproj) {
 }
 
 static void select_seat(const std::string & mmproj, const std::string & requested) {
-    const std::string proj = gguf_str(mmproj, "clip.projector_type", true);
+    // the key is `clip.projector_type`, or `clip.vision.projector_type` in a file written by the newer converter (Inkling 2's)
+    std::string proj = gguf_str(mmproj, "clip.projector_type", false);
+    if (proj.empty()) proj = gguf_str(mmproj, "clip.vision.projector_type", true);
     for (const seat_t & s : SEATS) {
         if (proj == s.projector) g_seat = &s;
     }
@@ -486,12 +496,17 @@ static void probe_canvas(mtmd_context * tapc, tap_state & taps, const image_arg 
     set_canvas(ic, (int) inp.ne[0], (int) inp.ne[1], a.name);
 }
 
-// A pixel bound of the `# projector` line: the file's key, or for a pixtral file, which states none, mtmd's
-// set_limit_image_tokens(8, 1024) of the projector (the run's --image-min/max-tokens in its place when given) in pixels.
+// A pixel bound of the `# projector` line: the file's key, or for a pixtral or inkling2v file, which states none, mtmd's
+// set_limit_image_tokens of the projector (default_min_tokens, default_max_tokens; the run's --image-min/max-tokens in their place
+// when given) in pixels.
 static uint64_t pixel_bound(const std::string & mmproj, const std::string & key, int tokens, int dflt) {
-    if (!is_pixtral()) return gguf_u32(mmproj, key);
+    if (!is_pixtral() && !is_ink()) return gguf_u32(mmproj, key);
     return (uint64_t) (tokens > 0 ? tokens : dflt) * g_align * g_align;
 }
+// The token bounds of a seat whose file states no pixel keys: mtmd's set_limit_image_tokens of the projector (pixtral 8..1024,
+// inkling2v 1..4096).
+static int default_min_tokens() { return is_ink() ? 1 : 8; }
+static int default_max_tokens() { return is_ink() ? 4096 : 1024; }
 
 // The seat's lines every set carries beyond the common header (a Qwen seat has none: its sets are as they were).
 static void seat_lines(set_writer & w, const std::string & text_model, const std::string & mmproj, int min_tokens, int max_tokens) {
@@ -508,8 +523,8 @@ static void seat_lines(set_writer & w, const std::string & text_model, const std
     if (g_seat->mrope) return;
     w.line(std::string("# projector\t") + g_seat->projector + "\tpatch_size " + std::to_string(gguf_u32(mmproj, "clip.vision.patch_size")) +
            "\tspatial_merge_size " + std::to_string(merge_size(mmproj)) + "\talign " + std::to_string(g_align) +
-           "\timage_min_pixels " + std::to_string(pixel_bound(mmproj, "clip.vision.image_min_pixels", min_tokens, 8)) +
-           "\timage_max_pixels " + std::to_string(pixel_bound(mmproj, "clip.vision.image_max_pixels", max_tokens, 1024)));
+           "\timage_min_pixels " + std::to_string(pixel_bound(mmproj, "clip.vision.image_min_pixels", min_tokens, default_min_tokens())) +
+           "\timage_max_pixels " + std::to_string(pixel_bound(mmproj, "clip.vision.image_max_pixels", max_tokens, default_max_tokens())));
     if (!g_fixture_line.empty()) w.line(g_fixture_line);
     const std::string src = gguf_str(text_model, "bloomery.respell.source", false);
     if (!g_respell_expect.empty() && src != g_respell_expect) {
@@ -567,6 +582,15 @@ static const char * TAP_NODES[] = {"ln1", "Qcur_rope", "attn_out", "ffn_inp", "f
 static const int BOLT_TAP_BLOCKS[] = {0, 1, 15, 31};
 static const char * BOLT_TAP_NODES[] = {"layer_inp_normed", "Qcur", "attn_out", "ffn_inp", "ffn_out", "layer_out"};
 static bool is_bolt() { return g_seat && strcmp(g_seat->projector, "nemotron_omni") == 0; }
+// The inkling2v seat's nodes, the names mtmd_graph_inkling2v::build and build_vit give them (`patch_embd`, `embeddings`, `projected`
+// carry no block suffix, a block's `layer_out` does): the patch conv's output, the class row and the positions joined, the pre-LN, the
+// residual stream after each of the file's blocks, and the merged projector's output.
+static std::vector<std::string> ink_taps(int blocks) {
+    std::vector<std::string> v = {"patch_embd", "embeddings", "pre_ln"};
+    for (int b = 0; b < blocks; ++b) v.push_back("layer_out-" + std::to_string(b));
+    v.push_back("projected");
+    return v;
+}
 
 static int run_tower(const std::string & mmproj, const std::string & text_model, const std::vector<image_arg> & images,
                      const std::string & out_pre, const std::string & out_taps, bool cpu, int threads, int min_tokens,
@@ -599,6 +623,9 @@ static int run_tower(const std::string & mmproj, const std::string & text_model,
         if (taps_final) DIE("--taps final is the output-end taps of the Qwen and GLM seats; the %s seat taps its blocks: --taps full", g_seat->projector);
         wanted.push_back("inp_pos");
         for (int b : BOLT_TAP_BLOCKS) for (const char * n : BOLT_TAP_NODES) wanted.push_back(std::string(n) + "-" + std::to_string(b));
+    } else if (is_ink()) {
+        if (taps_final) DIE("--taps final is the output-end taps of the Qwen and GLM seats; the %s seat taps its blocks: --taps full", g_seat->projector);
+        wanted = ink_taps((int) gguf_u32(mmproj, "clip.vision.block_count"));
     } else if (taps_vit_out()) {
         // the last block's `layer_out` (build_vit's cb, `-<block>`): the ViT's output before the projector's input norm
         if (!taps_final) DIE("--taps full is the Qwen seats' per-block taps; the %s seat taps its ViT's output: --taps final", g_seat->projector);
@@ -694,6 +721,7 @@ static int run_tower(const std::string & mmproj, const std::string & text_model,
     } else {
         tw.line("# tap_patches\t" + std::to_string(tap_patches));
         tw.line(is_bolt() ? "# taps\tinp_pos; blocks 0,1,15,31 of layer_inp_normed Qcur attn_out ffn_inp ffn_out layer_out (10 prefix rows, then the patches); embd (the clean pass)"
+              : is_ink()  ? "# taps\tpatch_embd (the patches); embeddings pre_ln layer_out-0..layer_out-22 (the class row, then the patches in raster order); projected (the merged tokens); embd (the clean pass)"
                           : "# taps\tblocks 0,1,13,26 of ln1 Qcur_rope attn_out ffn_inp ffn_out layer_out; inp_pos_emb; norm_b-27 (the post-LN output); embd (the clean pass)");
     }
     image_lines(tw, infos);

@@ -1348,6 +1348,14 @@ build-mc47-ref:
 dump-ref-mcvis *ARGS:
     case " {{ARGS}} " in *" --ids "*|*" --cpu-twin "*) card=3090 ;; *) card=${BLOOMERY_CARD:-a6000} ;; esac; BLOOMERY_CARD=$card BLOOMERY_MODEL=minicpmv47 ./tools/box.sh 'bash tools/ref/clefvis/clefvis.sh {{ARGS}}'
 
+# Inkling 2 Mini image input, the oracle's binary: dump_mtmd (the tower, ids and chat arms) linked against llama.cpp mainline's libmtmd and libllama-common at 59b716523 (a CUDA build; tools/ref/clefvis/build-clefvis.sh, the inkling2 row of tools/ref/clefvis/profile.sh) into $BLOOMERY_DATA/bin/dump_mtmd_ink2v. The tree is the profile's INK2V_LCPP: name it in BLOOMERY_BOX_ENV='INK2V_LCPP=<tree>' on a machine whose tree is elsewhere (this recipe holds no path); CLEFVIS_OUT=<dir> (in BLOOMERY_BOX_ENV) builds into another directory for a test. One compile, no card. [measured once, ws: 5.8 s]
+build-ink2v-ref:
+    BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=90 BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/clefvis/build-clefvis.sh'
+
+# Inkling 2 Mini image input (mtmd `inkling2v`), the oracle sets (tools/ref/clefvis/clefvis.sh, the inkling2 seat of profile.sh, images tools/ref/clefvis/images-inkling2.tsv, request tools/ref/clefvis/requests-inkling2.jsonl; refset families in crates/refset/src/arch/inkling2/vis.rs): the padded canvas of five images (ref_inkling2_vis_preproc), the tower's 27 nodes of each in the oracle's raster row order (ref_inkling2_vis_taps: patch_embd, embeddings, pre_ln, layer_out-0..22 and projected) and, with `--ids`, the ids llama-server's chat path gives the request (ref_inkling2_vis_chatids_i1) into $BLOOMERY_DATA; SETS names base sets, `--cpu-twin` writes the CPU twins (<set>.cpu, no card). The card run goes through the card's gate lock (CLEFVIS_BOUND is the whole call's bound); no lease. The text file is opened for its vocabulary only. [measured once, ws's one card: tower 2.8 s, CPU twin 8.9 s]
+dump-ref-ivis *ARGS:
+    case " {{ARGS}} " in *" --ids "*|*" --cpu-twin "*) lane=none ;; *) lane=any ;; esac; BLOOMERY_Q_CARD=$lane BLOOMERY_Q_PRED_S=60 BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/clefvis/clefvis.sh {{ARGS}}'
+
 # The exaone-moe oracle (the patched llama.cpp tree, tools/ref/models/exaone-moe.sh): the fixture GGUF's node dumps
 # (4 prompts, 32 greedy tokens each) into $BLOOMERY_DATA/ref_exaone_{a,b,c,d}, under docs/cards/exaone-dump.card.
 dump-ref-exaone-moe:
