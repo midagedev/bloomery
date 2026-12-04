@@ -46,6 +46,12 @@
 //! (the steps' wall after [`DEV_WARM`] warm ones, and a prompt pass of [`DEV_P`] ids on the two
 //! loads that run one) is printed: development numbers, no lease. A step that raises the fault word
 //! ends the gate by name.
+//!
+//! `--placed-only` ([`placed_arm`]) is the arm for a file no card holds whole (the Small): no
+//! whole-card load, and the mixed load's own stepped prompt its reference. `mix_placement_splits_the_experts`
+//! and `mix_pass_attached` as above, then `mix_pass_forced_{card,host,any}_picks_are_the_placed_steps`:
+//! under each table the pass's rows within [`PASS_STEPS_REL`] of the stepped prompt's at every
+//! position, and the host tier's batch service computing exactly the table's host slots.
 
 #[cfg(feature = "gpu")]
 fn main() -> std::process::ExitCode {
@@ -192,7 +198,12 @@ mod gate {
                 return Ok(PathBuf::from(p));
             }
         }
-        Err(format!("{NAME}: --file <the Mini's UD-IQ3_XXS file> names the file").into())
+        Err(format!("{NAME}: --file <an Inkling 2 file> names the file").into())
+    }
+
+    /// `--placed-only` among the arguments: the arm without the whole-card load ([`placed_arm`]).
+    fn placed_only_arg() -> bool {
+        std::env::args().skip(1).any(|a| a == "--placed-only")
     }
 
     /// The prompt fed one id a step on a model in graph mode, then `STEPS` steps: each fed its own
@@ -440,6 +451,132 @@ mod gate {
         Ok(pass)
     }
 
+    /// Clause `mix_pass_attached`: the mixed load holds the prompt pass's buffers (`Body::pass_rows`
+    /// is `place::pass_rows` at the context) and they take no more than the plan's reserve for
+    /// them (`Inputs::pass_reserve`), so the prompts run as passes, not steps.
+    fn attached(inputs: &Inputs, m: &mut GpuModel<Body>) -> Result<bool, GateError> {
+        let body = m.body(NAME)?;
+        let (rows, made) = (body.pass_rows(), body.pass_made_bytes() as u64);
+        let want = place::pass_rows(CTX);
+        let reserve = inputs
+            .pass_reserve(CTX as u64, bloomery_gpu::NATIVE_FP4)
+            .map_err(|e| format!("{NAME}: the pass reserve: {e}"))?;
+        let pass = rows == want && made <= reserve;
+        println!(
+            "mix_pass_attached rows={rows} want={want} pass_bytes={made} reserve={reserve} {}",
+            verdict(pass)
+        );
+        Ok(pass)
+    }
+
+    /// The arm without the whole-card load (`--placed-only`): a file no card holds whole (the
+    /// Small), so the mixed load's own stepped prompt is the reference. The plan splits every
+    /// layer's experts ([`placement`]) and the load holds the pass's buffers ([`attached`]); under
+    /// each forced table the pass's rows are within [`PASS_STEPS_REL`] of the stepped prompt's at
+    /// every position, and the host tier's batch service computes exactly the table's host slots:
+    /// none for the card table (every slot of every visit on the card: the route GEMMs compute
+    /// the whole block), every slot of every position of every visit for the host table, at most
+    /// that for the any table.
+    fn placed_arm(path: &std::path::Path) -> Result<(), GateError> {
+        let levers =
+            bloomery_levers::at_main(&[CARD_BUDGET, HOST_POPULATE, HOST_LOCK, CARD_DONTNEED, R8])?;
+        let plan_levers = PlanLevers::from_levers(&levers)?;
+        let split = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        expect_arch(&split, Arch::Inkling2, RECIPE)?;
+        let inputs = Inputs::read(&split).map_err(|e| format!("{NAME}: the file: {e}"))?;
+        let vocab = inputs.hp.n_vocab_unpadded;
+        let mut rng = GateRng(SEED);
+        let prompt: Vec<u32> = (0..PROMPT).map(|_| rng.below(vocab) as u32).collect();
+        gate_card::init()?;
+        let machine = gate_card::plan_gate(inputs.model.layers);
+        let plan = inputs
+            .plan(&machine, CTX as u64, &plan_levers, bloomery_gpu::NATIVE_FP4)
+            .map_err(|e| format!("{NAME}: the plan: {e}"))?;
+        let mut ok = placement(&inputs, &plan, None)?;
+        if !ok {
+            return Err(checks_failed());
+        }
+        let (lo, hi) = (
+            plan.n_l.iter().copied().min().unwrap_or(0),
+            plan.n_l.iter().copied().max().unwrap_or(0),
+        );
+        let t = std::time::Instant::now();
+        let mut m = match GpuModel::<Body>::open_placed(split, &plan, &inputs, 0, levers.host()) {
+            Ok(m) => m,
+            Err(e) => {
+                println!("opens {e} {}", verdict(false));
+                return Err(e.into());
+            }
+        };
+        println!(
+            "{NAME}: mixed opened in {:.1} s, resident_bytes={} ctx={CTX}",
+            t.elapsed().as_secs_f64(),
+            m.resident_bytes()
+        );
+        ok &= placement(&inputs, &plan, Some(&m))?;
+        ok &= attached(&inputs, &mut m)?;
+        let visits = m.body(NAME)?.visit_table().len();
+        let tables = TABLE_KINDS
+            .map(|(_, kind, _)| {
+                let ids_in = match kind {
+                    Kind::Card => 0..lo as usize,
+                    Kind::Host => hi as usize..inputs.hp.n_expert,
+                    Kind::Any => 0..inputs.hp.n_expert,
+                };
+                forced_table(&mut rng, visits, ids_in)
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let slots_all = (visits * PROMPT * N_USED) as u64;
+        for (i, (_, kind, _)) in TABLE_KINDS.iter().enumerate() {
+            let tag = kind.tag();
+            let step_rows = walk_forced(&mut m, &prompt, &tables[i], vocab)?;
+            let (served0, slots0) = host_batch(&m)?;
+            let rows = pass_forced(&mut m, &prompt, &tables[i], vocab)?;
+            let (served1, slots1) = host_batch(&m)?;
+            let (served, slots) = (served1 - served0, slots1 - slots0);
+            let slots_ok = match kind {
+                Kind::Card => slots == 0,
+                Kind::Host => slots == slots_all,
+                Kind::Any => slots <= slots_all,
+            };
+            let to_steps = rows_rel(&step_rows, &rows);
+            let (max, each) = summarize(&to_steps);
+            let pass = to_steps.iter().all(|r| r.is_finite()) && max <= PASS_STEPS_REL && slots_ok;
+            println!(
+                "mix_pass_forced_{tag}_picks_are_the_placed_steps prompt={PROMPT} max_rel={max:.3e} \
+                 band={PASS_STEPS_REL:.1e} host_slots={slots} of {slots_all} served={served} \
+                 per-position: {each} {}",
+                verdict(pass)
+            );
+            ok &= pass;
+        }
+        let mixed = walk(&mut m, &prompt, None, vocab)?;
+        let dev_ids: Vec<u32> = (0..DEV_P).map(|_| rng.below(vocab) as u32).collect();
+        let placed_ms = dev_pass_ms(&mut m, &dev_ids)?;
+        println!(
+            "  dev mixed: {:.3} ms a step ({:.1} tok/s) after {DEV_WARM} warm ones, depth \
+             ~{PROMPT}, ctx {CTX}; prompt pass P={DEV_P} (the router's picks): mixed {:.1} tok/s \
+             ({placed_ms:.1} ms); the stepped prompt runs at the step rate, {:.1} tok/s \
+             (development numbers: no lease)",
+            mixed.step_ms,
+            1e3 / mixed.step_ms,
+            DEV_P as f64 * 1e3 / placed_ms,
+            1e3 / mixed.step_ms
+        );
+        println!("{}", tier::tally_line());
+        if !ok {
+            return Err(checks_failed());
+        }
+        println!(
+            "PASSED: {NAME} (--placed-only): the plan split every layer's experts between the \
+             card and the host, the mixed load holds the prompt pass, and under the card, host \
+             and any tables its pass is within the band of its own steps and the host tier is \
+             asked for exactly each table's host slots"
+        );
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
         if Tier::from_env()? != Tier::Real {
             return Err(format!(
@@ -448,6 +585,9 @@ mod gate {
             .into());
         }
         let path = file_arg()?;
+        if placed_only_arg() {
+            return placed_arm(&path);
+        }
         let levers =
             bloomery_levers::at_main(&[CARD_BUDGET, HOST_POPULATE, HOST_LOCK, CARD_DONTNEED, R8])?;
         let plan_levers = PlanLevers::from_levers(&levers)?;
@@ -518,21 +658,8 @@ mod gate {
             m.resident_bytes()
         );
         ok &= placement(&inputs, &plan, Some(&m))?;
-        let attached = {
-            let body = m.body(NAME)?;
-            let (rows, made) = (body.pass_rows(), body.pass_made_bytes() as u64);
-            let want = place::pass_rows(CTX);
-            let reserve = inputs
-                .pass_reserve(CTX as u64, bloomery_gpu::NATIVE_FP4)
-                .map_err(|e| format!("{NAME}: the pass reserve: {e}"))?;
-            let pass = rows == want && made <= reserve;
-            println!(
-                "mix_pass_attached rows={rows} want={want} pass_bytes={made} reserve={reserve} {}",
-                verdict(pass)
-            );
-            pass
-        };
-        ok &= attached;
+        let holds_pass = attached(&inputs, &mut m)?;
+        ok &= holds_pass;
         let before = m
             .body(NAME)?
             .placed()
@@ -601,7 +728,7 @@ mod gate {
             verdict(same)
         );
         ok &= same;
-        if attached {
+        if holds_pass {
             let visits = m.body(NAME)?.visit_table().len();
             let slots_all = (visits * PROMPT * N_USED) as u64;
             for (i, (_, kind, band)) in TABLE_KINDS.iter().enumerate() {
@@ -649,7 +776,7 @@ mod gate {
             mixed.step_ms,
             1e3 / mixed.step_ms
         );
-        if attached {
+        if holds_pass {
             let (dev_ids, whole_ms) = dev;
             let placed_ms = dev_pass_ms(&mut m, &dev_ids)?;
             let tok_s = |ms: f64| DEV_P as f64 * 1e3 / ms;

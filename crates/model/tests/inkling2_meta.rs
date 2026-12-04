@@ -304,8 +304,8 @@ fn check_split(
 
 /// The placement's own print of `split`: the weights once per stored layer (the routed stacks and
 /// the rest), the trunk's stores once a visit at three depths and the conv state's share, and the
-/// host-routed plan on the gate machine (no card kernel reads this family's experts yet, so every
-/// stack sits on the host and the card holds the dense weights and the stores).
+/// plan on the gate machine (the body's routed rule: the Mini's every expert on the card, the
+/// Small's a share of every layer's on it and the rest on the host).
 fn place_lines(split: &Split) -> Vec<String> {
     let inputs = place::Inputs::describe(split).expect("the file describes");
     let (mut dense, mut routed) = (0u64, 0u64);
@@ -405,18 +405,32 @@ fn inkling2_small_header_reads_as_the_file_does() {
 }
 
 // The Small's file reads: its own widths are rows of `inkling2::spec::AVAILABLE` (groups of 6 over
-// 8 key heads of 128, the 384-expert top-8 router) and its routed downs' types (iq3_xxs in
-// layers 0-39, iq4_xs in 40-47) are no type the card leg's down arm reads (it takes the 32-value
-// forms), so the host tier serves them by a qdot fused kernel ([`model::arch::inkling2::host`]);
-// the plan leaves every expert on the host and the card holds the dense weights and the stores.
+// 8 key heads of 128, the 384-expert top-8 router), and its routed stacks are the card leg's: the
+// down arm reads the i-quants ([`model::placement::accepts::fused_down_leg`]), iq3_xxs in layers
+// 0-39 and iq4_xs in 40-47 beside the IQ2_XS and IQ3_XXS gate·up, at an expert width of 2,304
+// that fills nine 256-value super-blocks a row ([`model::placement::kernels::down_form_runs`]).
+// The host tier serves the rest of every layer by a qdot fused kernel
+// ([`model::arch::inkling2::host`]).
 
 /// The Small's header reads (no item of the coverage list stands) and its plan on the gate
-/// machine keeps no routed expert on the card: the downs' types are no card leg's, so every
-/// expert of every layer is the host tier's. Mutants: the group row narrowed to 3 or the
-/// 384/8 router row removed lists its items again; `down32_leg` widened to a type of the
-/// Small's downs puts experts on the card.
+/// machine splits every layer's experts between the card and the host: the card holds the plan's
+/// share (the id prefix of each layer) beside the dense weights and the stores, the host the
+/// rest. Mutants: the group row narrowed to 3 or the 384/8 router row removed lists its items
+/// again; the down arm back to the 32-value forms keeps every expert on the host, as the Mini's
+/// 1,152 stays (its layer's down is four and a half super-blocks a row: `accepts`'
+/// `a_down_the_rule_cards_is_one_its_leg_launches`).
+///
+/// PIN(2026-12-04): 1,556 experts on the card, the expert rule's 33 on layers 0-19 and 32 on
+/// layers 20-47 — 16,787,533,824 B in the file, 16,799,514,624 B of uploads — and 182,214,365,184
+/// B on the host [derived: on the gate machine (`workstation::plan_gate`, the 3090's
+/// 25,350,373,376 usable bytes) the card's dense bytes, the experts' uploads with their rounding,
+/// the K/V, the scratch and the context term leave a headroom of 1,570,570,240 B; less the 1 GiB
+/// margin and the pass's reserve (488,579,676 B) 8,248,740 B stay, under one expert's 10,203,392
+/// B, so the rule's 33rd round stops after its twentieth expert, layer 19's]. Before the pin
+/// every expert was the host's (the down arm read the 32-value forms alone). The 5090 gives the
+/// rule more room.
 #[test]
-fn inkling2_small_reads_and_its_experts_are_the_hosts() {
+fn inkling2_small_reads_and_the_card_leg_takes_its_share() {
     let split = header_tables::header_of(
         "inkling2-small-host",
         &small_keys(),
@@ -427,10 +441,34 @@ fn inkling2_small_reads_and_its_experts_are_the_hosts() {
     let plan = inputs
         .plan(&machine, 4096, &PlanLevers::default(), true)
         .expect("the gate machine plans the Small");
+    let reserve = inputs
+        .pass_reserve(4096, true)
+        .expect("the pass's reserve counts");
+    // The derivation of the count: what the card holds past the margin and the pass's reserve
+    // after the rule stopped is under one expert's bytes, so the next expert did not fit.
+    let stage = &plan.cards[0];
+    let free = u64::try_from(stage.headroom_bytes)
+        .ok()
+        .and_then(|h| h.checked_sub(plan.machine.cards[0].margin_bytes))
+        .and_then(|h| h.checked_sub(reserve))
+        .expect("the headroom covers the margin and the pass's reserve");
+    assert_eq!(
+        (stage.dense_bytes, stage.expert_bytes, stage.rounding_bytes),
+        (5_339_522_304, 16_799_514_624, 644_422_400),
+        "the card's dense bytes, the experts' uploads and their rounding"
+    );
+    assert_eq!(
+        free, 8_248_740,
+        "the room past the margin and the pass's reserve"
+    );
+    assert!(
+        free < 10_203_392,
+        "one expert of layers 0-39 in the file is 10,203,392 B"
+    );
     assert_eq!(plan.n_l.len(), 48, "one count a layer");
     assert!(
-        plan.n_l.iter().all(|&n| n == 0),
-        "no card leg reads the Small's stacks: n_l {:?}",
+        (0..20).all(|l| plan.n_l[l] == 33) && (20..48).all(|l| plan.n_l[l] == 32),
+        "the expert rule's 33rd round reaches layer 19: n_l {:?}",
         plan.n_l
     );
     let routed: u64 = inputs
@@ -440,10 +478,45 @@ fn inkling2_small_reads_and_its_experts_are_the_hosts() {
         .filter(|t| t.role == Role::RoutedExperts)
         .map(|t| t.file_bytes)
         .sum();
+    assert_eq!(routed, 199_001_899_008, "the file's routed bytes");
     assert_eq!(
-        plan.host.expert_bytes, routed,
-        "every routed stack's bytes are the host's"
+        plan.cards[0].expert_bytes, 16_799_514_624,
+        "the card's uploads"
     );
+    assert_eq!(
+        routed - plan.host.expert_bytes,
+        16_787_533_824,
+        "the card's experts in the file"
+    );
+    assert_eq!(plan.host.expert_bytes, 182_214_365_184, "the host's share");
+    assert_eq!(plan.host.experts, 16_876, "the host's experts");
+    // The gate's own plan (`gate_inkling2_small`, `CTX` 2048 on the same machine): the rule's 33rd
+    // round reaches layer 26. PIN(2026-12-04): 1,563 experts, 182,142,950,400 B on the host of
+    // 16,869; the headroom 1,564,278,784 B less the margin and the pass's reserve leaves 1,957,284 B.
+    let gate = inputs
+        .plan(&machine, 2048, &PlanLevers::default(), true)
+        .expect("the gate machine plans the Small at the gate's context");
+    assert!(
+        (0..27).all(|l| gate.n_l[l] == 33) && (27..48).all(|l| gate.n_l[l] == 32),
+        "the gate's plan: n_l {:?}",
+        gate.n_l
+    );
+    assert_eq!(
+        gate.n_l.iter().sum::<u64>(),
+        1_563,
+        "the gate's card experts"
+    );
+    assert_eq!(
+        (gate.host.experts, gate.host.expert_bytes),
+        (16_869, 182_142_950_400),
+        "the gate's host share"
+    );
+    let free = u64::try_from(gate.cards[0].headroom_bytes)
+        .ok()
+        .and_then(|h| h.checked_sub(gate.machine.cards[0].margin_bytes))
+        .and_then(|h| h.checked_sub(reserve))
+        .expect("the headroom covers the margin and the pass's reserve");
+    assert_eq!(free, 1_957_284, "the gate card's room past its terms");
 }
 
 #[test]
@@ -500,10 +573,15 @@ const MINI_PLAN: &[&str] = &[
 // PIN(2026-11-21): the Small's, the same terms at 8 key heads of 128 and hidden 4,608 (a conv
 // state of 135,168 B a visit): ink2s0 §4.3's table is the bare-window arithmetic plus its "~4 MB"
 // of conv states; this line is the ring's pad and the exact conv states folded in.
+// PIN(2026-12-04): the plan line splits the experts: the card leg's down arm reads the i-quants at
+// an expert width of whole 256-value super-blocks (the Small's 2,304), so the gate machine holds
+// 1,556 of the 18,432 experts (16,787,533,824 B: 33 on layers 0-19, 32 on 20-47, the derivation
+// at `inkling2_small_reads_and_the_card_leg_takes_its_share`) and the host 16,876 (182,214,365,184
+// B); the line pinned every expert on the host before it did.
 const SMALL_PLAN: &[&str] = &[
     "weights dense 5955132672 routed 199001899008 B",
     "stores 6 7667712 B 4096 392364032 B 262144 8848080896 B",
-    "plan@4096 dense 5339522304 kv 392364032 scratch 67108864 context 536870912 | host experts 199001899008 B of 18432 experts",
+    "plan@4096 dense 5339522304 kv 392364032 scratch 67108864 context 536870912 | host experts 182214365184 B of 16876 experts",
 ];
 
 /// The fixture's planted path under the fixture root (`arch::inkling2::fixture::spec`'s

@@ -1,0 +1,39 @@
+# ink2s1 Part B: the card leg runs the Small's i-quant downs, so the plan gives n_l > 0 (the unset-ctx plan was n_l=0 at
+# 769,024 in Part A's lease baseline, docs/cards/ink2s-small-sitting.card). One A/B, base arm bloomery-ink2s1-base (the
+# tree before the arm, built on the box) against bloomery-ink2s1, decode at depth 512, --ctx-size 32768 both arms.
+# The band is [derived] from Part A's measured rows and this round's measured router sets, not from ink2s0's +12..+26:
+#   base step 52.7 ms = 1000 / 18.96 tok/s (Part A, 4 rows, sd 3.34 %); host leg = 52.7 - 9.8 (card + boundary, ink2s0 S2
+#     dev print) = 42.9 ms for the 4.146 GB a step reads
+#   changed plan (idle card, gate lock held, 2026-12-05 --plan): ctx 32768 n_l=46..47 (31 layers at 46, 17 at 47: mean
+#     46.35 of 384 experts a layer, 2,225 card experts, 24.03 GB)
+#   the card's share of a step's picks = the router sets' id-prefix share at n = 46.35: 12.4 % [derived: this round's
+#     measured pooled shares 12.72 % at n=48 and 12.94 % at n=49, prose + code sets, 4096 tokens each, uniform 12.07 %]
+#   the host leg's bytes fall by that share, the card's expert slots run under the host leg's shadow (the card reads
+#     0.51 GB, 0.4 ms at 1.3 TB/s [assumed], against a 40 ms host leg): saves 42.9 x 0.124 = 5.3 ms, step 47.4 ms =
+#     21.1 tok/s, +11 %; the band takes 3.5..6.5 ms saved (the shadow not complete, or the share 8..15 %)
+#   the default-ctx plan (n_l=24..25, ctx 385,024) is not run: its derived +5..6 % sits near the ruler of this card
+#   BLOOMERY_STEP_STATS: the Inkling 2 seat reads none, so no step-split arm
+kind: ab
+question: does the card leg's i-quant down arm, which puts about 12 % of the Small's routed picks on the card instead of
+  the host tier, raise the Small's decode rate on the one RTX 5090 by the host bytes it takes off the host leg?
+term: tg tok/s @ N=128, depth 512, ctx 32768, bloomery-serve, Inkling-2-Small-UD-Q2_K_XL, RTX 5090, server
+  timings.predicted_per_second
+unit: %
+predict: 7..14
+rounds: 6
+sd: 3.3 % Part A's four D=512 rows of the base arm (sd 0.63 of 18.96 tok/s, out/box/10-depth-serve-base.log), one run
+condition: one lease (just depth-serve, arms bloomery-ink2s1-base:512 then bloomery-ink2s1:512, six rounds, DEPTH_SERVE_CTX=32768,
+  one fresh server a row, the arms rotate), the 5090 alone (no ComfyUI, no /root/bloomery-comfy-hold, no other
+  round's compute process on it, checked at the start and the end), no [cold], [cpu-busy] or [other-busy] row among
+  the counted rows, the plan record of every base row n_l=0 and of every changed row n_l 46..47 (the label's place=a
+  and ctx=32768 in all twelve)
+decide-in: the mean difference in 7..14 %: the card leg's win is the host bytes it takes (the shadow holds); land the
+  arm, and the next step is the hot list or residency (prefix share is uniform, hot-n coverage at n=49 is 47.5 % prose
+  and 60.7 % code held out), which Part B's n_l cannot reach
+decide-below: under 7 %: read the changed rows' plan line first (n_l 46..47 or the arm did not engage), then whether the
+  card's expert slots sit on the step's critical path (the host leg waiting on the card's slot kernels): nsys the
+  changed arm for one decode step before any lever; with the interval spanning 0 the arm lands and says no measured gain
+decide-above: over 14 %: read the base rows' witness blocks and rows for a [cold], [cpu-busy] or a slow first row before
+  crediting the arm, and re-run the base arm alone once; a measured step under 47.4 ms means the host leg is faster
+  than 42.9 ms on the changed arm (fewer picks a layer is under the host threads' fan-out) and the host leg's
+  per-pick term is the next measurement

@@ -38,7 +38,7 @@ use crate::{Gpu, GpuError, launch_u32};
 use cuda_core::{CudaStream, DeviceBuffer};
 use model::arch::inkling2::{names, place};
 use model::placement::accepts::{self, Program};
-use model::placement::kernels::DownAct;
+use model::placement::kernels::DownForms;
 
 const WHAT: &str = "inkling2 verify";
 const WIDE: &str = "inkling2 wide verify";
@@ -59,10 +59,13 @@ pub(in crate::arch::inkling2) struct VerifyBufs {
 }
 
 impl VerifyBufs {
-    /// The buffers of a load of dims `d`. Load-time only.
+    /// The buffers of a load of dims `d`, its card leg's holding the slots' columns in each form
+    /// of `downs` (the forms the load's down stacks read, `super::super::leg_down_forms`). Load-time
+    /// only.
     pub(in crate::arch::inkling2) fn new(
         stream: &CudaStream,
         d: &Dims,
+        downs: DownForms,
     ) -> Result<VerifyBufs, GpuError> {
         let segs = window_segments(d.window).max(window_segments(0));
         let z = |len: usize| -> Result<DeviceBuffer<f32>, GpuError> {
@@ -78,7 +81,7 @@ impl VerifyBufs {
             part_v: z(VERIFY_ROWS * d.n_head * segs * HEAD)?,
             part_ms: z(VERIFY_ROWS * d.n_head * segs * 2)?,
             mix: MixStepScratch::rows(stream, (d.n, VERIFY_ROWS.max(super::SMALL_ROWS)))?,
-            leg: LegBufs::for_down(stream, shape, DownAct::Q8Blocks32)?,
+            leg: LegBufs::for_downs(stream, shape, downs)?,
         })
     }
 

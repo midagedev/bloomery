@@ -48,16 +48,22 @@
 //!   type the body's card leg runs on the card beside the dense weights), and a plan that would
 //!   leave experts off the card at the asked context is refused by name, a short card at that
 //!   context ([`card_experts_floor`]). A file the card leg runs but the card cannot hold whole
-//!   even at the floor context (a 12 GB card and the Mini's IQ3_XXS file) takes the mixed load
-//!   (`GpuModel::open_placed`): the plan's card share of each layer's experts (the id prefix
-//!   `[0, n_l)`, the same count on every layer give or take one) beside the dense weights and
-//!   the stores, the host tier serving the rest, a pick's slot on the card or the host as the
-//!   handoff places it; the plan line is followed by a `mixed` line with every layer's `n_l`. A
-//!   file whose stacks the card leg does not run (the Small's IQ2_XS, IQ3_XXS and IQ4_XS
-//!   experts) takes the same load with every routed expert on the host, the prompt stepped one id
-//!   at a time. The unset `--ctx` is the largest context the plan holds, up to the file's
-//!   trained context: for the Small the card's stores (the 40 windowed layers' rings and the 8
-//!   global layers' keys and values) are the bound.
+//!   even at the floor context (a 12 GB card and the Mini's IQ3_XXS file; the Small, whose
+//!   IQ2_XS gate·up and IQ3_XXS and IQ4_XS downs the leg reads at the expert width 2,304) takes
+//!   the mixed load (`GpuModel::open_placed`): the plan's card share of each layer's experts (the
+//!   id prefix `[0, n_l)`, the same count on every layer give or take one) beside the dense
+//!   weights and the stores, the host tier serving the rest, a pick's slot on the card or the
+//!   host as the handoff places it; the plan line is followed by a `mixed` line with every
+//!   layer's `n_l`. A file whose stacks the card leg does not run, or whose 128-value downs fill
+//!   no whole 256-value super-block at their width (the Mini's IQ3_XXS downs), takes the same
+//!   load with every routed expert on the host. The prompt runs as the pass over the host tier's
+//!   batch when the card holds the pass's buffers ([`Body::pass_rows`]), one id at a time where
+//!   it holds none.
+//! - The unset `--ctx` is the largest context the plan holds, up to the file's trained context,
+//!   and for a mixed load the largest that leaves the card leg its share: at least, in every
+//!   layer, the experts the plan holds at the floor context divided by [`MIXED_KEEP`] (a plan
+//!   under it is short on the card, [`card_experts_floor`]), so the card's room is not all spent
+//!   on the context. A set `--ctx` is the user's: the experts it leaves room for are the plan's.
 //!
 //! `--place W` is the shared placement word (`generate::Place`); unset, the common untiered
 //! rule decides on one census reading. A placement the plan refuses (more than one card, a tier
@@ -218,6 +224,13 @@ const NO_CACHE: &str = "the inkling2 seat runs no prompt cache";
 const VERIFY_ROWS: usize = 8;
 const _: () = assert!(VERIFY_ROWS == <Body as Rows>::MAX_ROWS);
 
+/// The unset `--ctx` of a mixed load leaves the card leg, in every layer, at least the experts
+/// of the seat's floor context divided by this ([`card_experts_floor`]): a policy, not a
+/// reading. The context and the card's experts share the card's room past the dense weights, the
+/// stores and the reserves, and half each is the split; a set `--ctx` is the user's and is not
+/// read this way.
+const MIXED_KEEP: u64 = 2;
+
 /// The draft words this seat serves. `dspark` needs the DSpark draft's reader (`dspark-hf`).
 #[cfg(feature = "dspark-hf")]
 const DRAFT_WORDS: [DraftWord; 4] = [
@@ -337,14 +350,15 @@ fn whole_card_plan<'a>(
 }
 
 /// Whether the body's card leg runs every routed stack of `inputs`' file: the whole-card load
-/// serves it. A file with a stack of another type (the Small's IQ quants) takes the placed load.
+/// serves it, or the mixed one where the card cannot hold them whole. A file with a stack of
+/// another type, or a down off the 256-value unit, takes the hosted load.
 fn card_runs_the_experts(inputs: &Inputs) -> bool {
     inputs
         .model
         .tensors
         .iter()
         .filter(|t| t.role == Role::RoutedExperts)
-        .all(|t| fused_w13_runs(&t.name, t.ty))
+        .all(|t| fused_w13_runs(&t.name, t.ty, t.dims.first().copied().unwrap_or(0)))
 }
 
 /// The plan of `inputs` on `machine` at `ctx` positions that leaves routed experts on the host:
@@ -372,7 +386,8 @@ enum Shape {
     /// The plan's card share of each layer's experts beside the host's: a file the card leg runs
     /// and the card cannot hold whole at the floor context.
     Mixed,
-    /// Every routed expert on the host: a file whose stacks the card leg does not run.
+    /// Every routed expert on the host: a file whose stacks the card leg does not run, or whose
+    /// downs fill no whole 256-value super-block at their width.
     Hosted,
 }
 
@@ -394,6 +409,29 @@ impl Shape {
     /// Whether the load is the placed one (experts on the host).
     fn placed(self) -> bool {
         self != Shape::Whole
+    }
+
+    /// The refusal of a plan that does not hold at a context, in this shape's words (what the
+    /// seat holds), the side model's own note before it ([`beside::refusal`]).
+    fn refusal(self, held: Beside, place: Place, e: PlaceError) -> GateError {
+        beside::refusal(
+            held,
+            format!(
+                "--place {}: the inkling2 seat {}: {e}",
+                place.name(),
+                match self {
+                    Shape::Whole => "holds the whole model on the card",
+                    Shape::Mixed => {
+                        "holds the dense trunk, the stores and a share of each layer's experts on \
+                         the card and the rest on the host"
+                    }
+                    Shape::Hosted => {
+                        "holds the dense trunk and the stores on the card and every routed expert \
+                         on the host"
+                    }
+                }
+            ),
+        )
     }
 }
 
@@ -1588,52 +1626,62 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // Whether the plan of `at` holds at a context, on the machine of that context
     // ([`machine_at`]): under a draft the whole-card plan, else the seat's shape's. The plan itself
     // is made once more at the chosen context, on the machine the seat keeps.
-    let plan_at = |at: &Inputs, draft: Option<&OpenDraft>, c: u64| -> Result<(), PlaceError> {
+    let plan_at = |at: &Inputs,
+                   draft: Option<&OpenDraft>,
+                   (c, least): (u64, Option<u64>)|
+     -> Result<(), PlaceError> {
         let machine = machine_at(make_machine, (layers, held), draft, c)?;
-        plan_on(&machine, (at, &plan_levers), (shape, draft.is_some()), c).map(|_| ())
+        let plan = plan_on(&machine, (at, &plan_levers), (shape, draft.is_some()), c)?;
+        // A mixed load's default context leaves the card leg its share ([`mixed_least`]): under
+        // it the plan is short on the card, and the default searches below.
+        if let Some(least) = least {
+            card_experts_floor(&plan, 0, least).map_err(PlaceError::Placement)?;
+        }
+        Ok(())
+    };
+    // The least card experts a layer the unset context of a mixed load leaves ([`MIXED_KEEP`]):
+    // `None` for a set `--ctx` and for the other shapes, whose plans are not read that way.
+    let mixed_least = |at: &Inputs, draft: Option<&OpenDraft>| -> Result<Option<u64>, PlaceError> {
+        if a.ctx.is_some() || shape != Shape::Mixed {
+            return Ok(None);
+        }
+        let machine = machine_at(make_machine, (layers, held), draft, SEAT_STEPS.floor)?;
+        let plan = plan_on(
+            &machine,
+            (at, &plan_levers),
+            (shape, draft.is_some()),
+            SEAT_STEPS.floor,
+        )?;
+        let fewest = plan.n_l.iter().copied().min().unwrap_or(0);
+        Ok(Some(fewest / MIXED_KEEP))
     };
     // The context the slots serve under `draft`. A folder's MXFP8 stacks have no host kernel, so
     // a context the card cannot hold whole is the plan's refusal, not a short card: with no
     // context asked, the seat takes the largest it holds.
+    let folder_ask = |at: &Inputs, draft: Option<&OpenDraft>, least: Option<u64>| {
+        folder_fit(|c| match plan_at(at, draft, (c, least)) {
+            Ok(_) => Ok(true),
+            Err(PlaceError::Placement(PlacementError::NoHostKernel { .. })) => Ok(false),
+            Err(e) => probe_of(Err::<(), _>(e)).map(|_| false),
+        })
+        .map_err(|e| {
+            format!(
+                "--place {}: the inkling2 seat holds the whole model on the card (there is no \
+                 placed load): {e}",
+                place.name()
+            )
+        })
+    };
     let choose = |at: &Inputs, draft: Option<&OpenDraft>| -> Result<Chosen<()>, GateError> {
+        let least = mixed_least(at, draft)?;
         let ctx_ask = match (a.ctx, matches!(weights, Weights::Folder(_))) {
-            (None, true) => Some(
-                folder_fit(|c| match plan_at(at, draft, c) {
-                    Ok(_) => Ok(true),
-                    Err(PlaceError::Placement(PlacementError::NoHostKernel { .. })) => Ok(false),
-                    Err(e) => probe_of(Err::<(), _>(e)).map(|_| false),
-                })
-                .map_err(|e| {
-                    format!(
-                        "--place {}: the inkling2 seat holds the whole model on the card (there \
-                         is no placed load): {e}",
-                        place.name()
-                    )
-                })?,
-            ),
+            (None, true) => Some(folder_ask(at, draft, least)?),
             (c, _) => c,
         };
         choose_ctx(split, (ctx_ask, slots), (None, None), |c| {
-            probe_of(plan_at(at, draft, c)).map(unit).map_err(|e| {
-                beside::refusal(
-                    held,
-                    format!(
-                        "--place {}: the inkling2 seat {}: {e}",
-                        place.name(),
-                        match shape {
-                            Shape::Whole => "holds the whole model on the card",
-                            Shape::Mixed => {
-                                "holds the dense trunk, the stores and a share of each layer's \
-                                 experts on the card and the rest on the host"
-                            }
-                            Shape::Hosted => {
-                                "holds the dense trunk and the stores on the card and every \
-                                 routed expert on the host"
-                            }
-                        }
-                    ),
-                )
-            })
+            probe_of(plan_at(at, draft, (c, least)))
+                .map(unit)
+                .map_err(|e| shape.refusal(held, place, e))
         })
     };
     let mut tried = choose(&inputs, rule.draft.as_ref());
@@ -1701,9 +1749,20 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     record::plan(place.name(), &machine, &plan).eprint();
     vision_seat::print_seat(vision.as_ref());
     if shape == Shape::Mixed {
+        let least = mixed_least(&inputs, draft.as_ref())?;
         eprintln!(
-            "mixed n_l={:?} of {} experts a layer, host_expert_bytes={}",
-            plan.n_l, inputs.hp.n_expert, plan.host.expert_bytes
+            "mixed n_l={:?} of {} experts a layer, host_expert_bytes={}{}",
+            plan.n_l,
+            inputs.hp.n_expert,
+            plan.host.expert_bytes,
+            if let Some(least @ 1..) = least {
+                format!(
+                    "; --ctx unset keeps the card at least {least} of them a layer (the floor \
+                     context's fewest / {MIXED_KEEP})"
+                )
+            } else {
+                String::new()
+            }
         );
     }
     // The plan's tiers, which a planned pick and the `plan` event say, are read from the plan the

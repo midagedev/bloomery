@@ -95,7 +95,7 @@ use model::arch::inkling2::names::{self, Ctrl, CtrlPart, Inp};
 use model::arch::inkling2::place::{self, Inputs};
 use model::arch::models::{LoopSpec, OutGate, Visit, visits};
 use model::placement::accepts::{self, Program};
-use model::placement::kernels::DownAct;
+use model::placement::kernels::DownForms;
 use model::placement::{CardFormat, Plan};
 use placed::{LOAD_ROWS, Open, Placed, PlacedPass, StepWalk, placed_map};
 use runtime::layer::hosted;
@@ -153,7 +153,8 @@ const GATE_UP_ROLE: &str = "a resident fused-w13 half of NVFP4 planes, MXFP8 pla
      blocks or an i-quant or K-quant stack the common card leg's gate·up arm reads";
 /// What a refusal of a down stack names.
 const DOWN_ROLE: &str = "a resident down stack of NVFP4 planes, MXFP8 planes, Q8_0 blocks or a \
-     32-value block type the common card leg's down arm reads (Q2_0, IQ4_NL, Q5_1)";
+     type the common card leg's down arm reads (the 32-value blocks of Q2_0, IQ4_NL and Q5_1, the \
+     128-value blocks of the K-quants and the i-quants)";
 /// A layer's attention projections a BF16 file tensor of the name loads in its stored words for
 /// ([`dense_card`], which names the token embedding and the head beside them).
 const RAW_SITES: &[&str] = &[
@@ -416,13 +417,14 @@ struct Scratch {
 
 impl Scratch {
     /// The step's buffers for `router`'s instance, with the fused front's own (`fused`) where the
-    /// body runs that launch. Load-time only.
+    /// body runs that launch, the card leg's buffers holding the slots' columns in each form of
+    /// `downs` (the forms the load's down stacks read, [`leg_down_forms`]). Load-time only.
     fn new(
         stream: &CudaStream,
         d: &Dims,
         pad: usize,
         router: &Route,
-        fused: bool,
+        (fused, downs): (bool, DownForms),
     ) -> Result<Scratch, GpuError> {
         let z = |len: usize| -> Result<DeviceBuffer<f32>, GpuError> {
             Ok(DeviceBuffer::zeroed(stream, len.max(1))?)
@@ -478,7 +480,7 @@ impl Scratch {
                 &vec![PAD_LOGIT; (pad * pass::rows::VERIFY_ROWS).max(1)],
             )?,
             route: router.new_out(stream)?,
-            leg: LegBufs::for_down(stream, leg, DownAct::Q8Blocks32)?,
+            leg: LegBufs::for_downs(stream, leg, downs)?,
             mix_step: MixStepScratch::new(stream, n)?,
         })
     }
@@ -1105,6 +1107,23 @@ fn layer_card_stacks<'w>(w: &'w Weights, layer: &'w Layer) -> Result<LegStacks<'
     LegStacks::of_arms(w, names, arms, (GATE_UP_ROLE, DOWN_ROLE))
 }
 
+/// The down activation forms the card leg's buffers hold for the layers `layers`, each a layer
+/// that holds experts on the card: every layer's stacks checked against the leg's arms (as
+/// [`layer_card_stacks`] checks one) and the form its down reads at its row width folded in
+/// ([`LegStacks::down_act`]). `NONE` for no layer, a load whose experts are all the host's.
+fn leg_down_forms<'w>(
+    w: &'w Weights,
+    layers: impl Iterator<Item = &'w Layer>,
+) -> Result<DownForms, GpuError> {
+    let mut forms = DownForms::NONE;
+    for layer in layers {
+        forms = forms.with(layer_card_stacks(w, layer)?.down_act().ok_or_else(|| {
+            GpuError::state(STEP, "a down stack the kernel table names no down for")
+        })?);
+    }
+    Ok(forms)
+}
+
 impl Body {
     #[allow(
         clippy::too_many_lines,
@@ -1303,6 +1322,24 @@ impl Body {
         )?;
         let acts = Acts::new(stream, layers.iter().flat_map(Layer::sites))?;
         let pad = hp.n_vocab - hp.n_vocab_unpadded;
+        let placed = placed
+            .map(|(open, card)| {
+                let map = placed_map(&open, card, &hp)?;
+                Placed::new(gpu, map, open)
+            })
+            .transpose()?;
+        // Each layer the card holds experts of (every layer on the whole-card load, the card share's
+        // on a placed one) is one whose stacks the leg runs, and the leg's buffers hold the forms
+        // those stacks' downs read ([`leg_down_forms`]): the verify's and the step's alike.
+        let on_card = |l: usize| placed.as_ref().is_none_or(|p| p.n_card(l) > 0);
+        let downs = leg_down_forms(
+            w,
+            layers
+                .iter()
+                .enumerate()
+                .filter(|(l, _)| on_card(*l))
+                .map(|(_, layer)| layer),
+        )?;
         // The pass of a placed load is attached after the load ([`Body::attach_pass`]), once the
         // card's room is known; its verify runs on the card's own experts, which a placed load has
         // none of (its drafts are steps).
@@ -1315,26 +1352,13 @@ impl Body {
                     (&pass::shape_of(&hp, file)?, place::pass_rows(ctx)),
                     &layers,
                 )?),
-                Some(pass::rows::VerifyBufs::new(stream, &d)?),
+                Some(pass::rows::VerifyBufs::new(stream, &d, downs)?),
             )
         };
-        let placed = placed
-            .map(|(open, card)| {
-                let map = placed_map(&open, card, &hp)?;
-                Placed::new(gpu, map, open)
-            })
-            .transpose()?;
-        if let Some(p) = &placed {
-            for (l, layer) in layers.iter().enumerate() {
-                if p.n_card(l) > 0 {
-                    layer_card_stacks(w, layer)?;
-                }
-            }
-        }
         Ok(Body {
             pass,
             verify,
-            s: Scratch::new(stream, &d, pad, &k.router, k.route_norm.is_some())?,
+            s: Scratch::new(stream, &d, pad, &k.router, (k.route_norm.is_some(), downs))?,
             k,
             placed,
             step_in: StepIn::new(stream)?,
@@ -1363,6 +1387,12 @@ impl Body {
     #[must_use]
     pub fn placed(&self) -> Option<&Placed> {
         self.placed.as_ref()
+    }
+
+    /// The placed side of the load, for a gate's instrument that attaches a route trace to the
+    /// host tier or detaches one; `None` on the whole-card load.
+    pub fn placed_mut(&mut self) -> Option<&mut Placed> {
+        self.placed.as_mut()
     }
 
     /// The prompt pass for a placed body: its buffers and kernels at `rows` rows of `shape`, the

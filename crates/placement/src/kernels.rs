@@ -514,6 +514,27 @@ pub const fn down_act(ty: GgmlType, k: u64) -> DownAct {
     }
 }
 
+/// Whether the common card leg launches a routed down stack of type `ty` whose rows hold `k`
+/// values: over the form [`down_act`] reads it in. The leg's arms pair each [`DownEntry`] with the
+/// form its row names: an entry of the 128-value form alone (the K-quants', every i-quant's) runs
+/// only where `k` fills whole [`Q8_ACT_UNIT`]s, MXFP4's over either form, and an entry of the
+/// 32-value form whatever `k` its blocks fill; a type the table names no down for runs nowhere.
+/// The plan's rule ([`crate::placement::RoutedRule::format`]),
+/// [`crate::accepts::leg_down_forms`] and the legs' buffers read this one predicate, so a layer
+/// the plan gives card experts is one its leg launches.
+#[must_use]
+pub const fn down_form_runs(ty: GgmlType, k: u64) -> bool {
+    match down(ty) {
+        Some((_, act)) => {
+            matches!(
+                (down_act(ty, k), act),
+                (DownAct::Q8Act, DownAct::Q8Act) | (DownAct::Q8Blocks32, DownAct::Q8Blocks32)
+            ) || down_reads_blocks32(ty)
+        }
+        None => false,
+    }
+}
+
 /// The K unit a card tensor's layout and kernel keep whole, beyond its format block.
 /// A routed stack follows the narrowest form its down reads ([`down_act`]): 32 where it reads
 /// the 32-value [`DownAct::Q8Blocks32`] ([`down_reads_blocks32`], MXFP4 among them), else the

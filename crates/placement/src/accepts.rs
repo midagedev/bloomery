@@ -600,7 +600,7 @@ pub fn leg_arms(p: Program) -> Option<LegArms> {
         }),
         Program::Inkling2Body => Some(LegArms {
             gate_up: fused_gate_up_leg,
-            down: down32_leg,
+            down: fused_down_leg,
         }),
         // The host stage holds every stack on the host: no card leg.
         Program::NemotronHBody | Program::GemmaEmbedding2Body | Program::Host => None,
@@ -622,20 +622,25 @@ pub fn leg_runs(p: Program, [gate, up, down]: [GgmlType; 3]) -> Option<bool> {
 }
 
 /// The union of down activation forms of the complete routed layers that
-/// `p`'s placement rule admits, resolved from the file's descriptor at load: each down's
-/// [`kernels::down_act`] at its stack's K.
+/// `p`'s placement rule admits ([`RoutedRule::format`]: each part by its arm, the down over its
+/// row width), resolved from the file's descriptor at load: each down's [`kernels::down_act`] at
+/// its stack's K. `NONE` for a program with no card leg and for a file whose routed layers the
+/// rule keeps on the host.
 #[must_use]
 pub fn leg_down_forms(p: Program, model: &crate::placement::ModelTensors) -> kernels::DownForms {
-    use crate::placement::{ExpertPart, Role};
+    use crate::placement::{ExpertPart, ModelTensor, Role};
 
-    let RoutedRule::Leg {
-        gate_up,
-        down,
-        pair,
-    } = routed_rule(p)
-    else {
-        return kernels::DownForms::NONE;
+    let (gate_up, down, pair) = match routed_rule(p) {
+        RoutedRule::Leg {
+            gate_up,
+            down,
+            pair,
+        } => (gate_up, down, pair),
+        RoutedRule::Fused { gate_up, down } => (gate_up, down, None),
+        RoutedRule::PerType(_) => return kernels::DownForms::NONE,
     };
+    // A stack's type and its row width.
+    let at = |t: &ModelTensor| Some((t.ty, t.dims.first().copied().unwrap_or(0)));
     let mut forms = kernels::DownForms::NONE;
     for l in 0..model.layers {
         let mut parts = [None; 3];
@@ -648,16 +653,22 @@ pub fn leg_down_forms(p: Program, model: &crate::placement::ModelTensors) -> ker
                 Some(ExpertPart::Gate) => 0,
                 Some(ExpertPart::Up) => 1,
                 Some(ExpertPart::Down) => 2,
+                // A fused gate·up stack is both halves of one type.
+                None if ExpertPart::is_fused_gate_up(&t.name) => {
+                    parts[0] = at(t);
+                    parts[1] = at(t);
+                    continue;
+                }
                 None => continue,
             };
-            parts[part] = Some((t.ty, t.dims.first().copied().unwrap_or(0)));
+            parts[part] = at(t);
         }
         if let [Some((g, _)), Some((u, _)), Some((d, k))] = parts
             && g == u
             && gate_up(g).is_some()
             && down(d).is_some()
             && pair.is_none_or(|pair| pair(g, d, false))
-            && kernels::down(d).is_some()
+            && kernels::down_form_runs(d, k)
         {
             forms = forms.with(kernels::down_act(d, k));
         }
@@ -727,7 +738,7 @@ pub fn routed_rule(p: Program) -> RoutedRule {
         // The fused gate·up stack by the gate·up arm, the down by the down arm.
         Program::Inkling2Body => RoutedRule::Fused {
             gate_up: fused_gate_up_card,
-            down: down32_card,
+            down: fused_down_card,
         },
         // No routed stack: every one is refused by name.
         Program::NemotronHBody | Program::GemmaEmbedding2Body | Program::Host => {
@@ -753,24 +764,29 @@ pub const fn fused_gate_up_leg(ty: GgmlType) -> bool {
 }
 
 /// The Inkling 2 body's down arm: NVFP4, Q8_0 or MXFP8 as the gate·up arm, and the common leg's
-/// 32-value downs the dynamic mixes hold (Q2_0, IQ4_NL, Q5_1). The expert width is 1,152 values,
-/// which no 256-value block divides and the leg's one down buffer holds the 32-value form, so a
-/// down that reads 128-value activation columns (the K-quants, the i-quants, MXFP4) is not run.
+/// downs whose prompt GEMM the table names ([`prompt_leg_down`]): the 32-value ones the dynamic
+/// mixes hold (Q2_0, IQ4_NL, Q5_1) and the 128-value ones (the K-quants, the i-quants: the Small's
+/// IQ3_XXS and IQ4_XS). The arm is the type's: a 128-value down's activation column fills whole
+/// 256-value super-blocks or the leg holds none for it, so the plan's rule and the load's check
+/// read the stack's row width beside this ([`kernels::down_form_runs`]): the Small's expert width
+/// 2,304 runs them, the Mini's 1,152 keeps its layers on the host. MXFP4 has no prompt GEMM and
+/// is not run.
 #[must_use]
-pub const fn down32_leg(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::NVFP4 | GgmlType::Q8_0 | GgmlType::MXFP8)
-        || (prompt_leg_down(ty) && matches!(kernels::down(ty), Some((_, DownAct::Q8Blocks32))))
+pub const fn fused_down_leg(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::NVFP4 | GgmlType::Q8_0 | GgmlType::MXFP8) || prompt_leg_down(ty)
 }
 
-/// Whether the fused-w13 body's card leg runs the routed stack `name` of type `ty`: a fused gate·up
-/// stack by [`fused_gate_up_leg`], any other part by [`down32_leg`]. The one rule coverage and
-/// the seats read.
+/// Whether the fused-w13 body's card leg runs the routed stack `name` of type `ty` whose rows hold
+/// `k` values: a fused gate·up stack by [`fused_gate_up_leg`] (its `k` is the hidden width, which
+/// every file holds in whole super-blocks), any other part by [`fused_down_leg`] where the leg
+/// launches the down over its row width ([`kernels::down_form_runs`]). The one rule coverage and
+/// the seat read, as the plan's rule ([`RoutedRule::format`]) reads it.
 #[must_use]
-pub fn fused_w13_runs(name: &str, ty: GgmlType) -> bool {
+pub fn fused_w13_runs(name: &str, ty: GgmlType, k: u64) -> bool {
     if ExpertPart::is_fused_gate_up(name) {
         fused_gate_up_leg(ty)
     } else {
-        down32_leg(ty)
+        fused_down_leg(ty) && kernels::down_form_runs(ty, k)
     }
 }
 
@@ -784,11 +800,11 @@ fn fused_gate_up_card(ty: GgmlType) -> Option<CardFormat> {
     }
 }
 
-/// The Inkling 2 body's plan arm for a down stack: [`down32_leg`], in the leg's card format.
-fn down32_card(ty: GgmlType) -> Option<CardFormat> {
+/// The Inkling 2 body's plan arm for a down stack: [`fused_down_leg`], in the leg's card format.
+fn fused_down_card(ty: GgmlType) -> Option<CardFormat> {
     match ty {
         GgmlType::MXFP8 => Some(CardFormat::Mxfp8Planes),
-        _ => down32_leg(ty).then(|| leg_card_format(ty)),
+        _ => fused_down_leg(ty).then(|| leg_card_format(ty)),
     }
 }
 
@@ -925,9 +941,15 @@ mod tests {
     }
 
     /// The fused-w13 body's arms by part: the gate·up arm reads the forms its files hold and the
-    /// i-quants the common leg's GEMM table names; the down arm only the 32-value forms, because
-    /// the leg's one down buffer holds the 32-value activation and the experts' width is no
-    /// multiple of 256. A K-quant or i-quant down, MXFP4 and a type with no GEMM are refused.
+    /// i-quants the common leg's GEMM table names; the down arm the common leg's downs whose
+    /// prompt GEMM the table names, the 32-value forms (Q2_0, IQ4_NL, Q5_1) and the 128-value ones
+    /// (the K-quants, the i-quants: the Small's IQ3_XXS and IQ4_XS) alike. MXFP4 (no GEMM), the
+    /// packed Q5_0 and a type the leg has no down for are refused. A down's row width is not the
+    /// arm's to read: the plan's rule does (`a_down_the_rule_cards_is_one_its_leg_launches`).
+    /// PIN(2026-12-04): the down arm read the 32-value forms alone, because the body's one down
+    /// buffer held the 32-value activation and the Mini's expert width, 1,152, fills no whole
+    /// 256-value super-block; the body's buffers now hold the forms its downs read and the Small's
+    /// 2,304 fills nine.
     #[test]
     fn the_fused_w13_arms_read_by_part() {
         use GgmlType as T;
@@ -944,25 +966,158 @@ mod tests {
         ] {
             assert!(fused_gate_up_leg(ty), "{ty:?} gate·up");
         }
-        for ty in [T::NVFP4, T::Q8_0, T::MXFP8, T::Q2_0, T::IQ4_NL, T::Q5_1] {
-            assert!(down32_leg(ty), "{ty:?} down");
-        }
         for ty in [
+            T::NVFP4,
+            T::Q8_0,
+            T::MXFP8,
+            T::Q2_0,
+            T::IQ4_NL,
+            T::Q5_1,
             T::IQ2_XXS,
+            T::IQ2_XS,
             T::IQ3_XXS,
             T::IQ4_XS,
             T::Q4_K,
             T::Q6_K,
-            T::MXFP4,
         ] {
+            assert!(fused_down_leg(ty), "{ty:?} down");
+        }
+        for ty in [T::MXFP4, T::Q5_0, T::Q3_K, T::Q2_K, T::F16, T::F32] {
             assert!(
-                !down32_leg(ty),
-                "{ty:?} down is a 128-value form or has no GEMM"
+                !fused_down_leg(ty),
+                "{ty:?} down has no prompt GEMM, reads a packed layout or is no leg down"
             );
         }
         for ty in [T::F16, T::F32, T::Q2_K] {
             assert!(!fused_gate_up_leg(ty), "{ty:?} gate·up");
         }
+        for (name, ty, k, runs) in [
+            ("blk.0.ffn_gate_up_exps.weight", T::IQ2_XS, 4608, true),
+            ("blk.0.ffn_gate_up_exps.weight", T::MXFP4, 4608, false),
+            ("blk.0.ffn_down_exps.weight", T::IQ3_XXS, 2304, true),
+            // The Mini's width: four and a half super-blocks a row.
+            ("blk.0.ffn_down_exps.weight", T::IQ3_XXS, 1152, false),
+            ("blk.0.ffn_down_exps.weight", T::Q6_K, 1152, false),
+            ("blk.0.ffn_down_exps.weight", T::IQ4_NL, 1152, true),
+            ("blk.0.ffn_down_exps.weight", T::NVFP4, 1152, true),
+            ("blk.0.ffn_down_exps.weight", T::MXFP4, 2304, false),
+        ] {
+            assert_eq!(fused_w13_runs(name, ty, k), runs, "{name} of {ty:?} at {k}");
+        }
+    }
+
+    /// A layer's down stack the plan's rule gives a card format is one the leg launches at that
+    /// stack's row width, for every program with a leg: an IQ3_XXS down of 2,304 values a row
+    /// (the Small's) loads in the file's blocks, one of 1,152 (the Mini's) keeps its layer on the
+    /// host with the width named, under the fused-w13 rule and a leg rule alike (mimo2's reads the
+    /// 128-value downs alone); the fused-w13 arm's 32-value down (Q5_1) loads in the file's blocks
+    /// at either width; MXFP4's entry reads either form. Mutants: the rule reading the arm's type alone cards the Mini's layer, whose load
+    /// the leg then refuses (`Q8Act` holds whole super-blocks only); the predicate refusing MXFP4
+    /// off the unit drops a part a tensor-parallel rank cuts.
+    #[test]
+    fn a_down_the_rule_cards_is_one_its_leg_launches() {
+        use crate::placement::CardFormat;
+        use GgmlType as T;
+        let down = |ty: GgmlType, k: u64| ModelTensor {
+            name: "blk.0.ffn_down_exps.weight".to_owned(),
+            shard: 0,
+            layer: Some(0),
+            role: Role::RoutedExperts,
+            ty,
+            dims: vec![k, 4, 8],
+            file_bytes: 0,
+            gathered_rows: None,
+        };
+        for p in [Program::Inkling2Body, Program::Mimo2Body] {
+            let rule = routed_rule(p);
+            assert_eq!(
+                rule.format(&down(T::IQ3_XXS, 2304))
+                    .expect("a down the rule names"),
+                Some(CardFormat::KQuant),
+                "{p:?}: the Small's IQ3_XXS down, nine super-blocks a row"
+            );
+            assert_eq!(
+                rule.format(&down(T::IQ3_XXS, 1152))
+                    .expect("a down the rule names"),
+                None,
+                "{p:?}: the Mini's IQ3_XXS down, four and a half super-blocks a row"
+            );
+            for k in [1152, 2304] {
+                assert!(
+                    kernels::down_form_runs(T::MXFP4, k),
+                    "{p:?}: MXFP4 reads either form, at {k}"
+                );
+            }
+        }
+        // The fused-w13 arm reads the 32-value downs too, at either width.
+        for k in [1152, 2304] {
+            assert_eq!(
+                routed_rule(Program::Inkling2Body)
+                    .format(&down(T::Q5_1, k))
+                    .expect("a down the rule names"),
+                Some(CardFormat::KQuant),
+                "a 32-value down at {k}, in the file's blocks"
+            );
+        }
+        // The planes and the 32-value block types of the Mini's files keep their card format at its
+        // width: the rule reads the width beside the arm and these read no 128-value column.
+        for (ty, format) in [
+            (T::NVFP4, CardFormat::Nvfp4Planes),
+            (T::MXFP8, CardFormat::Mxfp8Planes),
+            (T::Q8_0, CardFormat::KQuant),
+            (T::Q2_0, CardFormat::KQuant),
+            (T::IQ4_NL, CardFormat::KQuant),
+        ] {
+            for k in [1152, 2304] {
+                assert_eq!(
+                    routed_rule(Program::Inkling2Body)
+                        .format(&down(ty, k))
+                        .expect("a down the rule names"),
+                    Some(format),
+                    "the Mini's {ty:?} down at {k} stays on the card"
+                );
+            }
+        }
+        // The host-only list names the width, not a missing kernel.
+        let model = ModelTensors {
+            tensors: vec![
+                ModelTensor {
+                    name: "blk.0.ffn_gate_exps.weight".to_owned(),
+                    shard: 0,
+                    layer: Some(0),
+                    role: Role::RoutedExperts,
+                    ty: T::IQ2_XS,
+                    dims: vec![2304, 1152, 128],
+                    file_bytes: 0,
+                    gathered_rows: None,
+                },
+                ModelTensor {
+                    name: "blk.0.ffn_up_exps.weight".to_owned(),
+                    shard: 0,
+                    layer: Some(0),
+                    role: Role::RoutedExperts,
+                    ty: T::IQ2_XS,
+                    dims: vec![2304, 1152, 128],
+                    file_bytes: 0,
+                    gathered_rows: None,
+                },
+                down(T::IQ3_XXS, 1152),
+            ],
+            layers: 1,
+            experts: 128,
+            experts_used: 8,
+            bf16_words: |_| false,
+        };
+        let held = routed_rule(Program::Mimo2Body)
+            .host_only(&model)
+            .expect("named stacks");
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].tensor.ty, T::IQ3_XXS);
+        assert_eq!(
+            held[0].why,
+            "no card expert launch for this routed down at its row width: its entry reads whole \
+             256-value super-blocks"
+        );
     }
 
     /// V4.1's card layers over every (gate, up, down) triple of the file

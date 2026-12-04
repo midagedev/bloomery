@@ -607,13 +607,21 @@ pub enum RoutedRule {
 pub type LegPair = fn(GgmlType, GgmlType, bool) -> bool;
 
 impl RoutedRule {
+    /// A card leg's format for the down stack `t` under its `down` arm: the arm's format where
+    /// the leg launches the stack over its row width ([`kernels::down_form_runs`]). The arm's type
+    /// alone does not say it: a 128-value entry at a width that fills no whole 256-value
+    /// super-block reads the 32-value form, which no launch of that entry takes.
+    fn down_at(down: RoutedFormat, t: &ModelTensor) -> Option<CardFormat> {
+        down(t.ty).filter(|_| kernels::down_form_runs(t.ty, t.dims.first().copied().unwrap_or(0)))
+    }
+
     /// The card format stack `t` loads in, `None` where the rule reads none.
     pub fn format(self, t: &ModelTensor) -> Result<Option<CardFormat>, PlacementError> {
         match self {
             Self::PerType(f) => Ok(f(t.ty)),
             Self::Leg { gate_up, down, .. } => match ExpertPart::of_name(&t.name) {
                 Some(ExpertPart::Gate | ExpertPart::Up) => Ok(gate_up(t.ty)),
-                Some(ExpertPart::Down) => Ok(down(t.ty)),
+                Some(ExpertPart::Down) => Ok(Self::down_at(down, t)),
                 None => Err(PlacementError::tensor(
                     t,
                     "a routed stack whose name names no gate, up or down part, which a card \
@@ -622,7 +630,7 @@ impl RoutedRule {
             },
             Self::Fused { gate_up, down } => match ExpertPart::of_name(&t.name) {
                 Some(ExpertPart::Gate | ExpertPart::Up) => Ok(gate_up(t.ty)),
-                Some(ExpertPart::Down) => Ok(down(t.ty)),
+                Some(ExpertPart::Down) => Ok(Self::down_at(down, t)),
                 None if ExpertPart::is_fused_gate_up(&t.name) => Ok(gate_up(t.ty)),
                 None => Err(PlacementError::tensor(
                     t,
@@ -639,13 +647,24 @@ impl RoutedRule {
         gate_up_ty: &mut Option<GgmlType>,
     ) -> Result<Option<&'static str>, PlacementError> {
         let unsupported = self.format(tensor)?.is_none();
+        // A down the table names an entry for, at a row width no launch of that entry reads
+        // ([`down_at`]): the leg runs its type, only at whole 256-value super-blocks.
+        let off_unit = matches!(self, Self::Leg { .. } | Self::Fused { .. })
+            && ExpertPart::of_name(&tensor.name) == Some(ExpertPart::Down)
+            && kernels::down(tensor.ty).is_some()
+            && !kernels::down_form_runs(tensor.ty, tensor.dims.first().copied().unwrap_or(0));
         let mismatched = matches!(self, Self::Leg { .. } | Self::Fused { .. })
             && matches!(
                 ExpertPart::of_name(&tensor.name),
                 Some(ExpertPart::Gate | ExpertPart::Up)
             )
             && *gate_up_ty.get_or_insert(tensor.ty) != tensor.ty;
-        Ok(if unsupported {
+        Ok(if off_unit {
+            Some(
+                "no card expert launch for this routed down at its row width: its entry reads \
+                 whole 256-value super-blocks",
+            )
+        } else if unsupported {
             Some("no card expert kernel for this routed part")
         } else if mismatched {
             Some("the routed gate and up have different types")

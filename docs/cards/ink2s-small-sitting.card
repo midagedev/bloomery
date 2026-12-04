@@ -1,0 +1,33 @@
+# ink2s1: Inkling 2 Small (UD-Q2_K_XL, six shards, 204,969,055,296 B) on the one RTX 5090 at the serving defaults, the
+# lease baseline (ink2s0's report S4, its one box measurement). Every band is [derived, ink2s0 S2-S3] from two development
+# prints that took no lease and disagree by 20 % (step 66.4 ms = 15.06 tok/s, 2026-11-23/24, docs/cards/ink2host-small-decode.card;
+# 55.2 ms = 18.12 tok/s, 2026-11-29, gate_inkling2_small's HybridStats split). No prefill rate of the Small has been measured
+# on any card.
+#   plan: place=a n_l=0..0, ctx 770048 (the card leg's down arm takes the 32-value forms only, so all 18,432 routed experts
+#     sit on the host tier; the unset --ctx fits the largest context the stores hold)
+#   pp512 and pp4096: 200..240 tok/s — a 512-row pass routes the whole 199.0 GB routed set once (4,096 picks a layer, uniform
+#     [assumed]) through the host tier's batch port at the step port's 91.3 GB/s (4.146 GB / 45.4 ms) beside about 0.17 s of card:
+#     2.35 s a pass, the same a token at 4096 (8 passes)
+#   tg at depth 512 and at 4096: 17..18 tok/s — the 55.2 ms step (host leg 45.4 ms, card and boundary 9.8 ms); depth adds
+#     134 MB of K/V reads a step, 0.07 ms
+# The card's term is pp512, the quantity no card has measured; the other three bands are held by the decisions.
+# No BLOOMERY_STEP_STATS arm: the Inkling 2 seat reads no BLOOMERY_STEP_STATS (no step_stats in serve_seats/inkling2.rs).
+kind: baseline
+question: what prompt and decode rate does Inkling 2 Small UD-Q2_K_XL serve at on the one RTX 5090 with every routed
+  expert on the host tier, at the serving defaults?
+term: pp tok/s @ P = 512, bloomery-serve at the serving defaults (place unset, no --ctx-size),
+  Inkling-2-Small-UD-Q2_K_XL, RTX 5090, server timings.prompt_per_second
+unit: tok/s
+predict: 200..240
+condition: one lease (just depth-serve, arms bloomery-ink2s1:512 and bloomery-ink2s1:4096, four rounds, one fresh
+  server a row), the 5090 alone (no ComfyUI, no /root/bloomery-comfy-hold, no other round's compute process on it),
+  no [cold], [cpu-busy] or [other-busy] row among the counted rows, the plan record place=a n_l=0 in every row
+reason: sets the Small's lease baseline (pp512, pp4096, tg512, tg4096) that ink2s0's rounds are judged against and
+  the README row needs; why now: its prefill was never measured and its decode has two development prints only
+decide-in: pp512 in 200..240 with pp4096 in 200..240 and tg 17..18 at both depths: the four means and their
+  witness blocks are the baseline; round 1 (the card leg's i-quant down arm) is measured against them
+decide-below: any of the four under its band: read that row's plan line, majflt and witness blocks before any
+  number is used — pp under 100 names the batch port's byte rate (ink2s0 round 4 moves first), tg under 17 names
+  the host leg's service time or a page-cache eviction
+decide-above: any of the four above its band: read the witness blocks for a co-tenant and the plan line for card
+  experts before crediting the engine; re-derive the host rate from the step's split

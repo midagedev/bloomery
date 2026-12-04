@@ -2,10 +2,12 @@
 //! routed layer's experts split between the card (the plan's share, the id prefix
 //! `[0, n_card)`) and the host tier ([`Placed`]), and the token embedding read as a host row.
 //!
-//! The card leg runs the stack types of [`accepts::leg_arms`] (NVFP4, Q8_0, MXFP8 and the
-//! dynamic mixes' i-quant and 32-value ones); a file with a stack of another type (the Small's
-//! IQ2_XS and IQ4_XS ones) has none of its experts on the card (the plan's card counts are 0, a
-//! share refused by name otherwise). A layer's block is the router and the handoff of its picks
+//! The card leg runs the stack types of [`accepts::leg_arms`] (NVFP4, Q8_0, MXFP8 and the i-quant
+//! and 32-value ones the common leg's table names, the Small's IQ2_XS gate·up and IQ3_XXS and
+//! IQ4_XS downs among them); a file with a stack of another type, or a 128-value down whose rows
+//! fill no whole 256-value super-block (the Mini's expert width, 1,152), has none of that layer's
+//! experts on the card (the plan's card counts are 0, a share refused by name otherwise). A
+//! layer's block is the router and the handoff of its picks
 //! on the card ([`StepWalk`]'s front), the card's own slots under the host's work (its shadow,
 //! the slots the handoff placed on the card, summed in slot order), the host's work (the step
 //! port's serve), and the routed sum back in `moe`, the card's sum and the host's added where the
@@ -328,6 +330,11 @@ impl Placed {
     #[must_use]
     pub fn hybrid(&self) -> &Hybrid<HostRun> {
         self.host.hybrid()
+    }
+
+    /// The host tier, for a gate's instrument that attaches a route trace or detaches one.
+    pub fn hybrid_mut(&mut self) -> &mut Hybrid<HostRun> {
+        self.host.hybrid_mut()
     }
 
     /// The host tier's settling.

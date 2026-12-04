@@ -2329,12 +2329,13 @@ fn check_for(
                     }
                 }
                 // The Inkling 2 body's rule: a stack passes when its card leg's arm for that part
-                // reads the type ([`fused_w13_runs`]: the fused gate·up arm, the down arm) or, on
-                // the host tier, a qdot fused kernel serves it at the stack's row width
-                // ([`routed_unrun`], the one owner): a layer whose stacks the card leg does not
-                // read keeps every expert on the host.
+                // reads the type at the stack's row width ([`fused_w13_runs`]: the fused gate·up
+                // arm, the down arm) or, on the host tier, a qdot fused kernel serves it at that
+                // width ([`routed_unrun`], the one owner): a layer whose stacks the card leg does
+                // not read keeps every expert on the host.
                 Some(Program::Inkling2Body) => {
-                    if routed_unrun(t, |ty| fused_w13_runs(&t.name, ty)) {
+                    let k = t.dims.first().copied().unwrap_or(0);
+                    if routed_unrun(t, |ty| fused_w13_runs(&t.name, ty, k)) {
                         at(t.layer, Need::RoutedFormat(t.ty));
                     }
                 }

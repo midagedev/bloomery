@@ -4726,10 +4726,11 @@ gate-inkling2-moe:
 gate-inkling2-e2e:
     BLOOMERY_MODEL=inkling2 ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_e2e && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_e2e'
 
-# The Inkling 2 Small's real file (UD-Q2_K_XL, six shards) on one card with every routed expert on the host tier (gate_inkling2_small's doc):
-# the placement (no expert on the card: the card leg runs no IQ stack; the host's bytes are the file's routed bytes), set d's logits row against
-# the oracle's node dump and the teacher-forced argmax against its greedy table. Real tier only: the Small's quant mix has no fixture, and the
-# gate names its file itself (refset::arch::inkling2::small::MODEL).
+# The Inkling 2 Small's real file (UD-Q2_K_XL, six shards) on one card with a share of every layer's routed experts on the card leg and the
+# rest on the host tier (gate_inkling2_small's doc): the placement (the plan's split of every layer's experts, pinned: the card leg reads the
+# i-quant downs at the expert width 2,304), set d's logits row against the oracle's node dump and the teacher-forced argmax against its greedy
+# table; with BLOOMERY_ROUTE_TRACE=<a new directory>, the route trace of the corpus the directory's last word names. Real tier only: the Small's
+# quant mix has no fixture, and the gate names its file itself (refset::arch::inkling2::small::MODEL).
 gate-inkling2-small-host:
     BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-inkling2-small-host && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_small && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_small'
 
@@ -4748,6 +4749,14 @@ gate-inkling2-fold:
 # the file is the raw one of BLOOMERY_INK2_FOLD (`<raw file>,<folded copy>`), and the gate is deferred by name where it is unset.
 gate-inkling2-mix:
     BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/needs-env.sh gate-inkling2-mix BLOOMERY_INK2_FOLD && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_mix && BLOOMERY_CARD_BUDGET=12G BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_mix --file "${BLOOMERY_INK2_FOLD%%,*}"'
+
+# Inkling 2 Small with a share of every layer's routed experts on the card and the rest on the host tier (gate_inkling2_mix's --placed-only arm: a file
+# no card holds whole has no whole-card load, so the mixed load's own stepped prompt is the reference): the plan's split (the card leg reads the
+# i-quant downs at the expert width 2,304), the mixed load's prompt pass within the band of its own steps under the card, host and any forced tables, and the
+# host tier's batch service computing exactly each table's host slots. Real tier only; the gate names the file itself (refset::arch::inkling2::small::MODEL),
+# planned at the gate plan's bytes.
+gate-inkling2-mix-small:
+    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-inkling2-mix-small && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_mix && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_mix --file /models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf --placed-only'
 
 # The official Inkling 2 Mini folder on the card (gate_inkling2_official's doc): the folder opened in both arms of
 # BLOOMERY_INK2_DENSE (bf16: the dense as stored, q8_0: written as Q8_0 at load); the arms' dense types and resident bytes
