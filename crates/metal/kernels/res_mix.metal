@@ -1,9 +1,13 @@
 // The block attention residual's normed mix of Inkling 2: the vector a
 // sublayer reads is a softmax-weighted sum of the banked block inputs and
 // the running stream, every state RMS-normed at a fixed 1e-6 and the output
-// summing the normed states — one launch, one threadgroup of 256 threads a
-// mix point, up to BLOOMERY_INK2_MIX_VECS vectors and BLOOMERY_INK2_MIX_NQ
-// query rows in the one staging.
+// summing the normed states — two dispatches over up to
+// BLOOMERY_INK2_MIX_VECS vectors and BLOOMERY_INK2_MIX_NQ query rows:
+// res_mix_scores, a threadgroup a (vector, mix point) writing the vector's
+// raw query dots and sum of squares, and res_mix_apply, a threadgroup a slab
+// of columns of a mix point reading them, taking the softmax and writing the
+// weighted sum. A decode token's one mix point is nine vectors on one core of
+// the GPU in one threadgroup; the split puts a vector on a core.
 //
 // For a row t, the V = n_banks + 1 vectors are the bank rows bank_i[t] and
 // the stream row cur[t]. Each vector v is scored, a query row q, by
@@ -18,17 +22,21 @@
 // and the outputs' row t is cur[t * n ..] and y[t * nq * n + q * n ..];
 // stride >= m * n, so a threadgroup never reads another row.
 //
-// Numeric order: a SIMD group takes a vector at a time (its groups
-// striding the vectors), each lane the values lane, lane + 32, ..., its
-// query dots and its squares accumulated in f32 in that order, the group
-// summing its lanes (simd_sum, the norm's own order in norm.metal). The
-// reference's threads walk the whole row and reduce eight warps in a fixed
-// tree; this order is the named band term between the two. The softmax is
-// exp(s - max) in f32, summed in vector order, each divided by the sum.
+// Numeric order: a vector's accumulators are each one SIMD group's lanes,
+// every lane taking the values lane, lane + 32, ... in index order — a query
+// row's dot has its own SIMD group, the sum of squares the one after the
+// last query row — each accumulated in f32 (fma), the group summing its
+// lanes (simd_sum, the norm's own order in norm.metal). The accumulators
+// are independent chains, so a group a chain is the order one group a
+// vector walked them in. The reference's threads walk the whole row and
+// reduce eight warps in a fixed tree; this order is the named band term
+// between the two. The softmax is exp(s - max) in f32, summed in vector
+// order, each divided by the sum; every threadgroup of the apply takes it
+// whole, so a column's weights are the same in every slab.
 //
 // Latency: a lane loads MIX_PREFETCH of its values (and their query values)
-// before it adds the first, and a thread MIX_COLS of its outputs' vector
-// values before it sums the first, so a row's loads are in flight together
+// before it adds the first, and an apply thread loads its column of every
+// vector before the scores arrive, so a row's loads are in flight together
 // instead of one after another; thread v takes vector v's RMS scale and
 // thread q query row q's softmax. The loads moved, not the sums: every
 // accumulation above keeps its order.
@@ -36,23 +44,22 @@
 // array indexed by a rolled loop's variable does not stay in registers.
 //
 // No silent failure: a vector whose sum of squares is not usable
-// (rms_usable, norm.metal) or a score that is not finite raises the norm
-// site and the query row's output is NaN, never a plausible mix.
+// (rms_usable, norm.metal) raises the norm site and the query row's output
+// is NaN, never a plausible mix. A score that is not finite over usable
+// vectors makes the output NaN without a raise.
 //
 // This file comes after fault.metal (raise) and norm.metal (rms_scale,
 // rms_usable).
 
 #pragma METAL fp contract(off)
 
-#define MIX_THREADS 256u
-#define MIX_SG (MIX_THREADS / 32u)
-// A lane's values loaded at once in the scores: the Mini's 72 a lane in six.
-#define MIX_PREFETCH 12u
-// A thread's outputs whose vector values are loaded at once in the sum: the
-// Mini's nine a thread in three.
-#define MIX_COLS 3u
-
-static_assert(MIX_THREADS == 256u, "the mix's threadgroup is the norm's own width");
+// The apply's threadgroup: a slab of this many columns of one mix point.
+#define MIX_APPLY_THREADS BLOOMERY_INK2_MIX_APPLY_THREADS
+// A lane's values loaded at once in the scores: the Mini's 72 a lane in two.
+#define MIX_PREFETCH 36u
+// The scores' row of one mix point: a query row's dot a vector, then the sums
+// of squares, MIX_VECS values each.
+#define MIX_SCORE_ROW ((BLOOMERY_INK2_MIX_NQ + 1u) * BLOOMERY_INK2_MIX_VECS)
 
 // The launch's argument block, bound by value.
 struct ResMixArgs {
@@ -68,88 +75,119 @@ struct ResMixArgs {
 
 static_assert(sizeof(ResMixArgs) == 32, "ResMixArgs is 32 bytes: the host packs eight words");
 
-// One threadgroup's staging: the probabilities, a row a query, and the
+// One apply threadgroup's staging: the probabilities, a row a query, and the
 // vectors' shared RMS scales.
 struct ResMixShared {
     float prob[BLOOMERY_INK2_MIX_NQ][BLOOMERY_INK2_MIX_VECS];
     float rstd[BLOOMERY_INK2_MIX_VECS];
 };
 
-// The mix of one row, one threadgroup of MIX_THREADS threads arrived
-// converged. A SIMD group takes a vector at a time; thread v takes vector
-// v's scale and thread q query row q's softmax; the threadgroup sums the
-// weighted normed states.
-static void res_mix_row(device const float *banks,
-                        device const float *cur,
-                        device const float *queries,
-                        device float *y,
-                        constant ResMixArgs &args,
-                        device atomic_uint *faults,
-                        uint t,
-                        uint tid,
-                        threadgroup ResMixShared &shared)
+// Vector v of mix point t: bank v's row t, or the stream's row for the last.
+inline device const float *res_mix_vector(device const float *banks,
+                                          device const float *cur,
+                                          constant ResMixArgs &args,
+                                          uint v,
+                                          uint t)
 {
+    return v < args.n_banks ? banks + v * args.stride + t * args.n : cur + t * args.n;
+}
+
+// A vector's dots against the query rows and its sum of squares, the raw
+// scores: threadgroup x = the vector, y = the mix point, one SIMD group an
+// accumulator (query row s < nq: the dot; s = nq: the sum of squares). The
+// result lands at scores[t * MIX_SCORE_ROW + slot * MIX_VECS + v], slot the
+// query row, or BLOOMERY_INK2_MIX_NQ for the squares.
+[[max_total_threads_per_threadgroup(32u * (BLOOMERY_INK2_MIX_NQ + 1u))]]
+kernel void res_mix_scores(device const float *banks [[buffer(0)]],
+                           device const float *cur [[buffer(1)]],
+                           device const float *queries [[buffer(2)]],
+                           device float *scores [[buffer(3)]],
+                           constant ResMixArgs &args [[buffer(4)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]])
+{
+    const uint v = group.x;
+    const uint t = group.y;
+    const uint sg = tid / 32u;
+    const uint lane = tid % 32u;
+    if (t >= args.m || v > args.n_banks || sg > args.nq) {
+        return;
+    }
+    const uint n = args.n;
+    const bool squares = sg == args.nq;
+    device const float *src = res_mix_vector(banks, cur, args, v, t);
+    device const float *query = queries + (squares ? 0u : sg) * n;
+    float acc = 0.f;
+    for (uint j0 = lane; j0 < n; j0 += 32u * MIX_PREFETCH) {
+        float value[MIX_PREFETCH];
+        float other[MIX_PREFETCH];
+        FOR_UNROLL(uint u = 0u; u < MIX_PREFETCH; ++u) {
+            const uint j = j0 + 32u * u;
+            value[u] = 0.f;
+            other[u] = 0.f;
+            if (j < n) {
+                value[u] = src[j];
+                if (!squares) {
+                    other[u] = query[j];
+                }
+            }
+        }
+        FOR_UNROLL(uint u = 0u; u < MIX_PREFETCH; ++u) {
+            if (j0 + 32u * u < n) {
+                acc = fma(value[u], squares ? value[u] : other[u], acc);
+            }
+        }
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        scores[t * MIX_SCORE_ROW + (squares ? BLOOMERY_INK2_MIX_NQ : sg) * BLOOMERY_INK2_MIX_VECS + v] =
+            acc;
+    }
+}
+
+// The softmax of every query row over the scores and the weighted sum of the
+// normed states for a slab of MIX_APPLY_THREADS columns: threadgroup x = the
+// slab, y = the mix point, a thread a column.
+[[max_total_threads_per_threadgroup(MIX_APPLY_THREADS)]]
+kernel void res_mix_apply(device const float *banks [[buffer(0)]],
+                          device const float *cur [[buffer(1)]],
+                          device const float *scores [[buffer(2)]],
+                          device float *y [[buffer(3)]],
+                          constant ResMixArgs &args [[buffer(4)]],
+                          device atomic_uint *faults [[buffer(5)]],
+                          uint2 group [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]])
+{
+    const uint t = group.y;
+    if (t >= args.m) {
+        return;
+    }
     const uint n = args.n;
     const uint nq = args.nq;
     const uint vecs = args.n_banks + 1u;
-    const uint row = t * n;
-    const uint sg = tid / 32u;
-    const uint lane = tid % 32u;
-    for (uint v = sg; v < vecs; v += MIX_SG) {
-        device const float *src =
-            v < args.n_banks ? banks + v * args.stride + row : cur + row;
-        float dot[BLOOMERY_INK2_MIX_NQ];
-        FOR_UNROLL(uint q = 0u; q < BLOOMERY_INK2_MIX_NQ; ++q) {
-            dot[q] = 0.f;
-        }
-        float sq = 0.f;
-        for (uint j0 = lane; j0 < n; j0 += 32u * MIX_PREFETCH) {
-            float value[MIX_PREFETCH];
-            float query[MIX_PREFETCH][BLOOMERY_INK2_MIX_NQ];
-            FOR_UNROLL(uint u = 0u; u < MIX_PREFETCH; ++u) {
-                const uint j = j0 + 32u * u;
-                value[u] = 0.f;
-                FOR_UNROLL(uint q = 0u; q < BLOOMERY_INK2_MIX_NQ; ++q) {
-                    query[u][q] = 0.f;
-                    if (j < n && q < nq) {
-                        query[u][q] = queries[q * n + j];
-                    }
-                }
-                if (j < n) {
-                    value[u] = src[j];
-                }
-            }
-            FOR_UNROLL(uint u = 0u; u < MIX_PREFETCH; ++u) {
-                if (j0 + 32u * u < n) {
-                    sq = fma(value[u], value[u], sq);
-                    FOR_UNROLL(uint q = 0u; q < BLOOMERY_INK2_MIX_NQ; ++q) {
-                        if (q < nq) {
-                            dot[q] = fma(value[u], query[u][q], dot[q]);
-                        }
-                    }
-                }
-            }
-        }
-        FOR_UNROLL(uint q = 0u; q < BLOOMERY_INK2_MIX_NQ; ++q) {
-            if (q < nq) {
-                dot[q] = simd_sum(dot[q]);
-            }
-        }
-        sq = simd_sum(sq);
-        if (lane == 0u) {
-            for (uint q = 0u; q < nq; ++q) {
-                shared.prob[q][v] = dot[q];
-            }
-            shared.rstd[v] = sq;
+    const uint j = group.x * MIX_APPLY_THREADS + tid;
+    device const float *mine = scores + t * MIX_SCORE_ROW;
+    threadgroup ResMixShared shared;
+    // The column's states first, so their loads fly while the scores arrive.
+    float state[BLOOMERY_INK2_MIX_VECS];
+    FOR_UNROLL(uint v = 0u; v < BLOOMERY_INK2_MIX_VECS; ++v) {
+        state[v] = 0.f;
+        if (j < n && v < vecs) {
+            state[v] = res_mix_vector(banks, cur, args, v, t)[j];
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < nq * vecs; e += MIX_APPLY_THREADS) {
+        const uint q = e / vecs;
+        const uint v = e - q * vecs;
+        shared.prob[q][v] = mine[q * BLOOMERY_INK2_MIX_VECS + v];
+    }
     // A vector's scale, NaN where its sum of squares is not usable: a
     // usable scale is finite, so a NaN names the vector to every thread.
     if (tid < vecs) {
         const uint v = tid;
-        const float scale = rms_scale(shared.rstd[v], n, args.eps);
-        shared.rstd[v] = rms_usable(shared.rstd[v], scale) ? scale : NAN;
+        const float squares = mine[BLOOMERY_INK2_MIX_NQ * BLOOMERY_INK2_MIX_VECS + v];
+        const float scale = rms_scale(squares, n, args.eps);
+        shared.rstd[v] = rms_usable(squares, scale) ? scale : NAN;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     bool usable = true;
@@ -178,55 +216,21 @@ static void res_mix_row(device const float *banks,
             shared.prob[q][v] = usable ? shared.prob[q][v] * p : NAN;
         }
     }
-    if (tid == 0u && !usable) {
+    if (tid == 0u && group.x == 0u && !usable) {
         raise(faults, uint(args.layer), BLOOMERY_FAULT_SITE_NORM_QUANT);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // The weighted sum of the normed states, a query row an output row.
-    for (uint j0 = tid; j0 < n; j0 += MIX_THREADS * MIX_COLS) {
-        float state[MIX_COLS][BLOOMERY_INK2_MIX_VECS];
-        FOR_UNROLL(uint c = 0u; c < MIX_COLS; ++c) {
-            const uint j = j0 + MIX_THREADS * c;
+    if (j < n) {
+        for (uint q = 0u; q < nq; ++q) {
+            float acc = 0.f;
             FOR_UNROLL(uint v = 0u; v < BLOOMERY_INK2_MIX_VECS; ++v) {
-                state[c][v] = 0.f;
-                if (j < n && v < vecs) {
-                    device const float *src =
-                        v < args.n_banks ? banks + v * args.stride + row : cur + row;
-                    state[c][v] = src[j];
+                if (v < vecs) {
+                    const float normed = state[v] * shared.rstd[v];
+                    acc = fma(shared.prob[q][v], normed, acc);
                 }
             }
-        }
-        FOR_UNROLL(uint c = 0u; c < MIX_COLS; ++c) {
-            const uint j = j0 + MIX_THREADS * c;
-            if (j >= n) {
-                break;
-            }
-            for (uint q = 0u; q < nq; ++q) {
-                float acc = 0.f;
-                FOR_UNROLL(uint v = 0u; v < BLOOMERY_INK2_MIX_VECS; ++v) {
-                    if (v < vecs) {
-                        const float normed = state[c][v] * shared.rstd[v];
-                        acc = fma(shared.prob[q][v], normed, acc);
-                    }
-                }
-                y[t * nq * n + q * n + j] = acc;
-            }
+            y[t * nq * n + q * n + j] = acc;
         }
     }
-}
-
-kernel void res_mix_normed(device const float *banks [[buffer(0)]],
-                           device const float *cur [[buffer(1)]],
-                           device const float *queries [[buffer(2)]],
-                           device float *y [[buffer(3)]],
-                           constant ResMixArgs &args [[buffer(4)]],
-                           device atomic_uint *faults [[buffer(5)]],
-                           uint t [[threadgroup_position_in_grid]],
-                           uint tid [[thread_position_in_threadgroup]])
-{
-    if (t >= args.m) {
-        return;
-    }
-    threadgroup ResMixShared shared;
-    res_mix_row(banks, cur, queries, y, args, faults, t, tid, shared);
 }

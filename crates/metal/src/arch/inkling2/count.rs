@@ -11,7 +11,9 @@
 //! - [`Kind::Mix`]: the attention's mix of the blocks and the stream (one
 //!   query on a windowed visit, three on a windowless one; the stored layer 0
 //!   reads the stream as it is, so it runs none) and, on a core visit of a
-//!   pass past the first, the loop's message mix beside it. One dispatch each.
+//!   pass past the first, the loop's message mix beside it. A mix is two
+//!   groups, the vectors' scores and then the softmax and weighted sum (a
+//!   barrier the launch itself holds), a dispatch each a mix.
 //! - [`Kind::LoopDown`] and [`Kind::LoopMerge`], a message visit's: the three
 //!   attention modules' controllers, each a launch in two groups.
 //! - [`Kind::Proj`]: the q, relative and gate rows in one launch, the sink
@@ -25,7 +27,7 @@
 //!   output projection and the attention's post-convolution, which adds its
 //!   output into the stream in the same launch (a block boundary's writes the
 //!   next row itself).
-//! - [`Kind::FfnMix`], the feed-forward's mix, then on a message visit
+//! - [`Kind::FfnMix`], the feed-forward's mix (two groups), then on a message visit
 //!   [`Kind::LoopFfn`] (its controller: two groups), then [`Kind::Router`]
 //!   (the norm in its front).
 //! - [`Kind::GateUp`], [`Kind::Pair`], [`Kind::Down`], [`Kind::Combine`]: the
@@ -34,7 +36,7 @@
 //! - [`Kind::MsgEnd`], on the last core visit of a pass the loop runs again:
 //!   the pass's blocks added into its message bank.
 //!
-//! The head is three groups ([`head_groups`]): the mix, the logits and the
+//! The head is four groups ([`head_groups`]): the mix's two, the logits and the
 //! pick (the logits and the pick are one launch's two groups). The embedding
 //! row is the host's, so the token runs no embed dispatch.
 //!
@@ -218,6 +220,8 @@ pub fn visit_groups(v: &Visit) -> Vec<Group> {
     let mut out = Vec::new();
     let mixes = u32::from(!v.first) + u32::from(v.message);
     if mixes > 0 {
+        // The scores, then the apply.
+        out.push(g(Kind::Mix, mixes));
         out.push(g(Kind::Mix, mixes));
     }
     if v.message {
@@ -231,6 +235,7 @@ pub fn visit_groups(v: &Visit) -> Vec<Group> {
     out.push(g(Kind::Gate, 1));
     out.push(g(Kind::Wo, 1));
     out.push(g(Kind::ConvAttn, 1));
+    out.push(g(Kind::FfnMix, 1));
     out.push(g(Kind::FfnMix, 1));
     if v.message {
         out.push(g(Kind::LoopFfn, 1));
@@ -246,10 +251,14 @@ pub fn visit_groups(v: &Visit) -> Vec<Group> {
     out
 }
 
-/// The groups of the head: the mix, then the logits and the pick.
+/// The groups of the head: the mix's two, then the logits and the pick.
 #[must_use]
-pub const fn head_groups() -> [Group; 3] {
+pub const fn head_groups() -> [Group; 4] {
     [
+        Group {
+            kind: Kind::HeadMix,
+            dispatches: 1,
+        },
         Group {
             kind: Kind::HeadMix,
             dispatches: 1,
@@ -423,15 +432,27 @@ mod tests {
     }
 
     /// The groups and dispatches of one visit by its kind: a plain windowed
-    /// visit runs fourteen groups of seventeen dispatches (the flash and
-    /// the projections' launch the odd ones: the flash is two groups, the
-    /// projections four dispatches); a block boundary's post-conv is the
-    /// next row's stream and adds into nothing, which the plain visit's
-    /// carries in the same launch, so the two count alike; a windowless
-    /// visit's projections are six dispatches; a message visit adds the
-    /// controllers' four groups and the message mix; the stored layer 0 has
-    /// no attention mix; a pass end adds its bank's add. Mutant: the flash
-    /// counted one group.
+    /// visit runs sixteen groups of nineteen dispatches (the mixes, the flash
+    /// and the projections launch the odd ones: each mix is two groups, the
+    /// scores and the apply, of one dispatch each; the flash is two groups,
+    /// the walk and the fold; the projections four dispatches); a block
+    /// boundary's post-conv is the next row's stream and adds into nothing,
+    /// which the plain visit's carries in the same launch, so the two count
+    /// alike; a windowless visit's projections are six dispatches; a message
+    /// visit adds the controllers' four groups and the message mix, whose
+    /// launch shares the attention mix's two groups (four dispatches); the
+    /// stored layer 0 has no attention mix, its ffn mix still two groups; a
+    /// pass end adds its bank's add.
+    ///
+    /// PIN(2026-12-05): every number is the one before the mixes split into
+    /// a scores group and an apply group (14/17, 14/19, 18/26, 13/16, 15/18)
+    /// plus the added group and dispatch of each mix kind on the visit: a
+    /// plain visit has an attention mix and an ffn mix (+2 groups, +2
+    /// dispatches), a message visit adds the message launch's second
+    /// dispatch to each of its attention mix's groups (+2 groups, +3
+    /// dispatches), the stored layer 0 has the ffn mix alone (+1, +1).
+    /// FAIL-first: the test was red on the old pins at the new walk
+    /// ((16, 19) against (14, 17)). Mutant: the flash counted one group.
     #[test]
     fn one_visits_groups_by_kind() {
         let plain = Visit {
@@ -446,41 +467,41 @@ mod tests {
             let g = visit_groups(v);
             (g.len(), g.iter().map(|g| g.dispatches).sum::<u32>())
         };
-        assert_eq!(shape(&plain), (14, 17));
+        assert_eq!(shape(&plain), (16, 19));
         assert_eq!(
             shape(&Visit {
                 boundary: true,
                 ..plain
             }),
-            (14, 17)
+            (16, 19)
         );
         assert_eq!(
             shape(&Visit {
                 windowed: false,
                 ..plain
             }),
-            (14, 19)
+            (16, 21)
         );
         assert_eq!(
             shape(&Visit {
                 message: true,
                 ..plain
             }),
-            (18, 26)
+            (20, 29)
         );
         assert_eq!(
             shape(&Visit {
                 first: true,
                 ..plain
             }),
-            (13, 16)
+            (14, 17)
         );
         assert_eq!(
             shape(&Visit {
                 pass_end: true,
                 ..plain
             }),
-            (15, 18)
+            (17, 20)
         );
         let kinds: Vec<Kind> = visit_groups(&plain).iter().map(|g| g.kind).collect();
         assert_eq!(
@@ -495,10 +516,16 @@ mod tests {
     }
 
     /// One decoded token's groups: the Mini's forty-eight visits and the
-    /// head's three. Derived on paper from the walk's call sites (the e2e
-    /// gate's `k_count` holds the encoder to it): 772 groups, 1,052
-    /// dispatches, a barrier after every group but the last. Mutant: a core
-    /// pass counted once.
+    /// head's four. Derived on paper from the walk's call sites (the e2e
+    /// gate's `k_count` holds the encoder to it): 868 groups, 1,172
+    /// dispatches, a barrier after every group but the last.
+    ///
+    /// PIN(2026-12-05): the mix is two groups (the scores, then the apply),
+    /// where it was one, in each of the 47 visits that mix their attention
+    /// and the 48 FFNs' and the head's: 772 + 47 + 48 + 1 = 868 groups and
+    /// 1,052 + 71 + 48 + 1 = 1,172 dispatches (71 attention and message mixes
+    /// over the 47 visits, one a FFN, one the head), so 867 barriers.
+    /// Mutant: a core pass counted once.
     #[test]
     fn one_tokens_groups() {
         let spec = mini();
@@ -522,9 +549,9 @@ mod tests {
         assert_eq!(
             token_count(&spec),
             TokenCount {
-                groups: 772,
-                dispatches: 1052,
-                barriers: 771
+                groups: 868,
+                dispatches: 1172,
+                barriers: 867
             }
         );
         let groups = token_groups(&spec);

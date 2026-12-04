@@ -98,14 +98,20 @@ pub const MIX_VECS: usize = 16;
 /// three input norms (q, k and v) beside the two message mixes' tables.
 pub const MIX_NQ: usize = 4;
 
-/// Threads in the mix's threadgroup: one a mix point, the norm's own
-/// cooperative-load width.
-pub const MIX_THREADS: usize = 256;
+/// Threads in the mix's apply threadgroup: a slab of this many columns of one
+/// mix point, a thread a column. The scores' threadgroup is one SIMD group an
+/// accumulator, `32 · (nq + 1)` threads, a launch's own.
+pub const MIX_APPLY_THREADS: usize = 128;
 
-/// Bytes of threadgroup memory the mix's threadgroup holds: the
+/// Floats of one mix point's scores: a query row's dots over the vectors for
+/// each of the [`MIX_NQ`] rows, then the vectors' sums of squares,
+/// [`MIX_VECS`] each. The scores' scratch of a launch is `m` of these.
+pub const MIX_SCORE_ROW: usize = (MIX_NQ + 1) * MIX_VECS;
+
+/// Bytes of threadgroup memory the mix's apply threadgroup holds: the
 /// probabilities (`MIX_NQ × MIX_VECS` f32) and the vectors' RMS scales
-/// (`MIX_VECS` f32). The states themselves stream from device memory twice
-/// (the score pass, then the weighted sum), as the entry's body does.
+/// (`MIX_VECS` f32). The states stream from device memory twice (the scores'
+/// threadgroups, then the apply's columns).
 pub const MIX_THREADGROUP_BYTES: usize = (MIX_NQ * MIX_VECS + MIX_VECS) * 4;
 
 /// The looped core's gate rank: the width of the controllers' `h`.
@@ -250,6 +256,10 @@ const _: () = {
     );
     assert!(MIX_VECS > 9, "the loop's deepest bank and the stream");
     assert!(
+        MIX_APPLY_THREADS >= MIX_VECS && MIX_APPLY_THREADS >= MIX_NQ,
+        "the apply's first threads carry a vector and a query row each"
+    );
+    assert!(
         controller_stage_bytes(HIDDEN) <= THREADGROUP_BYTES,
         "the Mini's controller staging fits a threadgroup"
     );
@@ -339,8 +349,12 @@ mod tests {
             "a probability a (query row, vector), a scale a vector"
         );
         // The states stream twice: a mix point reads every vector's values
-        // once for its two sums and once for the weighted sum.
+        // once for its scores and once for the weighted sum.
         assert_eq!(2 * MIX_VECS * HIDDEN * 4, 294_912);
+        // The scores' row holds every query row's dots and the squares, and
+        // the apply's slabs cover the hidden width.
+        assert_eq!(MIX_SCORE_ROW, 80);
+        assert_eq!(HIDDEN.div_ceil(MIX_APPLY_THREADS), 18);
     }
 
     /// The conv's bounds: the visit's four convolutions read disjoint ranges

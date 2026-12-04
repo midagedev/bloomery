@@ -921,7 +921,7 @@ impl Checked {
     /// the message banks, the mixes, the controllers' outputs and down rows,
     /// the paths' outputs, the attention's partials and output, the router's
     /// partials, logits and weights, the experts' slots, the visits' expert
-    /// sums and the logits.
+    /// sums, the logits and the mix's two score rows.
     #[must_use]
     pub fn scratch_f32s(&self) -> Vec<usize> {
         let n = self.hidden;
@@ -959,6 +959,8 @@ impl Checked {
             n,
             n,
             self.cut,
+            crate::inkling2_geom::MIX_SCORE_ROW,
+            crate::inkling2_geom::MIX_SCORE_ROW,
         ]
     }
 }

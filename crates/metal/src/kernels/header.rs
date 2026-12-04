@@ -111,6 +111,7 @@ pub fn geometry_defines(g: &Geometry) -> String {
          #define BLOOMERY_INK2_EXTENT {iextent}\n\
          #define BLOOMERY_INK2_MIX_VECS {ivecs}\n\
          #define BLOOMERY_INK2_MIX_NQ {inq}\n\
+         #define BLOOMERY_INK2_MIX_APPLY_THREADS {iapply}\n\
          #define BLOOMERY_INK2_RANK {irank}\n\
          #define BLOOMERY_INK2_EXPERTS {iexperts}\n\
          #define BLOOMERY_INK2_TOP_K {itopk}\n",
@@ -168,6 +169,7 @@ pub fn geometry_defines(g: &Geometry) -> String {
         iextent = inkling2_geom::EXTENT,
         ivecs = inkling2_geom::MIX_VECS,
         inq = inkling2_geom::MIX_NQ,
+        iapply = inkling2_geom::MIX_APPLY_THREADS,
         irank = inkling2_geom::CONTROLLER_RANK,
         iexperts = inkling2_geom::EXPERTS,
         itopk = inkling2_geom::TOP_K,
@@ -291,6 +293,10 @@ mod tests {
             ("BLOOMERY_INK2_EXTENT", inkling2_geom::EXTENT),
             ("BLOOMERY_INK2_MIX_VECS", inkling2_geom::MIX_VECS),
             ("BLOOMERY_INK2_MIX_NQ", inkling2_geom::MIX_NQ),
+            (
+                "BLOOMERY_INK2_MIX_APPLY_THREADS",
+                inkling2_geom::MIX_APPLY_THREADS,
+            ),
             ("BLOOMERY_INK2_RANK", inkling2_geom::CONTROLLER_RANK),
             ("BLOOMERY_INK2_EXPERTS", inkling2_geom::EXPERTS),
             ("BLOOMERY_INK2_TOP_K", inkling2_geom::TOP_K),

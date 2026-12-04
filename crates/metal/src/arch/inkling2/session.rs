@@ -39,6 +39,7 @@ use super::profile::ProfileGroup;
 use crate::agent::fit::{Judged, room_at_open};
 use crate::checkpoint::{self, Checkpoints, Dst, Src};
 use crate::device::MetalDevice;
+use crate::encode::EncodeCount;
 use crate::inkling2_geom::{HEAD, KV_HEADS};
 use crate::instance::{INKLING2_MINI, Instance};
 use crate::kernels::{Kernels, NvfpLayout};
@@ -603,12 +604,36 @@ impl Session {
         self.pass_with(ids, true, Some(routes))
     }
 
-    fn pass_with(
+    /// [`Session::pass`] with the head, every group of the pass on a command
+    /// buffer of its own, waited, its GPU seconds read and one sample a group
+    /// appended to `out`, in the pass's order ([`super::profile`]). `out` is
+    /// cleared and keeps its capacity. The count is what one encoder of the
+    /// whole pass encodes. The session stands where the pass leaves it.
+    ///
+    /// # Errors
+    /// As [`Session::pass`].
+    pub fn pass_profile(
         &mut self,
         ids: &[u32],
-        head: bool,
-        routes: Option<PassRoutes<'_>>,
+        out: &mut Vec<ProfileGroup>,
     ) -> Result<Passed, SessionError> {
+        let end = self.pass_ready(ids)?;
+        self.logits_fresh = false;
+        let mut pass = Pass {
+            c: &self.checked,
+            a: &mut self.arena,
+            p: &mut self.rows,
+            k: &self.kernels,
+            stream: &self.stream,
+        };
+        let ran = pass.run_profile(ids, self.pos, out);
+        self.pass_done(ran, end, true)
+    }
+
+    /// The refusals every pass shares: a poisoned session, a file the pass
+    /// does not serve, rows past the cache, an id past the vocabulary. The
+    /// position the pass ends at.
+    fn pass_ready(&self, ids: &[u32]) -> Result<usize, SessionError> {
         if let Some(f) = self.poisoned {
             return Err(SessionError::Poisoned(f));
         }
@@ -632,16 +657,18 @@ impl Session {
                 self.checked.vocab
             )));
         }
-        self.logits_fresh = false;
-        let mut pass = Pass {
-            c: &self.checked,
-            a: &mut self.arena,
-            p: &mut self.rows,
-            k: &self.kernels,
-            stream: &self.stream,
-        };
-        let ran = pass.run(ids, self.pos, head, routes);
-        // A raise outranks the walk's own error: the fault names the visit.
+        Ok(end)
+    }
+
+    /// What a pass's walk leaves the session: a raise outranks the walk's own
+    /// error (the fault names the visit), then the position the pass ended at
+    /// and whether its row is a head's.
+    fn pass_done(
+        &mut self,
+        ran: Result<(u32, EncodeCount), SessionError>,
+        end: usize,
+        head: bool,
+    ) -> Result<Passed, SessionError> {
         let fault = self.arena.faults.read(&self.stream)?;
         if let Some(f) = fault {
             self.poisoned = Some(f);
@@ -651,6 +678,25 @@ impl Session {
         self.pos = u32::try_from(end).expect("the cache's rows fit a u32 position");
         self.headless = !head;
         Ok(Passed { id, count })
+    }
+
+    fn pass_with(
+        &mut self,
+        ids: &[u32],
+        head: bool,
+        routes: Option<PassRoutes<'_>>,
+    ) -> Result<Passed, SessionError> {
+        let end = self.pass_ready(ids)?;
+        self.logits_fresh = false;
+        let mut pass = Pass {
+            c: &self.checked,
+            a: &mut self.arena,
+            p: &mut self.rows,
+            k: &self.kernels,
+            stream: &self.stream,
+        };
+        let ran = pass.run(ids, self.pos, head, routes);
+        self.pass_done(ran, end, head)
     }
 
     /// The last step's logits over the cut, after the epilogue (the scale and

@@ -5,10 +5,10 @@
 //! `rstd(v) · dot(v, q) / √n`, the scores go through one softmax per query
 //! row, and the output is the weighted sum of the *normed* vectors.
 
-use bloomery_device::conformance::{Clause, Verdict};
+use bloomery_device::conformance::{Clause, Verdict, why};
 use bloomery_device::fault::FaultSite;
 use bloomery_device::{Buffer, Elems};
-use bloomery_metal::inkling2_geom::{HIDDEN, MIX_NQ, MIX_VECS};
+use bloomery_metal::inkling2_geom::{HIDDEN, MIX_NQ, MIX_SCORE_ROW, MIX_VECS};
 use bloomery_metal::kernels::ResMixParams;
 
 use super::common::{self, LAYER};
@@ -54,6 +54,7 @@ fn launch(h: &Harness<'_>, c: &Case) -> Result<Vec<f32>, String> {
     let cur = ink2::up(h, &c.cur)?;
     let queries = ink2::up(h, &c.queries)?;
     let mut y = ink2::up(h, &ink2::blank(ROWS * c.nq * HIDDEN))?;
+    let mut scores = ink2::up(h, &ink2::blank(ROWS * MIX_SCORE_ROW))?;
     h.clear_fault()?;
     h.encode(|encoder| {
         h.kernels.res_mix(
@@ -71,6 +72,7 @@ fn launch(h: &Harness<'_>, c: &Case) -> Result<Vec<f32>, String> {
                 cur: cur.window(Elems(0), Elems(c.cur.len()))?,
                 queries: queries.window(Elems(0), Elems(c.queries.len()))?,
                 y: y.window_mut(Elems(0), Elems(ROWS * c.nq * HIDDEN))?,
+                scores: scores.window_mut(Elems(0), Elems(ROWS * MIX_SCORE_ROW))?,
                 eps: EPS,
                 scale: (1.0 / (HIDDEN as f64).sqrt()) as f32,
                 faults: h.device.fault_word(),
@@ -233,6 +235,9 @@ pub fn res_mix_rows(h: &Harness<'_>) -> Clause {
         let per = nq * n;
         let mut whole = ink2::up(h, &ink2::blank(m * per))?;
         let mut apart = ink2::up(h, &ink2::blank(m * per))?;
+        // A launch's scores are its own: the m = 1 launches share no barrier.
+        let mut scores = ink2::up(h, &ink2::blank(m * MIX_SCORE_ROW))?;
+        let mut apart_scores = ink2::up(h, &ink2::blank(m * MIX_SCORE_ROW))?;
         h.clear_fault()?;
         h.encode(|encoder| {
             h.kernels.res_mix(
@@ -247,6 +252,7 @@ pub fn res_mix_rows(h: &Harness<'_>) -> Clause {
                     cur: cur.window(Elems(0), Elems(m * n))?,
                     queries: queries.window(Elems(0), Elems(per))?,
                     y: whole.window_mut(Elems(0), Elems(m * per))?,
+                    scores: scores.window_mut(Elems(0), Elems(m * MIX_SCORE_ROW))?,
                     eps: EPS,
                     scale,
                     faults: h.device.fault_word(),
@@ -266,6 +272,8 @@ pub fn res_mix_rows(h: &Harness<'_>) -> Clause {
                         cur: cur.window(Elems(t * n), Elems(n))?,
                         queries: queries.window(Elems(0), Elems(per))?,
                         y: apart.window_mut(Elems(t * per), Elems(per))?,
+                        scores: apart_scores
+                            .window_mut(Elems(t * MIX_SCORE_ROW), Elems(MIX_SCORE_ROW))?,
                         eps: EPS,
                         scale,
                         faults: h.device.fault_word(),
@@ -301,12 +309,14 @@ pub fn res_mix_bounds(h: &Harness<'_>) -> Clause {
     let cur = ink2::up(h, &c.cur)?;
     let queries = ink2::up(h, &ink2::draw((MIX_NQ + 1) * n, 3, 1.0))?;
     let mut y = ink2::up(h, &ink2::blank(ROWS * (MIX_NQ + 1) * n))?;
+    let mut scores = ink2::up(h, &ink2::blank(ROWS * MIX_SCORE_ROW))?;
     let mut run = |label: &str,
                    nq: usize,
                    n_banks: usize,
                    stride: usize,
                    banks_len: usize,
                    y_len: usize,
+                   scores_len: usize,
                    eps: f32,
                    needle: &str|
      -> Result<(), String> {
@@ -327,6 +337,7 @@ pub fn res_mix_bounds(h: &Harness<'_>) -> Clause {
                         cur: cur.window(Elems(0), Elems(ROWS * n))?,
                         queries: queries.window(Elems(0), Elems(nq.max(1) * n))?,
                         y: y.window_mut(Elems(0), Elems(y_len))?,
+                        scores: scores.window_mut(Elems(0), Elems(scores_len))?,
                         eps,
                         scale: 0.02,
                         faults: h.device.fault_word(),
@@ -345,6 +356,7 @@ pub fn res_mix_bounds(h: &Harness<'_>) -> Clause {
         stride,
         ok_len,
         ROWS * n,
+        ROWS * MIX_SCORE_ROW,
         EPS,
         "query rows",
     )?;
@@ -355,6 +367,7 @@ pub fn res_mix_bounds(h: &Harness<'_>) -> Clause {
         stride,
         ok_len,
         ROWS * (MIX_NQ + 1) * n,
+        ROWS * MIX_SCORE_ROW,
         EPS,
         "query rows",
     )?;
@@ -365,6 +378,7 @@ pub fn res_mix_bounds(h: &Harness<'_>) -> Clause {
         stride,
         ok_len,
         ROWS * n,
+        ROWS * MIX_SCORE_ROW,
         EPS,
         "vectors",
     )?;
@@ -375,6 +389,7 @@ pub fn res_mix_bounds(h: &Harness<'_>) -> Clause {
         ROWS * n - 1,
         ok_len,
         ROWS * n,
+        ROWS * MIX_SCORE_ROW,
         EPS,
         "stride",
     )?;
@@ -385,6 +400,7 @@ pub fn res_mix_bounds(h: &Harness<'_>) -> Clause {
         stride,
         ok_len - 1,
         ROWS * n,
+        ROWS * MIX_SCORE_ROW,
         EPS,
         "banks",
     )?;
@@ -395,12 +411,156 @@ pub fn res_mix_bounds(h: &Harness<'_>) -> Clause {
         stride,
         ok_len,
         ROWS * n - 1,
+        ROWS * MIX_SCORE_ROW,
         EPS,
         "y window",
     )?;
-    run("a zero epsilon", 1, 2, stride, ok_len, ROWS * n, 0.0, "eps")?;
+    run(
+        "a short scores window",
+        1,
+        2,
+        stride,
+        ok_len,
+        ROWS * n,
+        ROWS * MIX_SCORE_ROW - 1,
+        EPS,
+        "scores window",
+    )?;
+    run(
+        "a zero epsilon",
+        1,
+        2,
+        stride,
+        ok_len,
+        ROWS * n,
+        ROWS * MIX_SCORE_ROW,
+        0.0,
+        "eps",
+    )?;
     Ok(Verdict::Noted(
-        "seven refusals by name, each before an encode".to_string(),
+        "eight refusals by name, each before an encode".to_string(),
+    ))
+}
+
+/// One launch's uploads for the batch clause: its banks (a stride apart,
+/// garbage between), stream and queries, and the scratch its outputs and
+/// scores land in.
+struct Uploaded {
+    n_banks: usize,
+    nq: usize,
+    banks: bloomery_metal::buffer::MetalBuffer<f32>,
+    banks_len: usize,
+    cur: bloomery_metal::buffer::MetalBuffer<f32>,
+    queries: bloomery_metal::buffer::MetalBuffer<f32>,
+    y: bloomery_metal::buffer::MetalBuffer<f32>,
+    scores: bloomery_metal::buffer::MetalBuffer<f32>,
+}
+
+fn upload(h: &Harness<'_>, c: &Case) -> Result<Uploaded, String> {
+    let mut flat = Vec::new();
+    for bank in &c.banks {
+        flat.extend_from_slice(bank);
+        flat.extend(std::iter::repeat_n(1.0e6f32, PAD));
+    }
+    Ok(Uploaded {
+        n_banks: c.banks.len(),
+        nq: c.nq,
+        banks_len: flat.len(),
+        banks: ink2::up(h, &flat)?,
+        cur: ink2::up(h, &c.cur)?,
+        queries: ink2::up(h, &c.queries)?,
+        y: ink2::up(h, &ink2::blank(ROWS * c.nq * HIDDEN))?,
+        scores: ink2::up(h, &ink2::blank(ROWS * MIX_SCORE_ROW))?,
+    })
+}
+
+fn batched<'a>(
+    h: &'a Harness<'_>,
+    u: &'a mut Uploaded,
+) -> Result<ResMixParams<'a>, bloomery_device::DeviceError> {
+    Ok(ResMixParams {
+        n: HIDDEN,
+        nq: u.nq,
+        m: ROWS,
+        n_banks: u.n_banks,
+        stride: ROWS * HIDDEN + PAD,
+        banks: Some(u.banks.window(Elems(0), Elems(u.banks_len))?),
+        cur: u.cur.window(Elems(0), Elems(ROWS * HIDDEN))?,
+        queries: u.queries.window(Elems(0), Elems(u.nq * HIDDEN))?,
+        y: u.y.window_mut(Elems(0), Elems(ROWS * u.nq * HIDDEN))?,
+        scores: u.scores.window_mut(Elems(0), Elems(ROWS * MIX_SCORE_ROW))?,
+        eps: EPS,
+        scale: (1.0 / (HIDDEN as f64).sqrt()) as f32,
+        faults: h.device.fault_word(),
+        layer: LAYER,
+    })
+}
+
+/// The harness's encode on a concurrent encoder, the decode step's own: the
+/// dispatches of a group may overlap, so a barrier the launch leaves out is a
+/// race the clause can see (a serial encoder ignores barriers).
+fn encode_concurrent(
+    h: &Harness<'_>,
+    encode: impl FnOnce(
+        &mut bloomery_metal::encode::ComputeEncoder<'_>,
+    ) -> Result<(), bloomery_device::DeviceError>,
+) -> Result<(), String> {
+    let mut recording = h.stream.begin().map_err(why)?;
+    let result = {
+        let mut encoder = recording.compute_encoder_concurrent().map_err(why)?;
+        let result = encode(&mut encoder);
+        encoder.end();
+        result
+    };
+    h.stream.submit(recording).map_err(why)?;
+    result.map_err(why)
+}
+
+/// A batch of launches, as a decode visit encodes its attention's mix and the
+/// loop's message mix, is each launch's own bits on a concurrent encoder: both
+/// launches' scores, one barrier, both launches' applies, over disjoint
+/// scores. An empty batch is refused by name.
+pub fn res_mix_batch(h: &Harness<'_>) -> Clause {
+    let cases = [case(5, 3, 0x4300), case(8, 4, 0x4310)];
+    let want = [launch(h, &cases[0])?, launch(h, &cases[1])?];
+    // The first launch alone on the concurrent encoder: the encoder, not the
+    // batch, is what a failure here names.
+    let mut alone = upload(h, &cases[0])?;
+    h.clear_fault()?;
+    encode_concurrent(h, |encoder| {
+        h.kernels.res_mix(encoder, batched(h, &mut alone)?)
+    })?;
+    common::expect_clean(h, "one mix on a concurrent encoder")?;
+    ink2::same(
+        "one launch on a concurrent encoder against its own launch",
+        &ink2::read(h, &alone.y)?,
+        &want[0],
+    )?;
+    let mut first = upload(h, &cases[0])?;
+    let mut second = upload(h, &cases[1])?;
+    h.clear_fault()?;
+    encode_concurrent(h, |encoder| {
+        let launches = [batched(h, &mut first)?, batched(h, &mut second)?];
+        h.kernels.res_mix_batch(encoder, &launches)
+    })?;
+    common::expect_clean(h, "a batch of two mixes")?;
+    for (i, (u, w)) in [&first, &second].into_iter().zip(&want).enumerate() {
+        let got = ink2::read(h, &u.y)?;
+        ink2::written("the batch's mixes", &got)?;
+        ink2::same(
+            &format!("launch {i} of a batch against its own launch"),
+            &got,
+            w,
+        )?;
+    }
+    ink2::refused(
+        "an empty batch",
+        h.encode(|encoder| h.kernels.res_mix_batch(encoder, &[])),
+        "no launches",
+    )?;
+    Ok(Verdict::Noted(
+        "a batch of two mixes (5 banks, 3 query rows; 8 banks, 4) is each launch's own bits, and an empty batch is refused by name"
+            .to_string(),
     ))
 }
 
@@ -412,5 +572,6 @@ pub fn table<'a>(ctx: &'a super::ClauseCtx<'a>) -> Vec<(&'static str, ClauseRun<
         ("res_mix_nan", Box::new(|| res_mix_nan(h))),
         ("res_mix_rows", Box::new(|| res_mix_rows(h))),
         ("res_mix_bounds", Box::new(|| res_mix_bounds(h))),
+        ("res_mix_batch", Box::new(|| res_mix_batch(h))),
     ]
 }

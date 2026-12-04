@@ -35,12 +35,23 @@
 //! settled once. A routed pass (the gates') settles at every visit's router,
 //! hands its scores, kept ids and weights to its hook and runs the experts at
 //! the route the hook gives.
+//!
+//! Every dispatch site is tagged with the step group its work lives in
+//! ([`Kind`], the step walk's own names), so a profile reads a pass as it
+//! reads a step ([`super::profile`]). A dispatch the step fuses into another
+//! takes that launch's kind: the paths' norms are `Proj` (the step's
+//! projections norm on load), the k and v convs `QkClip` (its clip epilogue's
+//! tail), the stream's add after a post-conv `ConvAttn` or `Combine` (the
+//! step's joins), the FFN's norm `Router` (the router's front). The route
+//! table over the rows' picks is `Router` too: the step's experts read the
+//! ids in their launch and build none.
 
 use bloomery_device::{Buffer, DeviceError, Elems, Window, WindowMut};
 use runtime::stores::PROMPT_BATCH;
 
 use super::arena::{Arena, LayerBufs};
 use super::check::{CONV_CHANNELS, Checked, EPS, VisitPlan};
+use super::count::Kind;
 use super::ops::{
     BASE_ATTN, BASE_FFN, BASE_K, BASE_V, KV_ROWS, Q_ROWS, RANK, REL_ROWS, TAP_HEADS, Walk, tau, win,
 };
@@ -49,6 +60,7 @@ use crate::buffer::MetalBuffer;
 use crate::device::MetalDevice;
 use crate::encode::{ComputeEncoder, EncodeCount};
 use crate::fault::MetalFaultWord;
+use crate::inkling2_geom::MIX_SCORE_ROW;
 use crate::kernels::{
     BiasRowsParams, CombineStoreParams, ConvResParams, F32GemmParams, GemmMode, GemmParams,
     GemmSegParams, GemmX, HEAD_SIMD_GROUPS, HeadParams, Ink2RoutedParams, Ink2TableParams, Kernels,
@@ -63,6 +75,10 @@ use crate::stream::MetalStream;
 
 /// The q path's row: the query rows, then the relative rows.
 const QR_ROWS: usize = Q_ROWS + REL_ROWS;
+
+/// The mix launches of one visit's mix group: a windowless visit's three
+/// query rows and the loop's four messages, a launch a query row.
+const MIX_LAUNCHES: usize = 3 + 4;
 /// The sink rows: one a query head.
 const SINKS: usize = 24;
 /// The operand every GEMM of the pass computes in.
@@ -175,7 +191,7 @@ fn dense_rows(k: &Kernels, enc: &mut ComputeEncoder<'_>, d: Dense<'_>) -> Result
 }
 
 /// The f32 buffers of a pass of `m` rows, in [`PassBufs::open`]'s order.
-fn f32_sizes(c: &Checked, m: usize) -> [usize; 30] {
+fn f32_sizes(c: &Checked, m: usize) -> [usize; 31] {
     let n = c.hidden;
     let slot = m * n;
     let taps = TAP_HEADS * c.taps;
@@ -211,6 +227,7 @@ fn f32_sizes(c: &Checked, m: usize) -> [usize; 30] {
         slot,
         slot,
         m,
+        MIX_LAUNCHES * m * MIX_SCORE_ROW,
     ]
 }
 
@@ -276,6 +293,10 @@ pub(super) struct PassBufs {
     moe_conv: MetalBuffer<f32>,
     /// Each row's position factor of a windowless visit's q and relative rows.
     taus: MetalBuffer<f32>,
+    /// The mixes' scores, a window a launch of the visit's mix group (a
+    /// windowless visit's three query rows and the four messages), each
+    /// launch's own: they share no barrier.
+    mix_scores: MetalBuffer<f32>,
     ids: MetalBuffer<u32>,
     sorted: MetalBuffer<u32>,
     inv: MetalBuffer<u32>,
@@ -335,6 +356,7 @@ impl PassBufs {
             moe: nf()?,
             moe_conv: nf()?,
             taus: nf()?,
+            mix_scores: nf()?,
             ids: nu()?,
             sorted: nu()?,
             inv: nu()?,
@@ -447,44 +469,8 @@ impl Pass<'_> {
         head: bool,
         mut routes: Option<PassRoutes<'_>>,
     ) -> Result<(u32, EncodeCount), SessionError> {
-        let (c, k, stream) = (self.c, self.k, self.stream);
-        let m = ids.len();
-        if m == 0 || m > self.p.cap {
-            return Err(refuse(format!(
-                "a pass of {m} rows; the pass holds 1 to {}",
-                self.p.cap
-            )));
-        }
-        let ring = c.plane_rows(true);
-        if ring < c.ctx && ring + 1 < c.window + m {
-            return Err(refuse(format!(
-                "a pass of {m} rows over a ring of {ring} rows: the window of {} and the rows \
-                 after the first need {}",
-                c.window,
-                c.window + m - 1
-            )));
-        }
-        let n = c.hidden;
-        let mut h0 = Vec::with_capacity(m * n);
-        {
-            let walk = Walk {
-                c,
-                a: &mut *self.a,
-                k,
-                stream,
-                trace: None,
-            };
-            for &id in ids {
-                h0.extend(walk.embedded(id)?);
-            }
-        }
-        self.p.rows.write_at(Elems(0), &h0)?;
-        if c.visits.iter().any(|v| !v.windowed) {
-            let taus: Vec<f32> = (0..m as u32).map(|t| tau(c, pos + t)).collect();
-            self.p.taus.write_at(Elems(0), &taus)?;
-        }
-        // Each pass's end stores into its own bank, which starts at zero.
-        self.p.message.zero();
+        let (c, stream) = (self.c, self.stream);
+        let m = self.prepare(ids, pos)?;
         let mut buffers = LayerBuffers::new(stream);
         let mut banks = 0usize;
         let mut passes = 0usize;
@@ -531,6 +517,87 @@ impl Pass<'_> {
             ids[m - 1]
         };
         Ok((pick, buffers.count))
+    }
+
+    /// What a pass of `ids` at `pos` checks, and what it writes before its
+    /// first dispatch: the embedded and normed rows, the windowless visits'
+    /// position factors, and the message banks at zero. The rows the pass
+    /// holds.
+    ///
+    /// # Errors
+    /// A pass past the rows its buffers or the rings hold.
+    pub(super) fn prepare(&mut self, ids: &[u32], pos: u32) -> Result<usize, SessionError> {
+        let c = self.c;
+        let m = ids.len();
+        if m == 0 || m > self.p.cap {
+            return Err(refuse(format!(
+                "a pass of {m} rows; the pass holds 1 to {}",
+                self.p.cap
+            )));
+        }
+        let ring = c.plane_rows(true);
+        if ring < c.ctx && ring + 1 < c.window + m {
+            return Err(refuse(format!(
+                "a pass of {m} rows over a ring of {ring} rows: the window of {} and the rows \
+                 after the first need {}",
+                c.window,
+                c.window + m - 1
+            )));
+        }
+        let n = c.hidden;
+        let mut h0 = Vec::with_capacity(m * n);
+        {
+            let walk = Walk {
+                c,
+                a: &mut *self.a,
+                k: self.k,
+                stream: self.stream,
+                trace: None,
+            };
+            for &id in ids {
+                h0.extend(walk.embedded(id)?);
+            }
+        }
+        self.p.rows.write_at(Elems(0), &h0)?;
+        if c.visits.iter().any(|v| !v.windowed) {
+            let taus: Vec<f32> = (0..m as u32).map(|t| tau(c, pos + t)).collect();
+            self.p.taus.write_at(Elems(0), &taus)?;
+        }
+        // Each pass's end stores into its own bank, which starts at zero.
+        self.p.message.zero();
+        Ok(m)
+    }
+
+    /// The visits and the head of `m` rows at `pos` on one encoder, in
+    /// [`Pass::run`]'s order (the profile's walk, [`super::profile`], which
+    /// holds all but one group back from Metal). `marks` takes, a visit at a
+    /// time, the visit and the index of the group its dispatches start at:
+    /// the visits' index is the head's.
+    pub(super) fn encode_groups(
+        &mut self,
+        enc: &mut ComputeEncoder<'_>,
+        m: usize,
+        pos: u32,
+        marks: &mut Vec<(usize, usize)>,
+    ) -> Result<(), SessionError> {
+        let c = self.c;
+        let groups = |enc: &ComputeEncoder<'_>| enc.count().groups;
+        let mut banks = 0usize;
+        let mut passes = 0usize;
+        for (vi, v) in c.visits.iter().enumerate() {
+            marks.push((vi, groups(enc)));
+            self.front(enc, vi, v, m, banks, pos, passes)?;
+            if v.boundary {
+                banks += 1;
+            }
+            self.back(enc, vi, v, m, banks, pos, passes)?;
+            if v.pass_end {
+                banks = c.prelude_blocks;
+                passes += 1;
+            }
+        }
+        marks.push((c.visits.len(), groups(enc)));
+        self.head(enc, m, banks)
     }
 
     /// The route `routes` gives visit `vi`'s `m` rows, after the router's
@@ -602,6 +669,7 @@ impl Pass<'_> {
         // read nothing the other writes, then the controllers.
         let mut inputs = [In::Rows(stream_at); 3];
         let mut mixed = false;
+        enc.tag(Kind::Mix);
         if let (Some((_, nq)), Some(query)) = (&lp.attn_query, &lb.attn_query) {
             for q in 0..*nq {
                 k.res_mix(
@@ -618,6 +686,9 @@ impl Pass<'_> {
                         cur: win(&pb.rows, stream_at, rows_n)?,
                         queries: win(query, q * n, n)?,
                         y: pb.amix.window_mut(Elems(q * slot), Elems(rows_n))?,
+                        scores: pb
+                            .mix_scores
+                            .window_mut(Elems(q * m * MIX_SCORE_ROW), Elems(m * MIX_SCORE_ROW))?,
                         eps: EPS,
                         scale,
                         faults,
@@ -656,6 +727,10 @@ impl Pass<'_> {
                         cur: win(&pb.message, bank + (mr - 1) * slot, rows_n)?,
                         queries: win(loop_queries, (ci * 4 + i) * n, n)?,
                         y: pb.msgs.window_mut(Elems(i * slot), Elems(rows_n))?,
+                        scores: pb.mix_scores.window_mut(
+                            Elems((3 + i) * m * MIX_SCORE_ROW),
+                            Elems(m * MIX_SCORE_ROW),
+                        )?,
                         eps: EPS,
                         scale,
                         faults,
@@ -671,11 +746,13 @@ impl Pass<'_> {
             enc.memory_barrier();
         }
         if v.message {
+            enc.tag(Kind::LoopDown);
             for (i, input) in inputs.iter().enumerate() {
                 k.loop_control_down(enc, &controller(c, lb, pb, *input, i, m, faults, layer)?)?;
             }
             // Hazard: the down rows, the merges' input.
             enc.memory_barrier();
+            enc.tag(Kind::LoopMerge);
             for (i, input) in inputs.iter_mut().enumerate() {
                 k.loop_control_merge(enc, &controller(c, lb, pb, *input, i, m, faults, layer)?)?;
                 *input = In::Xin(i * slot);
@@ -685,6 +762,7 @@ impl Pass<'_> {
         }
         // 2. Each path's rows normed by its gain (a windowed visit's paths
         // share one), then the projections over them.
+        enc.tag(Kind::Proj);
         let gains = lb.norms.len();
         let mut normed = [0usize; 3];
         let mut done: Vec<(In, usize, usize)> = Vec::with_capacity(3);
@@ -839,6 +917,7 @@ impl Pass<'_> {
         // Hazard: the k and v rows and their taps, the convs' inputs.
         enc.memory_barrier();
         // 3. The k and v convs, then the clips and the append.
+        enc.tag(Kind::QkClip);
         let plane = c.plane_rows(v.windowed);
         for (base, w, x, taps_buf, y) in [
             (BASE_K, &lb.convs[0], &pb.k_raw, &pb.k_taps, &mut pb.k),
@@ -869,6 +948,7 @@ impl Pass<'_> {
         }
         // Hazard: the convs' k and v rows, which the clips norm and append.
         enc.memory_barrier();
+        enc.tag(Kind::QkClip);
         k.qk_clip_rows(
             enc,
             QkClipRowsParams {
@@ -895,6 +975,7 @@ impl Pass<'_> {
         // Hazard: the clipped q and relative rows and the cache's new rows.
         enc.memory_barrier();
         // 4. The attention, its gate, wo and the post-conv.
+        enc.tag(Kind::Flash);
         k.rel_prefill(
             enc,
             RelPrefillParams {
@@ -920,6 +1001,7 @@ impl Pass<'_> {
         )?;
         // Hazard: the attention's output, the gate's input.
         enc.memory_barrier();
+        enc.tag(Kind::Gate);
         k.out_gate(
             enc,
             OutGateParams {
@@ -933,6 +1015,7 @@ impl Pass<'_> {
         )?;
         // Hazard: the gated rows, wo's input.
         enc.memory_barrier();
+        enc.tag(Kind::Wo);
         k.gemm(
             enc,
             GemmParams {
@@ -962,6 +1045,7 @@ impl Pass<'_> {
         } else {
             pb.ac.window_mut(Elems(0), Elems(rows_n))?
         };
+        enc.tag(Kind::ConvAttn);
         k.conv_res(
             enc,
             ConvResParams {
@@ -986,6 +1070,7 @@ impl Pass<'_> {
         // the new stream the FFN's mix reads).
         enc.memory_barrier();
         if !v.boundary {
+            enc.tag(Kind::ConvAttn);
             k.bias_rows(
                 enc,
                 BiasRowsParams {
@@ -1002,6 +1087,7 @@ impl Pass<'_> {
         // 5. The FFN's mix, its message, its norm and the router.
         let banks = banks + usize::from(v.boundary);
         let stream_at = banks * slot;
+        enc.tag(Kind::FfnMix);
         k.res_mix(
             enc,
             ResMixParams {
@@ -1014,6 +1100,9 @@ impl Pass<'_> {
                 cur: win(&pb.rows, stream_at, rows_n)?,
                 queries: lb.ffn_query.whole()?,
                 y: pb.fmix.window_mut(Elems(0), Elems(rows_n))?,
+                scores: pb
+                    .mix_scores
+                    .window_mut(Elems(0), Elems(m * MIX_SCORE_ROW))?,
                 eps: EPS,
                 scale,
                 faults,
@@ -1024,6 +1113,7 @@ impl Pass<'_> {
         enc.memory_barrier();
         let ffn_in = if v.message {
             let [down, gain, forget] = &lb.controllers[3];
+            enc.tag(Kind::LoopFfn);
             k.loop_control(
                 enc,
                 LoopControlParams {
@@ -1048,6 +1138,7 @@ impl Pass<'_> {
         } else {
             &pb.fmix
         };
+        enc.tag(Kind::Router);
         k.norm_rows(
             enc,
             NormRowsParams {
@@ -1065,6 +1156,7 @@ impl Pass<'_> {
         )?;
         // Hazard: the normed rows, the router's input.
         enc.memory_barrier();
+        enc.tag(Kind::Router);
         k.router_sigmoid_rows(
             enc,
             RouterRowsParams {
@@ -1118,6 +1210,7 @@ impl Pass<'_> {
         // Hazard: the router's ids and weights (or the host's route) and the
         // normed rows, the table's and the experts' inputs.
         enc.memory_barrier();
+        enc.tag(Kind::Router);
         k.ink2_route_table(
             enc,
             Ink2TableParams {
@@ -1132,6 +1225,7 @@ impl Pass<'_> {
         )?;
         // Hazard: the table, the grouped GEMMs' tiles.
         enc.memory_barrier();
+        enc.tag(Kind::GateUp);
         k.gemm_routed_ink2(
             enc,
             Ink2RoutedParams {
@@ -1160,6 +1254,7 @@ impl Pass<'_> {
         )?;
         // Hazard: the places' SITU rows, the downs' input.
         enc.memory_barrier();
+        enc.tag(Kind::Down);
         k.gemm_routed_ink2(
             enc,
             Ink2RoutedParams {
@@ -1188,6 +1283,7 @@ impl Pass<'_> {
         )?;
         // Hazard: the places' weighted rows, the sum's input.
         enc.memory_barrier();
+        enc.tag(Kind::Combine);
         k.combine_rows_store(
             enc,
             CombineStoreParams {
@@ -1203,6 +1299,7 @@ impl Pass<'_> {
         )?;
         // Hazard: the experts' sums, the post-conv's input.
         enc.memory_barrier();
+        enc.tag(Kind::Combine);
         k.conv_res(
             enc,
             ConvResParams {
@@ -1225,6 +1322,7 @@ impl Pass<'_> {
         )?;
         // Hazard: the post-conv's rows, the stream's add.
         enc.memory_barrier();
+        enc.tag(Kind::Combine);
         k.bias_rows(
             enc,
             BiasRowsParams {
@@ -1247,6 +1345,7 @@ impl Pass<'_> {
             }
             // The pass's blocks past its first and its stream, every slot
             // whole, into its own bank.
+            enc.tag(Kind::MsgEnd);
             k.bias_rows(
                 enc,
                 BiasRowsParams {
@@ -1288,6 +1387,7 @@ impl Pass<'_> {
         let slot = pb.cap * n;
         let last = (m - 1) * n;
         let layer = c.visits.len() as u32;
+        enc.tag(Kind::HeadMix);
         k.res_mix(
             enc,
             ResMixParams {
@@ -1302,6 +1402,7 @@ impl Pass<'_> {
                 cur: win(&pb.rows, banks * slot + last, n)?,
                 queries: output_query.whole()?,
                 y: sc.head_mix.whole_mut()?,
+                scores: sc.mix_scores.whole_mut()?,
                 eps: EPS,
                 scale: 1.0 / (n as f32).sqrt(),
                 faults,
@@ -1310,6 +1411,7 @@ impl Pass<'_> {
         )?;
         // Hazard: the head's mix, its input.
         enc.memory_barrier();
+        enc.tag(Kind::Head);
         k.head(
             enc,
             HeadParams {

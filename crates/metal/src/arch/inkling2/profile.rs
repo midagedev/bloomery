@@ -1,6 +1,6 @@
-//! The step profile of an Inkling 2 token: every group of the walk on a
-//! command buffer of its own, waited, its GPU interval read, one sample a
-//! group in the token's order.
+//! The step profile of an Inkling 2 token, and the profile of a prompt pass:
+//! every group of the walk on a command buffer of its own, waited, its GPU
+//! interval read, one sample a group in the walk's order.
 //!
 //! The walk encodes a token as groups (the dispatches between two barriers,
 //! [`super::count`]), and a group's own code is straight-line, so the profile
@@ -14,6 +14,10 @@
 //! held against them, so a group the walk gains or loses is a named refusal
 //! here and a red clause in the e2e gate.
 //!
+//! A pass ([`super::pass`]) is profiled the same way over its own tags. It
+//! has no paper's list: what the tags name is held (a group tagged with no
+//! kind is a named refusal), and the bytes are the step group's.
+//!
 //! The groups' GPU times are the profile's own, not the plain step's: each
 //! command buffer starts and drains alone, so their sum reads above the real
 //! step's GPU span by what a barrier overlaps and below its wall by what the
@@ -24,6 +28,7 @@ use bloomery_device::Elems;
 use super::check::Checked;
 use super::count::{self, Kind, head_groups};
 use super::ops::Walk;
+use super::pass::Pass;
 use super::session::{SessionError, refuse};
 use crate::encode::EncodeCount;
 use crate::inkling2_geom::{HEAD, KV_HEADS};
@@ -204,6 +209,108 @@ impl Walk<'_> {
                 bytes: bytes_of(self.c, kind, visit, pos, first),
             });
             round += 1;
+        }
+        let mut pick = [0u32];
+        self.a
+            .scratch
+            .step_id
+            .pages()
+            .read_at(Elems(0), &mut pick)?;
+        Ok((pick[0], count))
+    }
+}
+
+impl Pass<'_> {
+    /// The pass of `ids` at `pos` with the head, every group on a command
+    /// buffer of its own, waited; one sample a group appended to `out`
+    /// (cleared first, its capacity kept), in the pass's order. The kind is
+    /// the group's tag's; the visit is the one the group's dispatches start
+    /// in (the head's is none). The bytes are the step group's at the pass's
+    /// last position: the weights once, the flash the keys that position
+    /// reads. Returns the pick and what one encoder of the whole pass
+    /// encodes.
+    ///
+    /// # Errors
+    /// A group tagged with no kind, rounds that encode different counts, a
+    /// command buffer that failed, or the device's.
+    pub(super) fn run_profile(
+        &mut self,
+        ids: &[u32],
+        pos: u32,
+        out: &mut Vec<ProfileGroup>,
+    ) -> Result<(u32, EncodeCount), SessionError> {
+        let m = self.prepare(ids, pos)?;
+        let visits = self.c.visits.len();
+        out.clear();
+        let stream = self.stream;
+        let mut count = EncodeCount::default();
+        // The pass's groups as round 0 encoded them.
+        let mut groups: Vec<Paper> = Vec::new();
+        let mut round = 0usize;
+        loop {
+            let mut rec = stream.begin()?;
+            let mut enc = rec.compute_encoder()?;
+            enc.probe_only(round);
+            let mut marks: Vec<(usize, usize)> = Vec::new();
+            self.encode_groups(&mut enc, m, pos, &mut marks)?;
+            if round == 0 {
+                count = enc.count();
+                let seen = enc.probe_log();
+                for (i, g) in seen.iter().enumerate() {
+                    let kind = Kind::from_tag(g.tag).ok_or_else(|| {
+                        refuse(format!(
+                            "group {i} of the pass carries tag {}, which names no kind",
+                            g.tag
+                        ))
+                    })?;
+                    // The marks ascend: the last one at or below the group
+                    // is the visit the group starts in.
+                    let at = marks
+                        .iter()
+                        .rev()
+                        .find(|(_, at)| *at <= i)
+                        .map_or(0, |&(visit, _)| visit);
+                    groups.push((kind, g.dispatches, (at < visits).then_some(at)));
+                }
+            } else if enc.count() != count {
+                return Err(refuse(format!(
+                    "round {round} encoded {:?}; round 0 encoded {count:?}",
+                    enc.count()
+                )));
+            }
+            enc.end();
+            let stamps = rec.stamps();
+            let signalled = stream.submit_signalled(rec)?;
+            stream.settle(signalled)?;
+            let gpu_s = match stamps.interval(STAMP_WAIT)? {
+                GpuInterval::Ran(s) => s,
+                GpuInterval::StillRunning => {
+                    return Err(refuse(format!(
+                        "group {round}: its buffer still runs after its settle"
+                    )));
+                }
+            };
+            let (kind, dispatches, visit) = groups[round];
+            let first = out
+                .last()
+                .is_none_or(|g| g.kind != kind || g.visit != visit);
+            out.push(ProfileGroup {
+                kind,
+                visit,
+                dispatches,
+                gpu_s,
+                bytes: bytes_of(
+                    self.c,
+                    kind,
+                    visit,
+                    pos + u32::try_from(m).expect("a pass's rows fit a u32 position") - 1,
+                    first,
+                ),
+            });
+            round += 1;
+            if round == groups.len() {
+                break;
+            }
         }
         let mut pick = [0u32];
         self.a

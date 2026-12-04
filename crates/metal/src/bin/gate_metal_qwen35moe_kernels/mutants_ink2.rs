@@ -11,8 +11,8 @@ pub const INK2_MUTANTS: &[Mutant] = &[
         clause: "res_mix",
         why: "the weighted sum takes the raw vectors, not the normed ones",
         edits: &[(
-            "const float normed = state[c][v] * shared.rstd[v];",
-            "const float normed = state[c][v];",
+            "const float normed = state[v] * shared.rstd[v];",
+            "const float normed = state[v];",
             1,
         )],
     },
@@ -31,9 +31,9 @@ pub const INK2_MUTANTS: &[Mutant] = &[
         clause: "res_mix",
         why: "a bank's rows sit a row apart, the stride's padding read as data",
         edits: &[(
-            "v < args.n_banks ? banks + v * args.stride + row : cur + row;",
-            "v < args.n_banks ? banks + v * (args.m * n) + row : cur + row;",
-            2,
+            "banks + v * args.stride + t * args.n : cur + t * args.n;",
+            "banks + v * (args.m * args.n) + t * args.n : cur + t * args.n;",
+            1,
         )],
     },
     Mutant {
@@ -57,12 +57,42 @@ pub const INK2_MUTANTS: &[Mutant] = &[
         )],
     },
     Mutant {
-        name: "res_mix_sum_pass_skips",
+        name: "res_mix_apply_slab_zero",
         clause: "res_mix",
-        why: "a thread's next pass of outputs starts a row late: outputs go unwritten",
+        why: "every apply slab writes the first slab's columns: the columns past it go unwritten",
         edits: &[(
-            "j0 < n; j0 += MIX_THREADS * MIX_COLS",
-            "j0 < n; j0 += MIX_THREADS * MIX_COLS + MIX_THREADS",
+            "const uint j = group.x * MIX_APPLY_THREADS + tid;",
+            "const uint j = tid;",
+            1,
+        )],
+    },
+    Mutant {
+        name: "res_mix_squares_slot_is_row",
+        clause: "res_mix",
+        why: "the sums of squares land in the slot of their SIMD group, not the squares' own slot: a launch with fewer query rows than the most reads garbage scales",
+        edits: &[(
+            "(squares ? BLOOMERY_INK2_MIX_NQ : sg) * BLOOMERY_INK2_MIX_VECS + v] =",
+            "sg * BLOOMERY_INK2_MIX_VECS + v] =",
+            1,
+        )],
+    },
+    Mutant {
+        name: "res_mix_squares_are_dots",
+        clause: "res_mix",
+        why: "the squares' SIMD group accumulates its vector against query row 0 instead of itself",
+        edits: &[(
+            "acc = fma(value[u], squares ? value[u] : other[u], acc);",
+            "acc = fma(value[u], other[u], acc);",
+            1,
+        )],
+    },
+    Mutant {
+        name: "res_mix_scores_row_zero",
+        clause: "res_mix_rows",
+        why: "every mix point stores its scores in the first point's row: the rows read each other's",
+        edits: &[(
+            "scores[t * MIX_SCORE_ROW + (squares",
+            "scores[0u * MIX_SCORE_ROW + (squares",
             1,
         )],
     },
@@ -71,8 +101,8 @@ pub const INK2_MUTANTS: &[Mutant] = &[
         clause: "res_mix_rows",
         why: "every row's mix reads row 0's banks and stream",
         edits: &[(
-            "    const uint row = t * n;\n    const uint sg = tid / 32u;",
-            "    const uint row = 0u;\n    const uint sg = tid / 32u;",
+            "banks + v * args.stride + t * args.n : cur + t * args.n;",
+            "banks + v * args.stride : cur;",
             1,
         )],
     },
@@ -81,7 +111,7 @@ pub const INK2_MUTANTS: &[Mutant] = &[
         clause: "res_mix_nan",
         why: "an unusable vector raises nothing",
         edits: &[(
-            "if (tid == 0u && !usable) {",
+            "if (tid == 0u && group.x == 0u && !usable) {",
             "if (tid == 0u && false) {",
             1,
         )],
@@ -91,7 +121,7 @@ pub const INK2_MUTANTS: &[Mutant] = &[
         clause: "res_mix_nan",
         why: "a vector whose sum of squares overflows is mixed at a zero scale instead of failing",
         edits: &[(
-            "shared.rstd[v] = rms_usable(shared.rstd[v], scale) ? scale : NAN;",
+            "shared.rstd[v] = rms_usable(squares, scale) ? scale : NAN;",
             "shared.rstd[v] = scale;",
             1,
         )],

@@ -126,6 +126,11 @@ pub struct Scratch {
     pub head_mix: MetalBuffer<f32>,
     /// The cut's logits.
     pub logits: MetalBuffer<f32>,
+    /// The mix's scores between its two dispatches: the attention's and the
+    /// FFN's and head's launches take the first, the loop's message mix, which
+    /// runs beside the attention's, the second.
+    pub mix_scores: MetalBuffer<f32>,
+    pub msg_scores: MetalBuffer<f32>,
     pub ticket: MetalBuffer<u32>,
     pub route_ids: MetalBuffer<u32>,
     pub step_id: MetalBuffer<u32>,
@@ -556,6 +561,8 @@ impl Arena {
             moe_conv: next()?,
             head_mix: next()?,
             logits: next()?,
+            mix_scores: next()?,
+            msg_scores: next()?,
             ticket: filled(alloc, &[0u32])?,
             route_ids: alloc.buffer(Elems(8))?,
             step_id: alloc.buffer(Elems(1))?,

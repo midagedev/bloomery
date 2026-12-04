@@ -11,7 +11,8 @@ use crate::library::{Library, Pipeline};
 /// every other family: a missing entry is a named error there, and the first
 /// launch pays no compile inside its own wall.
 pub(crate) struct Pipelines {
-    pub(super) res_mix: Pipeline,
+    pub(super) res_mix_scores: Pipeline,
+    pub(super) res_mix_apply: Pipeline,
     pub(super) conv_res: Pipeline,
     pub(super) conv_res_join: Pipeline,
     pub(super) combine_conv_join: Pipeline,
@@ -36,7 +37,8 @@ pub(crate) struct Pipelines {
 impl Pipelines {
     pub(crate) fn new(library: &Library) -> Result<Self, DeviceError> {
         Ok(Self {
-            res_mix: library.pipeline("res_mix_normed")?,
+            res_mix_scores: library.pipeline("res_mix_scores")?,
+            res_mix_apply: library.pipeline("res_mix_apply")?,
             conv_res: library.pipeline("conv_res")?,
             conv_res_join: library.pipeline("conv_res_join")?,
             combine_conv_join: library.pipeline("combine_conv_join")?,

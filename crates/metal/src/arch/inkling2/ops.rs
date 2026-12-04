@@ -412,29 +412,26 @@ impl Walk<'_> {
         // read nothing the other writes, then the controllers.
         enc.tag(Kind::Mix);
         let mut inputs = [Src::Rows(stream_at); 3];
-        let mut mixed = false;
+        let mut launches = Vec::with_capacity(2);
         if let (Some((_, nq)), Some(query)) = (&p.attn_query, &lb.attn_query) {
-            k.res_mix(
-                enc,
-                ResMixParams {
-                    n,
-                    nq: *nq,
-                    m: 1,
-                    n_banks: banks,
-                    stride: n,
-                    banks: (banks > 0)
-                        .then(|| win(&sc.rows, 0, banks * n))
-                        .transpose()?,
-                    cur: win(&sc.rows, stream_at, n)?,
-                    queries: query.whole()?,
-                    y: sc.amix.window_mut(Elems(0), Elems(nq * n))?,
-                    eps: EPS,
-                    scale,
-                    faults,
-                    layer,
-                },
-            )?;
-            mixed = true;
+            launches.push(ResMixParams {
+                n,
+                nq: *nq,
+                m: 1,
+                n_banks: banks,
+                stride: n,
+                banks: (banks > 0)
+                    .then(|| win(&sc.rows, 0, banks * n))
+                    .transpose()?,
+                cur: win(&sc.rows, stream_at, n)?,
+                queries: query.whole()?,
+                y: sc.amix.window_mut(Elems(0), Elems(nq * n))?,
+                scores: sc.mix_scores.whole_mut()?,
+                eps: EPS,
+                scale,
+                faults,
+                layer,
+            });
             inputs = if *nq == 1 {
                 [Src::Amix(0); 3]
             } else {
@@ -450,27 +447,28 @@ impl Walk<'_> {
                 .ok_or_else(|| refuse("a message visit before any pass ended"))?
                 * m
                 * n;
-            k.res_mix(
-                enc,
-                ResMixParams {
-                    n,
-                    nq: 4,
-                    m: 1,
-                    n_banks: m - 1,
-                    stride: n,
-                    banks: (m > 1)
-                        .then(|| win(&sc.message, bank, (m - 1) * n))
-                        .transpose()?,
-                    cur: win(&sc.message, bank + (m - 1) * n, n)?,
-                    queries: win(loop_queries, ci * 4 * n, 4 * n)?,
-                    y: sc.msgs.window_mut(Elems(0), Elems(4 * n))?,
-                    eps: EPS,
-                    scale,
-                    faults,
-                    layer,
-                },
-            )?;
-            mixed = true;
+            launches.push(ResMixParams {
+                n,
+                nq: 4,
+                m: 1,
+                n_banks: m - 1,
+                stride: n,
+                banks: (m > 1)
+                    .then(|| win(&sc.message, bank, (m - 1) * n))
+                    .transpose()?,
+                cur: win(&sc.message, bank + (m - 1) * n, n)?,
+                queries: win(loop_queries, ci * 4 * n, 4 * n)?,
+                y: sc.msgs.window_mut(Elems(0), Elems(4 * n))?,
+                scores: sc.msg_scores.whole_mut()?,
+                eps: EPS,
+                scale,
+                faults,
+                layer,
+            });
+        }
+        let mixed = !launches.is_empty();
+        if mixed {
+            k.res_mix_batch(enc, &launches)?;
         }
         if mixed {
             // Hazard: the mixes and the messages, the controllers' and the
@@ -776,6 +774,7 @@ impl Walk<'_> {
                 cur: win(&sc.rows, stream_at, n)?,
                 queries: lb.ffn_query.whole()?,
                 y: sc.fmix.whole_mut()?,
+                scores: sc.mix_scores.whole_mut()?,
                 eps: EPS,
                 scale,
                 faults,
@@ -1017,6 +1016,7 @@ impl Walk<'_> {
                 cur: win(&sc.rows, banks * n, n)?,
                 queries: output_query.whole()?,
                 y: sc.head_mix.whole_mut()?,
+                scores: sc.mix_scores.whole_mut()?,
                 eps: EPS,
                 scale: 1.0 / (n as f32).sqrt(),
                 faults,
