@@ -602,13 +602,18 @@ fn preflight_ds41_trace_slots() {
     );
 }
 
+/// A draft word the qwen38 seat does not serve stops at preflight, before the fetch, naming the
+/// word. PIN(2026-12-05): the word is `recall`, no longer `dspark`: 942b71302 made `dspark` one of
+/// the seat's draft words (`serve_seats/qwen38.rs` `DRAFT_WORDS`: mtp, lookup, dspark, off), whose
+/// own refusals come after the fetch. Derivation: `recall` is a word of the row
+/// (`DraftWord::ALL`) outside that list, so `Levers::draft_word` refuses it at the seat's check.
 #[test]
 fn preflight_qwen38_draft() {
     checked_refusal(
         "qwen38_draft",
         &["--model", "qwen38", "--hf", "o/r"],
-        &[("BLOOMERY_DRAFT", "dspark")],
-        "BLOOMERY_DRAFT=dspark",
+        &[("BLOOMERY_DRAFT", "recall")],
+        "BLOOMERY_DRAFT=recall",
     );
 }
 
