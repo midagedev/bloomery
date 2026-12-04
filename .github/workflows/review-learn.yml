@@ -7,9 +7,8 @@
 # issues-write token never share a job. The engines are chosen as in review.yml (REVIEW_ENGINE, an ordered list).
 name: Shingler learner
 
+# Manual on-demand learner only (no automatic weekly schedule).
 on:
-  schedule:
-    - cron: '0 21 * * 0'   # Sunday 21:00 UTC, Monday 06:00 KST
   workflow_dispatch:
     inputs:
       days:

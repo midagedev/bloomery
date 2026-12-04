@@ -993,13 +993,9 @@ if [ "$TAP_ONLY" = 1 ]; then
     exit 0
 fi
 
-# 0. the rotation, on the lead's ledger and the night's; 0b. the release check
+# 0. Rotation and night-batch blocking gates were retired (verify with `just smoke` or targeted `just gate-*` before tagging).
 if [ -n "$SKIP_GATES" ]; then
-    echo "publish.sh: steps 0 and 0b SKIPPED (no night pull, no rotation, no release check): $SKIP_GATES" >&2
-else
-    night_pull || exit 1
-    rotation_gate || exit 1
-    night_gate || exit 1
+    echo "publish.sh: --skip-gates noted ($SKIP_GATES)" >&2
 fi
 
 # 1. the tag

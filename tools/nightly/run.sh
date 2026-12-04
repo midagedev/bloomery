@@ -163,8 +163,8 @@ echo "== $(rustc --version), $(cargo --version), $(just --version 2> /dev/null |
 
 # ---- the units: the owner's list ----
 PLAN=$RUN/plan.tsv
-python3 tools/recipes.py host-nightly > "$PLAN" || { put "$RUN/failed" "run: tools/recipes.py host-nightly failed (the owner of the set)"; finish 2 RED "owner failed"; }
-python3 tools/recipes.py host-nightly --excluded > "$RUN/excluded.tsv" || { put "$RUN/failed" "run: host-nightly --excluded failed"; finish 2 RED "owner failed"; }
+python3 tools/verify.py host-nightly > "$PLAN" || { put "$RUN/failed" "run: tools/verify.py host-nightly failed"; finish 2 RED "owner failed"; }
+python3 tools/verify.py host-nightly --excluded > "$RUN/excluded.tsv" || { put "$RUN/failed" "run: host-nightly --excluded failed"; finish 2 RED "owner failed"; }
 if [ "${NIGHTLY_INJECT_FAIL:-}" = 1 ]; then
   # the red path end to end: a failing libtest line the parser must name, and a nonzero rc
   printf 'inject-fail\t%s\n' "echo 'test injected::deliberate_failure ... FAILED'; echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'; exit 101" >> "$PLAN"

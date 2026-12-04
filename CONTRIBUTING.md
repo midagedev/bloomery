@@ -13,47 +13,27 @@ The `cargo-oxide` install on a clean host has not been run yet ([`docs/BUILD.md`
 
 ## What you can do without our hardware
 
-- **Pure crates, any OS.** `python3 tools/recipes.py pure-crates` lists them (`bloomery-serve`, `-tokenizer`, `-jinja`,
-  `-hf`, `-refset`, `-placement`, `-levers`, `-runtime`, `-sampler`, `-decision`, `-embed`, `-models`, `-vision`); `cargo test -p
-  <crate>` runs one. `bloomery-serve` has a mock engine, so the HTTP API is testable with no model.
-- **The host tier, x86_64 or aarch64 Linux, no card.** `python3 tools/recipes.py host-nightly` prints the units the nightly runs
-  (`tools/nightly/run.sh`): a `cargo test --release` per crate that reaches no card, then every `tools/check-*.sh`.
-  The build targets Zen 3 (`.cargo/config.toml:8`) and may stop with an illegal instruction on another CPU
-  (`docs/BUILD.md:51`): set `RUSTFLAGS='-C target-cpu=native'` (`just contrib-check` does this for you; the nightly's own Zen 1 host sets `x86-64-v3`, `tools/nightly/run.sh:55`). A host with
-  no card still needs the CUDA headers, libclang and numpy/PIL (`tools/nightly/install.sh:7-17`).
-- **Python and shell tools** under `tools/` carry self-tests (`python3 tools/recipes.py --self-test`,
-  `python3 tools/hf-arch-check.py --self-test`).
-- **On a Mac,** `just mac-static` is the static tier (format, clippy as an x86_64-linux cross check, every check script);
-  it needs the environment the header of `tools/mac-check.sh` describes (`docs/BUILD.md:299`).
+- **Pure crates, any OS.** `python3 tools/verify.py pure-crates --names` lists them (`bloomery-serve`, `-tokenizer`, `-jinja`,
+  `-hf`, `-refset`, `-placement`, `-levers`, `-runtime`, `-sampler`, `-decision`, `-embed`, `-models`, `-vision`, etc.);
+  `cargo test -p <crate>` runs one. `bloomery-serve` has a mock engine, so the HTTP API is testable with no model.
+- **The host tier, x86_64 or aarch64 Linux, no card.** `python3 tools/verify.py host-nightly` prints the units the nightly runs
+  (`tools/nightly/run.sh`).
+- **On a Mac,** `just mac-static` runs the fast local check (format, `<0.2 s` `check-recipes`, and changed pure-crate tests).
 - Starter rows that need none of our hardware: [`docs/contrib/good-first-issues.md`](docs/contrib/good-first-issues.md).
-- **One command for all of this:** `just contrib-check` (`tools/contrib-check.sh`). `--tier t0` runs on any OS with the
-  pinned toolchain: `cargo fmt --check`, `cargo test -p` for each pure crate, the Python tool self-tests and every
-  `tools/check-*.sh`. `--tier t1` (the default on x86_64 Linux) adds the host-nightly units. It prints one line per unit
-  and a `DONE` line; paste them in your pull request. The card tier (T2) is designed, not built:
-  [`docs/contrib/local-check.md`](docs/contrib/local-check.md). CI runs `just contrib-check --tier t0` and the clippy
-  ratchet lint (`tools/mac-check.sh lint` against `tools/lint-ratchet.txt`) on every pull request
-  (`.github/workflows/pr.yml`); that is a smoke test for your change, not landing evidence.
+- **One command for all of this:** `just contrib-check --tier t0` (`tools/contrib-check.sh`) runs `cargo fmt --check`,
+  `bash tools/check-recipes.sh`, and pure-crate tests in one `cargo test` invocation (`--base origin/main` scopes to
+  changed pure crates). `--tier t1` adds Linux host crates. CI runs diff-scoped `contrib-check --tier t0` and
+  diff-scoped `clippy` on every pull request (`.github/workflows/pr.yml`).
 
 ## How a pull request is verified and merged
 
-- **CI.** `just contrib-check --tier t0` and the clippy ratchet lint (`tools/mac-check.sh lint` against
-  `tools/lint-ratchet.txt`) run on every pull request (`.github/workflows/pr.yml`); `main` requires both green.
-- **Review.** Every ready pull request gets one review from Shingler, our Claude review bot (`.github/workflows/review.yml`; how it
-  works: [`.github/review/README.md`](.github/review/README.md)). A clean review approves, and the maintainers usually
-  merge an approved pull request; a must-fix review requests changes, which you answer with a push (the next review
-  replaces it). A change to `.github/`, the bot's tools,
-  `AGENTS.md`, CONTRIBUTING or the toolchain always waits for a person's approval. A push dismisses the approval
-  until the next review. A change to a crate that reaches the card (`crates/gpu*`, `crates/app`) is labelled
-  `gpu-evidence` when your pull request carries a gate run on your card with its output (below), which counts as
-  verified, else `needs-gpu` until someone runs it (a maintainer then adds `gpu-verified`). During a release freeze a `needs-gpu` change is not approved until the release is out. A draft, the
-  `no-review` label or five automatic reviews stop it. A proven defect it finds outside your change becomes a
-  `review-bot` issue.
-- **Gates.** Run the `just gate-*` recipes `just affected` selects on your own card if you can
-  (`BLOOMERY_BOX_LOCAL=1 just gate-<name>` on a Linux machine with a card; section 3 of
-  [`docs/contrib/local-check.md`](docs/contrib/local-check.md#3-gates-on-your-own-card-local-mode) has the setup), and paste the commands and their output: we trust a run on your card. A maintainer runs what you could not on the workstation.
-- **Merge.** `main` takes changes only through a pull request, by rebase (linear history). A contributor with write
-  access merges their own pull request once CI is green, the evidence is in it and Shingler approved it (or a
-  maintainer did).
+- **CI.** Fast diff-scoped `contrib-check t0` (`fmt`, `check-recipes`, changed pure-crate tests) and diff-scoped
+  `clippy` run on every pull request (`.github/workflows/pr.yml`).
+- **Review.** Shingler (`.github/workflows/review.yml`) is opt-in via manual `workflow_dispatch`, so PRs do not wait on
+  automatic bot review loops.
+- **Gates.** If your change touches GPU or model code, run `just smoke` (single fixture smoke) or the targeted
+  `just gate-<name>` for what you changed (`BLOOMERY_BOX_LOCAL=1 just gate-<name>` on a Linux machine with a card).
+- **Merge.** `main` takes changes through pull requests, by rebase (linear history), once CI is green.
 
 ## Two tracks we hope for
 

@@ -268,7 +268,7 @@ def pr_paths(files_path, diff):
 def device_dirs(root):
     """`crates/<dir>/` for every workspace crate whose dependency closure reaches cuda-core."""
     root = os.path.abspath(root)
-    r = subprocess.run([sys.executable, os.path.join(root, "tools", "recipes.py"), "pure-crates"], cwd=root,
+    r = subprocess.run([sys.executable, os.path.join(root, "tools", "verify.py"), "pure-crates"], cwd=root,
                        capture_output=True, text=True)
     names = {ln.split()[1] for ln in r.stdout.splitlines()
              if ln.startswith("rejected") and "reaches the device root" in ln}
