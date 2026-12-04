@@ -14,9 +14,15 @@
 //! each row to the 1-row head-normed launch's bits on that row's own gated
 //! numerator and partial sums.
 //!
-//! The M-row family holds A4 and A8, the kinds an MLX 4-bit and 8-bit folder of
-//! a Bf16 scale pair opens as, each at M = 2 to 8 rows, and every clause runs
-//! each (quant, M) cell: a cell is its own kernel instance. A clause launches
+//! The bit contract itself has a clause of its own ([`bits`]): random weights
+//! and activations at row and column counts a seed draws per cell, where the
+//! plain and the norm-on-load M-row launches' rows are held to the 1-row
+//! launches' bits.
+//!
+//! The M-row family holds A4 and A8 (the kinds an MLX 4-bit and 8-bit folder of
+//! a Bf16 scale pair opens as) and GGUF's Q8_0, each at M = 2 to 8 rows, and
+//! every clause runs each (quant, M) cell: a cell is its own kernel instance. A
+//! clause launches
 //! synthetic weights ([`synthetic::matrix`], its groups' biases made live) at
 //! the dense Qwen3.8-27B decode shapes the probe `metal_matvec_time --only
 //! mrow` times: the two P1 segment groups, the attention out and the FFN down,
@@ -41,7 +47,7 @@ use super::clauses_experts::{
 use super::clauses_rows::same_bits;
 use super::clauses_synth::gain;
 use super::common::{self, BadArg, LAYER};
-use super::oracle;
+use super::oracle::{self, Rng};
 use super::synthetic;
 use super::{
     ACT_PAD, Harness, HeadNormLaunch, Launch, ModeSpec, OUT_GUARD, SENTINEL_BITS, SegLaunch,
@@ -68,12 +74,12 @@ const OUT_COLS: usize = 6144;
 /// it.
 const TAIL_ROWS: usize = 1531;
 
-/// The type the refusal cases launch: the family holds A4 and A8, and a
-/// refusal is the same either way.
+/// The type the refusal cases launch: the family holds A4, A8 and Q8_0, and a
+/// refusal is the same whichever it is.
 const QUANT: Quant = Quant::A4;
 
 /// The family's quants, in the order the gate walks them.
-const QUANTS: [Quant; 2] = [Quant::A4, Quant::A8];
+const QUANTS: [Quant; 3] = [Quant::A4, Quant::A8, Quant::Q8_0];
 
 /// One cell of the family's grid: a weight type at a row count. Every
 /// launch's clause runs on each, since each is its own kernel instance.
@@ -89,7 +95,7 @@ impl core::fmt::Display for Cell {
     }
 }
 
-/// Every cell: A4 then A8, each at M = 2 to [`MROWS`].
+/// Every cell: A4, A8 and Q8_0, each at M = 2 to [`MROWS`].
 fn cells() -> impl Iterator<Item = Cell> {
     QUANTS
         .into_iter()
@@ -119,7 +125,7 @@ fn every_cell(h: &Harness<'_>, run: fn(&Harness<'_>, Cell) -> Clause) -> Clause 
         count += 1;
     }
     Ok(Verdict::Noted(format!(
-        "{count} cells (A4 and A8 at M = {M_MIN} to {MROWS}): {note}"
+        "{count} cells (A4, A8 and Q8_0 at M = {M_MIN} to {MROWS}): {note}"
     )))
 }
 
@@ -495,8 +501,13 @@ fn row_diff(got: &[f32], want: &[f32], at: usize) -> Result<(), String> {
 /// group's bias zero, which would hide a defect in how the bias term takes its
 /// input row's sum; each group here gets a small BF16 bias of a sign and size
 /// drawn by its index. A group's bias is its block's last two bytes, after the
-/// codes and the 2-byte scale, at A4 and at A8.
+/// codes and the 2-byte scale, at A4 and at A8. A GGUF block's last bytes are
+/// codes (Q8_0's two-byte scale sits in front): its weights come back as they
+/// are.
 fn biased(quant: Quant, mut weights: Vec<u8>) -> Vec<u8> {
+    if quant == Quant::Q8_0 {
+        return weights;
+    }
     let block_bytes = quant.block_bytes();
     for (i, block) in weights.chunks_exact_mut(block_bytes).enumerate() {
         let steps = ((i * 7 + 3) % 17) as f32 - 8.0;
@@ -1281,6 +1292,103 @@ fn head_scaled_at(h: &Harness<'_>, c: Cell) -> Clause {
     )))
 }
 
+/// The shapes the bit clause launches at a cell, drawn from the cell's own
+/// seed: rows no threadgroup's eight divide, rows it divides, columns of one
+/// block (a lane of the map holds no group at all), of three, of the full lane
+/// map's eight, and two longer counts. `(rows, columns)`.
+fn bit_shapes(c: Cell) -> Vec<(usize, usize)> {
+    let vpb = c.quant.values_per_block();
+    let at = QUANTS
+        .iter()
+        .position(|q| *q == c.quant)
+        .expect("a cell's quant is one of the family");
+    let mut rng = Rng::new(0x6B30_0000 + 97 * c.m as u64 + 7919 * at as u64);
+    let rows = |rng: &mut Rng| (1 + (rng.next() % 112) * 8 + (rng.next() % 7)) as usize;
+    vec![
+        (rows(&mut rng), vpb),
+        (rows(&mut rng), 3 * vpb),
+        (8 * (1 + rng.next() % 70) as usize, 8 * vpb),
+        (rows(&mut rng), (9 + rng.next() % 29) as usize * vpb),
+        (rows(&mut rng), 40 * vpb),
+    ]
+}
+
+/// The bit contract at the drawn shapes: random weights and activations, and
+/// every row of the M-row launch the 1-row launch's bits on that row alone —
+/// the plain residual (`y[m, r] += W[r, :] . x[m, :]`) and the norm on the
+/// load — for every M of the cell's quant. A row count no threadgroup's rows
+/// divide leaves the last group's dead rows unwritten; a one-block column
+/// count leaves every lane but the first with no group.
+fn bits_at(h: &Harness<'_>, c: Cell) -> Clause {
+    for (i, (rows, cols)) in bit_shapes(c).into_iter().enumerate() {
+        let seed = 0x6B40 + ((c.m as u64) << 8) + ((i as u64) << 40);
+        let weights = matrix(c.quant, rows, cols, seed);
+        let x = x_rows(c.m, cols, seed + 1);
+        let y0 = x_rows(c.m, rows, seed + 2);
+        let g = gain(cols, seed + 3);
+        h.clear_fault()?;
+        let got = MatvecCase {
+            cell: c,
+            rows,
+            cols,
+            weights: &weights,
+            x: &x,
+            y0: &y0,
+        }
+        .run(h)
+        .map_err(|e| format!("{rows}x{cols} residual: {e}"))?;
+        common::expect_clean(h, &format!("the M-row mat-vec at {rows}x{cols}"))?;
+        for row in 0..c.m {
+            let alone = h
+                .matvec(&Launch {
+                    quant: c.quant,
+                    rows,
+                    cols,
+                    weights: &weights,
+                    x: &x[row * cols..(row + 1) * cols],
+                    y0: &y0[row * rows..(row + 1) * rows],
+                    mode: ModeSpec::Residual,
+                })
+                .map_err(|e| format!("{rows}x{cols} residual: {e}"))?;
+            let at = row * rows;
+            row_diff(&got[at..at + rows], &alone, row)
+                .map_err(|e| format!("{rows}x{cols} residual: {e}"))?;
+        }
+        let alone = |row: usize| -> Result<Vec<f32>, String> {
+            h.seg(&SegLaunch {
+                quant: c.quant,
+                cols,
+                segments: vec![(rows, weights.as_slice())],
+                x: &x[row * cols..(row + 1) * cols],
+                y0: &common::sentinel_rows(rows),
+                gain: &g,
+                eps: EPS,
+                layer: LAYER,
+            })
+            .map_err(|e| format!("{rows}x{cols} norm on load: {e}"))
+        };
+        let got = seg_m(
+            h,
+            c,
+            &[(rows, weights.as_slice())],
+            cols,
+            Feed::Gain { x: &x, gain: &g },
+        )
+        .map_err(|e| format!("{rows}x{cols} norm on load: {e}"))?;
+        common::expect_clean(h, &format!("the M-row segmented mat-vec at {rows}x{cols}"))?;
+        for row in 0..c.m {
+            let at = row * rows;
+            row_diff(&got[at..at + rows], &alone(row)?, row)
+                .map_err(|e| format!("{rows}x{cols} norm on load: {e}"))?;
+        }
+    }
+    Ok(Verdict::Noted(
+        "five drawn shapes (one block to forty, row counts no threadgroup divides and counts it \
+         does): every row is the 1-row launch's bits, residual and norm on load"
+            .to_string(),
+    ))
+}
+
 /// The buffers the refusal cases launch over: the weights of one small
 /// tensor (`weights_len` bytes at the window's offset in its padded buffer),
 /// four activation rows, a gain, an output window, the hand-on's output
@@ -2008,6 +2116,11 @@ pub fn matvec(h: &Harness<'_>) -> Clause {
     every_cell(h, matvec_at)
 }
 
+/// [`bits_at`] over every cell.
+pub fn bits(h: &Harness<'_>) -> Clause {
+    every_cell(h, bits_at)
+}
+
 /// [`headnorm_at`] over every cell.
 pub fn headnorm(h: &Harness<'_>) -> Clause {
     every_cell(h, headnorm_at)
@@ -2042,6 +2155,10 @@ pub fn head_scaled(h: &Harness<'_>) -> Clause {
 /// step's order, the hand-on and the scaled readers, then the refusals.
 pub fn table<'a>(h: &'a Harness<'a>) -> Vec<(&'static str, super::ClauseRun<'a>)> {
     vec![
+        (
+            "mrows_bits",
+            Box::new(move || bits(h)) as super::ClauseRun<'a>,
+        ),
         (
             "mrows_matvec",
             Box::new(move || matvec(h)) as super::ClauseRun<'a>,

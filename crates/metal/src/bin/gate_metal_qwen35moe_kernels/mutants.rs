@@ -3367,7 +3367,7 @@ pub const MUTANTS: &[Mutant] = &[
     Mutant {
         name: "mrows_headnorm_scale_per_value",
         clause: "mrows_headnorm",
-        why: "the head scale multiplies every loaded value of its head, not the block's finished contribution: the same sum in another order, other bits in some groups",
+        why: "the head scale multiplies the first eight loaded values of its head, not the block's finished contribution: other bits in some groups",
         edits: &[(
             concat!(
                 "        FOR_UNROLL (short row = 0; row < NR0; ++row) {\n",
@@ -3376,8 +3376,7 @@ pub const MUTANTS: &[Mutant] = &[
             ),
             concat!(
                 "        FOR_UNROLL (short m = 0; m < M; ++m) {\n",
-                "            lanes[m].sumy *= lo[m];\n",
-                "            FOR_UNROLL (short k = 0; k < 16; ++k) {\n",
+                "            FOR_UNROLL (short k = 0; k < 8; ++k) {\n",
                 "                lanes[m].yl[k] *= lo[m];\n",
                 "            }\n",
                 "        }\n",

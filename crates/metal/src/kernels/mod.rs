@@ -282,8 +282,8 @@ pub struct Kernels {
     /// `gemm_routed.metal`).
     routed: routed::RoutedPipelines,
     experts: experts::Pipelines,
-    /// The M-row mat-vec family (`matvec_rows.metal`): the A4 and A8 entries of
-    /// 2 to [`MROWS`] activation rows. Built at open with every other family, not
+    /// The M-row mat-vec family (`matvec_rows.metal`): the A4, A8 and Q8_0
+    /// entries of 2 to [`MROWS`] activation rows. Built at open with every other family, not
     /// on a first verify: the pipeline scan reads the pipelines `Kernels`
     /// builds, a missing entry is a named error at open, and the first verify
     /// then pays no compile inside its own wall.

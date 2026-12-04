@@ -4,8 +4,8 @@
 // every activation row (Q::partial_rows), where running the 1-row kernel M
 // times reads the weights M times and the prompt-rows GEMM reads a 64-row
 // tile's worth. The kernels are written over M; the entries instantiate each M
-// from 2 to 8 for A4 and A8, under the names the host launches (`m<M>` the
-// row count):
+// from 2 to 8 for A4, A8 and Q8_0, under the names the host launches (`m<M>`
+// the row count):
 //
 //   <q>_matvec_resid_m<M>     y[m, r] += W[r, :] . x[m, :], in place
 //   <q>_matvec_seg_m<M>       the row segments of up to four tensors, the
@@ -45,8 +45,9 @@
 // row m's dots are scaled by scale word m and raised as the norm's, the 1-row
 // SCALED entries' own rule, row by row.
 //
-// The rows are taken in passes of `mrow_pass` rows (`matvec_rows_m`, and the
-// pair's `pair_slot_m`), each pass its own loop over the weights.
+// The rows are taken in passes of `mrow_pass` rows, two of A4 and A8 and four
+// of Q8_0 (`matvec_rows_m`, and the pair's `pair_slot_m`), each pass its own
+// loop over the weights.
 //
 // Every loop over the weight rows and the activation rows is unrolled
 // (FOR_UNROLL): a loop left rolled indexes the lane and sum arrays by its
@@ -63,9 +64,12 @@
 // This file comes after norm.metal, quant.metal, gemm_shared.metal
 // (pair_swiglu), matvec_q4k.metal (simd_first_row) and experts.metal
 // (PairArgs, pair_expert), and instantiates the A4 and A8 entries (the MLX
-// 4-bit and 8-bit folders of a Bf16 scale pair): a quant gains the family by
-// gaining load_rows, words_of, partial_rows and partial_head_rows in its
-// decode owner and instantiating the same bodies.
+// 4-bit and 8-bit folders of a Bf16 scale pair) and the Q8_0 ones (GGUF's
+// 8-bit block): a quant gains the family by gaining load_rows, words_of,
+// partial_rows and partial_head_rows in its decode owner and instantiating the
+// same bodies. Q8_0's owner holds none of the four: `Q8Rows` here forwards the
+// owner's map and load and holds them, and its entries are instantiated over
+// that.
 
 #include <metal_stdlib>
 
@@ -110,6 +114,139 @@ static_assert(sizeof(SegMArgs) == 20 + 16 * BLOOMERY_MATVEC_MAX_SEGMENTS,
 constexpr short mrow_nr0() {
     return BLOOMERY_MATVEC_ROWS_PER_SIMD_GROUP;
 }
+
+// GGUF's Q8_0 block (block_q8_0) in the family: what the walk reads of a decode
+// owner, for the owner quant.metal's Q8_0, which holds the 1-row forms only.
+// The lane map, the load, the finite test and the head scales are the owner's
+// own, forwarded (Metal takes no derived class); the four M-row forms are
+// here, each the owner's own 1-row form over the pass's rows, so row m's is
+// that form's bits on row m's input. THE ORDER IS THE GATE.
+struct Q8Rows {
+    typedef Q8_0::Block Block;
+    typedef Q8_0::Lane Lane;
+
+    static inline Lane lane_of(ushort tiisg) { return Q8_0::lane_of(tiisg); }
+    static inline int first_block(const thread Lane &lane) { return Q8_0::first_block(lane); }
+    static inline int block_stride() { return Q8_0::block_stride(); }
+    static inline int values_per_block() { return Q8_0::values_per_block(); }
+    static inline int input_offset(const thread Lane &lane) { return Q8_0::input_offset(lane); }
+    static inline bool sums_finite(const thread Lane &lane) { return Q8_0::sums_finite(lane); }
+    static inline float2 head_scales(threadgroup const float * scales, int ib) {
+        return Q8_0::head_scales(scales, ib);
+    }
+    template <LoadMode LOAD>
+    static inline void load(thread Lane &lane,
+                            device const float * block,
+                            device const float * gain,
+                            float scale,
+                            thread float * sum_sq) {
+        Q8_0::template load<LOAD>(lane, block, gain, scale, sum_sq);
+    }
+
+    // The reads `partial` makes of one block, taken apart so the walk loads
+    // every weight row's before the first is used: the lane's eight signed
+    // bytes as four 16-bit words (a launch checks the weights start on two
+    // bytes; a block is 34 bytes, so two is all the alignment a lane's run
+    // has) and the block's scale.
+    struct Words {
+        uint16_t q[4];
+        half     d;
+    };
+
+    static inline Words words_of(device const Block & blk, const thread Lane & lane) {
+        device const uint16_t * q = (device const uint16_t *)(blk.qs + 8 * lane.il);
+        Words wd;
+        FOR_UNROLL (short i = 0; i < 4; ++i) {
+            wd.q[i] = q[i];
+        }
+        wd.d = blk.d;
+        return wd;
+    }
+
+    // `load` for M activation rows at once, the rows `row_span` apart: the
+    // gain's float4 of a step is read once for every row, and the loop runs
+    // the steps outside and the rows inside (A4T::load_rows' shape). Each row
+    // takes `load`'s own operations in `load`'s own order (its squares and its
+    // values step by step), so the row's registers and sum are `load`'s bits.
+    // (The gate's mutants find the owner's two gain lines by their text: these
+    // are written with another name.)
+    template <LoadMode LOAD, short M>
+    static inline void load_rows(thread Lane * lanes,
+                                 device const float * block,
+                                 long row_span,
+                                 device const float * gain,
+                                 thread float * sum_sq) {
+        const int base = input_offset(lanes[0]);
+        FOR_UNROLL (short l = 0; l < 8; l += 4) {
+            float4 gv = float4(1.f);
+            if (LOAD == LOAD_NORM) {
+                gv = act4(gain + base + l);
+            }
+            FOR_UNROLL (short m = 0; m < M; ++m) {
+                const float4 x8 = act4(block + (long)m * row_span + base + l);
+                float a0 = x8.x;
+                float a1 = x8.y;
+                float a2 = x8.z;
+                float a3 = x8.w;
+                if (LOAD == LOAD_NORM) {
+                    sum_sq[m] += (a0 * a0 + a1 * a1) + (a2 * a2 + a3 * a3);
+                    a0 *= gv.x;
+                    a1 *= gv.y;
+                    a2 *= gv.z;
+                    a3 *= gv.w;
+                }
+                lanes[m].yl[l + 0] = a0;
+                lanes[m].yl[l + 1] = a1;
+                lanes[m].yl[l + 2] = a2;
+                lanes[m].yl[l + 3] = a3;
+            }
+        }
+    }
+
+    // The M-row form of `partial`: the block's eight codes widened once (a
+    // signed byte to float, exact, as `partial` widens it in its products) and
+    // shared, each row's code dot in `partial`'s own order (the bytes in
+    // order, a multiply and an add apart) with the scale multiplying the sum
+    // once. `lanes[m]` holds row m's loaded share; `sum[m]` is the caller's
+    // running sum.
+    template <short N>
+    static inline void partial_rows(const thread Words & wd,
+                                    const thread Lane * lanes,
+                                    thread float * sum) {
+        float code[8];
+        FOR_UNROLL (short i = 0; i < 4; ++i) {
+            const char2 pair = as_type<char2>(wd.q[i]);
+            code[2 * i + 0] = float(pair.x);
+            code[2 * i + 1] = float(pair.y);
+        }
+        const float d = float(wd.d);
+        FOR_UNROLL (short m = 0; m < N; ++m) {
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < 8; ++i) {
+                sumq += code[i] * lanes[m].yl[i];
+            }
+            sum[m] += sumq * d;
+        }
+    }
+
+    // The M-row form of `partial_head`: `partial_rows`' contribution with the
+    // head's one scale on the finished block, `partial_head`'s own rule (a
+    // block sits whole inside one value head). `lo[m]` is row m's head scale.
+    template <short N>
+    static inline void partial_head_rows(const thread Words & wd,
+                                         const thread Lane * lanes,
+                                         const thread float * lo,
+                                         thread float * sum) {
+        float block[N];
+        FOR_UNROLL (short m = 0; m < N; ++m) {
+            block[m] = 0.f;
+        }
+        partial_rows<N>(wd, lanes, block);
+        FOR_UNROLL (short m = 0; m < N; ++m) {
+            sum[m] += lo[m] * block[m];
+        }
+    }
+};
 
 // One block's dots for the pass's M activation rows: the rows loaded by the
 // same lane map into their own registers (Q::load_rows), each weight row's
@@ -279,21 +416,31 @@ inline void matvec_rows_m_pass(device const typename Q::Block * W,
     }
 }
 
-// The activation rows one pass walks the weights for: two. A pass holds each
-// of its rows' sixteen input values, running sums and accumulators beside the
-// weight rows' decoded codes, and a pass of three rows runs the plain loop
-// several times slower than a pass of two on the Apple GPU (the registers a
-// thread holds bound its occupancy, however few instructions the third row
-// adds), the pair and the segments' slower still. A launch of more rows is
-// taken in passes of this many, the last the remainder, each its own loop over
-// the weights (a cache read the second time): a row's arithmetic is the same
-// operations in the same order whatever its pass, so the pass size changes no
-// bit.
+// The activation rows one pass walks the weights for: two of A4 and A8, four of
+// Q8_0 (`mrow_pass`). A pass holds each of its rows' input values (sixteen of
+// A4 and A8, eight of Q8_0), running sums and accumulators beside the weight
+// rows' decoded codes, and the registers a thread holds bound its occupancy,
+// however few instructions a further row adds: a pass of three A4 rows runs
+// the plain loop several times slower than a pass of two on the Apple GPU, the
+// pair and the segments' slower still, and a fifth Q8_0 row than a pass of
+// four. A launch of more rows is taken in passes of this many, the last the
+// remainder, each its own loop over the weights (a cache read the second
+// time): a row's arithmetic is the same operations in the same order whatever
+// its pass, so the pass size changes no bit.
 #ifndef BLOOMERY_MROW_PASS
 #define BLOOMERY_MROW_PASS 2
 #endif
+#ifndef BLOOMERY_MROW_PASS_Q8_0
+#define BLOOMERY_MROW_PASS_Q8_0 4
+#endif
+template <typename Q>
 constexpr short mrow_pass() {
     return BLOOMERY_MROW_PASS;
+}
+
+template <>
+constexpr short mrow_pass<Q8Rows>() {
+    return BLOOMERY_MROW_PASS_Q8_0;
 }
 
 // The M-row row loop over M rows in passes of `mrow_pass()`: each pass is
@@ -315,7 +462,7 @@ inline void matvec_rows_m(device const typename Q::Block * W,
                           uint out_stride,
                           ushort tiisg,
                           threadgroup const float * scales = nullptr) {
-    constexpr short G = mrow_pass();
+    constexpr short G = mrow_pass<Q>();
     if constexpr (M <= G) {
         matvec_rows_m_pass<Q, M, NORM, RESID, ROW_RAISE, SCALED, HEADNORM>(
             W, x, y, nblocks, eps, layer, gain, faults, first_row, rows, out_stride, tiisg,
@@ -575,7 +722,7 @@ inline void pair_slot_m(device const typename Q::Block * gate,
                         uint slot,
                         int row0,
                         ushort tiisg) {
-    constexpr short G = mrow_pass();
+    constexpr short G = mrow_pass<Q>();
     if constexpr (M <= G) {
         pair_slot_m_pass<Q, M>(gate, up, x, gain, y, args, nblocks, slot, row0, tiisg);
     } else {
@@ -724,6 +871,7 @@ kernel void pair_swiglu_m_kernel(device const typename Q::Block * gate [[buffer(
 
 MROW_QUANT("a4", A4, block_mlx_a4)
 MROW_QUANT("a8", A8, block_mlx_a8)
+MROW_QUANT("q8_0", Q8Rows, block_q8_0)
 
 // The plain residual's hand-on over M rows (norm_next_kernel's own body, one
 // threadgroup a row): the stream's row r, which the out projection already
@@ -781,4 +929,5 @@ kernel void norm_next_m_kernel(device const float *x [[buffer(0)]],
 
 MROW_NEXT_ENTRY("a4_norm_next_m", A4)
 MROW_NEXT_ENTRY("a8_norm_next_m", A8)
+MROW_NEXT_ENTRY("q8_0_norm_next_m", Q8Rows)
 

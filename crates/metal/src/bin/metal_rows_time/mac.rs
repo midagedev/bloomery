@@ -16,10 +16,18 @@
 //! `--v0` also launches the decode flash's rows launch (`attention_rows`), the
 //! bit-exact oracle, for the sizes it is practical at.
 //!
+//! The M-row mat-vec's arms (`--matvec SHAPES`) are `matvec.rs`'s: the M-row
+//! launch against the one-row launch once a row, behind a flush, at shapes
+//! the command line names. With `--matvec` the probe runs those alone.
+//!
 //! Flags: `--trials N` (timed command buffers per arm, default 7),
 //! `--delta a,b,c` (chunk row counts, default 64,512), `--attn a,b,c` (prefill
 //! attention sizes, default none), `--v0` (add the decode flash's rows arm),
-//! `--help`.
+//! `--matvec a4:6528:2304,q8_0:12288+64:2048` (the M-row mat-vec's shapes, each
+//! `quant:rows:cols[:seg+seg...]`), `--matvec-entry resid,segnorm,segscaled`
+//! (default resid), `--matvec-ms 1,2,3,4,6,8` (the row counts),
+//! `--matvec-reps N` (reps a figure is the median over, at least 20),
+//! `--flush-mb N` (the flush's mebibytes, default 256), `--help`.
 
 use std::process::ExitCode;
 
@@ -31,16 +39,35 @@ use bloomery_metal::encode::Binding;
 use bloomery_metal::instance::HOST;
 use bloomery_metal::kernels::{
     AttentionPrefillParams, AttentionRowsParams, AttnCache, CONV_TAPS, DeltaParams,
-    DeltaRowStrides, DeltaRowsParams, HEAD_COLS, HEAD_DIM, HeadMap, KV_HEADS, Kernels, QUERY_HEADS,
-    ROT, VALUE_HEADS, channels, f16_len, out_len, partials_len, prepared_elems, qg_len, ring_elems,
-    state_elems,
+    DeltaRowStrides, DeltaRowsParams, HEAD_COLS, HEAD_DIM, HeadMap, KV_HEADS, Kernels, MROWS,
+    QUERY_HEADS, ROT, VALUE_HEADS, channels, f16_len, out_len, partials_len, prepared_elems,
+    qg_len, ring_elems, state_elems,
 };
 use bloomery_metal::library::{Library, SOURCE};
+
+#[path = "matvec.rs"]
+mod matvec;
 
 #[path = "../shared/gpu_time.rs"]
 mod gpu_time;
 
+#[path = "../shared/oracle.rs"]
+#[allow(
+    dead_code,
+    reason = "the mat-vec's arms read the oracle's activations; the gates read the rest"
+)]
+mod oracle;
+
+#[path = "../shared/synthetic.rs"]
+#[allow(
+    dead_code,
+    reason = "the mat-vec's arms read the weights builder; the gates read their own"
+)]
+mod synthetic;
+
 use gpu_time::{Timed, time_arm};
+use matvec::arms as matvec_arms;
+pub use matvec::{Entry, MatvecShape};
 
 /// The delta layer's key heads.
 const N_K: usize = 16;
@@ -73,9 +100,28 @@ published result. Rows are tab-separated.
   --v0           add the decode flash's rows arm to the attention sizes
   --phases       add the prefill kernel's phase arms to the attention sizes
   --mma          time the simdgroup matrix product alone, by operand type
-  --chunk N      launch the prefill attention in chunks of N rows, one command buffer"
+  --chunk N      launch the prefill attention in chunks of N rows, one command buffer
+  --matvec LIST  the M-row mat-vec's shapes, quant:rows:cols[:seg+seg...] (a4, a8, q8_0);
+                 with it the probe runs those arms alone
+  --matvec-entry LIST  resid, segnorm, segscaled (default resid)
+  --matvec-ms LIST     the row counts, 1 to 8 (default 1,2,3,4,6,8)
+  --matvec-reps N      reps a figure is the median over, 20 or more (default 20)
+  --flush-mb N         the flush's mebibytes ahead of every timed buffer (default 256)"
     );
 }
+
+/// The M-row mat-vec's arms: the shapes, the entries, the row counts, the
+/// reps and the flush.
+pub struct MatvecRun {
+    pub shapes: Vec<MatvecShape>,
+    pub entries: Vec<Entry>,
+    pub ms: Vec<usize>,
+    pub reps: usize,
+    pub flush_mb: usize,
+}
+
+/// The fewest reps a mat-vec figure is the median over.
+const MATVEC_MIN_REPS: usize = 20;
 
 struct Run {
     trials: usize,
@@ -85,6 +131,7 @@ struct Run {
     phases: bool,
     mma: bool,
     chunk: usize,
+    matvec: Option<MatvecRun>,
 }
 
 fn parse_list(value: &str, what: &str) -> Result<Vec<usize>, String> {
@@ -109,6 +156,7 @@ fn parse(args: &[String]) -> Result<Run, String> {
         phases: false,
         mma: false,
         chunk: 0,
+        matvec: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -133,6 +181,75 @@ fn parse(args: &[String]) -> Result<Run, String> {
             }
             "--delta" => {
                 run.delta = parse_list(value.ok_or("--delta takes a value")?, "--delta")?;
+                i += 1;
+            }
+            "--matvec" => {
+                let list = value.ok_or("--matvec takes a value")?;
+                let shapes = list
+                    .split(',')
+                    .map(MatvecShape::parse)
+                    .collect::<Result<Vec<_>, _>>()?;
+                run.matvec = Some(MatvecRun {
+                    shapes,
+                    entries: vec![Entry::Resid],
+                    ms: vec![1, 2, 3, 4, 6, 8],
+                    reps: MATVEC_MIN_REPS,
+                    flush_mb: 256,
+                });
+                i += 1;
+            }
+            "--matvec-entry" => {
+                let list = value.ok_or("--matvec-entry takes a value")?;
+                let entries = list
+                    .split(',')
+                    .map(Entry::parse)
+                    .collect::<Result<Vec<_>, _>>()?;
+                run.matvec
+                    .as_mut()
+                    .ok_or("--matvec-entry follows --matvec")?
+                    .entries = entries;
+                i += 1;
+            }
+            "--matvec-ms" => {
+                let list = value.ok_or("--matvec-ms takes a value")?;
+                let ms = parse_list(list, "--matvec-ms")?;
+                if ms.iter().any(|&m| m == 0 || m > MROWS) {
+                    return Err(format!(
+                        "--matvec-ms takes row counts from 1 to {MROWS}, not {list}"
+                    ));
+                }
+                run.matvec
+                    .as_mut()
+                    .ok_or("--matvec-ms follows --matvec")?
+                    .ms = ms;
+                i += 1;
+            }
+            "--matvec-reps" => {
+                let reps: usize = value
+                    .ok_or("--matvec-reps takes a value")?
+                    .parse()
+                    .map_err(|_| "--matvec-reps takes a whole number".to_string())?;
+                if reps < MATVEC_MIN_REPS {
+                    return Err(format!("--matvec-reps takes {MATVEC_MIN_REPS} or more"));
+                }
+                run.matvec
+                    .as_mut()
+                    .ok_or("--matvec-reps follows --matvec")?
+                    .reps = reps;
+                i += 1;
+            }
+            "--flush-mb" => {
+                let mb: usize = value
+                    .ok_or("--flush-mb takes a value")?
+                    .parse()
+                    .map_err(|_| "--flush-mb takes a whole number".to_string())?;
+                if mb == 0 {
+                    return Err("--flush-mb takes a positive whole number of mebibytes".to_string());
+                }
+                run.matvec
+                    .as_mut()
+                    .ok_or("--flush-mb follows --matvec")?
+                    .flush_mb = mb;
                 i += 1;
             }
             other => {
@@ -232,15 +349,20 @@ pub fn main() -> ExitCode {
         device.library().path().name(),
         run.trials
     );
-    let result = delta_arms(&run, &device, &kernels)
-        .and_then(|()| attn_arms(&run, &device, &kernels))
-        .and_then(|()| {
-            if run.mma {
-                mma_arms(&run, &device)
-            } else {
-                Ok(())
-            }
-        });
+    // With `--matvec` the probe runs the M-row mat-vec's arms alone.
+    let result = match &run.matvec {
+        Some(matvec) => matvec_arms(matvec, &device, &kernels),
+        None => {
+            delta_arms(&run, &device, &kernels).and_then(|()| attn_arms(&run, &device, &kernels))
+        }
+    }
+    .and_then(|()| {
+        if run.mma {
+            mma_arms(&run, &device)
+        } else {
+            Ok(())
+        }
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

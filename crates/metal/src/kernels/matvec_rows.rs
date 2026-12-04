@@ -15,17 +15,19 @@
 //! numerator and partial sums, the 1-row head-normed launch's contract. Row m
 //! of any of them is the 1-row kernel's bits on row m's
 //! input alone — the same lane map, the same per-lane accumulation order, the
-//! same SIMD reduction and the same epilogue; only the weights' read and their
-//! unpack is shared, which the kernel's own order argument states. The
-//! activations and the outputs are M rows at the width the launch names, the
-//! rows arena's layout.
+//! same SIMD reduction and the same epilogue; only the weights' read and the
+//! widening of their codes is shared, which the kernel's own order argument
+//! states. The activations and the outputs are M rows at the width the launch
+//! names, the rows arena's layout.
 //!
 //! An M outside [`M_MIN`]..=[`MROWS`] is refused by name, as is a window the M
 //! rows do not fit; nothing is encoded for a launch that is refused. The
-//! family holds A4 and A8, the kinds an MLX 4-bit and 8-bit folder of a Bf16
-//! scale pair opens as; another quant gains it by gaining `load_rows`,
-//! `words_of`, `partial_rows` and `partial_head_rows` and the kernel
-//! instantiations.
+//! family holds A4 and A8 (the kinds an MLX 4-bit and 8-bit folder of a Bf16
+//! scale pair opens as) and GGUF's Q8_0; another quant gains it by gaining
+//! its M-row forms (`load_rows`, `words_of`, `partial_rows` and
+//! `partial_head_rows`: the decode owner's own, or `Q8Rows` in
+//! `kernels/matvec_rows.metal` for an owner that holds only the 1-row forms)
+//! and the kernel instantiations.
 
 use bloomery_device::{DeviceError, Elems, LAYER_NONE, Window, WindowMut};
 
@@ -66,10 +68,10 @@ fn check_m(what: &'static str, m: usize) -> Result<(), DeviceError> {
 }
 
 /// Whether the family holds entries of `quant`: the decode owners that hold
-/// `partial_rows`.
+/// their M-row forms.
 #[must_use]
 pub const fn m_row_serves(quant: Quant) -> bool {
-    matches!(quant, Quant::A4 | Quant::A8)
+    matches!(quant, Quant::A4 | Quant::A8 | Quant::Q8_0)
 }
 
 /// `quant` refused by name unless the family holds it.
@@ -80,7 +82,7 @@ fn served(what: &'static str, quant: Quant) -> Result<(), DeviceError> {
     Err(refuse(
         what,
         format!(
-            "{} has no M-row entry; the family holds A4 and A8",
+            "{} has no M-row entry; the family holds A4, A8 and Q8_0",
             quant.name()
         ),
     ))
@@ -117,7 +119,7 @@ fn float4_aligned(what: &'static str, name: &str, start: usize) -> Result<(), De
 /// The plain M-row residual mat-vec: `y[m, r] += W[r, :] . x[m, :]`, M rows of
 /// `rows` outputs over `cols` columns each.
 pub struct MatvecMParams<'w> {
-    /// The weight type. A4 or A8; the launch refuses the others by name.
+    /// The weight type. A4, A8 or Q8_0; the launch refuses the others by name.
     pub quant: Quant,
     /// The activation rows, [`M_MIN`]..=[`MROWS`].
     pub m: usize,
@@ -140,7 +142,7 @@ pub struct MatvecMParams<'w> {
 /// partial sums. Row `m` is the 1-row head-normed launch's
 /// ([`Kernels::headnorm_resid`]) bits on that row's inputs alone.
 pub struct HeadNormMParams<'w> {
-    /// The weight type. A4 or A8; the launch refuses the others by name.
+    /// The weight type. A4, A8 or Q8_0; the launch refuses the others by name.
     pub quant: Quant,
     /// The activation rows, [`M_MIN`]..=[`MROWS`].
     pub m: usize,
@@ -173,7 +175,7 @@ pub struct HeadNormMParams<'w> {
 /// type and one width, the norm on the load, each activation row's segments
 /// at their own output offsets inside that row's outputs.
 pub struct SegMParams<'w> {
-    /// The weight type. A4 or A8; the launch refuses the others by name.
+    /// The weight type. A4, A8 or Q8_0; the launch refuses the others by name.
     pub quant: Quant,
     /// The activation rows, [`M_MIN`]..=[`MROWS`].
     pub m: usize,
@@ -200,8 +202,8 @@ pub struct SegMParams<'w> {
 /// row m the hand-on wrote. A shared expert of another type than the stacks'
 /// has no M-row entry and is refused by name.
 pub struct PairMParams<'w> {
-    /// The weight type of the stacks. A4 today; the launch refuses the others
-    /// by name.
+    /// The weight type of the stacks. A4, A8 or Q8_0; the launch refuses the
+    /// others by name.
     pub quant: Quant,
     /// The type of the shared expert's gate and up: `quant`, the one type the
     /// M-row pair reads.
@@ -247,7 +249,7 @@ pub struct PairMParams<'w> {
 /// The M-row head: M rows of logits over the hand-on's rows, and one argmax a
 /// row over that row's logits, each into its own pick word.
 pub struct HeadMParams<'w> {
-    /// The weight type. A4 or A8; the launch refuses the others by name.
+    /// The weight type. A4, A8 or Q8_0; the launch refuses the others by name.
     pub quant: Quant,
     /// The activation rows, [`M_MIN`]..=[`MROWS`].
     pub m: usize,
@@ -285,7 +287,7 @@ pub struct HeadMParams<'w> {
 /// take `out`'s rows as `x` and its scale words as their scale.
 pub struct NormNextMParams<'w> {
     /// The next launch's weight type, whose lane order the scale is summed in.
-    /// A4 or A8; the launch refuses the others by name.
+    /// A4, A8 or Q8_0; the launch refuses the others by name.
     pub quant: Quant,
     /// The rows, [`M_MIN`]..=[`MROWS`].
     pub m: usize,
@@ -381,7 +383,7 @@ fn check_headnorm_m(
         return Err(refuse(
             HEADNORM,
             format!(
-                "the M-row head-normed entry runs A4 and A8 at M = {M_MIN} to {MROWS} rows; this \
+                "the M-row head-normed entry runs A4, A8 and Q8_0 at M = {M_MIN} to {MROWS} rows; this \
                  launch is {} at M = {}",
                 p.quant.name(),
                 p.m
@@ -810,17 +812,17 @@ struct Entries {
     headnorm: Pipeline,
 }
 
-/// The pipelines of the M-row family: every entry of A4 and A8 at each M from
-/// [`M_MIN`] to [`MROWS`], and the hand-on of each quant, whose row count is
-/// a launch's own.
+/// The pipelines of the M-row family: every entry of A4, A8 and Q8_0 at each M
+/// from [`M_MIN`] to [`MROWS`], and the hand-on of each quant, whose row count
+/// is a launch's own.
 pub(crate) struct Pipelines {
-    /// `entries[q][m - M_MIN]`, `q` 0 for A4 and 1 for A8.
-    entries: [Vec<Entries>; 2],
-    next: [Pipeline; 2],
+    /// `entries[q][m - M_MIN]`, `q` 0 for A4, 1 for A8 and 2 for Q8_0.
+    entries: [Vec<Entries>; 3],
+    next: [Pipeline; 3],
 }
 
 /// The family's quants in the order its tables hold them.
-const QUANTS: [Quant; 2] = [Quant::A4, Quant::A8];
+const QUANTS: [Quant; 3] = [Quant::A4, Quant::A8, Quant::Q8_0];
 
 fn slot_of(quant: Quant) -> usize {
     QUANTS
@@ -849,11 +851,13 @@ impl Pipelines {
                 })
                 .collect()
         };
+        let [a4, a8, q8_0] = QUANTS;
         Ok(Self {
-            entries: [entries_of(QUANTS[0])?, entries_of(QUANTS[1])?],
+            entries: [entries_of(a4)?, entries_of(a8)?, entries_of(q8_0)?],
             next: [
-                library.pipeline(&format!("{}_norm_next_m", QUANTS[0].name()))?,
-                library.pipeline(&format!("{}_norm_next_m", QUANTS[1].name()))?,
+                library.pipeline(&format!("{}_norm_next_m", a4.name()))?,
+                library.pipeline(&format!("{}_norm_next_m", a8.name()))?,
+                library.pipeline(&format!("{}_norm_next_m", q8_0.name()))?,
             ],
         })
     }
@@ -1092,22 +1096,31 @@ mod tests {
         }
     }
 
-    /// The family holds A4 and A8 and refuses every other quant by name.
+    /// The family holds A4, A8 and Q8_0 and refuses every other quant by name.
     #[test]
-    fn the_family_holds_a4_and_a8() {
+    fn the_family_holds_a4_a8_and_q8_0() {
         assert!(served(MATVEC, Quant::A4).is_ok());
         assert!(served(MATVEC, Quant::A8).is_ok());
-        for quant in [Quant::A4H, Quant::A8H, Quant::Q4K, Quant::Q6K, Quant::F32] {
+        assert!(served(MATVEC, Quant::Q8_0).is_ok());
+        for quant in [
+            Quant::A4H,
+            Quant::A8H,
+            Quant::Q4K,
+            Quant::Q6K,
+            Quant::Q5K,
+            Quant::F32,
+        ] {
             match served(MATVEC, quant) {
                 Ok(()) => panic!("{} is accepted", quant.name()),
                 Err(DeviceError::Range { detail, .. }) => {
                     assert!(detail.contains(quant.name()), "{detail}");
-                    assert!(detail.contains("holds A4 and A8"), "{detail}");
+                    assert!(detail.contains("holds A4, A8 and Q8_0"), "{detail}");
                 }
                 Err(other) => panic!("{} is refused as {other}", quant.name()),
             }
         }
         assert!(headnorm_m_serves(Quant::A8, 8));
+        assert!(headnorm_m_serves(Quant::Q8_0, M_MIN));
         assert!(!headnorm_m_serves(Quant::A8, 9));
         assert!(!headnorm_m_serves(Quant::A4H, 2));
     }
