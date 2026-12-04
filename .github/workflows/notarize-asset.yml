@@ -1,0 +1,90 @@
+# Notarizes one already-signed macOS asset of a release (a .dmg signed with the Developer ID on a maintainer's Mac) and puts
+# the stapled file back under the same name. Notarization does not re-sign: the asset's own signature stays. It exists for the
+# desktop app's dmg, which is built outside this repository; the engine's Mac archive is release-mac.yml's.
+#
+# Secrets (the same as release-mac.yml): NOTARY_KEY_ID, NOTARY_ISSUER_ID, NOTARY_KEY_P8_BASE64.
+# The release may be a draft: gh reads it with the workflow's token. `to` names another release for the stapled file, so an
+# asset that is not notarized yet can wait in a draft and never be a public download.
+name: Notarize a release asset
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release's tag (v0.4.1)"
+        required: true
+      asset:
+        description: "The asset's file name on the release (a .dmg)"
+        required: true
+      to:
+        description: "The release tag the stapled file goes to (default: the same release)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  notarize:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      TAG: ${{ inputs.tag }}
+      ASSET: ${{ inputs.asset }}
+      TO: ${{ inputs.to || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Refuse a name that is not a plain .dmg file name
+        run: |
+          set -euo pipefail
+          case "$ASSET" in
+            */* | .* | *[!A-Za-z0-9._-]*) echo "notarize-asset: '$ASSET' is not a plain file name" >&2; exit 64 ;;
+            *.dmg) ;;
+            *) echo "notarize-asset: '$ASSET' is not a .dmg" >&2; exit 64 ;;
+          esac
+          case "$TAG" in v[0-9]*) ;; *) echo "notarize-asset: '$TAG' is not a release tag" >&2; exit 64 ;; esac
+          case "$TO" in v[0-9]*) ;; *) echo "notarize-asset: '$TO' is not a release tag" >&2; exit 64 ;; esac
+
+      - name: Download the asset
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/asset"
+          gh release download "$TAG" -p "$ASSET" -D "$RUNNER_TEMP/asset"
+          ls -l "$RUNNER_TEMP/asset"
+          shasum -a 256 "$RUNNER_TEMP/asset/$ASSET"
+          # The asset must already carry a Developer ID signature: an unsigned or ad-hoc file is refused here, not by Apple later.
+          codesign --verify --verbose=2 "$RUNNER_TEMP/asset/$ASSET"
+          codesign -dvv "$RUNNER_TEMP/asset/$ASSET" 2>&1 | grep -q '^Authority=Developer ID Application' \
+            || { echo "notarize-asset: $ASSET has no Developer ID signature" >&2; exit 1; }
+
+      - name: Notarize and staple
+        env:
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          for v in NOTARY_KEY_ID NOTARY_ISSUER_ID NOTARY_KEY_P8_BASE64; do
+            [ -n "${!v}" ] || { echo "notarize-asset: the secret $v is not set" >&2; exit 1; }
+          done
+          printf '%s' "$NOTARY_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          trap 'rm -f "$RUNNER_TEMP/notary.p8"' EXIT
+          xcrun notarytool submit "$RUNNER_TEMP/asset/$ASSET" --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" \
+            --issuer "$NOTARY_ISSUER_ID" --wait --timeout 30m --output-format json | tee "$RUNNER_TEMP/notary.json"
+          status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$RUNNER_TEMP/notary.json")
+          if [ "$status" != Accepted ]; then
+            id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$RUNNER_TEMP/notary.json")
+            xcrun notarytool log "$id" --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" || true
+            echo "notarize-asset: the notary service answered '$status'" >&2
+            exit 1
+          fi
+          xcrun stapler staple "$RUNNER_TEMP/asset/$ASSET"
+          xcrun stapler validate "$RUNNER_TEMP/asset/$ASSET"
+          spctl -a -t open --context context:primary-signature -vv "$RUNNER_TEMP/asset/$ASSET"
+
+      - name: Put the stapled asset back, with its digest
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/asset"
+          shasum -a 256 "$ASSET" | tee "$ASSET.sha256"
+          gh release upload "$TO" "$ASSET" "$ASSET.sha256" --clobber
