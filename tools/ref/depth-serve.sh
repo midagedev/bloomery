@@ -633,7 +633,10 @@ ds_server_cmd() {
   # caller's environment), so the runner's pid, its log and its stop are the server's as without the cap.
   [ -z "${MEMMAX:-}" ] || SRV_CMD=(systemd-run --scope --quiet -p "MemoryMax=$MEMMAX" --)
   SRV_CMD+=("${A_BIN[$1]}" -m "$MODEL" --host 127.0.0.1 --port "$PORT")
-  [ -z "$PLACE" ] || SRV_CMD+=(--place "$PLACE")
+  local place=$PLACE
+  # An arm that names tier nodes is a bp load; DEPTH_SERVE_PLACE unset lets it sit beside a one-card arm.
+  [ -n "$place" ] || [ -z "$(arm_tier_nodes "${A_ENV[$1]}")" ] || place=bp
+  [ -z "$place" ] || SRV_CMD+=(--place "$place")
   [ -z "$CTX" ] || SRV_CMD+=(--ctx-size "$CTX")
 }
 
