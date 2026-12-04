@@ -508,15 +508,15 @@ pub static ROWS: &[ArchRow] = &[
         })),
     },
     ArchRow {
-        // Amazon Ergo: read, never run. The row holds no fixture yet: the family's fixture is a
-        // checkpoint cut (`tools/fixture-cuts/<family>.json`), and the row takes it when that
-        // rules file lands (`a_cut_fixture_is_its_rules_file` holds the two to each other).
+        // Amazon Ergo: read, never run. The family's fixture is a checkpoint cut
+        // (`tools/fixture-cuts/ergo.json`: the first four layers in the checkpoint's stored bits),
+        // held to its rules file by `a_cut_fixture_is_its_rules_file`.
         arch: Some(Arch::Ergo),
         names: &["ergo"],
         read: Some(ergo::spec::read),
         draft: None,
         coverage: None,
-        fixture: None,
+        fixture: Some(Fixture::Cut(CutRow { family: "ergo" })),
     },
 ];
 
@@ -828,7 +828,12 @@ mod tests {
                 "inkling2"
             ]
         );
-        assert_eq!(archs_of(false), ["minimax-m3", "exaone-moe", "ernie5_5"]);
+        // PIN(2026-12-05): "ergo" joins the cut rows with its rules file (tools/fixture-cuts/ergo.json,
+        // the row's fixture family in tools/fixture-dirs.tsv); the three before it are unchanged.
+        assert_eq!(
+            archs_of(false),
+            ["minimax-m3", "exaone-moe", "ernie5_5", "ergo"]
+        );
     }
 
     /// A row's fixture family is the directory `tools/fixture-dirs.tsv` gives its architecture (refset

@@ -585,6 +585,14 @@ const GENERATION: &Fields = &[
              prompt's ids or logits depend on it",
         ),
     ),
+    (
+        "max_new_tokens",
+        Ignore(
+            Type::Number,
+            "HF's generate stops after that many new tokens; serving's limit is each request's, and \
+             no prompt's ids or logits depend on it",
+        ),
+    ),
     ("do_sample", Ignore(Type::Bool, SAMPLING)),
     ("temperature", Ignore(Type::Number, SAMPLING)),
     ("top_k", Ignore(Type::Number, SAMPLING)),
@@ -666,6 +674,8 @@ pub struct VocabSpec {
     ids: [Option<Vec<u32>>; 5],
     model_type: Option<String>,
     pre: Option<&'static str>,
+    /// The folder's tokenizer is SentencePiece: [`keys`] reads `tokenizer.model`.
+    spm: bool,
 }
 
 /// The name of [`VocabSpec`] before a folder's map held it.
@@ -713,6 +723,7 @@ impl VocabSpec {
                 .and_then(Json::as_str)
                 .map(str::to_string),
             pre: None,
+            spm: false,
         };
         for (i, (kind, _)) in SPECIAL.iter().enumerate() {
             let key = format!("{kind}_token_id");
@@ -738,6 +749,14 @@ impl VocabSpec {
         }
         self.pre = Some(name);
         Ok(self)
+    }
+
+    /// The model's tokenizer is SentencePiece ([`spm_keys`]): the folder's `tokenizer.model` is
+    /// its vocabulary, as llama.cpp's converter writes it, and `tokenizer.json` is held to it.
+    #[must_use]
+    pub const fn with_spm(mut self) -> Self {
+        self.spm = true;
+        self
     }
 
     pub fn size(&self) -> u32 {
@@ -783,8 +802,17 @@ impl VocabSpec {
 #[derive(Debug)]
 pub struct Keys {
     pub keys: Vec<(String, Value)>,
-    /// The added tokens' ids: what HF splits a text on before BPE.
+    /// The added tokens' ids serving must split a text on: what HF splits on before BPE, and exactly
+    /// the ids the keys type CONTROL, UNKNOWN or USER_DEFINED, which serving's loader splits on.
     pub added: Vec<u32>,
+    /// A SentencePiece folder's plain (not special) added tokens of its `tokenizer.json`; a
+    /// byte-level BPE vocabulary has none here (its plain added tokens are in `added`, typed
+    /// USER_DEFINED). HF splits a text on each, so serving must encode each one's spelling as that one
+    /// id: the keys type those the vocabulary's own merges would not form as one piece USER_DEFINED
+    /// (in `added`), and leave a whitespace-only piece (a run of `\n`, `\t` or the metaspace mark)
+    /// NORMAL for the merges. Serving's loader also makes a control token of one where the
+    /// reference's names promote it (`<end_of_turn>`, `</s>`).
+    pub plain_added: Vec<u32>,
     /// The ids serving stops at: `generation_config.json`'s `eos_token_id`, else `config.json`'s,
     /// else the EOS id, and the token `tokenizer_config.json` names as the EOS.
     pub stop: Vec<u32>,
@@ -1319,8 +1347,9 @@ fn chat_template(dir: &Path, tc: &Json) -> Result<Option<String>, Error> {
     }
 }
 
-/// The `tokenizer.*` keys of the repo at `dir`: [`tiktoken`]'s when the model names a tiktoken
-/// row, or the folder has `tiktoken.model` and no `tokenizer.json`; else `tokenizer.json`'s.
+/// The `tokenizer.*` keys of the repo at `dir`: [`spm_keys`]'s when the model's tokenizer is
+/// SentencePiece; [`tiktoken`]'s when the model names a tiktoken row, or the folder has
+/// `tiktoken.model` and no `tokenizer.json`; else `tokenizer.json`'s.
 ///
 /// # Errors
 ///
@@ -1348,6 +1377,9 @@ pub fn keys(dir: &Path, spec: &VocabSpec) -> Result<Keys, Error> {
     } else {
         dir
     };
+    if spec.spm {
+        return spm_keys(dir, spec);
+    }
     if spec.pre.is_some_and(tiktoken::is_pre)
         || (!tok_dir.join("tokenizer.json").exists() && dir.join("tiktoken.model").exists())
     {
@@ -1488,6 +1520,434 @@ pub fn keys(dir: &Path, spec: &VocabSpec) -> Result<Keys, Error> {
     Ok(Keys {
         keys: out,
         added,
+        plain_added: Vec::new(),
+        stop,
+    })
+}
+
+/// A SentencePiece folder's `tokenizer_config.json` keys beside [`TOKENIZER_CONFIG`]'s: the class
+/// builds no vocabulary from `tokenizer.json`, and the chat parser's two keys move no token.
+const SPM_CONFIG: &Fields = &[
+    ("tokenizer_class", Read),
+    (
+        "response_template",
+        Ignore(
+            Type::Object,
+            "the chat parser's field anchors; the turn is chat_template.jinja's",
+        ),
+    ),
+    (
+        "sanitize_control_tokens",
+        Ignore(
+            Type::Bool,
+            "whether the chat parser strips control tokens from a message's text: a serving \
+             choice no token depends on",
+        ),
+    ),
+];
+
+/// One field of a protobuf message: its number, its wire type, its bytes (a length-delimited
+/// field's, a fixed number's) and its varint.
+struct Proto<'a> {
+    number: u32,
+    wire: u8,
+    bytes: &'a [u8],
+    varint: u64,
+}
+
+/// The fields of the protobuf message `buf`, in order.
+///
+/// # Errors
+///
+/// A varint past ten bytes or past `u64`, a length past the buffer, and a wire type this reader
+/// does not decode (a group's), each by name.
+fn proto<'a>(what: &str, buf: &'a [u8]) -> Result<Vec<Proto<'a>>, Error> {
+    let bad = |why: String| Error::Vocab(format!("{what}: {why}"));
+    let varint = |at: &mut usize| -> Result<u64, Error> {
+        let mut v = 0u64;
+        for i in 0..10 {
+            let b = buf
+                .get(*at)
+                .copied()
+                .ok_or_else(|| bad("a varint runs past the end".into()))?;
+            *at += 1;
+            if i == 9 && b > 1 {
+                return Err(bad("a varint passes u64".into()));
+            }
+            v |= u64::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err(bad("a varint passes ten bytes".into()))
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < buf.len() {
+        let tag = varint(&mut at)?;
+        let number =
+            u32::try_from(tag >> 3).map_err(|_| bad("a field number passes u32".into()))?;
+        let wire = (tag & 7) as u8;
+        let mut value = 0;
+        let len = match wire {
+            0 => {
+                value = varint(&mut at)?;
+                0
+            }
+            1 => 8,
+            5 => 4,
+            2 => usize::try_from(varint(&mut at)?)
+                .map_err(|_| bad("a length passes usize".into()))?,
+            w => {
+                return Err(bad(format!(
+                    "field {number} has wire type {w}, which this reader does not decode"
+                )));
+            }
+        };
+        let bytes = buf
+            .get(at..at + len)
+            .ok_or_else(|| bad(format!("field {number} runs past the end")))?;
+        at += len;
+        out.push(Proto {
+            number,
+            wire,
+            bytes,
+            varint: value,
+        });
+    }
+    Ok(out)
+}
+
+/// One piece of a SentencePiece model: its text, its score and its type (1 normal to 6 byte).
+type SpmPiece = (String, f32, i64);
+
+/// The pieces of a SentencePiece model (`tokenizer.model`), in id order — its text, score and type
+/// (NORMAL 1, UNKNOWN 2, CONTROL 3, USER_DEFINED 4, UNUSED 5, BYTE 6) — and whether its normalizer
+/// adds a dummy prefix to the text. The trainer's spec names no key.
+///
+/// # Errors
+///
+/// A model that is no protobuf message, a piece without text or not UTF-8, a piece's field this
+/// reader does not read, and a type outside SentencePiece's six, each by name.
+fn spm_model(model: &[u8]) -> Result<(Vec<SpmPiece>, bool), Error> {
+    let bad = |what: String| Error::Vocab(format!("tokenizer.model: {what}"));
+    let mut pieces: Vec<SpmPiece> = Vec::new();
+    let mut prefix = None;
+    for f in proto("tokenizer.model", model)? {
+        match (f.number, f.wire) {
+            (1, 2) => {
+                let mut text = None;
+                let mut score = 0.0f32;
+                let mut ty = 1;
+                for p in proto("a piece", f.bytes)? {
+                    match (p.number, p.wire) {
+                        (1, 2) => {
+                            text = Some(
+                                std::str::from_utf8(p.bytes)
+                                    .map(str::to_string)
+                                    .map_err(|_| bad("a piece is not UTF-8".into()))?,
+                            );
+                        }
+                        (2, 5) => {
+                            score = f32::from_le_bytes(p.bytes.try_into().expect("four bytes"))
+                        }
+                        (3, 0) => ty = p.varint as i64,
+                        (n, w) => {
+                            return Err(bad(format!(
+                                "a piece's field {n} (wire type {w}) is not one this reader reads"
+                            )));
+                        }
+                    }
+                }
+                pieces.push((
+                    text.ok_or_else(|| bad("a piece has no text".into()))?,
+                    score,
+                    ty,
+                ));
+            }
+            (3, 2) => {
+                for p in proto("normalizer_spec", f.bytes)? {
+                    if (p.number, p.wire) == (3, 0) {
+                        prefix = Some(p.varint != 0);
+                    }
+                }
+            }
+            (2, 2) => {}
+            (n, w) => {
+                return Err(bad(format!(
+                    "field {n} (wire type {w}) is not one this reader reads"
+                )));
+            }
+        }
+    }
+    if let Some((text, _, ty)) = pieces.iter().find(|(_, _, ty)| !(1..=6).contains(ty)) {
+        return Err(bad(format!(
+            "piece {text:?} has type {ty}, not one of SentencePiece's six"
+        )));
+    }
+    Ok((pieces, prefix.unwrap_or(true)))
+}
+
+/// SentencePiece's metaspace mark (U+2581): the piece spelling of a space.
+const METASPACE: char = '\u{2581}';
+
+/// The `tokenizer.*` keys of a SentencePiece folder, as llama.cpp's converter writes them
+/// (`conversion/base.py`, `_set_vocab_sentencepiece` and its special vocabulary): `tokenizer.model`'s
+/// pieces, scores and types are the `llama` vocabulary under the `default` pre-tokenizer, with no
+/// merges (SentencePiece merges by score); a piece is typed UNKNOWN (2), CONTROL (3), UNUSED (5) or
+/// BYTE (6) as the model types it and NORMAL (1) otherwise, its user-defined pieces included, as
+/// the converter's SentencePiece session reports them. The space prefix is the normalizer's dummy
+/// prefix. A special id is the piece `tokenizer_config.json` names as that token, else
+/// `config.json`'s id; `add_bos_token` and `add_eos_token` are its flags and `clean_spaces` its
+/// cleanup flag, each where it names one; the chat template is the folder's.
+///
+/// `tokenizer.json`, where the folder holds one, is held to the model: every piece is its
+/// vocabulary's token of that id, and its special added tokens are exactly the control and unknown
+/// pieces. HF also splits a text on its plain added tokens ([`Keys::plain_added`], a piece the model
+/// types NORMAL), and the loader splits on the pieces typed CONTROL, UNKNOWN and USER_DEFINED alone,
+/// so a plain added token is typed USER_DEFINED (4) here, which makes `<table>` or `<mask>` one id
+/// as in HF, where the pieces would merge it into `<`, `table`, `>`. A whitespace-only plain added
+/// token (a run of newlines, tabs or the metaspace mark, the vocabulary's own run pieces) stays
+/// NORMAL: USER_DEFINED would cut every newline run out of a client's text and write a metaspace
+/// run as marks, not as spaces. [`Keys::added`] is the ids the keys type CONTROL, UNKNOWN or
+/// USER_DEFINED — the tokens serving splits a text on, with no marker key, which serving takes for a
+/// byte-level BPE vocabulary — and [`Keys::stop`] the generation stop ids
+/// (`generation_config.json`'s `eos_token_id`, else `config.json`'s, else the EOS token's), which
+/// `tokenizer.ggml.eog_token_ids` carries so that serving ends generation at those and not also at
+/// the pieces the reference names as an end.
+///
+/// # Errors
+///
+/// A folder with no `tokenizer.model`, every refusal of [`spm_model`], a piece count other than
+/// `config.json`'s `vocab_size`, a `tokenizer.json` that disagrees with the model, a plain added
+/// token that holds the metaspace mark beside other characters (typed USER_DEFINED it would be
+/// written as marks, not spaces), a special token no piece spells, and a key or value the tables do
+/// not name, each by name.
+fn spm_keys(dir: &Path, spec: &VocabSpec) -> Result<Keys, Error> {
+    let bad = |what: String| Error::Vocab(what);
+    let read = |file: &str| crate::read_json(dir, file, Error::Io, Error::Json);
+    let path = dir.join("tokenizer.model");
+    let model = std::fs::read(&path).map_err(|e| Error::Io(path.display().to_string(), e))?;
+    let (pieces, prefix) = spm_model(&model)?;
+    if pieces.len() != spec.size as usize {
+        return Err(bad(format!(
+            "tokenizer.model holds {} pieces, where config.json's vocabulary has {}",
+            pieces.len(),
+            spec.size
+        )));
+    }
+    let (tc, generation) = (
+        read("tokenizer_config.json")?.unwrap_or_else(|| serde_json::json!({})),
+        read("generation_config.json")?.unwrap_or_else(|| serde_json::json!({})),
+    );
+    for (value, path, tables) in [
+        (
+            &tc,
+            "tokenizer_config.json",
+            &[SPM_CONFIG, TOKENIZER_CONFIG][..],
+        ),
+        (&generation, "generation_config.json", &[GENERATION][..]),
+    ] {
+        schema::check(value, path, tables).map_err(bad)?;
+    }
+    let mut types: Vec<i32> = pieces
+        .iter()
+        .map(|&(_, _, ty)| match ty {
+            2 | 3 | 5 | 6 => ty as i32,
+            _ => 1,
+        })
+        .collect();
+    let mut plain_added = Vec::new();
+    if let Some(tok) = read("tokenizer.json")? {
+        if let Some(vocab) = tok["model"]["vocab"].as_object() {
+            for (id, (text, _, _)) in pieces.iter().enumerate() {
+                if vocab.get(text).and_then(Json::as_u64) != Some(id as u64) {
+                    return Err(bad(format!(
+                        "tokenizer.json: model.vocab[{text:?}] is not id {id} of tokenizer.model"
+                    )));
+                }
+            }
+        }
+        for a in tok["added_tokens"].as_array().into_iter().flatten() {
+            let content = a["content"]
+                .as_str()
+                .ok_or_else(|| bad(format!("tokenizer.json: added token {a} has no content")))?;
+            let id = a["id"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&id| id < pieces.len())
+                .ok_or_else(|| {
+                    bad(format!(
+                        "tokenizer.json: added token {content:?} has id {}, outside tokenizer.model",
+                        a["id"]
+                    ))
+                })?;
+            if pieces[id].0 != content {
+                return Err(bad(format!(
+                    "tokenizer.json: added token {content:?} has id {id}, where tokenizer.model \
+                     spells it {:?}",
+                    pieces[id].0
+                )));
+            }
+            let control = matches!(types[id], 2 | 3);
+            if !control {
+                plain_added.push(id as u32);
+            }
+            if control != (a["special"] == true) {
+                return Err(bad(format!(
+                    "tokenizer.json: added token {content:?} at {id} is {}, where tokenizer.model \
+                     types it {}",
+                    if a["special"] == true {
+                        "special"
+                    } else {
+                        "not special"
+                    },
+                    types[id]
+                )));
+            }
+        }
+    }
+    plain_added.sort_unstable();
+    plain_added.dedup();
+    for &id in &plain_added {
+        let text = &pieces[id as usize].0;
+        let marks = text.contains(METASPACE);
+        let whitespace = text.chars().all(|c| c.is_whitespace() || c == METASPACE);
+        if types[id as usize] != 1 || whitespace {
+            continue;
+        }
+        if marks {
+            return Err(bad(format!(
+                "tokenizer.json: plain added token {text:?} at {id} holds the metaspace mark beside \
+                 other characters: serving splits on it as a user-defined piece, which writes the \
+                 mark as it is, where HF's decoder writes a space"
+            )));
+        }
+        types[id as usize] = 4;
+    }
+    let added: Vec<u32> = types
+        .iter()
+        .enumerate()
+        .filter(|(_, ty)| matches!(ty, 2..=4))
+        .map(|(id, _)| id as u32)
+        .collect();
+    let mut keys = vec![
+        (
+            "tokenizer.ggml.model".to_string(),
+            Value::String("llama".into()),
+        ),
+        (
+            "tokenizer.ggml.pre".to_string(),
+            Value::String("default".into()),
+        ),
+        (
+            "tokenizer.ggml.tokens".to_string(),
+            Value::Array(
+                pieces
+                    .iter()
+                    .map(|(text, _, _)| Value::String(text.clone()))
+                    .collect(),
+            ),
+        ),
+        (
+            "tokenizer.ggml.scores".to_string(),
+            Value::Array(
+                pieces
+                    .iter()
+                    .map(|&(_, score, _)| Value::F32(score))
+                    .collect(),
+            ),
+        ),
+        (
+            "tokenizer.ggml.token_type".to_string(),
+            Value::Array(types.iter().map(|&ty| Value::I32(ty)).collect()),
+        ),
+    ];
+    let id_of = |text: &str| pieces.iter().position(|(p, _, _)| p == text);
+    let mut eos = None;
+    for (i, (kind, key)) in SPECIAL.iter().enumerate() {
+        let named = match tc.get(format!("{kind}_token")).filter(|v| !v.is_null()) {
+            Some(Json::String(s)) => Some(s.as_str()),
+            Some(o @ Json::Object(_)) => Some(o["content"].as_str().ok_or_else(|| {
+                bad(format!(
+                    "tokenizer_config.json: {kind}_token {o} names no content"
+                ))
+            })?),
+            None => None,
+            Some(v) => {
+                return Err(bad(format!(
+                    "tokenizer_config.json: {kind}_token {v} is neither a token's text nor an \
+                     added token's object"
+                )));
+            }
+        };
+        let id = match named {
+            Some(text) => Some(id_of(text).ok_or_else(|| {
+                bad(format!(
+                    "tokenizer_config.json: {kind}_token {text:?} is no piece of tokenizer.model"
+                ))
+            })? as u32),
+            None => spec.ids[i].as_ref().and_then(|ids| ids.first().copied()),
+        };
+        if let Some(id) = id {
+            keys.push((format!("tokenizer.ggml.{key}"), Value::U32(id)));
+            if i == 1 {
+                eos = Some(id);
+            }
+        }
+    }
+    for (path, name) in [
+        ("add_bos_token", "tokenizer.ggml.add_bos_token"),
+        ("add_eos_token", "tokenizer.ggml.add_eos_token"),
+        (
+            "clean_up_tokenization_spaces",
+            "tokenizer.ggml.clean_spaces",
+        ),
+    ] {
+        if let Some(v) = tc.get(path).filter(|v| !v.is_null()) {
+            let flag = v
+                .as_bool()
+                .ok_or_else(|| bad(format!("tokenizer_config.json: {path} {v} is not a bool")))?;
+            keys.push((name.to_string(), Value::Bool(flag)));
+        }
+    }
+    keys.push((
+        "tokenizer.ggml.add_space_prefix".to_string(),
+        Value::Bool(prefix),
+    ));
+    if let Some(t) = chat_template(dir, &tc)? {
+        keys.push(("tokenizer.chat_template".to_string(), Value::String(t)));
+    }
+    let mut stop = match generation.get("eos_token_id").filter(|v| !v.is_null()) {
+        Some(v) => match v {
+            Json::Array(ids) if !ids.is_empty() => ids
+                .iter()
+                .map(|v| spec.token_id("generation_config.json: eos_token_id", v))
+                .collect::<Result<Vec<_>, _>>()?,
+            Json::Array(_) => {
+                return Err(bad(
+                    "generation_config.json: eos_token_id is an empty list".into()
+                ));
+            }
+            v => vec![spec.token_id("generation_config.json: eos_token_id", v)?],
+        },
+        None => spec.ids[1]
+            .clone()
+            .unwrap_or_else(|| eos.into_iter().collect()),
+    };
+    stop.sort_unstable();
+    stop.dedup();
+    // Serving's loader ends generation at the pieces the reference names as an end (`<end_of_turn>`,
+    // `</s>`) beside the EOS, which the folder's own stop ids do not hold: the explicit array is
+    // the folder's set, as the tiktoken reader writes it.
+    keys.push((
+        "tokenizer.ggml.eog_token_ids".to_string(),
+        Value::Array(stop.iter().copied().map(Value::U32).collect()),
+    ));
+    Ok(Keys {
+        keys,
+        added,
+        plain_added,
         stop,
     })
 }
@@ -1957,6 +2417,7 @@ mod tests {
             ["generation_config.json", "", "eos_token_id", [3, 4], [3, "4"]],
             ["generation_config.json", "", "pad_token_id", 4, [4, 3]],
             ["generation_config.json", "", "max_length", 1048576, "long"],
+            ["generation_config.json", "", "max_new_tokens", 131072, "long"],
             ["generation_config.json", "", "do_sample", true, "yes"],
             ["generation_config.json", "", "temperature", 1.0, "hot"],
             ["generation_config.json", "", "top_k", 20, "20"],
@@ -3443,5 +3904,389 @@ mod tests {
             Some(&Value::String("{{ messages }}".into()))
         );
         assert_eq!(out.stop, [2, 3]);
+    }
+}
+
+/// The SentencePiece reader ([`spm_keys`], [`VocabSpec::with_spm`]) on a toy folder of Amazon
+/// Ergo's shape: `tokenizer.model`'s pieces, scores and types are the `llama` vocabulary, a
+/// user-defined piece typed NORMAL as the converter types it (USER_DEFINED where `tokenizer.json`
+/// lists it as a plain added token, which HF splits on and serving's loader splits only a
+/// user-defined piece on) and a byte piece BYTE; the special ids are the pieces
+/// `tokenizer_config.json` names, the stop ids `generation_config.json`'s, the flags and the chat
+/// template the folder's; the tokens serving splits on are the control, unknown and user-defined
+/// pieces. Without `tokenizer.json` there is no plain added token. A whitespace-only plain added
+/// token stays NORMAL. Refused by name: a piece count other than `vocab_size`, a `tokenizer.json`
+/// whose added token disagrees with the model's typing, a plain added token holding the metaspace
+/// mark beside other characters, a special token no piece spells, and a model field this reader
+/// does not read. Mutants: the dummy prefix read inverted (a model without a normalizer prefixes a
+/// space), a generation stop id outside the vocabulary, a plain added token left NORMAL (`<mask>`
+/// and `<table>` stay pieces' merges).
+#[cfg(test)]
+mod spm_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                return out;
+            }
+            out.push(b | 0x80);
+        }
+    }
+    fn tag(number: u8, wire: u8) -> Vec<u8> {
+        varint((u64::from(number) << 3) | u64::from(wire))
+    }
+    fn delim(number: u8, bytes: &[u8]) -> Vec<u8> {
+        [tag(number, 2), varint(bytes.len() as u64), bytes.to_vec()].concat()
+    }
+    fn piece(text: &str, score: f32, ty: u64) -> Vec<u8> {
+        [
+            delim(1, text.as_bytes()),
+            tag(2, 5),
+            score.to_le_bytes().to_vec(),
+            tag(3, 0),
+            varint(ty),
+        ]
+        .concat()
+    }
+    /// `(text, score, SentencePiece type)`.
+    const PIECES: [(&str, f32, u64); 12] = [
+        ("<pad>", 0.0, 3),
+        ("<eos>", 0.0, 3),
+        ("<bos>", 0.0, 3),
+        ("<unk>", 0.0, 2),
+        ("<mask>", 0.0, 4),
+        ("<0x00>", 0.0, 6),
+        ("▁", -3.0, 1),
+        ("a", -2.5, 1),
+        ("ab", -5.0, 1),
+        ("b", -4.0, 1),
+        ("c", -6.0, 1),
+        ("d", -7.0, 1),
+    ];
+
+    fn model(pieces: &[(&str, f32, u64)], normalizer: bool, dummy: bool) -> Vec<u8> {
+        let mut out = pieces
+            .iter()
+            .flat_map(|&(t, s, ty)| delim(1, &piece(t, s, ty)))
+            .collect::<Vec<_>>();
+        if normalizer {
+            out.extend(delim(3, &[tag(3, 0), varint(u64::from(dummy))].concat()));
+        }
+        out
+    }
+
+    fn vocab_json(pieces: &[(&str, f32, u64)]) -> Json {
+        let mut vocab = serde_json::Map::new();
+        for (id, &(t, _, _)) in pieces.iter().enumerate() {
+            vocab.insert(t.to_string(), Json::from(id as u64));
+        }
+        let special = |id: usize, t: &str, special: bool| {
+            serde_json::json!({"id": id, "content": t, "special": special,
+                "normalized": false, "single_word": false, "lstrip": false, "rstrip": false})
+        };
+        serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+            "pre_tokenizer": null, "post_processor": null,
+            "added_tokens": [special(0, "<pad>", true), special(1, "<eos>", true),
+                special(2, "<bos>", true), special(3, "<unk>", true), special(4, "<mask>", false)],
+            "decoder": null,
+            "model": {"type": "BPE", "vocab": vocab, "merges": [["a", "b"]], "byte_fallback": true,
+                "fuse_unk": true, "unk_token": "<unk>"}
+        })
+    }
+
+    /// The toy folder at `dir`, with its tokenizer files as `tok` says (`Some(json)`).
+    fn folder(tag: &str, pieces: &[(&str, f32, u64)], tok: Option<Json>) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hf-vocab-spm-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"ergo","vocab_size":12,"bos_token_id":2,"eos_token_id":1,"pad_token_id":0}"#).unwrap();
+        std::fs::write(dir.join("tokenizer.model"), model(pieces, true, false)).unwrap();
+        if let Some(tok) = tok {
+            std::fs::write(dir.join("tokenizer.json"), tok.to_string()).unwrap();
+        }
+        std::fs::write(dir.join("tokenizer_config.json"), r#"{"tokenizer_class":"ErgoTokenizer","model_max_length":1048576,"bos_token":"<bos>","eos_token":"<pad>","unk_token":"<unk>","pad_token":"<pad>","add_bos_token":false,"add_eos_token":false,"clean_up_tokenization_spaces":false,"response_template":{"start_anchor":"Assistant<ctrl0>"},"sanitize_control_tokens":true}"#).unwrap();
+        std::fs::write(dir.join("generation_config.json"), r#"{"bos_token_id":2,"do_sample":true,"eos_token_id":[1,0],"pad_token_id":0,"top_p":0.99}"#).unwrap();
+        std::fs::write(dir.join("chat_template.jinja"), "{%- turn -%}").unwrap();
+        dir
+    }
+
+    fn spec() -> VocabSpec {
+        VocabSpec::parse(&serde_json::json!({"model_type":"ergo","vocab_size":12,"bos_token_id":2,"eos_token_id":1,"pad_token_id":0}))
+            .unwrap()
+            .with_spm()
+    }
+
+    fn get<'a>(keys: &'a [(String, Value)], key: &str) -> &'a Value {
+        &keys
+            .iter()
+            .find(|(k, _)| k == key)
+            .unwrap_or_else(|| panic!("no {key}"))
+            .1
+    }
+
+    fn strings(v: &Value) -> Vec<String> {
+        match v {
+            Value::Array(a) => a
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_sentencepiece_folder_is_the_llama_vocabulary_the_converter_writes() {
+        for (tag, tok) in [("with-json", Some(vocab_json(&PIECES))), ("no-json", None)] {
+            let dir = folder(tag, &PIECES, tok);
+            let keys = super::keys(&dir, &spec()).unwrap();
+            let k = &keys.keys;
+            assert_eq!(
+                get(k, "tokenizer.ggml.model"),
+                &Value::String("llama".into())
+            );
+            assert_eq!(
+                get(k, "tokenizer.ggml.pre"),
+                &Value::String("default".into())
+            );
+            assert_eq!(
+                strings(get(k, "tokenizer.ggml.tokens")),
+                PIECES.iter().map(|p| p.0.to_string()).collect::<Vec<_>>()
+            );
+            let Value::Array(scores) = get(k, "tokenizer.ggml.scores") else {
+                panic!("scores")
+            };
+            assert_eq!(scores.len(), 12);
+            assert_eq!(scores[11], Value::F32(-7.0));
+            let types: Vec<i32> = match get(k, "tokenizer.ggml.token_type") {
+                Value::Array(a) => a
+                    .iter()
+                    .map(|v| match v {
+                        Value::I32(t) => *t,
+                        other => panic!("{other:?}"),
+                    })
+                    .collect(),
+                other => panic!("{other:?}"),
+            };
+            // `<mask>` is a plain added token of `tokenizer.json`, typed user-defined.
+            let mask = if tag == "with-json" { 4 } else { 1 };
+            assert_eq!(types, [3, 3, 3, 2, mask, 6, 1, 1, 1, 1, 1, 1]);
+            for (key, id) in [
+                ("tokenizer.ggml.bos_token_id", 2),
+                ("tokenizer.ggml.eos_token_id", 0),
+                ("tokenizer.ggml.unknown_token_id", 3),
+                ("tokenizer.ggml.padding_token_id", 0),
+            ] {
+                assert_eq!(get(k, key), &Value::U32(id), "{key}");
+            }
+            for key in [
+                "tokenizer.ggml.add_bos_token",
+                "tokenizer.ggml.add_eos_token",
+                "tokenizer.ggml.clean_spaces",
+            ] {
+                assert_eq!(get(k, key), &Value::Bool(false), "{key}");
+            }
+            assert_eq!(
+                get(k, "tokenizer.ggml.add_space_prefix"),
+                &Value::Bool(false)
+            );
+            assert_eq!(
+                get(k, "tokenizer.chat_template"),
+                &Value::String("{%- turn -%}".into())
+            );
+            // model, pre, tokens, scores, token_type; four special ids; three flags; the
+            // space prefix; the chat template; the stop ids
+            assert_eq!(k.len(), 15);
+            assert!(
+                k.iter()
+                    .all(|(key, _)| !key.starts_with("tokenizer.bloomery."))
+            );
+            assert_eq!(
+                get(k, "tokenizer.ggml.eog_token_ids"),
+                &Value::Array(vec![Value::U32(0), Value::U32(1)])
+            );
+            // The plain added token `<mask>` is HF's to split on, so serving splits on it too;
+            // without a `tokenizer.json` HF names none.
+            assert_eq!(
+                keys.added,
+                if tag == "with-json" {
+                    vec![0, 1, 2, 3, 4]
+                } else {
+                    vec![0, 1, 2, 3]
+                }
+            );
+            assert_eq!(
+                keys.plain_added,
+                if tag == "with-json" { vec![4] } else { vec![] }
+            );
+            assert_eq!(keys.stop, [0, 1]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // A model with no normalizer prefixes a space, as SentencePiece's default does.
+        let dir = folder("no-normalizer", &PIECES, None);
+        std::fs::write(dir.join("tokenizer.model"), model(&PIECES, false, false)).unwrap();
+        let keys = super::keys(&dir, &spec()).unwrap();
+        assert_eq!(
+            get(&keys.keys, "tokenizer.ggml.add_space_prefix"),
+            &Value::Bool(true)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The toy's pieces and then these, each listed in `tokenizer.json` as a plain added token:
+    /// an HTML tag, a run of newlines and a run of the metaspace mark.
+    const PLAIN: [(&str, f32, u64); 3] =
+        [("<table>", -8.0, 1), ("\n\n", -9.0, 1), ("▁▁", -10.0, 1)];
+
+    /// The toy folder of the twelve pieces and the pieces `extra`, each of `extra` listed as a plain
+    /// added token, its `vocab_size` the count.
+    fn folder_with(tag: &str, extra: &[(&str, f32, u64)]) -> (PathBuf, VocabSpec) {
+        let pieces: Vec<(&str, f32, u64)> = PIECES.iter().chain(extra).copied().collect();
+        let mut tok = vocab_json(&pieces);
+        for (i, &(text, _, _)) in extra.iter().enumerate() {
+            tok["added_tokens"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                "id": PIECES.len() + i, "content": text, "special": false, "normalized": false,
+                "single_word": false, "lstrip": false, "rstrip": false}));
+        }
+        let dir = folder(tag, &pieces, Some(tok));
+        let config = serde_json::json!({"model_type":"ergo","vocab_size":pieces.len(),
+            "bos_token_id":2,"eos_token_id":1,"pad_token_id":0});
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        (dir, VocabSpec::parse(&config).unwrap().with_spm())
+    }
+
+    /// HF splits a text on each plain added token, and serving's loader splits only on the control,
+    /// unknown and user-defined pieces: a plain added token is typed user-defined and is one of
+    /// `added`, so `<table>` is one id here as in HF. A whitespace-only one (newlines, the metaspace
+    /// mark) is the vocabulary's own run piece and stays NORMAL, held to one id by serving's check
+    /// (`served_as_hf`); user-defined, a metaspace run would be written as marks, not spaces.
+    #[test]
+    fn a_plain_added_token_is_split_on_unless_it_is_a_whitespace_run() {
+        let (dir, spec) = folder_with("typed", &PLAIN);
+        let keys = super::keys(&dir, &spec).unwrap();
+        let types: Vec<i32> = match get(&keys.keys, "tokenizer.ggml.token_type") {
+            Value::Array(a) => a
+                .iter()
+                .map(|v| match v {
+                    Value::I32(t) => *t,
+                    other => panic!("{other:?}"),
+                })
+                .collect(),
+            other => panic!("{other:?}"),
+        };
+        // `<mask>` and `<table>` user-defined; the newline run and the metaspace run NORMAL.
+        assert_eq!(types, [3, 3, 3, 2, 4, 6, 1, 1, 1, 1, 1, 1, 4, 1, 1]);
+        assert_eq!(keys.added, [0, 1, 2, 3, 4, 12]);
+        assert_eq!(keys.plain_added, [4, 12, 13, 14]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plain added token that holds the metaspace mark beside other characters cannot be typed
+    /// user-defined (its mark would be written as it is), and cannot be left to the merges either:
+    /// refused by name.
+    #[test]
+    fn a_plain_added_token_with_a_metaspace_mark_among_letters_is_refused_by_name() {
+        let (dir, spec) = folder_with("marked", &[("▁table", -8.0, 1)]);
+        let e = super::keys(&dir, &spec).unwrap_err().to_string();
+        assert!(
+            e.contains("plain added token \"▁table\" at 12 holds the metaspace mark beside other characters"),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sentencepiece_folder_that_disagrees_with_itself_is_refused_by_name() {
+        // A piece count other than config.json's vocabulary.
+        let dir = folder("count", &PIECES[..11], None);
+        let e = super::keys(&dir, &spec()).unwrap_err().to_string();
+        assert!(
+            e.contains("tokenizer.model holds 11 pieces, where config.json's vocabulary has 12"),
+            "{e}"
+        );
+        // An added token the model types NORMAL, marked special.
+        let mut tok = vocab_json(&PIECES);
+        tok["added_tokens"][4]["special"] = serde_json::json!(true);
+        let dir = folder("special", &PIECES, Some(tok));
+        let e = super::keys(&dir, &spec()).unwrap_err().to_string();
+        assert!(
+            e.contains("added token \"<mask>\" at 4 is special, where tokenizer.model types it 1"),
+            "{e}"
+        );
+        // A control piece listed as a plain added token.
+        let mut tok = vocab_json(&PIECES);
+        tok["added_tokens"][1]["special"] = serde_json::json!(false);
+        let dir = folder("plain", &PIECES, Some(tok));
+        let e = super::keys(&dir, &spec()).unwrap_err().to_string();
+        assert!(
+            e.contains(
+                "added token \"<eos>\" at 1 is not special, where tokenizer.model types it 3"
+            ),
+            "{e}"
+        );
+        // Another id in the vocabulary.
+        let mut tok = vocab_json(&PIECES);
+        tok["model"]["vocab"]["ab"] = serde_json::json!(9);
+        let dir = folder("vocab", &PIECES, Some(tok));
+        let e = super::keys(&dir, &spec()).unwrap_err().to_string();
+        assert!(
+            e.contains("model.vocab[\"ab\"] is not id 8 of tokenizer.model"),
+            "{e}"
+        );
+        // A model field this reader does not read, and a type outside the six.
+        let dir = folder("field", &PIECES, None);
+        let mut bytes = model(&PIECES, true, false);
+        bytes.extend(delim(9, b"useless"));
+        std::fs::write(dir.join("tokenizer.model"), bytes).unwrap();
+        let e = super::keys(&dir, &spec()).unwrap_err().to_string();
+        assert!(
+            e.contains("tokenizer.model: field 9 (wire type 2) is not one this reader reads"),
+            "{e}"
+        );
+        let mut odd = PIECES;
+        odd[7].2 = 7;
+        let dir = folder("type", &odd, None);
+        let e = super::keys(&dir, &spec()).unwrap_err().to_string();
+        assert!(
+            e.contains("piece \"a\" has type 7, not one of SentencePiece's six"),
+            "{e}"
+        );
+        // A special token no piece spells; a generation stop id outside the vocabulary.
+        let dir = folder("nospecial", &PIECES, None);
+        std::fs::write(dir.join("tokenizer_config.json"), r#"{"eos_token":"</s>"}"#).unwrap();
+        let e = super::keys(&dir, &spec()).unwrap_err().to_string();
+        assert!(
+            e.contains("eos_token \"</s>\" is no piece of tokenizer.model"),
+            "{e}"
+        );
+        let dir = folder("stop", &PIECES, None);
+        std::fs::write(
+            dir.join("generation_config.json"),
+            r#"{"eos_token_id":[1,12]}"#,
+        )
+        .unwrap();
+        let e = super::keys(&dir, &spec()).unwrap_err().to_string();
+        assert!(
+            e.contains("eos_token_id 12 is outside the vocabulary"),
+            "{e}"
+        );
+        // Without a generation config the stop ids are config.json's.
+        let dir = folder("nostop", &PIECES, None);
+        std::fs::remove_file(dir.join("generation_config.json")).unwrap();
+        let keys = super::keys(&dir, &spec()).unwrap();
+        assert_eq!(keys.stop, [1]);
     }
 }

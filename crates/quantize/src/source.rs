@@ -26,6 +26,12 @@ pub trait Source: Sync {
     /// input does not hold is refused by name.
     fn read(&self, name: &str, bytes: Range<u64>) -> Result<Cow<'_, [u8]>>;
 
+    /// What the plan of this input rests on that a reader of it should know (a folder planned before
+    /// all its shards are there); `None` for an input read whole.
+    fn note(&self) -> Option<String> {
+        None
+    }
+
     /// The value of `key`, if the header has it.
     fn value(&self, key: &str) -> Option<&Value> {
         self.keys().iter().find(|(k, _)| k == key).map(|(_, v)| v)

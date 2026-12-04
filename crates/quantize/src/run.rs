@@ -107,7 +107,8 @@ pub fn prepare_from(a: &Args, set: Box<dyn Source + Send>) -> Result<Prepared> {
         .map(|p| LlamaPlan::parse(&text(p)?, &p.display().to_string()))
         .transpose()?;
     let im = a.imatrix.as_deref().map(Imatrix::open).transpose()?;
-    let plan = Plan::build(&*set, &rules, lcpp.as_ref(), im.as_ref(), a)?;
+    let mut plan = Plan::build(&*set, &rules, lcpp.as_ref(), im.as_ref(), a)?;
+    plan.note = set.note();
     Ok(Prepared { set, im, plan })
 }
 

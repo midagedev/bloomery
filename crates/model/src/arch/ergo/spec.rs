@@ -157,10 +157,10 @@ pub(super) fn spec_of(hp: &Hparams, chat: ChatSpec) -> Result<ModelSpec, Placeme
 mod tests {
     use models::{Mixer, PostExpNorm, Residual, RouterNorm, Score};
 
-    use super::super::hparams::tests::{keys, keys_at, tensors};
+    use super::super::hparams::tests::{keys, keys_at, tensors, typed};
     use super::super::names::Qkv;
     use crate::arch::coverage;
-    use crate::arch::synthetic::{V, header_shaped};
+    use crate::arch::synthetic::{V, header_typed};
     use crate::placement::{PlacementError, Role};
 
     /// [`super::read`] of a header of the small file's `kv` with the chat keys `pre` and a
@@ -176,7 +176,7 @@ mod tests {
             ("tokenizer.ggml.pre", V::Str(pre)),
             ("tokenizer.chat_template", V::Str("{{ messages }}")),
         ];
-        let path = header_shaped(tag, "ergo", kv, &global, tensors);
+        let path = header_typed(tag, "ergo", kv, &global, &typed(tensors));
         let split = gguf::Split::open(&path).expect("the synthetic header opens");
         let read = super::read(&split);
         drop(split);
@@ -199,7 +199,7 @@ mod tests {
             .expect("the small file reads");
         let spec = &read.spec;
         assert_eq!(spec.arch, models::Arch::Ergo);
-        assert_eq!((spec.hidden, spec.vocab, spec.ctx_train), (16, 2, 4096));
+        assert_eq!((spec.hidden, spec.vocab, spec.ctx_train), (32, 2, 4096));
         assert_eq!(spec.rms_eps, 1e-12);
         assert_eq!(spec.layers.len(), 4);
         assert!(spec.logit_epilogue.is_none());

@@ -438,21 +438,23 @@ fn types_agree(split: &Split, blocks: usize) -> Result<(), PlacementError> {
 #[cfg(test)]
 pub(in crate::arch::ergo) mod tests {
     use super::{Hparams, READ, period_windowed, unread_keys};
+    use crate::arch::classify::block_stem;
     use crate::arch::ergo::names::Qkv;
     use crate::arch::ergo::spec;
-    use crate::arch::synthetic::{V, header_shaped};
+    use crate::arch::synthetic::{Ty, V, header_typed};
     use crate::placement::PlacementError;
+    use gguf::GgmlType;
 
     /// A four-layer file's keys with `edit` applied: three windowed layers at 16 and one full, the
     /// first layer dense (64 wide), 8 experts of 32 at the top 2 beside a shared expert of 16,
-    /// hidden 16, 4 query heads over 2 key heads of 8.
+    /// hidden 32, 4 query heads over 2 key heads of 8.
     pub(in crate::arch::ergo) fn keys_with(
         edit: impl FnOnce(&mut Vec<(&'static str, V)>),
     ) -> Vec<(&'static str, V)> {
         let mut kv = vec![
             ("block_count", V::U32(4)),
             ("context_length", V::U32(4096)),
-            ("embedding_length", V::U32(16)),
+            ("embedding_length", V::U32(32)),
             ("feed_forward_length", V::U32(64)),
             ("attention.head_count", V::U32(4)),
             ("attention.head_count_kv", V::U32(2)),
@@ -500,35 +502,35 @@ pub(in crate::arch::ergo) mod tests {
     pub(in crate::arch::ergo) type Stem = (&'static str, [u64; 3]);
 
     pub(in crate::arch::ergo) const COMMON: &[Stem] = &[
-        ("attn_norm.weight", [16, 0, 0]),
+        ("attn_norm.weight", [32, 0, 0]),
         ("attn_q_norm.weight", [8, 0, 0]),
         ("attn_k_norm.weight", [8, 0, 0]),
-        ("attn_output.weight", [32, 16, 0]),
-        ("post_attention_norm.weight", [16, 0, 0]),
-        ("attn_resid_scale.weight", [16, 0, 0]),
-        ("ffn_norm.weight", [16, 0, 0]),
-        ("post_ffw_norm.weight", [16, 0, 0]),
-        ("ffn_resid_scale.weight", [16, 0, 0]),
+        ("attn_output.weight", [32, 32, 0]),
+        ("post_attention_norm.weight", [32, 0, 0]),
+        ("attn_resid_scale.weight", [32, 0, 0]),
+        ("ffn_norm.weight", [32, 0, 0]),
+        ("post_ffw_norm.weight", [32, 0, 0]),
+        ("ffn_resid_scale.weight", [32, 0, 0]),
     ];
-    pub(in crate::arch::ergo) const FUSED: &[Stem] = &[("attn_qkv.weight", [16, 64, 0])];
+    pub(in crate::arch::ergo) const FUSED: &[Stem] = &[("attn_qkv.weight", [32, 64, 0])];
     pub(in crate::arch::ergo) const SPLIT: &[Stem] = &[
-        ("attn_q.weight", [16, 32, 0]),
-        ("attn_k.weight", [16, 16, 0]),
-        ("attn_v.weight", [16, 16, 0]),
+        ("attn_q.weight", [32, 32, 0]),
+        ("attn_k.weight", [32, 16, 0]),
+        ("attn_v.weight", [32, 16, 0]),
     ];
     pub(in crate::arch::ergo) const DENSE: &[Stem] = &[
-        ("ffn_up.weight", [16, 64, 0]),
-        ("ffn_down.weight", [64, 16, 0]),
+        ("ffn_up.weight", [32, 64, 0]),
+        ("ffn_down.weight", [64, 32, 0]),
     ];
     pub(in crate::arch::ergo) const ROUTED: &[Stem] = &[
-        ("ffn_gate_inp.weight", [16, 8, 0]),
+        ("ffn_gate_inp.weight", [32, 8, 0]),
         ("exp_probs_b.bias", [8, 0, 0]),
-        ("ffn_up_exps.weight", [16, 32, 8]),
-        ("ffn_down_exps.weight", [32, 16, 8]),
-        ("ffn_post_exp_norm.weight", [16, 8, 0]),
-        ("ffn_up_shexp.weight", [16, 16, 0]),
-        ("ffn_down_shexp.weight", [16, 16, 0]),
-        ("ffn_post_shexp_norm.weight", [16, 0, 0]),
+        ("ffn_up_exps.weight", [32, 32, 8]),
+        ("ffn_down_exps.weight", [32, 32, 8]),
+        ("ffn_post_exp_norm.weight", [32, 8, 0]),
+        ("ffn_up_shexp.weight", [32, 16, 0]),
+        ("ffn_down_shexp.weight", [16, 32, 0]),
+        ("ffn_post_shexp_norm.weight", [32, 0, 0]),
     ];
 
     pub(in crate::arch::ergo) fn dims_of(d: &[u64; 3]) -> Vec<u64> {
@@ -547,7 +549,7 @@ pub(in crate::arch::ergo) mod tests {
     }
 
     /// The four layers' tensors by hand — the statement the reader's dims are held to, not the
-    /// reader's own table: hidden 16 (4 query heads of 8 over 2 key heads, the fused stack
+    /// reader's own table: hidden 32 (4 query heads of 8 over 2 key heads, the fused stack
     /// 32 + 16 + 16 rows), layer 0 the dense block, the rest routed, the projections spelled
     /// `qkv`.
     pub(in crate::arch::ergo) fn tensors(qkv: Qkv) -> Vec<(String, Vec<u64>)> {
@@ -556,9 +558,9 @@ pub(in crate::arch::ergo) mod tests {
             Qkv::Split => SPLIT,
         };
         let mut out: Vec<(String, Vec<u64>)> = vec![
-            ("token_embd.weight".to_string(), vec![16, 2]),
-            ("output_norm.weight".to_string(), vec![16]),
-            ("output.weight".to_string(), vec![16, 2]),
+            ("token_embd.weight".to_string(), vec![32, 2]),
+            ("output_norm.weight".to_string(), vec![32]),
+            ("output.weight".to_string(), vec![32, 2]),
         ];
         for l in 0..4 {
             let side = if l == 0 { DENSE } else { ROUTED };
@@ -569,6 +571,28 @@ pub(in crate::arch::ergo) mod tests {
         out
     }
 
+    /// `tensors` each in the first type the file's own table (`gguf::arch::ergo`) lists for its
+    /// stem, BF16 before Q8_0 where both are listed (the checkpoint's own matrices): the
+    /// matrices BF16, the vectors F32, the routed stacks MXFP4. A stem the table lacks (the split
+    /// spelling of the projections, an unfolded gate, a tensor no Ergo file holds) is F32.
+    pub(in crate::arch::ergo) fn typed(
+        tensors: &[(String, Vec<u64>)],
+    ) -> Vec<(String, Vec<u64>, Ty)> {
+        tensors
+            .iter()
+            .map(|(name, dims)| {
+                let stem = block_stem(name, usize::MAX).map_or(name.as_str(), |(_, stem)| stem);
+                let ty = match gguf::arch::ergo::allowed_types(stem) {
+                    Some(types) if types.contains(&GgmlType::BF16) => Ty::Bf16,
+                    Some(&[GgmlType::MXFP4]) => Ty::Mxfp4,
+                    Some(&[GgmlType::Q8_0, ..]) => Ty::Q8_0,
+                    _ => Ty::F32,
+                };
+                (name.clone(), dims.clone(), ty)
+            })
+            .collect()
+    }
+
     /// [`Hparams::read`] of a header of `kv` and `tensors`; its value, or its error. The file is
     /// removed.
     fn read_of(
@@ -576,7 +600,16 @@ pub(in crate::arch::ergo) mod tests {
         kv: &[(&str, V)],
         tensors: &[(String, Vec<u64>)],
     ) -> Result<Hparams, PlacementError> {
-        let path = header_shaped(tag, "ergo", kv, &[], tensors);
+        read_typed_of(tag, kv, &typed(tensors))
+    }
+
+    /// [`read_of`] over tensors with their types given.
+    fn read_typed_of(
+        tag: &str,
+        kv: &[(&str, V)],
+        tensors: &[(String, Vec<u64>, Ty)],
+    ) -> Result<Hparams, PlacementError> {
+        let path = header_typed(tag, "ergo", kv, &[], tensors);
         let split = gguf::Split::open(&path).expect("the synthetic header opens");
         let got = Hparams::read(&split);
         let unread = unread_keys(&split);
@@ -591,7 +624,16 @@ pub(in crate::arch::ergo) mod tests {
         kv: &[(&str, V)],
         tensors: &[(String, Vec<u64>)],
     ) -> Result<String, String> {
-        let path = header_shaped(tag, "ergo", kv, &[], tensors);
+        spec_typed_text(tag, kv, &typed(tensors))
+    }
+
+    /// [`spec_text`] over tensors with their types given.
+    fn spec_typed_text(
+        tag: &str,
+        kv: &[(&str, V)],
+        tensors: &[(String, Vec<u64>, Ty)],
+    ) -> Result<String, String> {
+        let path = header_typed(tag, "ergo", kv, &[], tensors);
         let split = gguf::Split::open(&path).expect("the synthetic header opens");
         let got = spec::read(&split)
             .map(|read| format!("{:?}", read.spec))
@@ -637,7 +679,7 @@ pub(in crate::arch::ergo) mod tests {
             let hp = read_of("ergo-keys", &keys(), &tensors(qkv)).expect("the small file reads");
             assert_eq!(
                 (hp.layers, hp.hidden, hp.vocab, hp.context),
-                (4, 16, 2, 4096)
+                (4, 32, 2, 4096)
             );
             assert_eq!((hp.heads, hp.kv_heads, hp.head), (4, 2, 8));
             assert_eq!((hp.rope_dims, hp.rope_base), (8, 1e6));
@@ -681,9 +723,9 @@ pub(in crate::arch::ergo) mod tests {
         for (name, dims) in &mut ts {
             if name.starts_with("blk.3.") && (name.contains("_exps")) {
                 if name.contains("ffn_down_exps") {
-                    *dims = vec![64, 16, 8];
+                    *dims = vec![64, 32, 8];
                 } else {
-                    *dims = vec![16, 64, 8];
+                    *dims = vec![32, 64, 8];
                 }
             }
         }
@@ -887,7 +929,7 @@ pub(in crate::arch::ergo) mod tests {
     fn an_unfolded_residual_gate_is_refused_by_name() {
         const FOLDED: [&str; 2] = [".attn_resid_scale.weight", ".ffn_resid_scale.weight"];
         let raw: Vec<(String, Vec<u64>)> = (0..4)
-            .map(|l| (format!("blk.{l}.post_attention_residual.scale"), vec![16]))
+            .map(|l| (format!("blk.{l}.post_attention_residual.scale"), vec![32]))
             .collect();
         let mut alone = tensors(Qkv::Split);
         alone.retain(|(n, _)| !FOLDED.iter().any(|s| n.contains(s)));
@@ -960,18 +1002,86 @@ pub(in crate::arch::ergo) mod tests {
         );
         let mut off = tensors(Qkv::Fused);
         off.retain(|(n, _)| n != "blk.0.attn_qkv.weight");
-        off.push(("blk.0.attn_qkv.weight".to_string(), vec![16, 32]));
+        off.push(("blk.0.attn_qkv.weight".to_string(), vec![32, 32]));
         tensor_refused(
             read_of("ergo-dims", &keys(), &off),
             "blk.0.attn_qkv.weight",
             "has other dims than the keys give the tensor",
         );
         let mut extra = tensors(Qkv::Split);
-        extra.push(("blk.0.attn_gate.weight".to_string(), vec![16, 32]));
+        extra.push(("blk.0.attn_gate.weight".to_string(), vec![32, 32]));
         let text = spec_text("ergo-extra", &keys(), &extra).expect_err("a stem no layer carries");
         assert!(
             text.contains("1 tensors have no role: blk.0.attn_gate.weight"),
             "{text:?}"
         );
+    }
+
+    /// A tensor held in a type outside its stem's table (`gguf::arch::ergo`) is refused by name,
+    /// through the reads the engine takes (the hyperparameters' and the description's): a scale,
+    /// a norm, the router and its bias at F16 or BF16 where the checkpoint's vectors are F32, a
+    /// routed stack at Q8_0 where the table holds MXFP4 alone, the embedding at F16. The refusal
+    /// names the tensor, the type it is in and the types its stem runs in. Mutants: the dispatch
+    /// of `gguf::arch::allowed_types` without the `ergo` arm (every file then reads clean); a stem
+    /// of the table listed with another stem's types.
+    #[test]
+    fn a_tensor_in_a_type_outside_the_table_is_refused_by_name() {
+        for (name, ty, part) in [
+            (
+                "blk.1.attn_resid_scale.weight",
+                Ty::F16,
+                "attn_resid_scale.weight is f16 (the ergo reader runs attn_resid_scale.weight as f32)",
+            ),
+            (
+                "blk.2.ffn_post_exp_norm.weight",
+                Ty::Bf16,
+                "ffn_post_exp_norm.weight is bf16 (the ergo reader runs ffn_post_exp_norm.weight as f32)",
+            ),
+            (
+                "blk.3.ffn_gate_inp.weight",
+                Ty::F16,
+                "ffn_gate_inp.weight is f16 (the ergo reader runs ffn_gate_inp.weight as f32)",
+            ),
+            (
+                "blk.1.exp_probs_b.bias",
+                Ty::F16,
+                "exp_probs_b.bias is f16 (the ergo reader runs exp_probs_b.bias as f32)",
+            ),
+            (
+                "blk.2.ffn_up_exps.weight",
+                Ty::Q8_0,
+                "ffn_up_exps.weight is q8_0 (the ergo reader runs ffn_up_exps.weight as mxfp4)",
+            ),
+            (
+                "token_embd.weight",
+                Ty::F16,
+                "token_embd.weight is f16 (the ergo reader runs token_embd.weight as q8_0 or bf16)",
+            ),
+        ] {
+            let mut ts = typed(&tensors(Qkv::Fused));
+            let at = ts
+                .iter()
+                .position(|(n, _, _)| n == name)
+                .unwrap_or_else(|| panic!("{name} is a tensor of the small file"));
+            ts[at].2 = ty;
+            let hp = read_typed_of("ergo-off-type", &keys(), &ts);
+            tensor_refused(
+                hp,
+                name,
+                &format!(
+                    "is of a type the ergo reader does not run the tensor in (1 such: {name} is"
+                ),
+            );
+            let text = spec_typed_text("ergo-off-type-spec", &keys(), &ts)
+                .expect_err("the description refuses it too");
+            let want = format!(
+                "tensor {name}: is of a type the ergo reader does not run the tensor in (1 such: {name} is"
+            );
+            assert!(text.contains(&want), "{text:?} lacks {want:?}");
+            assert!(text.contains(part), "{text:?} lacks {part:?}");
+        }
+        // The small file as the table types it reads clean (the other tests' ground).
+        read_typed_of("ergo-on-type", &keys(), &typed(&tensors(Qkv::Fused)))
+            .expect("the typed small file reads");
     }
 }

@@ -6,7 +6,9 @@
 //! compressed-tensors gives `config_groups` and `ignore` (its `pack-quantized` int4 and its
 //! `mxfp4-pack-quantized` of group 32 with U8 E8M0 scales, read as [`Format::Mxfp4`]); the `mxfp8`
 //! method gives MXFP8 to every module outside `ignored_layers` and, with `moe_quant_algo`, NVFP4
-//! pack-quantized ([`Format::Nvfp4Ct`]) to the routed experts. MLX's own block (`config.json`
+//! pack-quantized ([`Format::Nvfp4Ct`]) to the routed experts; Amazon Ergo's `mxfp4` method gives
+//! OCP MXFP4 to every module outside `ignored_layers`, a stack of experts as one 3-D tensor beside
+//! its scale plane ([`Format::Mxfp4Stacked`]). MLX's own block (`config.json`
 //! `quantization`, what mlx-lm's convert writes, with a verbatim copy at `quantization_config`)
 //! gives `group_size`, `bits`, `mode` and per-module `{group_size, bits, mode}` overrides keyed as
 //! the tensor names minus `.weight`, and `false` for a module it left unquantized. [`Config`]
@@ -119,6 +121,12 @@ pub enum Format {
     /// one E8M0 byte (U8) a row's 32 values in `<weight>_scale` `[experts, rows, k/32]`: blocks
     /// of one row by 32 values, whatever the config's `weight_block_shape` spells.
     Mxfp8Stacked,
+    /// OCP MXFP4 as a stack of experts stores it (Amazon Ergo's `mxfp4` release): one 3-D tensor
+    /// whose stored leading axis is its experts, U8 or I8 E2M1 pairs `[experts, rows, k/2]` (value
+    /// `2i` in the low nibble), and one E8M0 scale (U8 or F8_E8M0) a row's 32 values in
+    /// `<weight>_scale` `[experts, rows, k/32]`. No tensor scale: a value is its code's E2M1
+    /// value times `2^(E - 127)`, in the blocks [`Format::Mxfp4`] holds, one matrix an expert.
+    Mxfp4Stacked,
     Bf16,
     F32,
     /// F16 as stored, read widened to f32 (exact) where a role asks for F32.
@@ -148,6 +156,7 @@ impl fmt::Display for Format {
             Format::MlxMxfp8 => f.write_str("MLX-mxfp8 experts"),
             Format::Nvfp4Amax => f.write_str("NVFP4-amax experts"),
             Format::Mxfp8Stacked => f.write_str("MXFP8 experts"),
+            Format::Mxfp4Stacked => f.write_str("MXFP4 experts"),
             Format::Bf16 => f.write_str("BF16"),
             Format::F32 => f.write_str("F32"),
             Format::F16 => f.write_str("F16"),
@@ -193,7 +202,7 @@ impl Format {
                     None
                 }
             }
-            Format::Mxfp4 => Some(GgmlType::MXFP4),
+            Format::Mxfp4 | Format::Mxfp4Stacked => Some(GgmlType::MXFP4),
             // The block type holds the group's scale and bias beside its codes, so only the
             // block sizes' own group (64) has one.
             Format::MlxAffine { bits: 4, group: 64 } => Some(GgmlType::MLX_A4),
@@ -300,7 +309,8 @@ impl Format {
             | Format::Nvfp4Csf32
             | Format::Nvfp4Ct
             | Format::Nvfp4Amax
-            | Format::Mxfp4 => 2,
+            | Format::Mxfp4
+            | Format::Mxfp4Stacked => 2,
             Format::Int4Pack { .. } => 8,
             Format::MlxAffine { bits, .. } | Format::MlxAffineF16 { bits, .. } => 32 / bits,
             // An U32 word of 8 E2M1 values, then one of 4 F8_E4M3 bytes.
@@ -607,6 +617,10 @@ enum Other {
     /// `quant_method` `mxfp8`: MXFP8 on every module outside `ignored`, and with `nvfp4` the
     /// routed experts' pack-quantized NVFP4 beside it.
     Mxfp8 { nvfp4: bool, ignored: Vec<String> },
+    /// `quant_method` `mxfp4` (Amazon Ergo's release): OCP MXFP4 on every module outside
+    /// `ignored` — a weight in its 2-D form, a stack of experts as one 3-D tensor — and the
+    /// tensors it leaves in their stored floats.
+    Mxfp4 { ignored: Vec<String> },
 }
 
 /// The module classes a model's checkpoint map can identify for class-name targets.
@@ -732,6 +746,7 @@ impl Config {
             (Some(q), Some("fp8")) => Some(Other::fp8(q)?),
             (Some(q), Some("compressed-tensors")) => Some(Other::compressed_tensors(q)?),
             (Some(q), Some("mxfp8")) => Some(Other::mxfp8(q)?),
+            (Some(q), Some("mxfp4")) => Some(Other::mxfp4(q)?),
             (_, Some(m)) => {
                 return Err(bad(format!(
                     "quant_method {m} is not one this reader knows"
@@ -810,6 +825,14 @@ impl Config {
                     vec![Format::Mxfp8, Format::Nvfp4Ct]
                 } else {
                     vec![Format::Mxfp8]
+                }
+            }
+            // A weight fits one of the two by its rank: the stacked form is 3-D.
+            Some(Other::Mxfp4 { ignored }) => {
+                if skipped(module, ignored) {
+                    vec![]
+                } else {
+                    vec![Format::Mxfp4, Format::Mxfp4Stacked]
                 }
             }
             Some(Other::CompressedTensors { groups, ignore }) => {
@@ -933,6 +956,14 @@ const MXFP8: &Fields = &[
     ("group_size", Read),
     ("moe_quant_algo", Read),
     ("moe_quant_format", Read),
+];
+
+/// An `mxfp4` `quantization_config`'s keys, each read by [`Other::mxfp4`]: the method, and the
+/// modules a folder leaves in its stored floats.
+const MXFP4: &Fields = &[
+    ("quant_method", Read),
+    ("ignored_layers", Read),
+    ("modules_to_not_convert", Read),
 ];
 
 impl Modelopt {
@@ -1130,6 +1161,21 @@ impl Other {
         Ok(Other::Mxfp8 { nvfp4, ignored })
     }
 
+    /// An `mxfp4` `quantization_config`'s keys, each read by [`Other::mxfp4`]. Amazon Ergo's
+    /// release names the method alone.
+    fn mxfp4(q: &Value) -> Result<Other, Error> {
+        schema::check(q, "mxfp4 quantization_config", &[MXFP4]).map_err(bad)?;
+        let mut ignored = q
+            .get("ignored_layers")
+            .map_or(Ok(vec![]), |v| strings(v, "mxfp4 ignored_layers"))?;
+        ignored.extend(
+            q.get("modules_to_not_convert")
+                .map_or(Ok(vec![]), |v| strings(v, "mxfp4 modules_to_not_convert"))?,
+        );
+        literal_patterns("mxfp4", &ignored)?;
+        Ok(Other::Mxfp4 { ignored })
+    }
+
     fn compressed_tensors(q: &Value) -> Result<Other, Error> {
         let groups = q
             .get("config_groups")
@@ -1229,15 +1275,20 @@ pub struct Plan {
     pub input_scales: Vec<String>,
 }
 
-/// The F8_E4M3 tensor `name` that carries no `.weight` suffix and is a weight all the same: the
-/// table holds its block scale beside it as `<name>_scale_inv`. Its module is the name itself.
+/// The tensor `name` that carries no `.weight` suffix and is a weight all the same, so its module
+/// is the name itself: an F8_E4M3 one the table holds a block scale beside as `<name>_scale_inv`,
+/// or a U8 or I8 one (a stack of experts' E2M1 pairs) it holds a scale plane beside as
+/// `<name>_scale`.
 fn bare_weight<'a>(
     name: &'a str,
     dtype: Dtype,
     table: &BTreeMap<&str, (Dtype, &[usize])>,
 ) -> Option<&'a str> {
-    (dtype == Dtype::F8E4M3 && table.contains_key(format!("{name}_scale_inv").as_str()))
-        .then_some(name)
+    match dtype {
+        Dtype::F8E4M3 if table.contains_key(format!("{name}_scale_inv").as_str()) => Some(name),
+        Dtype::U8 | Dtype::I8 if table.contains_key(format!("{name}_scale").as_str()) => Some(name),
+        _ => None,
+    }
 }
 
 /// The companion suffixes a weight's format reads.
@@ -1308,6 +1359,8 @@ pub fn plan<'a>(
                 let have: Vec<String> = COMPANIONS
                     .iter()
                     .filter_map(|s| table.get_key_value(format!("{module}.{s}").as_str()))
+                    // a bare weight's scale plane
+                    .chain(table.get_key_value(format!("{module}_scale").as_str()))
                     .map(|(n, (d, s))| format!("{n} {} {s:?}", d.name()))
                     .collect();
                 let want: Vec<String> = formats.iter().map(Format::to_string).collect();
@@ -1342,7 +1395,15 @@ pub fn plan<'a>(
             {
                 true
             }
-            _ => name.contains(".weight_scale.") || name.ends_with("_scale_inv"),
+            // ... or a bare weight's own `<weight>_scale` ([`bare_weight`]), where the table
+            // holds the weight beside it.
+            _ => {
+                name.contains(".weight_scale.")
+                    || name.ends_with("_scale_inv")
+                    || name
+                        .strip_suffix("_scale")
+                        .is_some_and(|weight| table.contains_key(weight))
+            }
         };
         let why = if companion {
             "a companion no placed weight reads".to_string()
@@ -1534,6 +1595,22 @@ fn layout(
     if let Format::MlxAffine { bits, group } = format {
         return mlx_layout(bits, group, module, dtype, shape, table)
             .or_else(|| mlx_expert_layout(module, dtype, shape, table));
+    }
+    // A stack of experts' MXFP4 planes is one bare 3-D weight and its scale plane `<weight>_scale`
+    // ([`bare_weight`]); a weight of another rank does not fit it.
+    if format == Format::Mxfp4Stacked {
+        let &[experts, rows, half] = shape else {
+            return None;
+        };
+        let k = half.checked_mul(2)?;
+        if !matches!(dtype, Dtype::U8 | Dtype::I8) || experts == 0 || rows == 0 || k % 32 != 0 {
+            return None;
+        }
+        let scale = format!("{module}_scale");
+        let fits = table.get(scale.as_str()).is_some_and(|&(d, s)| {
+            matches!(d, Dtype::U8 | Dtype::F8E8M0) && s == [experts, rows, k / 32]
+        });
+        return fits.then_some((format, vec![scale]));
     }
     let &[rows, cols] = shape else { return None };
     // The first of `suffixes` beside the weight (or, for a shared scale, beside `owner`) that is
@@ -2784,6 +2861,111 @@ mod tests {
     /// group of the format, and a scale of another shape or dtype, is refused by name.
     /// Mutants: the arm dropped, `group_size` unchecked, `symmetric` unchecked, `scale_dtype`
     /// unchecked.
+    /// Amazon Ergo's `quantization_config` (`{"quant_method": "mxfp4"}`): a stack of experts' E2M1
+    /// pairs, one bare 3-D tensor a projection, beside its E8M0 scale plane `<weight>_scale`, is
+    /// [`Format::Mxfp4Stacked`]; a 2-D MXFP4 weight of the same folder is [`Format::Mxfp4`], and a
+    /// BF16 tensor stays as stored. Refused by name: a scale plane of another grid, a 2-D bare
+    /// weight under the stacked form's name, a module the config ignores (it declares no format),
+    /// and a key the config does not carry. Mutants: the stacked form left out of the method's
+    /// formats (every plane "fits none"), the stacked arm matching a 2-D shape.
+    #[test]
+    fn an_mxfp4_folder_places_its_stacked_expert_planes() {
+        use Dtype::*;
+        let config =
+            |q: Value| Config::parse(&serde_json::json!({ "quantization_config": q }), None);
+        let ct = config(serde_json::json!({"quant_method": "mxfp4"})).unwrap();
+        let tensors: &[(&str, Dtype, &[usize])] = &[
+            ("layers.1.feed_forward.up_proj", U8, &[4, 8, 16]),
+            ("layers.1.feed_forward.up_proj_scale", U8, &[4, 8, 1]),
+            ("layers.1.feed_forward.down_proj", U8, &[4, 8, 16]),
+            // A scale plane of another grid.
+            ("layers.1.feed_forward.down_proj_scale", U8, &[4, 8, 2]),
+            ("layers.1.attention.wo.weight", Bf16, &[8, 64]),
+            ("layers.2.attention.wo.weight", Bf16, &[8, 64]),
+            // A 2-D MXFP4 weight.
+            ("m.w.weight", U8, &[8, 32]),
+            ("m.w.weight_scale", U8, &[8, 2]),
+        ];
+        let p = plan(&ct, tensors.iter().copied(), |_| None);
+        let up = &p.placed["layers.1.feed_forward.up_proj"];
+        assert_eq!(up.format, Format::Mxfp4Stacked);
+        assert_eq!(up.companions, ["layers.1.feed_forward.up_proj_scale"]);
+        assert_eq!(Format::Mxfp4Stacked.logical(&[4, 8, 16]), [4, 8, 32]);
+        assert_eq!(Format::Mxfp4Stacked.card_type(), Some(GgmlType::MXFP4));
+        assert_eq!(Format::Mxfp4Stacked.to_string(), "MXFP4 experts");
+        for name in [
+            "layers.1.feed_forward.down_proj",
+            "layers.1.feed_forward.down_proj_scale",
+        ] {
+            let why = &p.refused[name];
+            assert!(
+                why.contains("fits none of [\"MXFP4-OCP\", \"MXFP4 experts\"]")
+                    || why.contains("a companion no placed weight reads"),
+                "{name}: {why}"
+            );
+        }
+        assert!(
+            p.refused["layers.1.feed_forward.down_proj"]
+                .contains("layers.1.feed_forward.down_proj_scale U8 [4, 8, 2]"),
+            "the refusal names the scale plane it found"
+        );
+        assert_eq!(
+            p.placed["layers.1.attention.wo.weight"].format,
+            Format::Bf16
+        );
+        assert_eq!(p.placed["m.w.weight"].format, Format::Mxfp4);
+        // The scale's dtype may also be the E8M0 float type.
+        let p = plan(
+            &ct,
+            [
+                ("e.up_proj", U8, &[4, 8, 16][..]),
+                ("e.up_proj_scale", F8E8M0, &[4, 8, 1][..]),
+            ],
+            |_| None,
+        );
+        assert_eq!(p.placed["e.up_proj"].format, Format::Mxfp4Stacked);
+
+        // A module the config ignores is left in its stored floats; a quantized one fits nothing.
+        let ct = config(serde_json::json!({
+            "quant_method": "mxfp4", "ignored_layers": ["layers.2.attention.wo"]}))
+        .unwrap();
+        let p = plan(&ct, tensors[..6].iter().copied(), |_| None);
+        assert_eq!(
+            p.placed["layers.2.attention.wo.weight"].format,
+            Format::Bf16
+        );
+        let ignored = config(serde_json::json!({
+            "quant_method": "mxfp4", "ignored_layers": ["layers.1.feed_forward.up_proj"]}))
+        .unwrap();
+        let p = plan(&ignored, tensors[..2].iter().copied(), |_| None);
+        assert!(
+            p.refused["layers.1.feed_forward.up_proj"]
+                .contains("but the config leaves layers.1.feed_forward.up_proj unquantized"),
+            "{}",
+            p.refused["layers.1.feed_forward.up_proj"]
+        );
+        // A 2-D bare tensor with a `_scale` beside it is no stack: the stacked arm leaves it to
+        // the 2-D form, which takes it.
+        let p = plan(
+            &ct,
+            [
+                ("e.up_proj", U8, &[8, 16][..]),
+                ("e.up_proj_scale", U8, &[8, 1][..]),
+            ],
+            |_| None,
+        );
+        assert_eq!(p.placed["e.up_proj"].format, Format::Mxfp4, "{p:?}");
+        // A bare 3-D tensor without a scale plane beside it is no weight of this config.
+        let p = plan(&ct, [("e.up_proj", U8, &[4, 8, 16][..])], |_| None);
+        assert!(p.refused.contains_key("e.up_proj"), "{p:?}");
+        // A key the config does not carry is refused by name.
+        let e = config(serde_json::json!({"quant_method": "mxfp4", "bits": 4})).unwrap_err();
+        assert!(
+            e.to_string().contains("mxfp4 quantization_config.bits"),
+            "{e}"
+        );
+    }
+
     #[test]
     fn mxfp4_pack_quantized_is_ocp_mxfp4() {
         use Dtype::*;

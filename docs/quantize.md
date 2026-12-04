@@ -181,6 +181,45 @@ rule that matches wins, so the holds come first), here the last row's rules, one
     ^blk\.40\.(attn_(q|k|v|output)|ffn_(gate|up|down)_shexp|hc_(attn|ffn)_(down_inject|up)|nextn\.(eh_proj|hc_head_(down|up)))\.weight$=q5_k
     ^blk\.\d+\.attn_qkv_gate\.weight$=q6_k
     ^blk\.\d+\.attn_(q|k|v)\.weight$=q6_k
+## Amazon Ergo (`ergo`)
+
+The input is the checkpoint folder (`--hf`, `--hf-arch ergo` or none: the map has the one word), never a GGUF. The
+output is the GGUF mainline llama.cpp's `ergo` architecture reads (`ggml-org/Ergo-GGUF`): the same keys and tensor names,
+so the reference runs on our file. What the folder stores and what the file holds:
+
+| checkpoint | GGUF | type |
+|---|---|---|
+| `layers.L.feed_forward.up_proj`, `down_proj` (one 3-D U8 plane a projection, E2M1 pairs `[experts, rows, in/2]`, beside `*_scale` E8M0 `[experts, rows, in/32]`) | `blk.L.ffn_up_exps.weight`, `ffn_down_exps.weight` | MXFP4: the checkpoint's codes and scale bytes, expert after expert (a block is its scale, then 16 code bytes: the nibbles move, no bit changes) |
+| `attention.wqkv.weight`, `attention.wo.weight`, the dense block's `feed_forward.up.weight`, `down.weight`, `output.weight` (BF16) | `attn_qkv` (q, k, v rows fused as stored), `attn_output`, `ffn_up`, `ffn_down`, `output` | the file type (Q8_0), or BF16 by rule |
+| `shared_up_proj`, `shared_down_proj` (BF16, stored `[in, out]`) | `ffn_up_shexp`, `ffn_down_shexp` (`[out, in]`) | the file type, the values transposed |
+| `tok_embeddings.weight` (F32) | `token_embd.weight` | the file type |
+| `gate_kernel` (BF16 `[in, out]`), `router_bias`, the norms, `expert_output_norm.scale`, `shared_expert_output_norm.scale`, `q_norm`, `k_norm` | `ffn_gate_inp` (F32, widened), `exp_probs_b.bias`, `*_norm.weight`, `ffn_post_exp_norm`, `ffn_post_shexp_norm`, `attn_q_norm`, `attn_k_norm` | F32 |
+| `post_attention_norm.weight` with `post_attention_residual.scale` `w` (the same pair for the feed-forward branch) | `post_attention_norm.weight` = the norm times `σ(w)`, and `attn_resid_scale.weight` = `sqrt(1 + σ(w))·exp(−½·softplus(w))` (`post_ffw_norm`, `ffn_resid_scale`) | F32, the converter's fold |
+
+The vocabulary is `tokenizer.model` as the converter writes it (a `llama`-type vocabulary with scores and no merges), held
+to `tokenizer.json`'s ids. One key is ours beside the ggml-org file's: `tokenizer.ggml.eog_token_ids`, the folder's generation
+stop ids (`generation_config.json`: `<eos>`, `<ctrl100>`). Without it serving's loader, which follows the reference's names,
+also ends generation at the two pieces it names as an end, `<end_of_turn>` (107) and `</s>` (213), which the file types NORMAL
+and the folder never stops at. The same names make serving's loader split a text on them; HF splits on them as plain added
+tokens of `tokenizer.json`, so the guard (`served_as_hf`) accepts a token serving splits on past HF's special added tokens
+only when `tokenizer.json` lists it as an added token, and refuses any other by name. A tensor the map does not know, a half residual pair, a plane of another expert count, a scale
+byte that is E8M0's NaN, a config of another shape (`global_attention_scale` set, `moe_latent_size` not 0) and a vocabulary the
+two files disagree on are each refused by name. A folder whose shards are not all there yet (a download) is planned from its
+config's table of what it stores, `--plan` says which shard it rests on, and a write is refused until every shard is whole.
+
+The bootstrap set keeps the experts lossless and takes the rest at Q8_0; RULES is the one line
+`ffn_(up|down)_exps\.weight$=mxfp4`:
+
+    bloomery-quantize --hf DIR --hf-arch ergo OUT Q8_0 --tensor-type-file RULES --cpu [--plan]
+
+The released folder planned on the box (2026-12-05, headers only): 1,149 tensors, the ggml-org file's count, 600.45 GB at Q8_0
+(126 MXFP4 stacks copied at 574.99 GB, 258 Q8_0 matrices at 24.39 GB, 765 F32 vectors at 1.07 GB). With the 258 matrices at
+BF16, as the ggml-org file keeps them, the tensors are 621,962,984,448 B, which is 6,495,392 B short of that file's seven
+shards (621,969,479,840 B): their headers.
+
+`just cut-ergo` cuts the fixture (`tools/fixture-cuts/ergo.json`: layers 0 to 3, dense width 1,024, expert width 512, on
+whole 32-value blocks of the codes and the scale plane, `/models/fixtures/ergo`), and `just gate-ergo-quant` holds the
+rows below.
 
 ## The importance matrix's slabs
 
@@ -238,6 +277,11 @@ Nothing is turned into a plausible value.
   folder loader's made tensor and decoding to the OCP MXFP4 value of the stored planes; each Q8_0 block ggml's reference
   rule over the loader's FP8 values; the description reading the GGUF as the folder; under the lossless rule every tensor
   the loader's bytes, none Q8_0; a cut folder's `bloomery.fixture.*` keys in the GGUF.
+- `just gate-ergo-quant` (Amazon Ergo, the fixture cut and a toy folder, `--cpu`): the ggml-org file's tensors under its
+  names, dims and types; each routed plane the checkpoint's block for block and decoding to the OCP MXFP4 value of the stored
+  planes; each Q8_0 block ggml's reference rule over the checkpoint's values (the shared matrices transposed); each F32 tensor
+  the checkpoint's values and the residual gate's fold within eight units of the last place; the file's keys; `--plan`
+  printing and writing nothing; each refusal by name; a cut folder's `bloomery.fixture.*` keys in the GGUF.
 
 ## Room and time: the resource timeline
 

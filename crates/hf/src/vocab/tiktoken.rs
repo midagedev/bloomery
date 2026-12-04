@@ -263,6 +263,7 @@ pub(super) fn keys(dir: &Path, spec: &VocabSpec) -> Result<Keys, Error> {
     Ok(Keys {
         keys: out,
         added,
+        plain_added: Vec::new(),
         stop,
     })
 }

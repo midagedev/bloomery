@@ -65,6 +65,14 @@ pub const ARCHS: &[(&str, &str)] = &[
          would move (IQ4_NL embeddings, BF16, the expert stacks) stays only behind a rule naming \
          that type",
     ),
+    (
+        "ergo",
+        "no branch of `llama-quant.cpp` names it, and none needs one: `exp_probs_b.bias` fails \
+         the `weight` ending, every `*_norm.weight` the norm rule, `ffn_gate_inp.weight` the \
+         gate rule, and `attn_resid_scale.weight` and `ffn_resid_scale.weight` are \
+         one-dimensional, which it never quantizes; the rest takes the standard logic, the routed \
+         stacks included, which a rule keeps MXFP4 (`ffn_(up|down)_exps\\.weight$=mxfp4`)",
+    ),
 ];
 
 /// What a set of one architecture keeps as converted: `tensor_allows_quantization`'s rows keyed to an architecture,

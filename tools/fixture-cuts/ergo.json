@@ -1,0 +1,46 @@
+{
+  "name": "ergo",
+  "arch": "ergo",
+  "source": "Amazon-FMR/Ergo",
+  "rev": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+  "expect": {"tensors": 1275, "data_bytes": 625993710592},
+  "layers": [0, 1, 2, 3],
+  "layer_prefix": "layers.",
+  "keep": [
+    "tok_embeddings.weight",
+    "output.weight",
+    "norm.weight"
+  ],
+  "drop": [],
+  "copy": [
+    "tokenizer.json",
+    "tokenizer.model",
+    "tokenizer_config.json",
+    "generation_config.json",
+    "chat_template.jinja"
+  ],
+  "widths": {
+    "dense_ff": {"keep": 1024, "align": 128},
+    "expert_ff": {"keep": 512, "align": 128}
+  },
+  "planes": [
+    {"base": "feed_forward.up", "axis": "rows", "width": "dense_ff",
+     "members": {"weight": 1}},
+    {"base": "feed_forward.down", "axis": "cols", "width": "dense_ff",
+     "members": {"weight": 1}},
+    {"base": "feed_forward", "axis": "expert_rows", "width": "expert_ff",
+     "members": {"up_proj": 1, "up_proj_scale": 1}},
+    {"base": "feed_forward", "axis": "expert_cols", "width": "expert_ff",
+     "members": {"down_proj": 2, "down_proj_scale": 32}}
+  ],
+  "config": {
+    "layer_count": "num_hidden_layers",
+    "widths": {
+      "first_dense_intermediate_size": "dense_ff",
+      "intermediate_size": "expert_ff",
+      "moe_intermediate_size": "expert_ff"
+    },
+    "per_layer": [],
+    "layer_names": []
+  }
+}

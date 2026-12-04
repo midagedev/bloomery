@@ -175,6 +175,7 @@ fn run_in(args: &[String], q8: bool, unit: u64) -> Res<()> {
     let options = folder::Options {
         arch,
         select: Select::of(drop, only)?,
+        source: false,
     };
     let shard_gib = shard_gib.unwrap_or(48);
     let [dir, prefix] = paths[..] else {
@@ -1201,6 +1202,7 @@ mod tests {
             let vocab = hf::vocab::Keys {
                 keys: keys.clone(),
                 added,
+                plain_added: Vec::new(),
                 stop,
             };
             match (served_as_hf(&keys, &vocab).map(|_| ()), refused) {
@@ -1258,6 +1260,7 @@ mod tests {
                 let mut absent = hf::vocab::Keys {
                     keys: keys.clone(),
                     added: vocab.added.clone(),
+                    plain_added: Vec::new(),
                     stop: vocab.stop.clone(),
                 };
                 absent
@@ -1274,6 +1277,7 @@ mod tests {
                 let mut absent = hf::vocab::Keys {
                     keys: keys.clone(),
                     added: vocab.added.clone(),
+                    plain_added: Vec::new(),
                     stop: vocab.stop.clone(),
                 };
                 absent
@@ -1294,6 +1298,7 @@ mod tests {
                 let mut expected = hf::vocab::Keys {
                     keys: both.clone(),
                     added: vocab.added.clone(),
+                    plain_added: Vec::new(),
                     stop: vocab.stop.clone(),
                 };
                 both.push(("tokenizer.ggml.add_bos_token".into(), Value::Bool(true)));
@@ -1560,6 +1565,11 @@ mod tests {
         ] {
             let mut f32 = entries.clone();
             f32.iter_mut().find(|(n, _, _)| n == source).unwrap().1 = Dtype::F32;
+            // The quantizer's source keeps the F32 the quantizer rewrites into its file type itself.
+            let (_, planned) =
+                plan_tensors(&checkpoint, &quant, &f32, false, Keep::Source).unwrap();
+            let p = planned.iter().find(|p| p.decl.name == target).unwrap();
+            assert_eq!(p.decl.type_id, GgmlType::F32.as_u32(), "{target}");
             for q8 in [false, true] {
                 let result = plan_tensors(&checkpoint, &quant, &f32, q8, Keep::Made);
                 if !q8 {

@@ -206,6 +206,8 @@ pub struct Plan {
     pub bytes_out: u64,
     /// The output's file bytes, headers and padding included.
     pub out_file_bytes: u64,
+    /// What the plan rests on that a reader of it should know (the input's [`Source::note`]).
+    pub note: Option<String>,
 }
 
 /// The output names: `PREFIX-0000i-of-0000n.gguf` under `--keep-split`, else the path as given.
@@ -295,6 +297,7 @@ impl Plan {
             bytes_in: 0,
             bytes_out: 0,
             out_file_bytes: 0,
+            note: None,
         };
         for (s, kv) in kvs.iter().enumerate() {
             let decls = p.shards[s]
@@ -390,6 +393,9 @@ impl Plan {
             self.items.len(),
             a.ftype
         );
+        if let Some(note) = &self.note {
+            let _ = writeln!(s, "input: {note}");
+        }
         for item in &self.items {
             let fate = match item.fate {
                 Fate::Convert(Target::Iq(_)) if a.cpu => "converted on the host",

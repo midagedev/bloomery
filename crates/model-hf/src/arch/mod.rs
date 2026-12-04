@@ -7,6 +7,7 @@ use serde_json::Value as Json;
 use crate::folder::{self, FolderMap};
 
 pub mod deepseek41;
+pub mod ergo;
 pub mod ernie55;
 pub mod exaone_moe;
 pub mod glm5next;
@@ -87,6 +88,11 @@ pub const MAPS: &[MapRow] = &[
         open: folder::open_as::<ernie55::Checkpoint>,
         architecture: folder::architecture_as::<ernie55::Checkpoint>,
     },
+    MapRow {
+        model_types: <ergo::Checkpoint as FolderMap>::MODEL_TYPES,
+        open: folder::open_as::<ergo::Checkpoint>,
+        architecture: folder::architecture_as::<ergo::Checkpoint>,
+    },
 ];
 
 /// A program's work with one folder map `M`, which [`with_split_map`] picks by the folder's
@@ -108,6 +114,7 @@ pub fn split_model_types() -> Vec<&'static str> {
         <kimi_k3::Checkpoint as FolderMap>::MODEL_TYPES,
         <exaone_moe::Checkpoint as FolderMap>::MODEL_TYPES,
         <ernie55::Checkpoint as FolderMap>::MODEL_TYPES,
+        <ergo::Checkpoint as FolderMap>::MODEL_TYPES,
     ]
     .concat()
 }
@@ -125,6 +132,8 @@ pub fn with_split_map<U: MapUse>(model_type: &str, user: U) -> Option<U::Out> {
         Some(user.with::<exaone_moe::Checkpoint>())
     } else if <ernie55::Checkpoint as FolderMap>::MODEL_TYPES.contains(&model_type) {
         Some(user.with::<ernie55::Checkpoint>())
+    } else if <ergo::Checkpoint as FolderMap>::MODEL_TYPES.contains(&model_type) {
+        Some(user.with::<ergo::Checkpoint>())
     } else {
         None
     }

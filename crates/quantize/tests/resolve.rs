@@ -237,6 +237,7 @@ fn the_architecture_rows_read_their_sets_and_refuse_another() {
         "deepseek41",
         "ernie5_5",
         "qwen4exp",
+        "ergo",
     ] {
         let m = Model::read(&set(arch)).unwrap();
         assert_eq!(
@@ -252,8 +253,84 @@ fn the_architecture_rows_read_their_sets_and_refuse_another() {
             && e.contains("exaone-moe")
             && e.contains("deepseek41")
             && e.contains("ernie5_5")
-            && e.contains("qwen4exp"),
+            && e.contains("qwen4exp")
+            && e.contains("ergo"),
         "{e}"
+    );
+}
+
+/// An ergo set under Q8_0 with llama-quantize's rule that keeps the routed stacks
+/// (`ffn_(up|down)_exps\.weight$=mxfp4`, Amazon Ergo's released experts): the stacks stay MXFP4; the
+/// attention, the head, the embedding, the dense block's and the shared experts' projections take the
+/// file type; the router, the correction bias, every norm and the two one-dimensional residual scales
+/// keep their type, as no row of `llama-quant.cpp` names the architecture and its arch-free rules
+/// leave them. Without the rule the stacks take the file type; under IQ1_S the fused query, key
+/// and value projection takes Q4_K, the output projection IQ2_XXS, and the embedding and the head
+/// the types their flags name. Mutant (red at `blk.1.ffn_up_exps.weight` under the rule): the rule
+/// dropped from the file; (red at `blk.0.attn_resid_scale.weight`) the scale typed.
+#[test]
+fn an_ergo_set_keeps_its_stacks_under_the_rule_and_the_rest_takes_the_file_type() {
+    use GgmlType::*;
+    let m = Model {
+        arch: "ergo",
+        n_layer_all: 4,
+        n_expert: 256,
+    };
+    let (qkv, up, down) = (
+        &[512u64, 640][..],
+        &[512u64, 256, 8][..],
+        &[256u64, 512, 8][..],
+    );
+    let (mat, wide, vec, rows) = (
+        &[512u64, 512][..],
+        &[512u64, 1024][..],
+        &[512u64][..],
+        &[512u64, 256][..],
+    );
+    let tensors: Vec<(&str, &[u64], GgmlType)> = vec![
+        ("token_embd.weight", &[512, 64], F32),
+        ("output.weight", &[512, 64], BF16),
+        ("output_norm.weight", vec, F32),
+        ("blk.0.attn_qkv.weight", qkv, BF16),
+        ("blk.0.attn_output.weight", mat, BF16),
+        ("blk.0.attn_norm.weight", vec, F32),
+        ("blk.0.attn_resid_scale.weight", vec, F32),
+        ("blk.0.ffn_resid_scale.weight", vec, F32),
+        ("blk.0.ffn_up.weight", wide, BF16),
+        ("blk.0.ffn_down.weight", &[1024, 512], BF16),
+        ("blk.1.attn_qkv.weight", qkv, BF16),
+        ("blk.1.ffn_gate_inp.weight", rows, F32),
+        ("blk.1.exp_probs_b.bias", &[256], F32),
+        ("blk.1.ffn_up_exps.weight", up, MXFP4),
+        ("blk.1.ffn_down_exps.weight", down, MXFP4),
+        ("blk.1.ffn_post_exp_norm.weight", rows, F32),
+        ("blk.1.ffn_up_shexp.weight", mat, BF16),
+        ("blk.1.ffn_down_shexp.weight", mat, BF16),
+        ("blk.1.ffn_post_shexp_norm.weight", vec, F32),
+    ];
+    let rule = r"ffn_(up|down)_exps\.weight$=mxfp4";
+    let got = run(&tensors, rule, &m, &opts(Ftype::Q8_0)).unwrap();
+    assert_eq!(
+        got,
+        [
+            Q8_0, Q8_0, F32, Q8_0, Q8_0, F32, F32, F32, Q8_0, Q8_0, Q8_0, F32, F32, MXFP4, MXFP4,
+            F32, Q8_0, Q8_0, F32
+        ]
+    );
+    let got = run(&tensors, "", &m, &opts(Ftype::Q8_0)).unwrap();
+    assert_eq!((got[13], got[14]), (Q8_0, Q8_0));
+    let iq = Options {
+        ftype: Ftype::Iq1S,
+        output_tensor_type: Some(Q6_K),
+        token_embedding_type: Some(Q8_0),
+    };
+    let got = run(&tensors, rule, &m, &iq).unwrap();
+    assert_eq!(
+        got,
+        [
+            Q8_0, Q6_K, F32, Q4_K, IQ2_XXS, F32, F32, F32, IQ1_S, IQ1_S, Q4_K, F32, F32, MXFP4,
+            MXFP4, F32, IQ1_S, IQ1_S, F32
+        ]
     );
 }
 

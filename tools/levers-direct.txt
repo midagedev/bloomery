@@ -118,6 +118,7 @@ crates/metal/src/arch/inkling2/layout.rs	BLOOMERY_REF_MODEL	gatestoml
 crates/model-hf/tests/common/ernie55_quantize.rs	E55Q_WORK	stays: the ERNIE quantize gate's scratch directory
 crates/model-hf/tests/ernie55_meta.rs	BLOOMERY_REF_MODEL	stays: the ERNIE checkpoint folder the harness opens
 crates/model-hf/tests/ernie55_quantize.rs	E55Q_SOURCE,E55Q_OUT,E55Q_OUT_FP8,E55Q_CUT	stays: the ERNIE quantize gate's source, output and cut folders
+crates/model-hf/tests/ergo_quantize.rs	ERGOQ_WORK,ERGOQ_OUT,ERGOQ_CUT,ERGOQ_FULL	stays: the Ergo quantize gate's scratch directory, the GGUF it keeps, the cut folder it reads and the released folder it plans
 crates/serve/tests/ernie55.rs	BLOOMERY_REF_MODEL	stays: the ERNIE checkpoint folder the serve gate opens
 crates/tokenizer/tests/ernie55.rs	BLOOMERY_REF_MODEL	stays: the ERNIE checkpoint folder the tokenizer gate opens
 crates/os/src/net.rs	OS_CLONE_TEST_CHILD	the clone test re-runs its own test binary as the child and marks it with this name; a test marker, not a lever

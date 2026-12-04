@@ -97,10 +97,10 @@ impl Weights {
 
 #[cfg(test)]
 mod tests {
-    use super::super::hparams::tests::{keys, tensors};
+    use super::super::hparams::tests::{keys, tensors, typed};
     use super::super::names::Qkv;
     use super::Inputs;
-    use crate::arch::synthetic::{V, header_shaped};
+    use crate::arch::synthetic::{V, header_typed};
     use crate::placement::accepts::program_of;
     use crate::placement::{KvBytes, PlacementError, Role};
     use runtime::stores::{F16_BYTES, ring_rows};
@@ -117,7 +117,7 @@ mod tests {
             ("tokenizer.ggml.model", V::Str("llama")),
             ("tokenizer.ggml.pre", V::Str("default")),
         ];
-        let path = header_shaped(tag, "ergo", &keys(), &global, &tensors(Qkv::Split));
+        let path = header_typed(tag, "ergo", &keys(), &global, &typed(&tensors(Qkv::Split)));
         let split = gguf::Split::open(&path).expect("the synthetic header opens");
         let got = (Inputs::describe(&split), Inputs::read(&split));
         drop(split);

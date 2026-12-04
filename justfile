@@ -3012,6 +3012,27 @@ gate-gpu-ernie55-e2e:
 gate-ernie55-quant:
     BLOOMERY_MODEL=ernie5_5 ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-ernie55-quant && bash tools/gate.sh --release -p bloomery-model-hf --test ernie55_quantize -- --include-ignored --nocapture --test-threads=1'
 
+# The Amazon Ergo fixture cut (tools/fixture-cuts/ergo.json; tools/ref/models/ergo.sh): the folder's first four layers (the dense block, two
+# window-512 layers, the full NoPE layer) with the dense width 1,024 and the expert width 512, every plane cut on whole 32-value MXFP4 blocks,
+# into /models/fixtures/ergo (`fixture cut` refuses an existing directory), then `fixture verify` against the source. ERGO_HF_FOLDER names
+# the source (default the released MXFP4 folder). The reads are the shards of layers 0 to 3 and the unlayered tensors, from the HDD that
+# holds the folder. Predicted wall [derived: 12.9 GB of embedding and head and four layers' shards of 9.7 GB at the HDD's sequential
+# rate, a cut writing 18.4 GB]: under 10 min.
+cut-ergo:
+    BLOOMERY_MODEL=ergo ./tools/box.sh 'cargo build --release -p bloomery-model-hf --bin fixture && target/release/fixture cut ${ERGO_HF_FOLDER:-/data/moved/models/Ergo-MXFP4} /models/fixtures/ergo --spec tools/fixture-cuts/ergo.json --card-budget 12G && target/release/fixture verify /models/fixtures/ergo --source ${ERGO_HF_FOLDER:-/data/moved/models/Ergo-MXFP4}'
+
+# bloomery-quantize on Amazon Ergo (crates/model-hf/tests/ergo_quantize.rs; docs/quantize.md's Ergo section), host only (--cpu, no card): a
+# toy folder of both block kinds in every stored format through `--hf --hf-arch ergo` and the rule `ffn_(up|down)_exps\.weight$=mxfp4`
+# (the ggml-org file's tensors, names, dims and types; every routed plane the checkpoint's block for block and its OCP MXFP4 value; every
+# Q8_0 matrix ggml's reference rule over the checkpoint's values; the F32 vectors and the residual gate's fold; the keys), the plan
+# printing and writing nothing, a folder whose shards are still arriving planned from its config, every refusal by name; then the fixture
+# cut (`just cut-ergo`, the fixture root's ergo, ERGOQ_CUT names another) written to a GGUF and held to the same clauses and to its
+# `bloomery.fixture.*` keys. The GGUF goes under the temp dir and is removed (ERGOQ_WORK moves it; ERGOQ_OUT keeps one). Fixture-only
+# (tools/ref/fixture-only.sh): the cut is four layers, the vendor's 64-layer folder is refused by name. Predicted wall [derived: the ERNIE
+# gate's build 32 s and its two runs over a 5.5 GB cut 17.5 s, scaled by bytes to this 18.4 GB cut]: under 5 min.
+gate-ergo-quant:
+    BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-ergo-quant && bash tools/gate.sh --release -p bloomery-model-hf --test ergo_quantize -- --include-ignored --nocapture --test-threads=1'
+
 # ERNIE 5.5 Flash Preview's two halves in one pass (host only, no card; the model folder is the profile's, tools/ref/models/ernie5_5.sh:
 # /models/ERNIE-5.5-Flash-Preview in the real tier, the cut tools/fixture-cuts/ernie55.json makes in /models/fixtures/ernie55 in the fixture tier).
 # The description: the config's keys, the header's reading, the layers' stores, the plan on one 32 GB card, the stems both halves name and the

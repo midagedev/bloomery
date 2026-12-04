@@ -333,6 +333,24 @@ impl Follow {
     }
 }
 
+/// The shell folder at `shell` for the folder `dir` whose shards are not all there: the shard headers the map `M`'s
+/// config derives, staged as sparse files under `shell` ([`stage_shell`]), for a plan read from them
+/// ([`folder::read_staged`]), as `Follow::plan` stages its own. Refused by name: a map that derives no table of what
+/// a folder stores, and every refusal of [`assign`].
+pub(crate) fn shell<M: FolderMap>(dir: &Path, shell: &Path) -> Result<(), Error> {
+    let config = folder::read_config(dir)?;
+    let Stored { tensors, skips } = M::parse(&config)?.stored().ok_or_else(|| {
+        Error::Refused(
+            "the map derives no table of the tensors a folder stores from its config, so a folder \
+             whose shards are not all there cannot be planned"
+                .into(),
+        )
+    })?;
+    let weight_map = Folder::weight_map(&dir.join(Folder::INDEX))?;
+    let (shard_of, table) = assign(tensors, skips, &weight_map)?;
+    stage_shell(dir, shell, &table, &shard_of)
+}
+
 /// The shard of each tensor the config derives, and each shard's tensors, from the index's
 /// `weight_map`. Refused by name: an index name the config does not derive and the map does not
 /// skip, and a derived tensor the index lacks.

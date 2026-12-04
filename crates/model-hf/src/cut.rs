@@ -8,8 +8,11 @@
 //!
 //! A `rows` cut takes the leading axis of a plane of any rank (a stacked experts tensor's leading
 //! axis is its experts, and a rank-1 plane a vector one entry a row); every axis below the cut
-//! stays whole. A member a plane set's instances may lack (a quant format that carries no global
-//! scale beside another that does) is `optional` in the spec.
+//! stays whole. A `cols` cut takes a 2-D plane's columns. A stack of experts whose experts are all
+//! kept and whose width is cut — a checkpoint storing each projection as one 3-D tensor
+//! `[experts, rows, cols]` — takes `expert_rows` (the first rows of every expert) or `expert_cols`
+//! (a prefix of every expert's row) on its 3-D planes. A member a plane set's instances may lack (a
+//! quant format that carries no global scale beside another that does) is `optional` in the spec.
 //!
 //! The cut knows no model. Which tensors are kept, which are sliced along which axis and in what
 //! block units, and which config fields move are the spec's data (`tools/fixture-cuts/<name>.json`
@@ -132,8 +135,15 @@ fn differs(what: impl Into<String>) -> CutError {
 /// The axis of a plane set a width cuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Axis {
+    /// A plane's leading axis, every axis below it whole.
     Rows,
+    /// A 2-D plane's columns: a prefix of every row.
     Cols,
+    /// The rows under the experts of a 3-D plane `[experts, rows, cols]`: the first rows of every
+    /// expert, every expert kept.
+    ExpertRows,
+    /// The columns of every expert's row of a 3-D plane: a prefix of every row of every expert.
+    ExpertCols,
 }
 
 /// A width of the cut: how many values it keeps and the block those must fill whole.
@@ -358,9 +368,11 @@ fn parse_planes(f: &mut Fields, widths: &[Width]) -> Result<Vec<PlaneSet>, CutEr
         let axis = match p.string("axis")?.as_str() {
             "rows" => Axis::Rows,
             "cols" => Axis::Cols,
+            "expert_rows" => Axis::ExpertRows,
+            "expert_cols" => Axis::ExpertCols,
             other => {
                 return Err(spec_err(format!(
-                    "planes[{i}].axis is {other}, rows or cols"
+                    "planes[{i}].axis is {other}, rows, cols, expert_rows or expert_cols"
                 )));
             }
         };
@@ -728,24 +740,33 @@ fn find_instances(spec: &Spec, items: &[(usize, &str)]) -> Result<Vec<Instance>,
 /// The values a matrix's planes span along the cut axis, each plane's stored extent times its
 /// unit; the planes must span the same values along the cut axis and span the same rows. A `rows`
 /// cut takes a plane's leading axis, of a plane of any rank (a rank-1 plane is a vector, its one
-/// axis its rows); a `cols` cut a 2-D plane's columns.
+/// axis its rows); a `cols` cut a 2-D plane's columns; an `expert_rows` or `expert_cols` cut the
+/// axis under the experts of a 3-D plane, whose leading axis every member shares.
 fn plane_extent(
     spec: &Spec,
     inst: &Instance,
     tensors: &[(&str, &[usize])],
 ) -> Result<u64, CutError> {
     let set = &spec.planes[inst.set];
-    let axis = if set.axis == Axis::Rows { 0 } else { 1 };
+    let stacked = matches!(set.axis, Axis::ExpertRows | Axis::ExpertCols);
     let mut common: Option<(u64, &str)> = None;
     let mut rows: Option<(u64, &str)> = None;
     for (&at, member) in inst.members.iter().zip(&set.members) {
         let Some(at) = at else { continue };
         let (name, shape) = tensors[at];
-        let rows_cut = set.axis == Axis::Rows;
-        let (cuts, bad_rank) = if rows_cut {
-            ("a plane's leading axis", shape.is_empty())
-        } else {
-            ("a 2-D plane's columns", shape.len() != 2)
+        let (axis, cuts, bad_rank) = match set.axis {
+            Axis::Rows => (0, "a plane's leading axis", shape.is_empty()),
+            Axis::Cols => (1, "a 2-D plane's columns", shape.len() != 2),
+            Axis::ExpertRows => (
+                1,
+                "the rows under a stacked plane's experts",
+                shape.len() != 3,
+            ),
+            Axis::ExpertCols => (
+                2,
+                "the columns of a stacked plane's expert rows",
+                shape.len() != 3,
+            ),
         };
         if bad_rank {
             return Err(CutError::Width {
@@ -756,7 +777,9 @@ fn plane_extent(
             });
         }
         let values = to_u64(shape[axis]) * member.along;
-        let matrix_rows = to_u64(shape[0]) * member.rows;
+        // A stacked plane's matrix rows are every expert's rows together.
+        let matrix_rows =
+            to_u64(shape[0]) * if stacked { to_u64(shape[1]) } else { 1 } * member.rows;
         let suffix = member.suffix.as_str();
         match (common, rows) {
             (Some((v, first)), _) if v != values => {
@@ -781,7 +804,8 @@ fn plane_extent(
 
 /// `tensor` cut to `keep` values along the set's axis, `unit` values to the element. A `rows` cut
 /// keeps the leading axis and every axis below it whole, so it is one contiguous prefix; a `cols`
-/// cut keeps a prefix of every row.
+/// cut keeps a prefix of every row; an `expert_rows` cut the first rows of every expert, one run
+/// an expert, and an `expert_cols` cut a prefix of every expert's row.
 fn slice(spec: &Spec, set: &PlaneSet, src: &Src, unit: u64) -> (Vec<usize>, View) {
     let width = &spec.widths[set.width];
     let kept = usize::try_from(width.keep / unit).expect("a kept count fits usize");
@@ -815,6 +839,31 @@ fn slice(spec: &Spec, set: &PlaneSet, src: &Src, unit: u64) -> (Vec<usize>, View
                 },
             )
         }
+        Axis::ExpertRows => {
+            let below = src.shape[2..].iter().copied().map(to_u64).product::<u64>();
+            let mut shape = Vec::with_capacity(src.shape.len());
+            shape.push(src.shape[0]);
+            shape.push(kept);
+            shape.extend_from_slice(&src.shape[2..]);
+            (
+                shape,
+                View {
+                    start: src.start,
+                    count: to_u64(src.shape[0]),
+                    take: width.keep / unit * below * elem,
+                    stride: to_u64(src.shape[1]) * below * elem,
+                },
+            )
+        }
+        Axis::ExpertCols => (
+            vec![src.shape[0], src.shape[1], kept],
+            View {
+                start: src.start,
+                count: to_u64(src.shape[0]) * to_u64(src.shape[1]),
+                take: width.keep / unit * elem,
+                stride: to_u64(src.shape[2]) * elem,
+            },
+        ),
     }
 }
 
@@ -4228,6 +4277,204 @@ pub(crate) mod tests {
             serde_json::from_str(&fs::read_to_string(out.join(CONFIG)).unwrap()).unwrap();
         assert_eq!(have["n_experts"], json!(2));
         verify(&out, Some(&src), &mut |_| {}).expect("the cut verifies");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A folder of stacked expert planes a checkpoint stores as one 3-D tensor a projection (Amazon
+    /// Ergo's `up_proj` `[experts, rows, in/2]` beside `up_proj_scale` `[experts, rows, in/32]`): an
+    /// `expert_rows` cut keeps the first rows of every expert of the codes and of the scale plane,
+    /// one run an expert; an `expert_cols` cut a prefix of every expert's row, each member at its
+    /// own unit (two E2M1 values a byte, one E8M0 scale 32 values). Every expert stays. Refused by
+    /// name: a member of another rank, a scale plane whose experts differ from its codes', and a
+    /// width a member's elements do not fill whole. The cut verifies against its source.
+    #[test]
+    fn a_stacked_expert_planes_width_is_cut_under_the_experts() {
+        let root = temp_dir("stacked-width");
+        // Two layers, four experts, every plane U8: the up projection `[4, 8, 16]` (8 rows of 32
+        // values) with a scale a row's block `[4, 8, 1]`; the down projection `[4, 6, 32]` (6 rows
+        // of 64 values) with `[4, 6, 2]`. `variant` 0 is that folder; 1 lays layer 0's codes out
+        // 2-D, `[32, 16]`, the same bytes; 2 gives layer 0's scale plane one expert of 8 rows of
+        // 4 blocks, `[1, 8, 4]`, the same bytes and the same width, a fourth of the rows.
+        let toy = |variant: usize| {
+            let mut v = vec![tensor("m.embed.weight", "BF16", &[16, 64])];
+            for l in 0..2 {
+                let p = format!("m.layers.{l}.ff.");
+                for (rest, mut shape) in [
+                    ("up", vec![4, 8, 16]),
+                    ("up_scale", vec![4, 8, 1]),
+                    ("down", vec![4, 6, 32]),
+                    ("down_scale", vec![4, 6, 2]),
+                ] {
+                    if l == 0 && variant == 1 && rest == "up" {
+                        shape = vec![32, 16];
+                    }
+                    if l == 0 && variant == 2 && rest == "up_scale" {
+                        shape = vec![1, 8, 4];
+                    }
+                    v.push(tensor(&format!("{p}{rest}"), "U8", &shape));
+                }
+            }
+            v
+        };
+        let write = |tag: &str, list: &[T]| {
+            let dir = root.join(tag);
+            fs::create_dir_all(&dir).unwrap();
+            let parts: Vec<(&str, &str, &[usize], &[u8])> = list
+                .iter()
+                .map(|t| {
+                    (
+                        t.name.as_str(),
+                        t.dtype,
+                        t.shape.as_slice(),
+                        t.data.as_slice(),
+                    )
+                })
+                .collect();
+            fs::write(
+                dir.join("model-00001-of-00001.safetensors"),
+                safetensors::write(&parts),
+            )
+            .unwrap();
+            let weight_map: Map<String, Value> = list
+                .iter()
+                .map(|t| (t.name.clone(), json!("model-00001-of-00001.safetensors")))
+                .collect();
+            fs::write(
+                dir.join(Folder::INDEX),
+                json!({"metadata": {"total_size": list.iter().map(|t| t.data.len()).sum::<usize>()},
+                       "weight_map": weight_map})
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(
+                dir.join(CONFIG),
+                json!({"num_hidden_layers": 2}).to_string(),
+            )
+            .unwrap();
+            dir
+        };
+        // The up codes keep their first 4 rows of 8 and their scales the same rows; the down codes
+        // keep the first 32 of 64 values of every row and their scales the one block of two.
+        let spec_text = |list: &[T], (keep, align): (u64, u64)| {
+            json!({
+                "name": "stacked-width", "arch": "ergo", "source": "toy/StackedWidth", "rev": "r1",
+                "expect": {"tensors": list.len(),
+                           "data_bytes": list.iter().map(|t| t.data.len()).sum::<usize>()},
+                "layers": [0, 1],
+                "layer_prefix": "m.layers.",
+                "keep": ["m.embed.weight"],
+                "drop": [],
+                "copy": [],
+                "widths": {"up_rows": {"keep": 4, "align": 1}, "ff": {"keep": keep, "align": align}},
+                "planes": [
+                    {"base": "ff", "axis": "expert_rows", "width": "up_rows",
+                     "members": {"up": 1, "up_scale": 1}},
+                    {"base": "ff", "axis": "expert_cols", "width": "ff",
+                     "members": {"down": 2, "down_scale": 32}},
+                ],
+                "config": {"layer_count": "num_hidden_layers", "widths": {},
+                           "per_layer": [], "layer_names": []},
+            })
+            .to_string()
+        };
+        let spec = |variant: usize, down: (u64, u64)| {
+            Spec::parse(&spec_text(&toy(variant), down)).unwrap()
+        };
+        let tensors = toy(0);
+        let src = write("src", &tensors);
+        let out = root.join("out");
+        cut(
+            &src,
+            &out,
+            &spec(0, (32, 32)),
+            &opts(DEFAULT_SHARD_BYTES),
+            &mut quiet,
+        )
+        .unwrap();
+        let folder = open(&out);
+        for l in 0..2 {
+            let t = |i: usize| &tensors[1 + l * 4 + i];
+            let (up, up_scale, down, down_scale) = (t(0), t(1), t(2), t(3));
+            let got = folder.raw(&up.name).unwrap();
+            assert_eq!(got.shape, &[4, 4, 16][..], "layer {l}: up");
+            for e in 0..4 {
+                assert!(
+                    got.bytes[e * 64..][..64] == up.data[e * 128..][..64],
+                    "layer {l}: expert {e}'s first rows of the codes"
+                );
+            }
+            let got = folder.raw(&up_scale.name).unwrap();
+            assert_eq!(got.shape, &[4, 4, 1][..], "layer {l}: up_scale");
+            for e in 0..4 {
+                assert!(
+                    got.bytes[e * 4..][..4] == up_scale.data[e * 8..][..4],
+                    "layer {l}: expert {e}'s first rows of the scales"
+                );
+            }
+            let got = folder.raw(&down.name).unwrap();
+            assert_eq!(got.shape, &[4, 6, 16][..], "layer {l}: down");
+            let scales = folder.raw(&down_scale.name).unwrap();
+            assert_eq!(scales.shape, &[4, 6, 1][..], "layer {l}: down_scale");
+            for r in 0..24 {
+                assert!(
+                    got.bytes[r * 16..][..16] == down.data[r * 32..][..16]
+                        && scales.bytes[r] == down_scale.data[r * 2],
+                    "layer {l}: expert row {r}'s first 32 values and their scale"
+                );
+            }
+        }
+        assert_eq!(
+            folder.raw("m.embed.weight").unwrap().bytes.len(),
+            16 * 64 * 2
+        );
+        verify(&out, Some(&src), &mut |_| {}).expect("the cut verifies");
+
+        // A plane of the set that is not stacked: the same bytes laid out 2-D.
+        let flat = write("flat", &toy(1));
+        let e = cut(
+            &flat,
+            &root.join("out-flat"),
+            &spec(1, (32, 32)),
+            &opts(DEFAULT_SHARD_BYTES),
+            &mut quiet,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e, CutError::Width { tensor, why, .. }
+                if tensor == "m.layers.0.ff.up"
+                    && why.contains("which cuts the rows under a stacked plane's experts")
+                    && why.contains("2-D")),
+            "{e}"
+        );
+        // A scale plane whose experts differ from its codes'.
+        let other = write("other", &toy(2));
+        let e = cut(
+            &other,
+            &root.join("out-other"),
+            &spec(2, (32, 32)),
+            &opts(DEFAULT_SHARD_BYTES),
+            &mut quiet,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e, CutError::Planes { base, why }
+                if base == "ff" && why == "up spans 32 rows and up_scale spans 8"),
+            "{e}"
+        );
+        // A width the codes fill and the scale plane's 32-value elements do not.
+        let e = cut(
+            &src,
+            &root.join("out-odd"),
+            &spec(0, (48, 16)),
+            &opts(DEFAULT_SHARD_BYTES),
+            &mut quiet,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e, CutError::Width { tensor, why, .. }
+                if tensor.contains("ff.down_scale") && why.contains("32-value elements")),
+            "{e}"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 

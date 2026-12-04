@@ -121,8 +121,11 @@ pub trait FolderMap: Sized {
     }
 
     /// The map reading its config under the architecture word `word` (`prepare --arch`); a map
-    /// with one word refuses any.
+    /// with one word takes that word and refuses any other.
     fn with_arch(self, word: &str) -> Result<Self, Error> {
+        if word == self.architecture() {
+            return Ok(self);
+        }
         Err(Error::Refused(format!(
             "--arch {word:?}: this map has one architecture word, {:?}",
             self.architecture()
@@ -195,6 +198,9 @@ pub enum Keep {
     /// Nowhere: every tensor is made, as in the split `prepare` writes ([`read`]) and in a
     /// draft, whose tensors join the part source.
     Made,
+    /// Nowhere, as [`Keep::Made`], for a split the quantizer reads ([`Options::source`]): a matrix
+    /// stored F32 stays F32 where the split `prepare` writes refuses it without the Q8_0 rewrite.
+    Source,
 }
 
 /// One tensor of the header and how it is made of the folder's.
@@ -395,7 +401,7 @@ pub fn read_staged<M: FolderMap>(
         skipped,
         kvs,
         ..
-    } = fold_with::<M>(shell, &read_config(dir)?, q8, Keep::Made, options)?;
+    } = fold_with::<M>(shell, &read_config(dir)?, q8, options.made(), options)?;
     let (kvs, tokenizer) = tokenized(dir, &checkpoint, kvs)?;
     Ok(Staged {
         checkpoint,
@@ -438,6 +444,21 @@ pub struct Options {
     pub arch: Option<String>,
     /// The tensors the split holds.
     pub select: Select,
+    /// The split is the quantizer's source (`--hf`), not a file for a card site: a matrix stored
+    /// F32 stays F32, which the quantizer rewrites into its file type, where `prepare` refuses it
+    /// without `BLOOMERY_PREPARE_Q8=1` ([`Keep::Source`]).
+    pub source: bool,
+}
+
+impl Options {
+    /// The keep of a split every tensor of which is made.
+    fn made(&self) -> Keep {
+        if self.source {
+            Keep::Source
+        } else {
+            Keep::Made
+        }
+    }
 }
 
 fn fold<M: FolderMap>(dir: &Path, config: &Json, q8: bool, keep: Keep) -> Result<Folded<M>, Error> {
@@ -520,7 +541,7 @@ pub fn read_with<M: FolderMap>(dir: &Path, q8: bool, options: &Options) -> Resul
         planned,
         skipped,
         kvs,
-    } = fold_with::<M>(dir, &read_config(dir)?, q8, Keep::Made, options)?;
+    } = fold_with::<M>(dir, &read_config(dir)?, q8, options.made(), options)?;
     let (mut kvs, tokenizer) = tokenized(dir, &checkpoint, kvs)?;
     kvs.extend(fixture_keys(dir)?);
     Ok(Read {
@@ -1257,7 +1278,7 @@ pub fn planned_tensors<S>(
         let source = &m.sources[0];
         let format = modelopt::format_of(&m.placed(plan)?)?;
         m.origin = match (keep, m.origin) {
-            (Keep::Made, _) => Origin::Made,
+            (Keep::Made | Keep::Source, _) => Origin::Made,
             (Keep::InPlace, Origin::Stack { ty, layout }) => {
                 // The stack is kept in the rows type its format gives ([`modelopt::type_of`]).
                 // The map names it where its folder holds one form; a folder whose layers hold
@@ -1296,14 +1317,18 @@ pub fn planned_tensors<S>(
                     }
                     if !q8 {
                         if format == Format::F32 {
-                            return Err(refuse(
-                                source,
-                                format!(
-                                    "{name} is stored {format}, a form its card site does not read; {PREPARE_Q8}=1 writes Q8_0"
-                                ),
-                            ));
+                            if keep != Keep::Source {
+                                return Err(refuse(
+                                    source,
+                                    format!(
+                                        "{name} is stored {format}, a form its card site does not read; {PREPARE_Q8}=1 writes Q8_0"
+                                    ),
+                                ));
+                            }
+                            m.role = Use::Matrix(Plain::F32);
+                        } else {
+                            m.role = Use::Matrix(Plain::Bf16);
                         }
-                        m.role = Use::Matrix(Plain::Bf16);
                     }
                 }
                 if format == Format::F32
@@ -1540,13 +1565,49 @@ pub fn served_as_hf(
     }
     for (id, ty) in types.iter().enumerate() {
         let id = u32::try_from(id).map_err(|_| format!("token {id} past u32"))?;
-        let control = served
-            .attr(id)
-            .is_some_and(|a| a & (tokenizer::attr::CONTROL | tokenizer::attr::UNKNOWN) != 0);
-        if control != (*ty == Value::I32(3)) {
+        // A token HF types control (3) is serving's control and one it types unknown (2) is
+        // serving's unknown (a SentencePiece vocabulary's unknown piece); nothing else is either,
+        // but a plain added token of HF's (typed user-defined, 4) that serving's loader also made
+        // control where the reference's names promote it (`<end_of_turn>`, `</s>`: the loader's
+        // control bit beside the piece's user-defined one).
+        let is = |t: i32| *ty == Value::I32(t);
+        let a = served.attr(id).unwrap_or(0);
+        let control = a & tokenizer::attr::CONTROL != 0;
+        let unknown = a & tokenizer::attr::UNKNOWN != 0;
+        let promoted = control
+            && is(4)
+            && a & tokenizer::attr::USER_DEFINED != 0
+            && vocab.plain_added.contains(&id);
+        if (control != is(3) && !promoted) || unknown != is(2) {
             return Err(
                 format!("serving control/rendering at token {id} differs from HF's").into(),
             );
+        }
+    }
+    // HF splits a text on each of its plain added tokens, so each one's spelling must come out of
+    // serving as that one id: split on (typed user-defined) or formed by the vocabulary's own
+    // merges (a whitespace-only run piece). `parse_special` is on: a control token written in a
+    // text is its id, as HF's plain added token is.
+    if !vocab.plain_added.is_empty() {
+        let Some(Value::Array(tokens)) = expected("tokenizer.ggml.tokens") else {
+            return Err("HF tokenizer has no tokenizer.ggml.tokens"
+                .to_string()
+                .into());
+        };
+        for &id in &vocab.plain_added {
+            let Some(Value::String(text)) = tokens.get(id as usize) else {
+                return Err(
+                    format!("HF's plain added token {id} is outside the vocabulary").into(),
+                );
+            };
+            let got = served.encode(text, false, true);
+            if got != [id] {
+                return Err(format!(
+                    "serving encodes HF's plain added token {text:?} (id {id}) as {got:?}, where \
+                     HF keeps it one token"
+                )
+                .into());
+            }
         }
     }
     for (key, actual) in [

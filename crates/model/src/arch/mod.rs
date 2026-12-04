@@ -1159,6 +1159,8 @@ pub(crate) mod synthetic {
         Q4K,
         /// NVFP4: blocks of 64 values in 36 bytes; the first dim a multiple of 64.
         Nvfp4,
+        /// MXFP4 (OCP): blocks of 32 values in 17 bytes (an E8M0 scale and 16 bytes of codes).
+        Mxfp4,
         /// IQ2_XXS: blocks of 256 values in 66 bytes; the first dim a multiple of
         /// 256.
         Iq2Xxs,
@@ -1187,6 +1189,13 @@ pub(crate) mod synthetic {
                         "{n} values are not whole NVFP4 blocks"
                     );
                     (40, n / 64 * 36)
+                }
+                Ty::Mxfp4 => {
+                    assert!(
+                        n.is_multiple_of(32),
+                        "{n} values are not whole MXFP4 blocks"
+                    );
+                    (gguf::GgmlType::MXFP4.as_u32(), n / 32 * 17)
                 }
                 Ty::Iq2Xxs => {
                     assert!(

@@ -122,7 +122,7 @@ pub struct Normal {
 /// | NVFP4 compressed-tensors | as NVFP4, `.scale` the reciprocal of `weight_global_scale` | as NVFP4 |
 /// | F8_E4M3 with one scale a block (MXFP8's E8M0 a 32 values, an FP8 block format's), a row or the tensor | the card type the format is held in ([`Format::card_type`]): [`GgmlType::FP8_B128`] or [`GgmlType::MXFP8`], values as stored, each row block the scale of the checkpoint's block it lies in (`fp8_append`) | MXFP8 alone: [`GgmlType::MXFP8`], each row's blocks as the matrix's |
 /// | NVFP4 or MXFP8 experts of an `inkling2` checkpoint, one 3-D tensor a matrix ([`Format::Nvfp4Amax`], [`Format::Mxfp8Stacked`]) | NVFP4 (40), `.scale` an expert (its `amax` over the outer denominator), or [`GgmlType::MXFP8`], the stack's experts written one after another (`stacked_experts`) | none |
-/// | MXFP4 (OCP): E2M1 pairs, one E8M0 a 32 values | [`GgmlType::MXFP4`], each block's scale byte as stored and its codes moved to ggml's order (`mxfp4_append`), a stack one matrix an expert | none |
+/// | MXFP4 (OCP): E2M1 pairs, one E8M0 a 32 values; as a stack of experts one bare 3-D tensor beside its scale plane ([`Format::Mxfp4Stacked`]) | [`GgmlType::MXFP4`], each block's scale byte as stored and its codes moved to ggml's order (`mxfp4_append`), a stack one matrix an expert | none |
 /// | MLX affine, 4 or 8 bits, groups of 64 | the card type the format is held in: [`GgmlType::MLX_A4`] or [`GgmlType::MLX_A8`] for BF16 scales and biases, [`GgmlType::MLX_A4H`] or [`GgmlType::MLX_A8H`] for F16 ones, each group's words, scale and bias as stored, a stack one tensor `[k, rows, n_expert]` (`mlx_affine`) | none |
 /// | BF16, F32 | Q8_0, F32 or BF16 as [`Plain`] says | none |
 /// | F16 | F32 only, each value widened exactly; Q8_0 and BF16 have no type for it | none |
@@ -168,7 +168,7 @@ pub fn type_of(format: Format, role: Use) -> Option<u32> {
             Some(GgmlType::F32.as_u32())
         }
         (Format::Bf16, Use::Matrix(Plain::Bf16)) => Some(GgmlType::BF16.as_u32()),
-        (Format::Mxfp4, Use::Matrix(_)) => Some(GgmlType::MXFP4.as_u32()),
+        (Format::Mxfp4 | Format::Mxfp4Stacked, Use::Matrix(_)) => Some(GgmlType::MXFP4.as_u32()),
         (Format::Fp8Tensor, Use::Rows) => Some(GgmlType::F8E4M3_ROWS.as_u32()),
         (Format::Mxfp8, Use::Rows) => Some(GgmlType::MXFP8.as_u32()),
         _ => None,
@@ -270,6 +270,16 @@ pub fn normalize<'a>(
         };
         return stacked_experts(&get, *source, type_id);
     }
+    if format == Format::Mxfp4Stacked {
+        let [source] = sources else {
+            return Err(refuse(format!(
+                "in a stack of {}: a stack of expert planes is one tensor",
+                sources.len()
+            )));
+        };
+        let experts = stacked_planes(&get, *source)?.2.experts;
+        return stacked_mxfp4(&get, *source, role, 0..experts);
+    }
     if let Some(mut stack) = Stack::of(format, role, sources.len()) {
         for &source in sources {
             stack.push(&get, source)?;
@@ -322,6 +332,12 @@ pub fn normalize_part<'a>(
 ) -> Result<Normal, Error> {
     let cuts = match plan_part(&get, sources, role, dims, at)? {
         PartPlan::Sources(r) => return normalize(get, &sources[r], role),
+        PartPlan::Stacked(r) => {
+            let [source] = sources else {
+                unreachable!("plan_part names a stack of one source")
+            };
+            return stacked_mxfp4(&get, *source, role, r);
+        }
         PartPlan::Cuts(cuts) => cuts,
     };
     let encoding = csf::Encoding::of(sources[0].1.format);
@@ -414,6 +430,23 @@ pub fn part_runs<'a>(
 ) -> Result<StoredRuns, Error> {
     let (read, cuts) = match plan_part(&get, sources, role, dims, at)? {
         PartPlan::Sources(r) => (&sources[r], vec![]),
+        // The experts' own planes and scale planes, whole.
+        PartPlan::Stacked(r) => {
+            let [source] = sources else {
+                unreachable!("plan_part names a stack of one source")
+            };
+            let (_, _, p) = stacked_planes(&get, *source)?;
+            let [scale] = source.1.companions.as_slice() else {
+                unreachable!("stacked_planes names one scale plane")
+            };
+            let run = |per: usize| {
+                std::iter::once((r.start * per) as u64..(r.end * per) as u64).collect::<Vec<_>>()
+            };
+            return Ok(vec![
+                (source.0.to_string(), run(p.rows * p.k / 2)),
+                (scale.clone(), run(p.rows * p.k / 32)),
+            ]);
+        }
         PartPlan::Cuts(cuts) => (sources, cuts),
     };
     let mut out = Vec::new();
@@ -436,6 +469,8 @@ pub fn part_runs<'a>(
 /// a vector's values), or each weight and block scale cut.
 enum PartPlan {
     Sources(Range<usize>),
+    /// The experts of one stack of expert planes, read as [`stacked_mxfp4`] reads them.
+    Stacked(Range<usize>),
     Cuts(Vec<Cut>),
 }
 
@@ -468,6 +503,44 @@ fn plan_part<'a>(
     type_of(format, role)
         .ok_or_else(|| refuse(first, format!("read as {role:?} has no GGUF type here")))?;
     let n = sources.len();
+    if format == Format::Mxfp4Stacked {
+        let [(weight, placed)] = sources else {
+            return Err(refuse(
+                first,
+                format!("in a stack of {n}: a stack of expert planes is one tensor"),
+            ));
+        };
+        let (w, _, p) = stacked_planes(get, (weight, placed))?;
+        if dims != [p.k as u64, p.rows as u64, p.experts as u64] {
+            return Err(refuse(
+                weight,
+                format!(
+                    "{dims:?} are not [k, rows, experts] of the stored {:?}",
+                    w.shape
+                ),
+            ));
+        }
+        if dim != 2 {
+            return Err(refuse(
+                weight,
+                format!(
+                    "values {at:?} along dim {dim} of {dims:?}: an expert stack's planes are read \
+                     whole, its experts alone in part"
+                ),
+            ));
+        }
+        let picked = usize::try_from(at.start)
+            .ok()
+            .zip(usize::try_from(at.end).ok())
+            .filter(|&(a, b)| a < b && b <= p.experts)
+            .ok_or_else(|| {
+                refuse(
+                    weight,
+                    format!("experts {at:?} of a stack of {}", p.experts),
+                )
+            })?;
+        return Ok(PartPlan::Stacked(picked.0..picked.1));
+    }
     let matrix = match dims {
         [k, rows, experts] if *experts == n as u64 && get(first)?.shape.len() == 2 => {
             vec![*k, *rows]
@@ -1848,6 +1921,150 @@ fn mxfp4_append<'a>(
         }
     }
     Ok([rows, k])
+}
+
+/// The geometry of a stack of expert planes ([`Format::Mxfp4Stacked`]): its experts, the rows an
+/// expert's matrix holds and its `k` values.
+struct Planes {
+    experts: usize,
+    rows: usize,
+    k: usize,
+}
+
+/// The bare 3-D weight `source` places and the scale plane its place names, held to the form: U8
+/// or I8 E2M1 pairs `[experts, rows, k/2]` of whole 32-value blocks, and a U8 or F8_E8M0 scale
+/// plane `[experts, rows, k/32]` whose bytes fill it. Each refusal names the tensor it is about.
+fn stacked_planes<'a>(
+    get: &impl Fn(&str) -> Result<Raw<'a>, safetensors::Error>,
+    (weight, placed): (&str, &Placed),
+) -> Result<(Raw<'a>, Raw<'a>, Planes), Error> {
+    let refuse = |name: &str, what: String| Error::Format {
+        name: name.to_string(),
+        format: placed.format,
+        what,
+    };
+    let [scale] = placed.companions.as_slice() else {
+        return Err(refuse(weight, "its place names no scale plane".into()));
+    };
+    let (w, s) = (get(weight)?, get(scale)?);
+    let &[experts, rows, half] = w.shape else {
+        return Err(refuse(
+            weight,
+            format!("shape {:?}, not [experts, rows, k/2]", w.shape),
+        ));
+    };
+    let k = half * 2;
+    if !matches!(w.dtype, Dtype::U8 | Dtype::I8)
+        || experts == 0
+        || rows == 0
+        || !k.is_multiple_of(32)
+        || Some(w.bytes.len()) != experts.checked_mul(rows).and_then(|n| n.checked_mul(half))
+    {
+        return Err(refuse(
+            weight,
+            format!(
+                "{} {:?} ({} bytes), not E2M1 pairs of experts, each [rows, k/2] of whole 32-value blocks",
+                w.dtype.name(),
+                w.shape,
+                w.bytes.len()
+            ),
+        ));
+    }
+    let blocks = k / 32;
+    if !matches!(s.dtype, Dtype::U8 | Dtype::F8E8M0)
+        || s.shape != [experts, rows, blocks]
+        || Some(s.bytes.len())
+            != experts
+                .checked_mul(rows)
+                .and_then(|n| n.checked_mul(blocks))
+    {
+        return Err(refuse(
+            scale,
+            format!(
+                "{} {:?} ({} bytes): not one E8M0 scale a 32 values of each of {experts} experts' [{rows}, {k}]",
+                s.dtype.name(),
+                s.shape,
+                s.bytes.len()
+            ),
+        ));
+    }
+    Ok((w, s, Planes { experts, rows, k }))
+}
+
+/// The experts `experts` of a stack of expert planes, as [`Stack`] writes them: each one's
+/// `[rows, k/2]` codes and `[rows, k/32]` scales read as a 2-D MXFP4 weight
+/// ([`mxfp4_append`] moves its codes and scale bytes, refusing a scale that is no scale), expert
+/// after expert into GGUF's MXFP4 blocks, `[k, rows, experts]` with no tensor scale.
+///
+/// # Errors
+///
+/// [`stacked_planes`]' refusals, an expert range outside the stack, and every refusal of
+/// [`Stack::push`], each by name; a refusal of one expert's plane (a scale byte that is no scale)
+/// names the expert beside its row and block.
+fn stacked_mxfp4<'a>(
+    get: &impl Fn(&str) -> Result<Raw<'a>, safetensors::Error>,
+    source: (&str, &Placed),
+    role: Use,
+    experts: Range<usize>,
+) -> Result<Normal, Error> {
+    let (weight, placed) = source;
+    let (w, s, planes) = stacked_planes(get, source)?;
+    if experts.start > experts.end || experts.end > planes.experts {
+        return Err(Error::Format {
+            name: weight.to_string(),
+            format: placed.format,
+            what: format!("experts {experts:?} of a stack of {}", planes.experts),
+        });
+    }
+    let (rows, k) = (planes.rows, planes.k);
+    let [scale] = placed.companions.as_slice() else {
+        return Err(Error::Format {
+            name: weight.to_string(),
+            format: placed.format,
+            what: "its place names no scale plane".into(),
+        });
+    };
+    let (w_shape, s_shape) = ([rows, k / 2], [rows, k / 32]);
+    let (codes, scales) = (rows * (k / 2), rows * (k / 32));
+    let per_expert = Placed {
+        format: Format::Mxfp4,
+        companions: vec![scale.clone()],
+    };
+    let mut stack = Stack::of(Format::Mxfp4, role, experts.len()).ok_or_else(|| Error::Format {
+        name: weight.to_string(),
+        format: placed.format,
+        what: format!("read as {role:?} has no GGUF type here"),
+    })?;
+    for e in experts {
+        let view = |name: &str| {
+            Ok::<_, safetensors::Error>(if name == weight {
+                Raw {
+                    dtype: w.dtype,
+                    shape: &w_shape,
+                    bytes: &w.bytes[e * codes..][..codes],
+                }
+            } else {
+                Raw {
+                    dtype: s.dtype,
+                    shape: &s_shape,
+                    bytes: &s.bytes[e * scales..][..scales],
+                }
+            })
+        };
+        // A refusal of the expert's own plane counts its rows and blocks from the expert's first:
+        // name the expert, or expert 200's scale reads as expert 0's.
+        stack
+            .push(view, (weight, &per_expert))
+            .map_err(|err| match err {
+                Error::Format { name, format, what } => Error::Format {
+                    name,
+                    format,
+                    what: format!("expert {e}: {what}"),
+                },
+                other => other,
+            })?;
+    }
+    stack.finish()
 }
 
 /// The F8_E4M3 weight `sources` (exactly one: a stack of Q8_0 has no type here) in Q8_0, which
@@ -5318,6 +5535,188 @@ mod tests {
             .to_string();
         assert!(
             e.contains("s.w2_weight_scale") && e.contains("[3, 4, 2]"),
+            "{e}"
+        );
+    }
+
+    /// A stack of expert planes ([`Format::Mxfp4Stacked`]: Ergo's `up_proj` `[experts, rows, k/2]`
+    /// beside `up_proj_scale` `[experts, rows, k/32]`) is each expert's own 2-D MXFP4 bytes in
+    /// order, `[k, rows, experts]`, with no scale beside it; a part along the experts is those
+    /// experts' bytes, with the stored runs of both planes. Refused by name: a part under another
+    /// dim, two sources, a scale plane of another grid and a scale byte of 255 in expert 2's plane.
+    ///
+    /// FAIL-first: the expert offset of the codes (`e * codes`) moved to another expert's plane, and
+    /// that of the scales (`e * scales`), each reddens the bytes' order. (A stack read as one 2-D
+    /// weight of `experts * rows` rows is the same bytes, and never red.)
+    #[test]
+    fn stacked_mxfp4_experts_are_each_a_2d_mxfp4_weight_in_order() {
+        let (experts, rows, k) = (3usize, 4usize, 64usize);
+        let codes: Vec<u8> = (0..experts * rows * k / 2)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect();
+        let scales: Vec<u8> = (0..experts * rows * k / 32)
+            .map(|i| 118 + (i % 7) as u8)
+            .collect();
+        let mut tensors = vec![
+            (
+                "l.up_proj".to_string(),
+                "U8",
+                vec![experts, rows, k / 2],
+                codes.clone(),
+            ),
+            (
+                "l.up_proj_scale".to_string(),
+                "U8",
+                vec![experts, rows, k / 32],
+                scales.clone(),
+            ),
+        ];
+        for e in 0..experts {
+            tensors.extend([
+                (
+                    format!("m.{e}.weight_packed"),
+                    "U8",
+                    vec![rows, k / 2],
+                    codes[e * rows * k / 2..][..rows * k / 2].to_vec(),
+                ),
+                (
+                    format!("m.{e}.weight_scale"),
+                    "U8",
+                    vec![rows, k / 32],
+                    scales[e * rows * k / 32..][..rows * k / 32].to_vec(),
+                ),
+            ]);
+        }
+        let st = file(tensors);
+        let role = Use::Matrix(Plain::Q8_0);
+        let placed = Placed {
+            format: Format::Mxfp4Stacked,
+            companions: vec!["l.up_proj_scale".into()],
+        };
+        let stacked = normalize(|n| st.raw(n), &[("l.up_proj", &placed)], role).unwrap();
+        assert_eq!(stacked.type_id, GgmlType::MXFP4.as_u32());
+        let dims = [k as u64, rows as u64, experts as u64];
+        assert_eq!(stacked.dims, dims);
+        assert!(stacked.scale.is_empty());
+        let mut want = vec![];
+        for e in 0..experts {
+            let p = Placed {
+                format: Format::Mxfp4,
+                companions: vec![format!("m.{e}.weight_scale")],
+            };
+            let n = normalize(
+                |n| st.raw(n),
+                &[(&format!("m.{e}.weight_packed"), &p)],
+                role,
+            )
+            .unwrap();
+            assert_eq!(n.dims, [k as u64, rows as u64]);
+            want.extend(n.bytes);
+        }
+        assert_eq!(stacked.bytes, want);
+        assert_eq!(want.len(), experts * rows * (k / 32) * 17);
+        // A part along the experts is those experts' bytes, of both planes' stored runs.
+        let per = rows * (k / 32) * 17;
+        let part = normalize_part(
+            |n| st.raw(n),
+            &[("l.up_proj", &placed)],
+            role,
+            &dims,
+            (2, 1..3),
+        )
+        .unwrap();
+        assert_eq!(part.bytes, want[per..]);
+        assert_eq!(part.dims, [k as u64, rows as u64, 2]);
+        let runs = part_runs(
+            |n| st.raw(n),
+            &[("l.up_proj", &placed)],
+            role,
+            &dims,
+            (2, 1..3),
+        )
+        .unwrap();
+        assert_eq!(
+            runs,
+            [
+                (
+                    "l.up_proj".to_string(),
+                    std::iter::once((rows * (k / 2)) as u64..(3 * rows * (k / 2)) as u64)
+                        .collect::<Vec<_>>()
+                ),
+                (
+                    "l.up_proj_scale".to_string(),
+                    std::iter::once((rows * (k / 32)) as u64..(3 * rows * (k / 32)) as u64)
+                        .collect::<Vec<_>>()
+                ),
+            ]
+        );
+        for at in [(0, 0..32), (1, 0..2), (2, 1..4)] {
+            let e = normalize_part(
+                |n| st.raw(n),
+                &[("l.up_proj", &placed)],
+                role,
+                &dims,
+                at.clone(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("l.up_proj"), "{at:?}: {e}");
+            if at.0 != 2 {
+                assert!(e.contains("its experts alone in part"), "{at:?}: {e}");
+            } else {
+                assert!(e.contains("of a stack of 3"), "{at:?}: {e}");
+            }
+        }
+        let two = [("l.up_proj", &placed), ("l.up_proj", &placed)];
+        let e = normalize(|n| st.raw(n), &two, role)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("one tensor"), "{e}");
+        // A scale plane of another grid.
+        let grid = file(vec![
+            (
+                "l.up_proj".to_string(),
+                "U8",
+                vec![experts, rows, k / 2],
+                codes.clone(),
+            ),
+            (
+                "l.up_proj_scale".to_string(),
+                "U8",
+                vec![experts, rows / 2, k / 32],
+                scales[..experts * rows / 2 * k / 32].to_vec(),
+            ),
+        ]);
+        let e = normalize(|n| grid.raw(n), &[("l.up_proj", &placed)], role)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("l.up_proj_scale") && e.contains("not one E8M0 scale"),
+            "{e}"
+        );
+        // A scale byte of 255 in expert 2's plane.
+        let bad_codes = codes;
+        let mut bad_scales = scales;
+        bad_scales[2 * rows * k / 32] = 255;
+        let bad = file(vec![
+            (
+                "l.up_proj".to_string(),
+                "U8",
+                vec![experts, rows, k / 2],
+                bad_codes,
+            ),
+            (
+                "l.up_proj_scale".to_string(),
+                "U8",
+                vec![experts, rows, k / 32],
+                bad_scales,
+            ),
+        ]);
+        let e = normalize(|n| bad.raw(n), &[("l.up_proj", &placed)], role)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("l.up_proj") && e.contains("expert 2: row 0 block 0: scale byte 0xff"),
             "{e}"
         );
     }
