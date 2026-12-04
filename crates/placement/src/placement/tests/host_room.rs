@@ -326,3 +326,47 @@ fn the_fallback_figure_names_itself() {
     );
     assert_eq!(workstation::HostRead::Machine.word(), "machine");
 }
+
+/// A paged plan on Windows names what the user can set, by the case: with no arena the room that holds every
+/// host expert, with an arena read around the cache the lever that reads through it; every other case says
+/// nothing (mutants: the platform test dropped, the arena test swapped, the total counting the paged bytes
+/// alone, the buffered case still naming the lever it already has).
+#[test]
+fn a_paged_plan_on_windows_names_what_to_set() {
+    let (paged, resident) = (4 * GIB, 10 * GIB);
+    let none = windows_paging_note(true, paged, resident, 0, true).expect("no arena: a line");
+    assert!(
+        none.contains("pages 4294967296 B of routed experts through the file mapping (arena=0)"),
+        "{none}"
+    );
+    assert!(
+        none.contains(
+            "BLOOMERY_HOST_ROOM that holds all 15032385536 B of the host's routed experts"
+        ),
+        "{none}"
+    );
+    assert!(!none.contains("NVTIER_READ"), "{none}");
+    let arena =
+        windows_paging_note(true, paged, resident, 3 * GIB, true).expect("an arena: a line");
+    assert!(
+        arena.contains("BLOOMERY_NVTIER_READ=direct")
+            && arena.contains("BLOOMERY_NVTIER_READ=buffered")
+            && arena.contains("(4294967296 B in all)"),
+        "{arena}"
+    );
+    assert!(!arena.contains("working set"), "{arena}");
+    // Another platform, a plan that pages nothing and an arena already read through the cache say nothing.
+    for (windows, paged, granted, direct) in [
+        (false, paged, 0, true),
+        (false, paged, 3 * GIB, true),
+        (true, 0, 0, true),
+        (true, 0, 3 * GIB, true),
+        (true, paged, 3 * GIB, false),
+    ] {
+        assert_eq!(
+            windows_paging_note(windows, paged, resident, granted, direct),
+            None,
+            "windows {windows}, paged {paged}, arena {granted}, direct {direct}"
+        );
+    }
+}

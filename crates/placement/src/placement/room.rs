@@ -798,6 +798,52 @@ pub fn nvme_arena_of(dial: &ArenaDial, given: Option<u64>) -> Result<u64, Placem
     Ok(room - floor)
 }
 
+/// The load's line for a paged plan on Windows, what the user can set about it, or `None` off Windows
+/// (`windows` is the caller's `cfg!(windows)`) and for a plan that pages nothing. `paged` is the routed-expert
+/// bytes the host leg reads past RAM ([`HostTotals::nvme_expert_bytes`]), `resident` those it holds
+/// ([`HostTotals::expert_bytes`]), `granted` the arena the load granted the NVMe tier and `direct` whether the
+/// tier reads around the system cache (`BLOOMERY_NVTIER_READ=direct`, the default; read only with an arena).
+///
+/// - No arena: the host leg reads the file mapping, and a page it touches joins the process's working set, which
+///   Windows lets pass its maximum while memory is abundant (`SetProcessWorkingSetSizeEx`: "If memory is abundant,
+///   the system might allow an application to exceed its maximum working set limit"). The working set therefore
+///   stands above the room until the system trims it to the standby cache. A room that holds every host expert
+///   pages none of them. No Windows call here changes that without a hard maximum whose effect on the host leg is
+///   not known (docs/windows-build.md "Working set").
+/// - An arena and direct reads: the shards are opened with `FILE_FLAG_NO_BUFFERING` (`os::open_direct`), so an
+///   expert the arena does not hold is read from the drive again at every call; `buffered` reads through the
+///   cache.
+#[must_use]
+pub fn windows_paging_note(
+    windows: bool,
+    paged: u64,
+    resident: u64,
+    granted: u64,
+    direct: bool,
+) -> Option<String> {
+    use bloomery_levers::{HOST_ROOM, NVTIER_READ};
+    if !windows || paged == 0 {
+        return None;
+    }
+    Some(match (granted, direct) {
+        (0, _) => format!(
+            "host experts: this plan pages {paged} B of routed experts through the file mapping (arena=0). \
+             Windows lets a working set pass its maximum while memory is abundant, so the pages the host \
+             leg reads stay in this process's working set, above {HOST_ROOM}, until the system trims them to \
+             the standby cache. A {HOST_ROOM} that holds all {total} B of the host's routed experts, and the \
+             plan's other host bytes, pages none of them",
+            total = resident.saturating_add(paged),
+        ),
+        (_, true) => format!(
+            "nvtier: the arena's reads open the shards without the system cache on Windows \
+             (FILE_FLAG_NO_BUFFERING, {NVTIER_READ}=direct), so each call reads from the drive again the \
+             paged experts ({paged} B in all) that are not in the arena at that call; {NVTIER_READ}=buffered reads them \
+             through the cache (not measured on Windows)"
+        ),
+        (_, false) => return None,
+    })
+}
+
 /// The floor is `base + 3 W`: `base` the need with no routed expert on the
 /// host, `W` the host bytes of the layer with the most — the room's host
 /// terms beside the routed experts hold `1 W` of host-served expert

@@ -152,10 +152,22 @@ What was run on one RTX 5090 (driver 621.24, Windows 11):
 ## The Windows archive
 
 `tools/release/build-windows.sh [--allow-dirty] <version> [<commit>]` (`just release-build-windows`) builds
-`bloomery-serve.exe` and `bloomery-quantize.exe` for x86-64-v3 into `target/portable-windows-sm120a/`, checks them and
-packs `target/release-dist/bloomery-<version>-windows-x86_64-cuda-sm120a.zip` with a `.sha256` beside it. The zip has
+`bloomery-serve.exe` and `bloomery-quantize.exe` for x86-64-v3 into `target/portable-windows-<arch>/`, checks them and
+packs `target/release-dist/bloomery-<version>-windows-x86_64-cuda-<arch>.zip` with a `.sha256` beside it. The zip has
 the Linux tarball's layout: `bin/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `serving.md`, `README.md`
 (`tools/release/README.release-windows.md`), `VERSION`, and a `SHA256SUMS` of the other files.
+
+A run builds the archive of one CUDA arch, as `tools/release/build.sh` does on Linux, and `BLOOMERY_ARCH` picks it. A
+release is two runs, one for each archive, each in a build directory of its own:
+
+| Run | Archive | PTX it carries | Loads on |
+|---|---|---|---|
+| `BLOOMERY_ARCH=sm_120a just release-build-windows <version>` (unset is the same) | `bloomery-<version>-windows-x86_64-cuda-sm120a.zip` | `sm_120a` | compute capability 12.0 alone (the RTX 50 series, the RTX PRO Blackwell cards) |
+| `BLOOMERY_ARCH=sm_86 just release-build-windows <version>` | `bloomery-<version>-windows-x86_64-cuda-sm86.zip` | `sm_86` | any card of compute capability 8.6 or newer, by the driver compiling the PTX on the first start (the RTX 30 series on) |
+
+Any other `BLOOMERY_ARCH`, the empty one included, ends the script with 64 before anything is built. The sm_86 archive
+was added without a Windows run: its script paths and checks are tested on stub tools (`--self-test`), and no sm_86
+binary has been built or started on Windows.
 
 - Before it builds, the script runs `tools/oxide-host.sh`, as every `cargo oxide` build here does. That writes
   `.cargo/cuda-oxide.toml` (the CPU flags, the `/STACK` link-arg and the backend) and refuses by name an llc of another
@@ -166,7 +178,7 @@ the Linux tarball's layout: `bin/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `servin
   621.24, Inkling 2 Mini, draft off) read a plain decode step at 14.3 to 14.7 ms on such a build and 5.26 to 5.41 ms on
   a build with the patched backend.
 - After the build, before anything is packed, three checks refuse the archive by name:
-  - Every `*.linked.ll` in the device codegen's output (`target/portable-windows-sm120a/oxide-out`) has its
+  - Every `*.linked.ll` in the device codegen's output (`target/portable-windows-<arch>/oxide-out`) has its
     `*.linked.opt.ll` beside it, which is the proof that `opt` ran, and `bloomery_gpu`'s is among them. The small crates'
     modules pass without the patch; the big one does not.
   - Each binary's embedded PTX holds at most 64 `.func` declarations. Optimized IR inlines its helpers and leaves a
@@ -187,8 +199,9 @@ the Linux tarball's layout: `bin/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `servin
 - The binaries import Windows' own DLLs (the Universal CRT through `api-ms-win-crt-*`) and `VCRUNTIME140.dll`. The
   driver's `nvcuda.dll` is loaded at run time, and no CUDA toolkit DLL is needed. The script copies the imported VC
   runtime DLLs from the build host's VC redist folder into `bin/`, and refuses a binary that imports any other DLL.
-- The GPU code stays sm_120a PTX in the binary's `.oxart` section. The driver compiles it on the first start and caches
-  it, as for the Linux sm_86 archive. The Linux sm_120a archive packs cubins with `objcopy`, which renames an ELF
+- The GPU code stays PTX in the binary's `.oxart` section, the archive's arch alone (`sm_120a`, or `sm_86` under
+  `BLOOMERY_ARCH=sm_86`; the binary check refuses a binary whose PTX is another target or both). The driver compiles it
+  on the first start and caches it, as for the Linux sm_86 archive. The Linux sm_120a archive packs cubins with `objcopy`, which renames an ELF
   section; a PE file cannot take that step.
 - `tools/release/build-windows.sh --self-test` runs the binary checks, the output checks, the argument rules and the
   whole script's order (host check, then `cargo oxide`, then the refusals) on stub tools and a scratch git tree, on any
@@ -197,6 +210,57 @@ the Linux tarball's layout: `bin/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `servin
 - Unpacked into a new directory and started with a `PATH` that holds no CUDA toolkit, LLVM or vcpkg directory, the
   server loads `VCRUNTIME140.dll` from the archive's `bin/` and the driver's `nvcuda.dll`, and Inkling 2 Mini starts,
   answers and stops as above (Ctrl-Break and `POST /shutdown`, exit code 0 each). The 0.3.19 zip was 32,694,647 bytes.
+
+## Working set
+
+A plan that pages routed experts through the model file's mapping (`arena=0`, a `BLOOMERY_HOST_ROOM` under what every
+host expert takes) reads those pages in place, and on Windows a page the host leg touches joins the process's working
+set. The set stands above the room (an outside user's Windows machine with a 10 GiB room read 12.6 to 14.6 GiB of working
+set; no run here has seen it). It is not a leak. Two lines of the Win32 pages account for it:
+
+- `SetProcessWorkingSetSizeEx`: "If memory is abundant, the system might allow an application to exceed its maximum
+  working set limit. The QUOTA_LIMITS_HARDWS_MIN_ENABLE and QUOTA_LIMITS_HARDWS_MAX_ENABLE flags enable you to ensure
+  that limits are enforced."
+- Working Set: pages leave a working set when "the memory manager trims pages from the working set to create more
+  available memory", and a page no process holds then "remain[s] cached in RAM until the page is either referenced
+  again by some process or repurposed". Those cached pages are the standby list, and `PERFORMANCE_INFORMATION`'s
+  `PhysicalAvailable` is "the amount of physical memory that can be immediately reused without having to write its
+  contents to disk first. It is the sum of the size of the standby, free, and zero lists."
+
+On Linux the same pages are the page cache's (`MemAvailable` counts them) and also sit in the process's resident
+set; the working-set counter is the one that shows them on Windows.
+
+What is already there at the call sites that give `posix_fadvise(DONTNEED)` on Linux (`drop_pages` in
+`crates/model/src/placement/host_lock.rs`, the NVMe tier's `end_read`): `os::drop_mapped_pages` calls `VirtualUnlock`
+on the range, which takes its unlocked pages off the working set ("Calling VirtualUnlock on a range of memory that is
+not locked releases the pages from the process's working set"). The cache half of the advice has no ranged Windows
+call, and none is needed: the released pages are standby pages, available to the system. The one line a Windows load
+prints (`host pages: this platform has no posix_fadvise(DONTNEED)`) says so.
+
+What is not done, and why. The paged-through pages of the arena-less plan have no release site on either OS: the host
+leg reads them in place and the next token reads them again.
+
+- A hard maximum (`SetProcessWorkingSetSizeEx` with `QUOTA_LIMITS_HARDWS_MAX_ENABLE`, sized from the room) is the one
+  Win32 mechanism that holds the set at the room. The page says only that the set "will not exceed" the limit, and
+  the Working Set page that the memory manager then removes a page "to make room for a new page". Pages `os::lock_pages`
+  locked cannot be removed ("remain in physical memory until the process unlocks them"), the process's own anonymous
+  memory (the arena, the heap, the KV) shares the limit, and the host leg's hot set past the room would be faulted back
+  from the standby list at each token. No page says what a limit under that sum does to a process that holds locks, and the cost of the faults is
+  not known. It is not set until a Windows run measures decode with and without it.
+- `EmptyWorkingSet` ("removes as many pages as possible from the working set") is the whole process, the hot pages
+  and the executable's own included; it is not a release of one range.
+- Per-use `VirtualUnlock` of the paged range would turn each use into a soft fault per page; Linux takes no fault there.
+
+So the load says what to set instead (`windows_paging_note`, printed by `nvme_tier` in `crates/gpu/src/model.rs`): with no
+arena, a `BLOOMERY_HOST_ROOM` that holds every host expert pages none; with an arena, the tier's reads on Windows open
+the shards with `FILE_FLAG_NO_BUFFERING` (the `BLOOMERY_NVTIER_READ=direct` default), so an expert the arena does not
+hold is read from the drive again at every call, and `BLOOMERY_NVTIER_READ=buffered` reads through the cache. Whether
+`buffered` cuts that read volume on Windows is a hypothesis; no Windows run has measured it.
+
+To decide the hard maximum, on a Windows host booted with `bcdedit /set {current} truncatememory 0x800000000` (32 GiB)
+and a room of 10 GiB with no arena: read `WorkingSet64` of the server after a long prompt, then the decode rate, then
+again with the maximum set to the room plus the process's other resident bytes. A hard maximum that holds the decode
+rate and the set at the room is sound; one that lowers the rate is not.
 
 ## The CPU flag
 

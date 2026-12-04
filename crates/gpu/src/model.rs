@@ -2516,10 +2516,25 @@ pub fn nvme_tier(
             eprintln!("{note}");
         }
     }
+    let windows_note = |direct| {
+        model::placement::windows_paging_note(
+            cfg!(windows),
+            plan.host.nvme_expert_bytes,
+            plan.host.expert_bytes,
+            arena.granted,
+            direct,
+        )
+    };
     if arena.granted == 0 {
+        if let Some(note) = windows_note(false) {
+            eprintln!("{note}");
+        }
         return Ok(None);
     }
     let levers = bloomery_levers::nvtier_levers().map_err(|e| GpuError::plan(WHAT, e))?;
+    if let Some(note) = windows_note(levers.direct) {
+        eprintln!("{note}");
+    }
     let pair = model::r8file::R8Pair::at_load(Arc::clone(file), r8)
         .map_err(|e| GpuError::plan(WHAT, e))?;
     if pair.source().sidecar().is_some() {

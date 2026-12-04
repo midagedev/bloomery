@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
-# Builds the prebuilt Windows release on a Windows host (Git Bash, x86_64-pc-windows-msvc) and packs it as a zip:
-# bloomery-<v>-windows-x86_64-cuda-sm120a.zip, the same binaries and layout words as the Linux tarball
-# (tools/release/build.sh): bin/, LICENSE, THIRD_PARTY_NOTICES.md, serving.md, README.md, VERSION.
+# Builds the prebuilt Windows release on a Windows host (Git Bash, x86_64-pc-windows-msvc) and packs it as a zip, the
+# archive of one CUDA arch a run, as tools/release/build.sh does (BLOOMERY_ARCH picks it; a release is two runs):
+#   - sm_120a (unset): bloomery-<v>-windows-x86_64-cuda-sm120a.zip, sm_120a PTX, which loads on compute capability 12.0 alone
+#     (the RTX 50 series and the RTX PRO Blackwell cards); built in target/portable-windows-sm120a/;
+#   - BLOOMERY_ARCH=sm_86: bloomery-<v>-windows-x86_64-cuda-sm86.zip, sm_86 PTX, which the driver compiles for any card of
+#     compute capability 8.6 or newer (the RTX 30 series on); built in target/portable-windows-sm86/, a directory of its own,
+#     so a run of one arch never reads the other's build output.
+# Any other BLOOMERY_ARCH, set-and-empty included, ends 64 before anything is built. Both zips hold the same binaries and layout
+# words as the Linux tarball: bin/, LICENSE, THIRD_PARTY_NOTICES.md, serving.md, README.md, VERSION.
 #
 # The GPU code stays PTX in the binary's `.oxart` section, which the driver compiles for the card on the first start and
 # caches, as the Linux sm_86 archive does: the cubin packing of the Linux sm_120a archive (tools/oxart-pack.sh) renames
@@ -24,7 +30,8 @@
 #   - a binary that imports a DLL a machine with only the NVIDIA driver lacks: the allowed set is Windows' own DLLs, the
 #     driver's nvcuda.dll, and the VC runtime DLLs the archive carries beside the binaries (copied from the build host's
 #     VC redist folder, which licenses them for that);
-#   - a binary with no embedded PTX of sm_120a, or PTX for another target;
+#   - a binary whose embedded PTX is not of the archive's arch alone (sm_120a, or sm_86 under BLOOMERY_ARCH=sm_86): none, or
+#     PTX for another target as well;
 #   - a --version line that is not exactly `<binary> <version> (commit <commit>)`;
 #   - host code past x86-64-v3 (EVEX, opmask registers, SHA, VAES and VPCLMULQDQ on ymm and the like) in any function
 #     but the ones that run only after a CPU check (DISPATCHED): the release builds with -C target-cpu=x86-64-v3, as the
@@ -35,22 +42,23 @@
 #     info: the four crates that hold the dispatched arms are built with line tables (DEBUG_CRATES).
 # The tree it builds must be the commit it names: the commit comes from `git rev-parse` when the tree has a .git, and a
 # tree with uncommitted changes is refused unless --allow-dirty names that choice.
-# Usage: tools/release/build-windows.sh [--allow-dirty] <version> [<commit>]
-#        tools/release/build-windows.sh --check <dir> [<oxide-out>]   (the binary checks alone, on <dir>/<bin>.exe, with the PDB
-#                                                       each names, and the device codegen's output <oxide-out> when given;
-#                                                       builds and packs nothing)
+# Usage: [BLOOMERY_ARCH=sm_86] tools/release/build-windows.sh [--allow-dirty] <version> [<commit>]
+#        [BLOOMERY_ARCH=sm_86] tools/release/build-windows.sh --check <dir> [<oxide-out>]   (the binary checks alone, on
+#                                                       <dir>/<bin>.exe, with the PDB each names, at the arch BLOOMERY_ARCH
+#                                                       names (unset: sm_120a), and the device codegen's output <oxide-out>
+#                                                       when given; builds and packs nothing)
 #        tools/release/build-windows.sh --self-test     (the checks and the arguments on stub tools; runs on any host)
 # <commit> is optional in a git tree and must then be HEAD's; a tree with no .git (a synced copy) takes it from here.
 # Tools: cargo oxide (docs/windows-build.md), llvm-readobj, llvm-strings, llvm-objdump and llvm-symbolizer (LLVM 21's
 # bin), awk, python3 (the zip, and tools/oxide-host.sh), sha256sum.
 # Writes target/release-dist/$NAME.zip and $NAME.zip.sha256; the zip holds a SHA256SUMS of its own files.
+# Exit: 64 a malformed command line or a BLOOMERY_ARCH that is no arch of the Windows archives; 69 a host or tool the build
+# lacks; 70 tools/oxide-host.sh's refusal; 1 a refused tree or binary.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 BINS=(bloomery-serve bloomery-quantize)
-ARCH=sm_120a
-PLATFORM=windows-x86_64-cuda-sm120a
 TRIPLE=x86_64-pc-windows-msvc
 HOST_CPU=x86-64-v3
 FEATURES=glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint
@@ -72,6 +80,20 @@ MAX_DEVICE_FUNCS=64
 VC_DLLS='^(vcruntime140|vcruntime140_1|msvcp140|msvcp140_1|msvcp140_2|concrt140)\.dll$'
 
 fail() { echo "build-windows.sh: $*" >&2; exit 1; }
+
+# set_arch <arch>: sets the archive's ARCH (the one PTX target its binaries embed), PLATFORM (its name) and TARGET_DIR (its build
+# directory under target/, one for each arch so the two archives share no build output) for the arch the archive is for. Any
+# arch but the two Windows archives', the empty one included, is refused by name, rc 64: a build would hand `--arch ` to
+# cargo-oxide. The callers pass BLOOMERY_ARCH, else sm_120a, the archive the Windows release carried alone before the sm_86 one.
+set_arch() {
+  case "$1" in
+    sm_120a) ARCH=sm_120a PLATFORM=windows-x86_64-cuda-sm120a TARGET_DIR=portable-windows-sm120a ;;
+    sm_86) ARCH=sm_86 PLATFORM=windows-x86_64-cuda-sm86 TARGET_DIR=portable-windows-sm86 ;;
+    *)
+      echo "build-windows.sh: no Windows archive for the arch '$1'; the Windows archives are sm_86 and sm_120a (BLOOMERY_ARCH, unset: sm_120a)" >&2
+      return 64 ;;
+  esac
+}
 
 # imports <exe>: the DLLs <exe> imports, one a line, in lower case (llvm-readobj --coff-imports).
 imports() {
@@ -324,6 +346,7 @@ release_args() {
 
 self_test() {
   local t fails=0
+  set_arch sm_120a
   t=$(mktemp -d)
   trap 'rm -rf "$t"' RETURN
   mkdir "$t/stubs"
@@ -391,6 +414,16 @@ self_test() {
     env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a\n.target sm_86' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
   expect no-ptx 1 "embeds PTX targets [], not sm_120a alone" \
     env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
+  # The sm_86 archive is held to sm_86's PTX alone, as the sm_120a one is held to sm_120a's: a binary of the other archive, or
+  # of both, is refused by name at either arch (ARCH is what set_arch gave the run).
+  expect clean-sm86 0 "ptx=[sm_86 ]" \
+    env ARCH=sm_86 STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_86' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
+  expect sm120a-ptx-in-the-sm86-archive 1 "embeds PTX targets [sm_120a ], not sm_86 alone" \
+    env ARCH=sm_86 STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
+  expect two-targets-in-the-sm86-archive 1 "embeds PTX targets [sm_120a sm_86 ], not sm_86 alone" \
+    env ARCH=sm_86 STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a\n.target sm_86' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
+  expect sm86-ptx-in-the-sm120a-archive 1 "embeds PTX targets [sm_86 ], not sm_120a alone" \
+    env STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_86' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
   expect arm64 1 "is a binary for 'IMAGE_FILE_MACHINE_ARM64', not IMAGE_FILE_MACHINE_AMD64" \
     env STUB_MACHINE=IMAGE_FILE_MACHINE_ARM64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" bash -c 'check_bin "$@"' x
   # The host code past x86-64-v3: only the dispatched functions may hold it.
@@ -487,6 +520,23 @@ self_test() {
   oexpect oxide-out-without-the-device-crate 1 "no module bloomery_gpu.linked.ll in $d" "$d"
   d=$(oxout empty)
   oexpect oxide-out-empty 1 "no module bloomery_gpu.linked.ll in $d" "$d"
+  # The arch of the archive: each of the two names its PTX target, its zip and a build directory of its own; any other, the
+  # empty one included, is refused 64 by name.
+  aexpect_arch() { # aexpect_arch NAME WANT LINE ARCH
+    local out rc
+    out=$( (set_arch "$4" && echo "$ARCH $PLATFORM $TARGET_DIR") 2>&1) && rc=0 || rc=$?
+    if [ "$rc" != "$2" ] || [[ "$out" != *"$3"* ]]; then
+      echo "self-test $1: rc $rc (want $2): $out" >&2
+      fails=$((fails + 1))
+    else
+      echo "self-test $1: ok"
+    fi
+  }
+  aexpect_arch arch-sm120a 0 "sm_120a windows-x86_64-cuda-sm120a portable-windows-sm120a" sm_120a
+  aexpect_arch arch-sm86 0 "sm_86 windows-x86_64-cuda-sm86 portable-windows-sm86" sm_86
+  aexpect_arch arch-sm121a 64 "no Windows archive for the arch 'sm_121a'; the Windows archives are sm_86 and sm_120a" sm_121a
+  aexpect_arch arch-sm120 64 "no Windows archive for the arch 'sm_120'" sm_120
+  aexpect_arch arch-empty 64 "no Windows archive for the arch ''" ""
   # The config's stack reserve, read through tools/oxide-host.sh on a scratch tree each: this tree's own is a number, a reserve
   # with a commit size gives its reserve, a table with no /STACK and a config with no table are refused by name.
   mktree() { # mktree NAME RUSTFLAGS: a scratch tree with this tree's oxide-host.sh and a config whose Windows table is RUSTFLAGS
@@ -547,15 +597,21 @@ self_test() {
   chmod +x "$bin/"*
   # bexpect NAME WANT LINE LOGWANT HOSTRC CARGOMODE STACK: the script on the scratch tree; its status and output, the order of
   # the calls it made (host, cargo) and the zip it did or did not write.
+  # The case's arch: `barch` is BLOOMERY_ARCH's value (`unset`: the variable is not set), `btag` the zip's arch word and `bptx` the
+  # PTX target the stub binaries embed.
+  local barch=unset btag=sm120a bptx=sm_120a
   bexpect() {
-    local out rc calls zip
+    local out rc calls zip arch_env=()
+    [ "$barch" = unset ] || arch_env=(BLOOMERY_ARCH="$barch")
     rm -rf "$tree/target" "$t/build.log"
+    : > "$t/build.log"
     out=$(cd "$tree" && env PATH="$bin:$t/stubs:$PATH" BUILD_LOG="$t/build.log" BUILD_HOST_RC="$5" BUILD_CARGO="$6" BUILD_COMMIT="$bhead" VCToolsRedistDir="$t/redist" \
-      STUB_STACK="$7" STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS='.target sm_120a' STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" \
+      ${arch_env[@]+"${arch_env[@]}"} \
+      STUB_STACK="$7" STUB_MACHINE=IMAGE_FILE_MACHINE_AMD64 STUB_IMPORTS="KERNEL32.dll" STUB_STRINGS=".target $bptx" STUB_LISTING="$clean_listing" STUB_SYMS="$clean_syms" \
       bash tools/release/build-windows.sh 0.3.19 2>&1) && rc=0 || rc=$?
     calls=$(cut -d' ' -f1 "$t/build.log" 2> /dev/null | tr '\n' ' ')
     zip=none
-    [ ! -f "$tree/target/release-dist/bloomery-0.3.19-windows-x86_64-cuda-sm120a.zip" ] || zip=written
+    [ ! -f "$tree/target/release-dist/bloomery-0.3.19-windows-x86_64-cuda-$btag.zip" ] || zip=written
     if [ "$rc" != "$2" ] || [[ "$out" != *"$3"* ]] || [ "$calls" != "$4" ] || [ "$zip" != "$8" ]; then
       echo "self-test $1: rc $rc (want $2), calls '$calls' (want '$4'), zip $zip (want $8): $out" >&2
       fails=$((fails + 1))
@@ -567,6 +623,27 @@ self_test() {
   bexpect build-stops-at-the-host-checks-refusal 70 "tools/oxide-host.sh ended 70: nothing is built" "host " 70 fail 8388608 none
   bexpect build-refused-for-an-unoptimized-device-module 1 "the module bloomery_gpu has no bloomery_gpu.linked.opt.ll" "host cargo " 0 unoptimized 8388608 none
   bexpect build-refused-for-the-default-stack-reserve 1 "has a stack reserve of '1048576' bytes in its PE header, not the 8388608" "host cargo " 0 default-stack 1048576 none
+  # The arch: a BLOOMERY_ARCH that is no Windows archive's ends 64 before the host check or cargo run; sm_86 builds in its own
+  # directory with cargo oxide at sm_86 and no sm_120a one; each archive refuses the other's PTX before it packs.
+  barch=sm_121a bexpect build-refused-for-an-arch-with-no-archive 64 "no Windows archive for the arch 'sm_121a'" "" 0 fail 8388608 none
+  barch= bexpect build-refused-for-an-empty-arch 64 "no Windows archive for the arch ''" "" 0 fail 8388608 none
+  barch=sm_86 btag=sm86 bptx=sm_86 bexpect build-sm86-runs-cargo-oxide-at-sm86 3 "" "host cargo " 0 fail 8388608 none
+  if grep -q 'cargo oxide build --arch sm_86 ' "$t/build.log" && [ -d "$tree/target/portable-windows-sm86/oxide-out" ] && [ ! -e "$tree/target/portable-windows-sm120a" ]; then
+    echo "self-test build-sm86-builds-in-its-own-directory: ok"
+  else
+    echo "self-test build-sm86-builds-in-its-own-directory: the log or the build directories are not sm_86's: $(cat "$t/build.log" 2> /dev/null; ls "$tree/target" 2> /dev/null | tr '\n' ' ')" >&2
+    fails=$((fails + 1))
+  fi
+  barch=unset bexpect build-defaults-to-sm120a 3 "" "host cargo " 0 fail 8388608 none
+  if grep -q 'cargo oxide build --arch sm_120a ' "$t/build.log" && [ -d "$tree/target/portable-windows-sm120a/oxide-out" ] && [ ! -e "$tree/target/portable-windows-sm86" ]; then
+    echo "self-test build-sm120a-builds-in-its-own-directory: ok"
+  else
+    echo "self-test build-sm120a-builds-in-its-own-directory: the log or the build directories are not sm_120a's: $(cat "$t/build.log" 2> /dev/null; ls "$tree/target" 2> /dev/null | tr '\n' ' ')" >&2
+    fails=$((fails + 1))
+  fi
+  barch=sm_86 btag=sm86 bptx=sm_120a bexpect build-sm86-refused-for-sm120a-ptx 1 "embeds PTX targets [sm_120a ], not sm_86 alone" "host cargo " 0 default-stack 8388608 none
+  barch=sm_120a btag=sm120a bptx=sm_86 bexpect build-sm120a-refused-for-sm86-ptx 1 "embeds PTX targets [sm_86 ], not sm_120a alone" "host cargo " 0 default-stack 8388608 none
+  barch=unset btag=sm120a bptx=sm_120a
   # The command line and the tree: the commit is HEAD's, a dirty tree needs its flag.
   local repo=$t/repo nogit=$t/nogit head
   mkdir "$repo" "$nogit"
@@ -614,6 +691,7 @@ case "${1:-}" in
     ;;
   --check)
     [ $# = 2 ] || [ $# = 3 ] || { echo "usage: tools/release/build-windows.sh --check <dir> [<oxide-out>]" >&2; exit 64; }
+    set_arch "${BLOOMERY_ARCH-sm_120a}" || exit $?
     need_tools llvm-readobj llvm-strings llvm-objdump llvm-symbolizer awk
     STACK_WANT=$(stack_reserve_of "$ROOT") || exit 1
     rc=0
@@ -623,6 +701,7 @@ case "${1:-}" in
     ;;
 esac
 release_args "$ROOT" "$@" || exit $?
+set_arch "${BLOOMERY_ARCH-sm_120a}" || exit $?
 case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*) ;;
   *) echo "build-windows.sh: builds on a Windows host in Git Bash; this is $(uname -s)" >&2; exit 69 ;;
@@ -650,7 +729,7 @@ STACK_WANT=$(stack_reserve_of "$ROOT") || exit 1
 NAME="bloomery-$VERSION-$PLATFORM"
 DIST="$ROOT/target/release-dist"
 STAGE="$DIST/$NAME"
-CARGO_TARGET_DIR="$ROOT/target/portable-windows-sm120a"
+CARGO_TARGET_DIR="$ROOT/target/$TARGET_DIR"
 OXIDE_OUT="$CARGO_TARGET_DIR/oxide-out"
 mkdir -p "$OXIDE_OUT"
 export CARGO_TARGET_DIR CUDA_OXIDE_PTX_DIR="$OXIDE_OUT"

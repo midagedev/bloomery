@@ -210,9 +210,7 @@ pub fn fit_union(n: usize, cols: usize, t: UnionTimes) -> Result<UnionCosts, Cos
     let call_us = (t.one - n_f * per_expert_one).max(0.0);
     let split_us = ((2.0 * t.halved - t.wide - call_us) / n_f).max(0.0);
     let timed = [t.one, t.half, t.wide, t.halved];
-    if n < 2
-        || cols < 2
-        || !cols.is_multiple_of(2)
+    if !union_probe_fits(n, cols)
         || timed.iter().any(|v| !v.is_finite())
         || !(per_col_us.is_finite() && per_col_us > 0.0)
     {
@@ -226,6 +224,122 @@ pub fn fit_union(n: usize, cols: usize, t: UnionTimes) -> Result<UnionCosts, Cos
         per_col_us,
         split_us,
     })
+}
+
+/// Whether a probe of `n` experts at `cols` columns is one [`fit_union`] reads: two experts
+/// or more and an even column count of at least 2 (the halved shape is `cols / 2`).
+fn union_probe_fits(n: usize, cols: usize) -> bool {
+    n >= 2 && cols >= 2 && cols.is_multiple_of(2)
+}
+
+/// One of the four unions [`fit_union`] reads ([`UnionTimes`]'s fields), which the device
+/// crate's sampler runs and times when [`measure_union`] names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnionShape {
+    One,
+    Half,
+    Wide,
+    Halved,
+}
+
+impl UnionShape {
+    /// The four, in [`UnionTimes`]'s field order.
+    pub const ALL: [UnionShape; 4] = [
+        UnionShape::One,
+        UnionShape::Half,
+        UnionShape::Wide,
+        UnionShape::Halved,
+    ];
+
+    /// The shape's place in [`UnionShape::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Why [`measure_union`] ended without costs: the measure's own refusal, by name, or the error of the
+/// caller's sampler, which comes back whole.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MeasureError<E> {
+    Refused(CostError),
+    Sample(E),
+}
+
+/// The rounds of one batch of [`measure_union`]: each round times every shape once.
+pub const UNION_ROUNDS: usize = 4;
+
+/// The batches [`measure_union`] takes before it refuses: the first, and one re-measure.
+pub const UNION_BATCHES: usize = 2;
+
+/// The union's costs from timings `sample` takes ([`fit_union`]): one timing in µs of the
+/// union `shape` names over the probe's `n` experts at `cols` columns. A start's first timings
+/// can run on a host still waking (clocks, parked cores), and a shape timed four calls in a
+/// row takes that wake as its own cost, which can put `one` above `wide` and the column cost
+/// under 0. So the shapes are timed alike:
+///
+/// - one warm-up pass, a call of each shape, untimed, which touches the pages every shape
+///   reads and runs the pool once at its full width;
+/// - [`UNION_ROUNDS`] rounds that time each shape once, the order rotated a place each round
+///   so no shape is always the first after a gap;
+/// - a shape's cost is the least of its timings, since what the host adds to a call is never
+///   negative;
+/// - a fit that finds no column cost takes one more batch of rounds ([`UNION_BATCHES`]),
+///   keeping the least so far, before it is refused.
+///
+/// Refused by name ([`MeasureError::Refused`]): a probe [`fit_union`] cannot read (before any
+/// call), a timing that is not finite and at least 0, and the column cost still not above 0
+/// after the re-measure, with the four least timings. `sample`'s own error ends the measure
+/// as [`MeasureError::Sample`].
+pub fn measure_union<E>(
+    n: usize,
+    cols: usize,
+    mut sample: impl FnMut(UnionShape) -> Result<f64, E>,
+) -> Result<UnionCosts, MeasureError<E>> {
+    if !union_probe_fits(n, cols) {
+        return Err(MeasureError::Refused(CostError(format!(
+            "a union fit of {n} experts at 1 and {cols} columns: two experts and an even column \
+             count of at least 2 are wanted"
+        ))));
+    }
+    let mut least = [f64::INFINITY; 4];
+    for shape in UnionShape::ALL {
+        sample(shape).map_err(MeasureError::Sample)?;
+    }
+    let mut refused = None;
+    for _ in 0..UNION_BATCHES {
+        for round in 0..UNION_ROUNDS {
+            for k in 0..UnionShape::ALL.len() {
+                let shape = UnionShape::ALL[(round + k) % UnionShape::ALL.len()];
+                let us = sample(shape).map_err(MeasureError::Sample)?;
+                if !(us.is_finite() && us >= 0.0) {
+                    return Err(MeasureError::Refused(CostError(format!(
+                        "a union timing of {shape:?} over {n} experts at {cols} columns: {us} µs"
+                    ))));
+                }
+                least[shape.index()] = least[shape.index()].min(us);
+            }
+        }
+        let [one, half, wide, halved] = least;
+        match fit_union(
+            n,
+            cols,
+            UnionTimes {
+                one,
+                half,
+                wide,
+                halved,
+            },
+        ) {
+            Ok(costs) => return Ok(costs),
+            Err(e) => refused = Some(e),
+        }
+    }
+    let refused = refused.expect("a batch ran");
+    Err(MeasureError::Refused(CostError(format!(
+        "{refused}; the least of {} timings of each shape after a re-measure",
+        UNION_BATCHES * UNION_ROUNDS
+    ))))
 }
 
 /// Where a load's measured values came from, for its record.
@@ -776,6 +890,157 @@ mod tests {
             };
             assert!(fit_union(8, 16, bad).is_err(), "sample {i} NaN");
         }
+    }
+
+    /// The clean costs of the union fit's probe in the measure tests (8 experts, 16 columns):
+    /// a call's 40 µs, 20 µs an expert's listing, 3.5 µs a column, 6 µs a split.
+    fn union_us(shape: UnionShape) -> f64 {
+        let t = |n: f64, c: f64| 40.0 + n * (20.0 + 3.5 * c);
+        match shape {
+            UnionShape::One => t(8.0, 1.0),
+            UnionShape::Half => t(4.0, 1.0),
+            UnionShape::Wide => t(8.0, 16.0),
+            UnionShape::Halved => (t(8.0, 16.0) + 40.0 + 8.0 * 6.0) / 2.0,
+        }
+    }
+
+    /// The text of the measure's own refusal; any other ending is a failed test.
+    fn refusal(got: Result<UnionCosts, MeasureError<CostError>>) -> String {
+        match got {
+            Err(MeasureError::Refused(e)) => e.to_string(),
+            other => panic!("not a refusal of the measure: {other:?}"),
+        }
+    }
+
+    /// The timings `measure_union` takes for `us`, which says what call number `nth` of all
+    /// (from 0) and number `of` of its shape (from 0, the warm-up pass's call first) takes;
+    /// with how many calls were made.
+    fn measured(
+        us: impl Fn(UnionShape, usize, usize) -> f64,
+    ) -> (Result<UnionCosts, MeasureError<CostError>>, usize) {
+        let (mut calls, mut per_shape) = (0usize, [0usize; 4]);
+        let got = measure_union(8, 16, |shape| {
+            let at = shape.index();
+            let t = us(shape, calls, per_shape[at]);
+            calls += 1;
+            per_shape[at] += 1;
+            Ok::<_, CostError>(t)
+        });
+        (got, calls)
+    }
+
+    /// A host still waking inflates the first calls of a start, whatever shape they are. A shape
+    /// timed on its own calls in a row takes all of that wake: 500 µs on `one` and `half` put
+    /// `one` over `wide` and the column cost under 0 — the shape of a refused start a user saw
+    /// (`column -3.595`), whose cause on that machine is not reproduced — and 30 µs on `one` alone is no refusal but a column cost 7 % under the
+    /// clean one, kept in the store for good. The shapes are timed in rounds, so the later
+    /// rounds read the clean cost of each and the fit is the clean fit either way (mutants:
+    /// the shapes timed one after another, which the 30 µs case fails even with the re-measure;
+    /// the least taken over the first round only).
+    #[test]
+    fn a_first_timings_outlier_does_not_refuse_or_skew_the_start() {
+        let clean = fit_union(
+            8,
+            16,
+            UnionTimes {
+                one: union_us(UnionShape::One),
+                half: union_us(UnionShape::Half),
+                wide: union_us(UnionShape::Wide),
+                halved: union_us(UnionShape::Halved),
+            },
+        )
+        .unwrap();
+        for wake in [500.0, 30.0] {
+            let (got, calls) =
+                measured(|shape, nth, _| union_us(shape) + if nth < 8 { wake } else { 0.0 });
+            assert_eq!(
+                got.unwrap(),
+                clean,
+                "a {wake} µs wake over the first 8 calls"
+            );
+            assert_eq!(calls, 4 + 4 * 4, "the first batch fitted: no re-measure");
+        }
+    }
+
+    /// A first batch the wake covers whole (the warm-up and every round of `one`) is
+    /// timed again once, and the second batch's rounds read the clean cost; the fit keeps
+    /// the least over both (mutants: no re-measure, a re-measure that forgets the first
+    /// batch's least, two re-measures).
+    #[test]
+    fn a_batch_the_wake_covers_is_measured_again_once() {
+        let (got, calls) = measured(|shape, _, of| {
+            let slow = shape == UnionShape::One && of <= UNION_ROUNDS;
+            union_us(shape) + if slow { 900.0 } else { 0.0 }
+        });
+        assert_eq!(got.unwrap().per_col_us, 3.5);
+        // 4 warm-up calls, then 2 batches of 4 rounds of 4 shapes.
+        assert_eq!(calls, 4 + 2 * 4 * 4);
+    }
+
+    /// A column cost that stays under 0 after the re-measure is refused by name with the four
+    /// least timings, after exactly one re-measure (mutants: the refusal dropped, the four
+    /// timings left out of it, a third batch).
+    #[test]
+    fn a_flat_column_after_the_remeasure_is_refused_by_name() {
+        let (got, calls) = measured(|shape, _, _| match shape {
+            UnionShape::One => 300.0,
+            UnionShape::Half => 200.0,
+            UnionShape::Wide => 290.0,
+            UnionShape::Halved => 250.0,
+        });
+        let e = refusal(got);
+        assert!(
+            e.contains("a union fit of 8 experts at 1 and 16 columns")
+                && e.contains("one: 300.0, half: 200.0, wide: 290.0, halved: 250.0")
+                && e.contains("column -0.083"),
+            "{e}"
+        );
+        assert!(e.contains("after a re-measure"), "{e}");
+        // 4 warm-up calls, then 2 batches of 4 rounds of 4 shapes.
+        assert_eq!(calls, 4 + 2 * 4 * 4);
+    }
+
+    /// A timing that is not a finite time at least 0 and a probe the fit cannot read are
+    /// refused by name at once, before another call (mutants: `f64::min` dropping a NaN
+    /// as the least, a negative timing taken).
+    #[test]
+    fn a_timing_that_is_no_time_and_an_unfit_probe_stop_the_measure() {
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            let (got, calls) =
+                measured(|shape, nth, _| if nth == 6 { bad } else { union_us(shape) });
+            let e = refusal(got);
+            assert!(e.contains("a union timing of "), "{bad}: {e}");
+            assert_eq!(calls, 7, "{bad}: stopped at the bad timing");
+        }
+        for (n, cols) in [(1, 16), (8, 1), (8, 15), (8, 0)] {
+            let mut calls = 0;
+            let got = measure_union(n, cols, |_| {
+                calls += 1;
+                Ok::<_, CostError>(1.0)
+            });
+            let e = refusal(got);
+            assert!(e.contains("a union fit of"), "{n}x{cols}: {e}");
+            assert_eq!(calls, 0, "{n}x{cols}: no call before the refusal");
+        }
+    }
+
+    /// The sampler's own error comes back whole and stops the measure.
+    #[test]
+    fn a_samplers_error_comes_back_whole() {
+        let mut calls = 0;
+        let got = measure_union(8, 16, |_| {
+            calls += 1;
+            if calls == 5 {
+                Err(CostError("the host refused a union call".to_owned()))
+            } else {
+                Ok(100.0)
+            }
+        });
+        assert_eq!(
+            got.unwrap_err(),
+            MeasureError::Sample(CostError("the host refused a union call".to_owned()))
+        );
+        assert_eq!(calls, 5);
     }
 
     /// The store is the override when set and not empty, else `.cache/bloomery/costs` below the

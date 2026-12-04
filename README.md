@@ -152,6 +152,10 @@ series and the RTX PRO Blackwell cards) and a driver for CUDA 13.1 or newer (an 
 archive carries its own Visual C++ runtime DLL, and no CUDA toolkit is needed. The installer, Homebrew and Docker do not
 take this archive: unpack the zip.
 
+A card of compute capability 8.6 or newer takes the sm_86 archive of a release that carries it,
+`bloomery-<version>-windows-x86_64-cuda-sm86.zip` (the driver compiles its PTX for the card). `tools/release/build-windows.sh`
+builds it with `BLOOMERY_ARCH=sm_86`; no sm_86 binary has run on Windows yet.
+
 ```powershell
 Expand-Archive bloomery-0.4.1-windows-x86_64-cuda-sm120a.zip -DestinationPath .
 cd bloomery-0.4.1-windows-x86_64-cuda-sm120a

@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, sys};
 pub use runtime::costs::{
-    CardRates, ExpertShape, Source, Store, UnionCosts, UnionTimes, card_costs, check_range,
-    fit_union,
+    CardRates, ExpertShape, MeasureError, Source, Store, UnionCosts, card_costs, check_range,
+    measure_union,
 };
 
 use crate::GpuError;

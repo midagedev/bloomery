@@ -22,8 +22,10 @@ in `docs/windows-build.md` in the repository
 ## Requirements
 
 - Windows 10 or 11, x86-64. The CPU needs AVX2 and FMA (x86-64-v3).
-- An NVIDIA GPU of compute capability 12.0 (the RTX 50 series, the RTX PRO Blackwell cards). The GPU code is sm_120a
-  PTX, which loads on compute capability 12.0 only.
+- An NVIDIA GPU, of the kind the archive's name says. `-cuda-sm120a` carries sm_120a PTX, which loads on compute
+  capability 12.0 only (the RTX 50 series, the RTX PRO Blackwell cards). `-cuda-sm86` carries sm_86 PTX, which the
+  driver compiles for any card of compute capability 8.6 or newer (the RTX 30 series on); the maintainers have not run
+  that archive on Windows yet.
 - An NVIDIA driver for CUDA 13.1 or newer (`nvcuda.dll`). An older driver is refused by name at the start. No CUDA
   toolkit is needed.
 - The first start compiles the GPU code for the card and caches it; later starts skip that. Do not set
@@ -36,8 +38,8 @@ in `docs/windows-build.md` in the repository
 In PowerShell:
 
 ```powershell
-Expand-Archive bloomery-*-windows-x86_64-cuda-sm120a.zip -DestinationPath .
-cd bloomery-*-windows-x86_64-cuda-sm120a
+Expand-Archive bloomery-*-windows-x86_64-cuda-*.zip -DestinationPath .
+cd bloomery-*-windows-x86_64-cuda-*
 bin\bloomery-serve.exe --recommend --json        # what this machine can serve
 bin\bloomery-serve.exe -m C:\models\model.gguf --port 8080
 ```

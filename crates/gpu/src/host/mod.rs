@@ -1775,7 +1775,7 @@ impl<H: HostExperts> HostTier<H> {
     }
 
     /// The host union's costs on this host and the host's cost of one enqueue
-    /// ([`costs::fit_union`], [`costs::enqueue_us`]): the union timed over every host expert
+    /// ([`costs::measure_union`], [`costs::enqueue_us`]): the union timed over every host expert
     /// of the layer that holds the most (enough to fill the union's threads, so the fit reads
     /// a busy union's cost an expert, the rate the rule prices), at `shape`'s widths, the
     /// values kept in the cost store under the stream's device key, `shape` and the registered
@@ -1870,8 +1870,12 @@ impl<H: HostExperts> HostTier<H> {
     }
 
     /// The union's costs over `ids` of layer `l` at `cols` columns an expert in the wide call
-    /// ([`costs::fit_union`], [`union_probe`]): the least of three timings, after one untimed
-    /// call, of each of the fit's four unions.
+    /// ([`costs::measure_union`], [`union_probe`]): the least of the rounds' timings of each of
+    /// the fit's four unions, taken in rounds across the four so a host still waking at the
+    /// start is no one shape's cost, and once more before a column cost under 0 is refused.
+    /// Each shape's lists and buffers are made once, outside every timing; the warm-up pass
+    /// reads the weights of every probe expert (`one` and the wide shapes list all `ids`), so
+    /// the pages a timed call reads are mapped before the first timing.
     fn time_union(
         &mut self,
         l: usize,
@@ -1879,41 +1883,55 @@ impl<H: HostExperts> HostTier<H> {
         cols: usize,
         shape: costs::ExpertShape,
     ) -> Result<costs::UnionCosts, GpuError> {
+        /// One shape's call: the routed lists of its columns, their input and the output.
+        struct Call {
+            lists: Vec<Vec<(u32, f32)>>,
+            x: Vec<f32>,
+            out: Vec<f32>,
+            cols: usize,
+        }
         let n = ids.len();
-        let mut time = |experts: &[u32], cols_each: usize| -> Result<f64, GpuError> {
+        let prepare = |experts: &[u32], cols_each: usize| -> Call {
             let k = shape.top_k.min(experts.len());
             let pairs = experts.len() * cols_each;
             let cols = pairs.div_ceil(k);
             let w = 1.0 / k as f32;
-            let lists: Vec<Vec<(u32, f32)>> = (0..cols)
+            let lists = (0..cols)
                 .map(|j| {
                     (j * k..((j + 1) * k).min(pairs))
                         .map(|p| (experts[p % experts.len()], w))
                         .collect()
                 })
                 .collect();
-            let lists: Vec<&[(u32, f32)]> = lists.iter().map(Vec::as_slice).collect();
-            let x = vec![0.0f32; shape.hidden * cols];
-            let mut out = vec![0.0f32; shape.hidden * cols];
-            let view = Tensor2View::new(&x, shape.hidden, cols)
-                .map_err(|e| GpuError::shape("HostTier::union_costs", e.to_string()))?;
-            self.experts.experts_union_into(l, view, &lists, &mut out)?;
-            let mut least = f64::INFINITY;
-            for _ in 0..3 {
-                let t0 = Instant::now();
-                self.experts.experts_union_into(l, view, &lists, &mut out)?;
-                least = least.min(t0.elapsed().as_secs_f64() * 1e6);
+            Call {
+                lists,
+                x: vec![0.0f32; shape.hidden * cols],
+                out: vec![0.0f32; shape.hidden * cols],
+                cols,
             }
-            Ok(least)
         };
-        let times = costs::UnionTimes {
-            one: time(ids, 1)?,
-            half: time(&ids[..n / 2], 1)?,
-            wide: time(ids, cols)?,
-            halved: time(ids, cols / 2)?,
-        };
-        costs::fit_union(n, cols, times)
-            .map_err(|e| GpuError::protocol("host::union_costs", e.to_string()))
+        let mut calls = [
+            prepare(ids, 1),
+            prepare(&ids[..n / 2], 1),
+            prepare(ids, cols),
+            prepare(ids, cols / 2),
+        ];
+        costs::measure_union(n, cols, |which| {
+            let call = &mut calls[which.index()];
+            let lists: Vec<&[(u32, f32)]> = call.lists.iter().map(Vec::as_slice).collect();
+            let view = Tensor2View::new(&call.x, shape.hidden, call.cols)
+                .map_err(|e| GpuError::shape("HostTier::union_costs", e.to_string()))?;
+            let t0 = Instant::now();
+            self.experts
+                .experts_union_into(l, view, &lists, &mut call.out)?;
+            Ok::<_, GpuError>(t0.elapsed().as_secs_f64() * 1e6)
+        })
+        .map_err(|e| match e {
+            costs::MeasureError::Refused(e) => {
+                GpuError::protocol("host::union_costs", e.to_string())
+            }
+            costs::MeasureError::Sample(e) => e,
+        })
     }
 
     /// The expert stream, once started.

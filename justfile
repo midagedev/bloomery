@@ -1137,7 +1137,8 @@ release-build VERSION:
 # The prebuilt Windows release (tools/release/build-windows.sh's header: the checks it runs on the binaries before it packs):
 # run on a Windows host in Git Bash with cargo oxide set up (docs/windows-build.md). ARGS are `[--allow-dirty] VERSION
 # [COMMIT]`: the commit is the tree's HEAD (the binaries' --version names it), and a tree with uncommitted changes is
-# refused without --allow-dirty; the zip lands in target/release-dist/.
+# refused without --allow-dirty; the zip lands in target/release-dist/. One archive a run, as release-build: the sm_120a zip
+# (BLOOMERY_ARCH unset or sm_120a) or, with BLOOMERY_ARCH=sm_86, the sm_86 zip; a release is two runs.
 release-build-windows *ARGS:
     bash tools/release/build-windows.sh {{ARGS}}
 
