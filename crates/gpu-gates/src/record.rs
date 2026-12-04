@@ -443,6 +443,20 @@ pub static HOST_ONLY: Kind = Kind {
     ],
 };
 
+/// A plan that pages routed experts for want of host room ([`paged_experts`]).
+pub static PAGED_EXPERTS: Kind = Kind {
+    name: "paged_experts",
+    head: "paged experts",
+    doc: "A plan whose host room leaves routed-expert bytes to the drive: the bytes it pages, the room it was made at, the arena it reads them into (0: the file mapping), and the plan's host need with them held. A warning, not a refusal; one record a plan, after its `host only` records.",
+    parts: &[
+        key("paged", U64, ""),
+        key("room", U64, ""),
+        key("arena", U64, ""),
+        key("unpaged_need", U64, ""),
+        key("why", Text, ""),
+    ],
+};
+
 /// What a placed load needs, as its plan states it.
 pub static NEED: Kind = Kind {
     name: "need",
@@ -3599,7 +3613,14 @@ pub static BLOOMERY_SERVE_QWEN38: &[&Kind] = kinds![
     groups::side_seat::SEAT,
     groups::fetch::FETCH,
     groups::fetch::SET,
-    &[&PLAN38, &NEED, &HOST_ONLY, &SETUP38, &LISTENING38],
+    &[
+        &PLAN38,
+        &NEED,
+        &HOST_ONLY,
+        &PAGED_EXPERTS,
+        &SETUP38,
+        &LISTENING38
+    ],
     groups::bind::CACHE,
     groups::drafted::PROMPT,
     &[
@@ -4175,6 +4196,41 @@ pub fn host_only<'a>(
             .w("tensor", &cause.tensor.name)
             .w("why", format!("{}: {}", cause.tensor.ty, cause.why))
     }))
+}
+
+/// The `paged experts` record of `plan`, `None` when it pages no routed expert
+/// ([`Unpaged::of`](model::placement::ctx_ask::Unpaged::of)): said once at the plan,
+/// since a load that attaches no NVMe tier arena prints no `nvtier` record and the
+/// pages then come and go with the machine's free memory.
+pub fn paged_experts(plan: &Plan<'_>) -> Option<Record> {
+    model::placement::ctx_ask::Unpaged::of(plan)
+        .map(|u| paged_experts_of(u, plan.host.nvme_arena_bytes))
+}
+
+/// [`paged_experts`] of the plan's [`Unpaged`](model::placement::ctx_ask::Unpaged) terms and
+/// the arena bytes it grants.
+fn paged_experts_of(u: model::placement::ctx_ask::Unpaged, arena: u64) -> Record {
+    let path = if arena == 0 {
+        "through the file mapping: the page cache keeps them only as far as the machine's free \
+         memory reaches (a WSL VM's or a cgroup's limit included)"
+            .to_owned()
+    } else {
+        format!("into the NVMe tier's RAM arena of {arena} B")
+    };
+    Record::new(&PAGED_EXPERTS)
+        .u("paged", u.paged)
+        .u("room", u.room)
+        .u("arena", arena)
+        .u("unpaged_need", u.need)
+        .w(
+            "why",
+            format!(
+                "the host room {} B leaves {} B of routed experts to the drive, read {path}; \
+                 every prompt and each decode step's misses read them there; the plan's host \
+                 need with them held is {} B (BLOOMERY_HOST_ROOM, or that much free memory)",
+                u.room, u.paged, u.need
+            ),
+        )
 }
 
 /// `r` with the `requantized` part `plan` and `plan38` share: each tensor of
@@ -5242,6 +5298,44 @@ mod tests {
             );
         }
         assert!(host_only(&model, None).unwrap().next().is_none());
+    }
+
+    /// The Qwen3.8 seat says a paged plan once, in a record its binary reads: the bytes it pages,
+    /// the room, the arena they go through and the need that holds them, each as given, and the
+    /// path in the why (the file mapping at arena 0, the arena's bytes else). The terms are the
+    /// UD-IQ4_NL plan's at `BLOOMERY_CARD_BUDGET=11G BLOOMERY_HOST_ROOM=10G` on the 5090
+    /// (2026-12-05: paged 6,079,774,720 B, arena 0 B); the need is a stand-in past the room.
+    #[test]
+    fn a_paged_plan_says_its_paged_bytes_and_the_need_that_holds_them() {
+        use model::placement::ctx_ask::Unpaged;
+        let u = Unpaged {
+            paged: 6_079_774_720,
+            need: 16_817_000_000,
+            room: 10_737_418_240,
+        };
+        for arena in [0, 3 << 30] {
+            let line = paged_experts_of(u, arena).line();
+            let log = Log::of(&line, BLOOMERY_SERVE_QWEN38);
+            let r = log.one(&PAGED_EXPERTS).unwrap();
+            assert_eq!(
+                [
+                    r.u64("paged").unwrap(),
+                    r.u64("room").unwrap(),
+                    r.u64("arena").unwrap(),
+                    r.u64("unpaged_need").unwrap(),
+                ],
+                [u.paged, u.room, arena, u.need],
+                "{line}"
+            );
+            let why = r.text("why").unwrap();
+            assert!(why.contains(&u.paged.to_string()), "{why}");
+            assert!(why.contains(&u.need.to_string()), "{why}");
+            assert_eq!(
+                why.contains("file mapping"),
+                arena == 0,
+                "the path follows the arena: {why}"
+            );
+        }
     }
 
     /// Every seat that takes images calls `vision_seat::Flags::encoder` on its start (the GLM

@@ -1,0 +1,36 @@
+# Qwen4-35B-A3B UD-IQ4_NL on the 5090 (round q4iq4): where an outside user's 12 GB card + 32 GB host loses. Three
+# placements by plan lines (2026-12-05, -ub 512): (a) default: card_experts 10240, host 0; (b) BLOOMERY_CARD_BUDGET=11G:
+# card 3286, host 6954, residency mid-p0-s1 with a 3286-expert churn pool, no NVMe; (c) 11G + BLOOMERY_HOST_ROOM=10G: card
+# 3441, host 6799, paged=6079774720 B on the NVMe tier (arena 0 B), churn 0, ctx fitted 122880, no prompt cache.
+# Experts by the header: gate/up IQ4_XS L0-23, Q4_K L24-39; down Q4_K L0-23, Q5_K L24-39 (no IQ4_NL routed stack);
+# 1,703,936 B (L0-23) and 1,900,544 B (L24-39) an expert [derived], 570.4 MB of routed bytes a decode token.
+# Predictions per cell [derived], Korean and code prompts alike unless noted, D=4032, N=128, draft off:
+#  (a) tg 235..290 (UD-Q4_K_XL 262.6 at 4K, README 0.4.2 row; 98 MB fewer routed bytes, IQ4_XS raw gate·up on 24 layers),
+#      pp 7000..16000 (15,428 there, with --autotune on; the default here), drive 0 MB a token
+#  (b) tg 90..170 (card dense ~3.2 ms + host 112-176 slots x 1.78 MB at 60-110 GB/s + 40 handoffs), pp 600..2000, drive 0
+#  (c) unconstrained: tg 40..110, pp 300..1200, drive ~0: room 10G gives the NVMe split arena 0 (room >= H/2), so the 6.08 GB
+#      tail pages through the file mapping, and this box's 251 GiB page cache holds both shards after the first touch
+#  (c) in a cgroup of MemoryMax=12G (the reporter's ~12 GB WSL avail), the shards' pages dropped first: the mapped host
+#      experts (12.1 GB) and the PLE rows share ~6.5 GB of page cache beside 4 GB pinned [derived], about half the host
+#      share misses: 320 slots x 0.664 host x 0.5 = 106 x 1.78 MB = ~190 MB a decode token; tg 15..45, pp 100..400.
+#  (c) in a cgroup of MemoryMax=16G (WSL2's default VM on a 32 GB host), written after call 1 and before its run: ~10 GB of
+#      page cache for 12.8 GB of host experts, ~22 % of the host share misses: 320 x 0.664 x 0.22 = 47 x 1.78 MB = ~84 MB a
+#      decode token, band 30..130; tg 30..80.
+kind: calibration
+question: is the NVMe tier's per-token expert read the dominant term of the 12 GB card + 10G room placement, and does it
+  differ between a Korean and a coding prompt
+term: drive read MB per decode token in placement (c) inside a MemoryMax=12G cgroup, the server's /proc/<pid>/io read_bytes
+  and nvme0n1's sectors over a 129-token request minus a 1-token request of the same 4032-id prompt, Korean and code, the 5090
+unit: MB
+predict: 100..250
+condition: tools/ref/depth-serve.sh arms (a) (b) (c) on the q4iq4 tree's bloomery-serve, BLOOMERY_DRAFT=off on every arm,
+  LLAMA_ARG_UBATCH=512 in the runner's environment, D=4032, two rounds; then arm (c) alone under systemd-run --scope
+  MemoryMax=12G, then 16G, each with both shards' pages dropped (posix_fadvise DONTNEED) before it; the DEPTH_SERVE_AFTER hook on round 1
+  sends one streamed 129-token request per prompt and samples the reads at its first frame and at its end; each arm's plan record equals the plan lines above
+reason: names the dominant term on the reporter's placement before any fix round; why now: the triage's IQ4_NL cause was
+  disproved by the header and the plan, so the next fix needs its term measured
+decide-in: paging dominates (c): price a hotness-ordered host/NVMe split (router rank default or an LRU arena in place of the
+  static id slice) by the measured miss rate before building; that is the fix round
+decide-below: under 100: fewer misses than id order gives (routing skew or a cache in the path): read the nvtier record and
+  move to the host-compute term of (b)
+decide-above: above 250: reads larger than the experts (amplification or PLE rows): take the nvtier record before any fix

@@ -2582,6 +2582,11 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     )? {
         line.eprint();
     }
+    // The host room's paged experts, once: a plan with no NVMe tier arena prints no
+    // `nvtier` record at load, and its pages come and go with the free memory.
+    if let Some(line) = record::paged_experts(&plan) {
+        line.eprint();
+    }
     // The encoder's seat and the reserve it takes on the stage card, with the plan.
     vision_seat::print_seat(vision.as_ref());
     let (residency, pool) = residency38_at(&plan, (a.place, feed), set)?;
