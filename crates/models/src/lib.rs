@@ -231,6 +231,13 @@ pub enum Arch {
     /// experts (two routers summed) beside a shared expert, and four-stream hyper-connections
     /// whose RMS factor is `1 / (sqrt(mean) + eps)`. No program runs it yet.
     Ernie55,
+    /// Amazon Ergo: GQA layers with a per-head q/k norm and a sliding window on all but every
+    /// fourth layer (those attend every position and turn no value), the gated residual
+    /// ([`Residual::Gated`]), one dense squared-ReLU block, then sigmoid-routed squared-ReLU
+    /// experts with no gate whose output goes through a norm and that expert's own gain
+    /// ([`PostExpNorm::PerExpert`]), beside a shared squared-ReLU expert with an output norm.
+    /// No program runs it yet.
+    Ergo,
 }
 
 impl Arch {
@@ -266,6 +273,7 @@ impl Arch {
             Arch::Hy4 => "hy_v4_flash",
             Arch::Inkling2 => "inkling2",
             Arch::Ernie55 => "ernie5_5",
+            Arch::Ergo => "ergo",
         }
     }
 }
@@ -856,10 +864,10 @@ pub struct Moe {
     /// latent, when they run in one — at the block norm's epsilon; `false`:
     /// the projection's output is their input.
     pub pre_exp_norm: bool,
-    /// `ffn_post_exp_norm`: the experts' aggregated output scaled by its
-    /// weight, then normalized at this epsilon, before the router's weights
-    /// apply; `None`: no norm.
-    pub post_exp_norm: Option<f32>,
+    /// `ffn_post_exp_norm`: the norm on the experts' output before the router's
+    /// weights apply, and where its gain lies (a value a channel of the layer,
+    /// or one a channel of each expert); `None`: no norm.
+    pub post_exp_norm: Option<PostExpNorm>,
     /// `ffn_routed_norm`: the routed experts' weighted sum (the latent row, when they run in one)
     /// through a weighted RMS norm at the block norm's epsilon, before the up projection;
     /// `false`: no norm.
@@ -869,6 +877,32 @@ pub struct Moe {
     pub router: Router,
     /// `None`: no shared expert.
     pub shared: Option<Shared>,
+}
+
+/// The norm on a routed mixture's experts before the router's weights apply: whose output one
+/// norm sees, in which order its gain applies, and at which epsilon. The two orders are
+/// different computations (the RMS of a scaled row is not the scaled RMS), and the gain's shape
+/// with them, so a program runs one or the other (llama.cpp `src/llama-graph.cpp:2771-2785`,
+/// whose Ergo branch is the second).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PostExpNorm {
+    /// gpt-oss's and Muse Spark's: the experts' aggregated output — the weighted sum — is scaled
+    /// by the layer's one gain (`ffn_post_exp_norm`, a value a channel), then normalized at `eps`.
+    ScaledSum { eps: f32 },
+    /// Ergo's: each expert's own output is normalized at `eps`, then scaled by that expert's row
+    /// of the gain (`ffn_post_exp_norm`, a value a channel and an expert), before the router's
+    /// weights apply.
+    PerExpert { eps: f32 },
+}
+
+impl PostExpNorm {
+    /// The epsilon of the norm, of either order.
+    #[must_use]
+    pub const fn eps(self) -> f32 {
+        match self {
+            PostExpNorm::ScaledSum { eps } | PostExpNorm::PerExpert { eps } => eps,
+        }
+    }
 }
 
 /// How a token picks and weighs its experts.
@@ -920,6 +954,9 @@ pub struct Shared {
     pub act: Act,
     /// Its output is multiplied by `σ(x · ffn_gate_inp_shexp)`.
     pub sigmoid_gate: bool,
+    /// Its output goes through a weighted RMS norm at `eps` — the norm first, then the gain
+    /// `ffn_post_shexp_norm` — before it joins the routed sum (Ergo); `None`: no norm.
+    pub out_norm: Option<f32>,
 }
 
 /// An activation.
@@ -983,6 +1020,18 @@ pub enum Residual {
     /// feed-forward's scaled by its `post_ffw_norm` weight then normalized —
     /// and α² + β² = 1 per channel, resolved at conversion.
     AlphaBeta {
+        eps: f32,
+    },
+    /// A gated residual (Ergo's): each sublayer's output goes through its own weighted RMS norm
+    /// at `eps` — the norm first, then its gain (`post_attention_norm` for the mixer,
+    /// `post_ffw_norm` for the feed-forward block) — and joins the stream by
+    /// `x ← scale ⊙ x + gain ⊙ rms_norm(out)`: the stream itself is scaled per channel, by
+    /// `attn_resid_scale` or `ffn_resid_scale`. The checkpoint's one gate vector `w` a sublayer
+    /// gives both: the gain carries `σ(w)`, and the scale is
+    /// `sqrt(1 + σ(w))·exp(−½·softplus(w))`, whose square added to the first's is 1. A converter
+    /// folds the two once (llama.cpp `conversion/ergo.py`, `modify_tensors`), so the file states
+    /// both rows and the reader derives nothing.
+    Gated {
         eps: f32,
     },
     /// Each sublayer's output goes through its own weighted RMS norm at `eps` before it joins

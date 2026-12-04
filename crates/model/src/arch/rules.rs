@@ -391,6 +391,65 @@ static ROWS: &[ArchRules] = &[
             chat: "the file's own template, read by models' formats table (no parser of this family's markup runs yet)",
         },
     },
+    ArchRules {
+        // B is llama.cpp's src/models/ergo.cpp and G its src/llama-graph.cpp (the line numbers
+        // theirs, at 9cc2807ba), M llama.cpp's conversion/ergo.py and T the hub's modeling_ergo.py
+        // (transformers 491b8a2d).
+        arch: Arch::Ergo,
+        // The pairs are GPT-J's (2i, 2i + 1): LLM_ARCH_ERGO's rope type is NORM.
+        pairs: RopeMode::NormTail,
+        // The loader reads no clamp key: the dense block, the routed experts and the shared expert
+        // are squared ReLU with no gate.
+        clamp: ClampOrder::None,
+        // The kept scores divide by their sum plus 1e-20, the reference's guard. llama.cpp master's
+        // graph clamps the sum at F16's least value for a file that carries no
+        // `expert_weights_norm_eps`: the two agree wherever the kept scores sum above it.
+        router_norm: RouterNorm::SelectedSum,
+        // A layer ropes exactly where the pattern windowed it: the loader reads no rope_pattern key.
+        rope_fallback: Some(RopeFallback::WhereWindowed),
+        facts: &[
+            (
+                "expert output norm = each expert's own output normed, then scaled by its gain row",
+                "G:2772-2784: the Ergo branch rms-norms every expert's output, then multiplies the expert's gathered row of ffn_post_exp_norm",
+            ),
+            (
+                "residual = gated: the stream scaled by its residual scale, the branch its post norm",
+                "B:129-133,177-180; T:427-429: sigma(w) on the branch and sqrt(1 + sigma(w))*exp(-0.5*softplus(w)) on the stream, folded at conversion (M:116-134)",
+            ),
+            (
+                "experts = down(relu(up)^2), no gate: the dense block, the routed and the shared alike",
+                "B:145-146,155-161,169: LLM_FFN_RELU_SQR on the up and down alone",
+            ),
+            (
+                "shared expert output = weighted RMS norm (ffn_post_shexp_norm), added to the routed sum unscaled",
+                "B:164-173: the norm after the shared down, then the plain add",
+            ),
+            (
+                "router bias = selection only",
+                "G:2475-2477: the bias steers the choice, the kept weights are the unbiased scores",
+            ),
+            (
+                "projections = attn_qkv (the q rows, then the k rows, then the v rows) or attn_q, attn_k, attn_v",
+                "llama.cpp src/llama-model.cpp:4229-4242 create_tensor_qkv takes either spelling; G:2092-2122 build_qkv: the fused stack's views",
+            ),
+            (
+                "window pattern = attention.sliding_window_pattern, every fourth layer full where the key is absent",
+                "B:20-22; llama.cpp src/llama-model.cpp:4269-4276 load_swa_pattern",
+            ),
+            (
+                "head = the output projection's values, unscaled and uncapped",
+                "B:188-197: the final norm, then the projection, no epilogue",
+            ),
+        ],
+        chat: ChatParsers::FromTemplate,
+        sources: RuleSources {
+            pairs: "llama.cpp src/llama-model.cpp:3868-3870: LLM_ARCH_ERGO's rope type is NORM",
+            clamp: "B:145-170: squared ReLU everywhere; the loader reads no clamp key",
+            router_norm: "T:392: the kept scores over their sum + 1e-20 (G:2546-2564 clamps the sum at F16's least value where the file carries no expert_weights_norm_eps)",
+            rope_fallback: "B:24-25: hparams.rope_pattern = is_swa_impl, the full attention layers NoPE",
+            chat: "the file's own template, read by models' formats table (no parser of this family's markup runs yet)",
+        },
+    },
 ];
 
 /// The description row of `arch`, the file's own architecture string; `None`
@@ -428,6 +487,26 @@ mod tests {
             let _ = source;
             !what.is_empty()
         }));
+        // Ergo's: the NORM pairs, a rope exactly where a layer is windowed, no clamp, and the facts
+        // its reader refuses to guess, each with a source.
+        let ergo = row("ergo").expect("the ergo row");
+        assert_eq!(ergo.arch, models::Arch::Ergo);
+        assert_eq!(ergo.pairs, models::RopeMode::NormTail);
+        assert_eq!(ergo.clamp, ClampOrder::None);
+        assert_eq!(ergo.router_norm, models::RouterNorm::SelectedSum);
+        assert_eq!(ergo.rope_fallback, Some(RopeFallback::WhereWindowed));
+        assert!(
+            ergo.facts
+                .iter()
+                .all(|(what, source)| !what.is_empty() && source.contains(':'))
+        );
+        assert!(
+            ergo.facts
+                .iter()
+                .any(|(what, _)| *what == "router bias = selection only"),
+            "the router's bias is stated once in the row, read by no key: {:?}",
+            ergo.facts
+        );
         assert!(row("llama").is_none(), "no row for another family");
     }
 

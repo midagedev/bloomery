@@ -51,6 +51,7 @@ pub fn spec_of(hp: &Hparams, chat: models::ChatSpec) -> Result<ModelSpec, Placem
         ff: spec_u32("expert_shared_feed_forward_length", hp.shared_ff)?,
         act: Act::ReluSqr,
         sigmoid_gate: false,
+        out_norm: None,
     };
     let latent = match hp.latent {
         Some(v) => Some(spec_u32("moe_latent_size", v)?),

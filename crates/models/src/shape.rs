@@ -1512,6 +1512,7 @@ mod tests {
                 ff: 512,
                 act: Act::SwiGlu { limit: None },
                 sigmoid_gate: true,
+                out_norm: None,
             }),
         };
         assert_eq!(MoeShape::of(&m), moe(rules::SOFTMAX_NORM_GATED, 256, 8));

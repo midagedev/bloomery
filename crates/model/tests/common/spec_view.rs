@@ -6,8 +6,8 @@
 use std::fmt::Write as _;
 
 use model::arch::models::{
-    Act, Compress, Ffn, IndexKeys, LayerSpec, Mixer, ModelSpec, OutGate, Residual, Rope, Selector,
-    Source,
+    Act, Compress, Ffn, IndexKeys, LayerSpec, Mixer, ModelSpec, OutGate, PostExpNorm, Residual,
+    Rope, Selector, Source,
 };
 use model::placement::Unimplemented;
 
@@ -219,6 +219,11 @@ pub fn layer_line(layer: &LayerSpec) -> String {
                 r.scale,
                 r.hash
             );
+            // The norm on each expert's own output (Ergo's order) joins the line; the aggregate's
+            // scaled-then-normed one (Muse Spark's) does not, so its pins keep their text.
+            if let Some(PostExpNorm::PerExpert { eps }) = m.post_exp_norm {
+                let _ = write!(o, " expert-norm {eps}");
+            }
             if let Some(s) = m.shared {
                 let _ = write!(
                     o,
@@ -227,6 +232,10 @@ pub fn layer_line(layer: &LayerSpec) -> String {
                     act(&s.act),
                     s.sigmoid_gate
                 );
+                // The shared expert's output norm joins the line only where it carries one.
+                if let Some(eps) = s.out_norm {
+                    let _ = write!(o, " out-norm {eps}");
+                }
             }
         }
         Ffn::Dense { ff, act: a } => {
@@ -245,6 +254,7 @@ pub fn layer_line(layer: &LayerSpec) -> String {
         Residual::AlphaBeta { .. } => "alpha-beta".to_string(),
         Residual::Sandwich { .. } => "sandwich".to_string(),
         Residual::HcSandwich { .. } => "hc-sandwich".to_string(),
+        Residual::Gated { .. } => "gated".to_string(),
         Residual::AttnRes { .. } => "attn-res".to_string(),
         Residual::AttnResMix { block, queries } => format!("attn-res-mix {block}/{queries}"),
     };

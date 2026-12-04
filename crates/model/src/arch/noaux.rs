@@ -141,6 +141,7 @@ impl Experts {
                 ff: spec_u32("expert_shared_count", self.shared_ff())?,
                 act,
                 sigmoid_gate: false,
+                out_norm: None,
             }),
         })
     }

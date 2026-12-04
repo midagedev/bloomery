@@ -1245,6 +1245,7 @@ mod tests {
                 ff: expert_ff,
                 act: Act::SwiGlu { limit: None },
                 sigmoid_gate: true,
+                out_norm: None,
             }),
         })
     }

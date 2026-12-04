@@ -993,6 +993,7 @@ pub(crate) mod fixtures {
                     ff: EXPERT_FF,
                     act: Act::SwiGlu { limit: None },
                     sigmoid_gate: true,
+                    out_norm: None,
                 }),
             }),
             residual: Residual::Plain,
@@ -1475,6 +1476,7 @@ mod tests {
             ff,
             act: Act::SwiGlu { limit: None },
             sigmoid_gate,
+            out_norm: None,
         };
         let mut gated = q30_layer();
         let mut ungated = q30_layer();

@@ -360,6 +360,8 @@ pub fn of(arch: model::arch::Arch) -> StepOrder {
         // The ernie55 body launches no ordered table of its own: the listing
         // is neutral, every site once, so a fault word still decodes.
         Arch::Ernie55 => ("Ernie55", FaultSite::ALL),
+        // Reader only: no program runs ergo yet.
+        Arch::Ergo => ("Ergo", FaultSite::ALL),
     };
     StepOrder { arch: name, sites }
 }
@@ -371,7 +373,7 @@ mod tests {
 
     /// Every architecture; a new one is a compile error here until it is
     /// listed (and [`of`] gives it a table).
-    fn every_arch() -> [Arch; 21] {
+    fn every_arch() -> [Arch; 22] {
         let all = [
             Arch::Deepseek2,
             Arch::Deepseek41,
@@ -394,6 +396,7 @@ mod tests {
             Arch::Hy4,
             Arch::Inkling2,
             Arch::Ernie55,
+            Arch::Ergo,
         ];
         for a in all {
             match a {
@@ -417,7 +420,8 @@ mod tests {
                 | Arch::KimiK3
                 | Arch::Hy4
                 | Arch::Inkling2
-                | Arch::Ernie55 => {}
+                | Arch::Ernie55
+                | Arch::Ergo => {}
             }
         }
         all

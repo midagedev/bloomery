@@ -542,6 +542,7 @@ mod tests {
                     ff: 2048,
                     act: Act::SwiGlu { limit: None },
                     sigmoid_gate: false,
+                    out_norm: None,
                 });
             }),
             "a shared expert",

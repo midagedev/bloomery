@@ -222,6 +222,7 @@ fn hy4_header() {
             ff: 1536,
             act: plain,
             sigmoid_gate: false,
+            out_norm: None,
         }),
     };
     for (l, layer) in s.layers.iter().enumerate() {

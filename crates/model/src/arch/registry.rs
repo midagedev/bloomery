@@ -17,7 +17,7 @@ use super::coverage::Available;
 use super::draft::Rule;
 use super::{
     Arch, DEEPSEEK4, GEMMA_EMBEDDING, GEMMA_EMBEDDING2, GLM5_NEXT_LLAMA_CPP, INKLING2_LOOP,
-    QWEN35_BODY, Read, deepseek41, draft, ernie55, flint, gemma_embedding, gemma_embedding2,
+    QWEN35_BODY, Read, deepseek41, draft, ergo, ernie55, flint, gemma_embedding, gemma_embedding2,
     glm5next, hy4, inkling2, kimi_k3, lfm3, llama, mimo2, minimaxm3, mistrallarge4, musespark,
     nemotron_h, nemotron_h_moe, qwen3moe, qwen35moe, raon1, solar2,
 };
@@ -507,6 +507,17 @@ pub static ROWS: &[ArchRow] = &[
             draft: DraftSource::None,
         })),
     },
+    ArchRow {
+        // Amazon Ergo: read, never run. The row holds no fixture yet: the family's fixture is a
+        // checkpoint cut (`tools/fixture-cuts/<family>.json`), and the row takes it when that
+        // rules file lands (`a_cut_fixture_is_its_rules_file` holds the two to each other).
+        arch: Some(Arch::Ergo),
+        names: &["ergo"],
+        read: Some(ergo::spec::read),
+        draft: None,
+        coverage: None,
+        fixture: None,
+    },
 ];
 
 /// Every profile's cut fixture, in table order.
@@ -712,6 +723,7 @@ mod tests {
             "hy_v4_flash" => hy4::spec::read,
             "inkling2" | INKLING2_LOOP => inkling2::spec::read,
             "ernie5_5" => ernie55::spec::read,
+            "ergo" => ergo::spec::read,
             other => panic!("{other}: no reader is named for it"),
         }
     }
@@ -763,6 +775,7 @@ mod tests {
             Arch::Hy4,
             Arch::Inkling2,
             Arch::Ernie55,
+            Arch::Ergo,
         ] {
             let rows = ROWS.iter().filter(|r| r.arch == Some(arch)).count();
             assert_eq!(rows, 1, "{arch:?} is in {rows} rows");

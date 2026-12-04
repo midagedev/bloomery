@@ -252,6 +252,7 @@ pub(super) fn routed_at(
             ff: spec_u32("expert_shared_feed_forward_length", ff)?,
             act: Act::SwiGlu { limit: None },
             sigmoid_gate: has(format!("blk.{l}.ffn_gate_inp_shexp.weight")),
+            out_norm: None,
         }),
         (true, None) => {
             return Err(PlacementError::Metadata {

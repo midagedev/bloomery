@@ -196,6 +196,7 @@ mod tests {
                 ff: 5376,
                 act: Act::ReluSqr,
                 sigmoid_gate: false,
+                out_norm: None,
             }),
         };
         moe_of(&mut m);
@@ -321,7 +322,10 @@ mod tests {
             ),
             (
                 "a post-experts norm",
-                with(&|m: &mut Moe| m.post_exp_norm = Some(1e-5)),
+                with(&|m: &mut Moe| {
+                    m.post_exp_norm =
+                        Some(model::arch::models::PostExpNorm::ScaledSum { eps: 1e-5 })
+                }),
             ),
             ("a sum norm", with(&|m: &mut Moe| m.sum_norm = true)),
             ("no shared expert", with(&|m: &mut Moe| m.shared = None)),

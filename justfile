@@ -4667,6 +4667,22 @@ gate-gpu-raon1-attn:
 gate-raon1-meta:
     ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-model --lib -- arch::raon1 arch::kda arch::noaux arch::classify arch::place_hybrid arch::solar2 arch::glm5next --nocapture && bash tools/gate.sh --release -p bloomery-model --test raon1_meta -- --ignored --nocapture'
 
+# --- ergo-model ---
+# ergo (Amazon Ergo, the ggml-org MXFP4 GGUF) header gate: the reader's refusals on synthetic headers (a required key absent, every
+# one by its name; a wrong layer pattern — another length, a non-bool item, a dense lead the tensors contradict, one above the trunk;
+# the q, k and v projections spelled two ways over the trunk, both ways on a layer, or neither; the residual gate left unfolded; a
+# value the reader does not run), the registry and the description-row owners it reads through, then the description of the file
+# itself: `crates/model/tests/ergo_meta.rs` reads the ggml-org header checked in beside it (shard 1's 56 keys with the tokenizer's
+# three tables summarized to their lengths, the seven shards' 1,149 tensors by name, type and dims, read by HTTP Range), so the gate
+# needs no file on the box: the layer lines (the 48 windowed layers in NORM pairs, the 16 full ones NoPE, the dense block, the routed
+# mixture with each expert's own output norm beside the shared expert's norm, the gated residual), the defaults with their sources,
+# the keys left unread, the tensors by role and type, the weights and the stores, and the coverage work list pinned exactly (eight
+# items). The vocabulary's own tests (the per-expert norm order, the shared norm, the gated residual) run with `bloomery-models`.
+# Headers only, seconds; a warm build.
+gate-ergo-meta:
+    ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-model --lib -- arch::ergo arch::registry arch::rules --nocapture && bash tools/gate.sh --release -p bloomery-model --test ergo_meta -- --nocapture && bash tools/gate.sh --release -p bloomery-models --lib -- need:: --nocapture'
+# --- end ergo-model ---
+
 # --- inkling2-model ---
 # inkling2 (the Mini and the Small, one program) header gate: the reader's refusals on synthetic headers (a loop that is not
 # the fixed loop of whole blocks inside the trunk, a visit disagreeing with its layer's first visit, the two dialects' loop

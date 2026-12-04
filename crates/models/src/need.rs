@@ -11,8 +11,8 @@ use gguf::GgmlType;
 use crate::shape::MoeShape;
 use crate::{
     Act, Collapse, DeltaKind, EngramSpec, Extra, Ffn, GdnGate, HcKind, HcMix, IndexKeys, KdaGate,
-    LatentOut, LatentUp, LayerIdx, Mixer, ModelSpec, NgramRule, OutGate, PoolRule, Residual,
-    RopeMode, RouterNorm, Score, Selector, Source,
+    LatentOut, LatentUp, LayerIdx, Mixer, ModelSpec, NgramRule, OutGate, PoolRule, PostExpNorm,
+    Residual, RopeMode, RouterNorm, Score, Selector, Source,
 };
 
 /// A feature of a file the engine does not run yet: what it is, and the layer
@@ -171,14 +171,18 @@ pub enum Need {
     HashRouting,
     /// A shared expert of `ff` values.
     Shared { ff: u32, sigmoid_gate: bool },
+    /// The shared expert's output through a weighted RMS norm at `eps` before it joins the routed
+    /// sum (`ffn_post_shexp_norm`, Ergo's).
+    SharedNorm { eps: f32 },
     /// Routed experts that read and write a `latent`-value row: the layer's
     /// input projected down to it before them, their sum back up after.
     LatentExperts { latent: u32 },
     /// A weighted RMS norm on the routed experts' input (`ffn_pre_exp_norm`).
     PreExpNorm,
-    /// The routed experts' aggregated output scaled by `ffn_post_exp_norm`,
-    /// then normalized at `eps`, before the router's weights apply.
-    PostExpNorm { eps: f32 },
+    /// The routed experts' output normed before the router's weights apply, in the order and
+    /// with the gain `form` names: the aggregate scaled then normed (gpt-oss, Muse Spark), or
+    /// each expert's own output normed then scaled by its row (Ergo).
+    PostExpNorm { form: PostExpNorm },
     /// The routed experts' weighted sum, in the latent when they run in one, through a weighted
     /// RMS norm (`ffn_routed_norm`) at the block norm's epsilon before the up projection.
     SumNorm,
@@ -251,6 +255,9 @@ pub enum Need {
     /// The residual joined per channel, α·stream + β·branch, each sublayer's
     /// output normalized at `eps` first.
     AlphaBeta { eps: f32 },
+    /// The gated residual ([`crate::Residual::Gated`]): each sublayer's output weight-normed at
+    /// `eps`, the stream scaled per channel by its residual scale before the branch joins.
+    Gated { eps: f32 },
     /// Cross-layer residual attention: every `block`-th layer banks its input, each sublayer
     /// reads the softmax mix of the banks and the running sum, and one more mix precedes the
     /// final norm.
@@ -554,6 +561,10 @@ impl fmt::Display for Need {
                 }
                 Ok(())
             }
+            Need::SharedNorm { eps } => write!(
+                f,
+                "the shared expert's output normed at {eps}, then scaled by ffn_post_shexp_norm"
+            ),
             Need::LatentExperts { latent } => write!(
                 f,
                 "routed experts in a {latent}-value latent (a projection down before them, \
@@ -562,9 +573,17 @@ impl fmt::Display for Need {
             Need::PreExpNorm => {
                 f.write_str("a weighted RMS norm on the routed experts' input (ffn_pre_exp_norm)")
             }
-            Need::PostExpNorm { eps } => write!(
+            Need::PostExpNorm {
+                form: PostExpNorm::ScaledSum { eps },
+            } => write!(
                 f,
                 "the routed experts' output scaled by ffn_post_exp_norm, then normed at {eps}"
+            ),
+            Need::PostExpNorm {
+                form: PostExpNorm::PerExpert { eps },
+            } => write!(
+                f,
+                "each routed expert's output normed at {eps}, then scaled by its own ffn_post_exp_norm row"
             ),
             Need::SumNorm => f.write_str(
                 "the routed experts' weighted sum normed by ffn_routed_norm before the up projection",
@@ -646,6 +665,10 @@ impl fmt::Display for Need {
             Need::AlphaBeta { eps } => write!(
                 f,
                 "the alpha/beta residual mix, each sublayer's output normed at {eps} first"
+            ),
+            Need::Gated { eps } => write!(
+                f,
+                "the gated residual: each sublayer's output weight-normed at {eps}, the stream scaled by its residual scale"
             ),
             Need::AttnRes { block } => write!(
                 f,
@@ -879,8 +902,8 @@ pub fn needs(spec: &ModelSpec) -> Vec<(Need, Option<LayerIdx>)> {
                 if m.pre_exp_norm {
                     at(Need::PreExpNorm);
                 }
-                if let Some(eps) = m.post_exp_norm {
-                    at(Need::PostExpNorm { eps });
+                if let Some(form) = m.post_exp_norm {
+                    at(Need::PostExpNorm { form });
                 }
                 if m.sum_norm {
                     at(Need::SumNorm);
@@ -896,6 +919,9 @@ pub fn needs(spec: &ModelSpec) -> Vec<(Need, Option<LayerIdx>)> {
                         ff: s.ff,
                         sigmoid_gate: s.sigmoid_gate,
                     });
+                    if let Some(eps) = s.out_norm {
+                        at(Need::SharedNorm { eps });
+                    }
                     if !matches!(s.act, Act::SwiGlu { .. }) {
                         at(Need::ExpertAct {
                             shared: true,
@@ -971,6 +997,7 @@ pub fn needs(spec: &ModelSpec) -> Vec<(Need, Option<LayerIdx>)> {
             Residual::AlphaBeta { eps } => {
                 at(Need::AlphaBeta { eps });
             }
+            Residual::Gated { eps } => at(Need::Gated { eps }),
             Residual::Sandwich { eps, add } => at(Need::Sandwich { eps, add }),
             Residual::AttnRes { block } => at(Need::AttnRes { block }),
             Residual::AttnResMix { block, queries } => at(Need::AttnResMix { block, queries }),
@@ -1154,7 +1181,8 @@ fn select_needs(select: &Selector, at: &mut impl FnMut(Need)) {
 mod tests {
     use crate::{
         Act, Ffn, Gqa, Latent, LatentOut, LatentUp, LayerSpec, LogitEpilogue, Mixer, ModelSpec,
-        Moe, Need, OutGate, Residual, Rope, RopeMode, Router, Score, ShortConv, Source, needs,
+        Moe, Need, OutGate, PostExpNorm, Residual, Rope, RopeMode, Router, Score, Shared,
+        ShortConv, Source, needs,
     };
 
     /// One Muse-shaped layer: a Proj-gated GQA mixer whose output norm is
@@ -1164,7 +1192,7 @@ mod tests {
     fn muse_spec(
         o_norm: bool,
         pre: bool,
-        post: Option<f32>,
+        post: Option<PostExpNorm>,
         residual: Residual,
         logit: Option<LogitEpilogue>,
     ) -> ModelSpec {
@@ -1328,7 +1356,7 @@ mod tests {
         let got = needs(&muse_spec(
             true,
             true,
-            Some(1e-8),
+            Some(PostExpNorm::ScaledSum { eps: 1e-8 }),
             Residual::AlphaBeta { eps: 1e-8 },
             Some(LogitEpilogue {
                 scale: 0.1767767,
@@ -1470,6 +1498,136 @@ mod tests {
                     | Need::LogitEpilogue { .. }
             )),
             "{got:?}"
+        );
+    }
+
+    /// An Ergo-shaped layer over the empty spec of [`spec`]: a GQA layer of head 128 whose
+    /// squared-ReLU experts sit behind the biased sigmoid router with `post` on their output,
+    /// beside a shared squared-ReLU expert whose output norm is `out_norm`'s to have or not,
+    /// joined by `residual`.
+    fn ergo_spec(
+        post: Option<PostExpNorm>,
+        out_norm: Option<f32>,
+        residual: Residual,
+    ) -> ModelSpec {
+        let mut s = spec(&[]);
+        s.arch = crate::Arch::Ergo;
+        s.layers.push(LayerSpec {
+            mixer: Mixer::Gqa(Gqa {
+                heads: 64,
+                kv_heads: 8,
+                head_dim: 128,
+                value_dim: 128,
+                rope: Rope {
+                    mode: RopeMode::NormTail,
+                    dims: 128,
+                    base: 1e6,
+                    yarn: None,
+                    factors: false,
+                },
+                qk_norm: true,
+                o_norm: false,
+                out_gate: OutGate::None,
+                select: None,
+                window: Some(512),
+                sinks: false,
+                value_scale: None,
+            }),
+            ffn: Ffn::Moe(Moe {
+                experts: 256,
+                top_k: 8,
+                expert_ff: 4096,
+                latent: None,
+                pre_exp_norm: false,
+                post_exp_norm: post,
+                sum_norm: false,
+                act: Act::ReluSqr,
+                router: Router {
+                    score: Score::Sigmoid,
+                    bias: true,
+                    norm: crate::RouterNorm::SelectedSum,
+                    scale: 2.828_427,
+                    hash: false,
+                },
+                shared: Some(Shared {
+                    ff: 8192,
+                    act: Act::ReluSqr,
+                    sigmoid_gate: false,
+                    out_norm,
+                }),
+            }),
+            residual,
+            extras: Vec::new(),
+        });
+        s
+    }
+
+    /// The three facts Ergo adds each need a row of their own, spelled by its display: the norm on
+    /// each expert's own output (not the aggregate's: the orders are different computations), the
+    /// shared expert's output norm, and the gated residual. FAIL-first: with the per-expert form
+    /// folded into the aggregate's row the first two assertions fail; with any emission removed
+    /// its text row fails.
+    #[test]
+    fn the_ergo_norms_and_residual_need_their_rows() {
+        const EPS: f32 = 1e-12;
+        let got: Vec<String> = needs(&ergo_spec(
+            Some(PostExpNorm::PerExpert { eps: EPS }),
+            Some(EPS),
+            Residual::Gated { eps: EPS },
+        ))
+        .iter()
+        .map(|(n, _)| n.to_string())
+        .collect();
+        for want in [
+            "each routed expert's output normed at 0.000000000001, then scaled by its own ffn_post_exp_norm row",
+            "the shared expert's output normed at 0.000000000001, then scaled by ffn_post_shexp_norm",
+            "the gated residual: each sublayer's output weight-normed at 0.000000000001, the stream scaled by its residual scale",
+            "routed experts of squared ReLU, no gate",
+            "shared expert of squared ReLU, no gate",
+            "router: sigmoid, 256 experts, top 8, with a selection bias",
+        ] {
+            assert!(got.iter().any(|g| g == want), "{want:?} not in {got:#?}");
+        }
+        assert!(
+            !got.iter()
+                .any(|g| g.starts_with("the routed experts' output scaled by")),
+            "the per-expert norm is not the aggregate's: {got:#?}"
+        );
+        assert!(
+            !got.iter()
+                .any(|g| g.starts_with("the alpha/beta residual mix")),
+            "the gated residual is not the alpha/beta mix: {got:#?}"
+        );
+        // The aggregate's order and the alpha/beta mix are the other models' rows, never these.
+        let other: Vec<String> = needs(&ergo_spec(
+            Some(PostExpNorm::ScaledSum { eps: 1e-8 }),
+            None,
+            Residual::AlphaBeta { eps: 1e-8 },
+        ))
+        .iter()
+        .map(|(n, _)| n.to_string())
+        .collect();
+        assert!(other.iter().any(|g| g == "the routed experts' output scaled by ffn_post_exp_norm, then normed at 0.00000001"));
+        assert!(
+            !other.iter().any(|g| g.contains("ffn_post_shexp_norm")
+                || g.starts_with("each routed expert's")
+                || g.starts_with("the gated residual")),
+            "{other:#?}"
+        );
+        // None of it without the facts.
+        let plain: Vec<String> = needs(&ergo_spec(None, None, Residual::Plain))
+            .iter()
+            .map(|(n, _)| n.to_string())
+            .collect();
+        assert!(
+            !plain
+                .iter()
+                .any(|g| g.contains("normed at") || g.starts_with("the gated residual")),
+            "{plain:#?}"
+        );
+        assert!(
+            plain.iter().any(|g| g == "shared expert, ff 8192"),
+            "{plain:#?}"
         );
     }
 

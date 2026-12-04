@@ -351,6 +351,7 @@ fn mistrallarge4_header() {
                 ff: 6144,
                 act: Act::SwiGlu { limit: None },
                 sigmoid_gate: false,
+                out_norm: None,
             }),
         };
         if *m != want_moe {

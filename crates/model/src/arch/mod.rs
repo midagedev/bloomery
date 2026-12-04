@@ -18,6 +18,7 @@ pub mod delta_mla;
 pub mod dflash2;
 pub mod draft;
 pub mod dspark;
+pub mod ergo;
 pub mod ernie55;
 pub mod flint;
 pub mod gemma_embedding;
@@ -251,6 +252,11 @@ pub enum Arch {
     /// routers beside a shared expert, and four-stream hyper-connections. No executable program is
     /// registered.
     Ernie55,
+    /// Amazon Ergo (`ergo`): GQA layers windowed on all but every fourth (NoPE, full), the gated
+    /// residual, one dense squared-ReLU block, sigmoid-routed squared-ReLU experts with a norm and
+    /// a gain of their own beside a shared expert with an output norm. No executable program is
+    /// registered.
+    Ergo,
 }
 
 impl Arch {
@@ -292,6 +298,7 @@ impl Arch {
             gguf::arch::hy_v4_flash::ARCH => Ok(Arch::Hy4),
             "inkling2" | INKLING2_LOOP => Ok(Arch::Inkling2),
             gguf::arch::ernie55::ARCH => Ok(Arch::Ernie55),
+            "ergo" => Ok(Arch::Ergo),
             other => Err(ModelError::UnknownArchitecture(other.to_string())),
         }
     }
@@ -326,6 +333,7 @@ impl Arch {
             Arch::Hy4 => gguf::arch::hy_v4_flash::ARCH,
             Arch::Inkling2 => "inkling2",
             Arch::Ernie55 => gguf::arch::ernie55::ARCH,
+            Arch::Ergo => "ergo",
         }
     }
 }
@@ -1402,6 +1410,7 @@ mod tests {
             Arch::Hy4,
             Arch::Inkling2,
             Arch::Ernie55,
+            Arch::Ergo,
         ] {
             assert_eq!(Arch::from_name(a.name()).unwrap(), a);
         }

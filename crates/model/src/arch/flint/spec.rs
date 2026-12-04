@@ -85,6 +85,7 @@ pub fn read(split: &Split) -> Result<Read, PlacementError> {
                     ff: spec_u32("expert_shared_feed_forward_length", hp.shared_ff)?,
                     act: hp.rules.act(hp.limit_shexp[l]),
                     sigmoid_gate: false,
+                    out_norm: None,
                 }),
             })
         };

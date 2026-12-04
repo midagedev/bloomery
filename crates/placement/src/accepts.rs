@@ -132,6 +132,8 @@ pub fn program_of(arch: Arch) -> Option<Program> {
         // No program runs lfm3 yet: a start that opens one of its files is refused by the
         // coverage check's one item, never sent down another family's path.
         Arch::Lfm3 => None,
+        // Reader only: no program runs ergo yet (the same refusal as lfm3's).
+        Arch::Ergo => None,
     }
 }
 

@@ -243,6 +243,7 @@ fn layer_of(
                     limit: Some(kind.swiglu_limit_shared),
                 },
                 sigmoid_gate: false,
+                out_norm: None,
             }),
         },
     });
@@ -361,6 +362,7 @@ pub fn draft_of(hp: &DraftHparams) -> Result<DraftSpec, PlacementError> {
                                 limit: Some(hp.swiglu_limit_shared[l]),
                             },
                             sigmoid_gate: false,
+                            out_norm: None,
                         }),
                     },
                 }),

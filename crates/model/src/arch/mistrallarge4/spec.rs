@@ -180,6 +180,7 @@ fn layer_of(hp: &Hparams, l: usize) -> Result<LayerSpec, PlacementError> {
                 )?,
                 act: Act::SwiGlu { limit: None },
                 sigmoid_gate: false,
+                out_norm: None,
             }),
         })
     };
@@ -530,6 +531,7 @@ mod tests {
                         ff: (FF * SHARED) as u32,
                         act: models::Act::SwiGlu { limit: None },
                         sigmoid_gate: false,
+                        out_norm: None,
                     }),
                     "layer {l}"
                 );

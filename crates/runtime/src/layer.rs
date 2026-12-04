@@ -103,6 +103,7 @@ impl Layer {
                 Residual::AttnResMix { .. } => {
                     panic!("an AttnResMix layer runs in no program yet")
                 }
+                Residual::Gated { .. } => panic!("a gated-residual layer runs in no program yet"),
             },
         }
     }
@@ -232,6 +233,7 @@ mod tests {
                             ff: 2048,
                             act,
                             sigmoid_gate: false,
+                            out_norm: None,
                         }),
                     })
                 },

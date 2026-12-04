@@ -133,6 +133,7 @@ pub fn spec_of(
                         )?,
                         act: shared_act,
                         sigmoid_gate: false,
+                        out_norm: None,
                     }),
                 },
             })

@@ -4844,6 +4844,7 @@ mod tests {
                 ff: 640,
                 act: Act::SwiGlu { limit: None },
                 sigmoid_gate: true,
+                out_norm: None,
             }),
         });
         inputs.spec.hc = Some(HcSpec {

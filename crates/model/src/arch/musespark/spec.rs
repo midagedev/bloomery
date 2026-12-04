@@ -117,7 +117,7 @@ pub fn spec_of(hp: &Hparams, chat: ChatSpec) -> Result<ModelSpec, PlacementError
                 expert_ff: spec_u32("expert_feed_forward_length", hp.expert_ff[l])?,
                 latent: Some(spec_u32("moe_latent_size", hp.latent)?),
                 pre_exp_norm: true,
-                post_exp_norm: Some(hp.post_eps),
+                post_exp_norm: Some(models::PostExpNorm::ScaledSum { eps: hp.post_eps }),
                 sum_norm: false,
                 act: Act::SwiGlu { limit: None },
                 router: Router {
@@ -346,7 +346,7 @@ mod tests {
             );
             assert_eq!(
                 (m.pre_exp_norm, m.post_exp_norm),
-                (true, Some(1e-8)),
+                (true, Some(models::PostExpNorm::ScaledSum { eps: 1e-8 }),),
                 "layer {l}"
             );
             assert_eq!(m.act, models::Act::SwiGlu { limit: None });

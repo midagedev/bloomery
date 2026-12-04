@@ -768,6 +768,7 @@ pub fn plan_residual(
         other @ (Residual::Hc
         | Residual::HcSandwich { .. }
         | Residual::AlphaBeta { .. }
+        | Residual::Gated { .. }
         | Residual::AttnRes { .. }
         | Residual::AttnResMix { .. }) => Err(ChainError::shape(
             what,

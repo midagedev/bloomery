@@ -139,6 +139,7 @@ fn kimi_k3_header() {
             ff: 6144,
             act,
             sigmoid_gate: false,
+            out_norm: None,
         }),
     };
     for (l, layer) in s.layers.iter().enumerate() {

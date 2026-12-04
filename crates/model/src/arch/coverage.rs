@@ -991,8 +991,15 @@ pub const AVAILABLE: &[Available] = &[
     Available {
         programs: &[Program::MuseSparkBody],
         at: "gpu/src/elem.rs enqueue_gain_rms_norm on the experts' aggregate before the \
-             router weights apply (ffn_post_exp_norm)",
-        runs: |n| matches!(n, Need::PostExpNorm { .. }),
+             router weights apply (ffn_post_exp_norm, the aggregate's scaled-then-normed order)",
+        runs: |n| {
+            matches!(
+                n,
+                Need::PostExpNorm {
+                    form: models::PostExpNorm::ScaledSum { .. }
+                }
+            )
+        },
     },
     Available {
         programs: &[Program::MuseSparkBody],
