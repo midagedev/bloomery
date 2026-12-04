@@ -1269,10 +1269,25 @@ mod tests {
             held(CardFormat::Nvfp4Planes),
             [GgmlType::NVFP4, GgmlType::NVFP4_ROWS]
         );
+        // `CardFormat::buffer_bytes` counts the planes' scales as `k / 32` on the type's own block
+        // check alone, so every type the planes hold has a block of whole 32-value blocks.
+        for ty in ALL
+            .into_iter()
+            .filter(|&ty| CardFormat::Q8_0Planes.holds(ty))
+        {
+            assert_eq!(ty.blck_size().map(|b| b % 32), Some(0), "{ty}");
+        }
+        // PIN(2026-12-05): and q6_K, a hyper-connection matrix requantized to Q8_0 planes at load
+        // (`card_format_of_role`; `gguf::requant`); derivation: the planes' blocks are Q8_0's 32
+        // values whatever the file type's block (`Q8_0_PLANES_BLOCK`), so a q6_K row of k values
+        // holds k bytes of codes and k / 16 bytes of scales.
+        assert_eq!(
+            held(CardFormat::Q8_0Planes),
+            [GgmlType::Q8_0, GgmlType::Q6_K]
+        );
         for (f, ty) in [
             (CardFormat::Q5_0, GgmlType::Q5_0),
             (CardFormat::Q5_1, GgmlType::Q5_1),
-            (CardFormat::Q8_0Planes, GgmlType::Q8_0),
             (CardFormat::Fp8B128Planes, GgmlType::FP8_B128),
             (CardFormat::F32, GgmlType::F32),
             (CardFormat::Bf16Raw, GgmlType::BF16),

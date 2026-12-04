@@ -50,6 +50,7 @@ pub mod iq_tables;
 pub mod kquant;
 pub mod qtype;
 pub mod quant;
+pub mod requant;
 pub mod scale_fold;
 pub mod shard_dirs;
 pub mod v41;

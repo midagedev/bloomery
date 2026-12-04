@@ -692,11 +692,21 @@ impl fmt::Display for Requantized {
     }
 }
 
-/// The card format by role. Engram gains are decoded to f32 at load.
+/// The card format by role. Engram gains are decoded to f32 at load. A q6_K hyper-connection
+/// matrix is requantized to Q8_0 planes at load ([`gguf::requant`]): the hyper-connection
+/// kernels read Q8_0 planes and BF16 words, and Unsloth's `UD-IQ4_XS` Qwen4 file stores the
+/// trunk's `hc_*_up` as q6_K. Every other hyper-connection K-quant keeps the file's blocks (a
+/// program that reads none refuses it by its type pin).
+// PIN(2026-12-05): q6_K joined the hyper-connection role's requantized types, through
+// `CardFormat::holds`; derivation: the file's 80 q6_K `hc_*_up` (8192 rows of 256 values,
+// 1,720,320 B) hold 2,228,224 B as Q8_0 planes, the bytes of the file's own q8_0 `output_hc_up`.
 #[must_use]
 pub fn card_format_of_role(ty: GgmlType, role: Role) -> Option<CardFormat> {
     match (role, CardFormat::of(ty)) {
         (Role::EngramGain, Some(CardFormat::KQuant)) => Some(CardFormat::Bf16AsF32),
+        (Role::HyperConnection, Some(CardFormat::KQuant)) if ty == GgmlType::Q6_K => {
+            Some(CardFormat::Q8_0Planes)
+        }
         (_, f) => f,
     }
 }

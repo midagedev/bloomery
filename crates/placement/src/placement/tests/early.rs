@@ -696,6 +696,95 @@ fn a_bf16_matrix_keeps_its_words_where_its_readers_read_them() {
     }
 }
 
+/// A q6_K hyper-connection matrix is requantized at load to the Q8_0 planes the hyper-connection
+/// kernels read (`gguf::requant`), and nothing else is: `card_format_of_role` gives
+/// [`CardFormat::Q8_0Planes`] for (q6_K, hyper-connection) alone — q6_K of every other role keeps
+/// the file's blocks, and so does every other hyper-connection K-quant. A q6_K `hc_*_up` of the
+/// Qwen4 `UD-IQ4_XS` file (k = 256, 8192 rows, 210 B a row) plans whole on a card as those planes,
+/// at the bytes the upload allocates and listed in `requantized()`, the plan record's line that
+/// says the card holds other values than the file. The planes count Q8_0's 32-value blocks: a code
+/// byte a value, 8192 rows x 256 values = 2,097,152 B, and an f16 scale a block, 8192 rows x (256 /
+/// 32) blocks x 2 B = 131,072 B, 2,228,224 B in all; the file's own blocks (210 B a row, 1,720,320
+/// B padded to whole words per row to 1,736,704 B) are not what the card holds.
+/// Mutants, each red at the first assert it reaches: the `Role::HyperConnection` arm of
+/// `card_format_of_role` deleted (q6_K hyper-connection is `KQuant`: left `Some(KQuant)`, right
+/// `Some(Q8_0Planes)`), and its `if ty == Q6_K` guard deleted (every hyper-connection K-quant is
+/// planes: the q5_K one is `Some(Q8_0Planes)`, not `Some(KQuant)`).
+#[test]
+fn a_q6_k_hyper_connection_matrix_plans_as_the_q8_0_planes_it_is_requantized_to() {
+    use CardFormat::{KQuant, Q8_0Planes};
+    assert_eq!(
+        card_format_of_role(GgmlType::Q6_K, Role::HyperConnection),
+        Some(Q8_0Planes)
+    );
+    for role in [
+        Role::Attention,
+        Role::Head,
+        Role::SharedExpert,
+        Role::DenseFfn,
+    ] {
+        assert_eq!(
+            card_format_of_role(GgmlType::Q6_K, role),
+            Some(KQuant),
+            "{role:?}"
+        );
+    }
+    for ty in [GgmlType::Q5_K, GgmlType::Q4_K, GgmlType::Q3_K] {
+        assert_eq!(
+            card_format_of_role(ty, Role::HyperConnection),
+            Some(KQuant),
+            "{ty}"
+        );
+    }
+
+    let (k, rows) = (256u64, 8192u64);
+    let hc = |name: &str, ty: GgmlType, file_bytes: u64| ModelTensor {
+        name: name.into(),
+        shard: 0,
+        layer: Some(0),
+        role: Role::HyperConnection,
+        ty,
+        dims: vec![k, rows],
+        file_bytes,
+        gathered_rows: None,
+    };
+    let q6 = hc("blk.0.hc_attn_up.weight", GgmlType::Q6_K, rows * 210);
+    // A q5_K hyper-connection matrix of the same shape: 176 B a row.
+    let q5 = hc("blk.0.hc_ffn_up.weight", GgmlType::Q5_K, rows * 176);
+    let mut model = layered(1);
+    model.tensors.extend([q6.clone(), q5.clone()]);
+    let (i6, i5) = (model.tensors.len() - 2, model.tensors.len() - 1);
+
+    assert_eq!(model.card_format(&q6), Some(Q8_0Planes));
+    assert_eq!(model.card_format(&q5), Some(KQuant));
+    let planes = rows * k + rows * (k / 32) * 2;
+    assert_eq!(planes, 2_228_224);
+    let segment = |i: usize| {
+        let row = whole_on_card(i, &model.tensors[i], 0, &model).expect("a whole card row");
+        row.segments
+            .iter()
+            .map(|s| (s.device, s.format, s.resident_bytes))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        segment(i6),
+        [(Device::Card(0), Format::Card(Q8_0Planes), planes)]
+    );
+    // The q5_K matrix keeps the file's blocks: 176 B a row is whole words, no padding.
+    assert_eq!(
+        segment(i5),
+        [(Device::Card(0), Format::Card(KQuant), rows * 176)]
+    );
+    assert_eq!(
+        model.requantized(),
+        [Requantized {
+            name: q6.name,
+            file: GgmlType::Q6_K,
+            card: Q8_0Planes,
+        }]
+    );
+}
+
 #[test]
 fn card_sums_preserve_the_u64_boundary() {
     let boundary = Card {

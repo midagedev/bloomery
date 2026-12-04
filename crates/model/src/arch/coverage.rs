@@ -1325,12 +1325,25 @@ const TYPE_PINS: &[TypePin] = &[
         // The common head's own set (`head_out_w` in `gpu/src/head.rs`).
         reads: &[GgmlType::Q8_0, GgmlType::Q6_K, GgmlType::Q4_K],
     },
+    // PIN(2026-12-05): widened from `[Q8_0, Bf16]` with q6_K, the type Unsloth's `UD-IQ4_XS`
+    // Qwen4 file stores the trunk's `hc_*_up` in; derivation: the load requantizes a q6_K
+    // hyper-connection down or up to Q8_0 planes (`placement::card_format_of_role`,
+    // `gguf::requant`), which `HcMatrix::of_weight` reads as it reads a file's q8_0. The inject
+    // tensors are the next pin: they are read as f32 values, never from a requantized plane.
     TypePin {
         programs: &[Program::Qwen38Body],
         role: Role::HyperConnection,
         matrices: true,
-        names: None,
-        what: "hyper-connection down and up (the body reads q8_0 and bf16)",
+        names: Some(|n| !is_hc_inject(n)),
+        what: "hyper-connection down and up (the body reads q8_0 and bf16, and q6_K requantized to q8_0 at load)",
+        reads: &[GgmlType::Q8_0, GgmlType::BF16, GgmlType::Q6_K],
+    },
+    TypePin {
+        programs: &[Program::Qwen38Body],
+        role: Role::HyperConnection,
+        matrices: true,
+        names: Some(is_hc_inject),
+        what: "hyper-connection inject, split or merged with its down (the body reads q8_0 and bf16; a q6_K one is not requantized)",
         reads: &[GgmlType::Q8_0, GgmlType::BF16],
     },
     TypePin {
@@ -1990,6 +2003,13 @@ pub const Q35_DENSE_FFN: &[GgmlType] = &[
 #[must_use]
 pub const fn qwen35_shared(ty: GgmlType) -> Option<SiteEntry> {
     qwen3moe_dense(ty)
+}
+
+/// A hyper-connection inject of the qwen4exp body: the split `hc_*_inject`, which the body reads as
+/// f32 values, or the merged `hc_*_down_inject`, whose tail rows the load splits off and widens to
+/// f32 (`Weights::split_rows_f32_tail`, called from `Body38`'s load).
+fn is_hc_inject(name: &str) -> bool {
+    name.ends_with("_inject.weight")
 }
 
 /// The latent mixer's absorbed key and value heads (`attn_k_b`,
@@ -3955,6 +3975,91 @@ mod tests {
         assert_eq!(
             of("hc_attn_fn.weight", Role::HyperConnection, GgmlType::Q6_K).len(),
             1
+        );
+    }
+
+    /// The qwen4exp body's hyper-connection down and up pin reads q8_0 planes, bf16 words and q6_K,
+    /// which the load requantizes to q8_0 planes (the `UD-IQ4_XS` file's `hc_*_up`); every other
+    /// type is an item naming it, the q5_K and q4_K blocks of its other quants included. The
+    /// injects (the split `hc_*_inject` and the merged `hc_*_down_inject`) read q8_0 and bf16
+    /// alone: a q6_K one is refused by name at plan time, so a requantized plane never reaches the
+    /// f32 rows (`Weights::split_rows_f32_tail` would read a merged one's tail from a Q8_0 plane
+    /// the requant made, a path no test and no file has run, and a second rounding of rows the
+    /// kernels read as f32). The gated glm5next body keeps refusing q6_K (its fn reads q8_0 and
+    /// bf16 alone). Mutants: the down and up pin without q6_K lists the `UD-IQ4_XS` file's 40
+    /// trunk layers as the item, red at the down and up loop; the inject pin reading q6_K too,
+    /// which the commit's one `names: None` pin did, lets a q6_K inject through, red at the
+    /// inject loop.
+    // PIN(2026-12-05): q6_K joined the down and up pin's set; derivation: see the pin.
+    #[test]
+    fn the_qwen38_hyper_connection_pin_reads_q6_k_requantized_for_down_and_up_only() {
+        let of = |program: Program, name: &str, ty: GgmlType| {
+            items(program, &matrix(name, Role::HyperConnection, ty))
+        };
+        let down_up = |ty: GgmlType| {
+            format!(
+                "{ty} hyper-connection down and up (the body reads q8_0 and bf16, \
+                 and q6_K requantized to q8_0 at load)"
+            )
+        };
+        let inject = |ty: GgmlType| {
+            format!(
+                "{ty} hyper-connection inject, split or merged with its down (the body reads \
+                 q8_0 and bf16; a q6_K one is not requantized)"
+            )
+        };
+        let others = [
+            GgmlType::Q5_K,
+            GgmlType::Q4_K,
+            GgmlType::Q3_K,
+            GgmlType::IQ4_XS,
+        ];
+        for name in [
+            "hc_attn_up.weight",
+            "hc_attn_down.weight",
+            "hc_ffn_up.weight",
+            "hc_ffn_down.weight",
+        ] {
+            for ty in [GgmlType::Q8_0, GgmlType::BF16, GgmlType::Q6_K] {
+                assert_eq!(
+                    of(Program::Qwen38Body, name, ty),
+                    Vec::<String>::new(),
+                    "{name} {ty}"
+                );
+            }
+            for ty in others {
+                assert_eq!(
+                    of(Program::Qwen38Body, name, ty),
+                    [down_up(ty)],
+                    "{name} {ty}"
+                );
+            }
+        }
+        for name in [
+            "hc_attn_inject.weight",
+            "hc_ffn_inject.weight",
+            "hc_attn_down_inject.weight",
+            "hc_ffn_down_inject.weight",
+        ] {
+            for ty in [GgmlType::Q8_0, GgmlType::BF16] {
+                assert_eq!(
+                    of(Program::Qwen38Body, name, ty),
+                    Vec::<String>::new(),
+                    "{name} {ty}"
+                );
+            }
+            for ty in [GgmlType::Q6_K].into_iter().chain(others) {
+                assert_eq!(
+                    of(Program::Qwen38Body, name, ty),
+                    [inject(ty)],
+                    "{name} {ty}"
+                );
+            }
+        }
+        assert_eq!(
+            of(Program::Glm5nextBody, "hc_attn_up.weight", GgmlType::Q6_K).len(),
+            1,
+            "glm5next's fn still reads no q6_K"
         );
     }
 

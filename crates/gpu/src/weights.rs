@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// The lm_head tensor's name, and the token embedding that serves as it when the file ties them.
 pub use ::model::placement::HEAD_TENSOR;
@@ -2473,6 +2474,26 @@ fn upload_rows_in(
                 k,
             }
         }
+        CardFormat::Q8_0Planes if t.ty != GgmlType::Q8_0 => {
+            // A file type that is not Q8_0 (the card format's by role: a q6_K hyper-connection
+            // matrix): its f32 dequantization quantized to Q8_0 blocks on the host, which then
+            // upload as a Q8_0 file tensor's do. The ring says the change in one line, when it finishes.
+            let flat = flat_of(src, take)?;
+            let started = Instant::now();
+            let q8 = gguf::requant::q8_0_of_rows(t.ty, &flat, rows, k)
+                .map_err(|e| GpuError::shape(what, format!("tensor {name}: {e}")))?;
+            ring.requantized(t.ty, take, &q8, started.elapsed());
+            let spans = [&q8.bytes[..]];
+            let (qs, d) = upload_split(
+                stream,
+                ring,
+                (what, name),
+                (PlaneFormat::Q8_0, k / 32),
+                (&spans[..], q8.bytes.len()),
+                (rows, k / 4, k / 32),
+            )?;
+            DevWeight::Q8_0 { qs, d, k }
+        }
         CardFormat::Q8_0Planes => {
             let (qs, d) = upload_split(
                 stream,
@@ -2781,11 +2802,13 @@ pub fn q8_0_planes(blocks: &[Q8Block]) -> (Vec<u32>, Vec<u16>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        HEAD_TENSOR, PlaneFormat, TensorPart, UploadRing, derived_slot_free, file_slot,
-        head_tensor, part_format, part_formats, upload_budget, upload_split, upload_whole,
+        DevWeight, HEAD_TENSOR, PlaneFormat, Q8Block, TensorPart, UploadRing, derived_slot_free,
+        file_slot, head_tensor, part_format, part_formats, q8_0_planes, upload_budget, upload_rows,
+        upload_split, upload_whole,
     };
     use cuda_core::DeviceBuffer;
     use gguf::Split;
+    use gguf::card::CardFormat;
     use gguf::write::{Layout, TensorDecl, Writer};
     use gguf::{GgmlType, TensorInfo};
     use std::collections::BTreeMap;
@@ -2910,6 +2933,80 @@ mod tests {
         assert!(
             err.to_string().contains("tensor f") && err.to_string().contains("are not 1 rows"),
             "{err}"
+        );
+    }
+
+    /// A q6_K hyper-connection matrix in the card format its role gives it
+    /// ([`CardFormat::Q8_0Planes`], `placement::card_format_of_role`) uploads as the Q8_0 planes of
+    /// its f32 dequantization requantized to Q8_0 blocks ([`gguf::requant`]): the Qwen4
+    /// `UD-IQ4_XS` file's `hc_*_up` shape (rows of 256 values, one q6_K block a row). The planes
+    /// read back as those blocks' codes and scales, and the device bytes are the plan's
+    /// (`CardFormat::resident_bytes`). Mutant: no requantizing arm, so the q6_K bytes are read as
+    /// q8_0 records: the planes are refused as short or hold other codes.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_q6_k_matrix_uploads_as_the_q8_0_planes_of_its_dequantization() {
+        let (_ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let (rows, k) = (6usize, 256usize);
+        // 210 B a row: 208 bytes of codes and group scales from a fixed generator (every bit
+        // pattern is a valid block), then the row's f16 scale.
+        let mut state = 0x2545_f491_u32;
+        let mut file = Vec::with_capacity(rows * 210);
+        for r in 0..rows {
+            for _ in 0..208 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                file.push((state >> 24) as u8);
+            }
+            let d = 0.003 * (r + 1) as f32;
+            file.extend_from_slice(&gguf::quant::f32_to_f16_bits(d).to_le_bytes());
+        }
+        let t = TensorInfo {
+            name: "blk.0.hc_attn_up.weight".into(),
+            ty: GgmlType::Q6_K,
+            dims: vec![k as u64, rows as u64],
+            offset: 0,
+            nbytes: file.len() as u64,
+        };
+        let planned = CardFormat::Q8_0Planes
+            .resident_bytes(GgmlType::Q6_K, k as u64, rows as u64)
+            .expect("the plan sizes a q6_K matrix in q8_0 planes");
+        let mut ring = UploadRing::new(&stream, planned as usize).expect("a ring");
+        let w = upload_rows(
+            &stream,
+            &mut ring,
+            "test",
+            CardFormat::Q8_0Planes,
+            &t,
+            rows,
+            &[&file[..]],
+            None,
+        )
+        .expect("a q6_K matrix uploads in q8_0 planes");
+        ring.finish(&stream).expect("the copies");
+        assert_eq!(
+            w.resident_bytes() as u64,
+            planned,
+            "the plan's device bytes"
+        );
+        let DevWeight::Q8_0 { qs, d, k: width } = &w else {
+            panic!("a q8_0 weight, not another resident form");
+        };
+        assert_eq!(*width, k, "the row width");
+        let want = gguf::requant::q8_0_of_rows(GgmlType::Q6_K, &file, rows, k)
+            .expect("the file's rows requantize");
+        let blocks: Vec<Q8Block> = want
+            .bytes
+            .as_chunks::<34>()
+            .0
+            .iter()
+            .map(Q8Block::from_bytes)
+            .collect();
+        let (want_q, want_d) = q8_0_planes(&blocks);
+        assert_eq!(qs.buf().to_host_vec(&stream).expect("the codes"), want_q);
+        assert_eq!(d.buf().to_host_vec(&stream).expect("the scales"), want_d);
+        assert!(
+            want.max_abs_err > 0.0,
+            "the planes are not the q6_K values exactly"
         );
     }
 

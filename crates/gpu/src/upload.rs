@@ -63,6 +63,10 @@ pub(crate) struct UploadRing {
     /// The load's count of placed bytes ([`UploadRing::report_load`]): `None` for a ring that
     /// reports nothing.
     counted: Option<Counted>,
+    /// The tensors this ring's uploads requantized, which [`UploadRing::finish`] says in one line:
+    /// one line a ring that requantized something, so one per card on a plan that loads each
+    /// card's weights through its own call.
+    requants: gguf::requant::Tally,
 }
 
 /// What a counting ring told [`load_progress`] it would place, and what it has staged.
@@ -127,6 +131,7 @@ impl UploadRing {
             next: 0,
             origins: Vec::new(),
             counted: None,
+            requants: gguf::requant::Tally::default(),
         })
     }
 
@@ -327,7 +332,23 @@ impl UploadRing {
                     .saturating_sub(std::mem::replace(&mut c.staged, c.budget)),
             );
         }
+        // This ring's one line for the values it changed: a requantized tensor is never silent.
+        if let Some(note) = std::mem::take(&mut self.requants).note() {
+            eprintln!("{note}");
+        }
         Ok(())
+    }
+
+    /// One tensor of file type `ty` and `from_bytes` file bytes requantized into `rows` in
+    /// `took` of host time, for the line [`UploadRing::finish`] prints.
+    pub(crate) fn requantized(
+        &mut self,
+        ty: gguf::GgmlType,
+        from_bytes: usize,
+        rows: &gguf::requant::Q8_0Rows,
+        took: std::time::Duration,
+    ) {
+        self.requants.add(ty, from_bytes, rows, took);
     }
 
     /// One piece: wait the next slot's earlier copy out, memcpy the piece
