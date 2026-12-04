@@ -9,6 +9,10 @@
 //! is `f32::round`), and the integers are widened to i64: llama.cpp's 32-bit pixel product is
 //! undefined past its range, and this one is exact. The limits are in tokens, one token being
 //! `align²` pixels.
+//!
+//! A projector whose HF processor rounds with Python's `round()` (mtmd's `image_round_half_even`:
+//! the Qwen-VL family) takes [`SizeRule::aligned_half_even`]: the same plan, the first rounding of
+//! `side / align` going to the even integer on a tie (`std::nearbyint` of the same `float`).
 
 use crate::VisionError;
 
@@ -120,7 +124,31 @@ impl SizeRule {
 
     /// The pixel size `(w̄, h̄)` an image of `width`×`height` is brought to: multiples of
     /// [`SizeRule::align`], at least one, in the token limits up to the rule's one rounding pass.
+    /// The first rounding is `std::round` (ties away from zero), mtmd's default.
     pub fn aligned(&self, width: usize, height: usize) -> Result<(usize, usize), VisionError> {
+        self.plan(width, height, false)
+    }
+
+    /// [`SizeRule::aligned`] for a projector whose reference is Python's `round()`
+    /// (`image_round_half_even` in mtmd): a side that is exactly half way between two multiples
+    /// of the alignment goes to the even one (144 / 32 = 4.5 → 4), where `aligned` takes 5. Every
+    /// other step of the plan is `aligned`'s.
+    pub fn aligned_half_even(
+        &self,
+        width: usize,
+        height: usize,
+    ) -> Result<(usize, usize), VisionError> {
+        self.plan(width, height, true)
+    }
+
+    /// The plan of [`SizeRule::aligned`] and [`SizeRule::aligned_half_even`]: `half_even` picks
+    /// how the first rounding treats a tie.
+    fn plan(
+        &self,
+        width: usize,
+        height: usize,
+        half_even: bool,
+    ) -> Result<(usize, usize), VisionError> {
         let size_err = |detail: String| VisionError::Size {
             width,
             height,
@@ -141,7 +169,15 @@ impl SizeRule {
         let f = align as f32;
         let min_pixels = (self.limits.min as i64) * align * align;
         let max_pixels = (self.limits.max as i64) * align * align;
-        let round_by = |x: f32| (x / f).round() as i64 * align;
+        let round_by = |x: f32| {
+            let q = x / f;
+            (if half_even {
+                q.round_ties_even()
+            } else {
+                q.round()
+            }) as i64
+                * align
+        };
         let ceil_by = |x: f32| (x / f).ceil() as i64 * align;
         let floor_by = |x: f32| (x / f).floor() as i64 * align;
 
@@ -222,6 +258,60 @@ mod tests {
             let (nx, ny) = r.grid(got.0, got.1);
             assert_eq!(nx * ny, tokens, "{w}x{h} tokens");
         }
+    }
+
+    /// PIN(2026-12-04): the ties-to-even plan of the Qwen-VL family. mtmd 171527522 sets
+    /// `image_round_half_even = true` for `qwen3vl_merger` ("smart_resize uses Python round()",
+    /// `mtmd-model.cpp:658-665`, the same lines at 59b7165) and rounds the `float` quotient with
+    /// `std::nearbyint`; the HF processor's `round(h / factor)` is the same. Each row is computed by
+    /// hand with `align = 32`, min 8,192 and max 4,194,304 pixels: a side that is an odd multiple of
+    /// 16 is a tie, and it goes to the even multiple of 32 (`aligned`, ties away, takes the next
+    /// one up where the even one is below).
+    #[test]
+    fn half_even_examples() {
+        let r = rule();
+        for ((w, h), want, tokens) in [
+            // 144 / 32 = 4.5 → 4 → 128 on both sides (`aligned`: 5 → 160); 16,384 is inside.
+            ((144, 144), (128, 128), 16),
+            // 208 / 32 = 6.5 → 6 → 192 (`aligned`: 7 → 224); 144 / 32 = 4.5 → 4 → 128; 24,576 is
+            // inside.
+            ((208, 144), (192, 128), 24),
+            // 112 / 32 = 3.5 → 4 → 128 and 240 / 32 = 7.5 → 8 → 256: the even neighbour is the
+            // upper one, the plan is `aligned`'s; 32,768 is inside.
+            ((112, 240), (128, 256), 32),
+            // Not a tie: 1000 / 32 = 31.25 → 31 and 700 / 32 = 21.875 → 22, as `aligned`.
+            ((1000, 700), (992, 704), 682),
+            // A tie that reaches the minimum branch: 144 / 32 = 4.5 → 4 → 128 and 1 / 32 → 0, at
+            // least 32 → 32; 128x32 = 4,096 < 8,192, β = sqrt(8192 / 144) = 7.5425, w̄ = ceil(144 ·
+            // β / 32 = 33.94) = 34 → 1088, h̄ = ceil(β / 32 = 0.24) = 1 → 32 (`aligned` reads 160x32
+            // = 5,120, also under the minimum, and plans the same).
+            ((144, 1), (1088, 32), 34),
+        ] {
+            let got = r.aligned_half_even(w, h).expect("plan");
+            assert_eq!(got, want, "{w}x{h}");
+            let (nx, ny) = r.grid(got.0, got.1);
+            assert_eq!(nx * ny, tokens, "{w}x{h} tokens");
+        }
+    }
+
+    /// The two roundings part only where a side is exactly half way between two multiples of the
+    /// alignment (`side % 32 == 16`): the first-pass sizes, and so the limit branch that reads
+    /// them, are equal everywhere else.
+    #[test]
+    fn half_even_parts_from_away_only_on_a_tie() {
+        let r = rule();
+        let mut parted = 0;
+        for w in (1..=3000).step_by(7) {
+            for h in (1..=3000).step_by(11) {
+                let (away, even) = (r.aligned(w, h), r.aligned_half_even(w, h));
+                if w % 32 != 16 && h % 32 != 16 {
+                    assert_eq!(away.expect("away"), even.expect("even"), "{w}x{h}");
+                } else if away.expect("away") != even.expect("even") {
+                    parted += 1;
+                }
+            }
+        }
+        assert!(parted > 0, "no tie parted the roundings");
     }
 
     /// 3377×2494 is where the arithmetic's width decides: w̄ = round(105.53) = 106 → 3392, h̄ =

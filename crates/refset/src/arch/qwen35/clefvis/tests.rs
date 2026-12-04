@@ -7,8 +7,8 @@ use crate::clefvis::testkit::{
     Head, IMAGE, IMAGE_COLUMNS, finish, prompt, put, refusal, scratch, taps, write,
 };
 use crate::clefvis::{
-    CLEF, ClefvisSet, EMBD, IMAGE_PAD_ID, INP_RAW, Kind, MMPROJ_BF16, MMPROJ_BF16_SHA256, N_EMBD,
-    TapScope,
+    CLEF, CLEF_LCPP_BUILD, ClefvisSet, EMBD, IMAGE_PAD_ID, INP_RAW, Kind, MMPROJ_BF16,
+    MMPROJ_BF16_SHA256, N_EMBD, TapScope,
 };
 use crate::family::{Family, Identity};
 
@@ -24,7 +24,7 @@ fn tower_head(kind: &str) -> Head<'_> {
     Head {
         kind,
         model: MMPROJ_BF16,
-        build: LCPP_BUILD,
+        build: CLEF_LCPP_BUILD,
         arch: TOWER_ARCH,
         mmproj: MMPROJ_BF16,
         mmproj_sha: MMPROJ_BF16_SHA256,
@@ -37,7 +37,7 @@ fn prompt_head(kind: &str) -> Head<'_> {
     Head {
         kind,
         model: MODEL_FLASH_Q8,
-        build: LCPP_BUILD,
+        build: CLEF_LCPP_BUILD,
         arch: ARCH,
         mmproj: MMPROJ_BF16,
         mmproj_sha: MMPROJ_BF16_SHA256,
@@ -176,7 +176,7 @@ fn the_familys_check_set_refuses_a_set_of_another_mmproj_or_kind() {
     let p = TAPS.check_set(&dir).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
         (p.dumped_from.as_str(), p.build.as_deref()),
-        (MMPROJ_BF16, Some(LCPP_BUILD))
+        (MMPROJ_BF16, Some(CLEF_LCPP_BUILD))
     );
     taps(
         &dir,
@@ -229,27 +229,72 @@ fn a_set_of_another_kind_or_family_is_refused_by_name() {
             "{kind:?}: {e}"
         );
     }
-    // hidden_ref's set of the same file, build and architecture: the family's check takes
-    // it, the kind line is what refuses it
+    // hidden_ref's set of the same file and architecture, at its own (first) build: its family's
+    // check takes it, the clefvis family refuses it by build, and at the clefvis build by the kind line
     let mut rows = Vec::new();
     put(&dir, &mut rows, "result_norm", [4, 1, 1, 1], 1.0);
-    let lines: Vec<String> = prompt_head("hidden")
+    let manifest = |build| {
+        let lines: Vec<String> = Head {
+            build,
+            ..prompt_head("hidden")
+        }
         .lines()
         .into_iter()
         .filter(|l| !l.starts_with("# clefvis") && !l.starts_with("# mmproj"))
         .collect();
-    write(
-        &dir.join("MANIFEST.tsv"),
-        format!(
-            "{}\n# kind\tname\toccurrence\ttype\tne0\tne1\tne2\tne3\tbytes\tsum\top\tcontig\tlogical\tsrc0\tsrc1\n{}\n# complete\t1\t0\n",
-            lines.join("\n"),
-            rows.join("\n")
-        )
-        .as_bytes(),
-    );
+        write(
+            &dir.join("MANIFEST.tsv"),
+            format!(
+                "{}\n# kind\tname\toccurrence\ttype\tne0\tne1\tne2\tne3\tbytes\tsum\top\tcontig\tlogical\tsrc0\tsrc1\n{}\n# complete\t1\t0\n",
+                lines.join("\n"),
+                rows.join("\n")
+            )
+            .as_bytes(),
+        );
+    };
+    manifest(LCPP_BUILD);
     assert!(HIDDEN_FLASH_Q8.check_set(&dir).is_ok());
     let e = refusal(ClefvisSet::open(&dir, family(Kind::Hidden)));
+    assert!(e.contains(LCPP_BUILD) && e.contains(CLEF_LCPP_BUILD), "{e}");
+    manifest(CLEF_LCPP_BUILD);
+    let e = refusal(ClefvisSet::open(&dir, family(Kind::Hidden)));
     assert!(e.contains("no `# clefvis` line"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every kind names the tree that stretches an image to the aligned size; a set of the first, padding tree
+/// ([`LCPP_BUILD`]) is refused by name, with both builds in the message.
+#[test]
+fn a_set_of_the_padding_tree_is_refused_by_name_in_every_kind() {
+    assert_ne!(LCPP_BUILD, CLEF_LCPP_BUILD);
+    let dir = scratch("clefpin");
+    let tower = |kind| Head {
+        build: LCPP_BUILD,
+        ..tower_head(kind)
+    };
+    let prompt_of = |kind| Head {
+        build: LCPP_BUILD,
+        ..prompt_head(kind)
+    };
+    let refused = |kind: Kind| {
+        let e = refusal(ClefvisSet::open(&dir, family(kind)));
+        assert!(
+            e.contains("build") && e.contains(LCPP_BUILD) && e.contains(CLEF_LCPP_BUILD),
+            "{kind:?}: {e}"
+        );
+    };
+    taps(&dir, &tower("taps"), TapScope::Full, &CLEF);
+    refused(Kind::Taps);
+    preproc(&dir, &tower("preproc"), IMAGE);
+    refused(Kind::Preproc);
+    for (kind, name, images) in [
+        (Kind::Hidden, "hidden", true),
+        (Kind::Prose, "prose", false),
+        (Kind::Bf16Rows, "bf16rows", true),
+    ] {
+        prompt(&dir, &prompt_of(name), images, IMAGE_PAD_ID, &CLEF);
+        refused(kind);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

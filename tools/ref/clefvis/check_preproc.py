@@ -5,10 +5,11 @@
     tools/ref/clefvis/check_preproc.py --self-test
 
 dump_mtmd's preproc set (`# clefvis preproc`) holds, per test image, the graph input of mtmd's `qwen3vl_merger` tower:
-the image after mtmd's own decode (stb_image), `calc_size_preserved_ratio`, PAD_CEIL resize on black and
-`(u8/255 - 0.5)/0.5`, channel-planar f32. This tool recomputes each from the PNG with code that shares nothing with
-mtmd: the size plan of make_images.py (f32, op for op), Pillow's BICUBIC resize (the algorithm mtmd ports), the
-PAD_CEIL placement, and numpy's f32 arithmetic. A value that differs is named by image and count; the exit code is 1
+the image after mtmd's own decode (stb_image), `calc_size_preserved_ratio` (round half to even), one bicubic resize to
+the aligned size (PAD_NONE: stretched, never padded; mtmd 171527522 and later) and `(u8/255 - 0.5)/0.5`, channel-planar
+f32. This tool recomputes each from the PNG with code that shares nothing with mtmd: the size plan of make_images.py
+(f32, op for op), Pillow's BICUBIC resize (the algorithm mtmd ports) straight to the aligned size, and numpy's f32
+arithmetic. A set dumped at an older pin (the black PAD_CEIL rule) fails it on every image the plan resizes. A value that differs is named by image and count; the exit code is 1
 then. The size each `# image` line states must equal the plan's, and each PNG's sha256 the manifest's.
 """
 
@@ -45,10 +46,7 @@ def expected_input(rgb: np.ndarray) -> tuple[np.ndarray, tuple[int, int]]:
     if (w, h) == (w_bar, h_bar):
         canvas = rgb
     else:
-        nw, nh, ox, oy = make_images.pad_ceil(w, h, w_bar, h_bar)
-        small = np.asarray(Image.fromarray(rgb).resize((nw, nh), Image.BICUBIC))
-        canvas = np.zeros((h_bar, w_bar, 3), dtype=np.uint8)
-        canvas[oy : oy + nh, ox : ox + nw] = small
+        canvas = np.asarray(Image.fromarray(rgb).resize((w_bar, h_bar), Image.BICUBIC))
     return planar(normalize(canvas)), (w_bar, h_bar)
 
 
@@ -128,20 +126,30 @@ def self_test() -> bool:
     expect("plan 777x513", make_images.plan(777, 513), (768, 512))
     expect("plan 2600x1800", make_images.plan(2600, 1800), (2432, 1696))
     expect("plan free", [make_images.plan(w, h) for w, h in ((448, 448), (640, 480), (1024, 768))], [(448, 448), (640, 480), (1024, 768)])
-    expect("pad 1000x700", make_images.pad_ceil(1000, 700, 992, 704), (992, 695, 0, 4))
-    expect("pad 1000x1", make_images.pad_ceil(1000, 1, 992, 32), (992, 1, 0, 15))
-    expect("pad 96x64", make_images.pad_ceil(96, 64, 128, 96), (128, 86, 0, 5))
+    # a side that is an odd multiple of 16 is a tie: half to even (Python's round), never half away
+    expect("plan tie 640x400", make_images.plan(640, 400), (640, 384))
+    expect("plan tie 144x144", make_images.plan(144, 144), (128, 128))
+    expect("plan tie 208x144", make_images.plan(208, 144), (192, 128))
+    expect("plan tie 112x240", make_images.plan(112, 240), (128, 256))
     # the same input to bits: a resize-free image is copied, so the input is the normalized pixels
     rgb = (np.arange(128 * 128 * 3) % 251).astype(np.uint8).reshape(128, 128, 3)
     got, size = expected_input(rgb)
     expect("copy path size", size, (128, 128))
     expect("copy path values", bool(np.array_equal(got, planar(normalize(rgb)))), True)
-    # a resize puts the image on black: the border rows of a 1x… strip are the normalized black, -1
+    # a resize stretches the image to the aligned size, no pad: a 1-row strip is replicated down all 32 rows
     strip = np.full((1, 1000, 3), 200, dtype=np.uint8)
     got, size = expected_input(strip)
     expect("strip size", size, (992, 32))
-    expect("strip black rows", float(got[0, 0, 0]), -1.0)
-    expect("strip content row", float(got[0, 15, 5]), float(normalize(np.array([[[200, 0, 0]]], dtype=np.uint8))[0, 0, 0]))
+    want_row = float(normalize(np.array([[[200, 0, 0]]], dtype=np.uint8))[0, 0, 0])
+    expect("strip first row", float(got[0, 0, 5]), want_row)
+    expect("strip middle row", float(got[0, 15, 5]), want_row)
+    expect("strip last row", float(got[0, 31, 5]), want_row)
+    # and a 640x400 image becomes 640x384 pixels, with no black row anywhere in it
+    flat = np.full((400, 640, 3), 255, dtype=np.uint8)
+    got, size = expected_input(flat)
+    expect("tie image size", size, (640, 384))
+    expect("tie image shape", got.shape, (3, 384, 640))
+    expect("tie image has no pad rows", float(got.min()), 1.0)
     expect("compare equal", compare(got, got.copy()), (0, 0.0))
     other = got.copy()
     other[0, 0, 0] = np.float32(0.0)

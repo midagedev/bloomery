@@ -1,8 +1,8 @@
 //! Clef's image input as the server's media layer sees it: the placeholder
 //! `<|vision_start|><|image_pad|><|vision_end|>` whose `<|image_pad|>` is expanded to one id per
 //! merged token (the delimiters are ordinary ids of the placeholder text), and the preprocessing
-//! of an image (size plan, pad on this projector's colour, normalize, merge-order patches) as the
-//! prepare. Its content parts join by llama-server's rule ([`PartJoin::LlamaServer`]).
+//! of an image (size plan, bicubic stretch to it, normalize, merge-order patches) as the prepare.
+//! Its content parts join by llama-server's rule ([`PartJoin::LlamaServer`]).
 
 use std::borrow::Cow;
 
@@ -10,7 +10,7 @@ use super::TEMPORAL_FRAMES;
 use crate::GridPlan;
 use crate::media::{MediaModel, PartJoin, Prepared};
 use crate::preprocess::{PatchLayout, Patches, patchify};
-use crate::resample::pad_ceil;
+use crate::resample::resize_bicubic;
 use crate::size::SizeRule;
 use crate::{Rgb8, VisionError};
 
@@ -30,17 +30,15 @@ pub const VISION_END_ID: u32 = 248_054;
 /// [`crate::media::expand_spans`] expands to one copy per merged token ([`Prepared::span_len`]).
 pub const IMAGE_TOKEN_ID: u32 = 248_056;
 
-/// The canvas colour of this projector's `PAD_CEIL` pad: llama.cpp's `image_pad_color` for
-/// `qwen3vl_merger` is black.
-pub const PAD_BLACK: [u8; 3] = [0, 0, 0];
-
-/// An image to the encoder's input: planned to a multiple of `patch * merge` by the size rule,
-/// resized onto a [`PAD_BLACK`] canvas of that size, normalized, and cut in merge order with each
-/// patch repeated over the temporal frames. The plan carries the pixel size and the merged-token
-/// grid.
+/// An image to the encoder's input, as the HF processor and llama.cpp's mtmd (`qwen3vl_merger`:
+/// `image_resize_pad = PAD_NONE`, `image_round_half_even = true`) make it: planned to a multiple of
+/// `patch * merge` by the size rule with Python's `round()`, **stretched** to that size by Pillow's
+/// bicubic resize (a size already the plan's is a copy), normalized, and cut in merge order with
+/// each patch repeated over the temporal frames. No canvas, no pad: the aspect ratio moves by the
+/// rounding, as the reference's does. The plan carries the pixel size and the merged-token grid.
 pub fn preprocess(image: &Rgb8, rule: &SizeRule) -> Result<Patches, VisionError> {
-    let (w_bar, h_bar) = rule.aligned(image.width, image.height)?;
-    let canvas = pad_ceil(image, w_bar, h_bar, PAD_BLACK)?;
+    let (w_bar, h_bar) = rule.aligned_half_even(image.width, image.height)?;
+    let stretched = resize_bicubic(image, w_bar, h_bar)?;
     let (nx, ny) = rule.grid(w_bar, h_bar);
     let plan = GridPlan {
         n_llm_h: ny,
@@ -53,7 +51,7 @@ pub fn preprocess(image: &Rgb8, rule: &SizeRule) -> Result<Patches, VisionError>
         merge: rule.merge(),
         frames: TEMPORAL_FRAMES,
     };
-    patchify(&canvas, plan, layout)
+    patchify(&stretched, plan, layout)
 }
 
 /// Clef's [`MediaModel`]: the size rule of its encoder file, the rest constants.
@@ -102,11 +100,11 @@ impl MediaModel for Media {
 mod tests {
     use std::borrow::Cow;
 
-    use super::{IMAGE_PLACEHOLDER, Media, PAD_BLACK, VISION_END_ID, VISION_START_ID};
+    use super::{IMAGE_PLACEHOLDER, Media, VISION_END_ID, VISION_START_ID};
     use crate::MropeSeq;
     use crate::Rgb8;
     use crate::media::{MediaModel, PartJoin};
-    use crate::preprocess::{f32_to_bf16, normalize};
+    use crate::preprocess::{Patches, f32_to_bf16, normalize};
     use crate::size::{SizeRule, TokenLimits};
 
     fn media() -> Media {
@@ -128,7 +126,6 @@ mod tests {
         assert_eq!(m.image_marker(), IMAGE_PLACEHOLDER);
         assert_eq!(m.image_token(), Some(248_056));
         assert_eq!((VISION_START_ID, VISION_END_ID), (248_053, 248_054));
-        assert_eq!(PAD_BLACK, [0, 0, 0]);
         assert_eq!(m.part_separator(), "\n");
         assert_eq!(m.part_join(), PartJoin::LlamaServer);
     }
@@ -164,12 +161,11 @@ mod tests {
         }
     }
 
-    /// 96×64 is planned to 128×96 (12 tokens) and resized to 128×86 at offset 5: of the top-left
-    /// patch's 16 rows, 5 are black (`-1.0`), 11 are the white image (`1.0`); of the last patch of
-    /// the last merge group (patch row 5, column 7: pixel rows 80–95) rows 80–90 are image and
-    /// 91–95 black.
+    /// 96×64 is planned to 128×96 (12 tokens) and stretched to it: a white image stays white in
+    /// every patch, with no black row anywhere (the old canvas put 5 black rows above the image
+    /// and 5 below).
     #[test]
-    fn a_small_image_is_padded_black() {
+    fn a_small_image_is_stretched_not_padded() {
         let p = media()
             .prepare(&Rgb8::filled(96, 64, [255, 255, 255]))
             .expect("prepare");
@@ -177,24 +173,123 @@ mod tests {
         assert_eq!(p.span_len, 12);
         assert_eq!((patches.plan.best_w, patches.plan.best_h), (128, 96));
         assert_eq!((patches.n_vit_h, patches.n_vit_w), (6, 8));
-        let (black, white) = (f32_to_bf16(-1.0), f32_to_bf16(1.0));
-        let plane = |patch: usize, c: usize| &patches.bf16[patch * 1536 + c * 256..][..256];
-        let first = plane(0, 0);
-        for py in 0..16 {
-            let want = if py < 5 { black } else { white };
-            assert!(
-                first[py * 16..(py + 1) * 16].iter().all(|&v| v == want),
-                "first, row {py}"
+        let white = f32_to_bf16(1.0);
+        assert!(
+            patches.bf16.iter().all(|&v| v == white),
+            "a pixel is not white"
+        );
+    }
+
+    /// The plan lines of the size rule on the sizes the Qwen3-VL seats meet. 640×400 is the frozen
+    /// OCR witness: round(400 / 32 = 12.5) is the even 12, so 640×384, 240 tokens, 960 patches
+    /// (mtmd 171527522 plans it 20×12 [M: tools/ref/clefvis/images, mtmd_preproc `nx=20 ny=12`];
+    /// the padded canvas was 640×416, 260 tokens). 1280×720 is 40 × 22.5 → 22 → 704: 880 tokens,
+    /// 3,520 patches [derived].
+    #[test]
+    fn plan_lines() {
+        for (w, h, aligned, grid, tokens, vit) in [
+            (640, 400, (640, 384), (20, 12), 240, 960),
+            (1280, 720, (1280, 704), (40, 22), 880, 3520),
+        ] {
+            let p = media()
+                .prepare(&Rgb8::filled(w, h, [10, 200, 30]))
+                .expect("prepare");
+            let patches = p.grid().expect("one grid");
+            assert_eq!(
+                (patches.plan.best_w, patches.plan.best_h),
+                aligned,
+                "{w}x{h}"
             );
+            assert_eq!(
+                (patches.plan.n_llm_w, patches.plan.n_llm_h),
+                grid,
+                "{w}x{h}"
+            );
+            assert_eq!(p.span_len, tokens, "{w}x{h} tokens");
+            assert_eq!(patches.n_vit_h * patches.n_vit_w, vit, "{w}x{h} patches");
         }
-        // 48 patches, 12 groups of 4: the last patch is index 47.
-        let last = plane(47, 2);
-        for py in 0..16 {
-            let want = if py < 11 { white } else { black };
-            assert!(
-                last[py * 16..(py + 1) * 16].iter().all(|&v| v == want),
-                "last, row {py}"
-            );
+    }
+
+    /// The value of channel `c` at canvas pixel `(x, y)` in frame 0 of a merge-order cut: merge
+    /// group `(y / 32, x / 32)` of `n_vit_w / 2` per row, the patch of `(y / 16, x / 16)` inside it
+    /// (row-major, 2×2), the pixel `(y % 16, x % 16)` of the channel's plane.
+    fn at(p: &Patches, x: usize, y: usize, c: usize) -> u16 {
+        let groups_per_row = p.n_vit_w / 2;
+        let patch = ((y / 32) * groups_per_row + x / 32) * 4 + ((y / 16) % 2) * 2 + (x / 16) % 2;
+        p.bf16[patch * 1536 + c * 256 + (y % 16) * 16 + x % 16]
+    }
+
+    /// PIN(2026-12-04): a tie, planned and stretched as the HF processor does, byte for byte.
+    /// 144×208 has two ties (144 / 32 = 4.5 and 208 / 32 = 6.5, both to the even side) and is
+    /// planned 128×192, not the 160×224 the half-away rounding gave. The pixels
+    /// `(x * 7 + y * 13 + c * 50 + x * y / 5) % 256` are resized by Pillow 12.1.1
+    /// `Image.resize((128, 192), Image.BICUBIC)`; the expected values are its output at eight
+    /// pixels, the four corners among them (the edge taps).
+    #[test]
+    fn a_tie_is_planned_half_even_and_stretched_to_pillows_bytes() {
+        let (w, h) = (144, 208);
+        let mut image = Rgb8::filled(w, h, [0, 0, 0]);
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..3 {
+                    image.data[(y * w + x) * 3 + c] =
+                        ((x * 7 + y * 13 + c * 50 + x * y / 5) % 256) as u8;
+                }
+            }
+        }
+        let p = media().prepare(&image).expect("prepare");
+        let patches = p.grid().expect("one grid");
+        assert_eq!((patches.plan.best_w, patches.plan.best_h), (128, 192));
+        assert_eq!(p.span_len, 24);
+        for ((x, y), rgb) in [
+            ((0, 0), [1, 51, 101]),
+            ((127, 0), [219, 29, 79]),
+            ((0, 191), [133, 190, 209]),
+            ((127, 191), [135, 185, 235]),
+            ((64, 96), [36, 78, 128]),
+            ((31, 17), [101, 151, 201]),
+            ((100, 150), [159, 230, 113]),
+            ((5, 180), [239, 105, 81]),
+        ] {
+            for (c, v) in rgb.into_iter().enumerate() {
+                assert_eq!(
+                    at(patches, x, y, c),
+                    normalize(v),
+                    "pixel ({x}, {y}) channel {c}"
+                );
+            }
+        }
+    }
+
+    /// A one-row strip is stretched down its rows by replication (Pillow's edge taps of a
+    /// one-pixel axis), not left on a black canvas: 1000×1 is planned 992×32, every row is the
+    /// row of the image resized across, and no row is black. The values are Pillow 12.1.1's
+    /// `Image.resize((992, 32), Image.BICUBIC)` of the pixels `(x * 3 + c * 80) % 256`.
+    #[test]
+    fn a_strip_is_replicated_down_its_rows() {
+        let mut image = Rgb8::filled(1000, 1, [0, 0, 0]);
+        for x in 0..1000 {
+            for c in 0..3 {
+                image.data[x * 3 + c] = ((x * 3 + c * 80) % 256) as u8;
+            }
+        }
+        let p = media().prepare(&image).expect("prepare");
+        let patches = p.grid().expect("one grid");
+        assert_eq!((patches.plan.best_w, patches.plan.best_h), (992, 32));
+        assert_eq!(p.span_len, 31);
+        for ((x, y), rgb) in [
+            ((0, 0), [0, 80, 160]),
+            ((0, 31), [0, 80, 160]),
+            ((500, 15), [232, 56, 136]),
+            ((991, 31), [181, 5, 85]),
+        ] {
+            for (c, v) in rgb.into_iter().enumerate() {
+                assert_eq!(
+                    at(patches, x, y, c),
+                    normalize(v),
+                    "pixel ({x}, {y}) channel {c}"
+                );
+            }
         }
     }
 

@@ -6,7 +6,8 @@
 //! * [`image`] — decode a PNG or a JPEG into 8-bit RGB, the reference's `Image.convert("RGB")`.
 //! * [`resample`] — Pillow's bicubic resize and `ImageOps.pad`, ported to the integer: the
 //!   reference resizes every image whose size is not already its grid through them; and the same
-//!   resize under llama.cpp's `PAD_CEIL` pad. Both pads take the projector's fill as an argument.
+//!   resize under llama.cpp's `PAD_CEIL` pad (Pixtral's and Gemma4's rule; Qwen3-VL's stretches to the
+//!   aligned size with no pad). Both pads take the projector's fill as an argument.
 //! * [`mrope`] — the M-RoPE positions of a sequence that holds images ([`MropeSeq`]) and the rows of
 //!   a rope table they select: what a text model that reads `table[row]` needs to place an image.
 //! * [`preprocess`] — the plan of one image ([`GridPlan`]), and the normalize to bf16 and the cut
@@ -20,7 +21,7 @@
 //!   GGUF), each read once and refused by name when this crate does not run it, and what the
 //!   projector's own image rule needs: V4.1's resize plan and span layout (`deepseek41v::grid`,
 //!   `deepseek41v::span`), its reference `load_image` and its bytes on its card; Clef's size rule
-//!   and pad colour (`size`, `qwen3vl::media`).
+//!   and its stretch to the aligned size, no pad (`size`, `qwen3vl::media`).
 //! * `qwen3vl::fixture` — the synthetic encoder file: the real tensor table of a `qwen3vl_merger`
 //!   projector with seeded values, for an image-input seat whose real mmproj is not kept.
 //!

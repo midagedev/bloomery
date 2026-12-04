@@ -265,6 +265,16 @@ impl Projector {
 // carries the qwen4exp and GLM5-Next fixes after Clef's pin (`crate::arch::qwen35::LCPP_BUILD`); both trees stay on the box.
 pub const QVIS_LCPP_BUILD: &str = "36a73916e";
 
+/// The mainline commit every set of Clef's image input (A, B, C, C′, C″ and the CPU twins) names in its `# build` line.
+// PIN(2026-12-04): mainline at 59b716523 (`/root/lcpp-qwen4`, a depth-1 clone), whose `tools/mtmd/mtmd-image.cpp`, `mtmd-image.h` and
+// `qwen3vl_merger` block of `mtmd-model.cpp` equal 171527522's: `PAD_NONE`, bicubic and `image_round_half_even`, so an image is
+// stretched to the aligned size, never padded. Clef's first tree (`crate::arch::qwen35::LCPP_BUILD`, which the other qwen35 families
+// keep) padded with black (`PAD_CEIL`) and rounded half away, so its sets A and B of every unaligned image hold another input, and
+// sets C, C′ and C″ feed the text model B's tower rows: one tower run (one tree, one card) makes them all, or `gate-gpu-qwen35-media`
+// compares our text model on one run's rows with the oracle's on another's. Derivation: `vision::arch::qwen3vl::media` reproduces this
+// tree's `inp_raw` value for value on all ten images of `tools/ref/clefvis/images.tsv` (`crates/vision/tests/qwen3vl_mtmd_preproc.rs`).
+pub const CLEF_LCPP_BUILD: &str = "59b716523";
+
 /// Clef-Flash's seat.
 pub static CLEF: Profile = Profile {
     mmproj: MMPROJ_BF16,

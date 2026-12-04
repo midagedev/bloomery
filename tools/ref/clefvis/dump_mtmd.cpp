@@ -59,8 +59,9 @@
 // tower. Per image, one encode of the image chunk through an mtmd context with no callback (the clean pass: what
 // the server runs) and one through a second context whose cb_eval asks for named graph nodes (the tap pass).
 //   preproc set (`# clefvis preproc`): per image `<name>/inp_raw`, the graph input of the tower: the normalized f32
-//     image after mtmd's preprocess (decode, `calc_size_preserved_ratio`, PAD_CEIL resize on black, (u8/255-0.5)/0.5),
-//     channel-planar [W, H, 3, 1]. It is a leaf, so it is read at its first consumer (the IM2COL of the first conv),
+//     image after mtmd's preprocess (decode, `calc_size_preserved_ratio`, then the projector's resize: a `qwen3vl_merger` tree
+//     at 171527522 or later stretches the image to the aligned size, bicubic, PAD_NONE, round half to even; the trees before it
+//     resized under PAD_CEIL on black and rounded half away; (u8/255-0.5)/0.5), channel-planar [W, H, 3, 1]. It is a leaf, so it is read at its first consumer (the IM2COL of the first conv),
 //     like dump_ref's `input` rows. The `# image` lines carry the sizes and the token grid; `rgb8_sha256` is the
 //     decoded stb_image bytes' digest.
 //   taps set (`# clefvis taps`): per image with at most --tap-patches patches, for blocks 0, 1, 13 and 26 the nodes

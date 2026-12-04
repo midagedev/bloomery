@@ -1,9 +1,11 @@
-# name	w	h	branch of mtmd qwen3vl_merger preprocessing (align 32, 8..4096 tokens, black PAD_CEIL); the file is images/<name>.png
+# name	w	h	branch of mtmd qwen3vl_merger preprocessing (align 32, 8..4096 tokens, round half to even, bicubic stretch to the aligned size, no pad); the file is images/<name>.png
 free-448x448	448	448	resize-free
 free-640x480	640	480	resize-free
 free-1024x768	1024	768	resize-free
-min-96x64	96	64	below min_pixels: scaled up to 128x96
-pad-1000x700	1000	700	aligns to 992x704: resize and pad
-pad-777x513	777	513	aligns to 768x512: resize and pad
-max-2600x1800	2600	1800	above max_pixels: 2432x1696
-strip-1000x1	1000	1	aligns to 992x32: one row on black
+min-96x64	96	64	below min_pixels: stretched up to 128x96
+pad-1000x700	1000	700	aligns to 992x704: stretched (the name is the rule the set was first dumped under, a black pad)
+pad-777x513	777	513	aligns to 768x512: stretched
+max-2600x1800	2600	1800	above max_pixels: stretched down to 2432x1696
+strip-1000x1	1000	1	aligns to 992x32: the one row stretched to 32 rows
+text-bloomery-640x400	640	400	a tie: 400/32 = 12.5 rounds to the even 12, so 640x384 (240 tokens; the black-pad rule made 640x416, 260); a text image, round q3vlpre's OCR witness: padded it read as another word
+text-qxvrzt-640x400	640	400	the same size and branch; a string with no language prior (QXVRZT 5817), padded it read as QWERTZ5877

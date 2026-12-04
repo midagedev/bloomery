@@ -1,7 +1,10 @@
 //! The Clef-Flash image-input families: llama.cpp mainline's mtmd
 //! `qwen3vl_merger` tower and its qwen35 text model on [`MODEL_FLASH_Q8`],
 //! dumped by `tools/ref/clefvis/dump_mtmd.cpp` (`just dump-ref-clefvis`) in
-//! the node dumps' set format, at the mainline tree [`LCPP_BUILD`], with the
+//! the node dumps' set format, every kind at the mainline tree [`CLEF_LCPP_BUILD`]
+//! (that tree stretches an image to the aligned size where the first one,
+//! [`super::LCPP_BUILD`], padded it, so the tower's sets of one tree and the
+//! prompt sets fed its rows of another would disagree), with the
 //! bf16 projector [`MMPROJ_BF16`]. One family a kind of set
 //! ([`crate::clefvis::Kind`], the family's `Identity::Clefvis` with the seat's
 //! [`CLEF`] profile), so a set of one is refused by name where another is
@@ -10,14 +13,14 @@
 //! `gate-gpu-qwen35-media` reads sets B, C and C″; sets A and C′ have no
 //! reader yet, so their `consumers` are empty.
 
-use super::{ARCH, LCPP_BUILD, MODEL_FLASH_Q8};
+use super::{ARCH, MODEL_FLASH_Q8};
 use crate::RefError;
-use crate::clefvis::{CLEF, Kind, MMPROJ_BF16};
+use crate::clefvis::{CLEF, CLEF_LCPP_BUILD, Kind, MMPROJ_BF16};
 use crate::family::{Build, Family, Identity};
 
 pub use crate::clefvis::TOWER_ARCH;
 
-/// Set A: the 8 test images after mtmd's preprocess.
+/// Set A: the 10 test images after mtmd's preprocess.
 pub const PREPROC_SET: &str = "ref_clefvis_preproc";
 /// Set B, and its twin on the CPU.
 pub const TAPS_SET: &str = "ref_clefvis_taps";
@@ -68,7 +71,7 @@ pub static PREPROC: Family = Family {
     recipe: "just dump-ref-clefvis ref_clefvis_preproc",
     identity: Identity::Clefvis(Kind::Preproc, &CLEF),
     arch: Some(TOWER_ARCH),
-    build: Some(Build::Is(LCPP_BUILD)),
+    build: Some(Build::Is(CLEF_LCPP_BUILD)),
     runs: Some(mmproj),
     draft_runs: None,
     consumers: &[],
@@ -82,7 +85,7 @@ pub static TAPS: Family = Family {
     recipe: "just dump-ref-clefvis [--cpu-twin] ref_clefvis_taps",
     identity: Identity::Clefvis(Kind::Taps, &CLEF),
     arch: Some(TOWER_ARCH),
-    build: Some(Build::Is(LCPP_BUILD)),
+    build: Some(Build::Is(CLEF_LCPP_BUILD)),
     runs: Some(mmproj),
     draft_runs: None,
     consumers: &["gate-gpu-qwen35-media"],
@@ -96,7 +99,7 @@ pub static HIDDEN: Family = Family {
     recipe: "just dump-ref-clefvis [--cpu-twin] ref_clefvis_hidden_c<N>",
     identity: Identity::Clefvis(Kind::Hidden, &CLEF),
     arch: Some(ARCH),
-    build: Some(Build::Is(LCPP_BUILD)),
+    build: Some(Build::Is(CLEF_LCPP_BUILD)),
     runs: Some(model),
     draft_runs: None,
     consumers: &["gate-gpu-qwen35-media"],
@@ -110,7 +113,7 @@ pub static PROSE: Family = Family {
     recipe: "just dump-ref-clefvis [--cpu-twin] ref_clefvis_prose_c<N>",
     identity: Identity::Clefvis(Kind::Prose, &CLEF),
     arch: Some(ARCH),
-    build: Some(Build::Is(LCPP_BUILD)),
+    build: Some(Build::Is(CLEF_LCPP_BUILD)),
     runs: Some(model),
     draft_runs: None,
     consumers: &[],
@@ -124,7 +127,7 @@ pub static BF16ROWS: Family = Family {
     recipe: "just dump-ref-clefvis ref_clefvis_bf16rows_c<N>",
     identity: Identity::Clefvis(Kind::Bf16Rows, &CLEF),
     arch: Some(ARCH),
-    build: Some(Build::Is(LCPP_BUILD)),
+    build: Some(Build::Is(CLEF_LCPP_BUILD)),
     runs: Some(model),
     draft_runs: None,
     consumers: &["gate-gpu-qwen35-media"],
