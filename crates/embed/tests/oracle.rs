@@ -1,4 +1,5 @@
 use embed::input::prompt_ids;
+use embed::json_f32;
 use embed::request::{Request, check_tokens};
 use serde_json::{Value, json};
 
@@ -47,8 +48,21 @@ fn llama_server_responses_are_byte_exact_at_f32_precision() {
             .unwrap();
         let mut want = case["response"].clone();
         if body["encoding_format"] == "float" {
+            // llama-server writes each float as the shortest f64 text of the widened f32. The
+            // fixture's float is read as an f64 that must be that widened f32, within the
+            // parser's error (serde_json's default float parse is best-effort, 1 ulp off at
+            // 42.41886138916016; `arbitrary_precision` parses exactly), which an f32's own short
+            // text (`-12.137319`) is not. The owner writes the f32 again, so the bytes do not
+            // depend on how serde_json keeps a number (`json!(f32)` spells the f32's own text
+            // under `arbitrary_precision`).
             for x in want["data"][0]["embedding"].as_array_mut().unwrap() {
-                *x = json!(x.as_f64().unwrap() as f32);
+                let wide = x.as_f64().unwrap();
+                let f = wide as f32;
+                assert!(
+                    (f64::from(f) - wide).abs() <= 4.0 * f64::EPSILON * wide.abs(),
+                    "a float of llama-server is a widened f32: {x}"
+                );
+                *x = json_f32(f);
             }
         }
         let got = serde_json::to_vec(&canonical(got)).unwrap();

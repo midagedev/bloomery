@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::{Norm, encode_base64, normalize};
+use crate::{Norm, encode_base64, json_f32, normalize};
 
 /// A malformed request, or an input longer than the encoder's context.
 #[derive(Debug, thiserror::Error)]
@@ -136,9 +136,7 @@ impl<'a> Request<'a> {
                 normalize(cut, self.norm).map_err(Error::Invalid)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // JSON numbers use the widened f32 value, as llama-server writes it.
-        let json_vector =
-            |v: &[f32]| -> Value { v.iter().map(|&x| Value::from(f64::from(x))).collect() };
+        let json_vector = |v: &[f32]| -> Value { v.iter().map(|&x| json_f32(x)).collect() };
         if !self.oai {
             return Ok(Value::Array(
                 vectors

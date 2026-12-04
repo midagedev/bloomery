@@ -84,6 +84,17 @@ pub fn mean(rows: &[f32], width: usize) -> Vec<f32> {
     sum.iter().map(|&s| (s / n as f64) as f32).collect()
 }
 
+/// A float of an embedding as llama-server writes it: the f32 widened to f64 and spelled as the
+/// shortest text that reads back as that f64 (`0.1f32` is `0.10000000149011612`). The one owner
+/// of this conversion: `Value::from(x)` and `json!(x)` on an f32 are never used for a response,
+/// because they spell the f32's own short text (`0.1`) in a build whose features unify serde_json's
+/// `arbitrary_precision` (the server's build does) and the widened text in one that does not. A
+/// non-finite `x` is `null`, as nlohmann writes it.
+#[must_use]
+pub fn json_f32(x: f32) -> serde_json::Value {
+    serde_json::Value::from(f64::from(x))
+}
+
 /// RFC 4648 base64, with padding.
 #[must_use]
 pub fn encode_base64(bytes: &[u8]) -> String {
@@ -108,6 +119,25 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text of a float of a response, against llama-server's own bytes (the first three
+    /// spellings are in `tests/fixtures/llama-server.json`), whatever serde_json features the
+    /// invocation unifies: `cargo test -p bloomery-embed -p bloomery-serve` runs it with
+    /// `arbitrary_precision`, where the f32's short text (`-12.137319`) is the wrong answer.
+    #[test]
+    fn json_f32_is_the_widened_text_llama_server_writes() {
+        for (x, text) in [
+            (-12.137319f32, "-12.13731861114502"),
+            (6.035611e-5, "0.000060356109315762296"),
+            (-3.185586e-5, "-0.000031855859560891986"),
+            (0.1, "0.10000000149011612"),
+            (1.0, "1.0"),
+            (0.0, "0.0"),
+        ] {
+            assert_eq!(json_f32(x).to_string(), text, "{x:e}");
+        }
+        assert!(json_f32(f32::NAN).is_null());
+    }
 
     /// Each normalization against the arithmetic `common_embd_normalize` does, and the norms
     /// it cannot scale by refused.

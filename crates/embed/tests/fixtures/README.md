@@ -13,7 +13,7 @@ llama-server -m "$MODEL" --alias embeddinggemma-2 --embedding --pooling mean \
     -ngl 0 -c 128 -b 128 -ub 128 -t 4 --host 127.0.0.1 --port 8097
 ```
 
-Send each stored `request` to `/v1/embeddings` and retain the response object. The test sorts JSON object keys before comparing serialized bytes. Float array values round-trip through f32 before serialization, since the contract is f32 values rather than a decimal spelling. Base64 strings are compared unchanged. The test checks every response field, including model, index, encoding and token usage.
+Send each stored `request` to `/v1/embeddings` and retain the response object. The test sorts JSON object keys before comparing serialized bytes. Each float of a float response is read as an f64, required to be an f32 widened exactly, and written again through `embed::json_f32`, the one owner of a response float's text (the f32 widened to f64 and spelled as its shortest round-trip text, which is how llama-server writes it). So the comparison does not depend on how serde_json keeps a number, which differs when a build unifies `arbitrary_precision`; the owner's own unit test and `bloomery-serve`'s wire test pin the text. Base64 strings are compared unchanged. The test checks every response field, including model, index, encoding and token usage.
 
 # 3. MRL reference vectors
 

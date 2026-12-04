@@ -1413,6 +1413,48 @@ mod tests {
         }
     }
 
+    /// The floats of an embedding on the wire, read from the socket and not through a parsed
+    /// `Value`: each is the shortest text of the f32 widened to f64, as llama-server writes it
+    /// (`0.6882472038269043`, not the f32's own `0.6882472`), on the OpenAI route and on the native
+    /// one. This crate's serde_json features include `arbitrary_precision`, which spells an f32
+    /// number by its own text, so only a test in this crate's feature mix sees that defect.
+    #[test]
+    fn embedding_floats_go_out_as_the_widened_f32_text() {
+        let (addr, ..) = serve(Some(MockEmbed::new(32)));
+        let ids = [
+            MockTokenizer.bos().expect("a BOS"),
+            id("a"),
+            MockTokenizer.eos(),
+        ];
+        let pooled = vector(&ids, 4, Norm::default());
+        // `{:?}` of an f64 is the shortest round-trip text, plain decimal at the magnitudes here.
+        let texts = |wide: bool| -> String {
+            let each = pooled.iter().map(|&x| match wide {
+                true => format!("{:?}", f64::from(x)),
+                false => format!("{x:?}"),
+            });
+            each.collect::<Vec<_>>().join(",")
+        };
+        let widened = texts(true);
+        assert_ne!(
+            widened,
+            texts(false),
+            "the mock's floats tell the spellings apart"
+        );
+        for (path, body) in [
+            ("/v1/embeddings", json!({ "input": "a" })),
+            ("/embedding", json!({ "input": "a" })),
+        ] {
+            let (status, text) = roundtrip(addr, "POST", path, &[], &body.to_string());
+            assert_eq!(status, 200, "{path}: {text}");
+            let key = "\"embedding\":";
+            let from = text.find(key).expect("an embedding") + key.len();
+            let rest = text[from..].trim_start_matches('[');
+            let numbers = &rest[..rest.find(']').expect("the array's end")];
+            assert_eq!(numbers, widened, "{path}: {text}");
+        }
+    }
+
     /// A failure or a panic in the side model ends the server: the request gets a 500 naming it,
     /// `/health` a 503, and the end channel the failure.
     #[test]
