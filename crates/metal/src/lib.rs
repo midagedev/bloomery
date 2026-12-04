@@ -100,6 +100,11 @@ pub mod scan;
 pub mod stream;
 #[cfg(all(target_os = "macos", feature = "encode-trace"))]
 pub mod trace;
+/// The Qwen3-VL image tower on Metal: the encoder file's weights and activations, and the chain
+/// from an image's patches to the rows the text model reads (macOS only; its tables and the
+/// file's checks are `bloomery-vision`'s).
+#[cfg(target_os = "macos")]
+pub mod vision;
 
 #[cfg(target_os = "macos")]
 pub use buffer::{MetalBuffer, MetalRaw, MetalShared};

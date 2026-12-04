@@ -86,13 +86,18 @@ mac-test:
 # tools/mac-gate.sh (the Metal lock, the bound, the refusals). crates/metal links no cuda-oxide, so plain cargo builds it.
 # The crate's lib tests (the qwen35moe session's dispatch counts) and its bins' unit tests first, the lib's and
 # metal_scan's with encode-trace so the trace's numbering tests run beside every default one, then the device
-# gate, then the qwen35moe kernels' gate (the qwen35moe fixture under $BLOOMERY_FIXTURE_ROOT, or --fixture), then that
+# gate, then the two vision kernel gates, then the Qwen3-VL tower's (the synthetic projector it writes itself; its
+# `frozen-taps` clause reads the fixture tier's tap set `fx_ref_qwen35moe_vis_taps` and its `.cpu` twin from
+# $BLOOMERY_DATA, else the box's /root/bloomery-data, and a set that is not there fails that clause by name; a second Mac
+# points BLOOMERY_DATA at its refsets directory, as `lab-metal-e2e` does; its `range` clause skips without `--real PATH`,
+# so name a real projector by hand: `./tools/mac-gate.sh gate_metal_qwen3vl_tower --real <mmproj-BF16.gguf>`), then the
+# qwen35moe kernels' gate (the qwen35moe fixture under $BLOOMERY_FIXTURE_ROOT, or --fixture), then that
 # gate's mutants, each of which its clause must catch. A lab-* recipe, not a gate-* one: the box has no Metal device, so no landing batch
 # selects it. The gate and its mutants step each run every registered instance in one process under one bound;
 # PIN(2026-11-02): on an M1 Pro (16-core GPU) at fourteen instances the gate took 1185 s and the mutants step (780 mutants)
 # 5461 s, over the 900 s default, so they run at 1800 and 8400 (each about 1.5 times its wall).
 lab-metal:
-    cargo test -p bloomery-metal --lib --features encode-trace && cargo test -p bloomery-metal --features pipeline-scan,encode-trace --bin metal_scan && cargo test -p bloomery-metal --bin metal_attention_time --bin metal_gemm_time --bin metal_matvec_time --bin generate_metal --bin gate_metal_qwen35moe_kernels --bin bloomery-serve-metal && cargo build --release -p bloomery-metal --bin gate_metal_device --bin gate_metal_qwen35moe_kernels --bin gate_metal_vit_attn --bin gate_metal_vit_kernels && ./tools/mac-gate.sh gate_metal_device && ./tools/mac-gate.sh gate_metal_vit_attn && ./tools/mac-gate.sh gate_metal_vit_kernels && BLOOMERY_GATE_BOUND=1800 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels && BLOOMERY_GATE_BOUND=8400 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels --mutants-all
+    cargo test -p bloomery-metal --lib --features encode-trace && cargo test -p bloomery-metal --features pipeline-scan,encode-trace --bin metal_scan && cargo test -p bloomery-metal --bin metal_attention_time --bin metal_gemm_time --bin metal_matvec_time --bin generate_metal --bin gate_metal_qwen35moe_kernels --bin gate_metal_qwen3vl_tower --bin bloomery-serve-metal && cargo build --release -p bloomery-metal --bin gate_metal_device --bin gate_metal_qwen35moe_kernels --bin gate_metal_vit_attn --bin gate_metal_vit_kernels --bin gate_metal_qwen3vl_tower && ./tools/mac-gate.sh gate_metal_device && ./tools/mac-gate.sh gate_metal_vit_attn && ./tools/mac-gate.sh gate_metal_vit_kernels && ./tools/mac-gate.sh gate_metal_qwen3vl_tower && BLOOMERY_GATE_BOUND=1800 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels && BLOOMERY_GATE_BOUND=8400 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels --mutants-all
 
 # The host crates' tests on an x86_64 Windows host under Git Bash, their cfg(windows) arms with them: tools/win-gate.sh
 # refuses any other host by name and hands the call to tools/gate.sh (the build and run bounds, the exit code). Plain

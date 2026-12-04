@@ -12,6 +12,7 @@ pub mod fixture;
 pub mod hparams;
 pub mod media;
 pub mod names;
+pub mod tables;
 pub mod tensors;
 
 pub use crate::size;

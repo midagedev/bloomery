@@ -460,6 +460,7 @@ dependencies = [
  "bloomery-safetensors",
  "bloomery-serve",
  "bloomery-tokenizer",
+ "bloomery-vision",
  "dispatch2",
  "objc2",
  "objc2-foundation",

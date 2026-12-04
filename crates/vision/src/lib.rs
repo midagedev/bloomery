@@ -34,6 +34,9 @@ pub mod arch;
 pub mod image;
 pub mod media;
 pub mod mrope;
+/// [`narrow`] — bf16 narrowed to binary16 with the loss accounted: what a device whose products take
+/// two binary16 operands does to a bf16 encoder file's matrices, and the budget it is held to.
+pub mod narrow;
 pub mod preprocess;
 pub mod resample;
 pub mod size;
