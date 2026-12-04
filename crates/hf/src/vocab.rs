@@ -131,11 +131,18 @@ macro_rules! pre_tokenizer {
 /// `tokenizer.json` must repeat: [`ignores_merges`]). `Removed` with `invert` keeps the regex's
 /// matches and drops what lies between them, which `Isolated` keeps as pieces of their own; both
 /// regexes match every codepoint, so no gap exists and the two split alike.
-pub const PRE: [(&str, &str, bool); 10] = [
+pub const PRE: [(&str, &str, bool); 11] = [
     (
         "qwen35",
         pre_tokenizer!(qwen35_regex, "Isolated", false, false),
         false,
+    ),
+    // Qwen4 uses qwen35's pre-tokenizer regex with `ignore_merges` (tiktoken-encoded);
+    // `MODEL_TYPE_PRE` picks this row for `qwen4_moe` and `qwen4` checkpoints.
+    (
+        "qwen4",
+        pre_tokenizer!(qwen35_regex, "Isolated", false, false),
+        true,
     ),
     // K-EXAONE's pipeline: a letter word with its marks whose words a single space may join
     // (`hello world` is one word), no other row's split.
@@ -224,9 +231,13 @@ fn pre_names() -> String {
 }
 
 /// The `config.json` `model_type`s that name the row a folder's pipeline gets when several rows
-/// spell it: Llama 3's folder carries the same pipeline LFM's does, and its model's name tells
-/// the two apart where the pipeline cannot.
-const MODEL_TYPE_PRE: [(&str, &str); 1] = [("llama", "llama-bpe")];
+/// spell it: Llama 3's folder carries the same pipeline LFM's does, and Qwen4's carries Qwen3.5's
+/// with `ignore_merges`; the model's name tells them apart where the pipeline cannot.
+const MODEL_TYPE_PRE: [(&str, &str); 3] = [
+    ("llama", "llama-bpe"),
+    ("qwen4_moe", "qwen4"),
+    ("qwen4", "qwen4"),
+];
 
 /// Whether the row `name` of [`PRE`] has its BPE take a word that is itself a token whole.
 fn ignores_merges(name: &str) -> bool {
@@ -1330,16 +1341,24 @@ fn chat_template(dir: &Path, tc: &Json) -> Result<Option<String>, Error> {
 /// boolean, and a `chat_template` that is not a string, each by name.
 pub fn keys(dir: &Path, spec: &VocabSpec) -> Result<Keys, Error> {
     let bad = |what: String| Error::Vocab(what);
+    let compat = dir.join("tokenizer-compat");
+    let tok_dir = if !dir.join("tokenizer.json").exists() && compat.join("tokenizer.json").exists()
+    {
+        compat.as_path()
+    } else {
+        dir
+    };
     if spec.pre.is_some_and(tiktoken::is_pre)
-        || (!dir.join("tokenizer.json").exists() && dir.join("tiktoken.model").exists())
+        || (!tok_dir.join("tokenizer.json").exists() && dir.join("tiktoken.model").exists())
     {
         return tiktoken::keys(dir, spec);
     }
-    let read = |file: &str| crate::read_json(dir, file, Error::Io, Error::Json);
-    let tok = read("tokenizer.json")?
+    let read_tok = |file: &str| crate::read_json(tok_dir, file, Error::Io, Error::Json);
+    let read_root = |file: &str| crate::read_json(dir, file, Error::Io, Error::Json);
+    let tok = read_tok("tokenizer.json")?
         .ok_or_else(|| bad("no tokenizer.json (and no tiktoken.model)".into()))?;
-    let tc = read("tokenizer_config.json")?.unwrap_or_else(|| serde_json::json!({}));
-    let generation = read("generation_config.json")?.unwrap_or_else(|| serde_json::json!({}));
+    let tc = read_tok("tokenizer_config.json")?.unwrap_or_else(|| serde_json::json!({}));
+    let generation = read_root("generation_config.json")?.unwrap_or_else(|| serde_json::json!({}));
     for (file, value, table) in [
         ("tokenizer.json", &tok, TOKENIZER),
         ("tokenizer_config.json", &tc, TOKENIZER_CONFIG),
@@ -1452,7 +1471,7 @@ pub fn keys(dir: &Path, spec: &VocabSpec) -> Result<Keys, Error> {
         }
         out.push((format!("tokenizer.ggml.{key}"), Value::Bool(b)));
     }
-    if let Some(t) = chat_template(dir, &tc)? {
+    if let Some(t) = chat_template(tok_dir, &tc)? {
         out.push(("tokenizer.chat_template".to_string(), Value::String(t)));
     }
     let mut stop = stop
@@ -2415,9 +2434,9 @@ mod tests {
     }
 
     /// The rows are distinct names, each one a `tokenizer.json`'s `pre_tokenizer` accepts.
-    /// `llama-bpe` and `lfm2` spell one pipeline (llama.cpp reads both names as its llama3
-    /// type): the row a folder gets is the one its `model_type` names among them, else the
-    /// first, and the two share their `ignore_merges`, so the name alone moves nothing.
+    /// Where two rows spell one pipeline (`llama-bpe`/`lfm2`, `qwen4`/`qwen35`), the first is
+    /// what an unnamed folder reads and `MODEL_TYPE_PRE` names the other (never the first), so
+    /// each `model_type` selects its row and its own `ignore_merges`.
     #[test]
     fn the_pre_rows_are_distinct_and_accepted() {
         let names: std::collections::BTreeSet<_> = PRE.iter().map(|r| r.0).collect();
@@ -2427,25 +2446,31 @@ mod tests {
             .collect();
         assert_eq!(names.len(), PRE.len());
         for (i, a) in rows.iter().enumerate() {
-            let (name, _) = pre_row(Some(a), None).unwrap();
-            let ignore = PRE.iter().find(|r| r.0 == name).unwrap().2;
-            assert_eq!(ignore, PRE[i].2, "{name} {}", PRE[i].0);
+            let named_models: Vec<&str> = MODEL_TYPE_PRE
+                .iter()
+                .filter(|&&(_, row)| row == PRE[i].0)
+                .map(|&(models, _)| models)
+                .collect();
+            if named_models.is_empty() {
+                assert_eq!(pre_row(Some(a), None).unwrap().0, PRE[i].0);
+            } else {
+                for m in &named_models {
+                    assert_eq!(pre_row(Some(a), Some(m)).unwrap().0, PRE[i].0);
+                }
+            }
             for (j, b) in rows[..i].iter().enumerate() {
                 if ids_only(a) == ids_only(b) {
-                    // One pipeline, two names: the first is what an unnamed folder reads, so
-                    // exactly one model type names the other.
                     assert_eq!(pre_row(Some(b), None).unwrap().0, PRE[j].0);
-                    assert_eq!(
-                        MODEL_TYPE_PRE
-                            .iter()
-                            .filter(|&&(_, row)| row == PRE[i].0 || row == PRE[j].0)
-                            .count(),
-                        1,
-                        "{} {}",
-                        PRE[j].0,
+                    assert!(
+                        !MODEL_TYPE_PRE.iter().any(|&(_, row)| row == PRE[j].0),
+                        "default row {} should not be in MODEL_TYPE_PRE",
+                        PRE[j].0
+                    );
+                    assert!(
+                        MODEL_TYPE_PRE.iter().any(|&(_, row)| row == PRE[i].0),
+                        "shared pipeline {} needs a MODEL_TYPE_PRE entry",
                         PRE[i].0
                     );
-                    assert!(MODEL_TYPE_PRE.iter().any(|&(_, row)| row == PRE[i].0));
                 }
             }
         }
@@ -3380,5 +3405,43 @@ mod tests {
             get(&keys.keys, "tokenizer.chat_template"),
             Some(&Value::String(template))
         );
+    }
+
+    #[test]
+    fn qwen4_folder_reads_tokenizer_compat_and_emits_qwen4_pre() {
+        let dir = repo(&[
+            ("tiktoken.model", ""),
+            ("generation_config.json", r#"{"eos_token_id":[3,2]}"#),
+        ]);
+        let compat = dir.join("tokenizer-compat");
+        std::fs::create_dir_all(&compat).unwrap();
+        let tok = r#"{"normalizer":null,"pre_tokenizer":{"type":"Sequence","pretokenizers":[
+            {"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},
+            {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]},
+            "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "model":{"type":"BPE","ignore_merges":true,"vocab":{"a":0,"b":1,"ab":2},"merges":["a b"]},
+            "added_tokens":[{"id":3,"content":"<|im_end|>","special":true}]}"#;
+        std::fs::write(compat.join("tokenizer.json"), tok).unwrap();
+        std::fs::write(
+            compat.join("tokenizer_config.json"),
+            r#"{"eos_token":"<|im_end|>"}"#,
+        )
+        .unwrap();
+        std::fs::write(compat.join("chat_template.jinja"), "{{ messages }}").unwrap();
+        let config = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "text_config": {"vocab_size": 4, "eos_token_id": 2}
+        });
+        let spec = VocabSpec::parse(&config).unwrap();
+        let out = super::keys(&dir, &spec).unwrap();
+        assert_eq!(
+            get(&out.keys, "tokenizer.ggml.pre"),
+            Some(&Value::String("qwen4".into()))
+        );
+        assert_eq!(
+            get(&out.keys, "tokenizer.chat_template"),
+            Some(&Value::String("{{ messages }}".into()))
+        );
+        assert_eq!(out.stop, [2, 3]);
     }
 }

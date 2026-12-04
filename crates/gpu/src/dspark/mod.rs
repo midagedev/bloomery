@@ -201,6 +201,8 @@ pub enum TargetHead {
     Q8_0InPlace { qs: InPlace, d: InPlace<u16> },
     /// The target's resident BF16 matrix, read in place: two values to a word.
     Bf16InPlace(InPlace),
+    /// The target's resident MXFP8 matrix, read in place: E4M3 quants and E8M0 scales.
+    Mxfp8InPlace { qs: InPlace, e: InPlace },
 }
 
 impl TargetHead {
@@ -210,9 +212,10 @@ impl TargetHead {
         match self {
             TargetHead::Q6K(w) => Some(w),
             TargetHead::Q6KInPlace(p) => Some(&p.w),
-            TargetHead::Q8_0(_) | TargetHead::Q8_0InPlace { .. } | TargetHead::Bf16InPlace(_) => {
-                None
-            }
+            TargetHead::Q8_0(_)
+            | TargetHead::Q8_0InPlace { .. }
+            | TargetHead::Bf16InPlace(_)
+            | TargetHead::Mxfp8InPlace { .. } => None,
         }
     }
 
@@ -225,6 +228,7 @@ impl TargetHead {
             TargetHead::Q8_0(_) => (HeadMatrix::Q8_0, HeadPlace::Copy),
             TargetHead::Q8_0InPlace { .. } => (HeadMatrix::Q8_0, HeadPlace::InPlace),
             TargetHead::Bf16InPlace(_) => (HeadMatrix::Bf16, HeadPlace::InPlace),
+            TargetHead::Mxfp8InPlace { .. } => (HeadMatrix::Mxfp8, HeadPlace::InPlace),
         };
         BaseHead { matrix, place }
     }

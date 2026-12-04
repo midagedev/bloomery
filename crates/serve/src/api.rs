@@ -3486,8 +3486,13 @@ enum ThinkingOff {
     /// `enable_thinking` changes the generation prompt: `"none"` sets it
     /// `false`, as llama-server does. With `opt_in` the template renders no
     /// thinking until it is `true` (V4.1's), so any other effort sets it
-    /// `true` unless the request set it.
-    Switch { opt_in: bool },
+    /// `true` unless the request set it. `off_word` names a template's own
+    /// no-thinking effort word (Qwen4's `"off"`) when it also refuses unknown
+    /// effort words and renders that word identically to `enable_thinking: false`.
+    Switch {
+        opt_in: bool,
+        off_word: Option<&'static str>,
+    },
     /// The template has no switch but `reasoning_effort` changes the
     /// generation prompt: `"none"`, and `enable_thinking: false`, are sent as
     /// the template's lowest effort, `"low"`, the closest to no thinking it
@@ -3511,6 +3516,15 @@ enum ThinkingOff {
 }
 
 impl ThinkingOff {
+    /// The template's own effort word for no thinking, if it names one.
+    fn off_word(self) -> Option<&'static str> {
+        match self {
+            ThinkingOff::Switch { off_word, .. } => off_word,
+            ThinkingOff::OffWord(word) => Some(word),
+            ThinkingOff::LowEffort | ThinkingOff::Neither | ThinkingOff::Fixed => None,
+        }
+    }
+
     /// The word `/props`' `thinking_off` carries.
     fn word(self) -> &'static str {
         match self {
@@ -3567,9 +3581,10 @@ fn thinking_off_with_tools(format: ToolFormat) -> &'static str {
 }
 
 /// The effort words a template may take as its own for no thinking
-/// ([`ThinkingOff::OffWord`]): OpenAI's `"none"` where the template reads it as itself
-/// (Inkling 2's maps it to effort 0), and Hy4-flash's `"no_think"`.
-const OFF_WORDS: [&str; 2] = ["none", "no_think"];
+/// ([`ThinkingOff::OffWord`] or [`ThinkingOff::Switch`]'s `off_word`): OpenAI's
+/// `"none"` where the template reads it as itself (Inkling 2's maps it to effort
+/// 0), Hy4-flash's `"no_think"`, and Qwen4's `"off"`.
+const OFF_WORDS: [&str; 3] = ["none", "no_think", "off"];
 
 /// An effort word no template takes: a template that refuses it names the
 /// words it takes ([`probe_thinking_off`]).
@@ -3610,7 +3625,17 @@ fn probe_thinking_off(t: &ChatTemplate) -> Result<ThinkingOff, TemplateError> {
     let on = render(Some(("enable_thinking", json!(true))))?;
     if off != on {
         let opt_in = render(None)? != on;
-        return Ok(ThinkingOff::Switch { opt_in });
+        let off_word = if render(Some(("reasoning_effort", json!(PROBE_EFFORT)))).is_err() {
+            OFF_WORDS.into_iter().find(|&word| {
+                render(Some(("reasoning_effort", json!(word))))
+                    .ok()
+                    .as_deref()
+                    == Some(off.as_str())
+            })
+        } else {
+            None
+        };
+        return Ok(ThinkingOff::Switch { opt_in, off_word });
     }
     let unset = render(None)?;
     if render(Some(("reasoning_effort", json!(PROBE_EFFORT)))).is_err() {
@@ -3796,8 +3821,7 @@ const REASONING_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high"
 /// does not know as itself, or not at all, and the request would run as if it
 /// had named none.
 fn check_effort(field: &str, effort: &str, how: ThinkingOff) -> Result<(), ApiError> {
-    if REASONING_EFFORTS.contains(&effort) || matches!(how, ThinkingOff::OffWord(w) if w == effort)
-    {
+    if REASONING_EFFORTS.contains(&effort) || how.off_word() == Some(effort) {
         return Ok(());
     }
     Err(invalid(format!(
@@ -3898,9 +3922,10 @@ fn thinking_vars(
         Some(other) => return Err(wrong_type("reasoning_effort", "a string", other)),
     };
     let by_effort = matches!(how, ThinkingOff::LowEffort | ThinkingOff::OffWord(_));
-    if by_effort && let (Some(on), Some(Value::String(e))) = (thinking, effort) {
-        let effort_off = e == "none" || matches!(how, ThinkingOff::OffWord(w) if w == e);
-        if effort_off == on {
+    if let (Some(on), Some(Value::String(e))) = (thinking, effort) {
+        let own_off = how.off_word() == Some(e.as_str());
+        let effort_off = e == "none" || own_off;
+        if (by_effort && effort_off == on) || (own_off && on) {
             return Err(invalid(format!(
                 "\"{}\" is {on} but \"reasoning_effort\" \
                  (\"reasoning.effort\" on /v1/responses) is {e:?}: they ask for opposite \
@@ -3910,7 +3935,9 @@ fn thinking_vars(
             .at(sent.1));
         }
     }
-    let effort_none = effort.and_then(Value::as_str) == Some("none");
+    let effort_none = effort
+        .and_then(Value::as_str)
+        .is_some_and(|e| e == "none" || how.off_word() == Some(e));
     // A model that always thinks has nothing a request for no thinking could turn off.
     if how == ThinkingOff::Fixed && (effort_none || thinking == Some(false)) {
         let (what, field) = if effort_none {
@@ -3941,7 +3968,7 @@ fn thinking_vars(
         (false, how) => {
             if let Some(v) = effort {
                 vars.insert("reasoning_effort".into(), v.clone());
-                if thinking.is_none() && how == (ThinkingOff::Switch { opt_in: true }) {
+                if thinking.is_none() && matches!(how, ThinkingOff::Switch { opt_in: true, .. }) {
                     thinking = Some(true);
                 }
             }
@@ -7005,9 +7032,15 @@ mod tests {
         let parsed = |source: &str| ChatTemplate::parse(source).expect("a template");
         let want = |name: &str| match name {
             "qwen3" | "qwen36" | "qwen38" | "nemotron" | "nemotron-bolt" | "nemotron-super" => {
-                ThinkingOff::Switch { opt_in: false }
+                ThinkingOff::Switch {
+                    opt_in: false,
+                    off_word: None,
+                }
             }
-            "v41" => ThinkingOff::Switch { opt_in: true },
+            "v41" => ThinkingOff::Switch {
+                opt_in: true,
+                off_word: None,
+            },
             "glm5" => ThinkingOff::LowEffort,
             other => panic!("{other} is not in the thinking-off table"),
         };
@@ -12816,5 +12849,132 @@ mod tests {
             finish.contains("stop length;"),
             "the limit names itself: {finish}"
         );
+    }
+
+    /// Qwen4's chat template probes as a switch with `"off"` as its own effort word for no
+    /// thinking, renders compact `<think>...</think>` and `<|im_start|>tool\n` turns, accepts
+    /// `"off"` alongside `"none"` (refusing `enable_thinking: true` + `reasoning_effort: "off"`),
+    /// and parses compact `<think>...</think>` followed by text and a QwenXml tool call.
+    #[test]
+    fn qwen4_chat_template_reasoning_effort_and_compact_think() {
+        let source = r#"{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+    {%- if reasoning_effort == 'off' -%}
+        {{- raise_exception('Conflicting thinking settings') -}}
+    {%- endif -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+        {{- raise_exception('Conflicting thinking settings') -}}
+    {%- endif -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.<|im_end|>\n' -}}
+{%- for message in messages -%}
+    {%- if message.get('role') == 'tool' -%}
+        {{- '<|im_start|>tool\n' + message.get('content') + '\n<|im_end|>\n' -}}
+    {%- else -%}
+        {{- '<|im_start|>' + message.get('role') + '\n' + message.get('content') + '<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think>' -}}
+    {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}"#;
+        let tmpl = ChatTemplate::parse(source).expect("qwen4 template parses");
+        let how = probe_thinking_off(&tmpl).expect("probe renders");
+        assert_eq!(
+            how,
+            ThinkingOff::Switch {
+                opt_in: false,
+                off_word: Some("off"),
+            }
+        );
+
+        let render = |body: Value| -> Result<(String, bool), (u16, String)> {
+            let b = body.as_object().unwrap();
+            let mut vars = serde_json::Map::new();
+            vars.insert(
+                "messages".into(),
+                json!([{"role": "user", "content": "hi"}]),
+            );
+            vars.insert("add_generation_prompt".into(), json!(true));
+            let off = super::thinking_vars(b, &mut vars, how).map_err(|e| (e.code, e.message))?;
+            let prompt = tmpl.render(&vars).expect("renders");
+            Ok((prompt, off))
+        };
+
+        let (p_default, off) = render(json!({})).unwrap();
+        assert!(!off);
+        assert!(p_default.starts_with("<|im_start|>system\nReasoning effort is set to high."));
+        assert!(p_default.ends_with("<|im_start|>assistant\n<think>"));
+
+        let (p_xhigh, off) = render(json!({"reasoning_effort": "xhigh"})).unwrap();
+        assert!(!off);
+        assert!(p_xhigh.contains("Reasoning effort is set to xhigh."));
+
+        let (p_off, off) = render(json!({"reasoning_effort": "off"})).unwrap();
+        assert!(off);
+        assert!(p_off.contains("Reasoning effort is set to off."));
+        assert!(p_off.ends_with("<|im_start|>assistant\n<think></think>"));
+
+        let (p_none, off) = render(json!({"reasoning_effort": "none"})).unwrap();
+        assert!(off);
+        assert_eq!(p_none, p_off);
+
+        let (code, _) =
+            render(json!({"enable_thinking": true, "reasoning_effort": "off"})).unwrap_err();
+        assert_eq!(code, 400);
+
+        // Compact `<think>...</think>` followed by content and a QwenXml tool call.
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"arg1": {"type": "integer"}}
+                }
+            }
+        }]);
+        let mut parser = crate::dsml::ChatParser::with_tags(
+            &p_default,
+            crate::reasoning::ReasoningFormat::Deepseek,
+            Some(crate::dsml::Tools::QwenXml(
+                crate::qwenxml::Framing::Lines,
+                crate::qwenxml::ParamKinds::of_tools(Some(&tools)),
+            )),
+            ThinkTags::THINK,
+        )
+        .for_template(ToolFormat::QwenXml(crate::qwenxml::Framing::Lines));
+        let output = "I'm\nthinking</think>Let me check.<tool_call>\n<function=lookup>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>";
+        let _ = parser.push(output);
+        let _ = parser.finish();
+        let msg = parser.message();
+        assert_eq!(msg.reasoning, "I'm\nthinking");
+        assert_eq!(msg.content, "Let me check.");
+        assert_eq!(msg.calls.len(), 1);
+        assert_eq!(msg.calls[0].name, "lookup");
+        assert_eq!(msg.calls[0].arguments, "{\"arg1\":1}");
+
+        // Thinking off: `<think></think>` in prompt -> content only.
+        let mut parser_off = crate::dsml::ChatParser::with_tags(
+            &p_off,
+            crate::reasoning::ReasoningFormat::Deepseek,
+            None,
+            ThinkTags::THINK,
+        )
+        .for_template(ToolFormat::QwenXml(crate::qwenxml::Framing::Lines));
+        let _ = parser_off.push("Hello, world!");
+        let _ = parser_off.finish();
+        let msg_off = parser_off.message();
+        assert_eq!(msg_off.reasoning, "");
+        assert_eq!(msg_off.content, "Hello, world!");
     }
 }

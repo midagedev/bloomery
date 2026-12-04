@@ -44,6 +44,7 @@ mod experts;
 use crate::experts_geom;
 mod gemm;
 use crate::geometry;
+mod hc_gated;
 use inkling2::Pipelines as Ink2Pipelines;
 mod conv_res;
 mod conv_tail;
@@ -59,7 +60,9 @@ mod matvec_rows;
 mod norm;
 mod nvfp4;
 mod out_gate;
+mod ple;
 mod qk_clip;
+mod qsa;
 mod rel_flash;
 mod res_mix;
 mod routed;
@@ -73,6 +76,7 @@ mod shortconv_geom;
 
 pub use attention::AttentionPrefillParams;
 pub use attention::AttentionRowsParams;
+pub use attention::AttentionSelRowsParams;
 pub use attention::{
     AttentionParams, AttnCache, HEAD_DIM, KV_HEADS, ONE_PASS_KEYS, QG_STRIDE, QUERY_HEADS, ROT,
     SCALE, SEGMENT_CAP, SEGMENT_KEYS, TILE, f16_len, out_len, partials_len, q8_code_len,
@@ -109,6 +113,7 @@ pub use geometry::{
     BLOCK_VALUES, HEAD_COLS, MAX_SEGMENTS, PARTIALS_PER_HEAD, ROWS_PER_GROUP, ROWS_PER_SIMD_GROUP,
     SIMD_GROUPS_PER_GROUP, THREADS_PER_GROUP, VALUE_HEADS,
 };
+pub use hc_gated::{HcCombineParams, HcLoParams, HcMixParams, HcNormMode, HcNormParams};
 pub use head::{HEAD_K, HEAD_SIMD_GROUPS, HEAD_THREADS, HeadParams};
 pub use head_f32::HeadF32Params;
 pub use headnorm::HeadNormParams;
@@ -128,7 +133,12 @@ pub use norm::{HiddenRow, MtpJoinParams};
 pub use norm::{NormAddNextParams, NormAddRowsParams, NormNextParams};
 pub use nvfp4::{Nvfp4Params, NvfpLayout};
 pub use out_gate::OutGateParams;
+pub use ple::{PLE_DILATION, PLE_HIST, PLE_RING_ROWS, PLE_TAPS, PleConvParams, PleGateParams};
 pub use qk_clip::{KvConvParams, QkClipConvParams, QkClipParams};
+pub use qsa::{
+    QSA_DIM, QSA_HEADS, QSA_POOL, QSA_RING_ROWS, QSA_ROT, QsaAppendParams, QsaPoolParams,
+    QsaScoreParams, QsaTopkParams,
+};
 pub use rel_flash::{RelFlashParams, rel_partials_len};
 pub use res_mix::ResMixParams;
 pub use routed::{
@@ -243,7 +253,13 @@ pub struct Kernels {
     embed_a8h: Pipeline,
     embed_q8_0: Pipeline,
     embed_q5k: Pipeline,
+    embed_iq4_nl: Pipeline,
     router: Pipeline,
+    router_plain: Pipeline,
+    /// Four-stream gated hyper-connections, PLE and QSA (`qwen4exp`).
+    hc_gated: hc_gated::Pipelines,
+    ple: ple::Pipelines,
+    qsa: qsa::Pipelines,
     /// The RMS norm over rows.
     norm_rows: Pipeline,
     /// The sandwich residual: the norm of rows added into the stream.
@@ -546,7 +562,12 @@ impl Kernels {
             embed_a8h: library.pipeline("embed_a8h")?,
             embed_q8_0: library.pipeline("embed_q8_0")?,
             embed_q5k: library.pipeline("embed_q5k")?,
+            embed_iq4_nl: library.pipeline("embed_iq4_nl")?,
             router: library.pipeline("router35")?,
+            router_plain: library.pipeline("router35_plain")?,
+            hc_gated: hc_gated::Pipelines::new(library)?,
+            ple: ple::Pipelines::new(library)?,
+            qsa: qsa::Pipelines::new(library)?,
             norm_rows: library.pipeline("norm_rows")?,
             norm_add_rows: library.pipeline("norm_add_rows")?,
             mtp_join: library.pipeline("mtp_join")?,

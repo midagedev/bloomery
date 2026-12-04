@@ -154,4 +154,89 @@ impl Kernels {
         // variant names another, and the dispatch follows it.
         slot.dispatch_groups(self.router_groups(), 1, self.router_threads())
     }
+
+    /// Encode one router dispatch over a pre-normed input (`qwen4exp`'s
+    /// `hc_gated` mix): skips the RMS norm and gain multiply (`router35_plain`).
+    #[must_use = "a refused launch encoded nothing"]
+    pub fn router_plain(
+        &self,
+        encoder: &mut ComputeEncoder<'_>,
+        p: RouterPlainParams<'_>,
+    ) -> Result<(), DeviceError> {
+        let g = &self.geom.router;
+        if p.k != g.k {
+            return Err(refuse(format!("K is {}, the kernel reads {}", p.k, g.k)));
+        }
+        if p.rows != g.rows {
+            return Err(refuse(format!(
+                "the row count is {}, the kernel reads {}",
+                p.rows, g.rows
+            )));
+        }
+        if !(1..=g.top_k_max).contains(&p.top_k) {
+            return Err(refuse(format!(
+                "top-k is {}, the kernel takes 1 to {}",
+                p.top_k, g.top_k_max
+            )));
+        }
+        check_window_len(WHAT, "routed", p.routed.len(), g.experts * g.k)?;
+        match (&p.shared, g.shared) {
+            (Some(shared), 1) => {
+                check_window_len(WHAT, "shared", shared.len(), g.k)?;
+                align16("shared", shared.byte_range()?.start.get())?;
+            }
+            (None, 0) => {}
+            (Some(_), _) => {
+                return Err(refuse(
+                    "a shared expert's row, which this router has none of".to_string(),
+                ));
+            }
+            (None, _) => return Err(refuse("no shared expert's row".to_string())),
+        }
+        check_window_len(WHAT, "x", p.x.len(), g.k)?;
+        check_window_len(WHAT, "partials", p.partials.len(), g.partials)?;
+        check_window_len(WHAT, "ticket", p.ticket.len(), 1)?;
+        check_window_len(WHAT, "logits", p.logits.len(), g.rows)?;
+        check_window_len(WHAT, "ids", p.ids.len(), p.top_k + g.shared)?;
+        check_window_len(WHAT, "weights", p.weights.len(), p.top_k + g.shared)?;
+        align16("routed", p.routed.byte_range()?.start.get())?;
+        align16("x", p.x.byte_range()?.start.get())?;
+
+        let top_k = word(WHAT, "top-k", p.top_k)?;
+        let packed = [
+            top_k.to_ne_bytes(),
+            p.layer.to_ne_bytes(),
+            0.0f32.to_bits().to_ne_bytes(),
+        ];
+        encoder.set_pipeline(&self.router_plain);
+        let mut slot = Bindings::new(encoder);
+        slot.set(Binding::of(&p.routed)?)?;
+        slot.set(Binding::of(p.shared.as_ref().unwrap_or(&p.routed))?)?;
+        slot.set(Binding::of(&p.x)?)?;
+        slot.set(Binding::of_mut(&p.partials)?)?;
+        slot.set(Binding::of_mut(&p.ticket)?)?;
+        slot.set(Binding::of_mut(&p.logits)?)?;
+        slot.set(Binding::of_mut(&p.ids)?)?;
+        slot.set(Binding::of_mut(&p.weights)?)?;
+        slot.set(Binding::bytes(pack(&packed))?)?;
+        slot.set(p.fault.binding())?;
+        slot.dispatch_groups(self.router_groups(), 1, self.router_threads())
+    }
+}
+
+/// One pre-normed router launch (`router35_plain`).
+pub struct RouterPlainParams<'w> {
+    pub rows: usize,
+    pub k: usize,
+    pub top_k: usize,
+    pub routed: Window<'w, f32, MetalDevice>,
+    pub shared: Option<Window<'w, f32, MetalDevice>>,
+    pub x: Window<'w, f32, MetalDevice>,
+    pub partials: WindowMut<'w, f32, MetalDevice>,
+    pub ticket: WindowMut<'w, u32, MetalDevice>,
+    pub logits: WindowMut<'w, f32, MetalDevice>,
+    pub ids: WindowMut<'w, u32, MetalDevice>,
+    pub weights: WindowMut<'w, f32, MetalDevice>,
+    pub fault: &'w MetalFaultWord,
+    pub layer: u32,
 }

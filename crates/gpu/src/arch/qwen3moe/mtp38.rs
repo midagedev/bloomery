@@ -107,7 +107,7 @@
 //! apart from the plan's bytes ([`Mtp38::arena_bytes`]).
 
 use super::body::ATTN_SCALE_256;
-use super::plan38::{HcSite, geo, router};
+use super::plan38::{Geo38, HcSite, geo, router};
 use super::program38::{Ctx38, Kernels38, MMA};
 use super::router::gated;
 use super::scratch::{
@@ -139,7 +139,7 @@ use crate::q8f32::{
     Bf16GemvIdsArgs, E4m3GemvArgs, E4m3Scales, E4m3Weight, GemvOut, Mxfp8GemvIdsArgs,
     Q8_0GemvIdsArgs, SelArgs,
 };
-use crate::q38::{EmbedArgs, EmbedRows, OutGateArgs, SLOTS, SharedAddArgs, W_PITCH};
+use crate::q38::{EmbedArgs, EmbedRows, OutGateArgs, SharedAddArgs};
 use crate::room::{Roomed, SharedPages};
 use crate::route_softmax::{RouterDims, RouterOut};
 use crate::site::{self, WideIn, WideKernels};
@@ -227,6 +227,7 @@ pub struct Mtp38 {
     q6k_ids: Q6kIdsKernels,
     /// The layer's `blk.` index in the draft file.
     index: u32,
+    geo: Geo38,
     ctx: usize,
     /// The program's arena, made once the body beside it is loaded
     /// ([`Mtp38::arm`]); outside the plan's bytes ([`Mtp38::arena_bytes`]).
@@ -295,12 +296,64 @@ impl Mtp38 {
     ) -> Result<Mtp38, GpuError> {
         let d = &mtp.draft;
         let (hidden, vocab) = (d.hidden as usize, d.vocab as usize);
-        if hidden != geo::HIDDEN {
+        let rank =
+            d.hc.and_then(|h| match h.kind {
+                model::arch::models::HcKind::Gated { rank } => Some(rank as usize),
+                _ => None,
+            })
+            .ok_or_else(|| GpuError::shape(WHAT, "MTP draft has no gated hyper-connection"))?;
+        let (n_head, n_kv, head_dim) = match &d.layer.mixer {
+            model::arch::models::Mixer::Gqa(g) => {
+                (g.heads as usize, g.kv_heads as usize, g.head_dim as usize)
+            }
+            other => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("MTP draft mixer {other:?}; expected GQA"),
+                ));
+            }
+        };
+        let (experts, n_used, ff) = match &d.layer.ffn {
+            model::arch::models::Ffn::Moe(m) => {
+                (m.experts as usize, m.top_k as usize, m.expert_ff as usize)
+            }
+            other @ model::arch::models::Ffn::Dense { .. } => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("MTP draft FFN {other:?}; expected MoE"),
+                ));
+            }
+        };
+        if n_kv != geo::N_KV || head_dim != geo::HEAD {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
-                    "the layer is {hidden} values wide; the kernels take {}",
-                    geo::HIDDEN
+                    "kv_heads={n_kv} head_dim={head_dim}; the kernels take {}, {}",
+                    geo::N_KV,
+                    geo::HEAD
+                ),
+            ));
+        }
+        let geo = Geo38 {
+            hidden,
+            rank,
+            n_head,
+            v_heads: (n_head * geo::HEAD) / crate::linear::HEAD,
+            ff,
+            experts,
+            n_used,
+        };
+        if !crate::ple::ROWS.contains(&geo.hidden)
+            || !crate::q38::SLOT_COUNTS.contains(&geo.n_used)
+            || !runtime::hc_gated::INSTANCES
+                .iter()
+                .any(|i| i.streams == geo::STREAMS as u32 && i.rank == geo.rank as u32)
+        {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "unsupported draft geometry: hidden={} rank={} n_used={}",
+                    geo.hidden, geo.rank, geo.n_used
                 ),
             ));
         }
@@ -351,6 +404,23 @@ impl Mtp38 {
                 let dw = widened(stream, draft_file, t, d.index)?;
                 held_as_planned(&plan.draft, &name, dw.resident_bytes())?;
                 w.insert_derived(name, dw)?;
+            }
+        }
+        let mut split_tail_bytes = 0u64;
+        for sub in ["attn", "ffn"] {
+            let merged = format!("blk.{}.hc_{sub}_down_inject.weight", d.index);
+            if w.get(&merged).is_some() {
+                let before = w.resident_bytes();
+                let down = format!("blk.{}.hc_{sub}_down.weight", d.index);
+                let inject = model::arch::qwen35moe::place::mtp_widened(
+                    d.index,
+                    &format!("hc_{sub}_inject.weight"),
+                );
+                w.split_rows_f32_tail(stream, &merged, geo.rank, down, inject.clone())?;
+                let inject_bytes = w.get(&inject).map_or(0, DevWeight::resident_bytes);
+                held_as_planned(&plan.draft, &inject, inject_bytes)?;
+                let after = w.resident_bytes();
+                split_tail_bytes += (before + inject_bytes).saturating_sub(after) as u64;
             }
         }
         let (gate, shared) = (
@@ -407,6 +477,7 @@ impl Mtp38 {
             head_w,
             q6k_ids: Q6kIdsKernels::load(gpu.context())?,
             index: d.index,
+            geo,
             ctx,
             a: None,
             graphs: Vec::new(),
@@ -416,7 +487,7 @@ impl Mtp38 {
         };
         let c = &plan.draft.cards[0];
         let got = [
-            body.w.resident_bytes() as u64,
+            body.w.resident_bytes() as u64 + split_tail_bytes,
             body.store.bytes() as u64,
             body.map_bytes(),
         ];
@@ -733,14 +804,25 @@ fn borrowed_planes(
     let shape = (dw.k(), dw.rows());
     match planes(dw) {
         Some(planes) if shape == (hidden, vocab) => Ok(BorrowedPlanes { name, planes }),
-        _ => Err(GpuError::shape(
-            WHAT,
-            format!(
-                "the target's {name} is {} rows of {} values; the draft requires a \
-                 Q8_0, MXFP8 or BF16 [{hidden}, {vocab}] matrix",
-                shape.1, shape.0
-            ),
-        )),
+        _ => match dw {
+            DevWeight::KQuant { ty, w: plane, k }
+                if (*k, plane.rows()) == (hidden, vocab)
+                    && model::placement::kernels::embed(*ty).is_some() =>
+            {
+                Ok(BorrowedPlanes {
+                    name,
+                    planes: [plane.buf().cu_deviceptr(), 0],
+                })
+            }
+            _ => Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "the target's {name} is {} rows of {} values; the draft requires a \
+                     Q8_0, MXFP8, BF16 or K-quant/IQ4_NL [{hidden}, {vocab}] matrix",
+                    shape.1, shape.0
+                ),
+            )),
+        },
     }
 }
 
@@ -880,8 +962,10 @@ impl WalkBounds for Mtp38 {
     const STORE_ROWS: usize = MTP_STORE_ROWS_MOST;
 }
 
-/// Values of a row's streams, the target's hidden row.
-const WIDE: usize = geo::STREAMS * geo::HIDDEN;
+/// Values of a row's streams for Qwen3.8's default geometry.
+const DEFAULT_HIDDEN: usize = 2560;
+const DEFAULT_ATTN: usize = 6144;
+const DEFAULT_WIDE: usize = geo::STREAMS * DEFAULT_HIDDEN;
 
 /// Columns one `eh_proj` launch takes.
 const EH_COLS: usize = 8;
@@ -1067,11 +1151,12 @@ fn copy_hidden(
     h: &mut DeviceBuffer<f32>,
     hidden: Hidden<'_, TargetRows>,
     src: Option<(&DeviceBuffer<f32>, usize)>,
+    wide: usize,
 ) -> Result<(), GpuError> {
     match (hidden, src) {
         (Hidden::Host(v), _) => h.copy_from_host(stream, v)?,
         (Hidden::Target { .. }, Some((t, first))) => {
-            let src = Window::<f32>::of(t, first * WIDE * size_of::<f32>(), h.len())?;
+            let src = Window::<f32>::of(t, first * wide * size_of::<f32>(), h.len())?;
             h.copy_from_device_raw(&src, stream)?;
         }
         (Hidden::Target { .. }, None) => {
@@ -1195,13 +1280,23 @@ impl MtpNode {
         MtpNode::HeadIn,
     ];
 
-    /// The node's values a row.
+    /// The node's values a row for Qwen3.8's default geometry.
     #[must_use]
     pub fn width(self) -> usize {
         match self {
-            MtpNode::AttnGated => geo::ATTN,
-            MtpNode::AttnCombined => WIDE,
-            _ => geo::HIDDEN,
+            MtpNode::AttnGated => DEFAULT_ATTN,
+            MtpNode::AttnCombined => DEFAULT_WIDE,
+            _ => DEFAULT_HIDDEN,
+        }
+    }
+
+    /// The node's values a row for geometry `g`.
+    #[must_use]
+    pub(super) fn width_for(self, g: Geo38) -> usize {
+        match self {
+            MtpNode::AttnGated => g.attn(),
+            MtpNode::AttnCombined => g.wide(),
+            _ => g.hidden,
         }
     }
 
@@ -1215,6 +1310,7 @@ impl MtpNode {
 
 /// The taps' device side.
 struct TapBufs {
+    geo: Geo38,
     eh: DeviceBuffer<f32>,
     logits: DeviceBuffer<f32>,
     ids: DeviceBuffer<u32>,
@@ -1235,7 +1331,7 @@ impl TapBufs {
         src: &DeviceBuffer<f32>,
         m: usize,
     ) -> Result<(), GpuError> {
-        let n = m * node.width();
+        let n = m * node.width_for(self.geo);
         // SAFETY: `src` holds MTP_ROWS rows of the node's width (the arena's
         // buffer the node names) and the tap as many; m <= MTP_ROWS; the
         // windows live for this copy.
@@ -1280,20 +1376,25 @@ struct StoreArena {
 }
 
 impl StoreArena {
-    fn new(stream: &CudaStream, geometry: Geometry, rows: usize) -> Result<StoreArena, GpuError> {
+    fn new(
+        stream: &CudaStream,
+        g: Geo38,
+        geometry: Geometry,
+        rows: usize,
+    ) -> Result<StoreArena, GpuError> {
         let r = rows;
         let f = |n: usize| DeviceBuffer::<f32>::zeroed(stream, n);
         let u = |n: usize| DeviceBuffer::<u32>::zeroed(stream, n);
-        let (h, cols) = (geo::HIDDEN, geo::STREAMS * r);
+        let (h, wide, cols) = (g.hidden, g.wide(), geo::STREAMS * r);
         Ok(StoreArena {
             width: rows,
-            h: f(r * WIDE)?,
+            h: f(r * wide)?,
             emb: f(r * h)?,
             pos: u(r)?,
             n_keys: u(r)?,
-            pack: f(r * 2 * WIDE)?,
+            pack: f(r * 2 * wide)?,
             pack_q: GemmAct32::new(stream, cols, 2 * h)?,
-            res: f(r * WIDE)?,
+            res: f(r * wide)?,
             hc: HcWideScratch::new(stream, geometry, r, false)?,
             mixed: f(r * h)?,
             mixed_q: GemmAct32::new(stream, r, h)?,
@@ -1393,6 +1494,7 @@ struct MtpArena {
 impl MtpArena {
     fn new(
         stream: &CudaStream,
+        g: Geo38,
         dims: RouterDims,
         vocab: usize,
         head_act: bool,
@@ -1401,49 +1503,48 @@ impl MtpArena {
         let r = MTP_ROWS;
         let f = |n: usize| DeviceBuffer::<f32>::zeroed(stream, n);
         let u = |n: usize| DeviceBuffer::<u32>::zeroed(stream, n);
-        let h = geo::HIDDEN;
+        let (h, wide) = (g.hidden, g.wide());
         let inbox = Inbox::new(stream, IN_IDS + store_rows)?;
         // SAFETY: word IN_POS0 of the inbox's IN_IDS + store_rows device
         // words, and the inbox moves into the arena beside the window (a
         // move of the handle, not of the allocation), where it outlives it.
         let pos0 = unsafe { param_view::<u32>(inbox.dev(), IN_POS0, 1) };
-        let geometry = Geometry::new(geo::STREAMS as u32, geo::RANK as u32, h as u32)
-            .map_err(|e| GpuError::shape(WHAT, e.to_string()))?;
-        let ids: Vec<u32> = (0..geo::EXPERTS as u32).collect();
+        let geometry = g.hc_geometry();
+        let ids: Vec<u32> = (0..g.experts as u32).collect();
         Ok(MtpArena {
             inbox,
             pos0,
-            h_in: f(r * WIDE)?,
+            h_in: f(r * wide)?,
             own_id: u(1)?,
-            own_h: f(WIDE)?,
+            own_h: f(wide)?,
             emb: f(r * h)?,
             pos: u(r)?,
             n_keys: u(r)?,
-            pack: f(r * 2 * WIDE)?,
-            res: f(r * WIDE)?,
+            pack: f(r * 2 * wide)?,
+            res: f(r * wide)?,
             mixed: f(r * h)?,
             y: f(r * h)?,
             hc: HcScratch::new(stream, geometry)?,
-            qg: f(r * geo::Q_ROWS)?,
+            qg: f(r * g.q_rows())?,
             k: f(r * geo::KV)?,
             v: f(r * geo::KV)?,
-            q: f(r * geo::ATTN)?,
-            part_v: f(partials_v_len_256(r, geo::N_HEAD))?,
-            part_ms: f(partials_ms_len(r, geo::N_HEAD))?,
-            flash: f(r * geo::ATTN)?,
-            attn: f(r * geo::ATTN)?,
+            q: f(r * g.attn())?,
+            part_v: f(partials_v_len_256(r, g.n_head))?,
+            part_ms: f(partials_ms_len(r, g.n_head))?,
+            flash: f(r * g.attn())?,
+            attn: f(r * g.attn())?,
             route: RouterOut::with_tokens(stream, dims, r)?,
-            sel: u(r * geo::N_USED)?,
+            sel: u(r * g.n_used)?,
             id_map: DeviceBuffer::from_host(stream, &ids)?,
             ffn_x: f(r * h)?,
-            rg: f(r * geo::N_USED * geo::FF)?,
-            ru: f(r * geo::N_USED * geo::FF)?,
-            rh: f(r * geo::N_USED * geo::FF)?,
-            rdown: f(r * geo::N_USED * h)?,
+            rg: f(r * g.n_used * g.ff)?,
+            ru: f(r * g.n_used * g.ff)?,
+            rh: f(r * g.n_used * g.ff)?,
+            rdown: f(r * g.n_used * h)?,
             acc: f(r * h)?,
-            sh_g: f(r * geo::FF)?,
-            sh_u: f(r * geo::FF)?,
-            sh_h: f(r * geo::FF)?,
+            sh_g: f(r * g.ff)?,
+            sh_u: f(r * g.ff)?,
+            sh_h: f(r * g.ff)?,
             sh_y: f(r * h)?,
             head_x: f(r * h)?,
             head_act: head_act.then(|| Q8Act::with_k(stream, r, h)).transpose()?,
@@ -1453,7 +1554,7 @@ impl MtpArena {
             no_map: u(1)?,
             chain: u(2 * MTP_GRAPH_ROWS + 2)?,
             taps: None,
-            st: StoreArena::new(stream, geometry, store_rows)?,
+            st: StoreArena::new(stream, g, geometry, store_rows)?,
             vocab,
         })
     }
@@ -1651,7 +1752,7 @@ impl Mtp38 {
             }
         }
         let q6k = matches!(self.head_w, BorrowedHead::Q6K { .. });
-        let a = MtpArena::new(stream, dims, vocab, q6k, store_rows)?;
+        let a = MtpArena::new(stream, self.geo, dims, vocab, q6k, store_rows)?;
         let got = a.bytes() as u64;
         if got != arena {
             return Err(GpuError::shape(
@@ -1736,10 +1837,12 @@ impl Mtp38 {
     /// capture records what it was given). Load-time allocation; gate use.
     pub fn set_taps(&mut self, stream: &CudaStream, on: bool) -> Result<(), GpuError> {
         self.graphs.clear();
+        let g = self.geo;
         let a = self.arena()?;
         a.taps = if on {
             Some(TapBufs {
-                eh: DeviceBuffer::zeroed(stream, MTP_ROWS * WIDE)?,
+                geo: g,
+                eh: DeviceBuffer::zeroed(stream, MTP_ROWS * g.wide())?,
                 logits: DeviceBuffer::zeroed(stream, a.route.logits.len())?,
                 ids: DeviceBuffer::zeroed(stream, a.route.ids.len())?,
                 weights: DeviceBuffer::zeroed(stream, a.route.weights.len())?,
@@ -1747,7 +1850,7 @@ impl Mtp38 {
                 shared_h: DeviceBuffer::zeroed(stream, a.sh_h.len())?,
                 nodes: MtpNode::ALL
                     .iter()
-                    .map(|n| DeviceBuffer::zeroed(stream, MTP_ROWS * n.width()))
+                    .map(|n| DeviceBuffer::zeroed(stream, MTP_ROWS * n.width_for(g)))
                     .collect::<Result<_, _>>()?,
             })
         } else {
@@ -1909,13 +2012,14 @@ impl Mtp38 {
             return Ok(m);
         }
         let own = w.rows.is_none();
+        let wide = self.geo.wide();
         let a = self.arena()?;
         match w.rows {
             Some(f) => {
                 put_input(a.inbox.host_mut()?, f.tokens, pos0)?;
                 a.inbox.upload(stream, IN_IDS + m)?;
-                let mut h = WindowMut::<f32>::of_mut(&mut a.h_in, 0, m * WIDE)?;
-                copy_hidden(stream, &mut h, f.hidden, w.src)?;
+                let mut h = WindowMut::<f32>::of_mut(&mut a.h_in, 0, m * wide)?;
+                copy_hidden(stream, &mut h, f.hidden, w.src, wide)?;
             }
             None => {
                 put_input(a.inbox.host_mut()?, &[], pos0)?;
@@ -1961,7 +2065,7 @@ impl Mtp38 {
         mode: WalkMode,
     ) -> Result<Checked<'f, 't>, GpuError> {
         let ctx = self.ctx;
-        let rows = call_rows(feed, mode)?;
+        let rows = call_rows(feed, mode, self.geo.hidden)?;
         let (m, own, pos0) = (feed.count(), rows.is_none(), feed.pos0());
         refuse_rows::<Mtp38>(WHAT, mode, m)?;
         if mode == WalkMode::Store && m > self.store_walk_rows() {
@@ -2004,15 +2108,16 @@ impl Mtp38 {
                 ),
             ));
         }
+        let wide = self.geo.wide();
         let mut src = None;
         if let Some(f) = rows {
             let (tokens, hidden) = (f.tokens, f.hidden);
             super::refuse_past_vocab(WHAT, tokens, vocab)?;
             match hidden {
-                Hidden::Host(v) if v.len() != m * WIDE => {
+                Hidden::Host(v) if v.len() != m * wide => {
                     return Err(GpuError::shape(
                         WHAT,
-                        format!("{} hidden values for {m} rows of {WIDE}", v.len()),
+                        format!("{} hidden values for {m} rows of {wide}", v.len()),
                     ));
                 }
                 Hidden::Host(_) => {}
@@ -2021,7 +2126,7 @@ impl Mtp38 {
                     check_target_rows(
                         WHAT,
                         walk,
-                        (t.held, t.final_rows, t.buf.len() / WIDE),
+                        (t.held, t.final_rows, t.buf.len() / wide),
                         (first, m),
                         pos0,
                     )?;
@@ -2073,10 +2178,11 @@ impl Mtp38 {
         let Some(f) = w.rows else {
             return Ok(());
         };
+        let wide = self.geo.wide();
         let a = self.arena()?;
         let mut h =
-            WindowMut::<f32>::of_mut(&mut a.st.h, b.at * WIDE * size_of::<f32>(), b.m * WIDE)?;
-        copy_hidden(stream, &mut h, f.hidden, w.src)
+            WindowMut::<f32>::of_mut(&mut a.st.h, b.at * wide * size_of::<f32>(), b.m * wide)?;
+        copy_hidden(stream, &mut h, f.hidden, w.src, wide)
     }
 
     /// One window's chain — the draft's proposal, one readback: `refresh`'s
@@ -2103,7 +2209,7 @@ impl Mtp38 {
             mode,
             "a chain's walks with a head (WalkMode::Store writes the store alone)",
         )?;
-        let Some(f) = call_rows(refresh, mode)? else {
+        let Some(f) = call_rows(refresh, mode, self.geo.hidden)? else {
             return Err(GpuError::shape(
                 WHAT,
                 format!("a chain's refresh {refresh:?}: the rows the target kept"),
@@ -2265,6 +2371,7 @@ impl Mtp38 {
         }
         self.store.fit(end + own)?;
         self.store.own_from(pos0 as usize)?;
+        let wide = self.geo.wide();
         let a = self.arena()?;
         let host = a.inbox.host_mut()?;
         host[IN_IDS + at..IN_IDS + at + m].copy_from_slice(refresh.tokens);
@@ -2273,8 +2380,8 @@ impl Mtp38 {
             host[CHAIN_POS + j * MTP_ROWS + block] =
                 u32::try_from(end + j - 1).expect("a chain's positions lie below its store");
         }
-        let mut h = WindowMut::<f32>::of_mut(&mut a.h_in, at * WIDE * size_of::<f32>(), m * WIDE)?;
-        copy_hidden(stream, &mut h, refresh.hidden, w.src)?;
+        let mut h = WindowMut::<f32>::of_mut(&mut a.h_in, at * wide * size_of::<f32>(), m * wide)?;
+        copy_hidden(stream, &mut h, refresh.hidden, w.src, wide)?;
         Ok(ChainBlock {
             block,
             at,
@@ -2323,6 +2430,7 @@ impl Mtp38 {
         let m = rows.last().map_or(0, |(_, r)| r.at + r.m);
         self.walk_out(c, m, head)?;
         let stream = c.gpu.stream();
+        let wide = self.geo.wide();
         let a = self.arena()?;
         let word = size_of::<u32>();
         let mut next = 0;
@@ -2336,9 +2444,9 @@ impl Mtp38 {
             WindowMut::<u32>::of_mut(&mut a.st.pos, (pair + 1) * word, 1)?
                 .copy_from_device_raw(&w_p, stream)?;
             if b.own > j {
-                let src = Window::<f32>::of(&a.res, last * WIDE * size_of::<f32>(), WIDE)?;
+                let src = Window::<f32>::of(&a.res, last * wide * size_of::<f32>(), wide)?;
                 let mut dst =
-                    WindowMut::<f32>::of_mut(&mut a.h_in, next * WIDE * size_of::<f32>(), WIDE)?;
+                    WindowMut::<f32>::of_mut(&mut a.h_in, next * wide * size_of::<f32>(), wide)?;
                 dst.copy_from_device_raw(&src, stream)?;
                 next += 1;
             }
@@ -2430,6 +2538,7 @@ impl Mtp38 {
         self.attend(c, 0, m)?;
         self.walk_out(c, m, head)?;
         let stream = c.gpu.stream();
+        let wide = self.geo.wide();
         let a = self.arena()?;
         // SAFETY: word m − 1 of the readback's 2·MTP_ROWS + 2 and row m − 1
         // of the streams' MTP_ROWS rows (1 <= m <= MTP_ROWS); the windows
@@ -2437,7 +2546,7 @@ impl Mtp38 {
         let (id, row) = unsafe {
             (
                 param_view::<u32>(&a.out, m - 1, 1),
-                cells_view(&a.res, (m - 1) * WIDE, WIDE),
+                cells_view(&a.res, (m - 1) * wide, wide),
             )
         };
         a.own_id.copy_from_device_raw(&id, stream)?;
@@ -2453,7 +2562,12 @@ impl Mtp38 {
     fn walk_in(&mut self, c: &MtpCtx<'_>, rows: &[WalkRows], own_h: bool) -> Result<(), GpuError> {
         let (embd, _) = self.borrowed(c.tw)?;
         let Mtp38 {
-            w, index, ctx, a, ..
+            w,
+            index,
+            geo,
+            ctx,
+            a,
+            ..
         } = self;
         let a = a
             .as_mut()
@@ -2466,18 +2580,16 @@ impl Mtp38 {
             gpu,
             w,
             k,
+            geo: *geo,
             eps: c.eps,
             table: c.table,
             ctx: *ctx,
         };
         let capturing = crate::capturing(stream)?;
-        let h = geo::HIDDEN;
+        let (h, wide) = (geo.hidden, geo.wide());
         let m = rows.last().map_or(0, |r| r.at + r.m);
 
         // The embedding rows, a sequence's at a time, and the input pack.
-        let table = EmbedRows::of_weight(embd).ok_or_else(|| {
-            GpuError::tensor(WHAT, "token_embd.weight", "Q8_0 planes or BF16 words")
-        })?;
         let word = size_of::<u32>();
         for r in rows {
             // SAFETY: the rows' ids — words `at .. at + m` of the inbox's
@@ -2498,19 +2610,47 @@ impl Mtp38 {
             let mut y = WindowMut::<f32>::of_mut(&mut a.emb, r.at * h * size_of::<f32>(), r.m * h)?;
             let mut pos = WindowMut::<u32>::of_mut(&mut a.pos, r.at * word, r.m)?;
             let mut n_keys = WindowMut::<u32>::of_mut(&mut a.n_keys, r.at * word, r.m)?;
-            k.q38.enqueue_embed_rows(
-                stream,
-                EmbedArgs {
-                    table,
-                    ids: &ids,
-                    pos0: &pos0,
-                    first: 0,
-                    fault: sink,
-                    y: &mut y,
-                    pos: &mut pos,
-                    n_keys: &mut n_keys,
-                },
-            )?;
+            match embd {
+                DevWeight::KQuant { ty, w: words, .. }
+                    if model::placement::kernels::embed(*ty).is_some() =>
+                {
+                    gpu.elem().enqueue_embed_rows_kquant(
+                        stream,
+                        *ty,
+                        crate::elem::EmbedRowsArgs {
+                            w: words,
+                            ids: &ids,
+                            pos0: &pos0,
+                            first: 0,
+                            y: &mut y,
+                            pos: &mut pos,
+                            n_keys: &mut n_keys,
+                        },
+                    )?;
+                }
+                _ => {
+                    let table = EmbedRows::of_weight(embd).ok_or_else(|| {
+                        GpuError::tensor(
+                            WHAT,
+                            "token_embd.weight",
+                            "Q8_0 planes, BF16 words or K-quant/IQ4_NL rows",
+                        )
+                    })?;
+                    k.q38.enqueue_embed_rows(
+                        stream,
+                        EmbedArgs {
+                            table,
+                            ids: &ids,
+                            pos0: &pos0,
+                            first: 0,
+                            fault: sink,
+                            y: &mut y,
+                            pos: &mut pos,
+                            n_keys: &mut n_keys,
+                        },
+                    )?;
+                }
+            }
         }
         k.mtp.enqueue_mtp_input(
             stream,
@@ -2546,11 +2686,11 @@ impl Mtp38 {
         }
         if let (Some(t), false) = (a.taps.as_mut(), capturing) {
             // SAFETY: the first m rows of the tap and of the streams, both
-            // MTP_ROWS · WIDE values; the windows live for this copy.
+            // MTP_ROWS · wide values; the windows live for this copy.
             let (mut dst, src) = unsafe {
                 (
-                    cells_view(&t.eh, 0, m * WIDE),
-                    cells_view(&a.res, 0, m * WIDE),
+                    cells_view(&t.eh, 0, m * wide),
+                    cells_view(&a.res, 0, m * wide),
                 )
             };
             dst.copy_from_device_raw(&src, stream)?;
@@ -2584,6 +2724,7 @@ impl Mtp38 {
             w,
             store,
             index,
+            geo,
             ctx,
             a,
             ..
@@ -2596,13 +2737,13 @@ impl Mtp38 {
         let sink = gpu.layer_sink(*index as usize)?;
         let n = &self.names;
         let (f, word) = (size_of::<f32>(), size_of::<u32>());
-        let qg = Window::<f32>::of(&a.qg, at * geo::Q_ROWS * f, m * geo::Q_ROWS)?;
-        let mut q = WindowMut::<f32>::of_mut(&mut a.q, at * geo::ATTN * f, m * geo::ATTN)?;
+        let qg = Window::<f32>::of(&a.qg, at * geo.q_rows() * f, m * geo.q_rows())?;
+        let mut q = WindowMut::<f32>::of_mut(&mut a.q, at * geo.attn() * f, m * geo.attn())?;
         let mut kw = WindowMut::<f32>::of_mut(&mut a.k, at * geo::KV * f, m * geo::KV)?;
         let v = Window::<f32>::of(&a.v, at * geo::KV * f, m * geo::KV)?;
         let pos = Window::<u32>::of(&a.pos, at * word, m)?;
         let n_keys = Window::<u32>::of(&a.n_keys, at * word, m)?;
-        let mut y = WindowMut::<f32>::of_mut(&mut a.flash, at * geo::ATTN * f, m * geo::ATTN)?;
+        let mut y = WindowMut::<f32>::of_mut(&mut a.flash, at * geo.attn() * f, m * geo.attn())?;
         // SAFETY: the per-sequence embedding supplies distinct cache-valid positions.
         unsafe {
             store.append_256(
@@ -2618,7 +2759,7 @@ impl Mtp38 {
                     table: c.table,
                     pos: &pos,
                     eps: c.eps,
-                    n_head: geo::N_HEAD,
+                    n_head: geo.n_head,
                     n_kv: geo::N_KV,
                     ctx: *ctx,
                     m,
@@ -2641,7 +2782,7 @@ impl Mtp38 {
                 fault: sink,
                 y: &mut y,
             },
-            geo::N_HEAD,
+            geo.n_head,
             super::plan::Flash::Quads,
             MMA,
         )
@@ -2656,6 +2797,7 @@ impl Mtp38 {
             w,
             head: hm,
             index,
+            geo,
             ctx,
             a,
             q6k_ids,
@@ -2672,19 +2814,20 @@ impl Mtp38 {
             gpu,
             w,
             k,
+            geo: *geo,
             eps: c.eps,
             table: c.table,
             ctx: *ctx,
         };
         let capturing = crate::capturing(stream)?;
-        let (h, ff, used) = (geo::HIDDEN, geo::FF, geo::N_USED);
+        let (h, ff, used) = (geo.hidden, geo.ff, geo.n_used);
 
         k.q38.enqueue_out_gate(
             stream,
             OutGateArgs {
                 attn: &a.flash,
                 qg: &a.qg,
-                n_head: geo::N_HEAD,
+                n_head: geo.n_head,
                 m,
                 fault: sink,
                 y: &mut a.attn,
@@ -2725,16 +2868,15 @@ impl Mtp38 {
             t.weights.copy_from_device_raw(&a.route.weights, stream)?;
         }
         let pitch = a.route.dims().slots();
-        k.handoff.enqueue_places_cols(
+        k.handoff.enqueue_places_cols_used(
             stream,
             &Places {
                 ids: &a.route.ids,
                 map: &a.id_map,
                 row_off: 0,
-                n_expert: geo::EXPERTS,
+                n_expert: geo.experts,
             },
-            pitch,
-            m,
+            (used, pitch, m),
             sink,
             &mut a.sel,
         )?;
@@ -2777,9 +2919,9 @@ impl Mtp38 {
             sel: &a.sel,
             n: h,
             m,
-            n_card: geo::EXPERTS,
-            n_used: SLOTS,
-            w_pitch: W_PITCH,
+            n_card: geo.experts,
+            n_used: used,
+            w_pitch: pitch,
             fault: sink,
         };
         k.slots.enqueue_card_acc(stream, &sum, &mut a.acc)?;
@@ -2978,7 +3120,7 @@ impl Mtp38 {
                 format!("{} ids for a store walk of {m} rows", ids.len()),
             ));
         }
-        let (h, cols) = (geo::HIDDEN, geo::STREAMS * m);
+        let (h, cols) = (self.geo.hidden, geo::STREAMS * m);
 
         // The rows' tokens, the input record's first position 0: each
         // block's embedding takes its first position as its offset.
@@ -2987,28 +3129,54 @@ impl Mtp38 {
         let s = &mut a.st;
 
         // The embedding rows, a block at a time, and the input pack.
-        let table = EmbedRows::of_weight(embd).ok_or_else(|| {
-            GpuError::tensor(WHAT, "token_embd.weight", "Q8_0 planes or BF16 words")
-        })?;
         let word = size_of::<u32>();
         for b in blocks {
             let block_ids = Window::<u32>::of(a.inbox.dev(), (IN_IDS + b.at) * word, b.m)?;
             let mut y = WindowMut::<f32>::of_mut(&mut s.emb, b.at * h * size_of::<f32>(), b.m * h)?;
             let mut pos = WindowMut::<u32>::of_mut(&mut s.pos, b.at * word, b.m)?;
             let mut n_keys = WindowMut::<u32>::of_mut(&mut s.n_keys, b.at * word, b.m)?;
-            k.q38.enqueue_embed_rows(
-                stream,
-                EmbedArgs {
-                    table,
-                    ids: if own { &a.own_id } else { &block_ids },
-                    pos0: &a.pos0,
-                    first: b.pos0 as usize,
-                    fault: sink,
-                    y: &mut y,
-                    pos: &mut pos,
-                    n_keys: &mut n_keys,
-                },
-            )?;
+            let ids_buf = if own { &a.own_id } else { &*block_ids };
+            match embd {
+                DevWeight::KQuant { ty, w: words, .. }
+                    if model::placement::kernels::embed(*ty).is_some() =>
+                {
+                    gpu.elem().enqueue_embed_rows_kquant(
+                        stream,
+                        *ty,
+                        crate::elem::EmbedRowsArgs {
+                            w: words,
+                            ids: ids_buf,
+                            pos0: &a.pos0,
+                            first: b.pos0 as usize,
+                            y: &mut y,
+                            pos: &mut pos,
+                            n_keys: &mut n_keys,
+                        },
+                    )?;
+                }
+                _ => {
+                    let table = EmbedRows::of_weight(embd).ok_or_else(|| {
+                        GpuError::tensor(
+                            WHAT,
+                            "token_embd.weight",
+                            "Q8_0 planes, BF16 words or K-quant/IQ4_NL rows",
+                        )
+                    })?;
+                    k.q38.enqueue_embed_rows(
+                        stream,
+                        EmbedArgs {
+                            table,
+                            ids: ids_buf,
+                            pos0: &a.pos0,
+                            first: b.pos0 as usize,
+                            fault: sink,
+                            y: &mut y,
+                            pos: &mut pos,
+                            n_keys: &mut n_keys,
+                        },
+                    )?;
+                }
+            }
         }
         for b in blocks {
             splice_media(stream, &mut s.emb, b, h)?;
@@ -3169,7 +3337,7 @@ impl Mtp38 {
         let a = self.arena_ref()?;
         let (m, _) = self.last.ok_or(GpuError::state(WHAT, "a walk to read"))?;
         let mut v = a.res.to_host_vec(stream)?;
-        v.truncate(m * WIDE);
+        v.truncate(m * self.geo.wide());
         Ok(v)
     }
 
@@ -3190,6 +3358,7 @@ impl Mtp38 {
     /// The last eager walk's taps. Blocking; refused when they are not
     /// armed.
     pub fn taps(&self, stream: &CudaStream) -> Result<MtpTaps, GpuError> {
+        let g = self.geo;
         let a = self.arena_ref()?;
         let (m, _) = self.last.ok_or(GpuError::state(WHAT, "a walk to read"))?;
         let t = a
@@ -3198,20 +3367,20 @@ impl Mtp38 {
             .ok_or(GpuError::state(WHAT, "armed taps (Mtp38::set_taps)"))?;
         let dims = a.route.dims();
         let mut eh = t.eh.to_host_vec(stream)?;
-        eh.truncate(m * WIDE);
+        eh.truncate(m * g.wide());
         let nodes = MtpNode::ALL
             .iter()
             .zip(&t.nodes)
             .map(|(&n, b)| {
                 let mut v = b.to_host_vec(stream)?;
-                v.truncate(m * n.width());
+                v.truncate(m * n.width_for(g));
                 Ok((n, v))
             })
             .collect::<Result<_, GpuError>>()?;
         let mut routed_h = t.routed_h.to_host_vec(stream)?;
-        routed_h.truncate(m * geo::N_USED * geo::FF);
+        routed_h.truncate(m * g.n_used * g.ff);
         let mut shared_h = t.shared_h.to_host_vec(stream)?;
-        shared_h.truncate(m * geo::FF);
+        shared_h.truncate(m * g.ff);
         Ok(MtpTaps {
             eh,
             logits: t.logits.to_host_vec(stream)?,
@@ -3270,6 +3439,7 @@ fn refuse_store(mode: WalkMode, why: &'static str) -> Result<(), GpuError> {
 fn call_rows(
     feed: DraftFeed<'_, TargetRows>,
     mode: WalkMode,
+    hidden: usize,
 ) -> Result<Option<Feed<'_, TargetRows>>, GpuError> {
     let DraftFeed::Rows(f) = feed else {
         return Ok(None);
@@ -3280,12 +3450,11 @@ fn call_rows(
             "a walk with media rows outside a store walk: only a media prompt call's store walks \
              read them",
         )),
-        Some(rows) if rows.n_embd() != geo::HIDDEN => Err(GpuError::shape(
+        Some(rows) if rows.n_embd() != hidden => Err(GpuError::shape(
             WHAT,
             format!(
-                "media rows of {} values a row; the draft's embedding rows are {}",
+                "media rows of {} values a row; the draft's embedding rows are {hidden}",
                 rows.n_embd(),
-                geo::HIDDEN
             ),
         )),
         _ => Ok(Some(f)),
@@ -3356,7 +3525,7 @@ const _: () = assert!(2 * CHAIN_PAIRS + 2 <= MTP_STORE_ROWS_LEAST);
 
 #[cfg(test)]
 mod tests {
-    use super::{TargetRows, call_rows, geo};
+    use super::{DEFAULT_HIDDEN, TargetRows, call_rows};
     use crate::draft::{DraftFeed, Feed, Hidden, WalkMode};
     use crate::media::CallRows;
 
@@ -3436,8 +3605,8 @@ mod tests {
     #[test]
     fn media_rows_are_a_store_walks_alone_at_the_embedding_width() {
         let at = 0..1;
-        let (wide, narrow) = (vec![0u16; geo::HIDDEN], [0u16; 2]);
-        let media = CallRows::new(5, geo::HIDDEN, [(&at, &wide[..])]).expect("one whole row");
+        let (wide, narrow) = (vec![0u16; DEFAULT_HIDDEN], [0u16; 2]);
+        let media = CallRows::new(5, DEFAULT_HIDDEN, [(&at, &wide[..])]).expect("one whole row");
         let other = CallRows::new(5, 2, [(&at, &narrow[..])]).expect("one whole row");
         let feed = |media| {
             DraftFeed::Rows(Feed {
@@ -3451,25 +3620,27 @@ mod tests {
             })
         };
         assert!(
-            matches!(call_rows(feed(Some(&media)), WalkMode::Store), Ok(Some(f)) if f.media.is_some()),
+            matches!(call_rows(feed(Some(&media)), WalkMode::Store, DEFAULT_HIDDEN), Ok(Some(f)) if f.media.is_some()),
             "a store walk reads the media rows"
         );
         for mode in [WalkMode::Eager, WalkMode::Graph] {
-            let e = call_rows(feed(Some(&media)), mode).expect_err("media outside a store walk");
+            let e = call_rows(feed(Some(&media)), mode, DEFAULT_HIDDEN)
+                .expect_err("media outside a store walk");
             assert!(e.to_string().contains("outside a store walk"), "{e}");
         }
-        let e = call_rows(feed(Some(&other)), WalkMode::Store).expect_err("another width");
+        let e = call_rows(feed(Some(&other)), WalkMode::Store, DEFAULT_HIDDEN)
+            .expect_err("another width");
         assert!(
             e.to_string().contains("media rows of 2 values a row"),
             "{e}"
         );
         assert!(
-            matches!(call_rows(feed(None), WalkMode::Eager), Ok(Some(f)) if f.tokens == [1]),
+            matches!(call_rows(feed(None), WalkMode::Eager, DEFAULT_HIDDEN), Ok(Some(f)) if f.tokens == [1]),
             "a feed with no media"
         );
         assert!(
             matches!(
-                call_rows(DraftFeed::Own { pos0: 3 }, WalkMode::Graph),
+                call_rows(DraftFeed::Own { pos0: 3 }, WalkMode::Graph, DEFAULT_HIDDEN),
                 Ok(None)
             ),
             "the own row has no rows"

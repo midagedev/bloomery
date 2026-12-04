@@ -215,17 +215,61 @@ impl Keep for Body35 {
 
 impl Tapped for Session<Body38> {
     fn tap_width(&self) -> usize {
-        self.model().body(WHAT).map_or(0, Body38::mtp_tap_width)
+        let dt = self.model().draft_tap_width();
+        if dt > 0 {
+            dt
+        } else {
+            self.model().body(WHAT).map_or(0, Body38::mtp_tap_width)
+        }
     }
 
-    /// The last call's first `rows` final hidden rows ([`Body38::target_streams`]
-    /// of the arena it walked), four streams of the model's width a row,
-    /// kept for the borrow. Blocking.
+    /// When production draft taps (`set_taps`) are armed, returns the mean-stream
+    /// rows entering the tapped layers for the last call's first `rows` positions.
+    /// Otherwise returns the last call's first `rows` final hidden rows
+    /// ([`Body38::target_streams`] of the arena it walked), four streams of the
+    /// model's width a row, kept for the borrow. Blocking.
     fn taps(&mut self, rows: usize) -> Result<&[f32], SessionError> {
+        if self.model().draft_tap_width() > 0 {
+            self.tapped = self.model_mut().draft_taps(rows)?;
+            return Ok(&self.tapped);
+        }
         let walk = self.model().body(WHAT)?.last_walk();
         let v = self.taps_at(walk, rows)?;
         self.tapped = v;
         Ok(&self.tapped)
+    }
+}
+
+impl TappedPrompt for Session<Body38> {
+    fn set_taps(&mut self, layers: &[usize]) -> Result<(), SessionError> {
+        self.idle("set_taps")?;
+        Ok(self.model_mut().set_draft_taps(layers)?)
+    }
+
+    fn prompt_tapped(
+        &mut self,
+        ids: &[u32],
+        window: usize,
+        sink: TapSink<'_, SessionError>,
+    ) -> Result<u32, SessionError> {
+        self.idle("prompt_tapped")?;
+        let _busy = self.model.prompt_busy();
+        let mut refused = None;
+        let ran = self
+            .model
+            .prefill_tapped(ids, Prompt38::Auto, window, &mut |first, rows| {
+                sink(first, rows).map_err(|e| {
+                    refused = Some(e);
+                    GpuError::State {
+                        what: WHAT,
+                        missing: "a tap sink that takes the rows (its error follows)",
+                    }
+                })
+            });
+        if let Some(e) = refused {
+            return Err(e);
+        }
+        Ok(self.read(ran?, Want::Argmax)?.argmax())
     }
 }
 

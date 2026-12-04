@@ -14,7 +14,7 @@
 //! ([`store_rule_bytes`]).
 
 use super::body38::WHAT_SHARE;
-use super::plan38::{GDN, Layer38, geo};
+use super::plan38::{Geo38, Layer38, geo};
 use super::scratch::{
     Dims, IN_IDS, IN_POS0, Inbox, Io, KvPlanes, LANE, RecStore, param_view, put_input,
 };
@@ -70,12 +70,7 @@ const _: () = assert!(
         && ple::RING_ROWS == stores::ple_ring_rows(ple::TAPS, ple::DILATION)
         && qsa::RING_ROWS == stores::index_ring_rows(geo::POOL)
         && PASS_ROWS <= stores::PASS_ROWS
-        && ROUTE_ROWS * (geo::N_USED + 1) <= crate::gemm::GEMM_MAX_SLOTS
 );
-
-// At the card route's ten slots a token, the default ubatch fills exactly one
-// GEMM route table, so a card route of the whole ubatch takes one table.
-const _: () = assert!(super::ubatch::UBATCH * geo::N_USED == crate::gemm::GEMM_MAX_SLOTS);
 
 /// Lanes of a delta store's state: one. A verify records its rows beside
 /// the state and the commit replays the kept ones into that lane
@@ -131,10 +126,14 @@ pub(super) enum Store38 {
 }
 
 impl Store38 {
-    /// A zeroed delta store of [`LANES`] lane with a carry and a record,
-    /// the lane stamped at position 0.
-    pub(super) fn rec(stream: &CudaStream) -> Result<Store38, GpuError> {
-        Ok(Store38::Rec(RecStore::gdn(stream, GDN, VERIFY_ROWS)?))
+    /// A zeroed delta store of [`LANES`] lane with a carry and a record of
+    /// `verify_rows` rows, the lane stamped at position 0.
+    pub(super) fn rec_rows(
+        stream: &CudaStream,
+        gdn: LinearShape,
+        verify_rows: usize,
+    ) -> Result<Store38, GpuError> {
+        Ok(Store38::Rec(RecStore::gdn(stream, gdn, verify_rows)?))
     }
 
     /// A delta store's stamp back to a fresh store's: the lane at position
@@ -327,14 +326,19 @@ pub(super) fn no_carry() -> GpuError {
 }
 
 /// The bytes `runtime::stores` counts for a delta store of [`LANES`] lane
-/// with its record and for a selecting store at `ctx` positions in the cache format `kv`:
-/// what the load's allocations must equal.
-pub(super) fn store_rule_bytes(ctx: usize, kv: KvQ8) -> (u64, u64) {
+/// with its record of `verify_rows` rows and for a selecting store at `ctx`
+/// positions in the cache format `kv`: what the load's allocations must equal.
+pub(super) fn store_rule_bytes_rows(
+    ctx: usize,
+    kv: KvQ8,
+    gdn: LinearShape,
+    verify_rows: usize,
+) -> (u64, u64) {
     (
-        stores::recurrent_bytes(GDN.n_v, GDN.n_k, linear::HEAD, linear::CONV_TAPS)
-            + stores::delta_lane_bytes(GDN.n_v, linear::HEAD, LANES)
-            + stores::delta_record_bytes(GDN.n_v, linear::HEAD, VERIFY_ROWS)
-            + stores::delta_carry_bytes(GDN.n_v, GDN.n_k, linear::HEAD),
+        stores::recurrent_bytes(gdn.n_v, gdn.n_k, linear::HEAD, linear::CONV_TAPS)
+            + stores::delta_lane_bytes(gdn.n_v, linear::HEAD, LANES)
+            + stores::delta_record_bytes(gdn.n_v, linear::HEAD, verify_rows)
+            + stores::delta_carry_bytes(gdn.n_v, gdn.n_k, linear::HEAD),
         stores::selecting_bytes(
             geo::N_KV,
             geo::HEAD,
@@ -348,16 +352,16 @@ pub(super) fn store_rule_bytes(ctx: usize, kv: KvQ8) -> (u64, u64) {
 
 /// The dims the shared scratch types take ([`KvPlanes`]): the planes' heads
 /// and `ctx`, the router's instance.
-pub(super) fn dims(router: RouterDims, ctx: usize) -> Dims {
+pub(super) fn dims(router: RouterDims, ctx: usize, g: Geo38) -> Dims {
     Dims {
-        hidden: geo::HIDDEN,
-        n_head: geo::N_HEAD,
+        hidden: g.hidden,
+        n_head: g.n_head,
         n_kv: geo::N_KV,
         head: geo::HEAD,
-        q_rows: geo::Q_ROWS,
-        ff: geo::FF,
+        q_rows: g.q_rows(),
+        ff: g.ff,
         router: Some(router),
-        lin: Some(GDN),
+        lin: Some(g.gdn()),
         ctx,
     }
 }
@@ -468,6 +472,7 @@ impl Arena38 {
     /// `ctx` positions. Load-time only.
     pub(super) fn new(
         stream: &CudaStream,
+        g: Geo38,
         router: RouterDims,
         rows: usize,
         ctx: usize,
@@ -480,7 +485,7 @@ impl Arena38 {
             ));
         }
         let route = RouterOut::with_tokens(stream, router, rows)?;
-        Arena38::alloc(stream, (rows, None), (rows, rows), route, ctx, by)
+        Arena38::alloc(stream, g, (rows, None), (rows, rows), route, ctx, by)
     }
 
     /// A ubatch walk's arena for up to `rows` (1..=`most`) tokens over caches
@@ -492,6 +497,7 @@ impl Arena38 {
     /// Load-time only.
     pub(super) fn wide(
         stream: &CudaStream,
+        g: Geo38,
         router: RouterDims,
         (rows, most, fin): (usize, usize, usize),
         ctx: usize,
@@ -508,6 +514,7 @@ impl Arena38 {
         let route = RouterOut::for_ubatch(stream, router, rows.min(ROUTE_ROWS))?;
         let mut a = Arena38::alloc(
             stream,
+            g,
             (rows, Some(1 - fin)),
             (select_run(rows, ctx), 0),
             route,
@@ -517,7 +524,7 @@ impl Arena38 {
         // The prompt form's records take the q·k·v rows' room once the conv
         // has read them (`wide38::gdn`); a short walk needs a little more
         // than the rows.
-        let work = linear::delta::prompt_work_len(GDN, rows);
+        let work = linear::delta::prompt_work_len(g.gdn(), rows);
         if a.gdn.x.len() < work {
             a.gdn.x = DeviceBuffer::zeroed(stream, work)?;
         }
@@ -529,6 +536,7 @@ impl Arena38 {
     /// flash's queries and partials for `parts`, the router's `route`.
     fn alloc(
         stream: &CudaStream,
+        g: Geo38,
         (rows, bf16): (usize, Option<usize>),
         (sel, parts): (usize, usize),
         route: RouterOut,
@@ -537,13 +545,12 @@ impl Arena38 {
     ) -> Result<Arena38, GpuError> {
         let f = |n: usize| DeviceBuffer::<f32>::zeroed(stream, rows * n);
         let u = |n: usize| DeviceBuffer::<u32>::zeroed(stream, rows * n);
-        let (h, wide) = (geo::HIDDEN, geo::STREAMS * geo::HIDDEN);
-        let s: LinearShape = GDN;
+        let (h, wide) = (g.hidden, g.wide());
+        let s: LinearShape = g.gdn();
         let width = qsa::list_width(geo::KEPT);
-        let geometry = Geometry::new(geo::STREAMS as u32, geo::RANK as u32, h as u32)
+        let geometry = Geometry::new(geo::STREAMS as u32, g.rank as u32, h as u32)
             .map_err(|e| GpuError::shape("qwen4exp::Arena38::new", e.to_string()))?;
         let streams = |b: usize| f(if bf16 == Some(b) { wide / 2 } else { wide });
-        const _: () = assert!((geo::STREAMS * geo::HIDDEN).is_multiple_of(2));
         Ok(Arena38 {
             rows,
             emb: f(h)?,
@@ -553,7 +560,7 @@ impl Arena38 {
             mixed: f(h)?,
             y: f(h)?,
             hc: HcScratch::new(stream, geometry)?,
-            attn: f(geo::ATTN)?,
+            attn: f(g.attn())?,
             gdn: Gdn38 {
                 x: f(s.channels())?,
                 z: f(s.n_v * linear::HEAD)?,
@@ -564,17 +571,17 @@ impl Arena38 {
                 o: f(s.n_v * linear::HEAD)?,
             },
             qsa: Qsa38 {
-                qg: f(geo::Q_ROWS)?,
+                qg: f(g.q_rows())?,
                 k: f(geo::KV)?,
                 v: f(geo::KV)?,
-                q: DeviceBuffer::zeroed(stream, parts * geo::ATTN)?,
+                q: DeviceBuffer::zeroed(stream, parts * g.attn())?,
                 part_v: DeviceBuffer::zeroed(
                     stream,
-                    listed_partials_v_len_256(parts, geo::N_HEAD, width),
+                    listed_partials_v_len_256(parts, g.n_head, width),
                 )?,
                 part_ms: DeviceBuffer::zeroed(
                     stream,
-                    listed_partials_ms_len(parts, geo::N_HEAD, width),
+                    listed_partials_ms_len(parts, g.n_head, width),
                 )?,
                 kr: f(geo::IDX_DIM)?,
                 qi: f(geo::IDX_HEADS * geo::IDX_DIM)?,
@@ -590,11 +597,11 @@ impl Arena38 {
                 gate: f(geo::STREAMS)?,
             },
             route,
-            sel: u(geo::N_USED)?,
+            sel: u(g.n_used)?,
             ffn_x: f(h)?,
-            sh_g: f(geo::FF)?,
-            sh_u: f(geo::FF)?,
-            sh_h: f(geo::FF)?,
+            sh_g: f(g.ff)?,
+            sh_u: f(g.ff)?,
+            sh_h: f(g.ff)?,
             sh_y: f(h)?,
             by,
             by_fork,
@@ -690,6 +697,7 @@ impl Taps38 {
     /// buffers.
     pub(super) fn new(
         stream: &CudaStream,
+        g: Geo38,
         layers: usize,
         route: &RouterOut,
     ) -> Result<Taps38, GpuError> {
@@ -699,7 +707,7 @@ impl Taps38 {
                 .collect::<Result<Vec<_>, _>>()
         };
         Ok(Taps38 {
-            out: each(geo::STREAMS * geo::HIDDEN)?,
+            out: each(g.wide())?,
             logits: each(route.logits.len())?,
             ids: (0..layers)
                 .map(|_| DeviceBuffer::zeroed(stream, route.ids.len()))
@@ -803,10 +811,20 @@ impl WideRecord {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arena38, ROUTE_ROWS, RouterDims, geo};
+    use super::{Arena38, Geo38, ROUTE_ROWS, RouterDims, geo};
     use crate::site::ByName;
     use crate::weights::Weights;
     use model::arch::models::shape::{MoeShape, rules};
+
+    const Q38_GEO: Geo38 = Geo38 {
+        hidden: 2560,
+        rank: 320,
+        n_head: 24,
+        v_heads: 48,
+        ff: 640,
+        experts: 512,
+        n_used: 10,
+    };
 
     /// Admission counts the actual rooms' whole capacities at a small,
     /// non-pool-aligned context on every slot, and one shared spare page.
@@ -832,13 +850,13 @@ mod tests {
         };
         let spec = ModelSpec {
             arch: Arch::Qwen4Exp,
-            hidden: geo::HIDDEN as u32,
+            hidden: Q38_GEO.hidden as u32,
             vocab: 2,
             ctx_train: ctx as u32,
             rms_eps: 1e-6,
             layers: vec![LayerSpec {
                 mixer: Mixer::Gqa(Gqa {
-                    heads: geo::N_HEAD as u32,
+                    heads: Q38_GEO.n_head as u32,
                     kv_heads: geo::N_KV as u32,
                     head_dim: geo::HEAD as u32,
                     value_dim: geo::HEAD as u32,
@@ -895,8 +913,8 @@ mod tests {
         };
         let router = RouterDims::of(MoeShape {
             rule: rules::SOFTMAX_NORM_GATED,
-            experts: geo::EXPERTS as u32,
-            top_k: geo::N_USED as u32,
+            experts: Q38_GEO.experts as u32,
+            top_k: Q38_GEO.n_used as u32,
         })
         .expect("Qwen3.8's router");
         for kv in [KvQ8::F16, KvQ8::Q8] {
@@ -906,7 +924,7 @@ mod tests {
                     .map(|_| {
                         Store38::qsa(
                             &stream,
-                            &dims(router, ctx),
+                            &dims(router, ctx, Q38_GEO),
                             kv,
                             KvLevers {
                                 word: bloomery_levers::KvHost::Off,
@@ -969,15 +987,22 @@ mod tests {
         let gpu = crate::Gpu::new().expect("CUDA device 0");
         let router = RouterDims::of(MoeShape {
             rule: rules::SOFTMAX_NORM_GATED,
-            experts: geo::EXPERTS as u32,
-            top_k: geo::N_USED as u32,
+            experts: Q38_GEO.experts as u32,
+            top_k: Q38_GEO.n_used as u32,
         })
         .expect("Qwen3.8's router");
         let w = Weights::default();
         let by = || ByName::for_sites(&gpu, &w, std::iter::empty::<&str>(), 1).expect("no site");
         let bytes = |rows: usize| {
-            let a = Arena38::wide(gpu.stream(), router, (rows, rows, 1), 8192, (by(), by()))
-                .expect("a ubatch arena");
+            let a = Arena38::wide(
+                gpu.stream(),
+                Q38_GEO,
+                router,
+                (rows, rows, 1),
+                8192,
+                (by(), by()),
+            )
+            .expect("a ubatch arena");
             a.bytes() as u64
         };
         let plan = model::arch::qwen35moe::place::UBATCH_ARENA_TOKEN_BYTES;

@@ -56,6 +56,23 @@ mod qwen38_folder;
 #[path = "shared/serve_seats/drafted.rs"]
 mod drafted;
 
+// The owner of the DFlash2/DSpark draft (`super::served`), a sibling of the
+// seat as in `bloomery-serve`.
+#[cfg(feature = "gpu")]
+#[path = "shared/serve_seats/served.rs"]
+#[allow(dead_code, reason = "only ServedSpark is read by this seat")]
+mod served;
+
+#[cfg(feature = "gpu")]
+#[path = "shared/ds41_dspark.rs"]
+#[allow(dead_code, reason = "ds41_draft.rs imports crate::dspark")]
+mod dspark;
+
+#[cfg(feature = "gpu")]
+#[path = "shared/ds41_draft.rs"]
+#[allow(dead_code, reason = "served.rs imports crate::draft::Draft")]
+mod draft;
+
 // The seats' one owner of a round run as passes, a sibling of the seat as
 // in `bloomery-serve`: this seat's drafted rounds run through it
 // (`step_round`), and so do its plain rounds on a load that drafts nothing

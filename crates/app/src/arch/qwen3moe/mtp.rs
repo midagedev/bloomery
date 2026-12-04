@@ -7,15 +7,14 @@ use bloomery_gpu::GpuError;
 use bloomery_gpu::arch::qwen3moe::{Body38, Mtp38, Prompt38, Qwen38Model, TargetRows};
 use bloomery_gpu::draft::{DraftFeed, WalkBounds};
 use bloomery_gpu::media::ImageSpan;
-use bloomery_gpu::model::Rows;
 
 use super::WHAT;
 use crate::mtp::{DraftHead, Feed, MtpBody, UnitSink, WalkMode, write_proposal};
 use runtime::prompt::CallEnd;
 
 impl MtpBody for Body38 {
-    /// A proposal fills the widest verify the GDN lanes hold.
-    const WIDTH: usize = <Body38 as Rows>::MAX_ROWS - 1;
+    /// A proposal fills the 4-row MTP verify pass (3 drafted tokens + 1 anchor).
+    const WIDTH: usize = 3;
     const WALK_ROWS: usize = <Mtp38 as WalkBounds>::WALK_ROWS;
     /// The prompt's store walks run wide, through the GEMM path, up to the rows
     /// the load's plan chose ([`MtpBody::store_walk_rows`]).

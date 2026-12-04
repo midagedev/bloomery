@@ -184,6 +184,22 @@ impl DraftTaps {
         x: &DeviceBuffer<f32>,
         (at, m): (usize, usize),
     ) -> Result<(), GpuError> {
+        let hidden = self.hidden;
+        let mut dst = self.slot_window_mut(slot, at, m)?;
+        let src = Window::<f32>::of(x, 0, m * hidden)?;
+        dst.copy_from_device_raw(&src, stream)?;
+        Ok(())
+    }
+
+    /// Mutable device window of rows `at .. at + m` of tap slot `slot`
+    /// (`m * hidden` f32 values), for a body that computes its tapped rows
+    /// directly into the tap buffer (e.g., hyper-connection stream mean).
+    pub fn slot_window_mut(
+        &mut self,
+        slot: usize,
+        at: usize,
+        m: usize,
+    ) -> Result<WindowMut<'_, f32>, GpuError> {
         if m == 0 || at + m > self.rows_cap {
             return Err(GpuError::shape(
                 WHAT,
@@ -195,11 +211,8 @@ impl DraftTaps {
             ));
         }
         let len = m * self.hidden;
-        let src = Window::<f32>::of(x, 0, len)?;
         let off = self.offset(slot, at);
-        let mut dst = WindowMut::<f32>::of_mut(&mut self.buf, off, len)?;
-        dst.copy_from_device_raw(&src, stream)?;
-        Ok(())
+        WindowMut::<f32>::of_mut(&mut self.buf, off, len)
     }
 
     /// Rows `from .. from + rows` of the last walk, one [`DraftTaps::width`]

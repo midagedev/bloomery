@@ -1,7 +1,8 @@
 //! The pre-tokenizers of the vocabularies this crate runs, as the reference
 //! runs them: [`Pre::DeepseekV3`] (`deepseek-v3`, `hunyuan-dense`,
 //! `joyai-llm`), [`Pre::HyV4`] (`hy_v4`), [`Pre::DeepseekLlm`] (`deepseek-llm`), [`Pre::Qwen2`] (`qwen2`, `solar-open`),
-//! [`Pre::Glm4`] (`glm4`), [`Pre::Qwen35`] (`qwen35`), [`Pre::Llama3`] (`llama-bpe`, `lfm2`),
+//! [`Pre::Glm4`] (`glm4`), [`Pre::Qwen35`] (`qwen35`), [`Pre::Qwen4`] (`qwen4`),
+//! [`Pre::Llama3`] (`llama-bpe`, `lfm2`),
 //! [`Pre::Tekken`] (`tekken`, `pixtral`), [`Pre::TekkenNum3`] (`tekken-num3`),
 //! [`Pre::MiniMaxM2`] (`minimax-m2`), [`Pre::Gpt4o`] (`gpt-4o`), [`Pre::Inkling2`] (`inkling2`), [`Pre::Gemma4`] (`gemma4`),
 //! [`Pre::Raon`] (`raon`), [`Pre::KimiK2`] (`kimi-k2`), [`Pre::Flint`] (`flint`),
@@ -1083,6 +1084,13 @@ pub(crate) enum Pre {
     /// vocabulary lacks. Never named
     /// in a header; a vocabulary with `tokenizer.bloomery.eog_token_ids` gets it.
     Qwen35Hf,
+    /// `qwen4`: `qwen35`'s regex under the strict UTF-8 reader ([`Pre::strict_utf8`]), and a word
+    /// that is itself a token is taken whole ([`Pre::ignore_merges`]).
+    Qwen4,
+    /// `qwen4` as a Hugging Face `tokenizer.json` runs it: `qwen35`'s HF reading with
+    /// [`Pre::ignore_merges`]. Never named in a header; a vocabulary with
+    /// `tokenizer.bloomery.eog_token_ids` gets it.
+    Qwen4Hf,
     /// `qwen2` as a Hugging Face `tokenizer.json` runs it: contractions fold case by Unicode,
     /// classes are Unicode 14.0's, and BPE skips a byte its vocabulary lacks. Never named in a
     /// header; a vocabulary with `tokenizer.bloomery.eog_token_ids` gets it.
@@ -1148,7 +1156,7 @@ pub(crate) enum Pre {
 
 impl Pre {
     /// The names this crate runs, as `tokenizer.ggml.pre` spells them.
-    pub(crate) const NAMES: [(&'static str, Pre); 23] = [
+    pub(crate) const NAMES: [(&'static str, Pre); 24] = [
         ("deepseek-v3", Pre::DeepseekV3),
         ("hunyuan-dense", Pre::DeepseekV3),
         ("joyai-llm", Pre::DeepseekV3),
@@ -1158,6 +1166,7 @@ impl Pre {
         ("solar-open", Pre::Qwen2),
         ("glm4", Pre::Glm4),
         ("qwen35", Pre::Qwen35),
+        ("qwen4", Pre::Qwen4),
         ("tekken", Pre::Tekken),
         ("tekken-num3", Pre::TekkenNum3),
         ("pixtral", Pre::Tekken),
@@ -1181,6 +1190,7 @@ impl Pre {
             Pre::DeepseekV3 => Some(Pre::DeepseekV3Hf),
             Pre::Qwen2 => Some(Pre::Qwen2Hf),
             Pre::Qwen35 => Some(Pre::Qwen35Hf),
+            Pre::Qwen4 => Some(Pre::Qwen4Hf),
             Pre::Llama3 => Some(Pre::Llama3Hf),
             Pre::Tekken => Some(Pre::TekkenHf),
             Pre::MiniMaxM2 | Pre::Gpt4o => Some(Pre::MiniMaxM2Hf),
@@ -1206,7 +1216,13 @@ impl Pre {
     pub(crate) fn ignore_merges(self) -> bool {
         matches!(
             self,
-            Pre::Llama3 | Pre::Llama3Hf | Pre::Tekken | Pre::TekkenHf | Pre::TekkenNum3
+            Pre::Llama3
+                | Pre::Llama3Hf
+                | Pre::Tekken
+                | Pre::TekkenHf
+                | Pre::TekkenNum3
+                | Pre::Qwen4
+                | Pre::Qwen4Hf
         )
     }
 
@@ -1236,6 +1252,7 @@ impl Pre {
                 | Pre::ExaoneMoe
                 | Pre::HyV4
                 | Pre::Ernie5
+                | Pre::Qwen4
         )
     }
 
@@ -1251,6 +1268,8 @@ impl Pre {
             | Pre::Glm4
             | Pre::Qwen35
             | Pre::Qwen35Hf
+            | Pre::Qwen4
+            | Pre::Qwen4Hf
             | Pre::Qwen2Hf
             | Pre::MiniMaxM2Hf
             | Pre::Llama3
@@ -1276,9 +1295,12 @@ impl Pre {
 pub(crate) fn split<'s>(pre: Pre, cpts: &[u32], s: &'s mut Scratch) -> &'s [usize] {
     s.collapsed.clear();
     let class: fn(u32) -> u8 = match pre {
-        Pre::Qwen35Hf | Pre::Qwen2Hf | Pre::Llama3Hf | Pre::DeepseekV3Hf | Pre::Ernie5Hf => {
-            collapse_hf
-        }
+        Pre::Qwen35Hf
+        | Pre::Qwen4Hf
+        | Pre::Qwen2Hf
+        | Pre::Llama3Hf
+        | Pre::DeepseekV3Hf
+        | Pre::Ernie5Hf => collapse_hf,
         Pre::MiniMaxM2Hf | Pre::TekkenHf => collapse_cased,
         _ => collapse,
     };
@@ -1299,8 +1321,8 @@ pub(crate) fn split<'s>(pre: Pre, cpts: &[u32], s: &'s mut Scratch) -> &'s [usiz
             split_custom(cpts, &s.collapsed, 3, &mut s.b);
             &s.b
         }
-        Pre::Qwen35 => split_qwen35(cpts, s, false),
-        Pre::Qwen35Hf => split_qwen35(cpts, s, true),
+        Pre::Qwen35 | Pre::Qwen4 => split_qwen35(cpts, s, false),
+        Pre::Qwen35Hf | Pre::Qwen4Hf => split_qwen35(cpts, s, true),
         Pre::Qwen2Hf => split_qwen2_hf(cpts, s, 1),
         Pre::Llama3Hf => split_qwen2_hf(cpts, s, 3),
         Pre::MiniMaxM2 | Pre::Gpt4o => split_cased::<M2Reference>(cpts, s, CasedShape::MINIMAX_M2),
@@ -3112,5 +3134,31 @@ mod tests {
         }
         assert_eq!(complete, Some(rows), "the pins' trailer names every row");
         assert_eq!(differ, ["5²3", "10³ and 2⁸", "1½2", "12½345"]);
+    }
+
+    #[test]
+    fn qwen4_uses_qwen35_splits_with_ignore_merges_and_strict_utf8() {
+        assert_eq!(crate::named(&Pre::NAMES, "qwen4"), Some(Pre::Qwen4));
+        assert!(crate::runs_pre_tokenizer("qwen4"));
+        assert!(Pre::Qwen4.ignore_merges());
+        assert!(Pre::Qwen4.strict_utf8());
+        assert!(!Pre::Qwen4.nfc());
+        assert_eq!(Pre::Qwen4.hf_reading(), Some(Pre::Qwen4Hf));
+        assert_eq!(Pre::Qwen4Hf.hf_reading(), None);
+        assert!(Pre::Qwen4Hf.ignore_merges());
+        assert!(!Pre::Qwen4Hf.strict_utf8());
+        assert!(Pre::hf_names().contains("qwen4"));
+        for text in ["e\u{0301}", "Hello's 1234", "中文123한글"] {
+            assert_eq!(
+                words(Pre::Qwen4, text),
+                words(Pre::Qwen35, text),
+                "{text:?}"
+            );
+            assert_eq!(
+                words(Pre::Qwen4Hf, text),
+                words(Pre::Qwen35Hf, text),
+                "hf {text:?}"
+            );
+        }
     }
 }

@@ -2763,6 +2763,7 @@ pub(crate) struct HcUpMixArgs<'a> {
     /// The normed streams' BF16 words.
     pub(crate) xn: &'a DeviceBuffer<u32>,
     pub(crate) hidden: u32,
+    pub(crate) rank: u32,
     pub(crate) m: u32,
     pub(crate) fault: FaultSink,
     pub(crate) g: &'a mut DeviceBuffer<f32>,

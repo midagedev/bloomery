@@ -97,6 +97,9 @@ impl Family {
     /// `quantization_config.quant_method` is `modelopt`: the dense class is stored as MLX's convert
     /// writes it, unless ModelOpt exported it.
     fn of(architecture: &str, modelopt: bool) -> Option<Family> {
+        if architecture == "Qwen4MoeForConditionalGeneration" {
+            return Some(Family::Qwen38);
+        }
         let family = Family::ALL
             .into_iter()
             .find(|f| f.architecture() == architecture)?;
@@ -306,9 +309,9 @@ const LANGUAGE_MODEL_ONLY: (&str, Rule) = ("language_model_only", Ignore(Type::B
 /// `image_token_id` of a family whose program has no image token.
 const IMAGE_TOKEN_UNREAD: (&str, Rule) = ("image_token_id", Ignore(Type::Number, VISION));
 
-/// Qwen3.8's `config.json` keys beside [`ROOT_SHARED`].
+/// Qwen3.8 / Qwen4 MoE `config.json` keys beside [`ROOT_SHARED`].
 const ROOT_38: &Fields = &[
-    ("model_type", Need(r#"["qwen4_exp"]"#)),
+    ("model_type", Need(r#"["qwen4_exp", "qwen4_moe"]"#)),
     ("image_token_id", Read),
     trunk::DTYPE,
     LANGUAGE_MODEL_ONLY,
@@ -412,7 +415,10 @@ const TEXT_38: &Fields = &[
     ("ple_conv_kernel_size", Read),
     ("split_ngram_parts", Read),
     ("ple_embed_dim", Read),
-    ("model_type", Only(r#"["qwen4_exp_text"]"#)),
+    (
+        "model_type",
+        Only(r#"["qwen4_exp_text", "qwen4_moe_text"]"#),
+    ),
     // The gated delta-rule output gate.
     ("output_gate_type", Only(r#"["sigmoid"]"#)),
     // The router renormalizes its top k.
@@ -1146,8 +1152,13 @@ fn skip_reason(family: Family, name: &str) -> Option<&'static str> {
 impl FolderMap for Checkpoint {
     type Step = Step;
 
-    const MODEL_TYPES: &'static [&'static str] =
-        &["qwen4_exp", "qwen3_5_moe", "qwen3_5", "qwen3_5_text"];
+    const MODEL_TYPES: &'static [&'static str] = &[
+        "qwen4_exp",
+        "qwen4_moe",
+        "qwen3_5_moe",
+        "qwen3_5",
+        "qwen3_5_text",
+    ];
 
     fn parse(config: &Json) -> Result<Self, crate::folder::Error> {
         Ok(Checkpoint::parse(config)?)

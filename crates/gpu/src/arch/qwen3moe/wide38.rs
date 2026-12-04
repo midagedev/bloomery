@@ -186,8 +186,8 @@
 use super::body::ATTN_SCALE_256;
 use super::card38::Card38;
 use super::image::MediaRows;
-use super::plan38::{GDN, GDN_GATE, GdnPlan, HcSite, Layer38, Mixer38, QsaPlan, geo, head_site};
-use super::program38::{BA_PITCH, Ctx38, beta_alpha_rows};
+use super::plan38::{GDN_GATE, GdnPlan, Geo38, HcSite, Layer38, Mixer38, QsaPlan, geo, head_site};
+use super::program38::{Ctx38, beta_alpha_rows};
 use super::router::gated;
 use super::scratch::{Append256, Io, KvPlanes, PrefillFlash, RecStore, cells_view, param_view};
 use super::scratch38::{Arena38, Ple38, ROUTE_ROWS, Store38, final_res};
@@ -196,12 +196,13 @@ use crate::DeviceBufferRaw;
 use crate::GpuError;
 use crate::card_leg::{RouteBlock, RouteW, StackW, with_ring};
 use crate::card_slots::{CardAcc, CardJoin, DownRows, DownStore, SharedJoin};
+use crate::draft_taps::DraftTaps;
 use crate::fault::{FaultSink, LAYER_HEAD};
 use crate::flash_gqa::GqaListArgs;
 use crate::flash_gqa_prefill::QueryNorm;
 use crate::gemm::{
-    DownW, DownWin, GateUp, Gemm32Weight, GemmAct, GemmAct32, GemmInput, GemmRoute, MmaForm,
-    RouteSet, enqueue_gemm_batch,
+    DownW, DownWin, GateUp, GemmAct, GemmAct32, GemmInput, GemmRoute, MmaForm, RouteSet,
+    enqueue_gemm_batch,
 };
 use crate::hc_gated::{Before, HcMatrix, HcWideScratch, SiteWeights, Streams, WideMixArgs};
 use crate::head::Head;
@@ -216,7 +217,7 @@ use crate::linear::seqs::{GdnCall, GdnRun, enqueue_gdn};
 use crate::model::lookup::{f32_gain, f32_tensor};
 use crate::ple::{PleConvArgs, PleGateArgs};
 use crate::prompt_timing::Mark;
-use crate::q38::{CardSharedAddArgs, CardTierAccArgs, EmbedIo, SLOTS, SharedAddArgs, W_PITCH};
+use crate::q38::{CardSharedAddArgs, CardTierAccArgs, EmbedIo, SharedAddArgs};
 use crate::qsa::{self, KeyAppendArgs, PoolArgs, SelectArgs};
 use crate::site::{self, DenseActs, Gated, GatedIo, SiteWeight, SwigluRows, WideKernels};
 use crate::tensor::{DeviceTensor, Window, WindowMut};
@@ -334,8 +335,8 @@ struct UnitSpans {
 
 impl UnitSpans {
     /// The spans of the unit of `m` rows from row `r0`.
-    const fn of(r0: usize, m: usize) -> UnitSpans {
-        let (hidden, wide, slots) = (geo::HIDDEN, geo::STREAMS * geo::HIDDEN, geo::N_USED + 1);
+    const fn of(g: Geo38, r0: usize, m: usize) -> UnitSpans {
+        let (hidden, wide, slots) = (g.hidden, g.wide(), g.w_pitch());
         UnitSpans {
             tok: Span::rows(r0, m, 1),
             emb: Span::rows(r0, m, hidden),
@@ -414,6 +415,7 @@ fn unit_widths(
     w: SplitWalk,
     (load, costs): (LoadKind, Option<&SplitCosts>),
     host: usize,
+    n_used: usize,
 ) -> Result<Vec<usize>, GpuError> {
     let two = m >= 2
         && match (w, costs) {
@@ -421,7 +423,7 @@ fn unit_widths(
             (SplitWalk::Every, _) => true,
             (SplitWalk::Rule, Some(costs)) => {
                 host > 0
-                    && splitwalk::pays(m, costs, host, geo::N_USED)
+                    && splitwalk::pays(m, costs, host, n_used)
                         .map_err(|e| GpuError::shape(WHAT, format!("{m} rows: {e}")))?
             }
         };
@@ -523,7 +525,7 @@ impl UnitRows38 {
                 ),
             ));
         }
-        let at = UnitSpans::of(r0, m);
+        let at = UnitSpans::of(p.c.geo, r0, m);
         // The combine weights' window is made at each mix ([`UnitHc`]); its
         // rows are checked here, before any launch.
         rows_of("the mixes' combine weights", &x.hc.wgt, at.wgt)?;
@@ -563,11 +565,11 @@ impl UnitRows38 {
     /// them. A row keeps its place in every buffer, so a part over the cut
     /// unit reads and writes each of its rows as over the whole unit. Refused
     /// by name past the unit's rows.
-    fn narrow(&mut self, keep: usize) -> Result<(), GpuError> {
+    fn narrow(&mut self, g: Geo38, keep: usize) -> Result<(), GpuError> {
         let t0 = self.m.checked_sub(keep).ok_or_else(|| {
             GpuError::shape(WHAT, format!("a unit of {} rows cut to {keep}", self.m))
         })?;
-        let at = UnitSpans::of(t0, keep);
+        let at = UnitSpans::of(g, t0, keep);
         self.tok = rows_of("the record's ids", &self.tok, at.tok)?;
         self.emb = rows_of("emb", &self.emb, at.emb)?;
         self.pos = rows_of("pos", &self.pos, at.pos)?;
@@ -584,7 +586,7 @@ impl UnitRows38 {
             *acc = rows_of("the card sum", acc, at.acc)?;
         }
         self.hsum = rows_of("hsum", &self.hsum, at.hsum)?;
-        self.wgt = UnitSpans::of(self.r0 + t0, keep).wgt;
+        self.wgt = UnitSpans::of(g, self.r0 + t0, keep).wgt;
         self.dense = unit_dense(self.dense, t0, keep);
         self.r0 += t0;
         self.pos0 += t0;
@@ -646,6 +648,7 @@ impl WideTaps {
     /// logits. Gate use.
     pub(super) fn new(
         stream: &CudaStream,
+        g: Geo38,
         layers: usize,
         rows: usize,
         width: usize,
@@ -656,7 +659,7 @@ impl WideTaps {
                 .map(|_| DeviceBuffer::zeroed(stream, rows * width))
                 .collect::<Result<Vec<_>, _>>()?,
             ids: (0..layers)
-                .map(|_| DeviceBuffer::zeroed(stream, rows * (geo::N_USED + 1)))
+                .map(|_| DeviceBuffer::zeroed(stream, rows * g.w_pitch()))
                 .collect::<Result<Vec<_>, _>>()?,
             width,
             walked: None,
@@ -690,6 +693,7 @@ impl WideForce {
     /// `layers` layers with [`geo::EXPERTS`] logits. Gate use.
     pub(super) fn new(
         stream: &CudaStream,
+        g: Geo38,
         layers: usize,
         pos0: usize,
         routes: &[Vec<super::body38::RouteTap>],
@@ -698,7 +702,7 @@ impl WideForce {
         if rows == 0 {
             return Err(GpuError::shape(WHAT, "planted routes of no position"));
         }
-        let mut host = vec![Vec::with_capacity(rows * geo::EXPERTS); layers];
+        let mut host = vec![Vec::with_capacity(rows * g.experts); layers];
         for (t, by_layer) in routes.iter().enumerate() {
             if by_layer.len() != layers {
                 return Err(GpuError::shape(
@@ -711,14 +715,14 @@ impl WideForce {
                 ));
             }
             for (l, r) in by_layer.iter().enumerate() {
-                if r.logits.len() != geo::EXPERTS {
+                if r.logits.len() != g.experts {
                     return Err(GpuError::shape(
                         WHAT,
                         format!(
                             "planted route of position {} at layer {l}: {} logits, want {}",
                             pos0 + t,
                             r.logits.len(),
-                            geo::EXPERTS
+                            g.experts
                         ),
                     ));
                 }
@@ -768,6 +772,7 @@ impl WideForce {
 /// the one stream and the host tier would start serving late by their whole
 /// time, turning the layer's max(host, card) into a sum.
 pub(super) struct CardRoute38 {
+    geo: Geo38,
     /// The tokens one run takes (`place::card_route_run`).
     pub(super) run: usize,
     /// The compressed routed ids, ten a run token: the places launch over
@@ -791,6 +796,10 @@ pub(super) struct CardRoute38 {
     /// column is never written and never read (the route leaves it to the
     /// host tier).
     act: GemmAct32,
+    /// The card slots' SwiGLU in the 128-value K-quant GEMM's activation form,
+    /// allocated only when a card layer has a `DownAct::Q8Act` down stack
+    /// (Q4_K, Q5_K, Q6_K, IQ* downs).
+    act_grouped: Option<Box<GemmAct>>,
     /// The down GEMM's output, ten slots a run token of [`geo::HIDDEN`]
     /// values, slot-major — a token of the whole unit on a load with an
     /// expert tier, whose join reads every run's rows after the host's wait.
@@ -899,7 +908,7 @@ fn ring_weights<'a>(
     l: usize,
     gate_up: GateUp<'a>,
     blk: &RouteBlock<'a>,
-) -> Result<(GateUp<'a>, Gemm32Weight<'a>), GpuError> {
+) -> Result<(GateUp<'a>, RouteW<'a>), GpuError> {
     let gate_up = match (gate_up, blk.gate, blk.up) {
         (GateUp::Grouped(_, _, x), RouteW::Grouped(ty, g), RouteW::Grouped(_, u)) => {
             GateUp::Grouped(ty, [g, u], x)
@@ -917,31 +926,23 @@ fn ring_weights<'a>(
             ));
         }
     };
-    match blk.down {
-        RouteW::Blocks32(down) => Ok((gate_up, down)),
-        RouteW::Grouped(..) => Err(GpuError::shape(
-            WHAT,
-            format!("layer {l}: the expert stream's half with a down no 32-value GEMM reads"),
-        )),
-    }
+    Ok((gate_up, blk.down))
 }
 
 /// Layer `l`'s down stack `w` of type `ty` as the route's down GEMM reads it
-/// over the SwiGLU's 32-value rows ([`StackW::route`]); a stack no 32-value
-/// GEMM reads is refused by name as `what`'s.
+/// ([`StackW::route`]); a stack no route GEMM reads is refused by name.
 pub(super) fn down_weight<'a>(
     what: &'static str,
     l: usize,
     ty: GgmlType,
     w: StackW<'a>,
-) -> Result<Gemm32Weight<'a>, GpuError> {
-    match w.route(ty) {
-        Some(RouteW::Blocks32(w)) => Ok(w),
-        Some(RouteW::Grouped(..)) | None => Err(GpuError::shape(
+) -> Result<RouteW<'a>, GpuError> {
+    w.route(ty).ok_or_else(|| {
+        GpuError::shape(
             what,
             format!("layer {l}: a down stack of {ty}, which no route GEMM reads"),
-        )),
-    }
+        )
+    })
 }
 
 /// The run's normed rows in the gate and up GEMMs' input form, one a load
@@ -974,21 +975,22 @@ fn enqueue_places_batch(
     (walk_ids, ids): (&DeviceBuffer<u32>, &DeviceBuffer<u32>),
     map: &DeviceBuffer<u32>,
     gate_up: GateUp<'_>,
-    down: Gemm32Weight<'_>,
+    down: RouteW<'_>,
     (n, n_places): (usize, usize),
     sink: FaultSink,
     down_y: &mut DownWin,
-    (g, u, act): (
+    (g, u, act, act_grouped): (
         &mut DeviceBuffer<f32>,
         &mut DeviceBuffer<f32>,
         &mut GemmAct32,
+        Option<&mut GemmAct>,
     ),
     (sel, route): (&mut DeviceBuffer<u32>, &mut GemmRoute),
 ) -> Result<(), GpuError> {
     if let Some(e) = wait {
         stream.wait(e)?;
     }
-    c.k.handoff.enqueue_places_cols(
+    c.k.handoff.enqueue_places_cols_used(
         stream,
         &Places {
             ids: walk_ids,
@@ -996,20 +998,37 @@ fn enqueue_places_batch(
             row_off: 0,
             n_expert: map.len(),
         },
-        geo::N_USED + 1,
-        n,
+        (c.geo.n_used, c.geo.w_pitch(), n),
         sink,
         sel,
     )?;
+    let down_w = match down {
+        RouteW::Blocks32(w) => DownW::Blocks32(w, act, down_y),
+        RouteW::Grouped(ty, w) => {
+            let act_g = act_grouped.ok_or_else(|| {
+                GpuError::state(
+                    WHAT,
+                    "a grouped down stack on a card route built without Q8Act",
+                )
+            })?;
+            let DownWin::F32(y) = down_y else {
+                return Err(GpuError::state(
+                    WHAT,
+                    "a grouped down stack on a card route storing BF16 down rows",
+                ));
+            };
+            DownW::Grouped(ty, w, crate::kquant::Act::SiluMul, act_g, y)
+        }
+    };
     enqueue_gemm_batch(
         (&c.k.gemm, &c.k.g32),
         stream,
         ids,
         map,
         gate_up,
-        DownW::Blocks32(down, act, down_y),
+        down_w,
         (n, n_places),
-        (geo::N_USED, geo::FF, geo::HIDDEN),
+        (c.geo.n_used, c.geo.ff, c.geo.hidden),
         sink,
         (g, u),
         (sel, route),
@@ -1027,6 +1046,7 @@ impl CardRoute38 {
     /// (`place::card_tier_join_bytes`). Load-time only.
     pub(super) fn new(
         stream: &CudaStream,
+        geo: Geo38,
         (rows, run): (usize, usize),
         card: &Card38,
         tiered: bool,
@@ -1043,64 +1063,64 @@ impl CardRoute38 {
                 ),
             ));
         }
-        let slots = run * geo::N_USED;
-        let kept = if tiered { rows * geo::N_USED } else { slots };
+        let slots = run * geo.n_used;
+        let kept = if tiered { rows * geo.n_used } else { slots };
         let all_nvfp4 = card
             .routed_types()
             .all(|(gate, down)| gate == GgmlType::NVFP4 && down == GgmlType::NVFP4);
         let act = if card.blocks32_gate_up() && all_nvfp4 {
-            GemmAct32::new_gate_up_output(stream, slots, geo::FF)?
+            GemmAct32::new_gate_up_output(stream, slots, geo.ff)?
         } else {
             GemmAct32::new_routed_for(
                 stream,
                 slots,
-                geo::FF,
+                geo.ff,
                 card.routed_types().map(|(_, down)| down),
             )?
         };
         let bf16_down = card.down_store() == DownStore::Bf16;
         let fused = act.has_native_form() && card.blocks32_gate_up() && all_nvfp4;
-        let product_cells = if fused { 0 } else { slots * geo::FF };
+        let product_cells = if fused { 0 } else { slots * geo.ff };
         Ok(CardRoute38 {
+            geo,
             run,
             ids: DeviceBuffer::zeroed(stream, slots)?,
             sel: DeviceBuffer::zeroed(stream, kept)?,
             x: if fused {
                 RouteX::Blocks32(Box::new(GemmAct32::new_native_input(
-                    stream,
-                    run,
-                    geo::HIDDEN,
+                    stream, run, geo.hidden,
                 )?))
             } else if card.blocks32_gate_up() {
                 RouteX::Blocks32(Box::new(GemmAct32::new_routed_for(
                     stream,
                     run,
-                    geo::HIDDEN,
+                    geo.hidden,
                     card.routed_types().map(|(gate, _)| gate),
                 )?))
             } else {
-                RouteX::Q8_1(Box::new(GemmAct::new(stream, run, geo::HIDDEN)?))
+                RouteX::Q8_1(Box::new(GemmAct::new(stream, run, geo.hidden)?))
             },
             g: DeviceBuffer::zeroed(stream, product_cells)?,
             u: DeviceBuffer::zeroed(stream, product_cells)?,
             act,
+            act_grouped: card
+                .has_grouped_down()
+                .then(|| GemmAct::new(stream, slots, geo.ff).map(Box::new))
+                .transpose()?,
             down: if bf16_down {
-                Down38::Bf16(DeviceBuffer::zeroed(stream, kept * geo::HIDDEN)?)
+                Down38::Bf16(DeviceBuffer::zeroed(stream, kept * geo.hidden)?)
             } else {
-                Down38::F32(DeviceBuffer::zeroed(stream, kept * geo::HIDDEN)?)
+                Down38::F32(DeviceBuffer::zeroed(stream, kept * geo.hidden)?)
             },
-            acc: DeviceBuffer::zeroed(stream, rows * geo::HIDDEN)?,
+            acc: DeviceBuffer::zeroed(stream, rows * geo.hidden)?,
             tsel: tiered
-                .then(|| DeviceBuffer::zeroed(stream, rows * geo::N_USED))
+                .then(|| DeviceBuffer::zeroed(stream, rows * geo.n_used))
                 .transpose()?,
             trank: tiered
-                .then(|| DeviceBuffer::zeroed(stream, rows * geo::N_USED))
+                .then(|| DeviceBuffer::zeroed(stream, rows * geo.n_used))
                 .transpose()?,
             routes: RouteSet::new(stream, slots, counts)?,
-            ids_map: DeviceBuffer::from_host(
-                stream,
-                &(0..geo::EXPERTS as u32).collect::<Vec<_>>(),
-            )?,
+            ids_map: DeviceBuffer::from_host(stream, &(0..geo.experts as u32).collect::<Vec<_>>())?,
             bsel: DeviceBuffer::zeroed(stream, kept)?,
             ring: None,
         })
@@ -1120,7 +1140,7 @@ impl CardRoute38 {
                 "a card route the ring is not armed on",
             ));
         }
-        let slots = self.run * geo::N_USED;
+        let slots = self.run * self.geo.n_used;
         self.ring = Some(RingRoute38 {
             route: GemmRoute::new(stream, slots, half_slots)?,
             sel: DeviceBuffer::zeroed(stream, slots)?,
@@ -1147,6 +1167,7 @@ impl CardRoute38 {
             + self.g.num_bytes()
             + self.u.num_bytes()
             + self.act.bytes()
+            + self.act_grouped.as_deref().map_or(0, GemmAct::bytes)
             + match &self.down {
                 Down38::F32(d) => d.num_bytes(),
                 Down38::Bf16(d) => d.num_bytes(),
@@ -1222,26 +1243,27 @@ impl CardRoute38 {
         let stack_slots = st.slots;
         let down = down_weight(WHAT, l, st.down_ty, st.down)?;
         let (gpu, stream, sink) = (c.gpu, c.gpu.stream(), c.gpu.layer_sink(l)?);
-        let pitch = geo::N_USED + 1;
-        // SAFETY: layer l's row of the slot map's card copy (`EXPERTS` words
+        let g = self.geo;
+        let pitch = g.w_pitch();
+        // SAFETY: layer l's row of the slot map's card copy (`g.experts` words
         // a row), which stays resident while the window lives (this layer's
         // route launches).
-        let map = unsafe { param_view::<u32>(slots.buf(), l * geo::EXPERTS, geo::EXPERTS) };
+        let map = unsafe { param_view::<u32>(slots.buf(), l * g.experts, g.experts) };
         let kept = self.tsel.is_some();
         let tiered = matches!(sum, CardSum::Join);
         let words = match &sum {
-            CardSum::Join => m * geo::HIDDEN,
+            CardSum::Join => m * g.hidden,
             CardSum::Acc(acc) => acc.len(),
             CardSum::Block { sh, y } => sh.len().min(y.len()),
         };
-        if (tiered && !kept) || m * geo::HIDDEN > words {
+        if (tiered && !kept) || m * g.hidden > words {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
                     "layer {l}: a card route of {m} tokens{} into sums of {} with kept rows \
                      {kept}",
                     if tiered { " on a tier layer" } else { "" },
-                    words / geo::HIDDEN
+                    words / g.hidden
                 ),
             ));
         }
@@ -1298,25 +1320,22 @@ impl CardRoute38 {
                     (
                         param_view::<u32>(ids, c0 * pitch, n * pitch),
                         cells_view(weights, c0 * pitch, n * pitch),
-                        cells_view(ffn_x, c0 * geo::HIDDEN, n * geo::HIDDEN),
-                        param_view::<u32>(&self.sel, at * geo::N_USED, n * geo::N_USED),
-                        self.down.window(
-                            at * geo::N_USED * geo::HIDDEN,
-                            n * geo::N_USED * geo::HIDDEN,
-                        ),
+                        cells_view(ffn_x, c0 * g.hidden, n * g.hidden),
+                        param_view::<u32>(&self.sel, at * g.n_used, n * g.n_used),
+                        self.down
+                            .window(at * g.n_used * g.hidden, n * g.n_used * g.hidden),
                     )
                 };
                 let places = |map: &DeviceBuffer<u32>, out: &mut DeviceBuffer<u32>| {
-                    c.k.handoff.enqueue_places_cols(
+                    c.k.handoff.enqueue_places_cols_used(
                         stream,
                         &Places {
                             ids: &ids_w,
                             map,
                             row_off: 0,
-                            n_expert: geo::EXPERTS,
+                            n_expert: g.experts,
                         },
-                        pitch,
-                        n,
+                        (g.n_used, pitch, n),
                         sink,
                         out,
                     )
@@ -1355,7 +1374,12 @@ impl CardRoute38 {
                         (n, n_card),
                         sink,
                         &mut down_w,
-                        (&mut self.g, &mut self.u, &mut self.act),
+                        (
+                            &mut self.g,
+                            &mut self.u,
+                            &mut self.act,
+                            self.act_grouped.as_deref_mut(),
+                        ),
                         (&mut sel_w, self.routes.of_mut(WHAT, l, n_card)?),
                     )?;
                 } else {
@@ -1363,7 +1387,7 @@ impl CardRoute38 {
                     // (the join's on a tier layer).
                     places(&map, &mut sel_w)?;
                     for b in land {
-                        b.with_map(ctx, geo::EXPERTS, |bmap| {
+                        b.with_map(ctx, g.experts, |bmap| {
                             enqueue_places_batch(
                                 c,
                                 stream,
@@ -1375,7 +1399,12 @@ impl CardRoute38 {
                                 (n, n_card),
                                 sink,
                                 &mut down_w,
-                                (&mut self.g, &mut self.u, &mut self.act),
+                                (
+                                    &mut self.g,
+                                    &mut self.u,
+                                    &mut self.act,
+                                    self.act_grouped.as_deref_mut(),
+                                ),
                                 (&mut self.bsel, self.routes.of_mut(WHAT, l, n_card)?),
                             )
                         })?;
@@ -1390,7 +1419,7 @@ impl CardRoute38 {
                     let (ring_gate_up, ring_down) = ring_weights(l, gate_up, blk)?;
                     places(union_map, &mut rr.union)?;
                     for b in &r.batches {
-                        b.with_map(ctx, geo::EXPERTS, |bmap| {
+                        b.with_map(ctx, g.experts, |bmap| {
                             enqueue_places_batch(
                                 c,
                                 stream,
@@ -1402,7 +1431,12 @@ impl CardRoute38 {
                                 (n, r.n),
                                 sink,
                                 &mut down_w,
-                                (&mut self.g, &mut self.u, &mut self.act),
+                                (
+                                    &mut self.g,
+                                    &mut self.u,
+                                    &mut self.act,
+                                    self.act_grouped.as_deref_mut(),
+                                ),
                                 (&mut rr.sel, &mut rr.route),
                             )
                         })?;
@@ -1413,46 +1447,45 @@ impl CardRoute38 {
                     CardSum::Join => {}
                     CardSum::Acc(acc) => {
                         // SAFETY: tokens c0 .. c0 + n <= m of the unit's card
-                        // sum (`m · HIDDEN`, checked at entry), which stays in
+                        // sum (`m · hidden`, checked at entry), which stays in
                         // place for this run's launch.
-                        let mut acc_w =
-                            unsafe { cells_view(acc, c0 * geo::HIDDEN, n * geo::HIDDEN) };
+                        let mut acc_w = unsafe { cells_view(acc, c0 * g.hidden, n * g.hidden) };
                         let a = CardAcc {
                             down: down_w.rows().f32(WHAT)?,
                             w: &w_w,
                             sel: sum_places.0,
-                            n: geo::HIDDEN,
+                            n: g.hidden,
                             m: n,
                             n_card: sum_places.1,
-                            n_used: SLOTS,
-                            w_pitch: W_PITCH,
+                            n_used: g.n_used,
+                            w_pitch: pitch,
                             fault: sink,
                         };
                         c.k.slots.enqueue_card_acc(stream, &a, &mut acc_w)?;
                     }
                     CardSum::Block { sh, y } => {
                         // SAFETY: tokens c0 .. c0 + n <= m of the unit's
-                        // shared expert rows and block output (`m · HIDDEN`
+                        // shared expert rows and block output (`m · hidden`
                         // each, checked at entry), which stay in place for
                         // this run's launch.
                         let (sh_w, mut y_w) = unsafe {
                             (
-                                cells_view(sh, c0 * geo::HIDDEN, n * geo::HIDDEN),
-                                cells_view(y, c0 * geo::HIDDEN, n * geo::HIDDEN),
+                                cells_view(sh, c0 * g.hidden, n * g.hidden),
+                                cells_view(y, c0 * g.hidden, n * g.hidden),
                             )
                         };
                         let a = CardJoin {
                             down: down_w.rows(),
                             w: &w_w,
                             sel: sum_places.0,
-                            n: geo::HIDDEN,
+                            n: g.hidden,
                             m: n,
                             n_card: sum_places.1,
-                            n_used: SLOTS,
-                            w_pitch: W_PITCH,
+                            n_used: g.n_used,
+                            w_pitch: pitch,
                             shared: SharedJoin {
                                 sh: &sh_w,
-                                gate: Some(SLOTS),
+                                gate: Some(g.n_used),
                             },
                             fault: sink,
                         };
@@ -1466,8 +1499,8 @@ impl CardRoute38 {
         match ring {
             Some(r) => {
                 let leg = card.leg_stacks(c.w, l)?;
-                with_ring(&leg, stack_slots, r, ctx, (geo::FF, geo::HIDDEN), |blk| {
-                    r.with_union(ctx, geo::EXPERTS, |union_map| run(Some((union_map, blk))))
+                with_ring(&leg, stack_slots, r, ctx, (g.ff, g.hidden), |blk| {
+                    r.with_union(ctx, g.experts, |union_map| run(Some((union_map, blk))))
                 })
             }
             None => run(None),
@@ -1516,9 +1549,10 @@ impl CardRoute38 {
         };
         let stream = c.gpu.stream();
         c.k.q38
-            .enqueue_tier_rank(stream, tsel, (m * geo::N_USED, n_tier), trank)?;
-        c.k.q38.enqueue_card_tier_acc(
+            .enqueue_tier_rank(stream, tsel, (m * self.geo.n_used, n_tier), trank)?;
+        c.k.q38.enqueue_card_tier_acc_slots(
             stream,
+            self.geo.n_used,
             CardTierAccArgs {
                 down: self.down.rows(),
                 trows,
@@ -1526,7 +1560,7 @@ impl CardRoute38 {
                 sel: &self.sel,
                 tsel,
                 trank,
-                n: geo::HIDDEN,
+                n: self.geo.hidden,
                 m,
                 n_card,
                 n_tier,
@@ -1646,17 +1680,18 @@ impl Wide38 {
     /// only.
     pub(super) fn new(
         stream: &CudaStream,
+        geo: Geo38,
         rows: usize,
         route_run: usize,
         card: &Card38,
         tiered: bool,
         forms: &WideForms,
     ) -> Result<Wide38, GpuError> {
-        let geometry = Geometry::new(geo::STREAMS as u32, geo::RANK as u32, geo::HIDDEN as u32)
+        let geometry = Geometry::new(geo::STREAMS as u32, geo.rank as u32, geo.hidden as u32)
             .map_err(|e| GpuError::shape(WHAT, e.to_string()))?;
-        let slots = geo::N_USED + 1;
+        let slots = geo.w_pitch();
         let card = (card.card_layers() > 0)
-            .then(|| CardRoute38::new(stream, (rows, route_run), card, tiered))
+            .then(|| CardRoute38::new(stream, geo, (rows, route_run), card, tiered))
             .transpose()?;
         let mut dense = vec![GemmRoute::new(stream, rows, 1)?];
         if rows >= 2 {
@@ -1670,9 +1705,9 @@ impl Wide38 {
         Ok(Wide38 {
             rows,
             dense,
-            act_hid: DenseActs::new(stream, forms.wants[0], (rows, geo::HIDDEN), &forms.hid)?,
-            act_attn: DenseActs::new(stream, forms.wants[1], (rows, geo::ATTN), &forms.attn)?,
-            act_ff: DenseActs::new(stream, forms.wants[2], (rows, geo::FF), &forms.ff)?,
+            act_hid: DenseActs::new(stream, forms.wants[0], (rows, geo.hidden), &forms.hid)?,
+            act_attn: DenseActs::new(stream, forms.wants[1], (rows, geo.attn()), &forms.attn)?,
+            act_ff: DenseActs::new(stream, forms.wants[2], (rows, geo.ff), &forms.ff)?,
             hc: HcWideScratch::new(stream, geometry, rows, forms.hc_bf16)?,
             ids: DeviceBuffer::zeroed(stream, rows * slots)?,
             weights: DeviceBuffer::zeroed(stream, rows * slots)?,
@@ -1793,6 +1828,8 @@ pub(super) struct WideParts<'a> {
     /// The prompt call's host streaming ([`PromptStream`]): whether this
     /// walk picks, and its records.
     pub(super) stream: &'a mut PromptStream,
+    /// Block-draft layer taps (`hc_stream_mean` entering each tapped layer).
+    pub(super) draft_taps: Option<&'a mut DraftTaps>,
     /// The media call's staged rows on a media load: each unit's first layer
     /// copies the rows of the spans inside it over the unit's embeddings.
     pub(super) media: Option<&'a mut MediaRows>,
@@ -1945,7 +1982,7 @@ fn narrow(c: &Ctx38<'_>, x: &mut Wide38, u: &mut UnitRows38, keep: usize) -> Res
     if keep == u.m {
         return Ok(());
     }
-    u.narrow(keep)?;
+    u.narrow(c.geo, keep)?;
     if keep == 0 {
         return Ok(());
     }
@@ -2005,7 +2042,7 @@ impl WideParts<'_> {
                     ids: &u.tok,
                     pos0: self.io.pos0,
                     first: u.first,
-                    width: geo::HIDDEN,
+                    width: c.geo.hidden,
                     y: &mut u.emb,
                     pos: &mut u.pos,
                     n_keys: &mut u.n_keys,
@@ -2014,6 +2051,13 @@ impl WideParts<'_> {
             if let Some(media) = self.media.as_deref_mut() {
                 media.plan(u.pos0..u.pos0 + u.m);
                 media.write(stream, &mut u.emb)?;
+            }
+            if let Some((dt, slot)) = self
+                .draft_taps
+                .as_deref_mut()
+                .and_then(|dt| dt.slot(0).map(|slot| (dt, slot)))
+            {
+                dt.enter_at(stream, slot, &u.emb, (u.r0, m))?;
             }
             mix(
                 c,
@@ -2030,6 +2074,15 @@ impl WideParts<'_> {
                 rows_in(&mut s.ple)?;
             }
             combine(c, u, &mut x.hc, gpu.layer_sink(l - 1)?)?;
+            if let Some((dt, slot)) = self
+                .draft_taps
+                .as_deref_mut()
+                .and_then(|dt| dt.slot(l).map(|slot| (dt, slot)))
+            {
+                let mut out = dt.slot_window_mut(slot, u.r0, m)?;
+                c.k.q38
+                    .enqueue_hc_stream_mean_f32(stream, &u.fin, (c.geo.hidden, m), &mut out)?;
+            }
             let w = c.w;
             let pl = &mut s.ple;
             let e = (&*u.ple_e, m);
@@ -2041,8 +2094,9 @@ impl WideParts<'_> {
             // The site reads the combined streams as F32 values and writes
             // the walk's BF16 streams.
             let xs = &*u.fin;
-            c.k.ple.enqueue_gate(
+            c.k.ple.enqueue_gate_row(
                 stream,
+                c.geo.hidden,
                 PleGateArgs {
                     key: &pl.key,
                     value: &pl.value,
@@ -2059,8 +2113,9 @@ impl WideParts<'_> {
                     gate: &mut pl.gate,
                 },
             )?;
-            c.k.ple.enqueue_conv(
+            c.k.ple.enqueue_conv_row(
                 stream,
+                c.geo.hidden,
                 PleConvArgs {
                     ngv: &pl.ngv,
                     gv: &pl.gv,
@@ -2097,6 +2152,19 @@ impl WideParts<'_> {
                 (&mut x.hc, u.wgt, &x.dense[u.route]),
                 (&mut s.mixed, readers, &mut x.act_hid.q32),
             )?;
+            if let Some((dt, slot)) = self
+                .draft_taps
+                .as_deref_mut()
+                .and_then(|dt| dt.slot(l).map(|slot| (dt, slot)))
+            {
+                let mut out = dt.slot_window_mut(slot, u.r0, m)?;
+                c.k.q38.enqueue_hc_stream_mean_bf16(
+                    stream,
+                    &u.streams,
+                    (c.geo.hidden, m),
+                    &mut out,
+                )?;
+            }
         }
         let store = self
             .stores
@@ -2156,7 +2224,8 @@ impl WideParts<'_> {
         let stream = self.c.gpu.stream();
         let (s, x, m) = (&mut *self.s, &mut *self.x, u.m);
         let router = gated::RouterWeight::of(self.c.w, WHAT, &p.ffn.router)?;
-        let slots = geo::N_USED + 1;
+        let g = self.c.geo;
+        let slots = g.w_pitch();
         let width = s.route.dims().logits();
         let mut c0 = 0;
         while c0 < m {
@@ -2164,7 +2233,7 @@ impl WideParts<'_> {
             // SAFETY: tokens c0 .. c0 + n of the unit's `ffn_x` (`m` rows,
             // c0 + n <= m); `ffn_x` stays in place while the window lives
             // (this run's router launch).
-            let xw = unsafe { cells_view(&u.ffn_x, c0 * geo::HIDDEN, n * geo::HIDDEN) };
+            let xw = unsafe { cells_view(&u.ffn_x, c0 * g.hidden, n * g.hidden) };
             self.c
                 .k
                 .router
@@ -2196,14 +2265,11 @@ impl WideParts<'_> {
                 for t in 0..n {
                     // SAFETY: the plant holds positions pos0 + c0 .. + n
                     // (checked above), so plant row at + t < f.rows, whose
-                    // EXPERTS logits lie inside `lf` (`rows · EXPERTS`); the
-                    // route's token t < n <= ROUTE_ROWS holds `width` logits,
-                    // the router's EXPERTS rows first and the shared gate's
-                    // last. Both stay in place for the copy.
+                    // `g.experts` logits lie inside `lf` (`rows · g.experts`).
                     let (mut dw, pw) = unsafe {
                         (
-                            cells_view(&s.route.logits, t * width, geo::EXPERTS),
-                            cells_view(lf, (at + t) * geo::EXPERTS, geo::EXPERTS),
+                            cells_view(&s.route.logits, t * width, g.experts),
+                            cells_view(lf, (at + t) * g.experts, g.experts),
                         )
                     };
                     dw.copy_from_device_raw(&pw, stream)?;
@@ -2261,8 +2327,8 @@ impl WideParts<'_> {
             gate: site(&f.gate_sh)?,
             up: site(&f.up_sh)?,
             down: site(&f.down_sh)?,
-            ff: geo::FF,
-            hidden: geo::HIDDEN,
+            ff: c.geo.ff,
+            hidden: c.geo.hidden,
             rule: Act::SiluMul,
             input: GemmInput::PerSlot,
         };
@@ -2372,16 +2438,16 @@ impl WideParts<'_> {
             .as_mut()
             .ok_or(GpuError::state(WHAT, "the card route of a tier layer"))?;
         let tsel = r.tsel_mut()?;
-        c.k.handoff.enqueue_places_cols(
+        let g = c.geo;
+        c.k.handoff.enqueue_places_cols_used(
             stream,
             &Places {
                 ids: &u.ids,
                 map: tier.view(),
-                row_off: l * geo::EXPERTS,
-                n_expert: geo::EXPERTS,
+                row_off: l * g.experts,
+                n_expert: g.experts,
             },
-            geo::N_USED + 1,
-            m,
+            (g.n_used, g.w_pitch(), m),
             c.gpu.layer_sink(l)?,
             tsel,
         )?;
@@ -2389,7 +2455,7 @@ impl WideParts<'_> {
             stream,
             [&s.ffn_x, &x.weights],
             &x.ids,
-            geo::N_USED + 1,
+            g.w_pitch(),
             &[&*tsel],
             key,
         )
@@ -2425,7 +2491,12 @@ impl WideParts<'_> {
     fn shared_add(&mut self, u: &mut UnitRows38, l: usize) -> Result<(), GpuError> {
         let sink = self.c.gpu.layer_sink(l)?;
         let (stream, q38) = (self.c.gpu.stream(), &self.c.k.q38);
-        let (slot, slots, n, m) = (geo::N_USED, geo::N_USED + 1, geo::HIDDEN, u.m);
+        let (slot, slots, n, m) = (
+            self.c.geo.n_used,
+            self.c.geo.w_pitch(),
+            self.c.geo.hidden,
+            u.m,
+        );
         // A layer with card experts has the walk's card route (both read the
         // one loaded map); a layer without them keeps the plain sum — its
         // rows of the acc were never this walk's.
@@ -2491,8 +2562,9 @@ fn gdn(
     let dense = &x.dense[u.route];
     let act = (&*mixed, &x.act_hid, m);
     let (k, x_in) = (dense_kernels(c), x.act_hid.input(mixed));
+    let gdn_shape = c.geo.gdn();
     let bf16 = {
-        let mut half = WindowMut::<u16>::of_mut(&mut g.x, 0, m * GDN.channels())?;
+        let mut half = WindowMut::<u16>::of_mut(&mut g.x, 0, m * gdn_shape.channels())?;
         site::resident_gemm_bf16(c.gpu, &k, (c.w, &gp.qkv), &x_in, dense, m, &mut half)?
     };
     if !bf16 {
@@ -2502,9 +2574,9 @@ fn gdn(
     // at load), β's rows first and α's next: one product, each row's β then
     // its α ([`beta_alpha_rows`]).
     site::resident_gemm(c.gpu, &k, (c.w, &gp.beta_alpha), &x_in, dense, m, &mut g.ba)?;
-    let (b, a) = beta_alpha_rows(&g.ba, m)?;
+    let (b, a) = beta_alpha_rows(&g.ba, gdn_shape.n_v, m)?;
     let lin = &c.k.linear;
-    let words = Window::<u32>::of(&g.x, 0, m * GDN.channels() / 2)?;
+    let words = Window::<u32>::of(&g.x, 0, m * gdn_shape.channels() / 2)?;
     lin.conv.enqueue_conv_prep(
         stream,
         ConvArgs {
@@ -2515,12 +2587,12 @@ fn gdn(
             },
             b_raw: &b,
             a_raw: &a,
-            ba_pitch: BA_PITCH,
+            ba_pitch: 2 * gdn_shape.n_v,
             w: f32_gain(w, &gp.conv)?,
             dt_bias: f32_gain(w, &gp.dt_bias)?,
             ssm_a: f32_gain(w, &gp.ssm_a)?,
             pos: &u.pos,
-            shape: GDN,
+            shape: gdn_shape,
             eps: c.eps,
             m,
             fault: sink,
@@ -2544,7 +2616,7 @@ fn gdn(
             decay: &g.decay,
             lane,
             pos: &u.pos,
-            shape: GDN,
+            shape: gdn_shape,
             m,
             fault: sink,
             o: &mut g.o,
@@ -2680,6 +2752,7 @@ fn qsa(
     if m == 0 {
         return Ok(split);
     }
+    let g = c.geo;
     if dense > 0 {
         // SAFETY: rows t0 .. t0 + dense <= t0 + m (the unit's rows before the
         // cut) of the `[q | gate]` rows (`rows` rows), and rows 0 .. dense of
@@ -2687,10 +2760,10 @@ fn qsa(
         // in place for the launch.
         let (gw, nw, pw, mut yw) = unsafe {
             (
-                cells_view(&q.qg, t0 * geo::Q_ROWS, dense * geo::Q_ROWS),
+                cells_view(&q.qg, t0 * g.q_rows(), dense * g.q_rows()),
                 param_view::<u32>(&u.n_keys, 0, dense),
                 param_view::<u32>(&u.pos, 0, dense),
-                cells_view(attn, 0, dense * geo::ATTN),
+                cells_view(attn, 0, dense * g.attn()),
             )
         };
         kv.prefill_256_gated(
@@ -2700,7 +2773,7 @@ fn qsa(
                 q: &gw,
                 n_keys: &nw,
                 scale: ATTN_SCALE_256,
-                n_head: geo::N_HEAD,
+                n_head: g.n_head,
                 n_kv: geo::N_KV,
                 ctx,
                 t: dense,
@@ -2729,9 +2802,9 @@ fn qsa(
             (
                 cells_view(&q.qi, at * idx, n * idx),
                 param_view::<u32>(&u.n_keys, r, n),
-                cells_view(&q.qg, at * geo::Q_ROWS, n * geo::Q_ROWS),
+                cells_view(&q.qg, at * g.q_rows(), n * g.q_rows()),
                 param_view::<u32>(&u.pos, r, n),
-                cells_view(attn, r * geo::ATTN, n * geo::ATTN),
+                cells_view(attn, r * g.attn(), n * g.attn()),
             )
         };
         c.k.qsa.enqueue_select(
@@ -2765,7 +2838,7 @@ fn qsa(
                 fault: sink,
                 y: &mut yw,
             },
-            geo::N_HEAD,
+            g.n_head,
             QueryNorm {
                 gain: gq,
                 table: c.table,
@@ -2947,7 +3020,7 @@ impl<'a> Gemm38<'a> {
     /// `head`'s input, and the head. Refused by name before a walk, and after
     /// one that read no row.
     pub(super) fn head(&mut self, head: &mut Head) -> Result<(), GpuError> {
-        let (h, gpu) = (geo::HIDDEN, self.p.c.gpu);
+        let (h, gpu) = (self.p.c.geo.hidden, self.p.c.gpu);
         let fault = gpu.fault_sink(LAYER_HEAD);
         let s = &mut *self.p.s;
         let Wide38 {
@@ -2997,11 +3070,18 @@ impl<'a> WideParts<'a> {
     /// refused by name (the setter refused it already).
     fn widths(&self) -> Result<Vec<usize>, GpuError> {
         let x = &*self.x;
+        let g = self.c.geo;
         let host = (0..self.plans.len())
-            .map(|l| geo::EXPERTS.saturating_sub(self.card.live(l)))
+            .map(|l| g.experts.saturating_sub(self.card.live(l)))
             .max()
             .unwrap_or(0);
-        unit_widths(self.m, x.split_walk, (x.load, x.split_costs.as_ref()), host)
+        unit_widths(
+            self.m,
+            x.split_walk,
+            (x.load, x.split_costs.as_ref()),
+            host,
+            g.n_used,
+        )
     }
 }
 
@@ -3052,7 +3132,7 @@ impl<'a> LayerProgram for UnitWalk<'_, 'a> {
                 stream,
                 [&p.s.ffn_x, &p.x.weights],
                 &p.x.ids,
-                geo::N_USED + 1,
+                p.c.geo.w_pitch(),
                 key,
             )
         };
@@ -3184,6 +3264,7 @@ impl<'a> LayerProgram for UnitWalk<'_, 'a> {
 /// ran exactly the positions `pos0 .. pos0 + m`. Blocking.
 pub(super) fn route_taps_host(
     taps: &WideTaps,
+    g: Geo38,
     stream: &CudaStream,
     pos0: usize,
     m: usize,
@@ -3194,7 +3275,8 @@ pub(super) fn route_taps_host(
             return Err(GpuError::shape(
                 WHAT,
                 format!(
-                    "route taps of positions {pos0}..{}: the last ubatch walk ran {p}..{} and                      the taps hold that walk's alone",
+                    "route taps of positions {pos0}..{}: the last ubatch walk ran {p}..{} and \
+                     the taps hold that walk's alone",
                     pos0 + m,
                     p + n
                 ),
@@ -3207,17 +3289,16 @@ pub(super) fn route_taps_host(
             ));
         }
     }
-    if taps.width < geo::EXPERTS {
+    if taps.width < g.experts {
         return Err(GpuError::shape(
             WHAT,
             format!(
                 "route taps of {} logits a token, fewer than the {} experts",
-                taps.width,
-                geo::EXPERTS
+                taps.width, g.experts
             ),
         ));
     }
-    let slots = geo::N_USED + 1;
+    let slots = g.w_pitch();
     let layers = taps
         .logits
         .iter()
@@ -3229,8 +3310,8 @@ pub(super) fn route_taps_host(
             layers
                 .iter()
                 .map(|(lg, id)| super::body38::RouteTap {
-                    logits: lg[t * taps.width..][..geo::EXPERTS].to_vec(),
-                    ids: id[t * slots..][..geo::N_USED].to_vec(),
+                    logits: lg[t * taps.width..][..g.experts].to_vec(),
+                    ids: id[t * slots..][..g.n_used].to_vec(),
                 })
                 .collect()
         })
@@ -3240,8 +3321,27 @@ pub(super) fn route_taps_host(
 #[cfg(test)]
 mod tests {
     use super::{
-        LoadKind, Span, SplitCosts, SplitWalk, UnitSpans, geo, refuse_split, unit_dense, unit_kept,
-        unit_rows, unit_widths,
+        Geo38, LoadKind, Span, SplitCosts, SplitWalk, UnitSpans, geo, refuse_split, unit_dense,
+        unit_kept, unit_rows, unit_widths,
+    };
+
+    const Q38_GEO: Geo38 = Geo38 {
+        hidden: 2560,
+        rank: 320,
+        n_head: 24,
+        v_heads: 48,
+        ff: 640,
+        experts: 512,
+        n_used: 10,
+    };
+    const Q4_GEO: Geo38 = Geo38 {
+        hidden: 2048,
+        rank: 256,
+        n_head: 16,
+        v_heads: 32,
+        ff: 512,
+        experts: 256,
+        n_used: 8,
     };
 
     /// The width rule's costs the A6000 records fitted: a row of one layer's
@@ -3258,8 +3358,8 @@ mod tests {
     /// Each of a unit's windows with the words a row of the buffer it cuts:
     /// `Arena38`'s, `Wide38`'s, the card route's, the input record's, the
     /// leg's and the wide mixes' layouts.
-    fn fields(u: &UnitSpans) -> [(&'static str, Span, usize); 14] {
-        let (hidden, wide, slots) = (geo::HIDDEN, geo::STREAMS * geo::HIDDEN, geo::N_USED + 1);
+    fn fields(g: Geo38, u: &UnitSpans) -> [(&'static str, Span, usize); 14] {
+        let (hidden, wide, slots) = (g.hidden, g.wide(), g.w_pitch());
         [
             ("tok", u.tok, 1),
             ("emb", u.emb, hidden),
@@ -3320,35 +3420,38 @@ mod tests {
     fn every_window_of_a_unit_lies_on_its_rows_and_the_units_cover_the_arena() {
         let rows = 7;
         let cut = unit_rows(rows, &[4, 3]).expect("a cut");
-        let units: Vec<UnitSpans> = cut.iter().map(|&(r0, m)| UnitSpans::of(r0, m)).collect();
-        let mut wrong = Vec::new();
-        for (k, (&(r0, m), u)) in cut.iter().zip(&units).enumerate() {
-            for (name, got, stride) in fields(u) {
-                let want = Span::rows(r0, m, stride);
-                if got != want {
+        for g in [Q38_GEO, Q4_GEO] {
+            let units: Vec<UnitSpans> =
+                cut.iter().map(|&(r0, m)| UnitSpans::of(g, r0, m)).collect();
+            let mut wrong = Vec::new();
+            for (k, (&(r0, m), u)) in cut.iter().zip(&units).enumerate() {
+                for (name, got, stride) in fields(g, u) {
+                    let want = Span::rows(r0, m, stride);
+                    if got != want {
+                        wrong.push(format!(
+                            "unit {k} `{name}`: window {got:?}, its rows {r0}..{} are {want:?}",
+                            r0 + m
+                        ));
+                    }
+                }
+            }
+            for (i, (name, first, stride)) in fields(g, &units[0]).into_iter().enumerate() {
+                let second = fields(g, &units[1])[i].1;
+                if first.off != 0 || first.off + first.len != second.off {
                     wrong.push(format!(
-                        "unit {k} `{name}`: window {got:?}, its rows {r0}..{} are {want:?}",
-                        r0 + m
+                        "`{name}`: {first:?} then {second:?} leave a gap or overlap"
+                    ));
+                }
+                if second.off + second.len != rows * stride {
+                    wrong.push(format!(
+                        "`{name}`: the units end at word {}, the arena's {rows} rows at {}",
+                        second.off + second.len,
+                        rows * stride
                     ));
                 }
             }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         }
-        for (i, (name, first, stride)) in fields(&units[0]).into_iter().enumerate() {
-            let second = fields(&units[1])[i].1;
-            if first.off != 0 || first.off + first.len != second.off {
-                wrong.push(format!(
-                    "`{name}`: {first:?} then {second:?} leave a gap or overlap"
-                ));
-            }
-            if second.off + second.len != rows * stride {
-                wrong.push(format!(
-                    "`{name}`: the units end at word {}, the arena's {rows} rows at {}",
-                    second.off + second.len,
-                    rows * stride
-                ));
-            }
-        }
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// A unit's rows that select nothing are the walk's leading ones cut by
@@ -3418,13 +3521,20 @@ mod tests {
                 // The rule splits 4,096 rows over 512 host experts, every
                 // walk splits 8.
                 let m = if w == SplitWalk::Rule { 4096 } else { 8 };
-                let cut = unit_widths(m, w, (load, Some(&A6000_SPLIT)), 512)
+                let cut = unit_widths(m, w, (load, Some(&A6000_SPLIT)), 512, Q38_GEO.n_used)
                     .expect_err("the cut refuses it too");
                 assert!(cut.to_string().contains(want), "{load:?} {w:?}: {cut}");
             }
             refuse_split(load, SplitWalk::Off).expect("one unit on every load");
             assert_eq!(
-                unit_widths(8, SplitWalk::Off, (load, Some(&A6000_SPLIT)), 512).expect("one unit"),
+                unit_widths(
+                    8,
+                    SplitWalk::Off,
+                    (load, Some(&A6000_SPLIT)),
+                    512,
+                    Q38_GEO.n_used
+                )
+                .expect("one unit"),
                 [8]
             );
         }
@@ -3439,7 +3549,15 @@ mod tests {
     /// 512-row walk does not.
     #[test]
     fn a_walk_splits_in_halves_where_its_cut_says() {
-        let at = |m, w, host| unit_widths(m, w, (LoadKind::Resident, Some(&A6000_SPLIT)), host);
+        let at = |m, w, host| {
+            unit_widths(
+                m,
+                w,
+                (LoadKind::Resident, Some(&A6000_SPLIT)),
+                host,
+                Q38_GEO.n_used,
+            )
+        };
         assert_eq!(at(4096, SplitWalk::Off, 512).unwrap(), [4096]);
         assert_eq!(at(1, SplitWalk::Every, 512).unwrap(), [1]);
         assert_eq!(at(7, SplitWalk::Every, 512).unwrap(), [4, 3]);
@@ -3447,7 +3565,13 @@ mod tests {
         assert_eq!(at(4096, SplitWalk::Rule, 512).unwrap(), [2048, 2048]);
         assert_eq!(at(512, SplitWalk::Rule, 512).unwrap(), [512]);
         assert_eq!(at(4096, SplitWalk::Rule, 0).unwrap(), [4096]);
-        let unpriced = unit_widths(4096, SplitWalk::Rule, (LoadKind::Resident, None), 512);
+        let unpriced = unit_widths(
+            4096,
+            SplitWalk::Rule,
+            (LoadKind::Resident, None),
+            512,
+            Q38_GEO.n_used,
+        );
         assert_eq!(unpriced.unwrap(), [4096]);
     }
 

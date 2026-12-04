@@ -440,6 +440,7 @@ pub(crate) struct Pipelines {
     /// The entries of two types: a pair of [`APART_GATE_UP`] for the pair, of
     /// [`APART_DOWN`] for the fold.
     pair_apart: Vec<((Quant, Quant), Pipeline)>,
+    pair_apart_scaled: Vec<((Quant, Quant), Pipeline)>,
     fold_apart: Vec<((Quant, Quant), Pipeline)>,
 }
 
@@ -493,6 +494,7 @@ impl Pipelines {
             fold_q8_0: library.pipeline_with_simdgroups("q8_0_down_fold", simdgroups)?,
             fold_q5k: library.pipeline_with_simdgroups("q5k_down_fold", simdgroups)?,
             pair_apart: apart("pair_swiglu", &APART_GATE_UP)?,
+            pair_apart_scaled: apart("pair_swiglu_scaled", &APART_GATE_UP)?,
             fold_apart: apart("down_fold", &APART_DOWN)?,
         })
     }
@@ -503,14 +505,7 @@ impl Pipelines {
     fn pair(&self, quant: Quant, shared: Quant, scaled: bool) -> Result<&Pipeline, DeviceError> {
         if scaled {
             if shared != quant {
-                return Err(super::range(
-                    PAIR,
-                    format!(
-                        "stacks of {} and a shared expert of {}: no scaled entry",
-                        quant.name(),
-                        shared.name()
-                    ),
-                ));
+                return Self::apart(&self.pair_apart_scaled, quant, shared, PAIR);
             }
             return self
                 .pair_scaled

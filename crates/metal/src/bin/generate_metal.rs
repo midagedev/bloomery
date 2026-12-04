@@ -1435,6 +1435,10 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             return bloomery_metal::arch::inkling2::plan::plan_of(model, &header, ctx, CTX_DEFAULT)
                 .map_err(plan::OpenError::Unreadable);
         }
+        if header.split().architecture() == Some(qwen4::ARCH) {
+            return bloomery_metal::arch::qwen4exp::plan::plan_of(model, &header, ctx, CTX_DEFAULT)
+                .map_err(plan::OpenError::Unreadable);
+        }
         // The census is read once: the cut of an unasked count, the room item and the device
         // line the plan prints all hold to the one figure.
         let device = plan::device_room();
@@ -1920,11 +1924,116 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         }
     }
 
+    /// The Qwen4 (`qwen4exp`) family's run on Metal: batched prompt prefill and
+    /// greedy decode over its own session, with host-resident PLE embeddings.
+    mod qwen4 {
+        use std::time::Instant;
+
+        use bloomery_metal::arch::qwen4exp::{ARCH as QWEN4_ARCH, Session, generate::greedy};
+        use bloomery_metal::device::MetalDevice;
+        use model_hf::ModelFile;
+
+        use super::{Args, CTX_DEFAULT, Draft, Prompt, Stream, fit};
+
+        pub const ARCH: &str = QWEN4_ARCH;
+
+        pub fn generate(a: &Args, path: &std::path::Path, file: ModelFile) -> Result<(), String> {
+            let other = [
+                (a.draft != Draft::None, "--draft"),
+                (a.mtp.is_some(), "--mtp"),
+                (a.mtp_check.is_some(), "--mtp-check"),
+                (a.pass_times.is_some(), "--pass-times"),
+                (a.logits_hash.is_some(), "--logits-hash"),
+                (a.draft_step_times.is_some(), "--draft-step-times"),
+                (a.repeat > 1, "--repeat"),
+            ];
+            if let Some((_, flag)) = other.iter().find(|(on, _)| *on) {
+                return Err(format!(
+                    "a {ARCH} file runs plain greedy steps: {flag} is another family's"
+                ));
+            }
+            let needs = matches!(a.prompt, Prompt::Text(_)) || !a.print_ids || !a.ignore_eos;
+            let tok = if needs {
+                Some(file.tokenizer().map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let prompt = match (&a.prompt, &tok) {
+                (Prompt::Text(t), Some(tok)) => tok.encode(t, true, false),
+                (Prompt::Ids(v), _) => v.clone(),
+                (Prompt::Text(_), None) => return Err("a text prompt with no tokenizer".into()),
+            };
+            if prompt.is_empty() {
+                return Err("the prompt has no ids".into());
+            }
+            let judged =
+                fit::at_open(file.header(), path, a.ctx, CTX_DEFAULT).map_err(|e| e.message)?;
+            if let Some(note) = judged.note() {
+                eprintln!("generate_metal: {note}");
+            }
+            let ctx = judged.ctx();
+            let instance = Session::instance_of(&file, ctx).map_err(|e| e.to_string())?;
+            let device = MetalDevice::open(instance).map_err(|e| e.to_string())?;
+            let t0 = Instant::now();
+            let mut session = Session::open(&device, device.library(), path, ctx, Some(&judged))
+                .map_err(|e| e.to_string())?;
+            drop(file);
+            let open_s = t0.elapsed().as_secs_f64();
+            let allocated = device.allocated_bytes().map_err(|e| e.to_string())?;
+            let eog: &[u32] = match (&tok, a.ignore_eos) {
+                (Some(tok), false) => tok.eog(),
+                _ => &[],
+            };
+            let mut stream = Stream {
+                decoder: tok
+                    .as_ref()
+                    .filter(|_| !a.print_ids)
+                    .map(|tok| tokenizer::Decoder::new(tok, true)),
+            };
+            let out = greedy(&mut session, &prompt, a.n, eog, |id| stream.id(id))
+                .map_err(|e| e.to_string())?;
+            if a.print_ids {
+                let ids: Vec<String> = out.ids.iter().map(u32::to_string).collect();
+                println!("{}", ids.join(","));
+            } else {
+                stream.finish();
+                println!();
+            }
+            let prompt_s = out.prompt_wall.as_secs_f64();
+            let decode_s = out.decode_wall.as_secs_f64();
+            eprintln!("# development-loop numbers: no lease, no witness");
+            eprintln!("model={}", path.display());
+            eprintln!("ctx={ctx}");
+            eprintln!("open_s={open_s:.3}");
+            eprintln!("device_allocated_bytes={allocated}");
+            if let Ok(bytes) = session.bytes() {
+                eprintln!("planned_bytes={}", bytes.held().requested);
+            }
+            eprintln!("prompt_ids={}", prompt.len());
+            eprintln!("prompt_s={prompt_s:.3}");
+            eprintln!("prompt_tok_s={:.1}", prompt.len() as f64 / prompt_s);
+            eprintln!("decode_tokens={}", out.tokens());
+            eprintln!("decode_s={decode_s:.3}");
+            if out.tokens() > 1 && decode_s > 0.0 {
+                eprintln!(
+                    "decode_tok_s={:.1}",
+                    out.tokens().saturating_sub(1) as f64 / decode_s
+                );
+            } else {
+                eprintln!("decode_tok_s=none");
+            }
+            Ok(())
+        }
+    }
+
     fn generate(a: &Args) -> Result<(), String> {
         let model = model_arg::resolve(&a.model)?;
         let file = ModelFile::open(&model.path).map_err(|e| e.to_string())?;
         if file.header().architecture() == Some(ink2::ARCH) {
             return ink2::generate(a, &model.path, file);
+        }
+        if file.header().architecture() == Some(qwen4::ARCH) {
+            return qwen4::generate(a, &model.path, file);
         }
         if let Some(w) = a.mx8 {
             return Err(format!(

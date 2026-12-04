@@ -83,15 +83,22 @@ use cuda_device::{
 use cuda_host::cuda_module;
 use std::sync::Arc;
 
-/// Values in one stream row: Qwen3.8's `n_embd`, and so the rows the PLE
-/// table's heads fill together. The gate holds a row per block in registers,
-/// so the width is fixed here and the launchers refuse any other.
+/// Values in one stream row: Qwen3.8's `n_embd` (2560) and Qwen4-35B-A3B's
+/// `n_embd` (2048), the rows the PLE table's heads fill together. The gate
+/// holds a row per block in registers, so the supported widths are fixed here
+/// and the launchers refuse any other.
 pub const ROW: usize = 2560;
-/// Values of a row one gate thread holds.
+pub const ROW_2048: usize = 2048;
+pub const ROWS: &[usize] = &[ROW, ROW_2048];
+/// Values of a row one gate thread holds at [`ROW`].
 pub const PER_THREAD: usize = ROW / RMS_THREADS;
-/// Values a thread loads together; five groups make its share of a row.
+/// Values a thread loads together; five groups at 2560, four at 2048.
 const GROUP: usize = 2;
-const _: () = assert!(PER_THREAD * RMS_THREADS == ROW && PER_THREAD == 5 * GROUP);
+const _: () = assert!(
+    PER_THREAD * RMS_THREADS == ROW
+        && PER_THREAD == 5 * GROUP
+        && ROW_2048 == 4 * GROUP * RMS_THREADS
+);
 /// The gate's block width, [`RMS_THREADS`]: the norm is `elem::rms_norm`'s
 /// tree, which is written for that many warps.
 const BLOCK: u32 = 256;
@@ -345,13 +352,14 @@ unsafe fn conv_unit<O: Slots>(
     x: &[f32],
     w: &[f32],
     pos: &[u32],
+    row: u32,
     hc: u32,
     m: u32,
     fault: FaultSink,
     out: &mut O,
     ring: &mut DisjointSlice<f32>,
 ) {
-    let ch = hc as usize * ROW;
+    let ch = hc as usize * row as usize;
     let m = m as usize;
     let gid = thread::blockIdx_x() as usize * CONV_BLOCK as usize + thread::threadIdx_x() as usize;
     if gid >= units(m) * ch {
@@ -438,17 +446,158 @@ unsafe fn conv_unit<O: Slots>(
     }
 }
 
+/// Gate block over `GROUPS * GROUP * RMS_THREADS` values per stream row.
+///
+/// # Safety
+/// The entry's launch contract holds for `row = GROUPS * GROUP * RMS_THREADS`,
+/// and the four shared pointers belong to this block alone.
+#[inline(always)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
+)]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
+)]
+unsafe fn gate_block<const GROUPS: usize>(
+    key: &[f32],
+    value: &[f32],
+    x: &[f32],
+    gk: &[f32],
+    gq: &[f32],
+    gc: &[f32],
+    eps: f32,
+    inv_sqrt_n: f32,
+    hc: u32,
+    m: u32,
+    fault: FaultSink,
+    gv: &mut DisjointSlice<f32>,
+    ngv: &mut DisjointSlice<f32>,
+    gate: &mut DisjointSlice<f32>,
+    (wsum, wsum_g, dots, gs): (*mut f32, *mut f32, *mut f64, *mut f32),
+) {
+    let row = GROUPS * GROUP * RMS_THREADS;
+    let b = thread::blockIdx_x() as usize;
+    let hc = hc as usize;
+    if b >= hc * m as usize {
+        return;
+    }
+    let (t, s) = (b / hc, b % hc);
+    let tid = thread::threadIdx_x() as usize;
+    let rb = b * row;
+    let vb = t * row;
+    let gb = s * row;
+    let mut kv = [[0.0f32; GROUP]; GROUPS];
+    let mut xv = [[0.0f32; GROUP]; GROUPS];
+    let mut av = [[0.0f32; GROUP]; GROUPS];
+    let mut qv = [[0.0f32; GROUP]; GROUPS];
+    let mut vv = [[0.0f32; GROUP]; GROUPS];
+    let mut pk = 0.0f32;
+    let mut px = 0.0f32;
+    for i in 0..GROUPS {
+        thread::__unroll_config::<0>();
+        // SAFETY: b < hc·m, s < hc, t < m, tid < RMS_THREADS, i < GROUPS -> inside launch contract.
+        unsafe {
+            kv[i] = pair(key, rb, tid, i);
+            xv[i] = pair(x, rb, tid, i);
+            av[i] = pair(gk, gb, tid, i);
+            qv[i] = pair(gq, gb, tid, i);
+            vv[i] = pair(value, vb, tid, i);
+        }
+        pk = sum_sq(pk, kv[i]);
+        px = sum_sq(px, xv[i]);
+    }
+    // SAFETY: wsum is this block's own shared allocation.
+    let (sk, sx) = unsafe { block_sums2(pk, px, tid, wsum) };
+    let norms_ok = sk.is_finite() & sx.is_finite();
+    let sck = rms_scale(sk, row as u32, eps);
+    let scx = rms_scale(sx, row as u32, eps);
+
+    let mut d = 0.0f64;
+    for i in 0..GROUPS {
+        thread::__unroll_config::<0>();
+        d = dot_pair(
+            d,
+            norm_gain(kv[i], sck, av[i]),
+            norm_gain(xv[i], scx, qv[i]),
+        );
+    }
+    // SAFETY: block-shared, RMS_THREADS == blockDim.x, each thread writes its own slot.
+    unsafe {
+        *dots.add(tid) = d;
+    }
+    thread::sync_threads();
+    if tid < 32 {
+        // SAFETY: block-shared, tid + 224 < RMS_THREADS == blockDim.x.
+        let (d0, d1, d2, d3, d4, d5, d6, d7) = unsafe {
+            (
+                *dots.add(tid),
+                *dots.add(tid + 32),
+                *dots.add(tid + 64),
+                *dots.add(tid + 96),
+                *dots.add(tid + 128),
+                *dots.add(tid + 160),
+                *dots.add(tid + 192),
+                *dots.add(tid + 224),
+            )
+        };
+        let mut acc = ((((((d0 + d1) + d2) + d3) + d4) + d5) + d6) + d7;
+        acc += warp::shuffle_xor_f64(acc, 16);
+        acc += warp::shuffle_xor_f64(acc, 8);
+        acc += warp::shuffle_xor_f64(acc, 4);
+        acc += warp::shuffle_xor_f64(acc, 2);
+        acc += warp::shuffle_xor_f64(acc, 1);
+        if tid == 0 {
+            let g = if norms_ok & acc.is_finite() {
+                gate_of(acc, inv_sqrt_n)
+            } else {
+                f32::NAN
+            };
+            // SAFETY: block-shared, one slot, written by thread 0 alone.
+            unsafe {
+                *gs = g;
+                *gate.get_unchecked_mut(b) = g;
+            }
+        }
+    }
+    thread::sync_threads();
+    // SAFETY: block-shared, one slot, written before the barrier above.
+    let g = unsafe { *gs };
+
+    let mut wv = [[0.0f32; GROUP]; GROUPS];
+    let mut pg = 0.0f32;
+    for i in 0..GROUPS {
+        thread::__unroll_config::<0>();
+        wv[i] = scaled(vv[i], g);
+        pg = sum_sq(pg, wv[i]);
+    }
+    // SAFETY: wsum_g is this block's own shared allocation.
+    let sg = unsafe { block_sum(pg, tid, wsum_g) };
+    let scg = if sg.is_finite() {
+        rms_scale(sg, row as u32, eps)
+    } else {
+        f32::NAN
+    };
+    for i in 0..GROUPS {
+        thread::__unroll_config::<0>();
+        // SAFETY: inside launch contract; thread owns these positions alone.
+        unsafe {
+            let c = pair(gc, gb, tid, i);
+            store_pair(gv, rb, tid, i, wv[i]);
+            store_pair(ngv, rb, tid, i, norm_gain(wv[i], scg, c));
+        }
+    }
+    if tid == 0 && !(g.is_finite() & sg.is_finite()) {
+        fault.raise(FaultSite::Ple);
+    }
+}
+
 #[cuda_module]
 mod ple_kernels {
     use super::*;
 
-    /// Block `b` is stream `s = b % hc` of token `t = b / hc`: it
-    /// normalizes key row `key[b·ROW ..]` and stream `x[b·ROW ..]` (gains
-    /// `gk`, `gq` row `s`), dots them in f64, turns the dot into the gate
-    /// ([`gate_of`]) — stored at `gate[b]` — writes `gv[b·ROW + d] =
-    /// value[t·ROW + d]·gate` and `ngv`, `gv` normalized and scaled by `gc`
-    /// row `s`. The block guard is uniform, so no barrier and no warp
-    /// collective is skipped.
+    /// Block `b` is stream `s = b % hc` of token `t = b / hc` at row width 2560.
     #[allow(
         clippy::too_many_arguments,
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
@@ -490,186 +639,79 @@ mod ple_kernels {
         static mut WSUM_G: SharedArray<f32, RMS_WARPS> = SharedArray::UNINIT;
         static mut DOT: SharedArray<f64, RMS_THREADS> = SharedArray::UNINIT;
         static mut GATE: SharedArray<f32, 1> = SharedArray::UNINIT;
-
-        let b = thread::blockIdx_x() as usize;
-        let hc = hc as usize;
-        if b >= hc * m as usize {
-            return;
-        }
-        let (t, s) = (b / hc, b % hc);
-        let tid = thread::threadIdx_x() as usize;
-        let rb = b * ROW;
-        let vb = t * ROW;
-        let gb = s * ROW;
-        // SAFETY: b < hc·m, so rb + ROW <= m·hc·ROW bounds key and x; s < hc,
-        // so gb + ROW <= hc·ROW bounds gk and gq — by the launch contract.
-        // tid < RMS_THREADS, every group index is below 5.
-        let (k0, k1, k2, k3, k4, x0, x1, x2, x3, x4) = unsafe {
-            (
-                pair(key, rb, tid, 0),
-                pair(key, rb, tid, 1),
-                pair(key, rb, tid, 2),
-                pair(key, rb, tid, 3),
-                pair(key, rb, tid, 4),
-                pair(x, rb, tid, 0),
-                pair(x, rb, tid, 1),
-                pair(x, rb, tid, 2),
-                pair(x, rb, tid, 3),
-                pair(x, rb, tid, 4),
-            )
-        };
-        // SAFETY: as above for gk and gq; t < m, so vb + ROW <= m·ROW bounds
-        // value (launch contract).
-        let (a0, a1, a2, a3, a4, q0, q1, q2, q3, q4) = unsafe {
-            (
-                pair(gk, gb, tid, 0),
-                pair(gk, gb, tid, 1),
-                pair(gk, gb, tid, 2),
-                pair(gk, gb, tid, 3),
-                pair(gk, gb, tid, 4),
-                pair(gq, gb, tid, 0),
-                pair(gq, gb, tid, 1),
-                pair(gq, gb, tid, 2),
-                pair(gq, gb, tid, 3),
-                pair(gq, gb, tid, 4),
-            )
-        };
-        // SAFETY: t < m, so vb + ROW <= m·ROW <= value.len() (launch
-        // contract); tid < RMS_THREADS, every group index is below 5.
-        let (v0, v1, v2, v3, v4) = unsafe {
-            (
-                pair(value, vb, tid, 0),
-                pair(value, vb, tid, 1),
-                pair(value, vb, tid, 2),
-                pair(value, vb, tid, 3),
-                pair(value, vb, tid, 4),
-            )
-        };
-
-        let pk = sum_sq(sum_sq(sum_sq(sum_sq(sum_sq(0.0, k0), k1), k2), k3), k4);
-        let px = sum_sq(sum_sq(sum_sq(sum_sq(sum_sq(0.0, x0), x1), x2), x3), x4);
-        // SAFETY: WSUM is this block's own shared allocation, reached only
-        // through `block_sums2`.
-        let (sk, sx) =
-            unsafe { block_sums2(pk, px, tid, SharedArray::as_raw_mut_ptr(&raw mut WSUM)) };
-        let norms_ok = sk.is_finite() & sx.is_finite();
-        let sck = rms_scale(sk, ROW as u32, eps);
-        let scx = rms_scale(sx, ROW as u32, eps);
-
-        let d = dot_pair(0.0, norm_gain(k0, sck, a0), norm_gain(x0, scx, q0));
-        let d = dot_pair(d, norm_gain(k1, sck, a1), norm_gain(x1, scx, q1));
-        let d = dot_pair(d, norm_gain(k2, sck, a2), norm_gain(x2, scx, q2));
-        let d = dot_pair(d, norm_gain(k3, sck, a3), norm_gain(x3, scx, q3));
-        let d = dot_pair(d, norm_gain(k4, sck, a4), norm_gain(x4, scx, q4));
-        // SAFETY: DOT and GATE are this block's own shared allocations; the
-        // raw form is the only way to reach them without a reference to a
-        // `static mut`. Every access below is inside their lengths and
-        // ordered by `sync_threads`.
-        let (dots, gs) = unsafe {
-            (
+        // SAFETY: the launch contract holds for row = 2560 and the shared arrays are this block's.
+        unsafe {
+            let sh = (
+                SharedArray::as_raw_mut_ptr(&raw mut WSUM),
+                SharedArray::as_raw_mut_ptr(&raw mut WSUM_G),
                 SharedArray::as_raw_mut_ptr(&raw mut DOT),
                 SharedArray::as_raw_mut_ptr(&raw mut GATE),
-            )
-        };
-        // SAFETY: block-shared, RMS_THREADS == blockDim.x, each thread writes
-        // its own slot before the barrier that publishes it.
-        unsafe {
-            *dots.add(tid) = d;
-        }
-        thread::sync_threads();
-        if tid < 32 {
-            // Warp 0: lane `l` sums slots l, l + 32, …, l + 224 in order, then
-            // the lanes meet in the xor butterfly (16, 8, 4, 2, 1).
-            // SAFETY: block-shared, tid + 224 < RMS_THREADS == blockDim.x,
-            // every slot written before the barrier above.
-            let (d0, d1, d2, d3, d4, d5, d6, d7) = unsafe {
-                (
-                    *dots.add(tid),
-                    *dots.add(tid + 32),
-                    *dots.add(tid + 64),
-                    *dots.add(tid + 96),
-                    *dots.add(tid + 128),
-                    *dots.add(tid + 160),
-                    *dots.add(tid + 192),
-                    *dots.add(tid + 224),
-                )
-            };
-            let mut acc = ((((((d0 + d1) + d2) + d3) + d4) + d5) + d6) + d7;
-            acc += warp::shuffle_xor_f64(acc, 16);
-            acc += warp::shuffle_xor_f64(acc, 8);
-            acc += warp::shuffle_xor_f64(acc, 4);
-            acc += warp::shuffle_xor_f64(acc, 2);
-            acc += warp::shuffle_xor_f64(acc, 1);
-            if tid == 0 {
-                let g = if norms_ok & acc.is_finite() {
-                    gate_of(acc, inv_sqrt_n)
-                } else {
-                    f32::NAN
-                };
-                // SAFETY: block-shared, one slot, written by thread 0 alone
-                // before the barrier that publishes it.
-                unsafe {
-                    *gs = g;
-                }
-                // SAFETY: b < hc·m <= gate.len() by the launch contract; only
-                // thread 0 of block b writes gate[b].
-                unsafe {
-                    *gate.get_unchecked_mut(b) = g;
-                }
-            }
-        }
-        thread::sync_threads();
-        // SAFETY: block-shared, one slot, written before the barrier above.
-        let g = unsafe { *gs };
-
-        let (w0, w1, w2, w3, w4) = (
-            scaled(v0, g),
-            scaled(v1, g),
-            scaled(v2, g),
-            scaled(v3, g),
-            scaled(v4, g),
-        );
-        let pg = sum_sq(sum_sq(sum_sq(sum_sq(sum_sq(0.0, w0), w1), w2), w3), w4);
-        // SAFETY: WSUM_G is this block's own shared allocation, reached only
-        // through `block_sum`.
-        let sg = unsafe { block_sum(pg, tid, SharedArray::as_raw_mut_ptr(&raw mut WSUM_G)) };
-        let scg = if sg.is_finite() {
-            rms_scale(sg, ROW as u32, eps)
-        } else {
-            f32::NAN
-        };
-        // SAFETY: s < hc, so gb + ROW <= hc·ROW <= gc.len() (launch
-        // contract); tid < RMS_THREADS, every group index is below 5.
-        let (c0, c1, c2, c3, c4) = unsafe {
-            (
-                pair(gc, gb, tid, 0),
-                pair(gc, gb, tid, 1),
-                pair(gc, gb, tid, 2),
-                pair(gc, gb, tid, 3),
-                pair(gc, gb, tid, 4),
-            )
-        };
-        // SAFETY: b < hc·m, so rb + ROW <= m·hc·ROW bounds gv and ngv (launch
-        // contract); tid < RMS_THREADS, every group index is below 5, and row
-        // b's positions of this thread are written by this thread alone.
-        unsafe {
-            store_pair(&mut gv, rb, tid, 0, w0);
-            store_pair(&mut gv, rb, tid, 1, w1);
-            store_pair(&mut gv, rb, tid, 2, w2);
-            store_pair(&mut gv, rb, tid, 3, w3);
-            store_pair(&mut gv, rb, tid, 4, w4);
-            store_pair(&mut ngv, rb, tid, 0, norm_gain(w0, scg, c0));
-            store_pair(&mut ngv, rb, tid, 1, norm_gain(w1, scg, c1));
-            store_pair(&mut ngv, rb, tid, 2, norm_gain(w2, scg, c2));
-            store_pair(&mut ngv, rb, tid, 3, norm_gain(w3, scg, c3));
-            store_pair(&mut ngv, rb, tid, 4, norm_gain(w4, scg, c4));
-        }
-        if tid == 0 && !(g.is_finite() & sg.is_finite()) {
-            fault.raise(FaultSite::Ple);
+            );
+            gate_block::<5>(
+                key, value, x, gk, gq, gc, eps, inv_sqrt_n, hc, m, fault, &mut gv, &mut ngv,
+                &mut gate, sh,
+            );
         }
     }
 
-    /// Thread `(u, c)` — unit `u`, channel `c` of `hc·ROW` — runs its unit's
+    /// [`ple_gate`] at row width 2048 (Qwen4-35B-A3B).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            key.len() >= m * hc * 2048,
+            value.len() >= m * 2048,
+            x.len() >= m * hc * 2048,
+            gk.len() >= hc * 2048,
+            gq.len() >= hc * 2048,
+            gc.len() >= hc * 2048,
+            gv.len() >= m * hc * 2048,
+            ngv.len() >= m * hc * 2048,
+            gate.len() >= m * hc
+        )
+    )]
+    pub fn ple_gate_2048(
+        key: &[f32],
+        value: &[f32],
+        x: &[f32],
+        gk: &[f32],
+        gq: &[f32],
+        gc: &[f32],
+        eps: f32,
+        inv_sqrt_n: f32,
+        hc: u32,
+        m: u32,
+        fault: FaultSink,
+        mut gv: DisjointSlice<f32>,
+        mut ngv: DisjointSlice<f32>,
+        mut gate: DisjointSlice<f32>,
+    ) {
+        static mut WSUM: SharedArray<f32, { 2 * RMS_WARPS }> = SharedArray::UNINIT;
+        static mut WSUM_G: SharedArray<f32, RMS_WARPS> = SharedArray::UNINIT;
+        static mut DOT: SharedArray<f64, RMS_THREADS> = SharedArray::UNINIT;
+        static mut GATE: SharedArray<f32, 1> = SharedArray::UNINIT;
+        // SAFETY: the launch contract holds for row = 2048 and the shared arrays are this block's.
+        unsafe {
+            let sh = (
+                SharedArray::as_raw_mut_ptr(&raw mut WSUM),
+                SharedArray::as_raw_mut_ptr(&raw mut WSUM_G),
+                SharedArray::as_raw_mut_ptr(&raw mut DOT),
+                SharedArray::as_raw_mut_ptr(&raw mut GATE),
+            );
+            gate_block::<4>(
+                key, value, x, gk, gq, gc, eps, inv_sqrt_n, hc, m, fault, &mut gv, &mut ngv,
+                &mut gate, sh,
+            );
+        }
+    }
+
+    /// Thread `(u, c)` — unit `u`, channel `c` of `hc·row` — runs its unit's
     /// tokens (module doc): the conv of `ngv` over the taps, [`silu`], and
     /// `out[t·ch + c] = x[t·ch + c] + (gv[t·ch + c] + conv)`; unit 0
     /// afterwards writes `ngv` of the call's last `min(m, RING_ROWS)` tokens
@@ -686,13 +728,14 @@ mod ple_kernels {
         block = (128, 1, 1),
         requires = (
             m >= 1,
-            ngv.len() >= m * hc * 2560,
-            gv.len() >= m * hc * 2560,
-            x.len() >= m * hc * 2560,
-            w.len() >= 4 * hc * 2560,
+            row >= 1,
+            ngv.len() >= m * hc * row,
+            gv.len() >= m * hc * row,
+            x.len() >= m * hc * row,
+            w.len() >= 4 * hc * row,
             pos.len() >= m,
-            out.len() >= m * hc * 2560,
-            ring.len() >= 17 * hc * 2560
+            out.len() >= m * hc * row,
+            ring.len() >= 17 * hc * row
         )
     )]
     pub fn ple_conv(
@@ -701,6 +744,7 @@ mod ple_kernels {
         x: &[f32],
         w: &[f32],
         pos: &[u32],
+        row: u32,
         hc: u32,
         m: u32,
         fault: FaultSink,
@@ -708,7 +752,7 @@ mod ple_kernels {
         mut ring: DisjointSlice<f32>,
     ) {
         // SAFETY: the launch contract above holds, with its grid.
-        unsafe { conv_unit(ngv, gv, x, w, pos, hc, m, fault, &mut out, &mut ring) };
+        unsafe { conv_unit(ngv, gv, x, w, pos, row, hc, m, fault, &mut out, &mut ring) };
     }
 
     /// [`ple_conv`] writing `out` as BF16 values, each rounded to nearest
@@ -726,13 +770,14 @@ mod ple_kernels {
         block = (128, 1, 1),
         requires = (
             m >= 1,
-            ngv.len() >= m * hc * 2560,
-            gv.len() >= m * hc * 2560,
-            x.len() >= m * hc * 2560,
-            w.len() >= 4 * hc * 2560,
+            row >= 1,
+            ngv.len() >= m * hc * row,
+            gv.len() >= m * hc * row,
+            x.len() >= m * hc * row,
+            w.len() >= 4 * hc * row,
             pos.len() >= m,
-            out.len() >= m * hc * 2560,
-            ring.len() >= 17 * hc * 2560
+            out.len() >= m * hc * row,
+            ring.len() >= 17 * hc * row
         )
     )]
     pub fn ple_conv_bf16(
@@ -741,6 +786,7 @@ mod ple_kernels {
         x: &[f32],
         w: &[f32],
         pos: &[u32],
+        row: u32,
         hc: u32,
         m: u32,
         fault: FaultSink,
@@ -748,7 +794,7 @@ mod ple_kernels {
         mut ring: DisjointSlice<f32>,
     ) {
         // SAFETY: the launch contract above holds, with its grid.
-        unsafe { conv_unit(ngv, gv, x, w, pos, hc, m, fault, &mut out, &mut ring) };
+        unsafe { conv_unit(ngv, gv, x, w, pos, row, hc, m, fault, &mut out, &mut ring) };
     }
 }
 
@@ -796,16 +842,28 @@ pub struct PleConvArgs<'a> {
     pub ring: &'a mut DeviceBuffer<f32>,
 }
 
+/// `1/√row` as ik computes the score's scale: `1.0f / sqrtf((float) n_embd)`.
+#[must_use]
+pub fn inv_sqrt_row_of(row: usize) -> f32 {
+    1.0 / (row as f32).sqrt()
+}
+
 /// `1/√ROW` as ik computes the score's scale: `1.0f / sqrtf((float) n_embd)`.
 #[must_use]
 pub fn inv_sqrt_row() -> f32 {
-    1.0 / (ROW as f32).sqrt()
+    inv_sqrt_row_of(ROW)
+}
+
+/// f32s of one sequence's conv ring for `hc` streams of `row` values: `RING_ROWS·hc·row`.
+#[must_use]
+pub fn ring_len_of(hc: usize, row: usize) -> usize {
+    RING_ROWS * hc * row
 }
 
 /// f32s of one sequence's conv ring for `hc` streams: `RING_ROWS·hc·ROW`.
 #[must_use]
 pub fn ring_len(hc: usize) -> usize {
-    RING_ROWS * hc * ROW
+    ring_len_of(hc, ROW)
 }
 
 /// The loaded PLE module. Owns no stream: each enqueue takes the engine
@@ -823,51 +881,102 @@ impl PleKernels {
         Ok(PleKernels { module })
     }
 
-    /// Enqueue the gate: `hc·m` blocks of [`BLOCK`] threads, per the module
-    /// contract. Asynchronous, allocation-free, capturable.
+    /// Enqueue the gate at row width [`ROW`]: `hc·m` blocks of [`BLOCK`] threads.
     pub fn enqueue_gate(&self, stream: &CudaStream, a: PleGateArgs<'_>) -> Result<(), GpuError> {
+        self.enqueue_gate_row(stream, ROW, a)
+    }
+
+    /// Enqueue the gate at `row` ([`ROW`] or [`ROW_2048`]): `hc·m` blocks of [`BLOCK`] threads.
+    /// Asynchronous, allocation-free, capturable.
+    pub fn enqueue_gate_row(
+        &self,
+        stream: &CudaStream,
+        row: usize,
+        a: PleGateArgs<'_>,
+    ) -> Result<(), GpuError> {
         const WHAT: &str = "ple enqueue_gate";
         let blocks = check_rows(WHAT, a.hc, a.m)?;
-        need(WHAT, "key", a.key.len(), blocks * ROW)?;
-        need(WHAT, "value", a.value.len(), a.m * ROW)?;
-        need(WHAT, "x", a.x.len(), blocks * ROW)?;
-        need(WHAT, "gain_key", a.gain_key.len(), a.hc * ROW)?;
-        need(WHAT, "gain_query", a.gain_query.len(), a.hc * ROW)?;
-        need(WHAT, "gain_conv", a.gain_conv.len(), a.hc * ROW)?;
-        need(WHAT, "gv", a.gv.len(), blocks * ROW)?;
-        need(WHAT, "ngv", a.ngv.len(), blocks * ROW)?;
+        need(WHAT, "key", a.key.len(), blocks * row)?;
+        need(WHAT, "value", a.value.len(), a.m * row)?;
+        need(WHAT, "x", a.x.len(), blocks * row)?;
+        need(WHAT, "gain_key", a.gain_key.len(), a.hc * row)?;
+        need(WHAT, "gain_query", a.gain_query.len(), a.hc * row)?;
+        need(WHAT, "gain_conv", a.gain_conv.len(), a.hc * row)?;
+        need(WHAT, "gv", a.gv.len(), blocks * row)?;
+        need(WHAT, "ngv", a.ngv.len(), blocks * row)?;
         need(WHAT, "gate", a.gate.len(), blocks)?;
         let grid = launch_u32(WHAT, "hc·m", blocks)?;
         let hc = launch_u32(WHAT, "hc", a.hc)?;
         let m = launch_u32(WHAT, "m", a.m)?;
-        let prep = self
-            .module
-            .prepare_ple_gate(LaunchConfig1D::new(grid, BLOCK, 0))?;
-        self.module.ple_gate(
-            stream,
-            &prep,
-            a.key,
-            a.value,
-            a.x,
-            a.gain_key,
-            a.gain_query,
-            a.gain_conv,
-            a.eps,
-            inv_sqrt_row(),
-            hc,
-            m,
-            a.fault,
-            a.gv,
-            a.ngv,
-            a.gate,
-        )?;
+        let cfg = LaunchConfig1D::new(grid, BLOCK, 0);
+        let inv = inv_sqrt_row_of(row);
+        match row {
+            ROW => {
+                let prep = self.module.prepare_ple_gate(cfg)?;
+                self.module.ple_gate(
+                    stream,
+                    &prep,
+                    a.key,
+                    a.value,
+                    a.x,
+                    a.gain_key,
+                    a.gain_query,
+                    a.gain_conv,
+                    a.eps,
+                    inv,
+                    hc,
+                    m,
+                    a.fault,
+                    a.gv,
+                    a.ngv,
+                    a.gate,
+                )?;
+            }
+            ROW_2048 => {
+                let prep = self.module.prepare_ple_gate_2048(cfg)?;
+                self.module.ple_gate_2048(
+                    stream,
+                    &prep,
+                    a.key,
+                    a.value,
+                    a.x,
+                    a.gain_key,
+                    a.gain_query,
+                    a.gain_conv,
+                    a.eps,
+                    inv,
+                    hc,
+                    m,
+                    a.fault,
+                    a.gv,
+                    a.ngv,
+                    a.gate,
+                )?;
+            }
+            other => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("ple gate row width {other} is not in {ROWS:?}"),
+                ));
+            }
+        }
         Ok(())
     }
 
-    /// Enqueue the conv and the stream update: `⌈units(m)·hc·ROW / 128⌉`
-    /// blocks of 128 threads, the ring read and written in place.
-    /// Asynchronous, allocation-free, capturable.
+    /// Enqueue the conv and the stream update at row width [`ROW`].
     pub fn enqueue_conv(&self, stream: &CudaStream, a: PleConvArgs<'_>) -> Result<(), GpuError> {
+        self.enqueue_conv_row(stream, ROW, a)
+    }
+
+    /// Enqueue the conv and the stream update at row width `row`:
+    /// `⌈units(m)·hc·row / 128⌉` blocks of 128 threads, the ring read and written in place.
+    /// Asynchronous, allocation-free, capturable.
+    pub fn enqueue_conv_row(
+        &self,
+        stream: &CudaStream,
+        row: usize,
+        a: PleConvArgs<'_>,
+    ) -> Result<(), GpuError> {
         const WHAT: &str = "ple enqueue_conv";
         if (a.taps, a.dilation) != (TAPS, DILATION) {
             return Err(GpuError::shape(
@@ -879,19 +988,23 @@ impl PleKernels {
                 ),
             ));
         }
+        if row == 0 {
+            return Err(GpuError::shape(WHAT, "row width is 0"));
+        }
         let blocks = check_rows(WHAT, a.hc, a.m)?;
-        let ch = a.hc * ROW;
-        need(WHAT, "ngv", a.ngv.len(), blocks * ROW)?;
-        need(WHAT, "gv", a.gv.len(), blocks * ROW)?;
-        need(WHAT, "x", a.x.len(), blocks * ROW)?;
+        let ch = a.hc * row;
+        need(WHAT, "ngv", a.ngv.len(), blocks * row)?;
+        need(WHAT, "gv", a.gv.len(), blocks * row)?;
+        need(WHAT, "x", a.x.len(), blocks * row)?;
         need(WHAT, "w", a.w.len(), TAPS * ch)?;
         need(WHAT, "pos", a.pos.len(), a.m)?;
-        need(WHAT, "out", a.out.len(), blocks * ROW)?;
-        need(WHAT, "ring", a.ring.len(), ring_len(a.hc))?;
+        need(WHAT, "out", a.out.len(), blocks * row)?;
+        need(WHAT, "ring", a.ring.len(), ring_len_of(a.hc, row))?;
         let threads = units(a.m).checked_mul(ch).ok_or_else(|| {
             GpuError::shape(WHAT, format!("units·channels overflows at m={}", a.m))
         })?;
         let grid = launch_u32(WHAT, "grid", threads.div_ceil(CONV_BLOCK as usize))?;
+        let row_u = launch_u32(WHAT, "row", row)?;
         let hc = launch_u32(WHAT, "hc", a.hc)?;
         let m = launch_u32(WHAT, "m", a.m)?;
         let cfg = LaunchConfig1D::new(grid, CONV_BLOCK, 0);
@@ -899,29 +1012,39 @@ impl PleKernels {
         match a.out {
             Streams::F32(out) => {
                 let prep = self.module.prepare_ple_conv(cfg)?;
-                self.module
-                    .ple_conv(stream, &prep, ngv, gv, x, w, pos, hc, m, fault, out, a.ring)?;
+                self.module.ple_conv(
+                    stream, &prep, ngv, gv, x, w, pos, row_u, hc, m, fault, out, a.ring,
+                )?;
             }
             Streams::Bf16(out) => {
                 let prep = self.module.prepare_ple_conv_bf16(cfg)?;
-                self.module
-                    .ple_conv_bf16(stream, &prep, ngv, gv, x, w, pos, hc, m, fault, out, a.ring)?;
+                self.module.ple_conv_bf16(
+                    stream, &prep, ngv, gv, x, w, pos, row_u, hc, m, fault, out, a.ring,
+                )?;
             }
         }
         Ok(())
     }
 
-    /// Zero a sequence's conv ring (a model's reset). The conv reads zero
-    /// before the sequence start whatever the ring holds; this keeps a
-    /// ring's content a function of the current sequence alone. Asynchronous
-    /// on `stream`, capturable as a memset node.
+    /// Zero a sequence's conv ring (a model's reset) at row width [`ROW`].
     pub fn reset_ring(
         &self,
         stream: &CudaStream,
         ring: &mut DeviceBuffer<f32>,
         hc: usize,
     ) -> Result<(), GpuError> {
-        need("ple reset_ring", "ring", ring.len(), ring_len(hc))?;
+        self.reset_ring_row(stream, ring, hc, ROW)
+    }
+
+    /// Zero a sequence's conv ring (a model's reset) at row width `row`.
+    pub fn reset_ring_row(
+        &self,
+        stream: &CudaStream,
+        ring: &mut DeviceBuffer<f32>,
+        hc: usize,
+        row: usize,
+    ) -> Result<(), GpuError> {
+        need("ple reset_ring", "ring", ring.len(), ring_len_of(hc, row))?;
         ring.zero_raw(stream)?;
         Ok(())
     }

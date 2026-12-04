@@ -26,8 +26,8 @@ use models::{
 };
 
 use super::hparams::{
-    ATTN_STEMS, EXP_LAYER_STEMS, FfnKind, GDN_STEMS, Hparams, NORM_STEMS, PLE_STEMS, Variant,
-    expert_ff, refuse_unless, sections,
+    ATTN_STEMS, EXP_HC_BASE_STEMS, EXP_MOE_STEMS, FfnKind, GDN_MERGED_STEMS, GDN_STEMS,
+    HC_MERGED_PAIRS, Hparams, NORM_STEMS, PLE_STEMS, Variant, expert_ff, refuse_unless, sections,
 };
 use super::place::{PlaceError, PlanInputs};
 use super::spec::{arch_of, dense_at, out_gate, routed_at};
@@ -359,20 +359,30 @@ fn tensor<'a>(draft: &'a Split, name: &str) -> Result<&'a TensorInfo, PlacementE
 /// no tensor of another layer.
 fn layer_tensors(draft: &Split, index: usize) -> Result<(), PlacementError> {
     let own = |stem: &&str| format!("blk.{index}.{stem}");
-    let required: Vec<String> = ATTN_STEMS
+    let names: Vec<&str> = draft.iter_tensors().map(|(_, t)| t.name.as_str()).collect();
+    let mut required: Vec<String> = ATTN_STEMS
         .iter()
         .filter(|s| !INDEXER_STEMS.contains(s))
-        .chain(EXP_LAYER_STEMS)
+        .chain(EXP_HC_BASE_STEMS)
+        .chain(EXP_MOE_STEMS)
         .chain(NEXTN_STEMS)
         .map(own)
         .collect();
+    for &(merged, (a, b)) in HC_MERGED_PAIRS {
+        let nm = own(&merged);
+        if names.contains(&nm.as_str()) {
+            required.push(nm);
+        } else {
+            required.push(own(&a));
+            required.push(own(&b));
+        }
+    }
     let allowed: Vec<String> = INDEXER_STEMS.iter().map(own).collect();
     let ple: Vec<String> = PLE_STEMS
         .iter()
         .map(own)
         .chain(["per_layer_token_embd.weight".to_string()])
         .collect();
-    let names: Vec<&str> = draft.iter_tensors().map(|(_, t)| t.name.as_str()).collect();
     if let Some(name) = names.iter().find(|n| ple.iter().any(|p| p == *n)) {
         return Err(PlacementError::Tensor {
             name: (*name).to_string(),
@@ -409,7 +419,12 @@ fn layer_tensors(draft: &Split, index: usize) -> Result<(), PlacementError> {
         })
         .collect();
     if let Some(name) = other.first() {
-        let kind = if GDN_STEMS.iter().chain(NORM_STEMS).any(|s| own(s) == *name) {
+        let kind = if GDN_STEMS
+            .iter()
+            .chain(GDN_MERGED_STEMS)
+            .chain(NORM_STEMS)
+            .any(|s| own(s) == *name)
+        {
             "a GDN or block-norm stem, and the MTP layer is attention under hyper-connections"
         } else {
             "not the MTP layer's"
@@ -548,8 +563,8 @@ const OWN_DRAFT_STEMS: &[&str] = &[EH_PROJ, ENORM, HNORM, SHARED_HEAD_NORM];
 /// kind ([`Variant::ffn`]), then the layer's own.
 pub(super) fn draft_stems(variant: Variant) -> impl Iterator<Item = &'static str> {
     let ffn = match variant.ffn() {
-        FfnKind::Routed => ROUTED_DRAFT_STEMS,
-        FfnKind::Dense => DENSE_DRAFT_STEMS,
+        Some(FfnKind::Dense) => DENSE_DRAFT_STEMS,
+        Some(FfnKind::Routed) | None => ROUTED_DRAFT_STEMS,
     };
     ATTN_DRAFT_STEMS
         .iter()
@@ -691,7 +706,7 @@ fn tail_of(tensors: &ModelTensors, index: usize) -> Vec<&ModelTensor> {
 /// attention block and the join alone ([`InFile::Ffnless`]). One or two of the
 /// three is a partial block, which [`shaped`] names.
 fn ffnless(hp: &Hparams, tail: &[&ModelTensor]) -> bool {
-    hp.variant.ffn() == FfnKind::Dense
+    hp.variant.ffn() == Some(FfnKind::Dense)
         && !tail.iter().any(|t| {
             DENSE_DRAFT_STEMS
                 .iter()
@@ -870,7 +885,12 @@ fn require_widths(
 /// variant ([`Variant::ffn`]) over `blk.{index}`'s own tensors.
 fn ffn_of(hp: &Hparams, tensors: &ModelTensors, index: usize) -> Result<Ffn, PlacementError> {
     let arch = arch_of(hp.variant);
-    match hp.variant.ffn() {
+    let kind = hp.variant.ffn().unwrap_or(if hp.n_expert > 0 {
+        FfnKind::Routed
+    } else {
+        FfnKind::Dense
+    });
+    match kind {
         FfnKind::Dense => {
             let ffn = dense_at(hp, arch, index)?;
             let Ffn::Dense { ff, .. } = &ffn else {

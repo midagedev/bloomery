@@ -1120,6 +1120,8 @@ mod tests {
         );
     }
 
+    // PIN(2026-12-04): IQ4_NL joined `EmbedEntry` (`embed_rows_iq4nl`, 8 × 18 B
+    // blocks per 256 values) so unsloth GGUFs with IQ4_NL `token_embd` load on card.
     #[test]
     fn embed_admits_exactly_the_pinned_pairs() {
         assert_eq!(
@@ -1131,6 +1133,7 @@ mod tests {
                 (GgmlType::Q5_K, EmbedEntry::Q5k),
                 (GgmlType::Q6_K, EmbedEntry::Q6k),
                 (GgmlType::BF16, EmbedEntry::Bf16),
+                (GgmlType::IQ4_NL, EmbedEntry::Iq4nl),
                 (GgmlType::IQ4_XS, EmbedEntry::Iq4xs),
             ]
         );
@@ -1143,6 +1146,7 @@ mod tests {
     // PIN(2026-10-25): IQ2_XS, IQ1_S, IQ2_S and IQ1_M load as the file's
     // blocks, as IQ2_XXS does; every other pair is unchanged.
     // PIN(2026-10-26): ordinary IQ4_XS matrices retain their file blocks (UTC).
+    // PIN(2026-12-04): ordinary IQ4_NL matrices retain their file blocks (`embed_rows_iq4nl`).
     #[test]
     fn the_card_layouts_are_the_pinned_pairs() {
         assert_eq!(
@@ -1162,6 +1166,7 @@ mod tests {
                 (GgmlType::IQ2_XXS, CardFormat::KQuant),
                 (GgmlType::IQ2_XS, CardFormat::KQuant),
                 (GgmlType::IQ1_S, CardFormat::KQuant),
+                (GgmlType::IQ4_NL, CardFormat::KQuant),
                 (GgmlType::IQ2_S, CardFormat::KQuant),
                 (GgmlType::IQ4_XS, CardFormat::KQuant),
                 (GgmlType::IQ1_M, CardFormat::KQuant),
@@ -1171,8 +1176,12 @@ mod tests {
             ]
         );
         for ty in ALL {
-            let routed = CardFormat::of(ty)
-                .filter(|_| !matches!(ty, GgmlType::Q5_K | GgmlType::MXFP8 | GgmlType::IQ4_XS));
+            let routed = CardFormat::of(ty).filter(|_| {
+                !matches!(
+                    ty,
+                    GgmlType::Q5_K | GgmlType::MXFP8 | GgmlType::IQ4_XS | GgmlType::IQ4_NL
+                )
+            });
             assert_eq!(CardFormat::of_routed(ty), routed, "{ty:?}");
         }
     }

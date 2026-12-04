@@ -793,49 +793,96 @@ mod handoff_kernels {
         mut sel: DisjointSlice<u32>,
     ) {
         let d = thread::index_1d().get();
-        let (n, m) = (n as usize, m as usize);
-        if d >= m * n {
+        if d >= m as usize * n as usize {
             return;
         }
-        // SAFETY: d < m·n <= x.len(), and x_at + d < x_at + m·n <=
-        // image.len(), by the launch contract; the image's words past x_at
-        // are the activations' alone, and thread d is word x_at + d's only
-        // writer.
-        unsafe {
-            *image.get_unchecked_mut(x_at as usize + d) = (*x.get_unchecked(d)).to_bits();
+        let a = ColsIn {
+            ids_in,
+            w_in,
+            pitch,
+            map,
+            row_off,
+            n_expert,
+            x,
+            seq,
+            n,
+            seq_at,
+            ids_at,
+            wts_at,
+            x_at,
+            fault,
+        };
+        // SAFETY: d < m·n and the launch contract matches `handoff_cols_at::<SLOTS_10>`.
+        unsafe { handoff_cols_at::<SLOTS_10>(&a, d, &mut image, &mut sel) };
+    }
+
+    /// [`ds41_ffn_handoff_10_cols`] for 8 routed slots a token.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            m >= 1,
+            pitch >= 8,
+            ids_in.len() >= m * pitch,
+            w_in.len() >= m * pitch,
+            map.len() >= row_off + n_expert,
+            x.len() >= m * n,
+            seq.len() >= 1,
+            n >= 8,
+            ids_at >= seq_at + 1,
+            wts_at >= ids_at + m * 8,
+            x_at >= wts_at + m * 8,
+            image.len() >= x_at + m * n,
+            sel.len() >= m * 8
+        )
+    )]
+    pub fn ds41_ffn_handoff_8_cols(
+        ids_in: &[u32],
+        w_in: &[f32],
+        pitch: u32,
+        map: &[u32],
+        row_off: u32,
+        n_expert: u32,
+        x: &[f32],
+        seq: &[u32],
+        n: u32,
+        m: u32,
+        seq_at: u32,
+        ids_at: u32,
+        wts_at: u32,
+        x_at: u32,
+        fault: FaultSink,
+        mut image: DisjointSlice<u32>,
+        mut sel: DisjointSlice<u32>,
+    ) {
+        let d = thread::index_1d().get();
+        if d >= m as usize * n as usize {
+            return;
         }
-        let (c, e) = (d / n, d % n);
-        if e < SLOTS_10 {
-            let at = c * pitch as usize + e;
-            // SAFETY: c < m and e < 10 <= pitch, so at < m·pitch <=
-            // ids_in.len() and w_in.len() by the launch contract.
-            let (id, w) = unsafe { (*ids_in.get_unchecked(at), *w_in.get_unchecked(at)) };
-            let place = if id < n_expert {
-                // SAFETY: id < n_expert, so row_off + id < map.len() by the
-                // launch contract.
-                unsafe { *map.get_unchecked(row_off as usize + id as usize) }
-            } else {
-                fault.raise(FaultSite::ExpertId);
-                HOST
-            };
-            let k = SLOTS_10 * c + e;
-            // SAFETY: k < 10·m <= sel.len(); ids_at + k and wts_at + k lie
-            // in the routing's two spans of 10·m words, which the contract
-            // keeps apart from each other, from seq_at and from the
-            // activations, all inside the image; thread d is the only one
-            // at (c, e), so each word's only writer.
-            unsafe {
-                *image.get_unchecked_mut(ids_at as usize + k) = id;
-                *image.get_unchecked_mut(wts_at as usize + k) = w.to_bits();
-                *sel.get_unchecked_mut(k) = place;
-            }
-        }
-        if d == 0 {
-            // SAFETY: seq.len() >= 1, and seq_at < ids_at is inside the image
-            // and no other span's word, by the launch contract; thread 0 alone
-            // writes it.
-            unsafe { *image.get_unchecked_mut(seq_at as usize) = *seq.get_unchecked(0) };
-        }
+        let a = ColsIn {
+            ids_in,
+            w_in,
+            pitch,
+            map,
+            row_off,
+            n_expert,
+            x,
+            seq,
+            n,
+            seq_at,
+            ids_at,
+            wts_at,
+            x_at,
+            fault,
+        };
+        // SAFETY: d < m·n and the launch contract matches `handoff_cols_at::<SLOTS_8>`.
+        unsafe { handoff_cols_at::<SLOTS_8>(&a, d, &mut image, &mut sel) };
     }
 
     /// [`ds41_ffn_handoff_10_cols`] of a tier layer ([`handoff_cols_tier_at`]):
@@ -928,6 +975,99 @@ mod handoff_kernels {
         // at ten slots a column; thread d is the launch's only thread at d.
         unsafe {
             handoff_cols_tier_at::<SLOTS_10>(
+                &a,
+                &t,
+                d,
+                &mut image,
+                &mut timage,
+                &mut sel,
+                &mut tsel,
+            );
+        }
+    }
+
+    /// [`ds41_ffn_handoff_10_cols_tier`] for 8 routed slots a token.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            m >= 1,
+            pitch >= 8,
+            ids_in.len() >= m * pitch,
+            w_in.len() >= m * pitch,
+            map.len() >= row_off + n_expert,
+            tmap.len() >= row_off + n_expert,
+            x.len() >= m * n,
+            seq.len() >= 1,
+            n >= 8,
+            ids_at >= seq_at + 1,
+            wts_at >= ids_at + m * 8,
+            x_at >= wts_at + m * 8,
+            image.len() >= x_at + m * n,
+            tx_at >= tsel_at + m * 8,
+            timage.len() >= tx_at + m * n,
+            sel.len() >= m * 8,
+            tsel.len() >= m * 8
+        )
+    )]
+    pub fn ds41_ffn_handoff_8_cols_tier(
+        ids_in: &[u32],
+        w_in: &[f32],
+        pitch: u32,
+        map: &[u32],
+        tmap: &[u32],
+        row_off: u32,
+        n_expert: u32,
+        x: &[f32],
+        seq: &[u32],
+        n: u32,
+        m: u32,
+        seq_at: u32,
+        ids_at: u32,
+        wts_at: u32,
+        x_at: u32,
+        tsel_at: u32,
+        tx_at: u32,
+        fault: FaultSink,
+        mut image: DisjointSlice<u32>,
+        mut timage: DisjointSlice<u32>,
+        mut sel: DisjointSlice<u32>,
+        mut tsel: DisjointSlice<u32>,
+    ) {
+        let d = thread::index_1d().get();
+        if d >= m as usize * n as usize {
+            return;
+        }
+        let a = ColsIn {
+            ids_in,
+            w_in,
+            pitch,
+            map,
+            row_off,
+            n_expert,
+            x,
+            seq,
+            n,
+            seq_at,
+            ids_at,
+            wts_at,
+            x_at,
+            fault,
+        };
+        let t = TierIn {
+            tmap,
+            tsel_at,
+            tx_at,
+        };
+        // SAFETY: d < m·n and the launch contract matches `handoff_cols_tier_at::<SLOTS_8>`.
+        unsafe {
+            handoff_cols_tier_at::<SLOTS_8>(
                 &a,
                 &t,
                 d,
@@ -1187,6 +1327,48 @@ struct ColsIn<'a> {
     wts_at: u32,
     x_at: u32,
     fault: FaultSink,
+}
+
+/// Thread `d`'s part of a plain handoff of columns of `N` slots.
+///
+/// SAFETY: `d < m·n` for the launch's `m` columns, and no other thread of the
+/// launch runs `d`; the caller's launch contract bounds every slice for `N`.
+#[inline(always)]
+unsafe fn handoff_cols_at<const N: usize>(
+    a: &ColsIn<'_>,
+    d: usize,
+    image: &mut DisjointSlice<u32>,
+    sel: &mut DisjointSlice<u32>,
+) {
+    // SAFETY: d < m·n <= x.len(), and x_at + d < x_at + m·n <= image.len().
+    unsafe {
+        *image.get_unchecked_mut(a.x_at as usize + d) = (*a.x.get_unchecked(d)).to_bits();
+    }
+    let n = a.n as usize;
+    let (c, e) = (d / n, d % n);
+    if e < N {
+        let at = c * a.pitch as usize + e;
+        // SAFETY: c < m and e < N <= pitch.
+        let (id, w) = unsafe { (*a.ids_in.get_unchecked(at), *a.w_in.get_unchecked(at)) };
+        let place = if id < a.n_expert {
+            // SAFETY: id < n_expert, so row_off + id < map.len().
+            unsafe { *a.map.get_unchecked(a.row_off as usize + id as usize) }
+        } else {
+            a.fault.raise(FaultSite::ExpertId);
+            HOST
+        };
+        let k = N * c + e;
+        // SAFETY: k < N·m <= sel.len(); ids_at + k and wts_at + k are disjoint.
+        unsafe {
+            *image.get_unchecked_mut(a.ids_at as usize + k) = id;
+            *image.get_unchecked_mut(a.wts_at as usize + k) = w.to_bits();
+            *sel.get_unchecked_mut(k) = place;
+        }
+    }
+    if d == 0 {
+        // SAFETY: seq.len() >= 1 and seq_at < ids_at.
+        unsafe { *image.get_unchecked_mut(a.seq_at as usize) = *a.seq.get_unchecked(0) };
+    }
 }
 
 /// Thread `d`'s part of a tier handoff of columns of `N` slots: column `c = d
@@ -1758,48 +1940,56 @@ impl HandoffKernels {
         fault: FaultSink,
         sel: &mut DeviceBuffer<u32>,
     ) -> Result<(), GpuError> {
-        const WHAT: &str = "ds41_ffn_handoff_10_cols";
         let lay = target.layout;
-        check_cols(&lay, (pitch, m), sel.len())?;
+        let slots = check_cols(&lay, (pitch, m), sel.len())?;
+        let what = match slots {
+            HandoffSlots::Ten => "ds41_ffn_handoff_10_cols",
+            HandoffSlots::Eight => "ds41_ffn_handoff_8_cols",
+            _ => unreachable!("check_cols accepts only 8 or 10 slots"),
+        };
         let n = lay.hidden;
-        let grid = launch_u32(WHAT, "grid", (m * n).div_ceil(HANDOFF_THREADS as usize))?;
+        let grid = launch_u32(what, "grid", (m * n).div_ceil(HANDOFF_THREADS as usize))?;
         let cfg = LaunchConfig1D::new(grid, HANDOFF_THREADS, 0);
-        let prep = self.module.prepare_ds41_ffn_handoff_10_cols(cfg)?;
-        self.module.ds41_ffn_handoff_10_cols(
-            stream,
-            &prep,
-            h.ids,
-            h.weights,
-            launch_u32(WHAT, "pitch", pitch)?,
-            h.map,
-            launch_u32(WHAT, "row_off", h.row_off)?,
-            launch_u32(WHAT, "n_expert", h.n_expert)?,
-            target.x,
-            target.seq,
-            launch_u32(WHAT, "n", n)?,
-            launch_u32(WHAT, "m", m)?,
-            launch_u32(WHAT, "seq_at", lay.seq)?,
-            launch_u32(WHAT, "ids_at", lay.ids)?,
-            launch_u32(WHAT, "wts_at", lay.weights)?,
-            launch_u32(WHAT, "x_at", lay.x)?,
-            fault,
-            target.image,
-            sel,
-        )?;
+        macro_rules! launch {
+            ($prepare:ident, $entry:ident) => {{
+                let prep = self.module.$prepare(cfg)?;
+                self.module.$entry(
+                    stream,
+                    &prep,
+                    h.ids,
+                    h.weights,
+                    launch_u32(what, "pitch", pitch)?,
+                    h.map,
+                    launch_u32(what, "row_off", h.row_off)?,
+                    launch_u32(what, "n_expert", h.n_expert)?,
+                    target.x,
+                    target.seq,
+                    launch_u32(what, "n", n)?,
+                    launch_u32(what, "m", m)?,
+                    launch_u32(what, "seq_at", lay.seq)?,
+                    launch_u32(what, "ids_at", lay.ids)?,
+                    launch_u32(what, "wts_at", lay.weights)?,
+                    launch_u32(what, "x_at", lay.x)?,
+                    fault,
+                    target.image,
+                    sel,
+                )?;
+            }};
+        }
+        match slots {
+            HandoffSlots::Ten => {
+                launch!(prepare_ds41_ffn_handoff_10_cols, ds41_ffn_handoff_10_cols)
+            }
+            HandoffSlots::Eight => {
+                launch!(prepare_ds41_ffn_handoff_8_cols, ds41_ffn_handoff_8_cols)
+            }
+            _ => unreachable!("check_cols accepts only 8 or 10 slots"),
+        }
         Ok(())
     }
 
-    /// Enqueue the handoff of `m` columns of ten slots of a tier layer in one
-    /// launch (`ds41_ffn_handoff_10_cols_tier`):
-    /// [`HandoffKernels::enqueue_handoff_cols`]'s writes into `target` and
-    /// `sel`, and each slot's tier place (from `tmap`, the slot map's tier
-    /// copy at the card copy's row offsets) into `tsel` (`10·m`) and with the
-    /// columns' activations into the f32 tier image `ttarget`, column `c`'s
-    /// places from `10·c` and values from `c·hidden`. A layout of another
-    /// slot count or width, `m` of 0 or past the tier image's columns, a
-    /// pitch under ten, and a tier image of another form
-    /// ([`super::tier::TierAct::F32`] only) are refused by name.
-    /// Asynchronous, allocation-free, capturable.
+    /// Enqueue the handoff of `m` columns of 8 or 10 slots of a tier layer in
+    /// one launch (`ds41_ffn_handoff_{8,10}_cols_tier`).
     #[allow(
         clippy::too_many_arguments,
         reason = "one launch's routing, its pitch and width, the tier map, the targets, the sink and the places (rust-quality R8)"
@@ -1814,50 +2004,64 @@ impl HandoffKernels {
         fault: FaultSink,
         (sel, tsel): (&mut DeviceBuffer<u32>, &mut DeviceBuffer<u32>),
     ) -> Result<(), GpuError> {
-        const WHAT: &str = "ds41_ffn_handoff_10_cols_tier";
         let (lay, tl) = (target.layout, ttarget.layout);
-        check_cols_tier(&lay, &tl, (pitch, m), (sel.len(), tsel.len()))?;
+        let slots = check_cols_tier(&lay, &tl, (pitch, m), (sel.len(), tsel.len()))?;
+        let what = match slots {
+            HandoffSlots::Ten => "ds41_ffn_handoff_10_cols_tier",
+            HandoffSlots::Eight => "ds41_ffn_handoff_8_cols_tier",
+            _ => unreachable!("check_cols_tier accepts only 8 or 10 slots"),
+        };
         let n = lay.hidden;
-        let grid = launch_u32(WHAT, "grid", (m * n).div_ceil(HANDOFF_THREADS as usize))?;
+        let grid = launch_u32(what, "grid", (m * n).div_ceil(HANDOFF_THREADS as usize))?;
         let cfg = LaunchConfig1D::new(grid, HANDOFF_THREADS, 0);
-        let prep = self.module.prepare_ds41_ffn_handoff_10_cols_tier(cfg)?;
-        self.module.ds41_ffn_handoff_10_cols_tier(
-            stream,
-            &prep,
-            h.ids,
-            h.weights,
-            launch_u32(WHAT, "pitch", pitch)?,
-            h.map,
-            tmap,
-            launch_u32(WHAT, "row_off", h.row_off)?,
-            launch_u32(WHAT, "n_expert", h.n_expert)?,
-            target.x,
-            target.seq,
-            launch_u32(WHAT, "n", n)?,
-            launch_u32(WHAT, "m", m)?,
-            launch_u32(WHAT, "seq_at", lay.seq)?,
-            launch_u32(WHAT, "ids_at", lay.ids)?,
-            launch_u32(WHAT, "wts_at", lay.weights)?,
-            launch_u32(WHAT, "x_at", lay.x)?,
-            launch_u32(WHAT, "tsel_at", tl.sel)?,
-            launch_u32(WHAT, "tx_at", tl.x)?,
-            fault,
-            target.image,
-            ttarget.image,
-            sel,
-            tsel,
-        )?;
+        macro_rules! launch {
+            ($prepare:ident, $entry:ident) => {{
+                let prep = self.module.$prepare(cfg)?;
+                self.module.$entry(
+                    stream,
+                    &prep,
+                    h.ids,
+                    h.weights,
+                    launch_u32(what, "pitch", pitch)?,
+                    h.map,
+                    tmap,
+                    launch_u32(what, "row_off", h.row_off)?,
+                    launch_u32(what, "n_expert", h.n_expert)?,
+                    target.x,
+                    target.seq,
+                    launch_u32(what, "n", n)?,
+                    launch_u32(what, "m", m)?,
+                    launch_u32(what, "seq_at", lay.seq)?,
+                    launch_u32(what, "ids_at", lay.ids)?,
+                    launch_u32(what, "wts_at", lay.weights)?,
+                    launch_u32(what, "x_at", lay.x)?,
+                    launch_u32(what, "tsel_at", tl.sel)?,
+                    launch_u32(what, "tx_at", tl.x)?,
+                    fault,
+                    target.image,
+                    ttarget.image,
+                    sel,
+                    tsel,
+                )?;
+            }};
+        }
+        match slots {
+            HandoffSlots::Ten => launch!(
+                prepare_ds41_ffn_handoff_10_cols_tier,
+                ds41_ffn_handoff_10_cols_tier
+            ),
+            HandoffSlots::Eight => launch!(
+                prepare_ds41_ffn_handoff_8_cols_tier,
+                ds41_ffn_handoff_8_cols_tier
+            ),
+            _ => unreachable!("check_cols_tier accepts only 8 or 10 slots"),
+        }
         Ok(())
     }
 
     /// Enqueue the places alone of `m` columns of ten slots
     /// ([`CardSlotKernels::enqueue_places_cols`]): column `c`'s slot `e` —
-    /// `p.ids`'s word `c·pitch + e` — into `sel[10·c + e]`, its place in
-    /// `p.map`'s row at `p.row_off`, or [`HOST`] with
-    /// [`FaultSite::ExpertId`] raised on `fault` for an id not below
-    /// `p.n_expert`; no image, no sequence word. A pitch under ten is refused
-    /// by name, as are `m` of 0 and buffers short of `m` columns. One launch.
-    /// Asynchronous, allocation-free, capturable.
+    /// `p.ids`'s word `c·pitch + e` — into `sel[10·c + e]`.
     pub fn enqueue_places_cols(
         &self,
         stream: &CudaStream,
@@ -1867,17 +2071,30 @@ impl HandoffKernels {
         fault: FaultSink,
         sel: &mut DeviceBuffer<u32>,
     ) -> Result<(), GpuError> {
-        if pitch < SLOTS_10 {
+        self.enqueue_places_cols_used(stream, p, (SLOTS_10, pitch, m), fault, sel)
+    }
+
+    /// [`HandoffKernels::enqueue_places_cols`] for `used` routed slots a token
+    /// (packed into `sel` at stride `used`, read from `p.ids` at stride `pitch`).
+    pub fn enqueue_places_cols_used(
+        &self,
+        stream: &CudaStream,
+        p: &Places<'_>,
+        (used, pitch, m): (usize, usize, usize),
+        fault: FaultSink,
+        sel: &mut DeviceBuffer<u32>,
+    ) -> Result<(), GpuError> {
+        if used == 0 || pitch < used {
             return Err(GpuError::shape(
                 "ds41_ffn_places",
-                format!("columns at a pitch of {pitch}: the ten routed slots come first"),
+                format!("columns at a pitch of {pitch}: the {used} routed slots come first"),
             ));
         }
         let cols = ColPlaces {
             ids: p.ids,
             ids_pitch: pitch,
-            used: SLOTS_10,
-            sel_pitch: SLOTS_10,
+            used,
+            sel_pitch: used,
             m,
             map: p.map,
             row_off: p.row_off,
@@ -1945,38 +2162,38 @@ fn check_cols(
     lay: &HandoffLayout,
     (pitch, m): (usize, usize),
     sel_len: usize,
-) -> Result<(), GpuError> {
-    const WHAT: &str = "ds41_ffn_handoff_10_cols";
-    if HandoffSlots::of(lay.n_used) != Ok(HandoffSlots::Ten) || m == 0 || pitch < SLOTS_10 {
+) -> Result<HandoffSlots, GpuError> {
+    const WHAT: &str = "ds41_ffn_handoff_cols";
+    let slots = HandoffSlots::of(lay.n_used);
+    if !matches!(slots, Ok(HandoffSlots::Eight | HandoffSlots::Ten)) || m == 0 || pitch < lay.n_used
+    {
         return Err(GpuError::Shape {
             what: WHAT,
             detail: format!(
                 "{} slots a column, {m} columns, a pitch of {pitch}: the entry is built for \
-                 ten slots, one column or more, a pitch of at least ten",
+                 8 or 10 slots, one column or more, a pitch of at least the slot count",
                 lay.n_used
             ),
         });
     }
-    check_places(WHAT, "sel", sel_len, m)
+    check_places(WHAT, "sel", sel_len, lay.n_used, m)?;
+    slots.map_err(|e| GpuError::shape(WHAT, e.to_string()))
 }
 
 /// [`HandoffKernels::enqueue_handoff_cols_tier`]'s refusals, by name before
-/// the launch: a layout of another slot count or width, `m` of 0 or past the
-/// tier image's columns, a pitch under ten, a tier image of another form, and
-/// a `sel` or a `tsel` (`places` their lengths) shorter than `m` columns of
-/// ten: a page widened beside places cut for fewer columns would write past
-/// them.
+/// the launch.
 fn check_cols_tier(
     lay: &HandoffLayout,
     tl: &TierImageLayout,
     (pitch, m): (usize, usize),
     (sel_len, tsel_len): (usize, usize),
-) -> Result<(), GpuError> {
-    const WHAT: &str = "ds41_ffn_handoff_10_cols_tier";
-    if HandoffSlots::of(lay.n_used) != Ok(HandoffSlots::Ten)
-        || tl.n_used != SLOTS_10
+) -> Result<HandoffSlots, GpuError> {
+    const WHAT: &str = "ds41_ffn_handoff_cols_tier";
+    let slots = HandoffSlots::of(lay.n_used);
+    if !matches!(slots, Ok(HandoffSlots::Eight | HandoffSlots::Ten))
+        || tl.n_used != lay.n_used
         || !(1..=tl.cols).contains(&m)
-        || pitch < SLOTS_10
+        || pitch < lay.n_used
         || tl.x_len != tl.cols * lay.hidden
         || tl.q3_words != 0
         || tl.d8_len != 0
@@ -1986,25 +2203,32 @@ fn check_cols_tier(
             detail: format!(
                 "the boundary carries {} slots of {} values, the tier image {} slots a column \
                  over {} columns, {} f32, {} code words, {} scales, {m} columns at a pitch of \
-                 {pitch}; the entry hands over {SLOTS_10} slots and the activation in f32, one \
-                 column or more up to the tier image's, a pitch of at least ten",
+                 {pitch}; the entry hands over matching 8 or 10 slots and the activation in f32, \
+                 one column or more up to the tier image's, a pitch of at least the slot count",
                 lay.n_used, lay.hidden, tl.n_used, tl.cols, tl.x_len, tl.q3_words, tl.d8_len
             ),
         });
     }
-    check_places(WHAT, "sel", sel_len, m)?;
-    check_places(WHAT, "tsel", tsel_len, m)
+    check_places(WHAT, "sel", sel_len, lay.n_used, m)?;
+    check_places(WHAT, "tsel", tsel_len, lay.n_used, m)?;
+    slots.map_err(|e| GpuError::shape(WHAT, e.to_string()))
 }
 
 /// `which` (a places buffer of `len` words) refused by name unless it holds
-/// `m` columns of ten places.
-fn check_places(what: &'static str, which: &str, len: usize, m: usize) -> Result<(), GpuError> {
-    let need = SLOTS_10 * m;
+/// `m` columns of `used` places.
+fn check_places(
+    what: &'static str,
+    which: &str,
+    len: usize,
+    used: usize,
+    m: usize,
+) -> Result<(), GpuError> {
+    let need = used * m;
     if len < need {
         return Err(GpuError::Shape {
             what,
             detail: format!(
-                "{which} holds {len} places, {m} columns of {SLOTS_10} need {need}: the launch \
+                "{which} holds {len} places, {m} columns of {used} need {need}: the launch \
                  writes every column's places"
             ),
         });

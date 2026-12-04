@@ -122,7 +122,7 @@ use super::mtp38::{
     check_target_rows,
 };
 use super::plan::beta_alpha;
-use super::plan38::{self, GDN, Kind38, Layer38, Shape38, geo, router};
+use super::plan38::{self, GDN, Geo38, Kind38, Layer38, Shape38, geo, router};
 use super::program38::{
     Ctx38, Kernels38, PLE_ARRIVAL_NODES, Parts38, Pass38, RowsCopy, STEP_MEMOPS, Seqs38, SlotSeq38,
     Step38, Verify38, seq_launches, step_launches, verify_launches,
@@ -130,7 +130,7 @@ use super::program38::{
 use super::scratch::{Io, KvPlanes, LANE, LaneWord, PassRecord, RecStore, RopeRows, StepParams};
 use super::scratch38::{
     Arena38, KvLevers, LANES, PASS_ROWS, Ple38, Store38, Taps38, VERIFY_ROWS, WideRecord, dims,
-    final_res, no_carry, store_rule_bytes,
+    final_res, no_carry, store_rule_bytes_rows,
 };
 use super::slot_pass::SlotIn;
 use super::swap38::{self, DEADLINE, LIVE_DELAY, Qwen38Stacks};
@@ -151,6 +151,7 @@ use crate::checkpoint::{self, Checkpoints};
 use crate::draft::{
     ChainBlock, DraftFeed, DraftHead, Feed, Held, Hidden, Proposal, SlotDraft, WalkMode,
 };
+use crate::draft_taps::{DraftTaps, TapRowsSink};
 use crate::folder::{Folder, Model};
 use crate::head::{Head, HeadLaunches, HeadNorm};
 use crate::host::costs::ExpertShape;
@@ -502,14 +503,14 @@ pub fn seq38_bytes(gdn: usize, qsa: usize, positions: usize, drafts: bool, kv: K
         return shared;
     }
     let store = kv_rows_bytes(positions, kv);
-    let rows = ((1 + PASS_ROWS) * geo::STREAMS * geo::HIDDEN * size_of::<f32>()) as u64;
+    let rows = ((1 + PASS_ROWS) * geo::STREAMS * 2560 * size_of::<f32>()) as u64;
     shared + store + rows + points * POINT_ROW_BYTES
 }
 
 /// The host bytes of the target's final hidden row a checkpoint keeps for
 /// the MTP draft ([`Body38::point_rows`], [`DraftRows38::point_rows`]): one
-/// position's four streams of [`geo::HIDDEN`] f32.
-const POINT_ROW_BYTES: u64 = (geo::STREAMS * geo::HIDDEN * size_of::<f32>()) as u64;
+/// position's four streams of Qwen3.8's 2,560 f32.
+const POINT_ROW_BYTES: u64 = (geo::STREAMS * 2560 * size_of::<f32>()) as u64;
 
 /// The host bytes one sequence's checkpoint hidden rows hold at most on a
 /// load with the MTP draft, in a load of `ctx` positions (a slot's share) of
@@ -539,6 +540,15 @@ const _: () = assert!(CHECKPOINT_EVERY as u64 == model::arch::qwen35moe::place::
 /// reads no value). The one derivation of what a checkpoint holds, read by
 /// the sequences' `Checkpoints`, [`checkpoint_bytes`] and
 /// [`checkpoint_price38`].
+fn checkpoint_lens_for(g: Geo38, gdn: usize, qsa: usize) -> Vec<usize> {
+    let shape = g.gdn();
+    (0..gdn)
+        .flat_map(|_| [shape.state_len(), shape.ring_len(), shape.carry_len()])
+        .chain([ple::ring_len_of(geo::STREAMS, g.hidden)])
+        .chain((0..qsa).map(|_| KEY_RING_WORDS))
+        .collect()
+}
+
 fn checkpoint_lens(gdn: usize, qsa: usize) -> Vec<usize> {
     (0..gdn)
         .flat_map(|_| [GDN.state_len(), GDN.ring_len(), GDN.carry_len()])
@@ -552,13 +562,13 @@ fn checkpoint_lens(gdn: usize, qsa: usize) -> Vec<usize> {
 const KEY_RING_WORDS: usize = qsa::RING_ROWS * geo::IDX_DIM / 2;
 const _: () = assert!((qsa::RING_ROWS * geo::IDX_DIM).is_multiple_of(2));
 
-/// [`checkpoint_lens`] of the delta and the selecting layers among `stores`.
-fn checkpoint_lens_of(stores: &[Store38]) -> Vec<usize> {
+/// [`checkpoint_lens_for`] of the delta and the selecting layers among `stores`.
+fn checkpoint_lens_of(g: Geo38, stores: &[Store38]) -> Vec<usize> {
     let gdn = stores
         .iter()
         .filter(|s| matches!(s, Store38::Rec(_)))
         .count();
-    checkpoint_lens(gdn, stores.len() - gdn)
+    checkpoint_lens_for(g, gdn, stores.len() - gdn)
 }
 
 /// The layer whose walk writes each store of [`checkpoint_lens`]'s order,
@@ -574,7 +584,12 @@ fn checkpoint_owners(delta: impl Iterator<Item = bool> + Clone, site: usize) -> 
 
 /// The commit's replay table over the delta layers among `stores`, each
 /// under its own layer's fault (`linear::seqs::recovery_table`).
-fn recovery_table(stream: &CudaStream, stores: &[Store38]) -> Result<RecoveryTable, GpuError> {
+fn recovery_table(
+    stream: &CudaStream,
+    g: Geo38,
+    stores: &[Store38],
+    verify_rows: usize,
+) -> Result<RecoveryTable, GpuError> {
     let recs = stores.iter().enumerate().filter_map(|(layer, s)| match s {
         Store38::Rec(rec) => Some((layer, rec)),
         Store38::Qsa { .. } => None,
@@ -582,7 +597,7 @@ fn recovery_table(stream: &CudaStream, stores: &[Store38]) -> Result<RecoveryTab
     // SAFETY: the stores live in the body beside the table and are never
     // replaced or reallocated after the load, and the commit's replay is
     // the only launch on them while it runs (the stream orders the rest).
-    unsafe { linear::seqs::recovery_table(stream, (GDN, VERIFY_ROWS), recs) }
+    unsafe { linear::seqs::recovery_table(stream, (g.gdn(), verify_rows), recs) }
 }
 
 /// The bytes one checkpoint of a load of `gdn` delta layers and `qsa`
@@ -720,8 +735,9 @@ struct PleHost {
     /// [`PleHost::prompt_start`]'s walk of the history ahead of the fills,
     /// its storage kept from call to call.
     ahead_hist: History,
-    /// Table rows, values a row, and how a row encodes its values.
+    /// Table rows, model width, values a row, and how a row encodes its values.
     rows: usize,
+    hidden: usize,
     width: usize,
     format: RowFormat,
     /// Row ids of up to a call's positions (a pass's or a ubatch's) and the
@@ -796,6 +812,7 @@ impl PleHost {
         file: Arc<Split>,
         stored: Option<&StoredRows>,
         n_vocab: usize,
+        hidden: usize,
         cap: usize,
         tier: Device,
     ) -> Result<PleHost, GpuError> {
@@ -818,7 +835,7 @@ impl PleHost {
             .ok_or_else(|| refuse("in the file"))?;
         let width = info.dims.first().copied().unwrap_or(0) as usize;
         let rows = info.dims.get(1).copied().unwrap_or(0) as usize;
-        let per_token = (geo::HIDDEN).checked_div(width).unwrap_or(0);
+        let per_token = hidden.checked_div(width).unwrap_or(0);
         let scale = || match stored {
             Some(s) => Ok(s.scale),
             None => tensor_scales(WHAT, &info, |n| {
@@ -842,7 +859,7 @@ impl PleHost {
             return Err(refuse("a sized type"));
         };
         let (blck, size) = (blck as usize, size as usize);
-        if width == 0 || !width.is_multiple_of(blck) || per_token * width != geo::HIDDEN {
+        if width == 0 || !width.is_multiple_of(blck) || per_token * width != hidden {
             return Err(refuse("rows of a whole part of the model width"));
         }
         let row_bytes = width / blck * size;
@@ -891,6 +908,7 @@ impl PleHost {
             ahead_hist: hist.clone(),
             hist,
             rows,
+            hidden,
             width,
             format,
             ids: vec![0; cap * per_token],
@@ -960,7 +978,7 @@ impl PleHost {
         spans: &[Range<usize>],
     ) -> Result<History, GpuError> {
         let n = tokens.len();
-        let per_token = geo::HIDDEN / self.width;
+        let per_token = self.hidden / self.width;
         let ids = self
             .ids
             .get_mut(..n * per_token)
@@ -1011,13 +1029,13 @@ impl PleHost {
             (&self.format, laid, rows),
             &mut arena.raw,
             &mut arena.e,
-            at * geo::HIDDEN,
+            at * self.hidden,
         )
     }
 
     /// The rows last named are `n` positions'.
     fn check_named(&self, n: usize) -> Result<(), GpuError> {
-        if self.named * self.width != n * geo::HIDDEN {
+        if self.named * self.width != n * self.hidden {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
@@ -1053,7 +1071,7 @@ impl PleHost {
             return Ok(());
         };
         read.restart()?;
-        let per_token = geo::HIDDEN / self.width;
+        let per_token = self.hidden / self.width;
         self.ahead_hist.clone_from(&self.hist);
         let mut at = 0usize;
         for m in cut {
@@ -1089,7 +1107,7 @@ impl PleHost {
     /// `kept` rows from position `pos`: the history a fill of those rows
     /// alone leaves.
     fn keep(&mut self, before: History, pos: u32, kept: &[u32]) -> Result<(), GpuError> {
-        let per_token = geo::HIDDEN / self.width;
+        let per_token = self.hidden / self.width;
         let ids = self.ids.get_mut(..kept.len() * per_token).ok_or_else(|| {
             GpuError::shape(WHAT, format!("{} PLE positions at once", kept.len()))
         })?;
@@ -1192,7 +1210,11 @@ impl Store38Host {
     #[must_use]
     pub fn live_lane(&self, pos: u32) -> Option<Vec<f32>> {
         match self {
-            Store38Host::Rec { state, carry, .. } => Some(carry_fold_host(carry, state, pos, GDN)),
+            Store38Host::Rec { state, carry, .. } => {
+                let n_v = state.len() / (linear::HEAD * linear::HEAD);
+                let gdn = linear::LinearShape { n_v, ..GDN };
+                Some(carry_fold_host(carry, state, pos, gdn))
+            }
             Store38Host::Qsa { .. } => None,
         }
     }
@@ -1309,17 +1331,20 @@ pub struct DecodeInput38 {
 /// streamed expert's weights. The host union's costs are this host's,
 /// measured on the layer with the most host experts (ties: lowest layer), one calibration
 /// for the load ([`crate::host::HostTier::union_costs`]).
-const XSTREAM_SHAPE: ExpertShape = ExpertShape {
-    hidden: geo::HIDDEN,
-    ff: geo::FF,
-    top_k: geo::N_USED,
-    units: 1,
-};
+fn xstream_shape(g: Geo38) -> ExpertShape {
+    ExpertShape {
+        hidden: g.hidden,
+        ff: g.ff,
+        top_k: g.n_used,
+        units: 1,
+    }
+}
 
-/// Everything Qwen3.8's chain owns. Field order is drop order: the host tier
+/// Everything Qwen3.8/Qwen4's chain owns. Field order is drop order: the host tier
 /// (its lock over the host set, its page windows) before the buffers.
 pub struct Body38 {
     hybrid: Hybrid<HostRun>,
+    geo: Geo38,
     plans: Vec<Layer38>,
     stores: Vec<Store38>,
     /// Every delta store's state, stamps and carry, for the commit's one
@@ -1390,6 +1415,12 @@ pub struct Body38 {
     ple_due: Option<(u32, usize)>,
     /// Each layer's streams after it and its route, when a gate armed them.
     taps: Option<Taps38>,
+    /// Production mean-stream taps for block drafts (e.g. DFlash2), allocated
+    /// by `GpuModel::<Body38>::set_draft_taps`.
+    draft_taps: Option<DraftTaps>,
+    /// Maximum verify rows the load's delta records and step port hold (4 by
+    /// default / MTP; `PASS_ROWS` = 8 for DFlash2).
+    verify_rows: usize,
     /// The launches the loaded `output`'s head records past its norm: the
     /// captured walks' launch count's head term ([`step_launches`]).
     head: HeadLaunches,
@@ -1553,6 +1584,7 @@ impl Body38 {
             None,
             1,
             false,
+            VERIFY_ROWS,
         )
     }
 
@@ -1582,6 +1614,7 @@ impl Body38 {
             None,
             slots,
             false,
+            VERIFY_ROWS,
         )
     }
 
@@ -1614,7 +1647,18 @@ impl Body38 {
         slots: usize,
     ) -> Result<Qwen38Model, GpuError> {
         Body38::open_with(
-            file, plan, inputs, card, host, ubatch, residency, pool, None, slots, false,
+            file,
+            plan,
+            inputs,
+            card,
+            host,
+            ubatch,
+            residency,
+            pool,
+            None,
+            slots,
+            false,
+            VERIFY_ROWS,
         )
     }
 
@@ -1640,7 +1684,43 @@ impl Body38 {
         elastic: bool,
     ) -> Result<Qwen38Model, GpuError> {
         Body38::open_with(
+            file,
+            plan,
+            inputs,
+            card,
+            host,
+            ubatch,
+            residency,
+            pool,
+            None,
+            slots,
+            elastic,
+            VERIFY_ROWS,
+        )
+    }
+
+    /// [`Body38::open_placed_elastic`] with `PASS_ROWS` (8) verify rows in
+    /// every delta store's recovery record and the step port's columns, for
+    /// 8-row block speculative decoding (DFlash2).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "open_placed_elastic's ten arguments (rust-quality R12)"
+    )]
+    pub fn open_placed_dspark(
+        file: impl Into<Model38>,
+        plan: &Plan<'_>,
+        inputs: &model::arch::qwen35moe::place::PlanInputs,
+        card: usize,
+        host: HostCfg,
+        ubatch: usize,
+        residency: Residency,
+        pool: ChurnHosting,
+        slots: usize,
+        elastic: bool,
+    ) -> Result<Qwen38Model, GpuError> {
+        Body38::open_with(
             file, plan, inputs, card, host, ubatch, residency, pool, None, slots, elastic,
+            PASS_ROWS,
         )
     }
 
@@ -1674,6 +1754,7 @@ impl Body38 {
             Some((draft, mtp, plan)),
             1,
             false,
+            VERIFY_ROWS,
         )
     }
 
@@ -1708,6 +1789,7 @@ impl Body38 {
             Some((draft, mtp, plan)),
             slots,
             false,
+            VERIFY_ROWS,
         )
     }
 
@@ -1744,6 +1826,7 @@ impl Body38 {
             Some((draft, mtp, plan)),
             slots,
             false,
+            VERIFY_ROWS,
         )
     }
 
@@ -1779,6 +1862,7 @@ impl Body38 {
             Some((draft, mtp, plan)),
             slots,
             elastic,
+            VERIFY_ROWS,
         )
     }
 
@@ -1807,6 +1891,7 @@ impl Body38 {
         )>,
         slots: usize,
         elastic: bool,
+        verify_rows: usize,
     ) -> Result<Qwen38Model, GpuError> {
         if slots == 0 {
             return Err(GpuError::shape(WHAT, "a load of 0 resident sequence slots"));
@@ -1886,7 +1971,7 @@ impl Body38 {
             pool,
             delay: LIVE_DELAY,
             deadline: DEADLINE,
-            top_k: geo::N_USED,
+            top_k: shape.geo.n_used,
             max_rows: PASS_ROWS,
             stacks: Arc::clone(&stacks) as Arc<dyn FileStacks>,
         };
@@ -1898,7 +1983,7 @@ impl Body38 {
             host,
             spec,
             (&[], 0),
-            |stream, _, layers, w| Body38::derive(stream, &shape.kinds, layers, w),
+            |stream, _, layers, w| Body38::derive(stream, &shape.kinds, shape.geo, layers, w),
             |gpu, file, w, set, glue| {
                 let draft = mtp
                     .map(|(d, m, p)| {
@@ -1915,7 +2000,7 @@ impl Body38 {
                     host,
                     set,
                     glue,
-                    (ubatch, route_run, counted, slots),
+                    (ubatch, route_run, counted, slots, verify_rows),
                     &stacks,
                 )?;
                 body.elastic_moves = elastic.then(Vec::new);
@@ -1946,30 +2031,55 @@ impl Body38 {
         Ok(model)
     }
 
-    /// The joins: each delta layer's β and α into one F32 stack (β's rows
-    /// first), each router with the shared expert's gate as row 512. Each
-    /// row keeps its file bits.
+    /// The derived layer weights: split merged `[attn_qkv | attn_gate]` and
+    /// `[hc_*_down | hc_*_inject]` weights (when the file carries merged
+    /// forms), rename merged `ssm_beta_alpha` or join separate β and α into
+    /// one stack, and join each router with the shared expert's gate.
     fn derive(
         stream: &CudaStream,
         kinds: &[Kind38],
+        g: Geo38,
         layers: Range<usize>,
         w: &mut Weights,
     ) -> Result<(), GpuError> {
+        use model::arch::qwen35moe::names::{self, Sub};
+        let gdn = g.gdn();
         for l in layers {
             let kind = kinds
                 .get(l)
                 .ok_or_else(|| GpuError::shape(WHAT, format!("layer {l} past the description")))?;
             if *kind == Kind38::Gdn {
-                let (b, a) = (
-                    model::arch::qwen35moe::names::ssm_beta(l),
-                    model::arch::qwen35moe::names::ssm_alpha(l),
-                );
-                w.join_rows(stream, &[&b, &a], beta_alpha(l))?;
+                let qg = names::attn_qkv_gate(l);
+                if w.get(&qg).is_some() {
+                    w.split_rows(
+                        stream,
+                        &qg,
+                        gdn.channels(),
+                        names::attn_qkv(l),
+                        names::attn_gate(l),
+                    )?;
+                }
+                let ba = names::ssm_beta_alpha(l);
+                if w.get(&ba).is_some() {
+                    w.rename(&ba, beta_alpha(l))?;
+                } else {
+                    let (b, a) = (names::ssm_beta(l), names::ssm_alpha(l));
+                    w.join_rows(stream, &[&b, &a], beta_alpha(l))?;
+                }
             }
-            let (r, sh) = (
-                model::arch::qwen35moe::names::ffn_gate_inp(l),
-                model::arch::qwen35moe::names::ffn_gate_inp_shexp(l),
-            );
+            for sub in [Sub::Attn, Sub::Ffn] {
+                let di = names::hc_down_inject(l, sub);
+                if w.get(&di).is_some() {
+                    w.split_rows_f32_tail(
+                        stream,
+                        &di,
+                        g.rank,
+                        names::hc_down(l, sub),
+                        names::hc_inject(l, sub),
+                    )?;
+                }
+            }
+            let (r, sh) = (names::ffn_gate_inp(l), names::ffn_gate_inp_shexp(l));
             w.join_rows(stream, &[&r, &sh], router(l))?;
         }
         Ok(())
@@ -1993,7 +2103,7 @@ impl Body38 {
         host: HostCfg,
         set: HostResidency,
         residency_glue: ResidencyGlue,
-        (ub, route_run, counted, planned): (usize, usize, u64, usize),
+        (ub, route_run, counted, planned, verify_rows): (usize, usize, u64, usize, usize),
         stacks: &Qwen38Stacks,
     ) -> Result<Body38, GpuError> {
         let spec = &inputs.spec;
@@ -2012,16 +2122,17 @@ impl Body38 {
             ));
         }
         let Shape38 {
+            geo: g,
             kinds,
             router: router_dims,
             base,
             ple: ple_layer,
         } = shape;
-        let (router_dims, base) = (*router_dims, *base);
-        let plans = plan38::plans(w, kinds, *ple_layer)?;
+        let (g, router_dims, base) = (*g, *router_dims, *base);
+        let plans = plan38::plans(w, kinds, *ple_layer, g)?;
         gpu.context().bind_to_thread()?;
         let stream = gpu.stream();
-        let d = dims(router_dims, ctx);
+        let d = dims(router_dims, ctx, g);
         // The plan's cache format is the one the stores take, and its
         // `kv_host` word where the planes' pages back, a spill keeping the
         // stage card's margin free under its budget.
@@ -2038,11 +2149,11 @@ impl Body38 {
         let stores = kinds
             .iter()
             .map(|k| match k {
-                Kind38::Gdn => Store38::rec(stream),
+                Kind38::Gdn => Store38::rec_rows(stream, g.gdn(), verify_rows),
                 Kind38::Qsa => Store38::qsa(&handle, &d, kv, kv_levers),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (rec, sel) = store_rule_bytes(ctx, kv);
+        let (rec, sel) = store_rule_bytes_rows(ctx, kv, g.gdn(), verify_rows);
         for (l, (st, k)) in stores.iter().zip(kinds).enumerate() {
             let want = match k {
                 Kind38::Gdn => rec,
@@ -2058,7 +2169,7 @@ impl Body38 {
                 ));
             }
         }
-        let ple_ring = DeviceBuffer::zeroed(stream, ple::ring_len(geo::STREAMS))?;
+        let ple_ring = DeviceBuffer::zeroed(stream, ple::ring_len_of(geo::STREAMS, g.hidden))?;
         let rope = RopeTable::new(&RopeSpec::window(base, geo::ROPE))?;
         let rope = RopeRows::new(stream, &rope, geo::ROPE, ctx)?;
         // The sites that read q8_1 rows (the file's K-quants) project by name
@@ -2068,34 +2179,36 @@ impl Body38 {
         let by_any = !by_sites.is_empty();
         let by_state = |cols: usize| ByName::for_sites(gpu, w, by_sites.iter().copied(), cols);
         let by_none = || ByName::for_sites(gpu, w, std::iter::empty::<&str>(), 1);
-        let s = Arena38::new(stream, router_dims, 1, ctx, (by_state(1)?, by_state(1)?))?;
+        let s = Arena38::new(stream, g, router_dims, 1, ctx, (by_state(1)?, by_state(1)?))?;
         let sp = StepParams::new(stream, true)?;
         let a = Arena38::new(
             stream,
+            g,
             router_dims,
             PASS_ROWS,
             ctx,
             (by_state(PASS_ROWS)?, by_state(PASS_ROWS)?),
         )?;
         let rp = PassRecord::new(stream)?;
-        let pass_hsum = DeviceBuffer::zeroed(stream, PASS_ROWS * geo::HIDDEN)?;
+        let pass_hsum = DeviceBuffer::zeroed(stream, PASS_ROWS * g.hidden)?;
         // The ubatch walk runs every dense site on its wide GEMM: its arena
         // holds no by-name state.
         let wa = Arena38::wide(
             stream,
+            g,
             router_dims,
             (ub, UBATCH_MOST, final_res(&plans)),
             ctx,
             (by_none()?, by_none()?),
         )?;
         let wr = WideRecord::new(stream, ub)?;
-        let wide_hsum = DeviceBuffer::zeroed(stream, ub * geo::HIDDEN)?;
+        let wide_hsum = DeviceBuffer::zeroed(stream, ub * g.hidden)?;
         let host_cols = usize::try_from(runtime::stores::reader_columns(ub as u64))
             .map_err(|_| GpuError::shape(WHAT, "the reader's columns pass usize"))?;
         let run = 0..n;
         let tiers = TierOpen::of_machine(plan.machine)?;
         let tier_cards: Vec<usize> = tiers.iter().map(|t| t.card).collect();
-        let mut map = SlotMap::of_plan_tiers(plan, 0, &tier_cards, run.clone(), geo::EXPERTS)?;
+        let mut map = SlotMap::of_plan_tiers(plan, 0, &tier_cards, run.clone(), g.experts)?;
         // An elastic load's layers reserve the slots their stacks were made
         // with ([`swap38::elastic_stacks`]); the machine's layout seeds the
         // rest withdrawn.
@@ -2109,12 +2222,12 @@ impl Body38 {
             stream,
             &map.stage_view(),
             n,
-            geo::EXPERTS,
+            g.experts,
         )?);
         // A residency machine moves experts to the host after the load, and
         // the host service writes a route trace: either keeps every host leg.
         let machine = residency_glue.source().is_some();
-        let card = Card38::new(gpu, w, stacks, &map, n, machine || host.route_trace)?;
+        let card = Card38::new(gpu, g, w, stacks, &map, n, machine || host.route_trace)?;
         // A tier layer's join sums the card's slots and the tier's in one
         // launch, which a layer with no card expert does not run.
         if let Some(l) = run
@@ -2134,9 +2247,9 @@ impl Body38 {
         // through the step port's columns, up to the pass arena's rows; a
         // load for one sequence the verify's. The expert tier's page, its
         // places and its card leg are cut to the same columns.
-        let cols = if planned > 1 { PASS_ROWS } else { VERIFY_ROWS };
+        let cols = if planned > 1 { PASS_ROWS } else { verify_rows };
         let tier = (!tiers.is_empty())
-            .then(|| TierSide38::new(gpu, &map, cols))
+            .then(|| TierSide38::new(gpu, g, &map, cols))
             .transpose()?;
         // The activations' MMA forms take the stage card's reserve for them.
         let forms = plan.machine.cards.first().map_or(Ok(0), |c| {
@@ -2144,7 +2257,7 @@ impl Body38 {
                 .map_err(|e| GpuError::shape(WHAT, e.to_string()))
         })?;
         let wide_forms = WideForms::of(gpu, w, &plans, forms > 0)?;
-        let mut wide = Wide38::new(stream, ub, route_run, &card, tier.is_some(), &wide_forms)?;
+        let mut wide = Wide38::new(stream, g, ub, route_run, &card, tier.is_some(), &wide_forms)?;
         let wide_bytes = (wa.bytes() + wr.bytes() + wide_hsum.num_bytes() + wide.bytes()) as u64;
         let counted = counted + forms;
         if wide_bytes > counted {
@@ -2159,19 +2272,19 @@ impl Body38 {
             gpu.context(),
             stream,
             BoundaryShape {
-                hidden: geo::HIDDEN,
-                n_used: geo::N_USED,
+                hidden: g.hidden,
+                n_used: g.n_used,
             },
             1,
             cols,
         )?;
         let widths = HostWidths {
-            embd: geo::HIDDEN,
-            ff: geo::FF,
-            n_used: geo::N_USED,
+            embd: g.hidden,
+            ff: g.ff,
+            n_used: g.n_used,
         };
         let hosted: Vec<usize> =
-            HostRun::viewed(run, machine, (|l| card.live(l), geo::EXPERTS)).collect();
+            HostRun::viewed(run, machine, (|l| card.live(l), g.experts)).collect();
         let mut experts = crate::model::host_run(
             gpu.context(),
             plan,
@@ -2204,6 +2317,7 @@ impl Body38 {
                     file,
                     plan,
                     (t, i),
+                    g,
                     &map,
                     n,
                     cols,
@@ -2240,7 +2354,7 @@ impl Body38 {
         // plan reserves on the tier card and the host.
         hybrid.prepare_batch(gpu.context(), host_cols)?;
         hybrid.defer_union_costs(
-            XSTREAM_SHAPE,
+            xstream_shape(g),
             crate::host::swap_source::union_identity(plan.model, host.r8),
         );
         if tiered {
@@ -2257,12 +2371,13 @@ impl Body38 {
             Arc::clone(file),
             stored,
             spec.vocab as usize,
+            g.hidden,
             host_cols,
             ple_tier,
         )?;
         let ckpt = Checkpoints::sequence(
             gpu.context(),
-            checkpoint_lens_of(&stores),
+            checkpoint_lens_of(g, &stores),
             ctx,
             CHECKPOINT_EVERY,
         )?;
@@ -2281,9 +2396,10 @@ impl Body38 {
         // for the `output` it reads; a type no head entry reads is refused by
         // name.
         let head = HeadLaunches::of(w)?;
-        let recovery = recovery_table(stream, &stores)?;
+        let recovery = recovery_table(stream, g, &stores, verify_rows)?;
         let mut body = Body38 {
             hybrid,
+            geo: g,
             plans,
             stores,
             recovery,
@@ -2316,10 +2432,12 @@ impl Body38 {
             ple_arrival: StagedRows::new(
                 gpu.context(),
                 1,
-                VERIFY_ROWS * geo::HIDDEN,
+                verify_rows * g.hidden,
                 "cuMemAllocHost (the PLE rows' arrival staging)",
             )?,
             taps: None,
+            draft_taps: None,
+            verify_rows,
             eps: spec.rms_eps,
             vocab: spec.vocab as usize,
             head,
@@ -2404,9 +2522,11 @@ impl Body38 {
             .filter(|&l| !self.card.hostless(l))
             .count();
         let sites = self.plans.iter().filter(|p| p.ple.is_some()).count();
+        let dt = self.draft_taps.as_ref().map_or(0, |d| d.layers().len());
         (
             step_launches(&self.plans, &self.card, self.tier.as_ref(), self.head)
-                + sites * PLE_ARRIVAL_NODES,
+                + sites * PLE_ARRIVAL_NODES
+                + dt,
             STEP_MEMOPS * served + sites,
             sites,
         )
@@ -2439,7 +2559,7 @@ impl Body38 {
                 format!("a shared prompt arena, got {walk:?}"),
             ));
         };
-        let width = geo::STREAMS * geo::HIDDEN;
+        let width = self.geo.wide();
         super::mtp38::check_target_rows(
             WHAT,
             walk,
@@ -2480,7 +2600,7 @@ impl Body38 {
         rows: usize,
     ) -> Result<Vec<f32>, GpuError> {
         let buf = self.final_streams(walk);
-        let wide = geo::STREAMS * geo::HIDDEN;
+        let wide = self.geo.wide();
         if rows == 0 || rows * wide > buf.len() {
             return Err(GpuError::shape(
                 WHAT,
@@ -2499,19 +2619,19 @@ impl Body38 {
         self.last_walk
     }
 
-    /// The values of one tapped row: four streams of [`geo::HIDDEN`], the
+    /// The values of one tapped row: four streams of the model width, the
     /// final hidden row a position's — an MTP draft's tap need.
     #[must_use]
     pub fn mtp_tap_width(&self) -> usize {
-        geo::STREAMS * geo::HIDDEN
+        self.geo.wide()
     }
 
-    /// The values of one embedding row, [`geo::HIDDEN`]: the width of a media
+    /// The values of one embedding row: the width of a media
     /// span's rows, which stand in for a position's embedding in the target
     /// and in the MTP draft's store walks.
     #[must_use]
     pub fn embed_width(&self) -> usize {
-        geo::HIDDEN
+        self.geo.hidden
     }
 
     fn draft_mut(&mut self) -> Result<&mut Mtp38, GpuError> {
@@ -2797,7 +2917,7 @@ impl Body38 {
             // (its load does not stream) leaves the ring what the card's margin has past the
             // keep-free and the pages the slots' stores may still back.
             let cap = self.ring_planned.as_ref().map(|p| p.cap);
-            let mut cfg = XCfg::new(XSTREAM_SHAPE, geo::EXPERTS, DEADLINE, cap);
+            let mut cfg = XCfg::new(xstream_shape(self.geo), self.geo.experts, DEADLINE, cap);
             cfg.keep_free += self.store_growth() as u64;
             let x = self.hybrid.xstream_start(
                 gpu.context(),
@@ -2938,50 +3058,55 @@ impl Body38 {
     /// one caller, drops the captures first). Load-time allocation.
     fn set_taps(&mut self, gpu: &Gpu, on: bool) -> Result<(), GpuError> {
         self.taps = if on {
-            Some(Taps38::new(gpu.stream(), self.plans.len(), &self.s.route)?)
+            Some(Taps38::new(
+                gpu.stream(),
+                self.geo,
+                self.plans.len(),
+                &self.s.route,
+            )?)
         } else {
             None
         };
         Ok(())
     }
 
-    /// Every layer's streams after the last step, `4 · 2560` a layer, stream
-    /// `s` of layer `l` at `l · 10240 + s · 2560`. Blocking; refused when the
-    /// taps are not armed.
+    /// Every layer's streams after the last step, `4 · hidden` a layer.
+    /// Blocking; refused when the taps are not armed.
     pub fn taps(&self, gpu: &Gpu) -> Result<Vec<f32>, GpuError> {
         let taps = self
             .taps
             .as_ref()
             .ok_or(GpuError::state(WHAT, "armed taps (set_layer_taps)"))?;
-        let mut out = Vec::with_capacity(taps.out.len() * geo::STREAMS * geo::HIDDEN);
+        let mut out = Vec::with_capacity(taps.out.len() * self.geo.wide());
         for t in &taps.out {
             out.extend(t.to_host_vec(gpu.stream())?);
         }
         Ok(out)
     }
 
-    /// Every layer's router after the last step: its [`geo::EXPERTS`]
-    /// logits and its [`geo::N_USED`] routed ids, in slot order. Blocking;
+    /// Every layer's router after the last step: its routed experts'
+    /// logits and its routed ids, in slot order. Blocking;
     /// refused when the taps are not armed.
     pub fn route_taps(&self, gpu: &Gpu) -> Result<Vec<RouteTap>, GpuError> {
         let taps = self
             .taps
             .as_ref()
             .ok_or(GpuError::state(WHAT, "armed taps (set_layer_taps)"))?;
+        let (experts, n_used) = (self.geo.experts, self.geo.n_used);
         taps.logits
             .iter()
             .zip(&taps.ids)
             .map(|(lg, id)| {
                 let (mut lg, mut id) =
                     (lg.to_host_vec(gpu.stream())?, id.to_host_vec(gpu.stream())?);
-                if lg.len() < geo::EXPERTS || id.len() < geo::N_USED {
+                if lg.len() < experts || id.len() < n_used {
                     return Err(GpuError::shape(
                         WHAT,
                         format!("route taps of {} logits and {} ids", lg.len(), id.len()),
                     ));
                 }
-                lg.truncate(geo::EXPERTS);
-                id.truncate(geo::N_USED);
+                lg.truncate(experts);
+                id.truncate(n_used);
                 Ok(RouteTap {
                     logits: lg,
                     ids: id,
@@ -3005,7 +3130,7 @@ impl Body38 {
             .map(|s| {
                 Ok(match s {
                     Store38::Rec(rec) => Store38Host::Rec {
-                        state: lane_of(rec.state.to_host_vec(stream)?, self.lane.lane())?,
+                        state: lane_of(self.geo, rec.state.to_host_vec(stream)?, self.lane.lane())?,
                         ring: rec.ring.to_host_vec(stream)?,
                         carry: rec
                             .carry
@@ -3106,8 +3231,10 @@ impl Body38 {
     #[must_use]
     pub fn verify_launches(&self, m: usize) -> usize {
         let sites = self.plans.iter().filter(|p| p.ple.is_some()).count();
+        let dt = self.draft_taps.as_ref().map_or(0, |d| d.layers().len());
         verify_launches(&self.plans, &self.card, self.tier.as_ref(), m, self.head)
             + sites * PLE_ARRIVAL_NODES
+            + dt
     }
 
     /// Refused by name unless the stores hold `pos` positions: a call from
@@ -3198,7 +3325,14 @@ impl Body38 {
             return Ok(());
         }
         let lane = self.lane.lane();
-        let mut c = Copied::of(&mut self.stores, &mut self.ple_ring, lane, None, None)?;
+        let mut c = Copied::of(
+            self.geo,
+            &mut self.stores,
+            &mut self.ple_ring,
+            lane,
+            None,
+            None,
+        )?;
         self.ckpt.apply(stream, &mut c.list())?;
         drop(c);
         self.restamp(stream, lane, self.held)
@@ -3258,7 +3392,14 @@ impl Body38 {
             return self.seal_end_mark(stream, pos, open, hist, |_| Ok(()));
         }
         let lane = self.lane.lane();
-        let mut c = Copied::of(&mut self.stores, &mut self.ple_ring, lane, None, None)?;
+        let mut c = Copied::of(
+            self.geo,
+            &mut self.stores,
+            &mut self.ple_ring,
+            lane,
+            None,
+            None,
+        )?;
         let take = self.ckpt.take(stream, pos, &mut c.list());
         drop(c);
         match take {
@@ -3325,7 +3466,14 @@ impl Body38 {
         }
         self.settle(stream)?;
         let lane = self.lane.lane();
-        let mut c = Copied::of(&mut self.stores, &mut self.ple_ring, lane, None, None)?;
+        let mut c = Copied::of(
+            self.geo,
+            &mut self.stores,
+            &mut self.ple_ring,
+            lane,
+            None,
+            None,
+        )?;
         let open = self.ckpt.open_take(stream, to, &mut c.list());
         drop(c);
         let Some(open) = open? else {
@@ -3361,7 +3509,14 @@ impl Body38 {
         let delta = (self.stores.iter()).map(|s| matches!(s, Store38::Rec(_)));
         let owners = checkpoint_owners(delta, site);
         let lane = self.lane.lane();
-        let mut c = Copied::of(&mut self.stores, &mut self.ple_ring, lane, None, None)?;
+        let mut c = Copied::of(
+            self.geo,
+            &mut self.stores,
+            &mut self.ple_ring,
+            lane,
+            None,
+            None,
+        )?;
         for (i, store) in c.list().into_iter().enumerate() {
             let l = *(owners.get(i))
                 .ok_or(GpuError::state(WHAT, "the layer a store's copy waits for"))?;
@@ -3454,7 +3609,7 @@ impl Body38 {
     /// rows), read from the arena whose record holds it ([`Wrote38`]);
     /// `None` when none does. Blocking.
     fn hidden_row(&self, stream: &CudaStream, pos: u32) -> Result<Option<Vec<f32>>, GpuError> {
-        let wide = geo::STREAMS * geo::HIDDEN;
+        let wide = self.geo.wide();
         for walk in [TargetRows::Step, TargetRows::Pass, TargetRows::Ubatch] {
             let (first, rows) = self.wrote.of(walk).parts();
             let Some(row) = pos.checked_sub(first).filter(|&r| r < rows) else {
@@ -3510,7 +3665,7 @@ impl Body38 {
     /// on a load without the draft; a copy that fails leaves the store
     /// forgotten. Blocking.
     fn rejoin_draft(&mut self, stream: &CudaStream, pos: u32, row: &[f32]) -> Result<(), GpuError> {
-        let wide = geo::STREAMS * geo::HIDDEN;
+        let wide = self.geo.wide();
         if row.len() != wide || pos == 0 || self.final_streams(TargetRows::Step).len() < wide {
             return Err(GpuError::shape(
                 WHAT,
@@ -3684,6 +3839,7 @@ impl Body38 {
             d.fit_store(pos as usize)?;
         }
         let mut c = Copied::of(
+            self.geo,
             &mut self.stores,
             &mut self.ple_ring,
             lane,
@@ -3783,7 +3939,7 @@ impl Body38 {
                     format!("a state at {pos} of a draft store that holds {held} positions"),
                 )
             })?;
-        let wide = geo::STREAMS * geo::HIDDEN;
+        let wide = self.geo.wide();
         let rows = |walk: TargetRows, most: usize| -> Result<(Held, Vec<f32>), GpuError> {
             let held = self.wrote.of(walk);
             let (first, count) = held.parts();
@@ -3847,7 +4003,7 @@ impl Body38 {
                 format!("a draft store of {} positions put back at {pos}", d.held),
             ));
         }
-        let wide = geo::STREAMS * geo::HIDDEN;
+        let wide = self.geo.wide();
         for (what, (held, v), rows) in [("step", &d.step, 1usize), ("pass", &d.pass, PASS_ROWS)] {
             let (first, count) = held.parts();
             let n = count as usize;
@@ -3986,6 +4142,7 @@ impl Body38 {
         }
         let (at, cur, pts) = {
             let mut c = Copied::of(
+                self.geo,
                 &mut self.stores,
                 &mut self.ple_ring,
                 lane,
@@ -4088,7 +4245,14 @@ impl Body38 {
             moved = moved + d.share_store(from, at as usize)?;
         }
         let lane = self.lane.lane();
-        let mut c = Copied::of(&mut self.stores, &mut self.ple_ring, lane, None, None)?;
+        let mut c = Copied::of(
+            self.geo,
+            &mut self.stores,
+            &mut self.ple_ring,
+            lane,
+            None,
+            None,
+        )?;
         src.ckpt.load_point(stream, at, &mut c.list())?;
         drop(c);
         self.restamp(stream, lane, at)?;
@@ -4205,6 +4369,9 @@ impl Body38 {
         let before = std::mem::replace(&mut self.ple.hist, s.hist);
         self.held = s.pos + s.rows;
         self.wrote.set(self.last_walk, s.pos, s.rows, read);
+        if let Some(d) = self.draft_taps.as_mut() {
+            d.plan(rows);
+        }
         if let Some((tokens, each)) = s.verify {
             self.pending = Some(Pending38 {
                 pos0: s.pos,
@@ -4224,10 +4391,11 @@ impl Body38 {
         let Some((pos, n)) = self.ple_due.take() else {
             return Ok(());
         };
+        let hidden = self.geo.hidden;
         let ple = &mut self.ple;
         self.ple_arrival.deliver(0, |staging| {
             let held = staging.len();
-            let values = staging.get_mut(..n * geo::HIDDEN).ok_or_else(|| {
+            let values = staging.get_mut(..n * hidden).ok_or_else(|| {
                 GpuError::shape(
                     WHAT,
                     format!("{n} PLE positions into a staging of {held} values"),
@@ -4310,6 +4478,7 @@ impl Body38 {
         };
         let Body38 {
             hybrid,
+            geo,
             plans,
             stores,
             ple_ring,
@@ -4324,6 +4493,7 @@ impl Body38 {
             eps,
             ctx,
             plant,
+            draft_taps,
             ..
         } = self;
         let mut prog = Pass38 {
@@ -4333,6 +4503,7 @@ impl Body38 {
                     gpu,
                     w,
                     k,
+                    geo: *geo,
                     eps: *eps,
                     table: rope_table(rope, seq_rope.as_ref()),
                     ctx: *ctx,
@@ -4347,6 +4518,7 @@ impl Body38 {
                 m,
                 cur: 0,
                 taps: None,
+                draft_taps: draft_taps.as_mut(),
                 slots,
                 card,
                 tier: None,
@@ -4481,6 +4653,7 @@ impl Body38 {
         };
         let Body38 {
             hybrid,
+            geo,
             plans,
             stores,
             ple_ring,
@@ -4503,6 +4676,7 @@ impl Body38 {
             end_mark,
             marker,
             keep_last,
+            draft_taps,
             ..
         } = self;
         let done = marker
@@ -4518,6 +4692,7 @@ impl Body38 {
                     gpu,
                     w,
                     k,
+                    geo: *geo,
                     eps: *eps,
                     table: rope_table(rope, seq_rope.as_ref()),
                     ctx: *ctx,
@@ -4540,6 +4715,7 @@ impl Body38 {
                 ple_rows: late.then_some(&mut rows_in as &mut PleRowsIn<'_>),
                 done,
                 keep: std::mem::take(keep_last),
+                draft_taps: draft_taps.as_mut(),
             },
         };
         let cap = prog.p.x.rows;
@@ -4652,6 +4828,7 @@ impl Body38 {
         } else {
             Some(WideTaps::new(
                 gpu.stream(),
+                self.geo,
                 self.plans.len(),
                 rows,
                 self.wa.route.dims().logits(),
@@ -4677,13 +4854,13 @@ impl Body38 {
             WHAT,
             "armed ubatch route taps (set_ubatch_route_taps)",
         ))?;
-        route_taps_host(taps, gpu.stream(), pos0, m)
+        route_taps_host(taps, self.geo, gpu.stream(), pos0, m)
     }
 
     /// Plant the routes the ubatch walks take for the positions `pos0 ..
     /// pos0 + routes.len()` (`None` takes them back; a reset does too):
     /// position `pos0 + t`'s router logits at layer `l`, `routes[t][l]`'s
-    /// [`geo::EXPERTS`] values, stand in for the router's own, and the
+    /// routed-expert values, stand in for the router's own, and the
     /// routing launch runs again over them — so the walk takes their ids and
     /// weights bit for bit where a step routes from those logits, and no
     /// token's experts can differ from theirs. The shared expert's gate
@@ -4699,6 +4876,7 @@ impl Body38 {
             None => None,
             Some((pos0, routes)) => Some(WideForce::new(
                 gpu.stream(),
+                self.geo,
                 self.plans.len(),
                 pos0,
                 routes,
@@ -5401,6 +5579,96 @@ fn mtp_ctx<'a>(
 pub type Prompt38Sink<'a> =
     dyn FnMut(&mut GpuModel<Body38>, TargetRows, u32, usize) -> Result<(), GpuError> + 'a;
 
+impl GpuModel<Body38> {
+    /// Tap the mean-stream residual rows (`0.25 * (s0 + s1 + s2 + s3)`)
+    /// entering `layers` (strictly rising, each below the layer count; empty
+    /// stops tapping) from the next walk on: every walk — a step, a verify,
+    /// an eager pass, each prompt ubatch — lays them into one device buffer.
+    /// Captured graphs are dropped first and recaptured with the tap launches.
+    pub fn set_draft_taps(&mut self, layers: &[usize]) -> Result<(), GpuError> {
+        const WHAT_S: &str = "qwen4exp::set_draft_taps";
+        if let Ok(body) = self.body(WHAT_S) {
+            let same = match &body.draft_taps {
+                Some(d) => d.layers() == layers,
+                None => layers.is_empty(),
+            };
+            if same {
+                return Ok(());
+            }
+        }
+        self.drop_captures();
+        let (gpu, _, body) = self.body_parts(WHAT_S)?;
+        body.draft_taps = None;
+        if layers.is_empty() {
+            return Ok(());
+        }
+        let hidden = body.geo.hidden;
+        let rows_cap = body.wide.rows.max(body.a.rows);
+        let free = gpu.alloc_room()?;
+        body.draft_taps = Some(DraftTaps::new(
+            gpu.stream(),
+            layers,
+            body.plans.len(),
+            (hidden, rows_cap),
+            free,
+        )?);
+        Ok(())
+    }
+
+    /// Floats one position's tapped row holds: the tapped layers times the
+    /// model width; 0 with no taps set.
+    #[must_use]
+    pub fn draft_tap_width(&self) -> usize {
+        self.body(WHAT)
+            .map_or(0, |b| b.draft_taps.as_ref().map_or(0, DraftTaps::width))
+    }
+
+    /// The first `rows` rows of the last walk — a step's one, a verify's `m`,
+    /// or a prompt unit's — one [`GpuModel::draft_tap_width`] row each.
+    /// Blocking. Refused by name with no taps set, or past the last walk's rows.
+    pub fn draft_taps(&mut self, rows: usize) -> Result<Vec<f32>, GpuError> {
+        self.draft_tap_rows(0, rows)
+    }
+
+    fn draft_tap_rows(&mut self, from: usize, rows: usize) -> Result<Vec<f32>, GpuError> {
+        const WHAT_T: &str = "qwen4exp::draft_taps";
+        let (gpu, _, body) = self.body_parts(WHAT_T)?;
+        body.draft_taps
+            .as_ref()
+            .ok_or(GpuError::state(WHAT_T, "taps set (set_draft_taps)"))?
+            .read(gpu.stream(), from, rows)
+    }
+
+    /// [`GpuModel::prompt38_with`] with the tapped rows of the call's last
+    /// `window` positions handed to `sink` after each unit that holds any of
+    /// them.
+    pub fn prefill_tapped(
+        &mut self,
+        tokens: &[u32],
+        path: Prompt38,
+        window: usize,
+        sink: &mut TapRowsSink<'_>,
+    ) -> Result<u32, GpuError> {
+        const WHAT_P: &str = "qwen4exp::prefill_tapped";
+        if self.draft_tap_width() == 0 {
+            return Err(GpuError::state(WHAT_P, "taps set (set_draft_taps)"));
+        }
+        let end = self.pos() + launch_u32(WHAT_P, "tokens", tokens.len())?;
+        let held = end - launch_u32(WHAT_P, "window", window.min(tokens.len()))?;
+        let mut unit = |m: &mut GpuModel<Body38>, _walk: TargetRows, first: u32, rows: usize| {
+            let past = first + launch_u32(WHAT_P, "rows", rows)?;
+            if past <= held {
+                return Ok(());
+            }
+            let from = first.max(held);
+            let skip = (from - first) as usize;
+            let rows = m.draft_tap_rows(skip, rows - skip)?;
+            sink(from, &rows)
+        };
+        self.prompt38_with(tokens, path, Some(&mut unit))
+    }
+}
+
 /// The MTP draft's calls ([`Mtp38::run`]); each is refused by name on a load
 /// without a draft.
 impl GpuModel<Body38> {
@@ -5566,6 +5834,7 @@ impl GpuModel<Body38> {
         check_ple_stands(WHAT_R, (head.positions(), head.current()), head.points())
             .map_err(Fail::card)?;
         let Body38 {
+            geo,
             stores,
             ple_ring,
             lane,
@@ -5575,6 +5844,7 @@ impl GpuModel<Body38> {
             ..
         } = body;
         let mut c = Copied::of(
+            *geo,
             stores,
             ple_ring,
             lane.lane(),
@@ -5615,6 +5885,7 @@ impl GpuModel<Body38> {
             d.fit_store(n).map_err(Fail::card)?;
         }
         let Body38 {
+            geo,
             stores,
             ple_ring,
             lane,
@@ -5624,8 +5895,15 @@ impl GpuModel<Body38> {
             ..
         } = &mut *body;
         {
-            let mut c = Copied::of(stores, ple_ring, lane.lane(), Some((*ctx, n)), mtp.as_mut())
-                .map_err(Fail::card)?;
+            let mut c = Copied::of(
+                *geo,
+                stores,
+                ple_ring,
+                lane.lane(),
+                Some((*ctx, n)),
+                mtp.as_mut(),
+            )
+            .map_err(Fail::card)?;
             let (positional, mut recurrent) = c.list_split();
             let mut lent = Lent {
                 positional,
@@ -5677,7 +5955,7 @@ impl GpuModel<Body38> {
             (b.wrote.step.parts().1 as usize)
                 .checked_add(b.wrote.pass.parts().1 as usize)
                 .and_then(|n| n.checked_mul(geo::STREAMS))
-                .and_then(|n| n.checked_mul(geo::HIDDEN))
+                .and_then(|n| n.checked_mul(b.geo.hidden))
                 .and_then(|n| {
                     b.point_rows
                         .iter()
@@ -5690,6 +5968,7 @@ impl GpuModel<Body38> {
             0
         };
         let mut stores = Copied::of(
+            b.geo,
             &mut b.stores,
             &mut b.ple_ring,
             b.lane.lane(),
@@ -5942,7 +6221,7 @@ impl GpuModel<Body38> {
         let base = RopeBase::new(plain, sections, order);
         body.seq_rope = Some(base.seq(stream, body.ctx)?);
         body.rope_base = Some(base);
-        body.media = Some(MediaRows::new(stream, geo::HIDDEN)?);
+        body.media = Some(MediaRows::new(stream, body.geo.hidden)?);
         Ok(())
     }
 
@@ -6253,6 +6532,7 @@ impl ChainBody for Body38 {
         };
         let Body38 {
             hybrid,
+            geo,
             plans,
             stores,
             ple_ring,
@@ -6265,6 +6545,7 @@ impl ChainBody for Body38 {
             card,
             tier,
             taps,
+            draft_taps,
             eps,
             ctx,
             plant,
@@ -6278,6 +6559,7 @@ impl ChainBody for Body38 {
                     gpu,
                     w,
                     k,
+                    geo: *geo,
                     eps: *eps,
                     table: rope_table(rope, seq_rope.as_ref()),
                     ctx: *ctx,
@@ -6292,6 +6574,7 @@ impl ChainBody for Body38 {
                 m: 1,
                 cur: 0,
                 taps: taps.as_mut(),
+                draft_taps: draft_taps.as_mut(),
                 slots,
                 card,
                 tier: tier.as_mut(),
@@ -6334,7 +6617,7 @@ impl ChainBody for Body38 {
         self.pending = None;
         self.k
             .ple
-            .reset_ring(stream, &mut self.ple_ring, geo::STREAMS)?;
+            .reset_ring_row(stream, &mut self.ple_ring, geo::STREAMS, self.geo.hidden)?;
         self.ple.restart()?;
         self.ckpt.clear();
         self.ple_points.clear();
@@ -6396,6 +6679,7 @@ impl ChainBody for Body38 {
             + self.slot_in.as_ref().map_or(0, SlotIn::bytes)
             + self.hybrid.boundary().device_bytes()
             + self.taps.as_ref().map_or(0, Taps38::bytes)
+            + self.draft_taps.as_ref().map_or(0, DraftTaps::bytes)
             + self
                 .mtp
                 .as_ref()
@@ -6436,7 +6720,8 @@ impl Slots for Body38 {
         }
         let stream = gpu.stream();
         let handle = gpu.stream_handle();
-        let d = dims(self.s.route.dims(), self.ctx);
+        let g = self.geo;
+        let d = dims(self.s.route.dims(), self.ctx, g);
         // The load's one cache format, read back from the live planes, and
         // the planes' backing the load was made under.
         let kv = self.kv_format();
@@ -6445,13 +6730,13 @@ impl Slots for Body38 {
             .kinds()
             .into_iter()
             .map(|k| match k {
-                LayerKind38::Gdn => Store38::rec(stream),
+                LayerKind38::Gdn => Store38::rec_rows(stream, g.gdn(), self.verify_rows),
                 LayerKind38::Qsa => Store38::qsa(&handle, &d, kv, levers),
             })
             .collect::<Result<Vec<_>, _>>()?;
         let ckpt = Checkpoints::sequence(
             gpu.context(),
-            checkpoint_lens_of(&stores),
+            checkpoint_lens_of(g, &stores),
             self.ctx,
             CHECKPOINT_EVERY,
         )?;
@@ -6475,11 +6760,11 @@ impl Slots for Body38 {
             .as_ref()
             .map(|b| b.seq(stream, self.ctx))
             .transpose()?;
-        let recovery = recovery_table(stream, &stores)?;
+        let recovery = recovery_table(stream, g, &stores, self.verify_rows)?;
         let seq = Slot38 {
             stores,
             recovery,
-            ple_ring: DeviceBuffer::zeroed(stream, ple::ring_len(geo::STREAMS))?,
+            ple_ring: DeviceBuffer::zeroed(stream, ple::ring_len_of(geo::STREAMS, g.hidden))?,
             lane: LaneWord::new(stream, LANES)?,
             pending: None,
             ckpt,
@@ -6787,10 +7072,13 @@ impl Body38 {
         self.refuse_inside_image(WHAT_V, pos)?;
         self.card_leg.refuse(Walk38::Verify)?;
         let n = tokens.len();
-        if !(2..=VERIFY_ROWS).contains(&n) {
+        if !(2..=self.verify_rows).contains(&n) {
             return Err(GpuError::shape(
                 WHAT_V,
-                format!("a verify of {n} rows; the records hold 2..={VERIFY_ROWS}"),
+                format!(
+                    "a verify of {n} rows; the records hold 2..={}",
+                    self.verify_rows
+                ),
             ));
         }
         if self.taps.is_some() {
@@ -6839,6 +7127,7 @@ impl Body38 {
         };
         let Body38 {
             hybrid,
+            geo,
             plans,
             stores,
             ple_ring,
@@ -6854,6 +7143,7 @@ impl Body38 {
             eps,
             ctx,
             plant,
+            draft_taps,
             ..
         } = self;
         let prog = Verify38 {
@@ -6863,6 +7153,7 @@ impl Body38 {
                     gpu,
                     w,
                     k,
+                    geo: *geo,
                     eps: *eps,
                     table: rope_table(rope, seq_rope.as_ref()),
                     ctx: *ctx,
@@ -6877,6 +7168,7 @@ impl Body38 {
                 m,
                 cur: 0,
                 taps: None,
+                draft_taps: draft_taps.as_mut(),
                 slots,
                 card,
                 tier: tier.as_mut(),
@@ -6997,6 +7289,7 @@ impl<'a> Copied<'a> {
     /// and its pooled keys' of the pools those positions reach; then
     /// `draft`'s store rows of the same positions ([`Mtp38::store_spans`]).
     fn of(
+        g: Geo38,
         stores: &'a mut [Store38],
         ple: &'a mut DeviceBuffer<f32>,
         lane: u32,
@@ -7011,7 +7304,7 @@ impl<'a> Copied<'a> {
                 "the positions a draft store's rows are copied for",
             ));
         }
-        let len = GDN.state_len();
+        let len = g.gdn().state_len();
         let mut c = Copied {
             spans: Vec::new(),
             lanes: Vec::new(),
@@ -7083,8 +7376,8 @@ impl<'a> Copied<'a> {
 
 /// Lane `lane` of a delta state read back whole (`LANES` lanes of
 /// `GDN.state_len()`).
-fn lane_of(mut state: Vec<f32>, lane: u32) -> Result<Vec<f32>, GpuError> {
-    let len = GDN.state_len();
+fn lane_of(g: Geo38, mut state: Vec<f32>, lane: u32) -> Result<Vec<f32>, GpuError> {
+    let len = g.gdn().state_len();
     let at = lane as usize * len;
     if state.len() != LANES * len || at + len > state.len() {
         return Err(GpuError::shape(
@@ -7097,7 +7390,7 @@ fn lane_of(mut state: Vec<f32>, lane: u32) -> Result<Vec<f32>, GpuError> {
 }
 
 impl Rows for Body38 {
-    const MAX_ROWS: usize = VERIFY_ROWS;
+    const MAX_ROWS: usize = PASS_ROWS;
     /// Unread: the verify's chain is its rows' ([`Rows::chain_of`]).
     const CHAIN: Chain = Chain::Step;
     const HEADS: RowHeads = RowHeads::One;
@@ -7351,6 +7644,7 @@ impl Body38 {
         let Body38 {
             hybrid,
             plans,
+            geo,
             stores,
             ple_ring,
             lane,
@@ -7428,6 +7722,7 @@ impl Body38 {
                     gpu,
                     w,
                     k,
+                    geo: *geo,
                     eps: *eps,
                     table: rope_table(rope, seq_rope.as_ref()),
                     ctx: *ctx,
@@ -7438,6 +7733,7 @@ impl Body38 {
                 m: total,
                 cur: 0,
                 taps: None,
+                draft_taps: None,
                 slots,
                 card,
                 tier: tier.as_mut(),
@@ -7597,14 +7893,14 @@ fn for_slots(
     Ok(())
 }
 
-const _: () = assert!(GDN.n_v == geo::V_HEADS);
+const _: () = assert!(GDN.n_v == 48);
 const _: () = assert!(VERIFY_ROWS <= PASS_ROWS);
 
 #[cfg(test)]
 mod tests {
     use super::{
         Arc, Device, GgmlType, GpuError, PleHost, Split, checkpoint_budget38, checkpoint_bytes,
-        checkpoint_lens, checkpoint_owners, checkpoint_price38, geo, ple_takes,
+        checkpoint_lens, checkpoint_owners, checkpoint_price38, ple_takes,
     };
     use engram::hash::{EosWindow, Window};
     use gguf::quant::{E4m3Rows, Nvfp4Rows, dequant_row};
@@ -7612,7 +7908,7 @@ mod tests {
     /// The rows `host`'s last fill named, `n` positions', taken as read and
     /// decoded on the host.
     fn decoded(host: &mut PleHost, n: usize) -> Vec<f32> {
-        let mut e = vec![0.0f32; n * geo::HIDDEN];
+        let mut e = vec![0.0f32; n * host.hidden];
         let (raw, laid) = host.src.read(&host.ids[..host.named]).unwrap();
         host.format.decode(raw, laid, &mut e).unwrap();
         e
@@ -7799,6 +8095,7 @@ mod tests {
             Arc::new(Split::open(&path).unwrap()),
             None,
             16,
+            2560,
             cap,
             Device::Host,
         );
@@ -7906,7 +8203,7 @@ mod tests {
             let row = if ty == GgmlType::F8E4M3_ROWS { 160 } else { 90 };
             let layout = ple_layout(ty.as_u32(), 80 * row, true);
             let header = Split::header_only(dir.clone(), &layout).unwrap();
-            PleHost::new(Arc::new(header), Some(&stored), 16, 8, tier)
+            PleHost::new(Arc::new(header), Some(&stored), 16, 2560, 8, tier)
         };
         let mut got = open(GgmlType::F8E4M3_ROWS, Device::Nvme).unwrap();
         let waited = crate::waits::ple_waited();
@@ -7976,8 +8273,15 @@ mod tests {
         };
         let layout = ple_layout(GgmlType::NVFP4_ROWS.as_u32(), packed.len(), true);
         let header = Arc::new(Split::header_only(dir.clone(), &layout).unwrap());
-        let mut got =
-            PleHost::new(Arc::clone(&header), Some(&stored), 16, 8, Device::Nvme).unwrap();
+        let mut got = PleHost::new(
+            Arc::clone(&header),
+            Some(&stored),
+            16,
+            2560,
+            8,
+            Device::Nvme,
+        )
+        .unwrap();
         // A call with a checkpoint mark inside it (position 4) reads every
         // unit after its first ahead, across the mark.
         let units = runtime::prompt::call_units(0, tokens.len(), 2, &[4, 6]);
@@ -8044,16 +8348,23 @@ mod tests {
         }
         let mut wrong_width = stored.clone();
         wrong_width.block_scales.as_mut().unwrap().row_bytes = 9;
-        let e = PleHost::new(Arc::clone(&header), Some(&wrong_width), 16, 8, Device::Nvme)
-            .err()
-            .expect("refused");
+        let e = PleHost::new(
+            Arc::clone(&header),
+            Some(&wrong_width),
+            16,
+            2560,
+            8,
+            Device::Nvme,
+        )
+        .err()
+        .expect("refused");
         assert!(
             e.to_string().contains("value and block-scale planes"),
             "{e}"
         );
         let mut short = stored;
         short.block_scales.as_mut().unwrap().runs[1].1.end -= 10;
-        let e = PleHost::new(header, Some(&short), 16, 8, Device::Nvme)
+        let e = PleHost::new(header, Some(&short), 16, 2560, 8, Device::Nvme)
             .err()
             .expect("refused");
         assert!(e.to_string().contains("source plane has 79 rows"), "{e}");

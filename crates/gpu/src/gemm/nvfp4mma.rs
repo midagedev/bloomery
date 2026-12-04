@@ -2341,10 +2341,10 @@ mod native {
         domain = 1,
         block = (256, 1, 1),
         requires = (
-            hidden > 0, m > 8,
-            w.len() >= 4 * hidden * 160,
-            lo.len() >= m * 320,
-            lo_words.len() >= m * 160,
+            hidden > 0, rank > 0, m > 8,
+            2 * w.len() >= 4 * hidden * rank,
+            lo.len() >= m * rank,
+            2 * lo_words.len() >= m * rank,
             lo_refused.len() >= m,
             2 * xn.len() >= m * 4 * hidden,
             g.len() >= m * 4 * hidden,
@@ -2365,6 +2365,7 @@ mod native {
         lo_refused: &[u32],
         xn: &[u32],
         hidden: u32,
+        rank: u32,
         m: u32,
         fault: crate::fault::FaultSink,
         mut g: DisjointSlice<f32>,
@@ -2386,7 +2387,16 @@ mod native {
         // and the spans above, the form's planes for the m columns of `hidden`
         // values, `hidden` a multiple of 128; sh is this block's allocation.
         unsafe {
-            crate::hc_gated::up_mma_mix_body(w, x, (hidden, m), fault, &mut g, &mut mixed, form, sh)
+            crate::hc_gated::up_mma_mix_body(
+                w,
+                x,
+                (hidden, rank, m),
+                fault,
+                &mut g,
+                &mut mixed,
+                form,
+                sh,
+            )
         };
     }
 }
@@ -2907,6 +2917,7 @@ impl Kernels {
             lo_refused,
             xn,
             hidden,
+            rank,
             m,
             fault,
             g,
@@ -2915,8 +2926,8 @@ impl Kernels {
         } = a;
         let prep = self.module.prepare_hc_gated_up_mma_mix_4_mxfp8(cfg)?;
         self.module.hc_gated_up_mma_mix_4_mxfp8(
-            stream, &prep, w, lo, lo_words, lo_refused, xn, hidden, m, fault, g, mixed, qs, e,
-            refused,
+            stream, &prep, w, lo, lo_words, lo_refused, xn, hidden, rank, m, fault, g, mixed, qs,
+            e, refused,
         )?;
         Ok(())
     }

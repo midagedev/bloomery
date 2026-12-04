@@ -99,12 +99,16 @@ const THREADS: u32 = 256;
 const RANK_WARPS: usize = 32;
 const _: () = assert!(RANK_WARPS * 32 == 1024);
 const _: () = assert!(HEAD == 256);
-/// Routed slots a token: the card sum's slot count, which its launch
-/// contract spells as a literal.
+/// Routed slots a token: the 10-slot card sum's slot count (Qwen3.8), and the
+/// 8-slot variant's (Qwen4). Each kernel's launch contract spells its count as
+/// a literal.
 pub const SLOTS: usize = 10;
-/// Router weights a token: the routed slots, then the shared expert's gate.
+pub const SLOTS_8: usize = 8;
+/// Router weights a token for [`SLOTS`]: the routed slots, then the shared expert's gate.
 pub const W_PITCH: usize = SLOTS + 1;
-const _: () = assert!(SLOTS == 10 && W_PITCH == 11);
+/// Slot counts the tier-join kernels serve.
+pub const SLOT_COUNTS: &[usize] = &[SLOTS_8, SLOTS];
+const _: () = assert!(SLOTS == 10 && SLOTS_8 == 8 && W_PITCH == 11);
 
 /// A Q8_0 table's contiguous value and scale planes.
 #[derive(Clone, Copy)]
@@ -192,16 +196,90 @@ fn position_word(v: usize) -> u32 {
     }
 }
 
+/// The tier-join combine entries' value `i` (the thread's), into `y[i]`:
+/// sum over the card's `S` slots and the tier's, then `(hsum + acc) + sh · w`.
+///
+/// # Safety
+///
+/// `down` and `trows` hold `S·n·m` values, `w` `(S + 1)·m`, `sel` and `tsel`
+/// `S·m`, and `hsum`, `sh` and `y` `n·m`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
+)]
+#[inline(always)]
+unsafe fn card_tier_shared_add_at<const S: usize>(
+    i: usize,
+    (down, trows): (&[f32], &[f32]),
+    (w, sel, tsel): (&[f32], &[u32], &[u32]),
+    (hsum, sh): (&[f32], &[f32]),
+    (n, m, n_card, n_tier): (u32, u32, u32, u32),
+    fault: FaultSink,
+    y: &mut DisjointSlice<f32>,
+) {
+    let w_pitch = S + 1;
+    let (n, m) = (n as usize, m as usize);
+    if i >= n * m {
+        return;
+    }
+    let (t, d) = (i / n, i % n);
+    let mut a = 0.0f32;
+    for j in 0..S {
+        cuda_device::thread::__unroll_config::<0>();
+        let s = t * S + j;
+        // SAFETY: t < m and j < S put s below S·m <= sel.len() and tsel.len()
+        // by this fn's contract.
+        let (place, tplace) = unsafe { (*sel.get_unchecked(s), *tsel.get_unchecked(s)) };
+        // SAFETY: t < m and j < S put (S + 1)t + j below (S + 1)m <= w.len() by
+        // this fn's contract.
+        let ws = unsafe { *w.get_unchecked(t * w_pitch + j) };
+        if place < n_card {
+            // SAFETY: s·n + d < S·n·m <= down.len() by this fn's contract.
+            let ds = unsafe { *down.get_unchecked(s * n + d) };
+            a = ds.mul_add(ws, a);
+        } else if place != HOST {
+            if d == 0 {
+                fault.raise(FaultSite::ExpertId);
+            }
+            a = f32::NAN;
+        } else if tplace < n_tier {
+            // SAFETY: s·n + d < S·n·m <= trows.len() by this fn's contract.
+            let ds = unsafe { *trows.get_unchecked(s * n + d) };
+            a = ds.mul_add(ws, a);
+        } else if tplace != HOST {
+            if d == 0 {
+                fault.raise(FaultSite::ExpertId);
+            }
+            a = f32::NAN;
+        }
+    }
+    // SAFETY: i < n·m bounds hsum and sh; t < m puts (S + 1)t + S below
+    // (S + 1)m <= w.len(); by this fn's contract.
+    let (h, s, wt) = unsafe {
+        (
+            *hsum.get_unchecked(i),
+            *sh.get_unchecked(i),
+            *w.get_unchecked(t * w_pitch + S),
+        )
+    };
+    let out = join_value(h, a, s, wt, fault);
+    // SAFETY: i < n·m <= y.len() by this fn's contract; thread i is
+    // y[i]'s only writer.
+    unsafe {
+        *y.get_unchecked_mut(i) = out;
+    }
+}
+
 /// The tier join entries' value `i` (the thread's), into `acc[i]`:
 /// [`q38_kernels::q38_card_tier_acc`]'s sum over the card's rows `down` and
 /// the tier's `trows`, each read as its form reads it.
 ///
 /// # Safety
 ///
-/// `down` and `trows` hold `10·n·m` values, `w` `11·m`, `sel`, `tsel` and
-/// `trank` `10·m`, and `acc` `n·m`.
+/// `down` and `trows` hold `S·n·m` values, `w` `(S + 1)·m`, `sel`, `tsel` and
+/// `trank` `S·m`, and `acc` `n·m`.
 #[inline(always)]
-unsafe fn card_tier_acc_at(
+unsafe fn card_tier_acc_at<const S: usize>(
     i: usize,
     (down, trows): (impl RowValues, impl RowValues),
     (w, sel, tsel, trank): (&[f32], &[u32], &[u32], &[u32]),
@@ -209,23 +287,24 @@ unsafe fn card_tier_acc_at(
     fault: FaultSink,
     acc: &mut DisjointSlice<f32>,
 ) {
+    let w_pitch = S + 1;
     let (n, m) = (n as usize, m as usize);
     if i >= n * m {
         return;
     }
     let (t, d) = (i / n, i % n);
     let mut a = 0.0f32;
-    for j in 0..SLOTS {
+    for j in 0..S {
         cuda_device::thread::__unroll_config::<0>();
-        let s = t * SLOTS + j;
-        // SAFETY: t < m and j < 10 put s below 10m <= sel.len() and
+        let s = t * S + j;
+        // SAFETY: t < m and j < S put s below S·m <= sel.len() and
         // tsel.len() by this fn's contract.
         let (place, tplace) = unsafe { (*sel.get_unchecked(s), *tsel.get_unchecked(s)) };
-        // SAFETY: t < m and j < 10 put 11t + j below 11m <= w.len() by this
-        // fn's contract.
-        let ws = unsafe { *w.get_unchecked(t * W_PITCH + j) };
+        // SAFETY: t < m and j < S put (S + 1)t + j below (S + 1)m <= w.len() by
+        // this fn's contract.
+        let ws = unsafe { *w.get_unchecked(t * w_pitch + j) };
         if place < n_card {
-            // SAFETY: s·n + d < 10nm, down's values by this fn's contract.
+            // SAFETY: s·n + d < S·n·m, down's values by this fn's contract.
             let ds = unsafe { down.at(s * n + d) };
             a = ds.mul_add(ws, a);
         } else if place != HOST {
@@ -234,10 +313,10 @@ unsafe fn card_tier_acc_at(
             }
             a = f32::NAN;
         } else if tplace < n_tier {
-            // SAFETY: s < 10m <= trank.len() by this fn's contract.
+            // SAFETY: s < S·m <= trank.len() by this fn's contract.
             let r = unsafe { *trank.get_unchecked(s) } as usize;
-            if r < SLOTS * m {
-                // SAFETY: r < 10m puts r·n + d below 10nm, trows' values by
+            if r < S * m {
+                // SAFETY: r < S·m puts r·n + d below S·n·m, trows' values by
                 // this fn's contract.
                 let ds = unsafe { trows.at(r * n + d) };
                 a = ds.mul_add(ws, a);
@@ -572,57 +651,70 @@ mod q38_kernels {
         fault: FaultSink,
         mut y: DisjointSlice<f32>,
     ) {
-        let (n, m) = (n as usize, m as usize);
         let i = thread::index_1d().get();
-        if i >= n * m {
-            return;
-        }
-        let (t, d) = (i / n, i % n);
-        let mut a = 0.0f32;
-        for j in 0..SLOTS {
-            cuda_device::thread::__unroll_config::<0>();
-            let s = t * SLOTS + j;
-            // SAFETY: t < m and j < 10 put s below 10m <= sel.len() and
-            // tsel.len() by the launch contract.
-            let (place, tplace) = unsafe { (*sel.get_unchecked(s), *tsel.get_unchecked(s)) };
-            // SAFETY: t < m and j < 10 put 11t + j below 11m <= w.len() by
-            // the launch contract.
-            let ws = unsafe { *w.get_unchecked(t * W_PITCH + j) };
-            if place < n_card {
-                // SAFETY: s·n + d < 10nm <= down.len() by the launch contract.
-                let ds = unsafe { *down.get_unchecked(s * n + d) };
-                a = ds.mul_add(ws, a);
-            } else if place != HOST {
-                if d == 0 {
-                    fault.raise(FaultSite::ExpertId);
-                }
-                a = f32::NAN;
-            } else if tplace < n_tier {
-                // SAFETY: s·n + d < 10nm <= trows.len() by the launch
-                // contract.
-                let ds = unsafe { *trows.get_unchecked(s * n + d) };
-                a = ds.mul_add(ws, a);
-            } else if tplace != HOST {
-                if d == 0 {
-                    fault.raise(FaultSite::ExpertId);
-                }
-                a = f32::NAN;
-            }
-        }
-        // SAFETY: i < n·m bounds hsum and sh; t < m puts 11t + 10 below 11m
-        // <= w.len(); by the launch contract.
-        let (h, s, wt) = unsafe {
-            (
-                *hsum.get_unchecked(i),
-                *sh.get_unchecked(i),
-                *w.get_unchecked(t * W_PITCH + SLOTS),
-            )
-        };
-        let out = join_value(h, a, s, wt, fault);
-        // SAFETY: i < n·m <= y.len() by the launch contract; thread i is
-        // y[i]'s only writer.
+        // SAFETY: the launch contract's lengths match card_tier_shared_add_at::<SLOTS>.
         unsafe {
-            *y.get_unchecked_mut(i) = out;
+            card_tier_shared_add_at::<SLOTS>(
+                i,
+                (down, trows),
+                (w, sel, tsel),
+                (hsum, sh),
+                (n, m, n_card, n_tier),
+                fault,
+                &mut y,
+            );
+        }
+    }
+
+    /// [`q38_card_tier_shared_add`] for an 8-slot router (`SLOTS_8` routed
+    /// slots, 9 weights per token with the shared gate last).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            down.len() >= 8 * n * m,
+            trows.len() >= 8 * n * m,
+            w.len() >= 9 * m,
+            sel.len() >= 8 * m,
+            tsel.len() >= 8 * m,
+            hsum.len() >= n * m,
+            sh.len() >= n * m,
+            y.len() >= n * m
+        )
+    )]
+    pub fn q38_card_tier_shared_add_8(
+        down: &[f32],
+        trows: &[f32],
+        w: &[f32],
+        sel: &[u32],
+        tsel: &[u32],
+        hsum: &[f32],
+        sh: &[f32],
+        n: u32,
+        m: u32,
+        n_card: u32,
+        n_tier: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let i = thread::index_1d().get();
+        // SAFETY: the launch contract's lengths match card_tier_shared_add_at::<SLOTS_8>.
+        unsafe {
+            card_tier_shared_add_at::<SLOTS_8>(
+                i,
+                (down, trows),
+                (w, sel, tsel),
+                (hsum, sh),
+                (n, m, n_card, n_tier),
+                fault,
+                &mut y,
+            );
         }
     }
 
@@ -675,7 +767,56 @@ mod q38_kernels {
         let i = thread::index_1d().get();
         // SAFETY: the launch contract's lengths, read as the body's.
         unsafe {
-            card_tier_acc_at(
+            card_tier_acc_at::<SLOTS>(
+                i,
+                (down, trows),
+                (w, sel, tsel, trank),
+                (n, m, n_card, n_tier),
+                fault,
+                &mut acc,
+            )
+        }
+    }
+
+    /// [`q38_card_tier_acc`] for an 8-slot router (`SLOTS_8` routed slots, 9
+    /// weights per token).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            down.len() >= 8 * n * m,
+            trows.len() >= 8 * n * m,
+            w.len() >= 9 * m,
+            sel.len() >= 8 * m,
+            tsel.len() >= 8 * m,
+            trank.len() >= 8 * m,
+            acc.len() >= n * m
+        )
+    )]
+    pub fn q38_card_tier_acc_8(
+        down: &[f32],
+        trows: &[f32],
+        w: &[f32],
+        sel: &[u32],
+        tsel: &[u32],
+        trank: &[u32],
+        n: u32,
+        m: u32,
+        n_card: u32,
+        n_tier: u32,
+        fault: FaultSink,
+        mut acc: DisjointSlice<f32>,
+    ) {
+        let i = thread::index_1d().get();
+        // SAFETY: the launch contract's lengths, read as the body's.
+        unsafe {
+            card_tier_acc_at::<SLOTS_8>(
                 i,
                 (down, trows),
                 (w, sel, tsel, trank),
@@ -726,7 +867,56 @@ mod q38_kernels {
         let i = thread::index_1d().get();
         // SAFETY: the launch contract's lengths, read as the body's.
         unsafe {
-            card_tier_acc_at(
+            card_tier_acc_at::<SLOTS>(
+                i,
+                (down, TierRowsRne(trows)),
+                (w, sel, tsel, trank),
+                (n, m, n_card, n_tier),
+                fault,
+                &mut acc,
+            )
+        }
+    }
+
+    /// [`q38_card_tier_acc_bf16`] for an 8-slot router (`SLOTS_8` routed
+    /// slots, 9 weights per token).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            down.len() >= 8 * n * m,
+            trows.len() >= 8 * n * m,
+            w.len() >= 9 * m,
+            sel.len() >= 8 * m,
+            tsel.len() >= 8 * m,
+            trank.len() >= 8 * m,
+            acc.len() >= n * m
+        )
+    )]
+    pub fn q38_card_tier_acc_bf16_8(
+        down: &[u16],
+        trows: &[f32],
+        w: &[f32],
+        sel: &[u32],
+        tsel: &[u32],
+        trank: &[u32],
+        n: u32,
+        m: u32,
+        n_card: u32,
+        n_tier: u32,
+        fault: FaultSink,
+        mut acc: DisjointSlice<f32>,
+    ) {
+        let i = thread::index_1d().get();
+        // SAFETY: the launch contract's lengths, read as the body's.
+        unsafe {
+            card_tier_acc_at::<SLOTS_8>(
                 i,
                 (down, TierRowsRne(trows)),
                 (w, sel, tsel, trank),
@@ -836,6 +1026,65 @@ mod q38_kernels {
             }
             off += mask.count_ones();
             base += 32;
+        }
+    }
+
+    /// Collapse 4 hyper-connection F32 streams (`[m][4][hidden]`) into their
+    /// per-token mean (`[m][hidden]`), matching llama.cpp's `hc_stream_mean`
+    /// for DFlash2 layer taps.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (res.len() >= 4 * m * hidden, out.len() >= m * hidden)
+    )]
+    pub fn q38_hc_stream_mean_f32(res: &[f32], hidden: u32, m: u32, mut out: DisjointSlice<f32>) {
+        let i = thread::index_1d().get();
+        let h = hidden as usize;
+        let total = m as usize * h;
+        if i >= total {
+            return;
+        }
+        let t = i / h;
+        let c = i % h;
+        let base = t * 4 * h + c;
+        // SAFETY: base + 3 * h < 4 * m * h <= res.len(); i < total <= out.len().
+        unsafe {
+            let s0 = *res.get_unchecked(base);
+            let s1 = *res.get_unchecked(base + h);
+            let s2 = *res.get_unchecked(base + 2 * h);
+            let s3 = *res.get_unchecked(base + 3 * h);
+            *out.get_unchecked_mut(i) = (((s0 + s1) + s2) + s3) * 0.25f32;
+        }
+    }
+
+    /// [`q38_hc_stream_mean_f32`] over BF16 residual streams (`[m][4][hidden]`
+    /// stored as raw `u16` bits) into F32 `[m][hidden]`.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (res.len() >= 4 * m * hidden, out.len() >= m * hidden)
+    )]
+    pub fn q38_hc_stream_mean_bf16(res: &[u16], hidden: u32, m: u32, mut out: DisjointSlice<f32>) {
+        let i = thread::index_1d().get();
+        let h = hidden as usize;
+        let total = m as usize * h;
+        if i >= total {
+            return;
+        }
+        let t = i / h;
+        let c = i % h;
+        let base = t * 4 * h + c;
+        // SAFETY: base + 3 * h < 4 * m * h <= res.len(); i < total <= out.len().
+        unsafe {
+            let s0 = f32::from_bits(u32::from(*res.get_unchecked(base)) << 16);
+            let s1 = f32::from_bits(u32::from(*res.get_unchecked(base + h)) << 16);
+            let s2 = f32::from_bits(u32::from(*res.get_unchecked(base + 2 * h)) << 16);
+            let s3 = f32::from_bits(u32::from(*res.get_unchecked(base + 3 * h)) << 16);
+            *out.get_unchecked_mut(i) = (((s0 + s1) + s2) + s3) * 0.25f32;
         }
     }
 
@@ -1354,6 +1603,17 @@ impl Q38Kernels {
         stream: &CudaStream,
         a: CardTierSharedAddArgs<'_>,
     ) -> Result<(), GpuError> {
+        self.enqueue_card_tier_shared_add_slots(stream, SLOTS, a)
+    }
+
+    /// [`Q38Kernels::enqueue_card_tier_shared_add`] for a router of `slots`
+    /// routed slots (`SLOTS_8` or `SLOTS`, weights pitch `slots + 1`).
+    pub fn enqueue_card_tier_shared_add_slots(
+        &self,
+        stream: &CudaStream,
+        slots: usize,
+        a: CardTierSharedAddArgs<'_>,
+    ) -> Result<(), GpuError> {
         let what = "q38::enqueue_card_tier_shared_add";
         let nm = a.n * a.m;
         if nm == 0 || a.n_card == 0 || a.n_tier == 0 {
@@ -1366,38 +1626,56 @@ impl Q38Kernels {
                 ),
             ));
         }
+        let w_pitch = slots + 1;
         short(
             what,
             &[
-                ("down", a.down.len(), SLOTS * nm),
-                ("trows", a.trows.len(), SLOTS * nm),
-                ("w", a.w.len(), W_PITCH * a.m),
-                ("sel", a.sel.len(), SLOTS * a.m),
-                ("tsel", a.tsel.len(), SLOTS * a.m),
+                ("down", a.down.len(), slots * nm),
+                ("trows", a.trows.len(), slots * nm),
+                ("w", a.w.len(), w_pitch * a.m),
+                ("sel", a.sel.len(), slots * a.m),
+                ("tsel", a.tsel.len(), slots * a.m),
                 ("hsum", a.hsum.len(), nm),
                 ("sh", a.sh.len(), nm),
                 ("y", a.y.len(), nm),
             ],
         )?;
         let cfg = grid(what, nm)?;
-        let prep = self.module.prepare_q38_card_tier_shared_add(cfg)?;
-        self.module.q38_card_tier_shared_add(
-            stream,
-            &prep,
-            a.down,
-            a.trows,
-            a.w,
-            a.sel,
-            a.tsel,
-            a.hsum,
-            a.sh,
-            launch_u32(what, "n", a.n)?,
-            launch_u32(what, "m", a.m)?,
-            launch_u32(what, "n_card", a.n_card)?,
-            launch_u32(what, "n_tier", a.n_tier)?,
-            a.fault,
-            a.y,
-        )?;
+        macro_rules! launch {
+            ($prepare:ident, $entry:ident) => {{
+                let prep = self.module.$prepare(cfg)?;
+                self.module.$entry(
+                    stream,
+                    &prep,
+                    a.down,
+                    a.trows,
+                    a.w,
+                    a.sel,
+                    a.tsel,
+                    a.hsum,
+                    a.sh,
+                    launch_u32(what, "n", a.n)?,
+                    launch_u32(what, "m", a.m)?,
+                    launch_u32(what, "n_card", a.n_card)?,
+                    launch_u32(what, "n_tier", a.n_tier)?,
+                    a.fault,
+                    a.y,
+                )?;
+            }};
+        }
+        match slots {
+            SLOTS => launch!(prepare_q38_card_tier_shared_add, q38_card_tier_shared_add),
+            SLOTS_8 => launch!(
+                prepare_q38_card_tier_shared_add_8,
+                q38_card_tier_shared_add_8
+            ),
+            _ => {
+                return Err(GpuError::shape(
+                    what,
+                    format!("slots = {slots}: supported counts are {SLOT_COUNTS:?}"),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1414,6 +1692,17 @@ impl Q38Kernels {
         stream: &CudaStream,
         a: CardTierAccArgs<'_>,
     ) -> Result<(), GpuError> {
+        self.enqueue_card_tier_acc_slots(stream, SLOTS, a)
+    }
+
+    /// [`Q38Kernels::enqueue_card_tier_acc`] for a router of `slots` routed
+    /// slots (`SLOTS_8` or `SLOTS`, weights pitch `slots + 1`).
+    pub fn enqueue_card_tier_acc_slots(
+        &self,
+        stream: &CudaStream,
+        slots: usize,
+        a: CardTierAccArgs<'_>,
+    ) -> Result<(), GpuError> {
         let what = "q38::enqueue_card_tier_acc";
         let nm = a.n * a.m;
         if nm == 0 || a.n_card == 0 || a.n_tier == 0 {
@@ -1426,15 +1715,16 @@ impl Q38Kernels {
                 ),
             ));
         }
+        let w_pitch = slots + 1;
         short(
             what,
             &[
-                ("down", a.down.cells(), SLOTS * nm),
-                ("trows", a.trows.len(), SLOTS * nm),
-                ("w", a.w.len(), W_PITCH * a.m),
-                ("sel", a.sel.len(), SLOTS * a.m),
-                ("tsel", a.tsel.len(), SLOTS * a.m),
-                ("trank", a.trank.len(), SLOTS * a.m),
+                ("down", a.down.cells(), slots * nm),
+                ("trows", a.trows.len(), slots * nm),
+                ("w", a.w.len(), w_pitch * a.m),
+                ("sel", a.sel.len(), slots * a.m),
+                ("tsel", a.tsel.len(), slots * a.m),
+                ("trank", a.trank.len(), slots * a.m),
                 ("acc", a.acc.len(), nm),
             ],
         )?;
@@ -1460,10 +1750,24 @@ impl Q38Kernels {
                 )?;
             }};
         }
-        match a.down {
-            DownRows::F32(d) => launch!(prepare_q38_card_tier_acc, q38_card_tier_acc, d),
-            DownRows::Bf16(d) => {
+        match (slots, a.down) {
+            (SLOTS, DownRows::F32(d)) => launch!(prepare_q38_card_tier_acc, q38_card_tier_acc, d),
+            (SLOTS, DownRows::Bf16(d)) => {
                 launch!(prepare_q38_card_tier_acc_bf16, q38_card_tier_acc_bf16, d)
+            }
+            (SLOTS_8, DownRows::F32(d)) => {
+                launch!(prepare_q38_card_tier_acc_8, q38_card_tier_acc_8, d)
+            }
+            (SLOTS_8, DownRows::Bf16(d)) => launch!(
+                prepare_q38_card_tier_acc_bf16_8,
+                q38_card_tier_acc_bf16_8,
+                d
+            ),
+            _ => {
+                return Err(GpuError::shape(
+                    what,
+                    format!("slots = {slots}: supported counts are {SLOT_COUNTS:?}"),
+                ));
             }
         }
         Ok(())
@@ -1587,6 +1891,68 @@ impl Q38Kernels {
             launch_u32(what, "rows_cap", a.rows_cap)?,
             a.fault,
             a.rows,
+        )?;
+        Ok(())
+    }
+
+    /// Collapse 4 F32 hyper-connection streams `[m][4][hidden]` into their
+    /// per-token mean `[m][hidden]` (`q38_hc_stream_mean_f32`).
+    pub fn enqueue_hc_stream_mean_f32(
+        &self,
+        stream: &CudaStream,
+        res: &DeviceBuffer<f32>,
+        (hidden, m): (usize, usize),
+        out: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "q38::enqueue_hc_stream_mean_f32";
+        let total = hidden * m;
+        if total == 0 {
+            return Err(GpuError::shape(what, "empty hidden or m"));
+        }
+        short(
+            what,
+            &[("res", res.len(), 4 * total), ("out", out.len(), total)],
+        )?;
+        let cfg = grid(what, total)?;
+        let prep = self.module.prepare_q38_hc_stream_mean_f32(cfg)?;
+        self.module.q38_hc_stream_mean_f32(
+            stream,
+            &prep,
+            res,
+            launch_u32(what, "hidden", hidden)?,
+            launch_u32(what, "m", m)?,
+            out,
+        )?;
+        Ok(())
+    }
+
+    /// Collapse 4 BF16 hyper-connection streams `[m][4][hidden]` into their
+    /// per-token F32 mean `[m][hidden]` (`q38_hc_stream_mean_bf16`).
+    pub fn enqueue_hc_stream_mean_bf16(
+        &self,
+        stream: &CudaStream,
+        res: &DeviceBuffer<u16>,
+        (hidden, m): (usize, usize),
+        out: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "q38::enqueue_hc_stream_mean_bf16";
+        let total = hidden * m;
+        if total == 0 {
+            return Err(GpuError::shape(what, "empty hidden or m"));
+        }
+        short(
+            what,
+            &[("res", res.len(), 4 * total), ("out", out.len(), total)],
+        )?;
+        let cfg = grid(what, total)?;
+        let prep = self.module.prepare_q38_hc_stream_mean_bf16(cfg)?;
+        self.module.q38_hc_stream_mean_bf16(
+            stream,
+            &prep,
+            res,
+            launch_u32(what, "hidden", hidden)?,
+            launch_u32(what, "m", m)?,
+            out,
         )?;
         Ok(())
     }

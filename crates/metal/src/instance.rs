@@ -99,6 +99,8 @@ pub struct DeltaAxes {
     pub head_cols: u32,
     /// Taps of the causal conv.
     pub conv_taps: u32,
+    /// True for a sigmoid output gate (`qwen4exp`), false for SiLU (`qwen35moe`).
+    pub sigmoid_gate: bool,
 }
 
 /// The routed FFN of the 256-expert row: the gated softmax router over 256
@@ -120,6 +122,15 @@ const QWEN35_GDN: DeltaAxes = DeltaAxes {
     value_heads: 32,
     head_cols: 128,
     conv_taps: 4,
+    sigmoid_gate: false,
+};
+
+/// Qwen4-35B-A3B's gated delta net: identical head geometry with a sigmoid output gate.
+const QWEN4_GDN: DeltaAxes = DeltaAxes {
+    value_heads: 32,
+    head_cols: 128,
+    conv_taps: 4,
+    sigmoid_gate: true,
 };
 
 /// The delta axes an instance of no delta layer compiles its delta kernels
@@ -138,6 +149,7 @@ const GDN_48: DeltaAxes = DeltaAxes {
     value_heads: 48,
     head_cols: 128,
     conv_taps: 4,
+    sigmoid_gate: false,
 };
 
 /// Qwen3.6-35B-A3B's shape (`qwen35moe`): the gated softmax router over 256
@@ -613,12 +625,26 @@ pub const INKLING2_MINI: Instance = Instance {
 /// Query heads a key head of Inkling 2's attention.
 const GROUP: u32 = 3;
 
+/// Qwen4-35B-A3B's shape (`qwen4exp`): identical router, experts, GQA and
+/// delta head geometry to [`QWEN35MOE_A3B`], with a sigmoid delta output gate.
+pub const QWEN4_35B_A3B: Instance = Instance {
+    name: "qwen4_35b_a3b",
+    key: Key {
+        delta: Some(QWEN4_GDN),
+        ..QWEN35MOE_A3B.key
+    },
+    host_feature: Some("host-qwen4-35b-a3b"),
+    opens: false,
+    own_kernels: false,
+};
+
 /// Every instance `build.rs` writes and compiles. A shape with no row here
 /// is compiled at open when every kernel family takes its geometry
 /// ([`select`]), from the source; a row here is the route to its metallib
 /// (its router row in the shape table first).
 pub const REGISTERED: &[Instance] = &[
     QWEN35MOE_A3B,
+    QWEN4_35B_A3B,
     QWEN3MOE_A3B,
     QWEN35MOE_GDN48,
     QWEN35MOE_GQA6,
@@ -656,6 +682,7 @@ pub const UNREGISTERED: &str = "unregistered";
 /// `host-neox-attn-h64-gqa7` (head 64, seven).
 #[cfg(not(any(
     feature = "host-qwen3moe-a3b",
+    feature = "host-qwen4-35b-a3b",
     feature = "host-qwen35moe-gdn48",
     feature = "host-qwen35moe-gqa6",
     feature = "host-qwen35moe-gqa4",
@@ -718,6 +745,10 @@ pub const HOST: Instance = NEOX_ATTN_H64_GQA7;
 /// The instance the host is written at (see the default build's).
 #[cfg(feature = "host-qwen3moe-a3b")]
 pub const HOST: Instance = QWEN3MOE_A3B;
+
+/// The instance the host is written at (see the default build's).
+#[cfg(feature = "host-qwen4-35b-a3b")]
+pub const HOST: Instance = QWEN4_35B_A3B;
 
 /// The instance the host is written at (see the default build's).
 #[cfg(feature = "host-qwen35moe-gdn48")]
@@ -993,22 +1024,30 @@ impl Key {
                     if matches!(
                         d.kind,
                         DeltaKind::Gdn {
-                            gate: GdnGate::Silu,
+                            gate: GdnGate::Silu | GdnGate::Sigmoid,
                             ..
                         }
                     ) =>
                 {
+                    let sigmoid_gate = matches!(
+                        d.kind,
+                        DeltaKind::Gdn {
+                            gate: GdnGate::Sigmoid,
+                            ..
+                        }
+                    );
                     let axes = DeltaAxes {
                         value_heads: d.v_heads,
                         head_cols: d.d,
                         conv_taps: d.conv,
+                        sigmoid_gate,
                     };
                     agree(&mut delta, axes, layer, "gated delta net")?;
                 }
                 Mixer::DeltaRule(_) => {
                     return Err(Refused::Kind {
                         layer,
-                        what: "a delta rule other than the gated delta net with a SiLU gate",
+                        what: "a delta rule other than the gated delta net with a SiLU or sigmoid gate",
                     });
                 }
                 other => {
@@ -1570,7 +1609,8 @@ mod tests {
                 what: "an attention output gate of a value a channel on its own projection"
             })
         );
-        // The delta kernel gates its output with SiLU.
+        // Mixing SiLU and Sigmoid delta gates across layers is refused as a
+        // layer mismatch, and a grouped key-head map is refused by kind.
         let mut sigmoid = qwen36();
         sigmoid[0].0 = Mixer::DeltaRule(DeltaRule {
             kind: DeltaKind::Gdn {
@@ -1584,9 +1624,26 @@ mod tests {
         });
         assert_eq!(
             key(2048, &sigmoid),
+            Err(Refused::Layers {
+                layer: 2,
+                what: "gated delta net",
+            })
+        );
+        let mut kda = qwen36();
+        kda[0].0 = Mixer::DeltaRule(DeltaRule {
+            kind: DeltaKind::KdaFullGate {
+                gate: models::KdaGate::Softplus,
+            },
+            k_heads: 16,
+            v_heads: 32,
+            d: 128,
+            conv: 4,
+        });
+        assert_eq!(
+            key(2048, &kda),
             Err(Refused::Kind {
                 layer: 0,
-                what: "a delta rule other than the gated delta net with a SiLU gate"
+                what: "a delta rule other than the gated delta net with a SiLU or sigmoid gate"
             })
         );
     }

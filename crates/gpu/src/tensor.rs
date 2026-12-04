@@ -363,6 +363,10 @@ impl HostFill for u16 {
     const FILL: u16 = u16::MAX;
 }
 
+impl HostFill for u32 {
+    const FILL: u32 = u32::MAX;
+}
+
 /// `n` [`HostFill::FILL`] values in host memory whose every page the host has
 /// written: the pageable destination of a device-to-host copy. A card that
 /// reaches pageable memory through the host's page tables (GB10's unified

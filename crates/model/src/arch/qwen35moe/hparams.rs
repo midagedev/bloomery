@@ -61,13 +61,15 @@ impl Variant {
         }
     }
 
-    /// The feed-forward kind every layer of the variant has: llama.cpp's
-    /// builder asserts a router on every qwen35moe and qwen4exp layer and none
-    /// on a qwen35 one (qwen35moe.cpp:496, qwen35.cpp:472).
-    pub(super) fn ffn(self) -> FfnKind {
+    /// The feed-forward kind every layer of the variant is fixed to: llama.cpp's
+    /// builder asserts a router on every qwen35moe layer and none on a qwen35 one
+    /// (qwen35moe.cpp:496, qwen35.cpp:472), while qwen4exp supports both routed
+    /// (Qwen3.8-Flash-Next, Qwen4-35B-A3B) and dense (Qwen4) files.
+    pub(super) fn ffn(self) -> Option<FfnKind> {
         match self {
-            Variant::Qwen35Moe | Variant::Qwen4Exp => FfnKind::Routed,
-            Variant::Qwen35 => FfnKind::Dense,
+            Variant::Qwen35Moe => Some(FfnKind::Routed),
+            Variant::Qwen35 => Some(FfnKind::Dense),
+            Variant::Qwen4Exp => None,
         }
     }
 }
@@ -371,7 +373,7 @@ impl Hparams {
             defaults,
         };
         if let Some(exp) = &hp.exp {
-            exp_tensors_agree(split, &hp.kinds, exp)?;
+            exp_tensors_agree(split, &hp.kinds, &hp.ffns, exp)?;
         }
         Ok(hp)
     }
@@ -427,6 +429,7 @@ fn ffn_kinds(
     n_trunk: usize,
     variant: Variant,
 ) -> Result<Vec<FfnKind>, PlacementError> {
+    let mut expected = variant.ffn();
     (0..n_trunk)
         .map(|l| {
             let router = format!("blk.{l}.ffn_gate_inp.weight");
@@ -444,7 +447,8 @@ fn ffn_kinds(
                     });
                 }
             };
-            if kind != variant.ffn() {
+            let want = *expected.get_or_insert(kind);
+            if kind != want {
                 let found = match kind {
                     FfnKind::Routed => router,
                     FfnKind::Dense => gate,
@@ -452,8 +456,7 @@ fn ffn_kinds(
                 return Err(PlacementError::Tensor {
                     name: found,
                     detail: format!(
-                        "makes layer {l} {kind:?}, and a {variant:?} file runs every layer {:?}",
-                        variant.ffn()
+                        "makes layer {l} {kind:?}, and a {variant:?} file runs every layer {want:?}"
                     ),
                 });
             }
@@ -705,6 +708,35 @@ fn u64s(split: &Split, suffix: &str, n: usize) -> Result<Vec<u64>, PlacementErro
 }
 
 /// A qwen4exp layer's tensors by kind (qwen4exp.cpp `load_arch_tensors`).
+/// Merged `[a | b]` pairs (`conversion/qwen4exp.py` `_SHARED_INPUT_MERGES`) may replace their
+/// two separate projections on each layer; a file carries either the merged tensor or both halves.
+pub(super) const GDN_MERGED_PAIRS: &[(&str, (&str, &str))] = &[
+    (
+        "attn_qkv_gate.weight",
+        ("attn_qkv.weight", "attn_gate.weight"),
+    ),
+    (
+        "ssm_beta_alpha.weight",
+        ("ssm_beta.weight", "ssm_alpha.weight"),
+    ),
+];
+pub(super) const HC_MERGED_PAIRS: &[(&str, (&str, &str))] = &[
+    (
+        "hc_attn_down_inject.weight",
+        ("hc_attn_down.weight", "hc_attn_inject.weight"),
+    ),
+    (
+        "hc_ffn_down_inject.weight",
+        ("hc_ffn_down.weight", "hc_ffn_inject.weight"),
+    ),
+];
+pub(super) const GDN_BASE_STEMS: &[&str] = &[
+    "ssm_conv1d.weight",
+    "ssm_dt.bias",
+    "ssm_a",
+    "ssm_norm.weight",
+    "ssm_out.weight",
+];
 pub(super) const GDN_STEMS: &[&str] = &[
     "attn_qkv.weight",
     "attn_gate.weight",
@@ -716,6 +748,7 @@ pub(super) const GDN_STEMS: &[&str] = &[
     "ssm_norm.weight",
     "ssm_out.weight",
 ];
+pub(super) const GDN_MERGED_STEMS: &[&str] = &["attn_qkv_gate.weight", "ssm_beta_alpha.weight"];
 pub(super) const ATTN_STEMS: &[&str] = &[
     "attn_q.weight",
     "attn_k.weight",
@@ -728,8 +761,29 @@ pub(super) const ATTN_STEMS: &[&str] = &[
     "indexer.q_norm.weight",
     "indexer.k_norm.weight",
 ];
-/// Every qwen4exp layer's: the two hyper-connection modules and the MoE with
-/// its gated shared expert.
+/// Every qwen4exp layer's HC base stems (the down/inject pairs are in [`HC_MERGED_PAIRS`]).
+pub(super) const EXP_HC_BASE_STEMS: &[&str] = &[
+    "hc_attn_norm.weight",
+    "hc_attn_up.weight",
+    "hc_ffn_norm.weight",
+    "hc_ffn_up.weight",
+];
+/// Routed MoE stems on a routed qwen4exp layer.
+pub(super) const EXP_MOE_STEMS: &[&str] = &[
+    "ffn_gate_inp.weight",
+    "ffn_gate_exps.weight",
+    "ffn_up_exps.weight",
+    "ffn_down_exps.weight",
+    "ffn_gate_inp_shexp.weight",
+    "ffn_gate_shexp.weight",
+    "ffn_up_shexp.weight",
+    "ffn_down_shexp.weight",
+];
+/// Dense SwiGLU stems on a dense qwen4exp layer.
+pub(super) const EXP_DENSE_STEMS: &[&str] =
+    &["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"];
+/// Every routed qwen4exp layer's unmerged stems (used by unit tests).
+#[cfg(test)]
 pub(super) const EXP_LAYER_STEMS: &[&str] = &[
     "hc_attn_norm.weight",
     "hc_attn_down.weight",
@@ -771,9 +825,16 @@ const EXP_MODEL_TENSORS: &[&str] = &[
 
 /// Every qwen4exp layer carries its kind's tensors, every layer's and, on the
 /// PLE site, the site's; none carries a block norm, the other kind's tensors
-/// or a site's off it; the model carries its head's and no `output_norm`. The
-/// first missing or misplaced name, with how many more there are.
-fn exp_tensors_agree(split: &Split, kinds: &[Kind], exp: &Exp) -> Result<(), PlacementError> {
+/// or a site's off it; the model carries its head's and no `output_norm`.
+/// Each shared-input pair carries either its merged tensor or both separate
+/// tensors, never both together. The first missing or misplaced name, with how
+/// many more there are.
+fn exp_tensors_agree(
+    split: &Split,
+    kinds: &[Kind],
+    ffns: &[FfnKind],
+    exp: &Exp,
+) -> Result<(), PlacementError> {
     let has = |name: &str| split.find(name).is_some();
     let site = exp.ple.map(|p| p.layer);
     let mut missing: Vec<String> = EXP_MODEL_TENSORS
@@ -787,10 +848,39 @@ fn exp_tensors_agree(split: &Split, kinds: &[Kind], exp: &Exp) -> Result<(), Pla
         .filter(|n| has(n))
         .map(str::to_string)
         .collect();
-    for (l, kind) in kinds.iter().enumerate() {
-        let (own, other) = match kind {
-            Kind::DeltaRule => (GDN_STEMS, ATTN_STEMS),
-            Kind::Attention => (ATTN_STEMS, GDN_STEMS),
+    let check_pairs = |l: usize,
+                       pairs: &[(&str, (&str, &str))],
+                       missing: &mut Vec<String>,
+                       misplaced: &mut Vec<String>| {
+        for &(merged, (a, b)) in pairs {
+            let (nm, na, nb) = (
+                format!("blk.{l}.{merged}"),
+                format!("blk.{l}.{a}"),
+                format!("blk.{l}.{b}"),
+            );
+            if has(&nm) {
+                for dup in [na, nb] {
+                    if has(&dup) {
+                        misplaced.push(dup);
+                    }
+                }
+            } else {
+                for need in [na, nb] {
+                    if !has(&need) {
+                        missing.push(need);
+                    }
+                }
+            }
+        }
+    };
+    for (l, (&kind, &ffn)) in kinds.iter().zip(ffns).enumerate() {
+        let (own, other, banned_merged): (&[&str], &[&str], &[&str]) = match kind {
+            Kind::DeltaRule => (GDN_BASE_STEMS, ATTN_STEMS, &[]),
+            Kind::Attention => (ATTN_STEMS, GDN_STEMS, GDN_MERGED_STEMS),
+        };
+        let (need_ffn, ban_ffn): (&[&str], &[&str]) = match ffn {
+            FfnKind::Routed => (EXP_MOE_STEMS, EXP_DENSE_STEMS),
+            FfnKind::Dense => (EXP_DENSE_STEMS, EXP_MOE_STEMS),
         };
         let (need_ple, ban_ple): (&[&str], &[&str]) = if site == Some(l) {
             (PLE_STEMS, &[])
@@ -800,7 +890,8 @@ fn exp_tensors_agree(split: &Split, kinds: &[Kind], exp: &Exp) -> Result<(), Pla
         let name = |s: &&str| format!("blk.{l}.{s}");
         missing.extend(
             own.iter()
-                .chain(EXP_LAYER_STEMS)
+                .chain(EXP_HC_BASE_STEMS)
+                .chain(need_ffn)
                 .chain(need_ple)
                 .map(name)
                 .filter(|n| !has(n)),
@@ -808,11 +899,17 @@ fn exp_tensors_agree(split: &Split, kinds: &[Kind], exp: &Exp) -> Result<(), Pla
         misplaced.extend(
             other
                 .iter()
+                .chain(banned_merged)
+                .chain(ban_ffn)
                 .chain(ban_ple)
                 .chain(NORM_STEMS)
                 .map(name)
                 .filter(|n| has(n)),
         );
+        check_pairs(l, HC_MERGED_PAIRS, &mut missing, &mut misplaced);
+        if kind == Kind::DeltaRule {
+            check_pairs(l, GDN_MERGED_PAIRS, &mut missing, &mut misplaced);
+        }
     }
     refuse_tensor_set(
         &missing,
@@ -922,8 +1019,10 @@ fn kinds(
     (0..n_trunk)
         .map(|l| {
             let qkv = format!("blk.{l}.attn_qkv.weight");
+            let qkv_gate = format!("blk.{l}.attn_qkv_gate.weight");
             let q = format!("blk.{l}.attn_q.weight");
-            let kind = match (split.find(&qkv).is_some(), split.find(&q).is_some()) {
+            let has_gdn = split.find(&qkv).is_some() || split.find(&qkv_gate).is_some();
+            let kind = match (has_gdn, split.find(&q).is_some()) {
                 (true, false) => Kind::DeltaRule,
                 (false, true) => Kind::Attention,
                 (both, _) => {
@@ -2156,5 +2255,100 @@ pub(super) mod tests {
             &["blk.3.nextn.enorm.weight"],
             "1 tensors have no role: blk.3.nextn.enorm.weight",
         );
+    }
+
+    #[test]
+    fn a_qwen4exp_header_with_merged_tensors_reads_and_refuses_mixed_pairs() {
+        let mut t: Vec<(String, Vec<u64>)> = EXP_MODEL_TENSORS
+            .iter()
+            .map(|n| ((*n).to_string(), vec![1]))
+            .collect();
+        t.push(("per_layer_token_embd.weight".to_string(), vec![16, 20]));
+        for (l, &kind) in KINDS.iter().enumerate() {
+            let mut stems: Vec<&str> = match kind {
+                Kind::DeltaRule => super::GDN_BASE_STEMS
+                    .iter()
+                    .chain(super::GDN_MERGED_STEMS)
+                    .copied()
+                    .collect(),
+                Kind::Attention => ATTN_STEMS.to_vec(),
+            };
+            stems.extend(super::EXP_HC_BASE_STEMS);
+            stems.extend(["hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"]);
+            stems.extend(super::EXP_MOE_STEMS);
+            if l == 1 {
+                stems.extend(PLE_STEMS);
+            }
+            t.extend(stems.iter().map(|s| (format!("blk.{l}.{s}"), vec![1])));
+        }
+        let hp = read("q4x-merged", "qwen4exp", &keys(), &t).expect("merged tensors read");
+        assert_eq!(hp.variant, Variant::Qwen4Exp);
+        assert_eq!(hp.kinds, KINDS);
+        assert_eq!(hp.ffns, [FfnKind::Routed; 4]);
+
+        // Mixing merged and half on the same layer is refused by name.
+        let mut mixed = t.clone();
+        mixed.push(("blk.0.hc_attn_down.weight".to_string(), vec![1]));
+        refused("q4x-mixed-hc", &keys(), &mixed, "blk.0.hc_attn_down.weight");
+
+        let mut mixed_gdn = t;
+        mixed_gdn.push(("blk.0.ssm_beta.weight".to_string(), vec![1]));
+        refused(
+            "q4x-mixed-gdn",
+            &keys(),
+            &mixed_gdn,
+            "blk.0.ssm_beta.weight",
+        );
+    }
+
+    #[test]
+    fn a_dense_qwen4exp_header_reads() {
+        let mut kv: Vec<(&'static str, V)> = keys()
+            .into_iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    *k,
+                    "expert_count"
+                        | "expert_used_count"
+                        | "expert_feed_forward_length"
+                        | "expert_shared_feed_forward_length"
+                        | "ple.layers"
+                        | "ple.ngram_size"
+                        | "ple.heads_per_ngram"
+                        | "ple.conv_kernel"
+                        | "ple.eos_token_id"
+                        | "ple.image_token_id"
+                        | "embedding_length_per_layer_input"
+                        | "ple.layer_multipliers"
+                        | "ple.head_offsets"
+                        | "ple.head_vocab_sizes"
+                )
+            })
+            .collect();
+        kv.push(("feed_forward_length", V::U32(96)));
+        let mut t: Vec<(String, Vec<u64>)> = EXP_MODEL_TENSORS
+            .iter()
+            .map(|n| ((*n).to_string(), vec![1]))
+            .collect();
+        for (l, &kind) in KINDS.iter().enumerate() {
+            let mut stems: Vec<&str> = match kind {
+                Kind::DeltaRule => super::GDN_BASE_STEMS
+                    .iter()
+                    .chain(super::GDN_MERGED_STEMS)
+                    .copied()
+                    .collect(),
+                Kind::Attention => ATTN_STEMS.to_vec(),
+            };
+            stems.extend(super::EXP_HC_BASE_STEMS);
+            stems.extend(["hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"]);
+            stems.extend(super::EXP_DENSE_STEMS);
+            t.extend(stems.iter().map(|s| (format!("blk.{l}.{s}"), vec![1])));
+        }
+        let hp = read("q4x-dense", "qwen4exp", &kv, &t).expect("dense qwen4exp reads");
+        assert_eq!(hp.variant, Variant::Qwen4Exp);
+        assert_eq!(hp.ffns, [FfnKind::Dense; 4]);
+        assert_eq!(hp.ff, Some(96));
+        assert_eq!(hp.n_expert, 0);
+        assert!(hp.exp.unwrap().ple.is_none());
     }
 }

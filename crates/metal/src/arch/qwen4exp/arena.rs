@@ -1,0 +1,736 @@
+//! GPU weights, state buffers, scratch buffers, and host-resident PLE table for
+//! Qwen4 (`qwen4exp`) on Metal.
+
+use std::sync::Arc;
+
+use bloomery_device::Elems;
+use engram::Hash;
+use engram::hash::History;
+use gguf::quant::{GgmlType, dequant_row};
+use gguf::{Split, TensorInfo};
+use model::arch::qwen35moe::names;
+
+use super::check::{
+    Checked, GdnSites, HcSites, LayerPlan, MixerSites, MoeSites, PASS_ROWS, PleSites, QsaSites,
+    STREAMS, Site,
+};
+use super::session::{SessionError, refuse};
+use crate::buffer::MetalBuffer;
+use crate::device::MetalDevice;
+use crate::fault::MetalFaultWord;
+use crate::kernels::{
+    Geometry, PLE_RING_ROWS, QSA_DIM, QSA_HEADS, QSA_POOL, QSA_RING_ROWS, Quant, route_table_words,
+};
+use crate::residency::Alloc;
+
+fn zeroed<T: bloomery_device::Elem>(
+    alloc: &Alloc<'_>,
+    n: usize,
+) -> Result<MetalBuffer<T>, SessionError> {
+    let mut b = alloc.buffer(Elems(n))?;
+    b.zero();
+    Ok(b)
+}
+
+/// A loaded projection matrix on GPU.
+pub struct ProjBuf {
+    pub data: MetalBuffer<u8>,
+    pub quant: Quant,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// Loaded hyper-connection weights for one sublayer.
+pub struct HcBufs {
+    pub norm: MetalBuffer<f32>,
+    pub down_inject: Option<ProjBuf>,
+    pub down: Option<ProjBuf>,
+    pub inject: Option<ProjBuf>,
+    pub up: ProjBuf,
+}
+
+/// Loaded PLE GPU weights (for the PLE layer only).
+pub struct PleBufs {
+    pub key: ProjBuf,
+    pub value: ProjBuf,
+    pub norm_key: MetalBuffer<f32>,
+    pub norm_query: MetalBuffer<f32>,
+    pub norm_conv: MetalBuffer<f32>,
+    pub conv1d: MetalBuffer<f32>,
+}
+
+/// Loaded GDN weights and recurrent state.
+pub struct GdnBufs {
+    pub qkv_gate: Option<ProjBuf>,
+    pub qkv: Option<ProjBuf>,
+    pub gate: Option<ProjBuf>,
+    pub beta_alpha: Option<ProjBuf>,
+    pub beta: Option<ProjBuf>,
+    pub alpha: Option<ProjBuf>,
+    pub conv1d: MetalBuffer<f32>,
+    pub dt_bias: MetalBuffer<f32>,
+    pub ssm_a: MetalBuffer<f32>,
+    pub norm: MetalBuffer<f32>,
+    pub out: ProjBuf,
+    /// Recurrent state: 1 lane of `[n_v][head][head]` f32.
+    pub state: MetalBuffer<f32>,
+    /// Conv ring: `(taps - 1) * channels` f32.
+    pub ring: MetalBuffer<f32>,
+}
+
+/// Loaded QSA weights and KV / indexer caches.
+pub struct QsaBufs {
+    pub q: ProjBuf,
+    pub k: ProjBuf,
+    pub v: ProjBuf,
+    pub q_norm: MetalBuffer<f32>,
+    pub k_norm: MetalBuffer<f32>,
+    pub out: ProjBuf,
+    pub idx_q: ProjBuf,
+    pub idx_k: ProjBuf,
+    pub idx_q_norm: MetalBuffer<f32>,
+    pub idx_k_norm: MetalBuffer<f32>,
+    /// KV cache planes `[n_kv][ctx][head_dim]` f16 bits.
+    pub k_cache: MetalBuffer<u16>,
+    pub v_cache: MetalBuffer<u16>,
+    /// Indexer raw key ring `[QSA_RING_ROWS][QSA_DIM]` f16 bits.
+    pub idx_ring: MetalBuffer<u16>,
+    /// Pooled indexer keys `[ctx / QSA_POOL][QSA_DIM]` f16 bits.
+    pub pooled_k: MetalBuffer<u16>,
+}
+
+pub enum MixerBufs {
+    Gdn(GdnBufs),
+    Qsa(QsaBufs),
+}
+
+/// Loaded MoE FFN weights.
+pub struct MoeBufs {
+    pub router: MetalBuffer<f32>,
+    pub shared_gate_inp: MetalBuffer<f32>,
+    /// Concatenated `[router (n_experts x H); shared_gate_inp (1 x H)]` for batched prefill GEMM.
+    pub router_plus_shared: MetalBuffer<f32>,
+    pub gate_exps: ProjBuf,
+    pub up_exps: ProjBuf,
+    pub down_exps: ProjBuf,
+    pub shared_gate: ProjBuf,
+    pub shared_up: ProjBuf,
+    pub shared_down: ProjBuf,
+}
+
+/// One layer's weights and stores.
+pub struct LayerBufs {
+    pub ple: Option<PleBufs>,
+    pub hc_attn: HcBufs,
+    pub mixer: MixerBufs,
+    pub hc_ffn: HcBufs,
+    pub moe: MoeBufs,
+}
+
+/// Host-resident PLE n-gram table and history.
+pub struct PleHost {
+    file: Arc<Split>,
+    shard: usize,
+    info: TensorInfo,
+    width: usize,
+    per_token: usize,
+    row_bytes: usize,
+    hash: Hash,
+    pub hist: History,
+    ids: Vec<u32>,
+    decoded: Vec<f32>,
+}
+
+impl PleHost {
+    pub fn open(file: Arc<Split>, vocab: usize, hidden: usize) -> Result<Self, SessionError> {
+        let name = names::per_layer_token_embd();
+        let vocab_u32 = u32::try_from(vocab).map_err(|_| refuse(format!("vocab {vocab}")))?;
+        let hash = Hash::ple_from_keys(file.keys(), "qwen4exp", vocab_u32)
+            .map_err(|e| refuse(format!("PLE hash: {e}")))?;
+        let hist = hash
+            .new_history()
+            .map_err(|e| refuse(format!("PLE history: {e}")))?;
+        let (shard, info) = file
+            .find(&name)
+            .map(|(s, t)| (s, t.clone()))
+            .ok_or_else(|| refuse(format!("missing tensor {name}")))?;
+        let width = info.dims.first().copied().unwrap_or(0) as usize;
+        let per_token = hidden.checked_div(width).unwrap_or(0);
+        if width == 0 || per_token * width != hidden {
+            return Err(refuse(format!(
+                "{name}: width {width} does not divide hidden {hidden}"
+            )));
+        }
+        let (Some(blck), Some(sz)) = (info.ty.blck_size(), info.ty.type_size()) else {
+            return Err(refuse(format!("{name}: unsized type {:?}", info.ty)));
+        };
+        let row_bytes = width / blck as usize * sz as usize;
+        Ok(Self {
+            file,
+            shard,
+            info,
+            width,
+            per_token,
+            row_bytes,
+            hash,
+            hist,
+            ids: Vec::with_capacity(PASS_ROWS * per_token),
+            decoded: Vec::with_capacity(PASS_ROWS * hidden),
+        })
+    }
+
+    pub fn reset(&mut self) -> Result<(), SessionError> {
+        self.hist = self
+            .hash
+            .new_history()
+            .map_err(|e| refuse(format!("PLE history reset: {e}")))?;
+        Ok(())
+    }
+
+    /// Gather and dequantize PLE embeddings for `tokens` starting at `pos0`
+    /// into `[tokens.len()][hidden]` f32 slice, advancing `self.hist`.
+    pub fn gather(&mut self, pos0: u32, tokens: &[u32]) -> Result<&[f32], SessionError> {
+        let m = tokens.len();
+        let need_ids = m * self.per_token;
+        self.ids.resize(need_ids, 0);
+        self.hash
+            .ple_rows_into(&mut self.hist, u64::from(pos0), tokens, &mut self.ids)
+            .map_err(|e| refuse(format!("PLE hash at pos {pos0}: {e}")))?;
+        let data = self
+            .file
+            .shard(self.shard)
+            .ok_or_else(|| refuse("PLE shard missing"))?
+            .data(&self.info)
+            .map_err(|e| refuse(format!("PLE data: {e}")))?;
+        self.decoded.resize(need_ids * self.width, 0.0);
+        for (i, &row_id) in self.ids.iter().enumerate() {
+            let src_off = row_id as usize * self.row_bytes;
+            let dst_off = i * self.width;
+            dequant_row(
+                self.info.ty,
+                &data[src_off..src_off + self.row_bytes],
+                &mut self.decoded[dst_off..dst_off + self.width],
+            )
+            .map_err(|e| refuse(format!("PLE dequant row {row_id}: {e}")))?;
+        }
+        Ok(&self.decoded)
+    }
+}
+
+/// Working scratch buffers shared across layers for decode (`m=1`) and prefill (`m<=PASS_ROWS`).
+pub struct Scratch {
+    /// Input token ids `[PASS_ROWS]`.
+    pub token_ids: MetalBuffer<u32>,
+    /// Single `1.0f32` scalar for `LoadNorm::Scaled`.
+    pub one_scale: MetalBuffer<f32>,
+    /// Single `0u32` lane word for single-lane delta recurrence.
+    pub lane_zero: MetalBuffer<u32>,
+    /// Embedding output `[PASS_ROWS][H]`.
+    pub emb: MetalBuffer<f32>,
+    /// Residual streams ping-pong `[2]` of `[PASS_ROWS][4*H]`.
+    pub res: [MetalBuffer<f32>; 2],
+    /// Normed streams `[PASS_ROWS][4*H]`.
+    pub xn: MetalBuffer<f32>,
+    /// HC down (+ optional inject) output `[PASS_ROWS][rank + 4]`.
+    pub hc_down: MetalBuffer<f32>,
+    /// HC separate inject output `[PASS_ROWS][4]`.
+    pub hc_inj: MetalBuffer<f32>,
+    /// HC bottleneck `[PASS_ROWS][rank]`.
+    pub hc_lo: MetalBuffer<f32>,
+    /// HC inject combine weights `[PASS_ROWS][4]`.
+    pub hc_wgt: MetalBuffer<f32>,
+    /// HC up pre-sigmoid gates `[PASS_ROWS][4*H]`.
+    pub hc_g: MetalBuffer<f32>,
+    /// HC mixed output `[PASS_ROWS][H]`.
+    pub mixed: MetalBuffer<f32>,
+    /// Sublayer output `[PASS_ROWS][H]`.
+    pub y: MetalBuffer<f32>,
+    /// PLE host-uploaded embeddings `[PASS_ROWS][H]`.
+    pub ple_e: MetalBuffer<f32>,
+    /// PLE key `[PASS_ROWS][4*H]`, value `[PASS_ROWS][H]`, gv `[PASS_ROWS][4*H]`, ngv `[PASS_ROWS][4*H]`.
+    pub ple_key: MetalBuffer<f32>,
+    pub ple_val: MetalBuffer<f32>,
+    pub ple_gv: MetalBuffer<f32>,
+    pub ple_ngv: MetalBuffer<f32>,
+    /// GDN buffers: qkv `[PASS_ROWS][8192]`, z `[PASS_ROWS][4096]`, merged qkv_z `[PASS_ROWS][12288]`,
+    /// beta `[PASS_ROWS][32]`, alpha `[PASS_ROWS][32]`, ba `[PASS_ROWS][64]`,
+    /// delta_g `[PASS_ROWS][4096]`, delta_partials `[PASS_ROWS][partials_stride]`, delta_prep `[PASS_ROWS][prep]`.
+    pub gdn_qkv: MetalBuffer<f32>,
+    pub gdn_z: MetalBuffer<f32>,
+    pub gdn_qkv_z: MetalBuffer<f32>,
+    pub gdn_beta: MetalBuffer<f32>,
+    pub gdn_alpha: MetalBuffer<f32>,
+    pub gdn_ba: MetalBuffer<f32>,
+    pub gdn_g: MetalBuffer<f32>,
+    pub gdn_partials: MetalBuffer<f32>,
+    pub gdn_prep: MetalBuffer<f32>,
+    /// QSA buffers: q `[PASS_ROWS][8192]`, k `[PASS_ROWS][512]`, v `[PASS_ROWS][512]`,
+    /// idx_q `[PASS_ROWS][512]`, idx_k `[PASS_ROWS][128]`,
+    /// scores `[PASS_ROWS][score_stride]`, token_list `[PASS_ROWS][list_stride]`, vis_len `[PASS_ROWS]`,
+    /// attn_out `[PASS_ROWS][4096]`.
+    pub qsa_q: MetalBuffer<f32>,
+    pub qsa_k: MetalBuffer<f32>,
+    pub qsa_v: MetalBuffer<f32>,
+    pub qsa_idx_q: MetalBuffer<f32>,
+    pub qsa_idx_k: MetalBuffer<f32>,
+    pub qsa_scores: MetalBuffer<f32>,
+    pub qsa_list: MetalBuffer<u32>,
+    pub qsa_vis: MetalBuffer<u32>,
+    pub qsa_out: MetalBuffer<f32>,
+    pub qsa_score_stride: usize,
+    pub qsa_list_stride: usize,
+    /// MoE decode scratch: router partials, ticket, logits, ids (u32 / i32 view), weights, expert h `[9][512]`.
+    pub route_partials: MetalBuffer<f32>,
+    pub route_ticket: MetalBuffer<u32>,
+    pub route_logits: MetalBuffer<f32>,
+    pub route_ids: MetalBuffer<u32>,
+    pub route_w: MetalBuffer<f32>,
+    pub expert_h: MetalBuffer<f32>,
+    /// MoE prefill scratch (`PASS_ROWS` rows).
+    pub pass_route_logits: MetalBuffer<f32>,
+    pub pass_route_ids: MetalBuffer<u32>,
+    pub pass_route_w: MetalBuffer<f32>,
+    pub pass_sorted: MetalBuffer<u32>,
+    pub pass_inv: MetalBuffer<u32>,
+    pub pass_tiles: MetalBuffer<u32>,
+    pub pass_expert_h: MetalBuffer<f32>,
+    pub pass_expert_y: MetalBuffer<f32>,
+    /// Casted f16 activations for prefill GEMM (`PASS_ROWS * max_k` u16).
+    pub gemm_f16: MetalBuffer<u16>,
+    /// Head logits `[vocab]` and winning id `[1]`.
+    pub logits: MetalBuffer<f32>,
+    pub step_id: MetalBuffer<u32>,
+    /// Fault word.
+    pub fault: MetalFaultWord,
+}
+
+/// Complete Qwen4 Metal arena.
+pub struct Arena {
+    pub embed: MetalBuffer<u8>,
+    pub out_hc_norm: MetalBuffer<f32>,
+    pub out_hc_down: ProjBuf,
+    pub out_hc_up: ProjBuf,
+    pub head: ProjBuf,
+    pub layers: Vec<LayerBufs>,
+    pub ple_ring: MetalBuffer<f32>,
+    pub ple_host: PleHost,
+    pub rope: MetalBuffer<f32>,
+    pub scratch: Scratch,
+}
+
+fn load_f32_vec(split: &Split, name: &str, want: usize) -> Result<Vec<f32>, SessionError> {
+    let (shard, info) = split
+        .find(name)
+        .ok_or_else(|| refuse(format!("missing tensor {name}")))?;
+    let raw = split
+        .shard(shard)
+        .ok_or_else(|| refuse(format!("{name}: shard {shard} missing")))?
+        .data(info)
+        .map_err(|e| refuse(format!("{name}: {e}")))?;
+    let mut vals = vec![0.0f32; want];
+    match info.ty {
+        GgmlType::F32 => {
+            if raw.len() != want * 4 {
+                return Err(refuse(format!("{name}: {} B != {}", raw.len(), want * 4)));
+            }
+            let (chunks, _) = raw.as_chunks::<4>();
+            for (dst, ch) in vals.iter_mut().zip(chunks) {
+                *dst = f32::from_le_bytes(*ch);
+            }
+        }
+        other => {
+            dequant_row(other, raw, &mut vals)
+                .map_err(|e| refuse(format!("{name}: dequant {other:?}: {e}")))?;
+        }
+    }
+    Ok(vals)
+}
+
+fn load_f32(
+    alloc: &Alloc<'_>,
+    split: &Split,
+    name: &str,
+    want: usize,
+) -> Result<MetalBuffer<f32>, SessionError> {
+    let vals = load_f32_vec(split, name, want)?;
+    let mut buf = alloc.buffer(Elems(want))?;
+    buf.write(&vals)?;
+    Ok(buf)
+}
+
+fn load_proj(alloc: &Alloc<'_>, split: &Split, s: &Site) -> Result<ProjBuf, SessionError> {
+    let (shard, info) = split
+        .find(&s.name)
+        .ok_or_else(|| refuse(format!("missing tensor {}", s.name)))?;
+    let raw = split
+        .shard(shard)
+        .ok_or_else(|| refuse(format!("{}: shard {shard} missing", s.name)))?
+        .data(info)
+        .map_err(|e| refuse(format!("{}: {e}", s.name)))?;
+    let mut buf = alloc.buffer(Elems(s.bytes()))?;
+    if s.quant == Quant::F32 && s.stored != GgmlType::F32 {
+        let vals = load_f32_vec(split, &s.name, s.rows * s.cols)?;
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        buf.write(&bytes)?;
+    } else {
+        if raw.len() != s.bytes() {
+            return Err(refuse(format!(
+                "{}: {} B != expected {} B",
+                s.name,
+                raw.len(),
+                s.bytes()
+            )));
+        }
+        buf.write(raw)?;
+    }
+    Ok(ProjBuf {
+        data: buf,
+        quant: s.quant,
+        rows: s.rows,
+        cols: s.cols,
+    })
+}
+
+fn load_hc(
+    alloc: &Alloc<'_>,
+    split: &Split,
+    hc: &HcSites,
+    wide: usize,
+) -> Result<HcBufs, SessionError> {
+    Ok(HcBufs {
+        norm: load_f32(alloc, split, &hc.norm, wide)?,
+        down_inject: hc
+            .down_inject
+            .as_ref()
+            .map(|s| load_proj(alloc, split, s))
+            .transpose()?,
+        down: hc
+            .down
+            .as_ref()
+            .map(|s| load_proj(alloc, split, s))
+            .transpose()?,
+        inject: hc
+            .inject
+            .as_ref()
+            .map(|s| load_proj(alloc, split, s))
+            .transpose()?,
+        up: load_proj(alloc, split, &hc.up)?,
+    })
+}
+
+fn build_rope_table(ctx: usize, rot_dims: usize, base: f32) -> Vec<f32> {
+    let pairs = rot_dims / 2;
+    let mut table = vec![0.0f32; ctx * rot_dims];
+    let inv_freq: Vec<f64> = (0..pairs)
+        .map(|i| (base as f64).powf(-2.0 * (i as f64) / (rot_dims as f64)))
+        .collect();
+    for pos in 0..ctx {
+        let row = &mut table[pos * rot_dims..(pos + 1) * rot_dims];
+        for (i, &freq) in inv_freq.iter().enumerate() {
+            let angle = (pos as f64) * freq;
+            row[2 * i] = angle.cos() as f32;
+            row[2 * i + 1] = angle.sin() as f32;
+        }
+    }
+    table
+}
+
+impl Arena {
+    pub fn load(
+        device: &MetalDevice,
+        alloc: Alloc<'_>,
+        file: Arc<Split>,
+        c: &Checked,
+        geom: &Geometry,
+    ) -> Result<Self, SessionError> {
+        let split = file.as_ref();
+        // Embedding table
+        let (eshard, einfo) = split
+            .find(&c.embed_name)
+            .ok_or_else(|| refuse(format!("missing {}", c.embed_name)))?;
+        let eraw = split
+            .shard(eshard)
+            .ok_or_else(|| refuse("embed shard missing"))?
+            .data(einfo)
+            .map_err(|e| refuse(format!("embed data: {e}")))?;
+        let mut embed = alloc.buffer(Elems(eraw.len()))?;
+        embed.write(eraw)?;
+
+        let out_hc_norm = load_f32(&alloc, split, &c.out_hc_norm, c.wide)?;
+        let out_hc_down = load_proj(&alloc, split, &c.out_hc_down)?;
+        let out_hc_up = load_proj(&alloc, split, &c.out_hc_up)?;
+        let head = load_proj(&alloc, split, &c.head)?;
+
+        let mut layers = Vec::with_capacity(c.n_layer);
+        for lp in &c.layers {
+            layers.push(load_layer(&alloc, split, c, lp)?);
+        }
+
+        let ple_ring = zeroed(&alloc, PLE_RING_ROWS * c.wide)?;
+        let ple_host = PleHost::open(file, c.vocab, c.hidden)?;
+
+        let rope_vals = build_rope_table(c.ctx, c.rot_dims, c.rope_base);
+        let mut rope = alloc.buffer(Elems(rope_vals.len()))?;
+        rope.write(&rope_vals)?;
+
+        let scratch = alloc_scratch(device, &alloc, c, geom)?;
+
+        Ok(Self {
+            embed,
+            out_hc_norm,
+            out_hc_down,
+            out_hc_up,
+            head,
+            layers,
+            ple_ring,
+            ple_host,
+            rope,
+            scratch,
+        })
+    }
+
+    pub fn reset(&mut self) -> Result<(), SessionError> {
+        self.ple_host.reset()?;
+        self.ple_ring.zero();
+        for l in &mut self.layers {
+            match &mut l.mixer {
+                MixerBufs::Gdn(g) => {
+                    g.state.zero();
+                    g.ring.zero();
+                }
+                MixerBufs::Qsa(q) => {
+                    q.idx_ring.zero();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn load_layer(
+    alloc: &Alloc<'_>,
+    split: &Split,
+    c: &Checked,
+    lp: &LayerPlan,
+) -> Result<LayerBufs, SessionError> {
+    let ple = lp
+        .ple
+        .as_ref()
+        .map(|p: &PleSites| -> Result<PleBufs, SessionError> {
+            Ok(PleBufs {
+                key: load_proj(alloc, split, &p.key)?,
+                value: load_proj(alloc, split, &p.value)?,
+                norm_key: load_f32(alloc, split, &p.norm_key, c.wide)?,
+                norm_query: load_f32(alloc, split, &p.norm_query, c.wide)?,
+                norm_conv: load_f32(alloc, split, &p.norm_conv, c.wide)?,
+                conv1d: load_f32(alloc, split, &p.conv1d, c.wide * 4)?,
+            })
+        })
+        .transpose()?;
+
+    let hc_attn = load_hc(alloc, split, &lp.hc_attn, c.wide)?;
+    let mixer = match &lp.mixer {
+        MixerSites::Gdn(g) => MixerBufs::Gdn(load_gdn(alloc, split, c, g)?),
+        MixerSites::Qsa(q) => MixerBufs::Qsa(load_qsa(alloc, split, c, q)?),
+    };
+    let hc_ffn = load_hc(alloc, split, &lp.hc_ffn, c.wide)?;
+    let moe = load_moe(alloc, split, c, &lp.moe)?;
+
+    Ok(LayerBufs {
+        ple,
+        hc_attn,
+        mixer,
+        hc_ffn,
+        moe,
+    })
+}
+
+fn load_gdn(
+    alloc: &Alloc<'_>,
+    split: &Split,
+    c: &Checked,
+    g: &GdnSites,
+) -> Result<GdnBufs, SessionError> {
+    let ch = c.gdn_channels();
+    Ok(GdnBufs {
+        qkv_gate: g
+            .qkv_gate
+            .as_ref()
+            .map(|s| load_proj(alloc, split, s))
+            .transpose()?,
+        qkv: g
+            .qkv
+            .as_ref()
+            .map(|s| load_proj(alloc, split, s))
+            .transpose()?,
+        gate: g
+            .gate
+            .as_ref()
+            .map(|s| load_proj(alloc, split, s))
+            .transpose()?,
+        beta_alpha: g
+            .beta_alpha
+            .as_ref()
+            .map(|s| load_proj(alloc, split, s))
+            .transpose()?,
+        beta: g
+            .beta
+            .as_ref()
+            .map(|s| load_proj(alloc, split, s))
+            .transpose()?,
+        alpha: g
+            .alpha
+            .as_ref()
+            .map(|s| load_proj(alloc, split, s))
+            .transpose()?,
+        conv1d: load_f32(alloc, split, &g.conv1d, ch * c.gdn_conv_taps)?,
+        dt_bias: load_f32(alloc, split, &g.dt_bias, c.gdn_n_v)?,
+        ssm_a: load_f32(alloc, split, &g.ssm_a, c.gdn_n_v)?,
+        norm: load_f32(alloc, split, &g.norm, c.gdn_head)?,
+        out: load_proj(alloc, split, &g.out)?,
+        state: zeroed(alloc, c.gdn_n_v * c.gdn_head * c.gdn_head)?,
+        ring: zeroed(alloc, crate::kernels::RING_ROWS * ch)?,
+    })
+}
+
+fn load_qsa(
+    alloc: &Alloc<'_>,
+    split: &Split,
+    c: &Checked,
+    q: &QsaSites,
+) -> Result<QsaBufs, SessionError> {
+    let plane = c.n_kv * c.ctx * c.head_dim;
+    let pools = (c.ctx / QSA_POOL).max(1);
+    Ok(QsaBufs {
+        q: load_proj(alloc, split, &q.q)?,
+        k: load_proj(alloc, split, &q.k)?,
+        v: load_proj(alloc, split, &q.v)?,
+        q_norm: load_f32(alloc, split, &q.q_norm, c.head_dim)?,
+        k_norm: load_f32(alloc, split, &q.k_norm, c.head_dim)?,
+        out: load_proj(alloc, split, &q.out)?,
+        idx_q: load_proj(alloc, split, &q.idx_q)?,
+        idx_k: load_proj(alloc, split, &q.idx_k)?,
+        idx_q_norm: load_f32(alloc, split, &q.idx_q_norm, QSA_DIM)?,
+        idx_k_norm: load_f32(alloc, split, &q.idx_k_norm, QSA_DIM)?,
+        k_cache: zeroed(alloc, plane)?,
+        v_cache: zeroed(alloc, plane)?,
+        idx_ring: zeroed(alloc, QSA_RING_ROWS * QSA_DIM)?,
+        pooled_k: zeroed(alloc, pools * QSA_DIM)?,
+    })
+}
+
+fn load_moe(
+    alloc: &Alloc<'_>,
+    split: &Split,
+    c: &Checked,
+    m: &MoeSites,
+) -> Result<MoeBufs, SessionError> {
+    let r_vals = load_f32_vec(split, &m.router, c.n_experts * c.hidden)?;
+    let s_vals = load_f32_vec(split, &m.shared_gate_inp, c.hidden)?;
+    let mut router = alloc.buffer(Elems(r_vals.len()))?;
+    router.write(&r_vals)?;
+    let mut shared_gate_inp = alloc.buffer(Elems(s_vals.len()))?;
+    shared_gate_inp.write(&s_vals)?;
+    let mut both = Vec::with_capacity(r_vals.len() + s_vals.len());
+    both.extend_from_slice(&r_vals);
+    both.extend_from_slice(&s_vals);
+    let mut router_plus_shared = alloc.buffer(Elems(both.len()))?;
+    router_plus_shared.write(&both)?;
+    Ok(MoeBufs {
+        router,
+        shared_gate_inp,
+        router_plus_shared,
+        gate_exps: load_proj(alloc, split, &m.gate_exps)?,
+        up_exps: load_proj(alloc, split, &m.up_exps)?,
+        down_exps: load_proj(alloc, split, &m.down_exps)?,
+        shared_gate: load_proj(alloc, split, &m.shared_gate)?,
+        shared_up: load_proj(alloc, split, &m.shared_up)?,
+        shared_down: load_proj(alloc, split, &m.shared_down)?,
+    })
+}
+
+fn alloc_scratch(
+    device: &MetalDevice,
+    alloc: &Alloc<'_>,
+    c: &Checked,
+    geom: &Geometry,
+) -> Result<Scratch, SessionError> {
+    let m = PASS_ROWS;
+    let h = c.hidden;
+    let wide = c.wide;
+    let ch = c.gdn_channels();
+    let v_dim = c.gdn_v_dim();
+    let slots = c.n_used + 1;
+    let qsa_score_stride = (c.ctx / QSA_POOL).max(1).next_multiple_of(4);
+    let qsa_list_stride = (c.qsa_kept * QSA_POOL + QSA_POOL - 1).next_multiple_of(4);
+    let prep_row = geom
+        .delta
+        .prepared_elems(c.gdn_n_k)
+        .ok_or_else(|| refuse("delta prep layout wraps"))?;
+    let pass_slots = m * slots;
+    let tiles_words = route_table_words(pass_slots, c.n_experts + 1);
+
+    let mut one_scale = alloc.buffer(Elems(1))?;
+    one_scale.write(&[1.0f32])?;
+    let lane_zero = zeroed(alloc, 1)?;
+    let fault = MetalFaultWord::new(device.handle())?;
+
+    Ok(Scratch {
+        token_ids: zeroed(alloc, m)?,
+        one_scale,
+        lane_zero,
+        emb: zeroed(alloc, m * h)?,
+        res: [zeroed(alloc, m * wide)?, zeroed(alloc, m * wide)?],
+        xn: zeroed(alloc, m * wide)?,
+        hc_down: zeroed(alloc, m * (c.hc_rank + STREAMS))?,
+        hc_inj: zeroed(alloc, m * STREAMS)?,
+        hc_lo: zeroed(alloc, m * c.hc_rank)?,
+        hc_wgt: zeroed(alloc, m * STREAMS)?,
+        hc_g: zeroed(alloc, m * wide)?,
+        mixed: zeroed(alloc, m * h)?,
+        y: zeroed(alloc, m * h)?,
+        ple_e: zeroed(alloc, m * h)?,
+        ple_key: zeroed(alloc, m * wide)?,
+        ple_val: zeroed(alloc, m * h)?,
+        ple_gv: zeroed(alloc, m * wide)?,
+        ple_ngv: zeroed(alloc, m * wide)?,
+        gdn_qkv: zeroed(alloc, m * ch)?,
+        gdn_z: zeroed(alloc, m * v_dim)?,
+        gdn_qkv_z: zeroed(alloc, m * (ch + v_dim))?,
+        gdn_beta: zeroed(alloc, m * c.gdn_n_v)?,
+        gdn_alpha: zeroed(alloc, m * c.gdn_n_v)?,
+        gdn_ba: zeroed(alloc, m * 2 * c.gdn_n_v)?,
+        gdn_g: zeroed(alloc, m * v_dim)?,
+        gdn_partials: zeroed(alloc, m * geom.delta.partials_stride)?,
+        gdn_prep: zeroed(alloc, m * prep_row)?,
+        qsa_q: zeroed(alloc, m * c.n_head * c.head_dim * 2)?,
+        qsa_k: zeroed(alloc, m * c.n_kv * c.head_dim)?,
+        qsa_v: zeroed(alloc, m * c.n_kv * c.head_dim)?,
+        qsa_idx_q: zeroed(alloc, m * QSA_HEADS * QSA_DIM)?,
+        qsa_idx_k: zeroed(alloc, m * QSA_DIM)?,
+        qsa_scores: zeroed(alloc, m * qsa_score_stride)?,
+        qsa_list: zeroed(alloc, m * qsa_list_stride)?,
+        qsa_vis: zeroed(alloc, m)?,
+        qsa_out: zeroed(alloc, m * c.n_head * c.head_dim)?,
+        qsa_score_stride,
+        qsa_list_stride,
+        route_partials: zeroed(alloc, geom.router.partials)?,
+        route_ticket: zeroed(alloc, 1)?,
+        route_logits: zeroed(alloc, geom.router.rows)?,
+        route_ids: zeroed(alloc, slots)?,
+        route_w: zeroed(alloc, slots)?,
+        expert_h: zeroed(alloc, slots * c.ff_expert)?,
+        pass_route_logits: zeroed(alloc, m * geom.router.rows.next_multiple_of(4))?,
+        pass_route_ids: zeroed(alloc, pass_slots)?,
+        pass_route_w: zeroed(alloc, pass_slots)?,
+        pass_sorted: zeroed(alloc, pass_slots)?,
+        pass_inv: zeroed(alloc, pass_slots)?,
+        pass_tiles: zeroed(alloc, tiles_words)?,
+        pass_expert_h: zeroed(alloc, pass_slots * c.ff_expert)?,
+        pass_expert_y: zeroed(alloc, pass_slots * h)?,
+        gemm_f16: zeroed(alloc, m * wide)?,
+        logits: zeroed(alloc, c.vocab)?,
+        step_id: zeroed(alloc, 1)?,
+        fault,
+    })
+}

@@ -110,17 +110,20 @@ use runtime::hc_gated::card::{DOWN_WARPS, NORM_THREADS, NORM_WARPS};
 use runtime::hc_gated::{Geometry, HcRefused, INSTANCES, MAX_COLS, Sizes};
 use std::sync::Arc;
 
-/// Streams of the instance these kernels are built for.
+/// Streams of the instances these kernels are built for.
 pub const STREAMS: usize = 4;
-/// The bottleneck's width of that instance.
+/// The bottleneck's width of Qwen3.8's instance, and Qwen4's.
 pub const RANK: usize = 320;
+pub const RANK_256: usize = 256;
 /// Values a norm thread loads at once: the stream is walked in chunks of
 /// this many values a thread.
 const NORM_CHUNK: usize = 16;
 const _: () = assert!(
-    INSTANCES.len() == 1
+    INSTANCES.len() == 2
         && INSTANCES[0].streams as usize == STREAMS
         && INSTANCES[0].rank as usize == RANK
+        && INSTANCES[1].streams as usize == STREAMS
+        && INSTANCES[1].rank as usize == RANK_256
 );
 const _: () = assert!(MAX_COLS == 8 && NORM_THREADS == 256 && NORM_WARPS == 8);
 // Lane c of an up warp mixes column c.
@@ -160,25 +163,32 @@ unsafe fn store_mix(acc: f32, i: usize, fault: FaultSink, mixed: &mut DisjointSl
 }
 /// Threads of a down block: [`DOWN_WARPS`] warps.
 const DOWN_THREADS: u32 = 256;
-/// Down blocks of Q8_0 rows: `RANK / DOWN_WARPS` row tiles × the streams.
-const DOWN_Q8_BLOCKS: usize = RANK / DOWN_WARPS * STREAMS;
+/// Down blocks of Q8_0 rows for a bottleneck rank: `rank / DOWN_WARPS` row tiles × the streams.
+const fn down_q8_blocks(rank: usize) -> usize {
+    rank / DOWN_WARPS * STREAMS
+}
+const DOWN_Q8_BLOCKS: usize = down_q8_blocks(RANK);
+const DOWN_Q8_BLOCKS_256: usize = down_q8_blocks(RANK_256);
 /// Down blocks of F32 inject rows: a (row, stream) each.
 const DOWN_INJ_BLOCKS: usize = STREAMS * STREAMS;
-const _: () = assert!(RANK.is_multiple_of(DOWN_WARPS) && DOWN_THREADS as usize == DOWN_WARPS * 32);
-const _: () = assert!(DOWN_Q8_BLOCKS == 160 && DOWN_INJ_BLOCKS == 16);
+const _: () = assert!(
+    RANK.is_multiple_of(DOWN_WARPS)
+        && RANK_256.is_multiple_of(DOWN_WARPS)
+        && DOWN_THREADS as usize == DOWN_WARPS * 32
+);
+const _: () = assert!(DOWN_Q8_BLOCKS == 160 && DOWN_Q8_BLOCKS_256 == 128 && DOWN_INJ_BLOCKS == 16);
 
 /// Threads of an up block: a warp per hidden value.
 const UP_THREADS: u32 = 512;
 const UP_WARPS: usize = UP_THREADS as usize / 32;
-/// Code words of an up row, and the most one lane takes.
+/// Code words of an up row, and the most one lane takes for each rank.
 const UP_WORDS: usize = RANK / 4;
 const UP_LANE_WORDS: usize = 3;
-/// Scale blocks of an up row.
-const UP_BLOCKS: usize = RANK / 32;
+const UP_WORDS_256: usize = RANK_256 / 4;
+const UP_LANE_WORDS_256: usize = 2;
 const _: () = assert!(UP_WORDS == 80 && UP_LANE_WORDS * 32 >= UP_WORDS && UP_WORDS > 64);
-/// Values of a BF16 up row one lane takes.
-const UP_LANE_VALUES: usize = RANK / 32;
-const _: () = assert!(UP_LANE_VALUES * 32 == RANK);
+const _: () = assert!(UP_WORDS_256 == 64 && UP_LANE_WORDS_256 * 32 == UP_WORDS_256);
+const _: () = assert!(RANK.is_multiple_of(32) && RANK_256.is_multiple_of(32));
 /// Columns one walk of a BF16 up row takes.
 const UP_GROUP: usize = 4;
 const _: () = assert!((runtime::hc_gated::HIDDEN_ALIGN as usize).is_multiple_of(UP_WARPS));
@@ -239,7 +249,7 @@ unsafe fn block_sum(v: f32, tid: usize, ws: *mut f32) -> f32 {
     clippy::too_many_arguments,
     reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
 )]
-unsafe fn down_row<const M: usize>(
+unsafe fn down_row<const M: usize, const R: usize>(
     qs: &[u32],
     d: &[u16],
     xn: &[f32],
@@ -266,23 +276,23 @@ unsafe fn down_row<const M: usize>(
         )
     };
     // SAFETY: down_row_end's contract is this fn's: the warp's (row, s)
-    // and its M·RANK·STREAMS slots.
-    unsafe { down_row_end::<M>(f, (row, s, lane), fault, part) };
+    // and its M·R·STREAMS slots.
+    unsafe { down_row_end::<M, R>(f, (row, s, lane), fault, part) };
 }
 
 /// Lane 0's end of a down row: the warp's `M` column sums of the lane
 /// partials `f`, a non-finite one raised as the site's fault, column c's sum
-/// stored at `part[(c·rank + row)·streams + s]`.
+/// stored at `part[(c·R + row)·streams + s]`.
 ///
 /// # Safety
-/// `part` holds `M·RANK·STREAMS` slots, `row < RANK`, `s < STREAMS`, and
+/// `part` holds `M·R·STREAMS` slots, `row < R`, `s < STREAMS`, and
 /// this warp's (row, s) owns them.
 #[inline(always)]
 #[allow(
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-unsafe fn down_row_end<const M: usize>(
+unsafe fn down_row_end<const M: usize, const R: usize>(
     f: [f32; 8],
     (row, s, lane): (usize, usize, usize),
     fault: FaultSink,
@@ -298,19 +308,19 @@ unsafe fn down_row_end<const M: usize>(
         if !finite {
             fault.raise(SITE);
         }
-        // SAFETY: the slots (c·RANK + row)·STREAMS + s, c < M, lie inside
-        // part's M·RANK·STREAMS, and this warp's (row, s) owns them.
-        unsafe { store_cols(part, row * STREAMS + s, RANK * STREAMS, M, sums) };
+        // SAFETY: the slots (c·R + row)·STREAMS + s, c < M, lie inside
+        // part's M·R·STREAMS, and this warp's (row, s) owns them.
+        unsafe { store_cols(part, row * STREAMS + s, R * STREAMS, M, sums) };
     }
 }
 
 /// Hidden value `h`'s four up rows against the `M` columns of the
-/// bottleneck in shared memory `lo_s` (`[M][RANK]`), then lane c's mixed
+/// bottleneck in shared memory `lo_s` (`[M][R]`), then lane c's mixed
 /// value of column c (module doc).
 ///
 /// # Safety
-/// `qs`, `d` hold the up's `STREAMS·hidden` rows of `RANK` values in the
-/// q8f32 planes, `lo_s` `M·RANK` f32 of this block's shared memory written
+/// `qs`, `d` hold the up's `STREAMS·hidden` rows of `R` values in the
+/// q8f32 planes, `lo_s` `M·R` f32 of this block's shared memory written
 /// before a barrier, `xn` `M` columns of `STREAMS·hidden`, `mixed`
 /// `M·hidden` slots, `h < hidden`, `lane < 32`.
 #[inline(always)]
@@ -322,7 +332,7 @@ unsafe fn down_row_end<const M: usize>(
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-unsafe fn up_mix_value<const M: usize>(
+unsafe fn up_mix_value<const M: usize, const R: usize, const LW: usize>(
     qs: &[u32],
     d: &[u16],
     lo_s: *const f32,
@@ -333,21 +343,23 @@ unsafe fn up_mix_value<const M: usize>(
     fault: FaultSink,
     mixed: &mut DisjointSlice<f32>,
 ) {
-    let mut q = [[0u32; UP_LANE_WORDS]; STREAMS];
-    let mut sc = [[0.0f32; UP_LANE_WORDS]; STREAMS];
+    let up_words = R / 4;
+    let up_blocks = R / 32;
+    let mut q = [[0u32; LW]; STREAMS];
+    let mut sc = [[0.0f32; LW]; STREAMS];
     for s in 0..STREAMS {
         thread::__unroll_config::<0>();
         let row = s * hidden + h;
-        for t in 0..UP_LANE_WORDS {
+        for t in 0..LW {
             thread::__unroll_config::<0>();
             let wd = lane + 32 * t;
-            if wd < UP_WORDS {
-                // SAFETY: row < STREAMS·hidden and wd < UP_WORDS: the word
+            if wd < up_words {
+                // SAFETY: row < STREAMS·hidden and wd < up_words: the word
                 // and its block's scale are inside the planes.
                 let (w, b) = unsafe {
                     (
-                        *qs.get_unchecked(row * UP_WORDS + wd),
-                        *d.get_unchecked(row * UP_BLOCKS + wd / 8),
+                        *qs.get_unchecked(row * up_words + wd),
+                        *d.get_unchecked(row * up_blocks + wd / 8),
                     )
                 };
                 q[s][t] = w;
@@ -361,13 +373,13 @@ unsafe fn up_mix_value<const M: usize>(
     for c in 0..M {
         thread::__unroll_config::<0>();
         let mut f = [0.0f32; STREAMS];
-        for t in 0..UP_LANE_WORDS {
+        for t in 0..LW {
             thread::__unroll_config::<0>();
             let wd = lane + 32 * t;
-            if wd < UP_WORDS {
-                // SAFETY: c < M and 4·wd + 3 < RANK: inside lo_s.
+            if wd < up_words {
+                // SAFETY: c < M and 4·wd + 3 < R: inside lo_s.
                 let x = unsafe {
-                    let p = lo_s.add(c * RANK + 4 * wd);
+                    let p = lo_s.add(c * R + 4 * wd);
                     [*p, *p.add(1), *p.add(2), *p.add(3)]
                 };
                 for s in 0..STREAMS {
@@ -504,7 +516,7 @@ unsafe fn down_inject(
 /// [`UP_THREADS`] block calls it, and `lo_s` is `MAX_COLS·RANK` f32 of the
 /// block's shared memory.
 #[inline(always)]
-unsafe fn up_stage(
+unsafe fn up_stage<const R: usize>(
     dpart: &[f32],
     ipart: &[f32],
     (m, inject): (u32, u32),
@@ -516,8 +528,8 @@ unsafe fn up_stage(
     let tid = thread::threadIdx_x() as usize;
     let cols = m as usize;
     let mut e = tid;
-    while e < cols * RANK {
-        // SAFETY: e·4 + 3 < m·1280 <= dpart.len().
+    while e < cols * R {
+        // SAFETY: e·4 + 3 < m·4·R <= dpart.len().
         let v = unsafe {
             let p = dpart.as_ptr().add(e * STREAMS);
             ((*p + *p.add(1)) + *p.add(2)) + *p.add(3)
@@ -527,13 +539,13 @@ unsafe fn up_stage(
         } else {
             f32::NAN
         };
-        // SAFETY: e < m·RANK <= MAX_COLS·RANK, this thread's slot.
+        // SAFETY: e < m·R <= MAX_COLS·R, this thread's slot.
         unsafe { *lo_s.add(e) = l };
         if b == 0 {
             if !l.is_finite() {
                 fault.raise(SITE);
             }
-            // SAFETY: e < m·320 <= lo.len(); block 0 alone writes lo.
+            // SAFETY: e < m·R <= lo.len(); block 0 alone writes lo.
             unsafe { *lo.get_unchecked_mut(e) = l };
         }
         e += UP_THREADS as usize;
@@ -562,10 +574,10 @@ unsafe fn up_stage(
 /// the widened values of the view row (module doc).
 ///
 /// # Safety
-/// `w` holds the down's `RANK` rows of `STREAMS·hidden` values two a word,
+/// `w` holds the down's `R` rows of `STREAMS·hidden` values two a word,
 /// otherwise [`down_row`]'s contract.
 #[inline(always)]
-unsafe fn down_row_bf16<const M: usize>(
+unsafe fn down_row_bf16<const M: usize, const R: usize>(
     w: &[u32],
     xn: &[f32],
     (hidden, row, s, lane): (usize, usize, usize, usize),
@@ -585,27 +597,27 @@ unsafe fn down_row_bf16<const M: usize>(
         )
     };
     // SAFETY: down_row_end's contract is this fn's: the warp's (row, s)
-    // and its M·RANK·STREAMS slots.
-    unsafe { down_row_end::<M>(f, (row, s, lane), fault, part) };
+    // and its M·R·STREAMS slots.
+    unsafe { down_row_end::<M, R>(f, (row, s, lane), fault, part) };
 }
 
 /// [`up_mix_value`] for a BF16 up in its words: each of the four up rows
 /// against each column of the bottleneck by the F32 core's lane walk over
-/// the widened values (lane `L` values `32t + L`, `t` up to `RANK/32`), then
+/// the widened values (lane `L` values `32t + L`, `t` up to `R/32`), then
 /// the butterfly and [`mix_col`]. The walk takes up to [`UP_GROUP`] columns
 /// at once, the lane's four values of step `t` against each of them, so a
 /// value is loaded once for the group and only the group's sums stay live;
 /// a column's multiply-adds keep their order in `t`.
 ///
 /// # Safety
-/// `w` holds the up's `STREAMS·hidden` rows of `RANK` values two a word,
+/// `w` holds the up's `STREAMS·hidden` rows of `R` values two a word,
 /// otherwise [`up_mix_value`]'s contract.
 #[inline(always)]
 #[allow(
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-unsafe fn up_mix_value_bf16<const M: usize>(
+unsafe fn up_mix_value_bf16<const M: usize, const R: usize>(
     w: &[u32],
     lo_s: *const f32,
     xn: &[f32],
@@ -615,23 +627,22 @@ unsafe fn up_mix_value_bf16<const M: usize>(
 ) {
     let mut mine = [0.0f32; STREAMS];
     for g in 0..M.div_ceil(UP_GROUP) {
-        thread::__unroll_config::<0>();
         let mut f = [[0.0f32; STREAMS]; UP_GROUP];
-        for t in 0..UP_LANE_VALUES {
+        for t in 0..(R / 32) {
             thread::__unroll_config::<0>();
             let mut v = [0.0f32; STREAMS];
             for s in 0..STREAMS {
                 thread::__unroll_config::<0>();
                 // SAFETY: row s·hidden + h < STREAMS·hidden and 32t + lane <
-                // RANK: inside the words.
-                v[s] = unsafe { Bf16Words(w).at((s * hidden + h) * RANK + 32 * t + lane) };
+                // R: inside the words.
+                v[s] = unsafe { Bf16Words(w).at((s * hidden + h) * R + 32 * t + lane) };
             }
             for j in 0..UP_GROUP {
                 thread::__unroll_config::<0>();
                 let c = g * UP_GROUP + j;
                 if c < M {
-                    // SAFETY: c < M and 32t + lane < RANK: inside lo_s.
-                    let x = unsafe { *lo_s.add(c * RANK + 32 * t + lane) };
+                    // SAFETY: c < M and 32t + lane < R: inside lo_s.
+                    let x = unsafe { *lo_s.add(c * R + 32 * t + lane) };
                     for s in 0..STREAMS {
                         thread::__unroll_config::<0>();
                         f[j][s] = f32::mul_add(v[s], x, f[j][s]);
@@ -658,9 +669,9 @@ unsafe fn up_mix_value_bf16<const M: usize>(
 /// # Safety
 /// Every thread of a 512-thread block calls this with M in 1..=8. The
 /// BF16 up entry's launch contract holds for M columns, and lo_s owns
-/// M * RANK shared f32 slots for this block.
+/// M * R shared f32 slots for this block.
 #[inline(always)]
-unsafe fn up_bf16<const M: usize>(
+unsafe fn up_bf16<const M: usize, const R: usize>(
     w: &[u32],
     parts: (&[f32], &[f32]),
     xn: &[f32],
@@ -675,15 +686,15 @@ unsafe fn up_bf16<const M: usize>(
 ) {
     // SAFETY: the entry's buffers satisfy up_stage for M columns, and
     // every thread calls it before any row guard.
-    unsafe { up_stage(parts.0, parts.1, (M as u32, inject), fault, (lo, wgt), lo_s) };
+    unsafe { up_stage::<R>(parts.0, parts.1, (M as u32, inject), fault, (lo, wgt), lo_s) };
     let h = thread::blockIdx_x() as usize * UP_WARPS + thread::threadIdx_x() as usize / 32;
     if h >= hidden as usize {
         return;
     }
-    // SAFETY: h < hidden; up_stage initialized M * RANK shared values
+    // SAFETY: h < hidden; up_stage initialized M * R shared values
     // before its barrier, and the entry owns this warp's output.
     unsafe {
-        up_mix_value_bf16::<M>(
+        up_mix_value_bf16::<M, R>(
             w,
             lo_s,
             xn,
@@ -1047,14 +1058,14 @@ mod hc_kernels {
             // (host-validated).
             unsafe {
                 match m {
-                    1 => down_row::<1>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
-                    2 => down_row::<2>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
-                    3 => down_row::<3>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
-                    4 => down_row::<4>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
-                    5 => down_row::<5>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
-                    6 => down_row::<6>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
-                    7 => down_row::<7>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
-                    8 => down_row::<8>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    1 => down_row::<1, RANK>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    2 => down_row::<2, RANK>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    3 => down_row::<3, RANK>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    4 => down_row::<4, RANK>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    5 => down_row::<5, RANK>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    6 => down_row::<6, RANK>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    7 => down_row::<7, RANK>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    8 => down_row::<8, RANK>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
                     _ => {}
                 }
             }
@@ -1067,6 +1078,81 @@ mod hc_kernels {
             unsafe {
                 let ip = SharedArray::as_raw_mut_ptr(&raw mut IP);
                 down_inject(inj, xn, (hid, m, b - DOWN_Q8_BLOCKS), fault, &mut ipart, ip);
+            }
+        }
+    }
+
+    /// [`hc_gated_down_4x320`] for rank [`RANK_256`].
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            m <= 8,
+            inject <= 1,
+            4 * qs.len() >= 1024 * hidden,
+            32 * d.len() >= 1024 * hidden,
+            inj.len() >= inject * 16 * hidden,
+            xn.len() >= m * 4 * hidden,
+            dpart.len() >= m * 1024,
+            ipart.len() >= m * 16
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    pub fn hc_gated_down_4x256(
+        qs: &[u32],
+        d: &[u16],
+        inj: &[f32],
+        xn: &[f32],
+        hidden: u32,
+        m: u32,
+        inject: u32,
+        fault: FaultSink,
+        mut dpart: DisjointSlice<f32>,
+        mut ipart: DisjointSlice<f32>,
+    ) {
+        static mut IP: SharedArray<f32, { DOWN_WARPS * MAX_COLS }> = SharedArray::UNINIT;
+        let b = thread::blockIdx_x() as usize;
+        let tid = thread::threadIdx_x() as usize;
+        let wp = tid / 32;
+        let lane = warp::lane_id() as usize;
+        let hid = hidden as usize;
+        if b < DOWN_Q8_BLOCKS_256 {
+            let (s, row) = (b % STREAMS, (b / STREAMS) * DOWN_WARPS + wp);
+            // SAFETY: row < RANK_256 (128 blocks of 8 rows over 4 streams), the
+            // planes cover RANK_256 rows of 4·hidden values and xn m columns by
+            // the launch contract.
+            unsafe {
+                match m {
+                    1 => down_row::<1, RANK_256>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    2 => down_row::<2, RANK_256>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    3 => down_row::<3, RANK_256>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    4 => down_row::<4, RANK_256>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    5 => down_row::<5, RANK_256>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    6 => down_row::<6, RANK_256>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    7 => down_row::<7, RANK_256>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    8 => down_row::<8, RANK_256>(qs, d, xn, hid, row, s, lane, fault, &mut dpart),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if inject == 1 && b - DOWN_Q8_BLOCKS_256 < DOWN_INJ_BLOCKS {
+            // SAFETY: IP is this block's private DOWN_WARPS * MAX_COLS allocation.
+            unsafe {
+                let ip = SharedArray::as_raw_mut_ptr(&raw mut IP);
+                down_inject(
+                    inj,
+                    xn,
+                    (hid, m, b - DOWN_Q8_BLOCKS_256),
+                    fault,
+                    &mut ipart,
+                    ip,
+                );
             }
         }
     }
@@ -1118,14 +1204,14 @@ mod hc_kernels {
             // (host-validated).
             unsafe {
                 match m {
-                    1 => down_row_bf16::<1>(w, xn, at, fault, &mut dpart),
-                    2 => down_row_bf16::<2>(w, xn, at, fault, &mut dpart),
-                    3 => down_row_bf16::<3>(w, xn, at, fault, &mut dpart),
-                    4 => down_row_bf16::<4>(w, xn, at, fault, &mut dpart),
-                    5 => down_row_bf16::<5>(w, xn, at, fault, &mut dpart),
-                    6 => down_row_bf16::<6>(w, xn, at, fault, &mut dpart),
-                    7 => down_row_bf16::<7>(w, xn, at, fault, &mut dpart),
-                    8 => down_row_bf16::<8>(w, xn, at, fault, &mut dpart),
+                    1 => down_row_bf16::<1, RANK>(w, xn, at, fault, &mut dpart),
+                    2 => down_row_bf16::<2, RANK>(w, xn, at, fault, &mut dpart),
+                    3 => down_row_bf16::<3, RANK>(w, xn, at, fault, &mut dpart),
+                    4 => down_row_bf16::<4, RANK>(w, xn, at, fault, &mut dpart),
+                    5 => down_row_bf16::<5, RANK>(w, xn, at, fault, &mut dpart),
+                    6 => down_row_bf16::<6, RANK>(w, xn, at, fault, &mut dpart),
+                    7 => down_row_bf16::<7, RANK>(w, xn, at, fault, &mut dpart),
+                    8 => down_row_bf16::<8, RANK>(w, xn, at, fault, &mut dpart),
                     _ => {}
                 }
             }
@@ -1137,6 +1223,77 @@ mod hc_kernels {
             unsafe {
                 let ip = SharedArray::as_raw_mut_ptr(&raw mut IP);
                 down_inject(inj, xn, (hid, m, b - DOWN_Q8_BLOCKS), fault, &mut ipart, ip);
+            }
+        }
+    }
+
+    /// [`hc_gated_down_bf16_4x320`] for rank [`RANK_256`].
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            m <= 8,
+            inject <= 1,
+            2 * w.len() >= 1024 * hidden,
+            inj.len() >= inject * 16 * hidden,
+            xn.len() >= m * 4 * hidden,
+            dpart.len() >= m * 1024,
+            ipart.len() >= m * 16
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    pub fn hc_gated_down_bf16_4x256(
+        w: &[u32],
+        inj: &[f32],
+        xn: &[f32],
+        hidden: u32,
+        m: u32,
+        inject: u32,
+        fault: FaultSink,
+        mut dpart: DisjointSlice<f32>,
+        mut ipart: DisjointSlice<f32>,
+    ) {
+        static mut IP: SharedArray<f32, { DOWN_WARPS * MAX_COLS }> = SharedArray::UNINIT;
+        let b = thread::blockIdx_x() as usize;
+        let wp = thread::threadIdx_x() as usize / 32;
+        let lane = warp::lane_id() as usize;
+        let hid = hidden as usize;
+        if b < DOWN_Q8_BLOCKS_256 {
+            let (s, row) = (b % STREAMS, (b / STREAMS) * DOWN_WARPS + wp);
+            let at = (hid, row, s, lane);
+            // SAFETY: row < RANK_256 (128 blocks of 8 rows over 4 streams).
+            unsafe {
+                match m {
+                    1 => down_row_bf16::<1, RANK_256>(w, xn, at, fault, &mut dpart),
+                    2 => down_row_bf16::<2, RANK_256>(w, xn, at, fault, &mut dpart),
+                    3 => down_row_bf16::<3, RANK_256>(w, xn, at, fault, &mut dpart),
+                    4 => down_row_bf16::<4, RANK_256>(w, xn, at, fault, &mut dpart),
+                    5 => down_row_bf16::<5, RANK_256>(w, xn, at, fault, &mut dpart),
+                    6 => down_row_bf16::<6, RANK_256>(w, xn, at, fault, &mut dpart),
+                    7 => down_row_bf16::<7, RANK_256>(w, xn, at, fault, &mut dpart),
+                    8 => down_row_bf16::<8, RANK_256>(w, xn, at, fault, &mut dpart),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if inject == 1 && b - DOWN_Q8_BLOCKS_256 < DOWN_INJ_BLOCKS {
+            // SAFETY: IP is this block's private DOWN_WARPS * MAX_COLS allocation.
+            unsafe {
+                let ip = SharedArray::as_raw_mut_ptr(&raw mut IP);
+                down_inject(
+                    inj,
+                    xn,
+                    (hid, m, b - DOWN_Q8_BLOCKS_256),
+                    fault,
+                    &mut ipart,
+                    ip,
+                );
             }
         }
     }
@@ -1192,7 +1349,7 @@ mod hc_kernels {
         let lo_s = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LO) };
         // SAFETY: the launch contract above holds; every thread of the
         // block calls it.
-        unsafe { up_stage(dpart, ipart, (m, inject), fault, (&mut lo, &mut wgt), lo_s) };
+        unsafe { up_stage::<RANK>(dpart, ipart, (m, inject), fault, (&mut lo, &mut wgt), lo_s) };
         let h = b * UP_WARPS + tid / 32;
         if h >= hid {
             return; // warp-uniform; no barrier follows
@@ -1202,14 +1359,114 @@ mod hc_kernels {
         // columns and mixed m·hidden slots; h < hidden.
         unsafe {
             match m {
-                1 => up_mix_value::<1>(qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed),
-                2 => up_mix_value::<2>(qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed),
-                3 => up_mix_value::<3>(qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed),
-                4 => up_mix_value::<4>(qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed),
-                5 => up_mix_value::<5>(qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed),
-                6 => up_mix_value::<6>(qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed),
-                7 => up_mix_value::<7>(qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed),
-                8 => up_mix_value::<8>(qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed),
+                1 => up_mix_value::<1, RANK, UP_LANE_WORDS>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                2 => up_mix_value::<2, RANK, UP_LANE_WORDS>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                3 => up_mix_value::<3, RANK, UP_LANE_WORDS>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                4 => up_mix_value::<4, RANK, UP_LANE_WORDS>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                5 => up_mix_value::<5, RANK, UP_LANE_WORDS>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                6 => up_mix_value::<6, RANK, UP_LANE_WORDS>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                7 => up_mix_value::<7, RANK, UP_LANE_WORDS>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                8 => up_mix_value::<8, RANK, UP_LANE_WORDS>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                _ => {}
+            }
+        }
+    }
+
+    /// [`hc_gated_up_mix_4x320`] for rank [`RANK_256`].
+    #[kernel]
+    #[launch_bounds(512)]
+    #[launch_contract(
+        domain = 1,
+        block = (512, 1, 1),
+        requires = (
+            m <= 8,
+            inject <= 1,
+            4 * qs.len() >= 1024 * hidden,
+            32 * d.len() >= 1024 * hidden,
+            dpart.len() >= m * 1024,
+            ipart.len() >= m * 16,
+            xn.len() >= m * 4 * hidden,
+            lo.len() >= m * 256,
+            wgt.len() >= m * 4,
+            mixed.len() >= m * hidden
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    pub fn hc_gated_up_mix_4x256(
+        qs: &[u32],
+        d: &[u16],
+        dpart: &[f32],
+        ipart: &[f32],
+        xn: &[f32],
+        hidden: u32,
+        m: u32,
+        inject: u32,
+        fault: FaultSink,
+        mut lo: DisjointSlice<f32>,
+        mut wgt: DisjointSlice<f32>,
+        mut mixed: DisjointSlice<f32>,
+    ) {
+        static mut LO: SharedArray<f32, { MAX_COLS * RANK_256 }> = SharedArray::UNINIT;
+        let b = thread::blockIdx_x() as usize;
+        let tid = thread::threadIdx_x() as usize;
+        let lane = warp::lane_id() as usize;
+        let hid = hidden as usize;
+        // SAFETY: LO owns MAX_COLS * RANK_256 values in this block.
+        let lo_s = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LO) };
+        // SAFETY: the launch contract above holds; every thread calls up_stage.
+        unsafe {
+            up_stage::<RANK_256>(dpart, ipart, (m, inject), fault, (&mut lo, &mut wgt), lo_s)
+        };
+        let h = b * UP_WARPS + tid / 32;
+        if h >= hid {
+            return; // warp-uniform; no barrier follows
+        }
+        // SAFETY: the planes hold 4·hidden rows of RANK_256 values.
+        unsafe {
+            match m {
+                1 => up_mix_value::<1, RANK_256, UP_LANE_WORDS_256>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                2 => up_mix_value::<2, RANK_256, UP_LANE_WORDS_256>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                3 => up_mix_value::<3, RANK_256, UP_LANE_WORDS_256>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                4 => up_mix_value::<4, RANK_256, UP_LANE_WORDS_256>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                5 => up_mix_value::<5, RANK_256, UP_LANE_WORDS_256>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                6 => up_mix_value::<6, RANK_256, UP_LANE_WORDS_256>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                7 => up_mix_value::<7, RANK_256, UP_LANE_WORDS_256>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
+                8 => up_mix_value::<8, RANK_256, UP_LANE_WORDS_256>(
+                    qs, d, lo_s, xn, hid, h, lane, fault, &mut mixed,
+                ),
                 _ => {}
             }
         }
@@ -1261,13 +1518,70 @@ mod hc_kernels {
         // takes the same arm and enters the stage before any row guard.
         unsafe {
             match m {
-                2 => up_bf16::<2>(w, parts, xn, geometry, fault, outputs, lo_s),
-                3 => up_bf16::<3>(w, parts, xn, geometry, fault, outputs, lo_s),
-                4 => up_bf16::<4>(w, parts, xn, geometry, fault, outputs, lo_s),
-                5 => up_bf16::<5>(w, parts, xn, geometry, fault, outputs, lo_s),
-                6 => up_bf16::<6>(w, parts, xn, geometry, fault, outputs, lo_s),
-                7 => up_bf16::<7>(w, parts, xn, geometry, fault, outputs, lo_s),
-                8 => up_bf16::<8>(w, parts, xn, geometry, fault, outputs, lo_s),
+                2 => up_bf16::<2, RANK>(w, parts, xn, geometry, fault, outputs, lo_s),
+                3 => up_bf16::<3, RANK>(w, parts, xn, geometry, fault, outputs, lo_s),
+                4 => up_bf16::<4, RANK>(w, parts, xn, geometry, fault, outputs, lo_s),
+                5 => up_bf16::<5, RANK>(w, parts, xn, geometry, fault, outputs, lo_s),
+                6 => up_bf16::<6, RANK>(w, parts, xn, geometry, fault, outputs, lo_s),
+                7 => up_bf16::<7, RANK>(w, parts, xn, geometry, fault, outputs, lo_s),
+                8 => up_bf16::<8, RANK>(w, parts, xn, geometry, fault, outputs, lo_s),
+                _ => {}
+            }
+        }
+    }
+
+    /// [`hc_gated_up_mix_bf16_4x320`] for rank [`RANK_256`].
+    #[kernel]
+    #[launch_bounds(512)]
+    #[launch_contract(
+        domain = 1,
+        block = (512, 1, 1),
+        requires = (
+            m <= 8,
+            inject <= 1,
+            2 * w.len() >= 1024 * hidden,
+            dpart.len() >= m * 1024,
+            ipart.len() >= m * 16,
+            xn.len() >= m * 4 * hidden,
+            lo.len() >= m * 256,
+            wgt.len() >= m * 4,
+            mixed.len() >= m * hidden
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    pub fn hc_gated_up_mix_bf16_4x256(
+        w: &[u32],
+        dpart: &[f32],
+        ipart: &[f32],
+        xn: &[f32],
+        hidden: u32,
+        m: u32,
+        inject: u32,
+        fault: FaultSink,
+        mut lo: DisjointSlice<f32>,
+        mut wgt: DisjointSlice<f32>,
+        mut mixed: DisjointSlice<f32>,
+    ) {
+        static mut LO: SharedArray<f32, { MAX_COLS * RANK_256 }> = SharedArray::UNINIT;
+        // SAFETY: LO owns MAX_COLS * RANK_256 values in this block.
+        let lo_s = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LO) };
+        let parts = (dpart, ipart);
+        let geometry = (hidden, inject);
+        let outputs = (&mut lo, &mut wgt, &mut mixed);
+        // SAFETY: the launch contract holds for m columns; every thread
+        // takes the same arm and enters the stage before any row guard.
+        unsafe {
+            match m {
+                2 => up_bf16::<2, RANK_256>(w, parts, xn, geometry, fault, outputs, lo_s),
+                3 => up_bf16::<3, RANK_256>(w, parts, xn, geometry, fault, outputs, lo_s),
+                4 => up_bf16::<4, RANK_256>(w, parts, xn, geometry, fault, outputs, lo_s),
+                5 => up_bf16::<5, RANK_256>(w, parts, xn, geometry, fault, outputs, lo_s),
+                6 => up_bf16::<6, RANK_256>(w, parts, xn, geometry, fault, outputs, lo_s),
+                7 => up_bf16::<7, RANK_256>(w, parts, xn, geometry, fault, outputs, lo_s),
+                8 => up_bf16::<8, RANK_256>(w, parts, xn, geometry, fault, outputs, lo_s),
                 _ => {}
             }
         }
@@ -1312,7 +1626,58 @@ mod hc_kernels {
         // SAFETY: the launch contract holds for one column, and every
         // thread calls the stage before any row guard.
         unsafe {
-            up_bf16::<1>(
+            up_bf16::<1, RANK>(
+                w,
+                (dpart, ipart),
+                xn,
+                (hidden, inject),
+                fault,
+                (&mut lo, &mut wgt, &mut mixed),
+                lo_s,
+            )
+        };
+    }
+
+    /// [`hc_gated_up_mix_bf16_1col`] for rank [`RANK_256`].
+    #[kernel]
+    #[launch_bounds(512)]
+    #[launch_contract(
+        domain = 1,
+        block = (512, 1, 1),
+        requires = (
+            inject <= 1,
+            2 * w.len() >= 1024 * hidden,
+            dpart.len() >= 1024,
+            ipart.len() >= 16,
+            xn.len() >= 4 * hidden,
+            lo.len() >= 256,
+            wgt.len() >= 4,
+            mixed.len() >= hidden
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    pub fn hc_gated_up_mix_bf16_1col_256(
+        w: &[u32],
+        dpart: &[f32],
+        ipart: &[f32],
+        xn: &[f32],
+        hidden: u32,
+        inject: u32,
+        fault: FaultSink,
+        mut lo: DisjointSlice<f32>,
+        mut wgt: DisjointSlice<f32>,
+        mut mixed: DisjointSlice<f32>,
+    ) {
+        static mut LO: SharedArray<f32, RANK_256> = SharedArray::UNINIT;
+        // SAFETY: LO owns this column's RANK_256 shared values in this block.
+        let lo_s = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LO) };
+        // SAFETY: the launch contract holds for one column, and every
+        // thread calls the stage before any row guard.
+        unsafe {
+            up_bf16::<1, RANK_256>(
                 w,
                 (dpart, ipart),
                 xn,
@@ -1559,8 +1924,11 @@ fn check_mix(
         ));
     }
     for (name, matrix, rows, k) in [("down", w.down, r, wide), ("up", w.up, wide, r)] {
+        let allow_packed =
+            name == "down" && w.inject.is_some() && matches!(matrix, HcMatrix::Q8_0 { .. });
+        let packed_rows = (rows + geo.s()).next_multiple_of(16);
         match matrix.shape() {
-            Ok(got) if got == (rows, k) => {}
+            Ok(got) if got == (rows, k) || (allow_packed && got == (packed_rows, k)) => {}
             Ok((got_rows, got_k)) => {
                 return Err(GpuError::shape(
                     what,
@@ -1645,14 +2013,14 @@ impl HcGatedKernels {
             a.res,
             &mut s.xn,
         )?;
-        let grid = DOWN_Q8_BLOCKS + if inject == 1 { DOWN_INJ_BLOCKS } else { 0 };
+        let grid = down_q8_blocks(geo.r()) + if inject == 1 { DOWN_INJ_BLOCKS } else { 0 };
         let cfg = LaunchConfig1D::new(launch_u32(what, "down grid", grid)?, DOWN_THREADS, 0);
         let inj_buf = match a.w.inject {
             Some(t) => t.buf(),
             None => &s.wgt,
         };
-        match a.w.down {
-            HcMatrix::Q8_0 { qs, d } => {
+        match (geo.r(), a.w.down) {
+            (RANK, HcMatrix::Q8_0 { qs, d }) => {
                 let prep = self.module.prepare_hc_gated_down_4x320(cfg)?;
                 self.module.hc_gated_down_4x320(
                     stream,
@@ -1669,7 +2037,24 @@ impl HcGatedKernels {
                     &mut s.ipart,
                 )?;
             }
-            HcMatrix::Bf16(w) => {
+            (RANK_256, HcMatrix::Q8_0 { qs, d }) => {
+                let prep = self.module.prepare_hc_gated_down_4x256(cfg)?;
+                self.module.hc_gated_down_4x256(
+                    stream,
+                    &prep,
+                    qs.buf(),
+                    d.buf(),
+                    inj_buf,
+                    &s.xn,
+                    hidden,
+                    mu,
+                    inject,
+                    a.fault,
+                    &mut s.dpart,
+                    &mut s.ipart,
+                )?;
+            }
+            (RANK, HcMatrix::Bf16(w)) => {
                 let prep = self.module.prepare_hc_gated_down_bf16_4x320(cfg)?;
                 self.module.hc_gated_down_bf16_4x320(
                     stream,
@@ -1685,14 +2070,36 @@ impl HcGatedKernels {
                     &mut s.ipart,
                 )?;
             }
+            (RANK_256, HcMatrix::Bf16(w)) => {
+                let prep = self.module.prepare_hc_gated_down_bf16_4x256(cfg)?;
+                self.module.hc_gated_down_bf16_4x256(
+                    stream,
+                    &prep,
+                    w.buf(),
+                    inj_buf,
+                    &s.xn,
+                    hidden,
+                    mu,
+                    inject,
+                    a.fault,
+                    &mut s.dpart,
+                    &mut s.ipart,
+                )?;
+            }
+            (r, _) => {
+                return Err(GpuError::shape(
+                    what,
+                    format!("rank = {r}: narrow kernels serve {RANK} or {RANK_256}"),
+                ));
+            }
         }
         let cfg = LaunchConfig1D::new(
             launch_u32(what, "up grid", geo.d() / UP_WARPS)?,
             UP_THREADS,
             0,
         );
-        match a.w.up {
-            HcMatrix::Q8_0 { qs, d } => {
+        match (geo.r(), a.w.up) {
+            (RANK, HcMatrix::Q8_0 { qs, d }) => {
                 let prep = self.module.prepare_hc_gated_up_mix_4x320(cfg)?;
                 self.module.hc_gated_up_mix_4x320(
                     stream,
@@ -1711,7 +2118,26 @@ impl HcGatedKernels {
                     a.mixed,
                 )?;
             }
-            HcMatrix::Bf16(w) if mu == 1 => {
+            (RANK_256, HcMatrix::Q8_0 { qs, d }) => {
+                let prep = self.module.prepare_hc_gated_up_mix_4x256(cfg)?;
+                self.module.hc_gated_up_mix_4x256(
+                    stream,
+                    &prep,
+                    qs.buf(),
+                    d.buf(),
+                    &s.dpart,
+                    &s.ipart,
+                    &s.xn,
+                    hidden,
+                    mu,
+                    inject,
+                    a.fault,
+                    &mut s.lo,
+                    &mut s.wgt,
+                    a.mixed,
+                )?;
+            }
+            (RANK, HcMatrix::Bf16(w)) if mu == 1 => {
                 let prep = self.module.prepare_hc_gated_up_mix_bf16_1col(cfg)?;
                 self.module.hc_gated_up_mix_bf16_1col(
                     stream,
@@ -1728,7 +2154,24 @@ impl HcGatedKernels {
                     a.mixed,
                 )?;
             }
-            HcMatrix::Bf16(w) => {
+            (RANK_256, HcMatrix::Bf16(w)) if mu == 1 => {
+                let prep = self.module.prepare_hc_gated_up_mix_bf16_1col_256(cfg)?;
+                self.module.hc_gated_up_mix_bf16_1col_256(
+                    stream,
+                    &prep,
+                    w.buf(),
+                    &s.dpart,
+                    &s.ipart,
+                    &s.xn,
+                    hidden,
+                    inject,
+                    a.fault,
+                    &mut s.lo,
+                    &mut s.wgt,
+                    a.mixed,
+                )?;
+            }
+            (RANK, HcMatrix::Bf16(w)) => {
                 let prep = self.module.prepare_hc_gated_up_mix_bf16_4x320(cfg)?;
                 self.module.hc_gated_up_mix_bf16_4x320(
                     stream,
@@ -1745,6 +2188,30 @@ impl HcGatedKernels {
                     &mut s.wgt,
                     a.mixed,
                 )?;
+            }
+            (RANK_256, HcMatrix::Bf16(w)) => {
+                let prep = self.module.prepare_hc_gated_up_mix_bf16_4x256(cfg)?;
+                self.module.hc_gated_up_mix_bf16_4x256(
+                    stream,
+                    &prep,
+                    w.buf(),
+                    &s.dpart,
+                    &s.ipart,
+                    &s.xn,
+                    hidden,
+                    mu,
+                    inject,
+                    a.fault,
+                    &mut s.lo,
+                    &mut s.wgt,
+                    a.mixed,
+                )?;
+            }
+            (r, _) => {
+                return Err(GpuError::shape(
+                    what,
+                    format!("rank = {r}: narrow kernels serve {RANK} or {RANK_256}"),
+                ));
             }
         }
         Ok(())
@@ -1808,13 +2275,14 @@ fn hc_stream_row(hidden: usize, row: usize) -> usize {
 struct HcUpRows<'a> {
     words: &'a [u32],
     hidden: usize,
+    rank: usize,
 }
 
 impl HcUpRows<'_> {
     /// The stored value of logical value `at`: logical rows interleave the streams.
     #[inline(always)]
     fn stored_at(self, at: usize) -> usize {
-        hc_stream_row(self.hidden, at / RANK) * RANK + at % RANK
+        hc_stream_row(self.hidden, at / self.rank) * self.rank + at % self.rank
     }
 }
 
@@ -2064,7 +2532,7 @@ unsafe fn mma_mix<const FROM_G: bool>(
 pub(crate) unsafe fn up_mma_mix_body<F: OutForm>(
     w: &[u32],
     (lo, lo_words, lo_refused, xn): (&[f32], &[u32], &[u32], &[u32]),
-    (hidden, m): (u32, u32),
+    (hidden, rank, m): (u32, u32, u32),
     fault: FaultSink,
     g: &mut DisjointSlice<f32>,
     mixed: &mut DisjointSlice<f32>,
@@ -2072,10 +2540,12 @@ pub(crate) unsafe fn up_mma_mix_body<F: OutForm>(
     sh: *mut f32,
 ) {
     let hid = hidden as usize;
+    let r = rank as usize;
     let wide = STREAMS * hid;
     let rows = HcUpRows {
         words: w,
         hidden: hid,
+        rank: r,
     };
     let origin = mma_tile_origin::<HcUpRows<'_>>(wide, m as usize);
     // Ask L2 for the tile's XN_LINES spans of xn, thread `tid` spans `tid`
@@ -2103,18 +2573,17 @@ pub(crate) unsafe fn up_mma_mix_body<F: OutForm>(
     };
     // SAFETY: the checked launch supplies the shared allocation, 256 threads,
     // the MMA grid, aligned bottleneck columns and the complete BF16 weight.
-    let Some(mut tile) = (unsafe { bf16_mma_tile(rows, cols, wide as u32, RANK as u32, m, sh) })
-    else {
+    let Some(mut tile) = (unsafe { bf16_mma_tile(rows, cols, wide as u32, rank, m, sh) }) else {
         return;
     };
-    let scratch = tile.warp_scratch(sh, RANK);
+    let scratch = tile.warp_scratch(sh, r);
     // SAFETY: every thread shares this checked tile's allocation and K.
-    if unsafe { tile.needs_replay(sh, RANK) } {
+    if unsafe { tile.needs_replay(sh, r) } {
         // SAFETY: g covers the logical output tile, with one writer per cell.
         unsafe { tile.store::<true>(g, wide, m as usize) };
         thread::sync_threads();
         // SAFETY: stores are published and the exact owner uses the same spans.
-        unsafe { tile.replay(rows, F32Rows(lo), (wide, RANK, m as usize), g, sh) };
+        unsafe { tile.replay(rows, F32Rows(lo), (wide, r, m as usize), g, sh) };
         // SAFETY: replay finished; g, xn and mixed cover this tile.
         unsafe { mma_mix::<true>(&tile, xn, g, hid, m, fault, mixed, scratch) };
     } else {
@@ -2154,10 +2623,10 @@ mod hc_wide_kernels {
         domain = 1,
         block = (256, 1, 1),
         requires = (
-            hidden > 0, m > 8,
-            w.len() >= 4 * hidden * 160,
-            lo.len() >= m * 320,
-            lo_words.len() >= m * 160,
+            hidden > 0, rank > 0, m > 8,
+            2 * w.len() >= 4 * hidden * rank,
+            lo.len() >= m * rank,
+            2 * lo_words.len() >= m * rank,
             lo_refused.len() >= m,
             2 * xn.len() >= m * 4 * hidden,
             g.len() >= m * 4 * hidden,
@@ -2175,6 +2644,7 @@ mod hc_wide_kernels {
         lo_refused: &[u32],
         xn: &[u32],
         hidden: u32,
+        rank: u32,
         m: u32,
         fault: FaultSink,
         mut g: DisjointSlice<f32>,
@@ -2186,7 +2656,7 @@ mod hc_wide_kernels {
         let x = (lo, lo_words, lo_refused, xn);
         // SAFETY: the checked launch gives 256 converged threads, the MMA grid
         // and the spans above; sh is this block's allocation.
-        unsafe { up_mma_mix_body(w, x, (hidden, m), fault, &mut g, &mut mixed, (), sh) };
+        unsafe { up_mma_mix_body(w, x, (hidden, rank, m), fault, &mut g, &mut mixed, (), sh) };
     }
 
     /// [`hc_gated_up_mma_mix_4`], also writing `mixed`'s BF16 form: its
@@ -2197,10 +2667,10 @@ mod hc_wide_kernels {
         domain = 1,
         block = (256, 1, 1),
         requires = (
-            hidden > 0, m > 8,
-            w.len() >= 4 * hidden * 160,
-            lo.len() >= m * 320,
-            lo_words.len() >= m * 160,
+            hidden > 0, rank > 0, m > 8,
+            2 * w.len() >= 4 * hidden * rank,
+            lo.len() >= m * rank,
+            2 * lo_words.len() >= m * rank,
             lo_refused.len() >= m,
             2 * xn.len() >= m * 4 * hidden,
             g.len() >= m * 4 * hidden,
@@ -2220,6 +2690,7 @@ mod hc_wide_kernels {
         lo_refused: &[u32],
         xn: &[u32],
         hidden: u32,
+        rank: u32,
         m: u32,
         fault: FaultSink,
         mut g: DisjointSlice<f32>,
@@ -2238,7 +2709,7 @@ mod hc_wide_kernels {
         // SAFETY: the checked launch gives 256 converged threads, the MMA grid
         // and the spans above, the form's words and refusal words for the m
         // columns of `hidden` values; sh is this block's allocation.
-        unsafe { up_mma_mix_body(w, x, (hidden, m), fault, &mut g, &mut mixed, form, sh) };
+        unsafe { up_mma_mix_body(w, x, (hidden, rank, m), fault, &mut g, &mut mixed, form, sh) };
     }
 
     /// [`hc_kernels::hc_gated_norm_4`] over any number of columns: block `b`
@@ -2461,19 +2932,21 @@ mod hc_wide_kernels {
 
     /// One warp per column writes the F32 bottleneck, its BF16 words and
     /// tensor-core refusal, and the inject's combine weights. Dots are
-    /// `[m][320]`, then `[m][4]` with `inject`; with `packed` they are
-    /// `[m][324]`, a column's inject dots after its down dots.
+    /// `[m][rank]`, then `[m][4]` with `inject`; with `packed` they are
+    /// `[m][rank + 4]`, a column's inject dots after its down dots.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
         block = (256, 1, 1),
         requires = (
+            rank > 0,
             inject <= 1,
-            packed <= inject,
-            dots.len() >= m * (320 + 4 * inject),
-            lo.len() >= m * 320,
-            lo_words.len() >= m * 160,
+            packed <= 16 * inject,
+            dots.len() >= m * (rank + 4 * inject),
+            dots.len() >= m * (rank + packed),
+            lo.len() >= m * rank,
+            2 * lo_words.len() >= m * rank,
             lo_refused.len() >= m,
             wgt.len() >= inject * m * 4
         )
@@ -2488,6 +2961,7 @@ mod hc_wide_kernels {
     )]
     pub fn hc_gated_lo_4x320(
         dots: &[f32],
+        rank: u32,
         m: u32,
         inject: u32,
         packed: u32,
@@ -2499,14 +2973,16 @@ mod hc_wide_kernels {
     ) {
         let c = form_col();
         let lane = warp::lane_id() as usize;
-        let stride = RANK + packed as usize * STREAMS;
+        let r = rank as usize;
+        let stride = r + packed as usize;
         let mut fits = true;
         if c < m as usize {
             let mut piece = lane;
-            while piece < RANK / 8 {
-                let at = c * RANK + 8 * piece;
+            while piece < r / 8 {
+                let at = c * r + 8 * piece;
                 // SAFETY: this piece's eight dots lie in column c, aligned
-                // to 16 bytes for both the 320- and 324-value strides.
+                // to 16 bytes for both the rank and rank + 4 strides (rank is
+                // a multiple of 32).
                 let mut v =
                     unsafe { F32Cols(dots).fetch(core::ptr::null_mut(), c * stride + 8 * piece) };
                 for j in 0..8 {
@@ -2536,10 +3012,10 @@ mod hc_wide_kernels {
             return;
         }
         let j = c * STREAMS + lane;
-        let at = if packed == 1 {
-            c * stride + RANK + lane
+        let at = if packed != 0 {
+            c * stride + r + lane
         } else {
-            m as usize * RANK + j
+            m as usize * r + j
         };
         // SAFETY: this live column's inject dot lies in the checked span.
         let v = unsafe { *dots.get_unchecked(at) };
@@ -2610,8 +3086,8 @@ mod hc_wide_kernels {
 
     /// The down over the normed streams' BF16 words as one BF16 tensor-core
     /// product ([`HcDownRows`], `bf16_mma_body`), with an inject site's
-    /// (`inject` 1) inject rows below the down's: `y[c·(320 + 4·inject) +
-    /// r]`, row `r < 320` the down's dot of column `c` and row `320 + s` the
+    /// (`inject` 1) inject rows below the down's: `y[c·(rank + 4·inject) +
+    /// r]`, row `r < rank` the down's dot of column `c` and row `rank + s` the
     /// inject's, each cell of an out-of-range operand replayed on the exact
     /// F32 owner over the widened words.
     #[kernel]
@@ -2621,19 +3097,25 @@ mod hc_wide_kernels {
         block = (256, 1, 1),
         requires = (
             hidden > 0,
+            rank > 0,
             m > 0,
             inject <= 1,
-            down.len() >= 640 * hidden,
+            2 * down.len() >= rank * 4 * hidden,
             inj.len() >= inject * 16 * hidden,
             2 * xn.len() >= m * 4 * hidden,
-            y.len() >= m * (320 + 4 * inject)
+            y.len() >= m * (rank + 4 * inject)
         )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     pub fn hc_gated_down_mma_4(
         down: &[u32],
         inj: &[f32],
         xn: &[u32],
         hidden: u32,
+        rank: u32,
         m: u32,
         inject: u32,
         mut y: DisjointSlice<f32>,
@@ -2642,15 +3124,16 @@ mod hc_wide_kernels {
         // SAFETY: this block's aligned shared allocation, without a reference.
         let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) };
         let wide = STREAMS * hidden as usize;
+        let r = rank as usize;
         let rows = HcDownRows {
             down,
             inject: inj,
-            split: RANK * wide,
+            split: r * wide,
         };
-        let n_rows = RANK + STREAMS * inject as usize;
+        let n_rows = r + STREAMS * inject as usize;
         // SAFETY: the checked launch supplies 256 converged threads, the MMA
         // grid, the aligned normed streams' words and weights and the output
-        // spans of the contract: 320 BF16 rows, with an inject 4 F32 rows
+        // spans of the contract: `rank` BF16 rows, with an inject 4 F32 rows
         // below them, of 4·hidden values.
         unsafe {
             bf16_mma_body(
@@ -2849,6 +3332,7 @@ impl HcWideKernels {
             ));
         }
         let hidden = launch_u32(what, "hidden", geo.d())?;
+        let rank = launch_u32(what, "rank", geo.r())?;
         let mu = launch_u32(what, "m", m)?;
         let inject = u32::from(a.w.inject.is_some());
         // The BF16 down's product over the normed streams' BF16 words, the
@@ -2940,7 +3424,7 @@ impl HcWideKernels {
             Some(_) => Some(Window::<u32>::of(&s.xn, 0, z.xn / 2)?),
             None => None,
         };
-        let packed = if let (Some((down, t)), Some(xw)) = (words, &xw) {
+        let (packed, dots_in_g) = if let (Some((down, t)), Some(xw)) = (words, &xw) {
             let prep = self
                 .module
                 .prepare_hc_gated_down_mma_4(LaunchConfig1D::new(t.grid, MMA_THREADS, 0))?;
@@ -2953,38 +3437,49 @@ impl HcWideKernels {
                 inj,
                 xw,
                 hidden,
+                rank,
                 mu,
                 inject,
                 &mut s.down,
             )?;
-            inject
+            (if inject != 0 { STREAMS as u32 } else { 0 }, false)
         } else {
+            let mut packed_q8 = 0u32;
+            let mut in_g = false;
             match a.w.down {
                 HcMatrix::Q8_0 { qs, d } => {
+                    let pad_rows = (r + STREAMS).next_multiple_of(16);
+                    let fused_inj = a.w.inject.is_some() && qs.rows() == pad_rows;
                     a.gemm
                         .enqueue_quantize_gemm32(stream, &s.xn, m, &mut s.xq, a.fault)?;
                     a.gemm.enqueue_gemm32(
                         stream,
                         Gemm32Args {
                             w: Gemm32Weight::Q8_0Plane { qs, d },
-                            rows_per_expert: r,
+                            rows_per_expert: if fused_inj { pad_rows } else { r },
                             act: &s.xq,
                             route: a.dense,
                             input: GemmInput::PerSlot,
-                            y: &mut s.down,
+                            y: if fused_inj { &mut s.g } else { &mut s.down },
                         },
                     )?;
+                    if fused_inj {
+                        packed_q8 = (pad_rows - r) as u32;
+                        in_g = true;
+                    }
                 }
                 HcMatrix::Bf16(w) => {
                     a.q8f32
                         .enqueue_bf16_prompt(stream, w, &s.xn, m, &mut s.down)?
                 }
             }
-            if let Some(inj) = a.w.inject {
+            if packed_q8 == 0
+                && let Some(inj) = a.w.inject
+            {
                 let mut dots = WindowMut::of_mut(&mut s.down, size_of::<f32>() * z.lo, z.wgt)?;
                 a.gemm.enqueue_f32_tile(stream, inj, &s.xn, m, &mut dots)?;
             }
-            0
+            (packed_q8, in_g)
         };
         let prep = self.module.prepare_hc_gated_lo_4x320(LaunchConfig1D::new(
             launch_u32(what, "lo grid", m.div_ceil(GLUE_THREADS as usize / 32))?,
@@ -2996,7 +3491,8 @@ impl HcWideKernels {
         self.module.hc_gated_lo_4x320(
             stream,
             &prep,
-            &s.down,
+            if dots_in_g { &s.g } else { &s.down },
+            rank,
             mu,
             inject,
             packed,
@@ -3021,6 +3517,7 @@ impl HcWideKernels {
                         &s.lo_refused,
                         xw,
                         hidden,
+                        rank,
                         mu,
                         a.fault,
                         &mut s.g,
@@ -3038,6 +3535,7 @@ impl HcWideKernels {
                         &s.lo_refused,
                         xw,
                         hidden,
+                        rank,
                         mu,
                         a.fault,
                         &mut s.g,
@@ -3057,6 +3555,7 @@ impl HcWideKernels {
                             lo_refused: &s.lo_refused,
                             xn: xw,
                             hidden,
+                            rank,
                             m: mu,
                             fault: a.fault,
                             g: &mut s.g,

@@ -472,6 +472,9 @@ pub enum EmbedEntry {
     /// `ElemKernels::enqueue_embed_rows_kquant` (`embed_rows_iq4xs`, over
     /// `Iq4xsRows`) in `crates/gpu/src/elem.rs`.
     Iq4xs,
+    /// `ElemKernels::enqueue_embed_rows_kquant` (`embed_rows_iq4nl`, over
+    /// `Iq4nlRows`, 8 × 18-byte blocks per 256 values) in `crates/gpu/src/elem.rs`.
+    Iq4nl,
     /// `Q38Kernels::enqueue_embed_rows` (`embed_rows_q8_0`, the q8f32 planes)
     /// in `crates/gpu/src/q38.rs`.
     Q8_0,

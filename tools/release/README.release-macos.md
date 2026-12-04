@@ -20,8 +20,8 @@ Linux archives (`docs/quantize.md` in the repository).
 ## Requirements
 
 - An Apple Silicon Mac with macOS 26.2 or newer; an older macOS is refused by name at the start.
-- Two model architectures run: `qwen35moe` (Qwen3.6-35B-A3B and files with its shapes) and `qwen3moe`
-  (Qwen3-30B-A3B), from a Q4_K_M GGUF file or an mlx-community 4-bit folder. A 48 GB Mac is tested; a 32 GB Mac
+- Three model architectures run: `qwen4exp` (Qwen4-35B-A3B `UD-Q4_K_XL` GGUF), `qwen35moe` (Qwen3.6-35B-A3B and files with its shapes) and `qwen3moe`
+  (Qwen3-30B-A3B), from a GGUF file or an mlx-community 4-bit folder. A 48 GB Mac is tested; a 32 GB Mac
   opened and decoded Q4_K_M files of Qwen3.6's shape (`docs/mac.md`).
 - The kernels compile from their embedded source on the first start of each process; no Xcode is needed.
 

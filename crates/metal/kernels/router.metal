@@ -304,3 +304,66 @@ kernel void router35(device const float *routed [[buffer(0)]],
                    tid, lane, sg_in_tg, tg_logits, tg_keys, tg_bad);
     }
 }
+
+// `router35` over a pre-normed input (`qwen4exp`'s hc_gated mix): skips the
+// RMS norm and gain multiply, loading `x` directly into `tg_h`.
+kernel void router35_plain(device const float *routed [[buffer(0)]],
+                           device const float *shared [[buffer(1)]],
+                           device const float *x [[buffer(2)]],
+                           device coherent(device) float *partials [[buffer(3)]],
+                           device atomic_uint *ticket [[buffer(4)]],
+                           device float *logits [[buffer(5)]],
+                           device uint *ids [[buffer(6)]],
+                           device float *weights [[buffer(7)]],
+                           constant RouterArgs &args [[buffer(8)]],
+                           device atomic_uint *faults [[buffer(9)]],
+                           uint tg [[threadgroup_position_in_grid]],
+                           uint tid [[thread_position_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint sg_in_tg [[simdgroup_index_in_threadgroup]],
+                           uint groups [[threadgroups_per_grid]])
+{
+    threadgroup uint last_flag = 0u;
+    threadgroup float4 tg_h[ROUTER_K / 4u];
+    threadgroup float tg_logits[ROUTER_ROWS];
+    threadgroup ulong tg_keys[ROUTER_EXPERTS];
+    threadgroup uint tg_bad[ROUTER_SG];
+
+    for (uint i = 0u; i < ROUTER_K / 4u / ROUTER_THREADS; ++i) {
+        const uint f4 = tid + ROUTER_THREADS * i;
+        tg_h[f4] = router_load4(x, f4);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sg = tg * ROUTER_SG + sg_in_tg;
+    if (sg < ROUTER_ROWS) {
+#if BLOOMERY_ROUTER_SHARED
+        device const float *row_base = sg < ROUTER_EXPERTS
+            ? routed + (ulong)sg * (ulong)ROUTER_K
+            : shared;
+#else
+        device const float *row_base = routed + (ulong)sg * (ulong)ROUTER_K;
+#endif
+        float acc = 0.f;
+#pragma unroll(8)
+        for (uint i = 0u; i < ROUTER_FLOAT4S; ++i) {
+            const uint f4 = lane + ROUTER_LANES * i;
+            float4 h = tg_h[f4];
+            float4 w = router_load4(row_base, f4);
+            acc += w.x * h.x;
+            acc += w.y * h.y;
+            acc += w.z * h.z;
+            acc += w.w * h.w;
+        }
+        acc = simd_sum(acc);
+        if (lane == 0u) {
+            ticket_write(partials, sg, acc);
+        }
+    }
+
+    ticket_is_last(ticket, groups, tid, last_flag);
+    if (last_flag == 1u) {
+        route_last(partials, ticket, logits, ids, weights, faults, args,
+                   tid, lane, sg_in_tg, tg_logits, tg_keys, tg_bad);
+    }
+}

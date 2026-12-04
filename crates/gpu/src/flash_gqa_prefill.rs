@@ -169,8 +169,8 @@
 use crate::fault::{FaultSink, FaultSite};
 use crate::flash::{f32x2_to_f16x2_bits, half_bits_to_f32};
 use crate::flash_gqa::{
-    CachePlanes, F16Kv, GROUP, GROUP_7, GqaListArgs, HEAD, KvSrc, PACK_2, PACK_4, PACK_12, Q8Kv,
-    SEL_NAN4, check_listed_256, q8_word_values, real_head,
+    CachePlanes, F16Kv, GROUP, GROUP_7, GqaListArgs, HEAD, KvSrc, PACK_2, PACK_4, PACK_8, PACK_12,
+    Q8Kv, SEL_NAN4, check_listed_256, q8_word_values, real_head,
 };
 use crate::rope_neox::{ROT_256 as ROPE_256, q8_plane_lens, query_scale_256, query_value_256};
 use crate::route_core::sigmoid;
@@ -1763,7 +1763,7 @@ const _: () = assert!(SEL_QUARTERS * 2 == KEY_NT && SEL_DIM_PAIRS == 2);
     clippy::needless_range_loop,
     reason = "a range `for` is the loop the unroller recognizes; an iterator loop keeps its array in a local depot"
 )]
-unsafe fn prefill_256_sel<S: KvSrc, G: OutGate, Q: QueryRows>(
+unsafe fn prefill_256_sel<S: KvSrc, G: OutGate, Q: QueryRows, const PACK: usize>(
     q: &[f32],
     qrows: Q,
     src: S,
@@ -1778,7 +1778,6 @@ unsafe fn prefill_256_sel<S: KvSrc, G: OutGate, Q: QueryRows>(
     gate: G,
     mut y: DisjointSlice<f32>,
 ) {
-    const PACK: usize = PACK_12;
     let b = thread::blockIdx_x() as usize;
     let rows = m as usize;
     let nkv = n_kv as usize;
@@ -3603,7 +3602,7 @@ mod flash_gqa_prefill_kernels {
         // is THREADS_256 threads with DYN_BYTES_SEL bytes of dynamic shared
         // memory.
         unsafe {
-            prefill_256_sel(
+            prefill_256_sel::<_, _, _, PACK_12>(
                 q,
                 Stored,
                 F16Kv { k: kc, v: vc },
@@ -3616,6 +3615,262 @@ mod flash_gqa_prefill_kernels {
                 m,
                 fault,
                 Ungated,
+                y,
+            )
+        };
+    }
+
+    /// [`gqa_prefill_flash_256_p12_sel`] at `PACK_8` (8 query heads per key head, Qwen4).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        dynamic_shared = 73728,
+        requires = (
+            n_sel.len() >= m,
+            list.len() >= m * width,
+            q.len() >= m * n_kv * 8 * 256,
+            kc.len() >= n_kv * ctx * 256,
+            vc.len() >= n_kv * ctx * 256,
+            y.len() >= m * n_kv * 8 * 256
+        )
+    )]
+    pub fn gqa_prefill_flash_256_p8_sel(
+        q: &[f32],
+        kc: &[u16],
+        vc: &[u16],
+        list: &[u32],
+        n_sel: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        width: u32,
+        m: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        // SAFETY: launch contract matches `prefill_256_sel` at PACK_8.
+        unsafe {
+            prefill_256_sel::<_, _, _, PACK_8>(
+                q,
+                Stored,
+                F16Kv { k: kc, v: vc },
+                list,
+                n_sel,
+                scale,
+                n_kv,
+                ctx,
+                width,
+                m,
+                fault,
+                Ungated,
+                y,
+            )
+        };
+    }
+
+    /// [`gqa_prefill_flash_256_p8_sel`] over the Q8_0 cache.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        dynamic_shared = 75776,
+        requires = (
+            n_sel.len() >= m,
+            list.len() >= m * width,
+            q.len() >= m * n_kv * 8 * 256,
+            kq.len() >= n_kv * ctx * 64,
+            kd.len() >= n_kv * ctx * 8,
+            vq.len() >= n_kv * ctx * 64,
+            vd.len() >= n_kv * ctx * 8,
+            y.len() >= m * n_kv * 8 * 256
+        )
+    )]
+    pub fn gqa_prefill_flash_256_p8_sel_q8(
+        q: &[f32],
+        kq: &[u32],
+        kd: &[u16],
+        vq: &[u32],
+        vd: &[u16],
+        list: &[u32],
+        n_sel: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        width: u32,
+        m: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        // SAFETY: launch contract matches `prefill_256_sel` at PACK_8 over Q8_0 planes.
+        unsafe {
+            prefill_256_sel::<_, _, _, PACK_8>(
+                q,
+                Stored,
+                Q8Kv { kq, kd, vq, vd },
+                list,
+                n_sel,
+                scale,
+                n_kv,
+                ctx,
+                width,
+                m,
+                fault,
+                Ungated,
+                y,
+            )
+        };
+    }
+
+    /// [`gqa_prefill_flash_256_p8_sel`] with fused Q norm/RoPE and output gate.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        dynamic_shared = 73728,
+        requires = (
+            n_sel.len() >= m,
+            pos.len() >= m,
+            list.len() >= m * width,
+            qg.len() >= m * n_kv * 8 * 512,
+            gain.len() >= 256,
+            table.len() >= ctx * 64,
+            kc.len() >= n_kv * ctx * 256,
+            vc.len() >= n_kv * ctx * 256,
+            y.len() >= m * n_kv * 8 * 256
+        )
+    )]
+    pub fn gqa_prefill_flash_256_p8_sel_gated(
+        qg: &[f32],
+        gain: &[f32],
+        table: &[f32],
+        pos: &[u32],
+        eps: f32,
+        kc: &[u16],
+        vc: &[u16],
+        list: &[u32],
+        n_sel: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        width: u32,
+        m: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        let rows = NormedRows {
+            qg,
+            gain,
+            table,
+            pos,
+            eps,
+            ctx,
+            fault,
+        };
+        // SAFETY: launch contract matches `prefill_256_sel` at PACK_8 with NormedRows + SigmoidGate.
+        unsafe {
+            prefill_256_sel::<_, _, _, PACK_8>(
+                qg,
+                rows,
+                F16Kv { k: kc, v: vc },
+                list,
+                n_sel,
+                scale,
+                n_kv,
+                ctx,
+                width,
+                m,
+                fault,
+                SigmoidGate { qg, fault },
+                y,
+            )
+        };
+    }
+
+    /// [`gqa_prefill_flash_256_p8_sel_gated`] over the Q8_0 cache.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256, 1)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        dynamic_shared = 75776,
+        requires = (
+            n_sel.len() >= m,
+            pos.len() >= m,
+            list.len() >= m * width,
+            qg.len() >= m * n_kv * 8 * 512,
+            gain.len() >= 256,
+            table.len() >= ctx * 64,
+            kq.len() >= n_kv * ctx * 64,
+            kd.len() >= n_kv * ctx * 8,
+            vq.len() >= n_kv * ctx * 64,
+            vd.len() >= n_kv * ctx * 8,
+            y.len() >= m * n_kv * 8 * 256
+        )
+    )]
+    pub fn gqa_prefill_flash_256_p8_sel_gated_q8(
+        qg: &[f32],
+        gain: &[f32],
+        table: &[f32],
+        pos: &[u32],
+        eps: f32,
+        kq: &[u32],
+        kd: &[u16],
+        vq: &[u32],
+        vd: &[u16],
+        list: &[u32],
+        n_sel: &[u32],
+        scale: f32,
+        n_kv: u32,
+        ctx: u32,
+        width: u32,
+        m: u32,
+        fault: FaultSink,
+        y: DisjointSlice<f32>,
+    ) {
+        let rows = NormedRows {
+            qg,
+            gain,
+            table,
+            pos,
+            eps,
+            ctx,
+            fault,
+        };
+        // SAFETY: launch contract matches `prefill_256_sel` at PACK_8 over Q8_0 planes.
+        unsafe {
+            prefill_256_sel::<_, _, _, PACK_8>(
+                qg,
+                rows,
+                Q8Kv { kq, kd, vq, vd },
+                list,
+                n_sel,
+                scale,
+                n_kv,
+                ctx,
+                width,
+                m,
+                fault,
+                SigmoidGate { qg, fault },
                 y,
             )
         };
@@ -3664,7 +3919,7 @@ mod flash_gqa_prefill_kernels {
         // Q8_0 planes, and the block is THREADS_256 threads with
         // DYN_BYTES_SEL_Q8 bytes of dynamic shared memory.
         unsafe {
-            prefill_256_sel(
+            prefill_256_sel::<_, _, _, PACK_12>(
                 q,
                 Stored,
                 Q8Kv { kq, kd, vq, vd },
@@ -3815,7 +4070,7 @@ mod flash_gqa_prefill_kernels {
         // is THREADS_256 threads with DYN_BYTES_SEL bytes of dynamic shared
         // memory.
         unsafe {
-            prefill_256_sel(
+            prefill_256_sel::<_, _, _, PACK_12>(
                 qg,
                 rows,
                 F16Kv { k: kc, v: vc },
@@ -3971,7 +4226,7 @@ mod flash_gqa_prefill_kernels {
         // over the four Q8_0 planes, and the block is THREADS_256 threads with
         // DYN_BYTES_SEL_Q8 bytes of dynamic shared memory.
         unsafe {
-            prefill_256_sel(
+            prefill_256_sel::<_, _, _, PACK_12>(
                 qg,
                 rows,
                 Q8Kv { kq, kd, vq, vd },
@@ -5080,6 +5335,7 @@ impl FlashGqaPrefill {
                 format!("width = {width}: the key walk counts to width + {KEY_TILE} in u32"),
             ));
         }
+        let group = n_head / n_kv;
         let grid = launch_u32(what, "grid", m * n_kv)?;
         let n_kv = launch_u32(what, "n_kv", n_kv)?;
         let ctx = launch_u32(what, "ctx", ctx)?;
@@ -5087,14 +5343,14 @@ impl FlashGqaPrefill {
         let m = launch_u32(what, "m", m)?;
         let f16 = LaunchConfig1D::new(grid, THREADS_256_U32, DYN_BYTES_SEL_U32);
         let q8 = LaunchConfig1D::new(grid, THREADS_256_U32, DYN_BYTES_SEL_Q8_U32);
-        match (query, kv) {
-            (None, CachePlanes::F16 { kc, vc }) => {
+        match (group, query, kv) {
+            (PACK_12, None, CachePlanes::F16 { kc, vc }) => {
                 let prep = self.module.prepare_gqa_prefill_flash_256_p12_sel(f16)?;
                 self.module.gqa_prefill_flash_256_p12_sel(
                     stream, &prep, q, kc, vc, list, n_sel, scale, n_kv, ctx, width, m, fault, y,
                 )?;
             }
-            (None, CachePlanes::Q8 { kq, kd, vq, vd }) => {
+            (PACK_12, None, CachePlanes::Q8 { kq, kd, vq, vd }) => {
                 let prep = self.module.prepare_gqa_prefill_flash_256_p12_sel_q8(q8)?;
                 self.module.gqa_prefill_flash_256_p12_sel_q8(
                     stream, &prep, q, kq, kd, vq, vd, list, n_sel, scale, n_kv, ctx, width, m,
@@ -5102,6 +5358,7 @@ impl FlashGqaPrefill {
                 )?;
             }
             (
+                PACK_12,
                 Some(QueryNorm {
                     gain,
                     table,
@@ -5119,6 +5376,7 @@ impl FlashGqaPrefill {
                 )?;
             }
             (
+                PACK_12,
                 Some(QueryNorm {
                     gain,
                     table,
@@ -5135,6 +5393,56 @@ impl FlashGqaPrefill {
                     n_kv, ctx, width, m, fault, y,
                 )?;
             }
+            (PACK_8, None, CachePlanes::F16 { kc, vc }) => {
+                let prep = self.module.prepare_gqa_prefill_flash_256_p8_sel(f16)?;
+                self.module.gqa_prefill_flash_256_p8_sel(
+                    stream, &prep, q, kc, vc, list, n_sel, scale, n_kv, ctx, width, m, fault, y,
+                )?;
+            }
+            (PACK_8, None, CachePlanes::Q8 { kq, kd, vq, vd }) => {
+                let prep = self.module.prepare_gqa_prefill_flash_256_p8_sel_q8(q8)?;
+                self.module.gqa_prefill_flash_256_p8_sel_q8(
+                    stream, &prep, q, kq, kd, vq, vd, list, n_sel, scale, n_kv, ctx, width, m,
+                    fault, y,
+                )?;
+            }
+            (
+                PACK_8,
+                Some(QueryNorm {
+                    gain,
+                    table,
+                    pos,
+                    eps,
+                }),
+                CachePlanes::F16 { kc, vc },
+            ) => {
+                let prep = self
+                    .module
+                    .prepare_gqa_prefill_flash_256_p8_sel_gated(f16)?;
+                self.module.gqa_prefill_flash_256_p8_sel_gated(
+                    stream, &prep, q, gain, table, pos, eps, kc, vc, list, n_sel, scale, n_kv, ctx,
+                    width, m, fault, y,
+                )?;
+            }
+            (
+                PACK_8,
+                Some(QueryNorm {
+                    gain,
+                    table,
+                    pos,
+                    eps,
+                }),
+                CachePlanes::Q8 { kq, kd, vq, vd },
+            ) => {
+                let prep = self
+                    .module
+                    .prepare_gqa_prefill_flash_256_p8_sel_gated_q8(q8)?;
+                self.module.gqa_prefill_flash_256_p8_sel_gated_q8(
+                    stream, &prep, q, gain, table, pos, eps, kq, kd, vq, vd, list, n_sel, scale,
+                    n_kv, ctx, width, m, fault, y,
+                )?;
+            }
+            _ => unreachable!("check_listed_256 admitted only PACK_8 and PACK_12"),
         }
         Ok(())
     }

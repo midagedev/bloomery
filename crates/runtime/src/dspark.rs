@@ -172,6 +172,7 @@ pub enum HeadMatrix {
     Q6K,
     Q8_0,
     Bf16,
+    Mxfp8,
 }
 
 /// Where a draft's head reads the target's output matrix.
@@ -201,7 +202,7 @@ impl BaseHead {
     pub fn plan(matrix: HeadMatrix, place: HeadPlace) -> Result<BaseHead, DsparkError> {
         match (matrix, place) {
             (HeadMatrix::Q6K, _) | (_, HeadPlace::InPlace) => Ok(BaseHead { matrix, place }),
-            (HeadMatrix::Q8_0 | HeadMatrix::Bf16, HeadPlace::Copy) => {
+            (HeadMatrix::Q8_0 | HeadMatrix::Bf16 | HeadMatrix::Mxfp8, HeadPlace::Copy) => {
                 Err(DsparkError::HeadCopy(matrix))
             }
         }
@@ -218,6 +219,7 @@ impl BaseHead {
             (HeadPlace::Copy, HeadMatrix::Q6K) => values / 256 * 210,
             (HeadPlace::Copy, HeadMatrix::Q8_0) => values / 32 * 34,
             (HeadPlace::Copy, HeadMatrix::Bf16) => values * 2,
+            (HeadPlace::Copy, HeadMatrix::Mxfp8) => values + values / 32,
         }
     }
 }

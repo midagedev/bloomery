@@ -255,6 +255,8 @@ pub(crate) struct AttentionPipelines {
     one: Pipeline,
     /// The rows launch of one segment on the one-pass flash.
     one_rows: Pipeline,
+    /// Selected-token one-pass flash over a chunk of rows (`qwen4exp` QSA).
+    sel_rows: Pipeline,
     /// The prefill flash is built on its first launch: its registers spill to
     /// a scratch buffer the device allocates when the pipeline first runs, and
     /// a decode-only session never pays it.
@@ -280,6 +282,7 @@ impl AttentionPipelines {
             flash_rows: library.pipeline("gqa256_flash_f16_rows")?,
             one: library.pipeline("attn_flash_one_f16")?,
             one_rows: library.pipeline("attn_flash_one_f16_rows")?,
+            sel_rows: library.pipeline("attn_flash_sel_f16_rows")?,
             prefill: OnceLock::new(),
             library: library.clone(),
         })
@@ -1179,4 +1182,125 @@ impl Kernels {
         }
         encoder.dispatch_groups(blocks, g.kv_heads, PREFILL_THREADS)
     }
+
+    /// Encode selected-token attention over `rows` rows (QSA): appends K/V
+    /// via `attn_norm_rope_rows`, inserts a memory barrier, then dispatches
+    /// `attn_flash_sel_f16_rows` reading each row's selected positions from
+    /// `token_list` / `vis_len`.
+    #[must_use = "a refused launch encoded nothing"]
+    pub fn attention_sel_rows(
+        &self,
+        encoder: &mut ComputeEncoder<'_>,
+        p: AttentionSelRowsParams<'_>,
+    ) -> Result<(), DeviceError> {
+        const WHAT: &str = "attention sel rows";
+        let g = &self.geom.attn;
+        let view = ChunkView {
+            what: WHAT,
+            head_dim: p.head_dim,
+            query_heads: p.query_heads,
+            kv_heads: p.kv_heads,
+            ctx: p.ctx,
+            from: p.from,
+            rows: p.rows,
+            q: &p.q,
+            q_stride: p.q_stride,
+            k: &p.k,
+            k_stride: p.k_stride,
+            v: &p.v,
+            v_stride: p.v_stride,
+            q_gain: &p.q_gain,
+            k_gain: &p.k_gain,
+            rope: &p.rope,
+            cache: &p.cache,
+            out: &p.out,
+            out_stride: p.out_stride,
+        };
+        check_chunk(g, &view)?;
+        check_window_len(
+            WHAT,
+            "token_list",
+            p.token_list.len(),
+            p.rows * p.list_stride,
+        )?;
+        check_window_len(WHAT, "vis_len", p.vis_len.len(), p.rows)?;
+        let append_args = view.words(g, 1, p.layer, p.eps, 0)?;
+        let sel_args = args_bytes([
+            word(WHAT, "ctx", p.ctx)?,
+            p.layer,
+            p.eps.to_bits(),
+            g.scale.to_bits(),
+            p.from,
+            word(WHAT, "rows", p.rows)?,
+            word(WHAT, "q_stride", p.q_stride)?,
+            word(WHAT, "out_stride", p.out_stride)?,
+            word(WHAT, "list_stride", p.list_stride)?,
+        ]);
+        let AttnCache::F16 {
+            k: cache_k,
+            v: cache_v,
+        } = &p.cache
+        else {
+            return Err(refuse_in(
+                WHAT,
+                "selected flash takes f16 cache".to_string(),
+            ));
+        };
+        encoder.set_pipeline(&self.attention.append_rows);
+        encoder.set_binding(0, Binding::of(&p.k)?)?;
+        encoder.set_binding(1, Binding::of(&p.v)?)?;
+        if let Some(gain) = &p.k_gain {
+            encoder.set_binding(2, Binding::of(gain)?)?;
+        }
+        encoder.set_binding(3, Binding::of(&p.rope)?)?;
+        encoder.set_binding(4, Binding::of_mut(cache_k)?)?;
+        encoder.set_binding(5, Binding::of_mut(cache_v)?)?;
+        encoder.set_binding(6, Binding::bytes(append_args.bytes())?)?;
+        encoder.set_binding(7, p.fault.binding())?;
+        encoder.dispatch_groups(g.kv_heads, p.rows, SIMD_WIDTH)?;
+
+        encoder.memory_barrier();
+        encoder.set_pipeline(&self.attention.sel_rows);
+        encoder.set_binding(0, Binding::of(&p.q)?)?;
+        if let Some(gain) = &p.q_gain {
+            encoder.set_binding(1, Binding::of(gain)?)?;
+        }
+        encoder.set_binding(2, Binding::of(&p.rope)?)?;
+        encoder.set_binding(3, Binding::of_mut(cache_k)?)?;
+        encoder.set_binding(4, Binding::of_mut(cache_v)?)?;
+        encoder.set_binding(5, Binding::of(&p.token_list)?)?;
+        encoder.set_binding(6, Binding::of(&p.vis_len)?)?;
+        encoder.set_binding(7, Binding::of_mut(&p.out)?)?;
+        encoder.set_binding(8, Binding::bytes(sel_args.as_flattened())?)?;
+        encoder.set_binding(9, p.fault.binding())?;
+        encoder.dispatch_groups(g.query_heads, p.rows, ONE_PASS_THREADS)
+    }
+}
+
+/// Parameters for [`Kernels::attention_sel_rows`].
+pub struct AttentionSelRowsParams<'w> {
+    pub head_dim: usize,
+    pub query_heads: usize,
+    pub kv_heads: usize,
+    pub ctx: usize,
+    pub eps: f32,
+    pub layer: u32,
+    pub from: u32,
+    pub rows: usize,
+    pub q: Window<'w, f32, MetalDevice>,
+    pub q_stride: usize,
+    pub k: Window<'w, f32, MetalDevice>,
+    pub k_stride: usize,
+    pub v: Window<'w, f32, MetalDevice>,
+    pub v_stride: usize,
+    pub q_gain: Option<Window<'w, f32, MetalDevice>>,
+    pub k_gain: Option<Window<'w, f32, MetalDevice>>,
+    pub rope: Window<'w, f32, MetalDevice>,
+    pub cache: AttnCache<'w>,
+    pub token_list: Window<'w, u32, MetalDevice>,
+    pub list_stride: usize,
+    pub vis_len: Window<'w, u32, MetalDevice>,
+    pub out: WindowMut<'w, f32, MetalDevice>,
+    pub out_stride: usize,
+    pub fault: &'w MetalFaultWord,
 }

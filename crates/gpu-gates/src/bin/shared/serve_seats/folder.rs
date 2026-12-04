@@ -36,12 +36,25 @@ pub fn checked(
     arch: &str,
     rows: &[String],
 ) -> Result<bloomery_gpu_gates::model_file::Folder, GateError> {
-    held(
-        dir,
-        bloomery_gpu_gates::model_file::open_folder(dir)?,
-        arch,
-        rows,
-    )
+    checked_with(dir, arch, rows, false)
+}
+
+/// [`checked`], with BF16 dense matrices quantized to Q8_0 at load when `q8` is true
+/// (`model_hf::folder::open_with`).
+#[cfg(feature = "checkpoint")]
+pub fn checked_with(
+    dir: &Path,
+    arch: &str,
+    rows: &[String],
+    q8: bool,
+) -> Result<bloomery_gpu_gates::model_file::Folder, GateError> {
+    let f = if q8 {
+        model_hf::folder::open_with(dir, true)
+            .map_err(|e| format!("checkpoint folder {}: {e}", dir.display()))?
+    } else {
+        bloomery_gpu_gates::model_file::open_folder(dir)?
+    };
+    held(dir, f, arch, rows)
 }
 
 /// The folder `f` read from `dir`, held to architecture `arch` and row tables `rows` ([`checked`]).

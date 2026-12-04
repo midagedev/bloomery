@@ -67,6 +67,20 @@ fn product(
                 y,
             },
         ),
+        TargetHead::Mxfp8InPlace { qs, e } => gpu.q8f32().enqueue_e4m3_gemv(
+            s,
+            crate::q8f32::E4m3GemvArgs {
+                w: crate::q8f32::E4m3Weight {
+                    qs: &qs.w,
+                    e: &e.w,
+                    scales: crate::q8f32::E4m3Scales::Mxfp8,
+                },
+                x,
+                m,
+                out: GemvOut::TokenMajor,
+                y,
+            },
+        ),
         other => Err(GpuError::shape(
             WHAT,
             format!(
@@ -82,6 +96,7 @@ fn head_rows(output: &TargetHead) -> Result<usize, GpuError> {
     match output {
         TargetHead::Q8_0InPlace { qs, .. } => Ok(qs.n_rows()),
         TargetHead::Bf16InPlace(p) => Ok(p.n_rows()),
+        TargetHead::Mxfp8InPlace { qs, .. } => Ok(qs.n_rows()),
         other => Err(GpuError::shape(
             WHAT,
             format!(

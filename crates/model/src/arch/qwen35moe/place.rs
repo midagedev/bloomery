@@ -633,7 +633,7 @@ impl PlanInputs {
             let ok = if borrowed {
                 mtp::output_form(ty.unwrap_or(GgmlType::F32)).is_some()
             } else {
-                matches!(ty, Some(GgmlType::Q8_0 | GgmlType::BF16))
+                ty.is_some_and(|t| crate::placement::kernels::embed(t).is_some())
             };
             if !ok {
                 return Err(PlaceError::DraftBorrow { name, ty });
@@ -1803,29 +1803,133 @@ fn draft_card_bytes(d: &placement::CardTotals, map_bytes: u64) -> u64 {
 /// `MTP_FLASH_SEGMENTS`, `GEMM_BN`) fails the load.
 ///
 /// [`MtpArena::new`]: bloomery_gpu::arch::qwen3moe::Mtp38
+/// Card bytes the MTP draft's program arena holds for `draft` at a store walk
+/// of `rows` rows: the exact allocation of `MtpArena::new` for the draft's
+/// geometry, four bytes a word.
 #[must_use]
-pub fn mtp_arena_bytes(vocab: u64, rows: u64) -> u64 {
-    4 * (1_212_160
-        + 8 * vocab
-        + 49_536 * MTP_FLASH_SEGMENTS
-        + 728
-        + 1
-        + rows
-        + mtp_store_words(rows))
+pub fn mtp_arena_bytes_of(draft: &MtpDraft, rows: u64) -> u64 {
+    let streams = draft.hc.map_or(4, |h| u64::from(h.streams));
+    let rank = draft
+        .hc
+        .and_then(|h| match h.kind {
+            models::HcKind::Gated { rank } => Some(u64::from(rank)),
+            _ => None,
+        })
+        .unwrap_or(320);
+    let (n_head, n_kv, head) = match &draft.layer.mixer {
+        Mixer::Gqa(g) => (
+            u64::from(g.heads),
+            u64::from(g.kv_heads),
+            u64::from(g.head_dim),
+        ),
+        _ => (24, 2, 256),
+    };
+    let (experts, n_used, ff) = match &draft.layer.ffn {
+        Ffn::Moe(m) => (
+            u64::from(m.experts),
+            u64::from(m.top_k),
+            u64::from(m.expert_ff),
+        ),
+        Ffn::Dense { .. } => (512, 10, 640),
+    };
+    mtp_arena_bytes_for(
+        MtpArenaShape {
+            hidden: u64::from(draft.hidden),
+            streams,
+            rank,
+            n_head,
+            kv: n_kv * head,
+            head,
+            experts,
+            n_used,
+            ff,
+            vocab: u64::from(draft.vocab),
+        },
+        rows,
+    )
 }
 
-/// Values of the store walk's arena for `rows` rows (a multiple of
-/// [`GEMM_BN`]): per row the hidden rows 10,240, the embedding 2,560, its
-/// position and key count 2, the pack 20,480 and its 32-value q8 blocks over
-/// four columns of 5,120 (codes, scales and sums, 20 words a 64-value step)
-/// 6,400, the streams 10,240, the wide mix's scratch 24,589 (the normed
-/// streams and the up's rows 10,240 each, the q8 of the normed streams 3,200,
-/// the down's dots and the bottleneck 324 and 320, its q8 100, its BF16 pairs
-/// 160 and refusal 1, the inject's weights 4), the mix 2,560 and its q8 800,
-/// the keys and values 1,024 — 78,895 values; and the two one-expert route
-/// tables, over `4 · rows` and `rows` slots ([`route_table_words`]).
-const fn mtp_store_words(rows: u64) -> u64 {
-    78_895 * rows + route_table_words(4 * rows) + route_table_words(rows)
+#[derive(Clone, Copy)]
+struct MtpArenaShape {
+    hidden: u64,
+    streams: u64,
+    rank: u64,
+    n_head: u64,
+    kv: u64,
+    head: u64,
+    experts: u64,
+    n_used: u64,
+    ff: u64,
+    vocab: u64,
+}
+
+const fn q8_row_words(cols: u64, k: u64) -> u64 {
+    20 * cols * k.div_ceil(64)
+}
+
+const fn mtp_arena_bytes_for(s: MtpArenaShape, rows: u64) -> u64 {
+    let r = MTP_HEAD_ROWS;
+    let h = s.hidden;
+    let wide = s.streams * h;
+    let attn = s.n_head * s.head;
+    let hc_narrow = r * (wide + s.rank * s.streams + s.streams * s.streams + s.rank + s.streams);
+    let route_f32 = r * ((s.experts + 1) + s.experts + (s.n_used + 1));
+    let fixed_f32 = (r + 1) * wide
+        + 7 * r * h
+        + r * 2 * wide
+        + r * wide
+        + hc_narrow
+        + r * 2 * attn
+        + r * 2 * s.kv
+        + 3 * r * attn
+        + 3 * r * s.n_used * s.ff
+        + r * s.n_used * h
+        + 3 * r * s.ff
+        + route_f32;
+    let flash_partials = r * s.n_head * (s.head + 2) * MTP_FLASH_SEGMENTS;
+    let fixed_u32 =
+        1 + r + r + r * s.n_used + s.experts + (2 * r + 2) + 1 + 1 + 10 + r * (s.n_used + 1) + 1;
+    let hc_wide = wide
+        + q8_row_words(1, wide)
+        + (s.rank + s.streams)
+        + s.rank
+        + s.rank / 2
+        + 1
+        + q8_row_words(1, s.rank)
+        + wide
+        + s.streams;
+    let store_per_row = wide
+        + h
+        + 2
+        + 2 * wide
+        + q8_row_words(s.streams, 2 * h)
+        + wide
+        + hc_wide
+        + h
+        + q8_row_words(1, h)
+        + 2 * s.kv;
+    let store_words =
+        store_per_row * rows + route_table_words(s.streams * rows) + route_table_words(rows);
+    4 * (fixed_f32 + r * s.vocab + flash_partials + fixed_u32 + 1 + rows + store_words)
+}
+
+#[must_use]
+pub fn mtp_arena_bytes(vocab: u64, rows: u64) -> u64 {
+    mtp_arena_bytes_for(
+        MtpArenaShape {
+            hidden: 2560,
+            streams: 4,
+            rank: 320,
+            n_head: 24,
+            kv: 512,
+            head: 256,
+            experts: 512,
+            n_used: 10,
+            ff: 640,
+            vocab,
+        },
+        rows,
+    )
 }
 
 /// Words of a one-expert route table for `slots` slots (`GemmRoute::new`):
@@ -3317,7 +3421,7 @@ impl MtpInputs {
     /// [`MtpPlan::arena_bytes`] all take it from here.
     #[must_use]
     pub fn arena_bytes_at(&self, rows: StoreRows) -> u64 {
-        mtp_arena_bytes(u64::from(self.draft.vocab), rows.rows())
+        mtp_arena_bytes_of(&self.draft, rows.rows())
             + mtp_head_act_bytes(self.borrowed_head, u64::from(self.draft.hidden))
     }
 
@@ -3497,6 +3601,42 @@ impl MtpInputs {
             });
         };
         let index = draft.index;
+        let hc_streams = draft.hc.map(|h| u64::from(h.streams)).unwrap_or(0);
+        let hc_rank = draft
+            .hc
+            .and_then(|h| match h.kind {
+                models::HcKind::Gated { rank } => Some(u64::from(rank)),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let wide = hc_streams * u64::from(draft.hidden);
+        // Merged `[hc_*_down | hc_*_inject]` weights (`conversion/qwen4exp.py`): when the draft
+        // carries the merged tensor, upload it on the card and still reserve the widened f32
+        // inject rows that open splits out of its tail.
+        let mut merged_widened: Vec<(&'static str, Vec<u64>)> = Vec::new();
+        for (merged, down, inject) in [
+            (
+                "hc_attn_down_inject.weight",
+                "hc_attn_down.weight",
+                "hc_attn_inject.weight",
+            ),
+            (
+                "hc_ffn_down_inject.weight",
+                "hc_ffn_down.weight",
+                "hc_ffn_inject.weight",
+            ),
+        ] {
+            let merged_name = format!("blk.{index}.{merged}");
+            if file.iter().any(|f| f.name == merged_name) {
+                tensors.retain(|t| t.stem != down && t.stem != inject);
+                tensors.push(MtpTensor {
+                    stem: merged,
+                    form: Some((GgmlType::Q8_0, vec![wide, hc_rank + hc_streams])),
+                    load: MtpLoad::Card(Role::HyperConnection),
+                });
+                merged_widened.push((inject, vec![wide, hc_streams]));
+            }
+        }
         let mut scales = Vec::new();
         for t in &mut tensors {
             let Some(f) = file.iter().find(|f| f.name == t.name(index)) else {
@@ -3601,6 +3741,19 @@ impl MtpInputs {
                     gathered_rows: None,
                 });
             }
+        }
+        for (stem, dims) in merged_widened {
+            let values: u64 = dims.iter().product();
+            model.push(ModelTensor {
+                name: mtp_widened(index, stem),
+                shard: 0,
+                layer,
+                role: Role::HyperConnection,
+                ty: GgmlType::F32,
+                dims,
+                file_bytes: values * 4,
+                gathered_rows: None,
+            });
         }
         let map_bytes = u64::from(draft.vocab) * runtime::stores::U32_BYTES;
         let (experts, experts_used) = (u64::from(m.experts), u64::from(m.top_k));
@@ -5470,6 +5623,7 @@ mod tests {
                 GgmlType::Q4_K,
                 GgmlType::Q5_K,
                 GgmlType::Q5_1,
+                GgmlType::Q6_K,
                 GgmlType::Q8_0,
                 GgmlType::IQ2_XS,
                 GgmlType::IQ2_S,
@@ -5481,14 +5635,9 @@ mod tests {
             ] {
                 assert_eq!(card_routed(ty), Some(CardFormat::KQuant), "{ty}");
             }
-            // PIN(2026-10-25): iq2_s stood in this list until it had card kernels (the gate·up
-            // and prompt GEMM `qwen38_gate_up` reads); tq2_0 has none.
-            for ty in [
-                GgmlType::Q6_K,
-                GgmlType::Q5_0,
-                GgmlType::Q3_K,
-                GgmlType::TQ2_0,
-            ] {
+            // PIN(2026-12-04): q6_K joined the card list for Qwen4-35B-A3B UD-Q4_K_XL
+            // routed experts; q5_0, q3_K and tq2_0 have no card routed kernels.
+            for ty in [GgmlType::Q5_0, GgmlType::Q3_K, GgmlType::TQ2_0] {
                 assert_eq!(card_routed(ty), None, "{ty}");
             }
             for n in [1, 3, 323] {
@@ -7510,10 +7659,12 @@ mod tests {
                 i.mtp_borrows()
             };
             for out in [GgmlType::Q8_0, GgmlType::Q6_K, GgmlType::BF16] {
-                for embd in [GgmlType::Q8_0, GgmlType::BF16] {
+                for embd in [GgmlType::Q8_0, GgmlType::BF16, GgmlType::IQ4_NL] {
                     assert!(with(Some(embd), Some(out)).is_ok(), "{embd} {out}");
                 }
             }
+            // PIN(2026-12-04): `token_embd` accepts every `kernels::embed` type
+            // (including IQ4_NL and K-quants); F32 has no embed entry and is refused.
             for (embd, out, name, ty) in [
                 (
                     Some(GgmlType::Q8_0),
@@ -7522,10 +7673,10 @@ mod tests {
                     Some(GgmlType::Q4_K),
                 ),
                 (
-                    Some(GgmlType::Q6_K),
+                    Some(GgmlType::F32),
                     Some(GgmlType::Q8_0),
                     "token_embd.weight",
-                    Some(GgmlType::Q6_K),
+                    Some(GgmlType::F32),
                 ),
                 (Some(GgmlType::Q8_0), None, "output.weight", None),
             ] {

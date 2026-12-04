@@ -89,10 +89,12 @@ fn role(name: &str) -> (Role, Option<usize>) {
         | "hc_attn_down.weight"
         | "hc_attn_up.weight"
         | "hc_attn_inject.weight"
+        | "hc_attn_down_inject.weight"
         | "hc_ffn_norm.weight"
         | "hc_ffn_down.weight"
         | "hc_ffn_up.weight"
-        | "hc_ffn_inject.weight" => Role::HyperConnection,
+        | "hc_ffn_inject.weight"
+        | "hc_ffn_down_inject.weight" => Role::HyperConnection,
         "ffn_gate_inp.weight" => Role::Router,
         "ffn_gate_inp_shexp.weight"
         | "ffn_gate_shexp.weight"
@@ -108,11 +110,13 @@ fn role(name: &str) -> (Role, Option<usize>) {
         | "ple_conv1d.weight" => Role::EngramGain,
         "attn_qkv.weight"
         | "attn_gate.weight"
+        | "attn_qkv_gate.weight"
         | "ssm_conv1d.weight"
         | "ssm_dt.bias"
         | "ssm_a"
         | "ssm_alpha.weight"
         | "ssm_beta.weight"
+        | "ssm_beta_alpha.weight"
         | "ssm_norm.weight"
         | "ssm_out.weight"
         | "attn_q.weight"

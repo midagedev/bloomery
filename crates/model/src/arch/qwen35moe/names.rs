@@ -43,6 +43,11 @@ pub fn attn_gate(l: usize) -> String {
     blk(l, "attn_gate.weight")
 }
 
+/// Merged `[attn_qkv | attn_gate]` weight written by newer llama.cpp converters.
+pub fn attn_qkv_gate(l: usize) -> String {
+    blk(l, "attn_qkv_gate.weight")
+}
+
 pub fn ssm_conv1d(l: usize) -> String {
     blk(l, "ssm_conv1d.weight")
 }
@@ -61,6 +66,11 @@ pub fn ssm_alpha(l: usize) -> String {
 
 pub fn ssm_beta(l: usize) -> String {
     blk(l, "ssm_beta.weight")
+}
+
+/// Merged `[ssm_beta | ssm_alpha]` weight written by newer llama.cpp converters.
+pub fn ssm_beta_alpha(l: usize) -> String {
+    blk(l, "ssm_beta_alpha.weight")
 }
 
 pub fn ssm_norm(l: usize) -> String {
@@ -159,6 +169,11 @@ pub fn hc_up(l: usize, sub: Sub) -> String {
 /// The inject projection, `streams · n_embd → streams` (f32).
 pub fn hc_inject(l: usize, sub: Sub) -> String {
     blk(l, &format!("hc_{}_inject.weight", sub.stem()))
+}
+
+/// Merged `[hc_{sub}_down | hc_{sub}_inject]` weight, `streams · n_embd → rank + streams`.
+pub fn hc_down_inject(l: usize, sub: Sub) -> String {
+    blk(l, &format!("hc_{}_down_inject.weight", sub.stem()))
 }
 
 // ---------------------------------------------------------------- PLE

@@ -58,7 +58,7 @@
 //! when the map is set — at the load, when a gate plants one and at reset —
 //! so a walk reads one field.
 
-use super::plan38::geo;
+use super::plan38::Geo38;
 use super::program38::Ctx38;
 use super::scratch38::PASS_ROWS;
 use super::swap38::Qwen38Stacks;
@@ -66,7 +66,7 @@ use crate::card_leg::{CardLeg, LegBufs, LegRun, LegShape, LegStacks, RouteW, Sta
 use crate::card_slots::{CardAcc, CardJoin, DownRows, DownStore, SharedJoin};
 use crate::hybrid::SlotMap;
 use crate::kquant::Act;
-use crate::q38::{CardTierSharedAddArgs, SLOTS, W_PITCH};
+use crate::q38::CardTierSharedAddArgs;
 use crate::weights::{DevWeight, Weights};
 use crate::{Gpu, GpuError};
 use cuda_core::DeviceBuffer;
@@ -74,7 +74,7 @@ use gguf::GgmlType;
 use model::arch::names::routed_stacks;
 use model::placement::accepts::{self, Program};
 use model::placement::elastic::reach;
-use model::placement::kernels::DownAct;
+use model::placement::kernels::{self, DownAct, DownForms};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What the map check's refusals name.
@@ -87,8 +87,6 @@ pub(super) const CARD_LAUNCHES: usize = 5;
 /// The card leg's launches on a hostless or expert-tier layer: those
 /// of [`CARD_LAUNCHES`] but the card sum, which moves into the join.
 pub(super) const TIER_CARD_LAUNCHES: usize = CARD_LAUNCHES - 1;
-
-const _: () = assert!(SLOTS == geo::N_USED);
 
 /// A walk, as the map check names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,7 +183,7 @@ pub(super) struct LegLayer {
     up: String,
     down: String,
     gate_up_ty: GgmlType,
-    down_ty: GgmlType,
+    pub(super) down_ty: GgmlType,
 }
 
 impl LegLayer {
@@ -198,13 +196,13 @@ impl LegLayer {
     /// `w`, that card's weights ([`Stacks38`]): their count, the three routed
     /// stacks at their rows and their types, refused by name as
     /// [`leg_layers`] refuses.
-    pub(super) fn stacks<'w>(&self, w: &'w Weights) -> Result<Stacks38<'w>, GpuError> {
+    pub(super) fn stacks<'w>(&self, w: &'w Weights, g: Geo38) -> Result<Stacks38<'w>, GpuError> {
         Ok(Stacks38 {
             reach: self.reach,
             slots: self.slots,
-            gate: stack(w, &self.gate, self.gate_up_ty, self.slots * geo::FF)?,
-            up: stack(w, &self.up, self.gate_up_ty, self.slots * geo::FF)?,
-            down: stack(w, &self.down, self.down_ty, self.slots * geo::HIDDEN)?,
+            gate: stack(w, &self.gate, self.gate_up_ty, self.slots * g.ff)?,
+            up: stack(w, &self.up, self.gate_up_ty, self.slots * g.ff)?,
+            down: stack(w, &self.down, self.down_ty, self.slots * g.hidden)?,
             gate_up_ty: self.gate_up_ty,
             down_ty: self.down_ty,
         })
@@ -248,17 +246,22 @@ pub(super) struct SelRun {
 
 impl SelRun {
     /// The modules on `gpu` and the buffers for units of up to `cols`
-    /// columns. Load-time only.
-    pub(super) fn new(gpu: &Gpu, cols: usize) -> Result<SelRun, GpuError> {
+    /// columns over layers whose down entries read `downs`. Load-time only.
+    pub(super) fn new(
+        gpu: &Gpu,
+        g: Geo38,
+        cols: usize,
+        downs: DownForms,
+    ) -> Result<SelRun, GpuError> {
         let shape = LegShape {
             cap: cols,
-            slots_per_col: SLOTS,
-            n: geo::HIDDEN,
-            ff: geo::FF,
+            slots_per_col: g.n_used,
+            n: g.hidden,
+            ff: g.ff,
         };
         Ok(SelRun {
             leg: CardLeg::load(gpu)?,
-            bufs: LegBufs::for_down(gpu.stream(), shape, DownAct::Q8Blocks32)?,
+            bufs: LegBufs::for_downs(gpu.stream(), shape, downs)?,
         })
     }
 
@@ -316,6 +319,7 @@ struct CardRun {
 /// Qwen3.8's card leg: each layer's card experts, and, when any layer has
 /// some, the modules and buffers the leg runs on (module doc).
 pub(super) struct Card38 {
+    geo: Geo38,
     layers: Vec<Option<LegLayer>>,
     /// Per layer, whether the step and the verify run it without a host leg
     /// ([`Card38::hostless`]).
@@ -368,6 +372,7 @@ fn stack<'w>(
 pub(super) fn leg_layers(
     w: &Weights,
     stacks: &Qwen38Stacks,
+    g: Geo38,
     on: impl Fn(usize) -> Result<(usize, usize), GpuError>,
     layers: usize,
 ) -> Result<Vec<Option<LegLayer>>, GpuError> {
@@ -394,9 +399,9 @@ pub(super) fn leg_layers(
             continue;
         }
         let (gate_up_ty, down_ty) = leg_types(stacks, l)?;
-        stack(w, &gate, gate_up_ty, slots * geo::FF)?;
-        stack(w, &up, gate_up_ty, slots * geo::FF)?;
-        stack(w, &down, down_ty, slots * geo::HIDDEN)?;
+        stack(w, &gate, gate_up_ty, slots * g.ff)?;
+        stack(w, &up, gate_up_ty, slots * g.ff)?;
+        stack(w, &down, down_ty, slots * g.hidden)?;
         per.push(Some(LegLayer {
             n_card,
             slots,
@@ -474,6 +479,7 @@ impl Card38 {
     /// layer's host leg ([`Card38::hostless`]). Load-time only.
     pub(super) fn new(
         gpu: &Gpu,
+        g: Geo38,
         w: &Weights,
         stacks: &Qwen38Stacks,
         map: &SlotMap,
@@ -485,28 +491,36 @@ impl Card38 {
         let per = leg_layers(
             w,
             stacks,
+            g,
             |l| Ok((map.on_card(l)?, map.capacity(l)?)),
             layers,
         )?;
         let hostless: Vec<bool> = per
             .iter()
-            .map(|c| !keep_host && c.as_ref().is_some_and(|c| c.n_card == geo::EXPERTS))
+            .map(|c| !keep_host && c.as_ref().is_some_and(|c| c.n_card == g.experts))
             .collect();
         let mut forms = Vec::new();
         for (l, c) in per.iter().enumerate() {
             if let Some(c) = c {
-                let route = c.stacks(w)?.gate.route(c.gate_up_ty);
+                let route = c.stacks(w, g)?.gate.route(c.gate_up_ty);
                 forms.push((l, matches!(route, Some(RouteW::Blocks32(_)))));
             }
         }
         let blocks32_gate_up = one_gate_up_form(&forms)?;
+        let mut downs = DownForms::NONE;
+        for c in per.iter().flatten() {
+            if let Some((_, act)) = kernels::down(c.down_ty) {
+                downs = downs.with(act);
+            }
+        }
+        let has_grouped_down = downs.holds(DownAct::Q8Act);
         let run = if per.iter().any(Option::is_some) {
             let stream = gpu.stream();
-            let slots = PASS_ROWS * SLOTS;
+            let slots = PASS_ROWS * g.n_used;
             Some(CardRun {
-                sel: SelRun::new(gpu, PASS_ROWS)?,
-                down: DeviceBuffer::zeroed(stream, slots * geo::HIDDEN)?,
-                acc: DeviceBuffer::zeroed(stream, PASS_ROWS * geo::HIDDEN)?,
+                sel: SelRun::new(gpu, g, PASS_ROWS, downs)?,
+                down: DeviceBuffer::zeroed(stream, slots * g.hidden)?,
+                acc: DeviceBuffer::zeroed(stream, PASS_ROWS * g.hidden)?,
             })
         } else {
             None
@@ -515,11 +529,17 @@ impl Card38 {
             .iter()
             .map(|c| AtomicUsize::new(c.as_ref().map_or(0, |c| c.n_card)))
             .collect();
+        let down = if has_grouped_down {
+            DownStore::F32
+        } else {
+            DownStore::of_load(map, keep_host)
+        };
         Ok(Card38 {
+            geo: g,
             layers: per,
             hostless,
             live,
-            down: DownStore::of_load(map, keep_host),
+            down,
             blocks32_gate_up,
             run,
         })
@@ -566,6 +586,15 @@ impl Card38 {
     /// the same form, whose tier layers' join reads the tier's rows in it.
     pub(super) fn down_store(&self) -> DownStore {
         self.down
+    }
+
+    /// Whether any card layer's down stack reads the 128-value `Q8Act` form
+    /// (K-quant / IQ grouped GEMM downs such as Q4_K, Q5_K, Q6_K).
+    pub(super) fn has_grouped_down(&self) -> bool {
+        self.layers
+            .iter()
+            .flatten()
+            .any(|c| matches!(kernels::down(c.down_ty), Some((_, DownAct::Q8Act))))
     }
 
     /// The place bound layer `l`'s kernels and route tables read
@@ -698,7 +727,7 @@ impl Card38 {
     /// types, refused by name as [`Card38::new`] refuses. The leg's own buffers are
     /// not touched — the route owns its own.
     pub(super) fn stacks<'w>(&self, w: &'w Weights, l: usize) -> Result<Stacks38<'w>, GpuError> {
-        self.card_layer(l)?.stacks(w)
+        self.card_layer(l)?.stacks(w, self.geo)
     }
 
     /// Layer `l`'s card experts, refused by name on a layer with none.
@@ -754,11 +783,11 @@ impl Card38 {
             down: &r.down,
             w: weights,
             sel,
-            n: geo::HIDDEN,
+            n: self.geo.hidden,
             m,
             n_card: cl.reach,
-            n_used: SLOTS,
-            w_pitch: W_PITCH,
+            n_used: self.geo.n_used,
+            w_pitch: self.geo.w_pitch(),
             fault: c.gpu.layer_sink(l)?,
         };
         c.k.slots.enqueue_card_acc(c.gpu.stream(), &a, &mut r.acc)
@@ -801,14 +830,14 @@ impl Card38 {
             down: DownRows::F32(&r.down),
             w: weights,
             sel,
-            n: geo::HIDDEN,
+            n: self.geo.hidden,
             m,
             n_card: cl.reach,
-            n_used: SLOTS,
-            w_pitch: W_PITCH,
+            n_used: self.geo.n_used,
+            w_pitch: self.geo.w_pitch(),
             shared: SharedJoin {
                 sh,
-                gate: Some(SLOTS),
+                gate: Some(self.geo.n_used),
             },
             fault: c.gpu.layer_sink(l)?,
         };
@@ -837,8 +866,9 @@ impl Card38 {
         let (Some(cl), Some(r)) = (self.layer(l), self.run.as_ref()) else {
             return Err(no_card(l));
         };
-        c.k.q38.enqueue_card_tier_shared_add(
+        c.k.q38.enqueue_card_tier_shared_add_slots(
             c.gpu.stream(),
+            self.geo.n_used,
             CardTierSharedAddArgs {
                 down: &r.down,
                 trows,
@@ -847,7 +877,7 @@ impl Card38 {
                 tsel,
                 hsum,
                 sh,
-                n: geo::HIDDEN,
+                n: self.geo.hidden,
                 m,
                 n_card: cl.reach,
                 n_tier,

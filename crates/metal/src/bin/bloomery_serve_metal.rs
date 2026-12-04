@@ -250,6 +250,9 @@ mod cli {
         if split.architecture() == Some(ink2::ARCH) {
             return ink2::open(a, model, file, listener);
         }
+        if split.architecture() == Some(qwen4::ARCH) {
+            return qwen4::open(a, model, file, listener);
+        }
         if let Some(w) = a.mx8 {
             return Err(Refusal::new(
                 Code::Lever,
@@ -441,6 +444,102 @@ mod cli {
                 .map_err(|e| format!("{}={e}", bloomery_levers::METAL_MX8))?;
             let t0 = Instant::now();
             let session = Session::open_judged(&device, device.library(), &file, mx8, &judged)
+                .map_err(|e| e.to_string())?;
+            drop(file);
+            eprintln!(
+                "bloomery-serve-metal: opened {} in {:.1} s, ctx {ctx}, prompt passes of up to \
+                 {} rows, checkpoints every {} ({} bytes a point, capacity {})",
+                path.display(),
+                t0.elapsed().as_secs_f64(),
+                session.pass_rows(),
+                session.checkpoint_every(),
+                session.checkpoint_bytes(),
+                session.checkpoint_capacity()
+            );
+            let head_rows = session.vocab_cut();
+            let engine: Box<dyn serve::Engine> = Box::new(TargetEngine::new(
+                session,
+                head_rows,
+                vocab,
+                format!("metal {ARCH} session"),
+                EngineProps::default(),
+            )?);
+            let config = ServerConfig {
+                model_alias: a.alias.unwrap_or(name),
+                model_path: path.display().to_string(),
+                chat_template: template,
+                chat_preparation: None,
+                sampler: Some(sampler_factory()),
+                fatal_linger: FATAL_LINGER,
+                slot_save_path: None,
+                api_keys: a.api_keys,
+            };
+            let slots = SlotConfig {
+                parallel: 1,
+                queue_depth: a.queue_depth,
+                ..SlotConfig::default()
+            };
+            let server = bind(engine, config, slots, listener)?;
+            let addr = server.local_addr().map_err(|e| e.to_string())?;
+            eprintln!("bloomery-serve-metal: listening on http://{addr}");
+            Ok(server)
+        }
+    }
+
+    /// The Qwen4 (`qwen4exp`) family's server on Metal: batched prompt prefill,
+    /// KV cache + recurrent/PLE checkpoints for prefix reuse, host-resident PLE.
+    mod qwen4 {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use bloomery_metal::MetalDevice;
+        use bloomery_metal::agent::refuse::Refusal;
+        pub use bloomery_metal::arch::qwen4exp::ARCH;
+        use bloomery_metal::arch::qwen4exp::Session;
+        use bloomery_metal::model_arg::{self, Model};
+        use model_hf::ModelFile;
+        use serve::exit::Code;
+        use serve::listener::Listener;
+        use serve::sampling::sampler_factory;
+        use serve::vocab::{ChatSurface, Vocab};
+        use serve::{EngineProps, FATAL_LINGER, Server, ServerConfig, SlotConfig, TargetEngine};
+
+        use super::{Args, CTX_DEFAULT, bind, fit};
+
+        pub fn open(
+            a: Args,
+            model: &Model,
+            file: ModelFile,
+            listener: Listener,
+        ) -> Result<Server, Refusal> {
+            if a.draft.is_some() || a.mtp.is_some() {
+                return Err(Refusal::new(
+                    Code::Usage,
+                    format!(
+                        "a {ARCH} file serves no draft yet on Metal: --draft and --mtp are the qwen3.5 family's"
+                    ),
+                ));
+            }
+            let path = &model.path;
+            let split = file.header();
+            let judged = fit::at_open(split, path, a.ctx, CTX_DEFAULT)?;
+            if let Some(note) = judged.note() {
+                eprintln!("bloomery-serve-metal: {note}");
+            }
+            let ctx = judged.ctx();
+            let ChatSurface { template, name } = ChatSurface::read(
+                path,
+                split.value("tokenizer.chat_template"),
+                split.value("general.name"),
+                a.template_file.path(),
+                &model_arg::default_alias(file.name(), model.repo.as_deref(), ARCH),
+            )?;
+            let tok = file.tokenizer().map_err(|e| e.to_string())?;
+            let vocab = Arc::new(Vocab::new(tok)?.with_chat_template(&template)?);
+            let instance = Session::instance_of(&file, ctx).map_err(|e| e.to_string())?;
+            let device = MetalDevice::open(instance).map_err(|e| e.to_string())?;
+            let t0 = Instant::now();
+            let session = Session::open(&device, device.library(), path, ctx, Some(&judged))
                 .map_err(|e| e.to_string())?;
             drop(file);
             eprintln!(

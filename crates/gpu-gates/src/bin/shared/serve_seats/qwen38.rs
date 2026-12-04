@@ -531,6 +531,10 @@ use serve::{
 use tokenizer::Tokenizer;
 
 use super::drafted::{LOOKUP_ROWS, ParkedDraft, SlotDrafts};
+use super::served::ServedSpark;
+
+#[path = "../dflash2_open.rs"]
+mod dflash2_open;
 
 #[path = "../qwen38_place.rs"]
 mod q38place;
@@ -647,6 +651,8 @@ pub(crate) struct Place38 {
     /// ([`vision_seat::images_of`]), which every machine of the placement carries
     /// ([`Place38::machine`]).
     image: Option<u64>,
+    /// The DFlash2 draft's reserve on the stage card under `BLOOMERY_DRAFT=dspark`.
+    dspark: Option<u64>,
     /// The load is a media load (`--mmproj`): every sequence holds a rotation table of its own,
     /// which every machine of the placement counts ([`Place38::machine`]).
     media: bool,
@@ -668,6 +674,7 @@ impl Place38 {
         page: model::placement::workstation::GRANULE.get(),
         embedding: None,
         image: None,
+        dspark: None,
         media: false,
         reads: 0,
         stream: 0,
@@ -707,6 +714,7 @@ impl Place38 {
             page: Self::A.page,
             embedding: None,
             image: None,
+            dspark: None,
             media: false,
             reads: 0,
             stream: 0,
@@ -808,6 +816,11 @@ impl Place38 {
                 embedding: self.embedding,
             },
         );
+        if let Some(bytes) = self.dspark {
+            machine.cards[0]
+                .reserves
+                .push(("dflash2".to_owned(), bytes));
+        }
         if self.media {
             let rows = u64::try_from(slots)?.saturating_mul(ctx);
             let head = inputs.spec.gqa().ok_or(
@@ -1082,15 +1095,20 @@ pub(crate) fn refuse_media_feed(feed: Feed38) -> Result<(), GateError> {
 }
 
 /// The draft kinds this seat serves, before any model is read.
-const DRAFT_WORDS: [DraftWord; 3] = [DraftWord::Mtp, DraftWord::Lookup, DraftWord::Off];
+const DRAFT_WORDS: [DraftWord; 4] = [
+    DraftWord::Mtp,
+    DraftWord::Lookup,
+    DraftWord::Dspark,
+    DraftWord::Off,
+];
 
 /// `BLOOMERY_DRAFT` as this seat reads it: a word outside [`DRAFT_WORDS`] is refused by name.
 fn draft_asked(levers: &bloomery_levers::Levers) -> Result<Option<DraftWord>, GateError> {
     levers.draft_word(&DRAFT_WORDS).map_err(|e| {
         format!(
-            "BLOOMERY_DRAFT={}: on a qwen4exp file mtp drafts the window, lookup the n-gram \
-             lookup and off runs the plain path; dspark is the V4.1 binaries' and recall the \
-             qwen3 and inkling2 seats' (a pass here verifies four rows)",
+            "BLOOMERY_DRAFT={}: on a qwen4exp file mtp drafts the MTP window, dspark serves a \
+             DFlash2 draft ($BLOOMERY_DSPARK_MODEL), lookup the n-gram lookup and off runs the \
+             plain path",
             e.word
         )
         .into()
@@ -1128,9 +1146,9 @@ fn draft38(
 ) -> Result<(bool, Option<Draft38Off>), GateError> {
     match draft_asked(levers)? {
         Some(DraftWord::Mtp) => Ok((true, None)),
-        Some(DraftWord::Lookup) => Ok((false, None)),
+        Some(DraftWord::Lookup | DraftWord::Dspark) => Ok((false, None)),
         Some(DraftWord::Off) => Ok((false, Some(Draft38Off::Set))),
-        Some(DraftWord::Dspark | DraftWord::Recall) => {
+        Some(DraftWord::Recall) => {
             unreachable!("the draft word was checked")
         }
         None => {
@@ -1694,6 +1712,15 @@ pub(crate) fn check(
                     .into());
                 }
             }
+            if draft == Some(DraftWord::Dspark) {
+                refuse_lookup_feed(feed)?;
+                if let Some(lever) = mtp_only_lever(levers) {
+                    return Err(format!(
+                        "{lever} is the MTP draft's; BLOOMERY_DRAFT=dspark serves a DFlash2 draft"
+                    )
+                    .into());
+                }
+            }
             if draft == Some(DraftWord::Off) {
                 refuse_mtp_levers(levers, &Some(Draft38Off::Set))?;
             }
@@ -1912,7 +1939,10 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // does, its tokenizer is the vocabulary, its MTP layer is the draft's own, and the engine
     // thread loads its parts.
     let (split, folder, folder_tok, folder_draft) = if path.is_dir() {
-        let f = super::qwen38_folder::open(&path)?;
+        let q8_dense = std::env::var("BLOOMERY_QWEN38_DENSE")
+            .map(|v| !v.eq_ignore_ascii_case("bf16"))
+            .unwrap_or(true);
+        let f = super::qwen38_folder::open_with(&path, q8_dense)?;
         (f.header, Some(f.parts), Some(f.tokenizer), Some(f.draft))
     } else {
         let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -1981,6 +2011,31 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             draft_asked(&levers)?,
             (mtp, draft_off),
         )?,
+        None if mtp
+            && draft_asked(&levers)?.is_none()
+            && matches!(draft_from, DraftFrom::Family(_)) =>
+        {
+            // The family fallback path names Qwen3.8-Flash-Next's 49-block MTP sidecar;
+            // another qwen4exp model (e.g. 40-layer Qwen4-35B-A3B) whose directory holds
+            // no sidecar of its own must not crash on a mismatched family fallback when
+            // `BLOOMERY_DRAFT` is unset.
+            let fits = open_draft(&draft_path, draft_from)
+                .and_then(|d| {
+                    MtpInputs::read(&d, &split, &inputs, HeadSet::Full)?;
+                    Ok(())
+                })
+                .is_ok();
+            if fits {
+                (true, None)
+            } else {
+                let beside: Vec<PathBuf> = draft_looked
+                    .iter()
+                    .filter(|p| p.as_path() != draft_path.as_path())
+                    .cloned()
+                    .collect();
+                (false, Some(Draft38Off::NoFile(beside)))
+            }
+        }
         None => (mtp, draft_off),
     };
     // The folder's own MTP layer, opened with the folder above, is the draft both threads read:
@@ -1992,6 +2047,30 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // why — asked once the yield below has said its last word, so a draft
     // the plan turns off refuses them the same as one the rule did.
     let lookup = draft_asked(&levers)? == Some(DraftWord::Lookup);
+    let dspark_cfg: Option<(PathBuf, u64)> = if draft_asked(&levers)? == Some(DraftWord::Dspark) {
+        let Some(p) = refset::arch::draft::dspark_lever().map(PathBuf::from) else {
+            return Err(
+                "BLOOMERY_DRAFT=dspark: set BLOOMERY_DSPARK_MODEL to a DFlash2 GGUF file".into(),
+            );
+        };
+        if !p.is_file() {
+            return Err(format!(
+                "BLOOMERY_DRAFT=dspark: BLOOMERY_DSPARK_MODEL={} is not a regular file",
+                p.display()
+            )
+            .into());
+        }
+        let dfile = Split::open(&p).map_err(|e| format!("open {}: {e}", p.display()))?;
+        let dhp = model::arch::dflash2::Hparams::read(&dfile)
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+        model::arch::dflash2::check(&dfile, &dhp).map_err(|e| format!("{}: {e}", p.display()))?;
+        let reserve = dflash2_open::reserve(&dfile, &dhp, path.is_dir())?;
+        Some((p, reserve))
+    } else {
+        None
+    };
+    let dspark_reserve = dspark_cfg.as_ref().map(|(_, r)| *r);
+    let dspark_path = dspark_cfg.map(|(p, _)| p);
     let width = WidthMode::of(levers.mtp_width())?;
     let experts = experts38(&levers)?;
     let plan_levers = PlanLevers::from_levers_with(&levers, kv_default)?;
@@ -2110,6 +2189,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         cards: chosen.place,
         embedding: side_seat.as_ref().and_then(|s| s.reserve),
         image: None,
+        dspark: dspark_reserve,
         media: false,
         reads: 0,
         stream: 0,
@@ -2349,6 +2429,12 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     if lookup {
         refuse_lookup_feed(feed)?;
     }
+    if dspark_path.is_some() {
+        refuse_lookup_feed(feed)?;
+        if slots > 1 {
+            return Err("BLOOMERY_DRAFT=dspark serves one slot (--parallel 1)".into());
+        }
+    }
     refuse_feed(feed, (slots, mtp), residency_word)?;
     // The prompt cache's budget, read from the host need at the chosen
     // context on one reading of the host's available bytes.
@@ -2556,6 +2642,8 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         folder,
         mtp,
         lookup,
+        dspark: dspark_path,
+        dspark_reserve: dspark_reserve.unwrap_or(0),
         head,
         own_draft,
         draft_path,
@@ -2781,6 +2869,10 @@ struct SeatArgs {
     mtp: bool,
     /// `BLOOMERY_DRAFT=lookup`, the lookup draft (`drafted::HistoryDrafts`).
     lookup: bool,
+    /// `BLOOMERY_DRAFT=dspark`, a DFlash2 draft file (`BLOOMERY_DSPARK_MODEL`).
+    dspark: Option<PathBuf>,
+    /// Card reserve counted for the DFlash2 draft.
+    dspark_reserve: u64,
     /// The draft's head under `mtp` (`head_list::head_rows_of`), which the
     /// load prints.
     head: Option<HeadPick>,
@@ -2840,6 +2932,8 @@ struct Q38 {
     /// ([`Q38::pass_slots`]), which needs every busy slot's draft at once,
     /// with no select between. Empty without a draft.
     drafts: SlotDrafts<Body38, { <Body38 as MtpBody>::VERIFY_ROWS }>,
+    /// Optional DFlash2 draft (`BLOOMERY_DRAFT=dspark`), 8-row block verify.
+    dspark: Option<ServedSpark<Body38>>,
     ctx: usize,
     /// How a prompt call is fed ([`SeatArgs::feed`]).
     feed: Prompt38,
@@ -2963,18 +3057,33 @@ impl Q38 {
                 a.plan.hold(&PlanKey::of(&plan)?)?;
                 opened = t.elapsed();
                 elastic = elastic_terms(&plan, a.elastic);
-                Body38::open_placed_elastic(
-                    model,
-                    &plan,
-                    &inputs,
-                    CARD38,
-                    a.host,
-                    ub,
-                    a.residency,
-                    a.pool,
-                    a.slots,
-                    a.elastic,
-                )?
+                if a.dspark.is_some() {
+                    Body38::open_placed_dspark(
+                        model,
+                        &plan,
+                        &inputs,
+                        CARD38,
+                        a.host,
+                        ub,
+                        a.residency,
+                        a.pool,
+                        a.slots,
+                        a.elastic,
+                    )?
+                } else {
+                    Body38::open_placed_elastic(
+                        model,
+                        &plan,
+                        &inputs,
+                        CARD38,
+                        a.host,
+                        ub,
+                        a.residency,
+                        a.pool,
+                        a.slots,
+                        a.elastic,
+                    )?
+                }
             }
             true => {
                 let head = a
@@ -3155,6 +3264,44 @@ impl Q38 {
             }
             (false, false) => {}
         }
+        let dspark = match a.dspark {
+            None => None,
+            Some(dpath) => {
+                let dt = Instant::now();
+                let spec = a.place.spec()?;
+                let card: &'static str = spec.name;
+                let dgpu = Gpu::open_card(card, spec.device)?;
+                let (dhp, mut spark) =
+                    dflash2_open::open(dgpu, &dpath, &a.path, s.model(), a.ctx, card)?;
+                let (free, total) = spark.mem_info()?;
+                eprintln!(
+                    "load draft=dflash2 card={} width={} target_layers={:?} feature_width={} \
+                     resident={} working={} reserve={} taken={} free={free}/{total} in {:.2} s",
+                    spark.card(),
+                    dhp.block_size - 1,
+                    dhp.target_layers,
+                    dhp.fc_in(),
+                    spark.resident_bytes(),
+                    spark.held().working,
+                    a.dspark_reserve,
+                    spark.taken_bytes(),
+                    dt.elapsed().as_secs_f64(),
+                );
+                s.model().gpu().context().bind_to_thread()?;
+                // Arm taps before capturing step & verify graphs so every graph records the 5 tap launches.
+                s.model_mut().set_draft_taps(&dhp.target_layers)?;
+                let step_nodes = s.model_mut().capture_step()?;
+                eprintln!("capture step (with dflash2 taps) nodes={step_nodes}");
+                let served = ServedSpark::open::<dflash2_open::Dflash2Draft, 8>(
+                    &mut s,
+                    spark,
+                    a.width,
+                    &mut Captures,
+                    Some(dpath),
+                )?;
+                Some(served)
+            }
+        };
         // The rounds of several slots, decided once (`SeatArgs::pass`): one
         // pass of the busy rows where the body runs one, the drafted rounds
         // on a drafted load and the plain rounds on a plain one.
@@ -3198,6 +3345,7 @@ impl Q38 {
         let mut q = Q38 {
             s,
             drafts,
+            dspark,
             ctx: a.ctx,
             feed: a.feed,
             draft_bytes: a.draft_bytes,
@@ -3353,6 +3501,9 @@ impl Q38 {
     /// tenant's quiet boundary).
     fn reset_slot(&mut self) -> Result<(), GateError> {
         let sel = self.s.selected();
+        if let Some(d) = &mut self.dspark {
+            d.reset()?;
+        }
         self.drafts.reset(&mut self.s, sel)
     }
 
@@ -3753,7 +3904,9 @@ impl Seat for Q38 {
     fn prompt_call(&mut self, ids: &[u32], end: CallEnd) -> Result<u32, GateError> {
         self.before_call();
         let sel = self.s.selected();
-        let next = if self.feed == Prompt38::Step {
+        let next = if let Some(d) = &mut self.dspark {
+            d.prefill(&mut self.s, ids)?
+        } else if self.feed == Prompt38::Step {
             self.prefill_steps(ids)?
         } else {
             self.drafts.prompt_call(&mut self.s, sel, ids, end)?
@@ -3771,6 +3924,9 @@ impl Seat for Q38 {
     /// A call of passes, a last ubatch that would hold that id alone and
     /// `BLOOMERY_PREFILL=steps` take the call less that id, then its step.
     fn prefill_next(&mut self, ids: &[u32], row: Option<&mut [f32]>) -> Result<u32, GateError> {
+        if self.dspark.is_some() {
+            return prefill_closing(self, ids, row, false);
+        }
         let closes =
             self.feed != Prompt38::Step && self.s.model().closes_by_ubatch(ids.len(), self.feed)?;
         prefill_closing(self, ids, row, closes)
@@ -3837,7 +3993,13 @@ impl Seat for Q38 {
     fn step(&mut self, last: u32) -> Result<u32, GateError> {
         self.before_call();
         let sel = self.s.selected();
-        let next = self.drafts.step(&mut self.s, sel, last)?;
+        let next = if let Some(d) = &mut self.dspark {
+            let next = self.s.model_mut().step(&[last])?;
+            d.stepped(&mut self.s, last, next)?;
+            next
+        } else {
+            self.drafts.step(&mut self.s, sel, last)?
+        };
         self.read_ahead(&[next])?;
         self.print_passes()?;
         Ok(next)
@@ -3848,7 +4010,7 @@ impl Seat for Q38 {
     /// nothing; a drafting load steps as `step` does. When it launched, the
     /// answer's PLE rows were read with its step, so none is read ahead.
     fn step_ahead(&mut self, last: u32, ahead: bool) -> Result<(u32, serve::Ahead), GateError> {
-        if self.drafts.drafts() {
+        if self.drafts.drafts() || self.dspark.is_some() {
             return Ok((self.step(last)?, serve::Ahead::default()));
         }
         self.before_call();
@@ -3870,7 +4032,14 @@ impl Seat for Q38 {
     fn step_row(&mut self, last: u32, row: &mut [f32]) -> Result<u32, GateError> {
         self.before_call();
         let sel = self.s.selected();
-        let next = self.drafts.step_with_row(&mut self.s, sel, last, row)?;
+        let next = if let Some(d) = &mut self.dspark {
+            let next = self.s.model_mut().step(&[last])?;
+            self.s.model().logits_into(row)?;
+            d.stepped(&mut self.s, last, next)?;
+            next
+        } else {
+            self.drafts.step_with_row(&mut self.s, sel, last, row)?
+        };
         self.print_passes()?;
         Ok(next)
     }
@@ -3902,6 +4071,9 @@ impl Seat for Q38 {
     /// Every slot's draft record printed ([`SlotDrafts::close`]), then the
     /// tier nodes closed.
     fn close(&mut self) -> Result<(), GateError> {
+        if let Some(d) = &mut self.dspark {
+            d.close();
+        }
         self.drafts.close();
         Ok(self.s.model_mut().close_nodes()?)
     }
@@ -3912,7 +4084,11 @@ impl Seat for Q38 {
     fn pass(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, GateError> {
         self.before_call();
         let sel = self.s.selected();
-        let d = self.drafts.pass(&mut self.s, sel, last, out)?;
+        let d = if let Some(sp) = &mut self.dspark {
+            sp.pass(&mut self.s, last, out)?
+        } else {
+            self.drafts.pass(&mut self.s, sel, last, out)?
+        };
         self.read_ahead(out)?;
         self.print_passes()?;
         Ok(d)
@@ -3921,6 +4097,9 @@ impl Seat for Q38 {
     /// The most positions one pass runs: the draft's four rows (a window
     /// may run narrower under the width chooser), or one step without it.
     fn pass_rows(&self) -> usize {
+        if let Some(sp) = &self.dspark {
+            return sp.rows();
+        }
         self.drafts.pass_rows(self.s.selected())
     }
 
@@ -4035,6 +4214,9 @@ impl Seat for Q38 {
     /// nearest checkpoint at or below `n`, with the rule's sentence when it
     /// keeps less.
     fn keep(&self, n: usize) -> (usize, Option<String>) {
+        if let Some(d) = &self.dspark {
+            return d.keep(n, self.s.pos(), |m| self.s.keep_query(m));
+        }
         self.s.keep_query(n)
     }
 
@@ -4070,6 +4252,11 @@ impl Seat for Q38 {
     fn rollback(&mut self, pos: u32) -> Result<(), GateError> {
         let held = self.s.pos();
         self.s.model_mut().rollback(pos)?;
+        if let Some(d) = &mut self.dspark
+            && pos < held
+        {
+            d.moved();
+        }
         if self.drafts.mtp() && pos < held {
             let sel = self.s.selected();
             self.cut_line[sel] = None;
@@ -4093,6 +4280,9 @@ impl Seat for Q38 {
     /// class.
     fn props(&self, mut p: EngineProps) -> EngineProps {
         p.autotune = Some(self.autotune.clone());
+        if let Some(d) = &self.dspark {
+            return d.props(p);
+        }
         if self.drafts.serves_history() {
             return self.drafts.history_props(p);
         }

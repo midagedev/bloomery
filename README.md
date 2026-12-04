@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.1">0.4.1 release notes</a> ·
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.2">0.4.2 release notes</a> ·
   <a href="docs/models.md">Models</a> ·
   <a href="docs/serving.md">Serving</a> ·
   <a href="docs/agents.md">Agents</a> ·
@@ -54,10 +54,10 @@ fast card set, see [Which coding agent](docs/agents.md#which-coding-agent).
   cannot hold the host's share either, Qwen3.8, GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Muse Spark
   Open, Solar-Open2 and the Nemotron-3.5 MoE models page the rest from NVMe.
 - **Checkpoint folders as downloaded.** MiniMax-M3.1-Flash loads from its vendor's NVFP4 safetensors folder, and
-  Qwen3.8 from its NVFP4 or FP4-Local folder, with no conversion and no requant. Everything else loads from GGUF.
-- **Apple Silicon.** A Metal backend serves Qwen3.6-35B-A3B and Qwen3-30B-A3B on a Mac GPU. The verified path is
-  mlx-community's 4-bit folders as downloaded. Q4_K_M GGUF files run, unverified (Qwen3.6 also from `UD-Q4_K_XL`).
-  Ornith-1.5-35B and MiniCPM-V 4.7 35B-A3B (Q4_K_M, text only) run, unverified. Prompts run in batched passes, and a
+  Qwen3.8 / Qwen4-35B-A3B from their NVFP4 or FP4-Local folders, with no conversion and no requant. Everything else loads from GGUF.
+- **Apple Silicon.** A Metal backend serves Qwen4-35B-A3B, Qwen3.6-35B-A3B, and Qwen3-30B-A3B on a Mac GPU. The verified path is
+  mlx-community's 4-bit folders as downloaded. Q4_K_M / UD-Q4_K_XL GGUF files run (Qwen4-35B-A3B `UD-Q4_K_XL`, Qwen3.6 `UD-Q4_K_XL`,
+  Ornith-1.5-35B and MiniCPM-V 4.7 35B-A3B text only). Prompts run in batched passes, and a
   follow-up turn reads only its new messages ([below](#apple-silicon)).
 - **Native Windows and a desktop app.** An RTX 50 series card runs `bloomery-serve.exe` from the Windows zip, and an
   app for Windows and Apple Silicon starts the engine and chats with it ([Windows](#windows-native),
@@ -124,12 +124,12 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # or the plain tarball
-tar -xzf bloomery-0.4.1-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.1-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.2-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.2-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
 The tarballs are on the [releases page](https://github.com/midagedev/bloomery/releases)
-([0.4.1](https://github.com/midagedev/bloomery/releases/tag/v0.4.1)).
+([0.4.2](https://github.com/midagedev/bloomery/releases/tag/v0.4.2)).
 
 From 0.3.11 the release carries an archive for the RTX 50 series (`linux-x86_64-cuda-sm120a`, compute capability 12.0:
 the RTX 5090 and the RTX PRO Blackwell cards), built for the Blackwell FP4 and FP8 tensor cores. The installer takes it
@@ -190,13 +190,13 @@ The Mac needs macOS 26.2 or newer; the binaries are signed and notarized. The se
 brew install midagedev/tap/bloomery
 bloomery-serve-metal -m PATH/Qwen3.6-35B-A3B-Q4_K_M.gguf
 
-# or the same installer as on Linux (bloomery-0.4.1-macos-arm64-metal.tar.gz on the releases page)
+# or the same installer as on Linux (bloomery-0.4.2-macos-arm64-metal.tar.gz on the releases page)
 curl -fsSL https://raw.githubusercontent.com/midagedev/bloomery/main/tools/release/install.sh | sh
 ~/.local/bin/bloomery-serve-metal -m PATH/Qwen3.6-35B-A3B-Q4_K_M.gguf
 ```
 
-Two architectures run, `qwen35moe` (Qwen3.6-35B-A3B and files with its shapes) and `qwen3moe` (Qwen3-30B-A3B), from
-Q4_K_M GGUF files, one slot, text only. From 0.3.11 an mlx-community 4-bit folder also opens as downloaded
+Three architectures run, `qwen4exp` (Qwen4-35B-A3B), `qwen35moe` (Qwen3.6-35B-A3B and files with its shapes) and `qwen3moe` (Qwen3-30B-A3B), from
+GGUF files, one slot, text only (plus `lfm3` and `inkling2` from MLX folders). From 0.3.11 an mlx-community 4-bit folder also opens as downloaded
 (`--hf mlx-community/<repo>` or `-m <folder>`; 0.3.10 converted it once with `bloomery-prepare`), and the MLX folders
 of LFM3-1.7B, the dense Qwen3.8-27B and Qwen3-Coder-30B-A3B run too. Every file that runs,
 the flags and the limits: [`docs/mac.md`](docs/mac.md).
@@ -240,7 +240,7 @@ its plan line names what it picked. The file's architecture picks the seat (the 
 |---|---|---|
 | `ds41` | [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | `bloomery-serve --hf midagedev/DeepSeek-V4.1-Flash-1017-GGUF:bq3km` |
 | `glm` | [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) | `bloomery-serve --hf unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL` |
-| `qwen38` | [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | `bloomery-serve --hf unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL` |
+| `qwen38` | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | `bloomery-serve --hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` |
 | `qwen3` | [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B), [Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B-Instruct-2507), [MiniCPM-V 4.7 35B-A3B](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf), [Sage-A1.5](https://huggingface.co/InternScience/Sage-A1.5) (images with `--mmproj`) | `bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M` |
 | `mimo2` | [MiMo-V2.6-Flash](https://huggingface.co/ggml-org/MiMo-V2.6-Flash-MOPD-GGUF) | `bloomery-serve --hf ggml-org/MiMo-V2.6-Flash-MOPD-GGUF:MXFP4` |
 | `decide` | [Clef-Flash](https://huggingface.co/Cloudflare/clef-flash) and [lev](https://huggingface.co/ggml-org/lev-GGUF) (decision models) | `bloomery-serve --hf bartowski/Cloudflare_clef-flash-GGUF:Q5_K_M` |
@@ -251,7 +251,7 @@ These seats serve a file or a checkpoint folder on disk (`-m PATH`):
 |---|---|---|
 | `minimaxm3` | MiniMax-M3.1-Flash | the vendor's NVFP4 safetensors folder as downloaded (MiniMax-M3: unverified) |
 | `musespark` | Muse Spark Open 816B-A42B | `Muse-Spark-Open-816B-A42B-UD-IQ2_XXS-00001-of-00006.gguf` |
-| `qwen38` | Qwen3.8-Flash-Next, checkpoint folders | NVIDIA's NVFP4 or FP4-Local folder, its routed experts split between the card and the host, no conversion; also `--hf nvidia/Qwen3.8-Flash-Next-NVFP4` |
+| `qwen38` | Qwen4-35B-A3B, Qwen3.8-Flash-Next, checkpoint folders | NVFP4 or FP4-Local folder (`RadixArk/Qwen4-35B-A3B-NVFP4`, `nvidia/Qwen3.8-Flash-Next-NVFP4`), no conversion; optional causal DFlash2 draft via `BLOOMERY_DRAFT=dspark BLOOMERY_DSPARK_MODEL=<dflash2.gguf>` |
 | `nemotron` | Nemotron 3 Nano 4B, Nemotron 3.5 Bolt 74B-A9B, Nemotron-3.5-Lightning 30B-A3B | the GGUF |
 | `solar2` | Solar-Open2-250B, two cards | the GGUF, with `--place bp` |
 | `mistrallarge4` | Mistral Large 4 (1T, 52B active) | unsloth's `UD-IQ1_S` or Mix-256G GGUF; `--place a` on one 24 GB card |
@@ -302,7 +302,7 @@ Ada cards (sm_89) have no report yet, and AMD GPUs are not supported yet. On an 
 accelerators for the prompt's GEMMs. What each part of the machine costs in a decode step:
 [`docs/HARDWARE.md`](docs/HARDWARE.md).
 
-## Status (0.4.1)
+## Status (0.4.2)
 
 Four common machines, one table each, tok/s. Every other record (two cards, the RTX 3090 and RTX A6000 that left our
 workstation, older releases, other cards and Macs, the reference engines) is in [`docs/numbers.md`](docs/numbers.md),
@@ -310,8 +310,11 @@ with its machine and conditions. Each table names the release or commit it was m
 through 0.3.17 (the 0.3.15, 0.3.16 and 0.3.17 binaries) are in the
 [0.3.17 README](https://github.com/midagedev/bloomery/blob/v0.3.17/README.md#status-0317).
 
-0.4.1 re-measured nothing: the one-card table below is the 0.3.18 binary's, and every other table names the commit or
-release it was measured on.
+0.4.2 adds **Qwen4-35B-A3B** (`qwen4exp`: CUDA GGUF + NVFP4 with load-time Q8_0 dense weights + causal DFlash2 speculative decoding,
+DGX Spark `sm_121a`, plus Apple Silicon Metal) and hoisted multi-column Q8_0 / vectorized BF16 GEMV kernels benefiting all models.
+The Qwen4-35B-A3B rows below were measured on the 0.4.2 build on the maintainer's RTX 5090 (driver 615.71.09, CUDA 13.3, `ctx=32768`,
+`--autotune on`, all 10,240 experts on card), DGX Spark GB10 (driver 580.178.04, `sm_121a` cubin-packed, `ctx=32768`), and
+Apple M4 Pro 48 GB (`bloomery-serve-metal`, `ctx=8192`); the other rows in the one-card table remain the 0.3.18 binary's.
 
 **One RTX 5090 32 GB**, on our workstation (32-core AVX2 host, 256 GB of RAM, the card at its 600 W limit): the 0.3.18
 binary (the `sm120a` archive's `bloomery-serve`, in the release's sitting) at the serving defaults (`--place` unset,
@@ -321,6 +324,8 @@ the context). Means of two rounds, every row of every model in one sitting. "Whe
 
 | Model | Where it runs | Prompt, 512 tokens | Prompt, 4,096 tokens | Decode at depth 512 | Decode at depth 4,096 |
 |---|---|---|---|---|---|
+| Qwen4-35B-A3B `UD-Q4_K_XL` ⁶ | the whole model on the card | 9,994.11 | 15,428.00 | 267–268 (plain) / 408–528 (DFlash2) | 262.60 (plain) / 480.95 (DFlash2) |
+| Qwen4-35B-A3B `NVFP4` folder ⁶ | the whole model on the card | 10,361.54 | 15,628.22 (17,271.17 @ 2k) | 251–252 (plain) / 407–588 (DFlash2) | 247.47 (plain) / 396.18 (DFlash2) |
 | DeepSeek-V4.1-Flash `bq3km` with its r8 sidecar ⁵ | card + CPU | 305.23 | 496.79 | 71.53 | 50.30 |
 | Qwen3.8-Flash-Next `UD-Q4_K_XL` | card + CPU | 880.95 ¹ | 1,467.93 | 118.70 ² | 123.47 ² |
 | Hy4-flash `Q4_K_M` | card + CPU | 438.16 ³ | 462.22 ³ | 48.94 | 41.39 |
@@ -348,6 +353,13 @@ default; `BLOOMERY_INK2_DENSE=bf16` keeps them as stored).
 server's record reads `route bonus lambda=0.100 why=default`): at a near tie the router picks an expert that is already
 on the card. [`docs/research/route-dials.md`](docs/research/route-dials.md) has its perplexity and task scores; `=0`
 turns it off. 0.3.17's sitting read 30.61 and 30.48 tok/s of decode on this row.
+
+⁶ measured on the 0.4.2 build (`--ctx-size 32768 --autotune on`, all 40 layers and 10,240 experts on card, RTX 5090 32 GB, driver 615.71.09).
+Against `llama.cpp 59b7165` on the same card and `UD-Q4_K_XL` GGUF: prefill +40.9 % at 4,096 tokens (15,428 vs 10,949 tok/s; +42.0 % at 2,048 tokens: 15,465 vs 10,889 tok/s; `NVFP4` reaches 17,271 tok/s at 2,048 tokens, +58.6 %),
+plain decode +19.7 % (267–268 vs 223.5 tok/s; +22.5 % at depth 4,096: 262.6 vs 214.3 tok/s), and +23.1 % on 20 Korean chat prompts (`d2-prompts-ko.tsv`: 265.4 vs 215.6 tok/s).
+With causal DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2` Q8_0, `BLOOMERY_DRAFT=dspark`): `NVFP4` (default load-time Q8_0 dense weights) reaches 588.3 tok/s (`tg128 @ pp~2048`), 445.9 tok/s Korean math CoT, 425.7 tok/s Korean code, and 407.5 tok/s English math CoT; `UD-Q4_K_XL` reaches 528.1 tok/s (`tg128 @ pp~2048`), 443.7 tok/s Korean code, 433.9 tok/s Korean math CoT, and 408.1 tok/s English math CoT.
+On **DGX Spark (GB10, 128 GB, `sm_121a`)** at 0.4.2 (`ctx=32768 --autotune on`): `NVFP4` hits 4,006 tok/s prefill (`pp~2048`) / 61.0 tok/s plain decode, and up to **153.9 tok/s** (`tg64 @ pp~2048`, 117.3 tok/s Korean math CoT, 107.5 tok/s English math CoT, 104.0 tok/s Korean code) with causal DFlash2; `UD-Q4_K_XL` hits 3,552 tok/s prefill / 61.6–62.1 tok/s plain / **130.4 tok/s** with causal DFlash2.
+On **Apple M4 Pro (48 GB, Metal)** at 0.4.2 (`bloomery-serve-metal`, `ctx=8192`, 24.49 GB allocated): `Qwen4-35B-A3B-UD-Q4_K_XL` hits **50.6 tok/s** decode (`50.0 tok/s` Korean math CoT, `47.5 tok/s` English math CoT, `45.5 tok/s` Korean code) and **405.7 tok/s** prefill (`pp~2048`) with multi-turn KV/PLE prefix reuse.
 
 The DeepSeek-V4.1-Flash, Hy4-flash and ERNIE 5.5 cells were re-run in the same sitting (`sitting.sh --resume --only`,
 Hy4-flash twice) after rows of theirs read cold (major faults after another model's load evicted their files from the
@@ -429,7 +441,7 @@ release's check:
 Output is checked layer by layer against ik_llama.cpp (V4.1: PPL 2.2401 against 2.2378, same top token 97.46 %), and
 every gate is shown to fail on its defect before the fix lands ([how](docs/performance.md#how-it-is-verified)).
 
-## Known limits (0.4.1)
+## Known limits (0.4.2)
 
 - Native Windows is a preview. The zip loads on compute capability 12.0 cards only (older cards run the Linux archive in
   WSL2). Its recorded runs are on one RTX 5090 with Inkling 2 Mini and Qwen3.8-Flash-Next

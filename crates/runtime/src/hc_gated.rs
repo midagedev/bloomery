@@ -30,12 +30,17 @@ pub struct Instance {
     pub rank: u32,
 }
 
-/// The instance table: Qwen3.8-Flash-Next's `hyper_connection.count` 4 and
-/// `hyper_connection.low_rank` 320.
-pub const INSTANCES: &[Instance] = &[Instance {
-    streams: 4,
-    rank: 320,
-}];
+/// The instance table: Qwen3.8-Flash-Next's `4x320` and Qwen4-35B-A3B's `4x256`.
+pub const INSTANCES: &[Instance] = &[
+    Instance {
+        streams: 4,
+        rank: 320,
+    },
+    Instance {
+        streams: 4,
+        rank: 256,
+    },
+];
 
 /// The most columns (tokens) one launch serves: a decode step or a verify.
 pub const MAX_COLS: usize = 8;
@@ -600,7 +605,14 @@ mod tests {
                 rank: 320
             })
         );
-        for (s, r) in [(3, 320), (8, 320), (4, 256), (4, 321), (0, 0)] {
+        assert_eq!(
+            select(4, 256),
+            Ok(Instance {
+                streams: 4,
+                rank: 256
+            })
+        );
+        for (s, r) in [(3, 320), (8, 320), (4, 192), (4, 321), (0, 0)] {
             let e = select(s, r).expect_err("no such row");
             assert_eq!(
                 e,
@@ -611,7 +623,7 @@ mod tests {
             );
             let msg = e.to_string();
             assert!(msg.contains(&format!("{s} streams at rank {r}")), "{msg}");
-            assert!(msg.contains("4x320"), "{msg}");
+            assert!(msg.contains("4x320") && msg.contains("4x256"), "{msg}");
         }
         assert_eq!(
             Geometry::new(4, 320, 2048 + 128),
@@ -622,12 +634,14 @@ mod tests {
             Err(HcRefused::Hidden { hidden: 0 })
         );
         assert_eq!(
-            Geometry::new(4, 256, 2560),
+            Geometry::new(4, 192, 2560),
             Err(HcRefused::NoInstance {
                 streams: 4,
-                rank: 256
+                rank: 192
             })
         );
+        let q4 = Geometry::new(4, 256, 2048).expect("Qwen4's shape");
+        assert_eq!((q4.s(), q4.r(), q4.d(), q4.wide()), (4, 256, 2048, 8192));
         let g = q38();
         assert_eq!((g.s(), g.r(), g.d(), g.wide()), (S, R, D, S * D));
         assert_eq!(g.cols(0), Err(HcRefused::Cols { m: 0 }));

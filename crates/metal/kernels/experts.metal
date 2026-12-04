@@ -516,6 +516,24 @@ SCALED_PAIR_ENTRY("q5k_pair_swiglu_scaled", Q5K, block_q5_K)
 // and Q6_K down stacks, each beside a Q8_0 shared expert.
 APART_PAIR_ENTRY("q4k_pair_swiglu_apart_q8_0", Q4K, block_q4_K, Q8_0, block_q8_0)
 APART_PAIR_ENTRY("q5k_pair_swiglu_apart_q8_0", Q5K, block_q5_K, Q8_0, block_q8_0)
+#define APART_PAIR_SCALED_ENTRY(NAME, Q, BQ, QS, BQS)                                  \
+    template [[host_name(NAME)]]                                                       \
+    kernel void pair_swiglu_apart_kernel<Q, QS, true>(                                 \
+        device const BQ * gate [[buffer(0)]],                                          \
+        device const BQ * up [[buffer(1)]],                                            \
+        device const BQS * shexp_gate [[buffer(2)]],                                   \
+        device const BQS * shexp_up [[buffer(3)]],                                     \
+        device const float * x [[buffer(4)]],                                          \
+        device const float * gain [[buffer(5)]],                                       \
+        device const int * ids [[buffer(6)]],                                          \
+        device float * y [[buffer(7)]],                                                \
+        device atomic_uint * faults [[buffer(8)]],                                     \
+        constant PairArgs & args [[buffer(9)]],                                        \
+        uint3 tgpig [[threadgroup_position_in_grid]],                                  \
+        ushort tiisg [[thread_index_in_simdgroup]],                                    \
+        ushort sgitg [[simdgroup_index_in_threadgroup]]);
+APART_PAIR_SCALED_ENTRY("q4k_pair_swiglu_scaled_apart_q8_0", Q4K, block_q4_K, Q8_0, block_q8_0)
+APART_PAIR_SCALED_ENTRY("q5k_pair_swiglu_scaled_apart_q8_0", Q5K, block_q5_K, Q8_0, block_q8_0)
 APART_FOLD_ENTRY("q5k_down_fold_apart_q8_0", Q5K, block_q5_K, Q8_0, block_q8_0)
 APART_FOLD_ENTRY("q6k_down_fold_apart_q8_0", Q6K, block_q6_K, Q8_0, block_q8_0)
 

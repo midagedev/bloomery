@@ -446,6 +446,7 @@ version = "0.1.0"
 dependencies = [
  "bloomery-chain",
  "bloomery-device",
+ "bloomery-engram",
  "bloomery-gguf",
  "bloomery-hf",
  "bloomery-levers",

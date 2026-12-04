@@ -46,7 +46,7 @@
 use std::sync::Arc;
 
 use super::card38::{LegLayer, SelRun, leg_layers};
-use super::plan38::geo;
+use super::plan38::{self, Geo38};
 use super::scratch::{cells_view, param_view};
 use super::scratch38::ROUTE_ROWS;
 use super::swap38::Qwen38Stacks;
@@ -77,18 +77,20 @@ const WHAT: &str = "qwen4exp tier";
 /// ([`crate::host::refuse_tier_count`]).
 pub(super) const STAGE_TIER: usize = 0;
 
-/// The shapes Qwen3.8's tier is cut for: one row of the normed activation in
-/// f32, ten routed slots a column.
-const SHAPE: TierShape = TierShape {
-    hidden: geo::HIDDEN,
-    n_used: geo::N_USED,
-    rows: 1,
-    act: TierAct::F32,
-    reply: ReplyRows::Whole,
-};
+/// The shapes a `qwen4exp` tier is cut for: one row of the normed activation
+/// in f32, `g.n_used` routed slots a column.
+const fn tier_shape(g: Geo38) -> TierShape {
+    TierShape {
+        hidden: g.hidden,
+        n_used: g.n_used,
+        rows: 1,
+        act: TierAct::F32,
+        reply: ReplyRows::Whole,
+    }
+}
 
-/// Qwen3.8's tier as a tier node opens it ([`crate::host::node::serve`]):
-/// the file's tensors as Qwen3.8's placement reads them, and [`Tier38`] over
+/// Qwen3.8/Qwen4's tier as a tier node opens it ([`crate::host::node::serve`]):
+/// the file's tensors as `qwen4exp` placement reads them, and [`Tier38`] over
 /// the stacks the node loaded for the open's set.
 pub const NODE_FAMILY: NodeFamily = NodeFamily {
     word: "qwen4exp",
@@ -107,22 +109,29 @@ fn node_host(
     file: std::sync::Arc<Split>,
     open: &NodeOpen,
 ) -> Result<crate::host::run::HostRun, GpuError> {
-    if open.shape != SHAPE || open.set.n_expert() != geo::EXPERTS {
-        return Err(GpuError::shape(
-            WHAT,
-            "the host tier's shape is not Qwen3.8's",
-        ));
-    }
     let inputs = model::arch::qwen35moe::place::PlanInputs::describe(&file)
         .map_err(|e| GpuError::plan(WHAT, e))?;
+    let g = plan38::read(&inputs.spec)?.geo;
+    let shape = tier_shape(g);
+    if open.shape != shape || open.set.n_expert() != g.experts {
+        return Err(GpuError::shape(
+            WHAT,
+            format!(
+                "the host tier's shape ({:?}, {} experts) does not match the file's ({shape:?}, {} experts)",
+                open.shape,
+                open.set.n_expert(),
+                g.experts
+            ),
+        ));
+    }
     crate::host::run::HostRun::build(
         file,
         0,
         false,
         crate::host::run::HostWidths {
-            embd: geo::HIDDEN,
-            ff: geo::FF,
-            n_used: geo::N_USED,
+            embd: g.hidden,
+            ff: g.ff,
+            n_used: g.n_used,
         },
         |src| model::arch::qwen35moe::host::layers_of_spec(src, &inputs.spec, 0..open.layers),
     )
@@ -130,14 +139,18 @@ fn node_host(
 
 fn node_experts(
     gpu: &Gpu,
-    _: &Split,
+    file: &Split,
     model: &ModelTensors,
     w: &Weights,
     open: &NodeOpen,
 ) -> Result<Box<dyn TierExperts>, GpuError> {
+    let inputs = model::arch::qwen35moe::place::PlanInputs::describe(file)
+        .map_err(|e| GpuError::plan(WHAT, e))?;
+    let g = plan38::read(&inputs.spec)?.geo;
+    let shape = tier_shape(g);
     open.block
         .0
-        .checked_mul(geo::N_USED)
+        .checked_mul(g.n_used)
         .and_then(|slots| slots.checked_mul(size_of::<u32>()))
         .ok_or_else(|| {
             GpuError::shape(
@@ -148,20 +161,21 @@ fn node_experts(
                 ),
             )
         })?;
-    if open.set.n_expert() != geo::EXPERTS || open.shape != SHAPE {
+    if open.set.n_expert() != g.experts || open.shape != shape {
         return Err(GpuError::shape(
             WHAT,
             format!(
-                "a tier of {} experts cut for {:?}; Qwen3.8's is {} experts cut for {SHAPE:?}",
+                "a tier of {} experts cut for {:?}; the file's is {} experts cut for {shape:?}",
                 open.set.n_expert(),
                 open.shape,
-                geo::EXPERTS
+                g.experts
             ),
         ));
     }
     let stacks = super::swap38::stacks_of_set(model, &open.set)?;
     let experts = Tier38::new(
         gpu,
+        g,
         w,
         &stacks,
         &open.set,
@@ -187,7 +201,12 @@ impl TierSide38 {
     /// The side for `map`'s tier [`STAGE_TIER`] over its layers, its places
     /// for `cols` columns (the step port's, which the tier card's page
     /// carries too). Load-time only.
-    pub(super) fn new(gpu: &Gpu, map: &SlotMap, cols: usize) -> Result<TierSide38, GpuError> {
+    pub(super) fn new(
+        gpu: &Gpu,
+        g: Geo38,
+        map: &SlotMap,
+        cols: usize,
+    ) -> Result<TierSide38, GpuError> {
         let stream = gpu.stream();
         let run = map.layers();
         let k = run
@@ -195,7 +214,7 @@ impl TierSide38 {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(TierSide38 {
             places: map.tier_places(stream, STAGE_TIER)?,
-            tsel: DeviceBuffer::zeroed(stream, cols * geo::N_USED)?,
+            tsel: DeviceBuffer::zeroed(stream, cols * g.n_used)?,
             k,
         })
     }
@@ -246,6 +265,7 @@ pub(super) struct Tier38 {
 /// one identity map per distinct tier count, and the rest of the plan's
 /// reserve for them ([`BlockRoute38::new`]).
 struct BlockRoute38 {
+    geo: Geo38,
     gemm: GemmKernels,
     g32: Gemm32Kernels,
     q38: Q38Kernels,
@@ -289,6 +309,7 @@ impl BlockRoute38 {
     /// reserve, are refused by name. Load-time only.
     fn new(
         gpu: &Gpu,
+        g: Geo38,
         cols: usize,
         counts: Vec<usize>,
         reserve: usize,
@@ -305,25 +326,26 @@ impl BlockRoute38 {
         let stream = gpu.stream();
         let ctx = gpu.context();
         let run = cols.min(ROUTE_ROWS);
-        let slots = run * geo::N_USED;
+        let slots = run * g.n_used;
         let map = |n: usize| -> Result<DeviceBuffer<u32>, GpuError> {
             let mut m: Vec<u32> = (0..n as u32).collect();
             m.push(HOST);
             Ok(DeviceBuffer::from_host(stream, &m)?)
         };
         let mut r = BlockRoute38 {
+            geo: g,
             gemm: GemmKernels::load(ctx)?,
             g32: Gemm32Kernels::load(ctx)?,
             q38: Q38Kernels::load(ctx)?,
             cols,
             run,
             ids: DeviceBuffer::zeroed(stream, slots)?,
-            x: GemmAct::new(stream, run, geo::HIDDEN)?,
-            g: DeviceBuffer::zeroed(stream, slots * geo::FF)?,
-            u: DeviceBuffer::zeroed(stream, slots * geo::FF)?,
-            act: GemmAct32::new(stream, slots, geo::FF)?,
-            run_down: DeviceBuffer::zeroed(stream, slots * geo::HIDDEN)?,
-            rank: DeviceBuffer::zeroed(stream, cols * geo::N_USED)?,
+            x: GemmAct::new(stream, run, g.hidden)?,
+            g: DeviceBuffer::zeroed(stream, slots * g.ff)?,
+            u: DeviceBuffer::zeroed(stream, slots * g.ff)?,
+            act: GemmAct32::new(stream, slots, g.ff)?,
+            run_down: DeviceBuffer::zeroed(stream, slots * g.hidden)?,
+            rank: DeviceBuffer::zeroed(stream, cols * g.n_used)?,
             routes: RouteSet::new(stream, slots, counts.iter().copied())?,
             maps: counts.iter().map(|&n| map(n)).collect::<Result<_, _>>()?,
             slack: None,
@@ -379,7 +401,7 @@ impl BlockRoute38 {
         (l, cl): (usize, &LegLayer),
         io: TierBlock<'_>,
     ) -> Result<(), GpuError> {
-        let (cols, n, h) = (io.cols, geo::N_USED, geo::HIDDEN);
+        let (cols, n, h) = (io.cols, self.geo.n_used, self.geo.hidden);
         if cols == 0 || cols > self.cols {
             return Err(GpuError::shape(
                 WHAT,
@@ -401,7 +423,7 @@ impl BlockRoute38 {
                 ),
             ));
         }
-        let st = cl.stacks(w)?;
+        let st = cl.stacks(w, self.geo)?;
         let n_tier = st.reach;
         let at = self.routes.at(WHAT, l, n_tier)?;
         let (Some(RouteW::Grouped(gate_up_ty, gate)), Some(RouteW::Grouped(_, up))) =
@@ -416,7 +438,19 @@ impl BlockRoute38 {
                 ),
             ));
         };
-        let down = down_weight(WHAT, l, st.down_ty, st.down)?;
+        let down = match down_weight(WHAT, l, st.down_ty, st.down)? {
+            RouteW::Blocks32(w) => w,
+            RouteW::Grouped(..) => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "layer {l}: a down stack of {} on the tier card, whose block route reads \
+                         32-value downs",
+                        st.down_ty
+                    ),
+                ));
+            }
+        };
         let (stream, sink) = (gpu.stream(), gpu.layer_sink(l)?);
         self.q38
             .enqueue_tier_rank(stream, io.sel, (cols * n, n_tier), &mut self.rank)?;
@@ -449,7 +483,7 @@ impl BlockRoute38 {
                     GemmArgs {
                         ty: gate_up_ty,
                         w: $w,
-                        rows_per_expert: geo::FF,
+                        rows_per_expert: self.geo.ff,
                         act: &self.x,
                         route: self.routes.of(WHAT, l, n_tier)?,
                         input: GemmInput::Shared { top_k: n },
@@ -511,8 +545,13 @@ impl Tier38 {
     /// layer whose stacks are absent, of a type the leg does not run or of
     /// other rows than its experts', and a layer off the tier with resident
     /// stacks, are refused by name. Load-time only.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the card, geometry, weights, stacks, set, layer count, step cols and block reserve (rust-quality R8)"
+    )]
     pub(super) fn new(
         gpu: &Gpu,
+        g: Geo38,
         w: &Weights,
         stacks: &Qwen38Stacks,
         set: &TierSet,
@@ -524,6 +563,7 @@ impl Tier38 {
         let per = leg_layers(
             w,
             stacks,
+            g,
             |l| {
                 if run.contains(&l) {
                     set.on_tier(l).map(|n| (n, n))
@@ -536,9 +576,15 @@ impl Tier38 {
         let mut counts: Vec<usize> = per.iter().flatten().map(LegLayer::n).collect();
         counts.sort_unstable();
         counts.dedup();
+        let mut downs = model::placement::kernels::DownForms::NONE;
+        for c in per.iter().flatten() {
+            if let Some((_, act)) = model::placement::kernels::down(c.down_ty) {
+                downs = downs.with(act);
+            }
+        }
         Ok(Tier38 {
-            run: SelRun::new(gpu, step_cols)?,
-            block: BlockRoute38::new(gpu, cols, counts, reserve)?,
+            run: SelRun::new(gpu, g, step_cols, downs)?,
+            block: BlockRoute38::new(gpu, g, cols, counts, reserve)?,
             layers: per,
         })
     }
@@ -618,19 +664,20 @@ pub(super) fn open_tier(
     file: &std::sync::Arc<Split>,
     plan: &Plan<'_>,
     (t, tier): (&TierOpen, usize),
+    g: Geo38,
     map: &SlotMap,
     layers: usize,
     step_cols: usize,
     block: (usize, usize),
     card_dontneed: bool,
 ) -> Result<TierCard, GpuError> {
-    if map.n_expert() != geo::EXPERTS {
+    if map.n_expert() != g.experts {
         return Err(GpuError::shape(
             WHAT,
             format!(
                 "a map of {} experts; the tier is built for {}",
                 map.n_expert(),
-                geo::EXPERTS
+                g.experts
             ),
         ));
     }
@@ -643,7 +690,7 @@ pub(super) fn open_tier(
         card: t.card,
         rows: NodeOpen::tier_rows(plan, file, t)?,
         set,
-        shape: SHAPE,
+        shape: tier_shape(g),
         cols: step_cols,
         layers,
         block,

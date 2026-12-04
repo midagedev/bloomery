@@ -24,8 +24,14 @@ pub struct Opened {
 /// architecture is refused by name.
 #[cfg(feature = "checkpoint")]
 pub fn open(path: &Path) -> Result<Opened, GateError> {
+    open_with(path, false)
+}
+
+/// [`open`], with BF16 dense matrices quantized to Q8_0 at load when `q8` is true.
+#[cfg(feature = "checkpoint")]
+pub fn open_with(path: &Path, q8: bool) -> Result<Opened, GateError> {
     let ple_name = model::arch::qwen35moe::names::per_layer_token_embd();
-    let mut f = super::folder::checked(path, "qwen4exp", std::slice::from_ref(&ple_name))?;
+    let mut f = super::folder::checked_with(path, "qwen4exp", std::slice::from_ref(&ple_name), q8)?;
     let ple = f.rows.remove(&ple_name);
     let source = f.source;
     Ok(Opened {
@@ -55,5 +61,11 @@ pub fn draft(path: &Path) -> Result<Split, GateError> {
 /// A checkpoint folder in a build without the `checkpoint` feature, refused by name.
 #[cfg(not(feature = "checkpoint"))]
 pub fn open(path: &Path) -> Result<Opened, GateError> {
+    open_with(path, false)
+}
+
+/// A checkpoint folder in a build without the `checkpoint` feature, refused by name.
+#[cfg(not(feature = "checkpoint"))]
+pub fn open_with(path: &Path, _q8: bool) -> Result<Opened, GateError> {
     Err(super::folder::without_checkpoint(path))
 }

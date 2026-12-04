@@ -99,7 +99,7 @@ use crate::planes::{self, Format};
 use crate::tensor::{DeviceTensor, Window, WindowMut};
 use crate::upload::pack_planes;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
-use cuda_device::vector::{F32x4, as_vectors};
+use cuda_device::vector::{F32x4, U32x4, as_vectors};
 use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
 };
@@ -1577,6 +1577,20 @@ pub(crate) const STAGED_K: usize = 512;
 
 /// Shared f32 values of [`blocks_gemv_mcol_staged`]'s two stages of `cols`
 /// columns: one step's 128 values of each column a stage.
+/// Values per step of [`bf16_gemv_1col_vec`] and [`bf16_gemv_mcol_vec`]:
+/// 32 lanes × 8 BF16 values (`U32x4`) = 256 values.
+const BF16_VEC_STEP: usize = 256;
+
+#[inline(always)]
+fn bf16_lo(word: u32) -> f32 {
+    f32::from_bits(word << 16)
+}
+
+#[inline(always)]
+fn bf16_hi(word: u32) -> f32 {
+    f32::from_bits(word & 0xffff_0000)
+}
+
 const fn staged_shared(cols: usize) -> usize {
     2 * cols * Q8_STEP
 }
@@ -1654,14 +1668,19 @@ unsafe fn blocks_gemv_mcol_staged<F: ByteBlocks, const M: usize>(
     }
     thread::sync_threads();
     let mut f = [0.0f32; 8];
-    // Column $c's dot of the word against its quad of the stage at slot $at.
+    // Column $c's dot of the already-scaled word values against its quad of the stage at slot $at.
     macro_rules! col {
-        ($c:literal, $q:ident, $dv:ident, $at:ident) => {
+        ($c:literal, $v:ident, $at:ident) => {
             if M > $c && m > $c {
                 // SAFETY: slot $at + 32·$c of the step's stage is inside the
                 // block's stage ($c < M); the barrier before the step ordered
                 // its store.
-                f[$c] = word_dot::<F>(f[$c], $q, $dv, unsafe { *sh.add($at + 32 * $c) });
+                let [x0, x1, x2, x3] = (unsafe { *sh.add($at + 32 * $c) }).to_array();
+                let mut acc = f[$c];
+                acc = f32::mul_add($v[0], x0, acc);
+                acc = f32::mul_add($v[1], x1, acc);
+                acc = f32::mul_add($v[2], x2, acc);
+                f[$c] = f32::mul_add($v[3], x3, acc);
             }
         };
     }
@@ -1693,15 +1712,17 @@ unsafe fn blocks_gemv_mcol_staged<F: ByteBlocks, const M: usize>(
                 };
                 if live {
                     let (q, dv) = $w;
+                    let [u0, u1, u2, u3] = F::values(q);
+                    let wv = [dv * u0, dv * u1, dv * u2, dv * u3];
                     let at = (j & 1) * stage_quads + lane;
-                    col!(0, q, dv, at);
-                    col!(1, q, dv, at);
-                    col!(2, q, dv, at);
-                    col!(3, q, dv, at);
-                    col!(4, q, dv, at);
-                    col!(5, q, dv, at);
-                    col!(6, q, dv, at);
-                    col!(7, q, dv, at);
+                    col!(0, wv, at);
+                    col!(1, wv, at);
+                    col!(2, wv, at);
+                    col!(3, wv, at);
+                    col!(4, wv, at);
+                    col!(5, wv, at);
+                    col!(6, wv, at);
+                    col!(7, wv, at);
                 }
                 if more {
                     // SAFETY: slot tid < 32·m of stage (j + 1) % 2 is inside
@@ -2364,6 +2385,279 @@ mod q8f32_kernels {
                 );
             }
         }
+    }
+
+    /// Coalesced 128-bit (`U32x4`) single-column BF16 gemv for `k` a positive multiple of 256.
+    /// Zero shared memory, zero barriers, 4 warps (4 rows) per block for high SM utilization.
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            2 * w.len() >= n_rows * k,
+            x.len() >= k,
+            y.len() >= n_rows
+        )
+    )]
+    pub fn bf16_gemv_1col_vec(
+        w: &[u32],
+        x: &[f32],
+        n_rows: u32,
+        k: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let tid = thread::threadIdx_x() as usize;
+        let row = thread::blockIdx_x() as usize * 4 + (tid >> 5);
+        if row >= n_rows as usize {
+            return;
+        }
+        let lane = warp::lane_id() as usize;
+        let k = k as usize;
+        let steps = k / BF16_VEC_STEP;
+        // SAFETY: x.len() >= k by launch contract.
+        let xs = unsafe { x.get_unchecked(0..k) };
+        let Some(xq) = as_vectors::<F32x4>(xs) else {
+            return;
+        };
+        let w_row = row * (k >> 1) + 4 * lane;
+        let mut acc = 0.0f32;
+        let mut s = 0usize;
+        while s < steps {
+            // SAFETY: row < n_rows, s < steps, w is 16-byte aligned and w_row + s*128 is 4-word aligned.
+            let ww = unsafe { (*w.as_ptr().add(w_row + s * 128).cast::<U32x4>()).0 };
+            let xb = s * 64 + 2 * lane;
+            // SAFETY: xb + 1 < k / 4 = xq.len().
+            let xa = unsafe { xq.get_unchecked(xb).0 };
+            // SAFETY: xb + 1 < k / 4 = xq.len().
+            let xb_v = unsafe { xq.get_unchecked(xb + 1).0 };
+            acc = bf16_lo(ww[0]).mul_add(xa[0], acc);
+            acc = bf16_hi(ww[0]).mul_add(xa[1], acc);
+            acc = bf16_lo(ww[1]).mul_add(xa[2], acc);
+            acc = bf16_hi(ww[1]).mul_add(xa[3], acc);
+            acc = bf16_lo(ww[2]).mul_add(xb_v[0], acc);
+            acc = bf16_hi(ww[2]).mul_add(xb_v[1], acc);
+            acc = bf16_lo(ww[3]).mul_add(xb_v[2], acc);
+            acc = bf16_hi(ww[3]).mul_add(xb_v[3], acc);
+            s += 1;
+        }
+        let sum = warp::reduce_sum_f32(acc);
+        if lane == 0 {
+            // SAFETY: row < n_rows <= y.len() by launch contract.
+            unsafe { *y.get_unchecked_mut(row) = sum };
+        }
+    }
+
+    /// Coalesced 128-bit (`U32x4`) zero-SMEM, zero-barrier multi-column BF16 gemv for `m`
+    /// in 2..=8 and `k` a positive multiple of 256, reading L1-cached `F32x4` activations directly.
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (
+            2 * w.len() >= n_rows * k,
+            m >= 2,
+            m <= 8,
+            x.len() >= m * k,
+            y.len() >= n_rows * m
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the flat arguments (rust-quality R8)"
+    )]
+    pub fn bf16_gemv_mcol_vec(
+        w: &[u32],
+        x: &[f32],
+        n_rows: u32,
+        k: u32,
+        m: u32,
+        y_row: u32,
+        y_col: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let tid = thread::threadIdx_x() as usize;
+        let row = thread::blockIdx_x() as usize * 4 + (tid >> 5);
+        if row >= n_rows as usize {
+            return;
+        }
+        let lane = warp::lane_id() as usize;
+        let k = k as usize;
+        let m = m as usize;
+        let steps = k / BF16_VEC_STEP;
+        let k_quads = k >> 2;
+        // SAFETY: x.len() >= m * k by launch contract.
+        let xs = unsafe { x.get_unchecked(0..m * k) };
+        let Some(xq) = as_vectors::<F32x4>(xs) else {
+            return;
+        };
+
+        let w_row = row * (k >> 1) + 4 * lane;
+        let mut f = [0.0f32; 8];
+        let mut s = 0usize;
+        while s < steps {
+            // SAFETY: row < n_rows, s < steps, w is 16-byte aligned and w_row + s*128 is 4-word aligned.
+            let ww = unsafe { (*w.as_ptr().add(w_row + s * 128).cast::<U32x4>()).0 };
+            let xb = s * 64 + 2 * lane;
+            let (v0, v1, v2, v3) = (
+                bf16_lo(ww[0]),
+                bf16_hi(ww[0]),
+                bf16_lo(ww[1]),
+                bf16_hi(ww[1]),
+            );
+            macro_rules! bf_half {
+                ($off:expr, $a:expr, $b:expr, $c:expr, $d:expr) => {
+                    macro_rules! bf_col {
+                        ($ci:literal) => {
+                            if m > $ci {
+                                // SAFETY: $ci < m, $off < k_quads.
+                                let xv = unsafe { (*xq.get_unchecked($ci * k_quads + $off)).0 };
+                                let mut acc = f[$ci];
+                                acc = $a.mul_add(xv[0], acc);
+                                acc = $b.mul_add(xv[1], acc);
+                                acc = $c.mul_add(xv[2], acc);
+                                acc = $d.mul_add(xv[3], acc);
+                                f[$ci] = acc;
+                            }
+                        };
+                    }
+                    bf_col!(0);
+                    bf_col!(1);
+                    bf_col!(2);
+                    bf_col!(3);
+                    bf_col!(4);
+                    bf_col!(5);
+                    bf_col!(6);
+                    bf_col!(7);
+                };
+            }
+            bf_half!(xb, v0, v1, v2, v3);
+            let (v4, v5, v6, v7) = (
+                bf16_lo(ww[2]),
+                bf16_hi(ww[2]),
+                bf16_lo(ww[3]),
+                bf16_hi(ww[3]),
+            );
+            bf_half!(xb + 1, v4, v5, v6, v7);
+            s += 1;
+        }
+
+        let sums = gemv_lane_sums(f, m as u32);
+        if lane == 0 {
+            // SAFETY: row < n_rows, host strides keep every row's m outputs disjoint within y.
+            unsafe { store_sums(&mut y, row * y_row as usize, y_col as usize, m, &sums) };
+        }
+    }
+
+    /// `q8_0_gemv_mcol` for [`STAGED_COLS`] columns and `k` a multiple of 512,
+    /// each step's activations read once a block into shared memory
+    /// ([`blocks_gemv_mcol_staged`]): column c of `y` is bit for bit
+    /// `q8_0_gemv`'s `m = 1` output on column c, row r's column c at
+    /// `y[r*y_row + c*y_col]`.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            4 * qs.len() >= n_rows * k,
+            32 * d.len() >= n_rows * k,
+            x.len() >= 4 * k,
+            y.len() >= n_rows * 4
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the flat arguments (rust-quality R8)"
+    )]
+    pub fn q8_0_gemv_mcol_staged(
+        qs: &[u32],
+        d: &[u16],
+        x: &[f32],
+        n_rows: u32,
+        k: u32,
+        y_row: u32,
+        y_col: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut STAGE: SharedArray<f32, { staged_shared(STAGED_COLS) }, 16> =
+            SharedArray::UNINIT;
+        // SAFETY: STAGE is this block's own shared allocation of
+        // staged_shared(STAGED_COLS) values, 16-byte aligned; the raw form
+        // reaches the `static mut` without a reference.
+        let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) }.cast::<F32x4>();
+        // SAFETY: every thread of the 256-wide block calls it converged over
+        // the launcher's ceil(n_rows / 8) blocks; the launch contract bounds
+        // qs, d, x and y at STAGED_COLS columns; the launcher passes x from a
+        // 16-byte aligned base and k a multiple of 512, and its row-major or
+        // token-major strides keep every row's slots apart.
+        unsafe {
+            blocks_gemv_mcol_staged::<Q8_0Bytes, STAGED_COLS>(
+                qs,
+                d,
+                x,
+                n_rows,
+                k,
+                STAGED_COLS,
+                y_row,
+                y_col,
+                &mut y,
+                sh,
+            )
+        };
+    }
+
+    /// `q8_0_gemv_mcol_staged` for `m` columns, more than [`STAGED_COLS`] and
+    /// at most [`STAGED_MAX_COLS`], over a stage of [`STAGED_MAX_COLS`]
+    /// columns: column c of `y` is bit for bit `q8_0_gemv`'s `m = 1` output on
+    /// column c, row r's column c at `y[r*y_row + c*y_col]`.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            4 * qs.len() >= n_rows * k,
+            32 * d.len() >= n_rows * k,
+            m > 4,
+            m <= 8,
+            x.len() >= m * k,
+            y.len() >= n_rows * m
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the flat arguments (rust-quality R8)"
+    )]
+    pub fn q8_0_gemv_mcol_staged_wide(
+        qs: &[u32],
+        d: &[u16],
+        x: &[f32],
+        n_rows: u32,
+        k: u32,
+        m: u32,
+        y_row: u32,
+        y_col: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut STAGE: SharedArray<f32, { staged_shared(STAGED_MAX_COLS) }, 16> =
+            SharedArray::UNINIT;
+        // SAFETY: STAGE is this block's own shared allocation of
+        // staged_shared(STAGED_MAX_COLS) values, 16-byte aligned; the raw form
+        // reaches the `static mut` without a reference.
+        let sh = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STAGE) }.cast::<F32x4>();
+        // SAFETY: every thread of the 256-wide block calls it converged over
+        // the launcher's ceil(n_rows / 8) blocks with the same m, 4 < m <=
+        // STAGED_MAX_COLS; the launch contract bounds qs, d, x and y at m
+        // columns; the launcher passes x from a 16-byte aligned base and k a
+        // multiple of 512, and its row-major or token-major strides keep every
+        // row's slots apart.
+        unsafe {
+            blocks_gemv_mcol_staged::<Q8_0Bytes, STAGED_MAX_COLS>(
+                qs, d, x, n_rows, k, m as usize, y_row, y_col, &mut y, sh,
+            )
+        };
     }
 
     /// `q8_0_gemv` for an MXFP8 weight in its two planes (module doc): the
@@ -3302,18 +3596,42 @@ impl Q8F32Kernels {
         let what = "enqueue_bf16_gemv";
         let (n_rows, k) = (w.rows(), 2 * w.cols());
         check_gemv_geometry(what, n_rows, k, x.len(), m, y.len())?;
+        let cols = m;
         let n_rows = launch_u32(what, "n_rows", n_rows)?;
-        let k = launch_u32(what, "k", k)?;
+        let k_u32 = launch_u32(what, "k", k)?;
         let m = launch_u32(what, "m", m)?;
-        let prep =
-            self.module
-                .prepare_bf16_gemv(LaunchConfig1D::new(n_rows.div_ceil(8), 256, 0))?;
+        let cfg = LaunchConfig1D::new(n_rows.div_ceil(8), 256, 0);
+        let cfg4 = LaunchConfig1D::new(n_rows.div_ceil(4), 128, 0);
         let (y_row, y_col) = match out {
             GemvOut::RowMajor => (m, 1),
             GemvOut::TokenMajor => (1, n_rows),
         };
-        self.module
-            .bf16_gemv(stream, &prep, w.buf(), x, n_rows, k, m, y_row, y_col, y)?;
+        let vec_ok = k.is_multiple_of(BF16_VEC_STEP)
+            && w.buf().cu_deviceptr().is_multiple_of(16)
+            && x.cu_deviceptr().is_multiple_of(16);
+        if vec_ok && cols == 1 {
+            let prep = self.module.prepare_bf16_gemv_1col_vec(cfg4)?;
+            self.module
+                .bf16_gemv_1col_vec(stream, &prep, w.buf(), x, n_rows, k_u32, y)?;
+        } else if vec_ok && cols >= 2 {
+            let prep = self.module.prepare_bf16_gemv_mcol_vec(cfg4)?;
+            self.module.bf16_gemv_mcol_vec(
+                stream,
+                &prep,
+                w.buf(),
+                x,
+                n_rows,
+                k_u32,
+                m,
+                y_row,
+                y_col,
+                y,
+            )?;
+        } else {
+            let prep = self.module.prepare_bf16_gemv(cfg)?;
+            self.module
+                .bf16_gemv(stream, &prep, w.buf(), x, n_rows, k_u32, m, y_row, y_col, y)?;
+        }
         Ok(())
     }
 
@@ -3495,27 +3813,59 @@ impl Q8F32Kernels {
         } = a;
         let what = "enqueue_q8_0_gemv_mcol";
         let (n_rows, k) = q8_0_launch_dims(what, qs, d, x.len(), m, y.len())?;
+        let cols = m;
         let m = launch_u32(what, "m", m)?;
         let (y_row, y_col) = match out {
             GemvOut::RowMajor => (m, 1),
             GemvOut::TokenMajor => (1, n_rows),
         };
-        let prep =
-            self.module
-                .prepare_q8_0_gemv_mcol(LaunchConfig1D::new(n_rows.div_ceil(8), 256, 0))?;
-        self.module.q8_0_gemv_mcol(
-            stream,
-            &prep,
-            qs.buf(),
-            d.buf(),
-            x,
-            n_rows,
-            k,
-            m,
-            y_row,
-            y_col,
-            y,
-        )?;
+        let cfg = LaunchConfig1D::new(n_rows.div_ceil(8), 256, 0);
+        let staged = (k as usize).is_multiple_of(STAGED_K) && x.cu_deviceptr().is_multiple_of(16);
+        if staged && cols == STAGED_COLS {
+            let prep = self.module.prepare_q8_0_gemv_mcol_staged(cfg)?;
+            self.module.q8_0_gemv_mcol_staged(
+                stream,
+                &prep,
+                qs.buf(),
+                d.buf(),
+                x,
+                n_rows,
+                k,
+                y_row,
+                y_col,
+                y,
+            )?;
+        } else if staged && cols > STAGED_COLS {
+            let prep = self.module.prepare_q8_0_gemv_mcol_staged_wide(cfg)?;
+            self.module.q8_0_gemv_mcol_staged_wide(
+                stream,
+                &prep,
+                qs.buf(),
+                d.buf(),
+                x,
+                n_rows,
+                k,
+                m,
+                y_row,
+                y_col,
+                y,
+            )?;
+        } else {
+            let prep = self.module.prepare_q8_0_gemv_mcol(cfg)?;
+            self.module.q8_0_gemv_mcol(
+                stream,
+                &prep,
+                qs.buf(),
+                d.buf(),
+                x,
+                n_rows,
+                k,
+                m,
+                y_row,
+                y_col,
+                y,
+            )?;
+        }
         Ok(())
     }
 

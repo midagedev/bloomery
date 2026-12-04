@@ -1651,6 +1651,185 @@ void attn_flash_one_f16_rows(device float const *q [[buffer(0)]],
                     (threadgroup float *)shared);
 }
 
+// Selected-token one-pass flash over a chunk of rows (`qwen4exp` QSA):
+// Row `r` attends to `vis_len[r]` cache positions listed in
+// `token_list[r * list_stride .. r * list_stride + vis_len[r]]`.
+// Keys/values must already be appended into `cache_k`/`cache_v` (via
+// `attn_norm_rope_rows`). Grid = (query heads, rows, 1), block = ATTN_ONE_THREADS.
+struct AttnSelArgs {
+    uint ctx;
+    uint layer;
+    float eps;
+    float scale;
+    uint from;
+    uint rows;
+    uint q_stride;
+    uint out_stride;
+    uint list_stride;
+};
+
+static_assert(sizeof(AttnSelArgs) == 36, "AttnSelArgs is 9 words");
+
+[[kernel, max_total_threads_per_threadgroup(ATTN_ONE_THREADS)]]
+void attn_flash_sel_f16_rows(device float const *q [[buffer(0)]],
+                             device float const *q_gain [[buffer(1)]],
+                             device float const *rope [[buffer(2)]],
+                             device ushort const *cache_k [[buffer(3)]],
+                             device ushort const *cache_v [[buffer(4)]],
+                             device uint const *token_list [[buffer(5)]],
+                             device uint const *vis_len [[buffer(6)]],
+                             device float *out [[buffer(7)]],
+                             constant AttnSelArgs &args [[buffer(8)]],
+                             device atomic_uint *faults [[buffer(9)]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint3 group [[threadgroup_position_in_grid]]) {
+    threadgroup uint4 shared[(ATTN_ONE_FLOATS + 3u) / 4u];
+    const uint head = group.x;
+    const uint row = group.y;
+    const uint sg = tid / BLOOMERY_ATTN_LANES;
+    const uint lane = tid % BLOOMERY_ATTN_LANES;
+    const uint kv = head / BLOOMERY_ATTN_GQA;
+    const uint dim0 = lane * BLOOMERY_ATTN_LANE_DIMS;
+
+    threadgroup float *sq = (threadgroup float *)shared;
+    threadgroup float *pm = sq + 2u * BLOOMERY_ATTN_HEAD + 2u * BLOOMERY_ATTN_LANES * (sizeof(attn_lane_word) / 4u);
+    threadgroup float *pl = pm + BLOOMERY_ATTN_ONE_SG;
+    threadgroup float *pacc = pl + BLOOMERY_ATTN_ONE_SG;
+
+    const uint pos = args.from + row;
+    const uint n_vis = vis_len[row];
+    const bool ok = (pos < args.ctx) && (n_vis > 0u) && (n_vis <= args.ctx);
+    if (tid == 0u && !ok) {
+        raise(faults, args.layer, BLOOMERY_FAULT_SITE_KEY_COUNT);
+    }
+
+    device float const *q_row = q + (ulong)row * (ulong)args.q_stride;
+    device float *out_row = out + (ulong)row * (ulong)args.out_stride;
+    if (sg == 0u && ok) {
+        for (uint d = 0u; d < BLOOMERY_ATTN_LANE_DIMS; ++d) {
+            sq[dim0 + d] = q_row[head * BLOOMERY_ATTN_QG + dim0 + d];
+        }
+        float y[BLOOMERY_ATTN_LANE_DIMS];
+        attn_norm_rope(sq, q_gain, rope + (ulong)pos * BLOOMERY_ATTN_ROT, lane, args.eps, y);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint d = 0u; d < BLOOMERY_ATTN_LANE_DIMS; ++d) {
+            sq[dim0 + d] = y[d];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float qv[BLOOMERY_ATTN_LANE_DIMS];
+    float acc[BLOOMERY_ATTN_LANE_DIMS];
+    for (uint d = 0u; d < BLOOMERY_ATTN_LANE_DIMS; ++d) {
+        qv[d] = sq[dim0 + d];
+        acc[d] = 0.0f;
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+    if (ok) {
+        const device attn_lane_word *ck =
+            (const device attn_lane_word *)cache_k + (ulong)kv * args.ctx * BLOOMERY_ATTN_LANES + lane;
+        const device attn_lane_word *cv =
+            (const device attn_lane_word *)cache_v + (ulong)kv * args.ctx * BLOOMERY_ATTN_LANES + lane;
+        const device uint *list = token_list + (ulong)row * (ulong)args.list_stride;
+        for (uint base = sg; base < n_vis; base += BLOOMERY_ATTN_ONE_SG * ATTN_ONE_CHUNK) {
+            attn_lane_word wk[ATTN_ONE_CHUNK];
+            attn_lane_word wv[ATTN_ONE_CHUNK];
+            for (uint c = 0u; c < ATTN_ONE_CHUNK; ++c) {
+                uint idx = base + c * BLOOMERY_ATTN_ONE_SG;
+                attn_lane_word a = 0u;
+                attn_lane_word b = 0u;
+                if (idx < n_vis) {
+                    uint tok = list[idx];
+                    if (tok < args.ctx) {
+                        a = ck[(ulong)tok * BLOOMERY_ATTN_LANES];
+                        b = cv[(ulong)tok * BLOOMERY_ATTN_LANES];
+                    }
+                }
+                wk[c] = a;
+                wv[c] = b;
+            }
+            float s[ATTN_ONE_CHUNK];
+            float chunk_max = -INFINITY;
+            for (uint c = 0u; c < ATTN_ONE_CHUNK; ++c) {
+                float kk[BLOOMERY_ATTN_LANE_DIMS];
+                attn_widen(wk[c], kk);
+                float dot = 0.0f;
+                for (uint d = 0u; d < BLOOMERY_ATTN_LANE_DIMS; ++d) {
+                    dot = fma(qv[d], kk[d], dot);
+                }
+                dot = simd_sum(dot);
+                float score = dot * args.scale;
+                s[c] = (base + c * BLOOMERY_ATTN_ONE_SG < n_vis) ? score : -INFINITY;
+                chunk_max = max(chunk_max, s[c]);
+            }
+            float new_m = max(m, chunk_max);
+            float factor = m > -INFINITY ? exp(m - new_m) : 0.0f;
+            l *= factor;
+            for (uint d = 0u; d < BLOOMERY_ATTN_LANE_DIMS; ++d) {
+                acc[d] *= factor;
+            }
+            m = new_m;
+            for (uint c = 0u; c < ATTN_ONE_CHUNK; ++c) {
+                float vv[BLOOMERY_ATTN_LANE_DIMS];
+                attn_widen(wv[c], vv);
+                float weight = (base + c * BLOOMERY_ATTN_ONE_SG < n_vis) ? exp(s[c] - new_m) : 0.0f;
+                l += weight;
+                for (uint d = 0u; d < BLOOMERY_ATTN_LANE_DIMS; ++d) {
+                    acc[d] = fma(weight, vv[d], acc[d]);
+                }
+            }
+        }
+    }
+    if (lane == 0u) {
+        pm[sg] = m;
+        pl[sg] = l;
+    }
+    for (uint d = 0u; d < BLOOMERY_ATTN_LANE_DIMS; ++d) {
+        pacc[sg * BLOOMERY_ATTN_HEAD + dim0 + d] = acc[d];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid >= BLOOMERY_ATTN_HEAD) {
+        return;
+    }
+    float big = -INFINITY;
+    bool refused = false;
+    for (uint g = 0u; g < BLOOMERY_ATTN_ONE_SG; ++g) {
+        float mg = pm[g];
+        float lg = pl[g];
+        if (isnan(mg) || isnan(lg)) {
+            refused = true;
+        } else if (lg > 0.0f) {
+            big = max(big, mg);
+        }
+    }
+    float sum = 0.0f;
+    float val = 0.0f;
+    if (!refused) {
+        for (uint g = 0u; g < BLOOMERY_ATTN_ONE_SG; ++g) {
+            float lg = pl[g];
+            if (lg > 0.0f) {
+                float f = exp(pm[g] - big);
+                sum = fma(lg, f, sum);
+                val = fma(pacc[g * BLOOMERY_ATTN_HEAD + tid], f, val);
+            }
+        }
+    }
+    uint o = head * BLOOMERY_ATTN_HEAD + tid;
+    if (!ok || refused || !(sum > 0.0f) || !isfinite(big)) {
+        out_row[o] = NAN;
+        return;
+    }
+    float attn = val * (1.0f / sum);
+#if BLOOMERY_ATTN_GATED
+    float gv = q_row[head * BLOOMERY_ATTN_QG + BLOOMERY_ATTN_HEAD + tid];
+    attn_commit(out_row, o, attn, gv, attn * attn_sigmoid(gv), faults, args.layer);
+#else
+    attn_commit_plain(out_row, o, attn);
+#endif
+}
+
 // The flash of a chunk of rows with simdgroup matrices. A threadgroup is four
 // SIMD groups over one key head. The key head's rows are its query heads at
 // every position of the chunk, numbered position by position: row n is query

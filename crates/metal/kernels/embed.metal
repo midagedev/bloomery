@@ -129,3 +129,45 @@ EMBED_ENTRY(embed_a4h, A4H)
 EMBED_ENTRY(embed_a8h, A8H)
 EMBED_ENTRY(embed_q8_0, Q8_0)
 EMBED_ENTRY(embed_q5k, Q5K)
+
+// IQ4_NL: 32 values in 18 bytes (`half d` + 16 nibble bytes; low nibbles
+// 0..16, high nibbles 16..32), decoded through `KVALUES_IQ4NL`.
+struct block_iq4_nl {
+    half d;
+    uint8_t qs[16];
+};
+static_assert(sizeof(block_iq4_nl) == 18, "block_iq4_nl is 18 bytes");
+
+constant int8_t KVALUES_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+kernel void embed_iq4_nl(device const block_iq4_nl * table [[buffer(0)]],
+                         device const uint         * ids [[buffer(1)]],
+                         device float              * out [[buffer(2)]],
+                         constant EmbedArgs        & args [[buffer(3)]],
+                         device atomic_uint        * faults [[buffer(4)]],
+                         uint gid [[thread_position_in_grid]])
+{
+    const uint width = args.nblocks * 32u;
+    if ((ulong)gid >= (ulong)args.count * (ulong)width) {
+        return;
+    }
+    const uint t = gid / width;
+    const uint k = gid % width;
+    const uint id = ids[t];
+    float v;
+    if (id < args.vocab) {
+        device const block_iq4_nl & b = table[(ulong)id * args.nblocks + k / 32u];
+        const uint j = k % 32u;
+        const uint q = b.qs[j & 15u];
+        const uint code = (j < 16u) ? (q & 0x0Fu) : (q >> 4);
+        v = float(b.d) * float(KVALUES_IQ4NL[code]);
+    } else {
+        if (k == 0) {
+            raise(faults, args.layer, BLOOMERY_FAULT_SITE_TOKEN_ID);
+        }
+        v = NAN;
+    }
+    out[gid] = v;
+}

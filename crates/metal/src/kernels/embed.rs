@@ -113,4 +113,61 @@ impl Kernels {
         slot.set(p.fault.binding())?;
         slot.dispatch_groups(groups, 1, GROUP_THREADS)
     }
+
+    /// Encode one `IQ4_NL` embedding dispatch on `encoder` (32 values per 18-byte block).
+    #[must_use = "a refused launch encoded nothing"]
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_iq4_nl(
+        &self,
+        encoder: &mut ComputeEncoder<'_>,
+        table: Window<'_, u8, MetalDevice>,
+        vocab: usize,
+        cols: usize,
+        ids: Window<'_, u32, MetalDevice>,
+        out: WindowMut<'_, f32, MetalDevice>,
+        fault: &MetalFaultWord,
+        layer: u32,
+    ) -> Result<(), DeviceError> {
+        const BLOCK_VALS: usize = 32;
+        const BLOCK_BYTES: usize = 18;
+        let count = ids.len().get();
+        if vocab == 0 || cols == 0 || count == 0 {
+            return Err(refuse(format!(
+                "{count} ids over {vocab} rows of {cols} columns is empty"
+            )));
+        }
+        if !cols.is_multiple_of(BLOCK_VALS) {
+            return Err(refuse(format!(
+                "{cols} columns are not whole IQ4_NL blocks of {BLOCK_VALS}"
+            )));
+        }
+        let nblocks = cols / BLOCK_VALS;
+        let table_bytes = vocab
+            .checked_mul(nblocks)
+            .and_then(|n| n.checked_mul(BLOCK_BYTES))
+            .ok_or_else(|| refuse(format!("{vocab} rows of {cols} columns wrap")))?;
+        check_window_len(WHAT, "table", table.len(), table_bytes)?;
+        let values = count
+            .checked_mul(cols)
+            .ok_or_else(|| refuse(format!("{count} ids of {cols} columns wrap")))?;
+        check_window_len(WHAT, "out", out.len(), values)?;
+        let start = table.byte_range()?.start.get();
+        super::check_weights_align(WHAT, "table", start, super::WeightAlign::Half)?;
+        let args = args_bytes([
+            word(WHAT, "the vocabulary", vocab)?,
+            word(WHAT, "the block count", nblocks)?,
+            layer,
+            word(WHAT, "the id count", count)?,
+        ]);
+        let groups = values.div_ceil(GROUP_THREADS);
+        word(WHAT, "the thread count", groups * GROUP_THREADS)?;
+        encoder.set_pipeline(&self.embed_iq4_nl);
+        let mut slot = Bindings::new(encoder);
+        slot.set(Binding::of(&table)?)?;
+        slot.set(Binding::of(&ids)?)?;
+        slot.set(Binding::of_mut(&out)?)?;
+        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set(fault.binding())?;
+        slot.dispatch_groups(groups, 1, GROUP_THREADS)
+    }
 }

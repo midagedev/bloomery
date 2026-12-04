@@ -13,6 +13,7 @@
 //! the streams before its mix.
 
 use super::plan::beta_alpha;
+use crate::card_slots::CardSlots;
 use crate::hc_gated::HcMatrix;
 use crate::linear::{self, KHeadMap, LinearShape};
 use crate::route_softmax::RouterDims;
@@ -25,6 +26,7 @@ use model::arch::models::{
     Act, DeltaKind, Extra, Ffn, GdnGate, Gqa, HcKind, KHeadMap as SpecMap, Mixer, ModelSpec,
     NgramRule, OutGate, PoolRule, Residual, RouterNorm, Score, Selector,
 };
+use runtime::hc_gated::Geometry;
 
 /// The activation of `z` that gates a delta layer's normed output: the
 /// model's, which its plan refuses another delta rule than.
@@ -33,29 +35,19 @@ pub(super) const GDN_GATE: GdnGate = GdnGate::Sigmoid;
 /// What the plan's refusals name.
 const WHAT: &str = "qwen4exp plan";
 
-/// The geometry the chain's kernels are built for: Qwen3.8-Flash-Next's.
-/// Each constant is held to the kernel that fixes it below.
+/// Architecture invariants shared by every `qwen4exp` model the chain's
+/// kernels serve (Qwen3.8-Flash-Next, Qwen4-35B-A3B). Per-model dimensions
+/// travel in [`Geo38`].
 pub(super) mod geo {
-    /// Values of a residual stream (`embedding_length`).
-    pub(in super::super) const HIDDEN: usize = 2560;
-    /// Hyper-connection streams and the gate's bottleneck.
+    /// Hyper-connection streams.
     pub(in super::super) const STREAMS: usize = 4;
-    pub(in super::super) const RANK: usize = 320;
-    /// Query heads, key heads and their values.
-    pub(in super::super) const N_HEAD: usize = 24;
+    /// Key/value attention heads and head width.
     pub(in super::super) const N_KV: usize = 2;
     pub(in super::super) const HEAD: usize = 256;
-    /// Values the rope turns at the head of a query, a key and an indexer
-    /// key.
+    /// Values the rope turns at the head of a query, a key and an indexer key.
     pub(in super::super) const ROPE: usize = 64;
-    /// Delta-rule key and value heads.
+    /// Delta-rule key heads.
     pub(in super::super) const K_HEADS: usize = 16;
-    pub(in super::super) const V_HEADS: usize = 48;
-    /// Routed and shared experts' feed-forward width, the routed count and
-    /// the experts a token keeps.
-    pub(in super::super) const FF: usize = 640;
-    pub(in super::super) const EXPERTS: usize = 512;
-    pub(in super::super) const N_USED: usize = 10;
     /// The selector's heads, key width, pool and the tokens it keeps.
     pub(in super::super) const IDX_HEADS: usize = 4;
     pub(in super::super) const IDX_DIM: usize = 128;
@@ -66,18 +58,13 @@ pub(super) mod geo {
     /// The PLE site's conv.
     pub(in super::super) const PLE_TAPS: usize = 4;
     pub(in super::super) const PLE_DILATION: usize = 3;
-    /// The query projection's rows a token: each head's `[q | gate]`.
-    pub(in super::super) const Q_ROWS: usize = 2 * N_HEAD * HEAD;
-    /// A token's attention rows, and a delta layer's gated-norm rows.
-    pub(in super::super) const ATTN: usize = N_HEAD * HEAD;
     /// A token's key (and value) rows.
     pub(in super::super) const KV: usize = N_KV * HEAD;
 }
 
-// The kernels' own constants, which the geometry must equal.
+// The kernels' own constants, which the shared invariants must equal.
 const _: () = assert!(
-    geo::HIDDEN == ple::ROW
-        && geo::HEAD == flash_gqa::HEAD_256
+    geo::HEAD == flash_gqa::HEAD_256
         && geo::HEAD == q38::HEAD
         && geo::IDX_DIM == qsa::DIM
         && geo::IDX_HEADS == qsa::HEADS
@@ -85,15 +72,71 @@ const _: () = assert!(
         && geo::ROPE == qsa::ROT
         && geo::PLE_TAPS == ple::TAPS
         && geo::PLE_DILATION == ple::DILATION
-        && geo::N_HEAD.is_multiple_of(flash_gqa::PACK_4 * geo::N_KV)
-        && geo::V_HEADS * linear::HEAD == geo::ATTN
         && geo::KEPT * geo::POOL == geo::TOP_K
 );
 
-/// The delta layers' launch shape.
+/// Per-model dimensions of a `qwen4exp` file, validated at [`read`] against
+/// the kernels' supported tables (PLE widths, HC gated instances, FlashGQA
+/// head packing, MoE router and card-slot counts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Geo38 {
+    /// Values of a residual stream (`embedding_length`): 2560 or 2048.
+    pub(super) hidden: usize,
+    /// Hyper-connection bottleneck rank: 320 or 256.
+    pub(super) rank: usize,
+    /// Query heads of an attention layer: 24 or 16.
+    pub(super) n_head: usize,
+    /// Delta-rule value heads: 48 or 32 (`v_heads * 128 == n_head * 256`).
+    pub(super) v_heads: usize,
+    /// Routed and shared experts' feed-forward width: 640 or 512.
+    pub(super) ff: usize,
+    /// Routed expert count: 512 or 256.
+    pub(super) experts: usize,
+    /// Routed experts active per token: 10 or 8.
+    pub(super) n_used: usize,
+}
+
+impl Geo38 {
+    /// Four streams flattened (`STREAMS * hidden`).
+    pub(super) const fn wide(self) -> usize {
+        geo::STREAMS * self.hidden
+    }
+
+    /// Attention output width (`n_head * HEAD`), equal to `v_heads * linear::HEAD`.
+    pub(super) const fn attn(self) -> usize {
+        self.n_head * geo::HEAD
+    }
+
+    /// Query projection rows (`[q | gate]` per head: `2 * n_head * HEAD`).
+    pub(super) const fn q_rows(self) -> usize {
+        2 * self.attn()
+    }
+
+    /// Router weight pitch per token (`n_used` routed slots + 1 shared gate).
+    pub(super) const fn w_pitch(self) -> usize {
+        self.n_used + 1
+    }
+
+    /// The delta layers' launch shape.
+    pub(super) const fn gdn(self) -> LinearShape {
+        LinearShape {
+            n_k: geo::K_HEADS,
+            n_v: self.v_heads,
+            map: KHeadMap::Tiled,
+        }
+    }
+
+    /// The hyper-connection geometry; validated by [`read`].
+    pub(super) fn hc_geometry(self) -> Geometry {
+        Geometry::new(geo::STREAMS as u32, self.rank as u32, self.hidden as u32)
+            .expect("Geo38 HC geometry validated by plan38::read")
+    }
+}
+
+/// Qwen3.8's default delta-rule shape (used by Qwen3.8-only sizing helpers).
 pub(super) const GDN: LinearShape = LinearShape {
     n_k: geo::K_HEADS,
-    n_v: geo::V_HEADS,
+    n_v: 48,
     map: KHeadMap::Tiled,
 };
 
@@ -290,6 +333,8 @@ pub(super) enum Kind38 {
 pub(super) struct Shape38 {
     /// Every layer's kind.
     pub(super) kinds: Vec<Kind38>,
+    /// Per-model dimensions validated against the kernels.
+    pub(super) geo: Geo38,
     /// The router's instance.
     pub(super) router: RouterDims,
     /// The rope base.
@@ -301,37 +346,41 @@ pub(super) struct Shape38 {
 /// The chain's shape from `spec`. A layer, a width or a rule the kernels are
 /// not built for is refused by name with its layer.
 pub(super) fn read(spec: &ModelSpec) -> Result<Shape38, GpuError> {
-    let hc_ok = spec.hc.is_some_and(|h| {
-        h.streams as usize == geo::STREAMS
-            && matches!(h.kind, HcKind::Gated { rank } if rank as usize == geo::RANK)
+    let hidden = spec.hidden as usize;
+    let rank = spec.hc.and_then(|h| match h.kind {
+        HcKind::Gated { rank } if h.streams as usize == geo::STREAMS => Some(rank),
+        _ => None,
     });
-    let ple_ok = spec.engram.is_some_and(|e| {
-        (e.max_ngram as usize - 1) * e.heads as usize * e.key_length as usize == geo::HIDDEN
-            && matches!(e.rule, NgramRule::Ple { conv, dilation, .. }
-                if conv as usize == geo::PLE_TAPS && dilation as usize == geo::PLE_DILATION)
-    });
-    if spec.hidden as usize != geo::HIDDEN || !hc_ok || !ple_ok || !spec.mtp.is_empty() {
+    let hc_ok = rank.is_some_and(|r| Geometry::new(geo::STREAMS as u32, r, spec.hidden).is_ok());
+    let ple_ok = ple::ROWS.contains(&hidden)
+        && spec.engram.is_some_and(|e| {
+            (e.max_ngram as usize - 1) * e.heads as usize * e.key_length as usize == hidden
+                && matches!(e.rule, NgramRule::Ple { conv, dilation, .. }
+                    if conv as usize == geo::PLE_TAPS && dilation as usize == geo::PLE_DILATION)
+        });
+    if !hc_ok || !ple_ok || !spec.mtp.is_empty() {
         return Err(GpuError::shape(
             WHAT,
             format!(
-                "hidden {} streams {:?} engram {:?} mtp layers {}; the kernels take {} values in \
-                 {} gated streams of rank {}, a PLE site of {} values a token through a {}-tap \
-                 conv {} apart, and no next-token layer",
+                "hidden {} streams {:?} engram {:?} mtp layers {}; the kernels take hidden in \
+                 {:?}, {} gated streams of a supported rank, a PLE site of `hidden` values a \
+                 token through a {}-tap conv {} apart, and no next-token layer",
                 spec.hidden,
                 spec.hc,
                 spec.engram,
                 spec.mtp.len(),
-                geo::HIDDEN,
+                ple::ROWS,
                 geo::STREAMS,
-                geo::RANK,
-                geo::HIDDEN,
                 geo::PLE_TAPS,
                 geo::PLE_DILATION
             ),
         ));
     }
+    let rank = rank.expect("hc_ok checked rank") as usize;
     let mut kinds = Vec::with_capacity(spec.layers.len());
-    let (mut base, mut ple, mut router) = (None, None, None);
+    let (mut base, mut ple_layer, mut router) = (None, None, None);
+    let (mut n_head, mut v_heads) = (None::<usize>, None::<usize>);
+    let mut moe_dims: Option<(usize, usize, usize)> = None;
     for (l, s) in spec.layers.iter().enumerate() {
         let refuse = |d: String| GpuError::shape(WHAT, format!("layer {l}: {d}"));
         if s.residual != Residual::Hc {
@@ -341,7 +390,7 @@ pub(super) fn read(spec: &ModelSpec) -> Result<Shape38, GpuError> {
         }
         match s.extras.as_slice() {
             [] => {}
-            [Extra::Ple] if ple.is_none() && l > 0 => ple = Some(l),
+            [Extra::Ple] if ple_layer.is_none() && l > 0 => ple_layer = Some(l),
             other => {
                 return Err(refuse(format!(
                     "extras {other:?}; the program runs one PLE site, on a layer after the first"
@@ -350,42 +399,63 @@ pub(super) fn read(spec: &ModelSpec) -> Result<Shape38, GpuError> {
         }
         kinds.push(match &s.mixer {
             Mixer::DeltaRule(d) => {
+                let vh = d.v_heads as usize;
                 let fits = d.kind
                     == DeltaKind::Gdn {
                         khead_map: SpecMap::Tiled,
                         gate: GDN_GATE,
                     }
-                    && (d.k_heads as usize, d.v_heads as usize) == (GDN.n_k, GDN.n_v)
+                    && d.k_heads as usize == geo::K_HEADS
+                    && vh > 0
+                    && vh.is_multiple_of(geo::K_HEADS)
                     && d.d as usize == linear::HEAD
                     && d.conv as usize == linear::CONV_TAPS;
                 if !fits {
                     return Err(refuse(format!(
-                        "delta rule {d:?}; the kernels take a sigmoid-gated GDN of {}/{} heads \
+                        "delta rule {d:?}; the kernels take a sigmoid-gated GDN of {} key heads \
                          of {} (tiled) with a {}-tap conv",
-                        GDN.n_k,
-                        GDN.n_v,
+                        geo::K_HEADS,
                         linear::HEAD,
                         linear::CONV_TAPS
                     )));
+                }
+                match v_heads {
+                    None => v_heads = Some(vh),
+                    Some(prev) if prev == vh => {}
+                    Some(prev) => {
+                        return Err(refuse(format!(
+                            "delta value heads {vh} after {prev}; the program runs one shape"
+                        )));
+                    }
                 }
                 Kind38::Gdn
             }
             Mixer::Gqa(g) => {
                 if !gqa_fits(g) {
                     return Err(refuse(format!(
-                        "attention {g:?}; the kernels take {}/{} heads of {}, q/k norms, the \
-                         output gate, the first {} values turned by NEOX (IMROPE sections \
-                         covering them) and the mean-pool selector of {} heads of {}, pools of \
-                         {} and {} tokens kept",
-                        geo::N_HEAD,
+                        "attention {g:?}; the kernels take {} kv heads of {}, query heads a \
+                         multiple of {}, q/k norms, the output gate, the first {} values turned \
+                         by NEOX (IMROPE sections covering them) and the mean-pool selector of \
+                         {} heads of {}, pools of {} and {} tokens kept",
                         geo::N_KV,
                         geo::HEAD,
+                        flash_gqa::PACK_4 * geo::N_KV,
                         geo::ROPE,
                         geo::IDX_HEADS,
                         geo::IDX_DIM,
                         geo::POOL,
                         geo::TOP_K
                     )));
+                }
+                let nh = g.heads as usize;
+                match n_head {
+                    None => n_head = Some(nh),
+                    Some(prev) if prev == nh => {}
+                    Some(prev) => {
+                        return Err(refuse(format!(
+                            "attention query heads {nh} after {prev}; the program runs one shape"
+                        )));
+                    }
                 }
                 match base {
                     None => base = Some(g.rope.base),
@@ -413,8 +483,9 @@ pub(super) fn read(spec: &ModelSpec) -> Result<Shape38, GpuError> {
         let Ffn::Moe(m) = &s.ffn else {
             return Err(refuse("a dense FFN; the program routes every layer".into()));
         };
+        let (experts, n_used, ff) = (m.experts as usize, m.top_k as usize, m.expert_ff as usize);
         let shared_ok = m.shared.is_some_and(|sh| {
-            sh.ff as usize == geo::FF && sh.sigmoid_gate && sh.act == Act::SwiGlu { limit: None }
+            sh.ff as usize == ff && sh.sigmoid_gate && sh.act == Act::SwiGlu { limit: None }
         });
         let plain = m.router.score == Score::Softmax
             && m.router.norm == RouterNorm::SelectedSum
@@ -422,23 +493,30 @@ pub(super) fn read(spec: &ModelSpec) -> Result<Shape38, GpuError> {
             && !m.router.hash
             && m.router.scale == 1.0;
         let dims = RouterDims::of(MoeShape::of(m)).map_err(|e| refuse(e.to_string()))?;
-        let fits = m.experts as usize == geo::EXPERTS
-            && m.top_k as usize == geo::N_USED
-            && m.expert_ff as usize == geo::FF
+        let fits = ff > 0
+            && ff.is_multiple_of(32)
+            && CardSlots::of(n_used).is_some()
+            && q38::SLOT_COUNTS.contains(&n_used)
             && m.act == Act::SwiGlu { limit: None }
             && plain
             && shared_ok
             && dims.gated()
-            && dims.slots() == geo::N_USED + 1;
+            && dims.slots() == n_used + 1;
         if !fits {
             return Err(refuse(format!(
-                "experts {m:?}; the program routes {}/{} SwiGLU experts of {} by a renormalized \
-                 softmax at scale 1, with a sigmoid-gated shared expert of {}",
-                geo::EXPERTS,
-                geo::N_USED,
-                geo::FF,
-                geo::FF
+                "experts {m:?}; the program routes SwiGLU experts with slots in {:?} by a \
+                 renormalized softmax at scale 1, with a matching sigmoid-gated shared expert",
+                q38::SLOT_COUNTS
             )));
+        }
+        match moe_dims {
+            None => moe_dims = Some((experts, n_used, ff)),
+            Some(prev) if prev == (experts, n_used, ff) => {}
+            Some(prev) => {
+                return Err(refuse(format!(
+                    "experts ({experts}, {n_used}, {ff}) after {prev:?}; the program runs one shape"
+                )));
+            }
         }
         router.get_or_insert(dims);
     }
@@ -446,10 +524,44 @@ pub(super) fn read(spec: &ModelSpec) -> Result<Shape38, GpuError> {
         WHAT,
         "no attention layer to read the rope base from",
     ))?;
-    let ple = ple.ok_or(GpuError::shape(WHAT, "no PLE site on any layer"))?;
+    let n_head = n_head.ok_or(GpuError::shape(WHAT, "no attention layer"))?;
+    let v_heads = v_heads.ok_or(GpuError::shape(WHAT, "no delta-rule layer"))?;
+    if v_heads * linear::HEAD != n_head * geo::HEAD {
+        return Err(GpuError::shape(
+            WHAT,
+            format!(
+                "delta width {} != attention width {}; the arena shares their output width",
+                v_heads * linear::HEAD,
+                n_head * geo::HEAD
+            ),
+        ));
+    }
+    let ple = ple_layer.ok_or(GpuError::shape(WHAT, "no PLE site on any layer"))?;
     let router = router.ok_or(GpuError::shape(WHAT, "no layer"))?;
+    let (experts, n_used, ff) = moe_dims.ok_or(GpuError::shape(WHAT, "no layer"))?;
+    if super::scratch38::ROUTE_ROWS * (n_used + 1) > crate::gemm::GEMM_MAX_SLOTS
+        || super::ubatch::UBATCH * n_used > crate::gemm::GEMM_MAX_SLOTS
+    {
+        return Err(GpuError::shape(
+            WHAT,
+            format!(
+                "n_used {n_used} passes the GEMM route table's {} slots",
+                crate::gemm::GEMM_MAX_SLOTS
+            ),
+        ));
+    }
+    let geo = Geo38 {
+        hidden,
+        rank,
+        n_head,
+        v_heads,
+        ff,
+        experts,
+        n_used,
+    };
     Ok(Shape38 {
         kinds,
+        geo,
         router,
         base,
         ple,
@@ -479,8 +591,10 @@ fn gqa_fits(g: &Gqa) -> bool {
         }
         _ => false,
     };
-    (g.heads as usize, g.kv_heads as usize, g.head_dim as usize)
-        == (geo::N_HEAD, geo::N_KV, geo::HEAD)
+    let nh = g.heads as usize;
+    nh > 0
+        && nh.is_multiple_of(flash_gqa::PACK_4 * geo::N_KV)
+        && (g.kv_heads as usize, g.head_dim as usize) == (geo::N_KV, geo::HEAD)
         && g.qk_norm
         && g.out_gate == OutGate::Packed
         && rope_ok(&g.rope)
@@ -488,7 +602,7 @@ fn gqa_fits(g: &Gqa) -> bool {
 }
 
 /// Every layer's plan from its kind, `ple` the PLE site's layer, each weight
-/// checked against the geometry: type and shape. A dense projection, the
+/// checked against the geometry `g`: type and shape. A dense projection, the
 /// indexer's two among them, is of a type the common site projects by name
 /// (`site::PROJECTED`: the f32 rows' families, the K-quants and IQ4_XS), each
 /// tensor's own: the walks pick its launch by the resident form. The joined
@@ -496,13 +610,20 @@ fn gqa_fits(g: &Gqa) -> bool {
 /// `HcMatrix::of` reads. The gains, the conv and the injects are F32 (the
 /// load widens a BF16 one, `ModelTensors::bf16_words`); the router is F32 or
 /// a BF16 one's words, which its kernels read either way.
-pub(super) fn plans(w: &Weights, kinds: &[Kind38], ple: usize) -> Result<Vec<Layer38>, GpuError> {
-    use geo::{ATTN, EXPERTS, FF, HEAD, HIDDEN, IDX_DIM, IDX_HEADS, KV, Q_ROWS, RANK, STREAMS};
-    let wide = STREAMS * HIDDEN;
+pub(super) fn plans(
+    w: &Weights,
+    kinds: &[Kind38],
+    ple: usize,
+    g: Geo38,
+) -> Result<Vec<Layer38>, GpuError> {
+    use geo::{HEAD, IDX_DIM, IDX_HEADS, KV, STREAMS};
+    let (hidden, rank, wide) = (g.hidden, g.rank, g.wide());
+    let (attn, q_rows, ff, experts) = (g.attn(), g.q_rows(), g.ff, g.experts);
+    let gdn = g.gdn();
     let check_site = |s: &HcSite| -> Result<(), GpuError> {
         f32_len(w, &s.norm, wide)?;
-        hc_shape(w, &s.down, RANK, wide)?;
-        hc_shape(w, &s.up, wide, RANK)?;
+        hc_shape(w, &s.down, rank, wide)?;
+        hc_shape(w, &s.up, wide, rank)?;
         if let Some(inj) = &s.inject {
             f32_shape(w, inj, STREAMS, wide)?;
         }
@@ -525,15 +646,15 @@ pub(super) fn plans(w: &Weights, kinds: &[Kind38], ple: usize) -> Result<Vec<Lay
                         ssm_norm: model::arch::qwen35moe::names::ssm_norm(l),
                         ssm_out: model::arch::qwen35moe::names::ssm_out(l),
                     };
-                    let (c, nv) = (GDN.channels(), GDN.n_v);
-                    projected_shape(w, &p.qkv, c, HIDDEN)?;
-                    projected_shape(w, &p.z, nv * linear::HEAD, HIDDEN)?;
-                    dense_shape(w, &p.beta_alpha, 2 * nv, HIDDEN)?;
+                    let (c, nv) = (gdn.channels(), gdn.n_v);
+                    projected_shape(w, &p.qkv, c, hidden)?;
+                    projected_shape(w, &p.z, nv * linear::HEAD, hidden)?;
+                    dense_shape(w, &p.beta_alpha, 2 * nv, hidden)?;
                     f32_len(w, &p.conv, c * linear::CONV_TAPS)?;
                     f32_len(w, &p.dt_bias, nv)?;
                     f32_len(w, &p.ssm_a, nv)?;
                     f32_len(w, &p.ssm_norm, linear::HEAD)?;
-                    projected_shape(w, &p.ssm_out, HIDDEN, nv * linear::HEAD)?;
+                    projected_shape(w, &p.ssm_out, hidden, nv * linear::HEAD)?;
                     Mixer38::Gdn(p)
                 }
                 Kind38::Qsa => {
@@ -549,14 +670,14 @@ pub(super) fn plans(w: &Weights, kinds: &[Kind38], ple: usize) -> Result<Vec<Lay
                         idx_k_norm: model::arch::qwen35moe::names::indexer_k_norm(l),
                         idx_q_norm: model::arch::qwen35moe::names::indexer_q_norm(l),
                     };
-                    projected_shape(w, &p.q, Q_ROWS, HIDDEN)?;
-                    projected_shape(w, &p.k, KV, HIDDEN)?;
-                    projected_shape(w, &p.v, KV, HIDDEN)?;
+                    projected_shape(w, &p.q, q_rows, hidden)?;
+                    projected_shape(w, &p.k, KV, hidden)?;
+                    projected_shape(w, &p.v, KV, hidden)?;
                     f32_len(w, &p.q_norm, HEAD)?;
                     f32_len(w, &p.k_norm, HEAD)?;
-                    projected_shape(w, &p.out, HIDDEN, ATTN)?;
-                    projected_shape(w, &p.idx_k, IDX_DIM, HIDDEN)?;
-                    projected_shape(w, &p.idx_q, IDX_HEADS * IDX_DIM, HIDDEN)?;
+                    projected_shape(w, &p.out, hidden, attn)?;
+                    projected_shape(w, &p.idx_k, IDX_DIM, hidden)?;
+                    projected_shape(w, &p.idx_q, IDX_HEADS * IDX_DIM, hidden)?;
                     f32_len(w, &p.idx_k_norm, IDX_DIM)?;
                     f32_len(w, &p.idx_q_norm, IDX_DIM)?;
                     Mixer38::Qsa(p)
@@ -572,12 +693,12 @@ pub(super) fn plans(w: &Weights, kinds: &[Kind38], ple: usize) -> Result<Vec<Lay
                 w,
                 WHAT,
                 &ffn.router,
-                (EXPERTS + 1, HIDDEN),
+                (experts + 1, hidden),
                 &[SiteTy::F32, SiteTy::Bf16],
             )?;
-            projected_shape(w, &ffn.gate_sh, FF, HIDDEN)?;
-            projected_shape(w, &ffn.up_sh, FF, HIDDEN)?;
-            projected_shape(w, &ffn.down_sh, HIDDEN, FF)?;
+            projected_shape(w, &ffn.gate_sh, ff, hidden)?;
+            projected_shape(w, &ffn.up_sh, ff, hidden)?;
+            projected_shape(w, &ffn.down_sh, hidden, ff)?;
             let ple = if l == ple {
                 let p = PlePlan {
                     key: model::arch::qwen35moe::names::ple_key(l),
@@ -587,10 +708,10 @@ pub(super) fn plans(w: &Weights, kinds: &[Kind38], ple: usize) -> Result<Vec<Lay
                     norm_conv: model::arch::qwen35moe::names::ple_norm_conv(l),
                     conv: model::arch::qwen35moe::names::ple_conv1d(l),
                 };
-                projected_shape(w, &p.key, wide, HIDDEN)?;
-                projected_shape(w, &p.value, HIDDEN, HIDDEN)?;
-                for g in [&p.norm_key, &p.norm_query, &p.norm_conv] {
-                    f32_len(w, g, wide)?;
+                projected_shape(w, &p.key, wide, hidden)?;
+                projected_shape(w, &p.value, hidden, hidden)?;
+                for gain in [&p.norm_key, &p.norm_query, &p.norm_conv] {
+                    f32_len(w, gain, wide)?;
                 }
                 f32_len(w, &p.conv, geo::PLE_TAPS * wide)?;
                 Some(p)
@@ -672,10 +793,13 @@ fn projected_shape(w: &Weights, name: &str, rows: usize, k: usize) -> Result<(),
 /// The resident HC matrix `name` in a form `HcMatrix::of` reads, `rows`
 /// rows of `k` values; another form or shape is refused by name.
 fn hc_shape(w: &Weights, name: &str, rows: usize, k: usize) -> Result<(), GpuError> {
-    let got = HcMatrix::of(w, WHAT, name)?
+    let m = HcMatrix::of(w, WHAT, name)?;
+    let got = m
         .shape()
         .map_err(|e| GpuError::shape(WHAT, format!("{name}: {e}")))?;
-    if got == (rows, k) {
+    let packed_q8 = matches!(m, HcMatrix::Q8_0 { .. })
+        && got == ((rows + geo::STREAMS).next_multiple_of(16), k);
+    if got == (rows, k) || packed_q8 {
         Ok(())
     } else {
         Err(GpuError::shape(

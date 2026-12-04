@@ -562,7 +562,7 @@ pub const AVAILABLE: &[Available] = &[
                         gate: GdnGate::Sigmoid
                     },
                     k_heads: 16,
-                    v_heads: 48,
+                    v_heads: 32 | 48,
                     d: 128,
                     conv: 4,
                 }
@@ -578,11 +578,11 @@ pub const AVAILABLE: &[Available] = &[
                 Need::Gqa {
                     head: 256,
                     value: 256,
-                    group: 12,
+                    group: group @ (8 | 12),
                     window: None,
                     sinks: false,
                     scaled: false,
-                } if gqa_row(256, 12).is_some()
+                } if gqa_row(256, *group).is_some()
             )
         },
     },
@@ -633,7 +633,7 @@ pub const AVAILABLE: &[Available] = &[
             matches!(
                 n,
                 Need::Shared {
-                    ff: 640,
+                    ff: 512 | 640,
                     sigmoid_gate: true
                 }
             )
@@ -647,7 +647,7 @@ pub const AVAILABLE: &[Available] = &[
                 n,
                 Need::HcGated {
                     streams: 4,
-                    rank: 320
+                    rank: 256 | 320
                 }
             )
         },
@@ -655,7 +655,7 @@ pub const AVAILABLE: &[Available] = &[
     Available {
         programs: &[Program::Qwen38Body],
         at: "gpu/src/arch/qwen3moe/program38.rs head_mix (the head's mix, no inject)",
-        runs: |n| matches!(n, Need::HcGatedHead { rank: 320 }),
+        runs: |n| matches!(n, Need::HcGatedHead { rank: 256 | 320 }),
     },
     Available {
         programs: &[Program::Qwen38Body],
@@ -664,7 +664,7 @@ pub const AVAILABLE: &[Available] = &[
             matches!(
                 n,
                 Need::Ple {
-                    row: 2560,
+                    row: 2048 | 2560,
                     conv: 4,
                     dilation: 3
                 }

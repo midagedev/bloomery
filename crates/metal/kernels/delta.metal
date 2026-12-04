@@ -351,9 +351,13 @@ struct GdnShared {
 // decode step and the rows launches call these, and there is no other copy of
 // their math.
 
-// SiLU of the gate input: the numerator's second factor.
+// Output gate of the delta rule: sigmoid on qwen4exp, SiLU on qwen35moe.
 GDN_INLINE float gdn_gate(float zv) {
+#if BLOOMERY_DELTA_GATE_SIGMOID
+    return 1.0f / (1.0f + exp(-zv));
+#else
     return zv / (1.0f + exp(-zv));
+#endif
 }
 
 // β and the decay of a value head from its raw inputs, and whether every input

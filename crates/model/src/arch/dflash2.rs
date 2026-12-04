@@ -97,6 +97,9 @@ pub struct Hparams {
     pub rope_base: f32,
     /// `attention.layer_norm_rms_epsilon`.
     pub rms_eps: f32,
+    /// `attention.causal` — whether a block row attends only to earlier rows of
+    /// the block (`true`, e.g. Qwen4 DFlash2) or to all block rows (`false`).
+    pub causal: bool,
     /// `attention.sliding_window` — every layer's, as
     /// `attention.sliding_window_pattern` must say.
     pub window: usize,
@@ -143,10 +146,7 @@ impl Hparams {
             let detail = format!("is {value_length}, the key length is {head_dim}");
             return Err(metadata(split, "attention.value_length", detail));
         }
-        if meta_bool(split, "attention.causal")? {
-            let detail = "is true; a DFlash2 block attends to all its rows";
-            return Err(metadata(split, "attention.causal", detail));
-        }
+        let causal = meta_bool(split, "attention.causal")?;
         windowed(split, n_layer)?;
         activation(split)?;
         for key in UNSERVED {
@@ -175,6 +175,7 @@ impl Hparams {
             head_dim,
             rope_base: meta_f32(split, "rope.freq_base")?,
             rms_eps: meta_f32(split, "attention.layer_norm_rms_epsilon")?,
+            causal,
             window: positive(split, "attention.sliding_window")?,
             n_ctx_train: positive(split, "context_length")?,
             block_size,
@@ -429,6 +430,7 @@ mod tests {
             head_dim: 128,
             rope_base: 1e7,
             rms_eps: 1e-5,
+            causal: false,
             window: 2048,
             n_ctx_train: 262_144,
             block_size: 8,

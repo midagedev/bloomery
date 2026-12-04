@@ -111,7 +111,7 @@ pub const QROWS: &[QRow] = &[
     QRow { ty: T::IQ1_S, name: "iq1_s", blck: 256, bytes: 50, dequant: true, host_act: H::Q8K,
            card: card!(KQuant        KQuant        Iq1s    (Iq1s, Q8Act)       Iq1s   -       -    -) },
     QRow { ty: T::IQ4_NL, name: "iq4_nl", blck: 32, bytes: 18, dequant: true, host_act: H::Q8_2X4,
-           card: card!(-             -             -       (Iq4nl, Q8Blocks32) Iq4nl  -       -    -) },
+           card: card!(KQuant        -             -       (Iq4nl, Q8Blocks32) Iq4nl  -       -    Iq4nl) },
     QRow { ty: T::IQ3_S, name: "iq3_s", blck: 256, bytes: 110, dequant: true, host_act: H::Q8K,
            card: card!(-             -             Iq3s    (Iq3s, Q8Act)       Iq3s   -       -    -) },
     QRow { ty: T::IQ2_S, name: "iq2_s", blck: 256, bytes: 82, dequant: true, host_act: H::Q8K,

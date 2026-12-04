@@ -150,6 +150,8 @@ pub struct DeltaGeom {
     pub partials_stride: usize,
     /// The query's scale: `1 / sqrt(head_cols)` rounded to f32.
     pub q_scale: f32,
+    /// True for a sigmoid output gate (`qwen4exp`), false for SiLU (`qwen35moe`).
+    pub sigmoid_gate: bool,
 }
 
 /// The numbers of the router for one instance: its own, or the axes its
@@ -285,6 +287,7 @@ impl Geometry {
                 group_threads: head_cols,
                 partials_stride: value_heads * geometry::PARTIALS_PER_HEAD,
                 q_scale: attention_geom::scale_of(head_cols),
+                sigmoid_gate: delta.sigmoid_gate,
             },
             router: RouterGeom {
                 experts: router.router.experts as usize,
@@ -373,6 +376,7 @@ mod tests {
             value_heads,
             head_cols,
             conv_taps,
+            sigmoid_gate: false,
         });
     }
 

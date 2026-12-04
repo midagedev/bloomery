@@ -63,7 +63,7 @@
 use super::body::ATTN_SCALE_256;
 use super::card38::{CARD_LAUNCHES, Card38, TIER_CARD_LAUNCHES};
 use super::plan38::{
-    GDN, GDN_GATE, GdnPlan, HcSite, Layer38, Mixer38, PlePlan, QsaPlan, geo, head_site,
+    GDN_GATE, GdnPlan, Geo38, HcSite, Layer38, Mixer38, PlePlan, QsaPlan, geo, head_site,
 };
 use super::router::gated;
 use super::scratch::{Append256, Io, cells_view};
@@ -71,6 +71,7 @@ use super::scratch38::{Arena38, Store38, Taps38};
 use super::tier38::{STAGE_TIER, TierSide38};
 use crate::DeviceBufferRaw;
 use crate::card_slots::CardSlotKernels;
+use crate::draft_taps::DraftTaps;
 use crate::fault::{FaultSink, LAYER_HEAD};
 use crate::flash_gqa::{FlashGqaKernels, GqaListArgs, GqaSelArgs, GqaSelSeqsArgs};
 use crate::flash_gqa_prefill::FlashGqaPrefill;
@@ -274,6 +275,7 @@ pub(super) struct Ctx38<'a> {
     pub(super) gpu: &'a Gpu,
     pub(super) w: &'a Weights,
     pub(super) k: &'a Kernels38,
+    pub(super) geo: Geo38,
     pub(super) eps: f32,
     pub(super) table: &'a DeviceBuffer<f32>,
     pub(super) ctx: usize,
@@ -405,6 +407,7 @@ pub(super) struct Parts38<'a> {
     pub(super) m: usize,
     pub(super) cur: usize,
     pub(super) taps: Option<&'a mut Taps38>,
+    pub(super) draft_taps: Option<&'a mut DraftTaps>,
     pub(super) slots: &'a DeviceTensor<u32>,
     pub(super) card: &'a mut Card38,
     /// The stage card's tier side on a load with an expert tier.
@@ -563,7 +566,7 @@ impl Parts38<'_> {
         if let Some(arrival) = arrival
             && plan_of(self.plans, l)?.ple.is_some()
         {
-            let len = self.m * geo::HIDDEN;
+            let len = self.m * self.c.geo.hidden;
             arrival.enqueue_prefix(self.c.gpu.stream(), 0, len, &mut self.s.ple.e, 0)?;
         }
         Ok(())
@@ -583,6 +586,13 @@ impl Parts38<'_> {
         let s = &mut *self.s;
         if l == 0 {
             embed(c, &self.seqs, s)?;
+            if let Some((dt, slot)) = self
+                .draft_taps
+                .as_deref_mut()
+                .and_then(|dt| dt.slot(0).map(|slot| (dt, slot)))
+            {
+                dt.enter(stream, slot, &s.emb, m)?;
+            }
             c.mix(
                 &p.attn_hc,
                 &mut s.res[self.cur],
@@ -597,6 +607,19 @@ impl Parts38<'_> {
             c.k.hc
                 .enqueue_combine(stream, &mut s.res[self.cur], &s.y, m, prev, &s.hc)?;
             tap(&mut self.taps, &s.res[self.cur], l - 1, gpu)?;
+            if let Some((dt, slot)) = self
+                .draft_taps
+                .as_deref_mut()
+                .and_then(|dt| dt.slot(l).map(|slot| (dt, slot)))
+            {
+                let mut out = dt.slot_window_mut(slot, 0, m)?;
+                c.k.q38.enqueue_hc_stream_mean_f32(
+                    stream,
+                    &s.res[self.cur],
+                    (c.geo.hidden, m),
+                    &mut out,
+                )?;
+            }
             let w = c.w;
             let pl = &mut s.ple;
             c.project(&mut s.by, &pp.key, &pl.e, m, sink, Out::whole(&mut pl.key))?;
@@ -609,8 +632,9 @@ impl Parts38<'_> {
                 Out::whole(&mut pl.value),
             )?;
             let x = &s.res[self.cur];
-            c.k.ple.enqueue_gate(
+            c.k.ple.enqueue_gate_row(
                 stream,
+                c.geo.hidden,
                 PleGateArgs {
                     key: &pl.key,
                     value: &pl.value,
@@ -649,6 +673,19 @@ impl Parts38<'_> {
                 &mut s.mixed,
             )?;
             tap(&mut self.taps, &s.res[self.cur], l - 1, gpu)?;
+            if let Some((dt, slot)) = self
+                .draft_taps
+                .as_deref_mut()
+                .and_then(|dt| dt.slot(l).map(|slot| (dt, slot)))
+            {
+                let mut out = dt.slot_window_mut(slot, 0, m)?;
+                c.k.q38.enqueue_hc_stream_mean_f32(
+                    stream,
+                    &s.res[self.cur],
+                    (c.geo.hidden, m),
+                    &mut out,
+                )?;
+            }
         }
         match &p.mixer {
             Mixer38::Gdn(g) => gdn(c, g, branch, &mut self.seqs, s, (l, m, self.each), sink),
@@ -727,7 +764,7 @@ impl Parts38<'_> {
         c.project_on(stream, bn, &f.up_sh, x, m, sink, Out::whole(&mut s.sh_u))?;
         c.gpu
             .elem()
-            .enqueue_swiglu(stream, &s.sh_g, &s.sh_u, geo::FF * m, &mut s.sh_h)?;
+            .enqueue_swiglu(stream, &s.sh_g, &s.sh_u, c.geo.ff * m, &mut s.sh_h)?;
         c.project_on(
             stream,
             bn,
@@ -804,8 +841,8 @@ impl Parts38<'_> {
             ids: &s.route.ids,
             weights: &s.route.weights,
             map: self.slots.buf(),
-            row_off: l * geo::EXPERTS,
-            n_expert: geo::EXPERTS,
+            row_off: l * self.c.geo.experts,
+            n_expert: self.c.geo.experts,
         };
         let tier = self.tier.as_deref_mut().filter(|t| t.k(l) > 0);
         let Some(t) = tier else {
@@ -821,7 +858,7 @@ impl Parts38<'_> {
         self.c.k.handoff.enqueue_handoff_cols_tier(
             stream,
             &h,
-            (geo::N_USED + 1, m),
+            (self.c.geo.w_pitch(), m),
             tmap,
             targets,
             sink,
@@ -885,7 +922,12 @@ impl Parts38<'_> {
         let sink = self.c.gpu.layer_sink(l)?;
         let s = &mut *self.s;
         let (stream, q38) = (self.c.gpu.stream(), &self.c.k.q38);
-        let (slot, slots, n, m) = (geo::N_USED, geo::N_USED + 1, geo::HIDDEN, self.m);
+        let (slot, slots, n, m) = (
+            self.c.geo.n_used,
+            self.c.geo.w_pitch(),
+            self.c.geo.hidden,
+            self.m,
+        );
         if self.card.has(l) {
             q38.enqueue_card_shared_add(
                 stream,
@@ -962,7 +1004,7 @@ fn embed(c: &Ctx38<'_>, seqs: &Seqs38<'_>, s: &mut Arena38) -> Result<(), GpuErr
                 ids: io.ids,
                 pos0: io.pos0,
                 first: io.first,
-                width: geo::HIDDEN,
+                width: c.geo.hidden,
                 y: emb,
                 pos,
                 n_keys,
@@ -979,8 +1021,8 @@ fn embed(c: &Ctx38<'_>, seqs: &Seqs38<'_>, s: &mut Arena38) -> Result<(), GpuErr
                         ids: q.io.ids,
                         pos0: q.io.pos0,
                         first: q.io.first,
-                        width: geo::HIDDEN,
-                        y: &mut *rows_mut(emb, r, geo::HIDDEN)?,
+                        width: c.geo.hidden,
+                        y: &mut *rows_mut(emb, r, c.geo.hidden)?,
                         pos: &mut *rows_mut(pos, r, 1)?,
                         n_keys: &mut *rows_mut(n_keys, r, 1)?,
                     },
@@ -1011,8 +1053,9 @@ fn ple_conv(
     } = s;
     let (x, out) = if cur == 0 { (&*r0, r1) } else { (&*r1, r0) };
     match seqs {
-        Seqs38::One { ple_ring, .. } => c.k.ple.enqueue_conv(
+        Seqs38::One { ple_ring, .. } => c.k.ple.enqueue_conv_row(
             stream,
+            c.geo.hidden,
             PleConvArgs {
                 ngv: &pl.ngv,
                 gv: &pl.gv,
@@ -1029,11 +1072,12 @@ fn ple_conv(
             },
         ),
         Seqs38::Slots(seqs) => {
-            let wide = geo::STREAMS * geo::HIDDEN;
+            let wide = c.geo.wide();
             for q in seqs {
                 let r = &q.rows;
-                c.k.ple.enqueue_conv(
+                c.k.ple.enqueue_conv_row(
                     stream,
+                    c.geo.hidden,
                     PleConvArgs {
                         ngv: &*rows_of(&pl.ngv, r, wide)?,
                         gv: &*rows_of(&pl.gv, r, wide)?,
@@ -1117,7 +1161,8 @@ fn gdn(
                         verify: each,
                     });
                 }
-                let (b, a) = beta_alpha_rows(&g.ba, m)?;
+                let gdn = c.geo.gdn();
+                let (b, a) = beta_alpha_rows(&g.ba, gdn.n_v, m)?;
                 let w = c.w;
                 linear::seqs::enqueue_gdn_seqs(
                     &c.k.linear,
@@ -1126,12 +1171,12 @@ fn gdn(
                         x: &g.x,
                         b_raw: &b,
                         a_raw: &a,
-                        ba_pitch: BA_PITCH,
+                        ba_pitch: 2 * gdn.n_v,
                         w: f32_gain(w, &gp.conv)?,
                         dt_bias: f32_gain(w, &gp.dt_bias)?,
                         ssm_a: f32_gain(w, &gp.ssm_a)?,
                         pos,
-                        shape: GDN,
+                        shape: gdn,
                         eps: c.eps,
                         fault: sink,
                         conv: &mut g.conv,
@@ -1186,19 +1231,17 @@ fn gdn_in<'b>(
     Ok(fork)
 }
 
-/// Values a row of the joined β·α projection holds: β's `n_v`, then α's.
-pub(super) const BA_PITCH: usize = 2 * GDN.n_v;
-
 /// β's and α's values of the joined projection `ba` over `m` rows,
-/// token-major, [`BA_PITCH`] values a row: the window from its first β and
+/// token-major, `2 * nv` values a row: the window from its first β and
 /// the one from its first α, each to the last row's last value of its own,
 /// as the conv reads them (`ConvArgs::ba_pitch`).
 pub(super) fn beta_alpha_rows(
     ba: &DeviceBuffer<f32>,
+    nv: usize,
     m: usize,
 ) -> Result<(Window<'_, f32>, Window<'_, f32>), GpuError> {
-    let nv = GDN.n_v;
-    let n = (BA_PITCH * m).saturating_sub(nv);
+    let pitch = 2 * nv;
+    let n = (pitch * m).saturating_sub(nv);
     Ok((
         Window::of(ba, 0, n)?,
         Window::of(ba, nv * size_of::<f32>(), n)?,
@@ -1218,6 +1261,7 @@ fn gdn_seq(
     sink: FaultSink,
 ) -> Result<(), GpuError> {
     let (w, stream) = (c.w, c.gpu.stream());
+    let gdn = c.geo.gdn();
     let GdnIo {
         x,
         ba,
@@ -1227,7 +1271,7 @@ fn gdn_seq(
         decay,
         o,
     } = io;
-    let (b, a) = beta_alpha_rows(ba, m)?;
+    let (b, a) = beta_alpha_rows(ba, gdn.n_v, m)?;
     let lin = &c.k.linear;
     lin.conv.enqueue_conv_prep(
         stream,
@@ -1235,12 +1279,12 @@ fn gdn_seq(
             x: ConvRows::F32(x),
             b_raw: &b,
             a_raw: &a,
-            ba_pitch: BA_PITCH,
+            ba_pitch: 2 * gdn.n_v,
             w: f32_gain(w, &gp.conv)?,
             dt_bias: f32_gain(w, &gp.dt_bias)?,
             ssm_a: f32_gain(w, &gp.ssm_a)?,
             pos,
-            shape: GDN,
+            shape: gdn,
             eps: c.eps,
             m,
             fault: sink,
@@ -1256,7 +1300,7 @@ fn gdn_seq(
         decay,
         lane,
         pos,
-        shape: GDN,
+        shape: gdn,
         m,
         fault: sink,
         o,
@@ -1275,7 +1319,7 @@ fn gdn_out(
     sink: FaultSink,
 ) -> Result<(), GpuError> {
     let (w, stream) = (c.w, c.gpu.stream());
-    let nv = GDN.n_v;
+    let nv = c.geo.v_heads;
     let Arena38 {
         gdn: g,
         attn,
@@ -1297,7 +1341,7 @@ fn gdn_out(
             y: &mut *attn,
         },
     )?;
-    debug_assert_eq!(nv * linear::HEAD, geo::ATTN);
+    debug_assert_eq!(nv * linear::HEAD, c.geo.attn());
     c.project(by, &gp.ssm_out, &*attn, m, sink, Out::whole(y))
 }
 
@@ -1515,7 +1559,7 @@ fn qsa_slots(
                     gk: f32_gain(w, &qp.k_norm)?,
                     pos,
                     eps: c.eps,
-                    n_head: geo::N_HEAD,
+                    n_head: c.geo.n_head,
                     n_kv: geo::N_KV,
                     ctx: c.ctx,
                     fault: sink,
@@ -1539,7 +1583,7 @@ fn qsa_slots(
                 part_ms: &mut qa.part_ms,
                 gate: Some(&qa.qg),
             },
-            geo::N_HEAD,
+            c.geo.n_head,
         );
     }
     for (r, kv, rope) in &mut planes {
@@ -1548,15 +1592,15 @@ fn qsa_slots(
         let c = &Ctx38 { table: rope, ..*c };
         let pos = rows_of(pos, r, 1)?;
         let io = AttendIo {
-            qg: &*rows_of(&qa.qg, r, geo::Q_ROWS)?,
-            q: &mut *rows_mut(&mut qa.q, r, geo::ATTN)?,
+            qg: &*rows_of(&qa.qg, r, c.geo.q_rows())?,
+            q: &mut *rows_mut(&mut qa.q, r, c.geo.attn())?,
             k: &mut *rows_mut(&mut qa.k, r, geo::KV)?,
             v: &*rows_of(&qa.v, r, geo::KV)?,
             pos: &pos,
             list: &*rows_of(&sel.list, r, width)?,
             width,
             n_sel: &*rows_of(&sel.n_sel, r, 1)?,
-            y: &mut *rows_mut(attn, r, geo::ATTN)?,
+            y: &mut *rows_mut(attn, r, c.geo.attn())?,
         };
         let parts = (&mut qa.part_v, &mut qa.part_ms);
         // SAFETY: the front embedding generates consecutive positions within this
@@ -1701,7 +1745,7 @@ unsafe fn kv_attend(
                 table: c.table,
                 pos,
                 eps: c.eps,
-                n_head: geo::N_HEAD,
+                n_head: c.geo.n_head,
                 n_kv: geo::N_KV,
                 ctx,
                 m,
@@ -1729,7 +1773,7 @@ unsafe fn kv_attend(
             part_ms,
             gate: Some(qg),
         },
-        geo::N_HEAD,
+        c.geo.n_head,
     )
 }
 
@@ -1880,9 +1924,10 @@ impl<'a> LayerProgram for Verify38<'a> {
         let sink = self.p.c.gpu.layer_sink(l)?;
         let stream = self.p.c.gpu.stream();
         let m = self.p.m;
+        let pitch = self.p.c.geo.w_pitch();
         self.p.handoff_go(hy, l, |k, h, target, sel| match m {
             1 => k.enqueue_handoff(stream, h, target, sink, sel),
-            m => k.enqueue_handoff_cols(stream, h, geo::N_USED + 1, m, target, sink, sel),
+            m => k.enqueue_handoff_cols(stream, h, pitch, m, target, sink, sel),
         })
     }
 
@@ -1910,7 +1955,7 @@ impl<'a> LayerProgram for Verify38<'a> {
     fn end(&mut self, _unit: usize) -> Result<(), GpuError> {
         self.p.head_mix(Some(self.head.input_mut()))?;
         self.head.enqueue(self.p.c.gpu, self.p.c.w)?;
-        let (wide, stream) = (geo::STREAMS * geo::HIDDEN, self.p.c.gpu.stream());
+        let (wide, stream) = (self.p.c.geo.wide(), self.p.c.gpu.stream());
         let res = &self.p.s.res[self.p.cur];
         for c in &mut self.copies {
             let from = rows_of(res, &c.rows, wide)?;
@@ -1944,7 +1989,7 @@ impl<'a> Pass38<'a> {
     /// into `head`'s input, and the head. A unit of no row, or of more rows
     /// than the arena holds, is refused by name before any launch.
     pub(super) fn head(&mut self, head: &mut Head) -> Result<(), GpuError> {
-        let (m, h, gpu) = (self.p.m, geo::HIDDEN, self.p.c.gpu);
+        let (m, h, gpu) = (self.p.m, self.p.c.geo.hidden, self.p.c.gpu);
         if m == 0 || m > self.p.s.rows {
             return Err(GpuError::shape(
                 WHAT,
@@ -2001,12 +2046,13 @@ impl<'a> LayerProgram for Pass38<'a> {
         let key = port.key(at);
         let stream = self.p.c.gpu.stream();
         let s = &mut *self.p.s;
+        let g = self.p.c.geo;
         if !self.p.card.hostless(l) {
             port.hybrid().enqueue_download_pitched(
                 stream,
                 [&s.ffn_x, &s.route.weights],
                 &s.route.ids,
-                geo::N_USED + 1,
+                g.w_pitch(),
                 key,
             )?;
         }
@@ -2016,14 +2062,13 @@ impl<'a> LayerProgram for Pass38<'a> {
         let p = Places {
             ids: &s.route.ids,
             map: self.p.slots.buf(),
-            row_off: l * geo::EXPERTS,
-            n_expert: geo::EXPERTS,
+            row_off: l * g.experts,
+            n_expert: g.experts,
         };
-        self.p.c.k.handoff.enqueue_places_cols(
+        self.p.c.k.handoff.enqueue_places_cols_used(
             stream,
             &p,
-            geo::N_USED + 1,
-            self.p.m,
+            (g.n_used, g.w_pitch(), self.p.m),
             self.p.c.gpu.layer_sink(l)?,
             &mut s.sel,
         )

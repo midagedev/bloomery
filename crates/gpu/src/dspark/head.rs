@@ -1038,6 +1038,26 @@ impl Head {
                         }
                         p.w.rows()
                     }
+                    TargetHead::Mxfp8InPlace { qs, e } => {
+                        let (qs, e) = (&qs.w, &e.w);
+                        if qs.rows() == 0
+                            || qs.rows() != e.rows()
+                            || qs.cols() * 4 != hidden
+                            || e.cols() * 128 != hidden
+                        {
+                            return Err(refuse(format!(
+                                "an MXFP8 target matrix of {}x{} words and {}x{} scales; \
+                                 {hidden}-wide rows need n x {} words and n x {} scales",
+                                qs.rows(),
+                                qs.cols(),
+                                e.rows(),
+                                e.cols(),
+                                hidden / 4,
+                                hidden / 128
+                            )));
+                        }
+                        qs.rows()
+                    }
                     TargetHead::Q8_0(_) => {
                         return Err(refuse(format!(
                             "a {:?} target matrix {:?}: the head chain reads a Q8_0 matrix in \
@@ -1217,7 +1237,8 @@ impl Head {
             HeadSource::Target(
                 TargetHead::Q6KInPlace(_)
                 | TargetHead::Q8_0InPlace { .. }
-                | TargetHead::Bf16InPlace(_),
+                | TargetHead::Bf16InPlace(_)
+                | TargetHead::Mxfp8InPlace { .. },
             ) => {}
             HeadSource::Target(TargetHead::Q8_0(q)) | HeadSource::Own(q) => {
                 out.push(q.qs.buf().num_bytes() as u64);
@@ -1311,6 +1332,22 @@ impl Head {
                     y: &mut self.logits,
                 },
             ),
+            HeadSource::Target(TargetHead::Mxfp8InPlace { qs, e }) => {
+                gpu.q8f32().enqueue_e4m3_gemv(
+                    s,
+                    crate::q8f32::E4m3GemvArgs {
+                        w: crate::q8f32::E4m3Weight {
+                            qs: &qs.w,
+                            e: &e.w,
+                            scales: crate::q8f32::E4m3Scales::Mxfp8,
+                        },
+                        x: &self.normed,
+                        m,
+                        out: GemvOut::RowMajor,
+                        y: &mut self.logits,
+                    },
+                )
+            }
             HeadSource::Target(target) => {
                 let proj = target.q6k().ok_or(GpuError::State {
                     what: WHAT,

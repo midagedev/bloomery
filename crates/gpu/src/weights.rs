@@ -1134,6 +1134,342 @@ impl Weights {
         Ok(())
     }
 
+    /// Rename the resident weight `src` to `dst` in zero copies. Refused by
+    /// name when `src` is a roomed stack, absent, or `dst` is already resident.
+    pub fn rename(&mut self, src: &str, dst: String) -> Result<(), GpuError> {
+        const WHAT: &str = "Weights::rename";
+        self.refuse_roomed(WHAT, &[src])?;
+        if self.by_name.contains_key(&dst) {
+            return Err(GpuError::shape(WHAT, format!("{dst} is already resident")));
+        }
+        let w = self
+            .by_name
+            .remove(src)
+            .ok_or_else(|| GpuError::tensor(WHAT, src, "a resident weight"))?;
+        self.by_name.insert(dst, w);
+        Ok(())
+    }
+
+    /// Copy rows `r0 .. r0 + n` of `src` into a fresh `n × src.cols()` tensor
+    /// on `stream`.
+    fn slice_plane<T: DeviceCopy>(
+        what: &'static str,
+        stream: &CudaStream,
+        src: &DeviceTensor<T>,
+        r0: usize,
+        n: usize,
+    ) -> Result<DeviceTensor<T>, GpuError> {
+        let cols = src.cols();
+        // SAFETY: all `n * cols` elements are written by the copy below on
+        // `stream`; a failed copy drops the tensor unread.
+        let out = unsafe { DeviceTensor::<T>::unfilled(stream, n, cols)? };
+        let len = n * cols;
+        let off = u64::try_from(r0 * cols * size_of::<T>())
+            .map_err(|_| GpuError::shape(what, format!("row {r0} passes u64")))?;
+        // SAFETY: `r0 + n <= src.rows()` by caller check; both allocations are
+        // `cuMemAlloc` buffers that outlive the released windows.
+        let (mut dst, src_w) = unsafe {
+            (
+                window::<T>(out.buf().cu_deviceptr(), len, stream.context()),
+                window::<T>(src.buf().cu_deviceptr() + off, len, stream.context()),
+            )
+        };
+        let copied = dst.copy_from_device_raw(&src_w, stream);
+        drop(ManuallyDrop::into_inner(dst));
+        drop(ManuallyDrop::into_inner(src_w));
+        copied?;
+        Ok(out)
+    }
+
+    /// Split a resident row-major weight `src` along its rows into `dst_a`
+    /// (`0 .. first_rows`) and `dst_b` (`first_rows .. rows`) in `src`'s own
+    /// resident format, freeing `src`. Supports F32, BF16, Q8_0, MXFP8,
+    /// FP8_B128 and word-aligned K-quants. Load-time only.
+    pub fn split_rows(
+        &mut self,
+        stream: &CudaStream,
+        src: &str,
+        first_rows: usize,
+        dst_a: String,
+        dst_b: String,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "Weights::split_rows";
+        self.refuse_roomed(WHAT, &[src])?;
+        if dst_a == dst_b {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("split targets share name {dst_a}"),
+            ));
+        }
+        for name in [&dst_a, &dst_b] {
+            if self.by_name.contains_key(name) {
+                return Err(GpuError::shape(WHAT, format!("{name} is already resident")));
+            }
+        }
+        let Some(orig) = self.by_name.get(src) else {
+            return Err(GpuError::tensor(WHAT, src, "a resident weight"));
+        };
+        let total = orig.rows();
+        if first_rows == 0 || first_rows >= total {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{src} has {total} rows; cannot split at {first_rows}"),
+            ));
+        }
+        let second_rows = total - first_rows;
+        let (wa, wb) = match orig {
+            DevWeight::F32 { w, k } => (
+                DevWeight::F32 {
+                    w: Self::slice_plane(WHAT, stream, w, 0, first_rows)?,
+                    k: *k,
+                },
+                DevWeight::F32 {
+                    w: Self::slice_plane(WHAT, stream, w, first_rows, second_rows)?,
+                    k: *k,
+                },
+            ),
+            DevWeight::Bf16 { w, k } => (
+                DevWeight::Bf16 {
+                    w: Self::slice_plane(WHAT, stream, w, 0, first_rows)?,
+                    k: *k,
+                },
+                DevWeight::Bf16 {
+                    w: Self::slice_plane(WHAT, stream, w, first_rows, second_rows)?,
+                    k: *k,
+                },
+            ),
+            DevWeight::Q8_0 { qs, d, k } => (
+                DevWeight::Q8_0 {
+                    qs: Self::slice_plane(WHAT, stream, qs, 0, first_rows)?,
+                    d: Self::slice_plane(WHAT, stream, d, 0, first_rows)?,
+                    k: *k,
+                },
+                DevWeight::Q8_0 {
+                    qs: Self::slice_plane(WHAT, stream, qs, first_rows, second_rows)?,
+                    d: Self::slice_plane(WHAT, stream, d, first_rows, second_rows)?,
+                    k: *k,
+                },
+            ),
+            DevWeight::Mxfp8 { qs, e, k } => (
+                DevWeight::Mxfp8 {
+                    qs: Self::slice_plane(WHAT, stream, qs, 0, first_rows)?,
+                    e: Self::slice_plane(WHAT, stream, e, 0, first_rows)?,
+                    k: *k,
+                },
+                DevWeight::Mxfp8 {
+                    qs: Self::slice_plane(WHAT, stream, qs, first_rows, second_rows)?,
+                    e: Self::slice_plane(WHAT, stream, e, first_rows, second_rows)?,
+                    k: *k,
+                },
+            ),
+            DevWeight::Fp8B128 { qs, e, k } => (
+                DevWeight::Fp8B128 {
+                    qs: Self::slice_plane(WHAT, stream, qs, 0, first_rows)?,
+                    e: Self::slice_plane(WHAT, stream, e, 0, first_rows)?,
+                    k: *k,
+                },
+                DevWeight::Fp8B128 {
+                    qs: Self::slice_plane(WHAT, stream, qs, first_rows, second_rows)?,
+                    e: Self::slice_plane(WHAT, stream, e, first_rows, second_rows)?,
+                    k: *k,
+                },
+            ),
+            DevWeight::KQuant { ty, w, k } => {
+                let bsz = ty
+                    .blck_size()
+                    .and_then(|b| usize::try_from(b).ok())
+                    .ok_or_else(|| GpuError::shape(WHAT, format!("{src} is {ty}")))?;
+                let row_bytes = ty
+                    .type_size()
+                    .and_then(|b| usize::try_from(b).ok())
+                    .map(|b| b * (*k / bsz))
+                    .ok_or_else(|| GpuError::shape(WHAT, format!("{src} is {ty}")))?;
+                let a_bytes = first_rows * row_bytes;
+                let b_bytes = second_rows * row_bytes;
+                if !a_bytes.is_multiple_of(4) || !b_bytes.is_multiple_of(4) {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        format!(
+                            "{src} ({ty}, row {row_bytes} B): split at {first_rows}/{second_rows} \
+                             is not word-aligned"
+                        ),
+                    ));
+                }
+                let a_words = a_bytes / 4;
+                let b_words = b_bytes / 4;
+                let cols = w.cols();
+                let copy_span =
+                    |r: usize, off_w: usize, n_w: usize| -> Result<DeviceTensor<u32>, GpuError> {
+                        let out = DeviceTensor::<u32>::zeroed(stream, r, cols)?;
+                        let off = u64::try_from(off_w * size_of::<u32>()).map_err(|_| {
+                            GpuError::shape(WHAT, format!("word {off_w} passes u64"))
+                        })?;
+                        // SAFETY: `n_w <= r * cols` and `off_w + n_w <= w.buf().len()` because
+                        // `a_bytes + b_bytes == total * row_bytes`; both buffers outlive the
+                        // released windows.
+                        let (mut dst, src_w) = unsafe {
+                            (
+                                window::<u32>(out.buf().cu_deviceptr(), n_w, stream.context()),
+                                window::<u32>(w.buf().cu_deviceptr() + off, n_w, stream.context()),
+                            )
+                        };
+                        let copied = dst.copy_from_device_raw(&src_w, stream);
+                        drop(ManuallyDrop::into_inner(dst));
+                        drop(ManuallyDrop::into_inner(src_w));
+                        copied?;
+                        Ok(out)
+                    };
+                (
+                    DevWeight::KQuant {
+                        ty: *ty,
+                        w: copy_span(first_rows, 0, a_words)?,
+                        k: *k,
+                    },
+                    DevWeight::KQuant {
+                        ty: *ty,
+                        w: copy_span(second_rows, a_words, b_words)?,
+                        k: *k,
+                    },
+                )
+            }
+            _ => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("{src}: unsupported resident format for row split"),
+                ));
+            }
+        };
+        stream.synchronize()?;
+        self.by_name.remove(src);
+        self.by_name.insert(dst_a, wa);
+        self.by_name.insert(dst_b, wb);
+        Ok(())
+    }
+
+    /// Split a resident Q8_0, BF16 or F32 weight `src` into `dst_a`
+    /// (`0 .. first_rows`, keeping `src`'s format) and `dst_b`
+    /// (`first_rows .. rows`, widened exactly to [`DevWeight::F32`]), freeing
+    /// `src`. Used for merged `[hc_*_down | hc_*_inject]` tensors where the
+    /// tiny inject tail is read in F32. Load-time only.
+    pub fn split_rows_f32_tail(
+        &mut self,
+        stream: &CudaStream,
+        src: &str,
+        first_rows: usize,
+        dst_a: String,
+        dst_b: String,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "Weights::split_rows_f32_tail";
+        self.refuse_roomed(WHAT, &[src])?;
+        if dst_a == dst_b {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("split targets share name {dst_a}"),
+            ));
+        }
+        for name in [&dst_a, &dst_b] {
+            if self.by_name.contains_key(name) {
+                return Err(GpuError::shape(WHAT, format!("{name} is already resident")));
+            }
+        }
+        let Some(orig) = self.by_name.get(src) else {
+            return Err(GpuError::tensor(WHAT, src, "a resident weight"));
+        };
+        if matches!(orig, DevWeight::F32 { .. }) {
+            return self.split_rows(stream, src, first_rows, dst_a, dst_b);
+        }
+        let total = orig.rows();
+        if first_rows == 0 || first_rows >= total {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("{src} has {total} rows; cannot split at {first_rows}"),
+            ));
+        }
+        let second_rows = total - first_rows;
+        if let DevWeight::Q8_0 { qs, d, k } = orig {
+            let k = *k;
+            let tail_qs = Self::slice_plane(WHAT, stream, qs, first_rows, second_rows)?;
+            let tail_d = Self::slice_plane(WHAT, stream, d, first_rows, second_rows)?;
+            let hqs = tail_qs.buf().to_host_vec(stream)?;
+            let hd = tail_d.buf().to_host_vec(stream)?;
+            let mut vals = vec![0.0f32; second_rows * k];
+            for (b, &scale_bits) in hd.iter().enumerate() {
+                let scale = crate::flash::half_bits_to_f32(scale_bits);
+                let base = b * 32;
+                for w_idx in 0..8 {
+                    let word = hqs[b * 8 + w_idx];
+                    for j in 0..4 {
+                        let code = ((word >> (8 * j)) as u8 as i8) as f32;
+                        vals[base + w_idx * 4 + j] = code * scale;
+                    }
+                }
+            }
+            let wb = DevWeight::F32 {
+                w: DeviceTensor::upload(stream, &vals, second_rows, k)?,
+                k,
+            };
+            // Pad `dst_a` to a multiple of 16 rows (zero-padded tail) so wide
+            // `enqueue_gemm32` computes `[down | inject]` in one fused GEMM
+            // without an extra `f32_tile_gemm` launch. Decode only reads the
+            // first `first_rows` rows.
+            let pad_rows = total.next_multiple_of(16);
+            let wa = if pad_rows == total {
+                stream.synchronize()?;
+                self.by_name.remove(src).expect("checked above")
+            } else {
+                let (qs_cols, d_cols) = (qs.cols(), d.cols());
+                let mut pqs = DeviceBuffer::<u32>::zeroed(stream, pad_rows * qs_cols)?;
+                let mut pd = DeviceBuffer::<u16>::zeroed(stream, pad_rows * d_cols)?;
+                crate::WindowMut::of_mut(&mut pqs, 0, qs.buf().len())?
+                    .copy_from_device_raw(qs.buf(), stream)?;
+                crate::WindowMut::of_mut(&mut pd, 0, d.buf().len())?
+                    .copy_from_device_raw(d.buf(), stream)?;
+                stream.synchronize()?;
+                let _ = self.by_name.remove(src);
+                DevWeight::Q8_0 {
+                    qs: DeviceTensor::from_buf(pqs, pad_rows, qs_cols)?,
+                    d: DeviceTensor::from_buf(pd, pad_rows, d_cols)?,
+                    k,
+                }
+            };
+            self.by_name.insert(dst_a, wa);
+            self.by_name.insert(dst_b, wb);
+            return Ok(());
+        }
+        let (wa, wb) = match orig {
+            DevWeight::Bf16 { w, k } => {
+                let k = *k;
+                let a = DevWeight::Bf16 {
+                    w: Self::slice_plane(WHAT, stream, w, 0, first_rows)?,
+                    k,
+                };
+                let tail = Self::slice_plane(WHAT, stream, w, first_rows, second_rows)?;
+                let hw = tail.buf().to_host_vec(stream)?;
+                let mut vals = Vec::with_capacity(second_rows * k);
+                for word in hw {
+                    vals.push(f32::from_bits((word & 0xffff) << 16));
+                    vals.push(f32::from_bits(word & 0xffff_0000));
+                }
+                let b = DevWeight::F32 {
+                    w: DeviceTensor::upload(stream, &vals, second_rows, k)?,
+                    k,
+                };
+                (a, b)
+            }
+            _ => {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!("{src}: expected Q8_0, BF16 or F32 for split_rows_f32_tail"),
+                ));
+            }
+        };
+        stream.synchronize()?;
+        self.by_name.remove(src);
+        self.by_name.insert(dst_a, wa);
+        self.by_name.insert(dst_b, wb);
+        Ok(())
+    }
+
     /// The resident weight for `name` — a file tensor name, or the `derived.`
     /// name an architecture filed a derived weight under.
     pub fn get(&self, name: &str) -> Option<&DevWeight> {

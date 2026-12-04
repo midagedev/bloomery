@@ -9,6 +9,7 @@
 
 pub mod inkling2;
 pub mod qwen3moe;
+pub mod qwen4exp;
 
 #[cfg(target_os = "macos")]
 use std::path::Path;
@@ -31,11 +32,18 @@ pub struct Takes {
 }
 
 /// The families that are not the default session, a row each.
-pub const FAMILIES: &[Takes] = &[Takes {
-    arch: inkling2::ARCH,
-    draft: false,
-    mx8: true,
-}];
+pub const FAMILIES: &[Takes] = &[
+    Takes {
+        arch: inkling2::ARCH,
+        draft: false,
+        mx8: true,
+    },
+    Takes {
+        arch: qwen4exp::ARCH,
+        draft: false,
+        mx8: false,
+    },
+];
 
 /// What the session every other architecture string goes to takes: a draft, and no MXFP8 coda.
 pub const DEFAULT: Takes = Takes {
@@ -71,6 +79,7 @@ pub fn fit_at(
 ) -> Result<Fits, Unfit> {
     match split.architecture() {
         Some(inkling2::ARCH) => inkling2::plan::fit_at(split, model, asked, cap, free),
+        Some(qwen4exp::ARCH) => qwen4exp::plan::fit_at(split, model, asked, cap, free),
         _ => qwen3moe::plan::fit_at(split, model, asked, cap, free),
     }
 }

@@ -402,14 +402,12 @@ pub const fn qwen38_gate_up(ty: GgmlType) -> Option<GateUpEntry> {
 
 /// The card down entry `Body38`'s card leg runs a routed down stack of `ty`
 /// with: the table's [`kernels::down`] row of a type [`planes_leg_down`] admits
-/// over the one form its buffers hold, the 32-value [`DownAct::Q8Blocks32`],
-/// whose prompt GEMM the table names.
+/// (over either [`DownAct::Q8Blocks32`] or [`DownAct::Q8Act`]), whose prompt
+/// GEMM the table names.
 #[must_use]
 pub const fn qwen38_down(ty: GgmlType) -> Option<DownEntry> {
     match kernels::down(ty) {
-        Some((e, DownAct::Q8Blocks32)) if planes_leg_down(ty) && kernels::gemm(ty).is_some() => {
-            Some(e)
-        }
+        Some((e, _)) if planes_leg_down(ty) && kernels::gemm(ty).is_some() => Some(e),
         _ => None,
     }
 }
@@ -1160,6 +1158,9 @@ mod tests {
     /// (the `Q8Act` downs join it).
     // PIN(2026-10-25): the gate·up arm gains IQ2_XS, IQ2_S, IQ1_S and IQ1_M with
     // their prompt GEMMs; the down arm is unchanged (their downs read `Q8Act`).
+    // PIN(2026-12-04): `qwen38_down` widened to `DownAct::Q8Act` as well (Q4_K,
+    // Q5_K, Q6_K, IQ* with prompt GEMMs) so Qwen4 UD-Q4_K_XL's Q5_K/Q6_K downs
+    // run on the card leg and card route rather than falling back to the host.
     #[test]
     fn qwen38_arms_are_its_legs_launches() {
         for ty in types() {
@@ -1185,8 +1186,19 @@ mod tests {
                 qwen38_down(ty).is_some(),
                 matches!(
                     ty,
-                    GgmlType::Q5_1
+                    GgmlType::Q4_K
+                        | GgmlType::Q5_K
+                        | GgmlType::Q6_K
+                        | GgmlType::Q5_1
                         | GgmlType::Q8_0
+                        | GgmlType::IQ2_XXS
+                        | GgmlType::IQ2_XS
+                        | GgmlType::IQ3_XXS
+                        | GgmlType::IQ1_S
+                        | GgmlType::IQ3_S
+                        | GgmlType::IQ2_S
+                        | GgmlType::IQ4_XS
+                        | GgmlType::IQ1_M
                         | GgmlType::IQ4_NL
                         | GgmlType::Q2_0
                         | GgmlType::NVFP4

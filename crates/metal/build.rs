@@ -257,6 +257,11 @@ fn main() {
         // The Inkling 2 prompt pass's row forms: after qk_clip, router_situ
         // and route, whose helpers they read.
         "ink2_pass",
+        // Four-stream gated hyper-connections, PLE and QSA (`qwen4exp`):
+        // hc_gated and ple read fault + norm; qsa reads fault + attention.
+        "hc_gated",
+        "ple",
+        "qsa",
     ] {
         let path = kernels_dir.join(format!("{name}.metal"));
         let source =

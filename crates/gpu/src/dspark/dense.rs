@@ -1183,15 +1183,37 @@ impl DenseLayers {
         ctx: usize,
         embed: EmbedTable,
     ) -> Result<DenseLayers, GpuError> {
-        let (dims, spec, features) = Self::dflash2_parts(hp, ctx)?;
+        let (dims, spec, features) = Self::dflash2_parts(hp, ctx, true)?;
         let embed = Some((embed, hp.mask_token));
         Self::assemble(gpu, &spec, dims, features, &GgufDraft(draft), embed)
+    }
+
+    /// [`DenseLayers::load_dflash2`] for a draft whose owner embeds the block from a host BF16 table
+    /// (`EmbedSource::OwnHost`), e.g. when the target is a checkpoint folder rather than a GGUF file.
+    pub fn load_dflash2_host_embed(
+        gpu: &Gpu,
+        draft: &Split,
+        hp: &Hparams,
+        ctx: usize,
+    ) -> Result<DenseLayers, GpuError> {
+        let (dims, spec, features) = Self::dflash2_parts(hp, ctx, false)?;
+        Self::assemble(gpu, &spec, dims, features, &GgufDraft(draft), None)
     }
 
     /// Card bytes of a DFlash2 draft's layers ([`DenseLayers::load_dflash2`]) at `ctx` positions,
     /// refused as the load refuses `hp`.
     pub fn dflash2_card_bytes(hp: &Hparams, ctx: usize) -> Result<u64, GpuError> {
-        let (dims, spec, features) = Self::dflash2_parts(hp, ctx)?;
+        Self::dflash2_card_bytes_for(hp, ctx, true)
+    }
+
+    /// [`DenseLayers::dflash2_card_bytes`] with `target_embed` selecting whether the layers hold the
+    /// target embedding staging buffer (`true`) or the owner embeds on the host (`false`).
+    pub fn dflash2_card_bytes_for(
+        hp: &Hparams,
+        ctx: usize,
+        target_embed: bool,
+    ) -> Result<u64, GpuError> {
+        let (dims, spec, features) = Self::dflash2_parts(hp, ctx, target_embed)?;
         Ok(dims.bytes(&spec, features))
     }
 
@@ -1199,6 +1221,7 @@ impl DenseLayers {
     fn dflash2_parts(
         hp: &Hparams,
         ctx: usize,
+        target_embed: bool,
     ) -> Result<(DenseDims, DenseSpec, Features), GpuError> {
         let dims = DenseDims {
             hidden: hp.n_embd,
@@ -1250,13 +1273,13 @@ impl DenseLayers {
             eps: hp.rms_eps,
             rope_theta: hp.rope_base,
             window: Some(hp.window),
-            block_causal: false,
+            block_causal: hp.causal,
             ctx,
         };
         let features = Features {
             per_row: Some(hp.window),
             conv: Some(c),
-            target_embed: true,
+            target_embed,
         };
         Ok((dims, spec, features))
     }
@@ -2202,6 +2225,7 @@ mod tests {
             head_dim: HEAD,
             rope_base: 1e4,
             rms_eps: 1e-6,
+            causal: false,
             window: WINDOW,
             n_ctx_train: 4096,
             block_size: BLOCK_MAX,
