@@ -43,7 +43,10 @@ if [ -n "$CRATES" ]; then
   TC="$HOME/.rustup/toolchains/$CHANNEL-$HOST/bin"
   FLAGS=()
   for c in $CRATES; do FLAGS+=(-p "$c"); done
-  "$TC/cargo" test "${FLAGS[@]}"
+  # The pinned cargo finds `rustc` on PATH (the rustup proxy), which picks its toolchain from the
+  # directory it runs in: a registry crate builds outside this tree and would take the default
+  # toolchain, mixing two compilers in one target dir (E0514). Name the pin for every rustc.
+  RUSTUP_TOOLCHAIN="$CHANNEL" "$TC/cargo" test "${FLAGS[@]}"
 else
   echo "==> pure-tests skipped (no pure crate changed vs $BASE)"
 fi
