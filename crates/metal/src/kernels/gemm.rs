@@ -351,35 +351,50 @@ fn check_half_rows(x: &Window<'_, u16, MetalDevice>, stride: usize) -> Result<()
     Ok(())
 }
 
+/// The dimensions every plain launch needs: nothing empty, the columns whole
+/// blocks of `block` values, the output stride a multiple of the four elements
+/// the edge store writes and at least the row.
+fn check_dims(
+    rows: usize,
+    cols: usize,
+    acts: usize,
+    y_stride: usize,
+    block: usize,
+) -> Result<(), DeviceError> {
+    if rows == 0 || cols == 0 || acts == 0 {
+        return Err(refuse(format!(
+            "{rows} weight rows by {cols} columns by {acts} activation rows is empty"
+        )));
+    }
+    if !cols.is_multiple_of(block) {
+        return Err(refuse(format!(
+            "{cols} columns are not whole blocks of {block}"
+        )));
+    }
+    if !y_stride.is_multiple_of(4) {
+        return Err(refuse(format!(
+            "the y stride {y_stride} is not a multiple of the four elements the edge store writes"
+        )));
+    }
+    if y_stride < rows {
+        return Err(refuse(format!(
+            "the y stride {y_stride} is narrower than its row of {rows} weight rows"
+        )));
+    }
+    Ok(())
+}
+
 /// The shape of `p`, refused by name when a window is not the shape's, the
 /// columns are not whole blocks, a stride is narrower than its row, or a
 /// count passes the kernel's 32-bit words.
 fn check(p: &GemmParams<'_>) -> Result<Shape, DeviceError> {
-    if p.rows == 0 || p.cols == 0 || p.acts == 0 {
-        return Err(refuse(format!(
-            "{} weight rows by {} columns by {} activation rows is empty",
-            p.rows, p.cols, p.acts
-        )));
-    }
-    if !p.cols.is_multiple_of(p.quant.values_per_block()) {
-        return Err(refuse(format!(
-            "{} columns are not whole blocks of {}",
-            p.cols,
-            p.quant.values_per_block()
-        )));
-    }
-    if !p.y_stride.is_multiple_of(4) {
-        return Err(refuse(format!(
-            "the y stride {} is not a multiple of the four elements the edge store writes",
-            p.y_stride
-        )));
-    }
-    if p.y_stride < p.rows {
-        return Err(refuse(format!(
-            "the y stride {} is narrower than its row of {} weight rows",
-            p.y_stride, p.rows
-        )));
-    }
+    check_dims(
+        p.rows,
+        p.cols,
+        p.acts,
+        p.y_stride,
+        p.quant.values_per_block(),
+    )?;
     let nblocks = p.cols / p.quant.values_per_block();
     let weight_end = weight_bytes(p.quant, p.rows, nblocks)
         .ok_or_else(|| refuse(format!("{} rows of {} columns wrap", p.rows, p.cols)))?;
@@ -742,5 +757,130 @@ impl Kernels {
             GemmPath::TensorOps => (d.groups_acts, d.groups_rows),
         };
         slot.dispatch_groups(x, y, GEMM_THREADS)
+    }
+}
+
+/// One dense-f16 GEMM: `rows` weight rows of binary16 words over `cols`
+/// columns against `acts` activation rows, `y = W . x` or `y += W . x`. The
+/// tower's weights, narrowed from bf16 at load: the entries are
+/// `gemm.metal`'s `gemm_dense_*`, the quantized tile body over a block of 32
+/// stored words, so the f16 operand's products accumulate in f32 exactly.
+/// The bias is [`Kernels::bias_rows`]'s: added to the output before a
+/// [`GemmMode::Residual`] launch or after a [`GemmMode::Store`] one.
+pub struct DenseGemmParams<'w> {
+    /// The weight rows N: the output's columns.
+    pub rows: usize,
+    /// The input columns K, a multiple of 32 (the tile's K step).
+    pub cols: usize,
+    /// The activation rows R: the output's rows.
+    pub acts: usize,
+    /// The weights' bytes: `rows * cols` binary16 words, the window on 8
+    /// bytes (the staging's `half4` loads).
+    pub weights: Window<'w, u8, MetalDevice>,
+    /// The activations, `acts` rows of `cols` values: f32 rows (cast, checked,
+    /// as they are staged) or half rows a [`Kernels::gemm_x`] cast.
+    pub x: GemmX<'w>,
+    /// The output, `acts` rows of `rows` values.
+    pub y: WindowMut<'w, f32, MetalDevice>,
+    /// The f32 elements between the output rows, at least `rows` and a
+    /// multiple of four.
+    pub y_stride: usize,
+    /// What the GEMM does with its output.
+    pub mode: GemmMode,
+    /// The fault word a raise lands in (the f16 operand's range check).
+    pub fault: &'w MetalFaultWord,
+    /// The layer a raise is recorded in.
+    pub layer: u32,
+}
+
+/// The dense-f16 GEMM's pipelines: `[epilogue]` over f32 rows and over half
+/// rows. They are the simdgroup path's whichever path the device runs the
+/// quantized GEMMs on (the vision tower runs this one on every Mac).
+pub struct DenseGemm {
+    f32_rows: [Pipeline; 2],
+    half_rows: [Pipeline; 2],
+}
+
+impl DenseGemm {
+    /// The pipelines from the library that holds `gemm.metal` (the device's
+    /// main library, not the tensor-op one).
+    pub fn new(library: &Library) -> Result<Self, DeviceError> {
+        Ok(Self {
+            f32_rows: [
+                library.pipeline("gemm_dense_store_f16")?,
+                library.pipeline("gemm_dense_resid_f16")?,
+            ],
+            half_rows: [
+                library.pipeline("gemm_dense_store_h16")?,
+                library.pipeline("gemm_dense_resid_h16")?,
+            ],
+        })
+    }
+
+    /// The floating-point operations of one launch: `2 N K R`.
+    #[must_use]
+    pub fn flops(rows: usize, cols: usize, acts: usize) -> f64 {
+        2.0 * rows as f64 * cols as f64 * acts as f64
+    }
+
+    /// Encode one dense-f16 GEMM dispatch on `encoder`. Every window is
+    /// checked against the shape first; nothing is encoded for a launch that
+    /// is refused.
+    #[must_use = "a refused launch encoded nothing"]
+    pub fn launch(
+        &self,
+        encoder: &mut ComputeEncoder<'_>,
+        p: DenseGemmParams<'_>,
+    ) -> Result<(), DeviceError> {
+        const BLOCK: usize = 32;
+        check_dims(p.rows, p.cols, p.acts, p.y_stride, BLOCK)?;
+        let weight_end = p
+            .rows
+            .checked_mul(p.cols)
+            .and_then(|words| words.checked_mul(2))
+            .ok_or_else(|| refuse(format!("{} rows of {} columns wrap", p.rows, p.cols)))?;
+        let y_end = (p.acts - 1)
+            .checked_mul(p.y_stride)
+            .and_then(|at| at.checked_add(p.rows))
+            .ok_or_else(|| refuse(format!("{} rows of stride {} wrap", p.acts, p.y_stride)))?;
+        let acts = check_windows(&Windows {
+            weights: &p.weights,
+            weight_end,
+            x: &p.x,
+            acts: p.acts,
+            cols: p.cols,
+            y: &p.y,
+            y_end,
+        })?;
+        let w_start = p.weights.byte_range()?.start.get();
+        if !w_start.is_multiple_of(8) {
+            return Err(refuse(format!(
+                "the dense weights start {w_start} bytes into their buffer: the staging loads half4"
+            )));
+        }
+        let args = args_bytes([
+            word(WHAT, "the column count", p.cols)?,
+            word(WHAT, "the weight row count", p.rows)?,
+            acts,
+            word(WHAT, "the x stride", p.x.stride())?,
+            word(WHAT, "the y stride", p.y_stride)?,
+            p.layer,
+        ]);
+        let pipelines = match p.x {
+            GemmX::F32 { .. } => &self.f32_rows,
+            GemmX::F16 { .. } => &self.half_rows,
+        };
+        encoder.set_pipeline(&pipelines[p.mode.at()]);
+        let mut slot = Bindings::new(encoder);
+        slot.set(Binding::of(&p.weights)?)?;
+        match &p.x {
+            GemmX::F32 { x, .. } => slot.set(Binding::of(x)?)?,
+            GemmX::F16 { x, .. } => slot.set(Binding::of(x)?)?,
+        }
+        slot.set(Binding::of_mut(&p.y)?)?;
+        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set(p.fault.binding())?;
+        let (gx, gy) = simdgroup_grid(p.rows.div_ceil(GEMM_ROWS), p.acts.div_ceil(GEMM_ACTS));
+        slot.dispatch_groups(gx, gy, GEMM_THREADS)
     }
 }

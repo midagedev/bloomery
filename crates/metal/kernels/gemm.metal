@@ -510,6 +510,39 @@ GEMM_H16_ENTRIES(a8h, A8H)
 GEMM_H16_ENTRIES(q8_0, Q8_0)
 GEMM_H16_ENTRIES(q5k, Q5K)
 
+// Dense 16-bit weights, the vision tower's (narrowed from bf16 at load, so
+// the weight rows are binary16 words: no scale, no decode). A block is 32
+// weights of one row, the K step (the tile reads whole blocks: the columns are
+// a multiple of 32), staged as two chunks of 16, each read as four half4s; the
+// window starts on 8 bytes (the launcher checks it). The tile body is the
+// quantized weights' own, so the f16 arm multiplies the stored words exactly:
+// the product of two half values accumulates in f32 without a rounding. No
+// segmented or f32-operand entry: the tower's GEMMs are plain and half.
+struct DenseF16 {
+    struct Block {
+        half4 v[8];
+    };
+
+    static inline int values_per_block() {
+        return 32;
+    }
+
+    // `il` picks the chunk of 16 in the block.
+    template <typename T>
+    static inline void dequant16(device const Block & blk,
+                                 short il,
+                                 thread matrix<T, 4, 4> & reg) {
+        FOR_UNROLL(short i = 0; i < 4; ++i) {
+            reg[i] = vec<T, 4>(blk.v[4 * il + i]);
+        }
+    }
+};
+
+GEMM_ENTRY(dense_store_f16, DenseF16, half, false, gemm_kernel)
+GEMM_ENTRY(dense_resid_f16, DenseF16, half, true, gemm_kernel)
+GEMM_H16_ENTRY(dense_store_h16, DenseF16, false, gemm_kernel, GemmArgs)
+GEMM_H16_ENTRY(dense_resid_h16, DenseF16, true, gemm_kernel, GemmArgs)
+
 // The argument block of the activations' cast, bound by value at slot 2.
 struct GemmCastArgs {
     uint cols;     // the values of a row, a multiple of four

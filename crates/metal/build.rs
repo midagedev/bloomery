@@ -262,6 +262,11 @@ fn main() {
         "hc_gated",
         "ple",
         "qsa",
+        // The vision tower's attention: self-contained, after every owner.
+        "vit_attn",
+        // The tower's pointwise passes read the GEMM staging's checked cast
+        // (gemm_shared) and the fault's raise.
+        "vit",
     ] {
         let path = kernels_dir.join(format!("{name}.metal"));
         let source =

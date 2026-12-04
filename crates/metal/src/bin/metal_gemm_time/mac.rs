@@ -81,7 +81,8 @@
 //!
 //! `--routed` times the experts' grouped GEMM over a route table instead of
 //! the dense shapes (`routed.rs`, with its own `--rows`, `--skew` and
-//! `--hot`).
+//! `--hot`). `--dense` times the vision tower's dense-f16 GEMM at the tower's
+//! shapes (`dense.rs`, with its own `--shape`, `--trials` and `--no-check`).
 //!
 //! The header's `gemm:` line names the device's GPU architecture, whether
 //! it reports Metal 4's family, the matrix-unit rule's verdict and the GEMM
@@ -113,6 +114,15 @@ mod oracle;
 )]
 mod synthetic;
 
+#[path = "../shared/busy.rs"]
+mod busy;
+mod dense;
+#[path = "../shared/gpu_time.rs"]
+#[allow(
+    dead_code,
+    reason = "the dense arm reads the timed buffer; the other probes read the rest"
+)]
+mod gpu_time;
 mod mlx;
 mod routed;
 mod variants;
@@ -445,9 +455,13 @@ fn run(args: Vec<String>) -> Result<(), String> {
              [--only SUBSTRING]... [--quant NAME]... [--shape N:K:R]... [--copies N] [--trace] [--warm-ms N] [--hash] [--pipelines] \
              [--src NAME:ROWS:ACTS:THREADS:ORDER:PATH]... [--tensor-src NAME:ROWS:ACTS:THREADS:ORDER:PATH]...\n\
              metal_gemm_time --dump-source PATH | --dump-tensor-source PATH\n\
-             metal_gemm_time --routed [--rows U]... [--skew S]... [--arm NAME]... [--hot] [--trials N] [--hash]"
+             metal_gemm_time --routed [--rows U]... [--skew S]... [--arm NAME]... [--hot] [--trials N] [--hash]\n\
+             metal_gemm_time --dense [--shape N:K:R]... [--trials N] [--no-check]"
         );
         return Ok(());
+    }
+    if args.iter().any(|a| a == "--dense") {
+        return dense::main(&args);
     }
     for name in [
         "--trials",

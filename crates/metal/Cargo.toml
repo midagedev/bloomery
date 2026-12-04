@@ -50,6 +50,14 @@ name = "metal_scan"
 path = "src/bin/metal_scan.rs"
 required-features = ["pipeline-scan"]
 
+[[bin]]
+name = "gate_metal_vit_attn"
+path = "src/bin/gate_metal_vit_attn.rs"
+
+[[bin]]
+name = "gate_metal_vit_kernels"
+path = "src/bin/gate_metal_vit_kernels.rs"
+
 # The Metal move proof (tools/metal-compare.sh): what a change that should not move a kernel is
 # checked by, in place of a timing sitting. Both are off in every build the gates and the
 # serve binary use, so their host code is the shipped code.

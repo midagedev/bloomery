@@ -54,10 +54,14 @@ use bloomery_metal::kernels::{
 };
 use bloomery_metal::library::{Library, Pipeline, SOURCE};
 
+#[path = "../shared/busy.rs"]
+mod busy;
 #[path = "../shared/gpu_time.rs"]
 mod gpu_time;
 #[path = "mlx.rs"]
 mod mlx;
+#[path = "vit72.rs"]
+mod vit72;
 
 use gpu_time::{Timed, WARMUPS, time_arm};
 
@@ -733,7 +737,9 @@ us_min, us_p90, kv_bytes, gbps.
   --no-phases   skip the phase arms and the self-check they need
   --no-mlx      skip MLX's kernels (sdpa_vector and its two passes) on the same cache
   --variants    time the segmented flash of each source variant (VARIANTS) at every split scene,
-                and the fold as a merge dispatch after the `nofold` variant"
+                and the fold as a merge dispatch after the `nofold` variant
+  --vit72       the vision tower's attention instead (vit72.rs): --heads H --head D --n LIST
+                --trials N (1..=9) --sweep --no-check"
     );
 }
 
@@ -873,6 +879,9 @@ pub fn main() -> ExitCode {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         help();
         return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--vit72") {
+        return vit72::main(&args);
     }
     let run = match parse(&args) {
         Ok(run) => run,

@@ -73,6 +73,8 @@ mod rows;
 mod seg;
 mod shortconv;
 mod shortconv_geom;
+pub mod vit;
+pub mod vit_attn;
 
 pub use attention::AttentionPrefillParams;
 pub use attention::AttentionRowsParams;
@@ -106,8 +108,8 @@ pub use embed::EmbedParams;
 pub use experts::{APART_DOWN, APART_GATE_UP, FoldParams, PairParams, SharedPlan, shared_entry};
 pub use experts_geom::{EXPERT_K, EXPERT_SLOTS, ROUTED_IDS, SHARED_SLOT};
 pub use gemm::{
-    GEMM_ACTS, GEMM_ROWS, GEMM_THREADS, GemmMode, GemmParams, GemmSegParams, GemmX, GemmXParams,
-    Operand,
+    DenseGemm, DenseGemmParams, GEMM_ACTS, GEMM_ROWS, GEMM_THREADS, GemmMode, GemmParams,
+    GemmSegParams, GemmX, GemmXParams, Operand,
 };
 pub use geometry::{
     BLOCK_VALUES, HEAD_COLS, MAX_SEGMENTS, PARTIALS_PER_HEAD, ROWS_PER_GROUP, ROWS_PER_SIMD_GROUP,
