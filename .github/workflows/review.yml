@@ -27,13 +27,12 @@
 #   files at most two issues a run.
 name: Shingler
 
+# Manual on-demand review only (workflow_dispatch) — no automatic wait/re-review loop on every PR push.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       pr:
-        description: Pull request number to review (a full review, past the re-review cap)
+        description: Pull request number to review
         required: true
 
 permissions:

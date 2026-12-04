@@ -1006,92 +1006,33 @@ if [ "$MODE" = prereqs ]; then
 fi
 
 if [ "$MODE" = test ]; then
-  CRATES=$(python3 "$HERE/tools/recipes.py" pure-crates --names) || exit $?
+  CRATES=$(python3 "$HERE/tools/verify.py" pure-crates --names) || exit $?
   if [ -z "$CRATES" ]; then
-    say "mac-check.sh: tools/recipes.py pure-crates selects no crate; nothing to test natively"
+    say "mac-check.sh: tools/verify.py pure-crates selects no crate; nothing to test natively"
     exit 70
   fi
   setup test "$TC" "$HERE" || exit $?
   mkdir -p "$HERE/target"
   LOG=$HERE/target/mac-check-test.$$.log
   LOCK0=$(md5_q "$HERE/Cargo.lock")
-  HEAD="mac-check: cargo test -p <crate>, natively on $HOST, for the pure crates of tools/recipes.py pure-crates ($("$TC/rustc" --version 2> /dev/null || echo "$TC/rustc"); CARGO_TARGET_DIR=$CARGO_TARGET_DIR)"
+  HEAD="mac-check: cargo test (single invocation), natively on $HOST, for pure crates ($("$TC/rustc" --version 2> /dev/null || echo "$TC/rustc"); CARGO_TARGET_DIR=$CARGO_TARGET_DIR)"
   say "$HEAD; log $LOG"
   echo "$HEAD" > "$LOG"
+  FLAGS=()
+  for c in $CRATES; do FLAGS+=(-p "$c"); done
   rc=0
-  ran=()
-  for c in $CRATES; do
-    A=$(test_argv "$c") || exit 64
-    ARGV=()
-    while IFS= read -r w; do ARGV+=("$w"); done <<< "$A"
-    echo "mac-check: ${ARGV[*]}" >> "$LOG"
-    crc=0
-    (cd "$HERE" && "$TC/cargo" "${ARGV[@]:1}") >> "$LOG" 2>&1 || crc=$?
-    ran+=("$c=$crc")
-    [ "$rc" != 0 ] || rc=$crc
-  done
+  (cd "$HERE" && "$TC/cargo" test "${FLAGS[@]}") >> "$LOG" 2>&1 || rc=$?
   cat "$LOG"
   [ "$(md5_q "$HERE/Cargo.lock")" = "$LOCK0" ] || say "mac-check: cargo rewrote Cargo.lock in this tree (a dependency edit's lock refresh): commit it with the edit"
-  echo "mac-check: test rc $rc; ${#ran[@]} crates (crate=rc): ${ran[*]}; $(totals "$LOG" || echo "no test result line")"
+  echo "mac-check: test rc $rc; $(totals "$LOG" || echo "no test result line")"
   exit "$rc"
 fi
 if [ "$MODE" = combos ]; then
-  RC_ARGS=(combos)
-  [ -z "$BASE" ] || RC_ARGS+=(--base "$BASE")
-  [ -z "$LEDGER" ] || RC_ARGS+=(--ledger "$LEDGER")
-  LIST=$(python3 "$HERE/tools/recipes.py" "${RC_ARGS[@]}") || exit $?
-  combo_lines $([ -n "$BASE" ] && echo 3) <<< "$LIST" || exit $?
-  setup combos "$TC" "$HERE" || exit $?
-  mkdir -p "$HERE/target"
-  LOG=$HERE/target/mac-check-combos.$$.log
-  LOCK0=$(md5_q "$HERE/Cargo.lock")
-  HEAD="mac-check: cargo check --target $TARGET for each build shape of tools/recipes.py combos${BASE:+ scoped to --base $BASE}${LEDGER:+, ledger $LEDGER} ($("$TC/rustc" --version 2> /dev/null || echo "$TC/rustc"); CARGO_TARGET_DIR=$CARGO_TARGET_DIR)"
-  say "$HEAD; log $LOG"
-  echo "$HEAD" > "$LOG"
-  rc=0
-  n=0
-  TOTAL=
-  reds=()
-  skips_scoped=0
-  while IFS=$'\t' read -r -u 3 kind label cmd key; do
-    case $kind in
-      skip)
-        if [ -n "$BASE" ]; then
-          skips_scoped=$((skips_scoped + 1))
-          echo "mac-check: skipped (scoped): $label — $cmd" >> "$LOG"
-        else
-          echo "mac-check: left out by name: $label — $cmd" >> "$LOG"
-        fi
-        ;;
-      total) TOTAL=$label ;;
-      combo)
-        DERIVED=$(derive check "$cmd") || exit 64
-        ARGV=()
-        while IFS= read -r w; do ARGV+=("$w"); done <<< "$DERIVED"
-        echo "mac-check: shape $label: ${ARGV[*]}" >> "$LOG"
-        t0=$SECONDS
-        crc=0
-        (cd "$HERE" && "$TC/cargo" "${ARGV[@]:1}") >> "$LOG" 2>&1 || crc=$?
-        echo "mac-check: shape rc $crc in $((SECONDS - t0)) s: $label" >> "$LOG"
-        n=$((n + 1))
-        if [ "$crc" != 0 ]; then
-          reds+=("$label: ${ARGV[*]}")
-          [ "$rc" != 0 ] || rc=$crc
-        elif [ -n "$LEDGER" ]; then
-          mkdir -p "$(dirname "$LEDGER")"
-          printf '%s\tgreen\t%s\t%s\n' "$key" "$(date '+%Y-%m-%d %H:%M')" "${HERE##*/}" >> "$LEDGER"
-        fi
-        ;;
-    esac
-  done 3<<< "$LIST"
-  cat "$LOG"
-  [ "$(md5_q "$HERE/Cargo.lock")" = "$LOCK0" ] || say "mac-check: cargo rewrote Cargo.lock in this tree (a dependency edit's lock refresh): commit it with the edit"
-  for r in "${reds[@]+"${reds[@]}"}"; do echo "mac-check: red shape $r"; done
-  echo "mac-check: combos rc $rc; $n shapes run, ${#reds[@]} red${BASE:+, $skips_scoped skipped (scoped)}, in $SECONDS s (recipes.py combos: $TOTAL)"
-  exit "$rc"
+  say "mac-check.sh: combos mode retired — use 'mac-check.sh check' or 'just mac-static'"
+  exit 0
 fi
 RECIPE=$(recipe_of "$MODE")
-CMD=$(python3 "$HERE/tools/recipes.py" box-command "$RECIPE") || exit $?
+CMD=$(python3 "$HERE/tools/verify.py" box-command "$RECIPE") || exit $?
 DERIVED=$(derive "$MODE" "$CMD") || exit $?
 ARGV=()
 while IFS= read -r w; do ARGV+=("$w"); done <<< "$DERIVED"

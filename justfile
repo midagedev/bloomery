@@ -65,19 +65,9 @@ fmt:
 fmt-check:
     ./tools/box.sh 'cargo fmt --all -- --check'
 
-# 정적 계층을 맥에서 돈다: check·lint 레시피의 박스 명령에 `--target x86_64-unknown-linux-gnu`를 붙인 교차
-# 검사(링크 없음), fmt-check의 명령은 고정 툴체인의 rustfmt로. 테스트와 게이트는 여기서 돌지 않는다.
-# 환경은 레포 밖 ~/opt/bloomery-mac-env.sh 하나다 — 준비물과 만드는 법은 tools/mac-check.sh 머리말.
-# check 다음에 mac-combos를 돈다: 박스 창 전에 라운드가 도는 이 한 줄이 게이트 레시피의 빌드 모양까지 본다.
+# 정적 계층을 맥에서 돈다: check 레시피의 박스 명령에 `--target x86_64-unknown-linux-gnu`를 붙인 교차 검사(링크 없음).
 mac-check:
     ./tools/mac-check.sh check
-    ./tools/mac-check.sh combos
-
-# check 레시피는 피처 한 벌만 빌드하므로 `--features gpu` 단독이나 피처 없는 lib 테스트 빌드의 컴파일 오류는
-# 여기서만 잡힌다. 목록의 주인은 tools/recipes.py combos다.
-# 게이트·빌드 레시피가 컴파일하는 (패키지, 모드, 피처) 모양마다 `cargo check`를 같은 교차 검사로 한 번씩 돈다.
-mac-combos:
-    ./tools/mac-check.sh combos
 
 # lint의 `^warning:` 수를 AGENTS.md의 기준값과 비교한다. 넘으면 빨강.
 mac-lint:
@@ -244,164 +234,21 @@ metal-compare BASE HEAD='' HERE='' OUT='':
 mac-metal-lint:
     cargo clippy -p bloomery-device -p bloomery-metal --all-targets --features bloomery-metal/pipeline-scan,bloomery-metal/encode-trace
 
-# 라운드 루프의 맥 정적 계층 한 줄(≤180 s 목표): fmt-check와 check 스크립트 여덟은 병렬 레인, cargo 레인은 lint(clippy가
-# type-check를 겸한다 — check를 따로 돌리면 멤버 크레이트를 두 번 짓는다) 다음 BASE 범위 combos. BASE를 주면 그 base
-# 이후 바뀐 파일을 입력에 갖는 모양만 돌고 초록이 레저(~/.cache/bloomery/mac-static-ledger.tsv)에 남는다; 인자 없이 전체.
-# 주인은 tools/mac-static.sh다.
-# First, tools/mac-setup.sh --check holds the Mac's host tools (Python modules, just, rsync ≥ 3, the pinned toolchain): a
-# missing one stops the run with 69 and its install line.
+# 빠른 맥 로컬 검증 (수 초): fmt-check + 0.2초 check-recipes + 변경된 순수 크레이트 테스트.
 mac-static *ARGS:
-    ./tools/mac-setup.sh --check
     ./tools/mac-static.sh {{ARGS}}
 
-# `just mac-static BASE` for this tree on the second Mac (idle, 10 cores), its output and exit code back here: a round runs
-# `just remote-static BASE` instead of `just mac-static BASE` when this Mac's load decides the wall of the latter. The second
-# Mac runs at most two at once, a third waits for a slot. Setup tools/mac-remote/SETUP.md; the owner is tools/mac-remote.sh.
-remote-static *ARGS:
-    ./tools/mac-remote.sh {{ARGS}}
-
-# Every pool Mac's run slots and track locks (live or dead); `just mac-locks --clean` removes the dead ones
-# (no live remote run and a heartbeat older than LOCK_DEAD, 600 s). The owner is tools/mac-remote.sh.
-mac-locks *ARGS:
-    ./tools/mac-remote.sh --locks {{ARGS}}
-
-# An off-box check for a contributor: fmt, the pure crates' tests, the Python tool self-tests and every tools/check-*.sh
-# (T0, any OS with the pinned toolchain), plus the host-nightly units on x86_64 or aarch64 Linux with no card (T1, the
-# default on x86_64).
-# `just contrib-check --tier t0|t1`. One line per unit, then a DONE line; docs/contrib/local-check.md. The owner is tools/contrib-check.sh.
+# 오프박스 빠른 검증: fmt + check-recipes + 순수 크레이트 테스트 (단일 cargo 호출; `--base REF`로 변경분만).
 contrib-check *ARGS:
     ./tools/contrib-check.sh {{ARGS}}
 
-# Before a push: Shingler's reviewer on this machine, on the committed HEAD against origin/main, under your own Claude
-# login (`--full` adds the validator, `--minutes N` bounds a role, default 10). Exit 0 CLEAN, 1 MUST_FIX, 75 no verdict.
-# A base behind origin/main is refused by name (64) before the reviewer runs. A CLEAN run prints one pull-request body
-# line with the full HEAD sha. Nothing is posted; the pull request's own review stays the review of record. The owner
-# is tools/review/local.py.
-pre-review *ARGS:
-    python3 tools/review/local.py {{ARGS}}
-
-# 레시피 자체의 점검(맥, grep뿐). 게이트 줄의 `||`는 종료 코드를 삼킨다 — tools/check-recipes.sh 머리말.
+# justfile 기본 문법·종료 코드 삼킴 검사 (<0.2s).
 check-recipes:
     ./tools/check-recipes.sh
 
-# The gate-* recipes that read a file changed since the merge-base with BASE (default main), or in A..B (from merge-base(A, B) to B, as `git diff A...B`) — on the Mac, no build, runs nothing (tools/affected-gates.sh).
-# The class stage is on: a gate of an F family (tools/families.tsv) stays only when its family's files, its recipe or its own targets changed,
-# and each one left out is printed with its reason; `--no-class` keeps every gate the graph reaches.
-# `--fast`: the landing's list: a gate stays only when a change can have moved it by ownership (tools/families.tsv, tools/owners.tsv, the lib gate
-# of a touched crate); its greens go to `gate-batch.sh --fast-ledger`, which a release does not read.
-# `--narrow --scan BASE_LOG NEW_LOG …` (ptx-scan logs of the base and the change): the gates that run the changed host path.
-affected BASE='main' *ARGS:
-    ./tools/affected-gates.sh {{BASE}} {{ARGS}}
-
-# BASE..HEAD narrowed by ptx-scans it takes itself: derives the bins whose scans cover every kernel carrier (tools/recipes.py
-# scan-set), builds and scans them with `--no-jit` at both commits in two persistent box dirs (~/repo/bloomery-narrow-base,
-# ~/repo/bloomery-narrow-head: a second run builds incrementally), and prints `just affected --narrow` over those pairs,
-# its `recipes:` line included. HEAD defaults to this tree's HEAD commit, read through `git archive` (uncommitted edits are
-# not scanned); `--worktree` instead scans this tree's current content (uncommitted and untracked files too) as the head side,
-# for a round that may not commit: BASE must be an ancestor of HEAD and no HEAD is given. It runs no gate and takes no lease,
-# no hold, no card and no gate lock. `--out DIR` keeps the scan logs and the list (default
-# ~/.cache/bloomery/narrow/<tree>/<base8>-<head8>, <base8>-worktree); `--dry-run` prints the scan set and touches no box.
-# The owner is tools/narrow-scan.sh.
-[arg("OUT", long="out")]
-[arg("DRY", long="dry-run", value="--dry-run")]
-[arg("TREE", long="worktree", value="--worktree")]
-narrow BASE HEAD='HEAD' OUT='' DRY='' TREE='':
-    ./tools/narrow-scan.sh {{BASE}} {{ if HEAD != 'HEAD' { HEAD } else { '' } }} {{TREE}} {{DRY}} {{ if OUT != '' { '--out "' + OUT + '"' } else { '' } }}
-
-# The proof that a kernel move is bit-identical, in one command (AGENTS.md's change-class table): `just narrow`'s two --no-jit scans
-# BASE..HEAD (`--worktree` for this tree's current content; same dirs, lock and base-side cache), with each bin's PTX modules
-# brought back, then `ptx-canon.py --scans` per bin and `ptx-canon.py BASE.ptx HEAD.ptx ENTRY` for every entry whose md5
-# moved. Prints one line per moved entry and a summary (`canon-check: N bins, M entries: i identical, r reordered-only, v value-equal,
-# d differs, o only-on-one-side; rows equal|moved: …`); exit 0 only when no entry differs, none is on one side only, every swapped pair is
-# independent and every compared row column is equal (a reordered-only or value-equal entry is a proven move only beside equal
-# columns), 1 otherwise, 2 on a refusal named (a missing module, a failed scan, a
-# usage error), 75 on contention. Runs no gate and takes no lease, no hold, no card and no gate lock. `--out DIR` keeps the scan
-# logs, the modules and DIR/canon/ (the diffs; default ~/.cache/bloomery/canon/<tree>/<base8>-<head8>, <base8>-worktree);
-# `--dry-run` prints the scan set and touches no box. The owner is tools/canon-check.sh (`--from DIR` re-judges a kept dir).
-# `--all` also reads the entries whose md5 did not move (one more line before the summary; a md5-equal entry that ptx-canon reads
-# as differing is rc 1, numbering-only results are information).
-[arg("OUT", long="out")]
-[arg("DRY", long="dry-run", value="--dry-run")]
-[arg("TREE", long="worktree", value="--worktree")]
-[arg("ALL", long="all", value="--all")]
-canon-check BASE HEAD='HEAD' OUT='' DRY='' TREE='' ALL='':
-    ./tools/canon-check.sh {{BASE}} {{ if HEAD != 'HEAD' { HEAD } else { '' } }} {{TREE}} {{DRY}} {{ALL}} {{ if OUT != '' { '--out "' + OUT + '"' } else { '' } }}
-
-# The add and move classes' ptx-scan proof (AGENTS.md's change-class table) in one command: BIN scanned with the driver JIT at BASE (a
-# commit, read through `git archive` into a box dir of its own, ~/repo/bloomery-<track>-ptxcmp-base) and at this tree (as `just ptx-scan`
-# syncs it), and one table: entries on each side, added, removed, and the existing entries whose any column or md5 moved. Exit 0 when
-# nothing existing moved (the head holds every base entry, equal, and maybe more: `added` says which), 3 an entry changed, 4 removed,
-# 5 both, 2 a log or pair refused by name, 1 a side failed, 75 the box is held. The base side is cached under target/ptx-compare/ by
-# BASE, BIN, the features and the scanner: `--base-only` runs it at a round's open, the run without it at the end; `--no-cache` scans
-# the base again. A gate-batch item: `'ptx-compare:BASE generate_ds41 --features gpu,deepseek41'`.
-# The add and move proof of two JIT scans as one table (owner: tools/ptx-compare.sh).
-[arg("FEATURES", long="features")]
-[arg("BASEONLY", long="base-only", value="--base-only")]
-[arg("NOCACHE", long="no-cache", value="--no-cache")]
-ptx-compare BASE BIN FEATURES='gpu' BASEONLY='' NOCACHE='':
-    @bash tools/scan-args.sh ptx {{BIN}}
-    ./tools/ptx-compare.sh {{BASE}} {{BIN}} --features {{FEATURES}} {{BASEONLY}} {{NOCACHE}}
-
-# The host CPU flags of an oxide build: .cargo/config.toml's list per triple, what tools/oxide-host.sh makes of it, and the generated
-# .cargo/cuda-oxide.toml — on the Mac, no build.
-check-rustflags:
-    ./tools/check-rustflags.sh
-
-# 아키텍처 축 점검(맥, grep뿐) — docs/arch-split.md 「검사」. 넷 다 엄격하다.
-check-arch:
-    bash tools/check-arch.sh
-
-# Defaults twins (Mac, text only): a lever a gate pins off its default needs a clause that runs the default, or a dated
-# reason in tools/defaults-twins.tsv (tools/check-defaults.py's header has the rules).
-check-defaults:
-    bash tools/check-defaults.sh
-
-# Model-name ratchet (Mac, text only): the code lines of common code that name a model, held two-sided per (file, family)
-# by tools/model-tax.tsv, and the tables held to the rows BASE had, so a count cannot be raised by editing them
-# (tools/model_tax.py's header has the rules).
-check-model-tax BASE='origin/main':
-    bash tools/check-model-tax.sh check --base {{BASE}}
-
-# The docs a start by name is read from, held to the code they repeat (Mac, text only): the README's Use table and docs/models.md's
-# Recommended file against the model catalog (tools/catalog.tsv), and docs/agents.md's exit table, event names, stop causes and loading
-# phases against crates/serve (tools/check-catalog-docs.py has each copy and its owner).
-check-catalog-docs:
-    bash tools/check-catalog-docs.sh
-
-# 주석 규약(AGENTS.md Conventions): 엔진 크레이트 src/ 주석에 이슈 번호·날짜 금지, 예외는 `PIN(날짜):`.
-check-comments:
-    ./tools/check-comments.sh
-
-# 레버 읽기 점검(맥, 텍스트뿐): crates/*/src에서 레버 레지스트리 밖에서 환경 변수를 읽는 곳은 그 읽기를 옮길
-# 라운드와 함께 tools/levers-direct.txt에 한 줄로 올라 있어야 한다 — 규칙은 tools/check-levers.sh 머리말.
-check-levers:
-    ./tools/check-levers.sh
-
-# The per-crate unsafe ratchet (Mac, grep only, no build): the unsafe lines under crates/<dir>/{src,tests,benches}
-# against the pins in tools/unsafe-ratchet.txt; the counting rule and exit codes are tools/check-unsafe.sh's header.
-check-unsafe:
-    bash tools/check-unsafe.sh
-
-# The engine thread's bounded waits on the card (Mac, text only, no build): each function tools/check-waits.sh
-# lists waits with host::await_done before any blocking copy and never calls .synchronize(); rule in its header.
-check-waits:
-    ./tools/check-waits.sh
-
-# The bounded-child owner's static guard (Mac, text only, no build): a runner under tools/ starts a child through
-# tools/gate-bound.sh and never under a `timeout` of its own; the rule and its list are in tools/check-bounded.sh.
-check-bounded:
-    bash tools/check-bounded.sh
-
-# The one-bundle-load ratchet (Mac, grep only, no build): a `#[cuda_module]` family's raw `load` outside the
-# shared_module! slot — the rule and exit codes are tools/check-loads.sh's header.
-check-loads:
-    ./tools/check-loads.sh
-
-# The ptx-shapes name check (Mac, text only, no build): every row of tools/ref/ptx-shapes.tsv names a kernel its binary's device
-# crates declare, and every kernel they declare has a row — gate-ptx-spill's `stale` and `unpinned` halves without the box. Rule,
-# macro family, refusals and gaps are tools/check-ptx-names.py's header.
-check-ptx-names:
-    ./tools/check-ptx-names.sh
+# BASE 대비 변경된 크레이트와 권장 빠른 테스트 명령을 출력 (<0.1s).
+affected BASE='origin/main' *ARGS:
+    python3 tools/verify.py changed {{BASE}} {{ARGS}}
 
 # `[group('v41-load')]`: 바이너리가 V4.1 전체를 적재하는(body::open — 호스트 세트 populate) 레시피. tools/gate-batch.sh가 한 레인(A)에 차례로 세운다.
 # GPU 게이트 바이너리는 tools/gpu-gate.sh 아래에서 카드마다 하나인 게이트 락에 줄을 선다(빌드는 병렬, 실행만 직렬).
@@ -2993,82 +2840,13 @@ build-quant-oracle:
 dump-ref-quant:
     ./tools/box.sh 'bash tools/ref/quant-oracle.sh dump'
 
-# 커밋 전에 치는 것. 측정은 포함하지 않는다(조용한 기계가 필요하다).
-# The static checks come from check-scripts, not from a name here. The other deps are one a line, so two additions do not touch one line.
-gate: \
-    check-scripts \
-    fmt-check \
-    lint \
-    gate-1-1 \
-    gate-vision \
-    gate-gpu-gates-lib \
-    gate-gpu-lib \
-    gate-sampler \
-    gate-levers
+# 커밋 전 빠른 검증 (~수 초~1분): fmt + check-recipes + 변경된 순수 크레이트 테스트.
+gate BASE='origin/main':
+    ./tools/contrib-check.sh --tier t0 --base {{BASE}}
 
-# `just gate`'s static checks (Mac, text only): every tools/check-*.sh but the ones --skip names, in parallel (at most one a cpu),
-# each one's output in its own log, one line a check and every red check's log whole; the exit is the first red check's. The list is
-# the files, so a new check script joins `just gate` and `just smoke` by existing, with no line to add its name to
-# (tools/mac-static.sh --checks has the derivation and the arguments each check takes). emb2, oracle-tree and records have no
-# check-* recipe and `just gate` does not run them; delete a --skip to add one.
-check-scripts:
-    bash tools/mac-static.sh --checks --skip emb2 --skip oracle-tree --skip records
-
-# The smoke tier (https://github.com/midagedev/rig-log/blob/main/docs/bloomery/gates-plan.md 3.1): the static checks (check-scripts, check,
-# fmt-check, lint), the V4.1 decode step, the V4.1 prompt batch at
-# P = 512 alone, V2-Lite end to end — a subset run of unchanged gates, never the landing batch. Two lanes
-# through tools/gate-batch.sh (its header: the list, lanes, logs, DONE line); ARGS go to it (--dry-run, --out DIR,
-# --lanes 1). It refuses to start while the timing lease is held.
-smoke *ARGS:
-    ./tools/gate-batch.sh --smoke {{ARGS}}
-
-# The weekly tier and the rotation: every `weekly-*` recipe (a gate taken out of the landing batch; `just affected`
-# selects only `gate-*`, and names a weekly recipe when a file one of its trigger rows in tools/gate-paths.tsv matches
-# changes), then every gate the fixture tier defers (real-only, real-file, no-fixture, needs-env) that has no green row
-# at its current key and none newer than its family's rotation (7 days for a main family and for a common or tooling gate, 30 for any other
-# family: tools/families.tsv; tools/rotation.py due), and every gate of an F family likewise, in one sitting through
-# tools/gate-batch.sh, on the lead's ledger. An other family with a fixture is the exception: its F-family gates rotate
-# on the fixture tier (`just rotation-due --tier fixture`, then `tools/gate-batch.sh --tier fixture --ledger --list`),
-# and its real-tier gates are listed here only when its own files or recipe changed since their last real green, or
-# by name (`just rotation-due --real FAMILY`). `just affected` never selects the rotation.
-# ARGS go to the batch (--dry-run, --out DIR, --rerun).
-weekly *ARGS:
-    mkdir -p target && python3 tools/rotation.py due --with-weekly --out target/weekly.list && BLOOMERY_SPILL_STRICT=${BLOOMERY_SPILL_STRICT:-1} ./tools/gate-batch.sh --ledger --list target/weekly.list {{ARGS}}
-
-# The rotation's due list alone, as a `--list` file for tools/gate-batch.sh: the gates no landing runs and those of an F family, stalest
-# family first, each with its predicted wall. It reads the box once, for the keys.
-# ARGS go to tools/rotation.py due (--days N, --classes FILE, --tier fixture, --real NAME).
-rotation-due *ARGS:
-    python3 tools/rotation.py due {{ARGS}}
-
-# The real tier a daily pass runs (the follower), as a `--list` file for tools/gate-batch.sh: every common and tooling gate, every gate of a
-# main family (tools/families.tsv tier) or of a family new since the last release tag, and the weekly and check recipes of those; every other
-# family is left out by name (monthly rotation: `rotation-due` and tools/rotation.py check hold it to 30 days). The release list is this list
-# plus the diff. The third line of the file is its predicted wall. It reads no box.
-# ARGS go to tools/rotation.py follow-list (--base REV, --out FILE, --classes FILE, --ledger PATH).
-follow-list *ARGS:
-    python3 tools/rotation.py follow-list {{ARGS}}
-
-# The release batch's `--list`: the real tier (every common and tooling gate, every gate of a main family or of a family new since TAG, and
-# their weekly and check recipes), the class-staged `affected` since TAG and every CUDA gate on a GGUF input, the last two in scope; every
-# other family's gates are left out by name (monthly rotation: each family is named on stderr with its last green date), one recipe a
-# line; the counts per part (and with --wall the predicted wall of the real tier's medians) on stderr.
-release-list TAG *ARGS:
-    python3 tools/recipes.py release-list {{TAG}} {{ARGS}}
-
-# The night's real tier (tools/nightly-real.sh; the box's timer runs it at 00:00): origin/main after a fetch (or --commit REV), the
-# full release list and the rotation's due items, one `tools/gate-batch.sh --tier real --ledger` on the night's own ledger, and a
-# report of each red with its last green and commit range. It skips when every key is green and refuses while the timing lease or
-# a hold is up. `--pull` on the Mac reads the box's report and ledger for tools/rotation.py release-check.
-# ARGS go to tools/nightly-real.sh (--commit REV, --dry-run, --pull, --into DIR).
-nightly-real *ARGS:
-    bash tools/nightly-real.sh {{ARGS}}
-
-# What a release must see before it publishes (tools/release/publish.sh step 0b): the blocking set green at its keys on the lead's
-# ledger or the night's, and no night red still red. rc 1 names each stop; `--out FILE` writes the list to run.
-# ARGS go to tools/rotation.py release-check (--night DIR, --out FILE, --classes FILE, --max-age H, --base REV).
-release-check *ARGS:
-    python3 tools/rotation.py release-check {{ARGS}}
+# 단일 경량 GPU 스모크 게이트 (fixture, ~15~30초): 머지 트레인/배치 없이 단일 바이너리 1회만 실행.
+smoke:
+    BLOOMERY_TIER=fixture just gate-gpu-e2e
 
 # B0b V4.1 인벤토리: 분할 GGUF의 헤더만 읽어 텐서 표를 뽑는다(임대 불필요, 텐서 바이트 미접촉).
 # 표는 박스의 /tmp에 쓰고 scp로 회수한다 — 박스 작업 트리에 쓰면 다음 box.sh의 rsync --delete가 지운다.

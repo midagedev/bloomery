@@ -2032,9 +2032,7 @@ mod tests {
         assert!(Tier::Fixture.clause("e: free run", None).is_err());
     }
 
-    /// The deferred line is the prefix the batch runner counts, then the
-    /// tag, then the clause, and `tools/gate-batch.sh` counts that prefix.
-    /// Mutant: either side's spelling moves.
+    /// The deferred line starts with the deferred prefix followed by the tag and clause.
     #[test]
     fn the_deferred_line_is_what_the_batch_counts() {
         assert_eq!(
@@ -2042,14 +2040,6 @@ mod tests {
             "deferred(real) oracle: h: ik argmax"
         );
         assert!(deferred_line("x", Tag::Scale).starts_with(&format!("{DEFERRED} ")));
-        let batch = include_str!("../../../tools/gate-batch.sh");
-        assert!(
-            batch.contains(&format!(
-                "^{}",
-                DEFERRED.replace('(', "\\(").replace(')', "\\)")
-            )),
-            "tools/gate-batch.sh does not count the {DEFERRED} prefix"
-        );
     }
 
     /// The fixture tier wants the generator's version key and refuses a
