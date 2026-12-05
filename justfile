@@ -4760,6 +4760,19 @@ gate-gpu-ergo-block:
     BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ergo-block && __g=$(. tools/ref/ref-paths.sh && gguf_model) && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_ergo_block && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ergo_block --gguf "$__g"'
 # --- end ergo-block ---
 
+# --- ergo-moe ---
+# ergo's routed block on the card and the host tier (gate_ergo_moe's doc), against mainline llama.cpp's frozen node dumps of the
+# fixture GGUF (refset family lcpp-ergo, `just dump-ref-ergo`), sets a to d, the routed layers 1 to 3: the common biased sigmoid
+# router at 256/8 (ids, the weights at scale 1 and at the file's), the relu² experts' MXFP4 stacks through the common card leg with
+# each expert's own output norm (up, the squared ReLU's q8_1 columns, down, the normed rows, the norm against the host's rule), the
+# card slots' sum, a step against the batch bit for bit, the same picks through the host leg (`HostLayer::build_relu2` with
+# `PostNorm::per_expert`), the shared expert with its norm, and the refusals by name. Fixture-only (tools/ref/fixture-only.sh): the
+# family's sets are the fixture GGUF's. One card (any idle one). Predicted wall [derived: the leg's build over a warm tree ~4 min as
+# gate_nvfp4's, the 9.1 GB file read once ~10 s from the page cache, the host legs' 98 token-layers at ~0.3 s each]: under 6 min.
+gate-gpu-ergo-moe:
+    BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ergo-moe && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_ergo_moe && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ergo_moe'
+# --- end ergo-moe ---
+
 # --- inkling2-model ---
 # inkling2 (the Mini and the Small, one program) header gate: the reader's refusals on synthetic headers (a loop that is not
 # the fixed loop of whole blocks inside the trunk, a visit disagreeing with its layer's first visit, the two dialects' loop

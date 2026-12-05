@@ -1189,3 +1189,12 @@ required-features = ["gpu"]
 name = "gate_ergo_block"
 required-features = ["gpu"]
 # --- end ergo-block ---
+
+# --- ergo5 (appended; the lead merges in order) ---
+# ergo-moe: Amazon Ergo's routed block on the card and on the host tier against mainline llama.cpp's frozen node dumps of the
+# fixture GGUF (refset::arch::ergo): the biased sigmoid 256/8 router, the relu² MXFP4 experts with each expert's own output norm,
+# the weighted sum and the shared expert with its output norm.
+[[bin]]
+name = "gate_ergo_moe"
+required-features = ["gpu"]
+# --- end ergo5 ---

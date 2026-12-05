@@ -486,6 +486,33 @@ pub const fn card_relu2_runs(ty: GgmlType) -> bool {
     card_sel32_runs(ty) || card_planes_runs(ty)
 }
 
+/// Whether the common card leg's relu² step launches (`card_leg::Relu2Leg`: the slot-local
+/// `_sel`s of a token's or a batch's slots) run a routed stack of `ty`, in either role:
+/// [`card_relu2_runs`]'s types and MXFP4 in the file's blocks, whose `mxfp4_gemv_sel` reads the
+/// 32-value activation an up and the squared ReLU's down take ([`down_reads_blocks32`]).
+/// MXFP4 is the leg's alone: [`card_relu2_runs`] stays the rule of the bodies that also read a
+/// relu² stack through the 32-value prompt GEMM ([`gemm_reads_blocks32`]), which has no MXFP4
+/// entry, so their plans keep refusing it.
+#[must_use]
+pub const fn relu2_leg_runs(ty: GgmlType) -> bool {
+    card_relu2_runs(ty) || matches!(down(ty), Some((DownEntry::Mxfp4, _)))
+}
+
+/// The `_sel` entry the relu² step launches run a stack of `ty` by, in either role (an up is a
+/// down-shaped `_sel` that reads column `s` for slot `s`): [`up`]'s for a type whose down reads
+/// the 32-value activation alone, and the MXFP4 entry, whose down reads either form; `None` for
+/// a type [`relu2_leg_runs`] does not admit.
+#[must_use]
+pub const fn relu2_entry(ty: GgmlType) -> Option<DownEntry> {
+    if !relu2_leg_runs(ty) {
+        return None;
+    }
+    match down(ty) {
+        Some((DownEntry::Mxfp4, _)) => Some(DownEntry::Mxfp4),
+        _ => up(ty),
+    }
+}
+
 /// The values a [`DownAct::Q8Act`] column holds whole: its super-blocks of 256.
 pub const Q8_ACT_UNIT: u64 = 256;
 
@@ -1011,6 +1038,36 @@ mod tests {
                 GgmlType::IQ4_NL
             ]
         );
+    }
+
+    /// The relu² step leg runs [`card_relu2_runs`]'s types and MXFP4 and no other, each by an
+    /// entry, MXFP4's its own (an up of [`up`]'s rule would have none: its down's form is the
+    /// 128-value one), every other type's [`up`]'s; [`card_relu2_runs`] still refuses MXFP4.
+    /// Mutants: `relu2_leg_runs` without the MXFP4 arm, `relu2_entry` reading [`up`] alone.
+    #[test]
+    fn the_relu2_step_leg_runs_mxfp4_beside_the_relu2_types() {
+        let runs: Vec<GgmlType> = ALL.into_iter().filter(|&ty| relu2_leg_runs(ty)).collect();
+        assert_eq!(
+            runs,
+            [
+                GgmlType::Q5_0,
+                GgmlType::Q5_1,
+                GgmlType::Q8_0,
+                GgmlType::MXFP4,
+                GgmlType::NVFP4,
+                GgmlType::IQ4_NL,
+                GgmlType::NVFP4_ROWS
+            ]
+        );
+        assert!(!card_relu2_runs(GgmlType::MXFP4));
+        assert_eq!(up(GgmlType::MXFP4), None);
+        assert_eq!(relu2_entry(GgmlType::MXFP4), Some(DownEntry::Mxfp4));
+        for ty in ALL {
+            assert_eq!(relu2_entry(ty).is_some(), relu2_leg_runs(ty), "{ty:?}");
+            if card_relu2_runs(ty) {
+                assert_eq!(relu2_entry(ty), up(ty), "{ty:?}");
+            }
+        }
     }
 
     /// The GEMM entries that read 32-value blocks are the `Gemm32Weight`

@@ -491,6 +491,47 @@ impl HostRun {
         Ok(())
     }
 
+    /// [`HostRun::set_post_norm`] in the per-expert order ([`PostNorm::per_expert`]): each of
+    /// layer `layer`'s routed experts' output rows normed, then multiplied by that expert's own
+    /// gain row before the row's weight (Ergo's `ffn_post_exp_norm`). `gains` is the layer's
+    /// `[embd, n_expert]` F32 tensor as it lies, expert `e`'s row at `e · embd`, every expert of
+    /// the layer whatever tier serves it, so a row is found by the expert's id. Load-time only.
+    /// Refused by name: a layer with no host share, gains that are not whole rows of the host
+    /// width, a count of rows other than the layer's experts
+    /// ([`HostLayer::set_post_norm`](model::moe::HostLayer::set_post_norm)) and an epsilon that
+    /// is not finite and positive.
+    pub fn set_post_expert_norm(
+        &mut self,
+        layer: usize,
+        gains: Vec<f32>,
+        eps: f32,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "HostRun::set_post_expert_norm";
+        view_of(&self.layers, layer, WHAT)?;
+        let embd = self.widths.embd;
+        if embd == 0 || gains.is_empty() || !gains.len().is_multiple_of(embd) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "layer {layer}: {} gain values are not whole rows of {embd}",
+                    gains.len()
+                ),
+            ));
+        }
+        let n_expert = gains.len() / embd;
+        let Some(post) = PostNorm::per_expert(gains, n_expert, eps) else {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("layer {layer}: an epsilon of {eps}, finite and positive wanted"),
+            ));
+        };
+        self.layers[layer]
+            .as_mut()
+            .expect("view_of found the layer's host view")
+            .set_post_norm(post)?;
+        Ok(())
+    }
+
     /// Hand the spans a decode step's call is about to read of layer
     /// `layer`'s `ids` to the hint thread ([`page_hint`]), which runs only
     /// for a plan that pages through the mapping ([`HostRun::start_hints`]);

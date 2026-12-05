@@ -616,6 +616,20 @@ impl Weights {
         Weights::load_named(stream, split, keep, false, &|_| None)
     }
 
+    /// [`Weights::load_where`] with each kept tensor in the format `card` gives it, its type's own
+    /// where `card` answers `None`: a load's own choice for a tensor its type has no format for by
+    /// itself, such as a routed MXFP4 stack the card leg reads in the file's blocks
+    /// (`accepts::leg_card_format`). A format the tensor's type does not load in is refused by
+    /// name as [`Weights::load_where`] refuses a type with none.
+    pub fn load_where_as(
+        stream: &CudaStream,
+        split: &Split,
+        keep: impl FnMut(&str) -> bool,
+        card: &dyn Fn(&TensorInfo) -> Option<CardFormat>,
+    ) -> Result<Weights, GpuError> {
+        Weights::load_named(stream, split, keep, false, card)
+    }
+
     /// Upload `parts` beside the weights held, each a tensor or a part of one that a caller cut
     /// from its source, in the device format its kernel consumes, as [`Weights::load_where`]
     /// uploads a whole tensor: [`TensorPart::info`] states the part's name, type and dims,

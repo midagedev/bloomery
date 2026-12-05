@@ -22,8 +22,9 @@
 //! prompt batch and a decode step leave the same bits for the same slot.
 //!
 //! The relu² form ([`Relu2Leg`]) is the same four launches for an expert with
-//! no gate, `h = relu(up · x)²`, over the types [`kernels::card_relu2_runs`]
-//! admits alone, the 32-value-block types and NVFP4 in its planes:
+//! no gate, `h = relu(up · x)²`, over the types [`kernels::relu2_leg_runs`]
+//! admits alone, the 32-value-block types, NVFP4 in its planes and MXFP4 in
+//! the file's blocks (`mxfp4_gemv_sel` over the 32-value activation):
 //! - the token's normed row in 32-value q8_1, once in the column of each of
 //!   its slots (`Q5Kernels::enqueue_quantize_q8_rep`), so the up is a
 //!   down-shaped `_sel` that reads column `s` for slot `s` ([`kernels::up`])
@@ -32,7 +33,13 @@
 //! - the q8_1 of the card slots' `max(h, 0)²` in the form the down reads
 //!   (`Q5Kernels::enqueue_quantize_q8_sel_relu_sqr`; a slot the run places
 //!   off the card is left alone);
-//! - the down `_sel` and, optionally, the card slots' weighted sum.
+//! - the down `_sel`;
+//! - optionally ([`Relu2Leg::enqueue_post`]) the per-expert output norm: each
+//!   card slot's down row normed, then multiplied by its expert's own gain
+//!   row (`crate::card_slots::ExpertNormKernels`), into rows beside the
+//!   down's;
+//! - and, optionally, the card slots' weighted sum (of the normed rows where
+//!   the run norms them).
 //!
 //! The widths need not be multiples of 256: `n` and `ff` are multiples of 32.
 //!
@@ -70,7 +77,7 @@
 //! card stacks' forms, and every family's ring pass reads it through
 //! [`with_ring`] as the same block.
 
-use crate::card_slots::{CardAcc, CardSlotKernels, CardSlots};
+use crate::card_slots::{CardAcc, CardSlotKernels, CardSlots, ExpertNorm, ExpertNormKernels};
 use crate::expert_input::{Protection, Slots};
 use crate::fault::FaultSink;
 use crate::gemm::{
@@ -1121,6 +1128,7 @@ impl CardLeg {
             q80: &self.q80,
             iq: &self.quant,
             nvfp4: &self.nvfp4,
+            mxfp4: &self.mxfp4,
         }
     }
 
@@ -1625,6 +1633,7 @@ struct Sel32<'a> {
     q80: &'a Q80SelKernels,
     iq: &'a QuantSelKernels,
     nvfp4: &'a Nvfp4SelKernels,
+    mxfp4: &'a Mxfp4SelKernels,
 }
 
 /// One 32-value-block `_sel` launch: slot `s` writes the `rows_per_expert`
@@ -1728,13 +1737,21 @@ impl Sel32<'_> {
                 };
                 self.nvfp4.enqueue_sel32(stream, &d, fault, y)
             }
+            DownEntry::Mxfp4 => self.mxfp4.enqueue_down32(
+                stream,
+                (stack.words()?, act),
+                (sel, n_slots),
+                rows_per_expert,
+                fault,
+                y,
+            ),
             _ => Err(stack.unrun()),
         }
     }
 }
 
 /// A layer's two resident routed stacks of an expert with no gate: the up and
-/// the down, each of a type [`kernels::card_relu2_runs`] admits (not
+/// the down, each of a type [`kernels::relu2_leg_runs`] admits (not
 /// necessarily the same one).
 pub struct Relu2Stacks<'a> {
     up: LegStack<'a>,
@@ -1743,17 +1760,18 @@ pub struct Relu2Stacks<'a> {
 
 impl<'a> Relu2Stacks<'a> {
     /// The stacks named `[up, down]` in `w`, each a resident
-    /// `DevWeight::KQuant` of a 32-value-block type the relu² form runs, for
-    /// Q5_0 a `DevWeight::Q5_0` in the packed layout its entry reads, or for
-    /// NVFP4 a `DevWeight::Nvfp4Stack` in its planes.
+    /// `DevWeight::KQuant` of a 32-value-block type the relu² form runs or of
+    /// MXFP4 (the file's 17-byte blocks as the word stream), for Q5_0 a
+    /// `DevWeight::Q5_0` in the packed layout its entry reads, or for NVFP4 a
+    /// `DevWeight::Nvfp4Stack` in its planes ([`kernels::relu2_leg_runs`]).
     /// Allocation-free on success.
     pub fn of(w: &'a Weights, names: [&'a str; 2]) -> Result<Relu2Stacks<'a>, GpuError> {
-        const UP: &str = "a resident routed up stack of a type the relu² card leg runs (`kernels::card_relu2_runs`)";
-        const DOWN: &str = "a resident routed down stack of a type the relu² card leg runs (`kernels::card_relu2_runs`)";
+        const UP: &str = "a resident routed up stack of a type the relu² card leg runs (`kernels::relu2_leg_runs`)";
+        const DOWN: &str = "a resident routed down stack of a type the relu² card leg runs (`kernels::relu2_leg_runs`)";
         let [up, down] = names;
         Ok(Relu2Stacks {
-            up: LegStack::of(w, up, kernels::card_relu2_runs, UP)?,
-            down: LegStack::of(w, down, kernels::card_relu2_runs, DOWN)?,
+            up: LegStack::of(w, up, kernels::relu2_leg_runs, UP)?,
+            down: LegStack::of(w, down, kernels::relu2_leg_runs, DOWN)?,
         })
     }
 
@@ -1776,14 +1794,16 @@ impl<'a> Relu2Stacks<'a> {
 
 /// One relu² run's buffers for up to `shape.cap` tokens: the normed row's
 /// 32-value q8_1 form once a slot, the up's rows, the card slots' q8_1 columns
-/// of `max(h, 0)²` and the down's rows. `shape.n` and `shape.ff` are
-/// multiples of 32.
+/// of `max(h, 0)²` and the down's rows, and for a leg whose experts norm their
+/// outputs ([`Relu2Bufs::with_post`]) the normed rows beside them. `shape.n`
+/// and `shape.ff` are multiples of 32.
 pub struct Relu2Bufs {
     shape: LegShape,
     act_x: Q8Blocks32,
     h: DeviceBuffer<f32>,
     act_h: Q8Blocks32,
     down: DeviceBuffer<f32>,
+    post: Option<DeviceBuffer<f32>>,
 }
 
 impl Relu2Bufs {
@@ -1796,7 +1816,17 @@ impl Relu2Bufs {
             h: DeviceBuffer::zeroed(stream, slots * shape.ff)?,
             act_h: Q8Blocks32::with_slots(stream, shape.ff, slots)?,
             down: DeviceBuffer::zeroed(stream, slots * shape.n)?,
+            post: None,
         })
+    }
+
+    /// [`Relu2Bufs::new`] with the rows of the per-expert output norm
+    /// ([`Relu2Post`]): `n` values a slot beside the down's, which a run with
+    /// a norm writes and its sum reads. Load-time or first-prompt only.
+    pub fn with_post(stream: &CudaStream, shape: LegShape) -> Result<Relu2Bufs, GpuError> {
+        let mut bufs = Relu2Bufs::new(stream, shape)?;
+        bufs.post = Some(DeviceBuffer::zeroed(stream, shape.slots() * shape.n)?);
+        Ok(bufs)
     }
 
     /// The shape the buffers were made for.
@@ -1805,12 +1835,30 @@ impl Relu2Bufs {
         self.shape
     }
 
-    /// Device bytes of the buffers: [`relu2_leg_bytes`] of their shape, as
-    /// allocated.
+    /// Device bytes of the buffers: [`relu2_leg_bytes`] of their shape, and
+    /// [`relu2_post_bytes`] with the norm's rows, as allocated.
     #[must_use]
     pub fn bytes(&self) -> usize {
         let q8 = |a: &Q8Blocks32| a.q.num_bytes() + a.s8.num_bytes() + a.d8.num_bytes();
-        q8(&self.act_x) + self.h.num_bytes() + q8(&self.act_h) + self.down.num_bytes()
+        q8(&self.act_x)
+            + self.h.num_bytes()
+            + q8(&self.act_h)
+            + self.down.num_bytes()
+            + self.post.as_ref().map_or(0, DeviceBuffer::num_bytes)
+    }
+
+    /// The up rows of the last run: `ff` values a slot, slot-major, the slots
+    /// the run placed on the card (the rest are as an earlier run left them).
+    #[must_use]
+    pub fn up(&self) -> &DeviceBuffer<f32> {
+        &self.h
+    }
+
+    /// The card slots' 32-value q8_1 columns of `max(h, 0)²` the last run's
+    /// down read: the squared ReLU of [`Relu2Bufs::up`], as quantized.
+    #[must_use]
+    pub fn act_h(&self) -> &Q8Blocks32 {
+        &self.act_h
     }
 
     /// The down rows of the last run: `n` values a slot, slot-major, the slots
@@ -1819,6 +1867,32 @@ impl Relu2Bufs {
     pub fn down(&self) -> &DeviceBuffer<f32> {
         &self.down
     }
+
+    /// The normed rows of the last run with a norm ([`Relu2Bufs::with_post`]):
+    /// each card slot's down row normed and multiplied by its expert's gain
+    /// row, laid as [`Relu2Bufs::down`]; `None` for buffers made without them.
+    #[must_use]
+    pub fn post(&self) -> Option<&DeviceBuffer<f32>> {
+        self.post.as_ref()
+    }
+}
+
+/// Device bytes a [`Relu2Bufs::with_post`] of `shape` allocates beside
+/// [`relu2_leg_bytes`]: the normed rows, `n` values a slot.
+#[must_use]
+pub fn relu2_post_bytes(shape: LegShape) -> usize {
+    size_of::<f32>() * shape.slots() * shape.n
+}
+
+/// The per-expert output norm a relu² run applies to its card slots' down
+/// rows before their sum (Ergo's `ffn_post_exp_norm`): `gain` the gain rows
+/// of the layer's `n_card` card experts in the stacks' order (row `p` the
+/// expert at place `p`, `n` values each) and `eps` the norm's epsilon
+/// ([`ExpertNormKernels`]).
+#[derive(Clone, Copy)]
+pub struct Relu2Post<'a> {
+    pub gain: &'a DeviceBuffer<f32>,
+    pub eps: f32,
 }
 
 /// Device bytes a [`Relu2Bufs::new`] of `shape` allocates, counted before it
@@ -1854,6 +1928,8 @@ pub struct Relu2Leg {
     q80: Q80SelKernels,
     iq: QuantSelKernels,
     nvfp4: Nvfp4SelKernels,
+    mxfp4: Mxfp4SelKernels,
+    norm: ExpertNormKernels,
     slots: CardSlotKernels,
 }
 
@@ -1866,6 +1942,8 @@ impl Relu2Leg {
             q80: Q80SelKernels::load(ctx, word)?,
             iq: QuantSelKernels::load(ctx, word)?,
             nvfp4: Nvfp4SelKernels::load(ctx, word)?,
+            mxfp4: Mxfp4SelKernels::load(ctx, word)?,
+            norm: ExpertNormKernels::load(ctx)?,
             slots: CardSlotKernels::load(ctx)?,
         })
     }
@@ -1878,6 +1956,7 @@ impl Relu2Leg {
             q80: &self.q80,
             iq: &self.iq,
             nvfp4: &self.nvfp4,
+            mxfp4: &self.mxfp4,
         }
     }
 
@@ -1893,12 +1972,32 @@ impl Relu2Leg {
         run: &Relu2Run<'_>,
         sum: Option<LegSum<'_>>,
     ) -> Result<(), GpuError> {
+        self.enqueue_post(gpu, bufs, run, None, sum)
+    }
+
+    /// [`Relu2Leg::enqueue`] with, under `post`, the per-expert output norm
+    /// ([`Relu2Post`]) after the down: one launch more, each card slot's down
+    /// row normed and multiplied by its expert's gain row into the buffers'
+    /// normed rows ([`Relu2Bufs::post`]), which the sum then reads in place of
+    /// the down rows. A norm into buffers made without its rows
+    /// ([`Relu2Bufs::new`]) is refused by name before the first launch, as is
+    /// a gain short of the card's `n_card` rows. Asynchronous,
+    /// allocation-free, capturable.
+    pub fn enqueue_post(
+        &self,
+        gpu: &Gpu,
+        bufs: &mut Relu2Bufs,
+        run: &Relu2Run<'_>,
+        post: Option<Relu2Post<'_>>,
+        sum: Option<LegSum<'_>>,
+    ) -> Result<(), GpuError> {
         let Relu2Bufs {
             shape,
             act_x,
             h,
             act_h,
             down,
+            post: post_rows,
         } = bufs;
         let LegShape {
             cap,
@@ -1915,8 +2014,29 @@ impl Relu2Leg {
         if sum.is_some() {
             check_sum(*shape)?;
         }
+        if let Some(p) = post {
+            if post_rows.is_none() {
+                return Err(GpuError::State {
+                    what: WHAT,
+                    missing: "the normed rows of a relu² run with a per-expert output norm \
+                              (Relu2Bufs::with_post)",
+                });
+            }
+            if run.n_card == 0 || p.gain.len() < n * run.n_card {
+                return Err(GpuError::Shape {
+                    what: WHAT,
+                    detail: format!(
+                        "a per-expert output norm of {} gain values for {} card experts of {n} \
+                         values each: a card expert or more, and a gain row each",
+                        p.gain.len(),
+                        run.n_card
+                    ),
+                });
+            }
+        }
         let st = run.stacks;
-        let entry = |stack: &LegStack<'_>| kernels::up(stack.ty).ok_or_else(|| stack.unrun());
+        let entry =
+            |stack: &LegStack<'_>| kernels::relu2_entry(stack.ty).ok_or_else(|| stack.unrun());
         let (up_entry, down_entry) = (entry(&st.up)?, entry(&st.down)?);
         let stream = gpu.stream();
         let fault = gpu.layer_sink(run.layer)?;
@@ -1958,6 +2078,23 @@ impl Relu2Leg {
             slots_per_col,
         };
         sel32.enqueue(stream, &dn, fault, down)?;
+        let rows: &DeviceBuffer<f32> = match (post, post_rows.as_mut()) {
+            (Some(p), Some(normed)) => {
+                let a = ExpertNorm {
+                    down,
+                    sel: run.sel,
+                    gain: p.gain,
+                    eps: p.eps,
+                    n,
+                    n_slots: slots,
+                    n_card: run.n_card,
+                    fault,
+                };
+                self.norm.enqueue(stream, &a, normed)?;
+                &*normed
+            }
+            _ => &*down,
+        };
         let Some(sum) = sum else {
             return Ok(());
         };
@@ -1965,7 +2102,7 @@ impl Relu2Leg {
             &self.slots,
             gpu,
             *shape,
-            (down, run.sel),
+            (rows, run.sel),
             (run.layer, run.m, run.n_card),
             sum,
         )

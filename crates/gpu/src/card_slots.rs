@@ -1197,6 +1197,228 @@ impl CardSlotKernels {
     }
 }
 
+/// The per-expert output norm of the card slots' down rows, in a module of its own so the
+/// families that norm no expert load nothing of it and the sums' module above keeps its
+/// bundle: slot `s` whose place `p = sel[s]` is a card expert writes `y[s·n + d] = (down[s·n +
+/// d] · scale) · gain[p·n + d]`, `scale = 1 / sqrt(Σ down² / n + eps)` — the row normed, then
+/// multiplied by its expert's own gain row (Ergo's `ffn_post_exp_norm`, llama.cpp's
+/// `build_moe_ffn`: `ggml_rms_norm`, then `ggml_mul` by the rows `ggml_get_rows` picks by expert
+/// id; the host's `model::ops::PostNorm::per_expert`). The gain rows are in the card stacks'
+/// order: row `p` is the gain of the expert at place `p`. The squares are summed in
+/// [`crate::elem::rms_partial_sq`]'s fixed order and reduced by
+/// [`crate::elem::rms_warp_tree`], the card norms' one order; the scale is
+/// [`crate::elem::rms_scale_checked`]'s, so a row whose scale is not finite and positive
+/// raises [`FaultSite::F32Product`] and comes back NaN. A [`HOST`] place is left alone; a place
+/// in `[n_card, HOST)` names no card expert: it raises [`FaultSite::ExpertId`] and its row is
+/// NaN.
+#[cuda_module]
+mod slot_norm_kernels {
+    use super::*;
+    use crate::elem::{RMS_THREADS, RMS_WARPS, rms_partial_sq, rms_scale_checked, rms_warp_tree};
+    use cuda_device::{SharedArray, warp};
+
+    /// Block `s < n_slots` norms slot `s`'s row (module doc), [`RMS_THREADS`] threads a row.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            down.len() >= n * n_slots,
+            sel.len() >= n_slots,
+            gain.len() >= n * n_card,
+            y.len() >= n * n_slots
+        )
+    )]
+    pub fn card_slot_expert_norm(
+        down: &[f32],
+        gain: &[f32],
+        sel: &[u32],
+        eps: f32,
+        n: u32,
+        n_slots: u32,
+        n_card: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut WSUM: SharedArray<f32, RMS_WARPS> = SharedArray::UNINIT;
+
+        let s = thread::blockIdx_x() as usize;
+        if s >= n_slots as usize {
+            return;
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let k = n as usize;
+        let base = s * k;
+        // SAFETY: s < n_slots <= sel.len() by the launch contract.
+        let place = unsafe { *sel.get_unchecked(s) };
+        // Both branches below are uniform over the block: every thread reads the one place.
+        if place == HOST {
+            return;
+        }
+        if place >= n_card {
+            if tid == 0 {
+                fault.raise(FaultSite::ExpertId);
+            }
+            let mut it = tid;
+            while it < k {
+                // SAFETY: base + it < (s + 1)·n <= n·n_slots <= y.len(); thread `tid` alone
+                // writes the values at `tid` mod RMS_THREADS of its block's row.
+                unsafe { *y.get_unchecked_mut(base + it) = f32::NAN };
+                it += RMS_THREADS;
+            }
+            return;
+        }
+        // SAFETY: WSUM is this block's own shared allocation; the raw form is the only way to
+        // reach it without a reference to a `static mut`. Every access is below RMS_WARPS and
+        // ordered by `sync_threads`.
+        let ws = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WSUM) };
+        // SAFETY: base + k = (s + 1)·n <= n·n_slots <= down.len() (the `s < n_slots` guard and
+        // the launch contract); tid < RMS_THREADS, the contract's exact block width.
+        let part = warp::reduce_sum_f32(unsafe { rms_partial_sq(down, base, k, tid) });
+        if warp::lane_id() == 0 {
+            // SAFETY: tid / 32 < RMS_WARPS; one lane a warp writes its slot.
+            unsafe {
+                *ws.add(tid / 32) = part;
+            }
+        }
+        thread::sync_threads();
+        // SAFETY: every slot was written above and is visible past the barrier.
+        let sums = unsafe {
+            [
+                *ws.add(0),
+                *ws.add(1),
+                *ws.add(2),
+                *ws.add(3),
+                *ws.add(4),
+                *ws.add(5),
+                *ws.add(6),
+                *ws.add(7),
+            ]
+        };
+        let scale = rms_scale_checked(rms_warp_tree(sums), n, eps, fault, tid == 0);
+        let g0 = place as usize * k;
+        let mut it = tid;
+        while it < k {
+            // SAFETY: base + it < (s + 1)·n <= down.len() and <= y.len(); g0 + it < (place +
+            // 1)·n <= n_card·n <= gain.len() (place < n_card above); thread `tid` alone writes
+            // the values at `tid` mod RMS_THREADS of its block's row.
+            unsafe {
+                let v = mul_rn_f32(*down.get_unchecked(base + it), scale);
+                *y.get_unchecked_mut(base + it) = mul_rn_f32(v, *gain.get_unchecked(g0 + it));
+            }
+            it += RMS_THREADS;
+        }
+    }
+}
+
+// The expert norm's block is the card norms' width, which its attributes spell as a literal.
+const _: () = assert!(crate::elem::RMS_THREADS == 256 && crate::elem::RMS_WARPS == 8);
+
+/// What [`ExpertNormKernels::enqueue`] reads: `n_slots` slots' down rows of `n` values
+/// (slot-major), their places `sel`, the gain rows of the `n_card` card experts in the stacks'
+/// order, the norm's `eps` and the layer's sink.
+pub struct ExpertNorm<'a> {
+    pub down: &'a DeviceBuffer<f32>,
+    pub sel: &'a DeviceBuffer<u32>,
+    pub gain: &'a DeviceBuffer<f32>,
+    pub eps: f32,
+    pub n: usize,
+    pub n_slots: usize,
+    pub n_card: usize,
+    pub fault: FaultSink,
+}
+
+/// The per-expert output norm's module ([`slot_norm_kernels`]): loaded by a leg whose experts
+/// norm their outputs, or alone by a gate that drives it.
+pub struct ExpertNormKernels {
+    module: slot_norm_kernels::LoadedModule,
+}
+
+impl ExpertNormKernels {
+    /// Load the entry's device bundle into `ctx`. Load-time only.
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<ExpertNormKernels, GpuError> {
+        // SAFETY: this package owns the embedded device bundle produced for the module above;
+        // the launcher checks its launch contract.
+        let module = unsafe { crate::shared_module!(slot_norm_kernels, ctx)? };
+        Ok(ExpertNormKernels { module })
+    }
+
+    /// Enqueue `card_slot_expert_norm` (module doc of [`slot_norm_kernels`]) of `a` into `y`:
+    /// each card slot's row normed and multiplied by its expert's gain row; a [`HOST`] slot's
+    /// row of `y` is left alone. Refused by name before anything is enqueued: no slot, a width
+    /// that is not a positive multiple of 32, an epsilon that is not finite and positive, a
+    /// card of no expert, and buffers short of the slots' rows or the card's gain rows. One
+    /// launch, a block a slot. Asynchronous, allocation-free, capturable.
+    pub fn enqueue(
+        &self,
+        stream: &CudaStream,
+        a: &ExpertNorm<'_>,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "card_slot_expert_norm";
+        let ExpertNorm {
+            down,
+            sel,
+            gain,
+            eps,
+            n,
+            n_slots,
+            n_card,
+            fault,
+        } = *a;
+        if n_slots == 0 || n == 0 || !n.is_multiple_of(32) || n_card == 0 {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{n_slots} slots of {n} values over {n_card} card experts: a slot or more, \
+                     rows of a positive multiple of 32 and a card expert or more"
+                ),
+            ));
+        }
+        if !(eps.is_finite() && eps > 0.0) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("an epsilon of {eps}, finite and positive wanted"),
+            ));
+        }
+        short(
+            WHAT,
+            &[
+                ("down", down.len(), n * n_slots),
+                ("sel", sel.len(), n_slots),
+                ("gain", gain.len(), n * n_card),
+                ("y", y.len(), n * n_slots),
+            ],
+        )?;
+        let prep = self
+            .module
+            .prepare_card_slot_expert_norm(LaunchConfig1D::new(
+                launch_u32(WHAT, "n_slots", n_slots)?,
+                THREADS,
+                0,
+            ))?;
+        self.module.card_slot_expert_norm(
+            stream,
+            &prep,
+            down,
+            gain,
+            sel,
+            eps,
+            launch_u32(WHAT, "n", n)?,
+            launch_u32(WHAT, "n_slots", n_slots)?,
+            launch_u32(WHAT, "n_card", n_card)?,
+            fault,
+            y,
+        )?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
