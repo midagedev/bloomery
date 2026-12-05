@@ -348,7 +348,13 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               ubatch walk's `stat prompt split` and its per layer-batch `stat \
               prompt lb`; the qwen3 seat of `bloomery-serve`: a `slots round` record \
               a round of several slots (its command, rows, the passes the seat ran \
-              them as, the slots it serves). Off, nothing is read.",
+              them as, the slots it serves); the flint seat of `bloomery-serve` \
+              (Flint's files and K-EXAONE's): a `stat step` record per pass it runs \
+              (wall, host leg and slots, the expert tier's layers, picks and wait, a \
+              node link's request-to-answer wall, the NVMe tier's fills, faults), a \
+              `stat summary` over the passes since the last one where the next prompt \
+              call begins and at the close, and the `slots round` record a round of \
+              several slots. Off, nothing is read.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

@@ -204,6 +204,20 @@ impl Relay {
     }
 }
 
+/// What the dones this end delivered were answered in, since its stamps were
+/// armed ([`Half::arm_trips`]): each is the wall from the post of the go it
+/// answers to its delivery into this end's page, the node's layer as the stage
+/// side sees it — request to answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Trips {
+    /// Dones delivered whose go was stamped.
+    pub(super) n: u64,
+    /// Their trips, summed (ns).
+    pub(super) ns: u64,
+    /// The longest trip (ns).
+    pub(super) max_ns: u64,
+}
+
 /// One crossing as this end sees it.
 struct Line {
     c: Crossing,
@@ -220,6 +234,14 @@ struct Line {
     /// The writer's side: bytes posted for the line's generations, its spans
     /// and generation words, resets apart.
     bytes: u64,
+    /// The writer's side, with the end's stamps armed: when the generation
+    /// not yet answered was seen to be posted. A row has at most one go in
+    /// flight, so one slot holds it.
+    sent: Option<Instant>,
+    /// The reader's side: the answers this line delivered, timed from the
+    /// go stamped on the line before it (a row's go and done are adjacent
+    /// crossings, [`Half::answer`]).
+    trips: Trips,
 }
 
 impl Line {
@@ -250,6 +272,9 @@ pub(super) struct Half {
     /// settle does not wait for them again ([`Half::settle`]).
     unsettled: bool,
     cols: PostCols,
+    /// Stamp each go's post and each done's delivery ([`Half::arm_trips`]);
+    /// off, no clock is read.
+    stamps: bool,
 }
 
 impl Half {
@@ -325,6 +350,8 @@ impl Half {
                     relay: Relay::at(0),
                     stopped: false,
                     bytes: 0,
+                    sent: None,
+                    trips: Trips::default(),
                 }
             })
             .collect();
@@ -334,6 +361,7 @@ impl Half {
             broken: None,
             unsettled: false,
             cols,
+            stamps: false,
         };
         for i in 0..h.lines.len() {
             let l = &mut h.lines[i];
@@ -389,9 +417,11 @@ impl Half {
     fn post(&mut self, i: usize, page: &dyn Page, wire: &mut dyn Wire) -> bool {
         let line = &self.lines[i];
         let g = page.word(line.c.counter).load(Ordering::Acquire);
-        match Relay::at(line.posted).take(g) {
+        // The go seen: the request's stamp, read before the post so the trip
+        // holds the wire's post too. No clock is read for a line with no new go.
+        let stamp = match Relay::at(line.posted).take(g) {
             Ok(false) => return false,
-            Ok(true) => {}
+            Ok(true) => self.stamps.then(Instant::now),
             Err(step) => {
                 let why = format!(
                     "the tier page's counter at byte {} stepped by {step} between two posts: a row \
@@ -401,7 +431,7 @@ impl Half {
                 self.break_with(why);
                 return false;
             }
-        }
+        };
         let cols = self.cols.get();
         if let Err(why) = moves_of(line, page, cols, &mut self.moves) {
             self.break_with(why);
@@ -416,6 +446,9 @@ impl Half {
         let line = &mut self.lines[i];
         line.posted = g;
         line.bytes += bytes as u64;
+        if stamp.is_some() {
+            line.sent = stamp;
+        }
         true
     }
 
@@ -434,6 +467,9 @@ impl Half {
                     page.word(off).fetch_add(1, Ordering::Release);
                 }
                 page.word(line.c.counter).fetch_add(1, Ordering::Release);
+                if self.stamps {
+                    self.answer(i);
+                }
                 true
             }
             Err(step) => {
@@ -446,6 +482,53 @@ impl Half {
                 false
             }
         }
+    }
+
+    /// The done on line `i` just delivered: its trip is the wall since the
+    /// post of the go on the line before it, the row's go (a row's go and done
+    /// are adjacent crossings, in that order), whose stamp it consumes. A done
+    /// whose go carries no stamp (the end armed after the go was posted, or a
+    /// reset cleared it) counts nowhere.
+    fn answer(&mut self, i: usize) {
+        let Some(go) = i.checked_sub(1) else {
+            return;
+        };
+        if !self.lines[go].writes {
+            return;
+        }
+        let Some(t0) = self.lines[go].sent.take() else {
+            return;
+        };
+        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let t = &mut self.lines[i].trips;
+        t.n += 1;
+        t.ns = t.ns.saturating_add(ns);
+        t.max_ns = t.max_ns.max(ns);
+    }
+
+    /// Stamp each go's post and each done's delivery from now on: the
+    /// request-to-answer wall [`Half::trips`] reads. Off (the default), no
+    /// clock is read. A go already posted counts in no trip.
+    pub(super) fn arm_trips(&mut self) {
+        self.stamps = true;
+    }
+
+    /// The answers this end delivered for the dones at bytes `counters` it
+    /// reads, since its stamps were armed ([`Half::arm_trips`]): their count,
+    /// their trips summed and the longest. Zeros for a counter this end
+    /// writes.
+    pub(super) fn trips(&self, counters: &[usize]) -> Trips {
+        let mut sum = Trips::default();
+        for l in self
+            .lines
+            .iter()
+            .filter(|l| !l.writes && counters.contains(&l.c.counter))
+        {
+            sum.n += l.trips.n;
+            sum.ns = sum.ns.saturating_add(l.trips.ns);
+            sum.max_ns = sum.max_ns.max(l.trips.max_ns);
+        }
+        sum
     }
 
     /// The line of the counter at byte `off`; every counter the tier
@@ -462,6 +545,7 @@ impl Half {
     pub(super) fn release(&mut self, off: usize, v: u32, page: &dyn Page) {
         let i = self.line(off);
         self.lines[i].stopped = true;
+        self.lines[i].sent = None;
         if !self.lines[i].writes {
             page.word(off).store(v, Ordering::Release);
         }
@@ -471,6 +555,7 @@ impl Half {
     pub(super) fn stop(&mut self, off: usize) {
         let i = self.line(off);
         self.lines[i].stopped = true;
+        self.lines[i].sent = None;
     }
 
     /// Whether this end's side of the counter at byte `off` is at rest after
@@ -518,6 +603,7 @@ impl Half {
         let line = &mut self.lines[i];
         let g = page.word(off).load(Ordering::Acquire);
         line.posted = g;
+        line.sent = None;
         page.word(line.gen_slot()).store(g, Ordering::Relaxed);
         let mut moves = Vec::with_capacity(2);
         if let Some(prog) = line.c.prog {
@@ -1463,6 +1549,69 @@ pub(super) mod tests {
         assert_eq!(stage.word(ROWS).load(Ordering::Acquire), 7);
         assert_eq!(stage.word(TAIL + TAIL_LINE).load(Ordering::Acquire), 0);
         assert_eq!(stage.word(PROG).load(Ordering::Acquire), 0);
+    }
+
+    // The stage end's trip of a layer is the wall from the post of its go to
+    // the delivery of its done, read only once the end is armed: a go posted
+    // before the arming, a done answering no stamped go and an end never armed
+    // count in no trip. The node's side waits 20 ms between taking the go and
+    // answering, so the trip is at least 20 ms and its longest is the one
+    // trip; a second layer answered at once is shorter and leaves the longest.
+    #[test]
+    fn a_trip_is_the_wall_from_the_go_posted_to_the_done_delivered() {
+        const LAG: Duration = Duration::from_millis(20);
+        let layer = |m: &Mirror<Mem>, stage: &Mem, tier: &Mem, lag: Duration| {
+            stage.word(GO).fetch_add(1, Ordering::Release);
+            m.stage.pass();
+            std::thread::sleep(lag);
+            m.tier.pass();
+            tier.word(CNT).fetch_add(1, Ordering::Release);
+            tier.word(PROG).fetch_add(1, Ordering::Release);
+            m.tier.pass();
+            m.stage.pass();
+        };
+        let (stage, tier) = (page(&[]), page(&[]));
+        let m = link(&stage, &tier, wire(&stage, &tier), wire(&tier, &stage));
+        // Unarmed: a layer answered, no clock read, no trip.
+        layer(&m, &stage, &tier, Duration::ZERO);
+        assert_eq!(m.stage.trips(&[CNT]), super::Trips::default());
+        // Armed after a go was posted: that layer's done counts in no trip.
+        stage.word(GO).fetch_add(1, Ordering::Release);
+        m.stage.pass();
+        m.stage.arm_trips();
+        m.tier.pass();
+        tier.word(CNT).fetch_add(1, Ordering::Release);
+        tier.word(PROG).fetch_add(1, Ordering::Release);
+        m.tier.pass();
+        m.stage.pass();
+        assert_eq!(
+            m.stage.trips(&[CNT]).n,
+            0,
+            "the go was posted before arming"
+        );
+        // Armed: one layer through a 20 ms node, then one answered at once.
+        layer(&m, &stage, &tier, LAG);
+        let slow = m.stage.trips(&[CNT]);
+        assert_eq!(slow.n, 1);
+        assert!(
+            Duration::from_nanos(slow.ns) >= LAG,
+            "a trip of {} ns is under the node's {LAG:?}",
+            slow.ns
+        );
+        assert!(
+            Duration::from_nanos(slow.ns) < Duration::from_secs(1),
+            "a trip of {} ns",
+            slow.ns
+        );
+        assert_eq!(slow.max_ns, slow.ns, "the one trip is the longest");
+        layer(&m, &stage, &tier, Duration::ZERO);
+        let both = m.stage.trips(&[CNT]);
+        assert_eq!(both.n, 2);
+        assert_eq!(both.max_ns, slow.ns, "the quick layer leaves the longest");
+        // A counter this end writes has no trips; the tier's end, never armed,
+        // reads none of its own.
+        assert_eq!(m.stage.trips(&[GO]), super::Trips::default());
+        assert_eq!(m.tier.trips(&[CNT]), super::Trips::default());
     }
 
     // A done whose generation steps by two publishes nothing, not the rows it

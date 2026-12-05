@@ -1977,7 +1977,7 @@ pub static STAT_SUMMARY: Kind = Kind {
 pub static STAT_STEP_HOST: Kind = Kind {
     name: "stat_step_host",
     head: "stat step",
-    doc: "BLOOMERY_STEP_STATS: one generated step's host-tier counters, page faults and free device bytes (a body with a host tier and no engram rows: generate_qwen3moe, generate_glm5next). `gap_min_us`, `gap_p50_us` and `gap_max_us` are the step's go waits, one per service; a step no service ran in prints zeros.",
+    doc: "BLOOMERY_STEP_STATS: one generated step's host-tier counters, page faults and free device bytes (a body with a host tier and no engram rows: generate_qwen3moe, generate_glm5next, generate_kimi_k3, and a hybrid seat of bloomery-serve, which prints one a pass it runs). `gap_min_us`, `gap_p50_us` and `gap_max_us` are the step's go waits, one per service; a step no service ran in prints zeros. `wall_us` is the step's wall (a seat's own timer round the pass; a generate binary's, the span between its two reads) and `probe_us` what the read itself took. `tier_layers`, `tier_picks`, `tier_wait_us` and `tier_early` are the expert tier's: the layers asked of it, the routed slots it computed, the host's wait for it after its own leg and the waits that found it done already; `node_skipped` the layers whose picks named no slot of a node tier's. `node_trips`, `node_trip_us` and `node_trip_max_us` are the node layers answered this step at this end of the link, their mean wall from the post of the layer's go to the delivery of its done (request to answer: the node's work and both crossings), and the longest since load; zeros without a link. `nv_misses`, `nv_fills` and `nv_fill_us` are the NVMe tier's misses, fills and fill wall.",
     parts: &[
         lit(" "),
         pos("i", U64, ""),
@@ -1996,6 +1996,19 @@ pub static STAT_STEP_HOST: Kind = Kind {
         key("gap_min_us", F64(1), "us"),
         key("gap_p50_us", F64(1), "us"),
         key("gap_max_us", F64(1), "us"),
+        key("wall_us", F64(1), "us"),
+        key("probe_us", F64(1), "us"),
+        key("tier_layers", U64, ""),
+        key("tier_picks", U64, ""),
+        key("tier_wait_us", F64(1), "us"),
+        key("tier_early", U64, ""),
+        key("node_skipped", U64, ""),
+        key("node_trips", U64, ""),
+        key("node_trip_us", F64(1), "us"),
+        key("node_trip_max_us", F64(1), "us"),
+        key("nv_misses", U64, ""),
+        key("nv_fills", U64, ""),
+        key("nv_fill_us", F64(1), "us"),
     ],
 };
 
@@ -2003,7 +2016,7 @@ pub static STAT_STEP_HOST: Kind = Kind {
 pub static STAT_SUMMARY_HOST: Kind = Kind {
     name: "stat_summary_host",
     head: "stat summary",
-    doc: "BLOOMERY_STEP_STATS: the kept steps' host-tier, fault and device-memory statistics (a body with a host tier and no engram rows: generate_qwen3moe, generate_glm5next).",
+    doc: "BLOOMERY_STEP_STATS: the kept steps' host-tier, fault, device-memory, expert-tier and NVMe-tier statistics (a body with a host tier and no engram rows: generate_qwen3moe, generate_glm5next, generate_kimi_k3, and a hybrid seat of bloomery-serve, whose summary covers the passes since its last one and prints where the seat's next prompt call begins). `node_skipped` and the NVMe counts are sums over the kept steps; `node_trip_us_mean` is the mean over the node layers answered.",
     parts: &[
         key("steps", U64, ""),
         key("leg_us_mean", F64(1), "us"),
@@ -2014,6 +2027,15 @@ pub static STAT_SUMMARY_HOST: Kind = Kind {
         key("minflt", U64, ""),
         key("vram_free_load", U64, "B"),
         key("vram_free_min", U64, "B"),
+        key("wall_us_mean", F64(1), "us"),
+        key("wall_us_p50", F64(1), "us"),
+        key("probe_us_mean", F64(1), "us"),
+        key("tier_picks_mean", F64(1), ""),
+        key("tier_wait_us_mean", F64(1), "us"),
+        key("node_skipped", U64, ""),
+        key("node_trip_us_mean", F64(1), "us"),
+        key("nv_misses", U64, ""),
+        key("nv_fills", U64, ""),
     ],
 };
 
@@ -3733,7 +3755,9 @@ pub static BLOOMERY_SERVE_SOLAR2: &[&Kind] = kinds![
 ];
 
 /// The common hybrid seat's placement, residency, load, NVMe tier and tier census, address
-/// and request records, and the image encoder's seat and load for a family that takes images.
+/// and request records, and the image encoder's seat and load for a family that takes images;
+/// under `BLOOMERY_STEP_STATS` a seat whose family acts on the lever also prints a `stat step`
+/// a pass, a `stat summary` and the rounds of several slots.
 pub static BLOOMERY_SERVE_HYBRID: &[&Kind] = kinds![
     groups::side_seat::SEAT,
     groups::vision_seat::RECORDS,
@@ -3750,7 +3774,9 @@ pub static BLOOMERY_SERVE_HYBRID: &[&Kind] = kinds![
     groups::drafted::WIDTH,
     groups::host_tier::ARENA,
     groups::host_tier::CENSUS,
+    groups::host_stats::STATS,
     groups::bind::CACHE,
+    groups::bind::SLOTS,
     groups::card_bytes::WATCH,
 ];
 
@@ -5503,7 +5529,7 @@ mod tests {
                 ],
             ),
             (
-                "hybrid seat: tiered::run, settle_pick, hybrid::open_session, SlotDrafts::open, bind::spawn",
+                "hybrid seat: tiered::run, settle_pick, hybrid::open_session, SlotDrafts::open, SeatStats::open, bind::spawn",
                 BLOOMERY_SERVE_HYBRID,
                 &[
                     side_seat::SEAT,
@@ -5516,9 +5542,11 @@ mod tests {
                     drafted::WIDTH,
                     host_tier::ARENA,
                     host_tier::CENSUS,
+                    host_stats::STATS,
                     fetch::FETCH,
                     fetch::SET,
                     bind::CACHE,
+                    bind::SLOTS,
                 ],
             ),
             (

@@ -1069,6 +1069,23 @@ impl TierPage {
         self.link.posted_bytes(&dones)
     }
 
+    /// Stamp this process's ends of the link for tier `tier` from now on
+    /// ([`Link::arm_trips`]): each layer's go and done, so [`TierPage::trips`]
+    /// reads the node's request-to-answer wall.
+    pub(super) fn arm_trips(&self) {
+        self.link.arm_trips();
+    }
+
+    /// The answers this process's ends delivered for tier `tier`'s dones
+    /// since [`TierPage::arm_trips`]: (count, wall summed in ns, longest in
+    /// ns) ([`Link::trip_stats`]).
+    pub(super) fn trips(&self, tier: usize) -> (u64, u64, u64) {
+        let dones: Vec<usize> = (0..self.layout.rows)
+            .map(|r| self.off(tier, TWord::Cnt(r)))
+            .collect();
+        self.link.trip_stats(&dones)
+    }
+
     /// Release every wait of both cards on the page's words that is still
     /// pending, for good: every tier's counters and go counters go far past
     /// anything a step subtracts, in one link call ([`Link::release`]), which
@@ -1372,6 +1389,16 @@ pub struct TierStats {
     /// tier's card in this process every done's, on a tier node none (the
     /// node's end posts them), 0 on the shared page.
     pub posted_bytes: u64,
+    /// Layers a node tier's answer reached this process's end of the link
+    /// for, since [`HostTier::arm_trips`] (`BLOOMERY_STEP_STATS`), the wall
+    /// of them summed (ns) and the longest (ns): each is the time from the
+    /// post of the layer's go (the request) to the delivery of its done (the
+    /// answer) at this end's pump, the node's work and both link crossings
+    /// together. Zero unarmed, on a tier of this process and on the shared
+    /// page, which have no pump.
+    pub trips: u64,
+    pub trip_ns: u64,
+    pub trip_max_ns: u64,
 }
 
 /// One row's routed rows on the page as the tier's copy out writes them (the

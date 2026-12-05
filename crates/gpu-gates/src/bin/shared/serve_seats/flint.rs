@@ -29,7 +29,8 @@ const USAGE: &str = "usage: bloomery-serve --model flint [-m PATH | --hf <repo>[
                      [--chat-template-file PATH] [--place W] [--plan] [--queue-depth Q] \
                      [--slot-save-path DIR] [--api-key KEY] [--api-key-file FNAME]";
 
-/// The common placement, host load, residency, prompt-group, expert tier node and caller settings.
+/// The common placement, host load, residency, prompt-group, expert tier node and caller settings,
+/// and the step statistics (`BLOOMERY_STEP_STATS`: the common hybrid seat's `stat step` a pass).
 pub const ACTS_ON: &[&str] = &[
     bloomery_levers::CARD_BUDGET,
     bloomery_levers::RESIDENCY,
@@ -45,6 +46,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::TIER_NODES,
     bloomery_levers::DRAFT,
     bloomery_levers::MTP_WIDTH,
+    bloomery_levers::STEP_STATS,
 ];
 
 /// The family's input to the common unset rule (`Place::choose`): the one expert tier card the body

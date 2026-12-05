@@ -34,6 +34,7 @@ use bloomery_gpu::{GpuError, GpuModel, HostYieldMove};
 use bloomery_gpu_gates::GateError;
 use bloomery_gpu_gates::bind::{Seat, note_line};
 use bloomery_gpu_gates::generate::{Lane, Place, TierRule};
+use bloomery_gpu_gates::host_stats::SeatStats;
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::vision_seat::{self, PleImage, TextFacts};
@@ -348,6 +349,9 @@ pub struct Hybrid<F: Family> {
     /// The `tier census` records' span start ([`record::host_tier::CensusSpan`]): each
     /// prompt prints the steps since the last one's, then its own.
     census: record::host_tier::CensusSpan,
+    /// The step statistics under `BLOOMERY_STEP_STATS` ([`SeatStats`]); `None` the lever off,
+    /// where a pass reads no clock and no counter.
+    stats: Option<SeatStats>,
     /// The resident image encoder under `--mmproj`.
     #[cfg(feature = "vision")]
     vision: Option<vision_seat::Resident>,
@@ -555,6 +559,15 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
             .host_tier()
             .and_then(record::census_of),
     );
+    // The lever's value is read here, once: off, the seat keeps no statistics.
+    let stats = if Levers::from_env().map_err(|e| e.to_string())?.step_stats() {
+        Some(SeatStats::open(
+            s.model().body(F::NAME)?.host_tier(),
+            s.model().gpu(),
+        )?)
+    } else {
+        None
+    };
     // The encoder after the model's captures: its tower loads on the card the plan seated.
     #[cfg(feature = "vision")]
     let vision = vision_seat::open_resident(s.model().gpu().context(), a.vision.take())?;
@@ -572,6 +585,7 @@ fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError
         drafted,
         path: a.path,
         census,
+        stats,
         #[cfg(feature = "vision")]
         vision,
     })
@@ -624,6 +638,41 @@ impl<F: Family> Hybrid<F> {
         }
         Ok(())
     }
+
+    /// The start of a pass the statistics time: the clock where `BLOOMERY_STEP_STATS` is on,
+    /// none where it is off.
+    fn clock(&self) -> Option<Instant> {
+        self.stats.is_some().then(Instant::now)
+    }
+
+    /// The `stat step` record of the pass that began at `began` ([`Hybrid::clock`]); nothing
+    /// with the lever off.
+    fn counted(&mut self, began: Option<Instant>) -> Result<(), GateError> {
+        let (Some(stats), Some(began)) = (self.stats.as_mut(), began) else {
+            return Ok(());
+        };
+        let wall = began.elapsed();
+        let m = self.s.model();
+        stats.step(m.body(F::NAME)?.host_tier(), m.gpu(), wall)
+    }
+
+    /// The `stat summary` of the passes since the last one, on stderr: before a prompt call and
+    /// at the close.
+    fn flush_stats(&mut self) {
+        if let Some(stats) = self.stats.as_mut() {
+            stats.flush();
+        }
+    }
+
+    /// After a prompt call: the statistics read again, so the next pass's deltas leave the
+    /// call's counters out.
+    fn rebase_stats(&mut self) -> Result<(), GateError> {
+        let Some(stats) = self.stats.as_mut() else {
+            return Ok(());
+        };
+        let m = self.s.model();
+        stats.rebase(m.body(F::NAME)?.host_tier(), m.gpu())
+    }
 }
 
 impl<F: Family> Seat for Hybrid<F> {
@@ -649,6 +698,7 @@ impl<F: Family> Seat for Hybrid<F> {
     /// this one, then the `nvtier` record.
     fn prefill(&mut self, ids: &[u32]) -> Result<u32, GateError> {
         self.census.steps(self.s.model().body(F::NAME)?.host_tier());
+        self.flush_stats();
         let next = match self.drafted.as_mut() {
             Some(d) => d.prompt_call(&mut self.s, ids, CallEnd::Argmax)?,
             None => <F::Body as Prompt>::prompt(self.s.model_mut(), ids)?,
@@ -658,6 +708,7 @@ impl<F: Family> Seat for Hybrid<F> {
         self.census
             .prompt(self.s.model().body(F::NAME)?.host_tier());
         self.print_host_yields()?;
+        self.rebase_stats()?;
         Ok(next)
     }
 
@@ -687,16 +738,21 @@ impl<F: Family> Seat for Hybrid<F> {
             .into());
         }
         self.census.steps(self.s.model().body(F::NAME)?.host_tier());
+        if let Some(stats) = self.stats.as_mut() {
+            stats.flush();
+        }
         let next = F::prompt_media(&mut self.s, v, ids, feeds)?;
         self.s
             .card_check(model::placement::card_made::CardPhase::FirstPrompt)?;
         self.census
             .prompt(self.s.model().body(F::NAME)?.host_tier());
         self.print_host_yields()?;
+        self.rebase_stats()?;
         Ok(next)
     }
 
     fn step(&mut self, last: u32) -> Result<u32, GateError> {
+        let began = self.clock();
         let next = match self.drafted.as_mut() {
             Some(d) => d.step(&mut self.s, last)?,
             None => self.s.model_mut().step(&[last])?,
@@ -704,12 +760,18 @@ impl<F: Family> Seat for Hybrid<F> {
         self.s
             .card_check(model::placement::card_made::CardPhase::FirstStep)?;
         self.print_host_yields()?;
+        self.counted(began)?;
         Ok(next)
     }
 
     fn step_row(&mut self, last: u32, row: &mut [f32]) -> Result<u32, GateError> {
         match self.drafted.as_mut() {
-            Some(d) => d.step_row(&mut self.s, last, row),
+            Some(d) => {
+                let began = self.stats.is_some().then(Instant::now);
+                let arg = d.step_row(&mut self.s, last, row)?;
+                self.counted(began)?;
+                Ok(arg)
+            }
             None => {
                 let arg = self.step(last)?;
                 self.logits_into(row)
@@ -733,7 +795,12 @@ impl<F: Family> Seat for Hybrid<F> {
 
     fn pass(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, GateError> {
         match self.drafted.as_mut() {
-            Some(d) => d.pass(&mut self.s, last, out),
+            Some(d) => {
+                let began = self.stats.is_some().then(Instant::now);
+                let drafted = d.pass(&mut self.s, last, out)?;
+                self.counted(began)?;
+                Ok(drafted)
+            }
             None => {
                 out.push(self.step(last)?);
                 Ok(Drafted::default())
@@ -754,7 +821,12 @@ impl<F: Family> Seat for Hybrid<F> {
         out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
         match self.drafted.as_mut() {
-            Some(d) => d.pass_sampled(&mut self.s, last, history, sampler, best, out),
+            Some(d) => {
+                let began = self.stats.is_some().then(Instant::now);
+                let drafted = d.pass_sampled(&mut self.s, last, history, sampler, best, out)?;
+                self.counted(began)?;
+                Ok(drafted)
+            }
             None => Err("this seat does not draft a sampled request".into()),
         }
     }
@@ -820,10 +892,17 @@ impl<F: Family> Seat for Hybrid<F> {
         Err(format!("a resume: {}", no_cache::<F>()).into())
     }
 
+    /// Whether the seat counts its rounds of several slots and prints its `stat step` records:
+    /// `BLOOMERY_STEP_STATS`, read at the load ([`open_session`]).
+    fn step_stats(&self) -> bool {
+        self.stats.is_some()
+    }
+
     fn close(&mut self) -> Result<(), GateError> {
         if let Some(d) = self.drafted.as_mut() {
             d.close();
         }
+        self.flush_stats();
         Ok(self.s.model_mut().close_nodes()?)
     }
 

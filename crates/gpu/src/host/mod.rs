@@ -2354,11 +2354,29 @@ impl<H: HostExperts> HostTier<H> {
         self.tiers
             .iter()
             .enumerate()
-            .map(|(t, card)| tier::TierStats {
-                posted_bytes: self.tier_page.as_ref().map_or(0, |p| p.posted_bytes(t)),
-                ..card.stats()
+            .map(|(t, card)| {
+                let (trips, trip_ns, trip_max_ns) =
+                    self.tier_page.as_ref().map_or((0, 0, 0), |p| p.trips(t));
+                tier::TierStats {
+                    posted_bytes: self.tier_page.as_ref().map_or(0, |p| p.posted_bytes(t)),
+                    trips,
+                    trip_ns,
+                    trip_max_ns,
+                    ..card.stats()
+                }
             })
             .collect()
+    }
+
+    /// Stamp the tier link's gos and dones from now on, so that
+    /// [`HostTier::tier_stats`] carries each node layer's request-to-answer
+    /// wall ([`tier::TierStats::trips`]). Armed once at load under
+    /// `BLOOMERY_STEP_STATS`; unarmed the link's pump reads no clock. A load
+    /// with no tier on a link has nothing to stamp.
+    pub fn arm_trips(&self) {
+        if let Some(p) = self.tier_page.as_ref() {
+            p.arm_trips();
+        }
     }
 
     /// The experts of layer `layer` the tier cards hold, summed over the

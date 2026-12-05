@@ -71,7 +71,7 @@ use crate::graph::{MappedHost, SHARED_PAGE, cu};
 pub use gather::{GatherLoop, GatherSet, GatherShape, Gathers};
 pub use path::{PeerPath, paths};
 pub use pump::{Crossing, PostCols, Reader, Span};
-use pump::{Half, Move, Page, TAIL_LINE, Wire};
+use pump::{Half, Move, Page, TAIL_LINE, Trips, Wire};
 pub use rdma::RdmaEnd;
 pub use tcp::{TcpEnd, TcpPeer};
 
@@ -307,6 +307,11 @@ trait Side<P = MappedHost>: Send + Sync {
     /// Bytes the end posted for the counters at bytes `counters` it writes
     /// ([`Half::posted`]).
     fn posted(&self, counters: &[usize]) -> u64;
+    /// Stamp the end's gos and dones from now on ([`Half::arm_trips`]).
+    fn arm_trips(&self);
+    /// What the dones at bytes `counters` the end reads were answered in
+    /// ([`Half::trips`]).
+    fn trips(&self, counters: &[usize]) -> Trips;
     /// This end's page.
     fn page(&self) -> &P;
 }
@@ -375,6 +380,14 @@ impl<W: Wire, P: Page> Side<P> for End<W, P> {
 
     fn posted(&self, counters: &[usize]) -> u64 {
         self.lock().0.posted(counters)
+    }
+
+    fn arm_trips(&self) {
+        self.lock().0.arm_trips();
+    }
+
+    fn trips(&self, counters: &[usize]) -> Trips {
+        self.lock().0.trips(counters)
     }
 
     fn page(&self) -> &P {
@@ -1110,12 +1123,39 @@ impl Link {
     /// pages both ends', on a remote page this process's; 0 on the shared
     /// page, which posts nothing.
     pub(super) fn posted_bytes(&self, counters: &[usize]) -> u64 {
-        let ends: Vec<&dyn Side> = match (&self.remote, &self.mirror) {
+        self.ends().iter().map(|e| e.posted(counters)).sum()
+    }
+
+    /// This process's ends of the link: both on mirrored pages, the remote
+    /// page's own, none on the shared page.
+    fn ends(&self) -> Vec<&dyn Side> {
+        match (&self.remote, &self.mirror) {
             (Some(r), _) => r.ends.iter().map(|e| &**e).collect(),
             (None, Some(m)) => vec![&*m.stage, &*m.tier],
             (None, None) => Vec::new(),
-        };
-        ends.iter().map(|e| e.posted(counters)).sum()
+        }
+    }
+
+    /// Stamp this process's ends' gos and dones from now on, so that
+    /// [`Link::trip_stats`] reads each layer's request-to-answer wall. A
+    /// shared page has no end to stamp and its trips stay zero.
+    pub(super) fn arm_trips(&self) {
+        for e in self.ends() {
+            e.arm_trips();
+        }
+    }
+
+    /// The answers this process's ends delivered for the dones at bytes
+    /// `counters`, since [`Link::arm_trips`]: their count, their wall summed
+    /// (ns) from the post of the go to the delivery of the done, and the
+    /// longest (ns); zeros when nothing is armed.
+    pub(super) fn trip_stats(&self, counters: &[usize]) -> (u64, u64, u64) {
+        self.ends()
+            .iter()
+            .map(|e| e.trips(counters))
+            .fold((0, 0, 0), |(n, ns, max), t| {
+                (n + t.n, ns.saturating_add(t.ns), max.max(t.max_ns))
+            })
     }
 
     /// Why mirrored pages stopped carrying for good: a relay that stepped by

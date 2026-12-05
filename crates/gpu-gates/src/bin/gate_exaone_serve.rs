@@ -4,7 +4,7 @@
 //! on the placed body, answers one chat request with its reasoning split at the model's own
 //! `<think>` span and keeps the prefix a request shares with the slot by the body's own rule.
 //!
-//!     gate_exaone_serve --dir <dir> [--tier]
+//!     gate_exaone_serve --dir <dir> [--tier | --stats]
 //!
 //! The seat serves resident sequences, a select and a step each (`pass=turns`). Every
 //! server is `bloomery-serve --model flint -m <file>` beside this binary, `BLOOMERY_REF_MODEL`
@@ -12,6 +12,8 @@
 //! `--tier` (`just gate-gpu-exaone-twocard`, both cards in view) runs the three tier clauses alone,
 //! `place_bp_follows_the_cards`, `mtp_survives_a_cut_on_the_tier` and
 //! `node_tier_serves_a_prompt_batch`, and is refused by name where the census holds one card.
+//! `--stats` runs `step_stats_acts_on_the_flint_seat` alone, the `BLOOMERY_STEP_STATS` clause of the
+//! default run (one card is enough); `step_stats_read_a_node_tier` is the fourth clause of `--tier`.
 //!
 //! The shared clauses are `shared/serve_gate.rs`'s: `plan_names_the_slots` (the body's
 //! `Sequences` are `app::arch::flint`'s resident ones, so `--parallel 2` is served, not refused),
@@ -64,6 +66,39 @@
 //!   map's own tier count (a node tier's experts are the batch's host's) answers HTTP 500, `a
 //!   tiered route of a layer whose tiers hold no expert a batch routes to them`, and the clause
 //!   is red.
+//! - `step_stats_acts_on_the_flint_seat`: the seat acts on `BLOOMERY_STEP_STATS=1` (it exited 78, "does
+//!   not act on it", before): three servers answer the two chats of [`USERS`] under residency `off`,
+//!   one with the lever unset on a plan that holds a quarter of the routed experts on the card (the
+//!   host tier's, [`HOST_EXTRA`]), one with the lever on, and one with it on at the card's own budget
+//!   (every routed expert on the card). The lever moves no computation: the on server's ids are the
+//!   off server's, and the off server prints no `stat step` and no `stat summary`. The on server prints
+//!   a `stat step` for each pass it ran, between the chats' generated tokens and one more a chat
+//!   (the seat's `prefill_next` is the unread call of all but the prompt's last id and a step of that
+//!   id, which gives the first token, and each further token is a step of the one before: a chat of
+//!   `len` ids ran `len` steps, `len + 1` where the id that ended it is not among them), every number
+//!   finite: `served` the host layers a step runs, the same every step and not zero, `leg_us` not
+//!   zero and inside `wall_us` (the leg is the host's wall in the step), `host_slots` not zero and
+//!   at most eight a served layer (the router picks eight), `probe_us` not zero, and the node and
+//!   NVMe fields zero (no tier on a node, no arena); and a `stat summary` for the passes of the first
+//!   chat, flushed where the second chat's prompt call began. The card server's steps carry
+//!   `host_slots` 0 (no routed expert on the host: its tier only answers each layer's go, so `served`
+//!   is the hosted load's) and a leg inside the wall. FAIL-first: the seat's
+//!   consumption dropped (`Hybrid::counted` returns at once) prints no record and the clause is red;
+//!   the lever removed from the seat's `ACTS_ON` exits the on servers 78 and the clause is red.
+//! - `step_stats_read_a_node_tier` (`--tier`, two cards: a loopback node on the stage's own device is
+//!   refused by the planner, `one device's budget counted twice`): the plan of `--place bp` with its
+//!   one expert tier on a loopback `tier_server` (`BLOOMERY_TIER_NODES`, `BLOOMERY_TIER_LINK=tcp`,
+//!   the node on the census's second card alone and the stage on its first alone, as
+//!   `node_tier_serves_a_prompt_batch` pins them) under `BLOOMERY_STEP_STATS=1` and residency `off`, one greedy completion
+//!   of [`NODE_IDS`] ids for [`NODE_N`]: HTTP 200 and a `stat step` for each pass, between the
+//!   completion's ids and one more (the prompt's last id is a step too), whose node fields are read: `tier_layers` and `tier_picks`
+//!   not zero over the run, `node_trips` not zero over the run and never above the layers asked
+//!   (an answer follows an ask), each step's `node_trip_us` finite, not zero where it answered a
+//!   layer and inside `wall_us` (a layer's round trip is part of the step), the `node_skipped` count
+//!   finite. The trips are the link's own stamps (`TierStats::trips`): the stage end's pump times each
+//!   layer from the post of its go to the delivery of its done. FAIL-first: a link whose end is never
+//!   armed (`HostTier::arm_trips` dropped) answers no trip and the clause is red [derived, not run: the
+//!   clause runs only under `--tier` (gate-gpu-exaone-twocard), which needs two cards].
 //! - `tools_request_is_served`: a chat request that carries `tools` is answered with a completion
 //!   (HTTP 200, `choices`), never an error: the file's own template renders the tool-declare
 //!   section (`<tool_declare|>` and the `<tool>` JSON blocks), and the description row binds the
@@ -853,6 +888,367 @@ mod gate {
         Ok(ok)
     }
 
+    /// One `stat step` record of a server's log, as [`step_stats_acts_on_the_flint_seat`] and
+    /// [`step_stats_read_a_node_tier`] read it; `finite` is whether every float of the line is.
+    struct StepRow {
+        served: u64,
+        leg_us: f64,
+        host_slots: u64,
+        wall_us: f64,
+        probe_us: f64,
+        tier_layers: u64,
+        tier_picks: u64,
+        node_skipped: u64,
+        node_trips: u64,
+        node_trip_us: f64,
+        nv_misses: u64,
+        nv_fills: u64,
+        finite: bool,
+    }
+
+    /// The records `BLOOMERY_STEP_STATS` made on a server's log: each `stat step`, the steps each
+    /// `stat summary` covers, and the load record's experts on the card and on the host.
+    struct Stats {
+        steps: Vec<StepRow>,
+        summaries: Vec<u64>,
+        card_experts: u64,
+        host_experts: u64,
+    }
+
+    /// The floats of a `stat step` record.
+    const STEP_FLOATS: [&str; 13] = [
+        "leg_us",
+        "straggle_us",
+        "straggle_max_us",
+        "host_w2",
+        "gap_min_us",
+        "gap_p50_us",
+        "gap_max_us",
+        "wall_us",
+        "probe_us",
+        "tier_wait_us",
+        "node_trip_us",
+        "node_trip_max_us",
+        "nv_fill_us",
+    ];
+
+    /// What one server of [`step_stats_acts_on_the_flint_seat`] answered: the ids of each chat and
+    /// the records it printed.
+    struct StatsArm {
+        ids: Vec<Vec<u32>>,
+        stats: Stats,
+    }
+
+    /// The statistics records of the server whose stderr is `err_log`.
+    fn stats_of(err_log: &Path) -> Result<Stats, GateError> {
+        let log = server_log(
+            err_log,
+            &[
+                &record::STAT_STEP_HOST,
+                &record::STAT_SUMMARY_HOST,
+                &record::LOAD_HYBRID,
+            ],
+        )?;
+        let mut steps = Vec::new();
+        for r in log.all(&record::STAT_STEP_HOST)? {
+            let mut finite = true;
+            for key in STEP_FLOATS {
+                finite &= r.f64(key)?.is_finite();
+            }
+            steps.push(StepRow {
+                served: r.u64("served")?,
+                leg_us: r.f64("leg_us")?,
+                host_slots: r.u64("host_slots")?,
+                wall_us: r.f64("wall_us")?,
+                probe_us: r.f64("probe_us")?,
+                tier_layers: r.u64("tier_layers")?,
+                tier_picks: r.u64("tier_picks")?,
+                node_skipped: r.u64("node_skipped")?,
+                node_trips: r.u64("node_trips")?,
+                node_trip_us: r.f64("node_trip_us")?,
+                nv_misses: r.u64("nv_misses")?,
+                nv_fills: r.u64("nv_fills")?,
+                finite,
+            });
+        }
+        let summaries = log
+            .all(&record::STAT_SUMMARY_HOST)?
+            .iter()
+            .map(|r| r.u64("steps"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let load = log
+            .first(&record::LOAD_HYBRID)?
+            .ok_or("the server's log holds no load record")?;
+        Ok(Stats {
+            steps,
+            summaries,
+            card_experts: load.u64("card_experts")?,
+            host_experts: load.u64("host_experts")?,
+        })
+    }
+
+    /// One server of [`step_stats_acts_on_the_flint_seat`] in `<dir>/<name>/` under residency `off`,
+    /// the card budget `budget` when given (the card's own otherwise), `BLOOMERY_STEP_STATS=1`
+    /// when `stats`, and the two chats of [`USERS`]: the ids each answered and the server's
+    /// records. `None` where the server never listened or a chat failed (printed under `clause`).
+    fn stats_arm(
+        dir: &Path,
+        (clause, name): (&str, &str),
+        budget: Option<&str>,
+        stats: bool,
+    ) -> Result<Option<StatsArm>, GateError> {
+        let mut levers = vec![(bloomery_levers::RESIDENCY, "off")];
+        if let Some(b) = budget {
+            levers.push((bloomery_levers::CARD_BUDGET, b));
+        }
+        if stats {
+            levers.push((bloomery_levers::STEP_STATS, "1"));
+        }
+        let (mut s, addr, err_log) = match mtp_server(dir, name, None, 1, &levers, None) {
+            Ok(served) => served,
+            Err(e) => {
+                println!("{clause}: the {name} server never listened: {e}");
+                return Ok(None);
+            }
+        };
+        let mut ids = Vec::new();
+        for (i, user) in USERS.iter().enumerate() {
+            let file = dir.join(name).join(format!("chat{i}.json"));
+            match chat_turn(&addr, user, &file) {
+                Ok(turn) => ids.push(turn.reply.ids),
+                Err(e) => {
+                    println!("{clause} {name}: a chat failed: {e}; {}", s.stop()?);
+                    return Ok(None);
+                }
+            }
+        }
+        println!(
+            "{clause} {name}: ids {:?} then {:?}; {}",
+            ids[0],
+            ids[1],
+            s.stop()?
+        );
+        Ok(Some(StatsArm {
+            ids,
+            stats: stats_of(&err_log)?,
+        }))
+    }
+
+    /// The most routed slots a step serves a layer: the router picks eight.
+    const PICKS: u64 = 8;
+
+    /// The steps of one `stats-on` server held to the clause's rules (the module header), `hosted`
+    /// whether its plan keeps routed experts on the host.
+    fn step_rows_hold(
+        clause: &str,
+        name: &str,
+        ids: &[Vec<u32>],
+        st: &Stats,
+        hosted: bool,
+    ) -> bool {
+        let (lo, hi) = (
+            ids.iter().map(Vec::len).sum::<usize>(),
+            ids.iter().map(|i| i.len() + 1).sum::<usize>(),
+        );
+        let n = st.steps.len();
+        let counted = (lo..=hi).contains(&n);
+        let finite = st.steps.iter().all(|r| r.finite);
+        let served = st.steps.first().map_or(0, |r| r.served);
+        let same = st.steps.iter().all(|r| r.served == served);
+        let hosts = if hosted {
+            served > 0
+                && st.steps.iter().all(|r| {
+                    r.leg_us > 0.0
+                        && r.leg_us <= r.wall_us
+                        && r.host_slots > 0
+                        && r.host_slots <= PICKS * r.served
+                })
+        } else {
+            st.steps
+                .iter()
+                .all(|r| r.leg_us <= r.wall_us && r.host_slots == 0)
+        };
+        let timed = st.steps.iter().all(|r| r.wall_us > 0.0 && r.probe_us > 0.0);
+        let bare = st.steps.iter().all(|r| {
+            r.tier_layers == 0
+                && r.tier_picks == 0
+                && r.node_skipped == 0
+                && r.node_trips == 0
+                && r.node_trip_us == 0.0
+                && r.nv_misses == 0
+                && r.nv_fills == 0
+        });
+        let experts = if hosted {
+            st.host_experts > 0 && st.card_experts > 0
+        } else {
+            st.host_experts == 0 && st.card_experts > 0
+        };
+        let wall_ms = st.steps.iter().map(|r| r.wall_us).sum::<f64>() / n.max(1) as f64 / 1e3;
+        let leg_ms = st.steps.iter().map(|r| r.leg_us).sum::<f64>() / n.max(1) as f64 / 1e3;
+        let probe_us = st.steps.iter().map(|r| r.probe_us).sum::<f64>() / n.max(1) as f64;
+        println!(
+            "{clause} {name}: routed experts {} on the card and {} on the host (hosted {hosted}) \
+             {experts}; {n} stat step records for {lo} to {hi} passes {counted}, every float \
+             finite {finite}; {served} layers served a step, the same every step {same}, host \
+             legs and slots as the plan holds them {hosts}; mean step wall {wall_ms:.3} ms, \
+             host leg {leg_ms:.3} ms, the read's own {probe_us:.1} us, every wall and read not \
+             zero {timed}; no tier, node or arena counter moved {bare}",
+            st.card_experts, st.host_experts
+        );
+        experts && counted && finite && same && hosts && timed && bare
+    }
+
+    /// `step_stats_acts_on_the_flint_seat` (the module header).
+    fn step_stats_acts_on_the_flint_seat(dir: &Path) -> Result<bool, GateError> {
+        const CLAUSE: &str = "step_stats_acts_on_the_flint_seat";
+        let mut ok = true;
+        let plan = host_plan(dir, "stats-plan", false, Some("off"), None)?;
+        println!(
+            "{CLAUSE}: card budget {} B, routed experts {} on the stage card and {} on the host",
+            plan.budget, plan.card, plan.host
+        );
+        let budget = plan.budget.to_string();
+        let mut arms = Vec::new();
+        for (name, budget, stats) in [
+            ("stats-off", Some(budget.as_str()), false),
+            ("stats-on", Some(budget.as_str()), true),
+            ("stats-card", None, true),
+        ] {
+            let Some(arm) = stats_arm(dir, (CLAUSE, name), budget, stats)? else {
+                check(&mut ok, CLAUSE, false);
+                return Ok(ok);
+            };
+            arms.push(arm);
+        }
+        let [off, on, card] = &arms[..] else {
+            return Err("the clause runs three servers".into());
+        };
+        let (off_ids, on_ids, card_ids) = (&off.ids, &on.ids, &card.ids);
+        let (off, on, card) = (&off.stats, &on.stats, &card.stats);
+        let silent = off.steps.is_empty() && off.summaries.is_empty();
+        let moved_none = off_ids == on_ids && off_ids.iter().all(|i| !i.is_empty());
+        let on_ok = step_rows_hold(CLAUSE, "stats-on", on_ids, on, true);
+        let card_ok = step_rows_hold(CLAUSE, "stats-card", card_ids, card, false);
+        let first = on_ids[0].len();
+        let summarized = on.summaries.first().is_some_and(|&n| {
+            let n = n as usize;
+            (first..=first + 1).contains(&n)
+        });
+        println!(
+            "{CLAUSE}: the lever off prints no record ({} steps, {} summaries) {silent}; the on \
+             server's ids are the off server's {moved_none}; its summaries cover {:?} passes, the \
+             first of the first chat's {} tokens or one more {summarized}",
+            off.steps.len(),
+            off.summaries.len(),
+            on.summaries,
+            first
+        );
+        check(
+            &mut ok,
+            CLAUSE,
+            silent && moved_none && on_ok && card_ok && summarized,
+        );
+        Ok(ok)
+    }
+
+    /// `step_stats_read_a_node_tier` (the module header).
+    fn step_stats_read_a_node_tier(dir: &Path) -> Result<bool, GateError> {
+        const CLAUSE: &str = "step_stats_read_a_node_tier";
+        let mut ok = true;
+        let census = gpu_census::census()?;
+        let [stage, tier, ..] = &census[..] else {
+            return Err(format!(
+                "{CLAUSE}: the census holds one card: the node is a device of its own, as the \
+                 planner counts a device once (a same-device loopback tier is refused, `one \
+                 device's budget counted twice`)"
+            )
+            .into());
+        };
+        let (stage_card, node_card) = (
+            gpu_census::gpu_uuid(&stage.uuid),
+            gpu_census::gpu_uuid(&tier.uuid),
+        );
+        let mut cmd = tier_server_command(Some(&ref_model_path()?))?;
+        cmd.env("CUDA_VISIBLE_DEVICES", &node_card);
+        let (node, at) = tier_server(cmd, "node")?;
+        println!(
+            "{CLAUSE}: tier_server pid {} serves on {at}, {} alone, the stage on {} alone",
+            node.id(),
+            tier.name,
+            stage.name
+        );
+        let at = at.to_string();
+        let env = [
+            (bloomery_levers::TIER_NODES, at.as_str()),
+            (bloomery_levers::TIER_LINK, "tcp"),
+            (bloomery_levers::STEP_STATS, "1"),
+            ("CUDA_VISIBLE_DEVICES", stage_card.as_str()),
+        ];
+        let name = "stats-node";
+        let answer = node_answer(dir, (CLAUSE, name), &env)?;
+        drop(node);
+        let Some(answer) = answer else {
+            check(&mut ok, CLAUSE, false);
+            return Ok(ok);
+        };
+        let st = stats_of(&dir.join(name).join("server.err"))?;
+        let n = st.steps.len();
+        let ids = {
+            let v: Value = serde_json::from_str(&answer.body).unwrap_or(Value::Null);
+            ids_of(&v["tokens"])?.len()
+        };
+        let counted = ids > 0 && (ids..=ids + 1).contains(&n);
+        let finite = st.steps.iter().all(|r| r.finite);
+        let layers: u64 = st.steps.iter().map(|r| r.tier_layers).sum();
+        let picks: u64 = st.steps.iter().map(|r| r.tier_picks).sum();
+        let trips: u64 = st.steps.iter().map(|r| r.node_trips).sum();
+        let skipped: u64 = st.steps.iter().map(|r| r.node_skipped).sum();
+        let answered_after_asked = st.steps.iter().all(|r| r.node_trips <= r.tier_layers);
+        let trips_read = st.steps.iter().all(|r| {
+            if r.node_trips == 0 {
+                r.node_trip_us == 0.0
+            } else {
+                r.node_trip_us > 0.0 && r.node_trip_us <= r.wall_us
+            }
+        });
+        let trip_us = {
+            let timed: Vec<f64> = st
+                .steps
+                .iter()
+                .filter(|r| r.node_trips > 0)
+                .map(|r| r.node_trip_us)
+                .collect();
+            timed.iter().sum::<f64>() / timed.len().max(1) as f64
+        };
+        let wall_ms = st.steps.iter().map(|r| r.wall_us).sum::<f64>() / n.max(1) as f64 / 1e3;
+        let held = answer.plan.tiered && answer.plan.card > 0;
+        println!(
+            "{CLAUSE}: HTTP {}, the plan holds experts on the node's tier card and the stage \
+             card {held}; {n} stat step records for {ids} to {} passes {counted}, every float \
+             finite {finite}; over the run {layers} tier layers asked, {picks} routed slots the \
+             tier computed, {trips} node layers answered (each step's answers within its asks \
+             {answered_after_asked}), {skipped} layers skipped; the mean node layer's request to \
+             answer {trip_us:.1} us in a {wall_ms:.3} ms step, each step's mean positive and inside \
+             its wall {trips_read}",
+            answer.status,
+            ids + 1
+        );
+        check(
+            &mut ok,
+            CLAUSE,
+            answer.status == 200
+                && held
+                && counted
+                && finite
+                && layers > 0
+                && picks > 0
+                && trips > 0
+                && answered_after_asked
+                && trips_read,
+        );
+        Ok(ok)
+    }
+
     /// What the plan of a tier card that the cards before it leave no expert is refused with:
     /// `--place bp` on a fixture whose stage holds every routed expert.
     const EMPTY_TIER: &str = "holds no expert: the cards before it hold every routed expert";
@@ -931,10 +1327,19 @@ mod gate {
         Ok(ok)
     }
 
-    /// The gate's flags: `--dir <dir>` and `--tier`.
-    fn args() -> Result<(std::path::PathBuf, bool), GateError> {
-        const USAGE: &str = "usage: gate_exaone_serve --dir <dir> [--tier]";
-        let (mut dir, mut tier) = (None, false);
+    /// What the gate's flags ask: the clauses of the default run, the tier clauses alone
+    /// (`--tier`) or the statistics clauses alone (`--stats`).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Run {
+        All,
+        Tier,
+        Stats,
+    }
+
+    /// The gate's flags: `--dir <dir>` and `--tier` or `--stats`.
+    fn args() -> Result<(std::path::PathBuf, Run), GateError> {
+        const USAGE: &str = "usage: gate_exaone_serve --dir <dir> [--tier | --stats]";
+        let (mut dir, mut tier) = (None, Run::All);
         let mut it = std::env::args().skip(1);
         while let Some(flag) = it.next() {
             match flag.as_str() {
@@ -944,14 +1349,31 @@ mod gate {
                         .ok_or_else(|| format!("{flag} needs a value: {USAGE}"))?;
                     dir = Some(std::path::PathBuf::from(v));
                 }
-                "--tier" => tier = true,
+                "--tier" | "--stats" if tier != Run::All => {
+                    return Err(format!("--tier and --stats are one run each: {USAGE}").into());
+                }
+                "--tier" => tier = Run::Tier,
+                "--stats" => tier = Run::Stats,
                 other => return Err(format!("unknown argument {other:?}: {USAGE}").into()),
             }
         }
         Ok((dir.ok_or(USAGE)?, tier))
     }
 
-    /// The `--tier` run: the three tier clauses alone, on a census of two cards.
+    /// The `--stats` run: the statistics clause alone.
+    fn stats_run(dir: &Path) -> Result<(), GateError> {
+        if !step_stats_acts_on_the_flint_seat(dir)? {
+            return Err(checks_failed());
+        }
+        println!(
+            "PASSED: gate_exaone_serve --stats the flint seat acts on BLOOMERY_STEP_STATS: a stat \
+             step for each pass with the host tier's counters, none with the lever off, the same \
+             ids"
+        );
+        Ok(())
+    }
+
+    /// The `--tier` run: the four tier clauses alone, on a census of two cards.
     fn tier_run(dir: &Path) -> Result<(), GateError> {
         if gpu_census::census()?.len() < 2 {
             return Err(
@@ -963,6 +1385,7 @@ mod gate {
         let mut ok = place_bp_follows_the_cards(dir, true)?;
         ok &= mtp_survives_a_cut_on_the_tier(dir)?;
         ok &= node_tier_serves_a_prompt_batch(dir)?;
+        ok &= step_stats_read_a_node_tier(dir)?;
         if !ok {
             return Err(checks_failed());
         }
@@ -972,16 +1395,19 @@ mod gate {
              card's and the host's) whose drafted ids are the plain load's and whose host serves \
              the picks of the experts left to it (mtp_survives_a_cut_on_the_tier), and serves a \
              prompt batch with its tier on a loopback node, whose ids are the in-process tier's \
-             (node_tier_serves_a_prompt_batch)"
+             (node_tier_serves_a_prompt_batch), and prints the node link's request-to-answer wall \
+             a step under BLOOMERY_STEP_STATS (step_stats_read_a_node_tier)"
         );
         Ok(())
     }
 
     pub fn run() -> Result<(), GateError> {
-        let (dir, tier) = args()?;
+        let (dir, run) = args()?;
         std::fs::create_dir_all(&dir)?;
-        if tier {
-            return tier_run(&dir);
+        match run {
+            Run::Tier => return tier_run(&dir),
+            Run::Stats => return stats_run(&dir),
+            Run::All => {}
         }
         let file = ref_model_path()?;
         let split = Split::open(&file).map_err(|e| format!("open {}: {e}", file.display()))?;
@@ -1026,6 +1452,7 @@ mod gate {
         ok &= mtp_survives_a_cut_on_the_host_tier(&dir, name, Some("off"), false)?;
         let split = Split::open(&file).map_err(|e| format!("open {}: {e}", file.display()))?;
         ok &= tool_call_round_trips(&split, &dir)?;
+        ok &= step_stats_acts_on_the_flint_seat(&dir)?;
         serve_gate::finish(&c, ok)
     }
 }

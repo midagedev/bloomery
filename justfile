@@ -5061,10 +5061,12 @@ time-gpu-exaone-verify:
 # are refused by name; with about a quarter of the routed experts on the card and the rest on the host, two chats that share a
 # prefix keep it and the draft joins the second one cut (one id fewer kept than the plain server keeps) and proposes in both,
 # under residency off with the plain server's ids bit for bit, under the plan's own residency (the swap machine and its tally
-# beside the verify pass) within a near tie, and at the default width chooser. Real-only, as gate-gpu-exaone-e2e. One card (any
-# idle one).
+# beside the verify pass) within a near tie, and at the default width chooser; and the seat acts on BLOOMERY_STEP_STATS=1
+# (step_stats_acts_on_the_flint_seat: a stat step for each pass with the host tier's counters, none with the lever off, the same
+# ids), after the library tests of the statistics' arithmetic (host_stats::: a step's deltas, the node trip mean, the summary and its
+# flush). Real-only, as gate-gpu-exaone-e2e. One card (any idle one).
 gate-gpu-exaone-serve:
-    BLOOMERY_MODEL=exaone-moe ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-exaone-serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_exaone_serve && D=target/exaone-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=600 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_exaone_serve --dir $D'
+    BLOOMERY_MODEL=exaone-moe ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-exaone-serve && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features gpu --lib -- host_stats:: && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_exaone_serve && D=target/exaone-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=600 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_exaone_serve --dir $D'
 
 # The exaone-moe seat's expert tier card on the two cards (gate_exaone_serve's `--tier`, both cards in view): `--place bp` plans the
 # 3090 as the tier beside the A6000's stage and, at a card budget that leaves the stage a part of the fixture GGUF's routed experts,
@@ -5074,9 +5076,11 @@ gate-gpu-exaone-serve:
 # of each request is the host-only load's and its host serves the picks of the experts left to it, fewer than the host-only load's by
 # the ratio of the two plans' host experts (mtp_survives_a_cut_on_the_tier); and a prompt batch (17 ids, past the one id a decode step
 # feeds) answers 24 ids over a loopback tier_server on the 3090 alone with the stage on the A6000 alone, the in-process tier's ids
-# (node_tier_serves_a_prompt_batch: the batch's host serves the experts the node takes no block of). Real-only, as gate-gpu-exaone-serve (the profile's file is
+# (node_tier_serves_a_prompt_batch: the batch's host serves the experts the node takes no block of); and a greedy completion over the
+# same loopback node under BLOOMERY_STEP_STATS=1 prints a stat step a pass whose node fields are read (step_stats_read_a_node_tier:
+# the layers asked, the slots the tier computed, the node layers answered and each layer's request to answer). Real-only, as gate-gpu-exaone-serve (the profile's file is
 # the fixture GGUF itself). Both cards in view (BLOOMERY_CARD=both: both gate locks, alone in a batch); the same bins and features as
-# gate-gpu-exaone-serve. Wall: the run after a warm build took 76 s with the third clause [measured once, 2026-11-14, A6000 + 3090; 25 s before it]; the bound is 600 s.
+# gate-gpu-exaone-serve. Wall: the run after a warm build took 76 s with the third clause [measured once, 2026-11-14, A6000 + 3090; 25 s before it; the fourth clause, step_stats_read_a_node_tier, is not timed]; the bound is 600 s.
 [group('solo')]
 gate-gpu-exaone-twocard:
     BLOOMERY_MODEL=exaone-moe BLOOMERY_CARD=both ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-exaone-twocard && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_exaone_serve && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,deepseek41,flint,mistrallarge4 --release --bin tier_server && D=target/exaone-twocard-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=600 bash tools/gpu-gate.sh gate_exaone_serve --dir $D --tier'
