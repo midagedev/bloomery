@@ -12,7 +12,7 @@ use bloomery_gpu::head::Head;
 use bloomery_gpu::host::StepLeg;
 use bloomery_gpu::host::run::HostRun;
 use bloomery_gpu::rope_table::RopeRows;
-use bloomery_gpu::routed_block::{RouteBlock, RouteBufs};
+use bloomery_gpu::routed_block::{RouteBlock, RouteBufs, RouterEntry};
 use bloomery_gpu::site::{ByName, ByNameKernels, Out};
 use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{Gpu, GpuError};
@@ -200,19 +200,36 @@ impl<'a> LayerProgram for Step<'a> {
                 .copy_from_device_raw(&self.s.x1, self.gpu.stream())?;
         }
         match &layer.block {
-            Block::Routed(_) => {
+            Block::Routed(r) => {
                 self.route.front(
                     (self.gpu, self.w),
                     self.route_bufs,
                     &self.s.x1,
                     (port.hybrid(), l),
                 )?;
+                if let Some(c) = bloomery_gpu::imatrix::collector() {
+                    // The up stack's input is the normed row every pick reads; the downs' rows are the
+                    // host tier's (`crate::collect`: a load with no expert on the card), summed there.
+                    let dims = (1, ErgoRouter::N_USED, self.hidden, ErgoRouter::N_EXPERT);
+                    let ids = &self.route_bufs.out().ids;
+                    c.feed_routed(
+                        self.gpu,
+                        &r.exps[0],
+                        (port.hybrid().boundary().normed(), ids),
+                        dims,
+                        false,
+                    )?;
+                }
                 if let Some(probes) = self.probes.as_deref_mut() {
                     let (stream, out) = (self.gpu.stream(), self.route_bufs.out());
                     let p = &mut probes[l];
                     p.picks.copy_from_device_raw(&out.ids, stream)?;
                     p.logits.copy_from_device_raw(&out.logits, stream)?;
                     p.probs.copy_from_device_raw(&out.probs, stream)?;
+                    p.weights
+                        .copy_from_device_raw(self.route_bufs.weights(), stream)?;
+                    p.normed
+                        .copy_from_device_raw(port.hybrid().boundary().normed(), stream)?;
                 }
                 Ok(())
             }
@@ -347,9 +364,14 @@ impl<'a> LayerProgram for Step<'a> {
             (&mut self.f.ffn, dest),
         )?;
         if let Some(probes) = self.probes.as_deref_mut() {
-            probes[l]
-                .ffn_out
-                .copy_from_device_raw(&self.f.ffn, stream)?;
+            let p = &mut probes[l];
+            p.ffn_out.copy_from_device_raw(&self.f.ffn, stream)?;
+            p.hsum
+                .copy_from_device_raw(hybrid.boundary().hsum_of(0)?, stream)?;
+            p.shared.copy_from_device_raw(&self.f.sh_y, stream)?;
+            if r.n_card > 0 {
+                p.card.copy_from_device_raw(&self.f.acc, stream)?;
+            }
         }
         self.tap(l)?;
         port.hybrid().row_enqueued(l, at.unit)

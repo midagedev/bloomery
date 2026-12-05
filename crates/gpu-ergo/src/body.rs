@@ -126,15 +126,22 @@ impl FfnRows {
 }
 
 /// One layer's probe of the step's one row, copied while the taps are armed ([`set_taps`]): the
-/// router's picks in rank order, its logits and its scores (a routed layer's), the feed-forward
-/// block's input (the attention join's output, mainline's `ffn_inp`) and its output (mainline's
-/// `ffn_out`: a dense block's down row, a routed block's host, card and shared sum).
+/// router's picks in rank order, its logits, its scores and the picks' weights (a routed layer's),
+/// the feed-forward block's input (the attention join's output, mainline's `ffn_inp`) and its
+/// output (mainline's `ffn_out`: a dense block's down row, a routed block's host, card and shared
+/// sum), and a routed block's parts of that sum: the normed row every pick reads, the host
+/// experts' weighted sum, the card experts' and the shared expert's normed row.
 pub(crate) struct Probe {
     pub picks: DeviceBuffer<u32>,
     pub logits: DeviceBuffer<f32>,
     pub probs: DeviceBuffer<f32>,
+    pub weights: DeviceBuffer<f32>,
     pub ffn_in: DeviceBuffer<f32>,
     pub ffn_out: DeviceBuffer<f32>,
+    pub normed: DeviceBuffer<f32>,
+    pub hsum: DeviceBuffer<f32>,
+    pub card: DeviceBuffer<f32>,
+    pub shared: DeviceBuffer<f32>,
 }
 
 impl Probe {
@@ -143,19 +150,40 @@ impl Probe {
             picks: DeviceBuffer::zeroed(stream, ErgoRouter::N_USED)?,
             logits: DeviceBuffer::zeroed(stream, ErgoRouter::N_EXPERT)?,
             probs: DeviceBuffer::zeroed(stream, ErgoRouter::N_EXPERT)?,
+            weights: DeviceBuffer::zeroed(stream, ErgoRouter::N_USED)?,
             ffn_in: DeviceBuffer::zeroed(stream, hidden)?,
             ffn_out: DeviceBuffer::zeroed(stream, hidden)?,
+            normed: DeviceBuffer::zeroed(stream, hidden)?,
+            hsum: DeviceBuffer::zeroed(stream, hidden)?,
+            card: DeviceBuffer::zeroed(stream, hidden)?,
+            shared: DeviceBuffer::zeroed(stream, hidden)?,
         })
     }
 }
 
 /// A routed layer's router read back: the picks in rank order, the logits and the scores (the
-/// sigmoid of the logits, before the selection bias), [`ErgoRouter::N_EXPERT`] values each.
+/// sigmoid of the logits, before the selection bias), [`ErgoRouter::N_EXPERT`] values each, and
+/// the weights the picks' rows are summed by, [`ErgoRouter::N_USED`] in the picks' order.
 #[derive(Clone, Debug)]
 pub struct RouteRow {
     pub ids: Vec<u32>,
     pub logits: Vec<f32>,
     pub probs: Vec<f32>,
+    pub weights: Vec<f32>,
+}
+
+/// A routed block's parts of its output, `hidden` values each: `ffn_out` is `host + card +
+/// shared`, each a row the step wrote.
+#[derive(Clone, Debug)]
+pub struct MoeRow {
+    /// The normed row every pick and the shared expert read.
+    pub normed: Vec<f32>,
+    /// The host experts' sum: each pick's down row through its own norm, by its weight.
+    pub host: Vec<f32>,
+    /// The card experts' sum, as the host's; zeros on a layer with no expert on the card.
+    pub card: Vec<f32>,
+    /// The shared expert's down row through its norm.
+    pub shared: Vec<f32>,
 }
 
 /// One layer's [`Probe`] read back.
@@ -167,6 +195,8 @@ pub struct ProbeRow {
     pub ffn_in: Vec<f32>,
     /// The feed-forward block's output (mainline's `ffn_out`).
     pub ffn_out: Vec<f32>,
+    /// The routed block's parts of `ffn_out`; `None` on a dense layer.
+    pub moe: Option<MoeRow>,
 }
 
 /// One routed layer's card-side facts: its experts on the card, their gain rows in the stacks'
@@ -178,7 +208,10 @@ pub(crate) struct Routed {
     pub post_eps: f32,
     pub shared_ff: usize,
     pub shared_eps: f32,
-    /// The card experts' up and down stacks (read while `n_card > 0`).
+    /// The card experts' up and down stacks, by name: the card leg reads the stacks while
+    /// `n_card > 0` (the load's check and [`crate::step`]'s shadow), and the importance collector
+    /// keys its up entry by the first at any `n_card` ([`crate::step`]'s front, [`crate::collect`]:
+    /// a collecting load holds none on the card).
     pub exps: [String; 2],
     /// The shared expert's up and down sites and its output norm's gain.
     pub shexp: [String; 2],
@@ -677,18 +710,28 @@ impl ErgoBody {
             .iter()
             .zip(&self.layers)
             .map(|(p, layer)| {
-                let route = match layer.block {
-                    Block::Routed(_) => Some(RouteRow {
-                        ids: p.picks.to_host_vec(stream)?,
-                        logits: p.logits.to_host_vec(stream)?,
-                        probs: p.probs.to_host_vec(stream)?,
-                    }),
-                    Block::Dense { .. } => None,
+                let (route, moe) = match layer.block {
+                    Block::Routed(_) => (
+                        Some(RouteRow {
+                            ids: p.picks.to_host_vec(stream)?,
+                            logits: p.logits.to_host_vec(stream)?,
+                            probs: p.probs.to_host_vec(stream)?,
+                            weights: p.weights.to_host_vec(stream)?,
+                        }),
+                        Some(MoeRow {
+                            normed: p.normed.to_host_vec(stream)?,
+                            host: p.hsum.to_host_vec(stream)?,
+                            card: p.card.to_host_vec(stream)?,
+                            shared: p.shared.to_host_vec(stream)?,
+                        }),
+                    ),
+                    Block::Dense { .. } => (None, None),
                 };
                 Ok(ProbeRow {
                     route,
                     ffn_in: p.ffn_in.to_host_vec(stream)?,
                     ffn_out: p.ffn_out.to_host_vec(stream)?,
+                    moe,
                 })
             })
             .collect()

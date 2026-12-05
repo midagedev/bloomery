@@ -584,7 +584,7 @@ pub(in crate::arch::ergo) mod tests {
                 let stem = block_stem(name, usize::MAX).map_or(name.as_str(), |(_, stem)| stem);
                 let ty = match gguf::arch::ergo::allowed_types(stem) {
                     Some(types) if types.contains(&GgmlType::BF16) => Ty::Bf16,
-                    Some(&[GgmlType::MXFP4]) => Ty::Mxfp4,
+                    Some([GgmlType::MXFP4, ..]) => Ty::Mxfp4,
                     Some(&[GgmlType::Q8_0, ..]) => Ty::Q8_0,
                     _ => Ty::F32,
                 };
@@ -1020,7 +1020,7 @@ pub(in crate::arch::ergo) mod tests {
     /// A tensor held in a type outside its stem's table (`gguf::arch::ergo`) is refused by name,
     /// through the reads the engine takes (the hyperparameters' and the description's): a scale,
     /// a norm, the router and its bias at F16 or BF16 where the checkpoint's vectors are F32, a
-    /// routed stack at Q8_0 where the table holds MXFP4 alone, the embedding at F16. The refusal
+    /// routed stack at Q8_0 where the table holds MXFP4 and the two I-quants alone, the embedding at F16. The refusal
     /// names the tensor, the type it is in and the types its stem runs in. Mutants: the dispatch
     /// of `gguf::arch::allowed_types` without the `ergo` arm (every file then reads clean); a stem
     /// of the table listed with another stem's types.
@@ -1050,7 +1050,7 @@ pub(in crate::arch::ergo) mod tests {
             (
                 "blk.2.ffn_up_exps.weight",
                 Ty::Q8_0,
-                "ffn_up_exps.weight is q8_0 (the ergo reader runs ffn_up_exps.weight as mxfp4)",
+                "ffn_up_exps.weight is q8_0 (the ergo reader runs ffn_up_exps.weight as mxfp4 or iq1_s or iq2_xxs)",
             ),
             (
                 "token_embd.weight",

@@ -245,6 +245,13 @@ pub enum LoadError {
     /// or is made, or a name the split does not have ([`Split::data`]).
     #[error("tensor {name:?}: {what}")]
     Unread { name: String, what: &'static str },
+    /// A tensor [`Split::overlay_tensors`] cannot lay over the split's.
+    #[error("overlay {path}: tensor {name:?} {detail}")]
+    Overlay {
+        path: String,
+        name: String,
+        detail: String,
+    },
     /// A [`Split::located`] argument that does not describe a split.
     #[error("located split: {detail}")]
     Located { detail: String },
@@ -1091,6 +1098,91 @@ impl Split {
         Ok(())
     }
 
+    /// Lay `patch`'s tensors whose names `take` accepts over this split's tensors of those names:
+    /// [`Split::find`], [`Split::data`], [`Split::place`] and [`Split::iter_tensors`] then answer
+    /// the patch's (its shards come after this split's; the tensors they replace stay in their
+    /// files, unread). Each taken tensor must be one this split holds, with the same dims; its type
+    /// may differ (a lab's mix of two quantizations of one model, read without writing a whole
+    /// set). Keys stay this split's. Refused by name: a header-only or located split or patch, a
+    /// taken tensor the split does not hold or holds with other dims, a name taken twice, a patch
+    /// of which nothing is taken. Returns the names replaced, in the patch's order. Load-time only.
+    /// After an error the split is part-overlaid and must not be used.
+    pub fn overlay_tensors(
+        &mut self,
+        patch: Split,
+        take: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<String>, LoadError> {
+        let label = patch
+            .shard_path(0)
+            .map_or_else(|| "the patch".to_string(), |p| p.display().to_string());
+        let refuse = |name: &str, detail: String| LoadError::Overlay {
+            path: label.clone(),
+            name: name.to_string(),
+            detail,
+        };
+        if self.is_header_only()
+            || !self
+                .places
+                .values()
+                .all(|p| matches!(p, Place::File { .. }))
+        {
+            return Err(refuse(
+                "",
+                "lays over a split read from its files only".into(),
+            ));
+        }
+        if patch.is_header_only()
+            || !patch
+                .places
+                .values()
+                .all(|p| matches!(p, Place::File { .. }))
+        {
+            return Err(refuse("", "is no split read from its files".into()));
+        }
+        let mut taken = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let Split { shards, paths, .. } = patch;
+        for (shard, path) in shards.into_iter().zip(paths) {
+            let s = self.shards.len();
+            for (i, t) in shard.iter_tensors().enumerate() {
+                if !take(&t.name) {
+                    continue;
+                }
+                let Some((_, base)) = self.find(&t.name) else {
+                    return Err(refuse(
+                        &t.name,
+                        "is not a tensor of the split it lays over".into(),
+                    ));
+                };
+                if base.dims != t.dims {
+                    return Err(refuse(
+                        &t.name,
+                        format!("has dims {:?}, the split's {:?}", t.dims, base.dims),
+                    ));
+                }
+                if !seen.insert(t.name.clone()) {
+                    return Err(refuse(&t.name, "is taken twice".into()));
+                }
+                let start = shard.data_base() + t.offset;
+                self.by_name.insert(t.name.clone(), (s, i));
+                self.places.insert(
+                    t.name.clone(),
+                    Place::File {
+                        shard: s,
+                        range: start..start + t.nbytes,
+                    },
+                );
+                taken.push(t.name.clone());
+            }
+            self.paths.push(path);
+            self.shards.push(shard);
+        }
+        if taken.is_empty() {
+            return Err(refuse("", "holds no tensor the filter takes".into()));
+        }
+        Ok(taken)
+    }
+
     /// Number of shards (1 for a single file).
     pub fn shard_count(&self) -> usize {
         self.shards.len()
@@ -1135,12 +1227,15 @@ impl Split {
         Some((s, self.shards.get(s)?.tensor(i)?))
     }
 
-    /// Every tensor with its shard, in shard order then file order.
+    /// Every tensor with its shard, in shard order then file order; a tensor an overlay replaced
+    /// ([`Split::overlay_tensors`]) is listed once, where the overlay put it.
     pub fn iter_tensors(&self) -> impl Iterator<Item = (usize, &TensorInfo)> {
-        self.shards
-            .iter()
-            .enumerate()
-            .flat_map(|(s, g)| g.iter_tensors().map(move |t| (s, t)))
+        self.shards.iter().enumerate().flat_map(move |(s, g)| {
+            g.iter_tensors()
+                .enumerate()
+                .filter(move |(i, t)| self.by_name.get(&t.name) == Some(&(s, *i)))
+                .map(move |(_, t)| (s, t))
+        })
     }
 
     /// Where tensor `name` keeps its bytes: the place a [`Split::located`] split was given it; in
@@ -3233,6 +3328,117 @@ mod located_tests {
             .err()
             .unwrap();
         assert!(matches!(e, LoadError::MissingShard { .. }), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::{LoadError, Place, Split};
+    use crate::write::{TensorDecl, write_file};
+    use std::path::{Path, PathBuf};
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gguf-overlay-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// One file of 4-value tensors, F32 (type 0, 16 bytes) or F16 (type 1, 8 bytes) by the flag,
+    /// each tensor's bytes all `fill`.
+    fn file(path: &Path, tensors: &[(&str, bool, u8)]) {
+        let t: Vec<(TensorDecl, Vec<u8>)> = tensors
+            .iter()
+            .map(|&(name, f16, fill)| {
+                let nbytes = if f16 { 8 } else { 16 };
+                let decl = TensorDecl {
+                    name: name.to_string(),
+                    dims: vec![4],
+                    type_id: u32::from(f16),
+                    nbytes,
+                };
+                (decl, vec![fill; nbytes as usize])
+            })
+            .collect();
+        write_file(path, &[], &t);
+    }
+
+    /// The taken tensors answer from the patch (bytes, type, place) and are listed once; the
+    /// others stay the base's. Mutants: `iter_tensors` without its filter (the replaced tensor
+    /// listed twice); the place left at the base's run (`data` of the patch's tensor read from the
+    /// base file).
+    #[test]
+    fn taken_tensors_answer_from_the_patch_once() {
+        let d = dir("taken");
+        let (a, b) = (d.join("a.gguf"), d.join("b.gguf"));
+        file(&a, &[("x", false, 1), ("y", false, 2), ("z", false, 3)]);
+        file(&b, &[("y", true, 7), ("z", true, 8), ("w", true, 9)]);
+        let mut base = Split::open(&a).unwrap();
+        let taken = base
+            .overlay_tensors(Split::open(&b).unwrap(), &|n| n == "y")
+            .unwrap();
+        assert_eq!(taken, ["y"]);
+        assert_eq!(base.data("y").unwrap(), [7u8; 8]);
+        assert_eq!(base.data("x").unwrap(), [1u8; 16]);
+        assert_eq!(base.data("z").unwrap(), [3u8; 16]);
+        assert_eq!(base.find("y").unwrap().0, 1);
+        assert!(matches!(
+            base.place("y"),
+            Some(Place::File { shard: 1, .. })
+        ));
+        let names: Vec<(usize, String)> = base
+            .iter_tensors()
+            .map(|(s, t)| (s, t.name.clone()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (0, "x".to_string()),
+                (0, "z".to_string()),
+                (1, "y".to_string())
+            ]
+        );
+        assert_eq!(base.tensor_count(), 3);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A taken tensor the base lacks, one of other dims, and a patch of which nothing is taken are
+    /// refused by name. Mutant: the dims check dropped (a 8-value tensor laid over a 4-value one).
+    #[test]
+    fn a_tensor_the_base_lacks_or_of_other_dims_is_refused() {
+        let d = dir("refused");
+        let (a, b, c) = (d.join("a.gguf"), d.join("b.gguf"), d.join("c.gguf"));
+        file(&a, &[("x", false, 1)]);
+        file(&b, &[("w", false, 9)]);
+        let wide = TensorDecl {
+            name: "x".to_string(),
+            dims: vec![8],
+            type_id: 0,
+            nbytes: 32,
+        };
+        write_file(&c, &[], &[(wide, vec![0; 32])]);
+        let open = || Split::open(&a).unwrap();
+        let e = open()
+            .overlay_tensors(Split::open(&b).unwrap(), &|_| true)
+            .unwrap_err();
+        assert!(
+            matches!(&e, LoadError::Overlay { name, .. } if name == "w"),
+            "{e}"
+        );
+        let e = open()
+            .overlay_tensors(Split::open(&c).unwrap(), &|_| true)
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("has dims [8], the split's [4]"),
+            "{e}"
+        );
+        let e = open()
+            .overlay_tensors(Split::open(&b).unwrap(), &|_| false)
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("holds no tensor the filter takes"),
+            "{e}"
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

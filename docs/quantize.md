@@ -221,6 +221,18 @@ shards (621,969,479,840 B): their headers.
 whole 32-value blocks of the codes and the scale plane, `/models/fixtures/ergo`), and `just gate-ergo-quant` holds the
 rows below.
 
+The 1.8 bpw set is written from that bootstrap GGUF, not from the folder (`tools/ref/ergo-quant.sh plan|quantize|verify`):
+the routed stacks IQ1_S, with IQ2_XXS on the up stacks of layers 1 to 31 and the down stacks of layers 1 to 30
+(`tools/quant-rules/ergo-1p8bpw.rules`, the first matching rule wins), every other tensor as the input holds it, with
+`--allow-requantize --keep-split`. The importance matrix is the engine's own: `generate_ergo --gguf FILE --imatrix OUT --text
+TEXT --ctx 2048 --chunks 6` steps the body over the text one id a step with the collector attached
+(`bloomery_gpu_ergo::collect`: no routed expert on the card, every pick on the host tier; `--save-every K` writes the collection
+after every K chunks and `--resume` continues it), and `tools/ref/ergo-imatrix-check.py` reads the result by itself. The host
+tier reads the I-quant stacks (`qdot`'s IQ1_S and IQ2_XXS dots); the relu² card leg does not, so a layer of such stacks keeps
+every expert on the host (`placement::accepts::ergo_leg_card`). `tools/ref/ergo-iq-fixture.sh` retypes the fixture cut's three
+routed layers as the file's three (up, down) pairs (`tools/quant-rules/ergo-fixture-iq.rules`), the file the `iq_*` arms of
+`just gate-gpu-ergo-e2e` open.
+
 ## The importance matrix's slabs
 
 An entry of the importance matrix holds `ne0` values for each slab of the tensor's rows. For a stacked tensor

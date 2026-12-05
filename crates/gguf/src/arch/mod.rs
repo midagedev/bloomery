@@ -92,7 +92,13 @@ mod tests {
         assert_eq!(allowed_types(ergo::ARCH, stem), None);
         assert_eq!(
             allowed_types(ergo::ARCH, "ffn_up_exps.weight"),
-            Some(&[crate::GgmlType::MXFP4][..])
+            Some(
+                &[
+                    crate::GgmlType::MXFP4,
+                    crate::GgmlType::IQ1_S,
+                    crate::GgmlType::IQ2_XXS
+                ][..]
+            )
         );
         assert_eq!(allowed_types("no-such-arch", stem), None);
         assert_eq!(allowed_types(kimi_k3::ARCH, "no.such.stem"), None);

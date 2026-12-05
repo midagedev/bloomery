@@ -147,6 +147,33 @@ fn plan(set: &Synth, rules: &str) -> Plan {
     Plan::build(set, &Rules::parse(rules).unwrap(), None, None, &args()).unwrap()
 }
 
+/// `--only`: the plan keeps the tensors the pattern finds, each typed and sized as the whole file's plan has it, in
+/// one shard, and refuses a pattern that finds none.
+#[test]
+fn only_keeps_the_matches_typed_as_the_whole_plan() {
+    let set = Synth::new();
+    let rules = Rules::parse(BASE).unwrap();
+    let whole = plan(&set, BASE);
+    let mut a = args();
+    a.only = Some(r"blk\.[23]\.ffn_up_exps".into());
+    let p = Plan::build(&set, &rules, None, None, &a).unwrap();
+    let names: Vec<&str> = p.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["blk.2.ffn_up_exps.weight", "blk.3.ffn_up_exps.weight"]
+    );
+    for it in &p.items {
+        let w = whole.items.iter().find(|x| x.name == it.name).unwrap();
+        assert_eq!((it.dst, it.bytes_out), (w.dst, w.bytes_out), "{}", it.name);
+    }
+    assert_eq!(p.shards, vec![vec![0, 1]]);
+    a.only = Some("no_such_tensor".into());
+    assert!(matches!(
+        Plan::build(&set, &rules, None, None, &a),
+        Err(Error::Refused(_))
+    ));
+}
+
 fn unit(class: &str, layers: Option<(i64, i64)>) -> UnitKey {
     UnitKey::new(class_named(class).unwrap(), layers)
 }

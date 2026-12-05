@@ -31,6 +31,11 @@
 #           `just cut-ergo-gguf` (the quantize gate's cut test with ERGOQ_OUT set, 9.1 GB [derived]); until it is there the
 #           path names nothing and `gguf_model` ends at its named 66. The oracle (tools/ref/ergo-dump.sh) reads this file by
 #           the path this row forms.
+#   GGUF_FIXTURE_IQ
+#           ergo-iq-gguf/ergo-iq-fixture-00001-of-00001.gguf: the I-quant fixture, the cut's GGUF twin with its three routed layers retyped as the 1.8 bpw
+#           file's (up, down) pairs are (IQ2_XXS and IQ2_XXS, IQ2_XXS over IQ1_S, IQ1_S and IQ1_S), under the same fixture root, written by
+#           tools/ref/ergo-iq-fixture.sh over the engine's own importance matrix. `just gate-gpu-ergo-e2e` opens it for its `iq_*` arms; no
+#           oracle set describes it.
 #
 #   LCPP    mainline llama.cpp at 9cc2807ba (the commit the plan read `src/models/ergo.cpp` at), the CPU backend alone, no patch:
 #           the `ergo` architecture is mainline's own (PR 33485), so the oracle and the public baseline are one engine. The
@@ -46,6 +51,7 @@ MODEL_NAME=ergo
 MODEL=${BLOOMERY_REF_MODEL:-/data/moved/models/Ergo-MXFP4}
 GGUF_MODEL=${BLOOMERY_REF_GGUF_MODEL:-}
 GGUF_FIXTURE=ergo-gguf/ergo-cut.gguf
+GGUF_FIXTURE_IQ=ergo-iq-gguf/ergo-iq-fixture-00001-of-00001.gguf
 : "${LCPP:=/root/lcpp-ergo}"
 # The commit LCPP is built at, in full (`just build-ergo-lcpp`); crates/refset/src/arch/ergo's COMMIT is its first nine digits,
 # which that crate's tests hold to this line.

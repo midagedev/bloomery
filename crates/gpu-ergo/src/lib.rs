@@ -6,13 +6,15 @@
 //! the common placement plan. Device-linked consumers build this crate with `cargo oxide`.
 
 pub mod body;
+pub mod collect;
 pub mod prefill;
 mod rows;
 mod step;
 pub mod tier;
 
 pub use body::{
-    ErgoBody, ErgoModel, ErgoRouter, ProbeRow, Route, RouteRow, StepInput, plant_routes, set_taps,
+    ErgoBody, ErgoModel, ErgoRouter, MoeRow, ProbeRow, Route, RouteRow, StepInput, plant_routes,
+    set_taps,
 };
 pub use prefill::prompt;
 

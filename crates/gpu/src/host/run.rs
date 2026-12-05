@@ -66,6 +66,9 @@ pub struct HostRun {
     tier: Option<Arc<NvTier>>,
     /// The picks the calls read, by source, for the tier census.
     reads: HostReads,
+    /// The importance collector's tap on the routed downs' input rows while a step serves one
+    /// column at a time ([`HostRun::set_down_tap`]); `None` otherwise.
+    tap: Option<&'static DownTap>,
 }
 
 impl HostRun {
@@ -195,6 +198,7 @@ impl HostRun {
             union: Vec::new(),
             tier: None,
             reads: HostReads::default(),
+            tap: None,
         })
     }
 
@@ -295,6 +299,16 @@ impl HostRun {
     #[must_use]
     pub fn tier(&self) -> Option<&Arc<NvTier>> {
         self.tier.as_ref()
+    }
+
+    /// Have every one-column call ([`HostExperts::experts_into`]) sum the rows each routed down reads
+    /// into `tap`, or none (the default): a step that feeds the importance collector sets the
+    /// collector's host side, and each call then runs as a union of one column
+    /// ([`HostExperts::experts_union_tapped_into`]: the same sums bit for bit, an NVMe tier's ids read
+    /// from its arena in a claimed batch). It needs the union's slabs of one column
+    /// ([`HostRun::prepare_union`]); a call made without them is refused by name.
+    pub fn set_down_tap(&mut self, tap: Option<&'static DownTap>) {
+        self.tap = tap;
     }
 
     /// The union's slabs for batch calls of up to `cols` columns, one set per
@@ -637,6 +651,18 @@ impl HostExperts for HostRun {
         const WHAT: &str = "HostRun::experts_into";
         if self.zero_sum(layer, &[experts], (x.ne0, x.ne1), out, WHAT)? {
             return Ok(());
+        }
+        if let Some(tap) = self.tap {
+            if x.ne1 != 1 || columns > 1 {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "a tapped call serves one column, got {} columns of the row and {columns} claimed",
+                        x.ne1
+                    ),
+                ));
+            }
+            return self.union_call(layer, x.view(), &[experts], out, false, Some(tap));
         }
         // A tiered load prepares union slabs of at least one column. That
         // call is the resident path: hits compute while a miss fills. A load

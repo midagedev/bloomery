@@ -73,6 +73,35 @@
 //! - `reset_rewinds` (`full`): set a again after a reset gives the same logits bit for bit.
 //! - `finite_and_fault_clean`: every row read is finite and the fault word clean, after each arm.
 //!
+//! The I-quant arms (`--iq PATH`, the file `tools/ref/ergo-iq-fixture.sh` writes: the cut's three routed layers
+//! retyped as the 1.8 bpw file's pairs, [`IQ_PAIRS`]): engine invariants over the `host`, `full`, `zero` and `paged`
+//! plans of that file, as `iq_arms` lists them (`iq_file`, `iq_load_<arm>`, `iq_graph_is_eager_<arm>`,
+//! `iq_<arm>_bits_host`, `tier_paged`). The frozen sets are the cut's MXFP4 dumps and describe
+//! no other file, so no clause there compares with another engine.
+//!
+//! The importance collector's clauses ([`imatrix_clause`], last; `--imatrix DIR` keeps its two files there,
+//! `--imatrix-only` runs them alone): the collector `generate_ergo --imatrix` walks with
+//! (`bloomery_gpu_ergo::collect`: a load that holds no routed expert on the card, the `zero` plan) over set a's
+//! ids fed one step each, with the taps armed.
+//! - `imatrix_names`: the file opens through the quantizer's reader (`quantize::imatrix::Imatrix`), every tensor of
+//!   it is F32, and it names exactly the weights the step feeds the collector: each layer's four attention
+//!   projections and each routed layer's up and down stacks — 22 on the cut (16 and 6). Not the router's: the step's
+//!   `RouteBlock::front` feeds the collector no router row, where the batch's `route_rows` does
+//!   (`bloomery_gpu::routed_block`; the real file's imatrix holds 382 entries: 64 of each projection, 63 of each
+//!   stack, no router). Not the shared
+//!   expert's, the dense lead's or the head either (the head as `llama-imatrix` without `--process-output`). A weight
+//!   the walk starts or stops collecting turns it red.
+//! - `imatrix_counts`: a dense weight's count is the steps walked; every routed stack's counts total the steps times
+//!   the picks a step makes, are the picks' own expert by expert (the probes'), and a down's are its up's.
+//! - `imatrix_up`: an up entry's sums are the summed squares of the normed rows over each expert's picks — the
+//!   rows the probes read back, not the un-normed `ffn_inp` — within [`IMAT_REL`] of the walk's own sum, and an
+//!   expert no pick reached holds zeros only.
+//! - `imatrix_down`: a down entry's sums are the summed squares of the squared-ReLU rows each pick's down read —
+//!   the rows the host leg forms for the same picks and the same normed row through a one-column call of its own
+//!   ([`HostScratch::par`]), not the up rows before the squared ReLU (whose distance is printed) — within
+//!   [`IMAT_REL`].
+//! - `imatrix_repeat`: a second walk from a reset collector writes the first file's bytes.
+//!
 //! Fixture-only: the family's sets are the fixture GGUF's (`tools/ref/fixture-only.sh`).
 //!
 //! FAIL-first (the mutants applied on the box, each reverted; the rounds' reports list their runs):
@@ -95,6 +124,18 @@
 //! `paged_bits_host` and the `paged` arm's oracle clauses go red, `host` stays green. The
 //! last-row gather a batched prompt makes has no counterpart here: the body's prompt is steps,
 //! whose one row is the last.
+//!
+//! FAIL-first of the collector's clauses (round ergo8bfix; each mutant applied on the box, its run red, the source put
+//! back and `cmp`'d with its original): the up feed handed the un-normed `ffn_inp` row
+//! (`crates/gpu-ergo/src/step.rs`): `imatrix_up` goes red (worst 1.0, 2,686,975 sums past the band), the other four
+//! stay green; the up feed `per_pick` over the one normed row (`step.rs`): refused by name at the first step
+//! (`imatrix::feed_routed: … x.len() 8192`), the gate red and no clause reached; every pick's expert id read one past
+//! its own (`step.rs`): `imatrix_counts` and `imatrix_up` go red, the down clauses green (the host tap reads the
+//! router's own ids); the walk collecting the shared expert's up as well (`step.rs`): `imatrix_names` goes red and
+//! names the three weights beyond the step's feeds; the host down tap fed the up rows before the squared ReLU
+//! (`model::ops`'s `sum_squares`): `imatrix_down` goes red (worst 1.0, 167,936 sums past the band); a collector reset
+//! that kept the host side's sums (`imatrix::Collector::reset`): `imatrix_repeat` goes red, the first walk's clauses
+//! green.
 
 #[cfg(feature = "ergo")]
 fn main() -> std::process::ExitCode {
@@ -109,21 +150,26 @@ mod gate_card;
 mod gate {
     use crate::gate_card;
     use bloomery_gpu::host::nvtier::{NvTier, NvTierStats};
+    use bloomery_gpu::imatrix;
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_ergo::{ErgoBody, ErgoModel, Route, plant_routes, set_taps};
     use bloomery_gpu_gates::{
         Fnv1a64, GateError, RefManifest, checks_failed, data_dir, flip, ref_tensor_logical_in,
         verdict,
     };
-    use gguf::Split;
+    use gguf::{GgmlType, Split};
+    use model::arch::ergo::host;
     use model::arch::ergo::names;
     use model::arch::ergo::place::{PlaceError, plan_inputs};
     use model::arch::models;
+    use model::moe::{HostLayer, HostScratch};
+    use model::ops::Tensor2;
     use model::placement::workstation::{HostRead, PLAN_ROOM};
     use model::placement::{
         ArenaFloor, Device, ExpertList, PlacementError, Plan, PlanLevers, arena_slots,
         expert_nvme_tier_at,
     };
+    use model::r8file::R8Source;
     use refset::arch::ergo::{self, LCPP};
     use refset::arch::prompt_tables;
     use std::path::{Path, PathBuf};
@@ -207,6 +253,20 @@ mod gate {
     /// and evict. The full file's plan pages 248 or 249 of a layer's 256 through 103 slots.
     const PAGED_KEEP: u64 = 32;
 
+    /// The steps the collector clause walks — set a's ids (31) — and so the most picks one expert can have there;
+    /// [`imatrix_clause`] refuses a set of another length, the band being derived at this one.
+    const IMAT_STEPS: usize = 31;
+
+    /// The relative distance a collected sum may sit from the walk's own: `|ours − want| / max(|ours|, |want|)` over
+    /// a sum's magnitude ([`imatrix_clause`]).
+    // PIN(2026-12-06): derived, not measured. An up entry is the card kernel's f32 sum of its picks' squares, a pick
+    // a rounded square and a rounded add (`imat_routed_sum2`); an expert has at most one pick a step (a step's picks
+    // are distinct), so at most IMAT_STEPS = 31, and a sequential f32 sum of n squares sits within 2 · n · 2⁻²⁴ of the
+    // f64 sum of the same terms: 62 · 2⁻²⁴ = 3.7e-6 [derived]. A down entry is the host's f64 sum of its picks'
+    // squares (a call's one f32 square a pick, `DownStack::add`), rounded once to f32 at the write: 2⁻²⁴ [derived].
+    // The band is the wider term; the clause prints the worst distance it reads a stack.
+    const IMAT_REL: f64 = (2 * IMAT_STEPS) as f64 / 16_777_216.0;
+
     /// The sets the layer clauses read, with their short names.
     const SETS: [(&str, &str); 4] = [
         (ergo::A, "a"),
@@ -273,17 +333,50 @@ mod gate {
         f64::from(row[id as usize]) - f64::from(max) - sum.ln()
     }
 
-    /// The command line: `--gguf PATH`, and optionally `--arm full|host|perm|zero|paged` (repeatable) to run
+    /// What the command line asks for.
+    struct Cli {
+        /// The cut's GGUF twin, the file the frozen sets were dumped from.
+        path: PathBuf,
+        /// The cut's arms to run alone; every arm when empty.
+        arms: Vec<Arm>,
+        /// The I-quant fixture the `iq_*` arms open, none to leave them out.
+        iq: Option<PathBuf>,
+        /// Run the `iq_*` arms alone, the cut's arms left out.
+        iq_only: bool,
+        /// The directory the collector clause keeps its two files in; the system's temporary directory, removed
+        /// as the clause ends, when absent.
+        imatrix_dir: Option<PathBuf>,
+        /// Run the collector clause alone, the arms left out (a mutant's run).
+        imatrix_only: bool,
+    }
+
+    /// The command line: `--gguf PATH`, optionally `--arm full|host|perm|zero|paged` (repeatable) to run
     /// those arms alone, for a mutant's run (the gate's verdict is every arm's: a run of a subset
-    /// says so on its last line). Anything else is refused by name.
-    fn args() -> Result<(PathBuf, Vec<Arm>), GateError> {
-        const USAGE: &str = "usage: gate_ergo_e2e --gguf PATH [--arm full|host|perm|zero|paged]... (the cut's GGUF twin, the fixture tier's file: `just gate-gpu-ergo-e2e`)";
+    /// says so on its last line), `--iq PATH` to add the I-quant fixture's arms (`iq_arms`) and
+    /// `--iq-only` to run them without the cut's; `--imatrix DIR` keeps the collector clause's files
+    /// under DIR and `--imatrix-only` runs that clause alone. Anything else is refused by name.
+    fn args() -> Result<Cli, GateError> {
+        const USAGE: &str = "usage: gate_ergo_e2e --gguf PATH [--arm full|host|perm|zero|paged]... [--iq PATH [--iq-only]] [--imatrix DIR] [--imatrix-only] (the cut's GGUF twin, the fixture tier's file: `just gate-gpu-ergo-e2e`; the I-quant fixture: `tools/ref/ergo-iq-fixture.sh`)";
         let mut it = std::env::args().skip(1);
-        let (mut path, mut arms) = (None, Vec::new());
+        let mut cli = Cli {
+            path: PathBuf::new(),
+            arms: Vec::new(),
+            iq: None,
+            iq_only: false,
+            imatrix_dir: None,
+            imatrix_only: false,
+        };
+        let mut path = None;
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--gguf" => path = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
-                "--arm" => arms.push(match it.next().as_deref() {
+                "--iq" => cli.iq = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
+                "--iq-only" => cli.iq_only = true,
+                "--imatrix" => {
+                    cli.imatrix_dir = Some(PathBuf::from(it.next().ok_or(USAGE)?));
+                }
+                "--imatrix-only" => cli.imatrix_only = true,
+                "--arm" => cli.arms.push(match it.next().as_deref() {
                     Some("full") => Arm::Full,
                     Some("host") => Arm::Host,
                     Some("perm") => Arm::Perm,
@@ -294,7 +387,11 @@ mod gate {
                 other => return Err(format!("unknown argument {other:?}: {USAGE}").into()),
             }
         }
-        Ok((path.ok_or(USAGE)?, arms))
+        if cli.iq_only && cli.iq.is_none() {
+            return Err(format!("--iq-only names no --iq file: {USAGE}").into());
+        }
+        cli.path = path.ok_or(USAGE)?;
+        Ok(cli)
     }
 
     /// The arm's plan inputs and plan: the description's own inputs at the workstation's plan room
@@ -466,17 +563,24 @@ mod gate {
     /// Set a fed from a reset one step each, each step's logits row's FNV-1a 64: the walk the
     /// `paged_bits_host` clause compares between the `host` and `paged` arms.
     fn digests(m: &mut ErgoModel, vocab: usize) -> Result<Vec<u64>, GateError> {
+        Ok(walk(m, vocab)?.0)
+    }
+
+    /// [`digests`], and whether every row of the walk was finite.
+    fn walk(m: &mut ErgoModel, vocab: usize) -> Result<(Vec<u64>, bool), GateError> {
         let man = set_of(ergo::A)?;
         let ids = prompt_tables::tokens(&man)?.to_vec();
         m.reset()?;
         let mut row = vec![0.0f32; vocab];
         let mut out = Vec::with_capacity(ids.len());
+        let mut finite = true;
         for &id in &ids {
             m.step(&[id])?;
             m.logits_into(&mut row)?;
+            finite &= row.iter().all(|v| v.is_finite());
             out.push(Fnv1a64::default().f32s(&row).value());
         }
-        Ok(out)
+        Ok((out, finite))
     }
 
     /// Move each routed layer's card experts from the id prefix the planner gives (`0 .. n`) to the
@@ -1399,8 +1503,582 @@ mod gate {
         Ok(())
     }
 
+    /// The (up, down) types of the I-quant fixture's three routed layers: the pairs the 1.8 bpw file
+    /// holds (`tools/quant-rules/ergo-1p8bpw.rules`: the up IQ2_XXS on layers 1 to 31, the down IQ2_XXS
+    /// on layers 1 to 30, every other routed stack IQ1_S — layers 1 to 30 IQ2_XXS and IQ2_XXS, layer 31
+    /// IQ2_XXS over IQ1_S, layers 32 to 63 IQ1_S and IQ1_S), written by `tools/ref/ergo-iq-fixture.sh`.
+    const IQ_PAIRS: [(GgmlType, GgmlType); 3] = [
+        (GgmlType::IQ2_XXS, GgmlType::IQ2_XXS),
+        (GgmlType::IQ2_XXS, GgmlType::IQ1_S),
+        (GgmlType::IQ1_S, GgmlType::IQ1_S),
+    ];
+
+    /// The I-quant fixture's arms (`--iq`), engine invariants on a file the frozen sets do not describe
+    /// (they are the cut's MXFP4 dumps): one load each of the `host`, `full`, `zero` and `paged` plans
+    /// over the file, set a's ids fed a step at a time.
+    /// - `iq_file`: the three routed layers' (up, down) types are [`IQ_PAIRS`], read from the header.
+    /// - `iq_load_<arm>`: no routed layer holds an expert on the card, on `full`'s whole-card plan and
+    ///   `host`'s quarter alike (the relu² card leg reads MXFP4 alone, `placement::accepts::ergo_leg_card`:
+    ///   a layer with a stack it does not read keeps every expert on the host), and an NVMe tier is
+    ///   built on `paged` alone.
+    /// - `iq_graph_is_eager_<arm>`: the captured chain's logits rows after each of the walk's steps equal
+    ///   the eager walk's bit for bit, and every row is finite with the fault word clean.
+    /// - `iq_<arm>_bits_host` (`full`, `zero`, `paged`; `tier_paged`'s clause with the last over the
+    ///   I-quant stacks' strides): the arm's eager walk equals the `host` arm's bit for bit: an
+    ///   I-quant expert the host leg reads is the same read whatever card budget the plan has and
+    ///   from an arena slot as from the file mapping.
+    ///
+    /// The dots' own correctness is `qdot`'s (the f64 bounds of `iq1s_dot_is_within_its_f64_bound` and its
+    /// IQ2_XXS twin) and `crates/model/tests/union.rs`'s (the relu² union call bit for bit the
+    /// transcription over the three pairs); no oracle dump of the fixture exists, so no clause here
+    /// compares with another engine.
+    fn iq_arms(iq: &Path, dims: (usize, usize, usize), ok: &mut bool) -> Result<(), GateError> {
+        let split = Split::open(iq).map_err(|e| format!("open {}: {e}", iq.display()))?;
+        let pairs: Vec<(Option<GgmlType>, Option<GgmlType>)> = (0..dims.2)
+            .filter(|&l| ergo::is_routed(l as u32))
+            .map(|l| {
+                let ty = |name: String| split.find(&name).map(|(_, t)| t.ty);
+                (ty(names::ffn_up_exps(l)), ty(names::ffn_down_exps(l)))
+            })
+            .collect();
+        let want: Vec<_> = IQ_PAIRS.iter().map(|&(u, d)| (Some(u), Some(d))).collect();
+        check(
+            ok,
+            "iq_file",
+            &format!(
+                "{}: the routed layers' (up, down) types {pairs:?}",
+                iq.display()
+            ),
+            pairs == want,
+        );
+        drop(split);
+        let mut host_bits: Option<Vec<u64>> = None;
+        for arm in [Arm::Host, Arm::Full, Arm::Zero, Arm::Paged] {
+            let (mut m, card, paged) = open(iq, arm)?;
+            let tier = m.body_parts(NAME)?.2.hybrid().nvme_tier().cloned();
+            let before = tier.as_ref().map(|t| t.stats());
+            println!(
+                "{NAME}: iq arm {} loaded, {} resident bytes, card experts {card:?}",
+                arm.word(),
+                m.resident_bytes()
+            );
+            check(
+                ok,
+                &format!("iq_load_{}", arm.word()),
+                &format!("card experts {card:?}, an NVMe tier {}", tier.is_some()),
+                tier.is_some() == (arm == Arm::Paged)
+                    && (0..dims.2).all(|l| !ergo::is_routed(l as u32) || card[l] == 0),
+            );
+            let mut health = true;
+            let mut walks = Vec::with_capacity(2);
+            for mode in [StepMode::Graph, StepMode::Eager] {
+                m.set_mode(mode);
+                let (bits, finite) = walk(&mut m, dims.1)?;
+                health &= finite && healthy(&mut m, &[])?;
+                walks.push(bits);
+            }
+            let first = walks[0].iter().zip(&walks[1]).position(|(a, b)| a != b);
+            check(
+                ok,
+                &format!("iq_graph_is_eager_{}", arm.word()),
+                &format!(
+                    "set a's {} steps' logits rows: the captured chain's the eager walk's bit for bit                      (first difference {first:?}), every row finite and the fault word clean ({health})",
+                    walks[0].len()
+                ),
+                first.is_none() && walks[0].len() == walks[1].len() && health,
+            );
+            let bits = walks.pop().unwrap_or_default();
+            match (arm, &host_bits) {
+                (Arm::Host, _) => host_bits = Some(bits),
+                (_, Some(want)) => {
+                    let first = want.iter().zip(&bits).position(|(a, b)| a != b);
+                    check(
+                        ok,
+                        &format!("iq_{}_bits_host", arm.word()),
+                        &format!(
+                            "set a's {} steps' logits rows against the host arm's {}: first \
+                             difference {first:?}",
+                            bits.len(),
+                            want.len()
+                        ),
+                        want.len() == bits.len() && first.is_none(),
+                    );
+                }
+                (_, None) => return Err("the iq host arm left no walk to compare with".into()),
+            }
+            if let Some(paged) = &paged {
+                tier_clause(paged, tier.as_deref(), before, ok);
+            }
+            m.set_mode(StepMode::Eager);
+        }
+        Ok(())
+    }
+
+    /// One weight of the collector's file as [`read_imatrix`] reads it: its name, `ne0`, its matrices
+    /// (one a dense weight, an expert each a routed stack), the sums and the counts.
+    type Collected = (String, usize, usize, Vec<f32>, Vec<f32>);
+
+    /// Where the collector clause writes its two files: the directory the command line names (kept), or one under the
+    /// system's temporary directory, removed as the clause ends however it ended.
+    struct ImatrixDir {
+        path: PathBuf,
+        keep: bool,
+    }
+
+    impl ImatrixDir {
+        fn make(dir: Option<&Path>) -> Result<Self, GateError> {
+            let (path, keep) = match dir {
+                Some(d) => (d.to_path_buf(), true),
+                None => (
+                    std::env::temp_dir()
+                        .join(format!("gate_ergo_e2e-imatrix-{}", std::process::id())),
+                    false,
+                ),
+            };
+            std::fs::create_dir_all(&path)
+                .map_err(|e| format!("the collector clause's directory {}: {e}", path.display()))?;
+            Ok(Self { path, keep })
+        }
+
+        /// For a clause's line: where the files stayed, nothing when they were removed.
+        fn note(&self) -> String {
+            if self.keep {
+                format!(" (kept under {})", self.path.display())
+            } else {
+                String::new()
+            }
+        }
+    }
+
+    impl Drop for ImatrixDir {
+        fn drop(&mut self) {
+            if !self.keep {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
+    /// What [`collector_walk`] read of each routed layer, in layer order: per expert, in id order.
+    struct ImatrixWalk {
+        /// The picks each expert had.
+        picks: Vec<Vec<u32>>,
+        /// The summed squares over an expert's picks of the normed row every pick reads ([`MoeRow::normed`]): what
+        /// its up stack's entry holds.
+        up: Vec<Vec<f64>>,
+        /// The summed squares over an expert's picks of the squared-ReLU row its down read ([`HostScratch::par`]):
+        /// what its down stack's entry holds.
+        down: Vec<Vec<f64>>,
+        /// The same over the up row before the squared ReLU ([`HostScratch::up`]): what the down entry would hold
+        /// were its tap fed the rows before the activation.
+        pre: Vec<Vec<f64>>,
+    }
+
+    /// `ids` fed one step each from a reset, the collector attached and the taps armed: after each step the picks and
+    /// the normed row of every routed layer read back through the probes, and the same picks over that row through a
+    /// one-column call of the layer's own host leg (`host::layer`, the builder the load reads its layers through), whose
+    /// scratch then holds the squared-ReLU row each pick's down read and the up row before it. The leg is the
+    /// reference: the step's host tier forms these very rows for the same picks and row (the one-column union
+    /// [`HostLayer::experts_union_tapped_into`], whose column is [`HostLayer::experts_into`] bit for bit), and
+    /// `gate_ergo_moe` holds the leg's rows to the oracle's.
+    fn collector_walk(
+        m: &mut ErgoModel,
+        ids: &[u32],
+        routed: &[usize],
+        (legs, split): (&[HostLayer], &Split),
+        (embd, experts, used): (usize, usize, usize),
+    ) -> Result<ImatrixWalk, GateError> {
+        let ff = legs
+            .first()
+            .ok_or("the collector clause: a file with no routed layer")?
+            .ff();
+        let mut scratches = legs
+            .iter()
+            .map(|_| HostScratch::new(embd, ff, used))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut walk = ImatrixWalk {
+            picks: routed.iter().map(|_| vec![0; experts]).collect(),
+            up: routed.iter().map(|_| vec![0.0; experts * embd]).collect(),
+            down: routed.iter().map(|_| vec![0.0; experts * ff]).collect(),
+            pre: routed.iter().map(|_| vec![0.0; experts * ff]).collect(),
+        };
+        let mut out = vec![0.0f32; embd];
+        m.reset()?;
+        for &id in ids {
+            m.step(&[id])?;
+            let (gpu, _, body) = m.body_parts(NAME)?;
+            let probes = body.probes(gpu)?;
+            for (k, (leg, scratch)) in legs.iter().zip(scratches.iter_mut()).enumerate() {
+                let (Some(route), Some(moe)) = (
+                    probes[routed[k]].route.as_ref(),
+                    probes[routed[k]].moe.as_ref(),
+                ) else {
+                    return Err(
+                        format!("layer {}: no route in a routed layer's probe", routed[k]).into(),
+                    );
+                };
+                let x = Tensor2::from_vec(embd, 1, moe.normed.clone());
+                let picks: Vec<(u32, f32)> = route.ids.iter().map(|&e| (e, 1.0)).collect();
+                leg.experts_into(R8Source::rows(split), &x, &picks, &mut out, scratch)?;
+                for (j, &(e, _)) in picks.iter().enumerate() {
+                    let e = e as usize;
+                    walk.picks[k][e] += 1;
+                    for (c, &v) in moe.normed.iter().enumerate() {
+                        walk.up[k][e * embd + c] += f64::from(v * v);
+                    }
+                    for (c, &v) in scratch.par(j).data.iter().enumerate() {
+                        walk.down[k][e * ff + c] += f64::from(v * v);
+                    }
+                    for (c, &v) in scratch.up(j).data.iter().enumerate() {
+                        walk.pre[k][e * ff + c] += f64::from(v * v);
+                    }
+                }
+            }
+        }
+        Ok(walk)
+    }
+
+    /// Every `<stem>.in_sum2` of an importance matrix with its `.counts`, in name order: a copy of
+    /// `gate_kimi_k3_imatrix`'s `read`, guards included (the shared reader behind
+    /// `imatrix_walk::resume` is private to the library). An entry that is not F32, or whose sums do not split
+    /// over its counts, is refused by name.
+    fn read_imatrix(path: &Path) -> Result<Vec<Collected>, GateError> {
+        let g = gguf::Gguf::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let floats = |name: &str| -> Result<Vec<f32>, GateError> {
+            let t = g
+                .find(name)
+                .ok_or_else(|| format!("{}: no {name}", path.display()))?;
+            if t.ty != GgmlType::F32 {
+                return Err(format!("{}: {name} is {}, not F32", path.display(), t.ty).into());
+            }
+            let bytes = g
+                .data(t)
+                .map_err(|e| format!("{}: {name}: {e}", path.display()))?;
+            Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect())
+        };
+        let mut out = Vec::new();
+        for t in g.iter_tensors() {
+            let Some(stem) = t.name.strip_suffix(".in_sum2") else {
+                continue;
+            };
+            let sums = floats(&format!("{stem}.in_sum2"))?;
+            let counts = floats(&format!("{stem}.counts"))?;
+            if counts.is_empty() || sums.len() % counts.len() != 0 {
+                return Err(format!(
+                    "{}: {stem}: {} sums over {} counts do not split evenly",
+                    path.display(),
+                    sums.len(),
+                    counts.len()
+                )
+                .into());
+            }
+            out.push((
+                stem.to_owned(),
+                sums.len() / counts.len(),
+                counts.len(),
+                sums,
+                counts,
+            ));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// The stem of a block tensor's name (`blk.3.ffn_up_exps.weight` gives `ffn_up_exps.weight`), the name itself
+    /// outside the blocks.
+    fn stem(name: &str) -> &str {
+        name.strip_prefix("blk.")
+            .and_then(|r| r.split_once('.'))
+            .map_or(name, |(_, k)| k)
+    }
+
+    /// The relative distance of a collected sum from the walk's own: `|ours − want| / max(|ours|, |want|)`, 0 where
+    /// both are 0, infinite of a sum that is not finite.
+    fn sum_off(ours: f32, want: f64) -> f64 {
+        let ours = f64::from(ours);
+        if !ours.is_finite() || !want.is_finite() {
+            return f64::INFINITY;
+        }
+        let most = ours.abs().max(want.abs());
+        if most == 0.0 {
+            0.0
+        } else {
+            (ours - want).abs() / most
+        }
+    }
+
+    /// A stack's entry against the walk's account of it, expert by expert in id order: the worst distance of a sum
+    /// ([`sum_off`]; a NaN is infinite), how many sums sit past [`IMAT_REL`], and how many experts no pick reached
+    /// hold a nonzero sum.
+    fn against(sums: &[f32], ne0: usize, account: &[f64], picks: &[u32]) -> (f64, usize, usize) {
+        let (mut worst, mut past, mut stray) = (0.0f64, 0usize, 0usize);
+        for (e, &n) in picks.iter().enumerate() {
+            let (ours, want) = (
+                &sums[e * ne0..(e + 1) * ne0],
+                &account[e * ne0..(e + 1) * ne0],
+            );
+            stray += usize::from(n == 0 && ours.iter().any(|&v| v != 0.0));
+            for (&a, &b) in ours.iter().zip(want) {
+                let d = sum_off(a, b);
+                worst = refset::flip::worse(worst, d);
+                past += usize::from(d > IMAT_REL);
+            }
+        }
+        (worst, past, stray)
+    }
+
+    /// `name`'s entry of a read file.
+    fn entry<'a>(entries: &'a [Collected], name: &str) -> Result<&'a Collected, GateError> {
+        entries
+            .iter()
+            .find(|e| e.0 == name)
+            .ok_or_else(|| format!("the collector's file holds no {name}").into())
+    }
+
+    /// The importance collector's clauses (module doc): set a's ids fed one step each on the `zero` plan with the
+    /// collector attached ([`bloomery_gpu_ergo::collect::attach`]) and the taps armed, the file the collector writes
+    /// read back by [`read_imatrix`], and the same ids walked again from a reset collector into a second
+    /// file. `dir` keeps the two files; without it they go under the system's temporary directory and are removed.
+    fn imatrix_clause(
+        path: &Path,
+        (embd, _, layers): (usize, usize, usize),
+        dir: Option<&Path>,
+        ok: &mut bool,
+    ) -> Result<(), GateError> {
+        let man = set_of(ergo::A)?;
+        let ids = prompt_tables::tokens(&man)?.to_vec();
+        let n = ids.len();
+        if n != IMAT_STEPS {
+            return Err(format!(
+                "{NAME}: set a holds {n} ids; IMAT_REL is derived for {IMAT_STEPS} steps, one pick an expert a step"
+            )
+            .into());
+        }
+        let routed: Vec<usize> = (0..layers).filter(|&l| ergo::is_routed(l as u32)).collect();
+        let (experts, used) = (ergo::N_EXPERT as usize, ergo::N_USED as usize);
+        let split = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let spec = model::arch::spec(&split)?.spec;
+        let legs = routed
+            .iter()
+            .map(|&l| host::layer(R8Source::rows(&split), &spec, l))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ff = legs.first().map_or(0, HostLayer::ff);
+        let (mut m, card, _) = open(path, Arm::Zero)?;
+        let collector = bloomery_gpu_ergo::collect::attach(&mut m)?;
+        set_taps(&mut m, true)?;
+        println!(
+            "{NAME}: imatrix: set a's {n} ids on the zero plan (card experts {card:?}), the collector attached"
+        );
+        let walk = collector_walk(
+            &mut m,
+            &ids,
+            &routed,
+            (&legs, &split),
+            (embd, experts, used),
+        )?;
+        let dir = ImatrixDir::make(dir)?;
+        let (first, second) = (
+            dir.path.join("first.imatrix.gguf"),
+            dir.path.join("second.imatrix.gguf"),
+        );
+        collector.write(&first, (n as u32, 1), ergo::A)?;
+        imatrix::attach().reset();
+        m.reset()?;
+        for &id in &ids {
+            m.step(&[id])?;
+        }
+        collector.write(&second, (n as u32, 1), ergo::A)?;
+        let entries = read_imatrix(&first)?;
+
+        // The names: the step's feeds, and those alone.
+        let mut want: Vec<String> = (0..layers)
+            .flat_map(|l| {
+                [
+                    names::attn_q(l),
+                    names::attn_k(l),
+                    names::attn_v(l),
+                    names::attn_output(l),
+                ]
+            })
+            .collect();
+        want.extend(
+            routed
+                .iter()
+                .flat_map(|&l| [names::ffn_up_exps(l), names::ffn_down_exps(l)]),
+        );
+        want.sort();
+        let mut got: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
+        got.sort_unstable();
+        let missing: Vec<&str> = want
+            .iter()
+            .map(String::as_str)
+            .filter(|w| !got.contains(w))
+            .collect();
+        let extra: Vec<&str> = got
+            .iter()
+            .copied()
+            .filter(|g| !want.iter().any(|w| w == g))
+            .collect();
+        let reader = quantize::imatrix::Imatrix::open(&first.to_string_lossy()).is_ok();
+        check(
+            ok,
+            "imatrix_names",
+            &format!(
+                "set a's {n} steps: {} weights, every tensor of the file F32; the quantizer's reader opens it ({reader}); missing {missing:?}, beyond the step's feeds {extra:?}{}",
+                entries.len(),
+                dir.note()
+            ),
+            reader && missing.is_empty() && extra.is_empty(),
+        );
+
+        // The counts: the rows a dense weight read, the picks a routed stack's experts had.
+        let mut bad: Vec<String> = Vec::new();
+        let mut dense = 0;
+        for (name, ne0, n_mat, _, counts) in &entries {
+            let width = match stem(name) {
+                "attn_q.weight" | "attn_k.weight" | "attn_v.weight" => Some(embd),
+                "attn_output.weight" => Some(ergo::N_HEAD as usize * ergo::HEAD as usize),
+                "ffn_up_exps.weight" | "ffn_down_exps.weight" => None,
+                _ => continue, // beyond the step's feeds: the names clause names it
+            };
+            let Some(width) = width else {
+                let Some(k) = routed.iter().position(|&l| {
+                    name == &names::ffn_up_exps(l) || name == &names::ffn_down_exps(l)
+                }) else {
+                    continue;
+                };
+                let is_up = stem(name) == "ffn_up_exps.weight";
+                let total: f64 = counts.iter().map(|&c| f64::from(c)).sum();
+                let picks = &walk.picks[k];
+                let off = counts
+                    .iter()
+                    .zip(picks)
+                    .position(|(&c, &p)| f64::from(c) != f64::from(p));
+                let shape = *ne0 == if is_up { embd } else { ff } && *n_mat == experts;
+                let ups = is_up
+                    || counts.as_slice()
+                        == entry(&entries, &names::ffn_up_exps(routed[k]))?
+                            .4
+                            .as_slice();
+                if total != (n * used) as f64 || off.is_some() || !shape || !ups {
+                    bad.push(format!(
+                        "{name}: counts total {total}, an expert counted against its picks at {off:?}, {ne0} x {n_mat}, its up's counts {ups}"
+                    ));
+                }
+                continue;
+            };
+            dense += 1;
+            if !(*ne0 == width
+                && *n_mat == 1
+                && counts.len() == 1
+                && f64::from(counts[0]) == n as f64)
+            {
+                bad.push(format!(
+                    "{name}: {ne0} x {n_mat}, counts {counts:?}, for {n} steps"
+                ));
+            }
+        }
+        check(
+            ok,
+            "imatrix_counts",
+            &format!(
+                "set a's {n} steps x {used} picks: a dense weight's count the steps walked and its width its input's ({dense} weights); every routed stack's counts total {}, each expert's its picks', a down's its up's; outside: {bad:?}",
+                n * used
+            ),
+            bad.is_empty(),
+        );
+
+        // The sums: an up entry against the normed rows, a down entry against the squared-ReLU rows, over the picks.
+        let mut reached = Vec::with_capacity(routed.len());
+        let (mut up_worst, mut down_worst, mut pre_worst) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut up_past, mut down_past, mut up_stray, mut down_stray) = (0, 0, 0, 0);
+        for (k, &l) in routed.iter().enumerate() {
+            let (up, down) = (
+                entry(&entries, &names::ffn_up_exps(l))?,
+                entry(&entries, &names::ffn_down_exps(l))?,
+            );
+            if up.1 != embd
+                || down.1 != ff
+                || up.3.len() != experts * embd
+                || down.3.len() != experts * ff
+            {
+                return Err(format!(
+                    "{NAME}: the collector's file holds {} as {} sums of {} x {} and {} as {} of {} x {}; \
+                     the walk expected {experts} x {embd} and {experts} x {ff}",
+                    up.0,
+                    up.3.len(),
+                    up.1,
+                    up.2,
+                    down.0,
+                    down.3.len(),
+                    down.1,
+                    down.2
+                )
+                .into());
+            }
+            let (a, b) = (
+                against(&up.3, up.1, &walk.up[k], &walk.picks[k]),
+                against(&down.3, down.1, &walk.down[k], &walk.picks[k]),
+            );
+            up_worst = refset::flip::worse(up_worst, a.0);
+            down_worst = refset::flip::worse(down_worst, b.0);
+            up_past += a.1;
+            down_past += b.1;
+            up_stray += a.2;
+            down_stray += b.2;
+            pre_worst = refset::flip::worse(
+                pre_worst,
+                against(&down.3, down.1, &walk.pre[k], &walk.picks[k]).0,
+            );
+            reached.push(walk.picks[k].iter().filter(|&&p| p > 0).count());
+        }
+        check(
+            ok,
+            "imatrix_up",
+            &format!(
+                "set a's {n} steps: each up entry the summed squares of the normed rows over its expert's picks (the probes' rows), worst {up_worst:.3e} (band {IMAT_REL:.2e}), sums past it {up_past}, an expert no pick reached holding a nonzero sum {up_stray}; experts reached a routed layer {reached:?} of {experts}"
+            ),
+            up_worst <= IMAT_REL && up_past == 0 && up_stray == 0,
+        );
+        check(
+            ok,
+            "imatrix_down",
+            &format!(
+                "set a's {n} steps: each down entry the summed squares of the squared-ReLU rows the host leg formed for the same picks and rows, worst {down_worst:.3e} (band {IMAT_REL:.2e}), sums past it {down_past}, an expert no pick reached holding a nonzero sum {down_stray}; the up rows before the squared ReLU would sit {pre_worst:.3e} away"
+            ),
+            down_worst <= IMAT_REL && down_past == 0 && down_stray == 0,
+        );
+
+        // The repeat: the second walk, from a reset collector.
+        let (a, b) = (std::fs::read(&first)?, std::fs::read(&second)?);
+        let same = a == b;
+        check(
+            ok,
+            "imatrix_repeat",
+            &format!(
+                "set a's {n} ids walked again from a reset collector: the second file {} the first's {} bytes{}",
+                if same { "is" } else { "is NOT" },
+                a.len(),
+                dir.note()
+            ),
+            same,
+        );
+        Ok(())
+    }
+
     pub fn run() -> Result<(), GateError> {
-        let (path, only) = args()?;
+        let Cli {
+            path,
+            arms: only,
+            iq,
+            iq_only,
+            imatrix_dir,
+            imatrix_only,
+        } = args()?;
         if path != Path::new(ergo::MODEL) {
             return Err(format!(
                 "the sets were dumped from {}, not {}: a set of another file is stale by its `# model` line",
@@ -1426,7 +2104,7 @@ mod gate {
         let mut host_bits: Option<Vec<u64>> = None;
         let arms: Vec<Arm> = all
             .into_iter()
-            .filter(|a| only.is_empty() || only.contains(a))
+            .filter(|a| !iq_only && !imatrix_only && (only.is_empty() || only.contains(a)))
             .collect();
         for &arm in &arms {
             let mut health = true;
@@ -1547,6 +2225,12 @@ mod gate {
                 &format!("arm {}: every row finite, the fault word clean", arm.word()),
                 health,
             );
+        }
+        if let Some(iq) = iq.filter(|_| !imatrix_only) {
+            iq_arms(&iq, dims, &mut ok)?;
+        }
+        if !iq_only {
+            imatrix_clause(&path, dims, imatrix_dir.as_deref(), &mut ok)?;
         }
         if arms.len() < all.len() {
             let words: Vec<&str> = arms.iter().map(|a| a.word()).collect();

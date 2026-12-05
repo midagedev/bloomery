@@ -1,0 +1,4 @@
+blk\.1\.ffn_(up|down)_exps\.weight$=iq2_xxs
+blk\.2\.ffn_up_exps\.weight$=iq2_xxs
+blk\.2\.ffn_down_exps\.weight$=iq1_s
+blk\.3\.ffn_(up|down)_exps\.weight$=iq1_s

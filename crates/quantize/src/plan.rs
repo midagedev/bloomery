@@ -8,7 +8,7 @@ use crate::cli::Args;
 use crate::fit::stem_of;
 use crate::imatrix::Imatrix;
 use crate::resolve::{self, Model, Options, TensorRef, layer_of};
-use crate::rules::Rules;
+use crate::rules::{Pattern, Rules};
 use crate::scan::{SOURCE_TYPES, row_bytes};
 use crate::source::Source;
 use crate::{Error, Result};
@@ -275,12 +275,25 @@ impl Plan {
         };
         let dst = resolve::resolve(&refs, rules, &model, &opts)?;
         let n_split = if a.keep_split { set.shard_count() } else { 1 };
+        // `--only`: the types are the whole file's (resolved over every tensor above), the file holds the matches.
+        let only = a.only.as_deref().map(Pattern::parse).transpose()?;
         let mut items = Vec::with_capacity(ts.len());
         let mut shards = vec![Vec::new(); n_split];
-        for (i, ((shard, t), dst)) in ts.iter().zip(dst).enumerate() {
+        for ((shard, t), dst) in ts.iter().zip(dst) {
             let item = decide(set, t, *shard, dst, a, im)?;
-            shards[if a.keep_split { *shard } else { 0 }].push(i);
+            if only
+                .as_ref()
+                .is_some_and(|p| !p.search(&t.name.to_ascii_lowercase()))
+            {
+                continue;
+            }
+            shards[if a.keep_split { *shard } else { 0 }].push(items.len());
             items.push(item);
+        }
+        if let (Some(p), true) = (&a.only, items.is_empty()) {
+            return Err(Error::refused(format!(
+                "--only {p:?} finds no tensor of the input"
+            )));
         }
         if let Some(lp) = lcpp {
             cross_check(&items, lp)?;

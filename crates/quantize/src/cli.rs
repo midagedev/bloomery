@@ -36,6 +36,9 @@ usage:
                          the type of token_embd.weight
   --allow-requantize     quantize a tensor whose source is already a quantized type (MXFP4 included)
   --keep-split           write one output shard per input shard, as llama-quantize does
+  --only PATTERN         write only the tensors whose lowercased name PATTERN finds (the rules' regex subset), each
+                         typed as the whole file's plan types it: a patch for a lab overlay (generate_ergo --overlay),
+                         not a model; one output file, so no --keep-split, --resume, --llama-plan or --fit
   --resume               with --keep-split: a whole output shard an earlier run of this same plan wrote is kept
                          (not read, not quantized again), a stale .partial is removed and written again, and a whole
                          file that is not this plan's shard (its length or its header differs) refuses the run by name;
@@ -131,6 +134,8 @@ pub struct Args {
     pub card: Option<usize>,
     pub batch: usize,
     pub fit: Option<Box<Fit>>,
+    /// `--only PATTERN`: the plan keeps only the tensors the pattern finds (checked to parse by [`parse`]).
+    pub only: Option<Box<str>>,
 }
 
 /// What the command line asks for.
@@ -166,7 +171,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed> {
     let (mut check, mut card, mut batch) = (0usize, None, 32usize);
     let (mut hf, mut hf_arch, mut hf_drop, mut hf_gib) = (None, None, Vec::new(), None);
     let (mut ladder, mut group, mut budget) = (false, None, None);
-    let (mut table, mut fit_out) = (None, None);
+    let (mut table, mut fit_out, mut only) = (None, None, None);
     while let Some(a) = it.next() {
         let value = |it: &mut dyn Iterator<Item = String>| {
             it.next().ok_or_else(|| usage(format!("{a} needs a value")))
@@ -208,6 +213,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed> {
             "--token-embedding-type" => emb_t = Some(ty(value(&mut it)?)?),
             "--allow-requantize" => allow = true,
             "--keep-split" => keep = true,
+            "--only" => {
+                let p = value(&mut it)?;
+                crate::rules::Pattern::parse(&p)
+                    .map_err(|e| usage(format!("--only {p:?}: {e}")))?;
+                only = Some(p.into_boxed_str());
+            }
             "--resume" => resume = true,
             "--plan" => plan = true,
             "--cpu" => cpu = true,
@@ -311,6 +322,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed> {
             ));
         }
     };
+    if only.is_some() && (keep || llama_plan.is_some() || fit.is_some()) {
+        return Err(usage(
+            "--only writes one patch file of some tensors: it takes no --keep-split, --resume, --llama-plan, --fit or --fit-ladder",
+        ));
+    }
     if fit.is_some() && (check > 0 || resume || llama_plan.is_some()) {
         return Err(usage(
             "--fit and --fit-ladder write no tensor: they take no --check, --resume or --llama-plan",
@@ -339,6 +355,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed> {
         card,
         batch,
         fit,
+        only,
     }))
 }
 
@@ -387,6 +404,23 @@ mod tests {
         assert_eq!(a.output_tensor_type, Some(GgmlType::Q6_K));
         assert_eq!(a.token_embedding_type, Some(GgmlType::Q4_K));
         assert!(a.allow_requantize && a.keep_split && a.resume);
+    }
+
+    #[test]
+    fn only_takes_a_pattern_and_writes_one_file() {
+        let Parsed::Run(a) = run(&["in", "out", "q8_0", "--only", r"blk\.1\.ffn_up_exps"]).unwrap()
+        else {
+            panic!("a run")
+        };
+        assert_eq!(a.only.as_deref(), Some(r"blk\.1\.ffn_up_exps"));
+        for bad in [
+            &["in", "out", "q8_0", "--only", "x", "--keep-split"][..],
+            &["in", "out", "q8_0", "--only", "x", "--llama-plan", "p.tsv"][..],
+            &["in", "out", "q8_0", "--only", "blk(1"][..],
+            &["in", "out", "q8_0", "--only"][..],
+        ] {
+            assert!(matches!(run(bad), Err(Error::Usage(_))), "{bad:?}");
+        }
     }
 
     #[test]

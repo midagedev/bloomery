@@ -13,15 +13,19 @@
 //! (`bloomery_model_hf::arch::ergo`), one tensor of the program a stored tensor or the quantizer's
 //! first set of it:
 //! - the routed stacks are OCP MXFP4, an E8M0 scale a 32 values ([`GgmlType::MXFP4`]), one matrix
-//!   an expert: the checkpoint's own codes and scale bytes, as the ggml-org file holds them;
+//!   an expert: the checkpoint's own codes and scale bytes, as the ggml-org file holds them; or,
+//!   in the low-bit quantization of the bootstrap set (`bloomery-quantize`, an importance matrix
+//!   of this engine's own steps), IQ1_S or IQ2_XXS a stack, one type for a whole stack: the host
+//!   tier reads them (`qdot`'s dots), the relu² card leg does not, so a layer of such stacks has
+//!   no expert on the card (placement keeps it host-only, [`crate::GgmlType::card`] aside);
 //! - every other matrix is the checkpoint's BF16 (the head, the attention, the dense block and the
 //!   shared experts) or the Q8_0 the bootstrap set writes of it; the token embedding is Q8_0 of
 //!   the checkpoint's F32 rows, or BF16 as the ggml-org file rounds them;
 //! - the router, the biases, every norm and every residual scale F32.
 //!
 //! A type outside a stem's list is a file this table was not written for, and the reader refuses
-//! it by name; a type a later quantization of this family writes (the K-quants of the trunk, the
-//! I-quants of the stacks) is added here with the kernel that reads it.
+//! it by name; a type a later quantization of this family writes (the K-quants of the trunk) is
+//! added here with the kernel that reads it.
 
 use crate::GgmlType;
 
@@ -34,8 +38,9 @@ const EMBED: &[GgmlType] = &[GgmlType::Q8_0, GgmlType::BF16];
 /// The head, the attention, the dense block's and the shared expert's projections: the
 /// checkpoint's BF16, or Q8_0.
 const TRUNK: &[GgmlType] = &[GgmlType::BF16, GgmlType::Q8_0];
-/// The routed up and down stacks: MXFP4, one matrix an expert.
-const ROUTED: &[GgmlType] = &[GgmlType::MXFP4];
+/// The routed up and down stacks, one matrix an expert: MXFP4 as the checkpoint stores them, or the
+/// low-bit quantization's IQ1_S and IQ2_XXS.
+const ROUTED: &[GgmlType] = &[GgmlType::MXFP4, GgmlType::IQ1_S, GgmlType::IQ2_XXS];
 
 /// Every tensor stem of an Ergo file (the name past `blk.N.` for a block's tensor, the whole
 /// name for a model-level one) with the types it may carry.
@@ -88,17 +93,21 @@ pub fn is_arch(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{ARCH, STEM_TYPES, allowed_types, is_arch};
-    use crate::GgmlType::{BF16, F32, MXFP4, Q8_0};
+    use crate::GgmlType::{BF16, F32, IQ1_S, IQ2_XXS, MXFP4, Q8_0};
 
     /// The ggml-org GGUF's first shard (its header read by HTTP range): every tensor it names
     /// (the stacks and the trunk of blocks 1 to 11) is a stem of the table, in the type it holds.
-    /// Mutant: a stem misspelled (`attn_q`, `ffn_down_shrexp`), the stacks widened past MXFP4.
+    /// Mutant: a stem misspelled (`attn_q`, `ffn_down_shrexp`), the stacks widened past MXFP4 and the two I-quants (Q4_K).
     #[test]
     fn the_table_holds_the_ggml_org_file() {
         assert_eq!(ARCH, "ergo");
         assert!(is_arch(ARCH) && !is_arch("Ergo"));
         for stem in ["ffn_down_exps.weight", "ffn_up_exps.weight"] {
-            assert_eq!(allowed_types(stem), Some(&[MXFP4][..]), "{stem}");
+            assert_eq!(
+                allowed_types(stem),
+                Some(&[MXFP4, IQ1_S, IQ2_XXS][..]),
+                "{stem}"
+            );
         }
         for stem in [
             "token_embd.weight",

@@ -4796,12 +4796,20 @@ gate-gpu-ergo-moe:
 # through an arena of the floor's slots, bit for bit the host arm and the tier's misses, fills and evictions counted, round
 # ergo8a), with the oracle's routes planted where a near tie would part the
 # chain, set e's ring past 512 keys, the oracle's 32 greedy tokens teacher-forced on the captured step (a gross-defect floor, the
-# strict band deferred), a plant against a graph capture, a reset rewinding bit for bit. Fixture-only (tools/ref/fixture-only.sh): the sets are the fixture GGUF's. One
+# strict band deferred), a plant against a graph capture, a reset rewinding bit for bit; then the I-quant fixture's `iq_*` arms (the cut's routed
+# layers retyped IQ2_XXS/IQ1_S as the 1.8 bpw file's, tools/ref/ergo-iq-fixture.sh, the profile's GGUF_FIXTURE_IQ): host, whole-card, zero and NVMe-paged plans, no
+# routed expert on the card, the captured chain the eager walk's bit for bit, the four plans bit for bit one another; last the importance
+# collector's clauses (round ergo8bfix: set a's ids on the `zero` plan with the collector attached, `bloomery_gpu_ergo::collect`: the file opens
+# through the quantizer's reader and names the weights the step feeds and those alone, a dense count is the steps walked and every routed
+# stack's counts the probes' picks expert by expert, each up entry is the summed squares of the normed rows over each expert's picks, each
+# down entry the summed squares of the squared-ReLU rows the host leg forms for the same picks and rows, and a second walk from a reset
+# collector writes the first file's bytes). Fixture-only (tools/ref/fixture-only.sh): the sets are the fixture GGUF's. One
 # card (any idle one). The gate's levers are its own (the floor probe), so the fixture tier's card budget and model lever are left
-# out of its environment. Predicted wall [derived: the ergo feature's build over a warm tree ~5 min as gate_ergo_moe's, three loads
-# of the 9.1 GB file from the page cache ~15 s each, ~1,800 steps at ~10 ms]: under 10 min.
+# out of its environment. Predicted wall [derived: the ergo feature's build over a warm tree ~5 min as gate_ergo_moe's, ten loads
+# of the 9.1 GB file (five arms, the I-quant fixture's four plans and the collector's one; 1.1-2.2 s each measured from the page
+# cache, round ergo8b's f01-e2e.log), the arms' walks at ~10 ms a step]: under 10 min.
 gate-gpu-ergo-e2e:
-    BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ergo-e2e && __g=$(. tools/ref/ref-paths.sh && gguf_model) && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features ergo --release --bin gate_ergo_e2e && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ergo_e2e --gguf "$__g"'
+    BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ergo-e2e && __g=$(. tools/ref/ref-paths.sh && gguf_model) && __iq=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_IQ") && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features ergo --release --bin gate_ergo_e2e && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ergo_e2e --gguf "$__g" --iq "$__iq"'
 # --- end ergo-e2e ---
 
 # --- inkling2-model ---

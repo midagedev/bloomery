@@ -1317,10 +1317,10 @@ impl Q8Layer {
     }
 }
 
-/// A stack `[k, n, n_expert]` of `ty` (Q4_K, Q6_K, Q8_0 or IQ2_XXS): xorshift bytes, each
+/// A stack `[k, n, n_expert]` of `ty` (Q4_K, Q6_K, Q8_0, IQ2_XXS or IQ1_S): xorshift bytes, each
 /// block's scales set finite — Q4_K's `d` 2^-7 and `dmin` 2^-8, Q6_K's `d` 2^-10 (its sixteen i8
-/// scales the xorshift's), Q8_0's `d` of either sign at 2^-7 .. 2^-3, IQ2_XXS's `d` 2^-10 (every
-/// other bit of its block is a valid grid index, sign or scale).
+/// scales the xorshift's), Q8_0's `d` of either sign at 2^-7 .. 2^-3, IQ2_XXS's and IQ1_S's `d` 2^-10
+/// (every other bit of their blocks is a valid grid index, sign, delta or scale).
 fn q8_stack(ty: GgmlType, [k, n, n_expert]: [usize; 3], seed: u64) -> Vec<u8> {
     let (bs, ts) = (
         ty.blck_size().unwrap() as usize,
@@ -1343,7 +1343,9 @@ fn q8_stack(ty: GgmlType, [k, n, n_expert]: [usize; 3], seed: u64) -> Vec<u8> {
                 blk[2..4].copy_from_slice(&0x1C00u16.to_le_bytes());
             }
             GgmlType::Q6_K => blk[208..210].copy_from_slice(&0x1400u16.to_le_bytes()),
-            GgmlType::IQ2_XXS => blk[0..2].copy_from_slice(&0x1400u16.to_le_bytes()),
+            GgmlType::IQ2_XXS | GgmlType::IQ1_S => {
+                blk[0..2].copy_from_slice(&0x1400u16.to_le_bytes());
+            }
             GgmlType::Q8_0 => {
                 let r = next();
                 let (exp, mant, sign) = (
@@ -1637,41 +1639,46 @@ const RELU2_USED: usize = 9;
 /// does not, and one that runs experts through several tile runs.
 const RELU2_KS: [usize; 4] = [1, 8, 9, 64];
 
-/// One relu² routed layer — IQ2_XXS up and down, no gate — and the stacks' bytes its file holds.
+/// One relu² routed layer — an up and a down of the types `tys` (an I-quant each), no gate — and
+/// the stacks' bytes its file holds.
 struct Relu2Layer {
     file: StackFile,
+    tys: (GgmlType, GgmlType),
     up: Vec<u8>,
     down: Vec<u8>,
 }
 
 impl Relu2Layer {
-    fn write(embd: usize, ff: usize, n_expert: usize) -> Relu2Layer {
-        let ty = GgmlType::IQ2_XXS;
-        let up = q8_stack(ty, [embd, ff, n_expert], 0x2e1);
-        let down = q8_stack(ty, [ff, embd, n_expert], 0xd2e1);
+    fn write(tys: (GgmlType, GgmlType), embd: usize, ff: usize, n_expert: usize) -> Relu2Layer {
+        let up = q8_stack(tys.0, [embd, ff, n_expert], 0x2e1);
+        let down = q8_stack(tys.1, [ff, embd, n_expert], 0xd2e1);
         let file = StackFile::write(
-            &format!("relu2layer-{ff}"),
+            &format!("relu2layer-{}-{}-{ff}", tys.0, tys.1),
             &[
-                (Q8_UP, ty, [embd, ff, n_expert], &up),
-                (Q8_DOWN, ty, [ff, embd, n_expert], &down),
+                (Q8_UP, tys.0, [embd, ff, n_expert], &up),
+                (Q8_DOWN, tys.1, [ff, embd, n_expert], &down),
             ],
         );
-        Relu2Layer { file, up, down }
+        Relu2Layer {
+            file,
+            tys,
+            up,
+            down,
+        }
     }
 }
 
-/// The bytes of one IQ2_XXS row of `k` values.
-fn iq2_row_bytes(k: usize) -> usize {
-    let ty = GgmlType::IQ2_XXS;
+/// The bytes of one row of `k` values of `ty`.
+fn row_bytes(ty: GgmlType, k: usize) -> usize {
     k / ty.blck_size().unwrap() as usize * ty.type_size().unwrap() as usize
 }
 
 /// The up output of expert `e` on one column, before the relu² — what `HostScratch::up` holds:
 /// `x` quantized, each of the expert's `ff` up rows dotted with it on qdot's own call.
 fn relu2_up(layer: &Relu2Layer, x: &[f32], e: usize, ff: usize) -> Vec<f32> {
-    let ty = GgmlType::IQ2_XXS;
+    let ty = layer.tys.0;
     let embd = x.len();
-    let row_up = iq2_row_bytes(embd);
+    let row_up = row_bytes(ty, embd);
     let mut xq = vec![0u8; qdot::col_bytes(ty, embd)];
     qdot::quantize_col(ty, x, &mut xq);
     (0..ff)
@@ -1687,9 +1694,9 @@ fn relu2_up(layer: &Relu2Layer, x: &[f32], e: usize, ff: usize) -> Vec<f32> {
 /// `relu(u)²` of that row's f32, the combine quantized, each down row dotted with it, and the
 /// list-order sum `o += w · d` from zero.
 fn relu2_column(layer: &Relu2Layer, x: &[f32], list: &[(u32, f32)], ff: usize) -> Vec<f32> {
-    let ty = GgmlType::IQ2_XXS;
+    let ty = layer.tys.1;
     let embd = x.len();
-    let row_down = iq2_row_bytes(ff);
+    let row_down = row_bytes(ty, ff);
     let mut hq = vec![0u8; qdot::col_bytes(ty, ff)];
     let mut out = vec![0.0f32; embd];
     for &(e, w) in list {
@@ -1753,6 +1760,26 @@ fn relu2_tap(layer: &Relu2Layer, case: &Case, ff: usize, n_expert: usize) -> (Ve
 #[test]
 #[ignore = "hw: the box's CPU (qdot's fused kernels run on AVX2); reads no model file"]
 fn hw_union_relu2_matches_transcription() {
+    relu2_matches_transcription((GgmlType::IQ2_XXS, GgmlType::IQ2_XXS));
+}
+
+/// The same clauses over the I-quant pairs of Amazon Ergo's 1.8 bpw file (up and down are each IQ1_S
+/// or IQ2_XXS, the type chosen a stack): IQ1_S both, IQ2_XXS up over an IQ1_S down, IQ1_S up over an
+/// IQ2_XXS down. Mutant: `qdot::dot_row` of the down on the up's type (the mixed pairs go red).
+#[test]
+#[ignore = "hw: the box's CPU (qdot's fused kernels run on AVX2); reads no model file"]
+fn hw_union_relu2_iq1s_pairs_match_transcription() {
+    for tys in [
+        (GgmlType::IQ1_S, GgmlType::IQ1_S),
+        (GgmlType::IQ2_XXS, GgmlType::IQ1_S),
+        (GgmlType::IQ1_S, GgmlType::IQ2_XXS),
+    ] {
+        relu2_matches_transcription(tys);
+    }
+}
+
+/// [`hw_union_relu2_matches_transcription`]'s clauses over a layer of the types `tys`.
+fn relu2_matches_transcription(tys: (GgmlType, GgmlType)) {
     let embd = RELU2_EMBD;
     let ff_cap = RELU2_LAYERS.iter().map(|&(ff, _)| ff).max().unwrap();
     let mut us = UnionScratch::new_routed(embd, ff_cap, UNION_MAX_COLS, RELU2_USED)
@@ -1761,7 +1788,7 @@ fn hw_union_relu2_matches_transcription() {
     let mut miscounted: Vec<(usize, usize, &str)> = Vec::new();
     let mut last = None;
     for (ff, n_expert) in RELU2_LAYERS {
-        let layer = Relu2Layer::write(embd, ff, n_expert);
+        let layer = Relu2Layer::write(tys, embd, ff, n_expert);
         let split = Split::open(&layer.file.source).unwrap();
         let src = R8Source::rows(&split);
         let host_layer = HostLayer::build_relu2(
@@ -1774,7 +1801,7 @@ fn hw_union_relu2_matches_transcription() {
                 ff,
             },
         )
-        .unwrap_or_else(|e| panic!("a relu² layer of IQ2_XXS must build: {e}"));
+        .unwrap_or_else(|e| panic!("a relu² layer of {tys:?} must build: {e}"));
         assert_eq!(
             host_layer.form(),
             ops::ExpertForm::Relu2,
@@ -1983,7 +2010,7 @@ fn hw_union_relu2_matches_transcription() {
         });
     }
     println!(
-        "PASSED: union relu² — IQ2_XXS up and down, ungated: the union call at k = 1, 8, 9, 64 on \
+        "PASSED: union relu² — {tys:?} up and down, ungated: the union call at k = 1, 8, 9, 64 on \
          two layers of different widths through one scratch made for the wider equal to \
          experts_into and to the transcription on qdot's calls, bit for bit under both deferral \
          arms and in their dispatches; the widths' refusals by name, and an overflowing up row refused by name"
