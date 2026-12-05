@@ -33,6 +33,8 @@
 # At the 21.03 tok/s base the derivation above gives +23.7 % [derived]. The flips are not byte-checked: mid's spare slots a layer begin
 # without an expert and the host and the card sum one expert in different orders, so gate_inkling2_small holds the mid load to set d's
 # logits band and argmax pin.
+# Later the same day (docs/cards/inksmall-1206.card, 07:16 KST, clean rows): off 21.20, mid-p0-s1 26.59 tok/s, +25.4 % ± 3.6 %; the
+# 10.07 base did not reproduce under the runner and its cause stays unnamed (the dispatcher pin is not it: an unpinned base reads 21).
 kind: ab
 question: does the common residency machine on the Small's placed load, which moves the hot routed experts of each layer onto the
   card as decode runs, raise the Small's decode rate on the one RTX 5090 by the host bytes the flips take off the host leg?

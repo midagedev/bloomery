@@ -1,0 +1,48 @@
+# inksmall-1206: the Inkling 2 Small on main 52a15019f's bloomery-serve (sha256 86ea6b471a375e46, built on ws 2026-12-06 05:23), no
+# code change: the serving default against residency off, at the full-rate host. One lease, two arms, decode at depth 512,
+# --ctx-size 32768 both arms (the plan n_l=46..47, 2,228 card experts).
+# Why now: the 12-06 sitting (docs/cards/inkres-ab.card) read its base arm at 10.07 tok/s against 21.03 on 12-05 at the same D, ctx and
+# n_l, and the user asked for the Small's numbers on today's host. The inkpin probes on the same binary (untimed, 2026-12-06) read the
+# unpinned base arm at its full rate: 20.24 tok/s and pp 83.6 by hand (the first request of one server under tools/gpu-gate.sh), and
+# 21.50 tok/s (sd 1.30 %, n=3; pp 82.10) under this runner and the lease, one fresh server a row. So the half-speed state of 02:25-02:41
+# is not the binary's and did not reproduce at 05:38-06:22.
+# The prediction, in the ab's unit (arm B - arm A) / arm A:
+#   arm A, env=BLOOMERY_RESIDENCY=off: 21..22 tok/s (the three runner rows above, 21.18..21.67, and the 12-05 changed-arm rows of
+#     docs/cards/ink2s-cardleg-ab.card, 20.12..21.84 at the same n_l)
+#   arm B, the lever unset (main's default word since 52a15019f: mid-p0-s1): A x 1.19..1.34, inkres-ab.card's band, so 25..30 tok/s
+#     [derived]; there the pair read +30.0 % +- 3.9 % on a base of 10.07, and the card's own derivation at the 21.03 base is +23.7 %
+#   the band is the same rule's (the flips move the hot routed experts of each layer onto the card as decode runs, and shorten the
+#     host leg by their share); whether the share holds when that leg runs at 2.37x its 12-06 speed is what this sitting measures
+# Outcome (2026-12-06 07:16-07:22 KST, main's binary sha256 86ea6b471a375e46, one lease inside the RAM-lock hold after a 48.6 min
+# wait for it; no [cold], [cpu-busy] or [other-busy] row): off 21.20 tok/s (sd 2.90 %) against mid-p0-s1 26.59 tok/s (sd 2.12 %):
+# +25.41 % +- 3.57 %, decide-in; pp 83.22 against 82.83 tok/s (-0.47 % +- 0.72 %). A DEPTH_SERVE_AFTER hook on each arm's first
+# server found the pool's dispatcher (the seat's engine thread) unpinned (Cpus_allowed_list 0-63) on an SMT sibling of a pinned
+# worker at a decode in both arms (psr 55 under off, 48 under mid-p0-s1), at full speed: 12-06's 10.07 tok/s base arm did not
+# reproduce under the runner (21.50 tok/s, sd 1.30 %, n=3, at 06:20 on the same binary). The same hook, pinning that thread to
+# cpu 31 by hand between requests of one server (untimed, 06:20): 21.14..22.01 tok/s unpinned against 25.06..25.23 pinned.
+kind: ab
+question: does the adaptive residency at main's unset word (mid-p0-s1) raise the Small's decode rate over the off arm by 19..34 % when
+  the host runs at its full rate, and at what absolute tok/s does the Small serve on today's host?
+term: tg tok/s @ N=128, depth 512, ctx 32768, bloomery-serve, Inkling-2-Small-UD-Q2_K_XL, RTX 5090, server
+  timings.predicted_per_second
+unit: %
+predict: 19..34
+rounds: 6
+sd: 3.3 % the mid arm's row scatter of docs/cards/inkres-ab.card (3.21 % over six rows, 2026-12-06 run 1; the off arm's is 1.30 %
+  over today's three probe rows)
+condition: one lease (just depth-serve, arms env=BLOOMERY_RESIDENCY=off:bloomery-inkpin:512 then bloomery-inkpin:512, six
+  rounds, DEPTH_SERVE_CTX=32768, one fresh server a row, the arms rotate), the lease taken inside the hold of
+  flock -w 7200 /root/bloomery-ram.lock (the RAM lock's holders, MemAvailable, /proc/pressure/io and the card's and the host's
+  compute processes read at the start and the end, the 5090 alone), no [cold] or [other-busy] row among the counted rows and a
+  [other-busy] run rerun once, the plan record of every row n_l=46..47 and ctx 32768, the off rows' `residency lever` record off
+  why=set, the unset rows' mid-p0-s1 why=set with a `residency host` record; a DEPTH_SERVE_AFTER hook on round 1's server of each
+  arm sends one more request and reads where the pool's dispatcher (the engine thread) and serve-engine sit (psr, affinity) at a
+  decode, changing nothing
+decide-in: the mean difference in 19..34 % and the off arm's mean in 21..22 tok/s: the residency's gain holds at the full-rate
+  host; these two means are the Small's numbers for 2026-12-06 (D=512, ctx 32768, RTX 5090), and the 12-06 02:25 rows keep their
+  percent but not their absolute level; the next term is the dispatcher's pin (the probe's +15 %, its own card and A/B)
+decide-below: under 19 %: an off arm at 21..22 means the residency's share fell on the fast host leg (read the unset rows'
+  `residency host` record and the hit-rate windows on this plan first); an off arm near 10 tok/s in every row is the 12-06 state
+  back under the runner: read the hooks' psr lines and the frequency readings of both arms first, and pin nothing on this pair
+decide-above: over 34 %: read the off rows for a [cold], [cpu-busy] or a slow first row before crediting the arm, and rerun the off
+  arm alone once; an off mean under 20 tok/s makes the ratio larger without the unset arm being faster
