@@ -1179,3 +1179,13 @@ required-features = ["ernie55"]
 [[bin]]
 name = "gate_ergo_attn"
 required-features = ["gpu"]
+
+# --- ergo-block (round ergo6) ---
+# ergo-block: Amazon Ergo's block epilogue on the card (the gated residual join after the attention and after the feed-forward block,
+# fused: the post norm, the post-norm weight, the stream's scale) and its host form, against the frozen sets ref_ergo_{a..d} from the
+# cut's GGUF twin (the probe on the existing kernels first, the taps in a derived bound, the chains of existing kernels bit for bit,
+# synthetic widths, the fences). Fixture tier only.
+[[bin]]
+name = "gate_ergo_block"
+required-features = ["gpu"]
+# --- end ergo-block ---

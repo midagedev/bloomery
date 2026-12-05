@@ -690,6 +690,9 @@ generate_ds41   mul_rows                                 0           0
 generate_ds41   mix_rows                                 0           0
 generate_ds41   scale_rows                               0           0
 generate_ds41   gain_rms_norm                            0           0
+# PIN(2026-12-05): gated_join and gated_join_sum (crates/gpu/src/elem.rs), the gated residual join fused with its norm: 0/0 [derived: the rms_norm shape (one block a row, a per-thread stride loop, one 8-float shared array, no local array), measured spill 0 on sm_120a (38 registers); not measured on this arch until a scan on it runs].
+generate_ds41   gated_join                               0           0
+generate_ds41   gated_join_sum                           0           0
 generate_ds41   sigmoid_16_8_router                      0           0
 generate_ds41   sigmoid_16_8_router_pick                 0           0
 generate_ds41   gqa_flash_merge_64                       0           0

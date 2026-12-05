@@ -652,6 +652,30 @@ pub(crate) fn rms_scale_of_mean_checked(mean: f32, eps: f32, fault: FaultSink, l
     scale
 }
 
+/// One value of a gated residual join: `(v·root)·gain + s·scale`, the graph's `ggml_rms_norm` scale, `ggml_mul`
+/// by the post-norm weight, `ggml_mul` of the stream by its scale and `ggml_add`, each rounded on its own (the
+/// device build would contract the last product into the sum otherwise). The card's [`gated_join`] and
+/// [`gated_join_sum`] and the host's `model::ops::GatedJoin::join` take this order; a chain of
+/// [`ElemKernels::enqueue_rms_norm`] at a gain of ones and [`ElemKernels::enqueue_mix_rows`] is the same four
+/// roundings.
+#[inline(always)]
+pub(crate) fn gated_value(v: f32, root: f32, gain: f32, s: f32, scale: f32) -> f32 {
+    add_rn_f32(mul_rn_f32(mul_rn_f32(v, root), gain), mul_rn_f32(s, scale))
+}
+
+/// A feed-forward block's branch value: the routed sum `host + card` (the card's term left out when the layer
+/// has none), then `+ shared`, each add rounded on its own — `routed_shared_residual`'s order up to the add of the
+/// residual, which a gated join does not make.
+#[inline(always)]
+pub(crate) fn ffn_branch(host: f32, card: f32, has_card: bool, shared: f32) -> f32 {
+    let routed = if has_card {
+        add_rn_f32(host, card)
+    } else {
+        host
+    };
+    add_rn_f32(routed, shared)
+}
+
 /// Adjacent-pair rotation of one rope pair, the reference's op order (the
 /// pairs are (2i, 2i+1), not NeoX split halves): `y0 = x0·cos − x1·sin`,
 /// `y1 = x0·sin + x1·cos`. The device build contracts each line into one
@@ -1953,6 +1977,219 @@ mod elem_kernels {
         }
     }
 
+    /// A sublayer's gated residual join (`models::Residual::Gated`): each row of `k` values of `branch` is
+    /// normed at `eps` and scaled by `gain`, and the row of `stream` scaled by `scale` joins it,
+    /// `y = (branch·root)·gain + stream·scale`, one [`RMS_THREADS`] block a row. The graph's four nodes
+    /// (`ggml_rms_norm`, `ggml_mul` by the post-norm weight, `ggml_mul` of the stream by its scale, `ggml_add`)
+    /// each round on their own ([`gated_value`]); the sum of squares is [`rms_norm`]'s, so the root is the one
+    /// `rms_norm` would scale by, and a join of a zero stream is `rms_norm`'s row times `gain`. A root that is not
+    /// finite and positive raises [`FaultSite::F32Product`] from lane 0 and the row comes back NaN. `y` is no
+    /// input's buffer.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            branch.len() >= k * m,
+            gain.len() >= k,
+            stream.len() >= k * m,
+            scale.len() >= k,
+            y.len() >= k * m
+        )
+    )]
+    pub fn gated_join(
+        branch: &[f32],
+        gain: &[f32],
+        stream: &[f32],
+        scale: &[f32],
+        eps: f32,
+        k: u32,
+        m: u32,
+        fault: FaultSink,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut WSUM: SharedArray<f32, RMS_WARPS> = SharedArray::UNINIT;
+
+        let t = thread::blockIdx_x() as usize;
+        if t >= m as usize {
+            return;
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let k = k as usize;
+        let base = t * k;
+        // SAFETY: WSUM is this block's own shared allocation; the raw form is
+        // the only way to reach it without a reference to a `static mut`.
+        // Every access is below RMS_WARPS and ordered by `sync_threads`.
+        let ws = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WSUM) };
+        // SAFETY: base + k = (t + 1)·k <= m·k <= branch.len() (the `t < m`
+        // guard and the launcher-checked `requires`); tid < RMS_THREADS, the
+        // contract's exact block width.
+        let part = warp::reduce_sum_f32(unsafe { rms_partial_sq(branch, base, k, tid) });
+        if warp::lane_id() == 0 {
+            // SAFETY: tid / 32 < RMS_WARPS; one lane per warp writes its slot.
+            unsafe {
+                *ws.add(tid / 32) = part;
+            }
+        }
+        thread::sync_threads();
+        // SAFETY: every slot was written above and is visible past the
+        // barrier.
+        let sums = unsafe {
+            [
+                *ws.add(0),
+                *ws.add(1),
+                *ws.add(2),
+                *ws.add(3),
+                *ws.add(4),
+                *ws.add(5),
+                *ws.add(6),
+                *ws.add(7),
+            ]
+        };
+        let root = rms_scale_checked(rms_warp_tree(sums), k as u32, eps, fault, tid == 0);
+        let mut it = tid;
+        while it < k {
+            // SAFETY: it < k <= gain.len(), scale.len(), and base + it <
+            // (t + 1)·k <= m·k <= branch.len(), stream.len(), y.len() (the
+            // launch contract); thread `tid` owns values tid, tid +
+            // RMS_THREADS, … of the row.
+            unsafe {
+                *y.get_unchecked_mut(base + it) = gated_value(
+                    *branch.get_unchecked(base + it),
+                    root,
+                    *gain.get_unchecked(it),
+                    *stream.get_unchecked(base + it),
+                    *scale.get_unchecked(it),
+                );
+            }
+            it += RMS_THREADS;
+        }
+    }
+
+    /// [`gated_join`] of a feed-forward block's output: the branch is the row's routed sum plus its shared output,
+    /// `ffn = (host + card) + shared` (`has_card` 0 leaves the card's term out, as `routed_shared_residual`'s
+    /// does), each add rounded on its own ([`ffn_branch`]). The row `ffn` is written (mainline's `ffn_out`, the
+    /// norm's input, the one value an inspection reads that no other buffer keeps), then normed, gained and joined
+    /// with `stream` into `y`. A thread's `ffn` values are the ones it joins, so its own writes are all it reads
+    /// back; `ffn` and `y` are no input's buffers.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            host.len() >= k * m,
+            card.len() >= k * m,
+            shared.len() >= k * m,
+            gain.len() >= k,
+            stream.len() >= k * m,
+            scale.len() >= k,
+            ffn.len() >= k * m,
+            y.len() >= k * m
+        )
+    )]
+    pub fn gated_join_sum(
+        host: &[f32],
+        card: &[f32],
+        has_card: u32,
+        shared: &[f32],
+        gain: &[f32],
+        stream: &[f32],
+        scale: &[f32],
+        eps: f32,
+        k: u32,
+        m: u32,
+        fault: FaultSink,
+        mut ffn: DisjointSlice<f32>,
+        mut y: DisjointSlice<f32>,
+    ) {
+        static mut WSUM: SharedArray<f32, RMS_WARPS> = SharedArray::UNINIT;
+
+        let t = thread::blockIdx_x() as usize;
+        if t >= m as usize {
+            return;
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let k = k as usize;
+        let base = t * k;
+        // The row's branch values, one sum a value in the caller's fixed
+        // thread order, written to `ffn`, squared and summed as
+        // `rms_partial_sq` sums a plain row's.
+        let mut acc = 0.0f32;
+        let mut it = tid;
+        while it < k {
+            // SAFETY: base + it < base + k = (t + 1)·k <= m·k <= every
+            // per-row input's and `ffn`'s length (the `t < m` guard and the
+            // launch contract); thread `tid` owns values tid, tid +
+            // RMS_THREADS, … of the row.
+            let v = unsafe {
+                let v = ffn_branch(
+                    *host.get_unchecked(base + it),
+                    *card.get_unchecked(base + it),
+                    has_card != 0,
+                    *shared.get_unchecked(base + it),
+                );
+                *ffn.get_unchecked_mut(base + it) = v;
+                v
+            };
+            // `v·v + acc`, the same square fold as `rms_partial_sq`.
+            acc = v.mul_add(v, acc);
+            it += RMS_THREADS;
+        }
+        // SAFETY: WSUM is this block's own shared allocation; the raw form is
+        // the only way to reach it without a reference to a `static mut`.
+        // Every access is below RMS_WARPS and ordered by `sync_threads`.
+        let ws = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WSUM) };
+        let part = warp::reduce_sum_f32(acc);
+        if warp::lane_id() == 0 {
+            // SAFETY: tid / 32 < RMS_WARPS; one lane per warp writes its slot.
+            unsafe {
+                *ws.add(tid / 32) = part;
+            }
+        }
+        thread::sync_threads();
+        // SAFETY: every slot was written above and is visible past the
+        // barrier.
+        let sums = unsafe {
+            [
+                *ws.add(0),
+                *ws.add(1),
+                *ws.add(2),
+                *ws.add(3),
+                *ws.add(4),
+                *ws.add(5),
+                *ws.add(6),
+                *ws.add(7),
+            ]
+        };
+        let root = rms_scale_checked(rms_warp_tree(sums), k as u32, eps, fault, tid == 0);
+        let mut it = tid;
+        while it < k {
+            // SAFETY: the bounds of the summing loop's, it < k <= gain.len(),
+            // scale.len(), and base + it < m·k <= stream.len(), y.len(); the
+            // `ffn` value read back is the one this thread wrote above.
+            unsafe {
+                *y.get_unchecked_mut(base + it) = gated_value(
+                    *ffn.get_unchecked_mut(base + it),
+                    root,
+                    *gain.get_unchecked(it),
+                    *stream.get_unchecked(base + it),
+                    *scale.get_unchecked(it),
+                );
+            }
+            it += RMS_THREADS;
+        }
+    }
+
     /// `y[i] = a[i] + b[i]`, elementwise over `n` values — exact; the body
     /// is one add, so nothing is extracted into a core.
     #[kernel]
@@ -2460,6 +2697,63 @@ pub struct EmbedRowsArgs<'a> {
     pub y: &'a mut DeviceBuffer<f32>,
     pub pos: &'a mut DeviceBuffer<u32>,
     pub n_keys: &'a mut DeviceBuffer<u32>,
+}
+
+/// One sublayer's gated residual join (`models::Residual::Gated`) on the card: the post-norm gain row and the stream's
+/// scale row the checkpoint's one gate vector folds into at conversion (the gain carrying `σ(w)`, the scale
+/// `sqrt(1 + σ(w))·exp(−½·softplus(w))`), and the norm's epsilon. A layer has two (after the attention and after the
+/// feed-forward block). The common owner of the join: [`ElemKernels::enqueue_gated_join`] joins an attention branch,
+/// [`ElemKernels::enqueue_gated_join_sum`] a feed-forward block's; the host's is `model::ops::GatedJoin`.
+pub struct GatedJoin {
+    gain: DeviceBuffer<f32>,
+    scale: DeviceBuffer<f32>,
+    eps: f32,
+}
+
+impl GatedJoin {
+    /// Upload the two rows. A row that is empty, two rows of different widths, or an epsilon that is not finite
+    /// and positive is refused by name. Load-time only.
+    pub fn load(
+        stream: &CudaStream,
+        gain: &[f32],
+        scale: &[f32],
+        eps: f32,
+    ) -> Result<GatedJoin, GpuError> {
+        let what = "GatedJoin::load";
+        if gain.is_empty() || gain.len() != scale.len() {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "a gain of {} values and a scale of {}: two rows of one positive width",
+                    gain.len(),
+                    scale.len()
+                ),
+            ));
+        }
+        if !(eps.is_finite() && eps > 0.0) {
+            return Err(GpuError::shape(
+                what,
+                format!("the epsilon {eps} must be finite and positive"),
+            ));
+        }
+        Ok(GatedJoin {
+            gain: DeviceBuffer::from_host(stream, gain)?,
+            scale: DeviceBuffer::from_host(stream, scale)?,
+            eps,
+        })
+    }
+
+    /// The width of the rows it joins.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.gain.len()
+    }
+
+    /// Device bytes of the two rows.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.gain.num_bytes() + self.scale.num_bytes()
+    }
 }
 
 /// The loaded P4 device module. Owns no context and no stream — the caller
@@ -3505,6 +3799,116 @@ impl ElemKernels {
         let fault = crate::sink_over(&self.fault, LAYER_NONE);
         self.module
             .gain_rms_norm(stream, &prep, x, gain, eps, k, m, fault, y)?;
+        Ok(())
+    }
+
+    /// Enqueue the gated residual join of `m` rows ([`gated_join`]): `y = (rms_norm(branch)·gain) +
+    /// residual·scale`, rows of `join.width()` values, token-major; `branch`, `residual` and `y` hold `m` rows
+    /// each, and `y` is neither input's buffer. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_gated_join(
+        &self,
+        stream: &CudaStream,
+        join: &GatedJoin,
+        (branch, residual): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+        m: usize,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_gated_join";
+        let k = join.width();
+        if m == 0 || branch.len() < k * m || residual.len() < k * m || y.len() < k * m {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "m={m}, k={k}, branch.len() {}, residual.len() {}, y.len() {} (each needs {})",
+                    branch.len(),
+                    residual.len(),
+                    y.len(),
+                    k * m
+                ),
+            ));
+        }
+        let k = launch_u32(what, "k", k)?;
+        let m = launch_u32(what, "m", m)?;
+        let prep = self
+            .module
+            .prepare_gated_join(LaunchConfig1D::new(m, RMS_THREADS_U32, 0))?;
+        let fault = crate::sink_over(&self.fault, LAYER_NONE);
+        self.module.gated_join(
+            stream,
+            &prep,
+            branch,
+            &join.gain,
+            residual,
+            &join.scale,
+            join.eps,
+            k,
+            m,
+            fault,
+            y,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue the gated residual join of a feed-forward block's `m` rows ([`gated_join_sum`]): the branch is
+    /// `(host + card) + shared` (`card` `None` for a layer with no card experts), written to `ffn` — mainline's
+    /// `ffn_out` — and then joined as [`Self::enqueue_gated_join`] joins it, into `y`. Every buffer holds `m`
+    /// rows; `ffn` and `y` are no input's buffer. Asynchronous, allocation-free, capturable.
+    pub fn enqueue_gated_join_sum(
+        &self,
+        stream: &CudaStream,
+        join: &GatedJoin,
+        (host, card): (&DeviceBuffer<f32>, Option<&DeviceBuffer<f32>>),
+        (shared, residual): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+        m: usize,
+        (ffn, y): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
+    ) -> Result<(), GpuError> {
+        let what = "enqueue_gated_join_sum";
+        let k = join.width();
+        let need = k * m;
+        if m == 0
+            || host.len() < need
+            || card.is_some_and(|c| c.len() < need)
+            || shared.len() < need
+            || residual.len() < need
+            || ffn.len() < need
+            || y.len() < need
+        {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "m={m}, k={k}: host {}, card {:?}, shared {}, residual {}, ffn {}, y {} values, each needs {need}",
+                    host.len(),
+                    card.map(DeviceBuffer::len),
+                    shared.len(),
+                    residual.len(),
+                    ffn.len(),
+                    y.len()
+                ),
+            ));
+        }
+        let k = launch_u32(what, "k", k)?;
+        let m = launch_u32(what, "m", m)?;
+        let prep =
+            self.module
+                .prepare_gated_join_sum(LaunchConfig1D::new(m, RMS_THREADS_U32, 0))?;
+        let fault = crate::sink_over(&self.fault, LAYER_NONE);
+        self.module.gated_join_sum(
+            stream,
+            &prep,
+            host,
+            card.unwrap_or(host),
+            u32::from(card.is_some()),
+            shared,
+            &join.gain,
+            residual,
+            &join.scale,
+            join.eps,
+            k,
+            m,
+            fault,
+            ffn,
+            y,
+        )?;
         Ok(())
     }
 

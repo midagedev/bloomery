@@ -244,6 +244,9 @@ generate_ds41 fp8_b128_gemv_sel_f32 0 0
 generate_ds41 fp8_b128_mma_gemm 0 0
 generate_ds41 fp8_b128_tile_gemm 0 0
 generate_ds41 gain_rms_norm 0 0
+# PIN(2026-12-05): gated_join and gated_join_sum (crates/gpu/src/elem.rs), the gated residual join fused with its norm (one block a row, the rms_norm shape plus a second stream): spill 0 measured on the RTX 5090 at cc 12.0 (`just ptx-scan generate_ds41 --features gpu,deepseek41 --no-jit`, ptxas 13.3.73: both entries 0 spill stores and 0 spill loads, 38 registers); jit_local 0 [derived: no local array, as rms_norm and gain_rms_norm, whose pinned jit_local is 0], the scan ran with --no-jit so the driver JIT column is not measured.
+generate_ds41 gated_join 0 0
+generate_ds41 gated_join_sum 0 0
 generate_ds41 gap_coop 0 0
 generate_ds41 gap_coop_sync 0 0
 generate_ds41 gap_plain 0 0

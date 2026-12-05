@@ -5577,6 +5577,98 @@ impl PostNorm {
     }
 }
 
+/// A sublayer's gated residual join (`models::Residual::Gated`, Ergo's): the branch row goes through a weighted
+/// RMS norm — the row over the root of its mean square plus `eps`, then the gain row, llama.cpp's `ggml_rms_norm`
+/// then `ggml_mul` — and joins the stream as `normed + stream ⊙ scale`, the stream scaled per channel. The
+/// checkpoint's one gate vector `w` is folded at conversion, the gain carrying `σ(w)` and the scale
+/// `sqrt(1 + σ(w))·exp(−½·softplus(w))` (llama.cpp `conversion/ergo.py`), so the file states both rows and nothing here
+/// derives them. A layer has two joins, after the attention and after the feed-forward block, each its own pair.
+///
+/// Each value takes four roundings, the graph's four nodes: `row·root`, `·gain`, `stream·scale`, and the sum. The
+/// card's owner of the same join is `bloomery_gpu::elem::GatedJoin`; the two sum the squares in their own fixed
+/// orders, so they agree to the last ulps of the root and not bit for bit.
+pub struct GatedJoin {
+    gain: Box<[f32]>,
+    scale: Box<[f32]>,
+    eps: f32,
+}
+
+impl GatedJoin {
+    /// The join of rows as wide as `gain` at `eps`; `None` for an epsilon that is not finite and positive, no
+    /// values, or a `scale` of another width than `gain`.
+    #[must_use]
+    pub fn new(gain: Vec<f32>, scale: Vec<f32>, eps: f32) -> Option<GatedJoin> {
+        (eps.is_finite() && eps > 0.0 && !gain.is_empty() && gain.len() == scale.len()).then(|| {
+            GatedJoin {
+                gain: gain.into_boxed_slice(),
+                scale: scale.into_boxed_slice(),
+                eps,
+            }
+        })
+    }
+
+    /// The width of the rows it joins.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.gain.len()
+    }
+
+    /// The whole rows `branch` holds, or a panic by name: an empty slice, or one that is not whole rows.
+    fn rows(&self, what: &str, len: usize) -> usize {
+        let n = self.width();
+        assert!(
+            len > 0 && len.is_multiple_of(n),
+            "gated join: {what} holds {len} values, not whole rows of {n}"
+        );
+        len / n
+    }
+
+    /// `out = rms_norm(branch) ⊙ gain` over each row of `branch`: the join's branch term alone (the node mainline
+    /// names `attn_post_norm` or `ffn_post_norm`). `out` holds as many values as `branch`, whole rows; any
+    /// other length is a panic by name.
+    pub fn post(&self, branch: &[f32], out: &mut [f32]) {
+        let n = self.width();
+        self.rows("the branch", branch.len());
+        assert_eq!(
+            out.len(),
+            branch.len(),
+            "gated join: out holds {} values, the branch {}",
+            out.len(),
+            branch.len()
+        );
+        for (b, o) in branch.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
+            let root = rsqrt_mean_sq(b, None, self.eps);
+            for ((o, &b), &g) in o.iter_mut().zip(b).zip(&self.gain) {
+                *o = b * root * g;
+            }
+        }
+    }
+
+    /// `out = rms_norm(branch) ⊙ gain + stream ⊙ scale` over each row: the stream after the join. The three
+    /// slices hold the same whole rows; any other lengths are a panic by name.
+    pub fn join(&self, branch: &[f32], stream: &[f32], out: &mut [f32]) {
+        let n = self.width();
+        self.rows("the branch", branch.len());
+        assert!(
+            stream.len() == branch.len() && out.len() == branch.len(),
+            "gated join: the stream holds {} values and out {}, the branch {}",
+            stream.len(),
+            out.len(),
+            branch.len()
+        );
+        for ((b, s), o) in branch
+            .chunks_exact(n)
+            .zip(stream.chunks_exact(n))
+            .zip(out.chunks_exact_mut(n))
+        {
+            let root = rsqrt_mean_sq(b, None, self.eps);
+            for (i, o) in o.iter_mut().enumerate() {
+                *o = b[i] * root * self.gain[i] + s[i] * self.scale[i];
+            }
+        }
+    }
+}
+
 /// `1 / sqrt(Σ v² / n + eps)` over a row of `n` values, `v` each value times
 /// `gain`'s where a gain is given and the value itself otherwise: the squares
 /// summed in eight running sums (lane `i` takes the values at `i` mod 8),
@@ -7307,10 +7399,10 @@ pub fn warm_share(
 #[cfg(test)]
 mod tests {
     use super::{
-        ExpertStack, GroupInput, PostNorm, RowLayout, Tensor2, UnionCall, UnionPlanView,
+        ExpertStack, GatedJoin, GroupInput, PostNorm, RowLayout, Tensor2, UnionCall, UnionPlanView,
         UnionStack, Weight, first_non_finite_col, matmul_q, matmul_q_group, matmul_q_group_into,
-        matmul_q_group_swiglu, matvec_q_local, parse_steal, tile_cost_of, tile_units,
-        unit_tile_cost,
+        matmul_q_group_swiglu, matvec_q_local, parse_steal, rsqrt_mean_sq, tile_cost_of,
+        tile_units, unit_tile_cost,
     };
     use gguf::{GgmlType, Gguf};
 
@@ -8187,6 +8279,156 @@ mod tests {
             e.contains("a per-expert norm norms a row as its expert's"),
             "{e}"
         );
+    }
+
+    /// The rows of the gated join's tests: the gain and the scale spread over 0.25..3 and 0.5..1.7 (so a swap, a
+    /// gain inside the norm and a plain add each move the result far past the band), three branch rows of
+    /// different magnitudes (so the root differs a row), a stream of its own.
+    fn gated_rows(n: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let gain: Vec<f32> = (0..n).map(|i| 0.25 + ((i * 7) % 23) as f32 / 8.0).collect();
+        let scale: Vec<f32> = (0..n)
+            .map(|i| 0.5 + ((i * 11) % 19) as f32 / 16.0)
+            .collect();
+        let branch: Vec<f32> = (0..3 * n)
+            .map(|i| {
+                (((i * 37 + i / n * 13) % 101) as f32 / 50.0 - 1.0) * (1.0 + 3.0 * (i / n) as f32)
+            })
+            .collect();
+        let stream: Vec<f32> = (0..3 * n)
+            .map(|i| ((i * 29 + i / n * 5) % 97) as f32 / 40.0 - 1.2)
+            .collect();
+        (gain, scale, branch, stream)
+    }
+
+    /// The gated join is the row over the root of its mean square plus the epsilon, then the gain, then the
+    /// stream times its scale added: at a width of whole eights and one with a tail, with an epsilon that moves
+    /// the root (0.05, so one outside the square root reads wrong) and the file's 1e-12, each of three rows' normed
+    /// branch and joined value matches the rule in f64 to the f32 sums' rounding. `post` is the branch term
+    /// alone and `join` adds the stream's term to those very values, bit for bit, in the graph's four roundings.
+    ///
+    /// The band [derived], as the per-expert norm's: the sum of squares takes n/8 + 4 roundings a term, the mean,
+    /// the epsilon's add, the root and the reciprocal one each, and a value two products, about n/8 + 10 roundings
+    /// of u = 2^-24, 2.6e-6 relative at n = 261; the join's product and sum add three more, so 1e-5 of the row's
+    /// largest branch term plus largest stream term covers every value.
+    #[test]
+    fn the_gated_join_is_the_rms_rule_then_the_gain_then_the_scaled_stream() {
+        for (n, eps) in [(256usize, 0.05f32), (261, 1e-12)] {
+            let (gain, scale, branch, stream) = gated_rows(n);
+            let join = GatedJoin::new(gain.clone(), scale.clone(), eps).unwrap();
+            assert_eq!(join.width(), n);
+            let mut post = vec![0.0f32; 3 * n];
+            let mut out = vec![0.0f32; 3 * n];
+            join.post(&branch, &mut post);
+            join.join(&branch, &stream, &mut out);
+            for r in 0..3 {
+                let row = &branch[r * n..(r + 1) * n];
+                let mean_sq = row.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / n as f64;
+                let root = 1.0 / (mean_sq + f64::from(eps)).sqrt();
+                let want_post: Vec<f64> = row
+                    .iter()
+                    .zip(&gain)
+                    .map(|(&b, &g)| f64::from(b) * root * f64::from(g))
+                    .collect();
+                let want_join: Vec<f64> = (0..n)
+                    .map(|i| want_post[i] + f64::from(stream[r * n + i]) * f64::from(scale[i]))
+                    .collect();
+                let peak_post = want_post.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                let peak_stream = (0..n).fold(0.0f64, |m, i| {
+                    m.max((f64::from(stream[r * n + i]) * f64::from(scale[i])).abs())
+                });
+                let band = 1e-5 * (peak_post + peak_stream);
+                for i in 0..n {
+                    let (p, o) = (post[r * n + i], out[r * n + i]);
+                    assert!(
+                        (f64::from(p) - want_post[i]).abs() <= band,
+                        "width {n} eps {eps} row {r} value {i}: post {p} against the rule's {}",
+                        want_post[i]
+                    );
+                    assert!(
+                        (f64::from(o) - want_join[i]).abs() <= band,
+                        "width {n} eps {eps} row {r} value {i}: join {o} against the rule's {}",
+                        want_join[i]
+                    );
+                    let sum = p + stream[r * n + i] * scale[i];
+                    assert_eq!(
+                        o.to_bits(),
+                        sum.to_bits(),
+                        "width {n} row {r} value {i}: join adds the stream's term to post"
+                    );
+                    let root_f32 = rsqrt_mean_sq(row, None, eps);
+                    assert_eq!(
+                        p.to_bits(),
+                        (row[i] * root_f32 * gain[i]).to_bits(),
+                        "width {n} row {r} value {i}: post is the row times the root, then the gain"
+                    );
+                }
+            }
+            // A row alone is its place in the rows' call, bit for bit.
+            for r in 0..3 {
+                let mut alone = vec![0.0f32; n];
+                join.join(
+                    &branch[r * n..(r + 1) * n],
+                    &stream[r * n..(r + 1) * n],
+                    &mut alone,
+                );
+                assert!(
+                    alone
+                        .iter()
+                        .zip(&out[r * n..(r + 1) * n])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "width {n}: row {r} joined alone differs from its place in three rows"
+                );
+            }
+        }
+    }
+
+    /// Refused by name: an epsilon that is not finite and positive, no values, and a scale of another width than
+    /// the gain; a branch that is empty or not whole rows, and a stream or an out of another length.
+    #[test]
+    fn the_gated_join_refuses_what_it_cannot_join() {
+        for (gain, scale, eps, what) in [
+            (vec![1.0; 8], vec![1.0; 8], 0.0, "a zero epsilon"),
+            (vec![1.0; 8], vec![1.0; 8], f32::NAN, "a NaN epsilon"),
+            (
+                vec![1.0; 8],
+                vec![1.0; 8],
+                f32::INFINITY,
+                "an infinite epsilon",
+            ),
+            (vec![], vec![], 1e-6, "no values"),
+            (vec![1.0; 8], vec![1.0; 7], 1e-6, "a scale of another width"),
+        ] {
+            assert!(
+                GatedJoin::new(gain, scale, eps).is_none(),
+                "{what} is refused"
+            );
+        }
+        let join = GatedJoin::new(vec![1.0; 8], vec![1.0; 8], 1e-6).unwrap();
+        let named = |f: &dyn Fn()| {
+            let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                .expect_err("a refused row must panic");
+            e.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        };
+        let e = named(&|| join.join(&[], &[], &mut []));
+        assert!(
+            e.contains("the branch holds 0 values, not whole rows of 8"),
+            "{e}"
+        );
+        let e = named(&|| join.join(&[1.0; 12], &[1.0; 12], &mut [0.0; 12]));
+        assert!(
+            e.contains("the branch holds 12 values, not whole rows of 8"),
+            "{e}"
+        );
+        let e = named(&|| join.join(&[1.0; 16], &[1.0; 8], &mut [0.0; 16]));
+        assert!(
+            e.contains("the stream holds 8 values and out 16, the branch 16"),
+            "{e}"
+        );
+        let e = named(&|| join.post(&[1.0; 16], &mut [0.0; 8]));
+        assert!(e.contains("out holds 8 values, the branch 16"), "{e}");
     }
 }
 

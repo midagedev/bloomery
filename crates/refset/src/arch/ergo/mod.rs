@@ -82,8 +82,8 @@ fn model() -> Result<String, RefError> {
     Ok(MODEL.to_string())
 }
 
-/// Mainline's node dumps on the cut's GGUF twin, which the ergo gates read. No gate reads it yet (the attention, expert, block and
-/// end-to-end gates of the body rounds name themselves here when their recipes exist).
+/// Mainline's node dumps on the cut's GGUF twin, which the ergo gates read: the block epilogue's (`gate-gpu-ergo-block`) today; the
+/// attention, expert and end-to-end gates of the other body rounds name themselves here when their recipes exist.
 pub static LCPP: Family = Family {
     name: "lcpp-ergo",
     sets: SETS,
@@ -94,7 +94,8 @@ pub static LCPP: Family = Family {
     build: Some(Build::Is(BUILD)),
     runs: Some(model),
     draft_runs: None,
-    consumers: &[],
+    // ergo6: the block epilogue's gate (ergo4 and ergo5 add their own recipes beside it).
+    consumers: &["gate-gpu-ergo-block"],
 };
 
 /// The architecture's families, in the order `refset-check` lists them: the GGUF twin's today; a real-file family, when one is

@@ -4747,6 +4747,19 @@ gate-ergo-meta:
     ./tools/box.sh 'bash tools/gate.sh --release -p bloomery-model --lib -- arch::ergo arch::registry arch::rules --nocapture && bash tools/gate.sh --release -p bloomery-model --test ergo_meta -- --nocapture && bash tools/gate.sh --release -p bloomery-models --lib -- need:: --nocapture'
 # --- end ergo-model ---
 
+# --- ergo-block (round ergo6) ---
+# Amazon Ergo's block epilogue (gate_ergo_block's doc): the two gated residual joins of a layer, fused on the card
+# (`ElemKernels::enqueue_gated_join` after the attention, `enqueue_gated_join_sum` after the feed-forward block) and the host form
+# (`model::ops::GatedJoin`), against the frozen sets ref_ergo_{a..d}: the probe on `rms_norm` and `mix_rows` alone, `attn_post_norm`
+# and `ffn_inp` from `kqv_out` (set a), `ffn_out` (bit for bit), `ffn_post_norm` and `l_out` of layers 0 to 3 in a bound derived from
+# the rounding counts, the fused kernels against the chains of existing kernels bit for bit, synthetic widths, the fences. Fixture-only
+# (tools/ref/fixture-only.sh): the sets are dumped from the cut's GGUF twin, which the fixture tier's `gguf_model` names. One card
+# (any idle one). The gate plans no placement, so the fixture tier's card budget and model lever are left out of its environment
+# (the levers refuse a lever the binary does not act on). Predicted wall [derived: one warm build, 30-60 s, and a run of under 5 s over 4 sets of at most 35 rows]: under 3 min.
+gate-gpu-ergo-block:
+    BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ergo-block && __g=$(. tools/ref/ref-paths.sh && gguf_model) && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_ergo_block && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ergo_block --gguf "$__g"'
+# --- end ergo-block ---
+
 # --- inkling2-model ---
 # inkling2 (the Mini and the Small, one program) header gate: the reader's refusals on synthetic headers (a loop that is not
 # the fixed loop of whole blocks inside the trunk, a visit disagreeing with its layer's first visit, the two dialects' loop
