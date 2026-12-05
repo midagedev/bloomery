@@ -3,16 +3,22 @@
 //! (`q`, `k`, `v`, `rel`, `gate`) here over a BF16 weight's words (`Bf16Raw`, two values a
 //! word, `k / 2` words a row) and the three F32 sites (`sink`, `kt`, `vt`) as there. Each
 //! output is bit for bit what `rms_norm` followed by the site's own gemv (`bf16_gemv`,
-//! `f32_gemv`) writes. Two entries:
+//! `f32_gemv`) writes. A BF16 gemv has two walks, and the dispatch
+//! (`Q8F32Kernels::enqueue_bf16_gemv`) picks one a launch by [`bf16_vec_ok`]: the vector walk
+//! ([`bf16_vec_lane_partial_1col`], [`bf16_vec_lane_partials`]) where the row width is a
+//! multiple of 256 and the words are 16-byte aligned, else the F32 row walk. The host reads
+//! the same rule a launch, one bit a BF16 site in the `bf16_vec` word, and each warp walks its
+//! row as that bit says. Two entries:
 //!
 //! - `norm_proj_bf16_f32`: one input row, `norm_proj_q8_f32`'s block, shared row and order,
 //!   each warp walking its row with the gemv's one-column lane walk
-//!   ([`f32_lane_partial_1col`] over [`Bf16Words`] or the F32 row).
+//!   ([`bf16_vec_lane_partial_1col`] or [`f32_lane_partial_1col`] over [`Bf16Words`], or the
+//!   F32 row).
 //! - `norm_proj_bf16_f32_cols`: `m` (1..=[`MAX_COLS`]) input rows of each input, token after
 //!   token, each normed as the one-row entry norms its row into a shared block of `m` rows
 //!   (`m · k` at most [`COLS_VALUES`]), each warp walking its row with the gemv's `m`-column
-//!   lane walk ([`f32_lane_partials`], [`gemv_lane_sums`]); token `c`'s output of row `r`
-//!   lands at `y[c · rows + r]`.
+//!   lane walk ([`bf16_vec_lane_partials`] or [`f32_lane_partials`], [`gemv_lane_sums`]);
+//!   token `c`'s output of row `r` lands at `y[c · rows + r]`.
 //!
 //! The site order, the inputs `ik`, `iv` and the block-to-site rule are `norm_proj`'s. No
 //! silent failure: a sum of squares that is not finite and positive raises the norm site through
@@ -20,7 +26,10 @@
 
 use crate::elem::{RMS_THREADS, RMS_WARPS, rms_scale_checked, rms_warp_tree};
 use crate::fault::FaultSink;
-use crate::q8f32::{Bf16Words, f32_lane_partial_1col, f32_lane_partials, gemv_lane_sums};
+use crate::q8f32::{
+    Bf16Words, bf16_vec_lane_partial_1col, bf16_vec_lane_partials, bf16_vec_ok,
+    f32_lane_partial_1col, f32_lane_partials, gemv_lane_sums,
+};
 use crate::{DeviceTensor, GpuError, launch_u32};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
 use cuda_device::{
@@ -140,6 +149,7 @@ mod norm_proj_bf16_kernels {
         eps: f32,
         k: u32,
         fault: FaultSink,
+        bf16_vec: u32,
         w_q: &[u32],
         w_k: &[u32],
         w_v: &[u32],
@@ -223,18 +233,33 @@ mod norm_proj_bf16_kernels {
         let lane = warp::lane_id() as usize;
         let row = (blk - first) * ROWS + tid / 32;
         // SAFETY: (every arm) row < the site's rows (the block's rows are the site's, ROWS |
-        // rows) puts the row's values inside its words or rows by the contract, xs holds k values,
-        // k a multiple of 32 (host-checked) and lane < 32.
+        // rows) puts the row's values inside its words or rows by the contract, xs holds k values
+        // (16-byte aligned, its shared array's), k a multiple of 32 (host-checked) and of 256
+        // where a `bf16_vec` bit is set (`bf16_vec_ok`, which also checks the words'
+        // alignment), lane < 32.
         let s = warp::reduce_sum_f32(unsafe {
-            match site {
-                0 => f32_lane_partial_1col(Bf16Words(w_q), xs, k, row, lane),
-                1 => f32_lane_partial_1col(Bf16Words(w_k), xs, k, row, lane),
-                2 => f32_lane_partial_1col(Bf16Words(w_v), xs, k, row, lane),
-                3 => f32_lane_partial_1col(Bf16Words(w_r), xs, k, row, lane),
-                4 => f32_lane_partial_1col(Bf16Words(w_g), xs, k, row, lane),
-                5 => f32_lane_partial_1col(w_s, xs, k, row, lane),
-                6 => f32_lane_partial_1col(w_kt, xs, k, row, lane),
-                _ => f32_lane_partial_1col(w_vt, xs, k, row, lane),
+            if site < 5 {
+                let w = match site {
+                    0 => w_q,
+                    1 => w_k,
+                    2 => w_v,
+                    3 => w_r,
+                    _ => w_g,
+                };
+                if (bf16_vec >> site) & 1 == 1 {
+                    match bf16_vec_lane_partial_1col(w, xs, k, row, lane) {
+                        Some(v) => v,
+                        None => f32::NAN,
+                    }
+                } else {
+                    f32_lane_partial_1col(Bf16Words(w), xs, k, row, lane)
+                }
+            } else {
+                match site {
+                    5 => f32_lane_partial_1col(w_s, xs, k, row, lane),
+                    6 => f32_lane_partial_1col(w_kt, xs, k, row, lane),
+                    _ => f32_lane_partial_1col(w_vt, xs, k, row, lane),
+                }
             }
         });
         if lane == 0 {
@@ -312,6 +337,7 @@ mod norm_proj_bf16_kernels {
         k: u32,
         m: u32,
         fault: FaultSink,
+        bf16_vec: u32,
         w_q: &[u32],
         w_k: &[u32],
         w_v: &[u32],
@@ -411,18 +437,32 @@ mod norm_proj_bf16_kernels {
         let lane = warp::lane_id() as usize;
         let row = (blk - first) * ROWS + tid / 32;
         // SAFETY: (every arm) row < the site's rows puts the row's values inside its words or
-        // rows by the contract, xs holds m · k values, k a multiple of 32 (host-checked), m in
-        // 1..=4 and lane < 32.
+        // rows by the contract, xs holds m · k values (16-byte aligned, its shared array's), k a
+        // multiple of 32 (host-checked) and of 256 where a `bf16_vec` bit is set (`bf16_vec_ok`,
+        // which also checks the words' alignment), m in 1..=4 and lane < 32.
         let partials = unsafe {
-            match site {
-                0 => f32_lane_partials(Bf16Words(w_q), xs, k, row, m, lane),
-                1 => f32_lane_partials(Bf16Words(w_k), xs, k, row, m, lane),
-                2 => f32_lane_partials(Bf16Words(w_v), xs, k, row, m, lane),
-                3 => f32_lane_partials(Bf16Words(w_r), xs, k, row, m, lane),
-                4 => f32_lane_partials(Bf16Words(w_g), xs, k, row, m, lane),
-                5 => f32_lane_partials(w_s, xs, k, row, m, lane),
-                6 => f32_lane_partials(w_kt, xs, k, row, m, lane),
-                _ => f32_lane_partials(w_vt, xs, k, row, m, lane),
+            if site < 5 {
+                let w = match site {
+                    0 => w_q,
+                    1 => w_k,
+                    2 => w_v,
+                    3 => w_r,
+                    _ => w_g,
+                };
+                if (bf16_vec >> site) & 1 == 1 {
+                    match bf16_vec_lane_partials(w, xs, k, row, m, lane) {
+                        Some(v) => v,
+                        None => [f32::NAN; 8],
+                    }
+                } else {
+                    f32_lane_partials(Bf16Words(w), xs, k, row, m, lane)
+                }
+            } else {
+                match site {
+                    5 => f32_lane_partials(w_s, xs, k, row, m, lane),
+                    6 => f32_lane_partials(w_kt, xs, k, row, m, lane),
+                    _ => f32_lane_partials(w_vt, xs, k, row, m, lane),
+                }
             }
         };
         let sums = gemv_lane_sums(partials, m);
@@ -604,6 +644,15 @@ impl NormProjBf16Kernels {
             crate::norm_proj::F32Site { w: w_kt, y: y_kt },
             crate::norm_proj::F32Site { w: w_vt, y: y_vt },
         ) = (sink, kt, vt);
+        // One bit a BF16 site: the site's words are read on the vector walk, as the unfused gemv's
+        // dispatch decides it (`bf16_vec_ok`; the normed row is the block's shared array, which
+        // is 16-byte aligned).
+        let bf16_vec = [sq.w, sk.w, sv.w, sr.w, sg.w]
+            .iter()
+            .enumerate()
+            .fold(0u32, |mask, (i, w)| {
+                mask | (u32::from(bf16_vec_ok(k, w.buf().cu_deviceptr())) << i)
+            });
         let cfg = LaunchConfig1D::new(u("grid", blocks)?, THREADS as u32, 0);
         macro_rules! launch {
             ($prepare:ident, $entry:ident, $($m:expr)?) => {{
@@ -623,6 +672,7 @@ impl NormProjBf16Kernels {
                     u("k", k)?,
                     $($m,)?
                     fault,
+                    bf16_vec,
                     sq.w.buf(),
                     sk.w.buf(),
                     sv.w.buf(),
@@ -687,15 +737,12 @@ mod tests {
         f32::from_bits(if odd { w & 0xffff_0000 } else { w << 16 })
     }
 
-    /// Both entries against the unfused path and the host: three inputs of K 2304 (`ik` 1,
-    /// `iv` 2), five BF16 sites and three F32 sites of 16 to 40 rows, at m = 1 (the one-row
-    /// entry) and m = 2, 3, 4 (`_cols`). Every output is `rms_norm` then `bf16_gemv` or
-    /// `f32_gemv` over the same tokens bit for bit, and within `2^-16` of its row's magnitude
-    /// of the host's f64 norm and dot over the widened BF16 values.
-    #[test]
-    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
-    fn hw_norm_proj_bf16_is_the_norm_then_the_gemv() {
-        const K: usize = 2304;
+    /// Both entries against the unfused path and the host at an input width of `k`: three inputs
+    /// of `k` (`ik` 1, `iv` 2), five BF16 sites and three F32 sites of 16 to 40 rows, at m = 1
+    /// (the one-row entry) and m = 2, 3, 4 (`_cols`). Every output is `rms_norm` then
+    /// `bf16_gemv` or `f32_gemv` over the same tokens bit for bit, and within `2^-16` of its
+    /// row's magnitude of the host's f64 norm and dot over the widened BF16 values.
+    fn norm_proj_bf16_is_the_norm_then_the_gemv(k: usize) {
         const EPS: f32 = 1e-6;
         const ROWS_OF: [usize; SITES] = [40, 16, 24, 32, 16, 8, 16, 24];
         const INPUT: [usize; SITES] = [0, 1, 2, 0, 0, 0, 1, 2];
@@ -704,11 +751,11 @@ mod tests {
         let kernels = NormProjBf16Kernels::load(gpu.context()).expect("the module");
         let mut state = 0x4242u64;
         let gains: Vec<Vec<f32>> = (0..3)
-            .map(|_| (0..K).map(|_| 0.5 + unit(&mut state).abs()).collect())
+            .map(|_| (0..k).map(|_| 0.5 + unit(&mut state).abs()).collect())
             .collect();
         let words: Vec<Vec<u32>> = (0..5)
             .map(|s| {
-                (0..ROWS_OF[s] * K / 2)
+                (0..ROWS_OF[s] * k / 2)
                     .map(|_| {
                         let half = |st: &mut u64| (unit(st).to_bits() >> 16) & 0xffff;
                         half(&mut state) | (half(&mut state) << 16)
@@ -717,22 +764,22 @@ mod tests {
             })
             .collect();
         let f32s: Vec<Vec<f32>> = (5..SITES)
-            .map(|s| (0..ROWS_OF[s] * K).map(|_| unit(&mut state)).collect())
+            .map(|s| (0..ROWS_OF[s] * k).map(|_| unit(&mut state)).collect())
             .collect();
         let g_dev: Vec<DeviceBuffer<f32>> = gains
             .iter()
             .map(|g| DeviceBuffer::from_host(stream, g).expect("gain"))
             .collect();
         let w_bf: Vec<DeviceTensor<u32>> = (0..5)
-            .map(|s| DeviceTensor::upload(stream, &words[s], ROWS_OF[s], K / 2).expect("words"))
+            .map(|s| DeviceTensor::upload(stream, &words[s], ROWS_OF[s], k / 2).expect("words"))
             .collect();
         let w_f: Vec<DeviceTensor<f32>> = (0..3)
-            .map(|s| DeviceTensor::upload(stream, &f32s[s], ROWS_OF[5 + s], K).expect("rows"))
+            .map(|s| DeviceTensor::upload(stream, &f32s[s], ROWS_OF[5 + s], k).expect("rows"))
             .collect();
         let mut failures = Vec::new();
         for m in 1..=MAX_COLS {
             let xs: Vec<Vec<f32>> = (0..3)
-                .map(|_| (0..m * K).map(|_| 3.0 * unit(&mut state)).collect())
+                .map(|_| (0..m * k).map(|_| 3.0 * unit(&mut state)).collect())
                 .collect();
             let x_dev: Vec<DeviceBuffer<f32>> = xs
                 .iter()
@@ -754,7 +801,7 @@ mod tests {
                             ik: 1,
                             iv: 2,
                             eps: EPS,
-                            k: K,
+                            k,
                             m,
                             fault: gpu.unlabelled_sink(),
                             bf16: [
@@ -775,9 +822,9 @@ mod tests {
             assert_eq!(gpu.take_fault().expect("fault word"), None);
             for s in 0..SITES {
                 let i = INPUT[s];
-                let mut normed = DeviceBuffer::zeroed(stream, m * K).expect("normed");
+                let mut normed = DeviceBuffer::zeroed(stream, m * k).expect("normed");
                 gpu.elem()
-                    .enqueue_rms_norm(stream, &x_dev[i], &g_dev[i], EPS, K, m, &mut normed)
+                    .enqueue_rms_norm(stream, &x_dev[i], &g_dev[i], EPS, k, m, &mut normed)
                     .expect("rms_norm");
                 let mut want = DeviceBuffer::zeroed(stream, m * ROWS_OF[s]).expect("want");
                 if s < 5 {
@@ -794,18 +841,18 @@ mod tests {
                     want.to_host_vec(stream).expect("want"),
                 );
                 for c in 0..m {
-                    let x = &xs[i][c * K..][..K];
-                    let ms = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / K as f64;
+                    let x = &xs[i][c * k..][..k];
+                    let ms = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / k as f64;
                     let scale = 1.0 / (ms + f64::from(EPS)).sqrt();
                     for r in 0..ROWS_OF[s] {
                         // The fused entry is token-major, the gemv row-major.
                         let (g, w) = (got[c * ROWS_OF[s] + r], want[r * m + c]);
                         let (mut dot, mut mag) = (0.0f64, 0.0f64);
-                        for j in 0..K {
+                        for j in 0..k {
                             let wv = if s < 5 {
-                                widen(words[s][(r * K + j) / 2], j % 2 == 1)
+                                widen(words[s][(r * k + j) / 2], j % 2 == 1)
                             } else {
-                                f32s[s - 5][r * K + j]
+                                f32s[s - 5][r * k + j]
                             };
                             let xn = scale * f64::from(gains[i][j]) * f64::from(x[j]);
                             dot += f64::from(wv) * xn;
@@ -829,5 +876,24 @@ mod tests {
             failures.first()
         );
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    /// [`norm_proj_bf16_is_the_norm_then_the_gemv`] at K 2304, a multiple of 256: the five BF16
+    /// sites run the dispatch's vector walk. FAIL-first: the fused entries on the F32 row walk
+    /// at every width (the `bf16_vec` word 0) are red here, in every BF16 site and token count.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
+    fn hw_norm_proj_bf16_is_the_norm_then_the_gemv() {
+        assert!(bf16_vec_ok(2304, 0));
+        norm_proj_bf16_is_the_norm_then_the_gemv(2304);
+    }
+
+    /// [`norm_proj_bf16_is_the_norm_then_the_gemv`] at K 2272, a multiple of 32 and not of 256:
+    /// the five BF16 sites run the dispatch's F32 row walk, the fused entries' other arm.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it"]
+    fn hw_norm_proj_bf16_on_the_row_walk_is_the_norm_then_the_gemv() {
+        assert!(!bf16_vec_ok(2272, 0));
+        norm_proj_bf16_is_the_norm_then_the_gemv(2272);
     }
 }

@@ -1003,17 +1003,33 @@ thread_local! {
     };
 }
 
-/// The strong count of `ctx` once the buffers a test just dropped have given
-/// their handles back: `want` as soon as it holds, else the last count after two
-/// seconds. cuda-core keeps a buffer's allocation alive until a thread that polls
-/// the events of its queued copies, every millisecond, retires them, so a count
-/// read right after a drop can still hold them; a handle that leaks never goes.
+/// How long [`settled_handles`] waits for a count: far past what a parallel `gate-gpu-lib` run
+/// needs (seconds), so that only a handle that leaks outlasts it.
+#[cfg(test)]
+const HANDLES_SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The strong count of `ctx` once the buffers a test just dropped have given their handles
+/// back: `want` as soon as it holds, else the last count after [`HANDLES_SETTLE`].
+/// cuda-core keeps a buffer's allocation alive until its one retirement thread, which polls
+/// the events of queued copies every millisecond, retires it, so a count read right after a
+/// drop can still hold it; a handle that leaks never goes. The thread is the process's and
+/// frees a buffer with `cuMemFree`, which waits for every stream of the device
+/// ([`crate::capsync`]'s module doc): when tests run in parallel a test's dozen buffers cost a
+/// dozen such waits, each as long as the kernels the other tests have queued, so two seconds
+/// can pass before the last handle is back (`hw_boundary_gives_back_its_context_handles` read
+/// 4 against 2 after two seconds in a parallel `gate-gpu-lib` run, 2 against 2 in a quiet one).
+/// A wait of more than 100 ms says so on stderr with its length, which a failing test prints.
 #[cfg(test)]
 pub(crate) fn settled_handles(ctx: &Arc<CudaContext>, want: usize) -> usize {
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let start = std::time::Instant::now();
+    let end = start + HANDLES_SETTLE;
     loop {
         let held = Arc::strong_count(ctx);
         if held == want || std::time::Instant::now() >= end {
+            let waited = start.elapsed();
+            if waited > std::time::Duration::from_millis(100) {
+                eprintln!("settled_handles: {held} against {want} after {waited:?}");
+            }
             return held;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1136,6 +1152,54 @@ mod tests {
         assert!(
             after >= taken + len,
             "the free bytes hold the dropped buffer's {len} B again: {taken} B, then {after} B"
+        );
+    }
+
+    /// `settled_handles` outwaits a retirement thread that runs nothing for a while: a buffer
+    /// dropped under a frees hold ([`crate::capsync::Frees`]) keeps its context handle counted until
+    /// the hold opens, three seconds later, and the count then comes back to what it was before the
+    /// buffer, where the two seconds `settled_handles` waited before return the handle as a leak
+    /// (what a parallel `gate-gpu-lib` run's backlog of other tests' frees did to
+    /// `hw_boundary_gives_back_its_context_handles`). Runs alone (`hw_held_`): the hold stops every
+    /// parallel test's cleanups for its length. FAIL-first: `HANDLES_SETTLE` at two seconds returns
+    /// the count with the buffer's handle in it.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_settled_handles_outwaits_a_held_retirement_thread() {
+        use std::time::{Duration, Instant};
+        crate::checkpoint::hold::require_serial_pass("tensor::tests (a held retirement thread)");
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let quiet = ctx.new_stream().expect("a stream no work is enqueued on");
+        let before = Arc::strong_count(&ctx);
+        let buf = DeviceBuffer::<u32>::zeroed(&stream, 1024).expect("a buffer");
+        assert!(
+            Arc::strong_count(&ctx) > before,
+            "the buffer holds the context"
+        );
+        let frees = crate::capsync::hold_frees(&quiet).expect("the frees hold");
+        drop(buf);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            Arc::strong_count(&ctx) > before,
+            "the free is held, so the dropped buffer's handle is still counted"
+        );
+        let (waited, after) = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let start = Instant::now();
+                let after = settled_handles(&ctx, before);
+                (start.elapsed(), after)
+            });
+            std::thread::sleep(Duration::from_secs(3));
+            drop(frees);
+            waiter.join().expect("the waiter")
+        });
+        assert_eq!(
+            after, before,
+            "the dropped buffer's handle is back once the hold opens, after {waited:?}"
+        );
+        assert!(
+            waited > Duration::from_millis(2500),
+            "the wait spanned the hold: {waited:?}"
         );
     }
 

@@ -204,21 +204,33 @@ mod tests {
         }
     }
 
-    /// Qwen3.8's leg (`accepts::qwen38_gate_up`: the planes leg's gate·up
-    /// types that have a prompt GEMM): a Q4_K, Q5_K, IQ2_XXS, IQ2_XS, IQ3_XXS,
-    /// IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M or NVFP4 gate and up of one type with a Q5_1, Q8_0, IQ4_NL or NVFP4 down is
-    /// a card layer, and the refusal's text lists those types; a Q4_K
-    /// down (a down type its gate·up reads) and a Q6_K one (a type no part
-    /// reads) are refused. A checkpoint folder's NVFP4 rows layer is a card
-    /// layer whose leg runs NVFP4's planes (`card38::leg_types`), every other
-    /// its listed types. Mutants: Qwen3.6's down arm for Qwen3.8's — the
-    /// Q5_1 and IQ4_NL arms are refused, the Q4_K one passes; the listed
-    /// types passed to the leg as they are — the rows layer runs NVFP4_ROWS.
+    /// Qwen3.8's leg (`accepts::qwen38_gate_up` and `accepts::qwen38_down`: the
+    /// planes leg's types that have a prompt GEMM): a Q4_K, Q5_K, IQ2_XXS,
+    /// IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M or NVFP4 gate and up
+    /// of one type with a down of the down arm's types (the 32-value Q5_1,
+    /// Q8_0, IQ4_NL, NVFP4 and Q2_0 and the 128-value K-quants and i-quants,
+    /// Q4_K, Q5_K and Q6_K among them) is a card layer, and the refusal's text
+    /// lists those types; a gate and up of two types, a gate type no part
+    /// reads (Q5_1) and a down type with no prompt GEMM (MXFP4, Q3_K) are
+    /// refused. A checkpoint folder's NVFP4 rows layer is a card layer whose
+    /// leg runs NVFP4's planes (`card38::leg_types`), every other its listed
+    /// types. Mutants: `qwen38_down` as it was before 2026-12-04 (the
+    /// 32-value down form only) — the Q4_K, Q5_K and Q6_K down layers are
+    /// refused; the listed types passed to the leg as they are — the rows
+    /// layer runs NVFP4_ROWS.
     #[test]
     fn qwen38s_leg_keeps_its_table() {
         use GgmlType::{
-            IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, NVFP4, NVFP4_ROWS, Q4_K, Q5_1, Q5_K, Q6_K, Q8_0,
+            IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, NVFP4, NVFP4_ROWS, Q3_K, Q4_K, Q5_1, Q5_K, Q6_K,
+            Q8_0,
         };
+        // PIN(2026-12-05): the Q4_K, Q5_K and Q6_K downs moved from refused to card layers when
+        // 942b71302 (2026-12-04) widened `accepts::qwen38_down` to the 128-value down form
+        // (`DownAct::Q8Act`) for Qwen4 UD-Q4_K_XL's Q5_K and Q6_K downs, with its own PIN beside
+        // `qwen38_arms_are_its_legs_launches`; this test was not moved with it. Derived: the
+        // down arm's types are that test's set in file order. Mutant: `qwen38_down` back to
+        // `Some((e, DownAct::Q8Blocks32))` (the three layers below are refused and the list
+        // below loses its 128-value types).
         for (ok, card) in [
             ([Q4_K, Q4_K, Q5_1], (Q4_K, Q5_1)),
             ([Q5_K, Q5_K, Q8_0], (Q5_K, Q8_0)),
@@ -227,6 +239,9 @@ mod tests {
             ([IQ4_XS, IQ4_XS, Q8_0], (IQ4_XS, Q8_0)),
             ([NVFP4, NVFP4, NVFP4], (NVFP4, NVFP4)),
             ([NVFP4_ROWS, NVFP4_ROWS, NVFP4_ROWS], (NVFP4, NVFP4)),
+            ([Q4_K, Q4_K, Q4_K], (Q4_K, Q4_K)),
+            ([Q4_K, Q4_K, Q5_K], (Q4_K, Q5_K)),
+            ([Q4_K, Q4_K, Q6_K], (Q4_K, Q6_K)),
         ] {
             assert_eq!(layer::<Leg38>(ok), Ok(()), "{ok:?}");
             let table = stacks::<Leg38>(&model(1, |_| ok), |_| Ok(true)).unwrap();
@@ -237,8 +252,8 @@ mod tests {
             );
         }
         for bad in [
-            [Q4_K, Q4_K, Q4_K],
-            [Q4_K, Q4_K, Q6_K],
+            [Q4_K, Q4_K, MXFP4],
+            [Q4_K, Q4_K, Q3_K],
             [Q4_K, Q5_K, Q5_1],
             [Q5_1, Q5_1, Q5_1],
         ] {
@@ -257,7 +272,8 @@ mod tests {
                 format!(
                     "layer 0's gate {}, up {} and down {}: the card leg runs a gate and an up \
                      of one type, [Q4_K, Q5_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, \
-                     IQ1_M, NVFP4], and a down of [Q5_1, Q8_0, IQ4_NL, NVFP4, Q2_0]",
+                     IQ1_M, NVFP4], and a down of [Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, \
+                     IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, NVFP4, Q2_0]",
                     bad[0], bad[1], bad[2]
                 )
             );

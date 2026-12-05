@@ -1575,11 +1575,20 @@ pub(crate) const STAGED_MAX_COLS: usize = 8;
 /// The values every row's `k` is a multiple of for [`blocks_gemv_mcol_staged`].
 pub(crate) const STAGED_K: usize = 512;
 
-/// Shared f32 values of [`blocks_gemv_mcol_staged`]'s two stages of `cols`
-/// columns: one step's 128 values of each column a stage.
-/// Values per step of [`bf16_gemv_1col_vec`] and [`bf16_gemv_mcol_vec`]:
-/// 32 lanes × 8 BF16 values (`U32x4`) = 256 values.
+/// Values per step of the BF16 vector walk ([`bf16_vec_lane_partial_1col`],
+/// [`bf16_vec_lane_partials`]): 32 lanes × 8 BF16 values (`U32x4`) = 256 values.
 const BF16_VEC_STEP: usize = 256;
+
+/// Whether a BF16 gemv over rows of `k` values whose words start at device address `w_addr`
+/// reads them on the vector walk ([`bf16_vec_lane_partials`]) and not on the F32 row walk
+/// ([`f32_lane_partials`] over [`Bf16Words`]): `k` a multiple of [`BF16_VEC_STEP`] and the words
+/// 16-byte aligned (the activation must be too: the dispatch checks that itself, the fused
+/// entries read it from shared memory, which is). The one owner of the choice, so the dispatch
+/// ([`Q8F32Kernels::enqueue_bf16_gemv_mcol`]) and the entries that fold a BF16 gemv into
+/// their own launch (`norm_proj_bf16`) walk a row in the same order and write the same bits.
+pub(crate) fn bf16_vec_ok(k: usize, w_addr: u64) -> bool {
+    k.is_multiple_of(BF16_VEC_STEP) && w_addr.is_multiple_of(16)
+}
 
 #[inline(always)]
 fn bf16_lo(word: u32) -> f32 {
@@ -1591,6 +1600,142 @@ fn bf16_hi(word: u32) -> f32 {
     f32::from_bits(word & 0xffff_0000)
 }
 
+/// Lane `lane`'s partial sum for one BF16 row against a single activation column on the vector
+/// walk: step `s` of the row's `k / 256` takes the lane's eight values `256·s + 8·lane + j`
+/// (one `U32x4` of words), `acc = fma(w_j, x_j, acc)` for j = 0..8 in order, sequentially in `s`.
+/// What a fused entry folds in place of [`bf16_gemv_1col_vec`]'s launch: that kernel's body
+/// written out, which stays its own text because moving it moves its PTX, so
+/// `norm_proj_bf16`'s test holds the two equal bit for bit. `None` when `x` has no 16-byte
+/// vector view (its base not 16-byte aligned).
+///
+/// # Safety
+///
+/// `w` holds at least `(row + 1) * k / 2` words and its base is 16-byte aligned, `x.len() >= k`,
+/// `k` a positive multiple of [`BF16_VEC_STEP`], `lane < 32`. The body reads `w` unchecked within
+/// those bounds.
+#[inline(always)]
+pub(crate) unsafe fn bf16_vec_lane_partial_1col(
+    w: &[u32],
+    x: &[f32],
+    k: u32,
+    row: usize,
+    lane: usize,
+) -> Option<f32> {
+    let k = k as usize;
+    let steps = k / BF16_VEC_STEP;
+    // SAFETY: x.len() >= k by the caller contract.
+    let xs = unsafe { x.get_unchecked(0..k) };
+    let Some(xq) = as_vectors::<F32x4>(xs) else {
+        return None;
+    };
+    let w_row = row * (k >> 1) + 4 * lane;
+    let mut acc = 0.0f32;
+    let mut s = 0usize;
+    while s < steps {
+        // SAFETY: row < the rows w holds, s < steps, w is 16-byte aligned and w_row + s*128 is
+        // 4-word aligned.
+        let ww = unsafe { (*w.as_ptr().add(w_row + s * 128).cast::<U32x4>()).0 };
+        let xb = s * 64 + 2 * lane;
+        // SAFETY: xb + 1 < k / 4 = xq.len().
+        let xa = unsafe { xq.get_unchecked(xb).0 };
+        // SAFETY: xb + 1 < k / 4 = xq.len().
+        let xb_v = unsafe { xq.get_unchecked(xb + 1).0 };
+        acc = bf16_lo(ww[0]).mul_add(xa[0], acc);
+        acc = bf16_hi(ww[0]).mul_add(xa[1], acc);
+        acc = bf16_lo(ww[1]).mul_add(xa[2], acc);
+        acc = bf16_hi(ww[1]).mul_add(xa[3], acc);
+        acc = bf16_lo(ww[2]).mul_add(xb_v[0], acc);
+        acc = bf16_hi(ww[2]).mul_add(xb_v[1], acc);
+        acc = bf16_lo(ww[3]).mul_add(xb_v[2], acc);
+        acc = bf16_hi(ww[3]).mul_add(xb_v[3], acc);
+        s += 1;
+    }
+    Some(acc)
+}
+
+/// Lane `lane`'s partial sums for one BF16 row on the vector walk over `m_cols` activation
+/// columns (column `c` at `x[c·k ..]`): each column adds the lane's eight values of a step in the
+/// order [`bf16_vec_lane_partial_1col`] does, sequentially in the step, so column `c` is that
+/// function's partial on column `c` bit for bit. Columns past `m_cols` stay 0.0. What a fused
+/// entry folds in place of [`bf16_gemv_mcol_vec`]'s launch (that kernel's body, as for the
+/// one-column walk). `None` when `x` has no 16-byte vector view.
+///
+/// # Safety
+///
+/// [`bf16_vec_lane_partial_1col`]'s contract with `x.len() >= m_cols * k` and `m_cols` in 1..=8.
+#[inline(always)]
+pub(crate) unsafe fn bf16_vec_lane_partials(
+    w: &[u32],
+    x: &[f32],
+    k: u32,
+    row: usize,
+    m_cols: u32,
+    lane: usize,
+) -> Option<[f32; 8]> {
+    let k = k as usize;
+    let m = m_cols as usize;
+    let steps = k / BF16_VEC_STEP;
+    let k_quads = k >> 2;
+    // SAFETY: x.len() >= m * k by the caller contract.
+    let xs = unsafe { x.get_unchecked(0..m * k) };
+    let Some(xq) = as_vectors::<F32x4>(xs) else {
+        return None;
+    };
+    let w_row = row * (k >> 1) + 4 * lane;
+    let mut f = [0.0f32; 8];
+    let mut s = 0usize;
+    while s < steps {
+        // SAFETY: row < the rows w holds, s < steps, w is 16-byte aligned and w_row + s*128 is
+        // 4-word aligned.
+        let ww = unsafe { (*w.as_ptr().add(w_row + s * 128).cast::<U32x4>()).0 };
+        let xb = s * 64 + 2 * lane;
+        let (v0, v1, v2, v3) = (
+            bf16_lo(ww[0]),
+            bf16_hi(ww[0]),
+            bf16_lo(ww[1]),
+            bf16_hi(ww[1]),
+        );
+        macro_rules! bf_half {
+            ($off:expr, $a:expr, $b:expr, $c:expr, $d:expr) => {
+                macro_rules! bf_col {
+                    ($ci:literal) => {
+                        if m > $ci {
+                            // SAFETY: $ci < m, $off < k_quads.
+                            let xv = unsafe { (*xq.get_unchecked($ci * k_quads + $off)).0 };
+                            let mut acc = f[$ci];
+                            acc = $a.mul_add(xv[0], acc);
+                            acc = $b.mul_add(xv[1], acc);
+                            acc = $c.mul_add(xv[2], acc);
+                            acc = $d.mul_add(xv[3], acc);
+                            f[$ci] = acc;
+                        }
+                    };
+                }
+                bf_col!(0);
+                bf_col!(1);
+                bf_col!(2);
+                bf_col!(3);
+                bf_col!(4);
+                bf_col!(5);
+                bf_col!(6);
+                bf_col!(7);
+            };
+        }
+        bf_half!(xb, v0, v1, v2, v3);
+        let (v4, v5, v6, v7) = (
+            bf16_lo(ww[2]),
+            bf16_hi(ww[2]),
+            bf16_lo(ww[3]),
+            bf16_hi(ww[3]),
+        );
+        bf_half!(xb + 1, v4, v5, v6, v7);
+        s += 1;
+    }
+    Some(f)
+}
+
+/// Shared f32 values of [`blocks_gemv_mcol_staged`]'s two stages of `cols`
+/// columns: one step's 128 values of each column a stage.
 const fn staged_shared(cols: usize) -> usize {
     2 * cols * Q8_STEP
 }
@@ -3562,9 +3707,14 @@ impl Q8F32Kernels {
 
     /// Enqueue [`Self::enqueue_f32_gemv`]'s product for a BF16 weight in its
     /// words (`w` rows × k/2): `y` row-major with `m` outputs a row, each bit
-    /// for bit `f32_gemv`'s over the widened rows. `k` a positive multiple of
-    /// 32 and `m` in 1..=8; another is a named `Shape` error. Asynchronous,
-    /// allocation-free, capturable.
+    /// for bit `f32_gemv`'s over the widened rows where [`bf16_vec_ok`] does
+    /// not hold; where it does (`k` a multiple of 256, the words 16-byte
+    /// aligned) the vector walk adds a row's values in its own order
+    /// ([`bf16_vec_lane_partials`]), within rounding of `f32_gemv`'s and
+    /// the same bits as the fused entries that fold this gemv
+    /// (`norm_proj_bf16`). `k` a positive multiple of 32 and `m` in 1..=8;
+    /// another is a named `Shape` error. Asynchronous, allocation-free,
+    /// capturable.
     pub fn enqueue_bf16_gemv(
         &self,
         stream: &CudaStream,
@@ -3606,9 +3756,7 @@ impl Q8F32Kernels {
             GemvOut::RowMajor => (m, 1),
             GemvOut::TokenMajor => (1, n_rows),
         };
-        let vec_ok = k.is_multiple_of(BF16_VEC_STEP)
-            && w.buf().cu_deviceptr().is_multiple_of(16)
-            && x.cu_deviceptr().is_multiple_of(16);
+        let vec_ok = bf16_vec_ok(k, w.buf().cu_deviceptr()) && x.cu_deviceptr().is_multiple_of(16);
         if vec_ok && cols == 1 {
             let prep = self.module.prepare_bf16_gemv_1col_vec(cfg4)?;
             self.module

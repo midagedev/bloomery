@@ -31,9 +31,11 @@ use model::placement::{ModelTensors, Plan, Role, elastic, per_expert};
 pub use crate::host::swap_source::{DEADLINE, LIVE_DELAY};
 
 /// Qwen3.8's card leg ([`CardLeg`]): the Qwen3.8 body's arms
-/// (`placement::accepts::leg_arms`: a Q4_K, Q5_K, IQ3_XXS, IQ4_XS or NVFP4
-/// gate and up, a Q5_1, Q8_0, IQ4_NL or NVFP4 down), which its place rule
-/// reads too.
+/// (`placement::accepts::leg_arms`: `qwen38_gate_up`'s types, a Q4_K, Q5_K,
+/// IQ3_XXS, IQ4_XS or NVFP4 among them, and `qwen38_down`'s, a Q5_1, Q8_0,
+/// IQ4_NL or NVFP4 among them and, since 2026-12-04, the K-quants and
+/// i-quants that read the 128-value down form), which its place rule reads
+/// too.
 pub(super) struct Leg38;
 
 impl CardLeg for Leg38 {
