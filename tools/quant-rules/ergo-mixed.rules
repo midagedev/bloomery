@@ -1,0 +1,4 @@
+blk\.([1-8])\.ffn_(up|down)_exps\.weight$=iq2_xxs
+blk\.(9|[12][0-9]|3[01])\.ffn_up_exps\.weight$=q3_k
+blk\.(9|[12][0-9]|30)\.ffn_down_exps\.weight$=q3_k
+ffn_(up|down)_exps\.weight$=iq1_s

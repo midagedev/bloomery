@@ -96,7 +96,8 @@ mod tests {
                 &[
                     crate::GgmlType::MXFP4,
                     crate::GgmlType::IQ1_S,
-                    crate::GgmlType::IQ2_XXS
+                    crate::GgmlType::IQ2_XXS,
+                    crate::GgmlType::Q3_K
                 ][..]
             )
         );

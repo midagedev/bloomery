@@ -1050,7 +1050,7 @@ pub(in crate::arch::ergo) mod tests {
             (
                 "blk.2.ffn_up_exps.weight",
                 Ty::Q8_0,
-                "ffn_up_exps.weight is q8_0 (the ergo reader runs ffn_up_exps.weight as mxfp4 or iq1_s or iq2_xxs)",
+                "ffn_up_exps.weight is q8_0 (the ergo reader runs ffn_up_exps.weight as mxfp4 or iq1_s or iq2_xxs or q3_K)",
             ),
             (
                 "token_embd.weight",
