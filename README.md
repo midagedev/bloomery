@@ -453,7 +453,7 @@ server's record reads `route bonus lambda=0.100 why=default`): at a near tie the
 on the card. [`docs/research/route-dials.md`](docs/research/route-dials.md) has its perplexity and task scores; `=0`
 turns it off. 0.3.17's sitting read 30.61 and 30.48 tok/s of decode on this row.
 
-⁶ measured on the 0.4.2 build (`--ctx-size 32768 --autotune on`, all 40 layers and 10,240 experts on card, RTX 5090 32 GB, driver 615.71.09).
+⁶ measured on the 0.4.2 build (`--ctx-size 32768 --autotune on`, all 40 layers and 10,240 experts on card, RTX 5090 32 GB, driver 615.71.09). At the serving defaults (no flags: the unset rule's `ctx=262144`, autotune off, no draft) the 0.4.3 archive's `bloomery-serve` (e1babd764) reads pp 8,224.32 / 14,572.37 and plain decode 246.10 / 240.85 tok/s at depth 512 / 4,096 (the mean of two rounds, one fresh server a row, same card and driver; the release sitting's first-request checks pass, the replay check included).
 Against `llama.cpp 59b7165` on the same card and `UD-Q4_K_XL` GGUF: prefill +40.9 % at 4,096 tokens (15,428 vs 10,949 tok/s; +42.0 % at 2,048 tokens: 15,465 vs 10,889 tok/s; `NVFP4` reaches 17,271 tok/s at 2,048 tokens, +58.6 %),
 plain decode +19.7 % (267–268 vs 223.5 tok/s; +22.5 % at depth 4,096: 262.6 vs 214.3 tok/s), and +23.1 % on 20 Korean chat prompts (`d2-prompts-ko.tsv`: 265.4 vs 215.6 tok/s).
 With causal DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2` Q8_0, `BLOOMERY_DRAFT=dspark`): `NVFP4` (default load-time Q8_0 dense weights) reaches 588.3 tok/s (`tg128 @ pp~2048`), 445.9 tok/s Korean math CoT, 425.7 tok/s Korean code, and 407.5 tok/s English math CoT; `UD-Q4_K_XL` reaches 528.1 tok/s (`tg128 @ pp~2048`), 443.7 tok/s Korean code, 433.9 tok/s Korean math CoT, and 408.1 tok/s English math CoT.
