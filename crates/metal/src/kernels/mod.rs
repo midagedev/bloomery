@@ -37,6 +37,7 @@
 mod attention;
 use crate::attention_geom;
 mod bias;
+mod copy;
 mod delta;
 use crate::delta_geom;
 mod embed;
@@ -271,6 +272,8 @@ pub struct Kernels {
     mtp_join: Pipeline,
     /// An attention layer's q, k and v biases added to the P1 output's rows.
     bias_rows: Pipeline,
+    /// A copy of f32 values: an image's rows over its positions' embedding rows.
+    copy_f32: Pipeline,
     /// The short conv: the step, a chunk's rows and the ring commit.
     shortconv: shortconv::Pipelines,
     /// Inkling 2's own kernels: the normed mix, the residual conv, the qk
@@ -574,6 +577,7 @@ impl Kernels {
             norm_add_rows: library.pipeline("norm_add_rows")?,
             mtp_join: library.pipeline("mtp_join")?,
             bias_rows: library.pipeline("bias_rows")?,
+            copy_f32: library.pipeline("copy_f32")?,
             shortconv: shortconv::Pipelines::new(library)?,
             ink2: Ink2Pipelines::new(library)?,
             ink2_pass: ink2_pass::Pipelines::new(library)?,

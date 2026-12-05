@@ -27,6 +27,9 @@ pub struct Wants {
     pub ctx: Option<usize>,
     /// `--draft`: the session verifies a drafted window.
     pub draft: bool,
+    /// `--mmproj`: the bytes the image tower takes on the device beside the session
+    /// ([`crate::vision::seat::device_bytes`]); `None` takes no image.
+    pub image: Option<u64>,
     /// `BLOOMERY_METAL_MX8`, the value the process holds: the layout of an MXFP8 coda.
     pub mx8: Option<&'static str>,
 }
@@ -98,6 +101,13 @@ pub fn of_path(path: &Path, wants: &Wants, cap: usize, free: u64) -> Result<Fits
             path.display()
         )));
     }
+    if wants.image.is_some() && !takes.image {
+        return Err(Unfit::Usage(format!(
+            "{}: a {named} file takes no image input on Metal (--mmproj)",
+            path.display()
+        )));
+    }
+    let free = free.saturating_sub(wants.image.unwrap_or(0));
     if let Some(value) = wants.mx8
         && !takes.mx8
     {
@@ -171,8 +181,24 @@ pub fn at_open(
     asked: Option<usize>,
     cap: usize,
 ) -> Result<Judged, Refusal> {
+    at_open_beside(split, model, asked, cap, 0)
+}
+
+/// [`at_open`] with `beside` bytes of the device's room taken first by what the session serves
+/// beside it (the image tower, [`crate::vision::seat::device_bytes`]): the session is judged at
+/// what is left.
+///
+/// # Errors
+/// As [`at_open`].
+pub fn at_open_beside(
+    split: &Split,
+    model: &Path,
+    asked: Option<usize>,
+    cap: usize,
+    beside: u64,
+) -> Result<Judged, Refusal> {
     at_open_with(split, model, asked, cap, || {
-        crate::plan::device_room().map(|d| d.free)
+        crate::plan::device_room().map(|d| d.free.saturating_sub(beside))
     })
 }
 
@@ -268,8 +294,17 @@ mod tests {
             mx8: Some("rows"),
             ..Wants::default()
         };
+        let image = Wants {
+            image: Some(1 << 30),
+            ..Wants::default()
+        };
         let a = bare_file(&dir, no_draft);
         let b = bare_file(&dir, other);
+        for path in [&a, &b] {
+            let refused = of_path(path, &image, 4096, u64::MAX).unwrap_err();
+            assert_eq!(refused.code(), Code::Usage, "{refused}");
+            assert!(refused.to_string().contains("--mmproj"), "{refused}");
+        }
         let refused = of_path(&a, &draft, 4096, u64::MAX).unwrap_err();
         assert_eq!(refused.code(), Code::Usage, "{refused}");
         assert!(refused.to_string().contains("--draft"), "{refused}");

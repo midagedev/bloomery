@@ -3,14 +3,21 @@
 //! ([`take_agent`]), and the server's own ([`parse`]), which a model file or repo, an address, a
 //! context, a template, an alias, keys and a draft make up. A flag the server cannot honour, among
 //! them the CUDA server's placement flags, is refused by name with the status 64.
+//!
+//! Image input is llama-server's spelling ([`ImageFlags`]): `--mmproj FILE` takes images with
+//! that encoder file, `--no-mmproj` takes none, and `--image-min-tokens N` / `--image-max-tokens
+//! N` bound the merged tokens an image takes, over 8 and [`IMAGE_MAX_DEFAULT`]. A maximum past
+//! [`IMAGE_MAX_CAP`], limits with no encoder file, and `--mmproj` beside `--no-mmproj` are
+//! refused by name.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use hf::source::Source;
 use runtime::width::Mode as WidthMode;
 use serve::exit::Code;
 use serve::flag::{self, ApiKeys};
 use serve::vocab::TemplateFile;
+use vision::arch::qwen3vl::TokenLimits;
 
 use super::NAME;
 use super::refuse::Refusal;
@@ -22,7 +29,9 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             [--recommend] [--dry-run] [--json] [--host H] [--port P] [--ctx C]
                             [--chat-template-file PATH] [--alias NAME] [--queue-depth Q]
                             [--api-key KEY] [--api-key-file F]
-                            [--draft lookup | --draft mtp --mtp SIDECAR] | --version
+                            [--draft lookup | --draft mtp --mtp SIDECAR]
+                            [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N]
+                            | --version
   --model NAME[:VARIANT]    a model this server starts by name (the rows of docs/mac.md); the best row that
                             fits this Mac's memory, or the named one
   --recommend [--json]      what this Mac serves, with the reason a row is rejected, then stop
@@ -30,6 +39,9 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
   -m PATH                   a GGUF file (its first shard) or a checkpoint folder; --hf REPO is fetched into the cache
   --draft lookup            serves the n-gram lookup draft (no sidecar), two rows a pass
   --draft mtp --mtp SIDECAR serves the MTP draft layer of the sidecar's folder, two rows a pass
+  --mmproj FILE             takes images with the encoder file (a qwen3vl_merger projector, a Qwen4 model);
+                            --image-min-tokens and --image-max-tokens bound an image's tokens (8 and 1024
+                            unset, at most 4096)
   --ctx (--ctx-size, -c) defaults to the smaller of 32768 and the file's context_length,
   cut to the largest that fits the device's free bytes
   --place, --parallel and -ngl are refused: the model sits in this Mac's unified memory, in one slot";
@@ -76,7 +88,76 @@ const VALUE_FLAGS: &[&str] = &[
     "--api-key-file",
     "--draft",
     "--mtp",
+    "--mmproj",
+    "--image-min-tokens",
+    "--image-max-tokens",
 ];
+
+/// The merged tokens an image takes at most when no flag says: a quarter of mtmd's 4,096, so
+/// the tower's activations (sized for the maximum) stay near 0.2 GB [derived].
+pub const IMAGE_MAX_DEFAULT: usize = 1024;
+
+/// The merged tokens an image takes at least when no flag says: mtmd's.
+pub const IMAGE_MIN_DEFAULT: usize = 8;
+
+/// The largest `--image-max-tokens` this server takes: mtmd's own maximum for the projector.
+pub const IMAGE_MAX_CAP: usize = 4096;
+
+/// The image-input flags as given.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageFlags {
+    /// `--mmproj FILE`.
+    pub mmproj: Option<PathBuf>,
+    /// `--no-mmproj`.
+    pub no_mmproj: bool,
+    /// `--image-min-tokens N`.
+    pub min_tokens: Option<usize>,
+    /// `--image-max-tokens N`.
+    pub max_tokens: Option<usize>,
+}
+
+/// The image input a start serves: the encoder file and an image's merged-token limits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageInput {
+    pub mmproj: PathBuf,
+    pub limits: TokenLimits,
+}
+
+impl ImageFlags {
+    /// The image input the flags ask for, `None` for none. Refused by name: `--mmproj` beside
+    /// `--no-mmproj`, a limit with no encoder file to bound, a maximum past [`IMAGE_MAX_CAP`],
+    /// a minimum of 0 or above the maximum.
+    pub fn input(&self) -> Result<Option<ImageInput>, String> {
+        let limits = TokenLimits::new(
+            self.min_tokens.unwrap_or(IMAGE_MIN_DEFAULT),
+            self.max_tokens.unwrap_or(IMAGE_MAX_DEFAULT),
+        )
+        .map_err(|e| format!("--image-min-tokens/--image-max-tokens: {e}"))?;
+        if limits.max() > IMAGE_MAX_CAP {
+            return Err(format!(
+                "--image-max-tokens {}: past this server's cap of {IMAGE_MAX_CAP} tokens an image \
+                 (mtmd's maximum for the projector)",
+                limits.max()
+            ));
+        }
+        let sets = self.min_tokens.is_some() || self.max_tokens.is_some();
+        match (&self.mmproj, self.no_mmproj) {
+            (Some(p), true) => Err(format!(
+                "--mmproj {} with --no-mmproj: the two flags contradict; give one",
+                p.display()
+            )),
+            (None, _) if sets => Err(
+                "--image-min-tokens/--image-max-tokens without --mmproj: no image input to bound"
+                    .to_owned(),
+            ),
+            (None, _) => Ok(None),
+            (Some(p), false) => Ok(Some(ImageInput {
+                mmproj: p.clone(),
+                limits,
+            })),
+        }
+    }
+}
 
 /// The flags of the agent contract, taken out before the server's own are parsed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -173,6 +254,8 @@ pub struct Args {
     /// `BLOOMERY_METAL_MX8`: the layout an Inkling 2 file's MXFP8 coda stacks load in; `None`
     /// unset (the quads).
     pub mx8: Option<&'static str>,
+    /// `--mmproj` and its limits: the image input the server takes; `None` takes none.
+    pub image: Option<ImageInput>,
 }
 
 fn usage(message: impl Into<String>) -> Refusal {
@@ -201,7 +284,9 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
         mtp: None,
         width: WidthMode::Cost,
         mx8: None,
+        image: None,
     };
+    let mut image = ImageFlags::default();
     let mut it = args.iter();
     while let Some(f) = it.next() {
         let mut val = || {
@@ -224,6 +309,14 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
                 other => return Err(usage(format!("--draft {other}: lookup or mtp"))),
             },
             "--mtp" => a.mtp = Some(val()?.into()),
+            "--mmproj" => image.mmproj = Some(val()?.into()),
+            "--no-mmproj" => image.no_mmproj = true,
+            "--image-min-tokens" => {
+                image.min_tokens = Some(flag::number(f, &val()?).map_err(usage)?);
+            }
+            "--image-max-tokens" => {
+                image.max_tokens = Some(flag::number(f, &val()?).map_err(usage)?);
+            }
             other => {
                 return Err(match refused(other) {
                     Some(why) => usage(format!("{other}: {why}")),
@@ -232,6 +325,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
             }
         }
     }
+    a.image = image.input().map_err(usage)?;
     if !model.is_empty() {
         a.model = Some(
             model_arg::named(&model, PATH_FLAGS, None, "-m PATH or --hf REPO").map_err(usage)?,
@@ -284,6 +378,14 @@ pub fn check_files(a: &Args) -> Result<(), Refusal> {
         return Err(Refusal::new(
             Code::NoModel,
             format!("--mtp {}: no such file or folder", path.display()),
+        ));
+    }
+    if let Some(image) = &a.image
+        && !Path::new(&image.mmproj).is_file()
+    {
+        return Err(Refusal::new(
+            Code::NoModel,
+            format!("--mmproj {}: no such file", image.mmproj.display()),
         ));
     }
     Ok(())
@@ -464,6 +566,49 @@ mod tests {
         let sidecar = format!("-m /x --draft mtp --mtp {}", dir.display());
         assert!(check_files(&parsed(&sidecar).expect("parses")).is_ok());
         std::fs::remove_dir_all(dir).expect("cleaned");
+    }
+
+    /// The image flags: `--mmproj` alone takes images at 8 to 1,024 tokens, the limits move them,
+    /// and each contradiction is refused by name: a maximum past the cap, limits with no encoder
+    /// file, `--mmproj` beside `--no-mmproj`, a minimum above the maximum; a missing encoder
+    /// file is `no-model`. Mutant: an `input` that takes any maximum.
+    #[test]
+    fn the_image_flags_are_checked_together() {
+        let a = parsed("-m /x").expect("no image");
+        assert_eq!(a.image, None);
+        let a = parsed("-m /x --mmproj /p.gguf").expect("an image input");
+        let image = a.image.expect("an image input");
+        assert_eq!(image.mmproj, PathBuf::from("/p.gguf"));
+        assert_eq!((image.limits.min(), image.limits.max()), (8, 1024));
+        let a = parsed("-m /x --mmproj /p.gguf --image-min-tokens 64 --image-max-tokens 4096")
+            .expect("limits at the cap");
+        let limits = a.image.expect("an image input").limits;
+        assert_eq!((limits.min(), limits.max()), (64, 4096));
+        for (line, needle) in [
+            (
+                "-m /x --mmproj /p.gguf --image-max-tokens 4097",
+                "cap of 4096",
+            ),
+            ("-m /x --image-max-tokens 512", "without --mmproj"),
+            ("-m /x --mmproj /p.gguf --no-mmproj", "contradict"),
+            (
+                "-m /x --mmproj /p.gguf --image-min-tokens 2048 --image-max-tokens 1024",
+                "--image-min-tokens/--image-max-tokens",
+            ),
+            (
+                "-m /x --mmproj /p.gguf --image-max-tokens many",
+                "--image-max-tokens",
+            ),
+        ] {
+            let e = parsed(line).expect_err(line);
+            assert_eq!(e.code, Code::Usage, "{line}: {}", e.message);
+            assert!(e.message.contains(needle), "{line}: {}", e.message);
+        }
+        assert_eq!(parsed("-m /x --no-mmproj").expect("none").image, None);
+        let gone = parsed("-m /x --mmproj /bloomery-no-such-mmproj.gguf").expect("parses");
+        let e = check_files(&gone).unwrap_err();
+        assert_eq!(e.code, Code::NoModel);
+        assert!(e.message.contains("--mmproj"), "{}", e.message);
     }
 
     /// The text a bare start prints names every model the rows hold.

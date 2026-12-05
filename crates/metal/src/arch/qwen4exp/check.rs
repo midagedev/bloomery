@@ -170,6 +170,14 @@ pub struct Checked {
     pub head_dim: usize,
     pub rot_dims: usize,
     pub rope_base: f32,
+    /// `rope.dimension_sections`: the pairs each position axis rotates, which an image's rows
+    /// follow (`session::media`); a text row reads one position on every axis.
+    pub rope_sections: [u32; 4],
+    /// `rope.section_order`: which slot of an image row each section reads.
+    pub rope_order: model::arch::qwen35moe::hparams::SectionOrder,
+    /// `ple.image_token_id`: the id the PLE hash takes inside an image span only; `None` when
+    /// the file carries none (an image is then refused by name).
+    pub ple_image: Option<u32>,
     pub eps: f32,
     pub gdn_n_k: usize,
     pub gdn_n_v: usize,
@@ -874,6 +882,9 @@ pub fn check(split: &Split, ctx: usize) -> Outcome {
             head_dim,
             rot_dims,
             rope_base,
+            rope_sections: hp.rope_sections,
+            rope_order: hp.rope_order,
+            ple_image: exp.ple.and_then(|p| p.image),
             eps,
             gdn_n_k,
             gdn_n_v,

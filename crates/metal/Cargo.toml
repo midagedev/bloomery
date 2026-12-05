@@ -63,6 +63,10 @@ name = "gate_metal_qwen3vl_tower"
 path = "src/bin/gate_metal_qwen3vl_tower.rs"
 
 [[bin]]
+name = "gate_metal_qwen4_media"
+path = "src/bin/gate_metal_qwen4_media.rs"
+
+[[bin]]
 name = "metal_vision_time"
 path = "src/bin/metal_vision_time.rs"
 
@@ -165,6 +169,8 @@ bloomery-gguf = { path = "../gguf" }
 # table, the patches of an image and the tables its kernels read; the bf16 → binary16 narrowing
 # the load accounts through; the gates' oracle of the pointwise passes.
 bloomery-vision = { path = "../vision" }
+# An image's identity in a session (`session::media::RowKey`): the sha256 of its plan and patches.
+sha2.workspace = true
 # The host's available memory, which the census reads beside the working set.
 bloomery-os.workspace = true
 # The session: the qwen35moe walk and plan it runs (`ChainOps`), and the

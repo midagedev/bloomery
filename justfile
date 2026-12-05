@@ -97,7 +97,16 @@ mac-test:
 # PIN(2026-11-02): on an M1 Pro (16-core GPU) at fourteen instances the gate took 1185 s and the mutants step (780 mutants)
 # 5461 s, over the 900 s default, so they run at 1800 and 8400 (each about 1.5 times its wall).
 lab-metal:
-    cargo test -p bloomery-metal --lib --features encode-trace && cargo test -p bloomery-metal --features pipeline-scan,encode-trace --bin metal_scan && cargo test -p bloomery-metal --bin metal_attention_time --bin metal_gemm_time --bin metal_matvec_time --bin generate_metal --bin gate_metal_qwen35moe_kernels --bin gate_metal_qwen3vl_tower --bin bloomery-serve-metal && cargo build --release -p bloomery-metal --bin gate_metal_device --bin gate_metal_qwen35moe_kernels --bin gate_metal_vit_attn --bin gate_metal_vit_kernels --bin gate_metal_qwen3vl_tower && ./tools/mac-gate.sh gate_metal_device && ./tools/mac-gate.sh gate_metal_vit_attn && ./tools/mac-gate.sh gate_metal_vit_kernels && ./tools/mac-gate.sh gate_metal_qwen3vl_tower && BLOOMERY_GATE_BOUND=1800 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels && BLOOMERY_GATE_BOUND=8400 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels --mutants-all
+    cargo test -p bloomery-metal --lib --features encode-trace && cargo test -p bloomery-metal --features pipeline-scan,encode-trace --bin metal_scan && cargo test -p bloomery-metal --bin metal_attention_time --bin metal_gemm_time --bin metal_matvec_time --bin generate_metal --bin gate_metal_qwen35moe_kernels --bin gate_metal_qwen3vl_tower --bin bloomery-serve-metal && cargo build --release -p bloomery-metal --bin gate_metal_device --bin gate_metal_qwen35moe_kernels --bin gate_metal_vit_attn --bin gate_metal_vit_kernels --bin gate_metal_qwen3vl_tower --bin gate_metal_qwen4_media && ./tools/mac-gate.sh gate_metal_device && ./tools/mac-gate.sh gate_metal_vit_attn && ./tools/mac-gate.sh gate_metal_vit_kernels && ./tools/mac-gate.sh gate_metal_qwen3vl_tower && BLOOMERY_GATE_BOUND=1800 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels && BLOOMERY_GATE_BOUND=8400 ./tools/mac-gate.sh gate_metal_qwen35moe_kernels --mutants-all
+
+# The Qwen4 media hook's gate on an Apple Silicon Mac: gate_metal_qwen4_media over a Qwen4-35B-A3B GGUF (MODEL, its
+# first shard) and its qwen3vl_merger projector (MMPROJ), one session opened once — no image leaves the text path bit
+# for bit, the pass edges do not move an image's logits, a reset or a cut writes the rotation rows back, the PLE rows
+# are the media hash's, a cut never lands inside an image, and the server's prefix reuse over an image (the same image
+# kept whole and bit for bit a cacheless run's, another image resumed at its start). No fixture holds this model's
+# shapes, so the recipe takes the real files by path; `lab-metal` builds the gate only.
+lab-metal-qwen4-media MODEL MMPROJ:
+    cargo build --release -p bloomery-metal --bin gate_metal_qwen4_media && ./tools/mac-gate.sh gate_metal_qwen4_media --model {{MODEL}} --mmproj {{MMPROJ}}
 
 # The host crates' tests on an x86_64 Windows host under Git Bash, their cfg(windows) arms with them: tools/win-gate.sh
 # refuses any other host by name and hands the call to tools/gate.sh (the build and run bounds, the exit code). Plain

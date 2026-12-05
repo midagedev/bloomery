@@ -10,6 +10,7 @@
 //!                    [--pass-times U] [--logits-hash [N]] [--draft lookup|mtp]
 //!                    [--mtp SIDECAR [--mtp-hidden pre|post] [--draft-step-times [N]]]
 //!     generate_metal [-m PATH | --hf REPO] --mtp SIDECAR --mtp-check DIR/FAMILY [--ctx C]
+//!     generate_metal [-m PATH | --hf REPO] --mmproj FILE --image FILE --prompt <text> [-n N]
 //!     generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
 //!
 //! The model is a GGUF file's first shard or a checkpoint folder (an MLX
@@ -319,6 +320,7 @@ mod cli {
 generate_metal [-m PATH | --hf REPO] (--prompt <text> | --tokens a,b,c) [-n N] [--ctx C] [--print-ids] [--ignore-eos] [--repeat N] [--profile [N]] [--profile-layers] [--step-times [N]] [--prefill batch|steps] [--pass-times U[,U…]] [--logits-hash [N]] [--draft lookup|mtp] [--mtp SIDECAR [--mtp-hidden pre|post] [--draft-step-times [N]]]
 generate_metal [-m PATH | --hf REPO] --mtp SIDECAR --mtp-check DIR/FAMILY [--ctx C]
 generate_metal [-m PATH | --hf REPO] --ids FILE --logits-dump FILE [--extend-to N] [--ids-out FILE] [--ctx C]
+generate_metal [-m PATH | --hf REPO] --mmproj FILE --image FILE --prompt <text> [-n N] [--ctx C] [--print-ids] [--repeat N]
 generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
   the model is a GGUF file (its first shard) or a checkpoint folder, named by -m,
   by --hf (fetched into the cache) or by $BLOOMERY_REF_MODEL; defaults N 32, --ctx the smaller of 4096
@@ -348,7 +350,10 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
   tools/mlx-logits.py mtp-dump (no prompt);
   --ids FILE --logits-dump FILE (a qwen4exp or inkling2 file): every sequence of FILE teacher-forced, one step a
   position, each position's argmax, log-sum-exp and top-32 (id, logit) written to the dump;
-  --extend-to N goes on with the session's own picks to N ids; --ids-out FILE writes the ids as run";
+  --extend-to N goes on with the session's own picks to N ids; --ids-out FILE writes the ids as run;
+  --mmproj FILE --image FILE (a qwen4exp file): the image's rows from the projector's tower in one user turn
+  before the --prompt text, the turn rendered by the file's chat template with thinking off; each run
+  prints its image line (grid, tokens, key, encoded or kept) beside the summary";
 
     /// The flags that take a value.
     const VALUE_FLAGS: &[&str] = &[
@@ -369,6 +374,8 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         "--logits-dump",
         "--extend-to",
         "--ids-out",
+        "--mmproj",
+        "--image",
         #[cfg(feature = "encode-trace")]
         "--encode-trace",
     ];
@@ -476,6 +483,9 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         extend_to: Option<usize>,
         /// `--ids-out FILE`: with `--ids`, the sequences as run.
         ids_out: Option<std::path::PathBuf>,
+        /// `--mmproj FILE --image FILE`: the encoder file and the image a qwen4exp prompt
+        /// carries.
+        image: Option<(std::path::PathBuf, std::path::PathBuf)>,
         /// Whether `-n` stood on the command line (the ids run takes no count).
         n_asked: bool,
         /// `--encode-trace FILE`: where the run's encode trace is written.
@@ -608,6 +618,14 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             }
         };
         let ids_out = flag("--ids-out")?.map(std::path::PathBuf::from);
+        let image = match (flag("--mmproj")?, flag("--image")?) {
+            (Some(m), Some(i)) => Some((std::path::PathBuf::from(m), std::path::PathBuf::from(i))),
+            (None, None) => None,
+            _ => return Err("--mmproj and --image go together".into()),
+        };
+        if image.is_some() && (ids.is_some() || tokens.is_some()) {
+            return Err("--image takes a --prompt text: the turn is rendered around it".into());
+        }
         if ids.is_none() {
             for (on, name) in [
                 (logits_dump.is_some(), "--logits-dump"),
@@ -777,6 +795,7 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             logits_dump,
             extend_to,
             ids_out,
+            image,
             n_asked,
             #[cfg(feature = "encode-trace")]
             encode_trace,
@@ -2579,7 +2598,11 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             generate::{Generated, greedy},
         };
         use bloomery_metal::device::MetalDevice;
+        use bloomery_metal::session::media::{ImageCall, Staged};
+        use bloomery_metal::vision::seat::{self, Seat, TextSide};
         use model_hf::ModelFile;
+        use vision::arch::qwen3vl::media::{IMAGE_TOKEN_ID, VISION_END_ID};
+        use vision::media::MediaModel;
 
         use super::{
             Args, CTX_DEFAULT, Draft, Opened, Prompt, Stream, fit, ids_run, print_plain_run,
@@ -2594,8 +2617,13 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             path: &std::path::Path,
             file: &ModelFile,
         ) -> Result<Opened<Session>, String> {
-            let judged =
-                fit::at_open(file.header(), path, a.ctx, CTX_DEFAULT).map_err(|e| e.message)?;
+            // An image run's seat takes its bytes from the device's room first.
+            let beside = match &a.image {
+                Some((mmproj, _)) => seat::device_bytes(mmproj, seat::default_limits())?,
+                None => 0,
+            };
+            let judged = fit::at_open_beside(file.header(), path, a.ctx, CTX_DEFAULT, beside)
+                .map_err(|e| e.message)?;
             if let Some(note) = judged.note() {
                 eprintln!("generate_metal: {note}");
             }
@@ -2655,12 +2683,22 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
                 ));
             }
             let needs = matches!(a.prompt, Prompt::Text(_)) || !a.print_ids || !a.ignore_eos;
-            let tok = if needs {
+            let tok = if needs || a.image.is_some() {
                 Some(file.tokenizer().map_err(|e| e.to_string())?)
             } else {
                 None
             };
-            let prompt = match (&a.prompt, &tok) {
+            let template = match &a.image {
+                None => None,
+                Some(_) => Some(
+                    file.header()
+                        .value("tokenizer.chat_template")
+                        .and_then(|v| v.as_str())
+                        .ok_or("--image: the file carries no tokenizer.chat_template to render the turn by")?
+                        .to_owned(),
+                ),
+            };
+            let mut prompt = match (&a.prompt, &tok) {
                 (Prompt::Text(t), Some(tok)) => tok.encode(t, true, false),
                 (Prompt::Ids(v), _) => v.clone(),
                 (Prompt::Text(_), None) => return Err("a text prompt with no tokenizer".into()),
@@ -2677,20 +2715,42 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             } = open(a, path, &file)?;
             drop(file);
             let allocated = device.allocated_bytes().map_err(|e| e.to_string())?;
+            // With an image: the seat on the device, the image prepared, the turn rendered and
+            // its image token expanded to the image's span.
+            let mut picture = match (&a.image, &tok, &template, &a.prompt) {
+                (Some((mmproj, image)), Some(tok), Some(template), Prompt::Text(t)) => {
+                    let p = Picture::open(device, &mut session, tok, template, t, mmproj, image)?;
+                    prompt.clone_from(&p.ids);
+                    Some(p)
+                }
+                (None, ..) => {
+                    drop(device);
+                    None
+                }
+                _ => return Err("--image takes a --prompt text".into()),
+            };
             let eog: &[u32] = match (&tok, a.ignore_eos) {
                 (Some(tok), false) => tok.eog(),
                 _ => &[],
             };
             // One run of the prompt, its text or ids on stdout as they are picked.
-            let run_once = |session: &mut Session| -> Result<Generated, String> {
+            let mut run_once = |session: &mut Session| -> Result<Generated, String> {
                 let mut stream = Stream {
                     decoder: tok
                         .as_ref()
                         .filter(|_| !a.print_ids)
                         .map(|tok| tokenizer::Decoder::new(tok, true)),
                 };
-                let out = greedy(session, &prompt, a.n, eog, |id| stream.id(id))
-                    .map_err(|e| e.to_string())?;
+                let out = match picture.as_mut() {
+                    None => greedy(session, &prompt, a.n, eog, |id| stream.id(id))
+                        .map_err(|e| e.to_string())?,
+                    Some(p) => {
+                        let calls = p.calls()?;
+                        let mut staged = Staged::new(session, calls);
+                        greedy(&mut staged, &prompt, a.n, eog, |id| stream.id(id))
+                            .map_err(|e| e.to_string())?
+                    }
+                };
                 if a.print_ids {
                     let ids: Vec<String> = out.ids.iter().map(u32::to_string).collect();
                     println!("{}", ids.join(","));
@@ -2724,16 +2784,113 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             }
             Ok(())
         }
+
+        /// An image prompt's parts: the seat (the tower on the device), the image prepared, and
+        /// the turn's ids with the image's span in them at `at`.
+        struct Picture {
+            seat: Seat,
+            prepared: vision::Prepared,
+            ids: Vec<u32>,
+            at: usize,
+        }
+
+        impl Picture {
+            /// The seat of `mmproj` held against `session`'s file, which is made to take images;
+            /// `image` decoded and prepared; `text` after it in one user turn, rendered by
+            /// `template` and tokenized with `tok`. One line says the image's plan and the walls.
+            fn open(
+                device: MetalDevice,
+                session: &mut Session,
+                tok: &tokenizer::Tokenizer,
+                template: &str,
+                text: &str,
+                mmproj: &std::path::Path,
+                image: &std::path::Path,
+            ) -> Result<Picture, String> {
+                session
+                    .enable_media(IMAGE_TOKEN_ID, Some(VISION_END_ID))
+                    .map_err(|e| e.to_string())?;
+                let c = session.checked();
+                let text_side = TextSide {
+                    n_embd: c.hidden,
+                    sections: c.rope_sections,
+                    ple_image: Some(c.ple_image),
+                };
+                let token =
+                    |id: u32| Some(String::from_utf8_lossy(tok.piece(id, true)).into_owned());
+                let t0 = Instant::now();
+                let seat = seat::open(device, mmproj, seat::default_limits(), &text_side, &token)?;
+                let mmproj_s = t0.elapsed().as_secs_f64();
+                let at_image =
+                    |e: &dyn std::fmt::Display| format!("--image {}: {e}", image.display());
+                let bytes = std::fs::read(image).map_err(|e| at_image(&e))?;
+                let rgb = vision::Rgb8::from_bytes(&bytes).map_err(|e| at_image(&e))?;
+                let t1 = Instant::now();
+                let prepared = seat.media.prepare(&rgb).map_err(|e| at_image(&e))?;
+                let prep_ms = t1.elapsed().as_secs_f64() * 1e3;
+                let rendered = seat::one_turn(template, text, 1)?;
+                let turn = tok.encode(&rendered, true, true);
+                let (ids, starts) = seat::expand(&turn, &[prepared.span_len])?;
+                let plan = prepared.grid().map_err(|e| e.to_string())?.plan;
+                eprintln!(
+                    "image={} {}x{} plan={}x{} tokens={} span_at={} mmproj_open_s={mmproj_s:.3} \
+                     preprocess_ms={prep_ms:.1}",
+                    image.display(),
+                    rgb.width,
+                    rgb.height,
+                    plan.best_w,
+                    plan.best_h,
+                    prepared.span_len,
+                    starts[0]
+                );
+                Ok(Picture {
+                    seat,
+                    prepared,
+                    ids,
+                    at: starts[0],
+                })
+            }
+
+            /// The image's rows for one run: the tower's (kept rows on a repeat), and one line
+            /// saying which.
+            fn calls(&mut self) -> Result<Vec<ImageCall>, String> {
+                let before = self.seat.tower.counts();
+                let patches = self.prepared.grid().map_err(|e| e.to_string())?;
+                let rows = self
+                    .seat
+                    .tower
+                    .rows(patches)
+                    .map_err(|e| format!("the tower: {e}"))?;
+                let after = self.seat.tower.counts();
+                let (nx, ny) = rows.grid();
+                if after.encodes > before.encodes {
+                    eprintln!(
+                        "image_rows={nx}x{ny} key={} encoded encode_ms={:.1}",
+                        rows.key().short(),
+                        after.encode_ms - before.encode_ms
+                    );
+                } else {
+                    eprintln!("image_rows={nx}x{ny} key={} kept", rows.key().short());
+                }
+                Ok(vec![ImageCall { at: self.at, rows }])
+            }
+        }
     }
 
     fn generate(a: &Args) -> Result<(), String> {
         let model = model_arg::resolve(&a.model)?;
         let file = ModelFile::open(&model.path).map_err(|e| e.to_string())?;
-        if file.header().architecture() == Some(ink2::ARCH) {
-            return ink2::generate(a, &model.path, file);
-        }
         if file.header().architecture() == Some(qwen4::ARCH) {
             return qwen4::generate(a, &model.path, file);
+        }
+        if a.image.is_some() {
+            return Err(format!(
+                "--mmproj and --image take a {} file on Metal; this file's family takes no image here",
+                qwen4::ARCH
+            ));
+        }
+        if file.header().architecture() == Some(ink2::ARCH) {
+            return ink2::generate(a, &model.path, file);
         }
         if let Some(p) = &a.ids {
             return Err(format!(

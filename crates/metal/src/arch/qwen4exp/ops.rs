@@ -23,6 +23,7 @@ use crate::kernels::{
     QsaScoreParams, QsaTopkParams, Quant, RouteSelectParams, RouteTableParams, RoutedKind,
     RoutedParams, SharedPlan, route_tiles,
 };
+use crate::session::media::Splice;
 use crate::stream::MetalStream;
 
 fn all<T: Elem>(b: &MetalBuffer<T>) -> Result<Window<'_, T, MetalDevice>, DeviceError> {
@@ -1081,7 +1082,19 @@ fn encode_moe(
     Ok(())
 }
 
+/// The images a run of tokens meets: the copies of its window (`session::media::Splice`, one
+/// per image the window meets) and the rows of the window an image's span holds, where the PLE
+/// hash takes the image token. A text run meets none.
+#[derive(Default)]
+pub struct RunMedia<'a> {
+    pub splices: Vec<Splice<'a>>,
+    pub ple: Vec<std::ops::Range<usize>>,
+}
+
 /// Run `tokens` (1..=PASS_ROWS) from `pos0`, optionally computing the head on the last row.
+/// `media`'s copies put each image row over the embedding row of its position, right after the
+/// embedding kernel and before the first layer reads them.
+#[allow(clippy::too_many_arguments)]
 pub fn run_tokens(
     c: &Checked,
     arena: &mut Arena,
@@ -1090,14 +1103,22 @@ pub fn run_tokens(
     tokens: &[u32],
     pos0: u32,
     want_head: bool,
+    media: &RunMedia<'_>,
 ) -> Result<(Option<u32>, EncodeCount), SessionError> {
     let m = tokens.len();
     if m == 0 || m > PASS_ROWS {
         return Err(refuse(format!("tokens len {m} outside 1..={PASS_ROWS}")));
     }
+    if let Some(sp) = media.splices.iter().find(|sp| sp.row + sp.count > m) {
+        return Err(refuse(format!(
+            "an image copy over rows {}..{} of a run of {m}",
+            sp.row,
+            sp.row + sp.count
+        )));
+    }
 
     // 1. Host-side PLE n-gram gather & upload into `scratch.ple_e` + upload token ids.
-    let ple_vals = arena.ple_host.gather(pos0, tokens)?;
+    let ple_vals = arena.ple_host.gather(pos0, tokens, &media.ple)?;
     arena.scratch.ple_e.write_at(Elems(0), ple_vals)?;
     arena.scratch.token_ids.write_at(Elems(0), tokens)?;
     arena.scratch.fault.clear(stream)?;
@@ -1135,6 +1156,13 @@ pub fn run_tokens(
             )?,
         }
         enc.memory_barrier();
+        // The image rows over their positions' embedding rows.
+        for sp in &media.splices {
+            k.copy_f32(enc, sp.src, win_mut(&mut s.emb, sp.row * h, sp.count * h)?)?;
+        }
+        if !media.splices.is_empty() {
+            enc.memory_barrier();
+        }
         Ok(())
     })?;
 

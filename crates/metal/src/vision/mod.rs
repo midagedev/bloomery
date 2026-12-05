@@ -50,6 +50,7 @@
 mod chain;
 mod load;
 mod scratch;
+pub mod seat;
 
 use std::fmt;
 

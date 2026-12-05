@@ -34,6 +34,13 @@
 //! that reads the logits row turn the MTP draft off until the next reset,
 //! every call then the target's own.
 //!
+//! An engine built [`TargetEngine::with_media`] takes images: the server
+//! renders an image part as the [`MediaTarget`]'s model's placeholder, and a
+//! prompt call whose ids carry images is the media target's call
+//! ([`MediaTarget::prompt`]), the marks handed on as for a text call. A draft
+//! window is told to skip such a call, as for a logits step: its rows hold no
+//! image. An engine built without one refuses an image by name.
+//!
 //! What it refuses, by name: a target whose head rows are not the
 //! vocabulary's count, at construction, so a sampled row is never cut or
 //! padded.
@@ -42,7 +49,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::media::MediaFeed;
+use crate::media::{MediaFeed, SharedMediaModel};
 use crate::{Drafted, Engine, EngineError, EngineProps, Tokenizer};
 use runtime::mtp::{Host, MtpDraft, Parked, Refused};
 use runtime::prompt::CallEnd;
@@ -334,10 +341,34 @@ struct Passes {
     kept: u64,
 }
 
+/// A target's image input: the model's image input the server renders an
+/// image part by, and the prompt call whose ids carry images. A backend that
+/// takes images implements it over its target ([`TargetEngine::with_media`]).
+pub trait MediaTarget<T>: Send {
+    /// The model's image input.
+    fn model(&self) -> SharedMediaModel;
+
+    /// Run `ids` from `t`'s position, the images `media` among them (each
+    /// feed's `at` an index of `ids`, its span whole inside the call), a
+    /// point at each of `marks` ([`Target::prompt_marked`]'s rule); the
+    /// target then stands past every id.
+    fn prompt(
+        &mut self,
+        t: &mut T,
+        ids: &[u32],
+        marks: &[u32],
+        media: &[MediaFeed],
+    ) -> Result<(), String>;
+}
+
+/// What a draft window is told of an image call: its rows hold no image.
+const IMAGE_SKIP: &str = "an image call";
+
 /// A target served with its vocabulary, and its draft window when it has one.
 pub struct TargetEngine<T, W = Undrafted> {
     target: T,
     window: W,
+    media: Option<Box<dyn MediaTarget<T>>>,
     vocab: Arc<dyn Tokenizer>,
     /// What a crash report names before the position: the backend and the
     /// architecture.
@@ -379,6 +410,7 @@ impl<T: Target, W: DraftWindow<T>> TargetEngine<T, W> {
         Ok(TargetEngine {
             target,
             window,
+            media: None,
             vocab,
             what,
             props,
@@ -386,9 +418,48 @@ impl<T: Target, W: DraftWindow<T>> TargetEngine<T, W> {
         })
     }
 
+    /// The engine taking images through `media`.
+    #[must_use]
+    pub fn with_media(mut self, media: Box<dyn MediaTarget<T>>) -> TargetEngine<T, W> {
+        self.media = Some(media);
+        self
+    }
+
     /// The target the engine serves.
     pub fn target(&self) -> &T {
         &self.target
+    }
+
+    /// A prompt call whose ids carry images: the media target's, or a refusal by
+    /// name on an engine that takes none.
+    fn media_call(
+        &mut self,
+        ids: &[u32],
+        media: &[MediaFeed],
+        marks: &[u32],
+    ) -> Result<(), EngineError> {
+        let Some(mut m) = self.media.take() else {
+            return Err(EngineError(format!(
+                "{}: this engine takes no image input",
+                self.what
+            )));
+        };
+        self.say_passes();
+        self.window.skip(IMAGE_SKIP);
+        let from = self.target.pos();
+        let t0 = Instant::now();
+        let fed = m.prompt(&mut self.target, ids, marks, media);
+        self.media = Some(m);
+        fed.map_err(|e| EngineError(format!("{}: {e}", self.what)))?;
+        eprintln!(
+            "{}: image call {from}..{}: {} ids, {} images, points at {marks:?}, in {:.1} ms",
+            self.what,
+            self.target.pos(),
+            ids.len(),
+            media.len(),
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(())
     }
 
     /// The draft window beside the target.
@@ -418,24 +489,30 @@ impl<T: Target + Send, W: DraftWindow<T> + Send> Engine for TargetEngine<T, W> {
         Arc::clone(&self.vocab)
     }
 
+    fn media_model(&self) -> Option<SharedMediaModel> {
+        self.media.as_ref().map(|m| m.model())
+    }
+
     fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
         self.prefill_marked(ids, &[], &[])
     }
 
+    fn prefill_media(&mut self, ids: &[u32], media: &[MediaFeed]) -> Result<(), EngineError> {
+        self.prefill_marked(ids, media, &[])
+    }
+
     /// The prompt call with a point at each mark ([`Target::prompt_marked`]).
     /// A mark that is no `u32` position is the server's error, by name; the
-    /// target refuses one out of order or outside the call. The default
-    /// refuses a call that carries images: this engine takes none.
+    /// target refuses one out of order or outside the call. A call that
+    /// carries images is the media target's ([`MediaTarget::prompt`]), with
+    /// the same marks; an engine with none refuses it by name.
     fn prefill_marked(
         &mut self,
         ids: &[u32],
         media: &[MediaFeed],
         marks: &[usize],
     ) -> Result<(), EngineError> {
-        if !media.is_empty() {
-            return self.prefill_media(ids, media);
-        }
-        if ids.is_empty() {
+        if ids.is_empty() && media.is_empty() {
             return Ok(());
         }
         let at = marks
@@ -445,6 +522,9 @@ impl<T: Target + Send, W: DraftWindow<T> + Send> Engine for TargetEngine<T, W> {
             .map_err(|_| {
                 EngineError(format!("{}: a prompt call marked at {marks:?}", self.what))
             })?;
+        if !media.is_empty() {
+            return self.media_call(ids, media, &at);
+        }
         self.say_passes();
         let from = self.target.pos();
         let t0 = Instant::now();
@@ -579,13 +659,15 @@ impl<T: Target + Send, W: DraftWindow<T> + Send> Engine for TargetEngine<T, W> {
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
+    use crate::media::{ImageKey, MediaFeed, SharedMediaModel};
+    use crate::mock::MockMedia;
     use crate::{Engine, EngineProps, MockTokenizer, Tokenizer};
     use runtime::width::{Chosen, Mode};
     use runtime::{Committed, Lookup, Out, Speculative, Target, Verify, Want, WidthError};
 
-    use super::{DraftWindow, TargetEngine};
+    use super::{DraftWindow, MediaTarget, TargetEngine};
 
     /// A target whose every step writes a row of `row` zeros and picks 0;
     /// a prompt of no ids is refused, as the session's is. `calls` holds
@@ -885,6 +967,87 @@ mod tests {
             .prefill_marked(&[1; 3], &[], &[usize::MAX])
             .expect_err("a mark past u32");
         assert!(refused.0.contains("marked at"), "{}", refused.0);
+    }
+
+    /// A media target that logs each image call (the target's position, its
+    /// id count, its marks and its feeds' spans) and stands the target past
+    /// its ids.
+    struct Fed(Arc<Mutex<Vec<String>>>);
+
+    impl MediaTarget<Rows> for Fed {
+        fn model(&self) -> SharedMediaModel {
+            Arc::new(MockMedia)
+        }
+
+        fn prompt(
+            &mut self,
+            t: &mut Rows,
+            ids: &[u32],
+            marks: &[u32],
+            media: &[MediaFeed],
+        ) -> Result<(), String> {
+            let spans: Vec<(usize, usize)> =
+                media.iter().map(|f| (f.at, f.prepared.span_len)).collect();
+            self.0.lock().expect("the log").push(format!(
+                "{} +{} {marks:?} {spans:?}",
+                t.pos,
+                ids.len()
+            ));
+            t.pos += ids.len() as u32;
+            Ok(())
+        }
+    }
+
+    /// An image of `len` span positions at index `at` of its call.
+    fn feed(at: usize, len: usize) -> MediaFeed {
+        MediaFeed {
+            at,
+            key: ImageKey([1; 32]),
+            prepared: Arc::new(vision::Prepared::of_grid(
+                len,
+                vision::Patches {
+                    plan: vision::GridPlan {
+                        n_llm_h: 1,
+                        n_llm_w: len,
+                        best_h: 16,
+                        best_w: len * 16,
+                    },
+                    n_vit_h: 1,
+                    n_vit_w: len,
+                    patch_len: 1,
+                    bf16: vec![0; len],
+                },
+            )),
+        }
+    }
+
+    /// An engine with no media target refuses an image call by name and runs
+    /// nothing; with one, the server reads its model, a text call stays the
+    /// target's prompt, and an image call reaches the media target whole,
+    /// marks and feeds as the server gave them.
+    #[test]
+    fn image_calls_reach_the_media_target() {
+        let n = MockTokenizer.n_vocab();
+        let mut e = engine(n, n).expect("a head of the vocabulary's rows");
+        assert!(
+            e.media_model().is_none(),
+            "a text engine has no image input"
+        );
+        let refused = e
+            .prefill_media(&[1; 6], &[feed(1, 4)])
+            .expect_err("an image call on a text engine");
+        assert!(refused.0.contains("takes no image input"), "{}", refused.0);
+        assert_eq!(e.target.pos, 0, "a refused image call runs nothing");
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut e = e.with_media(Box::new(Fed(Arc::clone(&log))));
+        assert!(e.media_model().is_some(), "the media target's model");
+        e.prefill(&[1; 3]).expect("a text call");
+        e.prefill_marked(&[1; 8], &[feed(1, 4)], &[4, 6])
+            .expect("an image call");
+        assert_eq!(e.target.calls, [3], "the image call is no text prompt");
+        assert_eq!(e.target.pos, 11);
+        assert_eq!(*log.lock().expect("the log"), ["3 +8 [4, 6] [(1, 4)]"]);
     }
 
     /// A target whose argmax after token `x` is `(x + 1) % 5`: the cycle a

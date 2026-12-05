@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bloomery_device::fault::{Fault, FaultWord};
-use bloomery_device::{DeviceError, Elems, Stream};
+use bloomery_device::{Buffer, DeviceError, Elems, Stream};
 use engram::hash::History;
 use gguf::Split;
 use model_hf::ModelFile;
@@ -16,7 +16,7 @@ use runtime::seqstate::Kept;
 
 use super::arena::{Arena, MixerBufs};
 use super::check::{Checked, PASS_ROWS, Refusal, WHAT, check};
-use super::ops;
+use super::ops::{self, RunMedia};
 use super::plan::File;
 use crate::agent::fit::{Judged, room_at_open};
 use crate::checkpoint::{self, Checkpoints, Dst, Src};
@@ -26,7 +26,9 @@ use crate::kernels::Kernels;
 use crate::library::Library;
 use crate::residency::Alloc;
 use crate::session::clock::Stepped;
+use crate::session::media::{Begun, ImageCall, SeqMedia};
 use crate::session::pass::{PassOut, Passed};
+use crate::session::prompt::prompt_call;
 use crate::session::room::{Bytes, Tally};
 use crate::stream::MetalStream;
 
@@ -96,6 +98,9 @@ pub struct Session {
     logits_fresh: bool,
     checkpoints: Checkpoints,
     ple_histories: BTreeMap<u32, History>,
+    /// The images the sequence holds, on a session made to take them
+    /// ([`Session::enable_media`]); `None` on a text session, whose every call is the text path.
+    media: Option<SeqMedia>,
 }
 
 impl Session {
@@ -166,7 +171,139 @@ impl Session {
             logits_fresh: false,
             checkpoints,
             ple_histories: BTreeMap::new(),
+            media: None,
         })
+    }
+
+    /// Make the session take images, once, before its first call: `image_token` is the id an
+    /// image's span carries (the file's `ple.image_token_id` must be it), `close` the id that
+    /// ends an image's block in the chat template, kept past by the call's points. The rotation
+    /// table the attention reads becomes the sequence's own ([`SeqMedia`]): an image's M-RoPE
+    /// positions rewrite its rows from the image on, and a cut that drops the image or a reset
+    /// writes them back. Refused by name: a second call, a session that has run, a file whose
+    /// PLE carries another image id or none.
+    pub fn enable_media(
+        &mut self,
+        image_token: u32,
+        close: Option<u32>,
+    ) -> Result<(), SessionError> {
+        if self.media.is_some() {
+            return Err(refuse(
+                "enable_media on a session that takes images already",
+            ));
+        }
+        if self.pos != 0 {
+            return Err(refuse(format!(
+                "enable_media at position {}: a session takes images from its first call",
+                self.pos
+            )));
+        }
+        if self.checked.ple_image != Some(image_token) {
+            return Err(refuse(format!(
+                "the image token is {image_token} and the file's ple.image_token_id is {}: the \
+                 PLE hash takes the image token inside a span only",
+                self.checked
+                    .ple_image
+                    .map_or_else(|| "absent".to_owned(), |id| id.to_string())
+            )));
+        }
+        let mut base = vec![0f32; self.arena.rope.len().get()];
+        self.arena.rope.pages().read_at(Elems(0), &mut base)?;
+        let order = match self.checked.rope_order {
+            model::arch::qwen35moe::hparams::SectionOrder::Tyxz => {
+                vision::mrope::SectionOrder::Tyxz
+            }
+            model::arch::qwen35moe::hparams::SectionOrder::Zyxt => {
+                vision::mrope::SectionOrder::Zyxt
+            }
+        };
+        let media = SeqMedia::new(
+            base.into(),
+            self.checked.rope_sections,
+            order,
+            self.checked.ctx,
+            image_token,
+            close,
+            self.checked.hidden,
+        )
+        .map_err(refuse)?;
+        self.media = Some(media);
+        Ok(())
+    }
+
+    /// The images the sequence holds, on a session that takes them.
+    pub fn media(&self) -> Option<&SeqMedia> {
+        self.media.as_ref()
+    }
+
+    /// The rotation table the attention reads, `ctx` rows of `rot_dims` values read back: an
+    /// instrument.
+    pub fn rope_rows(&self) -> Result<Vec<f32>, SessionError> {
+        let mut out = vec![0f32; self.arena.rope.len().get()];
+        self.arena.rope.pages().read_at(Elems(0), &mut out)?;
+        Ok(out)
+    }
+
+    /// Record the PLE table rows every later pass and step hashes (`on`), or stop: an
+    /// instrument ([`Session::take_ple_trace`]).
+    pub fn trace_ple(&mut self, on: bool) {
+        self.arena.ple_host.trace(on);
+    }
+
+    /// The PLE table rows hashed since the trace began or was last taken, in position order.
+    pub fn take_ple_trace(&mut self) -> Vec<u32> {
+        self.arena.ple_host.take_trace()
+    }
+
+    /// The PLE table rows a fresh sequence hashes `ids` to in one call, the image token taken
+    /// inside `images` (row ranges of `ids`) only: what a trace of that call must equal.
+    pub fn ple_reference(
+        &self,
+        ids: &[u32],
+        images: &[std::ops::Range<usize>],
+    ) -> Result<Vec<u32>, SessionError> {
+        self.arena.ple_host.reference(ids, images)
+    }
+
+    /// Refuse a call that starts at the position inside an image the sequence holds.
+    pub(super) fn refuse_inside(&self, what: &str) -> Result<(), SessionError> {
+        match &self.media {
+            Some(m) => m.refuse_inside(what, self.pos).map_err(refuse),
+            None => Ok(()),
+        }
+    }
+
+    /// The prompt call of `ids` carrying `images`, a point at each of `marks`, at each image's
+    /// first position and at the end of each image's block ([`SeqMedia::begin`]); the pick
+    /// after the last id. The images' rotation rows are written before the first pass, and each
+    /// pass or step copies the rows of the images its window meets over their embedding rows.
+    pub fn prompt_media(
+        &mut self,
+        ids: &[u32],
+        marks: &[u32],
+        images: &[ImageCall],
+    ) -> Result<u32, SessionError> {
+        if let Some(f) = self.poisoned {
+            return Err(SessionError::Poisoned(f));
+        }
+        let from = self.pos;
+        let media = self.media.as_mut().ok_or_else(|| {
+            refuse("an image call on a session that takes none (Session::enable_media)")
+        })?;
+        let Begun {
+            marks: own,
+            rewrite,
+        } = media.begin(from, ids, images).map_err(refuse)?;
+        let rot = self.checked.rot_dims;
+        let mut all: Vec<u32> = marks.iter().chain(&own).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        let r = write_rows(&mut self.arena, rot, rewrite)
+            .and_then(|()| prompt_call(self, ids, &all, None));
+        if let Some(m) = self.media.as_mut() {
+            m.end();
+        }
+        r
     }
 
     pub fn pos(&self) -> u32 {
@@ -234,6 +371,7 @@ impl Session {
         }
         self.logits_fresh = false;
         self.headless = false;
+        let run = run_media(self.media.as_ref(), self.pos, 1)?;
         let res = ops::run_tokens(
             &self.checked,
             &mut self.arena,
@@ -242,7 +380,9 @@ impl Session {
             &[id],
             self.pos,
             true,
+            &run,
         );
+        drop(run);
         let (pick, count) = match res {
             Ok(v) => v,
             Err(SessionError::Fault(f)) => {
@@ -275,6 +415,7 @@ impl Session {
         }
         let want_head = out == PassOut::Last;
         self.logits_fresh = false;
+        let run = run_media(self.media.as_ref(), self.pos, ids.len())?;
         let res = ops::run_tokens(
             &self.checked,
             &mut self.arena,
@@ -283,7 +424,9 @@ impl Session {
             ids,
             self.pos,
             want_head,
+            &run,
         );
+        drop(run);
         let (pick, count) = match res {
             Ok(v) => v,
             Err(SessionError::Fault(f)) => {
@@ -326,8 +469,13 @@ impl Session {
         self.checkpoints.positions()
     }
 
+    /// What a cut to at most `n` keeps: the checkpoints' rule, held outside every image
+    /// ([`SeqMedia::kept`]).
     pub fn kept(&self, n: u32) -> Kept {
-        self.checkpoints.kept(n, self.pos)
+        match &self.media {
+            None => self.checkpoints.kept(n, self.pos),
+            Some(m) => m.kept(n, |k| self.checkpoints.kept(k, self.pos)),
+        }
     }
 
     pub fn keepable(&self, n: u32) -> u32 {
@@ -385,6 +533,9 @@ impl Session {
         if n == self.pos {
             return Ok(());
         }
+        if let Some(m) = &self.media {
+            m.refuse_inside("a cut", n).map_err(refuse)?;
+        }
         let hist = self
             .ple_histories
             .get(&n)
@@ -432,12 +583,20 @@ impl Session {
         self.pos = n;
         self.logits_fresh = false;
         self.headless = true;
+        if let Some(m) = self.media.as_mut() {
+            let rewrite = m.cut(n).map_err(refuse)?;
+            write_rows(&mut self.arena, self.checked.rot_dims, rewrite)?;
+        }
         Ok(())
     }
 
     pub fn reset(&mut self) -> Result<(), SessionError> {
         self.arena.scratch.fault.clear(&self.stream)?;
         self.arena.reset()?;
+        if let Some(m) = self.media.as_mut() {
+            let rewrite = m.reset().map_err(refuse)?;
+            write_rows(&mut self.arena, self.checked.rot_dims, rewrite)?;
+        }
         self.checkpoints.clear();
         self.ple_histories.clear();
         self.poisoned = None;
@@ -445,5 +604,29 @@ impl Session {
         self.logits_fresh = false;
         self.headless = false;
         Ok(())
+    }
+}
+
+/// A change of the images' rotation rows copied into the table the attention reads: rows
+/// `from..` of `rot` values. The stream is idle: every call settles before it returns.
+fn write_rows(
+    arena: &mut Arena,
+    rot: usize,
+    rewrite: Option<vision::mrope::RowRewrite>,
+) -> Result<(), SessionError> {
+    if let Some(w) = rewrite {
+        arena.rope.write_at(Elems(w.from * rot), &w.values)?;
+    }
+    Ok(())
+}
+
+/// The images a run of `m` rows from `pos` meets: none on a text session.
+fn run_media(media: Option<&SeqMedia>, pos: u32, m: usize) -> Result<RunMedia<'_>, SessionError> {
+    match media {
+        None => Ok(RunMedia::default()),
+        Some(media) => Ok(RunMedia {
+            splices: media.splices(pos, m).map_err(refuse)?,
+            ple: media.ple_spans(pos, m),
+        }),
     }
 }

@@ -185,8 +185,8 @@ The flags it takes: `--model NAME[:VARIANT]` (a catalog name, never a path), `-m
 three), `--recommend`, `--dry-run`, `--json`, `--host`, `--port`, `--ctx` (also `--ctx-size` and `-c`; unset, the
 smaller of 32,768 and the file's `context_length`), `--chat-template-file`, `--alias` (unset: the catalog name of a
 start by name, else the file's `general.name`, else the folder's name, else the repo's), `--queue-depth`, `--api-key`
-and `--api-key-file`, and the speculative drafts below. A `--model` value that is an existing path is refused with 64
-and a `next` that offers `-m PATH`. Any other flag, `--place`, `--parallel`, `-ngl`, `--mmproj` and `--flash-attn`
+and `--api-key-file`, the speculative drafts and the image input below. A `--model` value that is an existing path is
+refused with 64 and a `next` that offers `-m PATH`. Any other flag, `--place`, `--parallel`, `-ngl` and `--flash-attn`
 among them, is refused by name with exit 64 and an `error` event. With no argument it prints the usage and the models
 and exits 0.
 
@@ -203,6 +203,25 @@ with `--mtp` and any other `--draft` word (DSpark has no Metal draft model) are 
 pass does not serve before the server listens. `/props`' `engine.draft`
 names the draft, and each request's passes are one `draft:` line on stderr when the next request opens.
 
+`--mmproj FILE` (off by default) takes images with a Qwen4-35B-A3B GGUF (architecture `qwen4exp`); the file is its
+`qwen3vl_merger` projector, the `mmproj-BF16.gguf` llama.cpp reads. An OpenAI `image_url` part (a data URL) or an
+Anthropic `image` block becomes the image's span in the prompt, the tower encodes it on this Mac's GPU (binary16
+weights, narrowed from the file's bf16 at load) and the session splices its rows over the span's embedding rows. An
+image is stretched to the 32-pixel grid as mtmd does it: a 640x400 picture is 20x12 = 240 tokens, mtmd's count.
+`--image-min-tokens N` and `--image-max-tokens N` bound an image's merged tokens (8 and 1,024 unset, 4,096 at most);
+the tower's bytes (its weights, its activations sized for the maximum and the rows of the last 8 images it keeps) are
+taken from the device's room before the session is fitted, and the open prints them. A maximum past 4,096, a limit
+without `--mmproj`, and `--mmproj` beside `--no-mmproj` or beside another family's file are refused with exit 64; an
+image sent to a server started without `--mmproj` gets the server's own 400.
+
+A request that shares an image with the slot's cached prefix keeps the prompt through the image's block and runs no
+encoder: the prefix rule keys an image by its file's sha256, and a keep never ends inside an image, so its `cache_n`
+is the shared prefix and its answer is a cacheless run's bit for bit (`gate_metal_qwen4_media`, `reuse-same`).
+Another image at the same place keeps only the positions before it and feeds the new image from its start. Limits:
+one slot; the image's block end stays keepable while the checkpoint ledger holds it (a 32,768-row cache has 9 slots;
+past them an older point is evicted and the next request resumes earlier, feeding the image again); video and audio
+parts are not read.
+
 ## What it does and does not do yet
 
 - One slot: the server runs one sequence. A request keeps the prefix it shares with the slot back to the last
@@ -217,7 +236,8 @@ id a pass, verified in a pass of two rows. The ids are the plain run's; the summ
 - A long prompt runs in batched passes (flash attention over the pass, the experts over its rows); decode runs one id a
   step.
 - No saved prompt cache across slots, no slot files, no embeddings side model (the 501 of `/v1/embeddings` and of a slot
-  action says the server has none and names no flag), no image input (MiniCPM-V's `mmproj` is not read). The
+  action says the server has none and names no flag). Image input is a Qwen4 file's only, with `--mmproj` (above);
+  MiniCPM-V's `mmproj` is not read. The
   server drafts only under `--draft lookup|mtp` (above); a request that samples is never drafted by the MTP layer.
 - On an M5 (Metal 4, GPU family 17 or newer) the device picks the neural accelerators' tensor-op GEMMs for prompts
   (`gemm_path=tensor` in the stats); M1 to M4 run the SIMD-group GEMMs (`gemm_path=simdgroup`). On an M5 Ultra the

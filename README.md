@@ -200,7 +200,9 @@ curl -fsSL https://raw.githubusercontent.com/midagedev/bloomery/main/tools/relea
 ```
 
 Three architectures run, `qwen4exp` (Qwen4-35B-A3B), `qwen35moe` (Qwen3.6-35B-A3B and files with its shapes) and `qwen3moe` (Qwen3-30B-A3B), from
-GGUF files, one slot, text only (plus `lfm3` and `inkling2` from MLX folders). From 0.3.11 an mlx-community 4-bit folder also opens as downloaded
+GGUF files, one slot (plus `lfm3` and `inkling2` from MLX folders). Qwen4-35B-A3B takes images with `--mmproj mmproj-BF16.gguf`
+(8 to 1,024 tokens an image unless `--image-min-tokens`/`--image-max-tokens` say otherwise, 4,096 at most); a follow-up
+request about the same image keeps it in the prefix and runs no encoder. The other families are text only. From 0.3.11 an mlx-community 4-bit folder also opens as downloaded
 (`--hf mlx-community/<repo>` or `-m <folder>`; 0.3.10 converted it once with `bloomery-prepare`), and the MLX folders
 of LFM3-1.7B, the dense Qwen3.8-27B and Qwen3-Coder-30B-A3B run too. Every file that runs,
 the flags and the limits: [`docs/mac.md`](docs/mac.md).

@@ -29,6 +29,8 @@ pub struct Takes {
     pub draft: bool,
     /// `BLOOMERY_METAL_MX8`: the files hold an MXFP8 coda whose layout it picks.
     pub mx8: bool,
+    /// `--mmproj`: the session takes images (`session::media`).
+    pub image: bool,
 }
 
 /// The families that are not the default session, a row each.
@@ -37,11 +39,13 @@ pub const FAMILIES: &[Takes] = &[
         arch: inkling2::ARCH,
         draft: false,
         mx8: true,
+        image: false,
     },
     Takes {
         arch: qwen4exp::ARCH,
         draft: false,
         mx8: false,
+        image: true,
     },
 ];
 
@@ -50,6 +54,7 @@ pub const DEFAULT: Takes = Takes {
     arch: "",
     draft: true,
     mx8: false,
+    image: false,
 };
 
 /// What the family of a file of architecture `arch` takes of the flags.

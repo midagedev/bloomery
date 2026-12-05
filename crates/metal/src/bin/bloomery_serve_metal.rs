@@ -8,6 +8,8 @@
 //!                          [--chat-template-file PATH] [--alias NAME]
 //!                          [--queue-depth Q] [--api-key KEY] [--api-key-file F]
 //!                          [--draft lookup | --draft mtp --mtp SIDECAR]
+//!                          [--mmproj FILE | --no-mmproj]
+//!                          [--image-min-tokens N] [--image-max-tokens N]
 //!
 //! The start contract is the CUDA server's (`bloomery_metal::agent`, docs/agents.md):
 //! `--model NAME` picks the first verified row of the catalog's Mac table that
@@ -43,9 +45,24 @@
 //! of up to `Session::pass_rows` ids, a shorter one a host-fed step an id. The
 //! session opens the copies a marked pass leaves with its rows arena
 //! (`MarkCopies::AtOpen`), so the first request pays nothing the later ones
-//! do not. No prompt cache, no slot files, no image input, no embeddings side
-//! model: the 501 of `/v1/embeddings` and of a slot action says the server has
-//! none and names no flag, since the server takes none (`STARTS`).
+//! do not. No prompt cache, no slot files, no embeddings side model: the 501
+//! of `/v1/embeddings` and of a slot action says the server has none and names
+//! no flag, since the server takes none (`STARTS`).
+//!
+//! `--mmproj FILE` takes images with a Qwen4 (`qwen4exp`) file: the encoder
+//! file's seat is held against the text model (`vision::seat`), its tower opens
+//! beside the session (its bytes taken from the device's room before the
+//! session is fitted), and the engine's image calls run through
+//! `session::media::TowerMedia`: an OpenAI `image_url` part or an Anthropic
+//! `image` block becomes the image's span in the prompt, the tower encodes an
+//! image it has not kept, and the session splices its rows in. A request that
+//! shares an image with the slot's cached prefix keeps the prompt through the
+//! image's block (the prefix rule keys an image by its file's sha256, and a
+//! keep never ends inside a span), so it runs no encoder; another image at the
+//! same place resumes at the image's start. `--image-min-tokens` and
+//! `--image-max-tokens` bound an image's merged tokens (8 and 1024 unset, 4096
+//! at most); another family's file is refused by name, and an image sent with
+//! no `--mmproj` gets the server's own 400.
 //!
 //! `--draft mtp --mtp SIDECAR` serves with the MTP draft of a Qwen3.5-family
 //! file (`generate_metal`'s flags and sidecar, `mlx-community/Qwen3.8-27B-MTP-4bit`):
@@ -247,11 +264,21 @@ mod cli {
         let path = &model.path;
         let file = ModelFile::open(path).map_err(|e| e.to_string())?;
         let split = file.header();
-        if split.architecture() == Some(ink2::ARCH) {
-            return ink2::open(a, model, file, listener);
-        }
         if split.architecture() == Some(qwen4::ARCH) {
             return qwen4::open(a, model, file, listener);
+        }
+        if a.image.is_some() {
+            return Err(Refusal::new(
+                Code::Usage,
+                format!(
+                    "--mmproj: a {} file takes no image input on Metal; a {} file does",
+                    split.architecture().unwrap_or("unnamed"),
+                    qwen4::ARCH
+                ),
+            ));
+        }
+        if split.architecture() == Some(ink2::ARCH) {
+            return ink2::open(a, model, file, listener);
         }
         if let Some(w) = a.mx8 {
             return Err(Refusal::new(
@@ -493,16 +520,20 @@ mod cli {
         use std::time::Instant;
 
         use bloomery_metal::MetalDevice;
+        use bloomery_metal::agent::flags::ImageInput;
         use bloomery_metal::agent::refuse::Refusal;
         pub use bloomery_metal::arch::qwen4exp::ARCH;
         use bloomery_metal::arch::qwen4exp::Session;
         use bloomery_metal::model_arg::{self, Model};
+        use bloomery_metal::session::media::TowerMedia;
+        use bloomery_metal::vision::seat::{self, TextSide};
         use model_hf::ModelFile;
         use serve::exit::Code;
         use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
         use serve::{EngineProps, FATAL_LINGER, Server, ServerConfig, SlotConfig, TargetEngine};
+        use vision::arch::qwen3vl::media::{IMAGE_TOKEN_ID, VISION_END_ID};
 
         use super::{Args, CTX_DEFAULT, bind, fit};
 
@@ -522,7 +553,12 @@ mod cli {
             }
             let path = &model.path;
             let split = file.header();
-            let judged = fit::at_open(split, path, a.ctx, CTX_DEFAULT)?;
+            let beside = match &a.image {
+                None => 0,
+                Some(image) => seat::device_bytes(&image.mmproj, image.limits)
+                    .map_err(|e| Refusal::new(Code::Unsupported, e))?,
+            };
+            let judged = fit::at_open_beside(split, path, a.ctx, CTX_DEFAULT, beside)?;
             if let Some(note) = judged.note() {
                 eprintln!("bloomery-serve-metal: {note}");
             }
@@ -535,11 +571,12 @@ mod cli {
                 &model_arg::default_alias(file.name(), model.repo.as_deref(), ARCH),
             )?;
             let tok = file.tokenizer().map_err(|e| e.to_string())?;
+            let pieces = file.tokenizer().map_err(|e| e.to_string())?;
             let vocab = Arc::new(Vocab::new(tok)?.with_chat_template(&template)?);
             let instance = Session::instance_of(&file, ctx).map_err(|e| e.to_string())?;
             let device = MetalDevice::open(instance).map_err(|e| e.to_string())?;
             let t0 = Instant::now();
-            let session = Session::open(&device, device.library(), path, ctx, Some(&judged))
+            let mut session = Session::open(&device, device.library(), path, ctx, Some(&judged))
                 .map_err(|e| e.to_string())?;
             drop(file);
             eprintln!(
@@ -552,14 +589,22 @@ mod cli {
                 session.checkpoint_bytes(),
                 session.checkpoint_capacity()
             );
+            let media = match &a.image {
+                None => None,
+                Some(image) => Some(open_media(device, &mut session, &pieces, image, beside)?),
+            };
             let head_rows = session.vocab_cut();
-            let engine: Box<dyn serve::Engine> = Box::new(TargetEngine::new(
+            let engine = TargetEngine::new(
                 session,
                 head_rows,
                 vocab,
                 format!("metal {ARCH} session"),
                 EngineProps::default(),
-            )?);
+            )?;
+            let engine: Box<dyn serve::Engine> = match media {
+                None => Box::new(engine),
+                Some(media) => Box::new(engine.with_media(Box::new(media))),
+            };
             let config = ServerConfig {
                 model_alias: a.alias.unwrap_or(name),
                 model_path: path.display().to_string(),
@@ -579,6 +624,43 @@ mod cli {
             let addr = server.local_addr().map_err(|e| e.to_string())?;
             eprintln!("bloomery-serve-metal: listening on http://{addr}");
             Ok(server)
+        }
+
+        /// The image input `image` asks for on `session`: the session made to take images, the
+        /// seat of the encoder file held against the text model (`pieces` spells its ids), and
+        /// the tower the engine's image calls run on `device`. One line names the seat, its
+        /// limits and the bytes it was fitted beside the session with.
+        fn open_media(
+            device: MetalDevice,
+            session: &mut Session,
+            pieces: &tokenizer::Tokenizer,
+            image: &ImageInput,
+            beside: u64,
+        ) -> Result<TowerMedia, Refusal> {
+            let unsupported = |e: String| Refusal::new(Code::Unsupported, e);
+            session
+                .enable_media(IMAGE_TOKEN_ID, Some(VISION_END_ID))
+                .map_err(|e| unsupported(format!("--mmproj: {e}")))?;
+            let c = session.checked();
+            let text = TextSide {
+                n_embd: c.hidden,
+                sections: c.rope_sections,
+                ple_image: Some(c.ple_image),
+            };
+            let token =
+                |id: u32| Some(String::from_utf8_lossy(pieces.piece(id, true)).into_owned());
+            let t0 = Instant::now();
+            let seat = seat::open(device, &image.mmproj, image.limits, &text, &token)
+                .map_err(unsupported)?;
+            eprintln!(
+                "bloomery-serve-metal: image input {} opened in {:.1} s: {} to {} tokens an \
+                 image, {beside} bytes fitted beside the session",
+                image.mmproj.display(),
+                t0.elapsed().as_secs_f64(),
+                image.limits.min(),
+                image.limits.max()
+            );
+            Ok(TowerMedia::new(seat.tower, seat.media))
         }
     }
 

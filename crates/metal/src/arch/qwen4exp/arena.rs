@@ -155,6 +155,9 @@ pub struct PleHost {
     /// the next gather reads on threads from its first row; one whose rows were all resident
     /// clears it.
     page_ins: bool,
+    /// Every table row the gathers hashed, in order, while a trace is on ([`PleHost::trace`]):
+    /// an instrument (the media gate's PLE clause), off in the engine.
+    trace: Option<Vec<u32>>,
 }
 
 /// The rows of one gather: the table as it is mapped, and where each row's values go.
@@ -310,7 +313,41 @@ impl PleHost {
             ids: Vec::with_capacity(PASS_ROWS * per_token),
             decoded: Vec::with_capacity(PASS_ROWS * hidden),
             page_ins: false,
+            trace: None,
         })
+    }
+
+    /// Record the table rows every later gather hashes (`on`), or stop and drop the record.
+    pub fn trace(&mut self, on: bool) {
+        self.trace = on.then(Vec::new);
+    }
+
+    /// The table rows recorded since the trace began or was last taken; none with no trace.
+    pub fn take_trace(&mut self) -> Vec<u32> {
+        self.trace.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// The table rows a fresh sequence's hash gives `tokens` in one call from position 0, the
+    /// hash taking the image token inside `images` only (`Hash::ple_rows_media`; none:
+    /// `Hash::ple_rows_into`): the reference a trace is held to.
+    pub fn reference(
+        &self,
+        tokens: &[u32],
+        images: &[std::ops::Range<usize>],
+    ) -> Result<Vec<u32>, SessionError> {
+        let mut hist = self
+            .hash
+            .new_history()
+            .map_err(|e| refuse(format!("PLE history: {e}")))?;
+        let mut out = vec![0u32; tokens.len() * self.per_token];
+        let hashed = if images.is_empty() {
+            self.hash.ple_rows_into(&mut hist, 0, tokens, &mut out)
+        } else {
+            self.hash
+                .ple_rows_media(&mut hist, 0, tokens, images, &mut out)
+        };
+        hashed.map_err(|e| refuse(format!("PLE reference hash: {e}")))?;
+        Ok(out)
     }
 
     pub fn reset(&mut self) -> Result<(), SessionError> {
@@ -323,18 +360,39 @@ impl PleHost {
     }
 
     /// Gather and dequantize PLE embeddings for `tokens` starting at `pos0`
-    /// into `[tokens.len()][hidden]` f32 slice, advancing `self.hist`.
+    /// into `[tokens.len()][hidden]` f32 slice, advancing `self.hist`. `images` are the rows of
+    /// `tokens` an image's span holds (ascending, apart, inside): the hash takes the image
+    /// token there only (`Hash::ple_rows_media`); a text call passes none
+    /// (`Hash::ple_rows_into`, which refuses the image token).
     ///
     /// The table stays behind its file mapping, so a row the kernel has not read in yet is a
     /// page-in, and a gather meets one a row at a time on fresh text: the rows are read on
     /// threads then ([`Rows::read_all`]), each where the same row read in order would put it.
-    pub fn gather(&mut self, pos0: u32, tokens: &[u32]) -> Result<&[f32], SessionError> {
+    pub fn gather(
+        &mut self,
+        pos0: u32,
+        tokens: &[u32],
+        images: &[std::ops::Range<usize>],
+    ) -> Result<&[f32], SessionError> {
         let m = tokens.len();
         let need_ids = m * self.per_token;
         self.ids.resize(need_ids, 0);
-        self.hash
-            .ple_rows_into(&mut self.hist, u64::from(pos0), tokens, &mut self.ids)
-            .map_err(|e| refuse(format!("PLE hash at pos {pos0}: {e}")))?;
+        let hashed = if images.is_empty() {
+            self.hash
+                .ple_rows_into(&mut self.hist, u64::from(pos0), tokens, &mut self.ids)
+        } else {
+            self.hash.ple_rows_media(
+                &mut self.hist,
+                u64::from(pos0),
+                tokens,
+                images,
+                &mut self.ids,
+            )
+        };
+        hashed.map_err(|e| refuse(format!("PLE hash at pos {pos0}: {e}")))?;
+        if let Some(t) = self.trace.as_mut() {
+            t.extend_from_slice(&self.ids[..need_ids]);
+        }
         let data = self
             .file
             .shard(self.shard)

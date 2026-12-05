@@ -126,6 +126,7 @@ fn begin(
     let wants = Wants {
         ctx: args.ctx,
         draft: args.draft.is_some(),
+        image: image_bytes(&args)?,
         mx8: args.mx8,
     };
     let target = agent.model.as_deref().map(target_of).transpose()?;
@@ -510,6 +511,24 @@ fn with_smaller(refusal: Refusal, next_smaller: Option<&str>) -> Refusal {
         }
         _ => refusal,
     }
+}
+
+/// The bytes the image tower of `--mmproj` takes on the device beside the session, read from the
+/// encoder file's header (`vision::seat::device_bytes`); `None` without `--mmproj`. A file that
+/// is not there is `no-model`, one the seat cannot read `unsupported`, both by name.
+fn image_bytes(args: &flags::Args) -> Result<Option<u64>, Refusal> {
+    let Some(image) = &args.image else {
+        return Ok(None);
+    };
+    if !image.mmproj.is_file() {
+        return Err(Refusal::new(
+            Code::NoModel,
+            format!("--mmproj {}: no such file", image.mmproj.display()),
+        ));
+    }
+    crate::vision::seat::device_bytes(&image.mmproj, image.limits)
+        .map(Some)
+        .map_err(|e| Refusal::new(Code::Unsupported, e))
 }
 
 #[cfg(test)]
@@ -1516,6 +1535,7 @@ mod tests {
         let wants = Wants {
             ctx: Some(4096),
             draft: true,
+            image: None,
             mx8: Some("rows"),
         };
         assert_eq!(fake.planned, [("mlx-4bit", wants)]);
