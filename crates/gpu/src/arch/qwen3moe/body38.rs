@@ -169,7 +169,10 @@ use crate::hybrid::{Boundary, BoundaryShape, Chain, HostResidency, Hybrid, SlotM
 use crate::kv_format::KvQ8;
 use crate::linear;
 use crate::linear::delta::{RecoveryTable, carry_fold_host};
-use crate::media::{ImageSpan, MediaBody, MediaSpan, RopeBase, SeqRope, kept_rule, rope_table};
+use crate::media::{
+    ImageSpan, MediaBody, MediaSpan, RopeBase, SeqRope, hold_outside, kept_rule, put_images,
+    rope_table, saved_images, take_images,
+};
 use crate::model::slots::{kept_whole, slot_twice};
 use crate::model::{
     CardBytes, ChainBody, GpuModel, HostServed, Rollback, RowHeads, Rows, SlotRange, SlotRowOrder,
@@ -223,10 +226,14 @@ pub type Qwen38Model = GpuModel<Body38>;
 /// ([`SeqState<History>`]), on a load with the draft its store rows among
 /// the positional rows, and the layer's side beside them ([`DraftRows38`]:
 /// the positions its store holds and the two arenas' rows), so a sequence
-/// put back after another ran drafts as if none had.
+/// put back after another ran drafts as if none had. On a media load it
+/// carries the sequence's images too ([`saved_images`]: the record its
+/// rotation table is rewritten from), so a put-back stands on the image
+/// positions the state's rows were written with.
 pub struct Seq38 {
     state: Arc<SeqState<History>>,
     draft: Option<DraftRows38>,
+    images: MropeSeq,
 }
 
 impl Seq38 {
@@ -243,10 +250,18 @@ impl Seq38 {
     }
 
     /// The longest prefix of at most `n` positions a model holds right after
-    /// the state is put back ([`SeqState::keep_point`]).
+    /// the state is put back ([`SeqState::keep_point`]), held outside the
+    /// state's images ([`hold_outside`]): a point inside one is asked again
+    /// at its first row, as a cut of the live sequence is.
     #[must_use]
     pub fn keep_point(&self, n: u32) -> u32 {
-        self.state.keep_point(n)
+        hold_outside(&self.images, n, |m| self.state.keep_point(m))
+    }
+
+    /// The images the state carries (none for a text sequence or load).
+    #[must_use]
+    pub fn images(&self) -> &MropeSeq {
+        &self.images
     }
 }
 
@@ -255,6 +270,7 @@ impl Seq38 {
 /// histories, checked against the model it is to be put on.
 pub struct Head38 {
     state: StateHead<History>,
+    images: MropeSeq,
 }
 
 impl Head38 {
@@ -302,12 +318,15 @@ const STATE_TAG: [u8; 8] = *b"BLMQ38SQ";
 
 /// The byte form's layout ([`Seq38::put`]): raised whenever a part, its
 /// order or its encoding changes.
-const STATE_FORMAT: u32 = 1;
+// PIN(2026-12-05): 2 — the images ([`put_images`]) follow the format.
+const STATE_FORMAT: u32 = 2;
 
-/// A Qwen3.8 state's first bytes in its byte form: the tag and the format.
-fn put_tag(w: &mut Put<'_>) -> Result<(), Fail> {
+/// A Qwen3.8 state's first bytes in its byte form: the tag, the format and
+/// the images ([`put_images`]).
+fn put_lead(w: &mut Put<'_>, images: &MropeSeq) -> Result<(), Fail> {
     w.vals(&STATE_TAG)?;
-    w.one(STATE_FORMAT)
+    w.one(STATE_FORMAT)?;
+    put_images(w, images)
 }
 
 /// The draft's side at the end of a state's byte form: a u8, 0 for none or 1
@@ -391,12 +410,13 @@ fn draft_side_missing(what: &'static str) -> GpuError {
 
 impl Seq38 {
     /// The state in its byte form (`checkpoint::bytes`), what a slot file
-    /// carries: [`STATE_TAG`], [`STATE_FORMAT`] (u32), the shared state
-    /// ([`SeqState::put`]), then the draft's side (u8: 0 none, 1 its
-    /// [`DraftRows38`] after it). [`GpuModel::seq_restore_head`] and the parts after it
-    /// read it back onto the card.
+    /// carries: [`STATE_TAG`], [`STATE_FORMAT`] (u32), the images
+    /// ([`put_images`]), the shared state ([`SeqState::put`]), then the
+    /// draft's side (u8: 0 none, 1 its [`DraftRows38`] after it).
+    /// [`GpuModel::seq_restore_head`] and the parts after it read it back
+    /// onto the card.
     pub fn put(&self, w: &mut Put<'_>) -> Result<(), Fail> {
-        put_tag(w)?;
+        put_lead(w, &self.images)?;
         self.state.put(w)?;
         put_draft_side(w, self.draft.as_ref())
     }
@@ -461,12 +481,12 @@ impl Slot38 {
     /// `n` (and the held position) whose PLE history stands and, on a load
     /// with the draft, where the draft rejoins (the point carries the
     /// target's hidden row before it, and the draft's store holds every
-    /// position below it); 0 when none stands, a verify waits for its
-    /// commit, or on a media load the sequence holds an image (a share does
-    /// not carry the rotation table its later rows' positions come from).
+    /// position below it); 0 when none stands or a verify waits for its
+    /// commit. On a media load the point stands outside the sequence's images
+    /// ([`hold_outside`]): the share carries the images below it
+    /// ([`Body38::share_state`]).
     fn share_point(&self, n: u32) -> u32 {
-        let images = (self.rope.as_ref()).is_some_and(|r| !r.rows().seq().is_empty());
-        if self.pending.is_some() || images {
+        if self.pending.is_some() {
             return 0;
         }
         let rejoins = |p: u32| {
@@ -474,11 +494,17 @@ impl Slot38 {
                 .as_ref()
                 .is_none_or(|d| d.held() >= p as usize && point_at(&self.point_rows, p).is_some())
         };
-        (self.ckpt.positions().into_iter().rev())
-            .find(|&p| {
-                p <= n.min(self.held) && point_at(&self.ple_points, p).is_some() && rejoins(p)
-            })
-            .unwrap_or(0)
+        let point = |n: u32| {
+            (self.ckpt.positions().into_iter().rev())
+                .find(|&p| {
+                    p <= n.min(self.held) && point_at(&self.ple_points, p).is_some() && rejoins(p)
+                })
+                .unwrap_or(0)
+        };
+        let Some(rope) = self.rope.as_ref() else {
+            return point(n);
+        };
+        hold_outside(rope.rows().seq(), n, point)
     }
 }
 
@@ -486,6 +512,25 @@ impl Slot38 {
 /// sides (its PLE histories, its hidden rows).
 fn point_at<T>(points: &[(u32, T)], p: u32) -> Option<usize> {
     points.iter().position(|&(q, _)| q == p)
+}
+
+/// A state that carries images put on a text load (`media` false), refused by
+/// name: its sequences hold the load's one table, which no image rewrites.
+fn refuse_images_on_text(
+    what: &'static str,
+    media: bool,
+    images: &MropeSeq,
+) -> Result<(), GpuError> {
+    if media || images.is_empty() {
+        return Ok(());
+    }
+    Err(GpuError::shape(
+        what,
+        format!(
+            "a state of {} images onto a text load (GpuModel::enable_media makes a media load)",
+            images.spans().len()
+        ),
+    ))
 }
 
 /// The most host bytes a sequence state of `positions` positions holds on
@@ -3856,14 +3901,16 @@ impl Body38 {
     }
 
     /// The sequence state at `pos` ([`Body38::take_state`]), copied on the
-    /// engine stream.
+    /// engine stream, with the sequence's images ([`saved_images`]).
     fn save_state(&mut self, stream: &CudaStream, pos: u32) -> Result<Seq38, GpuError> {
+        let images = saved_images(self.seq_rope.as_ref(), "qwen4exp snapshot")?;
         let (state, draft) = self.take_state(stream, pos, |who, lent, current, points, ckpt| {
             SeqState::save(stream, who, pos, lent, current, points, ckpt)
         })?;
         Ok(Seq38 {
             state: Arc::new(state),
             draft,
+            images,
         })
     }
 
@@ -3874,6 +3921,8 @@ impl Body38 {
     /// [`Body38::save_state`] refuses is refused before the first byte: the
     /// tag is `put_save`'s lead, written after its last refusal.
     fn put_state(&mut self, stream: &CudaStream, pos: u32, w: &mut Put<'_>) -> Result<(), Fail> {
+        let images =
+            saved_images(self.seq_rope.as_ref(), "qwen4exp snapshot").map_err(Fail::card)?;
         let (written, draft) = self
             .take_state(stream, pos, |who, lent, current, points, ckpt| {
                 let live = Live {
@@ -3881,9 +3930,9 @@ impl Body38 {
                     points: &points,
                     ckpt,
                 };
-                Ok(SeqState::put_save(
-                    w, stream, &who, pos, lent, live, put_tag,
-                ))
+                Ok(SeqState::put_save(w, stream, &who, pos, lent, live, |w| {
+                    put_lead(w, &images)
+                }))
             })
             .map_err(Fail::card)?;
         written?;
@@ -3900,6 +3949,7 @@ impl Body38 {
         lane: &SaveLane,
         pos: u32,
     ) -> Result<Result<(Seq38, Pending<History>), NoRoom>, GpuError> {
+        let images = saved_images(self.seq_rope.as_ref(), "qwen4exp snapshot")?;
         let (taken, draft) = self.take_state(stream, pos, |who, lent, current, points, ckpt| {
             let streams = Streams {
                 lane,
@@ -3909,7 +3959,14 @@ impl Body38 {
         })?;
         Ok(taken.map(|pending| {
             let state = pending.shared();
-            (Seq38 { state, draft }, pending)
+            (
+                Seq38 {
+                    state,
+                    draft,
+                    images,
+                },
+                pending,
+            )
         }))
     }
 
@@ -4114,8 +4171,10 @@ impl Body38 {
     /// the first `at` positions go to the card. Returns `at`. Refused by
     /// name, nothing copied, for another model's state, a draft side the load
     /// does not take (a state with it onto a load without the draft, or the
-    /// other way: the store layouts differ) or onto a model that is not
-    /// empty.
+    /// other way: the store layouts differ), a state with images onto a text
+    /// load, or onto a model that is not empty. The point is held outside the
+    /// state's images ([`Seq38::keep_point`]), whose rows below it the table
+    /// takes back ([`Body38::stand_restored`]).
     fn load_state(&mut self, stream: &CudaStream, s: &Seq38, ask: u32) -> Result<u32, GpuError> {
         const WHAT_L: &str = "qwen4exp resume";
         if self.held != 0 || self.pending.is_some() || self.staged.is_some() {
@@ -4124,6 +4183,8 @@ impl Body38 {
                 format!("a resume onto stores at {}: reset first", self.held),
             ));
         }
+        refuse_images_on_text(WHAT_L, self.seq_rope.is_some(), &s.images)?;
+        let ask = s.keep_point(ask);
         let n = s.positions();
         match &s.draft {
             Some(d) => self.draft_fits(d, n)?,
@@ -4163,7 +4224,7 @@ impl Body38 {
             self.ckpt.clear();
             return Err(e);
         }
-        self.stand_restored(stream, (n, at), (cur, pts), s.draft.as_ref())?;
+        self.stand_restored(stream, (n, at), (cur, pts), s.draft.as_ref(), &s.images)?;
         Ok(at)
     }
 
@@ -4171,15 +4232,26 @@ impl Body38 {
     /// the empty model, its rows and recurrent stores and points already on
     /// the card and in the checkpoints: the draft's side `draft` put back
     /// ([`Body38::put_draft_rows`]) with its point rows up to `at`, the
-    /// committed lane stamped at `at`, and the PLE history and its points the
-    /// state's.
+    /// committed lane stamped at `at`, the PLE history and its points the
+    /// state's, and on a media load the rotation table rewritten to the
+    /// state's images below `at` ([`SeqRope::restore`]; a point inside one is
+    /// refused by name, nothing of the table moved).
     fn stand_restored(
         &mut self,
         stream: &CudaStream,
         (n, at): (u32, u32),
         (current, points): (History, Vec<(u32, History)>),
         draft: Option<&DraftRows38>,
+        images: &MropeSeq,
     ) -> Result<(), GpuError> {
+        const WHAT_T: &str = "qwen4exp resume";
+        refuse_images_on_text(WHAT_T, self.seq_rope.is_some(), images)?;
+        if let Some(rope) = self.seq_rope.as_mut() {
+            let mut kept = images.clone();
+            kept.cut(at as usize)
+                .map_err(|e| GpuError::shape(WHAT_T, format!("a state put back as {at}: {e}")))?;
+            rope.restore(stream, kept)?;
+        }
         if let Some(d) = draft {
             self.put_draft_rows(stream, d, n, at)?;
             self.point_rows = d
@@ -4255,6 +4327,12 @@ impl Body38 {
         )?;
         src.ckpt.load_point(stream, at, &mut c.list())?;
         drop(c);
+        if let (Some(rope), Some(from)) = (self.seq_rope.as_mut(), src.rope.as_ref()) {
+            let mut kept = from.saved();
+            kept.cut(at as usize)
+                .map_err(|e| GpuError::shape(WHAT_SHARE, format!("a share of {at}: {e}")))?;
+            rope.restore(stream, kept)?;
+        }
         self.restamp(stream, lane, at)?;
         self.ple.hist = src.ple_points[h].1.clone();
         self.held = at;
@@ -5826,7 +5904,19 @@ impl GpuModel<Body38> {
                 String::from_utf8_lossy(&tag)
             )));
         }
+        let images = take_images(r, u32::MAX)?;
         let head = SeqState::<History>::take_state_head(r, &body.who)?;
+        if let Some(last) = images.spans().last()
+            && last.0 + last.1 * last.2 > head.positions() as usize
+        {
+            return Err(refused(format!(
+                "a state's image at row {} of {} rows past its {} positions",
+                last.0,
+                last.1 * last.2,
+                head.positions()
+            )));
+        }
+        refuse_images_on_text(WHAT_R, body.seq_rope.is_some(), &images).map_err(Fail::card)?;
         let n_gram = body.ple.hist.tokens().len();
         for h in std::iter::once(head.current()).chain(head.points().iter().map(|(_, h)| h)) {
             check_ple_history(h, n_gram, body.ple.hash.window())?;
@@ -5858,7 +5948,10 @@ impl GpuModel<Body38> {
             recurrent: &mut recurrent,
         };
         head.check(&lent, ckpt).map_err(Fail::card)?;
-        Ok(Head38 { state: head })
+        Ok(Head38 {
+            state: head,
+            images,
+        })
     }
 
     /// The arrays of a streamed restore, on the model the skeleton reset
@@ -5936,9 +6029,10 @@ impl GpuModel<Body38> {
             self.reset().map_err(Fail::card)?;
             return Ok(0);
         }
+        let images = head.images;
         let host = head.state.into_host();
         self.run_rows(n as usize, WHAT_R, |gpu, _, body, _, _| {
-            body.stand_restored(gpu.stream(), (n, n), host, draft.0.as_ref())?;
+            body.stand_restored(gpu.stream(), (n, n), host, draft.0.as_ref(), &images)?;
             Ok(false)
         })
         .map_err(Fail::card)?;

@@ -53,8 +53,16 @@
 //!   `gate_qwen3_serve` holds its seat. The same request to a server with no `--mmproj` is the server's 400.
 //!   MUTANT: the span's rows zeroed in the seat's `prefill_media`.
 //!
-//! The serve prompt cache and slot file are the seat gates'; the slot clauses (a pass of an image slot and a
-//! text slot, a parked sequence) are not here.
+//! - (D, saved) a saved state of a sequence that holds images put back whole and as a prefix asked inside an
+//!   image (`clause_saved`). MUTANTS: the table or the PLE history not restored.
+//! - (H) the image in the prompt cache through serve (`clause_cache`): the second turn keeps the first and its
+//!   image, the same image under another question keeps through the image's end and answers the cacheless
+//!   request bit for bit, another image keeps only the text before it, a conversation comes back from the
+//!   prompt cache after a text request, and no state is skipped for its image; the seat's `encode` lines
+//!   count the tower calls. MUTANTS: placeholders compared without the key, no mark at an image's end, a saved
+//!   state without its images.
+//!
+//! The slot clauses (a pass of an image slot and a text slot, a parked sequence) are not here.
 
 #[cfg(all(feature = "vision", feature = "deepseek41"))]
 fn main() -> std::process::ExitCode {
@@ -952,6 +960,115 @@ mod gate {
         Ok(ok)
     }
 
+    /// A saved state of a sequence that holds images, put back after a reset (`GpuModel::seq_save`,
+    /// `seq_resume`, `seq_resume_prefix`): the state carries the images, so the put-back stands at the
+    /// saved position with the saved record and table, and the text after it is the saved sequence's
+    /// bit for bit (the stores, the recurrent state and the PLE history the state's). A prefix asked
+    /// inside an image stands outside it, at or below the image's first row, with the images below it.
+    /// MUTANTS: the table not restored (`stand_restored` skips `SeqRope::restore`), the PLE history not
+    /// restored. A state's point inside an image does not arise at this context (`CHECKPOINT_EVERY` is
+    /// the context, so a state's points are call starts and ends); the rule's one owner
+    /// (`media::hold_outside`, which the live cut reads too) is held by bloomery-gpu's unit tests.
+    fn clause_saved(m: &mut Qwen38Model, c1: &Case, c2: &Case) -> Result<bool, GateError> {
+        const WHO: &str = "gate_qwen38_media";
+        m.body_parts(WHO)?.2.set_checkpoints(true);
+        let tail_ids = c1.text_ids()[..c1.spans[0].at.min(12)].to_vec();
+        m.reset()?;
+        prompt_media(m, &c1.ids, &c1.image_spans(0))?;
+        let (pos, table, held) = (m.pos(), m.rope_rows()?, spans_of(&m.rope_saved()?));
+        let s = m.seq_save()?;
+        let live = via_media(m, &tail_ids)?;
+        m.reset()?;
+        m.seq_resume(&s)?;
+        let stands =
+            m.pos() == pos && spans_of(s.images()) == held && spans_of(&m.rope_saved()?) == held;
+        println!(
+            "  (D) {}'s state put back: position {} of {pos}, record {:?} of {held:?}  {}",
+            c1.name,
+            m.pos(),
+            spans_of(&m.rope_saved()?),
+            verdict(stands)
+        );
+        let mut ok = stands;
+        ok &= equal(
+            "(D) the put-back table vs the saved sequence's",
+            &m.rope_rows()?,
+            &table,
+        );
+        let back = via_media(m, &tail_ids)?;
+        ok &= same_tail(
+            "(D) the text after the put-back vs after the saved sequence",
+            &back,
+            &live,
+        );
+        // A prefix asked inside each of c2's images. At this context every point a state holds stands
+        // outside its images (the marks are call starts, call ends and multiples of CHECKPOINT_EVERY,
+        // which is the context), so the ask itself lands inside the span. c2 goes in as one call up to
+        // each image's first row and one from it, so the state holds a point below each image.
+        m.reset()?;
+        let all = c2.image_spans(0);
+        let mut bounds: Vec<usize> = c2.spans.iter().map(|sp| sp.at).collect();
+        bounds.insert(0, 0);
+        bounds.push(c2.ids.len());
+        for w in bounds.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let spans: Vec<ImageSpan<'_>> = (all.iter())
+                .filter(|sp| sp.span.at.start >= a && sp.span.at.end <= b)
+                .map(|sp| ImageSpan {
+                    span: MediaSpan {
+                        at: sp.span.at.start - a..sp.span.at.end - a,
+                        rows: sp.span.rows,
+                    },
+                    shape: sp.shape,
+                })
+                .collect();
+            prompt_media(m, &c2.ids[a..b], &spans)?;
+        }
+        let s2 = m.seq_save()?;
+        let in_image = |p: usize| c2.spans.iter().find(|sp| sp.at < p && p < sp.at + sp.len);
+        let points = m.body(WHO)?.checkpoints().positions();
+        println!("  (D) {}'s state: points {points:?}", c2.name);
+        let inside: Vec<u32> = (c2.spans.iter())
+            .map(|sp| u32::try_from(sp.at + sp.len / 2))
+            .collect::<Result<_, _>>()?;
+        for p in inside {
+            m.reset()?;
+            let ask = p;
+            let first = in_image(p as usize).map_or(0, |sp| sp.at);
+            let stood = match m.seq_resume_prefix(&s2, ask) {
+                Ok(at) => {
+                    let below: Vec<_> = (spans_of(s2.images()).into_iter())
+                        .filter(|&(a, nx, ny)| a + nx * ny <= at as usize)
+                        .collect();
+                    let ok = in_image(at as usize).is_none()
+                        && at as usize <= first
+                        && m.pos() == at
+                        && spans_of(&m.rope_saved()?) == below;
+                    println!(
+                        "  (D) {}'s state as a prefix of {ask} (inside the image from {first}): \
+                         stands at {at}, record {:?}  {}",
+                        c2.name,
+                        spans_of(&m.rope_saved()?),
+                        verdict(ok)
+                    );
+                    ok
+                }
+                Err(e) => {
+                    println!(
+                        "  (D) {}'s state as a prefix of {ask} (inside an image): refused: {e}  FAIL",
+                        c2.name
+                    );
+                    false
+                }
+            };
+            ok &= stood;
+        }
+        m.body_parts(WHO)?.2.set_checkpoints(false);
+        m.reset()?;
+        println!("  (D) saved states with images  {}", verdict(ok));
+        Ok(ok)
+    }
+
     /// The load half of the replay clause: a step graph captured after `enable_media` and before any media
     /// call, on a text prompt.
     fn capture_at_load(m: &mut Qwen38Model, c: &Case) -> Result<usize, GateError> {
@@ -1202,6 +1319,16 @@ mod gate {
     /// A server on the Qwen3.8 seat of `bloomery-serve` with `extra` flags, its stderr and stdout under
     /// `dir`, its draft and residency off; its address once it listens, else the failure.
     fn start(dir: &Path, path: &Path, extra: &[&str]) -> Result<(Served, String), GateError> {
+        start_at(dir, path, "4096", extra)
+    }
+
+    /// [`start`] with `--ctx-size ctx`.
+    fn start_at(
+        dir: &Path,
+        path: &Path,
+        ctx: &str,
+        extra: &[&str],
+    ) -> Result<(Served, String), GateError> {
         std::fs::create_dir_all(dir)?;
         let model = path.to_str().ok_or("the model path is not UTF-8")?;
         let mut cmd = serve_cmd()?;
@@ -1216,7 +1343,7 @@ mod gate {
             "--place",
             "gate",
             "--ctx-size",
-            "4096",
+            ctx,
             "--parallel",
             "1",
             "-m",
@@ -1310,6 +1437,215 @@ mod gate {
         );
         println!("the text server stopped: {}", plain.stop()?);
         println!("  (G) serve  {}", verdict(ok));
+        Ok(ok)
+    }
+
+    // ------------------------------------------------------------ (H) the image in the prompt cache
+
+    /// One chat answer of the cache clauses: its prompt count, the positions the cache kept, the text,
+    /// each step's id and logprob as sent, and the `encode` lines the seat printed for it.
+    struct Turn {
+        prompt: u64,
+        cache_n: u64,
+        text: String,
+        steps: Vec<(u64, String)>,
+        encodes: Vec<String>,
+    }
+
+    /// The seat's `encode` lines in the server's stderr so far.
+    fn encode_lines(err: &Path) -> Result<Vec<String>, GateError> {
+        Ok(std::fs::read_to_string(err)?
+            .lines()
+            .filter(|l| l.starts_with("bloomery-serve-qwen38: encode "))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// `messages` as a greedy chat of `n` tokens, thinking off, the prompt cache as `cache` says, the
+    /// two best logprobs of each step returned; the encode lines it added to `err`.
+    fn turn(
+        url: &dyn Fn(&str) -> String,
+        err: &Path,
+        messages: &Value,
+        n: usize,
+        cache: bool,
+    ) -> Result<Turn, GateError> {
+        let before = encode_lines(err)?.len();
+        let body = json!({
+            "messages": messages,
+            "max_tokens": n,
+            "temperature": 0,
+            "cache_prompt": cache,
+            "logprobs": true,
+            "top_logprobs": 2,
+            "chat_template_kwargs": { "enable_thinking": false },
+        });
+        let (st, text) = curl(&url("/v1/chat/completions"), Some(&body), false)?;
+        let v = json_of("/v1/chat/completions", st, &text)?;
+        let steps = (v["choices"][0]["logprobs"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten())
+        .map(|e| {
+            (
+                e["id"].as_u64().unwrap_or(u64::MAX),
+                e["logprob"].to_string(),
+            )
+        })
+        .collect();
+        let mut encodes = encode_lines(err)?;
+        encodes.drain(..before.min(encodes.len()));
+        Ok(Turn {
+            prompt: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+            cache_n: v["timings"]["cache_n"].as_u64().unwrap_or(u64::MAX),
+            text: v["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
+            steps,
+            encodes,
+        })
+    }
+
+    /// The image span an `encode` line names: `spans=[a..b]` of its one image.
+    fn encoded_span(line: &str) -> Option<(u64, u64)> {
+        let s = line.split("spans=[").nth(1)?.split(']').next()?;
+        let (a, b) = s.split_once("..")?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    }
+
+    /// A user message of a lead sentence, `png`'s data URI and `text`: the lead puts more than a ubatch
+    /// walk's ids ([`Prompt38::GEMM_FROM`]) before the image, so the seat cuts the call at the image's
+    /// start and holds a checkpoint there.
+    fn image_turn(png: &[u8], text: &str) -> Value {
+        json!({ "role": "user", "content": [
+            { "type": "text", "text": "Here is a picture I drew for the project page of our engine." },
+            { "type": "image_url", "image_url": { "url":
+                format!("data:image/png;base64,{}", serve_client::base64(png)) } },
+            { "type": "text", "text": text },
+        ]})
+    }
+
+    /// (H): one server with `--mmproj`, one slot, the default prompt cache. Image A with a question, then
+    /// (H1) the second turn of that conversation keeps every position the first left (its whole prompt,
+    /// image included) and encodes nothing; (H2) image A under another question keeps exactly the
+    /// positions through the image's end (the server marks it, the seat takes a checkpoint there) and
+    /// encodes nothing; (H3) that answer's ids and logprobs equal the same request's with the prompt
+    /// cache off, bit for bit (the kept prefix and the cacheless one were written by the same calls);
+    /// (H4) image B, of A's size (the same placeholder ids), under the first question keeps exactly the
+    /// positions before the image (the server marks the image's start too) and encodes it;
+    /// (H5) after a text request in between, the conversation's third turn is put back from the prompt
+    /// cache (the saved state carries the images) and encodes nothing; and no request's state is
+    /// skipped for its image. MUTANTS: the cache compares placeholders only (`common_prefix` without the
+    /// key: H4 keeps image A's span for image B), no mark at an image's end (H2 keeps the image's start)
+    /// or at its start (H4 keeps 0), the saved state without its images (H5 encodes again: the seat
+    /// refuses the snapshot).
+    fn clause_cache(dir: &Path, path: &Path) -> Result<bool, GateError> {
+        let mut ok = true;
+        let at = dir.join("cache");
+        // A slot holds a checkpoint for each multiple of CHECKPOINT_EVERY in its context and one more
+        // (`seqstate::budget`): two at 4096 (the server's `checkpoints=` bytes), five at 16384, enough
+        // for both turns' points (the image's start and end, each call's end) to stand without an
+        // eviction.
+        let (mut served, addr) = match start_at(&at, path, "16384", &["--mmproj", MMPROJ_BF16]) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("the cache server never listened: {e}");
+                check(&mut ok, "cache_server_listens", false);
+                return Ok(ok);
+            }
+        };
+        let url = |p: &str| format!("http://{addr}{p}");
+        let err = at.join("server.err");
+        let images = Path::new(env!("CARGO_MANIFEST_DIR")).join(IMAGE_DIR);
+        // Two images of one size: their spans' placeholder ids are equal, only the key tells them apart.
+        let a = std::fs::read(images.join("vis-640x400.png"))?;
+        let b = std::fs::read(images.join("text-qxvrzt-640x400.png"))?;
+        let q1 = "Describe this image in one sentence.";
+        let show = |name: &str, t: &Turn| {
+            println!(
+                "H: {name}: prompt {} kept {} encodes {:?} said {:?}",
+                t.prompt, t.cache_n, t.encodes, t.text
+            );
+        };
+        let c1 = json!([image_turn(&a, q1)]);
+        let t1 = turn(&url, &err, &c1, 12, true)?;
+        show("A + q1", &t1);
+        let span = (t1.encodes.len() == 1)
+            .then(|| encoded_span(&t1.encodes[0]))
+            .flatten();
+        check(
+            &mut ok,
+            "cache_first_turn_encodes_its_image",
+            span.is_some(),
+        );
+        let Some((first, end)) = span else {
+            println!("the cache server stopped: {}", served.stop()?);
+            return Ok(ok);
+        };
+        let mut c2 = c1;
+        let more = c2.as_array_mut().ok_or("the conversation is no list")?;
+        more.push(json!({ "role": "assistant", "content": t1.text }));
+        more.push(json!({ "role": "user", "content": "Name one colour in it." }));
+        let t2 = turn(&url, &err, &c2, 12, true)?;
+        show("turn 2", &t2);
+        check(
+            &mut ok,
+            "cache_turn_two_keeps_the_first_turn_and_its_image",
+            t2.cache_n + 1 >= t1.prompt && t2.cache_n >= end && t2.encodes.is_empty(),
+        );
+        let other_q = json!([image_turn(&a, "Which shapes does it show?")]);
+        let t3 = turn(&url, &err, &other_q, 12, true)?;
+        show("A + another question", &t3);
+        check(
+            &mut ok,
+            "cache_same_image_keeps_through_its_end",
+            t3.cache_n == end && t3.encodes.is_empty(),
+        );
+        let t3_fresh = turn(&url, &err, &other_q, 12, false)?;
+        show("A + another question, no cache", &t3_fresh);
+        println!(
+            "H: kept vs cacheless ids/logprobs: {:?} | {:?}",
+            t3.steps, t3_fresh.steps
+        );
+        check(
+            &mut ok,
+            "cache_kept_answer_is_the_cacheless_one_bit_for_bit",
+            !t3.steps.is_empty() && t3.steps == t3_fresh.steps,
+        );
+        let t4 = turn(&url, &err, &json!([image_turn(&b, q1)]), 12, true)?;
+        show("B + q1", &t4);
+        check(
+            &mut ok,
+            "cache_other_image_keeps_only_the_text_before_it",
+            t4.cache_n == first && t4.encodes.len() == 1,
+        );
+        let hello = json!([{ "role": "user", "content": "Say hello in three words." }]);
+        let t5 = turn(&url, &err, &hello, 8, true)?;
+        show("a text request in between", &t5);
+        let mut c3 = c2.clone();
+        let more = c3.as_array_mut().ok_or("the conversation is no list")?;
+        more.push(json!({ "role": "assistant", "content": t2.text }));
+        more.push(json!({ "role": "user", "content": "Is it square? One word." }));
+        let t6 = turn(&url, &err, &c3, 8, true)?;
+        show("turn 3 after the text request", &t6);
+        check(
+            &mut ok,
+            "cache_turn_three_comes_back_from_the_prompt_cache",
+            t6.cache_n + 1 >= t2.prompt && t6.encodes.is_empty(),
+        );
+        let skipped = std::fs::read_to_string(&err)?
+            .lines()
+            .filter(|l| l.contains("cache skip") && l.contains("image"))
+            .count();
+        println!("H: cache skip lines that name an image: {skipped}");
+        check(
+            &mut ok,
+            "cache_never_skips_a_state_for_its_image",
+            skipped == 0,
+        );
+        println!("the cache server stopped: {}", served.stop()?);
+        println!("  (H) the image in the prompt cache  {}", verdict(ok));
         Ok(ok)
     }
 
@@ -1455,6 +1791,7 @@ mod gate {
         ok &= clause_capture(&mut m, c1, &plain)?;
         ok &= clause_inside(&mut m, c1)?;
         ok &= clause_cut(&mut m, c1, &cases[1], &plain)?;
+        ok &= clause_saved(&mut m, c1, &cases[1])?;
         ok &= clause_replay(&mut m, c1, nodes)?;
         println!("(E) the decode on set F");
         for (k, f) in decodes.iter().enumerate() {
@@ -1464,6 +1801,8 @@ mod gate {
 
         println!("(G) one answer through serve");
         ok &= clause_serve(&dir, &path, &chat, &decodes[0])?;
+        println!("(H) the image in the prompt cache");
+        ok &= clause_cache(&dir, &path)?;
         if ok { Ok(()) } else { Err(checks_failed()) }
     }
 }

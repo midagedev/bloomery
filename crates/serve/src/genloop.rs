@@ -1694,11 +1694,21 @@ impl Slot {
 
     /// The marks of the prompt call `ids[from..to]`, the messages the prompt
     /// opens ([`Tokenizer::user_start`]): its first and its last inside the
-    /// range; and where the engine cuts the call into calls among them
-    /// ([`Engine::prefill_splits`]). An answer not among those marks in
+    /// range, and the start and end of each image span of `media` inside it
+    /// ([`image_bounds`]); and where the engine cuts the call into calls among
+    /// them ([`Engine::prefill_splits`]). An answer not among those marks in
     /// order is the engine's error.
-    fn marked_cuts(&self, ids: &[u32], from: usize, to: usize) -> Result<Marks, EngineError> {
-        let marks = message_starts(&ids[..to], &self.vocab.user_start(), from);
+    fn marked_cuts(
+        &self,
+        ids: &[u32],
+        media: &[MediaFeed],
+        from: usize,
+        to: usize,
+    ) -> Result<Marks, EngineError> {
+        let mut marks = message_starts(&ids[..to], &self.vocab.user_start(), from);
+        marks.extend(image_bounds(media, from, to));
+        marks.sort_unstable();
+        marks.dedup();
         let cuts = if marks.is_empty() {
             Vec::new()
         } else {
@@ -2029,6 +2039,21 @@ fn message_starts(ids: &[u32], marker: &[u32], from: usize) -> Vec<usize> {
     let first = at.next();
     let last = at.next_back();
     first.into_iter().chain(last).collect()
+}
+
+/// The start and the end of each image span of `media` strictly inside
+/// `from..to`: the positions a later request is cut back to when it shares
+/// the text before an image and not the image (another image at the same
+/// place), or the image and not what follows it (the same image under another
+/// question), so the engine is told them as marks ([`Slot::marked_cuts`]). An
+/// engine that keeps only its checkpoints keeps the text or the image there,
+/// and one that cuts its calls there runs each image as a call of its own and
+/// the text after it as the call that reuses it does.
+fn image_bounds(media: &[MediaFeed], from: usize, to: usize) -> impl Iterator<Item = usize> + '_ {
+    media
+        .iter()
+        .flat_map(|f| [f.span().at, f.span().end()])
+        .filter(move |&e| from < e && e < to)
 }
 
 /// Where a save to `path` is written before it is renamed there: a name no
@@ -2786,7 +2811,7 @@ impl Gen {
             Cow::Owned([ids, &self.lead].concat())
         };
         let to = ids.len() - 1;
-        let Marks { marks, cuts } = slot.marked_cuts(&ids, kept.cache_n, to)?;
+        let Marks { marks, cuts } = slot.marked_cuts(&ids, media, kept.cache_n, to)?;
         let mut first = kept.cache_n;
         for &u in &cuts {
             slot.prefill_range(&ids[first..u], first, media, &marks)?;
@@ -2858,7 +2883,7 @@ impl Gen {
         let t = Instant::now();
         ids.extend_from_slice(&self.lead);
         let to = ids.len() - 1;
-        let Marks { marks, cuts } = slot.marked_cuts(&ids, kept.cache_n, to)?;
+        let Marks { marks, cuts } = slot.marked_cuts(&ids, &media, kept.cache_n, to)?;
         let ends = quantum_ends(kept.cache_n, to, &cuts, &media, q.get());
         self.tim = Timings {
             prompt_ms: ms_since(t),
@@ -4993,6 +5018,128 @@ mod media_tests {
         assert_eq!(kept, 6, "all a shares with it: past the span 2..5");
         assert_eq!(calls(&log), [], "a span kept whole is not fed again");
         assert_eq!(got, fresh(&again));
+    }
+
+    /// The media mock as a body that keeps only its checkpoints: one at the
+    /// end of each prompt call (the positions it stood at after each), and
+    /// every held position; it cuts a prompt call at every mark it is
+    /// offered, as a seat whose cut keeps a ubatch walk on both sides does.
+    struct Points {
+        inner: MockEngine,
+        pos: usize,
+        points: Vec<usize>,
+    }
+
+    impl Points {
+        fn call_end(&mut self, n: usize) {
+            self.pos += n;
+            self.points.push(self.pos);
+        }
+    }
+
+    impl Engine for Points {
+        fn tokenizer(&self) -> Arc<dyn Tokenizer> {
+            self.inner.tokenizer()
+        }
+        fn media_model(&self) -> Option<crate::media::SharedMediaModel> {
+            self.inner.media_model()
+        }
+        fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
+            self.call_end(ids.len());
+            self.inner.prefill(ids)
+        }
+        fn prefill_media(&mut self, ids: &[u32], m: &[MediaFeed]) -> Result<(), EngineError> {
+            self.call_end(ids.len());
+            self.inner.prefill_media(ids, m)
+        }
+        fn next(&mut self, last: u32, out: Option<&mut [f32]>) -> Result<u32, EngineError> {
+            self.pos += 1;
+            self.inner.next(last, out)
+        }
+        fn reset(&mut self) -> Result<(), EngineError> {
+            (self.pos, self.points) = (0, Vec::new());
+            self.inner.reset()
+        }
+        fn keepable(&self, n: usize) -> usize {
+            if n >= self.pos {
+                return self.pos;
+            }
+            self.points
+                .iter()
+                .copied()
+                .filter(|&p| p <= n)
+                .max()
+                .unwrap_or(0)
+        }
+        fn cut(&mut self, n: usize) -> Result<(), EngineError> {
+            self.pos = n;
+            self.points.retain(|&p| p <= n);
+            self.inner.cut(n)
+        }
+        fn prefill_splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
+            marks
+                .iter()
+                .copied()
+                .filter(|&u| first < u && u < end)
+                .collect()
+        }
+        fn ctx_max(&self) -> usize {
+            self.inner.ctx_max()
+        }
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+    }
+
+    /// An image's start and end are marks of the prompt call
+    /// ([`image_bounds`]): a body that keeps only its checkpoints and cuts at
+    /// its marks takes one at each, so the same image under another question
+    /// is kept whole and not fed again, another image at the same place keeps
+    /// the text before it and feeds only its own, and each reply is a fresh
+    /// slot's. The image is fed as a call of its own; the text around it is
+    /// text calls. Mutants: `marked_cuts` without the image ends keeps 0 for the
+    /// same image and feeds it again; without the starts, another image keeps 0.
+    #[test]
+    fn an_image_start_and_end_are_marks_that_keep_the_text_and_the_image() {
+        let (mock, log) = MockEngine::new(4096).with_media();
+        let engine = Points {
+            inner: mock,
+            pos: 0,
+            points: Vec::new(),
+        };
+        let mut slot = Slot::new(Box::new(engine));
+        let image = |held: &Held, key: u8| MediaCall {
+            ids: held.ids[2..5].to_vec(),
+            spans: vec![MediaSpan {
+                at: 0,
+                len: 3,
+                key: ImageKey([key; 32]),
+            }],
+        };
+        let a = prompt("q\n", 3, 1, "\nwhat is it\n");
+        run(&mut slot, &a).expect("a");
+        assert_eq!(
+            calls(&log),
+            [image(&a.held, 1)],
+            "the image's call runs from the span's start to its end"
+        );
+        let other = prompt("q\n", 3, 1, "\nhow many colours\n");
+        let (kept, got) = run(&mut slot, &other).expect("the same image, another question");
+        assert_eq!(kept, 5, "the checkpoint at the image's end");
+        assert_eq!(calls(&log), [], "an image kept whole is not fed again");
+        assert_eq!(got, fresh(&other));
+        let b = prompt("q\n", 3, 2, "\nwhat is it\n");
+        let (kept, got) = run(&mut slot, &b).expect("another image at the same place");
+        assert_eq!(
+            kept, 2,
+            "the checkpoint at the image's start: the text before it"
+        );
+        assert_eq!(
+            calls(&log),
+            [image(&b.held, 2)],
+            "only the other image is fed"
+        );
+        assert_eq!(got, fresh(&b));
     }
 
     /// The media mock that keeps only multiples of four positions.

@@ -75,6 +75,20 @@ impl MropeSeq {
         })
     }
 
+    /// The images as `(first row, nx, ny)` raster grids, in row order — what [`MropeSeq::push`] of
+    /// each rebuilds — or `None` when the sequence holds a canvas group, which a grid triple does
+    /// not describe ([`MropeSeq::spans`] gives a group as one line of its rows).
+    #[must_use]
+    pub fn grids(&self) -> Option<Vec<(usize, usize, usize)>> {
+        self.spans
+            .iter()
+            .map(|s| match s.layout {
+                Layout::Raster { nx, ny } => Some((s.at, nx, ny)),
+                Layout::Canvas(_) => None,
+            })
+            .collect()
+    }
+
     /// The first row where this sequence's images differ from `other`'s, `None` when they are the
     /// same images: a canvas group differs from another of the same row count.
     #[must_use]
@@ -319,6 +333,28 @@ mod tests {
         // Text after it continues at p₀ + max(nx, ny) = 17.
         assert_eq!(m.pos(199), (17, 17, 17));
         assert_eq!(m.pos(200), (18, 18, 18));
+    }
+
+    /// The grids of a raster sequence rebuild it by `push`, the same images; a sequence that holds a
+    /// canvas group has no grid form. Mutant: a canvas reported as its one-line span lets a group
+    /// come back as a grid of other positions.
+    #[test]
+    fn grids_rebuild_a_raster_sequence_and_refuse_a_canvas() {
+        let mut m = MropeSeq::new();
+        m.push(3, 14, 14).expect("push");
+        m.push(250, 20, 12).expect("push");
+        let grids = m.grids().expect("raster");
+        assert_eq!(grids, [(3, 14, 14), (250, 20, 12)]);
+        let mut back = MropeSeq::new();
+        for (at, nx, ny) in grids {
+            back.push(at, nx, ny).expect("push");
+        }
+        assert_eq!(back, m);
+        assert_eq!(MropeSeq::new().grids(), Some(Vec::new()));
+        let mut c = MropeSeq::new();
+        let canvas = Canvas::new((10, 7), (2, 2), (10, 7)).expect("canvas");
+        c.push_canvas(4, canvas).expect("push_canvas");
+        assert_eq!(c.grids(), None);
     }
 
     /// A non-square image advances by its larger side: 2×3 (nx 2, ny 3) is 6 rows and 3 positions.

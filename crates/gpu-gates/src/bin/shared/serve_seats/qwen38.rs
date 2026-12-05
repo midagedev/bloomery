@@ -34,7 +34,7 @@
 //! llama-server's; without it every slot action is refused. A saved slot is
 //! the snapshot the prompt cache takes, in its byte form, and a restore puts
 //! it back as the cache does, the draft rejoining where it left; a slot that
-//! holds an image is refused, as the cache keeps none. `--ctx` is `--ctx-size` under its family's other spelling. The model is
+//! holds an image carries its images (format 2 of the byte form). `--ctx` is `--ctx-size` under its family's other spelling. The model is
 //! `$BLOOMERY_REF_MODEL` (a `--model` flag is not taken: the family's
 //! binaries read the one the profile pins); its first shard gives the
 //! vocabulary, `tokenizer.chat_template` the chat template
@@ -327,9 +327,15 @@
 //! over the media call's units, a span's positions reading the span's rows in place of the image
 //! token's embedding ([`SlotDrafts::prefill_media`]). `BLOOMERY_PREFILL=steps` (one step an id) and the route trace
 //! that needs it are refused by name beside `--mmproj` ([`refuse_media_feed`]). A sequence that
-//! holds an image is kept out of the prompt cache: its rotation table is no part of a saved
-//! state, so [`Seat::snapshot`] refuses it by name (the server keeps no state of it and serves
-//! on).
+//! holds an image enters the prompt cache as a text sequence does: a saved state carries the
+//! sequence's images (`Seq38`'s record its rotation table is rewritten from), a put-back, a slot
+//! file and a share of another slot's prefix stand on them, and every point a state or a share is
+//! cut to holds whole images (`Seq38::keep_point`, `Slot38::share_point`). The server marks each
+//! image's start and end (`serve::genloop`), where the prompt call is cut when both runs keep a
+//! ubatch walk ([`prompt_cuts`]): the checkpoint at the start keeps the text before the image for a
+//! request that carries another image there, the one at the end keeps the image for a request that
+//! shares it, and the prompt's last call is text and closes by the fold, as the call that reuses it
+//! does.
 //!
 //! `BLOOMERY_DRAFT` unset follows the placement as `generate_qwen3moe`'s
 //! does (`bloomery_levers::draft38_unset`): under `--place a` or `bp` the MTP draft
@@ -3503,21 +3509,6 @@ impl Q38 {
         self.drafts.reset(&mut self.s, sel)
     }
 
-    /// A sequence that holds an image is kept out of the prompt cache: its rotation table
-    /// (`GpuModel::rope_saved`) is no part of a saved state, so a resume would read the text
-    /// table over the image's rows. Refused by name as the request's (a `GpuError::Shape`): the
-    /// server keeps no state and serves on. A text load holds no table.
-    fn refuse_images(&self, what: &'static str) -> Result<(), GateError> {
-        if !self.s.model().rope_saved()?.is_empty() {
-            return Err(GpuError::shape(
-                what,
-                "the sequence holds an image, whose rotation table a saved state does not carry",
-            )
-            .into());
-        }
-        Ok(())
-    }
-
     /// The prompt call of `ids` one captured step an id
     /// ([`Prompt38::Step`]) with one readback after the last, the host tier's
     /// route trace told the call's positions first (`Hybrid::route_prompt`).
@@ -3944,13 +3935,27 @@ impl Seat for Q38 {
     /// image's grid: under the draft the draft's own media prompt call
     /// ([`SlotDrafts::prefill_media`]), its store walked over the call's units like a text
     /// prompt's; without it, or while it is off, the session's ([`app::Session::prompt_media`]).
-    /// The encode binds the model's card back before the prompt call.
+    /// The encode binds the model's card back before the prompt call. Each call that encodes
+    /// prints one `encode` line (the images and their spans' positions), the count a gate reads.
     #[cfg(feature = "vision")]
     fn prefill_media(&mut self, ids: &[u32], feeds: &[MediaFeed]) -> Result<u32, GateError> {
         self.before_call();
         let Some(v) = self.vision.as_mut() else {
             return Err("no --mmproj: this seat serves no image".into());
         };
+        // One line a call that runs the tower: a request whose images the cache kept prints none.
+        let pos = self.s.pos() as usize;
+        eprintln!(
+            "bloomery-serve-qwen38: encode images={} spans={:?}",
+            feeds.len(),
+            feeds
+                .iter()
+                .map(|f| {
+                    let s = f.span();
+                    pos + s.at..pos + s.end()
+                })
+                .collect::<Vec<_>>()
+        );
         let encoded = v.encode(
             self.s.model().gpu().context(),
             feeds
@@ -4313,7 +4318,6 @@ impl Seat for Q38 {
     /// as the prompt cache holds it, with the draft's side of it
     /// ([`SlotDrafts::park`]) beside the body's.
     fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {
-        self.refuse_images("qwen38::snapshot")?;
         let sel = self.s.selected();
         let state = self.s.model_mut().seq_save()?;
         let draft = self.drafts.park(sel)?;
@@ -4332,7 +4336,6 @@ impl Seat for Q38 {
         let Some(lane) = &self.lane else {
             return Ok(Pending::landed(self.snapshot()?));
         };
-        self.refuse_images("qwen38::snapshot_begin")?;
         let copy = self
             .s
             .model_mut()
@@ -4391,12 +4394,10 @@ impl Seat for Q38 {
     /// The selected slot's state as [`Seat::snapshot`] takes it, in its
     /// byte form: the body's (`GpuModel::seq_put`, the bytes [`Seq38::put`]
     /// writes, copied from the card a bounded chunk at a time), then the
-    /// draft's side ([`ParkedDraft::put`]); the bytes written. Refused as the
-    /// snapshot refuses (a sequence that holds an image), before the first
-    /// byte.
+    /// draft's side ([`ParkedDraft::put`]); the bytes written. The body's
+    /// part carries the sequence's images.
     fn save_state(&mut self, out: &mut dyn Write) -> Result<u64, StateError> {
         let failed = |e: GateError| seat_failure(&*e, "a slot save".to_owned());
-        self.refuse_images("qwen38::snapshot").map_err(failed)?;
         let sel = self.s.selected();
         let draft = self.drafts.park(sel).map_err(failed)?;
         let mut w = bytes::Put::new(out);

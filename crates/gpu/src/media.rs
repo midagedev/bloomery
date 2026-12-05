@@ -11,6 +11,7 @@
 //! kernel knowing about M-RoPE. The table is allocated once, before any graph is captured, because
 //! a captured graph bakes the buffer's address; every later change writes the same buffer.
 
+use crate::checkpoint::bytes::{Fail, Put, Take, refused};
 use crate::model::ChainBody;
 use crate::rope_table::RopeRows;
 use crate::tensor::WindowMut;
@@ -590,20 +591,22 @@ fn kept_rule_over(
     kept_outside(seq, n, ask)
 }
 
-/// `ask`'s grant held outside the images `seq` records.
+/// `ask`'s grant held outside the images `seq` records ([`hold_outside`]), with the reason of the
+/// last grant asked.
 fn kept_outside(seq: Option<&MropeSeq>, n: u32, ask: impl Fn(u32) -> Kept) -> Kept {
-    let mut kept = ask(n);
+    let mut last = ask(n);
     let Some(seq) = seq else {
-        return kept;
+        return last;
     };
-    while let Some(range) = image_around(seq, kept.at) {
-        let start = u32::try_from(range.start).unwrap_or(0);
-        kept = Kept {
-            asked: n,
-            ..ask(start)
-        };
+    let at = hold_outside(seq, n, |m| {
+        last = ask(m);
+        last.at
+    });
+    Kept {
+        asked: n,
+        at,
+        ..last
     }
-    kept
 }
 
 /// The rows of the image of `seq` that position `pos` lies strictly inside: one that starts at
@@ -613,6 +616,82 @@ fn image_around(seq: &MropeSeq, pos: u32) -> Option<Range<usize>> {
     seq.spans()
         .find(|&(at, nx, ny)| at < row && row < at + nx * ny)
         .map(|(at, nx, ny)| at..at + nx * ny)
+}
+
+/// The most positions of at most `n` a prefix can keep whole of the images `seq` records, where
+/// `ask` is the point rule without images (a state's or a slot's checkpoints): a grant strictly
+/// inside an image is asked again at the image's first row, until it stands outside every image —
+/// the rule [`kept_rule`] holds a live sequence to, for a sequence that is not live.
+pub(crate) fn hold_outside(seq: &MropeSeq, n: u32, mut ask: impl FnMut(u32) -> u32) -> u32 {
+    let mut at = ask(n).min(n);
+    while let Some(range) = image_around(seq, at) {
+        // The image's first row lies below `at`, a u32; each turn lowers `at`, so the loop ends.
+        let start = u32::try_from(range.start).unwrap_or(0);
+        at = ask(start).min(at.saturating_sub(1));
+    }
+    at
+}
+
+/// The images a saved state carries: the live table's record as raster grids, `(first row, nx,
+/// ny)` each ([`MropeSeq::grids`]), none on a text load. A sequence holding a canvas group is
+/// refused by name: the byte form ([`put_images`]) carries grids only, and no body that saves
+/// states places a group.
+pub(crate) fn saved_images(
+    own: Option<&SeqRope>,
+    what: &'static str,
+) -> Result<MropeSeq, GpuError> {
+    let Some(rope) = own else {
+        return Ok(MropeSeq::new());
+    };
+    let seq = rope.saved();
+    if seq.grids().is_none() {
+        return Err(GpuError::shape(
+            what,
+            "the sequence holds a canvas group, which a saved state does not carry",
+        ));
+    }
+    Ok(seq)
+}
+
+/// The images of a state in its byte form: a u32 count, then each image's first row (u64) and its
+/// grid (u32 `nx`, u32 `ny`). `seq` is a [`saved_images`] record, raster only; a group is refused.
+pub(crate) fn put_images(w: &mut Put<'_>, seq: &MropeSeq) -> Result<(), Fail> {
+    let grids = seq
+        .grids()
+        .ok_or_else(|| refused("a state's images: a canvas group has no grid form"))?;
+    let n32 = |v: usize, what: &str| {
+        u32::try_from(v).map_err(|_| refused(format!("a state's image {what} {v} past u32")))
+    };
+    w.one(n32(grids.len(), "count")?)?;
+    for (at, nx, ny) in grids {
+        w.one(at as u64)?;
+        w.one(n32(nx, "width")?)?;
+        w.one(n32(ny, "height")?)?;
+    }
+    Ok(())
+}
+
+/// The images [`put_images`] wrote, rebuilt in order ([`MropeSeq::push`]), each ending at or before
+/// `positions`, the state's: a grid of no token, images out of order or overlapping, or one past
+/// the state is refused by name.
+pub(crate) fn take_images(r: &mut Take<'_>, positions: u32) -> Result<MropeSeq, Fail> {
+    let count: u32 = r.one("the images' count")?;
+    let mut seq = MropeSeq::new();
+    for _ in 0..count {
+        let at: u64 = r.one("an image's first row")?;
+        let nx: u32 = r.one("an image's width")?;
+        let ny: u32 = r.one("an image's height")?;
+        let at = usize::try_from(at).map_err(|_| refused(format!("an image at row {at}")))?;
+        seq.push(at, nx as usize, ny as usize)
+            .map_err(|e| refused(format!("a state's images: {e}")))?;
+        let end = at as u64 + u64::from(nx) * u64::from(ny);
+        if end > u64::from(positions) {
+            return Err(refused(format!(
+                "a state's image at rows {at}..{end} past its {positions} positions"
+            )));
+        }
+    }
+    Ok(seq)
 }
 
 fn shape(e: vision::mrope::MropeError) -> GpuError {
@@ -688,6 +767,74 @@ mod tests {
             250,
             "a text load keeps the rule's"
         );
+    }
+
+    /// A saved state's point stands outside its images the same way: points at 0, 100, 250 and
+    /// 400; a point asked inside image b (rows 200..300) falls to 100, then inside image a (rows
+    /// 90..110) to 0; one asked at an image's end keeps the image, at its start keeps none of it.
+    #[test]
+    fn a_state_point_inside_an_image_is_asked_again_at_its_start() {
+        let points = [0u32, 100, 250, 400];
+        let ask = |n: u32| {
+            points
+                .iter()
+                .copied()
+                .filter(|&p| p <= n)
+                .max()
+                .unwrap_or(0)
+        };
+        let mut ab = MropeSeq::new();
+        ab.push(90, 5, 4).expect("image a: rows 90..110");
+        ab.push(200, 10, 10).expect("image b: rows 200..300");
+        assert_eq!(hold_outside(&ab, 450, ask), 400, "outside: as asked");
+        assert_eq!(hold_outside(&ab, 270, ask), 0, "inside b, then inside a");
+        assert_eq!(hold_outside(&MropeSeq::new(), 270, ask), 250, "no image");
+        let at = |n: u32| n;
+        assert_eq!(hold_outside(&ab, 300, at), 300, "at b's end: b kept");
+        assert_eq!(hold_outside(&ab, 200, at), 200, "at b's start: none of b");
+        assert_eq!(hold_outside(&ab, 250, at), 200, "inside b: its start");
+        assert_eq!(hold_outside(&ab, 600, |_| 900), 600, "never past the ask");
+    }
+
+    /// A state's images round-trip through the byte form; one that ends past the state's
+    /// positions, images out of order and a truncated record are refused by name.
+    #[test]
+    fn images_round_trip_through_the_byte_form() {
+        use crate::checkpoint::bytes::{Put, Take};
+        let mut ab = MropeSeq::new();
+        ab.push(13, 20, 12).expect("image a: rows 13..253");
+        ab.push(260, 4, 2).expect("image b: rows 260..268");
+        let put = |seq: &MropeSeq| {
+            let mut bytes = Vec::new();
+            let mut w = Put::new(&mut bytes);
+            put_images(&mut w, seq).expect("put");
+            w.flush().expect("flush");
+            drop(w);
+            bytes
+        };
+        let bytes = put(&ab);
+        assert_eq!(bytes.len(), 4 + 2 * 16, "a count, then 16 bytes an image");
+        let back = take_images(&mut Take::new(&mut bytes.as_slice()), 268).expect("take");
+        assert_eq!(back.grids(), ab.grids(), "the same images");
+        assert!(back.first_difference(&ab).is_none());
+        assert!(
+            take_images(&mut Take::new(&mut bytes.as_slice()), 267).is_err(),
+            "image b past a state of 267 positions"
+        );
+        assert!(
+            take_images(&mut Take::new(&mut &bytes[..bytes.len() - 1]), 268).is_err(),
+            "a truncated record"
+        );
+        let mut swapped = bytes[..4].to_vec();
+        swapped.extend_from_slice(&bytes[20..]);
+        swapped.extend_from_slice(&bytes[4..20]);
+        assert!(
+            take_images(&mut Take::new(&mut swapped.as_slice()), 268).is_err(),
+            "images out of order"
+        );
+        let none = put(&MropeSeq::new());
+        let back = take_images(&mut Take::new(&mut none.as_slice()), 0).expect("take none");
+        assert!(back.is_empty());
     }
 
     /// A hybrid body that checkpoints every 512 positions (its ubatch) and took a prompt of
