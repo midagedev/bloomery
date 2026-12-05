@@ -101,6 +101,25 @@ fn a_helper_leaves_its_openers_one_cpu_mask() {
         }
         other => println!("SKIP the sibling case: cpu {c}'s sibling is {other:?}"),
     }
+
+    // A whole core: the cpu and its SMT sibling when the core has one, the cpu
+    // alone when it has none; the list names the first cpu and the mask's size.
+    let mut core = vec![c];
+    core.extend(sibling_of(c));
+    core.sort_unstable();
+    let (seen, pinned) = helper_mask("helper-test-core", wide, Placement::Core(c));
+    assert_eq!(pinned, Some(c), "core of cpu {c} asked for");
+    assert_eq!(seen, core, "a helper on the core of cpu {c}");
+    let listed = helpers()
+        .into_iter()
+        .find(|h| h.name == "helper-test-core")
+        .expect("the helper is listed");
+    assert_eq!(
+        (listed.asked, listed.pinned, listed.cpus),
+        (Placement::Core(c), Some(c), core.len()),
+        "the list names the core asked for and the mask it got"
+    );
+    assert_eq!(Placement::Core(c).to_string(), format!("core:{c}"));
 }
 
 /// A scoped thread a caller spawned itself inherits its opener's one-cpu mask

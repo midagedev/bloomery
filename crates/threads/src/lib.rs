@@ -25,11 +25,19 @@
 //! affinity (`pin_caller` opts in). `BLOOMERY_THREADS=1` spawns nothing at all
 //! and the caller runs the whole range inline, so the single-threaded path
 //! pays no barrier cost.
+//!
+//! A load with a node tier link ([`bloomery_levers::link_pump`]) has a pump
+//! thread that spins on a logical cpu for the load's life. By default it
+//! floats and the pool is planned as it is without a link. With
+//! `BLOOMERY_LINK_PUMP=pin` the pool is planned with it: one physical core
+//! smaller when `BLOOMERY_THREADS` is unset. Either way the plan's
+//! [`PoolPlan::pump`] names the core the pump is pinned to and why, or why it
+//! floats.
 
 pub mod helper;
 mod topology;
 
-pub use topology::{Cut, PoolPlan};
+pub use topology::{Cut, PoolPlan, PumpSeat, SeatWhy};
 use topology::{Shape, Spread, ccd_slot, detect_topology};
 
 use std::any::Any;
@@ -101,7 +109,7 @@ pub struct Pool {
     nthreads: usize,
     spin: u64,
     /// Where the threads can sit: the topology as detected, cut to the
-    /// process's cpu mask — see [`Shape::of`].
+    /// process's cpu mask — see [`Shape::for_link`].
     shape: Shape,
     pin_failed: AtomicBool,
     /// Whether [`Pool::pin_caller`] pinned its thread.
@@ -422,10 +430,14 @@ impl Pool {
         // leaves; a value the lever does not take — zero, a word — or a
         // retired lever that is set panics by name. SMT siblings are a
         // deliberate opt-in, not the default: this tier is bandwidth-bound.
-        // BLOOMERY_SPIN is the spin before a waiting thread parks.
+        // BLOOMERY_SPIN is the spin before a waiting thread parks. A node tier
+        // link whose pump is pinned (`bloomery_levers::link_pump`,
+        // BLOOMERY_LINK_PUMP=pin) plans the pool beside its pump's core: with
+        // the count unset, one core fewer; the default pump floats.
         let levers =
             bloomery_levers::pool_levers().unwrap_or_else(|e| panic!("the worker pool: {e}"));
-        let shape = shape_now(levers.threads)
+        let link = bloomery_levers::link_pump().unwrap_or_else(|e| panic!("the worker pool: {e}"));
+        let shape = shape_now(levers.threads, link)
             .unwrap_or_else(|e| panic!("the worker pool: sched_getaffinity: {e}"));
         // What the process is cut from is said once, where the cut is made.
         for line in shape.lines() {
@@ -751,9 +763,15 @@ fn mask_cpus() -> std::io::Result<Vec<u32>> {
 }
 
 /// The pool's shape from this machine: its sysfs topology cut to the calling
-/// thread's cpu mask, with `threads` participants or one a core.
-fn shape_now(threads: Option<usize>) -> std::io::Result<Shape> {
-    Ok(Shape::of(detect_topology(), &mask_cpus()?, threads))
+/// thread's cpu mask, with `threads` participants or one a core (one fewer
+/// for a pinned node link pump, [`Shape::for_link`]).
+fn shape_now(threads: Option<usize>, link: bloomery_levers::LinkPump) -> std::io::Result<Shape> {
+    Ok(Shape::for_link(
+        detect_topology(),
+        &mask_cpus()?,
+        threads,
+        link,
+    ))
 }
 
 /// Where the pool's threads would sit if it were built now — the sysfs
@@ -762,7 +780,8 @@ fn shape_now(threads: Option<usize>) -> std::io::Result<Shape> {
 /// ([`report`]) before a load builds the pool.
 pub fn plan_pool() -> Result<PoolPlan, String> {
     let levers = bloomery_levers::pool_levers().map_err(|e| e.to_string())?;
-    shape_now(levers.threads)
+    let link = bloomery_levers::link_pump().map_err(|e| e.to_string())?;
+    shape_now(levers.threads, link)
         .map(|s| s.plan())
         .map_err(|e| format!("sched_getaffinity: {e}"))
 }
@@ -771,7 +790,7 @@ pub fn plan_pool() -> Result<PoolPlan, String> {
 /// pool's default thread count is (one a core), for a caller that sizes its own work by the
 /// machine's cores.
 pub fn physical_cores() -> Result<usize, String> {
-    shape_now(None)
+    shape_now(None, bloomery_levers::LinkPump::None)
         .map(|s| s.physical)
         .map_err(|e| format!("sched_getaffinity: {e}"))
 }
@@ -805,7 +824,8 @@ pub fn pin(cpu: u32) -> std::io::Result<()> {
 /// shares cpus with (the mask's cpus are not known to be one a core) or the
 /// host has fewer physical cores than `t`.
 pub fn pinned_cpus(t: usize) -> Result<Vec<u32>, String> {
-    let shape = shape_now(None).map_err(|e| format!("sched_getaffinity: {e}"))?;
+    let shape = shape_now(None, bloomery_levers::LinkPump::None)
+        .map_err(|e| format!("sched_getaffinity: {e}"))?;
     if !shape.topology_read || shape.cut.as_ref().is_some_and(|cut| cut.from_mask) {
         return Err(
             "sysfs lists no cpu topology the process's mask shares cpus with: the mask's \

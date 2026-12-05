@@ -8,7 +8,8 @@
 //! take turns with the step on it. [`spawn_helper`] places the new thread
 //! before its body runs, as its [`Placement`] says: on a cpu, on the SMT sibling of a cpu (the pool
 //! runs one thread a physical core, so each core's other logical cpu idles),
-//! or floating. A pin the kernel refuses, or a sibling a core does not have,
+//! on a whole core (a cpu and its sibling, a core the pool leaves), or
+//! floating. A pin the kernel refuses, or a sibling a core does not have,
 //! floats instead, and the list says so; floating off an inherited one-cpu
 //! mask widens the mask to every cpu (the kernel keeps it inside the
 //! process's cpuset). A mask that cannot be read or widened is a named error
@@ -75,6 +76,10 @@ pub enum Placement {
     Pin(usize),
     /// Pinned to the SMT sibling of this cpu.
     Sibling(usize),
+    /// Pinned to the whole core of this cpu: the cpu and its SMT sibling (the
+    /// cpu alone on a core without one). A core the worker pool leaves, for
+    /// a thread that spins.
+    Core(usize),
     /// Floating.
     Float,
 }
@@ -84,6 +89,7 @@ impl std::fmt::Display for Placement {
         match self {
             Placement::Pin(c) => write!(f, "pin:{c}"),
             Placement::Sibling(c) => write!(f, "sibling:{c}"),
+            Placement::Core(c) => write!(f, "core:{c}"),
             Placement::Float => f.write_str("float"),
         }
     }
@@ -155,7 +161,8 @@ pub struct Helper {
     pub name: String,
     /// What it asked for.
     pub asked: Placement,
-    /// The cpu it is pinned to; `None` when it floats.
+    /// The cpu it is pinned to (the core's own cpu for [`Placement::Core`]);
+    /// `None` when it floats.
     pub pinned: Option<usize>,
     /// Cpus in its mask once placed.
     pub cpus: usize,
@@ -205,12 +212,13 @@ where
     let handle = std::thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
-            let cpu = match asked {
-                Placement::Pin(c) => Some(c),
-                Placement::Sibling(c) => sibling_of(c),
-                Placement::Float => None,
+            let cpus = match asked {
+                Placement::Pin(c) => vec![c],
+                Placement::Sibling(c) => sibling_of(c).into_iter().collect(),
+                Placement::Core(c) => std::iter::once(c).chain(sibling_of(c)).collect(),
+                Placement::Float => Vec::new(),
             };
-            let placed = place(cpu).and_then(|p| Ok((p, mask()?.len())));
+            let placed = place(&cpus).and_then(|p| Ok((p, mask()?.len())));
             let ok = placed.is_ok();
             if placed_tx.send(placed).is_ok() && ok {
                 body();
@@ -245,7 +253,7 @@ where
 /// every cpu, so the thread does not take turns with the spawner on its cpu.
 /// A mask that cannot be read or widened is a named error.
 pub fn float_caller() -> Result<(), HelperError> {
-    place(None).map(|_| ())
+    place(&[]).map(|_| ())
 }
 
 /// The calling thread's SMT sibling when it is pinned to one cpu. `None` for
@@ -306,11 +314,12 @@ fn sole_cpu() -> Result<Option<usize>, HelperError> {
     })
 }
 
-/// Place the calling thread: pinned to `cpu` when one is asked for and the
-/// kernel allows it (`Some`), else floating (`None`), a one-cpu mask widened.
-fn place(cpu: Option<usize>) -> Result<Option<usize>, HelperError> {
-    if let Some(c) = cpu
-        && pin_to(c)
+/// Place the calling thread: pinned to `cpus` when any are asked for and the
+/// kernel allows it (`Some` of the first), else floating (`None`), a one-cpu
+/// mask widened.
+fn place(cpus: &[usize]) -> Result<Option<usize>, HelperError> {
+    if let Some(&c) = cpus.first()
+        && pin_to(cpus)
     {
         return Ok(Some(c));
     }
@@ -326,10 +335,11 @@ fn float_everywhere() -> bool {
     os::float_everywhere().is_ok()
 }
 
-/// Pin the calling thread to one logical cpu; false when the kernel refuses
-/// (a container, a cpu outside the process's set).
-fn pin_to(cpu: usize) -> bool {
-    u32::try_from(cpu).is_ok_and(|c| os::pin(c).is_ok())
+/// Pin the calling thread to `cpus`; false when the kernel refuses (a
+/// container, a cpu outside the process's set).
+fn pin_to(cpus: &[usize]) -> bool {
+    let cpus: Result<Vec<u32>, _> = cpus.iter().map(|&c| u32::try_from(c)).collect();
+    cpus.is_ok_and(|cpus| os::set_mask(&cpus).is_ok())
 }
 
 /// The cpus of a sysfs cpu list (`0,32`, `0-1`, `0-3,8`); a malformed entry

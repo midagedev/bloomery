@@ -43,9 +43,9 @@ pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
     ENGRAM_HELPER, EXPERT_RANK, FORCE_IDS, GEN_SLOTS, GEN_SLOTS_MAX, HOST_LANES,
     HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM, KV_FLOOR, KV_HOST,
-    LANE_PREFETCH, LANE_PREFETCH_DEFAULT, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH, MTP_WINDOWS,
-    NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ, PICK_JOBS,
-    PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP,
+    LANE_PREFETCH, LANE_PREFETCH_DEFAULT, LINK_PUMP, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH,
+    MTP_WINDOWS, NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ,
+    PICK_JOBS, PICK_JOBS_MAX, PIN_MAIN, PREFILL, PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP,
     PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX, QWEN3_KV, QWEN38_EXPERTS, R8, RESIDENCY, ROUTE_TRACE,
     SCREEN, SPIN, STEP_STATS, THREADS, TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
 };
@@ -1203,6 +1203,11 @@ pub(crate) enum Scope<'a> {
     /// ([`node_lend`]), read where a placed load builds the machine, below
     /// every binary's `main`.
     NodeLend,
+    /// Where a node tier link's pump runs ([`link_pump`]): its own lever with
+    /// the two it needs to know a node link is asked, [`TIER_NODES`] and
+    /// [`TIER_LINK`], read where the worker pool is planned and where the
+    /// pump starts, below every binary's `main`.
+    LinkPump,
     /// The cards' budget ([`card_budget`]), read where a placement meets the
     /// census, below every binary's `main`, which still refuses it in a
     /// binary that does not act on it; and the cards' margin
@@ -1247,6 +1252,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
     };
     let link = |name: &str| name == TIER_LINK;
     let nodes = |name: &str| name == TIER_NODES;
+    let pump = |name: &str| name == LINK_PUMP;
     let words = |name: &str| name == WORD_OPS;
     let lend = |name: &str| name == NODE_LEND;
     let hook = |name: &str| name == NEED_HOOK;
@@ -1260,6 +1266,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
                     || nvtier(row.name)
                     || link(row.name)
                     || nodes(row.name)
+                    || pump(row.name)
                     || words(row.name)
                     || lend(row.name)
                     || hook(row.name)
@@ -1276,6 +1283,11 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
             (Site::Parsed { .. }, Scope::Need) if hook(row.name) || row.name == HOST_LOCK => true,
             (Site::Parsed { .. }, Scope::TierLink) if link(row.name) => true,
             (Site::Parsed { .. }, Scope::TierNodes) if nodes(row.name) || link(row.name) => true,
+            (Site::Parsed { .. }, Scope::LinkPump)
+                if pump(row.name) || nodes(row.name) || link(row.name) =>
+            {
+                true
+            }
             (Site::Parsed { .. }, Scope::WordOps) if words(row.name) => true,
             (Site::Parsed { .. }, Scope::NodeLend) if lend(row.name) => true,
             (Site::Parsed { .. }, Scope::CardBudget)
@@ -4210,6 +4222,60 @@ pub fn tier_nodes() -> Result<Vec<SocketAddr>, LeverError> {
         None => Ok(Vec::new()),
         Some(Value::Addrs(a)) => Ok(a.clone()),
         v => panic!("{TIER_NODES} holds {v:?}, not socket addresses"),
+    }
+}
+
+/// What a load's levers ask of the pump thread of a node tier link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkPump {
+    /// The load has no node tier link ([`TIER_NODES`] unset, or the page
+    /// shared with the node): no pump thread of the stage's to place.
+    None,
+    /// A node tier link, its pump pinned to a core the worker pool leaves
+    /// (`BLOOMERY_LINK_PUMP=pin`, the opt-in).
+    Pin,
+    /// A node tier link, its pump floating because it was asked to
+    /// (`BLOOMERY_LINK_PUMP=float`).
+    Float,
+    /// A node tier link and the lever unset: the default, the pool every core
+    /// and the pump floating, as a load behaved before the lever existed.
+    FloatDefault,
+}
+
+/// [`LINK_PUMP`] with the lever pair that says a node tier link is asked
+/// ([`TIER_NODES`] names a node and [`TIER_LINK`] is `rdma` or `tcp`), from
+/// the process environment, parsed as [`at_main`] parses them, and refused
+/// when one is set to a value its kind does not take and when a retired name
+/// is set. Nothing else. One reading for the worker pool, which plans one
+/// core fewer only for a pinned pump (`BLOOMERY_LINK_PUMP=pin`), and for the
+/// pump's start, which sits where the pool left a core or floats.
+pub fn link_pump() -> Result<LinkPump, LeverError> {
+    let env = process_env();
+    Ok(link_pump_of(&read(&env, Scope::LinkPump)?))
+}
+
+/// [`link_pump`] of a reading that holds its three rows.
+fn link_pump_of(levers: &Levers) -> LinkPump {
+    let nodes = match &levers.entry(TIER_NODES).value {
+        None => false,
+        Some(Value::Addrs(a)) => !a.is_empty(),
+        v => panic!("{TIER_NODES} holds {v:?}, not socket addresses"),
+    };
+    let wire = matches!(
+        &levers.entry(TIER_LINK).value,
+        Some(Value::Word("rdma" | "tcp"))
+    );
+    if !(nodes && wire) {
+        return LinkPump::None;
+    }
+    // Unset holds the registry's default word (`entry.value`), so the default
+    // has one owner; `entry.set` tells the default's float from an asked one.
+    let entry = levers.entry(LINK_PUMP);
+    match (&entry.value, entry.set.is_some()) {
+        (Some(Value::Word("pin")), _) => LinkPump::Pin,
+        (Some(Value::Word("float")), true) => LinkPump::Float,
+        (Some(Value::Word("float")), false) => LinkPump::FloatDefault,
+        (v, _) => panic!("{LINK_PUMP} holds {v:?}, not pin or float"),
     }
 }
 

@@ -1,12 +1,18 @@
 //! Where the pool's threads can sit: the machine's L3 groups read from sysfs
 //! ([`detect_topology`]), cut to the cpus the process may run on
-//! ([`Shape::of`], the one owner of the pool's placement rule), and the
+//! ([`Shape::for_link`], the one owner of the pool's placement rule), and the
 //! report of the result ([`PoolPlan`]) a plan prints before any thread is
-//! spawned. Nothing here calls the kernel's affinity calls: the mask is an
-//! argument, so a test names the mask it cuts by.
+//! spawned. A load with a node tier link also has the pool leave a core for
+//! the link's pump thread ([`PumpSeat`]). Nothing here
+//! calls the kernel's affinity calls: the mask is an argument, so a test names
+//! the mask it cuts by.
 
 use std::fmt;
 use std::ops::Range;
+
+use bloomery_levers::LinkPump;
+
+use crate::helper::Placement;
 
 #[cfg(any(target_os = "linux", test))]
 fn parse_cpu_list(s: &str) -> Vec<u32> {
@@ -37,7 +43,7 @@ pub(crate) struct CcdGroup {
 pub(crate) struct Topology {
     pub(crate) groups: Vec<CcdGroup>,
     /// Sysfs listed the cpus' siblings. `false`: a machine with no topology
-    /// files, whose `groups` are empty; [`Shape::of`] takes the cpus of the
+    /// files, whose `groups` are empty; [`Shape::for_link`] takes the cpus of the
     /// process's mask as the cores of one group.
     pub(crate) read: bool,
 }
@@ -112,7 +118,7 @@ pub(crate) fn detect_topology() -> Topology {
 /// The machine's L3 topology from the processor information the system
 /// lists: one group per shared L3, its cores' cpus and its size. A system
 /// that lists no L3 (a virtual machine) reads as no topology, which
-/// [`Shape::of`] stands the mask's cpus in for.
+/// [`Shape::for_link`] stands the mask's cpus in for.
 #[cfg(windows)]
 pub(crate) fn detect_topology() -> Topology {
     let groups = os::l3_groups().unwrap_or_else(|e| panic!("the processor topology: {e}"));
@@ -154,7 +160,7 @@ fn detect_with(read: &dyn Fn(&str) -> std::io::Result<String>) -> Topology {
     }
     if groups.is_empty() {
         // No sysfs topology (container?): no groups. The mask's cpus stand in
-        // for them ([`Shape::of`]), so the pool still has a default thread
+        // for them ([`Shape::for_link`]), so the pool still has a default thread
         // count of the cpus there are.
         return Topology {
             groups: Vec::new(),
@@ -262,9 +268,18 @@ pub(crate) struct Shape {
     pub(crate) cut: Option<Cut>,
     /// Sysfs listed the topology ([`Topology::read`]).
     pub(crate) topology_read: bool,
+    /// Where a node tier link's pump sits; `None` for a load with no such link.
+    pub(crate) pump: Option<PumpSeat>,
 }
 
 impl Shape {
+    /// [`Shape::for_link`] of a load with no node tier link: the placement
+    /// rule a test reads on its own.
+    #[cfg(test)]
+    pub(crate) fn of(topology: Topology, mask: &[u32], threads: Option<usize>) -> Shape {
+        Shape::for_link(topology, mask, threads, LinkPump::None)
+    }
+
     /// `topology` cut to `mask` (the cpus the process may run on), with
     /// `threads` participants or, `None`, one per allowed core. A core whose
     /// lowest cpu the mask leaves out is represented by its lowest allowed
@@ -273,7 +288,21 @@ impl Shape {
     /// A mask that shares no cpu with the topology takes its own cpus as one
     /// group of one-cpu cores, and so does a topology sysfs did not list
     /// (`read` false), which has no cpus to cut and so no cut to name.
-    pub(crate) fn of(topology: Topology, mask: &[u32], threads: Option<usize>) -> Shape {
+    ///
+    /// A load whose levers ask `link`, a node tier link, has a pump thread
+    /// that spins on a logical cpu for the load's life. With the pump pinned
+    /// (`BLOOMERY_LINK_PUMP=pin`, the opt-in) the pool leaves it a physical
+    /// core: `threads` unset plans the pool one core smaller than the mask
+    /// holds, and the pump sits on the core left; `threads` set stands, and
+    /// the pump sits on a core the pool does not use when the mask holds one.
+    /// A floating pump, asked or by the default, leaves the pool as a load
+    /// with no node link has it. A pump that floats says why ([`SeatWhy`]).
+    pub(crate) fn for_link(
+        topology: Topology,
+        mask: &[u32],
+        threads: Option<usize>,
+        link: LinkPump,
+    ) -> Shape {
         let mut allowed = mask.to_vec();
         allowed.sort_unstable();
         allowed.dedup();
@@ -289,18 +318,23 @@ impl Shape {
         let mut topo = Vec::new();
         let mut kept = Vec::new();
         let mut l3 = Vec::new();
+        // Each kept group's cores' allowed cpus, parallel to `topo`'s primaries.
+        let mut members: Vec<Vec<Vec<u32>>> = Vec::new();
         let mut kept_cpus = 0;
         for g in &topology.groups {
             let mut primaries = Vec::new();
             let mut siblings = Vec::new();
+            let mut cores_here = Vec::new();
             for core in &g.cores {
-                let mut on = core
+                let on: Vec<u32> = core
                     .iter()
                     .copied()
-                    .filter(|c| allowed.binary_search(c).is_ok());
-                if let Some(first) = on.next() {
+                    .filter(|c| allowed.binary_search(c).is_ok())
+                    .collect();
+                if let Some((&first, rest)) = on.split_first() {
                     primaries.push(first);
-                    siblings.extend(on);
+                    siblings.extend_from_slice(rest);
+                    cores_here.push(on);
                 }
             }
             if primaries.is_empty() {
@@ -310,6 +344,7 @@ impl Shape {
             kept.push(primaries.len());
             primaries.extend(siblings);
             topo.push(primaries);
+            members.push(cores_here);
             l3.push(g.l3_bytes);
         }
         let unlisted = allowed.len().saturating_sub(kept_cpus);
@@ -318,6 +353,7 @@ impl Shape {
             kept_cpus = allowed.len();
             topo.push(allowed.clone());
             kept.push(allowed.len());
+            members.push(allowed.iter().map(|&c| vec![c]).collect());
             l3.push(0);
         }
         let kept_cores: usize = kept.iter().sum();
@@ -333,15 +369,20 @@ impl Shape {
                 unlisted,
                 from_mask,
             });
+        let (threads, pump) = PumpSeat::plan(link, threads, physical, |t| {
+            let (ccd, slot) = ccd_slot(t, Spread::of(&topo, &kept));
+            members[ccd][slot].clone()
+        });
         Shape {
             topo,
             cores: kept,
             l3,
             physical,
-            threads: threads.unwrap_or(physical).max(1),
+            threads,
             allowed,
             cut,
             topology_read: topology.read,
+            pump,
         }
     }
 
@@ -418,6 +459,148 @@ impl Shape {
             caller: self.cpu_for(self.threads - 1),
             allowed: self.allowed.clone(),
             cut: self.cut.clone(),
+            pump: self.pump.clone(),
+        }
+    }
+}
+
+/// Where the pump thread of a node tier link sits, decided with the pool's
+/// size ([`Shape::for_link`]): the one owner, so no link kind chooses a cpu
+/// of its own. The thread spins on a logical cpu for the load's life; on a
+/// cpu that shares a core with a pool thread it can slow that thread and the
+/// pool's barrier waits for it, so a pinned pump (`BLOOMERY_LINK_PUMP=pin`,
+/// the opt-in) takes a whole core the pool does not use; the default pump
+/// floats.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PumpSeat {
+    /// The cpus of the core the pump is pinned to, the core's own cpu first
+    /// and its SMT sibling after, every one in the process's mask. Empty: the
+    /// pump floats.
+    pub cpus: Vec<u32>,
+    /// Why the pump sits where it does.
+    pub why: SeatWhy,
+}
+
+/// Why a pump sits where it does ([`PumpSeat::why`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatWhy {
+    /// `BLOOMERY_THREADS` unset and the pump pinned: the pool was planned one
+    /// physical core smaller than the mask holds, and the pump sits on the
+    /// core left.
+    PoolShort,
+    /// `BLOOMERY_THREADS` names fewer threads than the mask has cores: the
+    /// pool keeps that count and the pump sits on a core outside it.
+    ThreadsLeaveCore,
+    /// `BLOOMERY_LINK_PUMP=float`: the pool is the one a load with no node
+    /// link has and the pump floats.
+    Asked,
+    /// `BLOOMERY_LINK_PUMP` unset, whose default is `float`: the pool is the
+    /// one a load with no node link has and the pump floats.
+    Default,
+    /// The mask holds one core: none to leave, the pool is that core and the
+    /// pump floats on it.
+    OneCore,
+    /// `BLOOMERY_THREADS` names as many threads as the mask has cores, or
+    /// more: no core is outside the pool, and the pump floats.
+    ThreadsTakeEveryCore,
+}
+
+impl SeatWhy {
+    /// The reason as a plan's line says it.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            SeatWhy::PoolShort => "pool-one-core-short",
+            SeatWhy::ThreadsLeaveCore => "threads-leave-a-core",
+            SeatWhy::Asked => "link-pump-float",
+            SeatWhy::Default => "link-pump-default-float",
+            SeatWhy::OneCore => "mask-holds-one-core",
+            SeatWhy::ThreadsTakeEveryCore => "threads-take-every-core",
+        }
+    }
+}
+
+impl PumpSeat {
+    /// Where the pump asks to run: the core's cpus ([`Placement::Core`] of
+    /// its own cpu, the sibling joining it), or floating.
+    #[must_use]
+    pub fn placement(&self) -> Placement {
+        match self.cpus.first() {
+            Some(&c) => Placement::Core(c as usize),
+            None => Placement::Float,
+        }
+    }
+
+    /// The load's one line about the pump: where it sits, the pool beside it
+    /// (`pool` participants) and why. `pinned` is the cpu the pump thread
+    /// reports it is pinned to ([`crate::helper::spawn_helper`]); a pin the
+    /// kernel refused floats and the line says so, never the seat's wish.
+    #[must_use]
+    pub fn line(&self, pool: usize, pinned: Option<usize>) -> String {
+        let cpus = self
+            .cpus
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        match (self.cpus.is_empty(), pinned) {
+            (false, Some(_)) => format!(
+                "link pump=pin cpu={cpus} pool={pool} why={}",
+                self.why.word()
+            ),
+            (false, None) => format!(
+                "link pump=float pool={pool} why=pin-refused asked={cpus} seat={}",
+                self.why.word()
+            ),
+            (true, _) => format!("link pump=float pool={pool} why={}", self.why.word()),
+        }
+    }
+
+    /// The pool's participants and the pump's seat for a load whose levers
+    /// ask `link`, over a mask of `physical` cores: `threads` is
+    /// `BLOOMERY_THREADS`; `core` is the cpus of the `t`-th core in the
+    /// pool's placement order ([`ccd_slot`]), so a pool of `n` threads has
+    /// the cores `n..physical` left.
+    fn plan(
+        link: LinkPump,
+        threads: Option<usize>,
+        physical: usize,
+        core: impl Fn(usize) -> Vec<u32>,
+    ) -> (usize, Option<PumpSeat>) {
+        let float = |why| {
+            Some(PumpSeat {
+                cpus: Vec::new(),
+                why,
+            })
+        };
+        match (link, threads) {
+            (LinkPump::None, _) => (threads.unwrap_or(physical).max(1), None),
+            (LinkPump::Float, _) => (threads.unwrap_or(physical).max(1), float(SeatWhy::Asked)),
+            (LinkPump::FloatDefault, _) => {
+                (threads.unwrap_or(physical).max(1), float(SeatWhy::Default))
+            }
+            (LinkPump::Pin, None) if physical < 2 => (1, float(SeatWhy::OneCore)),
+            (LinkPump::Pin, None) => (
+                physical - 1,
+                Some(PumpSeat {
+                    cpus: core(physical - 1),
+                    why: SeatWhy::PoolShort,
+                }),
+            ),
+            (LinkPump::Pin, Some(n)) => {
+                let n = n.max(1);
+                if n < physical {
+                    (
+                        n,
+                        Some(PumpSeat {
+                            cpus: core(n),
+                            why: SeatWhy::ThreadsLeaveCore,
+                        }),
+                    )
+                } else {
+                    (n, float(SeatWhy::ThreadsTakeEveryCore))
+                }
+            }
         }
     }
 }
@@ -554,6 +737,9 @@ pub struct PoolPlan {
     pub allowed: Vec<u32>,
     /// `Some` when the mask took cpus from the topology.
     pub cut: Option<Cut>,
+    /// Where a node tier link's pump sits ([`PumpSeat`]); `None` for a load
+    /// whose levers ask no node link, whose plan is then the pool's alone.
+    pub pump: Option<PumpSeat>,
 }
 
 #[cfg(test)]
@@ -940,6 +1126,255 @@ mod tests {
                 "{msg}"
             );
         }
+    }
+
+    /// A load with no node tier link plans the pool as it always has and has
+    /// no pump seat: the plan is the pool's alone, whatever `threads` says.
+    #[test]
+    fn no_node_link_leaves_the_pool_and_the_plan_as_they_were() {
+        let t = machine(4, 8);
+        for asked in [None, Some(24), Some(32), Some(40)] {
+            let s = Shape::for_link(t.clone(), &all(64), asked, LinkPump::None);
+            assert_eq!(s, Shape::of(t.clone(), &all(64), asked), "{asked:?}");
+            assert_eq!(s.threads, asked.unwrap_or(32), "{asked:?}");
+            assert_eq!(s.plan().pump, None, "{asked:?}");
+        }
+    }
+
+    /// A node link with a pinned pump (`BLOOMERY_LINK_PUMP=pin`, the opt-in)
+    /// and the count unset plans the pool one physical core smaller and seats
+    /// the pump on the core left: the cpu the pool's own rule would give the
+    /// next participant and its SMT sibling, one no participant of the pool
+    /// takes. On the box's shape (4 L3 groups of 8 cores) that is cpu 31 and
+    /// 63.
+    #[test]
+    fn a_node_link_with_the_count_unset_leaves_the_pump_a_core() {
+        let s = Shape::for_link(machine(4, 8), &all(64), None, LinkPump::Pin);
+        assert_eq!((s.physical, s.threads), (32, 31));
+        let seat = s.plan().pump.expect("a node link has a seat");
+        assert_eq!(seat.cpus, vec![31, 63]);
+        assert_eq!(seat.why, SeatWhy::PoolShort);
+        let plan = s.plan();
+        assert_eq!(plan.workers.len(), 30);
+        let pool: Vec<u32> = plan.workers.iter().copied().chain([plan.caller]).collect();
+        assert_eq!(pool.len(), 31);
+        for cpu in &seat.cpus {
+            assert!(!pool.contains(cpu), "cpu {cpu} is in the pool {pool:?}");
+        }
+        // Every other core is one participant's: the pool plus the pump is every core.
+        let mut cores: Vec<u32> = pool.iter().map(|c| c % 32).collect();
+        cores.push(seat.cpus[0] % 32);
+        cores.sort_unstable();
+        assert_eq!(cores, (0..32).collect::<Vec<u32>>());
+    }
+
+    /// PIN(2026-12-05): default float, docs/cards/pumppin-ab2.card. The lever
+    /// unset beside a node link plans the pool exactly as a load with no node
+    /// link does (every core, or the count the user set), the pump floating
+    /// with a seat that names the default; nothing is left to a pump.
+    #[test]
+    fn a_node_link_with_the_lever_unset_plans_the_pool_as_it_was() {
+        let t = machine(4, 8);
+        for asked in [None, Some(24), Some(31), Some(32), Some(40)] {
+            let s = Shape::for_link(t.clone(), &all(64), asked, LinkPump::FloatDefault);
+            let none = Shape::for_link(t.clone(), &all(64), asked, LinkPump::None);
+            assert_eq!(s.threads, asked.unwrap_or(32), "{asked:?}");
+            assert_eq!(s.threads, none.threads, "{asked:?}");
+            let plan = s.plan();
+            let seat = plan.pump.clone().expect("a node link has a seat");
+            assert_eq!(
+                (&seat.cpus, seat.why),
+                (&vec![], SeatWhy::Default),
+                "{asked:?}"
+            );
+            assert_eq!(seat.placement(), Placement::Float, "{asked:?}");
+            assert_eq!(PoolPlan { pump: None, ..plan }, none.plan(), "{asked:?}");
+        }
+    }
+
+    /// `BLOOMERY_LINK_PUMP=float` asked: every core in the pool, the pump
+    /// floating, and the seat says it was asked.
+    #[test]
+    fn a_floating_pump_leaves_the_pool_every_core() {
+        let s = Shape::for_link(machine(4, 8), &all(64), None, LinkPump::Float);
+        assert_eq!(s.threads, 32);
+        let seat = s.plan().pump.expect("a node link has a seat");
+        assert_eq!((seat.cpus, seat.why), (vec![], SeatWhy::Asked));
+        let s = Shape::for_link(machine(4, 8), &all(64), Some(24), LinkPump::Float);
+        assert_eq!(s.threads, 24);
+        assert_eq!(s.plan().pump.map(|p| p.why), Some(SeatWhy::Asked));
+    }
+
+    /// A count the user set stands. The pump takes a core outside the pool
+    /// when the mask has one (the core the pool's rule would give participant
+    /// `n`), and floats, saying why, when the pool takes every core or more.
+    #[test]
+    fn a_set_count_keeps_its_pool_and_the_pump_takes_a_core_outside_it() {
+        let t = machine(4, 8);
+        let s = Shape::for_link(t.clone(), &all(64), Some(24), LinkPump::Pin);
+        assert_eq!(s.threads, 24);
+        let plan = s.plan();
+        let seat = plan.pump.clone().expect("a seat");
+        // Participant 24 is CCD 0's slot 6: cpu 6, sibling 38.
+        assert_eq!(
+            (seat.cpus.clone(), seat.why),
+            (vec![6, 38], SeatWhy::ThreadsLeaveCore)
+        );
+        let pool: Vec<u32> = plan.workers.iter().copied().chain([plan.caller]).collect();
+        assert_eq!(pool.len(), 24);
+        assert!(pool.iter().all(|c| !seat.cpus.contains(c)), "{pool:?}");
+
+        // One thread fewer than the cores, as `pin` with the count unset does.
+        let s = Shape::for_link(t.clone(), &all(64), Some(31), LinkPump::Pin);
+        let seat = s.plan().pump.expect("a seat");
+        assert_eq!(
+            (seat.cpus, seat.why),
+            (vec![31, 63], SeatWhy::ThreadsLeaveCore)
+        );
+
+        for n in [32, 33, 64, 100] {
+            let s = Shape::for_link(t.clone(), &all(64), Some(n), LinkPump::Pin);
+            assert_eq!(s.threads, n);
+            let seat = s.plan().pump.expect("a seat");
+            assert_eq!(
+                (seat.cpus, seat.why),
+                (vec![], SeatWhy::ThreadsTakeEveryCore),
+                "{n} threads over 32 cores"
+            );
+        }
+    }
+
+    /// A mask of one core has none to leave: the pool is that core, the pump
+    /// floats on it and says so, with the count unset or set. A mask of two
+    /// cores leaves the second to the pump.
+    #[test]
+    fn a_mask_with_no_core_to_leave_floats_the_pump_by_name() {
+        let t = machine(4, 8);
+        for mask in [vec![5], vec![5, 37]] {
+            let s = Shape::for_link(t.clone(), &mask, None, LinkPump::Pin);
+            assert_eq!((s.physical, s.threads), (1, 1), "{mask:?}");
+            let seat = s.plan().pump.expect("a seat");
+            assert_eq!(
+                (seat.cpus, seat.why),
+                (vec![], SeatWhy::OneCore),
+                "{mask:?}"
+            );
+            let s = Shape::for_link(t.clone(), &mask, Some(1), LinkPump::Pin);
+            let seat = s.plan().pump.expect("a seat");
+            assert_eq!(
+                (seat.cpus, seat.why),
+                (vec![], SeatWhy::ThreadsTakeEveryCore),
+                "{mask:?}"
+            );
+        }
+        // Two cores of one group: the pool is the first, the pump the second.
+        let s = Shape::for_link(t, &[2, 3, 34, 35], None, LinkPump::Pin);
+        assert_eq!((s.physical, s.threads), (2, 1));
+        let plan = s.plan();
+        assert_eq!(plan.caller, 2);
+        let seat = plan.pump.expect("a seat");
+        assert_eq!((seat.cpus, seat.why), (vec![3, 35], SeatWhy::PoolShort));
+    }
+
+    /// The seat holds only cpus the mask allows: a core whose sibling the mask
+    /// leaves out is seated on its one cpu, and a mask of siblings alone seats
+    /// the sibling that stands for its core; a mask no topology names seats
+    /// one of the mask's own cpus.
+    #[test]
+    fn the_seat_is_inside_the_mask() {
+        let t = machine(4, 8);
+        // Cores 0..2 of group 0, the second without its sibling (cpu 33).
+        let s = Shape::for_link(t.clone(), &[0, 1, 32], None, LinkPump::Pin);
+        assert_eq!((s.physical, s.threads), (2, 1));
+        let seat = s.plan().pump.expect("a seat");
+        assert_eq!(seat.cpus, vec![1]);
+        // Siblings alone: cores 0 and 1 are represented by cpus 32 and 33.
+        let s = Shape::for_link(t.clone(), &[32, 33], None, LinkPump::Pin);
+        let seat = s.plan().pump.expect("a seat");
+        assert_eq!((s.physical, s.threads, seat.cpus), (2, 1, vec![33]));
+        // A mask the topology does not name: each cpu is a core of one group.
+        let s = Shape::for_link(t, &[100, 101, 102], None, LinkPump::Pin);
+        let seat = s.plan().pump.expect("a seat");
+        assert_eq!((s.physical, s.threads, seat.cpus), (3, 2, vec![102]));
+    }
+
+    /// Uneven L3 groups (a 3-core and a 2-core group): the cores the pool
+    /// leaves are the last of its own placement order, whatever the groups'
+    /// shapes, and no participant sits on them.
+    #[test]
+    fn the_core_left_is_the_pools_last_even_over_uneven_groups() {
+        let t = Topology {
+            groups: vec![
+                CcdGroup {
+                    cores: (0..3).map(|c| vec![c, 10 + c]).collect(),
+                    l3_bytes: 0,
+                },
+                CcdGroup {
+                    cores: (3..5).map(|c| vec![c, 10 + c]).collect(),
+                    l3_bytes: 0,
+                },
+            ],
+            read: true,
+        };
+        let mask: Vec<u32> = (0..5).chain(10..15).collect();
+        let s = Shape::for_link(t, &mask, None, LinkPump::Pin);
+        assert_eq!((s.physical, s.threads), (5, 4));
+        let plan = s.plan();
+        let seat = plan.pump.clone().expect("a seat");
+        let pool: Vec<u32> = plan.workers.iter().copied().chain([plan.caller]).collect();
+        assert_eq!(pool.len(), 4);
+        assert!(
+            pool.iter().all(|c| !seat.cpus.contains(c)),
+            "{pool:?} {seat:?}"
+        );
+        assert_eq!(seat.cpus.len(), 2);
+        assert_eq!(seat.cpus[1], seat.cpus[0] + 10);
+    }
+
+    /// The load's pump line says the pin that held, the float and its reason,
+    /// and a refused pin as a float, never as the seat's wish; the seat asks
+    /// the core's first cpu or floating.
+    #[test]
+    fn the_pump_line_says_where_the_pump_sits_and_why() {
+        let seat = Shape::for_link(machine(4, 8), &all(64), None, LinkPump::Pin)
+            .plan()
+            .pump
+            .expect("a seat");
+        assert_eq!(seat.placement(), Placement::Core(31));
+        assert_eq!(
+            seat.line(31, Some(31)),
+            "link pump=pin cpu=31,63 pool=31 why=pool-one-core-short"
+        );
+        assert_eq!(
+            seat.line(31, None),
+            "link pump=float pool=31 why=pin-refused asked=31,63 seat=pool-one-core-short"
+        );
+        let float = Shape::for_link(machine(4, 8), &all(64), None, LinkPump::Float)
+            .plan()
+            .pump
+            .expect("a seat");
+        assert_eq!(float.placement(), Placement::Float);
+        assert_eq!(
+            float.line(32, None),
+            "link pump=float pool=32 why=link-pump-float"
+        );
+        let unset = Shape::for_link(machine(4, 8), &all(64), None, LinkPump::FloatDefault)
+            .plan()
+            .pump
+            .expect("a seat");
+        assert_eq!(unset.placement(), Placement::Float);
+        assert_eq!(
+            unset.line(32, None),
+            "link pump=float pool=32 why=link-pump-default-float"
+        );
+        let one = Shape::for_link(machine(4, 8), &[5, 37], None, LinkPump::Pin)
+            .plan()
+            .pump
+            .expect("a seat");
+        assert_eq!(
+            one.line(1, None),
+            "link pump=float pool=1 why=mask-holds-one-core"
+        );
     }
 
     /// A sysfs cpu list reads ranges and singles in order.

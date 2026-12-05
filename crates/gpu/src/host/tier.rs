@@ -2349,7 +2349,7 @@ impl TierCard {
                 let mut end = layout.remote_end(&page.link, index, Reader::Stage, n.local_ip()?)?;
                 let endpoint = end.endpoint(0x100);
                 let peer = n.bind_remote(layout.tiers, index, &endpoint)?;
-                end.connect(0x100, &peer)?;
+                end.connect_stage(0x100, &peer)?;
                 page.link.keep_remote(end);
             }
             TierSide::Node(n) => {

@@ -1,0 +1,37 @@
+# Round ergoproxy, the published K-EXAONE-2.0 IQ2_XXS file (copied by the lead's word from /data/moved/models/exaone to /models/exaone-iq2xxs: the IQ1_S gate/up
+# mix docs/cards/ergordma-nodeproxy.card was drafted for is on no disk of the box or the Spark, 2026-12-05). This file is the one exaone-spark-1114's TCP
+# row read (9.59 tok/s against 9.64..9.94 alone, R 0.98, A6000), so this row is its RDMA pair on the 5090.
+# Plan lines read before this card [measured, bloomery-serve --plan, 5090, ctx 8192, HEAD 0f9a3ab3a]: place a: card_experts=1025 (13.9 GB), host_experts=18431
+# (250.0 GB), residency mid-p6-s1 pool_shrunk, need 258.8 GB against room 260.0 GB; place bp with the Spark node at BLOOMERY_CARD_BUDGET=100G: card_experts=1025,
+# host_experts=10807 (146.6 GB), so the node holds 19,456 - 1,025 - 10,807 = 7,624 experts (103.4 GB of the GB10's 104.4 GB), residency mid-p0-s1, host need 161.7 GB.
+# Paper [derived, exnight/exaone-spark-model.py with these card counts and the RDMA link constants 12.25 GB/s, RTT 8 us; ergoproxy_paper.py]: one expert read
+# 151.4 us (measured 151); host leg a layer alone = 8 x 18,431/19,456 = 7.578 reads x 151.4 us = 1.147 ms (the measured 1.159 ms at 771 card experts, ctx 262,144),
+# 87.2 ms a step; the 5090's card front is unmeasured (9..13 ms, the A6000's 16.0 scaled by trunk bytes over bandwidth), PCIe 1.7 ms: alone 97.9..101.9 ms =
+# 9.8..10.2 tok/s. Node arm: host reads a layer 4.44 x 151.4 us = 0.67 ms (+ 40 us send, x 1.00..1.10 pool tax) = 0.71..0.78 ms, node leg 3.13 reads x 13.566 MB /
+# 209 GB/s = 203 us + 27 us wire = 0.23 ms, under the host leg: step = front + PCIe + 76 x max(host, node) = 64.9..72.0 ms = 13.9..15.4 tok/s. R = 1.42..1.51 with no
+# tax, 1.38..1.47 with the pump's one core of 32, 1.32..1.40 at a 10 % tax. Serial (the node leg adds after the host leg) 82..88 ms, R 1.09..1.19. The one open term
+# is whether the node leg hides under the host leg over RDMA: the TCP row (R 0.98) sits on the model's SERIAL end with TCP constants (0.99) though the code
+# order (nodeasync.card) is the overlapped one. Resource timeline a step, node arm [derived]: host CPU ~56 ms (DRAM ~0.4 ms a layer under it), card SMs ~11 ms
+# front (serial), GB10 ~17 ms (25 % of the step), link ~1 ms (9 MB), PCIe ~2 ms, NVMe 0 when warm; the wall is front + sum of layers' max(host, node) + PCIe,
+# not a sum of the resources. The busiest unit (host CPU, 56 of ~68 ms) is the bound only if the node hides; the GB10 demand (17 ms) is under it.
+kind: ab
+question: does the RDMA node tier cut a host-bound Flint-program decode step by the derived share on the 5090, i.e. does the node leg hide under the host leg when the host leg is 85 % of the step
+term: tg tok/s @ n=127, prompt 4096 corpus-prose ids, ctx 8192 one slot, K-EXAONE-2.0 IQ2_XXS published file (/models/exaone-iq2xxs), RTX 5090 + 32-core host + the Spark's GB10 over RDMA (changed arm), draft off, warm rows (no [cold] tag)
+unit: %
+predict: 35..50
+rounds: 3
+sd: 1.5 % exaone-speed-1114 off rows 10.43/10.40/10.45 and bp 10.40/10.44/10.41 (the published file's own off rows 9.64/9.91/9.94 span 3 %), warm same-binary rows
+condition: one bloomery-serve binary of HEAD 0f9a3ab3a, BLOOMERY_MODEL=exaone-moe, BLOOMERY_REF_MODEL=/models/exaone-iq2xxs first shard, DEPTH_SERVE_CTX=8192 DEPTH_SERVE_N=128; both arms env=BLOOMERY_DRAFT=off, the changed arm also BLOOMERY_TIER_LINK=rdma,BLOOMERY_TIER_NODES=10.42.0.2:19000,BLOOMERY_CARD_BUDGET=100G (the runner puts a node arm at place bp, the base arm place unset, plan a); the Spark's tier_server (flint, packed, same tree) restarted by its loop before each load, fed open (no model file on the Spark), MemAvailable on the Spark over 112 GB and no compute process on the GB10; the node arm's plan line names place=bp and a node of 7,000+ experts, majflt under 500 a row on both arms (the base arm's room is 1.3 GB over its need, a [cold] base row is out of the mean), no compute process on the 5090 but ours; once mid-window ps -L -o tid,psr,comm -p <serve pid> names the cpus of tier-link-pump against the pool's
+decide-in: R holds (+35 % or more): Ergo's node placement is priced at the same share and becomes the round after ergo0's card leg; the same sitting's plan lines price the 2.6 bpw file (c); open the node block leg (prefill) next
+decide-below: under +35 %: the host leg is taxed or the node leg is serial. +10..+35 %: run the BLOOMERY_THREADS=31 arm and read the per-layer node wait, price the pump off the pool's cores first. Under +10 %: the node does not hide on the LegTier path over RDMA either, so no Ergo node build; Ergo ships ws alone (a)
+decide-above: over +50 %: read both plan lines (card_experts, node experts) and majflt; a cold base row is not a node gain
+# outcome 2026-12-05 (round ergoproxy, one sitting 18:25..18:38Z, 3 rounds; bloomery-serve sha256 f0fb973e7070 built at HEAD c2322a3d2, the Spark's tier_server
+#  sha256 cd3d34097f42 (flint, packed) built from the same tree; the condition above names 0f9a3ab3a, the first build: HEAD moved three times during the round).
+#  Every one of the six rows is [cold], so the runner printed no mean and no difference: this card's term (warm rows) was not measured. Rows, tg tok/s (majflt):
+#  base r1 10.13 (14,526), r2 8.44 (109,856), r3 9.81 (160,009); node r1 10.97 (276,584), r2 11.51 (280,134), r3 10.98 (380,914). Paired node/base from the cold rows
+#  [derived, not credited]: 1.083 / 1.364 / 1.119, mean 1.189 +-0.379 (95 %, df 2). The node arm is tight (mean 11.15, sd 2.8 %, step 89.7 ms) against the predicted
+#  13.9..15.4 (64.9..72.0 ms) and at the serial model's end (R 1.09..1.19 of a 10.0 base, 11.4 tok/s [derived]); the base arm scatters 9.5 % with its page cache (room 260.0 GB
+#  against need 258.8 GB, as the plan line read before the card). Mid-window ps -L (3 node servers, 5 samples each): tier-link-pump spins at 99.7..100 % on cpu 48 in 11 of
+#  15 samples, cpu 48 being the SMT sibling of pool cpu 16 (also 55, 61, 33 siblings and once 17, a pool cpu itself). Next by the card's decide-below (+10..+35 % band, taking
+#  the base at its model value 10.0 or its least-faulting row 10.13: +10..+12 %): the BLOOMERY_THREADS=31 arm with warm rows (DEPTH_SERVE_FOLD=depths so a server's second
+#  request is warm), and the per-layer node wait; the cold flag is the node arm's prompt walk reading the node's 103 GB share from the file (276..381 k faults).

@@ -65,6 +65,7 @@ pub const NVTIER_EVICT: &str = "BLOOMERY_NVTIER_EVICT";
 pub const TIER_LINK: &str = "BLOOMERY_TIER_LINK";
 pub const TIER_NODES: &str = "BLOOMERY_TIER_NODES";
 pub const TP_NODES: &str = "BLOOMERY_TP_NODES";
+pub const LINK_PUMP: &str = "BLOOMERY_LINK_PUMP";
 pub const WORD_OPS: &str = "BLOOMERY_WORD_OPS";
 pub const SCREEN: &str = "BLOOMERY_SCREEN";
 pub const SCHEMAJUMP: &str = "BLOOMERY_SCHEMAJUMP";
@@ -647,6 +648,37 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               requires `BLOOMERY_TIER_LINK=rdma`, and `BLOOMERY_TIER_NODES` is not set beside \
               it. GLM-5.3-Flash's `--place tp --plan` reads it. Read where a load takes its \
               placement.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: LINK_PUMP,
+        class: Class::A,
+        kind: Kind::Words(&["pin", "float"]),
+        default: Unset::Is("float"),
+        doc: "Where the pump thread of a node tier link runs (`BLOOMERY_TIER_NODES` with \
+              `BLOOMERY_TIER_LINK=rdma` or `tcp`; a load with no such link has nothing to place). \
+              The pump spins on one logical cpu while the load lives, so on a cpu that shares a \
+              core with a worker-pool thread it can slow that thread, and the pool's barrier waits \
+              for it. `float` (the default): the worker pool is the one a load with no node link \
+              has (`BLOOMERY_THREADS`, else every physical core the cpu mask holds) and the pump \
+              floats over the process's cpus. `pin`, the opt-in: the worker pool is \
+              planned one physical core smaller than the process's cpu mask holds and the pump is \
+              pinned to the core it leaves (that core's cpu and its SMT sibling); with \
+              `BLOOMERY_THREADS` set the pool keeps that count and the pump is pinned to a core \
+              outside it when the cpu mask has one, else it floats. Measured, K-EXAONE IQ2_XXS, \
+              RTX 5090 + one node over RDMA, tg tok/s @ n=127, prompt 4096, third request of a \
+              server: float 14.58, pin 14.80, +1.5 % (95 % −1.0..+4.0), 4 paired rounds \
+              (docs/cards/pumppin-ab2.card); first requests of a fresh server +5.2 % (95 % \
+              +0.7..+9.6) [derived from 8 pairs over two sittings]. Only the pump's place and \
+              the pool's size differ, so a token is the same under either. The load prints one \
+              `link pump=` line naming where the pump sits and why (`why=link-pump-default-float` \
+              with the lever unset); a pin the kernel refuses, a cpu mask of one core and a \
+              `BLOOMERY_THREADS` that takes every core each float and the line says so. Read where \
+              the worker pool is planned and where a node link's pump starts \
+              (`bloomery_levers::link_pump`), below every binary's `main`.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

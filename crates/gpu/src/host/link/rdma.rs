@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use bloomery_verbs::{Endpoint, MAX_CHAIN, Nic, Qp, Region, WC_RDMA_WRITE, Wc, Write};
+use threads::helper::Placement;
 
 use super::path::PeerPath;
 use super::pump::{Crossing, Half, Move, PostCols, Reader, Wire};
@@ -170,6 +171,16 @@ impl RdmaEnd {
     /// Connect to the other end's `remote`, this end's sends starting at
     /// `psn`, and start the pump thread.
     pub fn connect(&mut self, psn: u32, remote: &Endpoint) -> Result<(), GpuError> {
+        self.connect_at(psn, remote, Placement::Float)
+    }
+
+    /// [`RdmaEnd::connect`] with the pump thread on `at`.
+    pub(super) fn connect_at(
+        &mut self,
+        psn: u32,
+        remote: &Endpoint,
+        at: Placement,
+    ) -> Result<(), GpuError> {
         let what = "the link's RDMA end";
         {
             let wire = &mut self.end().lock().1;
@@ -179,8 +190,14 @@ impl RdmaEnd {
             wire.peer = Some((remote.addr, remote.rkey));
         }
         let side: Arc<dyn Side> = self.end().clone();
-        self.pump = Some(Pump::start(vec![side]).map_err(|e| GpuError::plan(what, e))?);
+        self.pump = Some(Pump::start_at(vec![side], at).map_err(|e| GpuError::plan(what, e))?);
         Ok(())
+    }
+
+    /// The cpu the connected end's pump thread is pinned to; `None` when it
+    /// floats or the end is not connected.
+    pub(super) fn pump_pinned(&self) -> Option<usize> {
+        self.pump.as_ref().and_then(|p| p.pinned)
     }
 
     /// Release every counter `ends` carry until the ends drop: each end stops

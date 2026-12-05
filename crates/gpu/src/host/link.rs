@@ -176,9 +176,14 @@ impl RemoteEnd {
     /// and start the pump thread; a peer of the other wire is refused by
     /// name before anything connects.
     pub(super) fn connect(&mut self, psn: u32, peer: &Peer) -> Result<(), GpuError> {
+        self.connect_at(psn, peer, Placement::Float)
+    }
+
+    /// [`RemoteEnd::connect`] with the pump thread on `at`.
+    fn connect_at(&mut self, psn: u32, peer: &Peer, at: Placement) -> Result<(), GpuError> {
         match (&mut *self, peer) {
-            (RemoteEnd::Rdma(e), Peer::Rdma(p)) => e.connect(psn, p),
-            (RemoteEnd::Tcp(e), Peer::Tcp(p)) => e.connect(p),
+            (RemoteEnd::Rdma(e), Peer::Rdma(p)) => e.connect_at(psn, p, at),
+            (RemoteEnd::Tcp(e), Peer::Tcp(p)) => e.connect_at(p, at),
             (end, peer) => Err(GpuError::shape(
                 "the remote tier link",
                 format!(
@@ -187,6 +192,39 @@ impl RemoteEnd {
                     end.wire()
                 ),
             )),
+        }
+    }
+
+    /// [`RemoteEnd::connect`] for the stage's end of a node tier link: the
+    /// pump thread sits where the worker pool's plan seats it
+    /// ([`threads::PoolPlan::pump`]: the core the pool left, or floating with
+    /// the reason), and one `link pump=` line says where it sits and why.
+    /// The one place a link's pump asks for a cpu, whatever the wire.
+    pub(super) fn connect_stage(&mut self, psn: u32, peer: &Peer) -> Result<(), GpuError> {
+        const WHAT: &str = "the node tier link's pump";
+        let plan = threads::report()
+            .map_err(|e| GpuError::plan(WHAT, format!("the worker pool's plan: {e}")))?;
+        let Some(seat) = &plan.pump else {
+            // The levers name no node link, yet this load's stage end of one
+            // connects: the pump floats, and the line says the plan had no seat.
+            self.connect(psn, peer)?;
+            eprintln!(
+                "link pump=float pool={} why=levers-name-no-node-link",
+                plan.threads
+            );
+            return Ok(());
+        };
+        self.connect_at(psn, peer, seat.placement())?;
+        eprintln!("{}", seat.line(plan.threads, self.pump_pinned()));
+        Ok(())
+    }
+
+    /// The cpu the connected end's pump thread is pinned to; `None` when it
+    /// floats or the end is not connected.
+    fn pump_pinned(&self) -> Option<usize> {
+        match self {
+            RemoteEnd::Rdma(e) => e.pump_pinned(),
+            RemoteEnd::Tcp(e) => e.pump_pinned(),
         }
     }
 
@@ -345,19 +383,31 @@ impl<W: Wire, P: Page> Side<P> for End<W, P> {
 }
 
 /// A pump thread: a pass over each of its ends until it drops, spinning
-/// while nothing moves. It floats ([`threads::helper::spawn_helper`]): a
-/// load on a step thread pinned to one cpu would otherwise hand it that cpu.
+/// while nothing moves. It floats ([`threads::helper::spawn_helper`]) unless
+/// a placement is asked ([`Pump::start_at`]): a load on a step thread pinned
+/// to one cpu would otherwise hand it that cpu.
 struct Pump {
     quit: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// The cpu the thread reports it is pinned to; `None` when it floats.
+    pinned: Option<usize>,
 }
 
 impl Pump {
     fn start<P: 'static>(sides: Vec<Arc<dyn Side<P>>>) -> Result<Pump, HelperError> {
+        Pump::start_at(sides, Placement::Float)
+    }
+
+    /// [`Pump::start`] on the placement `at`: a node tier link's pump asks
+    /// for the core the worker pool left it ([`threads::PumpSeat`]).
+    fn start_at<P: 'static>(
+        sides: Vec<Arc<dyn Side<P>>>,
+        at: Placement,
+    ) -> Result<Pump, HelperError> {
         let quit = Arc::new(AtomicBool::new(false));
-        let (thread, _) = {
+        let (thread, pinned) = {
             let quit = Arc::clone(&quit);
-            spawn_helper("tier-link-pump", Placement::Float, move || {
+            spawn_helper("tier-link-pump", at, move || {
                 while !quit.load(Ordering::Acquire) {
                     let mut moved = false;
                     for s in &sides {
@@ -372,6 +422,7 @@ impl Pump {
         Ok(Pump {
             quit,
             thread: Some(thread),
+            pinned,
         })
     }
 
@@ -1267,5 +1318,31 @@ pub(super) mod tests {
         ] {
             assert!(!across_named(dir, Path::new(p)), "{p}");
         }
+    }
+
+    /// A pump started on a core is pinned there and reports it, and a pump
+    /// started floating reports none: the fact the load's `link pump=` line
+    /// reads from the thread, not from what the seat asked. The pump sits on
+    /// its own cpu until it drops.
+    #[cfg_attr(
+        not(any(target_os = "linux", windows)),
+        ignore = "the Linux and Windows fact it reads: a thread's own affinity mask"
+    )]
+    #[test]
+    fn a_pump_reports_the_core_it_was_pinned_to() {
+        let cpus = threads::helper::mask().expect("the test thread's mask");
+        let c = *cpus.first().expect("a mask holds a cpu");
+        let sides: Vec<Arc<dyn Side>> = Vec::new();
+        let pump = Pump::start_at(sides, Placement::Core(c)).expect("a pump on a core");
+        assert_eq!(pump.pinned, Some(c), "core of cpu {c} asked for");
+        let listed = threads::helper::helpers()
+            .into_iter()
+            .filter(|h| h.name == "tier-link-pump" && h.asked == Placement::Core(c))
+            .count();
+        assert!(listed >= 1, "the helper list names the pump's ask");
+        drop(pump);
+        let sides: Vec<Arc<dyn Side>> = Vec::new();
+        let pump = Pump::start(sides).expect("a floating pump");
+        assert_eq!(pump.pinned, None, "no placement asked: it floats");
     }
 }

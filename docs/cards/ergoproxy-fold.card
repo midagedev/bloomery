@@ -1,0 +1,46 @@
+# Round ergoproxy, second sitting: the fold re-run of docs/cards/ergoproxy-iq2xxs.card (all six rows of its first sitting were [cold], so its term, warm rows, was not
+# measured). Same file (/models/exaone-iq2xxs, the published K-EXAONE-2.0 IQ2_XXS), same 5090 + Spark GB10 over RDMA, draft off, ctx 8192, prompt 4096.
+# What the first sitting measured [measured, ergoproxy-sitting.log]: node arm tg 10.97 / 11.51 / 10.98 tok/s (mean 11.15, step 89.7 ms, sd 2.8 %) at majflt 276,584 /
+# 280,134 / 380,914, base arm 10.13 / 8.44 / 9.81 at majflt 14,526 / 109,856 / 160,009; the window is 86..96 s of which the 4096-token prompt walk is 73..84 s (pp 49..56
+# tok/s) and the 128-token decode 11..12 s. The node arm's tg does not follow its faults (10.97 at 276 k, 11.51 at 280 k, 10.98 at 381 k), so the decode phase was not
+# paying them: the faults belong to the prompt walk, which reads the node's 103.4 GB share (7,624 experts) from the file because a node tier takes no prompt walk. That is
+# why the node arm's number is expected to survive the fold unchanged while the [cold] tag may stay on it (cold rule: faults x 75 us >= 1 % of the window, i.e. over ~12.7 k
+# faults of a ~95 s window; the page cache has ~118 GB [derived: 270.1 GB MemTotal - 146.6 GB host arena - ~5 GB engine and kernel] against the share's 103.4 GB, so the
+# second request of a server may read nothing, or the part that does not fit).
+# Paper [derived, exnight/exaone-spark-model.py, ergoproxy_paper.py, 5090 plan shape place bp at BLOOMERY_CARD_BUDGET=100G: card_experts=1025, host_experts=10807, node 7,624]:
+# ws alone: step 97.9..101.9 ms = 9.8..10.2 tok/s (host leg 1.147 ms x 76 layers = 87.2 ms + front 9..13 + PCIe 1.7). Node arm: host leg 0.71..0.78 ms a layer (4.44
+# reads x 151.4 us + 40 us send, pool tax 1.00..1.10), node leg 0.23 ms (3.13 reads x 13.566 MB / 209 GB/s + 27 us wire). OVERLAP (node leg under the host leg): step
+# 64.9..72.0 ms = 13.9..15.4 tok/s, R 1.42..1.51 over the 9.8..10.2 base, +35..+51 %. SERIAL (the node leg adds): 82..88 ms, R 1.09..1.19. The measured node step
+# 89.7 ms is 17.7..24.8 ms (0.23..0.33 ms a layer) over the overlapped band, the size of one node leg (0.23 ms). Two readings of that gap, one lever apart: (H3) the
+# tier-link-pump spins at ~100 % on cpu 48, the SMT sibling of pool cpu 16 (11 of 15 first-sitting samples; pool cpus 0..30, engine thread on cpu 31, so no physical core
+# is free at THREADS=32), and the pool's static chunks plus its barrier let one slowed participant stretch every layer's host leg by x1.31..1.46 (the same 0.24..0.33
+# ms); (H2) the node leg itself is ~1 ms a layer (a serial path or a wait the model does not have). BLOOMERY_THREADS=31 gives the pump a whole physical core (cpu 31 and 63)
+# and costs the host leg x32/31: under H3 the step becomes front + PCIe + 76 x (host leg x 1.032) = 66.7..74.2 ms = 13.5..15.0 tok/s, i.e. +21..+34 % over the default
+# node arm's 11.15 [derived]; under H2 the step grows by the host leg's 3 % share, -3..0 %. No existing lever or taskset pins the pump off a participant's core with 32
+# participants: every first thread of cpus 0..31 is a pool or engine cpu and each core's sibling holds the pump or idles, so a pinned-pump fourth arm would only move it
+# to another participant's sibling; the free core of THREADS=31 is the only way to take it off, and the sampler (ps -L every 10 s with the process's majflt) reads where it lands.
+# Resource timeline a step, node arm [derived]: host CPU ~56 ms (DRAM ~0.4 ms a layer under it), card SMs ~11 ms front (serial, before the layers), GB10 ~17 ms
+# (23 % of the step), link ~1 ms (9 MB), PCIe ~2 ms, NVMe 0 warm; the wall is front + sum of the layers' max(host, node) + PCIe, or with a serial node leg the sum
+# of the two legs, not a sum of the resources. The busiest unit (host CPU, 56 of ~68 ms overlapped, 56 of 89.7 serial) is the bound only if the node hides.
+# Predicted wall [derived]: 9 servers (3 arm groups x 3 rounds, DEPTH_SERVE_FOLD=depths) x (load 23..55 s + two requests of 86..96 s + ~8 s) = 33..37 min.
+kind: ab
+question: does the RDMA node tier cut the host-bound K-EXAONE IQ2_XXS decode step on the 5090 by the overlapped share (+35..+51 %), by the serial share (+9..+19 %), or not at all, on warm second requests, and is the shortfall the pump on an SMT sibling (H3: BLOOMERY_THREADS=31 lifts the node arm by +21..+34 %) or the node leg itself (H2: -3..0 %)
+term: tg tok/s @ n=127, prompt 4096 (and 4095, the arm group's second depth) corpus-prose ids, ctx 8192 one slot, K-EXAONE-2.0 IQ2_XXS (/models/exaone-iq2xxs), RTX 5090 + 32-core host + the Spark's GB10 over RDMA (changed arm, default threads), draft off, [shared] second-request rows of one fresh server per arm group (DEPTH_SERVE_FOLD=depths); the third arm (BLOOMERY_THREADS=31) is read against the changed arm
+unit: %
+predict: 7..15
+rounds: 3
+sd: 1.5 % exaone-speed-1114 off rows 10.43/10.40/10.45 and bp 10.40/10.44/10.41 (warm same-binary rows); the first sitting's node arm scattered 2.8 % at three cold rows
+condition: three arm groups of two depths each, one bloomery-serve binary built from the tree at the sitting (the runner rebuilds it, its sha256 and HEAD go in the report beside the Spark tier_server's), BLOOMERY_MODEL=exaone-moe, BLOOMERY_REF_MODEL=/models/exaone-iq2xxs first shard, DEPTH_SERVE_CTX=8192 DEPTH_SERVE_N=128 DEPTH_SERVE_FOLD=depths; arms env=BLOOMERY_DRAFT=off (base), the same plus BLOOMERY_TIER_LINK=rdma,BLOOMERY_TIER_NODES=10.42.0.2:19000,BLOOMERY_CARD_BUDGET=100G (changed), and the changed arm plus BLOOMERY_THREADS=31 (third), each at D=4096 and D=4095 in the order that rotates the groups; the Spark's tier_server (flint, packed) restarted by its loop before each load, fed open, MemAvailable on the Spark over 112 GB, no compute process on the GB10; the node arms' plan lines name place=bp and a node of 7,000+ experts; a ps -L plus majflt sampler on the box through the window names the pump's cpu against the pool's and separates the prompt walk's faults from the decode's; a [shared] row that is still [cold] is read from its ROW line by hand and said to be so, never credited as the card's warm term
+decide-in: +7..+15 % (the serial reading, the node leg adds): read the third arm. THREADS=31 at +12 % or more over the default node arm (H3 reading, pump off the pool's core): the lever is the pump's core, the next round pins or sizes it by default (a pool one thread short, or the pump on a core the pool leaves) and Ergo's node placement is priced at the third arm's value. Within -4..+8 % of the default node arm (H2): read the per-layer node wait next and the node leg's wire and GB10 terms; no Ergo node build before it
+decide-below: under +7 % (the default node arm no faster than the model's serial end over a warm base, or the base warm above 10.4 tok/s): the node does not pay on the LegTier path over RDMA at the 5090's room; no Ergo node build, Ergo ships ws alone (a); the third arm decides only whether the pump costs anything
+decide-above: over +15 % (the node leg partly or wholly hidden once warm): the first sitting's gap was the cold walk's page cache after all; Ergo's node placement stays, price it at this row and the third arm, and read both plan lines and majflt before a number leaves
+# outcome 2026-12-05 (round ergoproxy, one lease 19:05:26..19:36:40Z, 3 rounds, 9 servers, 18 rows, DEPTH_SERVE_FOLD=depths; bloomery-serve sha256 e3ec96920445 and the Spark's tier_server
+#  sha256 6d97cc80e8ec, both built at HEAD 07f39f016 with the lead's uncommitted depth-serve.sh patch; an earlier start at 18:59Z overlapped a peer's rustc at 100..800 % and was aborted after 4 min,
+#  its 2 rows discarded). The runner's own tables say "no warm row" for four of six arms because the node servers' prompt walk still refaults 21..101 k (a [cold] tag on the [shared] row);
+#  the node servers' decode was fault-free (majflt flat over the last ~30 s of each, sampler 10 s). Rows by hand from the ROW lines, tg tok/s, [shared] second requests, rounds 1 / 2 / 3:
+#  ws alone 11.17 / 11.66 / 11.62 (mean 11.48, sd 2.4 %, not cold); RDMA node 11.87 / 10.64 / 12.61 (11.71, 8.5 %, two [cold]); RDMA node + THREADS=31 12.52 / 13.55 / 13.71 (13.26, 4.9 %, three [cold]).
+#  Paired per round [derived]: node / ws alone 1.063 / 0.913 / 1.085 = +2.0 % (95 % -21.3..+25.3, unresolved); T31 / ws alone 1.121 / 1.162 / 1.180 = +15.4 % (+7.9..+22.9); T31 / node +13.8 %
+#  (-15.5..+43.2). This card's term (node vs ws alone, warm): +2.0 % shared, +5.9 % over all six node rows against the warm base, under the band's +7 % low edge but with the node arm's scatter
+#  8.5 % against the 1.5 % the card assumed (its ruler at 3 rounds is +-23 %, not 3.4 %). The overlap reading (+35..+51 %, rescaled to the measured 87.1 ms base: 56..63 ms = 15.9..17.9 tok/s) is
+#  rejected: the best node row is 13.71. The pump sat on cpu 48 (the sibling of pool cpu 16) in 15 of 18 samples of the THREADS=31 servers too: THREADS=31 does not move it, so the T31 gain is not
+#  the pump leaving the pool's core; whether it is a free-core effect or the node's is the next card (docs/cards/ergoproxy-pin.card: pinned pump + a base arm with 31 threads).

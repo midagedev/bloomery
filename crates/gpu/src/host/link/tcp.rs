@@ -725,6 +725,11 @@ impl TcpEnd {
     /// `peer` with `peer`'s nonce and checks the stage's hello on its
     /// receiver thread, whose failure ends the wire by name.
     pub fn connect(&mut self, peer: &TcpPeer) -> Result<(), GpuError> {
+        self.connect_at(peer, Placement::Float)
+    }
+
+    /// [`TcpEnd::connect`] with the pump thread on `at`.
+    pub(super) fn connect_at(&mut self, peer: &TcpPeer, at: Placement) -> Result<(), GpuError> {
         let what = "the link's TCP end";
         let (stream, unread) = match self.listener.take() {
             Some(l) => (accept(&l, self.hello, peer), None),
@@ -745,8 +750,14 @@ impl TcpEnd {
             .attach(stream, unread)
             .map_err(|e| GpuError::link(what, e))?;
         let side: Arc<dyn Side> = self.end().clone();
-        self.pump = Some(Pump::start(vec![side]).map_err(|e| GpuError::plan(what, e))?);
+        self.pump = Some(Pump::start_at(vec![side], at).map_err(|e| GpuError::plan(what, e))?);
         Ok(())
+    }
+
+    /// The cpu the connected end's pump thread is pinned to; `None` when it
+    /// floats or the end is not connected.
+    pub(super) fn pump_pinned(&self) -> Option<usize> {
+        self.pump.as_ref().and_then(|p| p.pinned)
     }
 
     /// Release every counter `ends` carry until the ends drop

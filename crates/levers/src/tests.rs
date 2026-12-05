@@ -64,8 +64,8 @@ fn retired() -> impl Iterator<Item = &'static LeverSpec> {
 /// room, the NVMe tier's four, [`nvtier_levers`], the tier link,
 /// [`tier_link`], the tiers' nodes, [`tier_nodes`], the page words' adds,
 /// [`word_ops`], the residency machine's lend, [`node_lend`], the need hook,
-/// [`need_levers`], and the cards' margin, [`card_margin`]), which no
-/// `at_main` list refuses.
+/// [`need_levers`], the node link's pump, [`link_pump`], and the cards' margin,
+/// [`card_margin`]), which no `at_main` list refuses.
 fn pool(r: &LeverSpec) -> bool {
     r.name == CARD_MARGIN
         || r.name == NODE_LEND
@@ -79,6 +79,7 @@ fn pool(r: &LeverSpec) -> bool {
         || r.name == NVTIER_EVICT
         || r.name == TIER_LINK
         || r.name == TIER_NODES
+        || r.name == LINK_PUMP
         || r.name == WORD_OPS
 }
 
@@ -744,6 +745,7 @@ fn accessors_read_their_rows() {
             TIER_LINK,
             TIER_NODES,
             TP_NODES,
+            LINK_PUMP,
             WORD_OPS,
             PIN_MAIN,
             DRAFT,
@@ -3023,6 +3025,88 @@ fn node_lend_is_unset_unless_asked() {
         panic!("a binary's reading checks the value as the machine's does");
     };
     assert!(e.to_string().contains(NODE_LEND), "{e}");
+}
+
+/// The node link's pump ([`Scope::LinkPump`]): a load has one only when
+/// [`TIER_NODES`] names a node and [`TIER_LINK`] crosses it over `rdma` or `tcp`;
+/// then unset asks the default, a floating pump ([`LinkPump::FloatDefault`]),
+/// `float` a floating pump asked for and `pin` a pinned one (the opt-in); without
+/// such a link the lever, whatever its word, asks nothing. A word the row does not
+/// take is refused by name, a node off this host over another link is refused by the
+/// tier's own rule, and every binary's `main` acts on the lever.
+#[test]
+fn a_node_link_pump_is_asked_only_beside_a_node_link() {
+    let ask = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::LinkPump).map(|l| link_pump_of(&l));
+    assert_eq!(ask(&[]).unwrap(), LinkPump::None);
+    assert_eq!(ask(&[(LINK_PUMP, "float")]).unwrap(), LinkPump::None);
+    assert_eq!(ask(&[(LINK_PUMP, "pin")]).unwrap(), LinkPump::None);
+    for (nodes, link, wired) in [
+        ("10.42.0.2:19000", "rdma", true),
+        ("10.42.0.2:19000", "tcp", true),
+        ("127.0.0.1:19000", "tcp", true),
+        // The shared page is mapped by the node: no wire, no pump of the stage's.
+        ("127.0.0.1:19000", "shared", false),
+    ] {
+        let want = |w: LinkPump| if wired { w } else { LinkPump::None };
+        let with = |word: Option<&'static str>| {
+            let mut pairs = vec![(TIER_NODES, nodes), (TIER_LINK, link)];
+            pairs.extend(word.map(|w| (LINK_PUMP, w)));
+            ask(&pairs).unwrap()
+        };
+        // PIN(2026-12-05): default float, docs/cards/pumppin-ab2.card. Unset beside
+        // a node link is the float default, not the pinned pump it was first
+        // registered as: the paired warm gain of pin was +1.5 % (95 % -1.0..+4.0),
+        // under the card's +5 % kill line.
+        assert_eq!(
+            with(None),
+            want(LinkPump::FloatDefault),
+            "{nodes} over {link}, unset"
+        );
+        assert_eq!(
+            with(Some("pin")),
+            want(LinkPump::Pin),
+            "{nodes} over {link}, pin"
+        );
+        assert_eq!(
+            with(Some("float")),
+            want(LinkPump::Float),
+            "{nodes} over {link}, float"
+        );
+    }
+    // A link of this process alone has no node: nothing to place for the stage.
+    assert_eq!(
+        ask(&[(TIER_LINK, "rdma")]).unwrap(),
+        LinkPump::None,
+        "a local link names no node"
+    );
+    for bad in ["on", "1", "", "Pin", "core"] {
+        let Err(e) = ask(&[(LINK_PUMP, bad)]) else {
+            panic!("{bad:?} is not a word of the row and must be refused");
+        };
+        assert!(e.to_string().contains(LINK_PUMP), "{e}");
+    }
+    let Err(e) = ask(&[(TIER_NODES, "10.42.0.2:19000"), (TIER_LINK, "shared")]) else {
+        panic!("a node off this host needs rdma or tcp");
+    };
+    assert!(e.to_string().contains(TIER_NODES), "{e}");
+    assert!(read(&env(&[(LINK_PUMP, "float")]), NO_LEVER).is_ok());
+    let Err(e) = read(&env(&[(LINK_PUMP, "core")]), NO_LEVER) else {
+        panic!("a binary's reading checks the word as the pump's does");
+    };
+    assert!(e.to_string().contains(LINK_PUMP), "{e}");
+}
+
+/// PIN(2026-12-05): default float, docs/cards/pumppin-ab2.card. The row's default
+/// word is `float`, the one owner of what unset means: [`link_pump_of`] reads the
+/// entry's value, so a node link's pump with the lever unset floats and the pool is
+/// the one a load with no node link has.
+#[test]
+fn the_link_pump_default_is_float() {
+    let row = REGISTRY
+        .iter()
+        .find(|r| r.name == LINK_PUMP)
+        .expect("the lever has a row");
+    assert_eq!(row.default, Unset::Is("float"));
 }
 
 /// The pool reads its two levers alone — any other lever, whatever its value,
