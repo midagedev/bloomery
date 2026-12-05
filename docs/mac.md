@@ -216,11 +216,17 @@ image sent to a server started without `--mmproj` gets the server's own 400.
 
 A request that shares an image with the slot's cached prefix keeps the prompt through the image's block and runs no
 encoder: the prefix rule keys an image by its file's sha256, and a keep never ends inside an image, so its `cache_n`
-is the shared prefix and its answer is a cacheless run's bit for bit (`gate_metal_qwen4_media`, `reuse-same`).
+is the latest kept point at or below the shared prefix (the end of the image's block, which the call keeps, or another
+kept point) and its answer is a cacheless run's bit for bit (`gate_metal_qwen4_media`, `reuse-same`).
 Another image at the same place keeps only the positions before it and feeds the new image from its start. Limits:
 one slot; the image's block end stays keepable while the checkpoint ledger holds it (a 32,768-row cache has 9 slots;
 past them an older point is evicted and the next request resumes earlier, feeding the image again); video and audio
 parts are not read.
+
+`gate_metal_qwen4_media` runs by hand: `just lab-metal-qwen4-media MODEL MMPROJ` takes the real Qwen4 file and its
+projector (about 20 GB; no fixture holds this model's shapes), so `lab-metal` builds the gate and does not run it, and no
+landing batch selects it (the box has no Metal device). Run it on a Mac with both files when `session/media.rs`, the
+qwen4exp session's image path or serve's media seam changes.
 
 ## What it does and does not do yet
 

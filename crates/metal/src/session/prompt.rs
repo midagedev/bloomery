@@ -111,6 +111,49 @@ pub trait Family {
 pub type Unit<'a, F> =
     dyn FnMut(&mut F, <F as Family>::Arena, u32, usize) -> Result<(), <F as Family>::Error> + 'a;
 
+/// The positions `from..to` a prompt call of `ids_len` ids with the caller's `marks` takes from
+/// where `s` stands, refused by name before anything of the call runs: no id, a call past the
+/// cache's rows or the u32 positions, marks that do not go ascending past the call's start and
+/// at most its end. A caller that changes state ahead of [`prompt_call`] (an image call's spans)
+/// runs this first, so a refusal leaves that state as it was.
+pub fn check_call<F>(s: &F, ids_len: usize, marks: &[u32]) -> Result<(u32, u32), F::Error>
+where
+    F: Family,
+{
+    if ids_len == 0 {
+        return Err(F::refuse(format!(
+            "a prompt of no ids at position {}",
+            s.pos()
+        )));
+    }
+    let end = u64::from(s.pos()) + ids_len as u64;
+    // The open refuses a cache of more rows than a u32 position names.
+    let ctx = u32::try_from(s.ctx()).expect("open refused a cache a u32 position cannot name");
+    if end > u64::from(ctx) {
+        return Err(F::refuse(format!(
+            "a prompt of {ids_len} ids at position {}: the cache holds {} rows",
+            s.pos(),
+            s.ctx()
+        )));
+    }
+    let from = s.pos();
+    let to = u32::try_from(end).map_err(|_| {
+        F::refuse(format!(
+            "a prompt of {ids_len} ids at position {from} passes the u32 positions"
+        ))
+    })?;
+    let inside = marks.first().is_none_or(|&u| u > from)
+        && marks.last().is_none_or(|&u| u <= to)
+        && marks.windows(2).all(|w| w[0] < w[1]);
+    if !inside {
+        return Err(F::refuse(format!(
+            "a prompt of positions {from}..{to} marked at {marks:?}: marks go ascending, past \
+             the call's start and at most its end"
+        )));
+    }
+    Ok((from, to))
+}
+
 /// The prompt call of a target's `prompt_marked` with no mark of the caller's
 /// beyond `marks`, the pick after its last id returned; `unit`, when given, is
 /// called after each unit the call ran, before the next unit overwrites the
@@ -127,39 +170,7 @@ pub fn prompt_call<F>(
 where
     F: Family,
 {
-    if ids.is_empty() {
-        return Err(F::refuse(format!(
-            "a prompt of no ids at position {}",
-            s.pos()
-        )));
-    }
-    let end = u64::from(s.pos()) + ids.len() as u64;
-    // The open refuses a cache of more rows than a u32 position names.
-    let ctx = u32::try_from(s.ctx()).expect("open refused a cache a u32 position cannot name");
-    if end > u64::from(ctx) {
-        return Err(F::refuse(format!(
-            "a prompt of {} ids at position {}: the cache holds {} rows",
-            ids.len(),
-            s.pos(),
-            s.ctx()
-        )));
-    }
-    let from = s.pos();
-    let to = u32::try_from(end).map_err(|_| {
-        F::refuse(format!(
-            "a prompt of {} ids at position {from} passes the u32 positions",
-            ids.len()
-        ))
-    })?;
-    let inside = marks.first().is_none_or(|&u| u > from)
-        && marks.last().is_none_or(|&u| u <= to)
-        && marks.windows(2).all(|w| w[0] < w[1]);
-    if !inside {
-        return Err(F::refuse(format!(
-            "a prompt of positions {from}..{to} marked at {marks:?}: marks go ascending, past \
-             the call's start and at most its end"
-        )));
-    }
+    let (from, to) = check_call(s, ids.len(), marks)?;
     // The id at an inner point is stepped by the next span, after the take.
     // With no recurrent store the call takes no checkpoint: its end is
     // its one point, and a mark has nothing to copy.

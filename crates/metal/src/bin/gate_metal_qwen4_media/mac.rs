@@ -2,29 +2,34 @@
 //! and its projector (`--mmproj`), the two 640x400 text images of `tools/ref/clefvis/images`
 //! (A `text-bloomery`, B `text-qxvrzt`: one plan, so one span length, two images):
 //!
-//! - `text` (a): with no image, a session that takes images gives the logits of the text path
+//! - `text`: with no image, a session that takes images gives the logits of the text path
 //!   bit for bit: a text prompt and three steps, before `enable_media` and after it.
 //! - `tower`: the tower's rows by image: A and B encoded once each, A again kept, B's rows not
 //!   A's (an identity that saw only the plan would hand B A's rows).
-//! - `windows` (b): an image's logits do not depend on where the 64-row pass edges fall in its
+//! - `windows`: an image's logits do not depend on where the 64-row pass edges fall in its
 //!   span: the image call again with a point inside the span at two offsets, each moving the
 //!   pass edges and leaving every run a pass (a run of at most 8 rows is stepped, a path of other
 //!   numerics, which a point must not create). The rule is calibrated on the text path first:
 //!   points placed the same way in a text prompt move no bit, so the image's logits must move
 //!   none (or, where the text moves, at most `BAND_K` times as far).
-//! - `inside` (e): a cut never lands inside an image: with a checkpoint inside the span, a keep
+//! - `inside`: a cut never lands inside an image: with a checkpoint inside the span, a keep
 //!   asked there is granted at the image's start and a cut there is refused by name; an image
 //!   call whose span the call cuts is refused by name and leaves the session where it stood.
-//! - `ple` (d): the PLE table rows the image call hashed, window by window, are those one call
+//! - `ple`: the PLE table rows the image call hashed, window by window, are those one call
 //!   of the media hash (`Hash::ple_rows_media`) gives the whole prompt.
-//! - `reset` (c): an image call then a reset gives a fresh session's rotation table and text
+//! - `reset`: an image call then a reset gives a fresh session's rotation table and text
 //!   logits bit for bit; an image call cut back to the image's start gives the plain rotation
 //!   rows from there, and text fed there the logits of the same ids fed with no image.
-//! - `reuse-same` (R5): through the server's engine and its prefix rule (`common_prefix`,
+//! - `refused`: a call the session refuses leaves the sequence as it was: ids past the cache, a
+//!   mark past the call's end, from an empty session and from one that holds image A. Each leaves
+//!   the position, the held images and the rotation table (bit for bit) as they stood before it,
+//!   a cut to the position changes none of them, and the text fed next gives the logits of a
+//!   session that never saw the call (the text run's, and a continuation of image A's).
+//! - `reuse-same`: through the server's engine and its prefix rule (`common_prefix`,
 //!   `keep_whole_spans`), a second request with the same image and another question keeps the
 //!   prompt through the image's block, feeds no image, and gives a cacheless run's logits bit for
 //!   bit (the answer's first token and three steps).
-//! - `reuse-other` (R5): the same ids with image B in A's place keep only the positions before
+//! - `reuse-other`: the same ids with image B in A's place keep only the positions before
 //!   the image, feed B from its start, and give a cacheless run's logits by the `windows` rule.
 //!
 //! The clauses run in this order on the one session (its open is most of the wall).
@@ -53,13 +58,14 @@ use vision::{Prepared, Rgb8};
 
 const NAME: &str = "gate_metal_qwen4_media";
 
-const CLAUSES: [&str; 8] = [
+const CLAUSES: [&str; 9] = [
     "text",
     "tower",
     "windows",
     "inside",
     "ple",
     "reset",
+    "refused",
     "reuse-same",
     "reuse-other",
 ];
@@ -359,6 +365,7 @@ fn clause(name: &str, run: &mut Run) -> Clause {
         "inside" => inside(run),
         "ple" => ple(run),
         "reset" => reset(run),
+        "refused" => refused(run),
         "reuse-same" => reuse_same(run),
         "reuse-other" => reuse_other(run),
         other => Err(format!("no clause named {other}")),
@@ -466,7 +473,7 @@ fn rows_of(image: &Image) -> Result<Arc<ImageRows>, String> {
         .ok_or_else(|| "the image's rows are taken by the tower clause".to_owned())
 }
 
-// ------------------------------------------------------------------- (a) text
+// ------------------------------------------------------------------- text
 
 fn text(run: &mut Run) -> Clause {
     let ids = run.text_ids.clone();
@@ -537,7 +544,7 @@ fn tower(run: &mut Run) -> Clause {
     )))
 }
 
-// ------------------------------------------------------------------- (b) windows
+// ------------------------------------------------------------------- windows
 
 fn windows(run: &mut Run) -> Clause {
     let ids = run.text_ids.clone();
@@ -640,7 +647,7 @@ fn shifts(n: u32, every: u32, marks: &[u32], inside: Range<u32>) -> Result<Vec<u
     }
 }
 
-// ------------------------------------------------------------------- (e) inside
+// ------------------------------------------------------------------- inside
 
 fn inside(run: &mut Run) -> Clause {
     let turn = run.a1.clone();
@@ -698,7 +705,7 @@ fn inside(run: &mut Run) -> Clause {
     )))
 }
 
-// ------------------------------------------------------------------- (d) ple
+// ------------------------------------------------------------------- ple
 
 fn ple(run: &mut Run) -> Clause {
     let turn = run.a1.clone();
@@ -750,7 +757,7 @@ fn ple(run: &mut Run) -> Clause {
     )))
 }
 
-// ------------------------------------------------------------------- (c) reset
+// ------------------------------------------------------------------- reset
 
 fn reset(run: &mut Run) -> Clause {
     let ids = run.text_ids.clone();
@@ -810,7 +817,183 @@ fn reset(run: &mut Run) -> Clause {
     )))
 }
 
-// ------------------------------------------------------------------- R5 reuse
+// ------------------------------------------------------------------- refused
+
+/// A call the session refuses: its ids, its marks, and the words its refusal carries.
+struct Refusal {
+    name: &'static str,
+    ids: Vec<u32>,
+    marks: Vec<u32>,
+    want: &'static str,
+}
+
+/// What the sequence stands as: the position, the images' spans and the rotation table read back.
+struct Standing {
+    pos: u32,
+    images: Vec<(u32, u32)>,
+    rope: Vec<f32>,
+}
+
+impl Standing {
+    fn of(s: &Session) -> Result<Standing, String> {
+        Ok(Standing {
+            pos: s.pos(),
+            images: s
+                .media()
+                .map(|m| m.held().iter().map(|h| (h.at, h.len)).collect())
+                .unwrap_or_default(),
+            rope: s.rope_rows().map_err(|e| e.to_string())?,
+        })
+    }
+
+    /// What differs from `then`: the position, the held images, the rotation table by a bit.
+    fn moved_from(&self, then: &Standing) -> Option<String> {
+        if self.pos != then.pos {
+            Some(format!(
+                "the position moved from {} to {}",
+                then.pos, self.pos
+            ))
+        } else if self.images != then.images {
+            Some(format!(
+                "the held images went from {:?} to {:?}",
+                then.images, self.images
+            ))
+        } else if !same_bits(&self.rope, &then.rope) {
+            Some(format!(
+                "the rotation table moved by {:.3e}",
+                max_diff(&self.rope, &then.rope)
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Each of `refusals` as an image call of `turn` carrying `rows`: refused by the words it
+/// carries, the session standing as `then` afterwards. `from` says where the session was.
+fn refuse_all(
+    s: &mut Session,
+    turn: &Turn,
+    rows: &Arc<ImageRows>,
+    refusals: &[Refusal],
+    then: &Standing,
+    from: &str,
+) -> Result<(), String> {
+    for r in refusals {
+        let call = [ImageCall {
+            at: turn.at,
+            rows: Arc::clone(rows),
+        }];
+        match s.prompt_media(&r.ids, &r.marks, &call) {
+            Ok(_) => return Err(format!("from {from}, {} was taken", r.name)),
+            Err(e) if e.to_string().contains(r.want) => {}
+            Err(e) => {
+                return Err(format!(
+                    "from {from}, {} was refused otherwise: {e}",
+                    r.name
+                ));
+            }
+        }
+        if let Some(d) = Standing::of(s)?.moved_from(then) {
+            return Err(format!("from {from}, after {} was refused, {d}", r.name));
+        }
+    }
+    Ok(())
+}
+
+fn refused(run: &mut Run) -> Clause {
+    let ids = run.text_ids.clone();
+    let turn = run.a1.clone();
+    let rows = rows_of(&run.image_a)?;
+    let plain = run.plain.clone();
+    let s = session(run)?;
+    // Ids past the cache: the turn's, padded with a text id to one past the rows. A mark past the
+    // call's end: one position after it, from where the session stands.
+    let mut over = turn.ids.clone();
+    over.resize(CTX + 1, turn.ids[0]);
+    let refusals = |pos: u32| {
+        [
+            Refusal {
+                name: "ids past the cache",
+                ids: over.clone(),
+                marks: Vec::new(),
+                want: "the cache holds",
+            },
+            Refusal {
+                name: "a mark past the call's end",
+                ids: turn.ids.clone(),
+                marks: vec![pos + turn.ids.len() as u32 + 1],
+                want: "marks go ascending",
+            },
+        ]
+    };
+    // From an empty session: the text run after the refusals is the plain one's.
+    s.reset().map_err(|e| e.to_string())?;
+    let empty = Standing::of(s)?;
+    refuse_all(s, &turn, &rows, &refusals(0), &empty, "an empty session")?;
+    let text = text_run(s, &ids, &[])?;
+    s.reset().map_err(|e| e.to_string())?;
+    for (i, (got, want)) in text.iter().zip(&plain).enumerate() {
+        if !same_bits(got, want) {
+            return Err(format!(
+                "after refused calls from an empty session, text row {i} moved by {:.3e}",
+                max_diff(got, want)
+            ));
+        }
+    }
+    // From a session holding image A: a text continuation of it, fed once with no refused call
+    // and once after them.
+    let cont = &ids[..64];
+    image_run(s, &turn, &rows, &[])?;
+    let with_a = Standing::of(s)?;
+    if with_a.images.len() != 1 {
+        return Err(format!(
+            "the image call left {} images held, want 1",
+            with_a.images.len()
+        ));
+    }
+    let want = text_run(s, cont, &[])?;
+    s.reset().map_err(|e| e.to_string())?;
+    image_run(s, &turn, &rows, &[])?;
+    if let Some(d) = Standing::of(s)?.moved_from(&with_a) {
+        return Err(format!("the image call again, from a reset: {d}"));
+    }
+    let pos = s.pos();
+    refuse_all(
+        s,
+        &turn,
+        &rows,
+        &refusals(pos),
+        &with_a,
+        "a session holding image A",
+    )?;
+    s.cut(pos).map_err(|e| e.to_string())?;
+    if let Some(d) = Standing::of(s)?.moved_from(&with_a) {
+        return Err(format!("a cut to the position {pos}: {d}"));
+    }
+    let got = text_run(s, cont, &[])?;
+    s.reset().map_err(|e| e.to_string())?;
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        if !same_bits(g, w) {
+            return Err(format!(
+                "after refused calls from a session holding image A, text row {i} fed after it \
+                 moved by {:.3e} from a session that never saw them",
+                max_diff(g, w)
+            ));
+        }
+    }
+    Ok(Verdict::Noted(format!(
+        "{} refused calls, each from an empty session and from one holding image A (position \
+         {pos}): position, held images and rotation table bit for bit as before, a cut to the \
+         position moved none; the text run ({} ids) and a {}-id continuation of A bit for bit \
+         those of a session that never saw them",
+        refusals(pos).len(),
+        ids.len(),
+        cont.len()
+    )))
+}
+
+// ------------------------------------------------------------------- reuse
 
 /// What one request did: the positions it shared with what the slot held, the positions it
 /// kept, the images it fed, and the logits of the answer's first token and `STEPS` steps.

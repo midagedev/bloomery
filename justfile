@@ -104,7 +104,9 @@ lab-metal:
 # for bit, the pass edges do not move an image's logits, a reset or a cut writes the rotation rows back, the PLE rows
 # are the media hash's, a cut never lands inside an image, and the server's prefix reuse over an image (the same image
 # kept whole and bit for bit a cacheless run's, another image resumed at its start). No fixture holds this model's
-# shapes, so the recipe takes the real files by path; `lab-metal` builds the gate only.
+# shapes, so the recipe takes the real files by path; `lab-metal` builds the gate only. Run by hand, on a Mac with both
+# files (about 20 GB), when session/media.rs, the qwen4exp session's image path or serve's media seam changes: no lab-metal
+# step and no landing batch (the box has no Metal device) runs it.
 lab-metal-qwen4-media MODEL MMPROJ:
     cargo build --release -p bloomery-metal --bin gate_metal_qwen4_media && ./tools/mac-gate.sh gate_metal_qwen4_media --model {{MODEL}} --mmproj {{MMPROJ}}
 

@@ -1094,7 +1094,10 @@ pub struct RunMedia<'a> {
 /// Run `tokens` (1..=PASS_ROWS) from `pos0`, optionally computing the head on the last row.
 /// `media`'s copies put each image row over the embedding row of its position, right after the
 /// embedding kernel and before the first layer reads them.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one run's inputs, each named (model, arena, kernels, stream, window, head, images)"
+)]
 pub fn run_tokens(
     c: &Checked,
     arena: &mut Arena,

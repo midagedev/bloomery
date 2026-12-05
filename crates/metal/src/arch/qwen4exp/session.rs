@@ -28,7 +28,7 @@ use crate::residency::Alloc;
 use crate::session::clock::Stepped;
 use crate::session::media::{Begun, ImageCall, SeqMedia};
 use crate::session::pass::{PassOut, Passed};
-use crate::session::prompt::prompt_call;
+use crate::session::prompt::{check_call, prompt_call};
 use crate::session::room::{Bytes, Tally};
 use crate::stream::MetalStream;
 
@@ -277,6 +277,12 @@ impl Session {
     /// first position and at the end of each image's block ([`SeqMedia::begin`]); the pick
     /// after the last id. The images' rotation rows are written before the first pass, and each
     /// pass or step copies the rows of the images its window meets over their embedding rows.
+    ///
+    /// The call's own checks (its ids, its room in the cache, its marks) run before
+    /// [`SeqMedia::begin`] takes the images, so a call refused for them changes nothing. A call
+    /// that fails after it without a fault is taken back to where it began (the images, the
+    /// rotation rows and any pass that ran, [`Session::cut`]); one that faults leaves the session
+    /// poisoned, and its reset writes the rows back.
     pub fn prompt_media(
         &mut self,
         ids: &[u32],
@@ -286,7 +292,7 @@ impl Session {
         if let Some(f) = self.poisoned {
             return Err(SessionError::Poisoned(f));
         }
-        let from = self.pos;
+        let (from, _) = check_call(self, ids.len(), marks)?;
         let media = self.media.as_mut().ok_or_else(|| {
             refuse("an image call on a session that takes none (Session::enable_media)")
         })?;
@@ -303,7 +309,42 @@ impl Session {
         if let Some(m) = self.media.as_mut() {
             m.end();
         }
-        r
+        match r {
+            Err(e) if !matches!(e, SessionError::Fault(_) | SessionError::Poisoned(_)) => {
+                Err(self.undo_call(from, e))
+            }
+            r => r,
+        }
+    }
+
+    /// A call that began at `from` and failed with `failed`, no fault: the sequence goes back to
+    /// `from` through [`Session::cut`] (a position already there only drops the images the call
+    /// took), and a cut that cannot be taken is a reset. The failure is the answer, said with
+    /// what the way back did when that did not go clean.
+    fn undo_call(&mut self, from: u32, failed: SessionError) -> SessionError {
+        match self.cut(from) {
+            Ok(()) => failed,
+            Err(cut) => match self.reset() {
+                Ok(()) => refuse(format!(
+                    "{failed}; the cut back to {from} failed ({cut}), so the session was reset"
+                )),
+                Err(reset) => refuse(format!(
+                    "{failed}; the cut back to {from} failed ({cut}), and so did the reset \
+                     ({reset}): the session's images are not known"
+                )),
+            },
+        }
+    }
+
+    /// The images the sequence holds from `n` on go and their rotation rows are written back:
+    /// what a cut to the position the session stands at does to a call that began and was not
+    /// fed. A session that takes no image has none.
+    fn drop_images_from(&mut self, n: u32) -> Result<(), SessionError> {
+        if let Some(m) = self.media.as_mut() {
+            let rewrite = m.cut(n).map_err(refuse)?;
+            write_rows(&mut self.arena, self.checked.rot_dims, rewrite)?;
+        }
+        Ok(())
     }
 
     pub fn pos(&self) -> u32 {
@@ -369,9 +410,9 @@ impl Session {
                 self.pos, self.checked.ctx
             )));
         }
+        let run = run_media(self.media.as_ref(), self.pos, 1)?;
         self.logits_fresh = false;
         self.headless = false;
-        let run = run_media(self.media.as_ref(), self.pos, 1)?;
         let res = ops::run_tokens(
             &self.checked,
             &mut self.arena,
@@ -414,8 +455,8 @@ impl Session {
             )));
         }
         let want_head = out == PassOut::Last;
-        self.logits_fresh = false;
         let run = run_media(self.media.as_ref(), self.pos, ids.len())?;
+        self.logits_fresh = false;
         let res = ops::run_tokens(
             &self.checked,
             &mut self.arena,
@@ -522,7 +563,9 @@ impl Session {
 
     /// Roll back to position `n` (0, current `self.pos`, or a checkpoint position),
     /// restoring all recurrent/ring stores and PLE history while reusing the cached
-    /// QSA KV planes for positions `0..n`.
+    /// QSA KV planes for positions `0..n`. A session that takes images drops the ones it holds
+    /// from `n` on and writes their rotation rows back, a cut to the position it stands at
+    /// included (the way out of a call that began and was not fed).
     pub fn cut(&mut self, n: u32) -> Result<(), SessionError> {
         if let Some(f) = self.poisoned {
             return Err(SessionError::Poisoned(f));
@@ -531,7 +574,9 @@ impl Session {
             return self.reset();
         }
         if n == self.pos {
-            return Ok(());
+            // The state needs nothing back. A call that began and was not fed leaves images
+            // held from `n` on (and their rotation rows written): they go.
+            return self.drop_images_from(n);
         }
         if let Some(m) = &self.media {
             m.refuse_inside("a cut", n).map_err(refuse)?;

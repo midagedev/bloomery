@@ -1,4 +1,5 @@
-//! Images in a Metal session's prompt: the one owner every family's media hook calls.
+//! Images in a Metal session's prompt: the one owner a family's media hook calls (qwen4exp's
+//! today).
 //!
 //! An image reaches a prompt call as rows: the tower's output for its patches (`crate::vision`),
 //! `nx · ny` f32 rows of the text model's width in reading order, which stand in the prompt for
@@ -32,7 +33,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bloomery_device::{Buffer, Device, DeviceError, Elems, Window};
-use runtime::seqstate::Kept;
+use runtime::seqstate::{Kept, Why};
 use sha2::{Digest, Sha256};
 use vision::Patches;
 use vision::mrope::{RowRewrite, SectionOrder, SeqRows};
@@ -242,12 +243,13 @@ pub struct Splice<'a> {
     pub src: Window<'a, f32, MetalDevice>,
 }
 
-/// An image the sequence holds: its first position, its rows and its identity.
+/// An image the sequence holds: its first position and its length. Which image sits there is
+/// the server's ledger to say (`serve::media::Held`, by the file's bytes); the session keeps
+/// the spans its rotation rows and its cut rule need.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeldImage {
     pub at: u32,
     pub len: u32,
-    pub key: RowKey,
 }
 
 impl HeldImage {
@@ -269,8 +271,6 @@ pub struct Begun {
 /// rows of the call in flight.
 pub struct SeqMedia {
     rows: SeqRows,
-    sections: [u32; 4],
-    order: SectionOrder,
     image_token: u32,
     close: Option<u32>,
     width: usize,
@@ -296,8 +296,6 @@ impl SeqMedia {
             .map_err(|e| format!("the rotation table: {e}"))?;
         Ok(SeqMedia {
             rows,
-            sections,
-            order,
             image_token,
             close,
             width,
@@ -310,33 +308,6 @@ impl SeqMedia {
     #[must_use]
     pub fn held(&self) -> &[HeldImage] {
         &self.held
-    }
-
-    /// The rotation table as the sequence holds it, rebuilt on the host: what the family's
-    /// device table must equal.
-    pub fn table(&self) -> Result<Vec<f32>, String> {
-        let rot = self.rows.rot();
-        let mut out = vec![0f32; self.rows.ctx() * rot];
-        self.rows
-            .seq()
-            .rows_into(
-                self.rows.base(),
-                rot,
-                self.sections(),
-                self.order(),
-                0..self.rows.ctx(),
-                &mut out,
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(out)
-    }
-
-    fn sections(&self) -> [u32; 4] {
-        self.sections
-    }
-
-    fn order(&self) -> SectionOrder {
-        self.order
     }
 
     /// The image `pos` lies strictly inside: one that starts before it and ends after it.
@@ -363,19 +334,30 @@ impl SeqMedia {
 
     /// What a cut to at most `n` positions keeps when the family's own rule keeps `ask(m)` of
     /// any `m`: a grant strictly inside an image is asked again at the image's first position,
-    /// until it stands outside every image. The answer names `n` as asked.
+    /// until it stands outside every image. The answer names `n` as asked. A keep the image
+    /// rule moved that restores a checkpoint says [`Why::Rule`] (the body's rule keeps it, not
+    /// the checkpoint nearest `n`); a miss, an empty model or an overrun keeps its own reason.
     pub fn kept(&self, n: u32, ask: impl Fn(u32) -> Kept) -> Kept {
         let mut k = ask(n);
+        let mut moved = false;
         while let Some(r) = self.around(k.at) {
             k = ask(r.start);
+            moved = true;
         }
-        Kept { asked: n, ..k }
+        let why = match k.why {
+            Why::Checkpoint { .. } if moved => Why::Rule,
+            why => why,
+        };
+        Kept { asked: n, why, ..k }
     }
 
     /// Check a prompt call of `ids` from `from` carrying `images`, take its images and give its
     /// points and rotation rows. Refused by name, the sequence unchanged: a call that starts
     /// inside an image, an image out of order, overlapping, past the call, of another width or
     /// length, a span position that is not the image token, an image token outside every span.
+    /// The call's own checks (its ids, its room in the cache, its marks) are the family's, run
+    /// before this one ([`crate::session::prompt::check_call`]): a refusal there must leave the
+    /// spans and the rotation rows as they were.
     pub fn begin(&mut self, from: u32, ids: &[u32], images: &[ImageCall]) -> Result<Begun, String> {
         self.refuse_inside("an image call", from)?;
         if !self.feeding.is_empty() {
@@ -444,7 +426,6 @@ impl SeqMedia {
             self.held.push(HeldImage {
                 at,
                 len: im.rows.tokens() as u32,
-                key: im.rows.key(),
             });
             self.feeding.push((at, Arc::clone(&im.rows)));
         }
@@ -452,7 +433,8 @@ impl SeqMedia {
         Ok(Begun { marks, rewrite })
     }
 
-    /// The call in flight ended (fed or failed): its rows are let go. The spans stay.
+    /// The call in flight ended (fed or failed): its rows are let go. The spans stay; those of a
+    /// call that failed are the family's to cut back ([`SeqMedia::cut`] at the call's start).
     pub fn end(&mut self) {
         self.feeding.clear();
     }
@@ -518,11 +500,13 @@ impl SeqMedia {
         Ok(rewrite)
     }
 
-    /// No image: every rotation row back to the plain table's.
+    /// No image: every rotation row back to the plain table's. The rows before the first image
+    /// are the plain ones already, so the write starts at it ([`SeqRows::cut`]).
     pub fn reset(&mut self) -> Result<Option<RowRewrite>, String> {
+        let from = self.held.first().map_or(0, |h| h.at as usize);
         let rewrite = self
             .rows
-            .cut(0)
+            .cut(from)
             .map_err(|e| format!("the rotation rows' reset: {e}"))?;
         self.held.clear();
         self.feeding.clear();
@@ -700,25 +684,34 @@ mod tests {
             .into()
     }
 
+    const SECTIONS: [u32; 4] = [2, 1, 1, 0];
+    const ORDER: SectionOrder = SectionOrder::Tyxz;
+
+    /// The rotation table the sequence holds, rebuilt on the host: the unit tests' instrument (a
+    /// gate reads the device's table, `Session::rope_rows`).
+    fn table(s: &SeqMedia) -> Vec<f32> {
+        let rot = s.rows.rot();
+        let mut out = vec![0f32; s.rows.ctx() * rot];
+        s.rows
+            .seq()
+            .rows_into(
+                s.rows.base(),
+                rot,
+                SECTIONS,
+                ORDER,
+                0..s.rows.ctx(),
+                &mut out,
+            )
+            .expect("rows");
+        out
+    }
+
     fn seq(ctx: usize) -> SeqMedia {
-        SeqMedia::new(
-            base(ctx, 8),
-            [2, 1, 1, 0],
-            SectionOrder::Tyxz,
-            ctx,
-            9,
-            Some(7),
-            4,
-        )
-        .expect("seq")
+        SeqMedia::new(base(ctx, 8), SECTIONS, ORDER, ctx, 9, Some(7), 4).expect("seq")
     }
 
     fn held(s: &mut SeqMedia, at: u32, len: u32) {
-        s.held.push(HeldImage {
-            at,
-            len,
-            key: RowKey([at as u8; 32]),
-        });
+        s.held.push(HeldImage { at, len });
     }
 
     /// Every row of an image meets exactly one window's ple span, at the row the window gives
@@ -774,11 +767,11 @@ mod tests {
     #[test]
     fn cut_and_reset_drop_images_and_write_rows_back() {
         let mut s = seq(64);
-        let plain = s.table().expect("table");
+        let plain = table(&s);
         s.rows.push_spans(&[(4, 3, 2), (20, 2, 2)]).expect("push");
         held(&mut s, 4, 6);
         held(&mut s, 20, 4);
-        let shifted = s.table().expect("table");
+        let shifted = table(&s);
         assert_ne!(shifted, plain);
         assert!(s.cut(5).is_err());
         assert_eq!(s.held().len(), 2, "a refused cut keeps both");
@@ -788,10 +781,68 @@ mod tests {
         assert!(s.cut(10).expect("cut at the first's end").is_none());
         let w = s.reset().expect("reset").expect("a rewrite");
         assert_eq!(
-            w.from, 0,
-            "a reset writes the rows back from the first (SeqRows::cut(0))"
+            w.from, 4,
+            "a reset writes the rows back from the first image's start, not from row 0"
         );
-        assert_eq!(s.table().expect("table"), plain);
+        assert_eq!(table(&s), plain);
         assert!(s.held().is_empty());
+        assert!(s.reset().expect("reset").is_none(), "no image, no rewrite");
+    }
+
+    /// A call that began and was not fed is taken back by a cut to where it began: its images go,
+    /// the rows are the table's from before it, and an image held before it stays.
+    #[test]
+    fn a_cut_to_where_a_call_began_takes_its_images_back() {
+        let mut s = seq(64);
+        let plain = table(&s);
+        s.rows.push_spans(&[(4, 3, 2)]).expect("push");
+        held(&mut s, 4, 6);
+        let before = table(&s);
+        assert_ne!(before, plain);
+        s.rows.push_spans(&[(20, 2, 2), (30, 2, 3)]).expect("push");
+        held(&mut s, 20, 4);
+        held(&mut s, 30, 6);
+        assert_ne!(table(&s), before);
+        let w = s.cut(12).expect("cut").expect("a rewrite");
+        assert_eq!(w.from, 12);
+        assert_eq!(s.held(), [HeldImage { at: 4, len: 6 }]);
+        assert_eq!(
+            table(&s),
+            before,
+            "the rows are what they were before the call"
+        );
+        assert!(
+            s.cut(12).expect("cut again").is_none(),
+            "a clean state has nothing to take"
+        );
+    }
+
+    /// A keep the image rule moved that restores a checkpoint says the body's rule; any other
+    /// reason stands.
+    #[test]
+    fn a_keep_the_image_rule_moved_says_the_rule() {
+        let mut s = seq(512);
+        held(&mut s, 37, 150);
+        let point = |n: u32| Kept {
+            asked: n,
+            held: 300,
+            at: n / 64 * 64,
+            why: Why::Checkpoint { lost: None },
+        };
+        let moved = s.kept(100, point);
+        assert_eq!((moved.asked, moved.at, moved.why), (100, 0, Why::Rule));
+        let stood = s.kept(200, point);
+        assert_eq!(
+            (stood.asked, stood.at, stood.why),
+            (200, 192, Why::Checkpoint { lost: None }),
+            "outside every image: the checkpoint's reason"
+        );
+        let miss = |n: u32| Kept {
+            asked: n,
+            held: 300,
+            at: 0,
+            why: Why::Missed { lost: None },
+        };
+        assert_eq!(s.kept(100, miss).why, Why::Missed { lost: None });
     }
 }
