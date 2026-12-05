@@ -208,6 +208,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bloomery-gpu-ergo"
+version = "0.1.0"
+dependencies = [
+ "bloomery-gguf",
+ "bloomery-gpu",
+ "bloomery-levers",
+ "bloomery-model",
+ "bloomery-models",
+ "bloomery-runtime",
+ "cuda-core",
+]
+
+[[package]]
 name = "bloomery-gpu-ernie55"
 version = "0.1.0"
 dependencies = [
@@ -245,6 +258,7 @@ dependencies = [
  "bloomery-gguf",
  "bloomery-gpu",
  "bloomery-gpu-deepseek41",
+ "bloomery-gpu-ergo",
  "bloomery-gpu-ernie55",
  "bloomery-gpu-flint",
  "bloomery-gpu-gemma-embedding2",

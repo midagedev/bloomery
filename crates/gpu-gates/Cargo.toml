@@ -69,6 +69,7 @@ bloomery-gpu-solar2 = { path = "../gpu-solar2", optional = true }
 # The MiniMax-M3 program, reached only through the `minimaxm3` feature (its sparse-attention gate).
 bloomery-gpu-minimaxm3 = { path = "../gpu-minimaxm3", optional = true }
 bloomery-gpu-flint = { path = "../gpu-flint", optional = true }
+bloomery-gpu-ergo = { path = "../gpu-ergo", optional = true }
 # The EmbeddingGemma 2 encoder, reached only through the `gemma-embedding2` feature (its end-to-end
 # gate).
 bloomery-gpu-gemma-embedding2 = { path = "../gpu-gemma-embedding2", optional = true }
@@ -171,6 +172,8 @@ mimo2 = ["gpu", "dep:bloomery-gpu-mimo2", "bloomery-app/mimo2"]
 solar2 = ["gpu", "dep:bloomery-gpu-solar2", "bloomery-app/solar2"]
 minimaxm3 = ["gpu", "dep:bloomery-gpu-minimaxm3", "bloomery-app/minimaxm3"]
 flint = ["gpu", "dep:bloomery-gpu-flint", "bloomery-app/flint"]
+# The Ergo body (crates/gpu-ergo): its greedy CLI and end-to-end gate.
+ergo = ["gpu", "dep:bloomery-gpu-ergo"]
 # The Kimi K3 seat of `bloomery-serve` (serve_seats/kimi_k3.rs) and its gate: the body lives in `bloomery-gpu` itself, so the
 # feature adds no dependency; `deepseek41` brings the serve crate and the app crate the seat sits on.
 kimik3 = ["gpu"]
@@ -1198,3 +1201,17 @@ required-features = ["gpu"]
 name = "gate_ergo_moe"
 required-features = ["gpu"]
 # --- end ergo5 ---
+
+# --- ergo7 (round ergo7, appended; the lead merges in order) ---
+# ergo-e2e: Amazon Ergo's whole decode chain on the Ergo body (crates/gpu-ergo) against mainline llama.cpp's frozen node dumps of
+# the fixture GGUF (refset::arch::ergo, sets a-e), three placement arms (every expert on the card, a quarter on the card and the rest
+# on the host tier, the card's experts the id tail).
+[[bin]]
+name = "gate_ergo_e2e"
+required-features = ["ergo"]
+
+# generate_ergo: the greedy CLI over the Ergo body, and the plan print (`--plan`, headers only) of a file on the card in view.
+[[bin]]
+name = "generate_ergo"
+required-features = ["ergo"]
+# --- end ergo7 ---

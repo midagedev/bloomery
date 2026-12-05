@@ -46,7 +46,10 @@ use crate::host::xstream::RingLayer;
 use crate::hybrid::{Boundary, Hybrid};
 use crate::kquant::Act;
 use crate::weights::Weights;
-use crate::{DeviceTensor, FaultSink, Gpu, GpuError};
+use crate::{DeviceBufferRaw, DeviceTensor, FaultSink, Gpu, GpuError};
+
+/// The name a plant's refusals carry.
+const PLANT_WHAT: &str = "routed_block::RouteBufs::plant";
 
 /// What a router launch reads besides its activations: the layer's router
 /// weight and optional selection bias, the file's `expert_weights_scale`
@@ -101,6 +104,11 @@ pub trait RouterEntry: Sized {
     fn out_ids(out: &Self::Out) -> &DeviceBuffer<u32>;
     /// The picks' weights in `out`.
     fn out_weights(out: &Self::Out) -> &DeviceBuffer<f32>;
+    /// The picks' expert ids in `out`, for a gate's plant written over them
+    /// ([`RouteBufs::plant`]).
+    fn out_ids_mut(out: &mut Self::Out) -> &mut DeviceBuffer<u32>;
+    /// The picks' weights in `out`, for a gate's plant written over them.
+    fn out_weights_mut(out: &mut Self::Out) -> &mut DeviceBuffer<f32>;
     /// Device bytes of `out`.
     fn out_bytes(out: &Self::Out) -> usize;
     /// The router for the one token `x` into `out`.
@@ -168,6 +176,14 @@ pub struct RouteBlock<R: RouterEntry> {
 pub struct RouteBufs<R: RouterEntry> {
     out: R::Out,
     sel: DeviceBuffer<u32>,
+    /// Per layer, the routes a gate planted ([`RouteBufs::plant`]); empty unless one did.
+    plant: Vec<Option<Plant>>,
+}
+
+/// One layer's planted route: one token's picks and their weights, [`RouterEntry::N_USED`] each.
+struct Plant {
+    ids: DeviceBuffer<u32>,
+    weights: DeviceBuffer<f32>,
 }
 
 impl<R: RouterEntry> RouteBufs<R> {
@@ -177,7 +193,88 @@ impl<R: RouterEntry> RouteBufs<R> {
         Ok(RouteBufs {
             out: R::new_out(stream)?,
             sel: DeviceBuffer::zeroed(stream, rows * R::N_USED)?,
+            plant: Vec::new(),
         })
+    }
+
+    /// Plant layer `l`'s route for the steps that follow: from the next step on, each front of
+    /// layer `l` ([`RouteBlock::front_tiered_of`]) writes `ids` and `weights` over the router's
+    /// own picks and weights after its launch, so the handoff, the host tier and the card's
+    /// experts take them (the router's logits and scores stay its own). A gate's forced arm: the
+    /// oracle's routes taken, so no exchange of picks at a near tie can part the chain. The plant
+    /// stands until replaced or [`RouteBufs::unplant`]; a prompt batch's rows
+    /// ([`RouteBlock::route_rows`]) do not read it. A graph capture does not carry a plant (its
+    /// replays would read buffers a later plant or unplant frees, or ignore a later plant): a
+    /// front refuses by name while capturing with its layer planted, and a caller plants under
+    /// eager steps. Refused by name: other than [`RouterEntry::N_USED`] picks or weights, an id
+    /// past [`RouterEntry::N_EXPERT`] or one twice, a weight that is not finite. A gate's call,
+    /// between steps (it allocates on a layer's first plant).
+    pub fn plant(
+        &mut self,
+        stream: &CudaStream,
+        l: usize,
+        (ids, weights): (&[u32], &[f32]),
+    ) -> Result<(), GpuError> {
+        let what = PLANT_WHAT;
+        if ids.len() != R::N_USED || weights.len() != R::N_USED {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "layer {l}: {} picks and {} weights planted, the router keeps {}",
+                    ids.len(),
+                    weights.len(),
+                    R::N_USED
+                ),
+            ));
+        }
+        if let Some(e) = ids.iter().find(|&&e| e as usize >= R::N_EXPERT) {
+            return Err(GpuError::shape(
+                what,
+                format!("layer {l}: expert {e} planted of {}", R::N_EXPERT),
+            ));
+        }
+        if let Some((i, e)) = ids.iter().enumerate().find(|&(i, e)| ids[..i].contains(e)) {
+            return Err(GpuError::shape(
+                what,
+                format!("layer {l}: expert {e} planted twice (picks {i} and another)"),
+            ));
+        }
+        if let Some(w) = weights.iter().find(|w| !w.is_finite()) {
+            return Err(GpuError::shape(
+                what,
+                format!("layer {l}: a planted weight {w} that is not finite"),
+            ));
+        }
+        if self.plant.len() <= l {
+            self.plant.resize_with(l + 1, || None);
+        }
+        match &mut self.plant[l] {
+            Some(p) => {
+                p.ids.copy_from_host(stream, ids)?;
+                p.weights.copy_from_host(stream, weights)?;
+            }
+            slot @ None => {
+                *slot = Some(Plant {
+                    ids: DeviceBuffer::from_host(stream, ids)?,
+                    weights: DeviceBuffer::from_host(stream, weights)?,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Take every planted route back ([`RouteBufs::plant`]): the router's own picks from the
+    /// next step on.
+    pub fn unplant(&mut self) {
+        self.plant.clear();
+    }
+
+    /// Take layer `l`'s planted route back ([`RouteBufs::plant`]): its router's own picks from
+    /// the next step on; nothing when it has none.
+    pub fn unplant_layer(&mut self, l: usize) {
+        if let Some(slot) = self.plant.get_mut(l) {
+            *slot = None;
+        }
     }
 
     /// Each slot's place in the card's stacks, or the host mark, as the last
@@ -203,6 +300,14 @@ impl<R: RouterEntry> RouteBufs<R> {
     #[must_use]
     pub fn weights(&self) -> &DeviceBuffer<f32> {
         R::out_weights(&self.out)
+    }
+
+    /// Everything the router's launch left for the last token routed (the instance's
+    /// [`RouterEntry::Out`]: a sigmoid instance's logits and scores beside the picks), for a
+    /// gate's probe of the router against an oracle's.
+    #[must_use]
+    pub fn out(&self) -> &R::Out {
+        &self.out
     }
 
     /// Device bytes of the buffers.
@@ -421,6 +526,18 @@ impl<R: RouterEntry> RouteBlock<R> {
         )?;
         self.router
             .route(stream, hybrid.boundary().normed(), &r, &mut bufs.out)?;
+        if let Some(p) = bufs.plant.get(l).and_then(Option::as_ref) {
+            // The stream is asked only while a plant stands: a capture would record the plant's
+            // buffers, which a later plant or unplant frees.
+            if crate::capturing(stream)? {
+                return Err(GpuError::state(
+                    PLANT_WHAT,
+                    "a graph capture of a layer with a planted route: plant under eager steps, or unplant first",
+                ));
+            }
+            R::out_ids_mut(&mut bufs.out).copy_from_device_raw(&p.ids, stream)?;
+            R::out_weights_mut(&mut bufs.out).copy_from_device_raw(&p.weights, stream)?;
+        }
         let h = Handoff {
             ids: R::out_ids(&bufs.out),
             weights: R::out_weights(&bufs.out),

@@ -23,6 +23,7 @@ use bloomery_placement::accepts::{
 };
 pub use bloomery_placement::accepts::{Program, program_of, qwen35_down, qwen35_gate_up};
 use bloomery_placement::accepts::{prompt_leg_down, prompt_leg_gate_up};
+use bloomery_placement::kernels::relu2_leg_runs;
 pub use bloomery_placement::kernels::{DownEntry, GateUpEntry, SiteEntry};
 use gguf::GgmlType;
 use models::shape::{RouterBody, gqa_row, gqa_row_v, select_router};
@@ -1681,6 +1682,49 @@ struct RowPin {
 /// and per-layer input projection (the host's rows), each `what` naming the
 /// types its row takes or the table row it follows.
 const ROW_PINS: &[RowPin] = &[
+    // The Ergo body's sites: the head128 binding's projections (the fused stack split at the
+    // load into the three stems), the dense block's and the shared expert's matrices by name
+    // (`site::ByName`, [`dense_projected`]'s types), the common embedding and head.
+    RowPin {
+        programs: &[Program::ErgoBody],
+        role: Role::Attention,
+        matrices: true,
+        names: None,
+        what: "head128 attention projections (common dense sites)",
+        row: h128_projection,
+    },
+    RowPin {
+        programs: &[Program::ErgoBody],
+        role: Role::DenseFfn,
+        matrices: true,
+        names: None,
+        what: "dense squared-ReLU block by name (the types dense_projected names)",
+        row: |ty| dense_projected(ty).is_some(),
+    },
+    RowPin {
+        programs: &[Program::ErgoBody],
+        role: Role::SharedExpert,
+        matrices: true,
+        names: None,
+        what: "shared squared-ReLU expert by name (the types dense_projected names)",
+        row: |ty| dense_projected(ty).is_some(),
+    },
+    RowPin {
+        programs: &[Program::ErgoBody],
+        role: Role::TokenEmbedding,
+        matrices: true,
+        names: None,
+        what: "common token embedding",
+        row: |ty| embed_of_widened(ty).is_some(),
+    },
+    RowPin {
+        programs: &[Program::ErgoBody],
+        role: Role::Head,
+        matrices: true,
+        names: None,
+        what: "common output head",
+        row: |ty| head_of_widened(ty).is_some(),
+    },
     RowPin {
         programs: &[Program::FlintBody],
         role: Role::Attention,
@@ -2337,6 +2381,14 @@ fn check_for(
                 // host.
                 Some(Program::NemotronHMoeBody) => {
                     if routed_unrun(t, latent_leg_runs) {
+                        at(t.layer, Need::RoutedFormat(t.ty));
+                    }
+                }
+                // The Ergo body's rule, the same cut over the common leg's relu² form
+                // ([`relu2_leg_runs`]: MXFP4 in the file's blocks among its types): a layer with a
+                // stack the leg does not read keeps every expert on the host.
+                Some(Program::ErgoBody) => {
+                    if routed_unrun(t, relu2_leg_runs) {
                         at(t.layer, Need::RoutedFormat(t.ty));
                     }
                 }

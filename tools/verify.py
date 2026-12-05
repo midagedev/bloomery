@@ -33,6 +33,7 @@ DEVICE_CRATES = {
     "bloomery-gpu-solar2",
     "bloomery-gpu-minimaxm3",
     "bloomery-gpu-flint",
+    "bloomery-gpu-ergo",
     "bloomery-gpu-gemma-embedding2",
     "bloomery-gpu-gemma4a",
     "bloomery-gpu-vision",

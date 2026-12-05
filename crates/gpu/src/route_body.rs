@@ -1163,6 +1163,14 @@ macro_rules! sigmoid_router_instance {
                 &out.weights
             }
 
+            fn out_ids_mut(out: &mut RouterOut) -> &mut DeviceBuffer<u32> {
+                &mut out.ids
+            }
+
+            fn out_weights_mut(out: &mut RouterOut) -> &mut DeviceBuffer<f32> {
+                &mut out.weights
+            }
+
             fn out_bytes(out: &RouterOut) -> usize {
                 out.logits.num_bytes()
                     + out.probs.num_bytes()
@@ -1771,6 +1779,12 @@ pub mod sigmoid_floor_256_6 {
         }
         fn out_weights(out: &RouterOut) -> &DeviceBuffer<f32> {
             &out.weights
+        }
+        fn out_ids_mut(out: &mut RouterOut) -> &mut DeviceBuffer<u32> {
+            &mut out.ids
+        }
+        fn out_weights_mut(out: &mut RouterOut) -> &mut DeviceBuffer<f32> {
+            &mut out.weights
         }
         fn out_bytes(out: &RouterOut) -> usize {
             out.logits.num_bytes()

@@ -397,7 +397,78 @@ impl Binding {
         m: usize,
         rope: &RopeRows,
     ) -> Result<(), GpuError> {
-        // Every shape is refused before the first launch, not between stages.
+        // SAFETY: this method's contract is the branch's.
+        unsafe { self.enqueue_branch(gpu, w, k, s, cache, (x, &*x1), (pos, n_keys), m, rope)? };
+        gpu.elem()
+            .enqueue_add(gpu.stream(), x, &s.delta, m * self.hidden, x1)
+    }
+
+    /// [`Binding::enqueue`] whose sub-layer joins the stream by the gated residual
+    /// (`models::Residual::Gated`, Ergo's): the four stages in order, then
+    /// `x1 = rms_norm(delta)·gain + x·scale` by `join` ([`ElemKernels::enqueue_gated_join`],
+    /// the common owner of the join) in place of `x1 = x + delta`. A join of another width than the
+    /// layer's is refused by name before the first launch.
+    ///
+    /// # Safety
+    /// [`Binding::enqueue`]'s.
+    ///
+    /// [`ElemKernels::enqueue_gated_join`]: crate::elem::ElemKernels::enqueue_gated_join
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "borrowed layer launch state and the join (rust-quality R8)"
+    )]
+    pub unsafe fn enqueue_gated(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        k: &Kernels,
+        s: &mut Scratch,
+        cache: &mut Cache,
+        (x, x1): (&DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
+        (pos, n_keys): (&DeviceBuffer<u32>, &DeviceBuffer<u32>),
+        m: usize,
+        rope: &RopeRows,
+        join: &crate::elem::GatedJoin,
+    ) -> Result<(), GpuError> {
+        if join.width() != self.hidden {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "layer {}: a gated join {} wide over rows of {}",
+                    self.layer,
+                    join.width(),
+                    self.hidden
+                ),
+            ));
+        }
+        // SAFETY: this method's contract is the branch's.
+        unsafe { self.enqueue_branch(gpu, w, k, s, cache, (x, &*x1), (pos, n_keys), m, rope)? };
+        gpu.elem()
+            .enqueue_gated_join(gpu.stream(), join, (&s.delta, x), m, x1)
+    }
+
+    /// The four stages of the sub-layer into the scratch's `delta` ([`Scratch::delta`]), every
+    /// shape refused before the first launch, not between stages: what [`Binding::enqueue`] and
+    /// [`Binding::enqueue_gated`] join to the stream by their own rule.
+    ///
+    /// # Safety
+    /// [`Binding::enqueue`]'s.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "borrowed layer launch state (rust-quality R8)"
+    )]
+    unsafe fn enqueue_branch(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        k: &Kernels,
+        s: &mut Scratch,
+        cache: &mut Cache,
+        (x, x1): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+        (pos, n_keys): (&DeviceBuffer<u32>, &DeviceBuffer<u32>),
+        m: usize,
+        rope: &RopeRows,
+    ) -> Result<(), GpuError> {
         self.fits(s, m)?;
         self.attend_fits(cache, pos, n_keys, m, rope)?;
         if x.len() < m * self.hidden || x1.len() < m * self.hidden {
@@ -407,9 +478,7 @@ impl Binding {
         self.enqueue_qkv(gpu, w, k, s, m)?;
         // SAFETY: this method's contract is the stage's.
         unsafe { self.enqueue_attend(gpu, w, k, s, cache, pos, n_keys, m, rope)? };
-        self.enqueue_out(gpu, w, k, s, m)?;
-        gpu.elem()
-            .enqueue_add(gpu.stream(), x, &s.delta, m * self.hidden, x1)
+        self.enqueue_out(gpu, w, k, s, m)
     }
 
     fn misfit(&self, m: usize) -> GpuError {

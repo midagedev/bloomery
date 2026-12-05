@@ -7,8 +7,11 @@
 //! The facts no GGUF key states come from the architecture's description row
 //! ([`crate::arch::rules`]); the spelling of the q, k and v projections and the layer pattern are
 //! read from the file and held to one over the trunk. Executable admission belongs to the common
-//! program registry ([`crate::arch::coverage`]): no program runs this family yet.
+//! program registry ([`crate::arch::coverage`]): the Ergo body (`crates/gpu-ergo`) runs it, its own
+//! rows in [`coverage`].
 
+pub mod coverage;
+pub mod host;
 pub mod hparams;
 pub mod names;
 pub mod place;

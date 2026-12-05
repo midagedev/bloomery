@@ -115,24 +115,18 @@ const WEIGHTS: &[&str] = &[
     "windowed layers 0-2,4-6,8-10,12-14,16-18,20-22,24-26,28-30,32-34,36-38,40-42,44-46,48-50,52-54,56-58,60-62 (a ring of 1024 rows) full 16",
 ];
 
-// PIN(2026-12-05): the coverage list — the work queue, every item no program in this tree runs,
-// exactly eight, by ergo0 §E2's rows: the NORM pairs after a per-head q/k norm at head 128 on the
-// 48 windowed layers (row 7; the NeoX pair and the NoPE norm alone are other bodies' rows); the
-// gated residual on every layer (rows 10 and 19: Muse Spark's alpha/beta mix is another norm
-// order, so its row covers none of it); each expert's own output norm (row 14) and the shared
-// expert's (row 18) on the 63 routed layers; the MXFP4 routed stacks, of a type no default card
-// format loads; the dense block's BF16 matrices (row 12: the squared-ReLU need itself is the
-// nemotron_h body's row, the BF16 dense site no program's); the program itself (row 4 rides it: a
-// body reads the fused stack by the reference's rows); and a tool-call parser for the template
-// (§E2's chat row, round 10's).
+// PIN(2026-12-05): the coverage list — every item no program in this tree runs — once the Ergo
+// body runs the family (round 7: `program_of` names `Program::ErgoBody`, its rows in
+// `arch::ergo::coverage`): the ggml-org file's BF16 token embedding and output head, which the
+// common embedding and head read only widened (`embed_of_widened`, `head_of_widened`: the bootstrap
+// file `bloomery-quantize` writes holds them Q8_0), and a tool-call parser for the template
+// (§E2's chat row, round 10's). The body rounds' items — the NORM pairs after the per-head q/k norm
+// (row 7), the gated residual (rows 10 and 19), each expert's own output norm (row 14) and the
+// shared expert's (row 18), the MXFP4 stacks on a card, the dense block's BF16 matrices (the dense
+// sites by name read BF16) and the program itself — are run, so none is an item.
 const WORK: &[&str] = &[
-    "per-head QK norm plus rope: head 128, NORM tail, 128 of 128 dims: 0-2,4-6,8-10,12-14,16-18,20-22,24-26,28-30,32-34,36-38,40-42,44-46,48-50,52-54,56-58,60-62",
-    "the gated residual: each sublayer's output weight-normed at 0.000000000001, the stream scaled by its residual scale: 0-63",
-    "each routed expert's output normed at 0.000000000001, then scaled by its own ffn_post_exp_norm row: 1-63",
-    "the shared expert's output normed at 0.000000000001, then scaled by ffn_post_shexp_norm: 1-63",
-    "mxfp4 routed experts on a card: 1-63",
-    "bf16 dense FFN: 0",
-    "a layer program for ergo",
+    "bf16 common output head",
+    "bf16 common token embedding",
     "a tool-call parser for this template",
 ];
 
@@ -376,11 +370,11 @@ fn ergo_projections_are_the_fused_stack_with_the_references_rows() {
     );
 }
 
-/// The coverage list is the work list, exactly, and each item is one of the reference's facts the
-/// engine's programs do not run: checked against the description, layer by layer. The placement's
-/// `read` refuses by the same list. FAIL-first: a mutation of the reader that reads the per-expert
-/// norm in gpt-oss's order (`PostExpNorm::ScaledSum`) drops the per-expert item — Muse Spark's row
-/// covers that order — and this test and the pins fail naming it.
+/// The coverage list is the work list, exactly: what the body rounds built is run, and what is left
+/// is the BF16 embedding and head of the ggml-org file and the chat's parser. FAIL-first: the Ergo
+/// body's row of the per-expert norm dropped from `arch::ergo::coverage`, or a reader that reads the
+/// norm in gpt-oss's order (`PostExpNorm::ScaledSum`, which no row of this body covers), puts the
+/// per-expert item back and this test names it.
 #[test]
 fn ergo_coverage_is_the_work_list() {
     let split = header("ergo-coverage");
@@ -396,73 +390,26 @@ fn ergo_coverage_is_the_work_list() {
         b.len(),
         b.join("\n  ")
     );
-    // The windowed layers: every one but each fourth from 3.
-    let windowed: Vec<usize> = (0..64).filter(|l| l % 4 != 3).collect();
-    assert_eq!(windowed.len(), 48);
-    let routed: Vec<usize> = (1..64).collect();
-    let every: Vec<usize> = (0..64).collect();
-    let has = |feature: &str, layers: &[usize]| {
-        let want = format!("{feature}: {}", spec_view::ranges_of(layers));
-        assert!(
-            spec_view::items(&list).iter().any(|i| i == &want),
-            "{want:?} is an item: {:?}",
-            spec_view::items(&list)
-        );
-    };
-    // Row 7: the NORM pairs after a per-head q/k norm, head 128 (the full layers need only the norm).
-    has(
-        "per-head QK norm plus rope: head 128, NORM tail, 128 of 128 dims",
-        &windowed,
-    );
-    // Row 14: the norm on each expert's own output.
-    has(
-        "each routed expert's output normed at 0.000000000001, then scaled by its own ffn_post_exp_norm row",
-        &routed,
-    );
-    // Row 18: the shared expert's output norm.
-    has(
-        "the shared expert's output normed at 0.000000000001, then scaled by ffn_post_shexp_norm",
-        &routed,
-    );
-    // Row 19 (and 10): the gated residual, both sublayers.
-    has(
-        "the gated residual: each sublayer's output weight-normed at 0.000000000001, the stream scaled by its residual scale",
-        &every,
-    );
-    // The file's types no default card format or dense site reads: the MXFP4 stacks (the plan's
-    // requant is round 8's) and the dense block's BF16 (row 12 at this file's types).
-    has(
-        "mxfp4 routed experts on a card",
-        &(1..64).collect::<Vec<_>>(),
-    );
-    has("bf16 dense FFN", &[0]);
-    // The program itself, and the chat's parser.
-    assert!(
-        spec_view::items(&list)
-            .iter()
-            .any(|i| i == "a layer program for ergo")
-    );
-    assert!(
-        spec_view::items(&list)
-            .iter()
-            .any(|i| i == "a tool-call parser for this template")
-    );
     assert_eq!(
-        spec_view::items(&list).len(),
-        8,
-        "{:?}",
-        spec_view::items(&list)
+        model::placement::accepts::program_of(models::Arch::Ergo),
+        Some(model::placement::accepts::Program::ErgoBody)
     );
-    // What a program of another family already runs is no item: the biased sigmoid 256/8 router
-    // (Flint's instance), the head-128 group-8 flashes (windowed and full), the NoPE q/k norm,
-    // the squared-ReLU experts, shared and dense.
+    // What the body runs is no item: the router, the head-128 group-8 flashes (windowed and
+    // full), the q/k norms with and without the NORM pairs, the squared-ReLU experts, shared and
+    // dense, the norms and the gated residual, and the MXFP4 stacks on a card.
     for run in [
         "router: sigmoid, 256 experts, top 8, with a selection bias",
-        "per-head QK norm, no rope: head 128",
+        "GQA flash, head 128, group 8",
+        "per-head QK norm",
         "routed experts of squared ReLU, no gate",
         "shared expert of squared ReLU, no gate",
         "shared expert, ff 8192",
         "squared-ReLU dense layer: ff 32768",
+        "each routed expert's output normed",
+        "the shared expert's output normed",
+        "the gated residual",
+        "mxfp4 routed experts on a card",
+        "a layer program for ergo",
     ] {
         assert!(
             !spec_view::items(&list).iter().any(|i| i.starts_with(run)),
@@ -477,6 +424,31 @@ fn ergo_coverage_is_the_work_list() {
             let want: Vec<String> = list.iter().map(|u| u.feature.clone()).collect();
             assert_eq!(features, want);
         }
-        other => panic!("no program runs ergo: {other:?}"),
+        other => panic!("the ggml-org file keeps its items: {other:?}"),
+    }
+}
+
+/// The fixture's GGUF (`ERGO_GGUF`, default the profile's `GGUF_FIXTURE` under the fixture root):
+/// its coverage list printed, the work queue the body round reads first.
+#[test]
+#[ignore = "hw: the ergo fixture GGUF (/models/fixtures/ergo-gguf/ergo-cut.gguf)"]
+fn hw_the_fixture_coverage_list() {
+    let path = std::env::var("ERGO_GGUF")
+        .unwrap_or_else(|_| "/models/fixtures/ergo-gguf/ergo-cut.gguf".to_string());
+    let split = Split::open(std::path::Path::new(&path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let read = model::arch::spec(&split).unwrap_or_else(|e| panic!("spec of {path}: {e}"));
+    let list = model::arch::coverage::check(&read.spec, &read.tensors);
+    let mut by_role: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for t in &read.tensors.tensors {
+        *by_role
+            .entry((t.role.to_string(), t.ty.to_string()))
+            .or_default() += 1;
+    }
+    for ((role, ty), n) in &by_role {
+        println!("tensors {role} {ty} {n}");
+    }
+    println!("template {}", read.spec.chat.template.is_some());
+    for line in spec_view::items(&list) {
+        println!("coverage {line}");
     }
 }

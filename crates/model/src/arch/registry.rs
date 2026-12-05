@@ -508,14 +508,14 @@ pub static ROWS: &[ArchRow] = &[
         })),
     },
     ArchRow {
-        // Amazon Ergo: read, never run. The family's fixture is a checkpoint cut
-        // (`tools/fixture-cuts/ergo.json`: the first four layers in the checkpoint's stored bits),
-        // held to its rules file by `a_cut_fixture_is_its_rules_file`.
+        // Amazon Ergo: the Ergo body (`crates/gpu-ergo`) runs it. The family's fixture is a
+        // checkpoint cut (`tools/fixture-cuts/ergo.json`: the first four layers in the checkpoint's
+        // stored bits), held to its rules file by `a_cut_fixture_is_its_rules_file`.
         arch: Some(Arch::Ergo),
         names: &["ergo"],
         read: Some(ergo::spec::read),
         draft: None,
-        coverage: None,
+        coverage: Some(ergo::coverage::AVAILABLE),
         fixture: Some(Fixture::Cut(CutRow { family: "ergo" })),
     },
 ];

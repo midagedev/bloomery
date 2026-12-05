@@ -1,0 +1,18 @@
+[package]
+name = "bloomery-gpu-ergo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[lints]
+workspace = true
+
+[dependencies]
+cuda-core.workspace = true
+bloomery-gpu = { path = "../gpu" }
+bloomery-gguf = { path = "../gguf" }
+bloomery-levers = { path = "../levers" }
+bloomery-model = { path = "../model" }
+bloomery-models = { path = "../models" }
+bloomery-runtime = { path = "../runtime" }

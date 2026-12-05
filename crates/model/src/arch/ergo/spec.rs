@@ -392,9 +392,12 @@ mod tests {
         assert_eq!(read.defaults.len(), 5 + facts.len());
     }
 
-    /// The coverage list of the small file names what no program runs: the program itself, the
-    /// NORM pairs after a q/k norm, the per-expert output norm, the shared expert's output norm
-    /// and the gated residual — each layer that carries it.
+    /// The coverage list of the small file names what the Ergo body runs at no width of its
+    /// instances — the head of 8 values (the flashes, the q/k norms with and without the NORM
+    /// pairs), the 8-expert top-2 router, a shared expert 16 wide — each layer that carries it, and
+    /// never the body's own steps: the program, the per-expert output norm, the shared expert's
+    /// output norm and the gated residual. Mutant: the body's gated-residual row dropped from
+    /// `arch::ergo::coverage` names the residual on every layer.
     #[test]
     fn the_coverage_list_names_what_no_program_runs() {
         let read = read_with(
@@ -409,13 +412,24 @@ mod tests {
             .map(|u| format!("{:?} {}", u.layer, u.feature))
             .collect();
         for want in [
-            "None a layer program for ergo",
             "Some(0) per-head QK norm plus rope: head 8, NORM tail, 8 of 8 dims",
-            "Some(1) each routed expert's output normed at 0.000000000001, then scaled by its own ffn_post_exp_norm row",
-            "Some(1) the shared expert's output normed at 0.000000000001, then scaled by ffn_post_shexp_norm",
-            "Some(3) the gated residual: each sublayer's output weight-normed at 0.000000000001, the stream scaled by its residual scale",
+            "Some(0) GQA flash, head 8, group 2, window 16",
+            "Some(1) router: sigmoid, 8 experts, top 2, with a selection bias",
+            "Some(1) shared expert, ff 16",
+            "Some(3) per-head QK norm, no rope: head 8",
         ] {
             assert!(list.iter().any(|l| l == want), "{want:?} not in {list:#?}");
+        }
+        for run in [
+            "a layer program for ergo",
+            "each routed expert's output normed",
+            "the shared expert's output normed",
+            "the gated residual",
+        ] {
+            assert!(
+                !list.iter().any(|l| l.contains(run)),
+                "{run:?} runs: {list:#?}"
+            );
         }
     }
 }

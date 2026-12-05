@@ -94,7 +94,11 @@ pub static LCPP: Family = Family {
     build: Some(Build::Is(BUILD)),
     runs: Some(model),
     draft_runs: None,
-    consumers: &["gate-gpu-ergo-block", "gate-gpu-ergo-moe"],
+    consumers: &[
+        "gate-gpu-ergo-block",
+        "gate-gpu-ergo-moe",
+        "gate-gpu-ergo-e2e",
+    ],
 };
 
 /// The architecture's families, in the order `refset-check` lists them: the GGUF twin's today; a real-file family, when one is

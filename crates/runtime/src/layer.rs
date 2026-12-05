@@ -67,6 +67,9 @@ pub enum ResidualKind {
     HcSandwich,
     /// The running sum with the banked block inputs mixed in by softmax before each sub-layer.
     AttnRes,
+    /// The plain stream scaled per channel before each sub-layer's weight-normed output joins it
+    /// (`models::Residual::Gated`, Ergo's).
+    Gated,
 }
 
 /// One layer's sub-layer programs.
@@ -103,7 +106,7 @@ impl Layer {
                 Residual::AttnResMix { .. } => {
                     panic!("an AttnResMix layer runs in no program yet")
                 }
-                Residual::Gated { .. } => panic!("a gated-residual layer runs in no program yet"),
+                Residual::Gated { .. } => ResidualKind::Gated,
             },
         }
     }

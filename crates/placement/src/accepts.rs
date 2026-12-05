@@ -99,6 +99,13 @@ pub enum Program {
     /// every routed stack on the common card leg, each fused gate·up stack split at upload into the
     /// halves the leg's gate·up arm reads ([`fused_gate_up_leg`]).
     Inkling2Body,
+    /// The Amazon Ergo body (`crates/gpu-ergo`): one stage card running every layer (the head-128
+    /// GQA over a 512-key window ring or every key with a per-head q/k norm, the NORM-pair turn on
+    /// the windowed layers, the gated residual joins), the relu² routed experts with each expert's
+    /// own output norm, the plan's card experts by the common card leg's relu² form
+    /// ([`kernels::relu2_leg_runs`]: MXFP4 in the file's blocks among them) and the rest on the
+    /// host tier, beside an ungated relu² shared expert with its output norm.
+    ErgoBody,
     /// The host engine (`crates/model`): no card, every layer, the head and the embedding on the
     /// host stage, the matmuls the fused `qdot` kernels run and the routed stacks resident on
     /// the host. No architecture picks it ([`program_of`]): a start with no card, or one that asks
@@ -132,8 +139,7 @@ pub fn program_of(arch: Arch) -> Option<Program> {
         // No program runs lfm3 yet: a start that opens one of its files is refused by the
         // coverage check's one item, never sent down another family's path.
         Arch::Lfm3 => None,
-        // Reader only: no program runs ergo yet (the same refusal as lfm3's).
-        Arch::Ergo => None,
+        Arch::Ergo => Some(Program::ErgoBody),
     }
 }
 
@@ -163,6 +169,7 @@ impl Program {
             Self::Hy4Body => "hy4",
             Self::Ernie55Body => "ernie55",
             Self::Inkling2Body => "inkling2",
+            Self::ErgoBody => "ergo",
             Self::Host => "host",
         }
     }
@@ -602,6 +609,10 @@ pub fn leg_arms(p: Program) -> Option<LegArms> {
             gate_up: fused_gate_up_leg,
             down: fused_down_leg,
         }),
+        Program::ErgoBody => Some(LegArms {
+            gate_up: kernels::relu2_leg_runs,
+            down: kernels::relu2_leg_runs,
+        }),
         // The host stage holds every stack on the host: no card leg.
         Program::NemotronHBody | Program::GemmaEmbedding2Body | Program::Host => None,
     }
@@ -740,11 +751,23 @@ pub fn routed_rule(p: Program) -> RoutedRule {
             gate_up: fused_gate_up_card,
             down: fused_down_card,
         },
+        // The relu² form's arm for both stacks, in the leg's card format (MXFP4 in the file's blocks).
+        Program::ErgoBody => RoutedRule::Leg {
+            gate_up: ergo_leg_card,
+            down: ergo_leg_card,
+            pair: leg_pair(p),
+        },
         // No routed stack: every one is refused by name.
         Program::NemotronHBody | Program::GemmaEmbedding2Body | Program::Host => {
             RoutedRule::PerType(|_| None)
         }
     }
+}
+
+/// The Ergo body's plan arm, an up and a down alike: [`kernels::relu2_leg_runs`], in the leg's card
+/// format.
+fn ergo_leg_card(ty: GgmlType) -> Option<CardFormat> {
+    kernels::relu2_leg_runs(ty).then(|| leg_card_format(ty))
 }
 
 /// The latent MoE body's plan arm: [`latent_leg_runs`], in its card format.
@@ -839,7 +862,7 @@ mod tests {
     use super::*;
     use crate::placement::{ModelTensor, ModelTensors, Role};
 
-    const PROGRAMS: [Program; 18] = [
+    const PROGRAMS: [Program; 19] = [
         Program::Deepseek41Chain,
         Program::Qwen3moeBody,
         Program::Qwen35Body,
@@ -858,6 +881,7 @@ mod tests {
         Program::Hy4Body,
         Program::Ernie55Body,
         Program::Inkling2Body,
+        Program::ErgoBody,
     ];
 
     /// Every type the file format names.

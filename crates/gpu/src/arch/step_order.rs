@@ -360,7 +360,8 @@ pub fn of(arch: model::arch::Arch) -> StepOrder {
         // The ernie55 body launches no ordered table of its own: the listing
         // is neutral, every site once, so a fault word still decodes.
         Arch::Ernie55 => ("Ernie55", FaultSite::ALL),
-        // Reader only: no program runs ergo yet.
+        // The ergo body (`crates/gpu-ergo`) launches no ordered table of its own: the listing
+        // is neutral, every site once, so a fault word still decodes.
         Arch::Ergo => ("Ergo", FaultSite::ALL),
     };
     StepOrder { arch: name, sites }
