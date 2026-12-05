@@ -3139,10 +3139,12 @@ mod gate {
     /// walk's, so there the steps' ids against the one call's and the former
     /// cut's are printed, not held. The call cut after its first half gives
     /// the whole call's. Its end mark
-    /// stands before the last id and not past it, and that id stepped from
-    /// the mark (a rollback there) gives the server's former cut: the call
-    /// less its last id, then its step. The call's last ubatch holds more
-    /// than one row (it folded) exactly when `folds`.
+    /// stands before the last id and not past it, and that id fed alone from
+    /// the mark (a rollback there) gives the call less its last id, then that
+    /// id alone (both a one-row ubatch past nine positions,
+    /// `Body38::resolve_prompt`; [`hw_resume_close`] holds them to the whole
+    /// call). The call's last ubatch holds more than one row (it folded)
+    /// exactly when `folds`.
     #[cfg(all(test, feature = "checkpoint"))]
     fn close_case(m: &mut Qwen38Model, ids: &[u32], folds: bool) -> Result<bool, GateError> {
         const WHAT: &str = "(cl)";
@@ -3175,8 +3177,8 @@ mod gate {
         println!(
             "(cl) {n} ids: the closing call whole = the one call's argmax and logits {first}, \
              its steps' bits {} (held {}), step ids {:?} (the one call's {:?}, the former cut's \
-             {:?}); cut at {k} = whole {}; its last id stepped from the end mark = the former \
-             cut {}; points {points:?}; the last ubatch {rows} rows (folds {folds}) {}",
+             {:?}); cut at {k} = whole {}; its last id fed alone from the end mark = the call \
+             less it then that id {}; points {points:?}; the last ubatch {rows} rows (folds {folds}) {}",
             whole.2 == want.2,
             !kept,
             ids(&whole),
@@ -3223,14 +3225,97 @@ mod gate {
         Ok(ok)
     }
 
+    /// (rk) A prompt resumed at `k` gives the prompt sent whole, bit for bit:
+    /// the first `k + 1` ids fed from a reset as the serve seat feeds a
+    /// prompt ([`seat_close`], the end mark at `k`), the model cut back to
+    /// that mark as the seat's cache keeps it, then the rest fed as the seat
+    /// feeds it, against all `n` fed from a reset by the same rule — the
+    /// argmax, the logits' bits and three steps' ids and bits, checkpoints
+    /// on. `k` at n − 1 (the same prompt sent again: one id), n − 8 (a
+    /// pass's rows), n − 9 (past them; on [`UB_CLOSE`]-row ubatches its last
+    /// id a ubatch of its own) and a ubatch edge. n is 32, so the last id
+    /// completes a delta chunk. FAIL-first: on the tree before the rule
+    /// (`Body38::resolve_prompt` by the call's length, the lone last id
+    /// stepped, `Body38::closes_by_ubatch`) the first three are red, the
+    /// release sitting's replay that answered other text (0.4.3 cell 9).
+    #[cfg(all(test, feature = "checkpoint"))]
+    #[test]
+    #[ignore = "needs one NVIDIA card and a Qwen3.8 checkpoint folder with MTP at $BLOOMERY_QWEN38_FOLDER"]
+    fn hw_resume_close() -> Result<(), GateError> {
+        const WHAT: &str = "(rk)";
+        let mut m = folder_load(CTX_CLOSE, UB_CLOSE)?;
+        m.set_mode(bloomery_gpu::model::StepMode::Graph);
+        m.body_parts(WHAT)?.2.set_checkpoints(true);
+        let ids: Vec<u32> = (1..=32).collect();
+        let n = ids.len();
+        m.reset()?;
+        let whole = seat_close(&mut m, &ids)?;
+        let mut ok = true;
+        for k in [n - 1, n - 8, n - 9, 2 * UB_CLOSE] {
+            m.reset()?;
+            seat_close(&mut m, &ids[..=k])?;
+            let at = u32::try_from(k)?;
+            m.rollback(at)?;
+            let stands = m.pos() == at;
+            let rides = m.closes_by_ubatch(n - k, Prompt38::Auto)?;
+            let resumed = seat_close(&mut m, &ids[k..])?;
+            let first = (resumed.0, &resumed.1) == (whole.0, &whole.1);
+            let same = stands && resumed == whole;
+            println!(
+                "(rk) {n} ids resumed at {k} ({} fed, the last id in the ubatch walk {rides}): \
+                 argmax {} = {} and logits {first}, steps' ids {:?} = {:?} and bits {} {}",
+                n - k,
+                resumed.0,
+                whole.0,
+                resumed.2.iter().map(|s| s.0).collect::<Vec<_>>(),
+                whole.2.iter().map(|s| s.0).collect::<Vec<_>>(),
+                resumed.2 == whole.2,
+                verdict(same)
+            );
+            ok &= same;
+        }
+        m.body_parts(WHAT)?.2.set_checkpoints(false);
+        m.reset()?;
+        if ok { Ok(()) } else { Err(checks_failed()) }
+    }
+
+    /// The serve seat's feed of a prompt's last call (`Q38::prefill_next`,
+    /// `bind::prefill_closing`): one closing call where the body runs the
+    /// last id in the ubatch walk (`GpuModel::closes_by_ubatch`), else the
+    /// call less that id unread and its step; then three greedy steps, as
+    /// [`closed_run`] reads them.
+    #[cfg(all(test, feature = "checkpoint"))]
+    fn seat_close(m: &mut Qwen38Model, ids: &[u32]) -> Result<Closed, GateError> {
+        if m.closes_by_ubatch(ids.len(), Prompt38::Auto)? {
+            return closed_run(m, ids, CallEnd::Close);
+        }
+        let (&last, run) = ids.split_last().ok_or("a prompt call of no ids")?;
+        if !run.is_empty() {
+            m.prompt38_call(run, Prompt38::Auto, CallEnd::Unread, None)?;
+        }
+        let bits = |m: &Qwen38Model| -> Result<Vec<u32>, GateError> {
+            Ok(m.logits()?.iter().map(|v| v.to_bits()).collect())
+        };
+        let first = m.step(&[last])?;
+        let row = bits(m)?;
+        let (mut steps, mut feed) = (Vec::new(), first);
+        for _ in 0..3 {
+            feed = m.step(&[feed])?;
+            steps.push((feed, bits(m)?));
+        }
+        Ok((first, row, steps))
+    }
+
     /// (qc) The serve seat's prompt quantum (`Q38::prompt_quantum`, the inner
     /// checkpoint grid [`CHECKPOINT_EVERY`]): a prompt call cut at the grid's
     /// positions against the one call ([`quantum_case`]), from a reset to 21
     /// ids past the second mark, and after a prefix three ids short of the
     /// first mark to five ids past the second, whose first and last calls
     /// hold fewer ids than a ubatch walk's fewest ([`Prompt38::GEMM_FROM`]).
-    /// A call that short runs as passes off the grid, from a reset too, and
-    /// as ubatches where it starts or ends on it (`Body38::resolve_prompt`).
+    /// A call that short runs as passes where the prompt it ends is shorter
+    /// than that (from a reset and from position 1), and as ubatches where
+    /// the prompt is longer, on the grid and off it
+    /// (`Body38::resolve_prompt`).
     #[cfg(all(test, feature = "checkpoint"))]
     #[test]
     #[ignore = "needs one NVIDIA card and a Qwen3.8 checkpoint folder with MTP at $BLOOMERY_QWEN38_FOLDER"]

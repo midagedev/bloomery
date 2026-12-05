@@ -578,6 +578,11 @@ pub const CHECKPOINT_EVERY: u32 = UBATCH_MOST as u32;
 // (`KvLayout::checkpoint_price`).
 const _: () = assert!(CHECKPOINT_EVERY as u64 == model::arch::qwen35moe::place::UBATCH_PLANNED);
 
+// A call that starts or ends on the grid ends a prompt of at least the
+// ubatch walk's fewest positions, so `Body38::resolve_prompt` runs it as
+// ubatches whatever its length, as the one call there does.
+const _: () = assert!(CHECKPOINT_EVERY as usize >= Prompt38::GEMM_FROM);
+
 /// The f32s of each store one checkpoint of a load of `gdn` delta layers
 /// and `qsa` selecting layers copies, in the layers' order: each delta
 /// layer's committed lane, conv ring and carry, then the PLE ring, then each
@@ -701,9 +706,9 @@ const fn kv_rows_bytes(positions: usize, kv: KvQ8) -> u64 {
 /// width, the Q8_0 projections on q8 activations (`wide38`). `Auto` is the
 /// ubatches from [`Prompt38::GEMM_FROM`] positions on and the passes below
 /// ([`Prompt38::resolve`]); a load resolves it with
-/// [`Body38::resolve_prompt`], which also runs a shorter call as ubatches on
-/// an expert tier and where the call starts or ends on the inner checkpoint
-/// grid.
+/// [`Body38::resolve_prompt`] at the call's end position, so a call that
+/// continues a prompt of that many positions runs as ubatches whatever its
+/// length, and on an expert tier at every length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prompt38 {
     Step,
@@ -4817,24 +4822,25 @@ impl Body38 {
     }
 
     /// The path a prompt call of `n` ids from position `from` runs on this
-    /// load: `path` resolved ([`Prompt38::resolve`]), but `Auto` runs
-    /// ubatches at every length on a load with an expert tier, whose pass walk
-    /// has no tier leg (`card38`'s `MapCheck` refuses it by name), and for a
-    /// call that starts or ends on the inner checkpoint grid past position 0
-    /// ([`CHECKPOINT_EVERY`]): such a call is a part of a longer call cut
-    /// there (a serve seat's prompt quantum) or a call that runs on from a
-    /// checkpoint kept there, and the one call from an earlier position runs
-    /// its positions there as ubatches cut at that mark, so the call runs as
-    /// they do whatever its length.
+    /// load: `path` resolved ([`Prompt38::resolve`]) at the call's end
+    /// position `from + n`, not at its length, so each position runs on the
+    /// arm the one call of the whole prompt from position 0 runs it on. A
+    /// call that continues a sequence — the rest of a prompt a cache or a
+    /// checkpoint kept, a part of a call cut at a message start or on the
+    /// inner checkpoint grid ([`CHECKPOINT_EVERY`], a serve seat's prompt
+    /// quantum) — runs as ubatches whenever the prompt it ends holds
+    /// [`Prompt38::GEMM_FROM`] positions, however few ids it feeds: a ubatch
+    /// row's bits are a function of its own inputs whatever ubatch holds
+    /// it, a pass row's are a step's, and the two arms round differently,
+    /// so a resumed call run as passes would answer other bits than the
+    /// prompt sent whole. `Auto` runs ubatches at every length on a load
+    /// with an expert tier, whose pass walk has no tier leg (`card38`'s
+    /// `MapCheck` refuses it by name).
     #[must_use]
     pub fn resolve_prompt(&self, path: Prompt38, from: u32, n: usize) -> Prompt38 {
-        let on_grid = |p: usize| p > 0 && p.is_multiple_of(CHECKPOINT_EVERY as usize);
         match path {
             Prompt38::Auto if self.tier.is_some() => Prompt38::Gemm,
-            Prompt38::Auto if on_grid(from as usize) || on_grid(from as usize + n) => {
-                Prompt38::Gemm
-            }
-            p => p.resolve(n),
+            p => p.resolve((from as usize).saturating_add(n)),
         }
     }
 
@@ -5002,25 +5008,18 @@ impl GpuModel<Body38> {
     }
 
     /// Whether a closing call ([`CallEnd::Close`]) of `n` ids on `path`
-    /// from where the model stands runs its last id in the ubatch walk: the
-    /// call is ubatches, and its last ubatch holds a row before that id
-    /// ([`fold_units`]) or the call takes no checkpoint. Otherwise the end
-    /// mark before the last id would leave it a walk of its own, which a
-    /// step runs faster; a serve seat then feeds the call less that id and
-    /// steps it.
+    /// from where the model stands runs its last id in the ubatch walk:
+    /// whenever the call is ubatches ([`Body38::resolve_prompt`]). The id is
+    /// the last row of the call's last ubatch when that ubatch holds a row
+    /// before it ([`fold_units`]), else a ubatch of its own after the end
+    /// mark ([`GpuModel::feed38`]) — never a step, whose arm the one call of
+    /// the whole prompt does not run there: a prompt resumed at any
+    /// position, its last id alone included, leaves the bits of the prompt
+    /// sent whole. A call of passes is fed less its last id and the seat
+    /// steps it, as a pass row is a step's bits.
     pub fn closes_by_ubatch(&self, n: usize, path: Prompt38) -> Result<bool, GpuError> {
-        const WHAT_C: &str = "qwen4exp closing call";
-        let pos = self.pos();
-        let body = self.body(WHAT_C)?;
-        if body.resolve_prompt(path, pos, n) != Prompt38::Gemm {
-            return Ok(false);
-        }
-        if !body.marks {
-            return Ok(true);
-        }
-        let end = launch_u32(WHAT_C, "positions", pos as usize + n - 1)?;
-        let marks = body.ckpt.marks(pos, end);
-        Ok(fold_units(pos, n, body.wide.rows, &marks).is_some())
+        let body = self.body("qwen4exp closing call")?;
+        Ok(n > 0 && body.resolve_prompt(path, self.pos(), n) == Prompt38::Gemm)
     }
 
     /// Feed `tokens` from where the model stands by `path` and return the
@@ -5377,8 +5376,9 @@ impl GpuModel<Body38> {
     /// row before where the walk stands ([`Body38::seal_close_mark`]), the
     /// point's row read with the head's.
     /// Otherwise the mark cuts the call there as any mark does, and the last
-    /// id is a ubatch of its own: the same bits, each row's a function of its
-    /// own inputs whatever ubatch holds it.
+    /// id is a ubatch of its own that keeps its last delta chunk out of the
+    /// lanes as the fold does: the same bits, each row's a function of its
+    /// own inputs whatever ubatch holds it, and the same state after it.
     fn feed38(
         &mut self,
         tokens: &[u32],
@@ -5414,6 +5414,11 @@ impl GpuModel<Body38> {
             }
             fold = Some((pos0 + launch_u32(WHAT_P, "positions", n - 1)?, hist));
         }
+        // A closing call whose last id is a ubatch of its own (no fold: the
+        // id alone, or a mark right before it) keeps that ubatch's last delta
+        // chunk out of the lanes as the fold does, so the steps after it fold
+        // the chunk by the step's rule wherever the prompt was resumed.
+        let alone = path == Prompt38::Gemm && body.close && body.marks && fold.is_none();
         if path == Prompt38::Gemm {
             // The call's PLE rows are read ahead: the first ubatch's fill
             // reads its own, each later one's runs under the ubatch before
@@ -5447,7 +5452,7 @@ impl GpuModel<Body38> {
                 match path {
                     Prompt38::Gemm => {
                         body.plan_gemm(gpu.stream(), chunk, pos)?;
-                        body.keep_last = folded.is_some();
+                        body.keep_last = folded.is_some() || last && alone;
                         if marked {
                             let to = launch_u32(WHAT_P, "positions", pos as usize + m)?;
                             body.open_end_mark(gpu.stream(), pos, to)?;
