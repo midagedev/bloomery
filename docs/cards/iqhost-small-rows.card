@@ -1,0 +1,37 @@
+# Round iqhost (2026-12-05): is Inkling 2 Small's host leg bound by its dots? The leg streams 4.146 GB a token through three dots (IQ2_XS 1.964 GB, IQ3_XXS
+# 1.821, IQ4_XS 0.361; the file's tensor table, docs/cards/ink2dot-small-decode-ab.card) and costs ~47.5 ms after ink2dot's rewrite (55.2 ms step less the
+# 7.7 ms off the leg, ink2s0 report S2; a dev print, no lease) = 87 GB/s. ink2s0's round 2 kills on "40 ms or more inside the dots' own instructions".
+# Paper [derived, all-core clock 3.8 GHz and IPC 4.5 assumed, the static counts of this tree's compiled loops, per 256-value block]: IQ2_XS 254 instructions /
+# 74 B = 56 cycles = 5.0 GB/s a core; IQ3_XXS 309 / 98 B = 69 cycles = 5.4; IQ4_XS 128 / 136 B = 28 cycles = 18.2; at 32 cores 160, 173 and 582 GB/s of
+# compute against the DRAM ceiling 147.7 [measured]. Dots' instructions a token: 6.74 + 5.74 + 0.34 G = 12.8 G instructions = 2.84 G cycles = 23 ms over 32
+# cores at 3.8 GHz (29 ms at IPC 3.6, the old IQ3_XXS anchor's): under the 40 ms kill and under the DRAM floor 30.5 ms (136 GB/s) .. 37.7 ms (110 GB/s). The
+# stream through the three rows at 32 pinned threads: cap model (rows = min(compute, 136 GB/s)) 4.146/136 = 30.5 ms; overlap model (1/rate = 1/147.7 + 0.28/compute,
+# the calibration of docs/cards/iqhost-ergo-kernels.card) IQ2_XS 119, IQ3_XXS 121, IQ4_XS 138.5 GB/s -> 16.5 + 15.0 + 2.6 = 34.1 ms. The band 30..38 ms holds both with
+# the clock's 3.6..4.0 GHz. If the sitting reads inside it the dots are under the leg's 47.5 ms by 10..17 ms, and the Small's leg gap is the dispatch (lane
+# skew, joins, the combine's quantization), not qdot: the kill condition has fired on paper, the three-line IQ3_XXS sign edit of this round is worth under the
+# ruler on the Small (-16 of 325 instructions, ~0..+1 % tok/s [derived]) and no ab card is written for it (it would be refused: CARD_UNDER_RULER).
+# Resource timeline of one Small token, per layer of 48 [derived]: host CPU 47.5/48 = 1.0 ms a layer (stream ~0.7 ms of it + dispatch/skew ~0.3 ms), host DRAM
+# 4.146 GB / 48 = 86 MB a layer = 0.58 ms at 147.7 GB/s (58 % busy), card SMs the dense chain under the leg's shadow or serial around it (ink2s0 S2: ~9.8 ms a step
+# in the card's own estimate), PCIe ~25 us x 2 round trips a layer, NVMe 0 warm; the wall is the card front + the sum of layers' host legs, the host CPU the bound.
+kind: calibration
+question: how long does 4.146 GB (1.964 GB IQ2_XS + 1.821 GB IQ3_XXS + 0.361 GB IQ4_XS) take through the Small's dots at 32 pinned threads, against the leg's ~47.5 ms?
+term: ms to stream 1.964 GB at qdot-rate-mt's IQ2_XS@4608 row, 1.821 GB at IQ3_XXS@2304 and 0.361 GB at IQ4_XS@2304, all T=32 --pin, GB/s from the same process
+unit: ms
+predict: 30..38
+condition: one sitting under the CPU lease, netdata frozen, no ComfyUI and no other compute on the cores (the witness blocks); this tree's binary built in its own
+  remote dir (BLOOMERY_REMOTE='~/repo/bloomery-iqhost') runs `just measure-qdot-rate-mt --only IQ2_XS@4608,IQ3_XXS@2304,IQ4_XS@2304 --pin` (the EXTRA rows
+  of qdot-rate-mt, 2.4..2.5 GB fillers; the shapes are the card's k = 4608 and 2304, the file's own were not re-read); the Small's file is not touched, so
+  the sitting needs no RAM beyond the three buffers
+reason: sets the Small's kernel-stream term, the one number that splits the leg's 47.5 ms into the dots and the dispatch; why now: ink2s0's round 2 is ranked on a
+  kill that this paper says has fired, and its owner (qdot against ops.rs) is decided by this row
+decide-in: the leg's gap to the stream (47.5 less the stream, 10..17 ms) is the dispatch: open the level-1 split of one service on the placed Small
+  (BLOOMERY_PROFILE=1, ink2dot report S1.5) and the per-lane busy times; no qdot work for the Small
+decide-below: the rows are at the DRAM ceiling (stream under 30 ms): the same, and the leg's DRAM efficiency is the term (the lanes' prefetch distance,
+  ops.rs lane_prefetch) rather than the dispatch
+decide-above: the dots are the leg (stream over 38 ms): read which row is under its model (the IQ2_XS row at k = 4608 first) and take the next instruction cut
+  there, with its static count, before any ops.rs work
+# RESULT (2026-12-06 02:09, tools/ref/lease-hold.sh --card this file; the box idle 100 % at the start, busiest process netdata 1.7 %, vmstat min idle 49 %) [measured]:
+#   IQ2_XS@4608 T=32 130.9 GB/s (T=1 5.1)   IQ3_XXS@2304 T=32 109.6 GB/s (T=1 4.3)   IQ4_XS@2304 T=32 142.8 GB/s (T=1 13.3)
+# 1.964 GB / 130.9 + 1.821 GB / 109.6 + 0.361 GB / 142.8 = 15.0 + 16.6 + 2.5 = 34.1 ms [derived from the rows], inside 30..38 and equal to the overlap model's sum
+# (34.1), with the rows spread differently (IQ2_XS above its 119, IQ3_XXS below its 121). The dots are 13.4 ms under the leg's 47.5: the Small's leg gap is
+# the dispatch (decide-in). This tree's IQ3_XXS edit was in the binary that ran.

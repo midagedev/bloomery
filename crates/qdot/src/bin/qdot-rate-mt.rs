@@ -5,7 +5,9 @@
 //! measures rows/call scaling at T=32 with barrier resynchronization.
 //!
 //! The shapes are the [`SHAPES`] table, keyed by (type, k); `--only TYPE[,TYPE…]` runs the
-//! named rows alone (a name no row takes is refused by name), and `--iq1s-generic` /
+//! named rows alone (a name no row takes is refused by name), and the [`EXTRA`] table's rows
+//! (Ergo's and Inkling 2 Small's host shapes) run only when `--only` names them as `TYPE@K`
+//! (`IQ1_S@8192`; a bare type names its [`SHAPES`] rows), and `--iq1s-generic` /
 //! `--iq1m-generic` run the IQ1_S / IQ1_M row through the generic decoder
 //! (`generic::dot_avx2::<Iq1s>` / `<Iq1m>`), the path those rows took before their hand
 //! kernels — the generic-vs-hand comparison arms, one per run.
@@ -100,6 +102,66 @@ const SHAPES: [Shape; 8] = [
         row_bytes: (6144 / 256) * 66, // 1584
         rows: 15 * 102_400,           // 2.43 GB
         site: "ML4 host experts IQ2_XXS (k=6144, 1584 B/row)",
+    },
+];
+
+/// The host shapes of the models whose IQ legs the host tier streams today, run only by name
+/// (`--only TYPE@K`) so a bare `--only TYPE` or an unnamed run keeps its [`SHAPES`] rows. Ergo's
+/// routed stacks, from the checkpoint's `up_proj` and `down_proj` shapes (`[256, 4096, 4096]` and
+/// `[256, 8192, 2048]` bytes of packed codes: up 8192 -> 4096, down 4096 -> 8192), in the two
+/// types its 1.8 bpw file mixes; Inkling 2 Small's, the hidden 4608 into gate/up (IQ2_XS) and the
+/// expert's 2304 into down (IQ3_XXS and IQ4_XS), the widths ink2dot's card names and the types
+/// its tensor table sizes [assumed: the file's own shapes were not re-read]. Each row count holds
+/// the buffer near 2.5 GB in whole 102,400-row steps, as [`SHAPES`] does.
+const EXTRA: [Shape; 7] = [
+    Shape {
+        ty: GgmlType::IQ1_S,
+        k: 8192,
+        row_bytes: (8192 / 256) * 50, // 1600
+        rows: 15 * 102_400,           // 2.46 GB
+        site: "Ergo up IQ1_S (k=8192, 1600 B/row)",
+    },
+    Shape {
+        ty: GgmlType::IQ1_S,
+        k: 4096,
+        row_bytes: (4096 / 256) * 50, // 800
+        rows: 30 * 102_400,           // 2.46 GB
+        site: "Ergo down IQ1_S (k=4096, 800 B/row)",
+    },
+    Shape {
+        ty: GgmlType::IQ2_XXS,
+        k: 8192,
+        row_bytes: (8192 / 256) * 66, // 2112
+        rows: 11 * 102_400,           // 2.38 GB
+        site: "Ergo up IQ2_XXS (k=8192, 2112 B/row)",
+    },
+    Shape {
+        ty: GgmlType::IQ2_XXS,
+        k: 4096,
+        row_bytes: (4096 / 256) * 66, // 1056
+        rows: 23 * 102_400,           // 2.49 GB
+        site: "Ergo down IQ2_XXS (k=4096, 1056 B/row)",
+    },
+    Shape {
+        ty: GgmlType::IQ2_XS,
+        k: 4608,
+        row_bytes: (4608 / 256) * 74, // 1332
+        rows: 18 * 102_400,           // 2.45 GB
+        site: "Inkling 2 Small gate/up IQ2_XS (k=4608, 1332 B/row)",
+    },
+    Shape {
+        ty: GgmlType::IQ3_XXS,
+        k: 2304,
+        row_bytes: (2304 / 256) * 98, // 882
+        rows: 27 * 102_400,           // 2.44 GB
+        site: "Inkling 2 Small down IQ3_XXS (k=2304, 882 B/row)",
+    },
+    Shape {
+        ty: GgmlType::IQ4_XS,
+        k: 2304,
+        row_bytes: (2304 / 256) * 136, // 1224
+        rows: 20 * 102_400,            // 2.51 GB
+        site: "Inkling 2 Small down IQ4_XS (k=2304, 1224 B/row)",
     },
 ];
 
@@ -343,27 +405,44 @@ fn cell_gran(
     );
 }
 
-/// The rows `--only` names (its comma-separated types), or every row when absent: a name no
-/// row takes is refused by name.
+/// The rows `--only` names, or every [`SHAPES`] row when absent. A name is a type (`IQ1_S`: the
+/// type's [`SHAPES`] rows) or `TYPE@K` (`IQ1_S@8192`: the one row of that type and width in
+/// [`SHAPES`] or [`EXTRA`]); a name no row takes is refused by name, with the rows it could have
+/// been.
 fn selected(only: Option<&str>) -> Vec<&'static Shape> {
-    let names = only.map(|v| v.split(',').map(str::trim).collect::<Vec<_>>());
-    let rows = SHAPES
-        .iter()
-        .filter(|sh| {
-            names
-                .as_ref()
-                .is_none_or(|ns| ns.iter().any(|n| *n == format!("{:?}", sh.ty)))
-        })
-        .collect::<Vec<_>>();
-    if let Some(ns) = &names {
-        for n in ns {
-            if !rows.iter().any(|sh| format!("{:?}", sh.ty) == *n) {
-                let table = SHAPES
-                    .iter()
-                    .map(|sh| format!("{:?}", sh.ty))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                panic!("--only {n:?}: no table row of that type — the table holds {table}");
+    let Some(only) = only else {
+        return SHAPES.iter().collect();
+    };
+    let key = |sh: &Shape| format!("{:?}@{}", sh.ty, sh.k);
+    let mut rows = Vec::new();
+    for name in only.split(',').map(str::trim) {
+        let named: Vec<&'static Shape> = if name.contains('@') {
+            SHAPES
+                .iter()
+                .chain(&EXTRA)
+                .filter(|sh| key(sh) == name)
+                .collect()
+        } else {
+            SHAPES
+                .iter()
+                .filter(|sh| format!("{:?}", sh.ty) == name)
+                .collect()
+        };
+        if named.is_empty() {
+            let table = SHAPES
+                .iter()
+                .chain(&EXTRA)
+                .map(&key)
+                .collect::<Vec<_>>()
+                .join(", ");
+            panic!(
+                "--only {name:?}: no table row of that name — a bare type names its default rows, \
+                 TYPE@K any row; the tables hold {table}"
+            );
+        }
+        for sh in named {
+            if !rows.iter().any(|r: &&Shape| key(r) == key(sh)) {
+                rows.push(sh);
             }
         }
     }
@@ -446,5 +525,56 @@ fn main() {
             }
         }
         drop(w); // free memory before the next shape allocates
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(rows: &[&Shape]) -> Vec<String> {
+        rows.iter()
+            .map(|sh| format!("{:?}@{}", sh.ty, sh.k))
+            .collect()
+    }
+
+    /// Every row is one (type, k) key, so `TYPE@K` names one row.
+    #[test]
+    fn table_keys_are_unique() {
+        let mut all = keys(&SHAPES.iter().chain(&EXTRA).collect::<Vec<_>>());
+        let n = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), n, "a (type, k) key appears twice in the tables");
+    }
+
+    /// No `--only` runs the default table; a bare type runs its default rows only, however many
+    /// rows of that type [`EXTRA`] holds; `TYPE@K` reaches an extra row and names exactly one.
+    #[test]
+    fn selection_keeps_the_default_rows_and_reaches_the_extra_ones() {
+        assert_eq!(selected(None).len(), SHAPES.len());
+        assert_eq!(keys(&selected(Some("IQ1_S"))), ["IQ1_S@6144"]);
+        assert_eq!(
+            keys(&selected(Some("IQ1_S@8192, IQ2_XS@4608"))),
+            ["IQ1_S@8192", "IQ2_XS@4608"]
+        );
+        assert_eq!(
+            keys(&selected(Some("IQ2_XXS,IQ2_XXS@6144"))),
+            ["IQ2_XXS@6144"],
+            "a row named twice runs once"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no table row of that name")]
+    fn an_unknown_key_is_refused_by_name() {
+        selected(Some("IQ1_S@1234"));
+    }
+
+    #[test]
+    #[should_panic(expected = "no table row of that name")]
+    fn a_type_with_no_default_row_is_refused_by_name() {
+        // IQ2_XS has an extra row only: a bare name does not reach it.
+        selected(Some("IQ2_XS"));
     }
 }

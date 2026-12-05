@@ -1,0 +1,61 @@
+# Round iqhost (2026-12-05): the IQ1_S and IQ2_XXS one-column dots against main (5fa03151c), the two kernels Ergo's 1.8 bpw file (IQ1_S 65 + IQ2_XXS 61
+# stacks, 7.63 GB a token, ergo8q) reads on the host tier. Base rows [measured, lease, docs/cards/iq2pack-rate.card, 02e9e5da0's message]: pinned T=32,
+# k=6144, qdot-rate-mt: IQ2_XXS 112.9 GB/s, IQ1_S 101.0 GB/s; IQ2_XXS T=1 4.2 GB/s (70.7 cycles a 66-B block at 4.5 GHz [assumed clock] for 319
+# instructions = IPC 4.5); the DRAM ceiling 147.7 GB/s at 32 threads [measured, rig-log machine-changes.md:11].
+# Static counts [measured on the compiled loops, tools/ref/asm-census.py loop, znver3 -sse4a, per 256-value block]: IQ1_S 181 -> 159 instructions, its 32
+# vpextrw (two uops each on the shuffle pipes) replaced by 32 stack loads of indices the vector prep stores, memory operands 62 -> 97; IQ2_XXS 319 -> 233
+# (the grid and sign lookups' vmovq + vpunpcklqdq pairs are vmovq + vmovhps(m64) pairs: -32; the half-block loop is two spelled halves, so the scale
+# shuffles are constants: -54); IQ3_XXS 325 -> 309 (the sign lookups' pairs, the same -16; the Small's leg is not bound by its dots, see
+# docs/cards/iqhost-small-rows.card, so no A/B card for it).
+# Derivation of the band [derived, all-core clock 3.8 GHz and IPC 4.0..4.5 assumed]. Ergo A at the base rows: 3.41 GB (IQ1_S, 44.7 % of the file's bytes) /
+# 101.0 + 4.22 GB (IQ2_XXS) / 112.9 = 33.8 + 37.4 = 71.2 ms of kernel stream for the 7.63 GB of a token. Two models of the 32-thread row, and the sitting
+# tells them apart. (1) Cap: the row is min(compute, DRAM), the DRAM side the 136 GB/s the V4.1 Q3_K rows reach [measured, 92 % of 147.7]; the new IQ2_XXS
+# computes 233/4.5 = 52 cycles a block = 4.8 GB/s a core = 155 GB/s at 32, IQ1_S 159/4.5 = 35 cycles = 174: both capped at 136, stream 56.1 ms. (2) Overlap:
+# compute hides under DRAM only in part, 1/rate = 1/147.7 + (1 - ov)/compute with ov = 0.72 (the calibration that gives Q3_K's 136 from its 484 GB/s of
+# compute; it also gives the old IQ2_XXS 110 against 112.9 measured): new IQ2_XXS 115..118, IQ1_S 115..121 (its base is 101.0 = 73 cycles a block, IPC 2.5 for
+# 181 instructions: a unit stall I place on the 32 vpextrw, which are two shuffle-pipe uops each and an FP-to-integer transfer [hypothesis]), stream 3.41/118 +
+# 4.22/117 = 65 ms. The band 56..67 holds both; the sitting's number is the discrimination (below ~61.5 the cap model, above it the overlap model), and
+# the same number prices Ergo A's wall [derived]: leg = stream + 18.9 ms (90.1 ms at the K-EXAONE IQ2_XXS leg's realization of 0.79 of its row, docs/cards/
+# ergoproxy-iq2xxs.card: 89.7 GB/s measured against 112.9) and C0 15..18 ms, 105..108 ms a token at the base (9.3..9.5 tok/s, ergo8q), 91..94 ms under
+# the cap model (10.7..11.0) and 100..103 under the overlap model (9.7..10.0): +6..+17 % [derived]. The T=1 rows isolate the instruction count from DRAM:
+# IQ2_XXS 4.2 GB/s at 4.5 GHz is 70.7 cycles for 319 instructions, so 233 at the same IPC is 4.2 x 319/233 = 5.7 GB/s and 4.9..5.4 at an IPC 5..12 % lower.
+# Resource timeline of one Ergo A token [derived, the file's plan, card experts 0]: host CPU the leg (stream 71 ms at the base rows plus 19 ms dispatch,
+# skew and combine); host DRAM 7.63 GB = 52 ms at 147.7 GB/s, 55..60 % busy under the leg; card SMs the trunk 12..18 ms, serial with the leg (the wall is
+# C0 + the leg, a sum, ergo8q); PCIe 1.6 ms; NVMe 0. The host CPU is the bound and its work is the dots' instructions; the DRAM 52 ms is the floor under
+# any kernel lever. A flow lever is bigger where it exists: n columns per weight read cut the decode cost a column (the tile and wide kernels' fixed part,
+# (292, 88) half-instruction units for IQ1_S, runs once a block), so drafts on the host leg multiply the same bytes -- not in this round's files.
+kind: calibration
+question: what does streaming Ergo A's 7.63 GB of routed weights through the IQ1_S and IQ2_XXS one-column dots cost at 32 pinned threads on this tree
+  (the sum of 3.41 GB / the IQ1_S row's GB/s and 4.22 GB / the IQ2_XXS row's), against main's 71.2 ms?
+term: ms to stream 3.41 GB at qdot-rate-mt's IQ1_S row (k=6144) and 4.22 GB at its IQ2_XXS row (k=6144), both T=32 --pin, GB/s from the same process; the
+  T=1 rows ride along
+unit: ms
+predict: 56..67
+condition: one sitting under the CPU lease, netdata frozen, no ComfyUI and no other compute on the cores (the witness blocks); main's binary (built at
+  5fa03151c in its own remote dir) and this tree's (BLOOMERY_REMOTE='~/repo/bloomery-iqhost') each run `just measure-qdot-rate-mt --only IQ1_S,IQ2_XXS
+  --pin`, base first and again last (a base row that moves between its two runs by more than 3 % voids the sitting); the rows come from the 2.5 GB
+  filler so every pass streams from DRAM
+reason: sets Ergo A's host-leg kernel stream (the leg's compute term the file's decode prediction rests on); why now: the one-column IQ1_S and IQ2_XXS dots
+  changed in this tree and the change lands only with its timed effect
+decide-in: land the two kernels; price Ergo A's host leg at the measured rows (+ the 0.79 realization) in the residency model (56..61.5 ms: the cap model
+  holds and the next instruction cut still pays up to 136 GB/s; 61.5..67 ms: the overlap model holds and a further cut pays a third of its instruction
+  share), and queue the real-file decode when Ergo's IQ file exists
+decide-below: the rows are at or past the DRAM ceiling (stream under 56 ms): record the ceiling as the rows' new bound and stop the kernel work; the
+  remaining leg time is dispatch and skew
+decide-above: read the per-row ratios and T=1 against T=32: a T=1 gain with no T=32 gain is the DRAM or the placement (re-read --pin's cpus); no T=1 gain
+  is a static count that did not move cycles (perf stat -e ex_ret_ops,ls_dispatch on the one row) and IQ1_S's 97 loads are the next suspect (a qword index
+  load for two indices); a T=1 loss on IQ1_S reverts that pack only
+# RESULT (2026-12-06, tools/ref/lease-hold.sh --card this file; base = main 5fa03151c binary in ~/repo/bloomery-iqhost-base; six alternating runs base/tree x3,
+# 02:13..02:17 KST; base2, base3 and tree1..3 started at idle 100 % with vmstat min idle 49..50 % during the row = only the 32 pinned threads; base1 started
+# at idle 97 % (a peer's rustc) and is not counted; three earlier attempts the same night ran beside peers' builds and are void, the first base row of the
+# first one read the card's reference rows, IQ1_S 100.2 and IQ2_XXS 112.9 GB/s) [measured]:
+#   IQ2_XXS T=32 GB/s  base 112.4, 107.6   tree 126.9, 125.8, 127.8 (+13..+19 %)    T=1  4.2 -> 4.9 (+17 %)    T=8 32.2 -> 37.4    T=16 61.8..64.0 -> 74
+#   IQ1_S   T=32 GB/s  base  99.5,  99.9   tree  91.1,  91.9,  92.9 (-7 %)           T=1  3.5 -> 3.3 (-6 %)     T=8 26.8 -> 25.2    T=16 53.5 -> 50.1
+# Stream, 3.41 GB / IQ1_S row + 4.22 GB / IQ2_XXS row [derived from the rows above]: base 34.2 + 38.4 = 72.6 ms; tree as built 37.1 + 33.3 = 70.4 ms, above the
+# band 56..67 (decide-above); IQ1_S back on main's pack 34.2 + 33.3 = 67.5 ms. The IQ2_XXS row is above the overlap model (115..118) and below the cap (136): the
+# overlap fraction fitted to 126.8 is 0.83 [derived]. The IQ1_S pack's static count fell 181 -> 159 and its cycles rose: the 32 vpextrw were not the bound,
+# the stack round trip (4 vector stores, 32 scalar loads, 97 memory operands a block) costs more. Action taken, per decide-above: the IQ1_S pack and its
+# tile_units row are back on main's text (diff-equal); only the IQ2_XXS and IQ3_XXS changes stay.
+# Lead's note (2026-12-06, review rviqhost): the two counted IQ2_XXS base rows differ by 4.3 %, past this card's own 3 % spread rule, so the sitting is
+# [provisional]; the gain read from the rows as printed is +11.9..+18.8 %, and even the lowest pair clears the spread. IQ1_S on main's pack gives 67.5 ms,
+# 0.5 ms above the band's top, not inside it. The code lands for its bit-equal kernels; the number is re-read at the next quiet sitting.

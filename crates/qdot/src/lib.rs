@@ -7227,14 +7227,35 @@ const fn keven_signs() -> [u64; 128] {
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn keven_signs_word(aux: u32) -> __m256i {
-    // SAFETY: register-only intrinsics; every index is masked below the table's 128.
+    // SAFETY: every index is masked below the table's 128, so each pointer is an entry of it.
     unsafe {
-        _mm256_set_epi64x(
-            KEVEN_SIGNS[((aux >> 21) & 127) as usize] as i64,
-            KEVEN_SIGNS[((aux >> 14) & 127) as usize] as i64,
-            KEVEN_SIGNS[((aux >> 7) & 127) as usize] as i64,
-            KEVEN_SIGNS[(aux & 127) as usize] as i64,
+        let entry = |shift: u32| KEVEN_SIGNS.as_ptr().add(((aux >> shift) & 127) as usize);
+        _mm256_set_m128i(
+            load_pair(entry(14), entry(21)),
+            load_pair(entry(0), entry(7)),
         )
+    }
+}
+
+/// Two table words as one 128-bit register, `lo` in the low qword: `lo` through `vmovq` and `hi`
+/// through the memory form of `vmovhps`, so each word past the first is one instruction (one
+/// load and one shuffle in it), where `_mm256_set_epi64x` of four loads takes a load and an unpack
+/// a word.
+///
+/// # Safety
+/// SSE2 must be available (any x86_64); `lo` and `hi` must each point at eight readable bytes,
+/// and `hi` must be eight-byte aligned (`_mm_loadh_pd` reads it as an `f64`; the callers pass
+/// `u64` table entries, which are).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn load_pair(lo: *const u64, hi: *const u64) -> __m128i {
+    // SAFETY: both pointers are readable for eight bytes and `hi` is eight-byte aligned per the
+    // contract; `lo`'s load is unaligned.
+    unsafe {
+        _mm_castpd_si128(_mm_loadh_pd(
+            _mm_castsi128_pd(_mm_loadl_epi64(lo as *const __m128i)),
+            hi as *const f64,
+        ))
     }
 }
 
@@ -8345,6 +8366,11 @@ fn dot_iq2xs_q8k_emul(wrow: &[u8], acol: &[u8], nb: usize) -> f32 {
 /// nibble `s` scales the sub-block by `2s + 1`, each value `d·0.125·(2s + 1)·(±grid[j])`.
 const IQ2XXS_BLOCK: usize = 66;
 
+/// [`IQ2XXS_GRID`] as one static: the AVX2 kernels take their entries' addresses, and a `const`
+/// array indexed or borrowed in each inlined kernel is as many copies as sites.
+#[cfg(target_arch = "x86_64")]
+static IQ2XXS_GRID_TABLE: [u64; 256] = IQ2XXS_GRID;
+
 /// ik's `DequantizerIQ2XXS::minv` (iqk_gemm_iquants.cpp:228): the offset that puts the
 /// signed grid values (magnitudes 8, 25, 43) on maddubs' unsigned side, 0..86.
 const IQ2XXS_MIN: i8 = 43;
@@ -8390,11 +8416,20 @@ unsafe fn dot_iq2xxs_q8k_avx2(wrow: &[u8], acol: &[u8], nb: usize) -> f32 {
                 _mm256_cvtepi32_ps(_mm256_madd_epi16(head.mins, bsums)),
                 accd,
             );
-            let mut sumi = _mm256_setzero_si256();
-            for j in 0..2 {
-                let half = iq2xxs_prepare(blk, &head, j);
-                sumi = q8k_half_step(&half.values, &half.scales, j, col, 0, sumi);
-            }
+            // The two halves spelled out, so each half's scale shuffles are constants: a loop over
+            // `j` keeps `j` a register and builds every scale vector from it (a `vmovd`,
+            // `vpbroadcastw` and `vpshufb` a sub-block).
+            let half = iq2xxs_prepare(blk, &head, 0);
+            let sumi = q8k_half_step(
+                &half.values,
+                &half.scales,
+                0,
+                col,
+                0,
+                _mm256_setzero_si256(),
+            );
+            let half = iq2xxs_prepare(blk, &head, 1);
+            let sumi = q8k_half_step(&half.values, &half.scales, 1, col, 0, sumi);
             accd = _mm256_fmadd_ps(_mm256_set1_ps(head.d * dy), _mm256_cvtepi32_ps(sumi), accd);
         }
         hsum_float_8(accd)
@@ -8611,12 +8646,8 @@ unsafe fn iq2xxs_prepare(blk: *const u8, head: &Iq2xxsHead, j: usize) -> Iq2xxsH
             let qs = blk.add(2 + 8 * (4 * j + k));
             let aux = (qs.add(4) as *const u32).read_unaligned();
             // Each of the four grid index bytes indexes the 256-entry grid.
-            let q2 = _mm256_set_epi64x(
-                IQ2XXS_GRID[usize::from(*qs.add(3))] as i64,
-                IQ2XXS_GRID[usize::from(*qs.add(2))] as i64,
-                IQ2XXS_GRID[usize::from(*qs.add(1))] as i64,
-                IQ2XXS_GRID[usize::from(*qs.add(0))] as i64,
-            );
+            let entry = |l: usize| IQ2XXS_GRID_TABLE.as_ptr().add(usize::from(*qs.add(l)));
+            let q2 = _mm256_set_m128i(load_pair(entry(2), entry(3)), load_pair(entry(0), entry(1)));
             _mm256_add_epi8(_mm256_sign_epi8(q2, keven_signs_word(aux)), min_value)
         });
         let scales = std::array::from_fn(|k| {
