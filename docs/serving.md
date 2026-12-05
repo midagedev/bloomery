@@ -136,7 +136,7 @@ suite; Inkling 2 Mini UD-Q4_K_XL on an RTX 5090). `BLOOMERY_DRAFT` chooses the d
 
 | `BLOOMERY_DRAFT` | What drafts |
 |---|---|
-| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Inkling 2, the DSpark draft where its file is found, else the recall draft; no draft on V4.1 |
+| unset | on Qwen3.8, GLM-5.3 and the qwen3 seat, the model's own MTP draft by the yield rule below (the qwen3 seat's is a `qwen35moe` or `qwen35` file's in-file draft, under section 9.3's limits); on Raon-1, its DFlash2 draft on requests that think; on Inkling 2, the DSpark draft where its file is found, else the recall draft (under `--mmproj`, the recall draft on text requests and no draft on image requests); no draft on V4.1 |
 | `mtp` | the MTP draft, kept on whatever the context |
 | `off` | nothing |
 | `dspark` | DeepSeek's DSpark head on V4.1 (`BLOOMERY_DSPARK_MODEL` names it); on the qwen3 seat, an HF draft directory for a whole-card `qwen35moe` target |

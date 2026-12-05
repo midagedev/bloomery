@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.2">0.4.2 release notes</a> ·
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.3">0.4.3 release notes</a> ·
   <a href="docs/models.md">Models</a> ·
   <a href="docs/serving.md">Serving</a> ·
   <a href="docs/agents.md">Agents</a> ·
@@ -124,12 +124,12 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # or the plain tarball
-tar -xzf bloomery-0.4.2-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.2-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.3-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.3-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
 The tarballs are on the [releases page](https://github.com/midagedev/bloomery/releases)
-([0.4.2](https://github.com/midagedev/bloomery/releases/tag/v0.4.2)).
+([0.4.3](https://github.com/midagedev/bloomery/releases/tag/v0.4.3)).
 
 From 0.3.11 the release carries an archive for the RTX 50 series (`linux-x86_64-cuda-sm120a`, compute capability 12.0:
 the RTX 5090 and the RTX PRO Blackwell cards), built for the Blackwell FP4 and FP8 tensor cores. The installer takes it
@@ -194,7 +194,7 @@ The Mac needs macOS 26.2 or newer; the binaries are signed and notarized. The se
 brew install midagedev/tap/bloomery
 bloomery-serve-metal -m PATH/Qwen3.6-35B-A3B-Q4_K_M.gguf
 
-# or the same installer as on Linux (bloomery-0.4.2-macos-arm64-metal.tar.gz on the releases page)
+# or the same installer as on Linux (bloomery-0.4.3-macos-arm64-metal.tar.gz on the releases page)
 curl -fsSL https://raw.githubusercontent.com/midagedev/bloomery/main/tools/release/install.sh | sh
 ~/.local/bin/bloomery-serve-metal -m PATH/Qwen3.6-35B-A3B-Q4_K_M.gguf
 ```
@@ -264,7 +264,9 @@ These seats serve a file or a checkpoint folder on disk (`-m PATH`):
 | `raon1` | Raon-1-mini-preview | `raon-1-mini-preview-Q4_K_M.gguf`, its DFlash2 draft file beside it |
 
 The server has one slot, so a second request waits for the first. `--parallel 4 --slot-ctx 32768` serves four
-requests at once with 32,768 positions each; unset, a slot takes the largest context its plan holds. `--parallel auto`
+requests at once with 32,768 positions each; unset, a slot takes 262,144 positions where its plan holds them, and
+below that the largest context it holds, in coarse steps (from 0.4.3; through 0.4.2 the unset context grew to the model's
+limit). A larger context is asked with `--ctx-size`; the start's `ctx` line names the most the plan can hold. `--parallel auto`
 serves the most slots, up to 8, that memory holds at one request's context. A request field the server does not know is ignored, as in llama-server, so a misspelled sampling field runs at its default.
 [`docs/serving.md`](docs/serving.md) is the serving guide: slots and context, drafts, placement, the settings file,
 API keys and every route.
@@ -274,7 +276,8 @@ the events to wait on and every exit code.
 
 What each model needs in GPU memory, RAM and disk is in [`docs/models.md`](docs/models.md). In short: Qwen3-30B and
 Qwen3.6 run on a 24 GB card (or 12 to 16 GB, split onto the CPU by itself); Qwen3.8 wants 128 GB of RAM, GLM-5.3 and
-V4.1 256 GB, and less RAM runs with the overflow paged from NVMe.
+V4.1 256 GB, and less RAM runs with the overflow paged from NVMe. Qwen4-35B-A3B on a 12 GB card with 32 GB of RAM or
+less is the small-machine case below.
 
 A paged run reads faster from two NVMe drives than from one: a byte-identical copy of the shards on a second drive,
 named by a `<prefix>.shard-dirs` sidecar beside the first shard ([`docs/serving.md` 5.4](docs/serving.md#54-when-the-host-cannot-hold-the-experts-either)),
@@ -294,6 +297,81 @@ One drive reads at ~4.2–4.7 GB/s on these runs and two at ~5.9–7.2 GB/s. The
 pages through the file mapping instead of the tier's arena (a room that moves under half the host leg's bytes prints
 `arena=0`); the gain is in the paged part of the step, so a plan that pages little reads near 0.
 
+**A 12 GB card and a small RAM (Qwen4-35B-A3B).** Start it with no flags. On an RTX 3060 12 GB machine (WSL2, 27.4 GiB
+of RAM) the `UD-IQ4_NL` file's plan puts 3,610 of its 10,240 routed experts on the card at `-ub 512` and 2,250 at the
+default `-ub 4096`, and the host holds the rest. 0.4.2 refused that start: the host room read 19.8 GB (19 GiB of
+`MemAvailable` with another job up; the later runs, with no other job seen, read 23.3 to 23.5 GiB, still under the floor
+[derived]), under the NVMe expert tier's floor of 27.2 GB, and `--plan` ended `no-fit` (exit 80). From 0.4.3 an unset
+`--ctx-size` starts at 262,144 where the plan holds it and otherwise steps down, in coarse steps, to the largest context
+the host room holds with the residency pool still in it (the `ctx` line reads `rule=fitted`), and a set one that does
+not fit is refused with the largest one that does. On a mirror of a 12 GB card and a 20 GB room (an
+RTX 5090 under a cgroup `MemoryMax` and `BLOOMERY_CARD_MARGIN`, not a 12 GB card) the build before this change ended
+`no-fit` and this one planned `ctx=675840` and reached `listening`. On the 3060 machine the 0.4.3 candidate (before the
+262,144 cap) started with no flags at a context of 1,011,712 and 995,328 in two starts, and was the slowest start there:
+41.3 / 41.6 tok/s decode and 511 / 526 tok/s prompt (Korean / code, 4K prompts, n=6 requests each), because that context
+left no room for the residency pool. The same binary with `--ctx-size 262144` decoded at 53.8 / 53.7 and read the prompt
+at 1,236 / 1,188 tok/s, and with `--ctx-size 32768` at 56–57 and 1,500–1,640. That is why the unset context now stops at
+262,144; the final 0.4.3 binary's no-flags start was not re-run on that machine. An unset draft
+that does not match its target (Qwen3.8's MTP file beside a Qwen4 GGUF) is skipped and the load prints `load draft=off`
+with the reason; a named draft that does not match is still refused.
+
+A plan that pages host experts through the file mapping (the room is under the experts' bytes and no arena takes them)
+now says so at the start: one `paged experts` record with the paged bytes, the room, the unpaged need and the levers
+that close it. From 0.4.3 it also asks the kernel for a step's absent expert ranges in one batch
+(`BLOOMERY_HINT_STEP`, on by default on Linux; `0` turns it off). Qwen4-35B-A3B `UD-IQ4_NL`, one RTX 5090 with
+`BLOOMERY_CARD_BUDGET=11G BLOOMERY_HOST_ROOM=10G`, `-ub 512`, `BLOOMERY_DRAFT=off`, the host held to a cgroup
+`MemoryMax` (the shards dropped from the page cache before each server), a 4,032-id prompt, 128 tokens at temperature 0,
+one fresh server a row, no row flagged `[cpu-busy]`, `[other-busy]` or `[cold]`. Decode tok/s, mean of 4 rounds at 12G
+and 3 at 16G; the change carries its 95 % interval:
+
+| Cap | Prompt | Hint off | Hint on (default) | Change |
+|---|---|---:|---:|---|
+| 12G | code | 51.90 | 65.31 | +25.8 % ± 10.0 |
+| 12G | Korean | 75.27 | 88.67 | +17.8 % ± 12.8 |
+| 16G | code | 113.18 | 120.04 | +6.1 % ± 1.2 |
+| 16G | Korean | 125.78 | 127.76 | +1.6 % ± 2.6 (inside the ruler) |
+
+These rows are of the round's build before its review fixes (the hint thread's queue, its counters and its start
+conditions changed after them). One 12G code row on the fixed build read 58.13 tok/s (n=1), under the four rounds' range
+of 63.05 to 68.91; its cause is not read. The prompt rate did not move (code 592 and 606 tok/s, Korean 595 and 573 at
+12G). A plan that pages nothing starts no hint thread, and it read the same: with memory free the 11G placement read
++2.2 % ± 3.9 and the default placement (the whole model on the card) −1.1 % ± 2.1, 3 rounds each.
+
+`BLOOMERY_CKPT_BUDGET` caps the host bytes one sequence's checkpoints may hold (4 GiB unset). At `1G` under the 12G cap
+the plan pages 3.24 GB instead of 6.08 GB and opens a context of 266,240 instead of 122,880. Against the hint's default,
+decode went from 65.31 to 80.36 tok/s on the code prompt and from 88.67 to 101.37 on the Korean one, and the prompt from
+606 to 1,134 and from 573 to 1,102 tok/s; the code row's drive read per prompt fell from 13.7 to 5.4 GB (4 rounds each,
+the code arm's sd 12.3 %). It stays off by default: with memory free, one comparison read the prompt about 8 % lower
+(cold rows, 2 baseline rounds against 3; counting the baseline's first round it read the same), and the context it opens
+is larger than the unset rule gives.
+
+The same file on the RTX 3060 machine, the 0.4.2 archive's `bloomery-serve`, `--ctx-size 32768`, `BLOOMERY_DRAFT=off` on
+the first two starts and unset on the third, a chat prompt of about 4K tokens (4,007 Korean, 3,915 code), 300 tokens at
+temperature 0, the median of three requests on one server, Korean / code:
+
+| Start | Decode tok/s | Prompt tok/s |
+|---|---|---|
+| `BLOOMERY_HOST_ROOM=10G -ub 512` (pages 3.02 GB) | 55.22 / 57.41 | 786.8 / 859.2 |
+| `-ub 512`, room unset (pages none) | 52.07 / 52.30 | 831.3 / 830.8 |
+| no lever (`-ub 4096`) | 54.77 / 54.19 | 1,556.4 / 1,524.7 |
+
+Code decoded as fast as Korean on this machine, so the 22.7 against 60.8 tok/s that an outside report measured on its
+own machine did not reproduce here. The larger ubatch holds fewer experts on the card, decoded at about the same rate
+(54.2 to 54.8 tok/s against 52.1 to 57.4), and read the prompt nearly twice as fast. The first request of a server reads
+experts from the drive: its Korean prompt read 2.7, 5.9 and 4.3 GB in the three starts, at 517, 359 and 669 tok/s.
+
+On that machine the hint helps the first request of a server only: with a 10G room and `-ub 512` it cut that request's
+major faults from 57–61 to 31–33 a token (Korean) and its decode was 2.8 % (Korean) and 1.5 % (code) faster (n=2 starts);
+later requests moved by less than the 3 % run-to-run spread, because the machine's page cache keeps the paged experts
+after the first one. With the same flags the 0.4.3 candidate and 0.4.2 decoded and read the prompt within 2.2 % of each
+other. `UD-IQ4_XS` there decoded at 60.9 / 60.6 tok/s (10G room, `-ub 512`), 7.3 % and 4.7 % faster than `UD-IQ4_NL`.
+
+`UD-IQ4_XS` loads. Its 80 trunk `hc_*_up` hyper-connection matrices are Q6_K, which the kernels do not run, and 0.4.2
+refused the file by name. The load now requantizes them once to Q8_0 (137,625,600 B to 178,257,920 B, max |err| 2.890e-2
+against the f32 dequant, 0.70 s on the host, RTX 5090) and prints a `requantized at load` line. Its routed experts run
+on the card (IQ4_XS gate and up, Q4_K down). It was run through `generate_qwen3moe` with `BLOOMERY_DRAFT=off` (24 tokens
+of a short prompt read right), not through `bloomery-serve`, and no speed is measured.
+
 ## Hardware
 
 What each platform needs is under [Install](#install), and what each model needs in GPU memory, RAM and disk is in
@@ -308,13 +386,27 @@ Ada cards (sm_89) have no report yet, and AMD GPUs are not supported yet. On an 
 accelerators for the prompt's GEMMs. What each part of the machine costs in a decode step:
 [`docs/HARDWARE.md`](docs/HARDWARE.md).
 
-## Status (0.4.2)
+## Status (0.4.3)
 
 Four common machines, one table each, tok/s. Every other record (two cards, the RTX 3090 and RTX A6000 that left our
 workstation, older releases, other cards and Macs, the reference engines) is in [`docs/numbers.md`](docs/numbers.md),
 with its machine and conditions. Each table names the release or commit it was measured on; the rows this table carried
 through 0.3.17 (the 0.3.15, 0.3.16 and 0.3.17 binaries) are in the
 [0.3.17 README](https://github.com/midagedev/bloomery/blob/v0.3.17/README.md#status-0317).
+
+0.4.3 is a fix release. An outside report of Qwen4-35B-A3B on a 12 GB card with a small RAM drove it: a start with no
+flags on a small host fits the context instead of refusing, an unset context stops at 262,144 so it no longer turns the
+residency pool and the prompt stream off, a plan that pages host experts says so at the start and hints each step's
+absent expert ranges in one batch, and `UD-IQ4_XS` loads (the rows and conditions are under [Use](#use), "A 12 GB card
+and a small RAM"). A Qwen4 or Qwen3.8 request resumed from the prompt cache now answers exactly as the same request on a
+fresh server (through 0.4.2 a resumed call could run its last positions on another kernel path, and a near tie could
+flip the text).
+
+Qwen4-35B-A3B reads images with `--mmproj mmproj-BF16.gguf`, on CUDA (`bloomery-serve`) and on a Mac
+(`bloomery-serve-metal`, the first image input on Metal). An image stays in the prompt cache: a follow-up question about
+the same image runs no encoder and reads only the new tokens, and another image in its place reuses only the tokens before
+it. Inkling 2 reads images on CUDA (checked on the Mini), and the Small carries routed experts on the card. The tables
+below keep the rows of the builds they name.
 
 0.4.2 adds **Qwen4-35B-A3B** (`qwen4exp`: CUDA GGUF + NVFP4 with load-time Q8_0 dense weights + causal DFlash2 speculative decoding,
 DGX Spark `sm_121a`, plus Apple Silicon Metal) and hoisted multi-column Q8_0 / vectorized BF16 GEMV kernels benefiting all models.
@@ -325,7 +417,8 @@ Apple M4 Pro 48 GB (`bloomery-serve-metal`, `ctx=8192`); the other rows in the o
 **One RTX 5090 32 GB**, on our workstation (32-core AVX2 host, 256 GB of RAM, the card at its 600 W limit): the 0.3.18
 binary (the `sm120a` archive's `bloomery-serve`, in the release's sitting) at the serving defaults (`--place` unset,
 every lever unset, speculative drafts on where a model has one, no `--parallel`, no `--ctx-size`: the unset rule picks
-the context). Means of two rounds, every row of every model in one sitting. "Where it runs" is what each file's
+the context; under that binary's rule it grew to the model's limit, 1,048,576 positions for Hy4-flash (footnote 3), and
+0.4.3's unset context stops at 262,144). Means of two rounds, every row of every model in one sitting. "Where it runs" is what each file's
 `--plan` prints on this card.
 
 | Model | Where it runs | Prompt, 512 tokens | Prompt, 4,096 tokens | Decode at depth 512 | Decode at depth 4,096 |
@@ -447,8 +540,16 @@ release's check:
 Output is checked layer by layer against ik_llama.cpp (V4.1: PPL 2.2401 against 2.2378, same top token 97.46 %), and
 every gate is shown to fail on its defect before the fix lands ([how](docs/performance.md#how-it-is-verified)).
 
-## Known limits (0.4.2)
+## Known limits (0.4.3)
 
+- Qwen4-35B-A3B image input: an image stays in the prompt cache only while the checkpoint at its end is kept. A slot
+  keeps one checkpoint per 4,096 positions plus one, oldest first, so after a few turns, or at a small `--ctx-size`
+  (4,096 keeps two), the next question about the same image encodes it again. The cache matches an image by its file
+  bytes: the same picture sent re-encoded is a new image. On a Mac the server has one slot and reads no video or audio.
+  Image requests beside a draft were not run (Qwen4 serves with no draft by default).
+- The resumed-call fix covers the Qwen4/Qwen3.8 seat. The Qwen3.5/3.6 seat (`qwen35moe` on CUDA) and the Metal prompt
+  path still choose a kernel path by the call's length, so a request resumed from the cache can differ from a fresh one
+  at a near tie (by reading the code; not measured there).
 - Native Windows is a preview. The zip loads on compute capability 12.0 cards only (older cards run the Linux archive in
   WSL2). Its recorded runs are on one RTX 5090 with Inkling 2 Mini and Qwen3.8-Flash-Next
   ([`docs/windows-build.md`](docs/windows-build.md)); this repository records no run of another model there. A look
@@ -461,10 +562,35 @@ every gate is shown to fail on its defect before the fix lands ([how](docs/perfo
   completed in 0 of 10 runs on that machine. The rule that asks before a delete in File Explorer reads the control's
   id and was not checked against a recorded Explorer window. The Windows installer is not signed (Windows shows its
   unknown-publisher warning), and a Microsoft Store build is not up yet.
+- Qwen4-35B-A3B on a small machine: a plan that pages host experts through the file mapping reads the drive on every
+  prompt and many steps. Under the 12G cap of the table under [Use](#use), decode is 65 (code) and 89 (Korean) tok/s
+  with the hint and the prompt 606 and 573 tok/s, against 120 and 128 tok/s and 1,379 and 1,431 tok/s at 16G. The
+  first request of a server reads more from the drive than the later ones. A start's fitted context is read from the
+  free memory at that start, so it can differ from the last start's.
+- The step hint (`BLOOMERY_HINT_STEP`) is measured with Qwen4-35B-A3B on Linux only. Its thread does not keep up with
+  every layer: in one 12G code row (n=1) it read 4.75 ms busy a token and dropped 29.1 % of its jobs, and a dropped
+  layer faults on the step thread as before. Off Linux it is off unless the lever asks. Windows paging is not run: the
+  load says what a Windows host pages (with no arena the working set stays above the room; with an arena and direct
+  reads the experts it does not hold are re-read from the drive), and `BLOOMERY_NVTIER_READ=buffered` and a hard
+  working-set limit are untried there. A model file the kernel's `mincore` cannot see (owned by another user and not
+  writable by the server, as on a read-only container volume) starts no hint, and the start says so by name. A node-tier
+  host starts no hint thread.
+- A Windows start was refused once by `host::union_costs` (`column -3.595`). 0.4.3 times its four shapes in interleaved
+  rounds and re-measures once before a refusal. The cause on that machine is not reproduced, and the cold-start check on
+  Windows (10 starts, a new cost store each) did not run. A cost store an earlier build wrote keeps its stored fit: the
+  key carries no schedule version.
+- The MTP file made for llama.cpp from Qwen4-35B-A3B (Unsloth's `mtp-Qwen4-35B-A3B-Q8_0.gguf`: its own `token_embd` and
+  `output`, a selecting layer) is not a draft `bloomery-serve` reads. An unset draft is skipped with a `load draft=off`
+  line, and a named one is refused. (By reading the code of 0.4.2's `place.rs` and `mtp.rs`.)
 - Inkling 2 on CUDA restarts from a shared conversation prefix at the chat template's user mark only while the shipped
   DSpark draft is not attached; with it attached, the one request pair measured read the whole prompt again each time.
   On a Mac the seat has no draft and restarts from the mark.
 - A request with tools to Inkling 2 can ask thinking off but cannot bound it: a turn can reason up to the token limit.
+- Inkling 2 image input is checked on the Mini (`UD-Q4_K_XL` with `mmproj-BF16`, one RTX 5090) and reads images in user
+  messages only: an image in a tool result (an Anthropic `tool_result` block) ends in HTTP 400. Under `--mmproj` the
+  unset draft word drafts text requests with `recall` and serves image requests plain, an explicit draft word beside an
+  image is refused by name, and `BLOOMERY_RECALL_WIDE` is refused. A Mac reads no Inkling 2 image. (The 400 and the
+  refusal of `BLOOMERY_RECALL_WIDE` are by reading the code.)
 - A tool call the server cannot read (bad arguments, a block with no close) ends in HTTP 500 and the client loses the
   generation; the one case returned as content instead is an Inkling 2 block that names no function
   ([`serving.md` 11.3](docs/serving.md#113-tool-calls-and-reasoning)).
