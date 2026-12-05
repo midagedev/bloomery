@@ -143,22 +143,23 @@ page.
 
 ### Windows (native)
 
-From 0.4.1 the release carries a Windows archive, `bloomery-0.4.1-windows-x86_64-cuda-sm120a.zip`, on the
-[releases page](https://github.com/midagedev/bloomery/releases/tag/v0.4.1) with its `.sha256`. It is a preview: it has
-run on one RTX 5090 (driver 621.24, Windows 11) and loads on no other kind of card.
+From 0.4.1 the release carries a Windows archive, `bloomery-0.4.3-windows-x86_64-cuda-sm120a.zip` in this release, on the
+[releases page](https://github.com/midagedev/bloomery/releases/tag/v0.4.3) with its `.sha256`. It is a preview: it has
+run on one RTX 5090 (Windows 11) and loads on no other kind of card.
 
 The machine needs Windows 10 or 11 on x86-64 with AVX2 and FMA, an NVIDIA card of compute capability 12.0 (the RTX 50
 series and the RTX PRO Blackwell cards) and a driver for CUDA 13.1 or newer (an older one is refused at the start). The
 archive carries its own Visual C++ runtime DLL, and no CUDA toolkit is needed. The installer, Homebrew and Docker do not
 take this archive: unpack the zip.
 
-A card of compute capability 8.6 or newer takes the sm_86 archive of a release that carries it,
-`bloomery-<version>-windows-x86_64-cuda-sm86.zip` (the driver compiles its PTX for the card). `tools/release/build-windows.sh`
-builds it with `BLOOMERY_ARCH=sm_86`; no sm_86 binary has run on Windows yet.
+From 0.4.3 the release also carries `bloomery-0.4.3-windows-x86_64-cuda-sm86.zip`, for a card of compute capability 8.6
+or newer (the RTX 30 series on; the driver compiles its PTX for the card on the first start). It has started and answered
+a request on one RTX 5090 (Windows 11); no RTX 30 or 40 card has run it yet. `tools/release/build-windows.sh` builds it
+with `BLOOMERY_ARCH=sm_86`.
 
 ```powershell
-Expand-Archive bloomery-0.4.1-windows-x86_64-cuda-sm120a.zip -DestinationPath .
-cd bloomery-0.4.1-windows-x86_64-cuda-sm120a
+Expand-Archive bloomery-0.4.3-windows-x86_64-cuda-sm120a.zip -DestinationPath .
+cd bloomery-0.4.3-windows-x86_64-cuda-sm120a
 bin\bloomery-serve.exe --recommend --json                    # what this machine can serve
 bin\bloomery-serve.exe --model inkling-2-mini --port 8080    # or -m C:\models\model.gguf for a file you have
 ```
