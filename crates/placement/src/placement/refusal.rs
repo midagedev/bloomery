@@ -380,6 +380,20 @@ pub enum PlacementError {
         need: u64,
         room: u64,
     },
+    /// The host's room leaves the unset residency's churn pool less than it
+    /// needs at the highest count of pinned experts the card slots hold, where
+    /// the pool is smallest ([`super::ctx_ask::residency_pool_floor`]): the word
+    /// would resolve `off` and the expert stream with it, so a default context
+    /// that fills the host's room with K/V is short on the host by the pool.
+    #[error(
+        "card {card}: the unset residency's churn pool needs {need} B at {ceiling} pinned          experts a layer, the most the card's slots hold, and the host's room leaves {room} B          for it"
+    )]
+    PoolFloor {
+        card: String,
+        ceiling: usize,
+        need: u64,
+        room: u64,
+    },
     /// `BLOOMERY_CARD_EXPERTS_CAP` asks the plan's cards to hold `cap` routed
     /// experts and they hold `held`: the budget, the free reading or the
     /// model's experts stop the expert rule first, or the planner places no

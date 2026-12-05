@@ -831,6 +831,29 @@ impl Room {
     pub(crate) fn whole(&self) -> usize {
         self.pages.len() * self.page
     }
+
+    /// [`Room::whole`] of a room whose pages only the card may back
+    /// ([`Backing::Card`]); 0 for a [`Backing::Host`] or [`Backing::Spill`] room,
+    /// whose page that the card cannot give (its margin kept, or no free bytes)
+    /// the host backs instead ([`Room::new_page`]): its growth never asks the
+    /// card for bytes another term holds, so a reserve for the sequence's growth
+    /// on the card (the expert stream's ring leaves that much free,
+    /// `Body38::store_growth`) counts none of it.
+    pub(crate) fn card_whole(&self) -> usize {
+        match self.backing {
+            Backing::Card => self.whole(),
+            Backing::Host | Backing::Spill { .. } => 0,
+        }
+    }
+
+    /// [`Room::mapped`] of a room whose pages only the card may back
+    /// ([`Room::card_whole`]); 0 for any other.
+    pub(crate) fn card_mapped(&self) -> usize {
+        match self.backing {
+            Backing::Card => self.mapped(),
+            Backing::Host | Backing::Spill { .. } => 0,
+        }
+    }
 }
 
 impl Drop for Room {
@@ -1091,9 +1114,21 @@ impl<V: Views> Roomed<V> {
         self.rooms.iter().map(Room::shared).sum()
     }
 
-    /// Device bytes every page holds once backed ([`Room::whole`]).
+    /// Device bytes every page holds once backed ([`Room::whole`]); the tests'
+    /// reading, the load's growth reads [`Roomed::card_whole`].
+    #[cfg(test)]
     pub(crate) fn whole(&self) -> usize {
         self.rooms.iter().map(Room::whole).sum()
+    }
+
+    /// [`Roomed::whole`] of the rooms only the card may back ([`Room::card_whole`]).
+    pub(crate) fn card_whole(&self) -> usize {
+        self.rooms.iter().map(Room::card_whole).sum()
+    }
+
+    /// [`Roomed::mapped`] of the rooms only the card may back ([`Room::card_mapped`]).
+    pub(crate) fn card_mapped(&self) -> usize {
+        self.rooms.iter().map(Room::card_mapped).sum()
     }
 }
 
@@ -1927,6 +1962,63 @@ mod tests {
         drop(bulk);
         stream.synchronize().expect("the room's work finished");
         crate::tensor::settle_retirements(&stream);
+    }
+
+    /// The bytes a sequence's growth may still ask of the card are those of a
+    /// room only the card backs ([`Room::card_whole`], [`Room::card_mapped`]):
+    /// a room whose page the host backs when the card cannot (`Spill`, `Host`)
+    /// asks the card for nothing the expert stream's ring was sized to leave
+    /// free, whatever it maps now. Round ctxfit: the ring's keep-free counted
+    /// the whole K/V of the context (21,151 B a position, 6.07 GB at 262,144
+    /// and 21.26 GB at 980,000 on a 12 GB card) and turned `split` into
+    /// `admit`. FAIL-first: a `card_whole` that counts every room reads the
+    /// spill room's whole, and the first assertion turns red.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_only_a_card_rooms_growth_counts_on_the_card() {
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        ctx.bind_to_thread().expect("the context binds");
+        let page = vmm::allocation_granularity(ctx.cu_device()).expect("the granularity");
+        let (row, rows) = (page / 2, 8);
+        let words = row / size_of::<u32>();
+        let runs = [Run {
+            at: 0,
+            row,
+            per: 1,
+            rows,
+        }];
+        let make = |backing| -> Roomed<[DeviceBuffer<u32>; 1]> {
+            Roomed::with_backing(
+                Arc::clone(&stream),
+                rows * words,
+                &runs,
+                "the tests' growth planes",
+                backing,
+                |b| b,
+            )
+            .expect("a room")
+        };
+        let mut card = make(Backing::Card);
+        let mut spill = make(Backing::Spill {
+            keep: CardKeep::default(),
+        });
+        let host = make(Backing::Host);
+        assert!(card.whole() > 0);
+        assert_eq!(card.card_whole(), card.whole(), "a card room: all of it");
+        assert_eq!(
+            spill.card_whole(),
+            0,
+            "a spill room's pages may land on the host"
+        );
+        assert_eq!(host.card_whole(), 0, "a host room's pages are on the host");
+        // Backing rows maps card pages in the card room and, on an idle card, in the
+        // spill room; only the card room's count.
+        card.fit(2).expect("the card room backs two rows");
+        spill.fit(2).expect("the spill room backs two rows");
+        assert!(card.mapped() > 0 && spill.mapped() > 0);
+        assert_eq!(card.card_mapped(), card.mapped());
+        assert_eq!(spill.card_mapped(), 0);
+        stream.synchronize().expect("the rooms' work finished");
     }
 
     /// A `Backing::Spill` room of twelve pages with a margin of six pages

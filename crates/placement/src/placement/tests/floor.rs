@@ -3,9 +3,12 @@
 //! of its head and the experts its context leaves room for.
 
 use super::*;
+use crate::placement::churn::ChurnPool;
 use crate::placement::ctx_ask::{
-    Ask, Limit, Probe, Rule, Short, Side, Steps, card_experts_floor, choose, short_of,
+    Ask, Limit, Probe, Rule, Short, Side, Steps, card_experts_floor, choose, residency_pool_floor,
+    short_of,
 };
+use crate::placement::workstation::{HostNeed, HostRead};
 
 /// 18 B of KV a position a layer: 72 B a position over the four layers, so
 /// eight positions take one [`EXPERT`].
@@ -239,5 +242,190 @@ fn a_dense_plans_fitted_context_is_unchanged_by_the_floor() {
         (floored.slot_ctx, floored.rule),
         (plain.slot_ctx, plain.rule),
         "a stage with no routed stack asks nothing of the context"
+    );
+}
+
+/// The pool a plan of twelve card experts (three a layer) leaves its churn
+/// at the highest count of pinned experts the card slots hold, one: the
+/// ceiling is the fewest three less the spare and the one that moves
+/// ([`bloomery_levers::residency38_pool_ceiling`]).
+fn pool_of(plan: &Plan<'_>) -> u64 {
+    let ceiling = bloomery_levers::residency38_pool_ceiling(3).expect("three experts hold one");
+    assert_eq!(ceiling, 1);
+    let pool = ChurnPool::of(plan, 0, ceiling).expect("a pool").bytes;
+    assert!(pool > 0, "two experts a layer past the pinned one");
+    assert!(
+        ChurnPool::of(plan, 0, 0).expect("a pool").bytes > pool,
+        "the pool shrinks as the count grows"
+    );
+    pool
+}
+
+/// The pool's floor is the pool at the highest count the card slots hold, the
+/// smallest it can take, against the host's headroom less what the load holds
+/// beside the plan: the residency word climbs from its own count to that one
+/// and runs where the pool fits, so a pool that fits there is a word that
+/// runs, to the byte. FAIL-first: a floor that reads the pool at no pinned
+/// experts (`pinned` 0) refuses a headroom the word runs on, and one that
+/// reads it with `<` accepts a headroom one byte short.
+#[test]
+fn the_pool_floor_is_the_least_pool_against_the_headroom_to_the_byte() {
+    let model = layered(4);
+    let machine = card_of(12);
+    let mut plan = plan_with(&model, &machine, 80, &Kv, None).expect("a plan");
+    assert_eq!(plan.n_l, [3, 3, 3, 3]);
+    assert!(plan.host.experts > 0, "the host leg serves the rest");
+    let pool = pool_of(&plan);
+    plan.host.headroom_bytes = i128::from(pool);
+    residency_pool_floor(&plan, 0, 0).expect("a headroom of exactly the pool");
+    plan.host.headroom_bytes = i128::from(pool) - 1;
+    let e = residency_pool_floor(&plan, 0, 0).expect_err("one byte short");
+    assert!(
+        matches!(&e, PlacementError::PoolFloor { ceiling: 1, need, room, .. }
+            if (*need, *room) == (pool, pool - 1)),
+        "{e}"
+    );
+    assert_eq!(
+        e.card_short(),
+        Some(Short {
+            on: Side::Host,
+            need: pool,
+            room: pool - 1
+        }),
+        "read as a short host by the pool's bytes"
+    );
+    // What the load holds beside the plan comes off the headroom first.
+    plan.host.headroom_bytes = i128::from(pool) + 100;
+    residency_pool_floor(&plan, 0, 100).expect("the draft's 100 B fit beside the pool");
+    assert!(residency_pool_floor(&plan, 0, 101).is_err());
+    // A negative headroom is a room of none.
+    plan.host.headroom_bytes = -5;
+    assert!(matches!(
+        residency_pool_floor(&plan, 0, 0),
+        Err(PlacementError::PoolFloor { room: 0, .. })
+    ));
+}
+
+/// The room the plan was made at binds beside the headroom: what it leaves
+/// past the plan's host need ([`HostNeed::room_left`]) is the other budget
+/// `room_for` holds the pool to. FAIL-first: a floor that reads the headroom
+/// alone accepts a room one byte short of the pool.
+#[test]
+fn the_pool_floor_reads_what_the_plans_room_leaves() {
+    let model = layered(4);
+    let machine = card_of(12);
+    let mut plan = plan_with(&model, &machine, 80, &Kv, None).expect("a plan");
+    let pool = pool_of(&plan);
+    plan.host.headroom_bytes = i128::MAX / 4;
+    let need = HostNeed::of(&plan, 0).bytes();
+    let at = |plan: &mut Plan<'_>, room: u64| {
+        plan.host.room = Some((room, (room, HostRead::Given)));
+        residency_pool_floor(plan, 0, 0)
+    };
+    at(&mut plan, need + pool).expect("a room that leaves exactly the pool");
+    let e = at(&mut plan, need + pool - 1).expect_err("one byte short");
+    assert!(
+        matches!(&e, PlacementError::PoolFloor { need: n, room, .. }
+            if (*n, *room) == (pool, pool - 1)),
+        "{e}"
+    );
+}
+
+/// A plan with no routed expert on the host, or none on the card to climb
+/// from, asks nothing of the host's room: the word is `off` for those reasons,
+/// which this floor does not name. FAIL-first: a floor that skips the
+/// host-experts check refuses a card that holds every expert with no pool to
+/// serve.
+#[test]
+fn the_pool_floor_asks_nothing_where_the_word_is_off_for_another_reason() {
+    let model = layered(4);
+    let (whole_card, few_card) = (card_of(32), card_of(5));
+    let mut whole = plan_with(&model, &whole_card, 80, &Kv, None).expect("a plan");
+    assert_eq!(whole.host.experts, 0);
+    whole.host.headroom_bytes = -1;
+    residency_pool_floor(&whole, 0, 0).expect("the card holds every expert: no pool to serve");
+    let mut few = plan_with(&model, &few_card, 80, &Kv, None).expect("a plan");
+    few.host.headroom_bytes = -1;
+    residency_pool_floor(&few, 0, 0).expect("one expert a layer holds no slot to climb");
+    let mut dense = layered(4);
+    dense.tensors.retain(|t| t.role != Role::RoutedExperts);
+    let dense_card = card_of(0);
+    let mut plan = plan_with(&dense, &dense_card, 80, &Kv, None).expect("a dense plan");
+    plan.host.headroom_bytes = -1;
+    residency_pool_floor(&plan, 0, 0).expect("a dense plan has no pool");
+    assert!(matches!(
+        residency_pool_floor(&plan, 1, 0),
+        Err(PlacementError::Experts(_)) | Ok(())
+    ));
+}
+
+/// The least pool of `plan`'s card: the pool at the highest count of pinned
+/// experts its fewest card experts a layer leave the slots. It grows as the
+/// context shrinks, the card then holding more experts.
+fn least_pool(plan: &Plan<'_>) -> u64 {
+    let fewest = plan
+        .n_l
+        .iter()
+        .copied()
+        .filter(|&n| n > 0)
+        .min()
+        .expect("card experts");
+    let ceiling = bloomery_levers::residency38_pool_ceiling(fewest).expect("a climb");
+    ChurnPool::of(plan, 0, ceiling).expect("a pool").bytes
+}
+
+/// A default's fit leaves the pool its bytes: where the K/V a longer context
+/// holds on the host takes the headroom, the plain fit takes the target and
+/// the word resolves `off`, and the fit that reads the pool takes the largest
+/// context whose headroom still holds it, the plan one step above short on
+/// the host by the pool. The headroom here is the pool's bytes at that context
+/// plus `slack − 100 c`, a K/V of 100 B a position on the host.
+/// FAIL-first: a probe without the pool floor takes the target, 80 positions,
+/// and turns the floored assertions red.
+#[test]
+fn a_default_leaves_the_pool_where_the_plain_fit_fills_the_host_with_context() {
+    let model = layered(4);
+    let machine = card_of(12);
+    let probe = |c: u64, slack: i128, floor: bool| {
+        let mut plan = plan_with(&model, &machine, c, &Kv, None)?;
+        plan.host.headroom_bytes = i128::from(least_pool(&plan)) + slack - 100 * i128::from(c);
+        match floor.then(|| residency_pool_floor(&plan, 0, 0)) {
+            Some(Err(e)) => e.card_short().map(Probe::Short).ok_or(e),
+            _ => Ok(Probe::Holds(plan.n_l)),
+        }
+    };
+    let fit = |slack, floor| {
+        choose(Ask::Default, 1, LIMIT, STEPS, |c| probe(c, slack, floor)).expect("a default")
+    };
+    // 100 B a position against 8,000 B of slack: the pool fits up to the target.
+    let (plain, floored) = (fit(8000, false), fit(8000, true));
+    assert_eq!((plain.slot_ctx, plain.rule), (80, Rule::Target));
+    assert_eq!((floored.slot_ctx, floored.rule), (80, Rule::Target));
+    // 301 B poorer: the pool fits up to 76 positions, which the steps of eight
+    // round to 72; the plain fit still takes 80 and the word is off there.
+    let poorer = 8000 - 301;
+    assert_eq!(
+        fit(poorer, false).slot_ctx,
+        80,
+        "the plain fit spends the host"
+    );
+    let chosen = fit(poorer, true);
+    assert_eq!(
+        chosen.slot_ctx, 72,
+        "the largest context whose headroom holds the pool"
+    );
+    let at80 = plan_with(&model, &machine, 80, &Kv, None).expect("a plan");
+    let pool80 = least_pool(&at80);
+    assert_eq!(
+        chosen.rule,
+        Rule::Fitted {
+            from: 80,
+            short: Short {
+                on: Side::Host,
+                need: pool80,
+                room: pool80 - 301
+            }
+        },
+        "the plan one step above is short on the host by the pool"
     );
 }

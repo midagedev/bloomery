@@ -2889,14 +2889,28 @@ impl Body38 {
             .fold((0, 0), |(c, h), (cc, hh)| (c + cc, h + hh))
     }
 
-    /// The device bytes the planned slots' stores by position may still
-    /// back as their sequences grow: every slot's pages at the load's
-    /// context, less the pages the live sequence already backs. A slot not
-    /// live is counted as backing none, so the count errs high.
+    /// The card bytes the planned slots' stores by position may still ask
+    /// of the card as their sequences grow: every slot's pages at the load's
+    /// context in the rooms only the card may back, less the pages of those
+    /// rooms the live sequence already backs. A slot not live is counted as
+    /// backing none, so the count errs high. The K/V planes under
+    /// `BLOOMERY_KV_HOST` `spill` (the default) or `all` are not in it: a page
+    /// the card cannot give with its margin kept lands on the host
+    /// (`Room::card_whole`), so their growth never takes bytes from what
+    /// the expert stream's ring was sized to leave free, and a ring that
+    /// reserved them refused to start for bytes the sequence would never ask.
+    ///
+    /// PIN(2026-12-05): round ctxfit. The ring's keep-free read 6.07 GB at ctx
+    /// 262,144 and 21.26 GB at 980,000 on the 12 GB card of rel043sih
+    /// (512 MiB + 21,151 B a position [derived: the two readings' slope]), the
+    /// whole K/V of the context, against 2.32 GB free: `xstream=admit`, a 25 %
+    /// slower prompt than the split ring the card holds at ctx 32,768.
     fn store_growth(&self) -> usize {
-        let whole = self.mtp.as_ref().map_or(0, Mtp38::store_whole)
-            + self.stores.iter().map(Store38::whole).sum::<usize>();
-        (self.slots_planned * whole).saturating_sub(self.store_room().0)
+        let whole = self.mtp.as_ref().map_or(0, Mtp38::store_card_whole)
+            + self.stores.iter().map(Store38::card_whole).sum::<usize>();
+        let mapped = self.mtp.as_ref().map_or(0, Mtp38::store_card_mapped)
+            + self.stores.iter().map(Store38::card_mapped).sum::<usize>();
+        (self.slots_planned * whole).saturating_sub(mapped)
     }
 
     /// The host tier.

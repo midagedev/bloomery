@@ -2740,6 +2740,19 @@ pub fn residency38_least_fewest() -> u64 {
     u64::try_from(least).unwrap_or(u64::MAX)
 }
 
+/// The most pinned experts a layer the Qwen3.8 unset word can keep on a plan
+/// whose fewest card experts a layer is `fewest`: its card slots' ceiling
+/// ([`room_for`]'s card side), `None` where they hold none (the plan is under
+/// [`residency38_least_fewest`], which the card's own floor asks). The churn
+/// pool shrinks as the count grows, so the pool at this count is the least
+/// the word can take: it runs where that pool fits the host's room, else off
+/// ([`Residency38Why::PoolUnhostable`]).
+#[must_use]
+pub fn residency38_pool_ceiling(fewest: u64) -> Option<usize> {
+    let fewest = usize::try_from(fewest).unwrap_or(usize::MAX);
+    usize::try_from(card_ceiling(fewest, RESIDENCY38_SPARES)).ok()
+}
+
 /// The fewest card experts a layer a plan holds for a set `mid` word to run
 /// as asked: its `pinned` experts, its `spares` and one that moves (the card
 /// side of [`room_for`] at the word's own P, which a set word does not trade

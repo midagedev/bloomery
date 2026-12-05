@@ -85,6 +85,39 @@ pub struct Steps {
     pub step: u64,
 }
 
+/// The unset default's own ceiling (`choose_capped`): the context a default
+/// asks first is the least of the model's limit and `bar`, because a context
+/// costs speed even where every lever stays on: the K/V it pins on the host,
+/// the indexer's pools, the checkpoints a cache keeps. A larger context is
+/// the user's `--ctx-size`, and the `ctx` line names the largest one the plan
+/// holds (`max=`).
+///
+/// `bar` is the context every model serves by default and no more
+/// (PIN(2026-12-05): 262,144, the user's 256k bar; round ctxfit: the 0.4.3
+/// candidate's default of 1,048,576 on one 5090 read 10-27 % under the same
+/// binary's `--ctx-size 32768` rows, and on a 12 GB card the fitted ~1M
+/// default read 41.3 tok/s against 53.8 at 262,144, its residency off).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cap {
+    /// The most positions a slot's unset default asks first, whatever the
+    /// model's limit.
+    pub bar: u64,
+}
+
+/// What the cap did to a default that held at its target: the target is the
+/// bar and the model's limit is higher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capped {
+    /// The bar the default stopped at ([`Cap::bar`]).
+    pub bar: u64,
+    /// The largest context a set `--ctx-size` could take a slot at, under
+    /// the model's limit: the largest step whose plan holds, by the same
+    /// probe the default used (so what the seat's probe leaves, a seat's
+    /// experts floor among them, it leaves here too). `bar` when no step
+    /// above the bar holds.
+    pub max: u64,
+}
+
 /// A seat's plan at one slot context, as the seat reads its outcome.
 pub enum Probe<P> {
     /// The plan holds.
@@ -217,6 +250,11 @@ impl PlacementError {
             }),
             Self::CardExpertsFloor { need, room, .. } => Some(Short {
                 on: Side::Card,
+                need: *need,
+                room: *room,
+            }),
+            Self::PoolFloor { need, room, .. } => Some(Short {
+                on: Side::Host,
                 need: *need,
                 room: *room,
             }),
@@ -480,12 +518,79 @@ pub fn card_experts_floor(plan: &Plan<'_>, card: usize, least: u64) -> Result<()
     })
 }
 
+/// A default context's floor on the host's room for the unset residency's
+/// churn pool: the pool of stage card `card` of `plan` at the highest count of
+/// pinned experts a layer its card slots hold
+/// ([`bloomery_levers::residency38_pool_ceiling`] of the plan's fewest card
+/// experts a layer; the pool shrinks as the count grows, so this is the least
+/// it can take) fits the host's headroom less `beside` and, where the plan
+/// was made at a room reading, what that room leaves past the plan's host
+/// need ([`HostNeed::room_left`]). Where it fits neither, the word resolves
+/// `off` at that context and the expert stream goes with it: the fit then
+/// takes the largest context that leaves the pool its bytes, as
+/// [`card_experts_floor`] leaves the card its experts. A plan that leaves the
+/// host no routed expert (the pool would serve nothing), a stage with no routed
+/// experts and a plan whose fewest card experts a layer leave the card's slots
+/// none (the card's own floor) ask nothing here.
+///
+/// A seat that calls [`card_experts_floor`] for the unset residency calls this
+/// beside it, with the same plan.
+///
+/// # Errors
+/// [`PlacementError::PoolFloor`] for a plan whose host leaves the pool less
+/// than it needs, read as a short host by [`PlacementError::card_short`];
+/// [`PlacementError::Experts`] for a `card` the plan has no stage for, and
+/// the refusal of a routed stack that is not one of the model's experts.
+pub fn residency_pool_floor(
+    plan: &Plan<'_>,
+    card: usize,
+    beside: u64,
+) -> Result<(), PlacementError> {
+    if plan.host.experts == 0 {
+        return Ok(());
+    }
+    let model = plan.model;
+    let stage = plan.machine.cards.get(card).ok_or_else(|| {
+        PlacementError::Experts(format!(
+            "card {card} is no stage card of a plan of {} cards",
+            plan.machine.cards.len()
+        ))
+    })?;
+    let fewest = stage
+        .layers
+        .clone()
+        .filter(|&l| {
+            (model.tensors.iter()).any(|t| t.role == Role::RoutedExperts && t.layer == Some(l))
+        })
+        .filter_map(|l| plan.n_l.get(l).copied().filter(|&n| n > 0))
+        .min();
+    let Some(ceiling) = fewest.and_then(bloomery_levers::residency38_pool_ceiling) else {
+        return Ok(());
+    };
+    let pool = super::churn::ChurnPool::of(plan, card, ceiling)?.bytes;
+    let headroom = super::churn::ChurnPool::room(plan, beside);
+    let room = match &plan.host.room {
+        Some((_, reading)) => headroom.min(HostNeed::of(plan, beside).room_left(reading)),
+        None => headroom,
+    };
+    if i128::from(pool) <= room {
+        return Ok(());
+    }
+    Err(PlacementError::PoolFloor {
+        card: stage.name.clone(),
+        ceiling,
+        need: pool,
+        room: u64::try_from(room.max(0)).unwrap_or(u64::MAX),
+    })
+}
+
 /// What set the context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
     /// The user's `--ctx`.
     Set,
-    /// The default: the model's limit held.
+    /// The default: the target held, the model's limit or, past the bar,
+    /// the bar ([`Cap`]; [`Chosen::capped`] says which).
     Target,
     /// The default fitted under `from`: the largest context that holds,
     /// the context one step above it `short`.
@@ -511,6 +616,10 @@ pub struct Chosen<P> {
     pub limit: Limit,
     /// The seat's plan at `slot_ctx`.
     pub plan: P,
+    /// Set when the default held at a bar under the model's limit
+    /// ([`Cap`]): the bar and the largest context a set `--ctx-size` could
+    /// take.
+    pub capped: Option<Capped>,
 }
 
 impl Rule {
@@ -533,12 +642,16 @@ impl<P> Chosen<P> {
             "ctx rule={word} ctx={} slots={} total={} limit={} ({})",
             self.slot_ctx, self.slots, self.total, self.limit.positions, self.limit.source
         );
-        match self.rule {
-            Rule::Fitted {
-                from,
-                short: Short { on, need, room },
-            } => format!("{line} from={from} {on}-short need={need} room={room}"),
-            Rule::Set | Rule::Target => line,
+        match (self.rule, self.capped) {
+            (
+                Rule::Fitted {
+                    from,
+                    short: Short { on, need, room },
+                },
+                _,
+            ) => format!("{line} from={from} {on}-short need={need} room={room}"),
+            (Rule::Target, Some(Capped { bar, max })) => format!("{line} bar={bar} max={max}"),
+            _ => line,
         }
     }
 }
@@ -637,7 +750,8 @@ impl<E: fmt::Display> fmt::Display for AskError<E> {
 impl<E: fmt::Debug + fmt::Display> std::error::Error for AskError<E> {}
 
 /// The slot context for `ask` over `slots`, each candidate planned once by
-/// `plan_at`, and the plan made at the one chosen.
+/// `plan_at`, and the plan made at the one chosen: [`choose_capped`] with no
+/// cap, the model's limit the default's first ask.
 ///
 /// # Errors
 /// [`AskError::NoSlot`] and [`AskError::NoPosition`] before any plan;
@@ -652,31 +766,59 @@ pub fn choose<P, E>(
     slots: usize,
     limit: Limit,
     steps: Steps,
+    plan_at: impl FnMut(u64) -> Result<Probe<P>, E>,
+) -> Result<Chosen<P>, AskError<E>> {
+    choose_capped(ask, slots, limit, steps, None, plan_at)
+}
+
+/// [`choose`], with the unset default's ceiling `cap` ([`Cap`]): the default
+/// asks the least of the model's limit and the bar first; where that holds it
+/// is the context ([`Rule::Target`]) and the search above it names the
+/// largest context a set `--ctx-size` could take ([`Capped::max`]), at most
+/// [`MAX_ASKS`] more plans; where it is short the fit below it is as
+/// [`choose`]'s, rounded down to a coarse grid ([`coarse_step`]) so a
+/// machine whose room reads a few hundred MB differently one start to the
+/// next takes the same context unless the reading crosses a cell. A set
+/// context is the user's and no cap reads it.
+///
+/// # Errors
+/// As [`choose`].
+///
+/// # Panics
+/// On a `steps` with a zero floor or step, or a zero bar: a seat's constants,
+/// not input.
+pub fn choose_capped<P, E>(
+    ask: Ask,
+    slots: usize,
+    limit: Limit,
+    steps: Steps,
+    cap: Option<Cap>,
     mut plan_at: impl FnMut(u64) -> Result<Probe<P>, E>,
 ) -> Result<Chosen<P>, AskError<E>> {
     assert!(
-        steps.floor > 0 && steps.step > 0,
-        "ctx_ask::choose: a zero floor or step ({steps:?})"
+        steps.floor > 0 && steps.step > 0 && cap.is_none_or(|c| c.bar > 0),
+        "ctx_ask::choose: a zero floor, step or bar ({steps:?}, {cap:?})"
     );
     if slots == 0 {
         return Err(AskError::NoSlot);
     }
     let n = u64::try_from(slots).unwrap_or(u64::MAX);
     let mut probe = |c: u64| plan_at(c).map_err(AskError::Plan);
-    let chosen = |slot_ctx: u64, rule: Rule, plan: P| Chosen {
+    let chosen = |slot_ctx: u64, rule: Rule, plan: P, capped: Option<Capped>| Chosen {
         slot_ctx,
         slots,
         total: slot_ctx.saturating_mul(n),
         rule,
         limit,
         plan,
+        capped,
     };
     match ask {
         Ask::Set { total } => {
             let slot_ctx = crate::slots::split_ctx(total, n, NonZeroU64::MIN)
                 .map_err(|_| AskError::NoPosition { total, slots })?;
             let short = match probe(slot_ctx)? {
-                Probe::Holds(plan) => return Ok(chosen(slot_ctx, Rule::Set, plan)),
+                Probe::Holds(plan) => return Ok(chosen(slot_ctx, Rule::Set, plan, None)),
                 Probe::Short(s) => s,
             };
             let largest = match largest_held(steps, (slot_ctx, short), &mut probe)? {
@@ -693,10 +835,19 @@ pub fn choose<P, E>(
             })
         }
         Ask::Default => {
-            let cap = limit.positions;
-            let target = round_down(cap, steps.step).max(steps.floor.min(cap));
+            let asked = cap.map_or(limit.positions, |c| c.bar.min(limit.positions));
+            let target = round_down(asked, steps.step).max(steps.floor.min(asked));
             let short = match probe(target)? {
-                Probe::Holds(plan) => return Ok(chosen(target, Rule::Target, plan)),
+                Probe::Holds(plan) => {
+                    let capped = match cap {
+                        Some(c) if c.bar < limit.positions => Some(Capped {
+                            bar: c.bar,
+                            max: largest_above(steps, (target, limit.positions), &mut probe)?,
+                        }),
+                        _ => None,
+                    };
+                    return Ok(chosen(target, Rule::Target, plan, capped));
+                }
                 Probe::Short(s) => s,
             };
             match largest_held(steps, (target, short), &mut probe)? {
@@ -704,14 +855,21 @@ pub fn choose<P, E>(
                     slot_ctx,
                     plan,
                     above,
-                } => Ok(chosen(
-                    slot_ctx,
-                    Rule::Fitted {
-                        from: target,
-                        short: above,
-                    },
-                    plan,
-                )),
+                } => {
+                    let (slot_ctx, plan) = match cap {
+                        Some(_) => coarsen(steps, (slot_ctx, plan), &mut probe)?,
+                        None => (slot_ctx, plan),
+                    };
+                    Ok(chosen(
+                        slot_ctx,
+                        Rule::Fitted {
+                            from: target,
+                            short: above,
+                        },
+                        plan,
+                        None,
+                    ))
+                }
                 Below::Nothing { least, short } => Err(AskError::FloorShort {
                     floor: least,
                     slots,
@@ -720,6 +878,76 @@ pub fn choose<P, E>(
             }
         }
     }
+}
+
+/// The most plans the search above a capped default's target takes: a
+/// bisection over the steps from the bar to the model's limit (1,024 steps
+/// at 1,048,576 positions over 262,144 and a step of 1,024 is 10; the
+/// ceiling leaves room for a limit of 4M positions).
+pub const MAX_ASKS: usize = 12;
+
+/// The parts of a context's octave one cell of the coarse grid is
+/// ([`coarse_step`]).
+const COARSE_PARTS: u64 = 8;
+
+/// The widest cell of the coarse grid, in positions.
+const COARSE_MAX: u64 = 65_536;
+
+/// The cell a fitted context rounds down to: a power of two of at most an
+/// eighth of the context ([`COARSE_PARTS`]), never under `step` and never
+/// over [`COARSE_MAX`]. The fit's room is read off the host a few hundred
+/// MB wide from one start to the next, which moves the largest step that
+/// holds by that many bytes' worth of positions; a cell of an eighth of the
+/// context is the width at which that noise changes the context rarely
+/// (at 21 KB a position, 65,536 positions are 1.4 GB) and the rounding costs
+/// at most 12.5 %.
+#[must_use]
+pub fn coarse_step(ctx: u64, step: u64) -> u64 {
+    let part = (ctx / COARSE_PARTS).max(1);
+    (1u64 << part.ilog2()).clamp(step, COARSE_MAX.max(step))
+}
+
+/// A fitted context `c` and its plan, rounded down to its coarse cell
+/// ([`coarse_step`]) and planned there: the rounded context's plan holds
+/// wherever the fit's does (a plan holds below a point), and where it does
+/// not (the room moved between the plans) the fit stands as it was.
+fn coarsen<P, E>(
+    steps: Steps,
+    (c, plan): (u64, P),
+    probe: &mut impl FnMut(u64) -> Result<Probe<P>, AskError<E>>,
+) -> Result<(u64, P), AskError<E>> {
+    let rounded = round_down(c, coarse_step(c, steps.step));
+    if rounded == c || rounded < steps.floor {
+        return Ok((c, plan));
+    }
+    Ok(match probe(rounded)? {
+        Probe::Holds(at) => (rounded, at),
+        Probe::Short(_) => (c, plan),
+    })
+}
+
+/// The largest multiple of `steps.step` in `(target, top]` whose plan
+/// holds, `target`'s holding, by bisection, at most [`MAX_ASKS`] plans; a
+/// seat's own refusal at a context above ends the search there, that
+/// context short for this purpose (the start is not refused for what a
+/// larger ask would be). `target` when none above holds.
+fn largest_above<P, E>(
+    steps: Steps,
+    (target, top): (u64, u64),
+    probe: &mut impl FnMut(u64) -> Result<Probe<P>, AskError<E>>,
+) -> Result<u64, AskError<E>> {
+    let lo = usize::try_from(target / steps.step).expect("supported hosts have 64-bit usize");
+    let hi = usize::try_from(top / steps.step).expect("supported hosts have 64-bit usize");
+    let mut asks = 0;
+    let k = super::ctx::largest(lo, hi, |k| {
+        if asks == MAX_ASKS {
+            return Ok::<_, AskError<E>>((false, None));
+        }
+        asks += 1;
+        let c = k as u64 * steps.step;
+        Ok((matches!(probe(c), Ok(Probe::Holds(_))), None))
+    })?;
+    Ok(k as u64 * steps.step)
 }
 
 /// `c` rounded down to a multiple of `step`.
@@ -948,6 +1176,184 @@ mod tests {
             assert_eq!((got.slot_ctx, got.rule), (target, Rule::Target));
             assert_eq!(card.calls(), [target]);
         }
+    }
+
+    const MILLION: Limit = Limit {
+        positions: 1_048_576,
+        source: "trained",
+    };
+
+    const BAR: Cap = Cap { bar: 262_144 };
+
+    fn run_capped(
+        card: &Card,
+        ask: Ask,
+        slots: usize,
+        limit: Limit,
+    ) -> Result<Chosen<u64>, AskError<String>> {
+        choose_capped(ask, slots, limit, STEPS, Some(BAR), |c| card.plan(c))
+    }
+
+    /// An unset context asks the bar, not the model's limit, where the bar
+    /// holds, and the line names the bar and the largest context a set
+    /// `--ctx-size` could take. Round ctxfit: the 0.4.3 candidate's default
+    /// of 1,048,576 positions read 10-27 % under the same binary at 32,768 on
+    /// one 5090, and the fitted ~1M default of a 12 GB card read 41.3 tok/s
+    /// against 53.8 at 262,144.
+    /// FAIL-first: the uncapped ask takes 1,048,576 (the old rule), and the
+    /// assertion on 262,144 turns red.
+    #[test]
+    fn a_capped_default_asks_the_bar_and_names_the_most_a_set_ctx_could_take() {
+        let card = Card::holding(u64::MAX / 20);
+        let got = run_capped(&card, Ask::Default, 1, MILLION).expect("holds");
+        assert_eq!(
+            (got.slot_ctx, got.rule, got.plan),
+            (262_144, Rule::Target, 262_144)
+        );
+        assert_eq!(
+            got.capped,
+            Some(Capped {
+                bar: 262_144,
+                max: 1_048_576
+            })
+        );
+        assert_eq!(
+            got.line(),
+            "ctx rule=target ctx=262144 slots=1 total=262144 limit=1048576 (trained) \
+             bar=262144 max=1048576"
+        );
+        let calls = card.calls();
+        assert_eq!(calls[0], 262_144, "the bar is asked first");
+        assert!(
+            calls.len() <= 1 + MAX_ASKS,
+            "{} plans: {calls:?}",
+            calls.len()
+        );
+        let distinct: BTreeSet<u64> = calls.iter().copied().collect();
+        assert_eq!(distinct.len(), calls.len(), "planned twice: {calls:?}");
+        // The old rule, for the record: the limit.
+        let card = Card::holding(u64::MAX / 20);
+        let old = run(&card, Ask::Default, 1, MILLION).expect("holds");
+        assert_eq!((old.slot_ctx, old.capped), (1_048_576, None));
+    }
+
+    /// The `max` of the line is the largest step the plan holds above the bar,
+    /// and the bar itself where none above holds; a limit at or under the bar
+    /// has no cap to name and its line is the old one.
+    #[test]
+    fn the_most_a_set_ctx_could_take_is_the_largest_step_that_holds() {
+        for (up_to, max) in [
+            (400_000, 399_360),
+            (262_144, 262_144),
+            (262_145, 262_144),
+            (1_048_575, 1_047_552),
+        ] {
+            let card = Card::holding(up_to);
+            let got = run_capped(&card, Ask::Default, 1, MILLION).expect("holds");
+            assert_eq!(got.slot_ctx, 262_144, "up to {up_to}");
+            assert_eq!(got.capped.map(|c| c.max), Some(max), "up to {up_to}");
+        }
+        for limit in [262_144, 131_072, 40_960 + 7] {
+            let card = Card::holding(u64::MAX / 20);
+            let limit = Limit {
+                positions: limit,
+                source: "trained",
+            };
+            let got = run_capped(&card, Ask::Default, 1, limit).expect("holds");
+            assert_eq!(got.capped, None, "limit {}", limit.positions);
+            assert_eq!(got.slot_ctx, limit.positions / 1024 * 1024);
+            assert!(!got.line().contains("bar="), "{}", got.line());
+            assert_eq!(card.calls(), [got.slot_ctx]);
+        }
+    }
+
+    /// A card that cannot hold the bar fits below it as the uncapped rule
+    /// does, then rounds the fit down to its coarse cell, so the same command
+    /// takes the same context while the room's reading moves inside a cell:
+    /// 16,384 positions wide at 200,000, which is 340 MB at the K/V's
+    /// 21 KB a position [derived: rel043sih's plans, 21.1 KB a position
+    /// between ctx 262,144 and 990,000].
+    /// FAIL-first: no rounding, every reading takes its own step.
+    #[test]
+    fn a_fit_under_the_bar_takes_the_same_cell_while_the_room_moves_inside_it() {
+        let cell = 196_608; // 12 cells of 16,384
+        for up_to in [196_608, 200_000, 203_000, 212_991] {
+            let card = Card::holding(up_to);
+            let got = run_capped(&card, Ask::Default, 1, MILLION).expect("holds");
+            assert_eq!((got.slot_ctx, got.plan), (cell, cell), "up to {up_to}");
+            assert!(
+                matches!(got.rule, Rule::Fitted { from: 262_144, .. }),
+                "{:?}",
+                got.rule
+            );
+            assert_eq!(got.capped, None);
+            let calls = card.calls();
+            assert!(
+                calls.len() <= 1 + 9 + STEERED + 1,
+                "{} plans: {calls:?}",
+                calls.len()
+            );
+        }
+        // The next cell starts at 212,992.
+        let card = Card::holding(212_992);
+        let got = run_capped(&card, Ask::Default, 1, MILLION).expect("holds");
+        assert_eq!(got.slot_ctx, 212_992);
+        // The uncapped rule's context is the step itself, which moves with
+        // every reading: 200,000 and 203,000 differ.
+        let old = |up_to| run(&Card::holding(up_to), Ask::Default, 1, TRAINED).expect("holds");
+        assert_ne!(old(200_000).slot_ctx, old(203_000).slot_ctx);
+    }
+
+    /// The cell a fitted context rounds to: an eighth of the context's
+    /// octave, a power of two, between the step and 65,536.
+    #[test]
+    fn the_coarse_cell_is_an_eighth_of_the_octave_between_the_step_and_65536() {
+        for (ctx, cell) in [
+            (262_143, 16_384),
+            (262_144, 32_768),
+            (1_011_712, 65_536),
+            (30_000, 2_048),
+            (5_000, 1_024),
+            (4_096, 1_024),
+            (1_048_576, 65_536),
+        ] {
+            assert_eq!(coarse_step(ctx, 1024), cell, "ctx {ctx}");
+        }
+    }
+
+    /// A set context is the user's: no bar reads it, it is honoured above the
+    /// bar with the plan made once, and refused as before, with the same
+    /// largest share, where the card cannot hold it.
+    #[test]
+    fn a_set_ctx_above_the_bar_is_honoured_and_a_refused_one_names_the_same_largest() {
+        let card = Card::holding(u64::MAX / 20);
+        let got = run_capped(&card, Ask::Set { total: 524_288 }, 1, MILLION).expect("holds");
+        assert_eq!(
+            (got.slot_ctx, got.rule, got.capped),
+            (524_288, Rule::Set, None)
+        );
+        assert_eq!(card.calls(), [524_288]);
+        assert_eq!(
+            got.line(),
+            "ctx rule=set ctx=524288 slots=1 total=524288 limit=1048576 (trained)"
+        );
+        let capped = run_capped(
+            &Card::holding(300_000),
+            Ask::Set { total: 524_288 },
+            1,
+            MILLION,
+        );
+        let plain = run(
+            &Card::holding(300_000),
+            Ask::Set { total: 524_288 },
+            1,
+            MILLION,
+        );
+        let largest = |r: Result<Chosen<u64>, AskError<String>>| match r.map(|c| c.slot_ctx) {
+            Err(AskError::DoesNotFit { largest, .. }) => largest,
+            other => panic!("expected DoesNotFit, got {other:?}"),
+        };
+        assert_eq!(largest(capped), largest(plain));
     }
 
     /// A short card fits the default to the largest step that holds, each
@@ -1197,6 +1603,7 @@ mod tests {
             rule,
             limit: TRAINED,
             plan: (),
+            capped: None,
         };
         assert_eq!(
             chosen(Rule::Set).line(),

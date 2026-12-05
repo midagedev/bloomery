@@ -1,0 +1,18 @@
+# ctxfit round (2026-12-05): one RTX 5090, Qwen4-35B-A3B UD-Q4_K_XL, this tree's bloomery-serve at `--ctx-size 262144`.
+# Two anchors are measured by round rel043sit on the same card and the 0.4.3 binary (rows.md cell 9 supplement and its
+# ctx probe, ws:/root/agents/specs/rel043sit/probe.log): pp4096 14,952 at --ctx-size 32768 and 11,186 (mean of three, sd
+# 0.47 %) at the default 1,048,576; tg512 248.97 and 241.7, tg4096 239.48 and 235.0 (sd 1.4 %). Prediction [derived from those two]: the
+# loss is linear in the context (the indexer's score grid is ceil(ctx / 4 / 32) blocks a layer, qsa.rs, and the staged rows scale the
+# same way): 273.95 ms a 4,096-token prompt at 32,768, 366.2 ms at 1,048,576, 11.63 us a tile; at 262,144 (2,048 tiles) 294.8 ms = 13,894 tok/s.
+# tg moves 3 % between the anchors, inside two sd: predicted 244..250 at 262,144 (not a decision term).
+kind: profile
+question: how much of the default start's pp loss on one 5090 (pp4096 11,186 at the default 1,048,576 against 14,952 at
+  --ctx-size 32768) is recovered at --ctx-size 262144, the bar the unset rule now picks?
+term: pp tok/s @ D = 4096, n_predict 128, --ctx-size 262144, RTX 5090, plan (a) whole model on the card, one server a round
+unit: tok/s
+predict: 13400..14500
+condition: depth-serve takes the lease once for this ctx (DEPTH_SERVE_CTX=262144, arms D=512 and D=4096, BLOOMERY_AB_ROUNDS=2);
+  the run reads the card name and power limit first and no row carries [cpu-busy], [other-busy] or [cold]; the tg4096 reading of the run is 235..244
+decide-in: the line through the two anchors holds, the cap at 262,144 recovers about three quarters of the default's pp loss: land the bar and report the capacity-sized qsa grid as the structural closure
+decide-below: another ctx-sized term costs at 262,144 (pinned host K/V mapping, checkpoints, stage rows): isolate `host_kv_grow` with a plan diff and re-measure before the bar is claimed as the cure
+decide-above: ctx costs almost nothing at 262,144 (within 3 % of the 32,768 anchor): the 1M loss is all above the bar and the bar is free

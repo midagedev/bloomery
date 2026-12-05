@@ -736,9 +736,16 @@ impl Mtp38 {
     }
 
     /// Device bytes the live sequence's store holds once every page is
-    /// backed.
-    pub(super) fn store_whole(&self) -> usize {
-        self.store.whole()
+    /// backed, of the rooms only the card may back (`Roomed::card_whole`):
+    /// the draft's planes sit on the card, so all of it.
+    pub(super) fn store_card_whole(&self) -> usize {
+        self.store.card_whole()
+    }
+
+    /// The device bytes the live sequence's store maps, of the rooms only
+    /// the card may back (`Mtp38::store_card_whole`'s).
+    pub(super) fn store_card_mapped(&self) -> usize {
+        self.store.card_mapped()
     }
 
     /// Exchange the live sequence's side of the draft with `seq`'s: pointer

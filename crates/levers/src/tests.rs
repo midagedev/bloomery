@@ -1848,6 +1848,50 @@ fn residency38_at_plan_resolves_a_paged_plan_by_its_own_rule() {
     );
 }
 
+/// The pool ceiling ([`residency38_pool_ceiling`]) is the count `room_for`'s
+/// card side climbs to: where the climb has a slot (`fewest` at the least,
+/// [`residency38_least_fewest`], and above) the highest count a probe asks,
+/// and where it has none, `None`. A pool the host holds at the ceiling is
+/// a pool `room_for` finds a count for; one it holds at no count under it is
+/// `PoolUnhostable`, at the least fewest and above.
+/// FAIL-first: a ceiling of `fewest − 1` (the spare and the mover not left)
+/// turns the climb's last count red.
+#[test]
+fn the_pool_ceiling_is_the_count_the_climb_ends_at() {
+    let least = residency38_least_fewest();
+    assert_eq!(residency38_pool_ceiling(least - 1), None);
+    assert_eq!(residency38_pool_ceiling(least), Some(0));
+    for fewest in least..20 {
+        let ceiling = residency38_pool_ceiling(fewest).expect("a climb");
+        // A pool that fits only at the ceiling: `room_for` climbs there.
+        let probed = std::cell::RefCell::new(Vec::new());
+        let got = room_for(
+            false,
+            0,
+            RESIDENCY38_SPARES,
+            [fewest],
+            |p| {
+                probed.borrow_mut().push(p);
+                Ok::<u64, ()>(if p >= ceiling { 1 } else { 2 })
+            },
+            1,
+            1,
+        )
+        .expect("no pool error");
+        if ceiling == 0 {
+            assert!(matches!(got, Room::AsIs), "{got:?}");
+        } else {
+            assert!(
+                matches!(got, Room::MovedForPool { to, .. } if to == ceiling),
+                "fewest {fewest}: {got:?}"
+            );
+        }
+        assert_eq!(probed.borrow().last(), Some(&ceiling));
+        // One count past it is never asked.
+        assert!(!probed.borrow().contains(&(ceiling + 1)));
+    }
+}
+
 /// The least fewest card experts a layer ([`residency_least_fewest`]) is
 /// where [`room_for`] stops saying `NoRoom`, for every target and spares: the
 /// count a default context's fit leaves the card, read from the rule's own

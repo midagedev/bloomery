@@ -244,6 +244,8 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             source: "trained",
         },
         plan: (),
+        // The CPU seat plans nothing and fits nothing, so no cap is read here.
+        capped: None,
     };
     let (slots, from) = slots_given(a.parallel, a.ctx, a.auto.is_some(), ctx_ask::DEFAULT_SLOTS)?;
     eprintln!("{}", asked.line());

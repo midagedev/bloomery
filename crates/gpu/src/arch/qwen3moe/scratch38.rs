@@ -213,11 +213,33 @@ impl Store38 {
     }
 
     /// Device bytes a selecting store's pages hold once all are backed;
-    /// none for a delta store.
+    /// none for a delta store. The tests' reading, the load's growth reads
+    /// [`Store38::card_whole`].
+    #[cfg(test)]
     pub(super) fn whole(&self) -> usize {
         match self {
             Store38::Rec(_) => 0,
             Store38::Qsa { kv, pooled, .. } => kv.whole() + pooled.whole(),
+        }
+    }
+
+    /// [`Store38::whole`] of the rooms only the card may back
+    /// (`Room::card_whole`): the pooled keys, and the K/V planes unless
+    /// `BLOOMERY_KV_HOST` lets them spill or sit on the host; none for a
+    /// delta store.
+    pub(super) fn card_whole(&self) -> usize {
+        match self {
+            Store38::Rec(_) => 0,
+            Store38::Qsa { kv, pooled, .. } => kv.card_whole() + pooled.card_whole(),
+        }
+    }
+
+    /// [`Store38::mapped`] of the rooms only the card may back
+    /// ([`Store38::card_whole`]'s).
+    pub(super) fn card_mapped(&self) -> usize {
+        match self {
+            Store38::Rec(_) => 0,
+            Store38::Qsa { kv, pooled, .. } => kv.card_mapped() + pooled.card_mapped(),
         }
     }
 

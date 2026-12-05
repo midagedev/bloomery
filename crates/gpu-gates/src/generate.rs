@@ -180,15 +180,29 @@ pub const SEAT_STEPS: placement::ctx_ask::Steps = placement::ctx_ask::Steps {
     step: CTX_GRAN as u64,
 };
 
+/// The most a slot's unset `--ctx` asks first, whatever the model's limit:
+/// the 256k context every model serves by default (PIN(2026-12-05), round
+/// ctxfit: [`placement::ctx_ask::Cap`]'s derivation). A larger context is the
+/// user's `--ctx-size`; the `ctx` line names the largest one the plan holds
+/// (`max=`). The gate side's mirror is `ctx_ladder::BAR`.
+pub const CTX_BAR: u64 = 262_144;
+
+// The gate side's literal is the same number (`ctx_ladder` builds without this module's feature, so the tie is
+// here, at the build of every binary that carries a seat): a one-sided edit of the bar stops the build.
+const _: () = assert!(CTX_BAR == crate::ctx_ladder::BAR);
+
+/// [`SEAT_STEPS`]' ceiling for the unset default ([`CTX_BAR`]).
+pub const SEAT_CAP: placement::ctx_ask::Cap = placement::ctx_ask::Cap { bar: CTX_BAR };
+
 /// The context a serving seat's `slots` serve and the plan made at it, the
-/// one owner every seat calls ([`placement::ctx_ask::choose`] over
-/// [`SEAT_STEPS`]); `plan_at` is the seat's plan at a slot's context, read by
+/// one owner every seat calls ([`placement::ctx_ask::choose_capped`] over
+/// [`SEAT_STEPS`] and [`SEAT_CAP`]); `plan_at` is the seat's plan at a slot's context, read by
 /// [`placement::ctx_ask::probe_of`]. The model's limit is the least of the
 /// file's trained context and the bounds the seat names (`kernel`,
 /// `verified`; [`placement::ctx::CtxLimit`]): a set `--ctx` (`set`, the total
 /// the slots split) whose share passes it stops by name before any plan
-/// ([`placement::ctx::PastLimit`]), and an unset one asks the limit and fits
-/// under it. The caller prints the chosen line ([`placement::ctx_ask::Chosen::line`]).
+/// ([`placement::ctx::PastLimit`]), and an unset one asks the least of the
+/// limit and [`CTX_BAR`] and fits under it. The caller prints the chosen line ([`placement::ctx_ask::Chosen::line`]).
 ///
 /// # Errors
 /// The file's missing `context_length`, [`placement::ctx::PastLimit`], the
@@ -214,7 +228,7 @@ pub fn choose_ctx_of<P, E: Into<GateError> + std::fmt::Display>(
     bounds: SeatBounds,
     plan_at: impl FnMut(u64) -> Result<placement::ctx_ask::Probe<P>, E>,
 ) -> Result<placement::ctx_ask::Chosen<P>, GateError> {
-    use placement::ctx_ask::{Ask, AskError, Limit, choose};
+    use placement::ctx_ask::{Ask, AskError, Limit, choose_capped};
     let share = set.and_then(|total| total.checked_div(slots));
     let bounds = check_share(trained, share, bounds)?;
     let ask = match set {
@@ -224,7 +238,8 @@ pub fn choose_ctx_of<P, E: Into<GateError> + std::fmt::Display>(
         None => Ask::Default,
     };
     let (positions, source) = bounds.limit();
-    let chosen = choose(ask, slots, Limit { positions, source }, SEAT_STEPS, plan_at).map_err(
+    let limit = Limit { positions, source };
+    let chosen = choose_capped(ask, slots, limit, SEAT_STEPS, Some(SEAT_CAP), plan_at).map_err(
         |e| -> GateError {
             match e {
                 AskError::Plan(e) => e.into(),

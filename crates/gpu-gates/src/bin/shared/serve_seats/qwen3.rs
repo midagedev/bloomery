@@ -3357,6 +3357,7 @@ mod tests {
                 source: "trained",
             },
             plan: (),
+            capped: None,
         };
         // The unset word and a verdict that opens the file's layer: the draft that asks.
         let unset = (Word::Off, Drafts::InFile);
