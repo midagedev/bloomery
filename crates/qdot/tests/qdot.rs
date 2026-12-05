@@ -6603,6 +6603,233 @@ fn hw_mxfp4_tile_matches_dot_row() {
     }
 }
 
+// --------------------------------------------- MXFP4 against the exact dot
+// Ergo's routed experts are MXFP4 byte for byte (its up rows 8192 values, its downs 4096), served on the host by
+// `dot_row`'s MXFP4 arm against a Q8_2_X4 column. These clauses hold that dot to the exact value of its inputs on the
+// Mac (the scalar mirror) and on the box (the AVX2 kernel, which must give the mirror's bits).
+//
+// The band [derived]. For each block the kernel forms `lo = dw · da` (`dw` = 2^(E−128), a power of two; `da` the
+// column block's bf16 scale, 8 significant bits), the integer sums `pall` of the unsigned codes `u = q + 12`
+// (0..=24) times the activation codes (at most 16 · 24 · 128 < 2^16 a lane), and the correction
+// `(dw · −12) · (da · isum)` (`|isum|` ≤ 32 · 127 < 2^12). In f32's normal range each of those products is exact
+// (8 + 16 and 2 + 8 + 12 significant bits at most), so the only roundings are the accumulations: a lane takes one
+// FMA (or add) a group and one a tail block, N = groups + tail blocks, then the lanes' join and the four-way tree add
+// four levels: every term passes N + 3 roundings at most. With T = Σ_j dw · da · (u_j + 12) · |a_j|, which bounds the
+// magnitudes of every summed term, |dot − v| ≤ γ(N + 3) · T. Two more levels cover the subnormal scales (E = 0 and
+// 1, where `lo` and the products may round), plus 2^-150 for each rounding that underflows (the products' errors
+// through `pall`, ≤ 24 · 128 a value, and the sums'). The f64 reference adds k · 2^-53 · T. Past f32's range —
+// `12 · dw` overflows from E = 253 on, and a large T overflows a product or a sum — the dot is ±inf or NaN, never a
+// finite value outside the band: an infinite product or sum never returns to a finite one, and an FMA's product is
+// exact before its one rounding.
+
+/// Row lengths of the MXFP4 band clauses: 32 and 96 (tail blocks alone), 128 (one x4 group), 160 (a group and a
+/// tail), 4096 and 8192 (Ergo's down and up rows, 32 and 64 groups).
+const MXFP4_BAND_KS: [usize; 6] = [32, 96, 128, 160, 4096, 8192];
+
+/// The E8M0 bytes the band clause gives whole rows: both subnormal scales, the first normal one, the scales round
+/// 1.0, a far one, the last before `12 · 2^(E−128)` overflows f32 (252) and the three past it.
+const MXFP4_EDGE_SCALES: [u8; 11] = [0, 1, 2, 126, 127, 128, 200, 252, 253, 254, 255];
+
+/// `(v, T)` of one MXFP4 row against a Q8_2_X4 column: the exact value `Σ w_j · x_j` in f64 over the row's values
+/// `2^(E−128) · kvalue` (each equal to `dequant_row`'s f32 wherever that is finite) and the column's decoded values,
+/// and the band's magnitude `T`.
+fn mxfp4_exact(row: &[u8], col: &[u8], k: usize) -> (f64, f64) {
+    let nb = k / 32;
+    let mut w32 = vec![0.0f32; k];
+    dequant_row(GgmlType::MXFP4, row, &mut w32).unwrap();
+    let (mut v, mut t) = (0.0f64, 0.0f64);
+    for (b, (codes, bits, _)) in q82_blocks(col, nb).into_iter().enumerate() {
+        let blk = &row[17 * b..17 * b + 17];
+        let dw = 2f64.powi(i32::from(blk[0]) - 128);
+        let da = f64::from(f32::from_bits(u32::from(bits) << 16));
+        for (j, &code) in codes.iter().enumerate() {
+            let nib = if j < 16 {
+                blk[1 + j] & 0xF
+            } else {
+                blk[1 + j - 16] >> 4
+            };
+            let q = f64::from(gguf::quant::KVALUES_MXFP4[usize::from(nib)]);
+            let w = dw * q;
+            let w32 = w32[32 * b + j];
+            if w32.is_finite() {
+                assert_eq!(
+                    f64::from(w32),
+                    w,
+                    "block {b} value {j} (E {}): dequant_row against 2^(E-128) * kvalue",
+                    blk[0]
+                );
+            }
+            let a = f64::from(code);
+            v += w * da * a;
+            t += dw * da * (q + 24.0) * a.abs();
+        }
+    }
+    (v, t)
+}
+
+/// The derived band of a `k`-value MXFP4 row whose summed terms' magnitudes `t` bounds.
+fn mxfp4_band(k: usize, t: f64) -> f64 {
+    let nb = k / 32;
+    let n = (nb / 4 + nb % 4 + 5) as f64;
+    let u = 2f64.powi(-24);
+    (n * u / (1.0 - n * u) + k as f64 * 2f64.powi(-53)) * t
+        + 2f64.powi(-150) * (24.0 * 128.0 * k as f64 + 16.0 * (n + 2.0))
+}
+
+/// One MXFP4 cell's verdict: `dot_row` the scalar mirror's bits (or, past f32's range, its class), finite wherever
+/// every product stays in range (every E at most 252 and `T` under 2^127), and within the derived band whenever
+/// finite. The finite cell's error over its band.
+fn mxfp4_cell(row: &[u8], col: &[u8], k: usize, at: &str) -> Option<f64> {
+    let got = dot_row(GgmlType::MXFP4, row, col, k).unwrap();
+    let mirror = dot_row_scalar(GgmlType::MXFP4, row, col, k).unwrap();
+    if got.is_nan() || mirror.is_nan() {
+        assert!(
+            got.is_nan() && mirror.is_nan(),
+            "{at}: dot {got} against the scalar mirror {mirror}"
+        );
+    } else {
+        assert_eq!(
+            got.to_bits(),
+            mirror.to_bits(),
+            "{at}: dot {got:e} against the scalar mirror {mirror:e}"
+        );
+    }
+    let (v, t) = mxfp4_exact(row, col, k);
+    let in_range = row.as_chunks::<17>().0.iter().all(|b| b[0] <= 252) && t < 2f64.powi(127);
+    if !got.is_finite() {
+        assert!(
+            !in_range,
+            "{at}: dot {got} where every product stays in f32's range (exact {v:e}, T {t:e})"
+        );
+        return None;
+    }
+    let (err, band) = ((f64::from(got) - v).abs(), mxfp4_band(k, t));
+    assert!(
+        err <= band,
+        "{at}: dot {got:e} is {err:e} from the exact {v:e}, band {band:e}"
+    );
+    Some(if band > 0.0 { err / band } else { 0.0 })
+}
+
+/// Rows of `nb` blocks for the band clause: four at the scales real files hold (E 112..=143, any codes), one at each
+/// of [`MXFP4_EDGE_SCALES`] (any codes), and four of one code at E 127 — the largest (+12), the smallest (−12), zero
+/// and negative zero.
+fn mxfp4_band_rows(rng: &mut Lcg, nb: usize) -> Vec<Vec<u8>> {
+    let mut rows = Vec::new();
+    let mut random_row = |rng: &mut Lcg, e: Option<u8>| {
+        let mut row = Vec::with_capacity(17 * nb);
+        for _ in 0..nb {
+            let e = e.unwrap_or_else(|| 112 + (rng.next_u32() % 32) as u8);
+            let codes: [u8; 16] = std::array::from_fn(|_| (rng.next_u32() >> 7) as u8);
+            row.extend(mxfp4_block(e, |i| codes[i]));
+        }
+        rows.push(row);
+    };
+    for _ in 0..4 {
+        random_row(rng, None);
+    }
+    for e in MXFP4_EDGE_SCALES {
+        random_row(rng, Some(e));
+    }
+    for code in [0x77u8, 0xFF, 0x00, 0x88] {
+        rows.push((0..nb).flat_map(|_| mxfp4_block(127, |_| code)).collect());
+    }
+    rows
+}
+
+/// Columns for a row of `k` values, each through `quantize_col`: seeded activations of four magnitudes, one with a lone
+/// outlier a block, the constants ±3.0 and zeros.
+fn mxfp4_band_columns(rng: &mut Lcg, k: usize) -> Vec<Vec<u8>> {
+    let mut xs: Vec<Vec<f32>> = [1.0f32, 40.0, 0.02, 7.5]
+        .into_iter()
+        .map(|amp| (0..k).map(|_| amp * rng.unit()).collect())
+        .collect();
+    xs.push(
+        (0..k)
+            .map(|i| if i % 32 == 7 { 90.0 } else { 0.25 * rng.unit() })
+            .collect(),
+    );
+    xs.extend([vec![3.0; k], vec![-3.0; k], vec![0.0; k]]);
+    xs.into_iter()
+        .map(|x| {
+            let mut col = vec![0u8; col_bytes(GgmlType::MXFP4, k)];
+            quantize_col(GgmlType::MXFP4, &x, &mut col);
+            col
+        })
+        .collect()
+}
+
+/// The MXFP4 dot at every length of [`MXFP4_BAND_KS`] — random rows at the scales real files hold, rows whose every
+/// block takes one of [`MXFP4_EDGE_SCALES`], and the code ends — against each column of [`mxfp4_band_columns`]: within
+/// the derived band of the exact dot whenever finite, finite wherever no product leaves f32's range, and `dot_row`
+/// (the AVX2 kernel on x86_64) the scalar mirror's bits.
+#[test]
+fn mxfp4_dot_is_the_exact_dot_within_its_band() {
+    let mut rng = Lcg(0x4D_F4_E2);
+    let (mut cells, mut beyond, mut worst) = (0usize, 0usize, 0.0f64);
+    for k in MXFP4_BAND_KS {
+        let rows = mxfp4_band_rows(&mut rng, k / 32);
+        let cols = mxfp4_band_columns(&mut rng, k);
+        for (r, row) in rows.iter().enumerate() {
+            for (c, col) in cols.iter().enumerate() {
+                let at = format!("k = {k}, row {r} (first E {}), column {c}", row[0]);
+                match mxfp4_cell(row, col, k, &at) {
+                    Some(ratio) => worst = worst.max(ratio),
+                    None => beyond += 1,
+                }
+                cells += 1;
+            }
+        }
+    }
+    // The rows at E 253..=255 alone leave the range on every column (on the zeros an infinite `12 · dw` times a zero
+    // sum is NaN): the clause reaches the range's end.
+    assert!(
+        beyond >= MXFP4_BAND_KS.len() * 3 * 8,
+        "{beyond} cells past f32's range"
+    );
+    eprintln!(
+        "mxfp4 dot: {cells} cells, {beyond} past f32's range, the rest within the band, worst err/band {worst:.3}"
+    );
+}
+
+/// Every E8M0 byte in every block position of a row of one tail block, of one x4 group, and of a group and a tail
+/// (the other blocks at E 127), against one column: the exact dot of `2^(E−128) · kvalue` within the band while every
+/// product stays in f32's range, and ±inf or NaN from E 253 on, where `12 · 2^(E−128)` overflows. The two subnormal
+/// scales are `ggml_e8m0_to_fp32_half`'s 2^-128 and 2^-127, not zero; E 255 is 2^127, not NaN.
+#[test]
+fn mxfp4_every_scale_byte_gives_the_exact_dot() {
+    let mut finite = 0usize;
+    for nb in [1usize, 4, 5] {
+        let k = 32 * nb;
+        let x: Vec<f32> = (0..k).map(|i| (i as f32 - 40.0) / 17.0).collect();
+        let mut col = vec![0u8; col_bytes(GgmlType::MXFP4, k)];
+        quantize_col(GgmlType::MXFP4, &x, &mut col);
+        for pos in 0..nb {
+            for e in 0..=255u8 {
+                let row: Vec<u8> = (0..nb)
+                    .flat_map(|b| {
+                        let e = if b == pos { e } else { 127 };
+                        mxfp4_block(e, |i| (i as u8).wrapping_mul(0x35) ^ 0x71)
+                    })
+                    .collect();
+                let at = format!("nb {nb} block {pos} scale {e:#04x}");
+                match mxfp4_cell(&row, &col, k, &at) {
+                    Some(_) => finite += 1,
+                    None => assert!(e >= 200, "{at}: past f32's range"),
+                }
+                if e >= 253 {
+                    let got = dot_row(GgmlType::MXFP4, &row, &col, k).unwrap();
+                    assert!(
+                        !got.is_finite(),
+                        "{at}: dot {got} with 12 * 2^(E-128) past f32"
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("mxfp4 scale bytes: {finite} finite cells within the band");
+}
+
 // ------------------------------------------------- Q3_K row-lane tile
 // `dot_q3k_r8_cols` and its scalar mirror over `repack_q3k_r8`'s layout
 // against `dot_row` per (row, column), bit for bit, at every column count

@@ -5297,7 +5297,7 @@ impl<'p> UnionPlanView<'p> {
             let q = slot[d] + t;
             let row = &store[q * w_col..(q + 1) * w_col];
             match post {
-                Some(post) => post.add_normed(o, w, row),
+                Some(post) => post.add_normed(o, e, w, row),
                 None => {
                     for (o, &dv) in o.iter_mut().zip(row) {
                         *o += w * dv;
@@ -5417,24 +5417,65 @@ impl ExpertForm {
 }
 
 /// A layer's norm of each routed expert's down row before the row's router
-/// weight applies: the row scaled by `gain`, then divided by the root of its
-/// mean square plus `eps` (the card's `gain_rms_norm`). An architecture whose
-/// experts' outputs are normed before their weights (muse-spark's
-/// `ffn_post_exp_norm`) cannot sum the weighted rows first, so the leg's sum
-/// takes each row through the norm as it adds it ([`PostNorm::add_normed`]).
-/// An activation fact the architecture decides, beside the sums that read it.
+/// weight applies, at `eps`, in one of the two orders an architecture states
+/// (`models::PostExpNorm`):
+/// - the layer's one gain ([`PostNorm::new`]): the row scaled by the gain,
+///   then divided by the root of its mean square plus `eps` (the card's
+///   `gain_rms_norm`; muse-spark's `ffn_post_exp_norm`);
+/// - a gain row an expert ([`PostNorm::per_expert`]): the row divided by the
+///   root of its own mean square plus `eps`, then scaled by its expert's row
+///   (Ergo's `ffn_post_exp_norm`, `[embd, n_expert]`: llama.cpp's
+///   `build_moe_ffn` runs `ggml_rms_norm`, then `ggml_mul` by the rows
+///   `ggml_get_rows` picks by expert id).
+///
+/// Either way the leg's sum cannot add the weighted rows first, so it takes
+/// each row through the norm as it adds it ([`PostNorm::add_normed`]). An
+/// activation fact the architecture decides, beside the sums that read it.
 pub struct PostNorm {
+    /// One row of `width` values, or (per expert) `n_expert` rows back to
+    /// back, expert `e`'s at `e · width`.
     gain: Box<[f32]>,
+    width: usize,
+    order: PostOrder,
     eps: f32,
 }
 
+/// Which of [`PostNorm`]'s two orders a norm runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostOrder {
+    /// The layer's one gain, then the norm over the products.
+    Scaled,
+    /// The norm over the row, then its expert's own gain row, one of
+    /// `n_expert`.
+    PerExpert { n_expert: usize },
+}
+
 impl PostNorm {
-    /// The norm of rows as wide as `gain` at `eps`; `None` for an epsilon
-    /// that is not finite and positive.
+    /// The layer-gain norm of rows as wide as `gain` at `eps`; `None` for an
+    /// epsilon that is not finite and positive.
     #[must_use]
     pub fn new(gain: Vec<f32>, eps: f32) -> Option<PostNorm> {
         (eps.is_finite() && eps > 0.0).then(|| PostNorm {
+            width: gain.len(),
             gain: gain.into_boxed_slice(),
+            order: PostOrder::Scaled,
+            eps,
+        })
+    }
+
+    /// The per-expert norm over `gains`: `n_expert` rows of
+    /// `gains.len() / n_expert` values back to back, expert `e`'s at
+    /// `e · width` — the data of a GGUF `[embd, n_expert]` f32 tensor as it
+    /// lies — at `eps`. `None` for an epsilon that is not finite and
+    /// positive, no experts, or gains that are not `n_expert` whole rows of at
+    /// least one value.
+    #[must_use]
+    pub fn per_expert(gains: Vec<f32>, n_expert: usize, eps: f32) -> Option<PostNorm> {
+        let whole = n_expert > 0 && !gains.is_empty() && gains.len().is_multiple_of(n_expert);
+        (eps.is_finite() && eps > 0.0 && whole).then(|| PostNorm {
+            width: gains.len() / n_expert,
+            gain: gains.into_boxed_slice(),
+            order: PostOrder::PerExpert { n_expert },
             eps,
         })
     }
@@ -5442,54 +5483,138 @@ impl PostNorm {
     /// The width of the rows it norms.
     #[must_use]
     pub fn width(&self) -> usize {
-        self.gain.len()
+        self.width
     }
 
-    /// The reciprocal root `row` scales by: the products `row ⊙ gain` first,
-    /// their squares summed in eight running sums (lane `i` takes the values
-    /// at `i` mod 8) added lane 0 to 7, over the width, plus `eps`. That order
-    /// is the host's one result.
-    fn scale(&self, row: &[f32]) -> f32 {
-        let n = row.len();
-        debug_assert_eq!(n, self.gain.len(), "a gain of the row's width");
-        let body = n - n % 8;
-        let (row_body, row_tail) = row.split_at(body);
-        let (gain_body, gain_tail) = self.gain.split_at(body);
-        let mut lanes = [0.0f32; 8];
-        let ((row_chunks, _), (gain_chunks, _)) =
-            (row_body.as_chunks::<8>(), gain_body.as_chunks::<8>());
-        for (r, g) in row_chunks.iter().zip(gain_chunks) {
-            for ((&r, &g), l) in r.iter().zip(g).zip(&mut lanes) {
+    /// The experts a per-expert norm holds a gain row for; `None` for a
+    /// layer-gain norm, whose one row serves every expert.
+    #[must_use]
+    pub fn experts(&self) -> Option<usize> {
+        match self.order {
+            PostOrder::Scaled => None,
+            PostOrder::PerExpert { n_expert } => Some(n_expert),
+        }
+    }
+
+    /// The gain row expert `e`'s down row takes: the layer's one row, or the
+    /// expert's own. An expert past a per-expert norm's rows panics by name:
+    /// the layer refuses such an id before any sum
+    /// ([`crate::moe::HostLayer::set_post_norm`] holds the norm to the
+    /// layer's expert count).
+    fn gain_of(&self, e: u32) -> &[f32] {
+        match self.order {
+            PostOrder::Scaled => &self.gain,
+            PostOrder::PerExpert { n_expert } => {
+                let e = e as usize;
+                assert!(
+                    e < n_expert,
+                    "post-expert norm: expert {e} past the norm's {n_expert} gain rows"
+                );
+                &self.gain[e * self.width..(e + 1) * self.width]
+            }
+        }
+    }
+
+    /// The reciprocal root a row scales by: in the layer-gain order over the
+    /// products `row ⊙ gain`, in the per-expert order over the row itself
+    /// ([`rsqrt_mean_sq`]).
+    fn scale(&self, row: &[f32], gain: &[f32]) -> f32 {
+        match self.order {
+            PostOrder::Scaled => rsqrt_mean_sq(row, Some(gain), self.eps),
+            PostOrder::PerExpert { .. } => rsqrt_mean_sq(row, None, self.eps),
+        }
+    }
+
+    /// `row` normed in place as expert `e`'s down row: each value
+    /// `(row · gain) · scale` in the layer-gain order, `(row · scale) · gain`
+    /// in the per-expert one (llama.cpp's `ggml_rms_norm` then `ggml_mul`),
+    /// the scale [`PostNorm::scale`]'s.
+    pub fn norm_expert(&self, e: u32, row: &mut [f32]) {
+        let gain = self.gain_of(e);
+        let scale = self.scale(row, gain);
+        match self.order {
+            PostOrder::Scaled => {
+                for (r, &g) in row.iter_mut().zip(gain) {
+                    *r = *r * g * scale;
+                }
+            }
+            PostOrder::PerExpert { .. } => {
+                for (r, &g) in row.iter_mut().zip(gain) {
+                    *r = *r * scale * g;
+                }
+            }
+        }
+    }
+
+    /// [`PostNorm::norm_expert`] of a layer-gain norm, whose rows read no
+    /// expert. A per-expert norm panics by name: its rows need their expert.
+    pub fn norm(&self, row: &mut [f32]) {
+        assert!(
+            self.order == PostOrder::Scaled,
+            "post-expert norm: a per-expert norm norms a row as its expert's (PostNorm::norm_expert)"
+        );
+        self.norm_expert(0, row);
+    }
+
+    /// `o += w · norm(row)`, value by value, `row` expert `e`'s down row: the
+    /// same products and scale as [`PostNorm::norm_expert`], so the sum is
+    /// the one over the normed row, with `row` left as it is.
+    pub fn add_normed(&self, o: &mut [f32], e: u32, w: f32, row: &[f32]) {
+        let gain = self.gain_of(e);
+        let scale = self.scale(row, gain);
+        match self.order {
+            PostOrder::Scaled => {
+                for ((o, &r), &g) in o.iter_mut().zip(row).zip(gain) {
+                    *o += w * (r * g * scale);
+                }
+            }
+            PostOrder::PerExpert { .. } => {
+                for ((o, &r), &g) in o.iter_mut().zip(row).zip(gain) {
+                    *o += w * (r * scale * g);
+                }
+            }
+        }
+    }
+}
+
+/// `1 / sqrt(Σ v² / n + eps)` over a row of `n` values, `v` each value times
+/// `gain`'s where a gain is given and the value itself otherwise: the squares
+/// summed in eight running sums (lane `i` takes the values at `i` mod 8),
+/// added lane 0 to 7. That order is the host's one result.
+fn rsqrt_mean_sq(row: &[f32], gain: Option<&[f32]>, eps: f32) -> f32 {
+    let n = row.len();
+    let body = n - n % 8;
+    let (row_body, row_tail) = row.split_at(body);
+    let row_chunks = row_body.as_chunks::<8>().0;
+    let mut lanes = [0.0f32; 8];
+    match gain {
+        Some(gain) => {
+            debug_assert_eq!(n, gain.len(), "a gain of the row's width");
+            let (gain_body, gain_tail) = gain.split_at(body);
+            for (r, g) in row_chunks.iter().zip(gain_body.as_chunks::<8>().0) {
+                for ((&r, &g), l) in r.iter().zip(g).zip(&mut lanes) {
+                    let v = r * g;
+                    *l += v * v;
+                }
+            }
+            for ((&r, &g), l) in row_tail.iter().zip(gain_tail).zip(&mut lanes) {
                 let v = r * g;
                 *l += v * v;
             }
         }
-        for ((&r, &g), l) in row_tail.iter().zip(gain_tail).zip(&mut lanes) {
-            let v = r * g;
-            *l += v * v;
-        }
-        let sum_sq: f32 = lanes.iter().sum();
-        1.0 / (sum_sq / n as f32 + self.eps).sqrt()
-    }
-
-    /// `row` normed in place: each value `(row · gain) · scale`, the scale
-    /// [`PostNorm::scale`]'s.
-    pub fn norm(&self, row: &mut [f32]) {
-        let scale = self.scale(row);
-        for (r, &g) in row.iter_mut().zip(&self.gain) {
-            *r = *r * g * scale;
+        None => {
+            for r in row_chunks {
+                for (&r, l) in r.iter().zip(&mut lanes) {
+                    *l += r * r;
+                }
+            }
+            for (&r, l) in row_tail.iter().zip(&mut lanes) {
+                *l += r * r;
+            }
         }
     }
-
-    /// `o += w · norm(row)`, value by value: the same products and scale as
-    /// [`PostNorm::norm`], so the sum is the one over the normed row, with
-    /// `row` left as it is.
-    pub fn add_normed(&self, o: &mut [f32], w: f32, row: &[f32]) {
-        let scale = self.scale(row);
-        for ((o, &r), &g) in o.iter_mut().zip(row).zip(&self.gain) {
-            *o += w * (r * g * scale);
-        }
-    }
+    let sum_sq: f32 = lanes.iter().sum();
+    1.0 / (sum_sq / n as f32 + eps).sqrt()
 }
 
 /// One stack of a union call, read off its [`ExpertStack`]: the weight type,
@@ -7960,6 +8085,108 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Ergo's per-expert norm is the row over the root of its own mean square
+    /// plus the epsilon, then the row's expert's gain: at a width of whole
+    /// eights and one with a tail, each of three experts' rows matches the
+    /// rule in f64 to the f32 sums' rounding (the derivation below), and
+    /// `add_normed` adds the weight times the very values `norm_expert`
+    /// writes. The same gains in the layer-gain order give another result
+    /// (the gains spread over 0.25..3, so the two roots differ). Refused by
+    /// name: an epsilon that is not finite and positive, no experts, gains
+    /// that are not whole rows, an expert past the rows, and the expert-free
+    /// `norm` on a per-expert norm.
+    ///
+    /// The band [derived]: the sum of squares takes at most n/8 + 1 + 3
+    /// roundings a term (a lane, then the eight lanes' sum), the mean, the
+    /// epsilon's add and the root one each, the reciprocal one, and each value
+    /// two products — about n/8 + 10 roundings of u = 2^-24, under 1e-5
+    /// relative at n = 261 (43 · 2^-24 ≈ 2.6e-6), so 1e-5 of the row's peak
+    /// covers every value.
+    #[test]
+    fn the_expert_norm_is_the_rms_rule_then_the_expert_gain() {
+        let n_expert = 3usize;
+        for n in [256usize, 261] {
+            let gains: Vec<f32> = (0..n_expert * n)
+                .map(|i| 0.25 + ((i * 7 + i / n * 13) % 23) as f32 / 8.0)
+                .collect();
+            let row: Vec<f32> = (0..n)
+                .map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0)
+                .collect();
+            let eps = 1e-12f32;
+            let post = PostNorm::per_expert(gains.clone(), n_expert, eps).unwrap();
+            assert_eq!((post.width(), post.experts()), (n, Some(n_expert)));
+            let mean_sq = row.iter().map(|&r| f64::from(r).powi(2)).sum::<f64>() / n as f64;
+            let scale = 1.0 / (mean_sq + f64::from(eps)).sqrt();
+            for e in 0..n_expert {
+                let g = &gains[e * n..(e + 1) * n];
+                let mut got = row.clone();
+                post.norm_expert(e as u32, &mut got);
+                let want: Vec<f64> = row
+                    .iter()
+                    .zip(g)
+                    .map(|(&r, &g)| f64::from(r) * scale * f64::from(g))
+                    .collect();
+                let peak = want.iter().map(|v| v.abs()).fold(0.0, f64::max);
+                for (i, (&v, w)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (f64::from(v) - w).abs() <= 1e-5 * peak,
+                        "width {n} expert {e} value {i}: {v} against the rule's {w}"
+                    );
+                }
+                let mut o: Vec<f32> = (0..n).map(|i| i as f32 / 64.0).collect();
+                let before = o.clone();
+                post.add_normed(&mut o, e as u32, 0.375, &row);
+                for (i, ((&o, &b), &v)) in o.iter().zip(&before).zip(&got).enumerate() {
+                    assert_eq!(
+                        o.to_bits(),
+                        (b + 0.375 * v).to_bits(),
+                        "width {n} expert {e} value {i}: add_normed adds the weighted norm"
+                    );
+                }
+                let layer = PostNorm::new(g.to_vec(), eps).unwrap();
+                let mut other = row.clone();
+                layer.norm(&mut other);
+                let apart = other
+                    .iter()
+                    .zip(&want)
+                    .map(|(&v, w)| (f64::from(v) - w).abs())
+                    .fold(0.0, f64::max);
+                assert!(
+                    apart > 0.05 * peak,
+                    "width {n} expert {e}: the layer-gain order must differ ({apart} of {peak})"
+                );
+            }
+        }
+        for (gains, n_expert, eps, what) in [
+            (vec![1.0; 8], 2, 0.0, "a zero epsilon"),
+            (vec![1.0; 8], 2, f32::NAN, "a NaN epsilon"),
+            (vec![1.0; 8], 0, 1e-6, "no experts"),
+            (vec![1.0; 9], 2, 1e-6, "gains that are not whole rows"),
+            (vec![], 2, 1e-6, "no gains"),
+        ] {
+            assert!(
+                PostNorm::per_expert(gains, n_expert, eps).is_none(),
+                "{what} is refused"
+            );
+        }
+        let post = PostNorm::per_expert(vec![1.0; 16], 2, 1e-6).unwrap();
+        let named = |f: &dyn Fn()| {
+            let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                .expect_err("a refused row must panic");
+            e.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        };
+        let e = named(&|| post.add_normed(&mut [0.0; 8], 2, 1.0, &[1.0; 8]));
+        assert!(e.contains("expert 2 past the norm's 2 gain rows"), "{e}");
+        let e = named(&|| post.norm(&mut [1.0; 8]));
+        assert!(
+            e.contains("a per-expert norm norms a row as its expert's"),
+            "{e}"
+        );
     }
 }
 

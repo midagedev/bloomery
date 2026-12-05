@@ -1169,9 +1169,9 @@ fn serve_resolved(
         }
     }
     let t_sum = if lvl > 0 { Some(Instant::now()) } else { None };
-    for (&(_, w), d) in experts.iter().zip(&downs[..n]) {
+    for (&(e, w), d) in experts.iter().zip(&downs[..n]) {
         match run.post {
-            Some(post) => post.add_normed(out, w, d.col(0)),
+            Some(post) => post.add_normed(out, e, w, d.col(0)),
             None => {
                 for (o, &dv) in out.iter_mut().zip(d.col(0)) {
                     *o += w * dv;
@@ -3093,11 +3093,14 @@ impl HostLayer {
     }
 
     /// Give the layer the norm each routed expert's down row takes before
-    /// its router weight ([`PostNorm`]): from then on every call that serves
-    /// the layer — the one-column leg, the union and the step union, from the
-    /// mapping or the tier — sums the normed, weighted rows in list order
-    /// from zero. Load-time only. A norm of another width than the down's
-    /// rows is refused by name.
+    /// its router weight ([`PostNorm`], either order): from then on every call
+    /// that serves the layer — the one-column leg, the union and the step
+    /// union, from the mapping or the tier — sums the normed, weighted rows in
+    /// list order from zero, a per-expert norm taking each row through its
+    /// own expert's gain row. Load-time only; a later norm replaces an
+    /// earlier one. Refused by name, the layer keeping the norm it had: a
+    /// norm of another width than the down's rows, and a per-expert norm
+    /// whose gain rows are not one for each of the layer's experts.
     pub fn set_post_norm(&mut self, post: PostNorm) -> Result<(), ModelError> {
         let embd = self.down.info().dims[1] as usize;
         if post.width() != embd {
@@ -3107,6 +3110,17 @@ impl HostLayer {
                 want_ne1: 1,
                 got_ne0: post.width(),
                 got_ne1: 1,
+            });
+        }
+        if let Some(rows) = post.experts()
+            && rows != self.n_expert
+        {
+            return Err(ModelError::Shape {
+                what: "host layer per-expert norm: a gain row for each of the layer's experts",
+                want_ne0: embd,
+                want_ne1: self.n_expert,
+                got_ne0: post.width(),
+                got_ne1: rows,
             });
         }
         self.post = Some(post);
@@ -3795,7 +3809,9 @@ mod tests {
 
     /// A stack `{k, n, n_expert}` of `ty` whose every value is finite and
     /// small: seeded bytes, each block's f16 scales set to 2^-7 (and a
-    /// Q4_K's mins to 2^-8), an f32 stack's values in [-0.5, 0.5).
+    /// Q4_K's mins to 2^-8), an MXFP4 block's E8M0 scale one of 2^-9..2^-5
+    /// (E 119..=123, the codes any nibbles), an f32 stack's values in
+    /// [-0.5, 0.5).
     fn stack_bytes(ty: GgmlType, [k, n, n_expert]: [usize; 3], seed: u64) -> Vec<u8> {
         let (bs, ts) = (
             ty.blck_size().unwrap() as usize,
@@ -3824,6 +3840,8 @@ mod tests {
                 }
                 // block_q6_K: d f16 at 208.
                 GgmlType::Q6_K => blk[208..210].copy_from_slice(&0x2000u16.to_le_bytes()),
+                // block_mxfp4: the E8M0 byte at 0, `2^(E-128)` times the doubled code table.
+                GgmlType::MXFP4 => blk[0] = 119 + blk[0] % 5,
                 GgmlType::F32 => {
                     let v = (next() >> 40) as f32 / 16_777_216.0 - 0.5;
                     blk.copy_from_slice(&v.to_le_bytes());
@@ -4305,6 +4323,227 @@ mod tests {
             layer.post.as_ref().map(ops::PostNorm::width),
             Some(embd),
             "a gain of the down's rows is the layer's norm"
+        );
+    }
+
+    /// Ergo's routed leg on the host: MXFP4 up and down stacks in the relu²
+    /// form, each expert's down row normed and then scaled by its own gain
+    /// row before its weight ([`ops::PostNorm::per_expert`]), at small widths
+    /// (embd 256, ff 160, where Ergo's are 8192 and 4096: the down's rows end
+    /// in a q8_2 tail block).
+    /// 1. The one-column call is the leg written out on the file's rows, bit
+    ///    for bit: x through `qdot::quantize_col`, each up row through
+    ///    `qdot::dot_row` (MXFP4 against Q8_2_X4, the type's host activation,
+    ///    which qdot's `mxfp4_dot_is_the_exact_dot_within_its_band` holds to
+    ///    the exact dot), `max(up, 0)²` quantized, each down row, then the
+    ///    norm in the host's lane order, the listed expert's own gain row and
+    ///    the weight, summed in list order from zero.
+    /// 2. The same call is the f32 expert — the rows' `dequant_row` values
+    ///    against the unquantized x, every sum in f64 — within 5 % relative
+    ///    RMS. [derived] Each Q8_2_X4 encoding adds a uniform error of a
+    ///    block's step / √12 = amax / 440, 0.4–0.8 % of a block's RMS; relu²
+    ///    doubles the up side's and the norm passes relative error through,
+    ///    so ≈ 1–1.5 % in all. The layer-gain order over the same gains
+    ///    (spread 0.25..3) moves the result 0.47 (measured with clause 1
+    ///    off).
+    /// 3. The union call at 1, 3 and 9 columns and the step union give each
+    ///    column the one-column call's bits.
+    ///
+    /// A per-expert norm of another expert count is refused by name and
+    /// leaves the layer without a norm. FAIL-first: the per-expert order
+    /// rooted over `row ⊙ gain` (the layer-gain order's), every expert read
+    /// at gain row 0, and the union's sums taking expert 0's row each go red.
+    #[test]
+    fn ergo_mxfp4_relu2_leg_takes_each_experts_own_norm() {
+        let (embd, ff, n_expert, eps) = (256usize, 160usize, 4usize, 1e-12f32);
+        let ty = GgmlType::MXFP4;
+        let path = layer_file("ergo-mxfp4", [ty; 3], embd, ff, n_expert);
+        let split = gguf::Split::open(&path).unwrap();
+        let src = R8Source::rows(&split);
+        let spec = Relu2Spec {
+            up: "up_exps",
+            down: "down_exps",
+            n_expert,
+            embd,
+            ff,
+        };
+        let mut layer = HostLayer::build_relu2(src, &spec).expect("two MXFP4 stacks build");
+        let file = gguf::Gguf::open(&path).unwrap();
+        let bytes = |name: &str| file.data(file.find(name).unwrap()).unwrap().to_vec();
+        let (up_b, down_b) = (bytes("up_exps"), bytes("down_exps"));
+        std::fs::remove_file(&path).unwrap();
+        let (up_rb, down_rb) = (embd / 32 * 17, ff / 32 * 17);
+        let up_row = |e: usize, r: usize| &up_b[(e * ff + r) * up_rb..][..up_rb];
+        let down_row = |e: usize, r: usize| &down_b[(e * embd + r) * down_rb..][..down_rb];
+
+        let gains: Vec<f32> = (0..n_expert * embd)
+            .map(|i| 0.25 + ((i * 7 + i / embd * 13) % 23) as f32 / 8.0)
+            .collect();
+        let other = ops::PostNorm::per_expert(vec![1.0; (n_expert + 1) * embd], n_expert + 1, eps);
+        match layer.set_post_norm(other.unwrap()) {
+            Err(crate::ModelError::Shape {
+                what,
+                want_ne1,
+                got_ne1,
+                ..
+            }) => {
+                assert_eq!(
+                    what,
+                    "host layer per-expert norm: a gain row for each of the layer's experts"
+                );
+                assert_eq!((want_ne1, got_ne1), (n_expert, n_expert + 1));
+            }
+            Err(e) => panic!("another expert count is refused by its own name, got {e}"),
+            Ok(()) => panic!("a norm of {} gain rows on {n_expert} experts", n_expert + 1),
+        }
+        assert!(layer.post.is_none(), "a refused norm is not kept");
+        let post = ops::PostNorm::per_expert(gains.clone(), n_expert, eps).unwrap();
+        layer.set_post_norm(post).unwrap();
+
+        let column = |c: usize| -> Vec<f32> {
+            (0..embd)
+                .map(|i| (((i * 31 + c * 17) % 97) as f32 - 48.0) / 40.0)
+                .collect()
+        };
+        let list_of = |c: usize| -> Vec<(u32, f32)> {
+            [(2, 0.5), (0, 0.3), (3, 0.2)]
+                .map(|(e, w)| (((e + c) % n_expert) as u32, w))
+                .to_vec()
+        };
+        let quantized = |v: &[f32]| {
+            let mut q = vec![0u8; qdot::col_bytes(ty, v.len())];
+            qdot::quantize_col(ty, v, &mut q);
+            q
+        };
+        let transcription = |x: &[f32], list: &[(u32, f32)]| -> Vec<f32> {
+            let xq = quantized(x);
+            let mut out = vec![0.0f32; embd];
+            for &(e, w) in list {
+                let e = e as usize;
+                let par: Vec<f32> = (0..ff)
+                    .map(|r| {
+                        let u = qdot::dot_row(ty, up_row(e, r), &xq, embd).unwrap();
+                        let u = u.max(0.0);
+                        u * u
+                    })
+                    .collect();
+                let hq = quantized(&par);
+                let down: Vec<f32> = (0..embd)
+                    .map(|r| qdot::dot_row(ty, down_row(e, r), &hq, ff).unwrap())
+                    .collect();
+                let mut lanes = [0.0f32; 8];
+                for (i, &d) in down.iter().enumerate() {
+                    lanes[i % 8] += d * d;
+                }
+                let sum_sq: f32 = lanes.iter().sum();
+                let s = 1.0 / (sum_sq / embd as f32 + eps).sqrt();
+                let gain = &gains[e * embd..(e + 1) * embd];
+                for ((o, &d), &g) in out.iter_mut().zip(&down).zip(gain) {
+                    *o += w * (d * s * g);
+                }
+            }
+            out
+        };
+        let dequant = |b: &[u8], k: usize| {
+            let mut w = vec![0.0f32; k];
+            gguf::quant::dequant_row(ty, b, &mut w).unwrap();
+            w
+        };
+        let f32_expert = |x: &[f32], list: &[(u32, f32)]| -> Vec<f64> {
+            let mut out = vec![0.0f64; embd];
+            for &(e, w) in list {
+                let e = e as usize;
+                let h: Vec<f64> = (0..ff)
+                    .map(|r| {
+                        let u: f64 = dequant(up_row(e, r), embd)
+                            .iter()
+                            .zip(x)
+                            .map(|(&w, &x)| f64::from(w) * f64::from(x))
+                            .sum();
+                        u.max(0.0).powi(2)
+                    })
+                    .collect();
+                let down: Vec<f64> = (0..embd)
+                    .map(|r| {
+                        dequant(down_row(e, r), ff)
+                            .iter()
+                            .zip(&h)
+                            .map(|(&w, h)| f64::from(w) * h)
+                            .sum()
+                    })
+                    .collect();
+                let mean_sq = down.iter().map(|d| d * d).sum::<f64>() / embd as f64;
+                let s = 1.0 / (mean_sq + f64::from(eps)).sqrt();
+                let gain = &gains[e * embd..(e + 1) * embd];
+                for ((o, d), &g) in out.iter_mut().zip(&down).zip(gain) {
+                    *o += f64::from(w) * d * s * f64::from(g);
+                }
+            }
+            out
+        };
+        let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+
+        let mut host = HostScratch::new(embd, ff, 3).unwrap();
+        let ones: Vec<Vec<f32>> = (0..9)
+            .map(|c| {
+                let mut out = vec![f32::NAN; embd];
+                let x = Tensor2::from_vec(embd, 1, column(c));
+                layer
+                    .experts_into(src, &x, &list_of(c), &mut out, &mut host)
+                    .expect("the one-column call");
+                out
+            })
+            .collect();
+        let mut worst = 0.0f64;
+        for (c, one) in ones.iter().enumerate() {
+            let (x, list) = (column(c), list_of(c));
+            assert!(
+                one.iter().all(|v| v.is_finite()) && one.iter().any(|v| v.abs() > 0.1),
+                "column {c}: the leg's values are finite and not all small"
+            );
+            assert_eq!(
+                bits(one),
+                bits(&transcription(&x, &list)),
+                "column {c}: the one-column call against the leg written out on the rows"
+            );
+            let want = f32_expert(&x, &list);
+            let num: f64 = one
+                .iter()
+                .zip(&want)
+                .map(|(&g, w)| (f64::from(g) - w).powi(2))
+                .sum();
+            let rel = (num / want.iter().map(|w| w * w).sum::<f64>()).sqrt();
+            assert!(
+                rel <= 0.05,
+                "column {c}: {rel:.4} relative RMS from the f32 expert"
+            );
+            worst = worst.max(rel);
+        }
+        let mut us = UnionScratch::new_routed(embd, ff, 16, 3).unwrap();
+        for cols in [1usize, 3, 9] {
+            let x = Tensor2::from_vec(embd, cols, (0..cols).flat_map(column).collect());
+            let lists: Vec<Vec<(u32, f32)>> = (0..cols).map(list_of).collect();
+            let slices: Vec<&[(u32, f32)]> = lists.iter().map(Vec::as_slice).collect();
+            for step in [false, true] {
+                let mut got = vec![f32::NAN; embd * cols];
+                if step {
+                    layer.experts_step_union_into(src, &x, &slices, &mut got, &mut us)
+                } else {
+                    layer.experts_union_into(src, &x, &slices, &mut got, &mut us)
+                }
+                .expect("the union call");
+                for (j, one) in ones[..cols].iter().enumerate() {
+                    assert_eq!(
+                        bits(&got[j * embd..(j + 1) * embd]),
+                        bits(one),
+                        "{cols} columns (step {step}): column {j} against the one-column call"
+                    );
+                }
+            }
+        }
+        println!(
+            "ergo mxfp4 relu2 leg: 9 columns the written-out leg's bits, worst {worst:.4} relative \
+             RMS from the f32 expert, the unions the one-column bits"
         );
     }
 
