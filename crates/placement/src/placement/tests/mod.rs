@@ -19,6 +19,7 @@ mod kv_floor;
 mod kv_rooms;
 mod legs;
 mod rank;
+mod split_at;
 mod twin;
 
 /// A plan of no rows under `budget`, for a planner [`plan_in_pool`]

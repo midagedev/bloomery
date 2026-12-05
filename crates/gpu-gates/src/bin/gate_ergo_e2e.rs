@@ -22,10 +22,16 @@
 //! - `zero`: the card budget the load's floor alone, so no routed layer has an expert on the card: the
 //!   step's shadow runs the shared expert only, the back's join takes no card sum, and the load reads
 //!   no gain rows (`rows::CardGain::Empty`).
+//! - `paged`: `host`'s plan with each routed layer's host ids past its first [`PAGED_KEEP`] (the id
+//!   tail, 149 or 150 a layer) on the NVMe tier, read through an arena of the floor's 37 slots a layer
+//!   (`placement::expert_nvme_tier_at`: no room pages the cut's three equal routed layers, whose split
+//!   floor `base + 3 W` is their need), the path the full file's plan takes (its paged experts 248 or
+//!   249 of a layer's 256, through 103 slots).
 //!
 //! The clauses (each line ends in PASS or FAIL):
-//! - `load_<arm>`: the card experts per routed layer are the arm's (256 on `full`, fewer on `host` and
-//!   `perm`, none on `zero`), and the gain rows gathered exactly on `perm`.
+//! - `load_<arm>`: the card experts per routed layer are the arm's (256 on `full`, fewer on `host`,
+//!   `perm` and `paged`, none on `zero`), the gain rows gathered exactly on `perm`, and an NVMe tier
+//!   built exactly on `paged`.
 //! - `layers_near_lcpp_<arm>` (sets b to d; set a is printed and held by the next clause): each
 //!   layer's output at the last position within [`TAP_CEIL`] of the set's by `‖ours − oracle‖ /
 //!   ‖oracle‖`, the first layer past it named, and the logits row within [`LOGITS_REL`].
@@ -57,6 +63,13 @@
 //! - `plant_edges` (`full`, taps armed): picks planted that are not the router's are the picks every
 //!   routed layer takes; a `None` entry takes its layer's plant back and leaves the others'; a list
 //!   naming an expert twice is refused by name and leaves no plant standing.
+//! - `paged_bits_host` (`paged`): set a fed a step at a time gives every step's logits row the `host`
+//!   arm's bit for bit: an expert the host leg reads from an arena slot is the expert it reads from
+//!   the file mapping.
+//! - `tier_paged` (`paged`): the plan pages each routed layer's id tail past [`PAGED_KEEP`] through an
+//!   arena of the floor's slots; the load's tier covers each routed layer at those slots and serves
+//!   its NVMe ids and none the host keeps; over the arm's run it missed, filled and evicted, and read
+//!   no arena id through the file mapping.
 //! - `reset_rewinds` (`full`): set a again after a reset gives the same logits bit for bit.
 //! - `finite_and_fault_clean`: every row read is finite and the fault word clean, after each arm.
 //!
@@ -77,7 +90,9 @@
 //! missing stack (`CardGain::of` touching the gain tensor on an empty card stays green: that tensor
 //! is resident on the card whatever its experts); a NaN row in the free clause's input (the
 //! comparisons `o.2 > TAP_CEIL` and `f64::max` let it pass), the router's band at 1e-4 over the
-//! rows up to the first exchange, and a greedy floor of 1e-3 each turn their clause red. The
+//! rows up to the first exchange, and a greedy floor of 1e-3 each turn their clause red; the NVMe
+//! tier's fill reading each expert's runs one id low (`host/nvtier.rs stack_runs`, round ergo8a):
+//! `paged_bits_host` and the `paged` arm's oracle clauses go red, `host` stays green. The
 //! last-row gather a batched prompt makes has no counterpart here: the body's prompt is steps,
 //! whose one row is the last.
 
@@ -93,17 +108,22 @@ mod gate_card;
 #[cfg(feature = "ergo")]
 mod gate {
     use crate::gate_card;
+    use bloomery_gpu::host::nvtier::{NvTier, NvTierStats};
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_ergo::{ErgoBody, ErgoModel, Route, plant_routes, set_taps};
     use bloomery_gpu_gates::{
-        GateError, RefManifest, checks_failed, data_dir, flip, ref_tensor_logical_in, verdict,
+        Fnv1a64, GateError, RefManifest, checks_failed, data_dir, flip, ref_tensor_logical_in,
+        verdict,
     };
     use gguf::Split;
     use model::arch::ergo::names;
     use model::arch::ergo::place::{PlaceError, plan_inputs};
     use model::arch::models;
     use model::placement::workstation::{HostRead, PLAN_ROOM};
-    use model::placement::{Device, ExpertList, PlacementError, Plan, PlanLevers};
+    use model::placement::{
+        ArenaFloor, Device, ExpertList, PlacementError, Plan, PlanLevers, arena_slots,
+        expert_nvme_tier_at,
+    };
     use refset::arch::ergo::{self, LCPP};
     use refset::arch::prompt_tables;
     use std::path::{Path, PathBuf};
@@ -179,6 +199,14 @@ mod gate {
     // 1.46. The forced arm holds every layer and the logits on the oracle's routes instead.
     const GREEDY_DEFERRED: &str = "the cut's router sits on near ties every few rows (oracle gaps from 5.3e-6, median 3.5e-3, against our scores' 1e-3), the greedy positions' routes are not in the set, and a last-layer exchange moves a step's logits by ~1e-1: the forced arm holds the layers and logits on the oracle's routes instead";
 
+    /// The host ids each routed layer keeps on the `paged` arm; the rest of the layer's host ids
+    /// page through the arena. The `host` arm's card holds 74 or 75 of a layer's 256 experts
+    /// (round ergo7's load line), so the host keeps ids 74 or 75 to 105 or 106 and each layer pages
+    /// its 149 or 150 ids past them [derived], four times the arena's floor of 37 slots a layer
+    /// (`ArenaFloor`: two union batches of 16 and the lane's 5 [derived]), so the steps miss, fill
+    /// and evict. The full file's plan pages 248 or 249 of a layer's 256 through 103 slots.
+    const PAGED_KEEP: u64 = 32;
+
     /// The sets the layer clauses read, with their short names.
     const SETS: [(&str, &str); 4] = [
         (ergo::A, "a"),
@@ -194,6 +222,7 @@ mod gate {
         Host,
         Perm,
         Zero,
+        Paged,
     }
 
     impl Arm {
@@ -203,6 +232,7 @@ mod gate {
                 Arm::Host => "host",
                 Arm::Perm => "perm",
                 Arm::Zero => "zero",
+                Arm::Paged => "paged",
             }
         }
     }
@@ -243,11 +273,11 @@ mod gate {
         f64::from(row[id as usize]) - f64::from(max) - sum.ln()
     }
 
-    /// The command line: `--gguf PATH`, and optionally `--arm full|host|perm|zero` (repeatable) to run
+    /// The command line: `--gguf PATH`, and optionally `--arm full|host|perm|zero|paged` (repeatable) to run
     /// those arms alone, for a mutant's run (the gate's verdict is every arm's: a run of a subset
     /// says so on its last line). Anything else is refused by name.
     fn args() -> Result<(PathBuf, Vec<Arm>), GateError> {
-        const USAGE: &str = "usage: gate_ergo_e2e --gguf PATH [--arm full|host|perm|zero]... (the cut's GGUF twin, the fixture tier's file: `just gate-gpu-ergo-e2e`)";
+        const USAGE: &str = "usage: gate_ergo_e2e --gguf PATH [--arm full|host|perm|zero|paged]... (the cut's GGUF twin, the fixture tier's file: `just gate-gpu-ergo-e2e`)";
         let mut it = std::env::args().skip(1);
         let (mut path, mut arms) = (None, Vec::new());
         while let Some(a) = it.next() {
@@ -258,6 +288,7 @@ mod gate {
                     Some("host") => Arm::Host,
                     Some("perm") => Arm::Perm,
                     Some("zero") => Arm::Zero,
+                    Some("paged") => Arm::Paged,
                     other => return Err(format!("--arm {other:?}: {USAGE}").into()),
                 }),
                 other => return Err(format!("unknown argument {other:?}: {USAGE}").into()),
@@ -270,7 +301,10 @@ mod gate {
     /// (no reading of the box's bytes), the gate plan on the gate card; `host` and `perm` at the
     /// load's floor and [`HOST_EXTRA`], `zero` at the floor alone (no byte left for an expert);
     /// `perm` with the card's experts moved to the id tail.
-    fn open(path: &Path, arm: Arm) -> Result<(ErgoModel, Vec<usize>), GateError> {
+    fn open(
+        path: &Path,
+        arm: Arm,
+    ) -> Result<(ErgoModel, Vec<usize>, Option<PagedPlan>), GateError> {
         let levers = bloomery_levers::at_main(&[])?;
         let split = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         // The file as it is: the gate feeds ids, so the tool-call parser the template asks for
@@ -300,9 +334,149 @@ mod gate {
         if arm == Arm::Perm {
             to_the_tail(&mut plan)?;
         }
+        let paged = if arm == Arm::Paged {
+            Some(page_the_tail(&mut plan)?)
+        } else {
+            None
+        };
         let mut m = ErgoBody::open_placed(split, &plan, &inputs, 0, levers.host())?;
         let card = m.body_parts(NAME)?.2.card_experts();
-        Ok((m, card))
+        Ok((m, card, paged))
+    }
+
+    /// What the `paged` arm's plan pages: the routed-expert bytes on the NVMe tier, the arena's bytes
+    /// and its slots a layer beside the arena's floor, and each routed layer's ids on the host and on
+    /// the NVMe tier, ascending.
+    struct PagedPlan {
+        bytes: u64,
+        arena: u64,
+        slots: u64,
+        floor: u64,
+        homes: Vec<(usize, Vec<u32>, Vec<u32>)>,
+    }
+
+    /// Split the plan's host experts at [`PAGED_KEEP`] ids a layer, the id tail paging through an
+    /// arena of the floor's slots ([`expert_nvme_tier_at`]: no room pages the cut's three equal routed
+    /// layers, whose split floor `base + 3 W` is their need), at the room the plan was made at.
+    fn page_the_tail(plan: &mut Plan<'_>) -> Result<PagedPlan, GateError> {
+        let room = plan
+            .host
+            .room
+            .as_ref()
+            .map(|(_, (planned, _))| *planned)
+            .ok_or("the host plan names no room")?;
+        let least = ArenaFloor::of(plan)?;
+        expert_nvme_tier_at(plan, room, (PAGED_KEEP, least.slots))?;
+        let model = plan.model;
+        let mut homes: Vec<(usize, Vec<u32>, Vec<u32>)> = Vec::new();
+        for row in &plan.rows {
+            let t = &model.tensors[row.tensor];
+            let Some(l) = (0..model.layers).find(|&l| t.name == names::ffn_up_exps(l)) else {
+                continue;
+            };
+            let ids = |device: Device| -> Vec<u32> {
+                row.segments
+                    .iter()
+                    .filter(|s| s.device == device)
+                    .flat_map(|s| s.experts.iter().flat_map(|e| e.ids().to_vec()))
+                    .collect()
+            };
+            homes.push((l, ids(Device::Host), ids(Device::Nvme)));
+        }
+        homes.sort_unstable_by_key(|h| h.0);
+        Ok(PagedPlan {
+            bytes: plan.host.nvme_expert_bytes,
+            arena: plan.host.nvme_arena_bytes,
+            slots: arena_slots(plan)?,
+            floor: least.slots,
+            homes,
+        })
+    }
+
+    /// The `paged` arm's tier clause: the plan pages each routed layer's host ids past its first
+    /// [`PAGED_KEEP`] (the id tail) through an arena of the floor's slots; the load's tier covers each
+    /// routed layer at those slots, its arena serving the layer's NVMe ids and none the host keeps;
+    /// and over the arm's run (`before` read at the load) the tier missed, filled and evicted while
+    /// no arena id was read through the file mapping.
+    fn tier_clause(
+        paged: &PagedPlan,
+        tier: Option<&NvTier>,
+        before: Option<NvTierStats>,
+        ok: &mut bool,
+    ) {
+        let split = paged.bytes > 0
+            && paged.homes.len() == ergo::LAYERS as usize - 1
+            && paged.homes.iter().all(|(_, host, nvme)| {
+                host.len() as u64 == PAGED_KEEP
+                    && !nvme.is_empty()
+                    && host.last().zip(nvme.first()).is_some_and(|(h, n)| h < n)
+            });
+        let plan_ok = split && paged.slots == paged.floor && paged.arena > 0;
+        let detail = format!(
+            "the plan pages {} B through an arena of {} B, {} slots a layer (floor {}), host and NVMe \
+             ids a layer {:?}",
+            paged.bytes,
+            paged.arena,
+            paged.slots,
+            paged.floor,
+            paged
+                .homes
+                .iter()
+                .map(|(l, h, n)| (*l, h.len(), n.len()))
+                .collect::<Vec<_>>()
+        );
+        let (Some(t), Some(before)) = (tier, before) else {
+            check(
+                ok,
+                "tier_paged",
+                &format!("{detail}; the load built no tier"),
+                false,
+            );
+            return;
+        };
+        let after = t.stats();
+        let covers = paged.homes.iter().all(|(l, host, nvme)| {
+            t.covers(*l)
+                && nvme.iter().all(|&id| t.serves(*l, id))
+                && !host.iter().any(|&id| t.serves(*l, id))
+        });
+        let carve = after.slots_per_layer == paged.slots;
+        let d = |f: fn(&NvTierStats) -> u64| f(&after).saturating_sub(f(&before));
+        let (misses, fills, evictions, mapping, bytes) = (
+            d(|s| s.misses),
+            d(|s| s.fills),
+            d(|s| s.evictions),
+            d(|s| s.mapping_reads),
+            d(|s| s.fill_bytes),
+        );
+        let counts = misses > 0 && fills > 0 && evictions > 0 && mapping == 0 && bytes > 0;
+        check(
+            ok,
+            "tier_paged",
+            &format!(
+                "{detail}; the tier covers and serves each layer's NVMe ids ({covers}), carves {} \
+                 slots ({carve}); the run's misses {misses}, fills {fills} ({bytes} B), evictions \
+                 {evictions}, mapping reads {mapping} ({counts})",
+                after.slots_per_layer
+            ),
+            plan_ok && covers && carve && counts,
+        );
+    }
+
+    /// Set a fed from a reset one step each, each step's logits row's FNV-1a 64: the walk the
+    /// `paged_bits_host` clause compares between the `host` and `paged` arms.
+    fn digests(m: &mut ErgoModel, vocab: usize) -> Result<Vec<u64>, GateError> {
+        let man = set_of(ergo::A)?;
+        let ids = prompt_tables::tokens(&man)?.to_vec();
+        m.reset()?;
+        let mut row = vec![0.0f32; vocab];
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in &ids {
+            m.step(&[id])?;
+            m.logits_into(&mut row)?;
+            out.push(Fnv1a64::default().f32s(&row).value());
+        }
+        Ok(out)
     }
 
     /// Move each routed layer's card experts from the id prefix the planner gives (`0 .. n`) to the
@@ -1248,7 +1422,8 @@ mod gate {
         }
         drop(split);
         let mut ok = true;
-        let all = [Arm::Full, Arm::Host, Arm::Perm, Arm::Zero];
+        let all = [Arm::Full, Arm::Host, Arm::Perm, Arm::Zero, Arm::Paged];
+        let mut host_bits: Option<Vec<u64>> = None;
         let arms: Vec<Arm> = all
             .into_iter()
             .filter(|a| only.is_empty() || only.contains(a))
@@ -1256,7 +1431,9 @@ mod gate {
         for &arm in &arms {
             let mut health = true;
             let t = std::time::Instant::now();
-            let (mut m, card) = open(&path, arm)?;
+            let (mut m, card, paged) = open(&path, arm)?;
+            let tier = m.body_parts(NAME)?.2.hybrid().nvme_tier().cloned();
+            let before = tier.as_ref().map(|t| t.stats());
             println!(
                 "{NAME}: arm {} loaded in {:.1} s, {} resident bytes, card experts {card:?}",
                 arm.word(),
@@ -1270,16 +1447,20 @@ mod gate {
             let routed = |l: usize| ergo::is_routed(l as u32);
             let want_n = |n: usize| match arm {
                 Arm::Full => n == 256,
-                Arm::Host | Arm::Perm => n > 0 && n < 256,
+                Arm::Host | Arm::Perm | Arm::Paged => n > 0 && n < 256,
                 Arm::Zero => n == 0,
             };
             check(
                 &mut ok,
                 &format!("load_{}", arm.word()),
-                &format!("card experts {card:?}, gain rows gathered {gathered:?}"),
-                (0..dims.2).all(|l| {
-                    !routed(l) || (want_n(card[l]) && gathered[l] == Some(arm == Arm::Perm))
-                }),
+                &format!(
+                    "card experts {card:?}, gain rows gathered {gathered:?}, an NVMe tier {}",
+                    tier.is_some()
+                ),
+                tier.is_some() == (arm == Arm::Paged)
+                    && (0..dims.2).all(|l| {
+                        !routed(l) || (want_n(card[l]) && gathered[l] == Some(arm == Arm::Perm))
+                    }),
             );
             if arm != Arm::Perm {
                 // The captured step first: the taps arm eager steps from then on.
@@ -1295,6 +1476,29 @@ mod gate {
             }
             let free = probe_set_a(&mut m, dims, false)?;
             free_set_a_clause(&free, arm, dims.2, &mut ok);
+            if matches!(arm, Arm::Host | Arm::Paged) {
+                let bits = digests(&mut m, dims.1)?;
+                match (arm, &host_bits) {
+                    (Arm::Host, _) => host_bits = Some(bits),
+                    (_, Some(want)) => {
+                        let first = want.iter().zip(&bits).position(|(a, b)| a != b);
+                        check(
+                            &mut ok,
+                            "paged_bits_host",
+                            &format!(
+                                "set a's {} steps' logits rows against the host arm's {}: first \
+                                 difference {first:?}",
+                                bits.len(),
+                                want.len()
+                            ),
+                            want.len() == bits.len() && first.is_none(),
+                        );
+                    }
+                    (_, None) => println!(
+                        "paged_bits_host not judged: the host arm did not run (a mutant's run)"
+                    ),
+                }
+            }
             if arm == Arm::Full {
                 let planted = probe_set_a(&mut m, dims, true)?;
                 check(
@@ -1332,6 +1536,9 @@ mod gate {
                     "set a twice from a reset: the logits bit for bit",
                     same,
                 );
+            }
+            if let Some(paged) = &paged {
+                tier_clause(paged, tier.as_deref(), before, &mut ok);
             }
             m.set_mode(StepMode::Eager);
             check(

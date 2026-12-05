@@ -11,8 +11,13 @@
 //! the routed experts the room cannot hold go to the NVMe tier. `--plan` prints the plan's records
 //! and the host and NVMe lines and ends before the load: it reads the shards' headers only.
 //!
-//! The lines on stdout: `load` (the resident bytes, the context, the card experts a layer, seconds)
-//! and `tokens` (the greedy ids). The plan's records go to stderr.
+//! The lines on stdout: `load` (the resident bytes, the context, the card experts a layer, seconds,
+//! the process's major and minor page faults over the load), `walls` (the prompt's steps and
+//! seconds, the generated steps' first, mean and largest seconds, the faults over the steps),
+//! `tier` (the NVMe tier's slots a layer, misses, fills and their bytes, evictions, on a load that
+//! built one), `tokens` (the greedy ids) and `text` (those ids as the file's tokenizer decodes them,
+//! special tokens rendered). Each generated token's id and step seconds go to stderr as it lands,
+//! after the plan's records. The walls are a development print, not a measurement.
 
 #[cfg(feature = "ergo")]
 fn main() -> std::process::ExitCode {
@@ -28,6 +33,7 @@ mod cli {
     use crate::gate_card;
     use bloomery_gpu::model::ChainBody;
     use bloomery_gpu_ergo::ErgoBody;
+    use bloomery_gpu_gates::host_stats::faults;
     use bloomery_gpu_gates::{GateError, RefManifest, data_dir, need, record};
     use gguf::Split;
     use model::arch::ergo::place::plan_inputs;
@@ -113,23 +119,60 @@ mod cli {
             }
             _ => return Err("generate_ergo: one of --ids FILE or --set SET".into()),
         };
+        let shard = split
+            .shard_path(0)
+            .ok_or("generate_ergo: the split names no first shard")?
+            .to_path_buf();
+        let tok = tokenizer::Tokenizer::from_gguf(&shard)
+            .map_err(|e| format!("generate_ergo: the tokenizer of {}: {e}", shard.display()))?;
+        let (minor, major) = faults()?;
         let t = std::time::Instant::now();
         let mut m = ErgoBody::open_placed(split, &plan, &inputs, 0, levers.host())?;
+        let load_s = t.elapsed().as_secs_f64();
+        let (minor_l, major_l) = faults()?;
         let experts = m.body_parts("generate_ergo")?.2.card_experts();
         println!(
-            "load arch={} resident_bytes={} ctx={ctx} layers={} card_experts={experts:?} load_s={:.1}",
+            "load arch={} resident_bytes={} ctx={ctx} layers={} card_experts={experts:?} \
+             load_s={load_s:.1} majflt={} minflt={}",
             <ErgoBody as ChainBody>::arch().name(),
             m.resident_bytes(),
             m.layers().len(),
-            t.elapsed().as_secs_f64()
+            major_l - major,
+            minor_l - minor
         );
+        let t = std::time::Instant::now();
         let mut next = bloomery_gpu_ergo::prompt(&mut m, &ids)?;
+        let prompt_s = t.elapsed().as_secs_f64();
         let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
+        let mut walls = Vec::with_capacity(n);
+        for i in 0..n {
             out.push(next);
+            let t = std::time::Instant::now();
             next = m.step(&[next])?;
+            walls.push(t.elapsed().as_secs_f64());
+            eprintln!("token {i} id={} step_s={:.2}", out[i], walls[i]);
+        }
+        let (minor_s, major_s) = faults()?;
+        let rest = walls.get(1..).unwrap_or_default();
+        println!(
+            "walls prompt_steps={} prompt_s={prompt_s:.1} steps={n} first_s={:.2} mean_s={:.2} \
+             max_s={:.2} majflt={} minflt={}",
+            ids.len(),
+            walls.first().copied().unwrap_or(0.0),
+            rest.iter().sum::<f64>() / rest.len().max(1) as f64,
+            walls.iter().copied().fold(0.0, f64::max),
+            major_s - major_l,
+            minor_s - minor_l
+        );
+        if let Some(t) = m.body_parts("generate_ergo")?.2.hybrid().nvme_tier() {
+            let s = t.stats();
+            println!(
+                "tier slots_per_layer={} misses={} fills={} fill_bytes={} evictions={}",
+                s.slots_per_layer, s.misses, s.fills, s.fill_bytes, s.evictions
+            );
         }
         println!("tokens {out:?}");
+        println!("text {:?}", tok.decode(&out));
         Ok(())
     }
 }

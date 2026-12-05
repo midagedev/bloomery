@@ -4790,9 +4790,11 @@ gate-gpu-ergo-moe:
 # Amazon Ergo end to end (gate_ergo_e2e's doc): the Ergo body (crates/gpu-ergo) — the dense lead, the routed layers' card leg with
 # each expert's own norm, the host tier, the shared expert, the window ring and the NoPE plane, the gated joins, the head — fed one
 # id a step against mainline llama.cpp's frozen node dumps of the fixture GGUF (refset family lcpp-ergo, sets a-e): each layer's
-# output and the logits row at the last position of sets a-d on four placement arms (every expert on the card; the load's floor
+# output and the logits row at the last position of sets a-d on five placement arms (every expert on the card; the load's floor
 # and 1 GB, a quarter of the experts on the card and the rest on the host tier; that plan with the card's experts the id tail, its
-# gain rows gathered; the floor alone, no expert on the card), with the oracle's routes planted where a near tie would part the
+# gain rows gathered; the floor alone, no expert on the card; the second plan with each layer's host id tail on the NVMe tier
+# through an arena of the floor's slots, bit for bit the host arm and the tier's misses, fills and evictions counted, round
+# ergo8a), with the oracle's routes planted where a near tie would part the
 # chain, set e's ring past 512 keys, the oracle's 32 greedy tokens teacher-forced on the captured step (a gross-defect floor, the
 # strict band deferred), a plant against a graph capture, a reset rewinding bit for bit. Fixture-only (tools/ref/fixture-only.sh): the sets are the fixture GGUF's. One
 # card (any idle one). The gate's levers are its own (the floor probe), so the fixture tier's card budget and model lever are left

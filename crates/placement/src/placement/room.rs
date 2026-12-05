@@ -420,6 +420,117 @@ impl HostLayer {
     }
 }
 
+/// The plan's routed layers the host leg serves, as the split reads them ([`HostLayer`]): each
+/// layer's stacks with their host segment, in plan order. Refused by name: a host segment that is
+/// not the file's bytes or has no list, a layer past the model's, and stacks of one layer whose
+/// host lists differ.
+fn host_layers(plan: &Plan<'_>) -> Result<Vec<HostLayer>, PlacementError> {
+    let model = plan.model;
+    let mut layers: Vec<HostLayer> = Vec::new();
+    let mut layer_of: Vec<Option<usize>> = vec![None; model.layers];
+    for (i, r) in plan.rows.iter().enumerate() {
+        let t = &model.tensors[r.tensor];
+        let Some(l) = t.layer.filter(|_| t.role == Role::RoutedExperts) else {
+            continue;
+        };
+        let Some((at, s)) = r
+            .segments
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.device == Device::Host)
+        else {
+            continue;
+        };
+        if s.format != Format::HostFile {
+            return Err(PlacementError::tensor(
+                t,
+                format!("a host segment as {}, not the file's bytes", s.format),
+            ));
+        }
+        let Some(list) = s.experts.as_ref() else {
+            return Err(PlacementError::tensor(
+                t,
+                "a host segment of a routed stack with no list",
+            ));
+        };
+        let (_, per) = per_expert(t, model.experts_of(t))?;
+        let Some(slot) = layer_of.get_mut(l) else {
+            return Err(PlacementError::tensor(
+                t,
+                format!("layer {l} is past the model's"),
+            ));
+        };
+        match *slot {
+            None => {
+                *slot = Some(layers.len());
+                layers.push(HostLayer {
+                    layer: l,
+                    stacks: vec![(i, at)],
+                    ids: list.ids().to_vec(),
+                    unit: per,
+                });
+            }
+            Some(k) => {
+                let h = &mut layers[k];
+                if h.ids != list.ids() {
+                    return Err(PlacementError::tensor(
+                        t,
+                        format!("host experts {list} are not the other stacks' of layer {l}"),
+                    ));
+                }
+                h.stacks.push((i, at));
+                h.unit += per;
+            }
+        }
+    }
+    Ok(layers)
+}
+
+/// Write the split `picks` makes of `layers` (per layer the ids the host keeps, then the ids it
+/// pages) into the plan: each stack's host segment becomes a host segment of the kept ids and an
+/// NVMe segment of the paged ([`Device::Nvme`], [`Format::NvmeFile`]), and the moved bytes leave
+/// the host's resident experts for the NVMe tier's. The one writer of a split's segments.
+fn page_out(
+    plan: &mut Plan<'_>,
+    layers: &[HostLayer],
+    picks: &[(Vec<u32>, Vec<u32>)],
+) -> Result<(), PlacementError> {
+    let model = plan.model;
+    let mut moved = 0u64;
+    for (l, (on_host, off_host)) in layers.iter().zip(picks) {
+        let n = on_host.len();
+        for &(i, at) in &l.stacks {
+            let t = &model.tensors[plan.rows[i].tensor];
+            let (_, per) = per_expert(t, model.experts_of(t))?;
+            let (on_host, off_host) = (on_host.clone(), off_host.clone());
+            let mut pieces = Vec::with_capacity(2);
+            if !on_host.is_empty() {
+                pieces.push(Segment {
+                    device: Device::Host,
+                    format: Format::HostFile,
+                    experts: Some(ExpertList::new(on_host, model.experts)?),
+                    resident_bytes: n as u64 * per,
+                });
+            }
+            if !off_host.is_empty() {
+                let bytes = off_host.len() as u64 * per;
+                moved += bytes;
+                pieces.push(Segment {
+                    device: Device::Nvme,
+                    format: Format::NvmeFile,
+                    experts: Some(ExpertList::new(off_host, model.experts)?),
+                    resident_bytes: bytes,
+                });
+            }
+            plan.rows[i].segments.splice(at..=at, pieces);
+        }
+    }
+    plan.host.expert_bytes -= moved;
+    plan.host.nvme_expert_bytes += moved;
+    plan.nvme_bytes += moved;
+    Ok(())
+}
+
 /// Puts the routed experts the host cannot hold on the NVMe tier, for a plan
 /// whose host need ([`workstation::HostNeed`], what `HostNeed::check` holds
 /// the host's available bytes to) passes `room`: each layer's host-served
@@ -877,6 +988,76 @@ pub fn expert_nvme_tier_for_passes(plan: &mut Plan<'_>, room: u64) -> Result<(),
     split_nvme_tier(plan, room, Grant::AtLeastFloor)
 }
 
+/// The NVMe tier split at a count the caller names, whatever the room: each routed layer's
+/// host-served ids keep their first `keep` on the host and page the rest (the id tail, the
+/// split's own pick), through an arena of `slots` slots a layer over the arena's slot set
+/// ([`ArenaFloor::of`]), with the books [`expert_nvme_tier`]'s split writes: the window reserve
+/// (`2 W`), the moved bytes and the headroom `room` leaves past the arena. For a plan no room
+/// pages: a cut of three routed layers, whose floor `base + 3 W` is never under its need
+/// `base + Σ W` (`Σ W ≤ 3 W`), so its gate runs the paged path the full file's room takes.
+///
+/// Refused by name: a plan the split already ran on (a paged byte or an arena), a plan whose K/V
+/// grows by yields or that carries a rank (their splits are the room's), a plan with no layer
+/// the host serves, a `keep` that leaves a layer no id to page, `slots` under the arena's floor
+/// ([`PlacementError::NvTierArenaUnder`]) and a room under the arena.
+pub fn expert_nvme_tier_at(
+    plan: &mut Plan<'_>,
+    room: u64,
+    (keep, slots): (u64, u64),
+) -> Result<(), PlacementError> {
+    let refuse = |detail: String| PlacementError::Metadata {
+        key: "the NVMe expert tier's split at a count".to_string(),
+        detail,
+    };
+    if plan.host.nvme_expert_bytes > 0 || plan.host.nvme_arena_bytes > 0 {
+        return Err(refuse(format!(
+            "the plan pages {} B through an arena of {} B already",
+            plan.host.nvme_expert_bytes, plan.host.nvme_arena_bytes
+        )));
+    }
+    if plan.host.grow.armed() || plan.expert_rank.is_some() {
+        return Err(refuse(
+            "a plan whose K/V grows by yields or that carries a rank splits at its room".into(),
+        ));
+    }
+    let layers = host_layers(plan)?;
+    if layers.is_empty() {
+        return Err(refuse("no routed layer the host serves".into()));
+    }
+    let keep_n = usize::try_from(keep).unwrap_or(usize::MAX);
+    if let Some(l) = layers.iter().find(|l| l.ids.len() <= keep_n) {
+        return Err(refuse(format!(
+            "layer {} keeps all its {} host ids at {keep}: none pages",
+            l.layer,
+            l.ids.len()
+        )));
+    }
+    let least = ArenaFloor::of(plan)?;
+    let arena = slots
+        .checked_mul(least.slot_set)
+        .ok_or_else(|| refuse(format!("{slots} slots of {} B pass u64", least.slot_set)))?;
+    if slots < least.slots {
+        return Err(PlacementError::NvTierArenaUnder { arena, least });
+    }
+    let room = room
+        .checked_sub(arena)
+        .ok_or_else(|| refuse(format!("a room of {room} B under the arena's {arena} B")))?;
+    let heavy = layers.iter().map(HostLayer::bytes).max().unwrap_or(0);
+    let window = heavy
+        .checked_mul(2)
+        .and_then(|w| plan.host.reserve_bytes.checked_add(w))
+        .ok_or_else(|| refuse("the host reserve beside the window passes u64 bytes".into()))?;
+    let picks: Vec<(Vec<u32>, Vec<u32>)> = layers
+        .iter()
+        .map(|l| (l.ids[..keep_n].to_vec(), l.ids[keep_n..].to_vec()))
+        .collect();
+    plan.host.nvme_arena_bytes = arena;
+    plan.host.reserve_bytes = window;
+    page_out(plan, &layers, &picks)?;
+    plan.host.headroom_bytes = workstation::HostNeed::of(plan, 0).headroom(room);
+    Ok(())
+}
+
 /// How [`split_nvme_tier`] sizes the arena.
 #[derive(Clone, Copy)]
 enum Grant {
@@ -966,63 +1147,7 @@ fn split_nvme_tier(plan: &mut Plan<'_>, room: u64, grant: Grant) -> Result<(), P
             ),
         ));
     }
-    let mut layers: Vec<HostLayer> = Vec::new();
-    let mut layer_of: Vec<Option<usize>> = vec![None; model.layers];
-    for (i, r) in plan.rows.iter().enumerate() {
-        let t = &model.tensors[r.tensor];
-        let Some(l) = t.layer.filter(|_| t.role == Role::RoutedExperts) else {
-            continue;
-        };
-        let Some((at, s)) = r
-            .segments
-            .iter()
-            .enumerate()
-            .find(|(_, s)| s.device == Device::Host)
-        else {
-            continue;
-        };
-        if s.format != Format::HostFile {
-            return Err(PlacementError::tensor(
-                t,
-                format!("a host segment as {}, not the file's bytes", s.format),
-            ));
-        }
-        let Some(list) = s.experts.as_ref() else {
-            return Err(PlacementError::tensor(
-                t,
-                "a host segment of a routed stack with no list",
-            ));
-        };
-        let (_, per) = per_expert(t, model.experts_of(t))?;
-        let Some(slot) = layer_of.get_mut(l) else {
-            return Err(PlacementError::tensor(
-                t,
-                format!("layer {l} is past the model's"),
-            ));
-        };
-        match *slot {
-            None => {
-                *slot = Some(layers.len());
-                layers.push(HostLayer {
-                    layer: l,
-                    stacks: vec![(i, at)],
-                    ids: list.ids().to_vec(),
-                    unit: per,
-                });
-            }
-            Some(k) => {
-                let h = &mut layers[k];
-                if h.ids != list.ids() {
-                    return Err(PlacementError::tensor(
-                        t,
-                        format!("host experts {list} are not the other stacks' of layer {l}"),
-                    ));
-                }
-                h.stacks.push((i, at));
-                h.unit += per;
-            }
-        }
-    }
+    let layers = host_layers(plan)?;
     let base = workstation::HostNeed { experts: 0, ..need }.bytes();
     let heavy = layers.iter().map(HostLayer::bytes).max().unwrap_or(0);
     // The split dial: the arena's bytes come out of the host segments the
@@ -1175,38 +1300,7 @@ fn split_nvme_tier(plan: &mut Plan<'_>, room: u64, grant: Grant) -> Result<(), P
             g.pool_bytes = pool;
         }
     }
-    let mut moved = 0u64;
-    for (l, (on_host, off_host)) in layers.iter().zip(&picks) {
-        let n = on_host.len();
-        for &(i, at) in &l.stacks {
-            let t = &model.tensors[plan.rows[i].tensor];
-            let (_, per) = per_expert(t, model.experts_of(t))?;
-            let (on_host, off_host) = (on_host.clone(), off_host.clone());
-            let mut pieces = Vec::with_capacity(2);
-            if !on_host.is_empty() {
-                pieces.push(Segment {
-                    device: Device::Host,
-                    format: Format::HostFile,
-                    experts: Some(ExpertList::new(on_host, model.experts)?),
-                    resident_bytes: n as u64 * per,
-                });
-            }
-            if !off_host.is_empty() {
-                let bytes = off_host.len() as u64 * per;
-                moved += bytes;
-                pieces.push(Segment {
-                    device: Device::Nvme,
-                    format: Format::NvmeFile,
-                    experts: Some(ExpertList::new(off_host, model.experts)?),
-                    resident_bytes: bytes,
-                });
-            }
-            plan.rows[i].segments.splice(at..=at, pieces);
-        }
-    }
-    plan.host.expert_bytes -= moved;
-    plan.host.nvme_expert_bytes += moved;
-    plan.nvme_bytes += moved;
+    page_out(plan, &layers, &picks)?;
     // The room binds a split plan: its headroom is what the room leaves
     // past the arena (`room` here) and the plan's host need.
     plan.host.headroom_bytes = workstation::HostNeed::of(plan, 0).headroom(room);
