@@ -1614,6 +1614,10 @@ fn bf16_hi(word: u32) -> f32 {
 /// `k` a positive multiple of [`BF16_VEC_STEP`], `lane < 32`. The body reads `w` unchecked within
 /// those bounds.
 #[inline(always)]
+#[allow(
+    clippy::question_mark,
+    reason = "device code: the walk keeps the explicit early return the CUDA codegen lowers today; `?` goes through the Try trait"
+)]
 pub(crate) unsafe fn bf16_vec_lane_partial_1col(
     w: &[u32],
     x: &[f32],
@@ -1664,6 +1668,10 @@ pub(crate) unsafe fn bf16_vec_lane_partial_1col(
 ///
 /// [`bf16_vec_lane_partial_1col`]'s contract with `x.len() >= m_cols * k` and `m_cols` in 1..=8.
 #[inline(always)]
+#[allow(
+    clippy::question_mark,
+    reason = "device code: the walk keeps the explicit early return the CUDA codegen lowers today; `?` goes through the Try trait"
+)]
 pub(crate) unsafe fn bf16_vec_lane_partials(
     w: &[u32],
     x: &[f32],

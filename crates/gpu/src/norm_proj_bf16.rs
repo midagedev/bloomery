@@ -247,10 +247,7 @@ mod norm_proj_bf16_kernels {
                     _ => w_g,
                 };
                 if (bf16_vec >> site) & 1 == 1 {
-                    match bf16_vec_lane_partial_1col(w, xs, k, row, lane) {
-                        Some(v) => v,
-                        None => f32::NAN,
-                    }
+                    bf16_vec_lane_partial_1col(w, xs, k, row, lane).unwrap_or(f32::NAN)
                 } else {
                     f32_lane_partial_1col(Bf16Words(w), xs, k, row, lane)
                 }
@@ -450,10 +447,7 @@ mod norm_proj_bf16_kernels {
                     _ => w_g,
                 };
                 if (bf16_vec >> site) & 1 == 1 {
-                    match bf16_vec_lane_partials(w, xs, k, row, m, lane) {
-                        Some(v) => v,
-                        None => [f32::NAN; 8],
-                    }
+                    bf16_vec_lane_partials(w, xs, k, row, m, lane).unwrap_or([f32::NAN; 8])
                 } else {
                     f32_lane_partials(Bf16Words(w), xs, k, row, m, lane)
                 }
