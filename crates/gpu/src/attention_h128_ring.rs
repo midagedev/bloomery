@@ -3,6 +3,7 @@
 //! f16 overflow and mark that cache value NaN.
 
 use crate::GpuError;
+use crate::attention_h128::Turn;
 use crate::elem::rms_scale_of_mean_checked;
 use crate::fault::{FaultSink, FaultSite};
 use crate::flash::cache_f16_pair;
@@ -17,6 +18,7 @@ use crate::flash_gqa_h128_swa::{
 use crate::launch_u32;
 use crate::rope_neox::NeoxArgs;
 use crate::rope_neox::neox_pair;
+use crate::rope_table::rope_pair_rn;
 use cuda_core::{CudaContext, CudaStream, LaunchConfig1D};
 use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
@@ -338,6 +340,203 @@ mod append_kernels {
     }
 }
 
+/// The head-norm append whose turn is NORM pairs over the whole head (GPT-J, llama's NORM rope:
+/// pairs `(2i, 2i + 1)`, pair `i` by the table's pair `i`), a module of its own so the bundles of
+/// the NeoX and NoPE appends above keep their code. One entry serves the plane (`rows == ctx`)
+/// and the ring (`rows < ctx`): key position `p` lands in row `p mod rows`.
+#[cuda_module]
+mod norm_pair_kernels {
+    use super::*;
+    const THREADS: usize = 64;
+
+    /// The head RMS norm, the NORM-pair turn and the f16 append of `m` tokens. Block `b =
+    /// t·(n_head + n_kv) + h`, 64 threads; thread `tid` owns a head's values `tid` and `tid + 64`.
+    /// The norm is `head_norm_neox_append_ring`'s bit for bit (each square in f32, the two added
+    /// in f64, the warp butterfly in f64, the two warps' sums in warp order, `(sum / 128) as f32`,
+    /// `rms_scale_of_mean_checked`), each value `(scale · gain) · x`. The turn is
+    /// [`rope_pair_rn`] on the pair's two normalized values — the partner of value `i` is value
+    /// `i ^ 1`, which the adjacent lane holds in the same slot, read by a shuffle — by the table's
+    /// row `pos[t]`: values `tid` and `tid ^ 1` by pair `tid / 2`, values `tid + 64` and
+    /// `(tid + 64) ^ 1` by pair `tid / 2 + 32`. A query head is written back in place; a key head
+    /// is written back in place and appended, rounded once to f16, with value head `j` of `v`, at
+    /// ring row `j·rows + pos[t] mod rows`. A position at or past `ctx` raises
+    /// [`FaultSite::CachePos`], writes NaN over the head in place and appends nothing; a
+    /// non-finite or overflowing cache value raises [`FaultSite::CacheValue`] and is stored NaN.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+    )]
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 1,
+        block = (64, 1, 1),
+        requires = (
+            rows >= 1,
+            rows <= ctx,
+            q.len() >= m * n_head * 128,
+            k.len() >= m * n_kv * 128,
+            v.len() >= m * n_kv * 128,
+            gq.len() >= 128,
+            gk.len() >= 128,
+            table.len() >= ctx * 128,
+            pos.len() >= m,
+            cache_k.len() >= n_kv * rows * 128,
+            cache_v.len() >= n_kv * rows * 128
+        )
+    )]
+    pub fn head_norm_rope_norm_append_ring(
+        gq: &[f32],
+        gk: &[f32],
+        table: &[f32],
+        pos: &[u32],
+        v: &[f32],
+        eps: f32,
+        n_head: u32,
+        n_kv: u32,
+        ctx: u32,
+        rows: u32,
+        m: u32,
+        fault: FaultSink,
+        mut q: DisjointSlice<f32>,
+        mut k: DisjointSlice<f32>,
+        mut cache_k: DisjointSlice<u16>,
+        mut cache_v: DisjointSlice<u16>,
+    ) {
+        static mut WSUM: SharedArray<f64, 2> = SharedArray::UNINIT;
+
+        let heads = (n_head + n_kv) as usize;
+        let b = thread::blockIdx_x() as usize;
+        if b >= m as usize * heads {
+            return; // block-uniform
+        }
+        let t = b / heads;
+        let h = b - t * heads;
+        let tid = thread::threadIdx_x() as usize;
+        let is_q = h < n_head as usize;
+        let kh = h.wrapping_sub(n_head as usize);
+        let base = if is_q {
+            (t * n_head as usize + h) * HEAD
+        } else {
+            (t * n_kv as usize + kh) * HEAD
+        };
+        // SAFETY: t < m <= pos.len() by the launch contract.
+        let p = unsafe { *pos.get_unchecked(t) } as usize;
+
+        // SAFETY: base + tid + 64 < (t·n + h + 1)·128 <= m·n·128, inside the
+        // head's buffer by the launch contract; the thread owns the two values.
+        let (x0, x1) = unsafe {
+            if is_q {
+                (
+                    *q.get_unchecked_mut(base + tid),
+                    *q.get_unchecked_mut(base + tid + THREADS),
+                )
+            } else {
+                (
+                    *k.get_unchecked_mut(base + tid),
+                    *k.get_unchecked_mut(base + tid + THREADS),
+                )
+            }
+        };
+        let mut acc = f64::from(x0 * x0) + f64::from(x1 * x1);
+        acc += warp::shuffle_xor_f64(acc, 16);
+        acc += warp::shuffle_xor_f64(acc, 8);
+        acc += warp::shuffle_xor_f64(acc, 4);
+        acc += warp::shuffle_xor_f64(acc, 2);
+        acc += warp::shuffle_xor_f64(acc, 1);
+        // SAFETY: WSUM is this block's own shared allocation; the raw form is
+        // the only way to reach it without a reference to a `static mut`.
+        // Two slots, one per warp, written before the barrier that publishes
+        // them.
+        let ws = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WSUM) };
+        if warp::lane_id() == 0 {
+            // SAFETY: tid / 32 < 2; one lane per warp writes its slot.
+            unsafe { *ws.add(tid / 32) = acc };
+        }
+        thread::sync_threads();
+        // SAFETY: both slots were written before the barrier above.
+        let sum = unsafe { *ws.add(0) + *ws.add(1) };
+        let mean = (sum / HEAD as f64) as f32;
+        let scale = rms_scale_of_mean_checked(mean, eps, fault, tid == 0);
+
+        if p >= ctx as usize {
+            if tid == 0 {
+                fault.raise(FaultSite::CachePos);
+            }
+            // SAFETY: the positions read above; this thread owns them.
+            unsafe {
+                if is_q {
+                    *q.get_unchecked_mut(base + tid) = f32::NAN;
+                    *q.get_unchecked_mut(base + tid + THREADS) = f32::NAN;
+                } else {
+                    *k.get_unchecked_mut(base + tid) = f32::NAN;
+                    *k.get_unchecked_mut(base + tid + THREADS) = f32::NAN;
+                }
+            }
+            return; // block-uniform: p is the token's
+        }
+        // SAFETY: tid + 64 < 128 <= the gain's length.
+        let (g0, g1) = unsafe {
+            let g = if is_q { gq } else { gk };
+            (*g.get_unchecked(tid), *g.get_unchecked(tid + THREADS))
+        };
+        let n0 = (scale * g0) * x0;
+        let n1 = (scale * g1) * x1;
+        // The value at the index xor 1 is the adjacent lane's: tid and tid + 64
+        // keep their parity, so the partner of each is the other lane's same slot.
+        let (m0, m1) = (warp::shuffle_xor_f32(n0, 1), warp::shuffle_xor_f32(n1, 1));
+        let at = p * HEAD + (tid - tid % 2);
+        // SAFETY: p < ctx and tid - tid % 2 + 65 < 128, so both pairs are inside
+        // row p of the table's ctx rows.
+        let (c0, s0, c1, s1) = unsafe {
+            (
+                *table.get_unchecked(at),
+                *table.get_unchecked(at + 1),
+                *table.get_unchecked(at + THREADS),
+                *table.get_unchecked(at + THREADS + 1),
+            )
+        };
+        let odd = tid % 2 == 1;
+        let (a0, b0) = if odd { (m0, n0) } else { (n0, m0) };
+        let (a1, b1) = if odd { (m1, n1) } else { (n1, m1) };
+        let (r00, r01) = rope_pair_rn(a0, b0, c0, s0);
+        let (r10, r11) = rope_pair_rn(a1, b1, c1, s1);
+        let y0 = if odd { r01 } else { r00 };
+        let y1 = if odd { r11 } else { r10 };
+
+        if is_q {
+            // SAFETY: the positions read above; this thread owns them.
+            unsafe {
+                *q.get_unchecked_mut(base + tid) = y0;
+                *q.get_unchecked_mut(base + tid + THREADS) = y1;
+            }
+            return;
+        }
+        // SAFETY: the positions read above; this thread owns them.
+        unsafe {
+            *k.get_unchecked_mut(base + tid) = y0;
+            *k.get_unchecked_mut(base + tid + THREADS) = y1;
+        }
+        let row = (kh * rows as usize + p % rows as usize) * HEAD;
+        // SAFETY: kh < n_kv and p % rows < rows, so row + 127 < n_kv·rows·128 <= the
+        // planes' lengths; base + tid + 64 < m·n_kv·128 <= v.len(). One
+        // thread per two values of the row; the tokens of one launch hold distinct
+        // positions modulo rows (the launch contract), so no two blocks write one row.
+        unsafe {
+            let (k0, k1) = cache_f16_pair(y0, y1, fault);
+            let (v0, v1) = cache_f16_pair(
+                *v.get_unchecked(base + tid),
+                *v.get_unchecked(base + tid + THREADS),
+                fault,
+            );
+            *cache_k.get_unchecked_mut(row + tid) = k0;
+            *cache_k.get_unchecked_mut(row + tid + THREADS) = k1;
+            *cache_v.get_unchecked_mut(row + tid) = v0;
+            *cache_v.get_unchecked_mut(row + tid + THREADS) = v1;
+        }
+    }
+}
+
 #[cuda_module]
 mod flash_kernels {
     use super::*;
@@ -635,21 +834,34 @@ mod flash_kernels {
     }
 }
 
-/// New ring entries; legacy plane entries stay in their original modules.
+/// New ring entries; legacy plane entries stay in their original modules. The NORM-pair append
+/// serves the plane too (`rows == ctx`): it has no legacy plane entry.
 pub(crate) struct Kernels {
     append: append_kernels::LoadedModule,
+    norm_pair: norm_pair_kernels::LoadedModule,
     flash: flash_kernels::LoadedModule,
 }
 
 impl Kernels {
     pub(crate) fn load(ctx: &Arc<CudaContext>) -> Result<Self, GpuError> {
-        // SAFETY: both embedded modules belong to this crate; every launch is checked below.
+        // SAFETY: the embedded modules belong to this crate; every launch is checked below.
         let append = unsafe { crate::shared_module!(append_kernels, ctx)? };
         // SAFETY: this crate owns this embedded module too.
+        let norm_pair = unsafe { crate::shared_module!(norm_pair_kernels, ctx)? };
+        // SAFETY: this crate owns this embedded module too.
         let flash = unsafe { crate::shared_module!(flash_kernels, ctx)? };
-        Ok(Self { append, flash })
+        Ok(Self {
+            append,
+            norm_pair,
+            flash,
+        })
     }
 
+    /// The head-norm append of `args.m` tokens into `rows` rows a key head, turned by `turn`
+    /// (no turn, NeoX halves or NORM pairs, each over the whole head). `rows < ctx` is a ring
+    /// (key position `p` in row `p mod rows`); `rows == ctx` is a plane, which only the NORM-pair
+    /// turn takes here (the others' plane entries are `rope_neox`'s and `qk_rms`'s).
+    ///
     /// # Safety
     /// Valid positions are distinct modulo `rows`.
     pub(crate) unsafe fn append(
@@ -657,7 +869,7 @@ impl Kernels {
         stream: &CudaStream,
         args: NeoxArgs<'_>,
         rows: usize,
-        rotate: bool,
+        turn: Turn,
     ) -> Result<(), GpuError> {
         const WHAT: &str = "attention_h128::ring_append";
         let NeoxArgs {
@@ -709,7 +921,7 @@ impl Kernels {
             (
                 "table",
                 table.len(),
-                if rotate {
+                if turn != Turn::None {
                     ctx.checked_mul(HEAD)
                         .ok_or_else(|| GpuError::shape(WHAT, "table shape overflow"))?
                 } else {
@@ -739,22 +951,34 @@ impl Kernels {
         let ctx = launch_u32(WHAT, "ctx", ctx)?;
         let rows = launch_u32(WHAT, "rows", rows)?;
         let m = launch_u32(WHAT, "m", m)?;
-        if rotate {
-            let prep = self
-                .append
-                .prepare_head_norm_neox_append_ring(LaunchConfig1D::new(grid, 64, 0))?;
-            self.append.head_norm_neox_append_ring(
-                stream, &prep, gq, gk, table, pos, v, eps, nh, nkv, ctx, rows, m, fault, q, k,
-                cache_k, cache_v,
-            )?;
-        } else {
-            let prep = self
-                .append
-                .prepare_qk_rms_append_ring(LaunchConfig1D::new(grid, 64, 0))?;
-            self.append.qk_rms_append_ring(
-                stream, &prep, gq, gk, pos, v, eps, nh, nkv, ctx, rows, m, fault, q, k, cache_k,
-                cache_v,
-            )?;
+        match turn {
+            Turn::NormPair => {
+                let prep = self
+                    .norm_pair
+                    .prepare_head_norm_rope_norm_append_ring(LaunchConfig1D::new(grid, 64, 0))?;
+                self.norm_pair.head_norm_rope_norm_append_ring(
+                    stream, &prep, gq, gk, table, pos, v, eps, nh, nkv, ctx, rows, m, fault, q, k,
+                    cache_k, cache_v,
+                )?;
+            }
+            Turn::Neox => {
+                let prep = self
+                    .append
+                    .prepare_head_norm_neox_append_ring(LaunchConfig1D::new(grid, 64, 0))?;
+                self.append.head_norm_neox_append_ring(
+                    stream, &prep, gq, gk, table, pos, v, eps, nh, nkv, ctx, rows, m, fault, q, k,
+                    cache_k, cache_v,
+                )?;
+            }
+            Turn::None => {
+                let prep = self
+                    .append
+                    .prepare_qk_rms_append_ring(LaunchConfig1D::new(grid, 64, 0))?;
+                self.append.qk_rms_append_ring(
+                    stream, &prep, gq, gk, pos, v, eps, nh, nkv, ctx, rows, m, fault, q, k,
+                    cache_k, cache_v,
+                )?;
+            }
         }
         Ok(())
     }

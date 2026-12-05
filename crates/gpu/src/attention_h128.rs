@@ -8,7 +8,21 @@
 //! The flash takes eight query heads a key head, with or without per-head sinks, or four with
 //! none. The rope table the caller passes to [`Binding::enqueue`] is built from the layer's own
 //! `Rope`, factors included when the layer has them: the kernels read the table, whatever made
-//! it.
+//! it. A layer's heads turn after their RMS norms one of three ways ([`Turn`]): not at all, in
+//! NeoX halves over the whole head, or in NORM pairs over the whole head — the table is the same
+//! for both turns; which values pair up is the append kernel's.
+//!
+//! A file spells the q, k and v projections as three tensors or as one fused stack
+//! (`attn_qkv.weight`, the q rows, then the k rows, then the v rows: llama.cpp's
+//! `create_tensor_qkv` and `build_qkv`). The binding reads three resident projections either
+//! way: [`split_fused_qkv`] cuts a resident fused stack into the three stems at load, and
+//! [`Binding::load`] takes the fused stack's file type for each.
+//!
+//! [`Binding::enqueue`] is the sub-layer in one call; its stages are public for a body whose join
+//! is not the plain residual add and for the gates that read the nodes between them:
+//! [`Binding::enqueue_norm`], [`Binding::enqueue_qkv`], [`Binding::enqueue_attend`],
+//! [`Binding::enqueue_out`], in that order, each reading what the one before wrote into the
+//! [`Scratch`].
 
 use crate::attention_h128_ring;
 use crate::flash_gqa::{HEAD, window_segments};
@@ -27,6 +41,20 @@ use model::arch::names;
 use model::placement::kernels::attention::{Forms, Head128Scratch};
 
 const WHAT: &str = "attention_h128";
+/// The fused q|k|v stack's stem ([`split_fused_qkv`]).
+const QKV_STEM: &str = "attn_qkv.weight";
+
+/// How a layer's query and key heads turn after their RMS norms, each over the whole head of
+/// [`HEAD`] values by the caller's table row at the token's position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// No rotation (NoPE): the normed heads are appended as they are.
+    None,
+    /// NeoX halves: pair `i` is values `(i, i + HEAD/2)`.
+    Neox,
+    /// NORM pairs (GPT-J, llama's NORM rope): pair `i` is values `(2i, 2i + 1)`.
+    NormPair,
+}
 const SITES: &[SiteTy] = &[
     SiteTy::Q3K,
     SiteTy::Q4K,
@@ -58,6 +86,38 @@ impl Projection {
         cols: usize,
     ) -> Result<Self, GpuError> {
         let ty = site::file_site(file, WHAT, &name, (rows, cols), SITES)?;
+        Self::resident(w, name, ty, rows, cols)
+    }
+
+    /// A part of the file's fused stack `fused`, of the stack's file type `ty`, resident under its
+    /// own stem `name` ([`split_fused_qkv`] put it there); a part the split did not make is
+    /// refused naming the split.
+    fn part(
+        w: &Weights,
+        fused: &str,
+        name: String,
+        ty: SiteTy,
+        (rows, cols): (usize, usize),
+    ) -> Result<Self, GpuError> {
+        if w.get(&name).is_none() {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{name} is not resident: the file spells its q, k and v as the fused stack \
+                     {fused}, which split_fused_qkv cuts into the three stems before the binding loads"
+                ),
+            ));
+        }
+        Self::resident(w, name, ty, rows, cols)
+    }
+
+    fn resident(
+        w: &Weights,
+        name: String,
+        ty: SiteTy,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, GpuError> {
         site::site(w, WHAT, &name, (rows, cols), ty)?;
         Ok(Self {
             name,
@@ -107,7 +167,7 @@ pub struct Binding {
     ctx: usize,
     capacity: usize,
     window: usize,
-    rotate: bool,
+    turn: Turn,
     eps: f32,
     norm: String,
     qnorm: String,
@@ -146,7 +206,7 @@ struct Admitted {
     kv: usize,
     window: usize,
     capacity: usize,
-    rotate: bool,
+    turn: Turn,
     sinks: bool,
 }
 
@@ -154,21 +214,22 @@ fn admit(layer: usize, g: &Gqa, hidden: usize, eps: f32, ctx: usize) -> Result<A
     let heads = g.heads as usize;
     let kv = g.kv_heads as usize;
     // The table is the caller's, so a layer with rope factors is the same rotation launch
-    // as one without: only the values in the table differ.
-    let rotate = match g.rope.mode {
-        RopeMode::None if g.rope.dims == 0 && g.rope.yarn.is_none() && !g.rope.factors => false,
-        RopeMode::Neox
-            if g.rope.dims as usize == HEAD
-                && g.rope.yarn.is_none()
-                && g.rope.base.is_finite()
-                && g.rope.base > 0.0 =>
-        {
-            true
+    // as one without: only the values in the table differ. NORM pairs over the whole head are
+    // `NormTail` at `dims == HEAD`.
+    let whole = g.rope.dims as usize == HEAD
+        && g.rope.yarn.is_none()
+        && g.rope.base.is_finite()
+        && g.rope.base > 0.0;
+    let turn = match g.rope.mode {
+        RopeMode::None if g.rope.dims == 0 && g.rope.yarn.is_none() && !g.rope.factors => {
+            Turn::None
         }
+        RopeMode::Neox if whole => Turn::Neox,
+        RopeMode::NormTail if whole => Turn::NormPair,
         _ => {
             return Err(GpuError::shape(
                 WHAT,
-                "need NoPE or whole-head NeoX without YaRN",
+                "need NoPE, or whole-head NeoX or NORM pairs without YaRN",
             ));
         }
     };
@@ -215,13 +276,15 @@ fn admit(layer: usize, g: &Gqa, hidden: usize, eps: f32, ctx: usize) -> Result<A
         kv,
         window,
         capacity,
-        rotate,
+        turn,
         sinks: g.sinks,
     })
 }
 
 impl Binding {
-    /// Bind actual file and resident formats once. No architecture-name dispatch is involved.
+    /// Bind actual file and resident formats once. No architecture-name dispatch is involved. A
+    /// file that spells the projections as the fused stack holds them resident as the three stems
+    /// [`split_fused_qkv`] made, each of the stack's file type.
     #[allow(
         clippy::too_many_arguments,
         reason = "the loaded layer and its geometry (rust-quality R8)"
@@ -246,6 +309,21 @@ impl Binding {
         let kvwidth =
             a.kv.checked_mul(HEAD)
                 .ok_or_else(|| GpuError::shape(WHAT, "KV width overflow"))?;
+        let fused = names::blk(layer, QKV_STEM);
+        let (q, k, v) = if file.find(&fused).is_some() {
+            let ty = site::file_site(file, WHAT, &fused, (qwidth + 2 * kvwidth, hidden), SITES)?;
+            (
+                Projection::part(w, &fused, names::attn_q(layer), ty, (qwidth, hidden))?,
+                Projection::part(w, &fused, names::attn_k(layer), ty, (kvwidth, hidden))?,
+                Projection::part(w, &fused, names::attn_v(layer), ty, (kvwidth, hidden))?,
+            )
+        } else {
+            (
+                Projection::load(file, w, names::attn_q(layer), qwidth, hidden)?,
+                Projection::load(file, w, names::attn_k(layer), kvwidth, hidden)?,
+                Projection::load(file, w, names::attn_v(layer), kvwidth, hidden)?,
+            )
+        };
         Ok(Self {
             layer,
             hidden,
@@ -254,7 +332,7 @@ impl Binding {
             ctx,
             capacity: a.capacity,
             window: a.window,
-            rotate: a.rotate,
+            turn: a.turn,
             eps,
             norm: vector(file, w, names::attn_norm(layer), hidden)?,
             qnorm: vector(file, w, names::attn_q_norm(layer), HEAD)?,
@@ -263,9 +341,9 @@ impl Binding {
                 .sinks
                 .then(|| vector(file, w, names::attn_sinks(layer), a.heads))
                 .transpose()?,
-            q: Projection::load(file, w, names::attn_q(layer), qwidth, hidden)?,
-            k: Projection::load(file, w, names::attn_k(layer), kvwidth, hidden)?,
-            v: Projection::load(file, w, names::attn_v(layer), kvwidth, hidden)?,
+            q,
+            k,
+            v,
             o: Projection::load(file, w, names::attn_output(layer), hidden, qwidth)?,
         })
     }
@@ -278,6 +356,11 @@ impl Binding {
     pub fn window(&self) -> usize {
         self.window
     }
+    /// How the layer's heads turn after their norms.
+    #[must_use]
+    pub fn turn(&self) -> Turn {
+        self.turn
+    }
     /// Maximum append-then-attend chunk. Plane rows have no overwrite hazard.
     #[must_use]
     pub fn chunk_rows(&self) -> usize {
@@ -288,9 +371,9 @@ impl Binding {
         }
     }
 
-    /// Full attention sub-layer: RMS, Q/K/V, head RMS and optional NeoX, append,
-    /// attention (sink-folded when the layer has sinks), O projection, residual. Every
-    /// scratch cell read is written.
+    /// Full attention sub-layer: RMS, Q/K/V, head RMS and the layer's turn, append,
+    /// attention (sink-folded when the layer has sinks), O projection, residual: the four
+    /// stages in order, then `x1 = x + delta`. Every scratch cell read is written.
     ///
     /// # Safety
     /// `pos[0..m]` are consecutive absolute positions and `n_keys[t] == pos[t] + 1`.
@@ -314,44 +397,110 @@ impl Binding {
         m: usize,
         rope: &RopeRows,
     ) -> Result<(), GpuError> {
+        // Every shape is refused before the first launch, not between stages.
+        self.fits(s, m)?;
+        self.attend_fits(cache, pos, n_keys, m, rope)?;
+        if x.len() < m * self.hidden || x1.len() < m * self.hidden {
+            return Err(self.misfit(m));
+        }
+        self.enqueue_norm(gpu, w, s, x, m)?;
+        self.enqueue_qkv(gpu, w, k, s, m)?;
+        // SAFETY: this method's contract is the stage's.
+        unsafe { self.enqueue_attend(gpu, w, k, s, cache, pos, n_keys, m, rope)? };
+        self.enqueue_out(gpu, w, k, s, m)?;
+        gpu.elem()
+            .enqueue_add(gpu.stream(), x, &s.delta, m * self.hidden, x1)
+    }
+
+    fn misfit(&self, m: usize) -> GpuError {
+        GpuError::shape(
+            WHAT,
+            format!(
+                "layer {} incompatible scratch/cache/rows: m={m}",
+                self.layer
+            ),
+        )
+    }
+
+    /// `m` rows fit the scratch and one append-then-attend chunk of this layer.
+    fn fits(&self, s: &Scratch, m: usize) -> Result<(), GpuError> {
         if m == 0
             || m > s.rows
             || m > self.chunk_rows()
             || s.hidden != self.hidden
             || s.heads != self.heads
             || s.kv != self.kv
-            || cache.capacity != self.capacity
+        {
+            return Err(self.misfit(m));
+        }
+        Ok(())
+    }
+
+    /// The cache, the positions and the table fit stage 3 for `m` rows.
+    fn attend_fits(
+        &self,
+        cache: &Cache,
+        pos: &DeviceBuffer<u32>,
+        n_keys: &DeviceBuffer<u32>,
+        m: usize,
+        rope: &RopeRows,
+    ) -> Result<(), GpuError> {
+        if cache.capacity != self.capacity
             || cache.kv != self.kv
-            || x.len() < m * self.hidden
-            || x1.len() < m * self.hidden
             || pos.len() < m
             || n_keys.len() < m
-            || (self.rotate && (rope.width != HEAD || rope.rows() < self.ctx))
+            || (self.turn != Turn::None && (rope.width != HEAD || rope.rows() < self.ctx))
         {
-            return Err(GpuError::shape(
-                WHAT,
-                format!(
-                    "layer {} incompatible scratch/cache/rows: m={m}",
-                    self.layer
-                ),
-            ));
+            return Err(self.misfit(m));
         }
-        let stream = gpu.stream();
-        let fault = gpu.layer_sink(self.layer)?;
-        let wide = WideKernels {
-            gemm: &k.gemm,
-            g32: Some(&k.g32),
-        };
+        Ok(())
+    }
+
+    /// Stage 1: the input RMS norm of `m` rows of `x` by `attn_norm`, into the scratch's normed
+    /// rows ([`Scratch::normed`]).
+    pub fn enqueue_norm(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        s: &mut Scratch,
+        x: &DeviceBuffer<f32>,
+        m: usize,
+    ) -> Result<(), GpuError> {
+        self.fits(s, m)?;
+        if x.len() < m * self.hidden {
+            return Err(self.misfit(m));
+        }
         gpu.elem().enqueue_rms_norm(
-            stream,
+            gpu.stream(),
             x,
             w.f32_buf(WHAT, &self.norm)?,
             self.eps,
             self.hidden,
             m,
             &mut s.xn,
-        )?;
-        k.gemm.enqueue_route_dense(stream, m, &mut s.route, fault)?;
+        )
+    }
+
+    /// Stage 2: the dense route of `m` rows (which [`Binding::enqueue_out`] reads too), the
+    /// input's typed forms, and the q, k and v projections of the scratch's normed rows into its
+    /// q, k and v rows ([`Scratch::q`], [`Scratch::k`], [`Scratch::v`]).
+    pub fn enqueue_qkv(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        k: &Kernels,
+        s: &mut Scratch,
+        m: usize,
+    ) -> Result<(), GpuError> {
+        self.fits(s, m)?;
+        let fault = gpu.layer_sink(self.layer)?;
+        let wide = WideKernels {
+            gemm: &k.gemm,
+            g32: Some(&k.g32),
+        };
+        k.gemm
+            .enqueue_route_dense(gpu.stream(), m, &mut s.route, fault)?;
+        s.routed = m;
         s.input.quantize(
             gpu,
             &wide,
@@ -365,7 +514,35 @@ impl Binding {
         self.k
             .enqueue(gpu, w, &wide, &s.input, &s.xn, &s.route, m, &mut s.k)?;
         self.v
-            .enqueue(gpu, w, &wide, &s.input, &s.xn, &s.route, m, &mut s.v)?;
+            .enqueue(gpu, w, &wide, &s.input, &s.xn, &s.route, m, &mut s.v)
+    }
+
+    /// Stage 3: the head RMS norms and the layer's turn of the scratch's q and k rows in place,
+    /// their append with the v rows to `cache`, and the attention into the scratch's attended
+    /// rows ([`Scratch::attended`]).
+    ///
+    /// # Safety
+    /// As [`Binding::enqueue`]'s.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "borrowed layer launch state (rust-quality R8)"
+    )]
+    pub unsafe fn enqueue_attend(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        k: &Kernels,
+        s: &mut Scratch,
+        cache: &mut Cache,
+        pos: &DeviceBuffer<u32>,
+        n_keys: &DeviceBuffer<u32>,
+        m: usize,
+        rope: &RopeRows,
+    ) -> Result<(), GpuError> {
+        self.fits(s, m)?;
+        self.attend_fits(cache, pos, n_keys, m, rope)?;
+        let stream = gpu.stream();
+        let fault = gpu.layer_sink(self.layer)?;
         let gq = w.f32_buf(WHAT, &self.qnorm)?;
         let gk = w.f32_buf(WHAT, &self.knorm)?;
         let sinks = self
@@ -376,7 +553,7 @@ impl Binding {
         // SAFETY: positions and initialized retained rows are the caller's contract;
         // chunk_rows prevents wrapped appends from destroying an earlier row's window.
         unsafe {
-            k.enqueue_append(
+            k.enqueue_append_turn(
                 stream,
                 NeoxArgs {
                     q: &mut s.q,
@@ -396,7 +573,7 @@ impl Binding {
                     cache_v: &mut cache.v,
                 },
                 self.capacity,
-                self.rotate,
+                self.turn,
             )?;
         }
         k.enqueue_attention(
@@ -419,7 +596,36 @@ impl Binding {
             },
             self.heads,
             self.capacity,
-        )?;
+        )
+    }
+
+    /// Stage 4: the O projection of the scratch's attended rows into its delta rows
+    /// ([`Scratch::delta`]), over the route [`Binding::enqueue_qkv`] wrote for the same `m`
+    /// (another `m` is refused by name).
+    pub fn enqueue_out(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        k: &Kernels,
+        s: &mut Scratch,
+        m: usize,
+    ) -> Result<(), GpuError> {
+        self.fits(s, m)?;
+        if s.routed != m {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "layer {}: the O projection of {m} rows reads the route enqueue_qkv wrote, \
+                     which is for {} rows",
+                    self.layer, s.routed
+                ),
+            ));
+        }
+        let fault = gpu.layer_sink(self.layer)?;
+        let wide = WideKernels {
+            gemm: &k.gemm,
+            g32: Some(&k.g32),
+        };
         s.output
             .quantize(gpu, &wide, fault, &s.attended, m, &[self.o.ty])?;
         self.o.enqueue(
@@ -431,10 +637,53 @@ impl Binding {
             &s.route,
             m,
             &mut s.delta,
-        )?;
-        gpu.elem()
-            .enqueue_add(stream, x, &s.delta, m * self.hidden, x1)
+        )
     }
+}
+
+/// Cut layer `layer`'s resident fused q|k|v stack (`attn_qkv.weight`, the file's spelling when
+/// it has one) into the three stems [`Binding::load`] reads — `attn_q` the first `heads ·`
+/// [`HEAD`] rows, `attn_k` the next `kv_heads ·` [`HEAD`], `attn_v` the last `kv_heads ·` [`HEAD`]
+/// (llama.cpp's `build_qkv` views) — in the stack's own resident format, freeing the stack.
+/// `Ok(false)` for a file that spells three tensors. A stack that is not resident, or whose rows
+/// are not the three parts', is refused by name. Load-time only.
+pub fn split_fused_qkv(
+    file: &Split,
+    w: &mut Weights,
+    stream: &cuda_core::CudaStream,
+    layer: usize,
+    g: &Gqa,
+) -> Result<bool, GpuError> {
+    let fused = names::blk(layer, QKV_STEM);
+    if file.find(&fused).is_none() {
+        return Ok(false);
+    }
+    let q = g.heads as usize * HEAD;
+    let kv = g.kv_heads as usize * HEAD;
+    let rows = w
+        .get(&fused)
+        .ok_or_else(|| GpuError::tensor(WHAT, &fused, "a resident fused q|k|v stack"))?
+        .rows();
+    if g.head_dim as usize != HEAD || g.value_dim as usize != HEAD || rows != q + 2 * kv {
+        return Err(GpuError::shape(
+            WHAT,
+            format!(
+                "{fused} holds {rows} rows; layer {layer}'s {} query and {} key heads of {}/{} \
+                 values make {} q, {kv} k and {kv} v rows",
+                g.heads, g.kv_heads, g.head_dim, g.value_dim, q
+            ),
+        ));
+    }
+    let kv_part = format!("{fused}#kv");
+    w.split_rows(stream, &fused, q, names::attn_q(layer), kv_part.clone())?;
+    w.split_rows(
+        stream,
+        &kv_part,
+        kv,
+        names::attn_k(layer),
+        names::attn_v(layer),
+    )?;
+    Ok(true)
 }
 
 /// Only the physical cache travels with a slot. Logical retention stays in runtime::Store.
@@ -491,7 +740,8 @@ impl Kernels {
         0
     }
 
-    /// Head RMS and append, with independent rotation and physical capacity.
+    /// Head RMS and append, with independent rotation and physical capacity: NoPE or whole-head
+    /// NeoX ([`Kernels::enqueue_append_turn`] with [`Turn::None`] or [`Turn::Neox`]).
     /// # Safety
     /// Valid absolute positions are distinct modulo `rows`.
     pub unsafe fn enqueue_append(
@@ -501,11 +751,28 @@ impl Kernels {
         rows: usize,
         rotate: bool,
     ) -> Result<(), GpuError> {
-        if rows != args.ctx {
+        let turn = if rotate { Turn::Neox } else { Turn::None };
+        // SAFETY: this method's contract is the callee's.
+        unsafe { self.enqueue_append_turn(stream, args, rows, turn) }
+    }
+
+    /// Head RMS, the turn `turn` and the append into `rows` rows a key head: a ring when `rows <
+    /// args.ctx`, the plane at `rows == args.ctx`. The NORM-pair turn has one entry for both (the
+    /// ring's, with `rows == ctx`); NoPE and NeoX keep their plane entries.
+    /// # Safety
+    /// Valid absolute positions are distinct modulo `rows`.
+    pub unsafe fn enqueue_append_turn(
+        &self,
+        stream: &cuda_core::CudaStream,
+        args: NeoxArgs<'_>,
+        rows: usize,
+        turn: Turn,
+    ) -> Result<(), GpuError> {
+        if rows != args.ctx || turn == Turn::NormPair {
             // SAFETY: this method's caller guarantees distinct physical rows.
-            return unsafe { self.ring.append(stream, args, rows, rotate) };
+            return unsafe { self.ring.append(stream, args, rows, turn) };
         }
-        if rotate {
+        if turn == Turn::Neox {
             // SAFETY: distinct modulo the full plane means distinct plane positions.
             unsafe { self.rope.enqueue_head_norm_neox_append(stream, args) }
         } else {
@@ -580,6 +847,8 @@ pub struct Scratch {
     input: WideActs,
     output: WideActs,
     route: GemmRoute,
+    /// The rows the dense route was last written for ([`Binding::enqueue_qkv`]); 0 before.
+    routed: usize,
 }
 
 fn layout(
@@ -634,7 +903,43 @@ impl Scratch {
             input: WideActs::new(stream, input, rows, hidden)?,
             output: WideActs::new(stream, output, rows, heads * HEAD)?,
             route: GemmRoute::new(stream, rows, 1)?,
+            routed: 0,
         })
+    }
+
+    /// The normed input rows, `rows` of `hidden` f32, row-major: [`Binding::enqueue_norm`]
+    /// writes them and [`Binding::enqueue_qkv`] reads them. Writable, so a caller that holds the
+    /// normed rows already (a gate's dumped input) starts at stage 2.
+    pub fn normed_mut(&mut self) -> &mut DeviceBuffer<f32> {
+        &mut self.xn
+    }
+    /// The query rows: token-major, `heads` heads of [`HEAD`] values a token. After
+    /// [`Binding::enqueue_qkv`] the projection; after [`Binding::enqueue_attend`] normed and
+    /// turned.
+    #[must_use]
+    pub fn q(&self) -> &DeviceBuffer<f32> {
+        &self.q
+    }
+    /// The key rows, `kv` heads a token, as [`Scratch::q`].
+    #[must_use]
+    pub fn k(&self) -> &DeviceBuffer<f32> {
+        &self.k
+    }
+    /// The value rows, `kv` heads a token, [`Binding::enqueue_qkv`]'s projection.
+    #[must_use]
+    pub fn v(&self) -> &DeviceBuffer<f32> {
+        &self.v
+    }
+    /// The attention's output rows, `heads` heads of [`HEAD`] values a token
+    /// ([`Binding::enqueue_attend`]).
+    #[must_use]
+    pub fn attended(&self) -> &DeviceBuffer<f32> {
+        &self.attended
+    }
+    /// The O projection's rows, `hidden` f32 a token ([`Binding::enqueue_out`]).
+    #[must_use]
+    pub fn delta(&self) -> &DeviceBuffer<f32> {
+        &self.delta
     }
     /// Exact device allocation, including typed activation forms and the dense route table.
     pub fn planned_bytes(bindings: &[Binding], rows: usize) -> Result<usize, GpuError> {
@@ -730,10 +1035,10 @@ mod tests {
         let sliding = admitted(&layer(neox(false), Some(256))).expect("sliding");
         assert_eq!((sliding.heads, sliding.kv, sliding.window), (16, 4, 256));
         assert_eq!(sliding.capacity, 768);
-        assert!(sliding.rotate && !sliding.sinks);
+        assert!(sliding.turn == Turn::Neox && !sliding.sinks);
         let full = admitted(&layer(neox(true), None)).expect("full");
         assert_eq!((full.window, full.capacity), (0, 4096));
-        assert!(full.rotate && !full.sinks);
+        assert!(full.turn == Turn::Neox && !full.sinks);
     }
 
     /// The group of eight with sinks keeps its admission, and the sinks are carried.
@@ -795,17 +1100,23 @@ mod tests {
             yarn: None,
             factors: false,
         };
-        assert!(!admitted(&layer(nope, None)).expect("nope").rotate);
+        assert_eq!(admitted(&layer(nope, None)).expect("nope").turn, Turn::None);
         let nope_factors = Rope {
             factors: true,
             ..nope
         };
-        assert!(refusal(admitted(&layer(nope_factors, None))).contains("NoPE or whole-head NeoX"));
+        assert!(
+            refusal(admitted(&layer(nope_factors, None)))
+                .contains("NoPE, or whole-head NeoX or NORM pairs")
+        );
         let partial = Rope {
             dims: 64,
             ..neox(true)
         };
-        assert!(refusal(admitted(&layer(partial, None))).contains("NoPE or whole-head NeoX"));
+        assert!(
+            refusal(admitted(&layer(partial, None)))
+                .contains("NoPE, or whole-head NeoX or NORM pairs")
+        );
     }
 
     /// The per-head output gate is the gate kernel's launch: refused by name, not run silently
@@ -823,5 +1134,68 @@ mod tests {
                 "{e}"
             );
         }
+    }
+
+    /// Ergo's two layer kinds at its own shapes (64 query heads over 8 key heads of 128, base 1e6):
+    /// a window-512 layer turns in NORM pairs over a ring whose append-then-attend chunk holds a
+    /// whole prompt batch of 512 rows (1,024 rows, chunk 513), and a full layer turns nothing over
+    /// the plane. Mutants: `NormTail` admitted as the NeoX turn; the arm dropped (refused).
+    #[test]
+    fn ergo_layers_turn_in_norm_pairs_or_not_at_all() {
+        let norm = Rope {
+            mode: RopeMode::NormTail,
+            ..neox(false)
+        };
+        let ergo = |rope: Rope, window: Option<u32>| Gqa {
+            heads: 64,
+            kv_heads: 8,
+            ..layer(rope, window)
+        };
+        let windowed = admitted(&ergo(norm, Some(512))).expect("the window layer");
+        assert_eq!(windowed.turn, Turn::NormPair);
+        assert_eq!((windowed.window, windowed.capacity), (512, 1024));
+        assert_eq!(windowed.capacity - windowed.window + 1, 513);
+        let nope = Rope {
+            mode: RopeMode::None,
+            dims: 0,
+            base: 0.0,
+            yarn: None,
+            factors: false,
+        };
+        let full = admitted(&ergo(nope, None)).expect("the full layer");
+        assert_eq!(
+            (full.turn, full.window, full.capacity),
+            (Turn::None, 0, 4096)
+        );
+    }
+
+    /// NORM pairs are admitted over the whole head only, without YaRN: a NORM tail over part of
+    /// the head (the GPT-J tail of another family) is refused by name, not turned as a whole head.
+    #[test]
+    fn a_partial_norm_tail_is_refused() {
+        let partial = Rope {
+            mode: RopeMode::NormTail,
+            dims: 64,
+            ..neox(false)
+        };
+        assert!(
+            refusal(admitted(&layer(partial, Some(512))))
+                .contains("NoPE, or whole-head NeoX or NORM pairs")
+        );
+        let yarn = Rope {
+            mode: RopeMode::NormTail,
+            yarn: Some(model::arch::models::Yarn {
+                factor: 4.0,
+                orig_ctx: 4096,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                magnitude: 1.0,
+            }),
+            ..neox(false)
+        };
+        assert!(
+            refusal(admitted(&layer(yarn, None)))
+                .contains("NoPE, or whole-head NeoX or NORM pairs")
+        );
     }
 }

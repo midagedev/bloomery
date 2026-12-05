@@ -1171,3 +1171,11 @@ required-features = ["ernie55"]
 [[bin]]
 name = "gate_ernie55_trunk"
 required-features = ["ernie55"]
+
+# ---- ergo4 (round 4 of the Ergo body, appended block) ----
+# ergo-attn: Amazon Ergo's attention on the card (the head-128 binding over the cut's GGUF twin: the fused q|k|v stack cut
+# into three stems, the q/k head norms, the NORM-pair turn on the window-512 layers over the ring, the NoPE plane layer)
+# against mainline llama.cpp's frozen sets a-e (refset family lcpp-ergo).
+[[bin]]
+name = "gate_ergo_attn"
+required-features = ["gpu"]

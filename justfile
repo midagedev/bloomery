@@ -5443,3 +5443,14 @@ gate-gpu-inkling2v-tower:
     ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-inkling2v-tower && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features vision --release --bin gate_inkling2v_tower && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2v_tower'
 
 # --- end ivis2 ---
+
+# --- ergo4 (round 4 of the Ergo body, appended block) ---
+# Amazon Ergo's attention on one card (gate_ergo_attn's doc): the head-128 binding over the cut's GGUF twin
+# (/models/fixtures/ergo-gguf/ergo-cut.gguf, the file refset family lcpp-ergo was dumped from) — the fused q|k|v stack cut into
+# three stems, the q/k head norms, the NORM-pair turn on the window-512 layers over a 1,024-row ring and the NoPE layer over the
+# plane — against mainline llama.cpp's frozen sets a-e: the input norm, the projections, the normed and turned heads, the attention
+# rows (an f64 re-dot and the dumped kqv_out, set e past the 512-key edge over three ubatches) and the O projection's post norm.
+# Fixture-only: the sets are the cut's twin's, and no real-tier set exists. One card (any idle one).
+gate-gpu-ergo-attn:
+    BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ergo-attn && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_ergo_attn && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ergo_attn'
+# --- end ergo4 ---
