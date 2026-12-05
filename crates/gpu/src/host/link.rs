@@ -278,10 +278,22 @@ struct End<W, P = MappedHost> {
     page: Arc<P>,
 }
 
+/// What one pass of an end's relay found ([`Side::pass`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// Nothing new; the end carries on.
+    Idle,
+    /// A generation posted or delivered.
+    Moved,
+    /// The end stopped carrying for good: [`Side::broken`] names why.
+    Ended,
+}
+
 /// What a pump thread and the host do with an end, whatever its wire.
 trait Side<P = MappedHost>: Send + Sync {
-    /// One pass of the end's relay; `true` when anything moved.
-    fn pass(&self) -> bool;
+    /// One pass of the end's relay: whether a generation moved, and whether
+    /// the end stopped carrying for good ([`Half::pass`]).
+    fn pass(&self) -> Pass;
     /// Stop carrying the counter at byte `off`; the end that reads it sets
     /// it to `v`.
     fn release(&self, off: usize, v: u32);
@@ -330,9 +342,14 @@ impl<W, P> End<W, P> {
 }
 
 impl<W: Wire, P: Page> Side<P> for End<W, P> {
-    fn pass(&self) -> bool {
+    fn pass(&self) -> Pass {
         let (half, wire) = &mut *self.lock();
-        half.pass(&*self.page, wire)
+        let moved = half.pass(&*self.page, wire);
+        match (half.broken().is_some(), moved) {
+            (true, _) => Pass::Ended,
+            (false, true) => Pass::Moved,
+            (false, false) => Pass::Idle,
+        }
     }
 
     fn release(&self, off: usize, v: u32) {
@@ -399,6 +416,12 @@ impl<W: Wire, P: Page> Side<P> for End<W, P> {
 /// while nothing moves. It floats ([`threads::helper::spawn_helper`]) unless
 /// a placement is asked ([`Pump::start_at`]): a load on a step thread pinned
 /// to one cpu would otherwise hand it that cpu.
+///
+/// The thread ends by itself once one of its ends stopped carrying for good
+/// ([`Pass::Ended`]): that end passes nothing again, so a loop that keeps
+/// passing it burns a cpu until the pump drops, and a server's orderly stop
+/// drops none, its engine being left to the process exit. The end holds why
+/// ([`Side::broken`]); [`Pump::ended`] says the thread is gone.
 struct Pump {
     quit: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -424,7 +447,20 @@ impl Pump {
                 while !quit.load(Ordering::Acquire) {
                     let mut moved = false;
                     for s in &sides {
-                        moved |= s.pass();
+                        match s.pass() {
+                            Pass::Moved => moved = true,
+                            Pass::Idle => {}
+                            Pass::Ended => {
+                                // One line, so an idle server shows why its link stopped; a
+                                // failed stderr write must not panic the thread.
+                                let why = s.broken().unwrap_or_default();
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "tier-link-pump: an end stopped carrying ({why}); the pump ends"
+                                );
+                                return;
+                            }
+                        }
                     }
                     if !moved {
                         std::thread::yield_now();
@@ -440,7 +476,8 @@ impl Pump {
     }
 
     /// Why the link stopped carrying, if the thread ended while the pump
-    /// still lives (it panicked).
+    /// still lives: an end of its that stopped carrying for good
+    /// ([`Pass::Ended`]), or a panic of the thread's.
     fn ended(&self) -> Option<String> {
         self.thread
             .as_ref()
@@ -1230,8 +1267,8 @@ impl Link {
 impl<P: Page> Mirror<P> {
     /// One pass of each end; `true` when anything moved.
     fn pass(&self) -> bool {
-        let s = self.stage.pass();
-        s | self.tier.pass()
+        let (s, t) = (self.stage.pass(), self.tier.pass());
+        s == Pass::Moved || t == Pass::Moved
     }
 
     /// [`Link::run_on`]'s step, after a release has dropped the ends' locks.
@@ -1326,7 +1363,11 @@ pub(super) mod tests {
                 .find(|c| c.reader == Reader::Stage)
                 .expect("a writer");
             link.store(done.counter, 1);
-            assert!(!end.pass(), "the completion queue must fail after posting");
+            assert_ne!(
+                end.pass(),
+                Pass::Moved,
+                "the completion queue must fail after posting"
+            );
             assert_eq!(
                 end.broken().as_deref(),
                 Some("completion queue polling failed")

@@ -783,7 +783,7 @@ pub(super) mod tests {
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
-    use super::super::{DRAIN, End, Memory, Mirror, Pump, Side};
+    use super::super::{DRAIN, End, Memory, Mirror, Pass, Pump, Side};
     use super::{Crossing, Half, Move, Page, PostCols, Reader, Relay, Span, TAIL_LINE, Wire};
     use crate::host::step::RELEASE;
 
@@ -1385,7 +1385,11 @@ pub(super) mod tests {
                         page.word(ROWS).store(7, Ordering::Relaxed);
                         page.word(CNT_1).fetch_add(1, Ordering::Release);
                         page.word(PROG_1).fetch_add(1, Ordering::Release);
-                        assert!(!tier.pass(), "a tier carried a done during release");
+                        assert_ne!(
+                            tier.pass(),
+                            Pass::Moved,
+                            "a tier carried a done during release"
+                        );
                     }
                 })),
                 skip_first: false,
@@ -1401,7 +1405,11 @@ pub(super) mod tests {
                 assert_eq!(tier.word(GO).load(Ordering::Acquire), 0);
                 page.word(IMAGE).store(11, Ordering::Relaxed);
                 page.word(GO_1).fetch_add(1, Ordering::Release);
-                assert!(!stage.pass(), "the stage carried a go during release");
+                assert_ne!(
+                    stage.pass(),
+                    Pass::Moved,
+                    "the stage carried a go during release"
+                );
             }
         }));
         let m = Mirror {
@@ -1778,5 +1786,50 @@ pub(super) mod tests {
             let refused = Half::new(done(bad), Reader::Tier, TAIL, &*mem(), PostCols::default());
             assert!(refused.is_err_and(|e| e.contains("counts")));
         }
+    }
+
+    // A pump ends by itself once one of its ends stopped carrying for good. The stage's wire
+    // refuses a post: its end breaks by the wire's name, and the pump's thread ends within the
+    // bound, where it used to keep passing the dead end until the link dropped — a server's
+    // orderly stop drops none, its engine being left to the process exit. Ends that carry end
+    // no pump: over the loopback's wire the thread runs until the pump drops.
+    #[test]
+    fn a_pump_ends_once_an_end_stopped_carrying() {
+        const BOUND: Duration = Duration::from_secs(5);
+        let (stage, tier) = (page(&[]), page(&[]));
+        let m = link(&stage, &tier, wire(&stage, &tier), wire(&tier, &stage));
+        let carrying =
+            Pump::start(vec![Arc::clone(&m.stage), Arc::clone(&m.tier)]).expect("a pump thread");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(carrying.ended(), None, "ends that carry end no pump");
+        drop(carrying);
+
+        let (stage, tier) = (page(&[]), page(&[]));
+        let m = link(&stage, &tier, Refuse, wire(&tier, &stage));
+        let dead = Pump::start(vec![Arc::clone(&m.stage)]).expect("a pump thread");
+        stage.word(GO).fetch_add(1, Ordering::Release);
+        let until = Instant::now() + BOUND;
+        while m.stage.broken().is_none() && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            m.stage.broken().as_deref(),
+            Some("the test wire failed a post"),
+            "the end names why it stopped carrying"
+        );
+        while dead.ended().is_none() && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            dead.ended().as_deref(),
+            Some("the link's pump thread has ended"),
+            "the pump's thread ends by itself once its end stopped carrying"
+        );
+        assert_eq!(
+            m.broken().as_deref(),
+            Some("the test wire failed a post"),
+            "the link names the end's why"
+        );
+        drop(dead);
     }
 }

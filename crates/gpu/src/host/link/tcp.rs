@@ -1275,4 +1275,53 @@ mod tests {
             );
         }
     }
+
+    // The other end's stream closes mid-link, as a tier_server's process dying closes it: the
+    // receiver names the closed peer, the stage's end breaks by that name, and its pump's
+    // thread ends by itself within the bound, where it used to keep passing the dead end until
+    // the link dropped. The link names the end's why: it reads the ends before the pumps.
+    #[test]
+    fn a_pump_ends_once_the_other_end_closed_the_link() {
+        let (stage, tier) = (page(), page());
+        let (sw, tw) = pair(&stage, &tier);
+        let half = |side, p: &Arc<Mem>| {
+            Half::new(row(), side, TAIL, &**p, PostCols::default())
+                .expect("the model row fits before the tail")
+        };
+        let tier_end: Arc<End<Tcp<Mem>, Mem>> =
+            Arc::new(End::new(half(Reader::Tier, &tier), tw, Arc::clone(&tier)));
+        let tier_side: Arc<dyn Side<Mem>> = tier_end.clone();
+        let mut m = Mirror {
+            pumps: Vec::new(),
+            stage: Arc::new(End::new(
+                half(Reader::Stage, &stage),
+                sw,
+                Arc::clone(&stage),
+            )),
+            tier: tier_side,
+            run_on: None,
+        };
+        m.pumps = [&m.stage, &m.tier]
+            .map(|e| Pump::start(vec![Arc::clone(e)]).expect("a pump thread"))
+            .into();
+        assert_eq!(m.broken(), None, "a link whose both ends carry is whole");
+        // The tier's end of the stream: its socket shut, its receiver joined.
+        let closed = tier_end.lock().1.conn.take();
+        drop(closed);
+        let until = Instant::now() + BOUND;
+        while m.pumps[0].ended().is_none() && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            m.pumps[0].ended().as_deref(),
+            Some("the link's pump thread has ended"),
+            "the stage's pump ends by itself once the other end closed the link"
+        );
+        assert_eq!(
+            m.broken().as_deref(),
+            Some("the other end closed the link"),
+            "the link names the wire's cause"
+        );
+        m.pumps.clear();
+    }
 }
