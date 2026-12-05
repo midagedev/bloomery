@@ -263,7 +263,9 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               one captured step per id (`prefill=step`); a prompt of nine ids or more \
               leaves other bits under the ubatch walk than under steps. Steps are \
               refused by name beside the MTP draft and a `BLOOMERY_RESIDENCY` word other \
-              than `off` (unset resolves `off`).",
+              than `off` (unset resolves `off`). `generate_ergo`: `batch` is Ergo's prompt \
+              pass (`gpu_ergo::pass`, 512-row units with the plan's prompt reserve), `steps` \
+              one decode step per id; `--dump` and `--imatrix` always step.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,

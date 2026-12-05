@@ -1,18 +1,64 @@
-//! The prompt walk: the prompt's ids one step each, the captured step's chain, from the model's
-//! position. The body has no prompt batch (no MXFP4 32-value prompt GEMM yet): a prompt of `n` ids
-//! is `n` steps, so the last row's logits are the step's and every store row is what the steps
-//! write.
+//! The prompt walk: on a load with the prompt pass ([`crate::pass::attach`]) the prompt's ids as
+//! units of the pass's rows, each unit through every layer at once over the host tier's batch port
+//! ([`crate::pass::prompt`]); on a load without it the ids one step each, the captured step's
+//! chain, from the model's position ([`prompt_steps`]: the last row's logits are the step's and
+//! every store row is what the steps write). Which of the two a load takes is
+//! [`PrefillMode`]'s (`BLOOMERY_PREFILL`, [`prefill_mode`]): a load that feeds in batches plans the
+//! pass's bytes as its prompt reserve ([`prefill_inputs`]) and takes [`crate::pass::attach`].
 
 use bloomery_gpu::GpuError;
+use bloomery_levers::Levers;
+use model::arch::ergo::place::PlanInputs;
 
-use crate::body::{ErgoModel, shape};
+use crate::body::{ErgoModel, WHAT, shape};
+use crate::pass::pass_bytes;
+
+pub use runtime::prompt::PrefillMode;
+
+/// The prompt `ids` from the model's position: the pass's units on a load that made the pass, the
+/// steps on one that did not; the argmax after the last. An empty prompt is refused by name.
+pub fn prompt(m: &mut ErgoModel, ids: &[u32]) -> Result<u32, GpuError> {
+    if m.body(WHAT)?.pass.is_some() {
+        return crate::pass::prompt(m, ids);
+    }
+    prompt_steps(m, ids)
+}
 
 /// Run `ids` one step each from the model's position; the last step's argmax. An empty prompt is
 /// refused by name.
-pub fn prompt(m: &mut ErgoModel, ids: &[u32]) -> Result<u32, GpuError> {
+pub fn prompt_steps(m: &mut ErgoModel, ids: &[u32]) -> Result<u32, GpuError> {
     let mut last = None;
     for &id in ids {
         last = Some(m.step(&[id])?);
     }
     last.ok_or_else(|| shape("an empty prompt: no step to run"))
+}
+
+/// How a load feeds its prompt, as `levers` read `BLOOMERY_PREFILL` (`Levers::prefill`; unset is
+/// `batch`): the feed [`prefill_inputs`] plans for. Refused by name for a word that is neither
+/// feed's.
+pub fn prefill_mode(levers: &Levers) -> Result<PrefillMode, GpuError> {
+    PrefillMode::from_name(levers.prefill()).ok_or_else(|| {
+        shape(format!(
+            "BLOOMERY_PREFILL={}: batch or steps",
+            levers.prefill()
+        ))
+    })
+}
+
+/// `inputs` as a load that feeds its prompt as `prefill` plans with: under
+/// [`PrefillMode::Batch`] the pass's bytes of units of up to `rows` rows ([`pass_bytes`]) are the
+/// plan's prompt reserve, and the load then makes the pass ([`crate::pass::attach`]); under
+/// [`PrefillMode::Steps`] the load makes none and the reserve is 0. [`pass_bytes`]'s refusals
+/// (`rows` outside `1 ..= PASS_ROWS`, the description's).
+pub fn prefill_inputs(
+    inputs: PlanInputs,
+    prefill: PrefillMode,
+    rows: usize,
+) -> Result<PlanInputs, GpuError> {
+    let reserve = match prefill {
+        PrefillMode::Batch => pass_bytes(&inputs, rows)?,
+        PrefillMode::Steps => 0,
+    };
+    Ok(inputs.with_prompt_reserve(reserve))
 }

@@ -1215,3 +1215,12 @@ required-features = ["ergo"]
 name = "generate_ergo"
 required-features = ["ergo"]
 # --- end ergo7 ---
+
+# --- ergopp (round ergopp, appended; the lead merges in order) ---
+# gate_ergo_prefill: the Ergo body's batched prompt pass (crates/gpu-ergo/src/pass.rs) against the step path of the same load and
+# against mainline llama.cpp's frozen node dumps of the fixture GGUF (refset::arch::ergo, sets a-e), three placement arms; `--real`
+# is one untimed development print of the pass on a full file.
+[[bin]]
+name = "gate_ergo_prefill"
+required-features = ["ergo"]
+# --- end ergopp ---

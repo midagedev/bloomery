@@ -267,6 +267,8 @@ pub struct ErgoBody {
     /// Per layer, the step's row's probe ([`Probe`]) while the taps are armed ([`set_taps`]);
     /// `None` while they are not.
     pub(crate) probes: Option<Vec<Probe>>,
+    /// The prompt pass's buffers once made ([`crate::pass::attach`]); `None` steps a prompt.
+    pub(crate) pass: Option<crate::pass::Pass>,
 }
 
 pub type ErgoModel = GpuModel<ErgoBody>;
@@ -571,6 +573,7 @@ impl ErgoBody {
             hidden,
             eps: spec.rms_eps,
             probes: None,
+            pass: None,
         };
         refuse_scratch_past(
             WHAT,
@@ -675,6 +678,10 @@ impl ErgoBody {
             Block::Dense { .. } => None,
         }
     }
+    /// The prompt pass's buffers once made ([`crate::pass::attach`]); `None` steps a prompt.
+    pub fn pass(&self) -> Option<&crate::pass::Pass> {
+        self.pass.as_ref()
+    }
     pub fn hybrid(&self) -> &Hybrid<HostRun> {
         self.shell.hybrid()
     }
@@ -773,6 +780,7 @@ impl ChainBody for ErgoBody {
     fn resident_bytes(&self) -> usize {
         self.store_bytes()
             + self.scratch_bytes()
+            + self.pass.as_ref().map_or(0, crate::pass::Pass::bytes)
             + self
                 .shell
                 .taps

@@ -7,6 +7,7 @@
 
 pub mod body;
 pub mod collect;
+pub mod pass;
 pub mod prefill;
 mod rows;
 mod step;
@@ -16,7 +17,8 @@ pub use body::{
     ErgoBody, ErgoModel, ErgoRouter, MoeRow, ProbeRow, Route, RouteRow, StepInput, plant_routes,
     set_taps,
 };
-pub use prefill::prompt;
+pub use pass::{PASS_ROWS, attach as attach_pass, pass_bytes, prompt_units};
+pub use prefill::{PrefillMode, prefill_inputs, prefill_mode, prompt, prompt_steps};
 
 #[cfg(test)]
 mod tests;

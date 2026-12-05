@@ -1,5 +1,7 @@
 //! `generate_ergo` — Amazon Ergo's greedy CLI over the Ergo body (`crates/gpu-ergo`): a prompt of
-//! ids fed one step each, then `-n` greedy tokens, on the placement plan of the card in view.
+//! ids through the batched prompt pass (`bloomery_gpu_ergo::pass`: units of up to 512 ids, each
+//! unit through every layer at once) or fed one step each, then `-n` greedy tokens, on the
+//! placement plan of the card in view.
 //!
 //!     generate_ergo --gguf PATH [--ids FILE | --set SET] [-n N] [--ctx C] [--room given|read] [--plan]
 //!                   [--host-only] [--dump DIR] [--overlay PATCH[@STEM:LO-HI,...]]...
@@ -14,13 +16,21 @@
 //! the routed experts the room cannot hold go to the NVMe tier. `--plan` prints the plan's records
 //! and the host and NVMe lines and ends before the load: it reads the shards' headers only.
 //!
-//! The lines on stdout: `load` (the resident bytes, the context, the card experts a layer, seconds,
-//! the process's major and minor page faults over the load), `walls` (the prompt's steps and
-//! seconds, the generated steps' first, mean and largest seconds, the faults over the steps),
-//! `tier` (the NVMe tier's slots a layer, misses, fills and their bytes, evictions, on a load that
-//! built one), `tokens` (the greedy ids) and `text` (those ids as the file's tokenizer decodes them,
-//! special tokens rendered). Each generated token's id and step seconds go to stderr as it lands,
-//! after the plan's records. The walls are a development print, not a measurement.
+//! The prompt's feed is `BLOOMERY_PREFILL`'s (`bloomery_gpu_ergo::PrefillMode`): unset or `batch`,
+//! the prompt pass, whose bytes the plan keeps as its prompt reserve and the load makes
+//! (`attach_pass`); `steps`, one step an id. The `plan` line's `prompt_reserve=` and `prefill=`
+//! and the `load` line's `prefill=` say which. `--dump` and `--imatrix` step by what they are — a
+//! dump writes each prompt id's step rows, a collecting walk feeds steps — so they plan and load
+//! no pass, whatever the lever says (`prefill=steps`).
+//!
+//! The lines on stdout: `load` (the resident bytes, the context, the card experts a layer, the
+//! prompt's feed, seconds, the process's major and minor page faults over the load), `walls` (the
+//! prompt's steps and ids and seconds, the generated steps' first, mean and largest seconds, the
+//! faults over the steps), `tier` (the NVMe tier's slots a layer, misses, fills and their bytes,
+//! evictions, on a load that built one), `tokens` (the greedy ids) and `text` (those ids as the
+//! file's tokenizer decodes them, special tokens rendered). Each generated token's id and step
+//! seconds go to stderr as it lands, after the plan's records. The walls are a development print,
+//! not a measurement.
 //!
 //! `--host-only` plans no routed expert on the card (the load's floor card budget, as `--imatrix`
 //! plans): every pick runs on the host tier (and its NVMe tier), so two files of one model compare on
@@ -32,7 +42,8 @@
 //! dense layer), `ids.u32` and `weights.f32` (the picks and their weights, `n_used` a layer),
 //! `probs.f32` and `rlogits.f32` (the router's scores and logits, `n_expert` a layer), and last
 //! `dump.json` (the file, the ids fed, the steps written and the widths). The steps run eager (the
-//! taps' mode); the walls of a dumping run are no measurement. `tools/ref/gguf-pair.py` reads it.
+//! taps' mode), the prompt's too whatever `BLOOMERY_PREFILL` says (a dump loads no pass); the
+//! walls of a dumping run are no measurement. `tools/ref/gguf-pair.py` reads it.
 //!
 //! `--overlay PATCH` lays the tensors of another set of the same model (its first shard) over the
 //! file's (`gguf::Split::overlay_tensors`: same names and dims, any type), every tensor of PATCH or,
@@ -45,8 +56,9 @@
 //! cut into chunks of `--ctx` ids, each run from an empty model, the collector attached
 //! (`bloomery_gpu_ergo::collect`)). The routed up and down stacks are what it collects — every
 //! other matrix of the file keeps the type it has — so the load holds no routed expert on the
-//! card (the plan's floor budget) and every pick runs on the host tier. `--save-every K` writes
-//! the collection so far every K chunks and `--resume` continues that file at the chunk it names.
+//! card (the plan's floor budget) and no prompt pass, and every pick runs on the host tier.
+//! `--save-every K` writes the collection so far every K chunks and `--resume` continues that
+//! file at the chunk it names.
 //! A step line goes to stderr every [`PROGRESS_EVERY`] steps (the wall so far, the rate and the
 //! chunk's projected wall); stdout keeps the walk's `imatrix` lines.
 //!
@@ -71,7 +83,9 @@ mod gate_card;
 mod cli {
     use crate::gate_card;
     use bloomery_gpu::model::ChainBody;
-    use bloomery_gpu_ergo::ErgoBody;
+    use bloomery_gpu_ergo::{
+        ErgoBody, PASS_ROWS, PrefillMode, attach_pass, prefill_inputs, prefill_mode,
+    };
     use bloomery_gpu_gates::host_stats::faults;
     use bloomery_gpu_gates::imatrix_walk;
     use bloomery_gpu_gates::{GateError, RefManifest, data_dir, need, record};
@@ -119,9 +133,10 @@ mod cli {
             .transpose()
     }
 
-    /// The collecting walk of `--imatrix` (module doc): the model opened on the plan, the collector
-    /// attached, `--resume`'s seed, and the shared walk over `--text` with the steps of each chunk,
-    /// a progress line to stderr every [`PROGRESS_EVERY`] steps.
+    /// The collecting walk of `--imatrix` (module doc): the model opened on the plan (no prompt
+    /// pass: `prefill` is `steps`), the collector attached, `--resume`'s seed, and the shared walk
+    /// over `--text` with the steps of each chunk, a progress line to stderr every
+    /// [`PROGRESS_EVERY`] steps.
     fn collect(
         args: &[String],
         (split, plan, inputs, host): (
@@ -130,7 +145,7 @@ mod cli {
             &model::arch::ergo::place::PlanInputs,
             bloomery_levers::HostCfg,
         ),
-        (out, ctx): (&str, usize),
+        ((out, ctx), prefill): ((&str, usize), PrefillMode),
     ) -> Result<(), GateError> {
         let text = flag(args, "--text")?.ok_or("generate_ergo: --imatrix needs --text FILE")?;
         let chunks: Option<usize> = flag(args, "--chunks")?.map(|s| s.parse()).transpose()?;
@@ -149,10 +164,11 @@ mod cli {
         let t = std::time::Instant::now();
         let mut m = ErgoBody::open_placed(split, plan, inputs, 0, host)?;
         println!(
-            "load arch={} resident_bytes={} ctx={ctx} layers={} load_s={:.1}",
+            "load arch={} resident_bytes={} ctx={ctx} layers={} prefill={} load_s={:.1}",
             <ErgoBody as ChainBody>::arch().name(),
             m.resident_bytes(),
             m.layers().len(),
+            prefill.name(),
             t.elapsed().as_secs_f64()
         );
         bloomery_gpu_ergo::collect::attach(&mut m)?;
@@ -316,7 +332,9 @@ mod cli {
     }
 
     pub fn run() -> Result<(), GateError> {
-        let levers = bloomery_levers::at_main(&[bloomery_levers::CARD_BUDGET])?;
+        let levers =
+            bloomery_levers::at_main(&[bloomery_levers::CARD_BUDGET, bloomery_levers::PREFILL])?;
+        let prefill = prefill_mode(&levers)?;
         let args: Vec<String> = std::env::args().skip(1).collect();
         let mut i = 0;
         while i < args.len() {
@@ -367,6 +385,15 @@ mod cli {
                 );
             }
         };
+        let dump_dir = flag(&args, "--dump")?;
+        // The pass feeds a generation. A dump steps each prompt id to write its rows and a
+        // collecting walk steps by its own, so those plan no pass whatever the lever says.
+        let feed = if dump_dir.is_none() && collecting.is_none() {
+            prefill
+        } else {
+            PrefillMode::Steps
+        };
+        let inputs = prefill_inputs(inputs, feed, PASS_ROWS)?;
         let card = gate_card::room()?;
         let machine = workstation::plan_on(card, inputs.model.layers);
         let mut place = PlanLevers::from_levers(&levers)?;
@@ -391,14 +418,24 @@ mod cli {
         record::plan("ergo", &machine, &plan).eprint();
         need::print(&plan, 0, 0, true)?;
         eprintln!(
-            "plan card_experts_per_layer={:?} host_experts={} nvme_bytes={} host_room={}",
-            plan.n_l, plan.host.experts, plan.nvme_bytes, inputs.room.0
+            "plan card_experts_per_layer={:?} host_experts={} nvme_bytes={} host_room={} \
+             prompt_reserve={} prefill={}",
+            plan.n_l,
+            plan.host.experts,
+            plan.nvme_bytes,
+            inputs.room.0,
+            inputs.prompt_reserve,
+            feed.name()
         );
         if plan_only {
             return Ok(());
         }
         if let Some(out) = collecting {
-            return collect(&args, (split, &plan, &inputs, levers.host()), (&out, ctx));
+            return collect(
+                &args,
+                (split, &plan, &inputs, levers.host()),
+                ((&out, ctx), feed),
+            );
         }
         let ids: Vec<u32> = match (flag(&args, "--ids")?, flag(&args, "--set")?) {
             (Some(file), None) => std::fs::read_to_string(&file)
@@ -422,19 +459,30 @@ mod cli {
         let (minor, major) = faults()?;
         let t = std::time::Instant::now();
         let mut m = ErgoBody::open_placed(split, &plan, &inputs, 0, levers.host())?;
+        if feed == PrefillMode::Batch {
+            attach_pass(&mut m, &inputs)?;
+        }
         let load_s = t.elapsed().as_secs_f64();
         let (minor_l, major_l) = faults()?;
         let experts = m.body_parts("generate_ergo")?.2.card_experts();
         println!(
             "load arch={} resident_bytes={} ctx={ctx} layers={} card_experts={experts:?} \
-             load_s={load_s:.1} majflt={} minflt={}",
+             prefill={} load_s={load_s:.1} majflt={} minflt={}",
             <ErgoBody as ChainBody>::arch().name(),
             m.resident_bytes(),
             m.layers().len(),
+            feed.name(),
             major_l - major,
             minor_l - minor
         );
-        let mut dump = flag(&args, "--dump")?
+        // What the prompt ran: the pass's units under `batch`, a step an id otherwise (a dump's
+        // and a steps feed's).
+        let prompt_steps = if feed == PrefillMode::Batch {
+            0
+        } else {
+            ids.len()
+        };
+        let mut dump = dump_dir
             .map(|dir| crate::dump::Dump::create(&dir, &path, &mut m))
             .transpose()?;
         let t = std::time::Instant::now();
@@ -468,8 +516,8 @@ mod cli {
         let (minor_s, major_s) = faults()?;
         let rest = walls.get(1..).unwrap_or_default();
         println!(
-            "walls prompt_steps={} prompt_s={prompt_s:.1} steps={n} first_s={:.2} mean_s={:.2} \
-             max_s={:.2} majflt={} minflt={}",
+            "walls prompt_steps={prompt_steps} prompt_ids={} prompt_s={prompt_s:.1} steps={n} \
+             first_s={:.2} mean_s={:.2} max_s={:.2} majflt={} minflt={}",
             ids.len(),
             walls.first().copied().unwrap_or(0.0),
             rest.iter().sum::<f64>() / rest.len().max(1) as f64,

@@ -4812,6 +4812,25 @@ gate-gpu-ergo-e2e:
     BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ergo-e2e && __g=$(. tools/ref/ref-paths.sh && gguf_model) && __iq=$(. tools/ref/ref-paths.sh && echo "${BLOOMERY_FIXTURE_ROOT:-/models/fixtures}/$GGUF_FIXTURE_IQ") && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features ergo --release --bin gate_ergo_e2e && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ergo_e2e --gguf "$__g" --iq "$__iq"'
 # --- end ergo-e2e ---
 
+# --- ergo-prefill (round ergopp) ---
+# Amazon Ergo's batched prompt pass (gate_ergo_prefill's doc): the Ergo body's pass (crates/gpu-ergo/src/pass.rs: a prompt as units
+# of up to 512 rows, each unit through every layer at once over the host tier's batch port, one union a routed layer a unit) on the
+# fixture GGUF, three placement arms (every expert on the card; the load's floor and 1 GB; the floor alone): the pass's bytes inside
+# the plan's prompt reserve (the user path's plan, generate_ergo's under BLOOMERY_PREFILL=batch) and a reserve of none refused by
+# name before its first buffer; units of one row against the steps bit for bit, the prompt and the steps after it; one call of three
+# units against three calls bit for bit; units of 512 and of 300 against the steps bit for bit; each layer's output and the logits
+# row against the frozen sets b-d and set e at positions 511, 1,023 and 1,206 (the window ring past 512 keys); the batch port's
+# census (one serve a routed layer a unit, every column, the arm's host slots, no step service); the refusals by name, an id past
+# the vocabulary in a third unit among them, refused with no unit served; the serving order with the taps off (the pass, then greedy
+# steps on the captured chain against the steps feed's, and the pass again on the first's capture). Fixture-only
+# (tools/ref/fixture-only.sh): the sets are the fixture GGUF's. One card (any idle one). The gate's levers are its own (the floor
+# probe), so the fixture tier's card budget and model lever are left out of its environment. Wall: the build (3 m 58 s cold into a
+# new remote directory, round ergoppfix) and the run, 44 s for the three arms on the RTX 5090 (2026-12-06, round ergoppfix,
+# untimed).
+gate-gpu-ergo-prefill:
+    BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ergo-prefill && __g=$(. tools/ref/ref-paths.sh && gguf_model) && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features ergo --release --bin gate_ergo_prefill && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ergo_prefill --gguf "$__g"'
+# --- end ergo-prefill ---
+
 # --- inkling2-model ---
 # inkling2 (the Mini and the Small, one program) header gate: the reader's refusals on synthetic headers (a loop that is not
 # the fixed loop of whole blocks inside the trunk, a visit disagreeing with its layer's first visit, the two dialects' loop
