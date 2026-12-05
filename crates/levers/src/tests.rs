@@ -1550,6 +1550,94 @@ fn residency_unset_follows_the_placement() {
         .unwrap_or_else(|e| panic!("the serving word is not one the row takes: {e}"));
 }
 
+/// A load a fact keeps the residency machine off never refuses the default: unset is `off` with
+/// the fact's own why and one detail line naming the fact, `off` as set stays the set word's, and
+/// a set `mid` word is refused by name — the lever, the word, the fact and the way out — before
+/// anything loads. The loop is a hold from its second pass only. Mutants: resolve a held load to
+/// the serving word or to no hold (a looped trunk's mixed load would die on its first decode
+/// step), pass a set `mid` word through, or give two facts one why word.
+#[test]
+fn a_load_the_machine_cannot_run_over_is_off_before_the_load() {
+    let read_word =
+        |v: &str| read(&env(&[(RESIDENCY, v)]), Scope::Every).expect("a word the row takes");
+    let unset = read(&[], Scope::Every).expect("nothing is set");
+    let (off, mid) = (read_word("off"), read_word("mid-p0-s1"));
+    let set = ResidencyPick {
+        word: "off",
+        why: ResidencyWhy::Set,
+    };
+    for (hold, why, name, fact, way) in [
+        (
+            ResidencyHold::Looped { passes: 2 },
+            ResidencyWhy::Looped { passes: 2 },
+            "looped_trunk",
+            "a looped trunk at 2 passes",
+            "; set BLOOMERY_RESIDENCY=off",
+        ),
+        (
+            ResidencyHold::HostUnpopulated,
+            ResidencyWhy::HostUnpopulated,
+            "host_unpopulated",
+            "BLOOMERY_HOST_POPULATE=0",
+            "; set BLOOMERY_HOST_POPULATE=1, or set BLOOMERY_RESIDENCY=off",
+        ),
+        (
+            ResidencyHold::NoPassBuffers,
+            ResidencyWhy::NoPassBuffers,
+            "no_pass_buffers",
+            "prompt pass's buffers",
+            "; give the pass its room, or set BLOOMERY_RESIDENCY=off",
+        ),
+    ] {
+        assert_eq!(hold.why(), why, "{name}");
+        let pick = unset
+            .residency_held(hold)
+            .expect("the default never refuses a load");
+        assert_eq!(pick, ResidencyPick { word: "off", why }, "{name}");
+        assert_eq!(
+            (pick.why.name(), pick.pool()),
+            (name, ChurnHosting::Hosted),
+            "{name}"
+        );
+        let detail = why
+            .detail()
+            .expect("the why names its fact on the line beside the record");
+        assert!(
+            detail.starts_with("unset: ") && detail.contains(fact),
+            "{name}: {detail}"
+        );
+        assert_eq!(off.residency_held(hold), Ok(set), "{name}");
+        let refused = mid
+            .residency_held(hold)
+            .expect_err("a set mid word is refused by name");
+        assert_eq!(
+            refused,
+            ResidencyRefused {
+                word: "mid-p0-s1",
+                hold
+            },
+            "{name}"
+        );
+        let text = refused.to_string();
+        assert!(
+            text.starts_with("BLOOMERY_RESIDENCY=mid-p0-s1: ")
+                && text.contains(fact)
+                && text.ends_with(way),
+            "{name}: {text}"
+        );
+        // A new meaning gets a new word: not the step feed's, whose consequence it shares.
+        assert_ne!(name, ResidencyWhy::PrefillSteps.name(), "{name}");
+    }
+    // The loop holds from its second pass: one pass is a plain trunk.
+    assert_eq!(ResidencyHold::of_loop(None), None, "no loop");
+    assert_eq!(ResidencyHold::of_loop(Some(1)), None, "one pass");
+    assert_eq!(
+        ResidencyHold::of_loop(Some(3)),
+        Some(ResidencyHold::Looped { passes: 3 }),
+        "three passes"
+    );
+}
+
 /// `BLOOMERY_RESIDENCY` unset in `generate_qwen3moe`: `off` before the plan
 /// where the machine does not run, the first condition that holds named;
 /// on plan (a) `mid-p<P>-s1`, no seed expert pinned where the host takes

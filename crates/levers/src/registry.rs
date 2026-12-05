@@ -1119,7 +1119,13 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              `mid-p0-s1` under `--place a` and `bp` where the plan holds a card expert and a host \
              expert and its fewest card experts a layer leave room (a pinned count they leave, or \
              the first whose churn pool the host takes), `off` under `gate` and beside the step \
-             feed; `off` in every other binary",
+             feed; the Inkling 2 seat's mixed load (`Body::open_placed_with`) `mid-p0-s1` by the \
+             same pair rule, `off` on a looped trunk, beside `BLOOMERY_HOST_POPULATE=0` and where \
+             the plan's card holds no room for the prompt pass's buffers \
+             (`docs/cards/inkres-ab.card`: `mid-p0-s1` +30.0 % ± 3.9 % over `off` on the Small at \
+             base 10.07 tok/s, D=512, ctx 32768, RTX 5090, 2026-12-06, a host running at half its \
+             earlier rate that day for an unknown cause; +23.7 % [derived] at the earlier 21.03 \
+             tok/s base); `off` in every other binary",
         ),
         doc: "Adaptive expert residency (`host::swap`): `off` keeps the load's slot map for the \
               model's life; `mid-p<P>-s<S>` runs the residency rule's `mid` parameters over the \
@@ -1217,6 +1223,22 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               picks). A binary that logs the boundaries (`Body::log_residency`) prints `residency pass`; the `tier \
               census` record's `picks`, `card`, `promote_bytes` and `demote_bytes` read the hit \
               rate and the bytes the machine moved over a span. \
+              Inkling 2 (`Body::open_placed_with`, the seat's mixed load: the plan's card share of \
+              each layer's experts beside the host's): set, the word runs the machine over the \
+              stage card's routed stacks, the fused gate·up stack the card holds as two halves \
+              moving as two parts and the down as one, the churn pool hosted beside the plan's \
+              host set (a `residency host` record, refused by name when the plan's host cannot \
+              take it); a prompt call is one pass that keeps no row, so only decode steps train \
+              the rule. Unset is the same pair rule where the load can run the machine, and \
+              `off` before any load where it cannot, the `residency lever` record's why naming \
+              what holds the machine off (`bloomery_levers::ResidencyHold`): `looped_trunk`, a \
+              trunk whose stored core layer is visited once a pass while the rule's tally notes \
+              a slot of a row at a layer once a pass; `host_unpopulated`, beside \
+              `BLOOMERY_HOST_POPULATE=0` (no expert would be host-resident); `no_pass_buffers`, \
+              where the plan's card holds no room for the prompt pass's buffers beside the load \
+              (its prompt steps one id at a time, each id a pass the rule counts). A set `mid-…` \
+              word is refused by name on each of the three before anything loads, and on the \
+              whole-card load and on one that holds no routed expert on the card. \
               Every other binary refuses it set, by name.",
         site: Site::Parsed {
             left: &[],

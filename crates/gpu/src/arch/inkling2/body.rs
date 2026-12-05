@@ -85,6 +85,7 @@ use crate::weights::Weights;
 use crate::{Gpu, GpuError};
 use bloomery_levers::{
     ChurnHosting, HostCfg, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_REF, INK2_PASSES, Ink2PassAct,
+    ResidencyHold,
 };
 use chain::linear::Ring;
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -776,9 +777,10 @@ impl GpuModel<Body> {
     /// file whose stacks the card leg does not run), the host tier over every routed layer and the
     /// embedding as a host row ([`placed`]). The step walks the file's visits, a looped trunk's
     /// included: a layer's host service is asked once a visit. The load runs no residency
-    /// machine. The prompt runs as the prompt pass over the host tier's batch ([`placed`]) when
-    /// the card has room for the pass's buffers beside the load; a load with none steps its prompt
-    /// one id at a time ([`Body::pass_rows`] is 0). Refused by name: a plan of other than one
+    /// machine ([`GpuModel::<Body>::open_placed_with`] runs one). The prompt runs as the prompt
+    /// pass over the host tier's batch ([`placed`]) when the card has room for the pass's buffers
+    /// beside the load; a load with none steps its prompt one id at a time
+    /// ([`Body::pass_rows`] is 0). Refused by name: a plan of other than one
     /// stage card running every layer, a plan whose head is on no card, an expert tier card, a
     /// layer whose experts the card holds whole, a card share of a stack the card leg does not
     /// run, pass buffers past the plan's reserve for them, and scratch past the plan's term for it.
@@ -789,6 +791,106 @@ impl GpuModel<Body> {
         card: usize,
         host: HostCfg,
     ) -> Result<GpuModel<Body>, GpuError> {
+        GpuModel::<Body>::open_placed_with(file, plan, inputs, card, host, Residency::Off)
+    }
+
+    /// The bytes the prompt pass takes on the stage card beside the load's own, at `rows` rows
+    /// of `shape` over the hosted layers' card counts `counts`: the pass's own buffers
+    /// ([`place::pass_bytes`], the bytes a plan of the file keeps for them,
+    /// [`Inputs::pass_reserve`]) and the placed side's ([`PlacedPass::bytes_at`]), which no plan
+    /// term counts. [`Body::attach_pass`] holds the card's room at the load to this figure and
+    /// makes no pass under it; [`GpuModel::<Body>::residency_hold`] reads it over a plan's.
+    #[must_use]
+    pub fn pass_need(
+        shape: &place::PassShape,
+        rows: usize,
+        counts: impl IntoIterator<Item = usize>,
+    ) -> u64 {
+        place::pass_bytes(shape, rows, crate::NATIVE_FP4)
+            + PlacedPass::bytes_at(shape, rows, counts) as u64
+    }
+
+    /// The first fact of the mixed load of `plan`, made from `inputs` for the stage card, that
+    /// keeps the residency machine off it; `None` on a load the machine runs over. A looped trunk
+    /// ([`ResidencyHold::Looped`]: a stored layer of the core is served once a pass, and the
+    /// rule's tally notes a slot of a row at a layer once a pass); a host tier that does not read
+    /// its set in (`host`'s populate off, [`ResidencyHold::HostUnpopulated`]: the machine's source
+    /// refuses a set that was not populated, at the load); a plan whose stage card, by the plan's
+    /// own figures, holds no room for the prompt pass's buffers beside the load
+    /// ([`ResidencyHold::NoPassBuffers`]: a headroom under
+    /// [`GpuModel::<Body>::pass_need`], so the load would step its prompt one id at a time, each
+    /// id a pass the rule counts). A seat reads it over the plan, before any load; the load keeps
+    /// its own reading of the card ([`Body::attach_pass`]). Plan-time only: nothing here opens
+    /// the card. Refused by name: a plan of other than one stage card running every layer, and a
+    /// routed layer the plan holds no card count for.
+    pub fn residency_hold(
+        inputs: &Inputs,
+        plan: &Plan<'_>,
+        host: &HostCfg,
+    ) -> Result<Option<ResidencyHold>, GpuError> {
+        const WHAT: &str = "inkling2 GpuModel::residency_hold";
+        let hp = &inputs.hp;
+        if let Some(hold) = ResidencyHold::of_loop(hp.loop_.map(|lp| lp.passes)) {
+            return Ok(Some(hold));
+        }
+        if !host.populate {
+            return Ok(Some(ResidencyHold::HostUnpopulated));
+        }
+        let (_, ctx) = stage_run(WHAT, plan, 0, hp.n_layer)?;
+        let shape = place::pass_shape(hp, |name| {
+            inputs
+                .model
+                .tensors
+                .iter()
+                .find(|t| t.name == name)
+                .map(|t| t.ty)
+        })
+        .map_err(|e| GpuError::plan(WHAT, e))?;
+        let run = hosted(&inputs.spec.layers)
+            .map_err(|e| GpuError::shape(WHAT, format!("the routed layers: {e}")))?;
+        // The hosted layers, as the load's side counts them: a routed layer whose card count
+        // is under the file's experts.
+        let n_expert = hp.n_expert as u64;
+        let mut counts = Vec::with_capacity(run.len());
+        for l in run {
+            let n = plan.n_l.get(l).copied().ok_or_else(|| {
+                GpuError::shape(WHAT, format!("layer {l}: the plan holds no card count"))
+            })?;
+            if n < n_expert {
+                counts.push(usize::try_from(n).map_err(|e| {
+                    GpuError::shape(WHAT, format!("layer {l}: {n} experts on the card: {e}"))
+                })?);
+            }
+        }
+        let headroom = plan
+            .cards
+            .first()
+            .ok_or_else(|| GpuError::shape(WHAT, "a plan that holds no card"))?
+            .headroom_bytes;
+        let need = i128::from(Self::pass_need(&shape, place::pass_rows(ctx), counts));
+        Ok((headroom < need).then_some(ResidencyHold::NoPassBuffers))
+    }
+
+    /// [`GpuModel::<Body>::open_placed`] under `residency`: a `mid` word runs the common machine
+    /// over the stage card's routed stacks and the slot map's card copy the step and the pass
+    /// read ([`crate::host::placed`]), its churn pool hosted beside the plan's host set. The
+    /// fused gate·up stack the card holds as two halves ([`split_card_shares`]) moves as its two
+    /// halves and the down as one part ([`PlanStacks::with_fused_gate_up`]); each routed layer
+    /// has a host share the machine moves experts through ([`PlacedHost::new`]). The prompt is
+    /// one residency pass ([`GpuModel::prompt_pass`]) that keeps no row: only decode steps train
+    /// the rule. Refused by name as `open_placed` refuses, a machine on a plan that holds no
+    /// expert on the card (no stack to move into), a machine beside a layer the card holds
+    /// whole, and a machine on a card that holds no room for the prompt pass's buffers at the
+    /// load (a seat settles that over the plan first,
+    /// [`GpuModel::<Body>::residency_hold`]).
+    pub fn open_placed_with(
+        file: Split,
+        plan: &Plan<'_>,
+        inputs: &Inputs,
+        card: usize,
+        host: HostCfg,
+        residency: Residency,
+    ) -> Result<GpuModel<Body>, GpuError> {
         const PLAN: &str = "inkling2::Body::open_placed";
         let hp = &inputs.hp;
         let (_, ctx) = stage_run(PLAN, plan, card, hp.n_layer)?;
@@ -796,18 +898,16 @@ impl GpuModel<Body> {
         let run = hosted(&inputs.spec.layers)
             .map_err(|e| GpuError::shape(PLAN, format!("the routed layers: {e}")))?;
         let spec = ResidencySpec {
-            lever: Residency::Off,
+            lever: residency,
             pool: ChurnHosting::Hosted,
             delay: LIVE_DELAY,
             deadline: DEADLINE,
             top_k: hp.n_used[0],
             max_rows: LOAD_ROWS,
-            stacks: Arc::new(hosted_stacks_named(
-                &inputs.model,
-                PLAN,
-                (run.len(), true),
-                fused_stack_names,
-            )?),
+            stacks: Arc::new(
+                hosted_stacks_named(&inputs.model, PLAN, (run.len(), true), fused_stack_names)?
+                    .with_fused_gate_up(),
+            ),
         };
         GpuModel::load_placed_with(
             file,
@@ -839,6 +939,20 @@ impl GpuModel<Body> {
                 let shape = pass::shape_of(hp, file)?;
                 body.attach_pass(gpu, (&shape, place::pass_rows(ctx)), reserve)?;
                 if body.pass.is_none() {
+                    // A load with no pass buffers steps its prompt one id at a time: each id
+                    // would end a decode pass the residency rule counts, where a prompt call
+                    // keeps 0 rows ([`crate::host::served::prompt_pass`]). A seat settles this
+                    // over the plan before any load
+                    // ([`GpuModel::<Body>::residency_hold`]); the card's reading here stands
+                    // where it has less room than its plan.
+                    if matches!(residency, Residency::Mid { .. }) {
+                        return Err(GpuError::shape(
+                            PLAN,
+                            "a residency machine on a load with no pass buffers: its prompt \
+                             steps one id at a time and each id would end a pass the rule counts \
+                             (give the pass its room, or BLOOMERY_RESIDENCY=off)",
+                        ));
+                    }
                     let p = body.placed.as_mut().ok_or(GpuError::shape(
                         PLAN,
                         "a placed load without its placed side",
@@ -1397,8 +1511,9 @@ impl Body {
 
     /// The prompt pass for a placed body: its buffers and kernels at `rows` rows of `shape`, the
     /// placed side's buffers beside them and the host tier's batch sets, when the card has room
-    /// for all of them now; a body with none steps its prompt. Load-time only. Refused by name:
-    /// pass buffers past the plan's `reserve` for them, and a body with no placed side.
+    /// for all of them now ([`GpuModel::<Body>::pass_need`], the card's own reading at the load);
+    /// a body with none steps its prompt. Load-time only. Refused by name: pass buffers past the
+    /// plan's `reserve` for them, and a body with no placed side.
     fn attach_pass(
         &mut self,
         gpu: &Gpu,
@@ -1412,8 +1527,7 @@ impl Body {
             .ok_or(GpuError::state(WHAT_A, "a placed load"))?;
         let side = &placed.host.side;
         let counts = side.hosted_set().into_iter().map(|l| side.n_card(l));
-        let need = place::pass_bytes(shape, rows, crate::NATIVE_FP4)
-            + PlacedPass::bytes_at(shape, rows, counts) as u64;
+        let need = GpuModel::<Body>::pass_need(shape, rows, counts);
         if (gpu.alloc_room()? as u64) < need {
             return Ok(());
         }

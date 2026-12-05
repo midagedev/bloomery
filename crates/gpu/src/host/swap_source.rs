@@ -121,6 +121,29 @@ pub trait FileStacks: Send + Sync {
         Vec::new()
     }
 
+    /// Whether layer `layer`'s first two stacks are the halves of one fused gate·up file tensor
+    /// ([`FileStacks::names`] lists its name twice, then the down): the card holds it as two
+    /// stacks under [`crate::w13_split::gate_of`] and [`crate::w13_split::up_of`] of that name
+    /// (`Weights::split_fused_w13`, each expert's gate rows above its up rows), so the machine
+    /// stages each expert's gate half and up half from the two halves of its run, and the
+    /// fused stack is never a room (a roomed stack is not split). `false` by default.
+    fn fused_halves(&self, layer: usize) -> bool {
+        let _ = layer;
+        false
+    }
+
+    /// The names of layer `layer`'s stacks the card holds under their file names, which the
+    /// load may hold as rooms ([`crate::room::StackRoom`]): every stack of
+    /// [`FileStacks::names`] but a fused gate·up pair ([`FileStacks::fused_halves`]), which the
+    /// card holds split.
+    fn room_names(&self, layer: usize) -> Vec<String> {
+        let names = self.names(layer);
+        match self.fused_halves(layer) {
+            true => names.into_iter().skip(2).collect(),
+            false => names,
+        }
+    }
+
     /// The load's convert step over the stacks the load found: `dims` the
     /// first card layer's first stack's dims, `parts` that layer's parts,
     /// each part's bytes an expert, `sidecar` whether the host reads the r8
@@ -240,6 +263,9 @@ pub struct PlanStacks {
     /// Per layer, the slots its card stacks reserve ([`FileStacks::capacity`]);
     /// empty when the load is not elastic.
     capacity: Vec<Option<usize>>,
+    /// Whether a layer's first two stacks are one fused gate·up file tensor the card holds as
+    /// two halves ([`FileStacks::fused_halves`]).
+    fused: bool,
 }
 
 /// The stacks of a hybrid family whose routed layers are one run of `run_len` layers: the common stack names
@@ -319,7 +345,17 @@ impl PlanStacks {
             map_layers: facts.map_layers,
             unrouted: facts.unrouted,
             capacity: Vec::new(),
+            fused: false,
         })
+    }
+
+    /// These stacks with every layer's first two stacks the halves of one fused gate·up file
+    /// tensor ([`FileStacks::fused_halves`]): the names list the fused tensor twice
+    /// ([`hosted_stacks_named`]), the card holds it split ([`crate::w13_split`]).
+    #[must_use]
+    pub fn with_fused_gate_up(mut self) -> PlanStacks {
+        self.fused = true;
+        self
     }
 
     /// These stacks with layer `l`'s card stacks reserved for `capacity[l]`
@@ -401,6 +437,10 @@ impl FileStacks for PlanStacks {
 
     fn unrouted(&self) -> Vec<usize> {
         self.unrouted.clone()
+    }
+
+    fn fused_halves(&self, layer: usize) -> bool {
+        self.fused && !self.types(layer).is_empty()
     }
 
     fn open(
@@ -486,7 +526,10 @@ struct LayerParts {
 
 /// What a part of an expert is of its stack: the stack's bytes whole (a
 /// K-quant, IQ, Q5_1, Q8_0 or MXFP4 stack, the card holding the file's
-/// blocks), or one plane of an NVFP4 stack the card holds as planes
+/// blocks), one half of a fused gate·up stack the card holds split
+/// ([`Plane::Half`]: the gate half of the expert's run is the first half of
+/// its bytes, the up half the second, [`FileStacks::fused_halves`]), or one
+/// plane of an NVFP4 stack the card holds as planes
 /// (`DevWeight::Nvfp4Stack`): the codes, staged in the card's block order
 /// ([`Transform::Nvfp4Codes`]), the block scales, staged checked
 /// ([`Transform::Ue4m3Scales`]), and the expert's tensor scale. The two
@@ -498,6 +541,9 @@ struct LayerParts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Plane {
     Whole,
+    /// Half `0` (gate) or `1` (up) of a fused gate·up stack's expert run: each expert's rows
+    /// above the half's, the card holding the halves as two stacks.
+    Half(usize),
     Codes,
     BlockScales,
     Scale,
@@ -520,6 +566,9 @@ struct FoundStack {
     rows: usize,
     ptr: sys::CUdeviceptr,
     nvfp4: Option<[(usize, sys::CUdeviceptr); 2]>,
+    /// A fused gate·up stack the card holds split ([`FileStacks::fused_halves`]): the up half's
+    /// words and address, the gate half's being `words` and `ptr` above.
+    up: Option<(usize, sys::CUdeviceptr)>,
 }
 
 impl FoundStack {
@@ -532,6 +581,7 @@ impl FoundStack {
                 rows: w.rows(),
                 ptr: w.buf().cu_deviceptr(),
                 nvfp4: None,
+                up: None,
             },
             DevWeight::Nvfp4Stack { qs, e, scales, .. } => FoundStack {
                 ty: None,
@@ -542,6 +592,7 @@ impl FoundStack {
                     (e.buf().len(), e.buf().cu_deviceptr()),
                     (scales.buf().len(), scales.buf().cu_deviceptr()),
                 ]),
+                up: None,
             },
             _ => FoundStack {
                 ty: None,
@@ -549,7 +600,21 @@ impl FoundStack {
                 rows: 0,
                 ptr: 0,
                 nvfp4: None,
+                up: None,
             },
+        }
+    }
+
+    /// A fused gate·up stack the card holds split, as one stack of two parts: the weight of the
+    /// gate half and of the up half. A pair that is not two stacks of one file-block type and
+    /// one row count has no type, so the check that lists the type refuses it.
+    fn halves(gate: &DevWeight, up: &DevWeight) -> FoundStack {
+        let (g, u) = (FoundStack::of(gate), FoundStack::of(up));
+        let alike = g.nvfp4.is_none() && u.nvfp4.is_none() && g.ty == u.ty && g.rows == u.rows;
+        FoundStack {
+            ty: g.ty.filter(|_| alike),
+            up: Some((u.words, u.ptr)),
+            ..g
         }
     }
 
@@ -565,6 +630,9 @@ impl FoundStack {
     /// The stack's parts in stage order, each its base address and what of
     /// the stack it is: the stack whole, or its three planes.
     fn parts(&self) -> Vec<(sys::CUdeviceptr, Plane)> {
+        if let Some((_, up)) = self.up {
+            return vec![(self.ptr, Plane::Half(0)), (up, Plane::Half(1))];
+        }
         match self.nvfp4 {
             None => vec![(self.ptr, Plane::Whole)],
             Some([(_, e), (_, s)]) => vec![
@@ -581,7 +649,8 @@ impl FoundStack {
 /// read them in, `found` and `tensors` what the load's weights and the plan
 /// hold of each name, and `experts` the routed experts a stack holds. A
 /// stack of whole experts is one part of its tensor's `file_bytes /
-/// experts`; an NVFP4 stack held as card planes is three: an expert's `rows ·
+/// experts`; a fused gate·up stack the card holds split is two, the halves of
+/// that run ([`FoundStack::halves`]); an NVFP4 stack held as card planes is three: an expert's `rows ·
 /// k / 2` code bytes, `rows · k / 16` block-scale bytes and its 4-byte
 /// tensor scale (`dims` `[k, rows, experts]`), whose first two make the
 /// tensor's bytes an expert. The slots are the last stack's rows over its
@@ -644,6 +713,28 @@ fn layer_parts(
     let mut parts = Vec::with_capacity(per.len());
     for (i, st) in stacks_of.iter().enumerate() {
         let Some(planes) = st.nvfp4 else {
+            // A fused gate·up stack the card holds split: two parts, each half an expert's run,
+            // the gate half then the up half, each in its own card stack.
+            if let Some((up_words, _)) = st.up {
+                let half = per[i] / 2;
+                if per[i] == 0
+                    || !per[i].is_multiple_of(2)
+                    || !half.is_multiple_of(4)
+                    || st.words * 4 < slots * half
+                    || up_words * 4 < slots * half
+                {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        format!(
+                            "layer {l} stack {i} (a fused gate·up stack held as halves): {} bytes \
+                             an expert, halves of {} and {up_words} words for {slots} slots",
+                            per[i], st.words
+                        ),
+                    ));
+                }
+                parts.extend([half, half]);
+                continue;
+            }
             if per[i] == 0 || !per[i].is_multiple_of(4) || st.words * 4 < slots * per[i] {
                 return Err(GpuError::shape(
                     WHAT,
@@ -687,6 +778,26 @@ fn layer_parts(
 /// run, 0 for a stack of no expert or one past `usize`.
 fn file_part(t: &ModelTensor, experts: u64) -> usize {
     usize::try_from(t.file_bytes / experts.max(1)).unwrap_or(0)
+}
+
+/// Half `half` (0 the gate, 1 the up) of a fused gate·up expert's `run`, `per` bytes each: the
+/// gate rows come first in the run, the up rows after them. A run that holds less is refused by
+/// name as `what`'s.
+fn half_of<'a>(
+    what: &'static str,
+    (layer, id): (usize, u32),
+    run: &'a [u8],
+    (half, per): (usize, usize),
+) -> Result<&'a [u8], GpuError> {
+    run.get(half * per..(half + 1) * per).ok_or_else(|| {
+        GpuError::shape(
+            what,
+            format!(
+                "layer {layer} expert {id}: half {half} of {per} bytes of a fused run of {}",
+                run.len()
+            ),
+        )
+    })
 }
 
 /// The tensor scales of the NVFP4 stack `t` of `experts` experts, as
@@ -851,14 +962,28 @@ impl FileSwap {
         let experts = plan.model.experts;
         let mut out = Vec::with_capacity(layers.len());
         for l in layers.clone() {
-            let names = stacks.names(l);
+            let (names, types) = Self::layer_stacks(stacks, l)?;
             // The card's stacks first: all of the layer's or none. A layer
             // none of whose stacks the load holds (a dense block, a layer the
             // plan keeps whole on the host) is skipped whatever its types
-            // list says.
+            // list says. A fused gate·up stack the card holds split is one
+            // stack here, found as its two halves.
             let found = names
                 .iter()
-                .map(|n| w.get(n).map(FoundStack::of))
+                .enumerate()
+                .map(|(i, n)| {
+                    if !(stacks.fused_halves(l) && i == 0) {
+                        return w.get(n).map(FoundStack::of);
+                    }
+                    let halves = (
+                        w.get(&crate::w13_split::gate_of(n)),
+                        w.get(&crate::w13_split::up_of(n)),
+                    );
+                    match halves {
+                        (Some(gate), Some(up)) => Some(FoundStack::halves(gate, up)),
+                        _ => None,
+                    }
+                })
                 .collect::<Vec<_>>();
             let tensors = names
                 .iter()
@@ -886,8 +1011,7 @@ impl FileSwap {
                     ));
                 }
             }
-            let Some((parts, slots)) =
-                layer_parts(l, &names, stacks.types(l), &found, &tensors, experts)?
+            let Some((parts, slots)) = layer_parts(l, &names, &types, &found, &tensors, experts)?
             else {
                 out.push(None);
                 continue;
@@ -958,6 +1082,33 @@ impl FileSwap {
         })
     }
 
+    /// Layer `l`'s stacks as the machine holds them, their file names and types in stack order:
+    /// the model's own ([`FileStacks::names`], [`FileStacks::types`]), a fused gate·up pair
+    /// ([`FileStacks::fused_halves`], listed as the fused tensor's name twice, then the down) the
+    /// one stack of the fused tensor. Refused by name: a fused layer whose list is no such pair.
+    fn layer_stacks(
+        stacks: &dyn FileStacks,
+        l: usize,
+    ) -> Result<(Vec<String>, Vec<GgmlType>), GpuError> {
+        let (names, types) = (stacks.names(l), stacks.types(l));
+        if !stacks.fused_halves(l) {
+            return Ok((names, types.to_vec()));
+        }
+        match (names.as_slice(), types) {
+            ([gate, up, down], [gu, _, dn]) if gate == up => {
+                Ok((vec![gate.clone(), down.clone()], vec![*gu, *dn]))
+            }
+            _ => Err(GpuError::shape(
+                "FileSwap::new",
+                format!(
+                    "layer {l}: a fused gate·up stack listed as {names:?} over {} types: the \
+                     fused tensor's name twice, then the down",
+                    types.len()
+                ),
+            )),
+        }
+    }
+
     /// Give the source the NVMe expert tier's arena the body built for the
     /// plan's paged layers. Load-time only, before the machine starts and
     /// once: a second attach is refused by name, and so is a tier over
@@ -1018,6 +1169,10 @@ impl FileSwap {
         let t = &p.tensors[stack];
         match plane {
             Plane::Whole => self.file_run(WHAT, layer, id, t, *per).map(Cow::Borrowed),
+            Plane::Half(h) => {
+                let run = self.file_run(WHAT, layer, id, t, file_part(t, self.experts))?;
+                half_of(WHAT, (layer, id), run, (h, *per)).map(Cow::Borrowed)
+            }
             Plane::Scale => p.scales[stack]
                 .get(4 * id as usize..4 * id as usize + 4)
                 .map(Cow::Borrowed)
@@ -1314,6 +1469,13 @@ impl SwapSource for FileSwap {
         let t = &p.tensors[stack];
         let (bytes, transform) = match plane {
             Plane::Whole => (Some(self.run(layer, id, t, per)?), Transform::Identity),
+            Plane::Half(h) => {
+                let run = self.run(layer, id, t, file_part(t, self.experts))?;
+                (
+                    Some(half_of(WHAT, (layer, id), run, (h, per))?),
+                    Transform::Identity,
+                )
+            }
             Plane::Scale => (
                 p.scales[stack].get(4 * id as usize..4 * id as usize + 4),
                 Transform::Identity,
@@ -1361,6 +1523,7 @@ impl SwapSource for FileSwap {
             let t = &p.tensors[stack];
             let run = match plane {
                 Plane::Whole => per,
+                Plane::Half(_) => file_part(t, self.experts),
                 Plane::Codes if t.ty == GgmlType::NVFP4 => file_part(t, self.experts),
                 _ => continue,
             };
@@ -1369,6 +1532,10 @@ impl SwapSource for FileSwap {
                 continue;
             }
             let bytes = self.mapped_run(layer, id, t, run, side)?;
+            let bytes = match plane {
+                Plane::Half(h) => half_of(WHAT, (layer, id), bytes, (h, per))?,
+                _ => bytes,
+            };
             hinted += os::advise_willneed(bytes).map_err(|e| GpuError::plan(WHAT, e))?;
         }
         Ok(hinted)
@@ -1869,6 +2036,7 @@ mod tests {
             rows,
             ptr: 0,
             nvfp4: None,
+            up: None,
         })
     }
 
@@ -1881,6 +2049,7 @@ mod tests {
             rows: slots * rows,
             ptr: 0x1000,
             nvfp4: Some([(slots * rows * k / 64, 0x2000), (slots, 0x3000)]),
+            up: None,
         })
     }
 
@@ -1892,6 +2061,7 @@ mod tests {
             rows: 0,
             ptr: 0,
             nvfp4: None,
+            up: None,
         })
     }
 
@@ -1994,6 +2164,183 @@ mod tests {
             }
             other => panic!("planes short of the slots are refused, got {other:?}"),
         }
+    }
+
+    /// A fused gate·up stack the card holds split is one stack of two parts, each half an
+    /// expert's run, the gate half then the up half, at the two halves' own addresses; the down
+    /// after them, and the slots the down's rows over its rows an expert. A half stack short of
+    /// the slots, an expert run of an odd length, and halves listed as another type are refused
+    /// by name. Mutants: the fused stack read as one part of the whole run (the two-part arm
+    /// takes one); the halves' addresses swapped (the address arm).
+    #[test]
+    fn a_fused_gate_up_stack_held_as_halves_is_two_parts() {
+        // Eight experts: a fused run of 8192 bytes (two halves of 4096), the down's 4096; four
+        // slots, the down's 16 rows an expert.
+        let names = names(&["blk.1.gate_up", "blk.1.down"]);
+        let types = [GgmlType::IQ2_XS, GgmlType::IQ3_XXS];
+        let t = [
+            stack(1, "blk.1.gate_up", GgmlType::IQ2_XS, &[256, 32, 8], 8192),
+            stack(1, "blk.1.down", GgmlType::IQ3_XXS, &[256, 16, 8], 4096),
+        ];
+        let tensors: Vec<Option<&ModelTensor>> = t.iter().map(Some).collect();
+        let fused = |gate_words: usize, up_words: usize| {
+            Some(FoundStack {
+                ty: Some(GgmlType::IQ2_XS),
+                words: gate_words,
+                rows: 4 * 16,
+                ptr: 0x100,
+                nvfp4: None,
+                up: Some((up_words, 0x200)),
+            })
+        };
+        let down = resident(GgmlType::IQ3_XXS, 4 * 4096 / 4, 4 * 16);
+        let found = [fused(4 * 4096 / 4, 4 * 4096 / 4), down];
+        match layer_parts(1, &names, &types, &found, &tensors, 8) {
+            Ok(Some((parts, slots))) => {
+                assert_eq!(parts, [4096, 4096, 4096]);
+                assert_eq!(slots, 4);
+            }
+            other => panic!("a fused stack held as halves is two parts, got {other:?}"),
+        }
+        assert_eq!(
+            found[0].as_ref().expect("a fused stack").parts(),
+            [(0x100, Plane::Half(0)), (0x200, Plane::Half(1))]
+        );
+        let down = || resident(GgmlType::IQ3_XXS, 4 * 4096 / 4, 4 * 16);
+        for (gate, up, which) in [
+            (4 * 4096 / 4 - 1, 4 * 4096 / 4, "gate"),
+            (4 * 4096 / 4, 4095, "up"),
+        ] {
+            match layer_parts(1, &names, &types, &[fused(gate, up), down()], &tensors, 8) {
+                Err(GpuError::Shape { detail, .. }) => {
+                    assert!(
+                        detail.starts_with("layer 1 stack 0 (a fused gate·up"),
+                        "{which}: {detail}"
+                    );
+                }
+                other => panic!("a {which} half short of the slots is refused, got {other:?}"),
+            }
+        }
+        let odd = [
+            stack(1, "blk.1.gate_up", GgmlType::IQ2_XS, &[256, 32, 8], 8190),
+            t[1].clone(),
+        ];
+        let odd: Vec<Option<&ModelTensor>> = odd.iter().map(Some).collect();
+        assert!(layer_parts(1, &names, &types, &[fused(4096, 4096), down()], &odd, 8).is_err());
+        let wrong = [GgmlType::Q4_K, GgmlType::IQ3_XXS];
+        assert!(layer_parts(1, &names, &wrong, &[fused(4096, 4096), down()], &tensors, 8).is_err());
+        // Halves of two types, or of two row counts, are no pair of one type.
+        let mut unlike = fused(4096, 4096).expect("a fused stack");
+        unlike.ty = None;
+        assert!(layer_parts(1, &names, &types, &[Some(unlike), down()], &tensors, 8).is_err());
+    }
+
+    /// The machine stages a fused gate·up expert's two halves from the two halves of its run in
+    /// the file (the gate rows first, the up rows after), each to its own card stack's slot at
+    /// `slot x half`, and the down's run to the down's slot; `card_bytes` is the same bytes a
+    /// static upload writes. Mutants: both halves read the run's first half (the up half's arm
+    /// differs from the gate's); a half's slot at the whole run's stride (the dest arm).
+    #[test]
+    fn a_fused_experts_halves_stage_from_the_two_halves_of_its_run() {
+        use super::super::nvtier::tests::Scratch;
+        use gguf::write::{Layout, TensorDecl, Writer};
+        use model::placement::workstation;
+        use model::placement::{KvBytes, ModelTensors, PlanLevers, plan_host_routed};
+
+        struct NoKv;
+        impl KvBytes for NoKv {
+            fn layer_bytes(&self, _: usize, _: u64) -> u64 {
+                0
+            }
+        }
+        // Eight experts: a fused run of 256 bytes (the halves' 128), the down's 256.
+        let scratch = Scratch::new("swap-fused");
+        let path = scratch.0.join("model.gguf");
+        let fused_bytes: Vec<u8> = (0..8 * 256).map(|i| (i % 251) as u8).collect();
+        let down_bytes: Vec<u8> = (0..8 * 256).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let decls = vec![
+            TensorDecl {
+                name: "blk.0.fused".into(),
+                dims: vec![16, 4, 8],
+                type_id: 0,
+                nbytes: 8 * 256,
+            },
+            TensorDecl {
+                name: "blk.0.down".into(),
+                dims: vec![8, 8, 8],
+                type_id: 0,
+                nbytes: 8 * 256,
+            },
+        ];
+        let layout = Layout::new(&[], decls).unwrap();
+        let mut writer = Writer::new(std::fs::File::create(&path).unwrap(), layout).unwrap();
+        writer.tensor("blk.0.fused", &fused_bytes).unwrap();
+        writer.tensor("blk.0.down", &down_bytes).unwrap();
+        writer.finish().unwrap();
+        let split = Arc::new(Split::open(&path).unwrap());
+        let model = ModelTensors {
+            tensors: Vec::new(),
+            layers: 1,
+            experts: 8,
+            experts_used: 2,
+            bf16_words: |_| false,
+        };
+        let machine = workstation::plan_on(workstation::A6000, 1);
+        let plan = plan_host_routed(&model, &machine, 4096, &NoKv, &PlanLevers::default())
+            .expect("the plan");
+        let pair = R8Pair::at_load(Arc::clone(&split), false).expect("the pair");
+        let set = HostSet::of(pair.source(), &plan, |_| false).expect("an empty host set");
+        let swap = FileSwap {
+            tier: OnceLock::new(),
+            pair,
+            set,
+            experts: 8,
+            first: 0,
+            layers: vec![Some(LayerParts {
+                tensors: vec![
+                    stack(0, "blk.0.fused", GgmlType::F32, &[16, 4, 8], 256),
+                    stack(0, "blk.0.down", GgmlType::F32, &[8, 8, 8], 256),
+                ],
+                base: vec![0x1000, 0x2000, 0x3000],
+                slots: 3,
+                parts: vec![128, 128, 256],
+                of: vec![(0, Plane::Half(0)), (0, Plane::Half(1)), (1, Plane::Whole)],
+                scales: vec![Vec::new(), Vec::new()],
+                rooms: vec![None, None],
+            })],
+            union_tag: String::new(),
+            convert: None,
+        };
+        assert_eq!(swap.part_bytes(0), [128, 128, 256]);
+        for id in [0u32, 3, 7] {
+            let at = id as usize * 256;
+            let want: [&[u8]; 3] = [
+                &fused_bytes[at..at + 128],
+                &fused_bytes[at + 128..at + 256],
+                &down_bytes[at..at + 256],
+            ];
+            for (part, want) in want.iter().enumerate() {
+                let got = swap.source(0, id, part).expect("the part");
+                assert_eq!(got.bytes, *want, "expert {id} part {part}");
+                assert_eq!(
+                    got.transform,
+                    Transform::Identity,
+                    "expert {id} part {part}"
+                );
+                assert_eq!(
+                    swap.card_bytes(0, id, part)
+                        .expect("the card's bytes")
+                        .as_ref(),
+                    *want,
+                    "expert {id} part {part}: the static upload's bytes"
+                );
+            }
+        }
+        for (part, base) in [(0usize, 0x1000u64), (1, 0x2000), (2, 0x3000)] {
+            let per = swap.part_bytes(0)[part] as u64;
+            assert_eq!(swap.dest(0, part, 2).expect("the slot"), base + 2 * per);
+        }
+        assert!(swap.dest(0, 0, 3).is_err(), "a slot past the card's three");
     }
 
     fn names(of: &[&str]) -> Vec<String> {
@@ -2349,6 +2696,58 @@ mod tests {
         assert_eq!(stacks.types(2), &[GgmlType::Q5_K; 3]);
         assert_eq!(stacks.pair(0), Some((GgmlType::Q4_K, GgmlType::Q6_K)));
         assert_eq!(stacks.pair(1), None);
+    }
+
+    /// A fused gate·up family's layers that hold stacks stage their first two stacks as the
+    /// halves of one fused tensor and never hold the pair as a room: `fused_halves` is true
+    /// for a layer with stacks (false for a dense layer, and for the same stacks before
+    /// `with_fused_gate_up`), and `room_names` is the down alone where it holds and every name
+    /// where it does not. Mutant: `fused_halves` false on a fused family — the layer's flag and
+    /// its one room name catch it.
+    #[test]
+    fn a_fused_family_stages_halves_and_rooms_only_its_down() {
+        // The fused tensor is the helper's `gate` tensor, listed twice as a fused family lists it.
+        fn fused_names(l: usize) -> [String; 3] {
+            [
+                format!("layer.{l}.gate"),
+                format!("layer.{l}.gate"),
+                format!("layer.{l}.down"),
+            ]
+        }
+        let read = || {
+            let plan = plan(2, |l| match l {
+                0 => [
+                    Some(GgmlType::IQ2_XS),
+                    Some(GgmlType::IQ2_XS),
+                    Some(GgmlType::IQ3_XXS),
+                ],
+                _ => [None; 3],
+            });
+            PlanStacks::of(
+                &plan,
+                StackFacts {
+                    what: "of",
+                    names: fused_names,
+                    check: None,
+                    empty: true,
+                    map_layers: None,
+                    unrouted: Vec::new(),
+                },
+            )
+            .expect("a family with a dense layer reads its layers")
+        };
+        let plain = read();
+        assert!(!plain.fused_halves(0), "before with_fused_gate_up");
+        assert_eq!(plain.room_names(0).len(), 3, "every stack a room");
+        let fused = read().with_fused_gate_up();
+        assert!(fused.fused_halves(0), "a layer with stacks stages halves");
+        assert_eq!(fused.room_names(0), ["layer.0.down".to_string()]);
+        assert!(!fused.fused_halves(1), "a dense layer has no halves");
+        assert_eq!(
+            fused.room_names(1).len(),
+            3,
+            "a dense layer lists every name"
+        );
     }
 
     /// In a family every layer of which holds all three stacks, a layer that

@@ -1794,6 +1794,13 @@ impl Levers {
         }
     }
 
+    /// `BLOOMERY_RESIDENCY` on a load `hold` keeps the machine off
+    /// ([`residency_held`]): unset, `off` with the hold's why; set, the set
+    /// word's own `off`, and any other word is refused by name.
+    pub fn residency_held(&self, hold: ResidencyHold) -> Result<ResidencyPick, ResidencyRefused> {
+        residency_held(self.residency(), hold)
+    }
+
     /// `BLOOMERY_HOSTSTREAM`: a V4.1 prompt call streams its hottest host
     /// experts into the residency's pool; `None` when unset, which follows
     /// the residency (the body resolves it).
@@ -2213,6 +2220,16 @@ pub enum ResidencyWhy {
     RouteTrace,
     /// Unset beside the step feed.
     PrefillSteps,
+    /// Unset on a looped trunk ([`ResidencyHold::Looped`]): a stored layer of the
+    /// core is visited once a pass, and the rule's tally notes a slot of a row
+    /// at a layer once a pass.
+    Looped { passes: usize },
+    /// Unset where the load's host set is not read in
+    /// ([`ResidencyHold::HostUnpopulated`]): no expert would be host-resident.
+    HostUnpopulated,
+    /// Unset where the plan's stage card holds no room for the prompt pass's
+    /// buffers beside the load ([`ResidencyHold::NoPassBuffers`]).
+    NoPassBuffers,
     /// Unset, the plan's card slots moved the word's pinned experts
     /// (`from`) to `to`, keeping its spares: `fewest` the plan's fewest card
     /// experts a layer.
@@ -2253,6 +2270,9 @@ impl ResidencyWhy {
             ResidencyWhy::CheckFinite => "check_finite",
             ResidencyWhy::RouteTrace => "route_trace",
             ResidencyWhy::PrefillSteps => "prefill_steps",
+            ResidencyWhy::Looped { .. } => "looped_trunk",
+            ResidencyWhy::HostUnpopulated => "host_unpopulated",
+            ResidencyWhy::NoPassBuffers => "no_pass_buffers",
             ResidencyWhy::Shrunk { .. } => "shrunk",
             ResidencyWhy::NoCardExperts => "no_card_experts",
             ResidencyWhy::NoHostExperts => "no_host_experts",
@@ -2287,6 +2307,9 @@ impl ResidencyWhy {
                 "unset: p{from}→p{to} (host: the churn pool did not fit, raised)"
             )),
             ResidencyWhy::PoolUnhostable(pool) => Some(pool.to_string()),
+            ResidencyWhy::Looped { passes } => Some(held_detail(ResidencyHold::Looped { passes })),
+            ResidencyWhy::HostUnpopulated => Some(held_detail(ResidencyHold::HostUnpopulated)),
+            ResidencyWhy::NoPassBuffers => Some(held_detail(ResidencyHold::NoPassBuffers)),
             ResidencyWhy::Set
             | ResidencyWhy::Place
             | ResidencyWhy::FixedPlace
@@ -2305,6 +2328,13 @@ impl From<RoomShort> for ResidencyWhy {
             RoomShort::PoolUnhostable(pool) => ResidencyWhy::PoolUnhostable(pool),
         }
     }
+}
+
+/// The line beside the `residency lever` record of an unset word a load's
+/// fact ([`ResidencyHold`]) turned `off`: the fact, as every plan-side detail
+/// line opens.
+fn held_detail(hold: ResidencyHold) -> String {
+    format!("unset: {}", hold.fact())
 }
 
 /// The residency word a load runs by, and why.
@@ -2349,6 +2379,125 @@ pub fn residency_unset(at: ResidencyAt) -> ResidencyPick {
         "off"
     };
     ResidencyPick { word, why }
+}
+
+/// A fact of a load that keeps the residency machine off it, as the binary
+/// that reads [`RESIDENCY`] knows its load before it opens anything
+/// ([`residency_held`]): the machine's rule would count a pass it never
+/// planned, or the machine would have no host-resident expert to serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidencyHold {
+    /// The trunk is looped: a stored layer of the core is visited `passes`
+    /// times a forward, its host service once a visit, and the rule's tally
+    /// notes a slot of a row at a layer once a pass.
+    Looped { passes: usize },
+    /// The load's host set is not read in ([`HOST_POPULATE`] at 0): no expert
+    /// would be host-resident.
+    HostUnpopulated,
+    /// The plan's stage card holds no room for the prompt pass's buffers
+    /// beside the load: the load steps its prompt one id at a time, and each
+    /// id would end a pass the rule counts.
+    NoPassBuffers,
+}
+
+impl ResidencyHold {
+    /// The hold of a trunk whose loop walks its core `passes` times:
+    /// [`ResidencyHold::Looped`] where it is more than one; `None` without a
+    /// loop and at one pass, where each stored layer is visited once a
+    /// forward.
+    #[must_use]
+    pub fn of_loop(passes: Option<usize>) -> Option<ResidencyHold> {
+        passes
+            .filter(|&passes| passes > 1)
+            .map(|passes| ResidencyHold::Looped { passes })
+    }
+
+    /// The `residency lever` record's why of an unset word under this hold.
+    #[must_use]
+    pub fn why(self) -> ResidencyWhy {
+        match self {
+            ResidencyHold::Looped { passes } => ResidencyWhy::Looped { passes },
+            ResidencyHold::HostUnpopulated => ResidencyWhy::HostUnpopulated,
+            ResidencyHold::NoPassBuffers => ResidencyWhy::NoPassBuffers,
+        }
+    }
+
+    /// What this hold is, as the unset word's detail line and a set word's
+    /// refusal name it.
+    fn fact(self) -> String {
+        match self {
+            ResidencyHold::Looped { passes } => format!(
+                "a looped trunk at {passes} passes: a stored layer of the core is visited once a \
+                 pass, and the rule's tally notes a slot of a row at a layer once a pass"
+            ),
+            ResidencyHold::HostUnpopulated => format!(
+                "the load's host set is not read in ({HOST_POPULATE}=0): no expert would be \
+                 host-resident"
+            ),
+            ResidencyHold::NoPassBuffers => {
+                ("the plan's stage card holds no room for the prompt pass's buffers beside the \
+                 load: its prompt steps one id at a time, and each id would end a pass the rule \
+                 counts")
+                    .to_owned()
+            }
+        }
+    }
+
+    /// What ends this hold for the load, as a set word's refusal names it.
+    fn release(self) -> &'static str {
+        match self {
+            ResidencyHold::Looped { .. } => "set BLOOMERY_RESIDENCY=off",
+            ResidencyHold::HostUnpopulated => {
+                "set BLOOMERY_HOST_POPULATE=1, or set BLOOMERY_RESIDENCY=off"
+            }
+            ResidencyHold::NoPassBuffers => "give the pass its room, or set BLOOMERY_RESIDENCY=off",
+        }
+    }
+}
+
+/// A set [`RESIDENCY`] word other than `off` on a load a [`ResidencyHold`]
+/// keeps the machine off: refused by name before anything loads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidencyRefused {
+    /// The word as set.
+    pub word: &'static str,
+    /// The first fact of the load that keeps the machine off it.
+    pub hold: ResidencyHold,
+}
+
+impl fmt::Display for ResidencyRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{RESIDENCY}={}: {}; {}",
+            self.word,
+            self.hold.fact(),
+            self.hold.release()
+        )
+    }
+}
+
+impl std::error::Error for ResidencyRefused {}
+
+/// [`RESIDENCY`] as `set` on a load `hold` keeps the machine off: unset is
+/// `off` with the hold's why — a default the user did not set never refuses
+/// the load —, `off` as set is the set word's own, and any other word is
+/// [`ResidencyRefused`].
+pub fn residency_held(
+    set: Option<&'static str>,
+    hold: ResidencyHold,
+) -> Result<ResidencyPick, ResidencyRefused> {
+    match set {
+        None => Ok(ResidencyPick {
+            word: "off",
+            why: hold.why(),
+        }),
+        Some(word @ "off") => Ok(ResidencyPick {
+            word,
+            why: ResidencyWhy::Set,
+        }),
+        Some(word) => Err(ResidencyRefused { word, hold }),
+    }
 }
 
 /// The floor a family's word the plan moves its pinned count to keeps: a

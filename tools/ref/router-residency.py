@@ -176,6 +176,15 @@ FAMILY = {
     "glm": dict(sets=("glm5next-prose",), n_expert=288, n_used=8, expert_bytes=15_204_352,
                 eligible=list(range(3, 11)) + list(range(13, 44)), plan_n=67, step_ms=40.0,
                 seeds=("in", "prefix"), open_m=None),
+    # ink2s: the Inkling 2 Small's placed load at ctx 32768 (round inkres; the `mid` rule, no seed list: the seed
+    # is the id prefix, `--seed prefix`). All 48 layers hold routed experts; plan_total 2,225 (n_l 46..47, 24.03 GB:
+    # round ink2s1's `--plan`); expert_bytes the mean of 10,203,392 (layers 0-39) and 13,768,704 (40-47) [derived from
+    # gate_inkling2_small's PIN(2026-12-04)]; step_ms 47.55 (ink2s1's measured step at D=512, ctx 32768). Its router
+    # sets are the 4,096-id corpus traces `gate_inkling2_small` writes under BLOOMERY_ROUTE_TRACE (2 contexts of 2,048),
+    # which `gen` replays (`--prompt 512 --window 96 --seed prefix`); `hit`'s SPLIT is not these sets'.
+    "ink2s": dict(sets=("inkling2-small-prose", "inkling2-small-code"), n_expert=384, n_used=8,
+                  expert_bytes=10_797_611, eligible=list(range(48)), plan_total=2225, step_ms=47.55,
+                  seeds=("prefix",), open_m=None),
     "q38": dict(sets=(), n_expert=512, n_used=10, expert_bytes=3_072_000,
                 eligible=[l for l in range(48) if l not in (2, 4, 30, 46, 47)], plan_total=12_841,
                 step_ms=18.6, seeds=("in", "prefix"), open_m=None),

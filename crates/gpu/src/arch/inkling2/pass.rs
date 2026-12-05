@@ -79,6 +79,7 @@ use crate::head::Head;
 use crate::host::BatchLeg;
 use crate::host::placed::{PlacedHost, PlacedSide};
 use crate::host::run::HostRun;
+use crate::host::served::prompt_pass;
 use crate::kquant::Act;
 use crate::linear::conv_res::ConvResArgs;
 use crate::linear::out_gate::OutGateArgs;
@@ -514,7 +515,20 @@ impl GpuModel<Body> {
     }
 
     /// [`GpuModel::prompt_pass_scored`] over `tap` too: the tapped rows each pass hands `sink`.
+    /// The call is one residency pass ([`prompt_pass`]: the machine's boundary before its first
+    /// pass and none inside, so the slot map is one map for the whole call, and no row kept
+    /// after it): only decode steps train the rule. A load with no machine runs it as it ran.
     fn prompt_pass_with(
+        &mut self,
+        ids: &[u32],
+        scored: &[usize],
+        tap: Option<(usize, &mut TapRowsSink<'_>)>,
+    ) -> Result<(u32, Vec<Vec<f32>>), GpuError> {
+        prompt_pass(self, |m| m.prompt_pass_run(ids, scored, tap))
+    }
+
+    /// [`GpuModel::prompt_pass_with`]'s passes, the residency boundary around them the caller's.
+    fn prompt_pass_run(
         &mut self,
         ids: &[u32],
         scored: &[usize],

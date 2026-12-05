@@ -1,0 +1,61 @@
+# inkres: adaptive residency on the placed Inkling 2 Small load. One A/B on one binary (the tree's bloomery-serve), the base
+# arm with BLOOMERY_RESIDENCY unset against env=BLOOMERY_RESIDENCY=mid-p0-s1, decode at depth 512, --ctx-size 32768 both arms
+# (the plan n_l=46..47, 2,225 card experts, 24.03 GB: round ink2s1's `--plan`). The seat of that tree resolved the unset word to off
+# (why `unproven`) and resolves it to the serving word since the flip, so the condition names the base arm env=BLOOMERY_RESIDENCY=off:
+# with the lever unset a rerun is an A/A.
+# The probe is done (2026-12-05, untimed, on the Mac): tools/ref/router-residency.py gen ink2s over the Small's own router sets
+# (the engine's route traces, /root/bloomery-data/router/inkling2-small-{prose,code}, 4,096 positions each, two contexts of 2,048)
+# with the real rule (mid: every 4 kept rows, cap 24, margin 3, min_count 2, decay 0.9; d 2 = LIVE_DELAY; spares 1; seed the id
+# prefix, n_l 46..47), a request = prompt 512 then the decode window from the seed at zero counts, as the A/B's first request is:
+#   static (the prefix, no flips) 12.5 % prose, 12.2 % code: the measured 12.4 % of ink2s1, the instrument agrees
+#   adaptive hit over the first 96 decode steps 32.2 % prose, 36.0 % code; over the first 128 steps 36.1 % prose, 40.4 % code;
+#   steady (the rule continuous over the trace) 59.2 % prose, 73.8 % code. The kill (h under 25 % at step 96 on both) does not hold.
+# The band is [derived] from those hit rates, not measured on the engine:
+#   base step 47.55 ms = 1000 / 21.03 tok/s (ink2s1's lease row, D=512, ctx 32768, n=6); card + boundary 9.8 ms (ink2s0's
+#     S2 dev print); host leg 47.55 - 9.8 = 37.75 ms for the (1 - 0.124) x 4.146 GB the host reads a step (384 picks x
+#     10.80 MB mean expert = 4.146 GB at share 0, a check of the bytes); per unit of card share of the picks the host leg is
+#     37.75 / (1 - 0.124) = 43.1 ms at share 0 [derived]; with the window's mean share h: step(h) = 9.8 + 43.1 x (1 - h) ms
+#   h = 0.361 (prose, 128 steps): 37.3 ms, +27.5 %; h = 0.404 (code): 35.5 ms, +33.9 %. The flips' copies are 6 a step at the rule's
+#     cap (24 every 4 kept rows) of 10.8 MB: 65 MB a step, 2.5 ms of PCIe at 26 GB/s [assumed] and 1.8 % more host DRAM reads,
+#     under the host leg's shadow except the staging threads' CPU and the DRAM share, which the low edge takes as 2 ms (the
+#     prose arm: 39.3 ms, +21 %); ink2s1 realised 0.84 of its derived saving (4.43 of 5.3 ms): 0.84 of the saving at h = 0.361
+#     is 39.0 ms, +22 %. The edges: lo 19 % (h 0.30), hi 34 % (the code window, no penalty)
+# The engine's own windows (2026-12-06, untimed, gate_inkling2_small with BLOOMERY_RESIDENCY=mid-p0-s1 on the 5090, the gate's
+# seeded 128-id prompt, plan 1,563 card experts, not the A/B's 2,225): the hit rate of six 16-step windows 0.121 0.230 0.349 0.402
+# 0.447 0.465, the mean over 96 steps 0.336 [derived from the printed windows]: inside the replay's 0.32..0.36 for 96 steps; step(0.336)
+# = 38.4 ms, +23.7 % [derived], inside the band; flips made 576, landed 552.
+# Outcome (2026-12-06, the tree's bloomery-serve, one lease inside the RAM-lock hold; the base arm ran with the lever unset, off by that
+# tree's seat): run 1, base 10.07 tok/s (sd 0.72 %) against mid-p0-s1 13.10 tok/s (sd 3.21 %): +30.0 % ± 3.9 % over off, one flagged row of
+# 12 (a [cpu-busy] base row beside two rustc of another round), decide-in. Run 2 beside another round's cargo-oxide build: +26.5 % ± 7.0 %,
+# 8 of 12 rows [cpu-busy]. Flag on run 1's absolute speed: the base arm is 10.07 tok/s, half of ink2s1's 21.03 at the same D, ctx and n_l;
+# the box had rebooted Dec 5 18:07 and the CPU governor read powersave (amd_pstate active), and no same-boot run of main's base arm was
+# taken, so the cause is unknown and that sitting's absolute tok/s are not comparable to earlier sittings (the % is each run's own pair).
+# At the 21.03 tok/s base the derivation above gives +23.7 % [derived]. The flips are not byte-checked: mid's spare slots a layer begin
+# without an expert and the host and the card sum one expert in different orders, so gate_inkling2_small holds the mid load to set d's
+# logits band and argmax pin.
+kind: ab
+question: does the common residency machine on the Small's placed load, which moves the hot routed experts of each layer onto the
+  card as decode runs, raise the Small's decode rate on the one RTX 5090 by the host bytes the flips take off the host leg?
+term: tg tok/s @ N=128, depth 512, ctx 32768, bloomery-serve, Inkling-2-Small-UD-Q2_K_XL, RTX 5090, server
+  timings.predicted_per_second
+unit: %
+predict: 19..34
+rounds: 6
+sd: 3.3 % Part A's four D=512 rows of the base arm (sd 0.63 of 18.96 tok/s, docs/cards/ink2s-cardleg-ab.card), one run
+condition: one lease (just depth-serve, arms env=BLOOMERY_RESIDENCY=off:bloomery-inkres:512 then
+  env=BLOOMERY_RESIDENCY=mid-p0-s1:bloomery-inkres:512, six
+  rounds, DEPTH_SERVE_CTX=32768, one fresh server a row, the arms rotate), the 5090 alone (no ComfyUI, no /root/bloomery-comfy-hold,
+  no other round's compute process on it, checked at the start and the end), no [cold], [cpu-busy] or [other-busy] row among
+  the counted rows, the plan record of every row n_l=46..47 and the changed rows' `residency lever` record mid-p0-s1 why=set
+  with a `residency host` record (the pool hosted), the base rows' `residency lever` off why=set (in the sitting the outcome
+  records, off why=unproven: the lever was unset there)
+decide-in: the mean difference in 19..34 %: the machine's win is the host bytes it moves onto the card; land the arm, make the
+  seat's unset word the serving one (serve_seats/inkling2.rs's placed_residency) and the registry row's unset text in the same
+  change, and the next step is the opening reshuffle (the prompt's counts into the first flips) and the pinned count
+decide-below: under 19 %: the engine's hit rate of the 128 steps is under the replay's 0.30 or the flips cost the step: read the
+  changed rows' stderr first (the `residency host` record, then the gate's small_residency_hit windows on the same plan), then
+  whether the copies leave the host leg's shadow (nsys one decode step of the changed arm before any lever); with the
+  interval spanning 0 the arm stays behind its set word and says no measured gain
+decide-above: over 34 %: read the base rows' witness blocks for a [cold], [cpu-busy] or a slow first row before crediting the arm,
+  and re-run the base arm alone once; a changed step under 35.6 ms means the converged hit rate (or the ramp) beat the
+  replayed one, and the hit rate of the windows (small_residency_hit) is the next measurement

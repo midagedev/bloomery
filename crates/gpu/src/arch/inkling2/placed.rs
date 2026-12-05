@@ -32,9 +32,10 @@ use crate::host::refuse_tier_count;
 use crate::host::run::{HostRun, HostWidths};
 use crate::host::served::{ResidencyParts, TierBody};
 use crate::host::shell::TierShell;
-use crate::host::swap_source::ResidencyGlue;
+use crate::host::swap::PassReport;
+use crate::host::swap_source::{FileSwap, ResidencyGlue};
 use crate::host::tier::TierOpen;
-use crate::host::{BatchLeg, StepLeg};
+use crate::host::{BatchLeg, PassKind, StepLeg};
 use crate::hybrid::{Chain, HostResidency, Hybrid, SlotMap};
 use crate::model::{hosted_hybrid_at, stage_run};
 use crate::tensor::{WindowMut, copy_row};
@@ -335,6 +336,23 @@ impl Placed {
     /// The host tier, for a gate's instrument that attaches a route trace or detaches one.
     pub fn hybrid_mut(&mut self) -> &mut Hybrid<HostRun> {
         self.host.hybrid_mut()
+    }
+
+    /// The residency machine's source, for a gate's instrument: `None` on a load that runs no
+    /// machine ([`GpuModel::<Body>::open_placed_with`] under `off`).
+    #[must_use]
+    pub fn residency_source(&self) -> Option<&FileSwap> {
+        self.host.shell.residency_source()
+    }
+
+    /// Keep every residency boundary's report from now on, at most `passes` between two takes.
+    pub fn log_residency(&mut self, passes: usize) {
+        self.host.shell.log_residency(passes);
+    }
+
+    /// The residency boundaries' reports since the last take, in order.
+    pub fn take_residency_passes(&mut self) -> Vec<(PassKind, PassReport)> {
+        self.host.shell.take_residency_passes()
     }
 
     /// The host tier's settling.

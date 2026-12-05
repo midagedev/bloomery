@@ -1578,6 +1578,8 @@ pub static RESIDENCY_LEVER: Kind = Kind {
     doc: "What BLOOMERY_RESIDENCY resolved to before the load: the word the load runs by, and why: \
           set, or unset and what picked it (place: the serving placement's default; off under \
           fixed_place, check_finite, route_trace or prefill_steps, where the machine does not run; \
+          off under looped_trunk, host_unpopulated or no_pass_buffers, facts of the load that \
+          keep the machine off it, each with its line beside the record; \
           on the plan, shrunk where its card slots moved P, off under no_card_experts or no_room, \
           pool_shrunk where the churn pool at P fits neither the plan's host headroom nor what \
           MemAvailable leaves and P is raised to the first count whose pool fits, and \
@@ -3909,9 +3911,13 @@ pub static BLOOMERY_SERVE_RAON1: &[&Kind] = kinds![
 /// kept less of than it shared (a prefix is kept from the checkpoint at the
 /// chat template's user mark while the tail written past it stays within the
 /// window rings' reach, and named as overrun past it) and the width chooser's
-/// record at a drafted request's end.
+/// record at a drafted request's end; on a mixed load the `residency lever`
+/// record ahead of the plan and, under a `mid` word, the churn pool's
+/// `residency host` record after it.
 pub static BLOOMERY_SERVE_INKLING2: &[&Kind] = kinds![
     groups::side_seat::SEAT,
+    groups::tiered::LEVER,
+    groups::residency38::HOST,
     &[&PLACE_UNSET, &DRAFT_RULE, &PLAN, &NEED],
     groups::fetch::FETCH,
     groups::fetch::SET,
@@ -5606,10 +5612,12 @@ mod tests {
                 ],
             ),
             (
-                "inkling2 seat: Side::seat, Flags::encoder, print_widths, bind::spawn",
+                "inkling2 seat: Side::seat, Flags::encoder, print_widths, bind::spawn, residency pick",
                 BLOOMERY_SERVE_INKLING2,
                 &[
                     side_seat::SEAT,
+                    tiered::LEVER,
+                    residency38::HOST,
                     fetch::FETCH,
                     fetch::SET,
                     vision_seat::RECORDS,

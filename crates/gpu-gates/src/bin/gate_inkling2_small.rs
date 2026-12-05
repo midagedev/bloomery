@@ -25,6 +25,42 @@
 //!   `tools/ref/router-coverage.py` reads ([`write_counts`]'s `counts.tsv` beside it). The positions
 //!   are the corpus's ids fed, not ids the model generated.
 //!
+//! - `small_residency_machine` (under a set `BLOOMERY_RESIDENCY=mid-p<P>-s<S>`, and in the default
+//!   arm below): the load runs the common residency machine
+//!   (`GpuModel::<Body>::open_placed_with`: the fused gate·up stack the card holds as two halves
+//!   moves as two parts, the down as one), and the clauses above run on it unchanged
+//!   (the same logits band and argmax pin; the load's `S` spare slots a layer begin without an
+//!   expert, the host and the card summing one expert in different orders). Then, on the prose
+//!   corpus's ids (`$BLOOMERY_DATA/inkling2/corpus-prose.ids`: [`RES_PROMPT`] as one prompt call,
+//!   [`RES_STEPS`] decode steps), its verdict lines are:
+//!   `small_residency_started` (the machine and its source exist; every layer the plan gives card
+//!   experts stages three parts, the gate half, the up half and the down, whose bytes are the
+//!   layer's routed bytes an expert from the header, not a pin, the halves equal; each layer's seed
+//!   is the plan's card experts less the spares, in id order);
+//!   `small_residency_static` after the load and after the reset (every live expert's slot holds,
+//!   part by part, the bytes the source holds for it, read back from the card: after the load the
+//!   seed experts, which the loader's own `split_fused_w13` uploaded, the one reading that is not
+//!   the source's; after the reset the history's admits copied back);
+//!   `transform after the history` (every expert the flips left live off its layer's seed holds in
+//!   its slot the bytes the source holds for it); `passes` (the prompt call ended a pass of 0 rows
+//!   kept, each step one of 1); `small_residency_flips` (flips were made and landed over the
+//!   history); `c7` (the reset's diff is 0 and every layer's live set is its seed again).
+//!   The hit rate of each [`RES_WINDOW`]-step window (the card's share of the picks, 1 − host slots
+//!   over picks) is printed as `small_residency_hit`, judged by no band: the first real run's
+//!   values are the `[provisional]` pins. FAIL-first mutants (box): both halves read from the first
+//!   half; the staging copy always the gate half; the up half's destination one slot over; the
+//!   fused stack read as one part; the halves' addresses swapped; the prompt call not a pass.
+//! - `small_residency_lever` and `small_residency_holds` (the default arm: `BLOOMERY_RESIDENCY`
+//!   unset, as `just gate-inkling2-small-host` runs it beside the `off` arm; the arm's load is the
+//!   `mid` load of the word the record names, and every clause above and below runs on it): the
+//!   word the Inkling 2 seat's mixed load runs with the lever unset, resolved as the seat resolves
+//!   it before any load ([`default_word`]). The `residency lever` record prints as the seat prints
+//!   it and is read back through its kind: the clause holds when it reads `mid-p0-s1` and `place`,
+//!   the serving word the plan keeps. The seat's holds on this plan and on the same plan carrying
+//!   each fact: none here; the file's loop set to two passes gives `looped_trunk`, a host set not
+//!   read in gives `host_unpopulated`, and a plan with no headroom gives `no_pass_buffers`
+//!   ([`holds`]). A red one ends the gate before the load.
+//!
 //! Before the card loads, a set absent from the box, dumped from another file or build, or
 //! unfinished ends the gate by name. A step that raises the fault word ends the gate by name.
 
@@ -38,28 +74,47 @@ fn main() -> std::process::ExitCode {
 mod gate_card;
 
 #[cfg(feature = "gpu")]
+#[allow(
+    dead_code,
+    reason = "the residency clauses serve several gates; each takes the helpers it reads"
+)]
+#[path = "shared/residency_clauses.rs"]
+mod residency_clauses;
+
+#[cfg(feature = "gpu")]
 mod gate {
     use crate::gate_card;
+    use crate::residency_clauses::{
+        c7_clause, layer_seeds, passes_clause, seeds, transform_check, transform_verdict_after,
+    };
     use bloomery_gpu::GpuModel;
     use bloomery_gpu::arch::inkling2::Body;
+    use bloomery_gpu::host::PassKind;
     use bloomery_gpu::host::route_trace::{RouteTrace, TraceHeader};
     use bloomery_gpu::host::run::HostRun;
+    use bloomery_gpu::host::swap::{Residency, SwapSource};
     use bloomery_gpu::hybrid::Hybrid;
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::data_dir;
     use bloomery_gpu_gates::kld::read_ids;
     use bloomery_gpu_gates::prompts::{GreedyRow, MARGIN_FLOOR, compare_forced, std_normal_cdf};
+    use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::rel::rel;
+    use bloomery_gpu_gates::residency;
     use bloomery_gpu_gates::tier::{self, Tag};
     use bloomery_gpu_gates::{
         GateError, RefManifest, checks_failed, expect_arch, ref_tensor_logical_in, verdict,
     };
-    use bloomery_levers::{CARD_BUDGET, CARD_DONTNEED, HOST_LOCK, HOST_POPULATE, R8, ROUTE_TRACE};
+    use bloomery_levers::{
+        CARD_BUDGET, CARD_DONTNEED, HOST_LOCK, HOST_POPULATE, HostCfg, Levers, R8, RESIDENCY,
+        RESIDENCY_SERVING, ROUTE_TRACE, ResidencyAt, ResidencyHold, ResidencyPick, ResidencyWhy,
+        UnhostedPool,
+    };
     use gguf::Split;
     use model::arch::Arch;
-    use model::arch::inkling2::hparams::Hparams;
+    use model::arch::inkling2::hparams::{Hparams, Loop};
     use model::arch::inkling2::place::Inputs;
-    use model::placement::{PlanLevers, Role};
+    use model::placement::{Plan, PlanLevers, Role};
     use refset::arch::inkling2::small;
     use refset::arch::prompt_tables::{self, Greedy, Top};
     use std::path::{Path, PathBuf};
@@ -98,6 +153,13 @@ mod gate {
     /// [`CARD_EXPERTS`]: the file's routed bytes less the card's experts' (1,563 at 10,203,392 B
     /// in layers 0-39 and 13,768,704 B in 40-47).
     const HOST_BYTES: u64 = 182_142_950_400;
+
+    /// The residency arm's history ([`history`]): the prose corpus's first [`RES_PROMPT`] ids as one
+    /// prompt call, then [`RES_STEPS`] decode steps over the next ids, in windows of [`RES_WINDOW`]
+    /// (the decisive probe's step 96, read in windows of 16).
+    const RES_PROMPT: usize = 128;
+    const RES_STEPS: usize = 96;
+    const RES_WINDOW: usize = 16;
 
     /// One implementation's logit deviation from the other's, in logit units: the σ of the
     /// teacher-forced argmax pin.
@@ -431,6 +493,309 @@ mod gate {
         Ok(pass)
     }
 
+    /// The routed bytes an expert of layer `l` takes in the file: the layer's routed stacks'
+    /// bytes over the experts of a stack, each stack a whole number of experts' bytes.
+    fn expert_file_bytes(inputs: &Inputs, l: usize) -> Result<u64, GateError> {
+        let n = inputs.hp.n_expert as u64;
+        let mut total = 0u64;
+        for t in inputs.model.tensors.iter().filter(|t| {
+            t.role == Role::RoutedExperts && t.layer == Some(l) && t.name.ends_with("_exps.weight")
+        }) {
+            if t.file_bytes % n != 0 {
+                return Err(format!(
+                    "{NAME}: {} is {} B over {n} experts: not a whole number of bytes each",
+                    t.name, t.file_bytes
+                )
+                .into());
+            }
+            total += t.file_bytes / n;
+        }
+        Ok(total)
+    }
+
+    /// Clause `small_residency_started` on the `mid` load `m` of `plan` under `word`: the machine
+    /// and its source exist; every layer the plan gives card experts stages three parts (gate half,
+    /// up half, down) that make the layer's routed bytes an expert, the halves equal; each such
+    /// layer's seed is the plan's card experts less the spares, in id order.
+    fn started(
+        m: &GpuModel<Body>,
+        inputs: &Inputs,
+        plan: &Plan<'_>,
+        word: Residency,
+    ) -> Result<bool, GateError> {
+        let Residency::Mid { spares, .. } = word else {
+            return Err(format!("{NAME}: the residency arm runs under a mid word").into());
+        };
+        let p = m
+            .body(NAME)?
+            .placed()
+            .ok_or("the load has no placed side")?;
+        let machine = p.hybrid().swap();
+        let source = p.residency_source();
+        let (mut layers, mut parts_ok, mut bytes_ok, mut seed_ok) = (0usize, true, true, true);
+        if let (Some(machine), Some(source)) = (machine, source) {
+            for l in 0..inputs.hp.n_layer {
+                let n_l = plan.n_l.get(l).copied().unwrap_or(0) as usize;
+                if n_l == 0 {
+                    continue;
+                }
+                layers += 1;
+                let parts = source.part_bytes(l);
+                parts_ok &= parts.len() == 3 && parts[0] == parts[1];
+                bytes_ok &= parts.iter().sum::<usize>() as u64 == expert_file_bytes(inputs, l)?;
+                let want: Vec<u32> = (0..n_l.saturating_sub(spares) as u32).collect();
+                seed_ok &= machine.seed(l)? == want;
+            }
+        }
+        let pass =
+            machine.is_some() && source.is_some() && layers > 0 && parts_ok && bytes_ok && seed_ok;
+        println!(
+            "small_residency_started machine={} source={} layers={layers} parts_gate_up_down={parts_ok} \
+             bytes_are_the_experts={bytes_ok} seed_is_the_prefix_less_spares={seed_ok} {}",
+            machine.is_some(),
+            source.is_some(),
+            verdict(pass)
+        );
+        Ok(pass)
+    }
+
+    /// Clause `small_residency_static` after `after` (`the load`, `the reset`): every live expert's
+    /// slot holds, part by part, the bytes the source holds for it ([`transform_check`] over no
+    /// seed, so every live expert is read back).
+    fn static_after(m: &GpuModel<Body>, after: &str) -> Result<bool, GateError> {
+        let p = m
+            .body(NAME)?
+            .placed()
+            .ok_or("the load has no placed side")?;
+        let machine = p.hybrid().swap().ok_or("the mid load runs no machine")?;
+        let source = p.residency_source().ok_or("the mid load holds no source")?;
+        let layers: Vec<(usize, Vec<u32>)> = p
+            .hybrid()
+            .slots()
+            .layers()
+            .map(|l| (l, Vec::new()))
+            .collect();
+        let (checked, bad) = transform_check(m.gpu(), machine, source, &layers)?;
+        let ok = transform_verdict_after(after, checked, &bad, true);
+        println!(
+            "small_residency_static after {after}: {checked} live experts read back {}",
+            verdict(ok)
+        );
+        Ok(ok)
+    }
+
+    /// What [`history`] read: the boundaries' (kind, rows kept), the flips the boundaries landed and
+    /// made, and each window's host slots computed and layers served.
+    struct Hist {
+        passes: Vec<(PassKind, usize)>,
+        landed: usize,
+        made: usize,
+        windows: Vec<(u64, u64)>,
+    }
+
+    /// The history: the residency and the stores back to their start, the boundaries' log armed,
+    /// `ids[..RES_PROMPT]` as one prompt call (the pass), then [`RES_STEPS`] decode steps over the
+    /// next ids (teacher-forced on the corpus), the host tier's counters read around each window.
+    fn history(m: &mut GpuModel<Body>, ids: &[u32]) -> Result<Hist, GateError> {
+        m.residency_reset()?
+            .ok_or("the mid load has no machine to reset")?;
+        m.reset()?;
+        m.body_parts(NAME)?
+            .2
+            .placed_mut()
+            .ok_or("the load has no placed side")?
+            .log_residency(RES_STEPS + 8);
+        m.set_mode(StepMode::Graph);
+        m.prompt_pass(&ids[..RES_PROMPT])?;
+        let mut windows = Vec::new();
+        for w in 0..RES_STEPS / RES_WINDOW {
+            let stats = |m: &GpuModel<Body>| -> Result<_, GateError> {
+                Ok(m.body(NAME)?
+                    .placed()
+                    .ok_or("the load has no placed side")?
+                    .hybrid()
+                    .stats())
+            };
+            let before = stats(m)?;
+            for &id in &ids[RES_PROMPT + w * RES_WINDOW..][..RES_WINDOW] {
+                m.step(&[id])?;
+            }
+            let after = stats(m)?;
+            windows.push((
+                after.host_slots - before.host_slots,
+                after.served - before.served,
+            ));
+        }
+        m.set_mode(StepMode::Eager);
+        let ended = m
+            .body_parts(NAME)?
+            .2
+            .placed_mut()
+            .ok_or("the load has no placed side")?
+            .take_residency_passes();
+        Ok(Hist {
+            passes: ended.iter().map(|&(k, r)| (k, r.kept)).collect(),
+            landed: ended.iter().map(|(_, r)| r.landed).sum(),
+            made: ended.iter().map(|(_, r)| r.made).sum(),
+            windows,
+        })
+    }
+
+    /// The residency clauses after the load's own: `started` and `static` at the load, the history
+    /// on the prose corpus's ids, `transform` over what its flips left live, `flips` and the passes
+    /// the rule counted, the hit rate of each window printed, then `reset` and `static` again.
+    fn residency_arm(
+        m: &mut GpuModel<Body>,
+        (inputs, plan): (&Inputs, &Plan<'_>),
+        word: Residency,
+    ) -> Result<bool, GateError> {
+        let hp = &inputs.hp;
+        let mut ok = started(m, inputs, plan, word)?;
+        ok &= static_after(m, "the load")?;
+        let corpus = data_dir().join("inkling2").join("corpus-prose.ids");
+        let ids = read_ids(&corpus, RES_PROMPT + RES_STEPS, hp.n_vocab_unpadded)?;
+        let h = history(m, &ids)?;
+        for (w, &(host_slots, served)) in h.windows.iter().enumerate() {
+            let picks = served * hp.n_used[0] as u64;
+            println!(
+                "small_residency_hit window={w} steps={}..{} picks={picks} host_slots={host_slots} \
+                 hit={:.3}",
+                w * RES_WINDOW,
+                (w + 1) * RES_WINDOW,
+                1.0 - host_slots as f64 / picks.max(1) as f64
+            );
+        }
+        {
+            let p = m
+                .body(NAME)?
+                .placed()
+                .ok_or("the load has no placed side")?;
+            let machine = p.hybrid().swap().ok_or("the mid load runs no machine")?;
+            let source = p.residency_source().ok_or("the mid load holds no source")?;
+            let layers = layer_seeds(machine, p.hybrid().slots().layers())?;
+            let (checked, bad) = transform_check(m.gpu(), machine, source, &layers)?;
+            ok &= transform_verdict_after("the history", checked, &bad, true);
+        }
+        let flips = h.made > 0 && h.landed > 0;
+        let passes = passes_clause(&h.passes, RES_STEPS);
+        println!(
+            "small_residency_flips made={} landed={} {}",
+            h.made,
+            h.landed,
+            verdict(flips)
+        );
+        ok &= flips && passes;
+        let report = m
+            .residency_reset()?
+            .ok_or("the mid load has no machine to reset")?;
+        {
+            let p = m
+                .body(NAME)?
+                .placed()
+                .ok_or("the load has no placed side")?;
+            let machine = p.hybrid().swap().ok_or("the mid load runs no machine")?;
+            let layers = seeds(machine, p.hybrid().slots().layers())?;
+            ok &= c7_clause(&report, machine, &layers);
+        }
+        ok &= static_after(m, "the reset")?;
+        Ok(ok)
+    }
+
+    /// Clause `small_residency_holds`: [`GpuModel::<Body>::residency_hold`] over this gate's plan
+    /// answers no hold (so the default word is the pair rule's), and over the same plan carrying
+    /// each fact answers that fact's: `inputs` with a loop of two passes over the file's layers
+    /// (`looped_trunk`), a host tier that does not read its set in (`host_unpopulated`), and a
+    /// plan whose stage card has no headroom (`no_pass_buffers`).
+    fn holds((inputs, plan): (&Inputs, &Plan<'_>), host: &HostCfg) -> Result<bool, GateError> {
+        let hp = &inputs.hp;
+        let mut looped = inputs.clone();
+        looped.hp.loop_ = Some(Loop {
+            core_start: 0,
+            core_end: hp.n_layer,
+            passes: 2,
+            gate_rank: 1,
+        });
+        let unpopulated = HostCfg {
+            populate: false,
+            ..*host
+        };
+        let mut tight = plan.clone();
+        tight
+            .cards
+            .first_mut()
+            .ok_or("the plan holds no card")?
+            .headroom_bytes = 0;
+        let here = GpuModel::<Body>::residency_hold(inputs, plan, host)?;
+        let looped = GpuModel::<Body>::residency_hold(&looped, plan, host)?;
+        let unpopulated = GpuModel::<Body>::residency_hold(inputs, plan, &unpopulated)?;
+        let tight = GpuModel::<Body>::residency_hold(inputs, &tight, host)?;
+        let pass = here.is_none()
+            && looped == Some(ResidencyHold::Looped { passes: 2 })
+            && unpopulated == Some(ResidencyHold::HostUnpopulated)
+            && tight == Some(ResidencyHold::NoPassBuffers);
+        println!(
+            "small_residency_holds this_plan={here:?} two_passes={looped:?} \
+             host_not_read_in={unpopulated:?} no_headroom={tight:?} {}",
+            verdict(pass)
+        );
+        Ok(pass)
+    }
+
+    /// The default arm's word: with `BLOOMERY_RESIDENCY` unset, what the Inkling 2 seat's mixed
+    /// load of this plan runs, resolved as the seat resolves it before any load (the seat's
+    /// `placed_residency`): the first fact that keeps the machine off the load
+    /// ([`GpuModel::<Body>::residency_hold`]; under one, `Levers::residency_held`), else the pair
+    /// rule's two calls the seat's `tiered::residency_pick` makes — `Levers::residency_at` at a
+    /// serving placement, then `residency::at_plan` over the plan. Clause `small_residency_lever`:
+    /// the `residency lever` record, printed as the seat prints it and read back through its
+    /// kind, says the serving word and `place`. Clause [`holds`] beside it. A red one ends the
+    /// gate before the load.
+    fn default_word(
+        levers: &Levers,
+        (inputs, plan): (&Inputs, &Plan<'_>),
+    ) -> Result<ResidencyPick, GateError> {
+        let host = levers.host();
+        let mut ok = true;
+        if tier::run_clause("small_residency_holds", Tag::FileBound)? {
+            ok &= holds((inputs, plan), &host)?;
+        }
+        let pick = match GpuModel::<Body>::residency_hold(inputs, plan, &host)? {
+            Some(hold) => levers.residency_held(hold)?,
+            None => residency::at_plan(
+                UnhostedPool::NotCarried,
+                plan,
+                0,
+                levers.residency_at(ResidencyAt {
+                    serving_place: true,
+                    ..ResidencyAt::FIXED
+                }),
+            )?,
+        };
+        let line = record::residency_lever(pick).line();
+        println!("{line}");
+        if let Some(detail) = pick.why.detail() {
+            println!("{detail}");
+        }
+        if tier::run_clause("small_residency_lever", Tag::FileBound)? {
+            let read = record::Log::of(&line, &[&record::RESIDENCY_LEVER])
+                .all(&record::RESIDENCY_LEVER)?
+                .first()
+                .cloned()
+                .ok_or("the residency lever record did not read back")?;
+            let (word, why) = (read.word("residency")?, read.word("why")?);
+            let on = (word, why) == (RESIDENCY_SERVING, ResidencyWhy::Place.name());
+            println!(
+                "small_residency_lever residency={word} why={why} {}",
+                verdict(on)
+            );
+            ok &= on;
+        }
+        if !ok {
+            return Err(checks_failed());
+        }
+        Ok(pick)
+    }
+
     pub fn run() -> Result<(), GateError> {
         if !tier::run_clause("small_placement_splits_the_experts", Tag::FileBound)? {
             return Ok(());
@@ -441,6 +806,7 @@ mod gate {
             HOST_LOCK,
             CARD_DONTNEED,
             R8,
+            RESIDENCY,
             ROUTE_TRACE,
         ])?;
         let split = Split::open(small::MODEL).map_err(|e| format!("open {}: {e}", small::MODEL))?;
@@ -462,7 +828,22 @@ mod gate {
             return Err(checks_failed());
         }
         let t = std::time::Instant::now();
-        let mut m = match GpuModel::<Body>::open_placed(split, &plan, &inputs, 0, levers.host()) {
+        // The arm: the lever's word as set, or unset, the seat's default for its mixed load.
+        let residency = match levers.residency() {
+            Some(word) => Residency::parse(word)?,
+            None => {
+                let pick = default_word(&levers, (&inputs, &plan))?;
+                Residency::parse(pick.word)?
+            }
+        };
+        let mut m = match GpuModel::<Body>::open_placed_with(
+            split,
+            &plan,
+            &inputs,
+            0,
+            levers.host(),
+            residency,
+        ) {
             Ok(m) => m,
             Err(e) => {
                 println!("opens {e} {}", verdict(false));
@@ -484,6 +865,11 @@ mod gate {
         {
             ok &= trace(&mut m, dir, &inputs.hp)?;
         }
+        if matches!(residency, Residency::Mid { .. })
+            && tier::run_clause("small_residency_machine", Tag::FileBound)?
+        {
+            ok &= residency_arm(&mut m, (&inputs, &plan), residency)?;
+        }
         println!("{}", tier::tally_line());
         if !ok {
             return Err(checks_failed());
@@ -491,9 +877,21 @@ mod gate {
         println!(
             "PASSED: {NAME}: every layer's experts split between the card ({CARD_EXPERTS}) and the \
              host ({HOST_EXPERTS}); set d's logits row within its band and the teacher-forced \
-             argmax disagreements within the pin{}",
+             argmax disagreements within the pin{}{}{}",
             if levers.route_trace().is_some() {
                 "; the route trace complete"
+            } else {
+                ""
+            },
+            if matches!(residency, Residency::Mid { .. }) {
+                "; the residency machine's slots hold the source's bytes after the load, the \
+                 history and the reset"
+            } else {
+                ""
+            },
+            if levers.residency().is_none() {
+                "; unset, the residency lever record mid-p0-s1 why=place, and the load serves \
+                 under that word"
             } else {
                 ""
             }

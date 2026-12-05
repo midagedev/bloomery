@@ -4852,8 +4852,16 @@ gate-inkling2-e2e:
 # i-quant downs at the expert width 2,304), set d's logits row against the oracle's node dump and the teacher-forced argmax against its greedy
 # table; with BLOOMERY_ROUTE_TRACE=<a new directory>, the route trace of the corpus the directory's last word names. Real tier only: the Small's
 # quant mix has no fixture, and the gate names its file itself (refset::arch::inkling2::small::MODEL).
-gate-inkling2-small-host:
-    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-inkling2-small-host && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_small && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_small'
+# quant mix has no fixture, and the gate names the file itself (refset::arch::inkling2::small::MODEL). Two arms, a load of the file each:
+#   `unset` — BLOOMERY_RESIDENCY out of the environment (`env -u`), the Inkling 2 seat's default for its mixed load: the `residency lever`
+#     record read back as mid-p0-s1 why=place, the seat's holds on the plan, the residency machine's clauses on that load, and set d's decode
+#     on it (it serves);
+#   `off` — BLOOMERY_RESIDENCY=off, every expert where the plan placed it: set d's decode on that load. Each arm's word goes through
+#     `env`, so a LOAD prefix (a command, not a shell) still sees it.
+# LOAD is a command prefix each arm's gate runs under, none by default: the box's parallel rounds pass its RAM lock (one real-model load at a
+# time over the host's page cache), `just gate-inkling2-small-host 'flock -w 7200 /root/bloomery-ram.lock'`.
+gate-inkling2-small-host LOAD='':
+    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-inkling2-small-host && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_small && {{LOAD}} env -u BLOOMERY_RESIDENCY BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_small && {{LOAD}} env BLOOMERY_RESIDENCY=off BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_small'
 
 # A Unsloth UD file as downloaded (an i-quant fused gate·up stack with its per-expert `.scale` tensor beside it, folded into the blocks' `d`
 # at load) against its scale-folded copy (gate_inkling2_fold's doc): both on the card one after the other, the same seeded prompt and

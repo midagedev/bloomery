@@ -64,6 +64,14 @@
 //!   layer, the experts the plan holds at the floor context divided by [`MIXED_KEEP`] (a plan
 //!   under it is short on the card, [`card_experts_floor`]), so the card's room is not all spent
 //!   on the context. A set `--ctx` is the user's: the experts it leaves room for are the plan's.
+//! - `BLOOMERY_RESIDENCY` acts on the mixed load only ([`placed_residency`]): unset, the common
+//!   machine's serving word `mid-p0-s1` runs over the card's routed stacks
+//!   (`GpuModel::open_placed_with`; the churn pool hosted beside the plan's host set, its
+//!   `residency lever` record ahead of the plan and its `residency host` record after it), and
+//!   `off` where the load cannot run it, the record's why naming what holds it off: a looped
+//!   trunk, a host set not read in (`BLOOMERY_HOST_POPULATE=0`), no room for the prompt pass's
+//!   buffers. A set `mid` word on the whole-card or host-only load, or on a held one, is refused
+//!   by name; `BLOOMERY_RESIDENCY=off` keeps every expert where the plan placed it.
 //!
 //! `--place W` is the shared placement word (`generate::Place`); unset, the common untiered
 //! rule decides on one census reading. A placement the plan refuses (more than one card, a tier
@@ -132,9 +140,11 @@ use std::time::Instant;
 use super::folder;
 use super::recalled::{RECALL_ROWS, RECALL_WIDTH};
 use super::served::ServedDraft;
+use super::tiered;
 use app::{Prompt, Session};
 use bloomery_gpu::arch::inkling2::Body;
 use bloomery_gpu::folder::Model;
+use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::model::{ChainBody, Rows, StepMode};
 use bloomery_gpu::{Gpu, GpuModel};
 use bloomery_gpu_gates::beside::{self, Beside};
@@ -150,7 +160,10 @@ use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::start;
 use bloomery_gpu_gates::vision_seat::{self, PleImage, TextFacts};
 use bloomery_gpu_gates::{GateError, gpu_census, ref_model_path};
-use bloomery_levers::{DraftWord, HostCfg, Ink2PassAct, Levers, RECALL_WIDE_MAX, RecallWide};
+use bloomery_levers::{
+    DraftWord, HostCfg, Ink2PassAct, Levers, RECALL_WIDE_MAX, RecallWide, ResidencyPick,
+    UnhostedPool,
+};
 use gguf::Split;
 use model::arch::Arch;
 use model::arch::inkling2::hparams::{Hparams, PASSES_OVERRIDE};
@@ -218,6 +231,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::HOST_LOCK,
     bloomery_levers::CARD_DONTNEED,
     bloomery_levers::R8,
+    bloomery_levers::RESIDENCY,
 ];
 
 /// Why the seat takes no sequence state: it runs no prompt cache.
@@ -460,6 +474,55 @@ struct PlacedOpen {
     machine: Machine,
     levers: PlanLevers,
     host: HostCfg,
+    /// The residency machine's word the load runs ([`placed_residency`], settled over the plan).
+    residency: Residency,
+}
+
+/// The residency word the placed load runs, resolved over `plan`: `None` where the load keeps the
+/// experts the plan placed (the whole-card load, and a load whose plan holds no routed expert on
+/// the card), which records nothing. A mixed load takes the common machine's pick
+/// ([`tiered::residency_pick`]: set as given, else the serving word where the plan has room), its
+/// host hosting every churn pool and the prompt a pass that keeps no row
+/// ([`UnhostedPool::NotCarried`]). Unset, that word is `mid-p0-s1` since the `inkres` A/B
+/// (`docs/cards/inkres-ab.card`: `mid-p0-s1` +30.0 % ± 3.9 % over `off` at base 10.07 tok/s on
+/// the Small, D=512, ctx 32768, RTX 5090, 2026-12-06, a host running at half its earlier rate that
+/// day for an unknown cause; the card's own derivation at the earlier 21.03 tok/s base is +23.7 %
+/// [derived]). A mixed load the machine cannot run over is `off` before any load, its first such
+/// fact named ([`GpuModel::<Body>::residency_hold`]: a looped trunk, a host set not read in, no
+/// room for the prompt pass's buffers), and a set word other than `off` there, as on a load with
+/// no expert to move, is refused by name. `mid`'s bits differ from `off`'s: the load's spare slots
+/// a layer begin without an expert, and the host and the card sum one expert in different orders;
+/// `gate_inkling2_small` holds the `mid` load to set d's logits band and argmax pin.
+fn placed_residency(
+    levers: &Levers,
+    place: Place,
+    inputs: &Inputs,
+    plan: &Plan<'_>,
+    shape: Shape,
+) -> Result<Option<ResidencyPick>, GateError> {
+    let set = levers.residency();
+    if shape != Shape::Mixed {
+        return match set {
+            Some(word) if word != "off" => Err(format!(
+                "BLOOMERY_RESIDENCY={word}: the inkling2 seat's {} load has no routed expert on \
+                 both the card and the host to move (a mixed load, the plan's card share beside \
+                 the host's, runs the machine)",
+                match shape {
+                    Shape::Whole => "whole-card",
+                    Shape::Mixed | Shape::Hosted => "host-only",
+                }
+            )
+            .into()),
+            _ => Ok(None),
+        };
+    }
+    if let Some(hold) = GpuModel::<Body>::residency_hold(inputs, plan, &levers.host())? {
+        return levers
+            .residency_held(hold)
+            .map(Some)
+            .map_err(GateError::from);
+    }
+    tiered::residency_pick(levers, place, plan, false, UnhostedPool::NotCarried).map(Some)
 }
 
 /// The weights a seat serves: the official checkpoint folder a directory is, or a GGUF file.
@@ -757,7 +820,7 @@ impl Inkling2 {
                     &p.levers,
                     bloomery_gpu::NATIVE_FP4,
                 )?;
-                GpuModel::<Body>::open_placed(split, &plan, &p.inputs, 0, p.host)?
+                GpuModel::<Body>::open_placed_with(split, &plan, &p.inputs, 0, p.host, p.residency)?
             }
         };
         if let Some((omega, reference)) = a.loopcd {
@@ -1792,6 +1855,17 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         (shape, drafted),
         asked.slot_ctx,
     )?;
+    // The residency word of a placed load, before the plan's record as the other seats print it:
+    // the word and why, the plan-side detail when the plan moved or refused it, and under `mid`
+    // the churn pool's `residency host` record after the plan, its host bytes in the need.
+    let pick = placed_residency(&levers, place, &inputs, &plan, shape)?;
+    if let Some(pick) = pick {
+        record::require(record::groups::tiered::LEVER, "inkling2::run");
+        record::residency_lever(pick).eprint();
+        if let Some(detail) = pick.why.detail() {
+            eprintln!("{detail}");
+        }
+    }
     record::plan(place.name(), &machine, &plan).eprint();
     vision_seat::print_seat(vision.as_ref());
     if shape == Shape::Mixed {
@@ -1823,7 +1897,11 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     if let Some(tiers) = &tiers {
         start::note_tiers(tiers);
     }
-    need::print(&plan, 0, 0, true)?;
+    let (residency, pool) = match pick {
+        Some(pick) => tiered::settle_pick(&plan, pick)?,
+        None => (Residency::Off, 0),
+    };
+    need::print(&plan, pool, 0, true)?;
     parallel_line(slots, slot_ctx, from, Pass::One);
     if a.plan_only {
         start::plan_exit();
@@ -1856,6 +1934,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             machine: machine.clone(),
             levers: plan_levers.clone(),
             host: levers.host(),
+            residency,
         }),
         #[cfg(feature = "vision")]
         vision,

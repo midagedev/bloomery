@@ -1041,7 +1041,7 @@ impl<B: ChainBody> GpuModel<B> {
                 let mut names = BTreeSet::new();
                 let mut capacity = BTreeMap::new();
                 for l in spec.layers.clone() {
-                    for name in residency.stacks.names(l) {
+                    for name in residency.stacks.room_names(l) {
                         if let Some(c) = residency.stacks.capacity(l) {
                             capacity.insert(name.clone(), c);
                         }
