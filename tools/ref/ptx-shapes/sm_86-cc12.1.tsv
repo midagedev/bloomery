@@ -648,7 +648,9 @@ generate_ds41     gemm_iq2xxs                                  0           0
 generate_ds41     gemm_q5_0p                                   0           0
 generate_ds41     gemm_q5_0p_bf16                              0           0
 generate_ds41     gqa_flash_seg_g5                             0           0
+# PIN(2026-12-05): iq2_xxs_gemv_sel32, iq1_s_gemv_sel32's sibling: 0/0 [derived: iq1_s_gemv_sel32's PIN line above].
 generate_ds41     iq2_xxs_gemv_sel                             0           0
+generate_ds41     iq2_xxs_gemv_sel32                           0           0
 generate_ds41     iq2_xxs_rows                                 0           0
 generate_ds41     mamba2_norm_rows                             0           0
 generate_ds41     mamba2_ring_tail                             0           0
@@ -713,7 +715,9 @@ generate_ds41   gemm_iq2xs                               0           0
 generate_ds41   iq1_m_gate_up_sel                        0           0
 generate_ds41   iq1_m_gemv_sel                           0           0
 generate_ds41   iq1_s_gate_up_sel                        0           0
+# PIN(2026-12-05): iq1_s_gemv_sel32 and iq2_xxs_gemv_sel32 (crates/gpu/src/quant_sel.rs over iq_sel.rs down_sel32_body), the relu² card leg's 32-value _sel of the two i-quants: 0/0 [derived: the shape of iq1_s_gemv_sel / iq2_xxs_gemv_sel (one warp a row, the same sub-block decode, the q8_1 column's scale a 32-value block in place of a 128-value group's), each 0/0 in this table; not measured on this arch until a scan on it runs].
 generate_ds41   iq1_s_gemv_sel                           0           0
+generate_ds41   iq1_s_gemv_sel32                         0           0
 generate_ds41   iq2_s_gate_up_sel                        0           0
 generate_ds41   iq2_s_gemv_sel                           0           0
 generate_ds41   ds41_q5k_gemv_heads                      0           0

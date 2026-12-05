@@ -670,12 +670,14 @@ fn byte_sum_halves(x: &[u32; 8]) -> (i32, i32) {
     (lo, hi)
 }
 
-/// Column `c`'s eight q8_1 words of sub-block `b` and its block scale.
+/// The eight q8_1 words of one 32-value sub-block and its block scale: words
+/// `qb + 32 · i` (`i < 8`), the scale at `db` — a 128-value group's
+/// ([`ActCols::col`], `d0 + c · d_col + b / 4`) or the sub-block's own
+/// (`d0 + b`, the 32-value down's body).
 ///
 /// # Safety
 ///
-/// `q.len() >= q0 + c · q_col + 256 · ceil((b + 1) / 32)` and `d8.len() >
-/// d0 + c · d_col + b / 4`.
+/// `q.len() >= qb + 225` and `d8.len() > db`.
 #[inline(always)]
 pub(crate) unsafe fn x_words(q: &[u32], d8: &[f32], qb: usize, db: usize) -> ([u32; 8], f32) {
     // SAFETY: qb = q0 + c·q_col + 256·(b >> 5) + (b & 31), so qb + 224 is

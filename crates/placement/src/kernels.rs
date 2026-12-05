@@ -486,22 +486,35 @@ pub const fn card_relu2_runs(ty: GgmlType) -> bool {
     card_sel32_runs(ty) || card_planes_runs(ty)
 }
 
+/// Whether the common card leg's relu² step launches run a routed stack of `ty` by the raw-block
+/// i-quant `_sel` over the 32-value activation (`quant_sel`'s `down32` entries, one warp a row,
+/// each 32-value sub-block dotted with its own activation block): IQ1_S and IQ2_XXS, the routed
+/// types of Amazon Ergo's 1.8 bpw file. Their table row names the 128-value [`DownAct::Q8Act`]
+/// for the gated leg's down; the relu² leg reads them over the form its buffers hold, as it does
+/// MXFP4. The other i-quants have no such entry, and the leg refuses them by name.
+#[must_use]
+pub const fn relu2_iq_runs(ty: GgmlType) -> bool {
+    matches!(down(ty), Some((DownEntry::Iq1s | DownEntry::Iq2xxs, _)))
+}
+
 /// Whether the common card leg's relu² step launches (`card_leg::Relu2Leg`: the slot-local
 /// `_sel`s of a token's or a batch's slots) run a routed stack of `ty`, in either role:
-/// [`card_relu2_runs`]'s types and MXFP4 in the file's blocks, whose `mxfp4_gemv_sel` reads the
-/// 32-value activation an up and the squared ReLU's down take ([`down_reads_blocks32`]).
-/// MXFP4 is the leg's alone: [`card_relu2_runs`] stays the rule of the bodies that also read a
-/// relu² stack through the 32-value prompt GEMM ([`gemm_reads_blocks32`]), which has no MXFP4
-/// entry, so their plans keep refusing it.
+/// [`card_relu2_runs`]'s types, MXFP4 in the file's blocks, whose `mxfp4_gemv_sel` reads the
+/// 32-value activation an up and the squared ReLU's down take ([`down_reads_blocks32`]), and
+/// [`relu2_iq_runs`]'s i-quants in the file's blocks.
+/// MXFP4 and the i-quants are the leg's alone: [`card_relu2_runs`] stays the rule of the bodies
+/// that also read a relu² stack through the 32-value prompt GEMM ([`gemm_reads_blocks32`]), which
+/// has no entry for them, so their plans keep refusing them.
 #[must_use]
 pub const fn relu2_leg_runs(ty: GgmlType) -> bool {
-    card_relu2_runs(ty) || matches!(down(ty), Some((DownEntry::Mxfp4, _)))
+    card_relu2_runs(ty) || matches!(down(ty), Some((DownEntry::Mxfp4, _))) || relu2_iq_runs(ty)
 }
 
 /// The `_sel` entry the relu² step launches run a stack of `ty` by, in either role (an up is a
 /// down-shaped `_sel` that reads column `s` for slot `s`): [`up`]'s for a type whose down reads
-/// the 32-value activation alone, and the MXFP4 entry, whose down reads either form; `None` for
-/// a type [`relu2_leg_runs`] does not admit.
+/// the 32-value activation alone, the MXFP4 entry, whose down reads either form, and an
+/// i-quant's own down entry ([`relu2_iq_runs`]), which the leg launches over the 32-value form;
+/// `None` for a type [`relu2_leg_runs`] does not admit.
 #[must_use]
 pub const fn relu2_entry(ty: GgmlType) -> Option<DownEntry> {
     if !relu2_leg_runs(ty) {
@@ -509,6 +522,7 @@ pub const fn relu2_entry(ty: GgmlType) -> Option<DownEntry> {
     }
     match down(ty) {
         Some((DownEntry::Mxfp4, _)) => Some(DownEntry::Mxfp4),
+        Some((entry @ (DownEntry::Iq1s | DownEntry::Iq2xxs), _)) => Some(entry),
         _ => up(ty),
     }
 }
@@ -1040,12 +1054,15 @@ mod tests {
         );
     }
 
-    /// The relu² step leg runs [`card_relu2_runs`]'s types and MXFP4 and no other, each by an
-    /// entry, MXFP4's its own (an up of [`up`]'s rule would have none: its down's form is the
-    /// 128-value one), every other type's [`up`]'s; [`card_relu2_runs`] still refuses MXFP4.
-    /// Mutants: `relu2_leg_runs` without the MXFP4 arm, `relu2_entry` reading [`up`] alone.
+    /// The relu² step leg runs [`card_relu2_runs`]'s types, MXFP4, IQ1_S and IQ2_XXS and no
+    /// other, each by an entry: MXFP4's and the two i-quants' their own down entries (an up of
+    /// [`up`]'s rule would have none: their downs' table form is the 128-value one), every other
+    /// type's [`up`]'s; [`card_relu2_runs`] still refuses all three, and the i-quants with no
+    /// 32-value entry (IQ2_XS, IQ2_S, IQ1_M, IQ3_XXS, IQ3_S, IQ4_XS) stay off the leg.
+    /// Mutants: `relu2_leg_runs` without the MXFP4 arm or without [`relu2_iq_runs`],
+    /// `relu2_entry` reading [`up`] alone, [`relu2_iq_runs`] reading every i-quant down.
     #[test]
-    fn the_relu2_step_leg_runs_mxfp4_beside_the_relu2_types() {
+    fn the_relu2_step_leg_runs_mxfp4_and_two_iquants_beside_the_relu2_types() {
         let runs: Vec<GgmlType> = ALL.into_iter().filter(|&ty| relu2_leg_runs(ty)).collect();
         assert_eq!(
             runs,
@@ -1055,13 +1072,32 @@ mod tests {
                 GgmlType::Q8_0,
                 GgmlType::MXFP4,
                 GgmlType::NVFP4,
+                GgmlType::IQ2_XXS,
+                GgmlType::IQ1_S,
                 GgmlType::IQ4_NL,
                 GgmlType::NVFP4_ROWS
             ]
         );
-        assert!(!card_relu2_runs(GgmlType::MXFP4));
-        assert_eq!(up(GgmlType::MXFP4), None);
+        let iq: Vec<GgmlType> = ALL.into_iter().filter(|&ty| relu2_iq_runs(ty)).collect();
+        assert_eq!(iq, [GgmlType::IQ2_XXS, GgmlType::IQ1_S]);
+        for ty in [GgmlType::MXFP4, GgmlType::IQ1_S, GgmlType::IQ2_XXS] {
+            assert!(!card_relu2_runs(ty), "{ty:?}");
+            assert_eq!(up(ty), None, "{ty:?}");
+        }
         assert_eq!(relu2_entry(GgmlType::MXFP4), Some(DownEntry::Mxfp4));
+        assert_eq!(relu2_entry(GgmlType::IQ1_S), Some(DownEntry::Iq1s));
+        assert_eq!(relu2_entry(GgmlType::IQ2_XXS), Some(DownEntry::Iq2xxs));
+        for ty in [
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ1_M,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+            GgmlType::IQ4_XS,
+        ] {
+            assert!(card_down_runs(ty) && !relu2_leg_runs(ty), "{ty:?}");
+            assert_eq!(relu2_entry(ty), None, "{ty:?}");
+        }
         for ty in ALL {
             assert_eq!(relu2_entry(ty).is_some(), relu2_leg_runs(ty), "{ty:?}");
             if card_relu2_runs(ty) {

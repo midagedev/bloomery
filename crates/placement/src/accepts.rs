@@ -103,8 +103,9 @@ pub enum Program {
     /// GQA over a 512-key window ring or every key with a per-head q/k norm, the NORM-pair turn on
     /// the windowed layers, the gated residual joins), the relu² routed experts with each expert's
     /// own output norm, the plan's card experts by the common card leg's relu² form
-    /// ([`kernels::relu2_leg_runs`]: MXFP4 in the file's blocks among them) and the rest on the
-    /// host tier, beside an ungated relu² shared expert with its output norm.
+    /// ([`kernels::relu2_leg_runs`]: MXFP4, IQ1_S and IQ2_XXS in the file's blocks among them)
+    /// and the rest on the host tier, beside an ungated relu² shared expert with its output
+    /// norm.
     ErgoBody,
     /// The host engine (`crates/model`): no card, every layer, the head and the embedding on the
     /// host stage, the matmuls the fused `qdot` kernels run and the routed stacks resident on
@@ -751,7 +752,8 @@ pub fn routed_rule(p: Program) -> RoutedRule {
             gate_up: fused_gate_up_card,
             down: fused_down_card,
         },
-        // The relu² form's arm for both stacks, in the leg's card format (MXFP4 in the file's blocks).
+        // The relu² form's arm for both stacks, in the leg's card format (MXFP4, IQ1_S and
+        // IQ2_XXS in the file's blocks).
         Program::ErgoBody => RoutedRule::Leg {
             gate_up: ergo_leg_card,
             down: ergo_leg_card,
@@ -765,7 +767,8 @@ pub fn routed_rule(p: Program) -> RoutedRule {
 }
 
 /// The Ergo body's plan arm, an up and a down alike: [`kernels::relu2_leg_runs`], in the leg's card
-/// format.
+/// format. An IQ1_S or IQ2_XXS stack's row is whole 256-value super-blocks, the width its
+/// 32-value `_sel` reads, so the type says it for either part.
 fn ergo_leg_card(ty: GgmlType) -> Option<CardFormat> {
     kernels::relu2_leg_runs(ty).then(|| leg_card_format(ty))
 }
@@ -1657,6 +1660,61 @@ mod tests {
             if !kernels::card_relu2_runs(ty) {
                 assert_eq!(relu2_relayout(ty), None, "{ty}");
             }
+        }
+    }
+
+    /// The Ergo body's card leg runs a layer whose up and down are each of a type the relu² form
+    /// reads: the 32-value-block types, MXFP4 and NVFP4, and IQ1_S and IQ2_XXS in the file's
+    /// blocks (the 1.8 bpw file's routed stacks, mixed within a layer), each loaded by the plan
+    /// rule in the leg's card format; IQ2_XS, IQ1_M and the other i-quants with a gated down but
+    /// no relu² entry stay on the host. Mutant: [`kernels::relu2_leg_runs`] without its i-quants
+    /// (the 1.8 bpw file's layers stay on the host).
+    #[test]
+    fn the_ergo_body_runs_its_iquant_stacks_on_the_relu2_leg() {
+        use GgmlType::{
+            IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, NVFP4,
+            NVFP4_ROWS, Q5_0, Q5_1, Q8_0,
+        };
+        let runs = [
+            Q5_0, Q5_1, Q8_0, MXFP4, NVFP4, IQ2_XXS, IQ1_S, IQ4_NL, NVFP4_ROWS,
+        ];
+        let arms = leg_arms(Program::ErgoBody).expect("a card leg");
+        let RoutedRule::Leg { gate_up, down, .. } = routed_rule(Program::ErgoBody) else {
+            panic!("the Ergo body's routed experts run on a card leg");
+        };
+        for ty in types() {
+            let want = runs.contains(&ty);
+            assert_eq!((arms.gate_up)(ty), want, "{ty} up");
+            assert_eq!((arms.down)(ty), want, "{ty} down");
+            let card = want.then(|| leg_card_format(ty));
+            assert_eq!(gate_up(ty), card, "{ty} up");
+            assert_eq!(down(ty), card, "{ty} down");
+        }
+        for (up, dn) in [
+            (IQ2_XXS, IQ1_S),
+            (IQ1_S, IQ2_XXS),
+            (IQ1_S, IQ1_S),
+            (IQ2_XXS, IQ2_XXS),
+        ] {
+            assert_eq!(
+                leg_runs(Program::ErgoBody, [up, up, dn]),
+                Some(true),
+                "up {up}, down {dn}"
+            );
+            assert_eq!(gate_up(up), Some(CardFormat::KQuant), "{up}");
+            assert_eq!(down(dn), Some(CardFormat::KQuant), "{dn}");
+        }
+        for ty in [IQ2_XS, IQ1_M, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS] {
+            assert_eq!(
+                leg_runs(Program::ErgoBody, [IQ1_S, IQ1_S, ty]),
+                Some(false),
+                "an IQ1_S up over a {ty} down"
+            );
+            assert_eq!(
+                leg_runs(Program::ErgoBody, [ty, ty, IQ1_S]),
+                Some(false),
+                "a {ty} up over an IQ1_S down"
+            );
         }
     }
 

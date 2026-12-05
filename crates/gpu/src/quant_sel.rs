@@ -8,7 +8,10 @@
 //!   argument), a `gate_up_tab` entry (the gate·up of a format with a shared
 //!   table), a `down` entry ([`down_sel_body`], slot `s` against column
 //!   `s`) or a `down_tab` entry (the down of a format with a shared table,
-//!   slot `s` against column `s / slots_per_col`).
+//!   slot `s` against column `s / slots_per_col`), and, where the relu²
+//!   leg's rule names the type (`kernels::relu2_iq_runs`), a `down32` or
+//!   `down32_tab` entry ([`down_sel32_body`]: slot `s` against column `s` of
+//!   the 32-value activation, each sub-block against its own block scale).
 //! - Walk A ([`crate::kquant::walk::SbDecode`]): the decoder feeds
 //!   [`row_dot_1col`](crate::kquant::walk::row_dot_1col). A type takes a
 //!   `gemv` (down), `gate_up`, `gemv_at` or `gate_up_at` entry (the `_at`
@@ -49,8 +52,8 @@ use crate::GpuError;
 use crate::fault::FaultSink;
 use crate::iq::{IQ2XXS_TAB_WORDS, Iq2XxsTab};
 use crate::iq_sel::{
-    Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, RawDownLaunch, RawGateUpLaunch, RawSb,
-    blk32_kernels, down_sel_body, gate_up_sel_body,
+    Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, RawDown32Launch, RawDownLaunch,
+    RawGateUpLaunch, RawSb, blk32_kernels, down_sel_body, down_sel32_body, gate_up_sel_body,
 };
 use crate::kquant::sel::{
     ARENA_PARTS, Fmt, GateUpAct, GateUpAt, SelDown, SelDownAt, down_at_dims, down_dims,
@@ -86,6 +89,8 @@ pub(crate) struct RawType {
     pub(crate) gate_up: bool,
     /// The down reads a column a run of `slots_per_col` slots (`down_tab`).
     pub(crate) down_cols: bool,
+    /// A down over the 32-value activation (`down32` or `down32_tab`).
+    pub(crate) down32: bool,
 }
 
 /// The entry-writing macro: one `#[cuda_module]` named `$m` holding every
@@ -111,6 +116,12 @@ macro_rules! quant_sel_module {
                     )?
                     $(
                         down_tab: $dt:ident, $dtp:ident, $Tab:ident, $tabw:ident,
+                    )?
+                    $(
+                        down32: $d3:ident, $d3p:ident,
+                    )?
+                    $(
+                        down32_tab: $d3t:ident, $d3tp:ident, $T3ab:ident, $t3abw:ident,
                     )?
                 }
             )*
@@ -151,6 +162,14 @@ macro_rules! quant_sel_module {
                 kernels::down(GgmlType::$rggml).is_some()
                     == (<[&str]>::len(&[$( stringify!($dn) ),*])
                         + <[&str]>::len(&[$( stringify!($dt) ),*])
+                        == 1)
+            );
+            // A `down32` or `down32_tab` entry exactly where the relu² leg's
+            // rule names the type (`kernels::relu2_iq_runs`).
+            const _: () = assert!(
+                kernels::relu2_iq_runs(GgmlType::$rggml)
+                    == (<[&str]>::len(&[$( stringify!($d3) ),*])
+                        + <[&str]>::len(&[$( stringify!($d3t) ),*])
                         == 1)
             );
         )*
@@ -455,6 +474,138 @@ macro_rules! quant_sel_module {
                             n_experts,
                             rows_per_expert,
                             slots_per_col,
+                            n_sb,
+                            n_grp,
+                            fault,
+                            row,
+                            &mut y,
+                            tab,
+                        );
+                    }
+                )?
+
+                $(
+                    /// The down `_sel` over raw blocks of the line's type and
+                    /// the 32-value activation ([`down_sel32_body`]): one warp
+                    /// per output row, eight rows per 256-thread block; thread
+                    /// row `n = slot · rows_per_expert + r` stores `y[n]`, the
+                    /// dot of weight row `sel[slot] · rows_per_expert + r` with
+                    /// column `slot` of the
+                    /// [`Q8Blocks32`](crate::q5::Q8Blocks32), each sub-block
+                    /// against its own block's scale.
+                    #[allow(
+                        clippy::too_many_arguments,
+                        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+                    )]
+                    #[kernel]
+                    #[launch_bounds(256)]
+                    #[launch_contract(
+                        domain = 1,
+                        block = (256, 1, 1),
+                        requires = (
+                            4 * w.len() >= n_experts * rows_per_expert * $bb * n_sb,
+                            q.len() >= n_slots * 256 * n_grp,
+                            d8.len() >= n_slots * 8 * n_sb,
+                            sel.len() >= n_slots,
+                            y.len() >= n_slots * rows_per_expert
+                        )
+                    )]
+                    pub fn $d3(
+                        w: &[u32],
+                        q: &[u32],
+                        d8: &[f32],
+                        sel: &[u32],
+                        n_experts: u32,
+                        rows_per_expert: u32,
+                        n_slots: u32,
+                        n_sb: u32,
+                        n_grp: u32,
+                        fault: FaultSink,
+                        mut y: DisjointSlice<f32>,
+                    ) {
+                        let t = thread::index_1d().get() % THREADS as usize;
+                        let row = (thread::index_1d().get() / THREADS as usize) * ROWS_PER_BLOCK + t / 32;
+                        if row >= n_slots as usize * rows_per_expert as usize {
+                            return;
+                        }
+                        // The launch contract is the body's; the host passes
+                        // n_grp = ceil(n_sb/4) (the activation's q_stride is
+                        // 256 · n_grp); the return above is warp-uniform and
+                        // keeps row in range.
+                        down_sel32_body::<$RTy>(
+                            w,
+                            q,
+                            d8,
+                            sel,
+                            n_experts,
+                            rows_per_expert,
+                            n_sb,
+                            n_grp,
+                            fault,
+                            row,
+                            &mut y,
+                            (),
+                        );
+                    }
+                )?
+
+                $(
+                    /// The down `_sel` over raw blocks of a format with a
+                    /// shared table and the 32-value activation
+                    /// ([`down_sel32_body`]): the table is filled into shared
+                    /// memory ahead of any return; slot `s` reads column `s`
+                    /// of the [`Q8Blocks32`](crate::q5::Q8Blocks32), each
+                    /// sub-block against its own block's scale.
+                    #[allow(
+                        clippy::too_many_arguments,
+                        reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
+                    )]
+                    #[kernel]
+                    #[launch_bounds(256)]
+                    #[launch_contract(
+                        domain = 1,
+                        block = (256, 1, 1),
+                        requires = (
+                            4 * w.len() >= n_experts * rows_per_expert * $bb * n_sb,
+                            q.len() >= n_slots * 256 * n_grp,
+                            d8.len() >= n_slots * 8 * n_sb,
+                            sel.len() >= n_slots,
+                            y.len() >= n_slots * rows_per_expert
+                        )
+                    )]
+                    pub fn $d3t(
+                        w: &[u32],
+                        q: &[u32],
+                        d8: &[f32],
+                        sel: &[u32],
+                        n_experts: u32,
+                        rows_per_expert: u32,
+                        n_slots: u32,
+                        n_sb: u32,
+                        n_grp: u32,
+                        fault: FaultSink,
+                        mut y: DisjointSlice<f32>,
+                    ) {
+                        static mut TAB: SharedArray<u32, $t3abw> = SharedArray::UNINIT;
+                        // SAFETY: TAB is this block's alone; every thread of the
+                        // 256-thread block fills it here, before any return.
+                        let tab = unsafe { $T3ab::fill(SharedArray::as_raw_mut_ptr(&raw mut TAB)) };
+                        let t = thread::index_1d().get() % THREADS as usize;
+                        let row = (thread::index_1d().get() / THREADS as usize) * ROWS_PER_BLOCK + t / 32;
+                        if row >= n_slots as usize * rows_per_expert as usize {
+                            return;
+                        }
+                        // The launch contract is the body's; the host passes
+                        // n_grp = ceil(n_sb/4) (the activation's q_stride is
+                        // 256 · n_grp); the return above is warp-uniform and
+                        // keeps row in range.
+                        down_sel32_body::<$RTy>(
+                            w,
+                            q,
+                            d8,
+                            sel,
+                            n_experts,
+                            rows_per_expert,
                             n_sb,
                             n_grp,
                             fault,
@@ -791,6 +942,9 @@ macro_rules! quant_sel_module {
                             + <[&str]>::len(&[$( stringify!($gut) ),*])
                             == 1,
                         down_cols: <[&str]>::len(&[$( stringify!($dt) ),*]) == 1,
+                        down32: <[&str]>::len(&[$( stringify!($d3) ),*])
+                            + <[&str]>::len(&[$( stringify!($d3t) ),*])
+                            == 1,
                     },
                 )*
             ];
@@ -925,6 +1079,69 @@ macro_rules! quant_sel_module {
                         return Err(GpuError::shape(
                             "launch_raw_down",
                             format!("no raw-block down entry for {other:?}"),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+
+            /// Launch the raw-block 32-value down entry of `ty` over `grid`
+            /// blocks of [`THREADS`]; an `Err` names a type with no such
+            /// entry.
+            pub(crate) fn launch_raw_down32(
+                &self,
+                stream: &CudaStream,
+                ty: GgmlType,
+                grid: u32,
+                a: &RawDown32Launch<'_>,
+                fault: FaultSink,
+                y: &mut DeviceBuffer<f32>,
+            ) -> Result<(), GpuError> {
+                let cfg = LaunchConfig1D::new(grid, THREADS, 0);
+                match ty {
+                    $( $(
+                        GgmlType::$rggml => {
+                            let prep = self.module.$d3p(cfg)?;
+                            self.module.$d3(
+                                stream,
+                                &prep,
+                                a.w,
+                                a.q,
+                                a.d8,
+                                a.sel,
+                                a.n_experts,
+                                a.rows_per_expert,
+                                a.n_slots,
+                                a.n_sb,
+                                a.n_grp,
+                                fault,
+                                y,
+                            )?;
+                        }
+                    )? $(
+                        GgmlType::$rggml => {
+                            let prep = self.module.$d3tp(cfg)?;
+                            self.module.$d3t(
+                                stream,
+                                &prep,
+                                a.w,
+                                a.q,
+                                a.d8,
+                                a.sel,
+                                a.n_experts,
+                                a.rows_per_expert,
+                                a.n_slots,
+                                a.n_sb,
+                                a.n_grp,
+                                fault,
+                                y,
+                            )?;
+                        }
+                    )? )*
+                    other => {
+                        return Err(GpuError::shape(
+                            "launch_raw_down32",
+                            format!("no raw-block 32-value down entry for {other:?}"),
                         ));
                     }
                 }
@@ -1110,6 +1327,7 @@ quant_sel_module! {
         Iq2Xxs IQ2_XXS bb 66 {
             gate_up_tab: iq2_xxs_gate_up_sel, prepare_iq2_xxs_gate_up_sel, Iq2XxsTab, IQ2XXS_TAB_WORDS,
             down_tab: iq2_xxs_gemv_sel, prepare_iq2_xxs_gemv_sel, Iq2XxsTab, IQ2XXS_TAB_WORDS,
+            down32_tab: iq2_xxs_gemv_sel32, prepare_iq2_xxs_gemv_sel32, Iq2XxsTab, IQ2XXS_TAB_WORDS,
         }
         Iq2Xs IQ2_XS bb 74 {
             gate_up: iq2_xs_gate_up_sel, prepare_iq2_xs_gate_up_sel,
@@ -1122,6 +1340,7 @@ quant_sel_module! {
         Iq1S IQ1_S bb 50 {
             gate_up: iq1_s_gate_up_sel, prepare_iq1_s_gate_up_sel,
             down: iq1_s_gemv_sel, prepare_iq1_s_gemv_sel,
+            down32: iq1_s_gemv_sel32, prepare_iq1_s_gemv_sel32,
         }
         Iq1M IQ1_M bb 56 {
             gate_up: iq1_m_gate_up_sel, prepare_iq1_m_gate_up_sel,

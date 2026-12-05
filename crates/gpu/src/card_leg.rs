@@ -23,8 +23,11 @@
 //!
 //! The relu² form ([`Relu2Leg`]) is the same four launches for an expert with
 //! no gate, `h = relu(up · x)²`, over the types [`kernels::relu2_leg_runs`]
-//! admits alone, the 32-value-block types, NVFP4 in its planes and MXFP4 in
-//! the file's blocks (`mxfp4_gemv_sel` over the 32-value activation):
+//! admits alone, the 32-value-block types, NVFP4 in its planes, MXFP4 in the
+//! file's blocks (`mxfp4_gemv_sel` over the 32-value activation) and IQ1_S
+//! and IQ2_XXS in the file's blocks (`iq1_s_gemv_sel32`, `iq2_xxs_gemv_sel32`:
+//! each 32-value sub-block against its own activation block,
+//! [`kernels::relu2_iq_runs`]):
 //! - the token's normed row in 32-value q8_1, once in the column of each of
 //!   its slots (`Q5Kernels::enqueue_quantize_q8_rep`), so the up is a
 //!   down-shaped `_sel` that reads column `s` for slot `s` ([`kernels::up`])
@@ -1745,6 +1748,16 @@ impl Sel32<'_> {
                 fault,
                 y,
             ),
+            DownEntry::Iq1s | DownEntry::Iq2xxs => {
+                let d = IqDown {
+                    w: stack.words()?,
+                    act,
+                    sel,
+                    n_slots,
+                    rows_per_expert,
+                };
+                self.iq.enqueue_gemv_sel32(stream, stack.ty, &d, fault, y)
+            }
             _ => Err(stack.unrun()),
         }
     }
@@ -1760,8 +1773,9 @@ pub struct Relu2Stacks<'a> {
 
 impl<'a> Relu2Stacks<'a> {
     /// The stacks named `[up, down]` in `w`, each a resident
-    /// `DevWeight::KQuant` of a 32-value-block type the relu² form runs or of
-    /// MXFP4 (the file's 17-byte blocks as the word stream), for Q5_0 a
+    /// `DevWeight::KQuant` of a 32-value-block type the relu² form runs, of
+    /// MXFP4 (the file's 17-byte blocks as the word stream) or of IQ1_S or
+    /// IQ2_XXS (the file's super-blocks as the word stream), for Q5_0 a
     /// `DevWeight::Q5_0` in the packed layout its entry reads, or for NVFP4 a
     /// `DevWeight::Nvfp4Stack` in its planes ([`kernels::relu2_leg_runs`]).
     /// Allocation-free on success.
@@ -1852,6 +1866,13 @@ impl Relu2Bufs {
     #[must_use]
     pub fn up(&self) -> &DeviceBuffer<f32> {
         &self.h
+    }
+
+    /// The card slots' 32-value q8_1 columns of the normed row the last run's
+    /// up read: each slot's column its token's row, as quantized.
+    #[must_use]
+    pub fn act_x(&self) -> &Q8Blocks32 {
+        &self.act_x
     }
 
     /// The card slots' 32-value q8_1 columns of `max(h, 0)²` the last run's
@@ -2256,6 +2277,12 @@ pub(crate) mod tests {
         })
     }
 
+    /// The seed of the `role` stack of the `i`-th type a [`weights_for`] call
+    /// files: [`stack_bytes`] of it is that stack's bytes.
+    fn stack_seed(i: usize, role: &str) -> u64 {
+        0x9e37_79b9_7f4a_7c15 ^ ((i as u64) << 8 | role.len() as u64)
+    }
+
     /// [`weights`] with the roles each type is filed in chosen by `admits`
     /// (`"gate"`, `"up"` or `"down"`, and the type).
     fn weights_for(
@@ -2277,8 +2304,7 @@ pub(crate) mod tests {
                 if !admits(role, ty) {
                     continue;
                 }
-                let seed = 0x9e37_79b9_7f4a_7c15 ^ ((i as u64) << 8 | role.len() as u64);
-                let bytes = stack_bytes(ty, rows, k, seed);
+                let bytes = stack_bytes(ty, rows, k, stack_seed(i, role));
                 let name = stack_name(role, ty);
                 if !loads_as_file_rows(ty) {
                     derived.push((name, ty, rows, k, bytes));
@@ -4168,6 +4194,62 @@ pub(crate) mod tests {
         }
         Relu2Stacks::of(&mixed, [&nl_up, &nl_down]).expect("IQ4_NL stacks");
 
+        // IQ2_XS has a gated down but no 32-value entry: refused when the
+        // stacks are read, in either role, and by the launcher by name; IQ1_S
+        // and IQ2_XXS come through.
+        let iq = weights_for(
+            &gpu,
+            SHAPE,
+            &[GgmlType::IQ2_XS, GgmlType::IQ1_S, GgmlType::IQ2_XXS],
+            |role, _| role != "gate",
+        );
+        let iq_name = |role: &str, ty: GgmlType| stack_name(role, ty);
+        let (xs_up, xs_down) = (
+            iq_name("up", GgmlType::IQ2_XS),
+            iq_name("down", GgmlType::IQ2_XS),
+        );
+        let (s_up, s_down) = (
+            iq_name("up", GgmlType::IQ1_S),
+            iq_name("down", GgmlType::IQ1_S),
+        );
+        for (role, names) in [("up", [&xs_up, &s_down]), ("down", [&s_up, &xs_down])] {
+            let refused = Relu2Stacks::of(&iq, [names[0], names[1]]);
+            assert!(
+                matches!(&refused, Err(GpuError::Tensor { what: WHAT, .. })),
+                "an IQ2_XS {role} stack: {:?}",
+                refused.map(|_| ())
+            );
+        }
+        Relu2Stacks::of(&iq, [&s_up, &s_down]).expect("IQ1_S stacks");
+        Relu2Stacks::of(
+            &iq,
+            [
+                &iq_name("up", GgmlType::IQ2_XXS),
+                &iq_name("down", GgmlType::IQ1_S),
+            ],
+        )
+        .expect("an IQ2_XXS up over an IQ1_S down");
+        {
+            let kq = QuantSelKernels::load(gpu.context(), gpu.fault_word()).expect("the module");
+            let act = Q8Blocks32::with_slots(stream, N, SPC).expect("a 32-value activation");
+            let ids = DeviceBuffer::from_host(stream, &[0u32; SPC]).expect("the ids");
+            let mut y = DeviceBuffer::<f32>::zeroed(stream, SPC * FF).expect("the rows");
+            let d = IqDown {
+                w: words(&iq, &xs_up),
+                act: &act,
+                sel: &ids,
+                n_slots: SPC,
+                rows_per_expert: FF,
+            };
+            let sink = gpu.layer_sink(0).expect("a sink");
+            let refused = kq.enqueue_gemv_sel32(stream, GgmlType::IQ2_XS, &d, sink, &mut y);
+            assert!(
+                matches!(&refused, Err(GpuError::Shape { .. }))
+                    && format!("{refused:?}").contains("IQ1_S"),
+                "the 32-value down of an IQ2_XS stack: {refused:?}"
+            );
+        }
+
         let tys = [GgmlType::IQ4_NL, GgmlType::Q8_0];
         let w = weights_for(&gpu, R2_SHAPE, &tys, |role, ty| {
             role != "gate" && kernels::card_sel32_runs(ty)
@@ -4276,6 +4358,368 @@ pub(crate) mod tests {
                 .is_some_and(|f| f.sites & (1 << FaultSite::Q5Quant as u32) != 0 && f.layer == 0),
             "a NaN normed row raised {fault:?}"
         );
+    }
+
+    /// The relu² cases over the i-quants the leg reads by their 32-value
+    /// `_sel` ([`kernels::relu2_iq_runs`]), `(up type, down type)`: each type
+    /// in both roles, and the mixes of Amazon Ergo's 1.8 bpw file (an IQ2_XXS
+    /// up over an IQ1_S down, and the other way).
+    const IQ_CASES: [(GgmlType, GgmlType); 4] = [
+        (GgmlType::IQ1_S, GgmlType::IQ1_S),
+        (GgmlType::IQ2_XXS, GgmlType::IQ2_XXS),
+        (GgmlType::IQ2_XXS, GgmlType::IQ1_S),
+        (GgmlType::IQ1_S, GgmlType::IQ2_XXS),
+    ];
+    /// The i-quant cases' widths: whole 256-value super-blocks, nine and
+    /// three, so neither fills the activation's last 1024-value window (the
+    /// column's padded tail) and the down's 24 sub-blocks leave lanes idle.
+    const IQ_N: usize = 2304;
+    const IQ_FF: usize = 768;
+    const IQ_SHAPE: LegShape = LegShape {
+        cap: R2_CAP,
+        slots_per_col: R2_SPC,
+        n: IQ_N,
+        ff: IQ_FF,
+    };
+    /// A card row's distance from its exact dot, over the dot's absolute
+    /// mass `Σ |w·x|`: each 32-value sub-block's term is its exact integer
+    /// sum times one rounded scale, folded by at most three fused adds a lane
+    /// and the warp's five, so the distance is under `9 · 2^-24 ≈ 5.4e-7` of
+    /// the mass [derived]; a weight value decoded wrong moves a row by its
+    /// own `|w·x|`, about `1 / k` of the mass (4e-4 at the up's k).
+    const IQ_EXACT: f64 = 1e-5;
+
+    /// Row `r` of the `rows`-row matrix `w` (`k` values a row) dotted with
+    /// `x` in f64, and the dot's absolute mass `Σ |w·x|`.
+    fn dot64(w: &[f32], r: usize, k: usize, x: &[f64]) -> (f64, f64) {
+        w[r * k..(r + 1) * k]
+            .iter()
+            .zip(x)
+            .fold((0.0, 0.0), |(s, a), (&w, &x)| {
+                let t = f64::from(w) * x;
+                (s + t, a + t.abs())
+            })
+    }
+
+    /// A place past the stacks' experts and not [`HOST`]: no expert either
+    /// side serves it.
+    const PAST: u32 = N_CARD as u32 + 5;
+
+    /// What a launch leaves for a slot whose place is [`PAST`] (`iq_sel`'s
+    /// module doc, Ids): the fault word
+    /// [`ExpertId`](crate::fault::FaultSite::ExpertId) alone at layer 0, and
+    /// each of the slot's row ranges the sentinel. The findings, none when it
+    /// holds.
+    fn stray_findings(
+        what: &str,
+        fault: Option<crate::fault::Fault>,
+        rows: &[(&str, &[f32])],
+    ) -> Vec<String> {
+        use crate::fault::{Fault, FaultSite};
+        let mut bad = Vec::new();
+        if fault != Some(Fault::at(0, FaultSite::ExpertId)) {
+            bad.push(format!(
+                "{what}: the fault word reads {fault:?}, not ExpertId alone"
+            ));
+        }
+        for (part, rows) in rows {
+            if rows.iter().any(|v| *v != SENT) {
+                bad.push(format!("{what}: wrote the slot's {part}"));
+            }
+        }
+        bad
+    }
+
+    /// One hand launch of an IQ `_sel` entry over a stack with its one slot
+    /// at [`PAST`]: `launch` writes the slot's `rows` rows into `y`, which
+    /// holds the sentinel before it. The launch's findings
+    /// ([`stray_findings`]), the fault word read after it.
+    fn hand_stray(
+        gpu: &Gpu,
+        what: &str,
+        rows: usize,
+        launch: impl FnOnce(&mut DeviceBuffer<f32>),
+    ) -> Vec<String> {
+        let stream = gpu.stream();
+        let mut y = DeviceBuffer::from_host(stream, &vec![SENT; rows]).expect("the rows");
+        launch(&mut y);
+        let y = y.to_host_vec(stream).expect("the rows");
+        let fault = gpu.take_fault().expect("the fault word");
+        stray_findings(what, fault, &[("rows", &y)])
+    }
+
+    /// The relu² leg over IQ1_S and IQ2_XXS stacks (`IQ_CASES`, random valid
+    /// blocks: every byte a grid index, sign, delta or scale) for `R2_RUNS`
+    /// tokens of six slots: every card slot's up row is the exact dot of the
+    /// dequantized up rows (`gguf::quant::dequant_row`, exact in f32) with the
+    /// slot's own q8_1 column of the repeated row, and its down row the exact
+    /// dot of the dequantized down rows with the slot's q8_1 column of the
+    /// squared ReLU, each within [`IQ_EXACT`] of its mass; a host slot's up
+    /// and down rows keep their sentinel and raise nothing; each token's rows
+    /// are a one-token run's bit for bit; nothing past the run's slots is
+    /// written. A slot naming no expert of the stack ([`PAST`]) raises
+    /// `ExpertId` alone and keeps its sentinel: in a run of the leg, whose
+    /// quantizers raise for the slot before either entry reads it, and in
+    /// each entry the IQ stacks run, launched by hand over one such slot on
+    /// a plain quantizer's column (the 32-value up and down), where only the
+    /// entry itself can raise. Mutants: the 32-value body reading a
+    /// 128-value group's scale (`b >> 2`), a host slot read as expert 0, the
+    /// raise alone of the body's id guard (the guard gone whole is the host
+    /// slot's red: `HOST` too is an id past the stack, which the guard
+    /// returns).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_the_relu2_leg_runs_the_iq_stacks_at_their_exact_dots() {
+        let tys = [GgmlType::IQ1_S, GgmlType::IQ2_XXS];
+        let admitted: Vec<GgmlType> = (0..64)
+            .map(GgmlType::from_u32)
+            .filter(|&ty| kernels::relu2_iq_runs(ty))
+            .collect();
+        for ty in admitted {
+            assert!(
+                tys.contains(&ty)
+                    && IQ_CASES.iter().any(|c| c.0 == ty)
+                    && IQ_CASES.iter().any(|c| c.1 == ty),
+                "{ty:?}: an i-quant the relu² leg admits, in neither role of the cases"
+            );
+        }
+        let sel_all: Vec<u32> = (0..R2_CAP).flat_map(places_of::<R2_SPC>).collect();
+        assert!(mixes(&sel_all[..R2_SPC * R2_RUNS[1]]));
+
+        let gpu = Gpu::with_device(0).expect("a Gpu on device 0");
+        let stream = gpu.stream();
+        let leg = Relu2Leg::load(&gpu).expect("the leg");
+        let w = weights_for(&gpu, IQ_SHAPE, &tys, |role, _| role != "gate");
+        // The dequantized rows of the stacks `weights_for` filed: type `i` of
+        // `tys`, `rows` rows of `k`.
+        let dequant = |ty: GgmlType, role: &str, rows: usize, k: usize| -> Vec<f32> {
+            let i = tys.iter().position(|&t| t == ty).expect("a filed type");
+            let bytes = stack_bytes(ty, rows, k, stack_seed(i, role));
+            let mut out = vec![0.0f32; rows * k];
+            gguf::quant::dequant_row(ty, &bytes, &mut out).expect("valid blocks");
+            out
+        };
+        let host_normed: Vec<f32> = (0..R2_CAP).flat_map(|t| row_of(t, IQ_N)).collect();
+        let normed = DeviceBuffer::from_host(stream, &host_normed).expect("the normed rows");
+        let sel = DeviceBuffer::from_host(stream, &sel_all).expect("the places");
+        let one = LegShape { cap: 1, ..IQ_SHAPE };
+        let cols = R2_CAP * R2_SPC;
+
+        let mut failures = Vec::new();
+        for (up_ty, dn_ty) in IQ_CASES {
+            let names = [stack_name("up", up_ty), stack_name("down", dn_ty)];
+            let stacks = Relu2Stacks::of(&w, [&names[0], &names[1]])
+                .unwrap_or_else(|e| panic!("{up_ty}/{dn_ty}: the stacks: {e}"));
+            stacks.check(N_CARD, IQ_SHAPE).expect("the stacks' shape");
+            let up_w = dequant(up_ty, "up", N_CARD * IQ_FF, IQ_N);
+            let dn_w = dequant(dn_ty, "down", N_CARD * IQ_N, IQ_FF);
+            let mut one_bufs = Relu2Bufs::new(stream, one).expect("one token's buffers");
+            let oracle: Vec<(Vec<f32>, Vec<f32>)> = (0..R2_CAP)
+                .map(|t| {
+                    let row = DeviceBuffer::from_host(stream, &row_of(t, IQ_N)).expect("a row");
+                    let sel_t = DeviceBuffer::from_host(stream, &places_of::<R2_SPC>(t))
+                        .expect("a token's places");
+                    let run = Relu2Run {
+                        layer: 0,
+                        stacks: &stacks,
+                        normed: &row,
+                        m: 1,
+                        sel: &sel_t,
+                        n_card: N_CARD,
+                    };
+                    leg.enqueue(&gpu, &mut one_bufs, &run, None)
+                        .unwrap_or_else(|e| panic!("{up_ty}/{dn_ty}: token {t}: {e}"));
+                    (
+                        one_bufs.h.to_host_vec(stream).expect("the up rows"),
+                        one_bufs.down.to_host_vec(stream).expect("the down rows"),
+                    )
+                })
+                .collect();
+            for m in R2_RUNS {
+                let slots = m * R2_SPC;
+                let mut bufs = Relu2Bufs::new(stream, IQ_SHAPE).expect("the buffers");
+                bufs.h
+                    .copy_from_host(stream, &vec![SENT; cols * IQ_FF])
+                    .expect("the sentinel");
+                bufs.down
+                    .copy_from_host(stream, &vec![SENT; cols * IQ_N])
+                    .expect("the sentinel");
+                let run = Relu2Run {
+                    layer: 0,
+                    stacks: &stacks,
+                    normed: &normed,
+                    m,
+                    sel: &sel,
+                    n_card: N_CARD,
+                };
+                leg.enqueue(&gpu, &mut bufs, &run, None)
+                    .unwrap_or_else(|e| panic!("{up_ty}/{dn_ty}, m = {m}: the leg: {e}"));
+                let up = bufs.h.to_host_vec(stream).expect("the up rows");
+                let down = bufs.down.to_host_vec(stream).expect("the down rows");
+                let ax = bufs.act_x.readback(stream).expect("the up's columns");
+                let ah = bufs.act_h.readback(stream).expect("the down's columns");
+                let mut bad = Vec::new();
+                if let Some(f) = gpu.take_fault().expect("the fault word") {
+                    bad.push(format!("the run raised {f:?}"));
+                }
+                let mut worst = (0.0f64, 0.0f64);
+                for (s, &place) in sel_all[..slots].iter().enumerate() {
+                    let (token, j) = (s / R2_SPC, s % R2_SPC);
+                    let (u_rows, d_rows) = (s * IQ_FF..(s + 1) * IQ_FF, s * IQ_N..(s + 1) * IQ_N);
+                    if place == HOST {
+                        if !up[u_rows].iter().chain(&down[d_rows]).all(|v| *v == SENT) {
+                            bad.push(format!("host slot {s} (token {token}) was written"));
+                        }
+                        continue;
+                    }
+                    let e = place as usize;
+                    for (what, rows, got, act, k, wts, side) in [
+                        ("up", IQ_FF, &up[u_rows.clone()], &ax, IQ_N, &up_w, 0),
+                        ("down", IQ_N, &down[d_rows.clone()], &ah, IQ_FF, &dn_w, 1),
+                    ] {
+                        let (q, d8) = act.column(s, k, cols);
+                        let x: Vec<f64> = q
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &c)| f64::from(c) * f64::from(d8[i / 32]))
+                            .collect();
+                        for (r, &g) in got.iter().enumerate().take(rows) {
+                            let (exact, mass) = dot64(wts, e * rows + r, k, &x);
+                            let dist = (f64::from(g) - exact).abs() / mass.max(1e-30);
+                            let slot_worst = if side == 0 {
+                                &mut worst.0
+                            } else {
+                                &mut worst.1
+                            };
+                            *slot_worst = slot_worst.max(dist);
+                            if dist.is_nan() || dist > IQ_EXACT {
+                                bad.push(format!(
+                                    "slot {s} {what} row {r}: {g} against the exact {exact:e} \
+                                     ({dist:.2e} of the mass {mass:e})"
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    let (o_up, o_down) = &oracle[token];
+                    let same = up[u_rows]
+                        .iter()
+                        .zip(&o_up[j * IQ_FF..(j + 1) * IQ_FF])
+                        .chain(down[d_rows].iter().zip(&o_down[j * IQ_N..(j + 1) * IQ_N]))
+                        .all(|(a, b)| a.to_bits() == b.to_bits());
+                    if !same {
+                        bad.push(format!(
+                            "slot {s} (token {token}): not the one-token run's rows"
+                        ));
+                    }
+                }
+                if up[slots * IQ_FF..].iter().any(|v| *v != SENT)
+                    || down[slots * IQ_N..].iter().any(|v| *v != SENT)
+                {
+                    bad.push("the run wrote past its slots".to_string());
+                }
+                let verdict = if bad.is_empty() { "ok" } else { "FAIL" };
+                println!(
+                    "leg_relu2_iq[up {up_ty}, down {dn_ty}, m = {m}] worst up {:.2e} down {:.2e} \
+                     of the mass (band {IQ_EXACT:e}) {verdict}",
+                    worst.0, worst.1
+                );
+                if let Some(first) = bad.first() {
+                    failures.push(format!(
+                        "up {up_ty}, down {dn_ty}, m = {m}: {} findings; first: {first}",
+                        bad.len()
+                    ));
+                }
+            }
+
+            // A slot naming no expert of the stack ([`PAST`]), token 0's last:
+            // the leg raises `ExpertId` alone and the slot's up and down rows
+            // keep their sentinel.
+            let mut stray = places_of::<R2_SPC>(0);
+            stray[R2_SPC - 1] = PAST;
+            let stray = DeviceBuffer::from_host(stream, &stray).expect("the stray's places");
+            one_bufs
+                .h
+                .copy_from_host(stream, &vec![SENT; R2_SPC * IQ_FF])
+                .expect("the sentinel");
+            one_bufs
+                .down
+                .copy_from_host(stream, &vec![SENT; R2_SPC * IQ_N])
+                .expect("the sentinel");
+            let run = Relu2Run {
+                layer: 0,
+                stacks: &stacks,
+                normed: &normed,
+                m: 1,
+                sel: &stray,
+                n_card: N_CARD,
+            };
+            leg.enqueue(&gpu, &mut one_bufs, &run, None)
+                .unwrap_or_else(|e| panic!("{up_ty}/{dn_ty}: the stray's run: {e}"));
+            let (up, down) = (
+                one_bufs.h.to_host_vec(stream).expect("the up rows"),
+                one_bufs.down.to_host_vec(stream).expect("the down rows"),
+            );
+            let last = R2_SPC - 1;
+            let mut bad = stray_findings(
+                "the leg",
+                gpu.take_fault().expect("the fault word"),
+                &[
+                    ("up rows", &up[last * IQ_FF..][..IQ_FF]),
+                    ("down rows", &down[last * IQ_N..][..IQ_N]),
+                ],
+            );
+            // The leg's quantizers raise the site for that slot before either
+            // entry reads it, so each entry the IQ stacks run is launched by
+            // hand over one such slot as well, on a plain quantizer's column:
+            // there only the entry itself can raise.
+            let (sink, stray) = (
+                gpu.layer_sink(0).expect("a sink"),
+                DeviceBuffer::from_host(stream, &[PAST]).expect("the stray"),
+            );
+            let column = |k: usize| -> Q8Blocks32 {
+                let mut act = Q8Blocks32::with_slots(stream, k, 1).expect("a column");
+                let x = DeviceBuffer::from_host(stream, &row_of(0, k)).expect("a row");
+                gpu.q5()
+                    .enqueue_quantize_q8(stream, &x, &mut act, sink)
+                    .expect("the plain quantizer");
+                act
+            };
+            let (act_up, act_down) = (column(IQ_N), column(IQ_FF));
+            for (what, ty, name, act, rows) in [
+                ("the up entry", up_ty, &names[0], &act_up, IQ_FF),
+                ("the down entry", dn_ty, &names[1], &act_down, IQ_N),
+            ] {
+                let a = IqDown {
+                    w: words(&w, name),
+                    act,
+                    sel: &stray,
+                    n_slots: 1,
+                    rows_per_expert: rows,
+                };
+                bad.extend(hand_stray(&gpu, what, rows, |y| {
+                    leg.iq
+                        .enqueue_gemv_sel32(stream, ty, &a, sink, y)
+                        .expect("the hand entry")
+                }));
+            }
+            let verdict = if bad.is_empty() { "ok" } else { "FAIL" };
+            let findings = if bad.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", bad.join("; "))
+            };
+            println!(
+                "leg_relu2_iq[up {up_ty}, down {dn_ty}, a slot past the stack] {verdict}{findings}"
+            );
+            if let Some(first) = bad.first() {
+                failures.push(format!(
+                    "up {up_ty}, down {dn_ty}, a slot past the stack: {} findings; first: {first}",
+                    bad.len()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
     /// The arena entries' cases, `(gate·up type, down type)`: each arena

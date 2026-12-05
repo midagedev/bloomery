@@ -42,6 +42,14 @@
 //!   column) and a down (`slots_per_col` 1) are the same entry
 //!   ([`QuantSelKernels::enqueue_gemv_sel_cols`]). Its row equals
 //!   `iq2_xxs_rows` over `IqFormat::repack` of the same row, bit for bit.
+//! - `iq1_s_gemv_sel32`, `iq2_xxs_gemv_sel32`: the down's body over the
+//!   32-value activation ([`down_sel32_body`]) — slot `s` dots the rows of
+//!   expert `sel[s]` with column `s` of a [`Q8Blocks32`], each 32-value
+//!   sub-block against its own block's scale (the words lie as a
+//!   [`Q8Act`]'s, so the decode and the term are the downs' above): the
+//!   relu² card leg's up and down over IQ1_S and IQ2_XXS (Amazon Ergo's
+//!   1.8 bpw file, `kernels::relu2_iq_runs`). IQ2_XXS's fills its table as
+//!   its other entries do.
 //! - `iq4_nl_gemv_sel32`: [`crate::q8_0_sel32`]'s shape with IQ4_NL's
 //!   18-byte blocks — slot `s` dots the rows of expert `sel[s]` with column
 //!   `s` of a [`Q8Blocks32`], lane `b` owning block `b` of the row (warp
@@ -135,7 +143,7 @@ use crate::flash::half_bits_to_f32;
 use crate::hybrid::HOST;
 use crate::iq::{
     ActCols, Iq2XxsTab, dp4_all, dp4_halves, iq1_group, iq1m_scale_bits, iq2_group, iq2s_group,
-    iq2xxs_sub, iq3_group, iq3s_group, iq4_word,
+    iq2xxs_sub, iq3_group, iq3s_group, iq4_word, x_words,
 };
 use crate::kquant::SelDown;
 use crate::kquant::act::{self, Act};
@@ -765,6 +773,94 @@ pub(crate) fn down_sel_body<D: RawSb>(
     }
 }
 
+/// The body of a down entry over raw format `D` and the 32-value activation
+/// (module doc, `down32`): [`down_sel_body`]'s walk, decode and term with slot
+/// `slot` reading column `slot` of a [`Q8Blocks32`], whose q8 words lie as a
+/// [`Q8Act`]'s (sub-block `b`'s eight words at `256·(b >> 5) + (b & 31) +
+/// 32·i` of the column) and whose scale is the sub-block's own (`8·n_sb` a
+/// column) instead of a 128-value group's. Thread row `n = slot ·
+/// rows_per_expert + r` dots weight row `sel[slot] · rows_per_expert + r`
+/// and stores `y[n]` from lane 0. The relu² leg's up and down are both this
+/// entry (the up's columns repeat the token's row once a slot).
+///
+/// The caller keeps the entry's launch contract over its `n_slots` slots: the
+/// stack holds `D::BB`-byte super-block streams of `n_experts ·
+/// rows_per_expert` rows of `n_sb` super-blocks, the activation planes at
+/// least `n_slots` columns of `256 · n_grp` q words and `8 · n_sb` scales
+/// (`n_grp = ceil(n_sb / 4)`, so `256 · n_grp` is the [`Q8Blocks32`]'s
+/// `q_stride`), `sel.len() >= n_slots`, `y.len() >= n_slots ·
+/// rows_per_expert`; `row < n_slots · rows_per_expert` is the calling warp's
+/// row (one warp a row), all 32 lanes of the warp here; `tab` is `D`'s table,
+/// filled by the entry before any return (rust-quality R28: a crate-internal
+/// fn over unchecked reads under a caller-kept boundary).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device core: it is handed a kernel entry's flat arguments (rust-quality R8)"
+)]
+#[inline(always)]
+pub(crate) fn down_sel32_body<D: RawSb>(
+    w: &[u32],
+    q: &[u32],
+    d8: &[f32],
+    sel: &[u32],
+    n_experts: u32,
+    rows_per_expert: u32,
+    n_sb: u32,
+    n_grp: u32,
+    fault: FaultSink,
+    row: usize,
+    y: &mut DisjointSlice<f32>,
+    tab: D::Tab,
+) {
+    // In u32: the launchers bound n_slots · rows_per_expert to u32, and a
+    // usize division is a 64-bit emulation ahead of the first weight load.
+    let (r, slot) = (
+        row as u32 % rows_per_expert,
+        (row as u32 / rows_per_expert) as usize,
+    );
+    // SAFETY: slot < n_slots <= sel.len() by this fn's contract; the load is
+    // warp-uniform (the warp's lanes share `row`, hence `slot`), so the
+    // returns below never diverge a warp.
+    let id = unsafe { *sel.get_unchecked(slot) };
+    let lane = warp::lane_id() as usize;
+    if id >= n_experts {
+        if id != HOST && lane == 0 {
+            fault.raise(FaultSite::ExpertId);
+        }
+        return;
+    }
+    let row_abs = id as usize * rows_per_expert as usize + r as usize;
+    let n_sub = 8 * n_sb as usize;
+    let (q0, d0) = (slot * 256 * n_grp as usize, slot * n_sub);
+    let base = row_abs * D::BB * n_sb as usize;
+    let mut f = 0.0f32;
+    let mut b = lane;
+    while b < n_sub {
+        let x = base + D::BB * (b >> 3);
+        // SAFETY: b < n_sub, so super-block b >> 3 of row row_abs is inside
+        // the stack by this fn's contract; column slot < n_slots of the
+        // activation, whose words q0 + 256·(b >> 5) + (b & 31) + 224 stay
+        // inside the column's 256 · n_grp (b < 8 · n_sb <= 32 · n_grp) and
+        // whose scale d0 + b inside its 8 · n_sb; all 32 lanes of the warp
+        // are here (the returns above are warp-uniform).
+        let ((xw, dx), (wv, fac, d)) = unsafe {
+            (
+                x_words(q, d8, q0 + 256 * (b >> 5) + (b & 31), d0 + b),
+                D::sub(w, x, b & 7, tab),
+            )
+        };
+        let i = D::dot(&wv, fac, &xw);
+        f = (d * dx).mul_add(i as f32, f);
+        b += 32;
+    }
+    let sum = warp::reduce_sum_f32(f);
+    if lane == 0 {
+        // SAFETY: row < n_slots · rows_per_expert <= y.len() by this fn's
+        // contract; only lane 0 of the warp writes y[row].
+        unsafe { *y.get_unchecked_mut(row) = sum };
+    }
+}
+
 /// One IQ4_NL row's dot with activation column `col`, lane `lane`'s partial
 /// (the caller reduces over the warp): lane `b` takes blocks `b, b + 32, ..`
 /// of row `row_abs` and adds each block's `(A·d)·e` (module doc).
@@ -1217,11 +1313,14 @@ pub struct IqGateUp<'a> {
     pub rule: Act,
 }
 
-/// An IQ4_NL down `_sel` launch ([`QuantSelKernels::enqueue_down`]).
+/// A down `_sel` launch over the 32-value activation: IQ4_NL's
+/// ([`QuantSelKernels::enqueue_down`]) and a raw i-quant's
+/// ([`QuantSelKernels::enqueue_gemv_sel32`], its type beside the launch).
 pub struct IqDown<'a> {
     /// The resident stack: `n_experts · rows_per_expert` rows of the file's
-    /// `block_iq4_nl` bytes as the KQuant word stream ([`stream_words`]
-    /// words a row, `w.rows()` a positive multiple of `rows_per_expert`).
+    /// blocks (IQ4_NL's `block_iq4_nl`, a raw i-quant's super-blocks) as the
+    /// KQuant word stream ([`stream_words`] words a row, `w.rows()` a
+    /// positive multiple of `rows_per_expert`).
     pub w: &'a DeviceTensor<u32>,
     /// At least `n_slots` 32-value q8_1 columns: column `s` is read for `s <
     /// n_slots` and the rest are not touched, so a cap-sized activation serves
@@ -1280,6 +1379,21 @@ pub(crate) struct RawDownLaunch<'a> {
     pub(crate) n_slots: u32,
     pub(crate) m_cols: u32,
     pub(crate) slots_per_col: u32,
+    pub(crate) n_sb: u32,
+    pub(crate) n_grp: u32,
+}
+
+/// The scalars and buffers a raw-block down entry over the 32-value
+/// activation takes, as the entry takes them
+/// ([`QuantSelKernels::launch_raw_down32`]).
+pub(crate) struct RawDown32Launch<'a> {
+    pub(crate) w: &'a DeviceBuffer<u32>,
+    pub(crate) q: &'a DeviceBuffer<u32>,
+    pub(crate) d8: &'a DeviceBuffer<f32>,
+    pub(crate) sel: &'a DeviceBuffer<u32>,
+    pub(crate) n_experts: u32,
+    pub(crate) rows_per_expert: u32,
+    pub(crate) n_slots: u32,
     pub(crate) n_sb: u32,
     pub(crate) n_grp: u32,
 }
@@ -1544,6 +1658,85 @@ impl QuantSelKernels {
             n_grp: launch_u32(what, "n_grp", n_grp)?,
         };
         self.launch_raw_down(stream, ty, grid, &launch, fault, y)
+    }
+
+    /// Enqueue the i-quant down `_sel` of `ty` over the 32-value activation
+    /// (the formats with a `down32` entry: IQ1_S and IQ2_XXS,
+    /// `kernels::relu2_iq_runs`): slot `s` writes `y[s · rows_per_expert
+    /// ..][..rows_per_expert]` as the rows of expert `sel[s]` dotted with
+    /// column `s` of `a.act`, each 32-value sub-block against its own
+    /// activation block (module doc for [`HOST`] and ids past the stack,
+    /// which raise on `fault`). `a.act` may hold more columns than the slots
+    /// read. The relu² leg runs its up and its down by it. Refused by name: a
+    /// format with no such entry, `k` not a positive multiple of 256, an
+    /// activation whose column stride is not the entry's, a stack whose row
+    /// width is not the KQuant stream of the type at that `k`, a non-dividing
+    /// expert size, and slots the activation, the ids or `y` do not cover.
+    /// Asynchronous, allocation-free, capturable.
+    pub fn enqueue_gemv_sel32(
+        &self,
+        stream: &CudaStream,
+        ty: GgmlType,
+        a: &IqDown<'_>,
+        fault: FaultSink,
+        y: &mut DeviceBuffer<f32>,
+    ) -> Result<(), GpuError> {
+        let what = "QuantSelKernels::enqueue_gemv_sel32";
+        let Some(&RawType { name, bb, .. }) = raw_row(ty, |t| t.down32) else {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "the 32-value down takes {} stacks, got {ty:?}",
+                    raw_names(|t| t.down32)
+                ),
+            ));
+        };
+        let k = a.act.k();
+        if k == 0 || !k.is_multiple_of(256) {
+            return Err(GpuError::shape(
+                what,
+                format!("{name} needs k a positive multiple of 256, got {k}"),
+            ));
+        }
+        let n_sb = k / 256;
+        let n_grp = n_sb.div_ceil(4);
+        // The entry reads a column's words at a stride of 256 · n_grp, the
+        // activation's own `q_stride` (`256 · ceil(k_blocks / 32)`) at a k of
+        // whole super-blocks.
+        if a.act.q_stride() != 256 * n_grp {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "{name}: an activation of {} q words a column, the entry reads {} at k = {k}",
+                    a.act.q_stride(),
+                    256 * n_grp
+                ),
+            ));
+        }
+        let n_experts = stack_experts(what, name, bb, a.w, n_sb, a.rows_per_expert)?;
+        let slot_rows = crate::kquant::sel::check_down_slots(
+            what,
+            a.n_slots,
+            a.rows_per_expert,
+            a.act.m(),
+            a.sel.len(),
+            y.len(),
+        )?;
+        // The body divides thread rows in u32.
+        launch_u32(what, "n_slots * rows_per_expert", slot_rows)?;
+        let grid = launch_u32(what, "grid", slot_rows.div_ceil(ROWS_PER_BLOCK))?;
+        let launch = RawDown32Launch {
+            w: a.w.buf(),
+            q: &a.act.q,
+            d8: &a.act.d8,
+            sel: a.sel,
+            n_experts: launch_u32(what, "n_experts", n_experts)?,
+            rows_per_expert: launch_u32(what, "rows_per_expert", a.rows_per_expert)?,
+            n_slots: launch_u32(what, "n_slots", a.n_slots)?,
+            n_sb: launch_u32(what, "n_sb", n_sb)?,
+            n_grp: launch_u32(what, "n_grp", n_grp)?,
+        };
+        self.launch_raw_down32(stream, ty, grid, &launch, fault, y)
     }
 
     /// Enqueue the IQ4_NL down `_sel`: slot `s` writes `y[s ·

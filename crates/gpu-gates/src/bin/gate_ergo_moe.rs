@@ -45,6 +45,19 @@
 //! - `refused`: a norm into buffers made without its rows, a gain short of the card's rows; on the
 //!   host run a per-expert norm of another expert count, gains that are not whole rows, a layer
 //!   with no host share and an epsilon of zero; each refused by name.
+//! - The i-quant arm (`a_l1_iq_<pair>_<clause>`; pairs `iq1s`, `iq2xxs` and `iq2xxs_iq1s`, the
+//!   1.8 bpw file's mixed layer, an IQ2_XXS up over an IQ1_S down): set a's first routed layer
+//!   with the experts it picks requantized from the fixture's MXFP4 to IQ1_S and IQ2_XXS on the
+//!   card (`iq_quant::IqQuant`, ggml's rules, a uniform importance) and written to a temporary
+//!   file both legs read. `card_up_exact`, `card_down_exact`: the first two tokens' card rows
+//!   (the common leg's 32-value `iq1_s_gemv_sel32` / `iq2_xxs_gemv_sel32`) against the f64 dots
+//!   of the dequantized rows with each slot's own q8_1 column, within [`IQ_EXACT`] of the dot's
+//!   mass `Σ |w·x|`. `card_host_moe_out`: the card sum (every picked expert on the card) against
+//!   the host leg's on the same stacks within [`IQ_BAND`]. `partial_rows`: a partial card (the
+//!   picked experts of id ≢ 1 mod 3, in reverse order, a stack of their own) writes each card
+//!   slot's up, down and normed rows as the card-only run does, bit for bit, leaves every host
+//!   slot's rows as an earlier run (each slot one expert on) left them, and raises no fault. `partial_moe_out`: its card sum plus the host leg's over
+//!   the host slots against the card-only sum within [`IQ_BAND`].
 //!
 //! The bands. Both engines quantize an expert's input in 32-value blocks before its MXFP4 dot
 //! (llama.cpp's Q8_0, the card's q8_1, the host's Q8_2_X4): a value's rounding is uniform in half
@@ -59,6 +72,27 @@
 //! normed output 7.4e-3. Each band is the measured worst of its stage times about three
 //! ([`CARD`], [`HOST`], [`SH_BAND`]); a defect of a stage (a row of another expert, a wrong
 //! gain row, a quantizer off its rule, a slot's weight lost) moves its rows by tens of percent.
+//!
+//! The i-quant arm's bands [derived]. The dequantized IQ1_S and IQ2_XXS values are exact in f32
+//! (`d · (2s+1) · (g ± 1/8)`, `d · (s + 1/2) / 4 · grid · sign`: products of small mantissas), and
+//! the card's dot is each 32-value sub-block's exact integer sum times one rounded scale product,
+//! folded by at most eight fused adds a lane (the up's 256 sub-blocks over 32 lanes) and the
+//! warp's five: under `14 · 2^-24 ≈ 8.3e-7` of the mass, so [`IQ_EXACT`] (1e-5) is twelve times
+//! it, while one weight decoded wrong moves its row by its own `|w·x|`, about `1/k` of the mass
+//! (1.2e-4 at the up's 8,192, 2e-3 at the down's 512). The card and the host read the same
+//! weight bytes, so they differ by their activation roundings alone: the card's q8_1 in 32-value
+//! blocks, the host's Q8_K in 256-value blocks (`gguf::qtype`'s `host_act` for both types), a
+//! step `R = amax₂₅₆ / amax₃₂` times as large: about 1.3 on a normed row (2.9 σ against 2.2 σ)
+//! up to 2 with an outlier channel, its square on the squared ReLU. The MXFP4 arm's host rows
+//! measure one independent 32-value rounding at about `1/√2` of their errors: the sums 5.1e-3.
+//! The host's sums then sit at 5.1e-3 × (1.7 – 4) ≈ 0.9 – 2.0e-2 from the exact dots and the
+//! card's at 5.1e-3, so the two legs at 1.0 – 2.1e-2; [`IQ_BAND`] (0.05) is 2.4 – 5 times that.
+//! The partial card's sum moves by the host slots' share alone (about a third of the slots). The
+//! first sitting (2026-12-05, RTX 5090) measured the exact clauses at 3.7e-8 – 2.1e-7 of the mass,
+//! the two legs at 1.9 – 2.2e-2 (the derivation's top, a little over it on one pair) and the
+//! partial card's sum at 1.7 – 2.2e-2 (its worst row's error sits on host slots).
+//! A defect (another expert's rows, a scale of another block, a host slot read as a card one, a
+//! gain row of another expert) moves rows by tens of percent.
 
 #[cfg(feature = "gpu")]
 fn main() -> std::process::ExitCode {
@@ -72,6 +106,9 @@ mod gate {
     };
     use bloomery_gpu::gemm::Gemm32Kernels;
     use bloomery_gpu::host::run::{HostRun, HostWidths};
+    use bloomery_gpu::hybrid::HOST as HOST_SLOT;
+    use bloomery_gpu::iq_quant::IqQuant;
+    use bloomery_gpu::q5::Q8Blocks32Host;
     use bloomery_gpu::route_body::sigmoid_256_8::{self, RouterKernels};
     use bloomery_gpu::routed_block::{RouteIn, RoutedRows, RouterEntry as _};
     use bloomery_gpu::site::{BY_NAME_COLS, ByName, ByNameKernels, Out};
@@ -79,6 +116,8 @@ mod gate {
     use bloomery_gpu::{Gpu, GpuError};
     use bloomery_gpu_gates::{GateError, checks_failed, data_dir, verdict};
     use cuda_core::DeviceBuffer;
+    use gguf::iq_quant::IqKind;
+    use gguf::write::{Layout, TensorDecl, Writer};
     use gguf::{GgmlType, Split, TensorInfo};
     use model::arch::ergo::names::{self, ffn_post_exp_norm, ffn_post_shexp_norm};
     use model::arch::models::{Ffn, Moe, PostExpNorm};
@@ -336,6 +375,7 @@ mod gate {
             }
         }
         ok &= refusals(&mut cx)?;
+        ok &= iq_arm(&mut cx)?;
         if ok { Ok(()) } else { Err(checks_failed()) }
     }
 
@@ -856,6 +896,573 @@ mod gate {
             t0 += c;
         }
         Ok(out)
+    }
+
+    /// The i-quant arm's pairs, `(tag, up type, down type)`: each type in both roles, and the
+    /// 1.8 bpw file's mixed layer (an IQ2_XXS up over an IQ1_S down, its layer 31).
+    const IQ_PAIRS: [(&str, GgmlType, GgmlType); 3] = [
+        ("iq1s", GgmlType::IQ1_S, GgmlType::IQ1_S),
+        ("iq2xxs", GgmlType::IQ2_XXS, GgmlType::IQ2_XXS),
+        ("iq2xxs_iq1s", GgmlType::IQ2_XXS, GgmlType::IQ1_S),
+    ];
+    /// The types the arm requantizes the layer's MXFP4 stacks to, each by its card quantizer.
+    const IQ_KINDS: [(GgmlType, IqKind); 2] = [
+        (GgmlType::IQ1_S, IqKind::Iq1S),
+        (GgmlType::IQ2_XXS, IqKind::Iq2Xxs),
+    ];
+    /// Experts a quantizer batch takes: each widened to f32 on the card first, 32 experts of
+    /// 4,194,304 values 537 MB.
+    const IQ_BATCH: usize = 32;
+    /// The tokens whose card slots the exact clauses dot in f64 (each slot 4.2M products a stage).
+    const IQ_EXACT_TOKENS: usize = 2;
+    /// A card row's distance from its exact dot over the dot's mass `Σ |w·x|` (module doc).
+    const IQ_EXACT: f64 = 1e-5;
+    /// The card leg against the host leg on the same i-quant stacks, a row's RMS error over its
+    /// RMS (module doc) [derived].
+    // PIN(2026-12-05): the first sitting (RTX 5090, set a, 99 picked experts) measured the card
+    // against the host at 1.9 – 2.2e-2 and the partial card's joined sum at 1.7 – 2.2e-2, the
+    // worst rows of the three pairs: 0.05 is 2.2 times the worst, the inputs frozen.
+    const IQ_BAND: f32 = 0.05;
+
+    /// One type's requantized stacks of the arm's layer: the up's and the down's file blocks, the
+    /// arm's experts in its order.
+    struct IqStacks {
+        ty: GgmlType,
+        up: Vec<u8>,
+        down: Vec<u8>,
+    }
+
+    /// The temporary directory of the arm's file, removed when dropped.
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The resident name of the `role` stack of `ty`, the arm's experts (`part`: the partial
+    /// card's).
+    fn iq_name(ty: GgmlType, role: &str, part: bool) -> String {
+        let tail = if part { ".part" } else { "" };
+        format!("iq.{}.{role}{tail}", format!("{ty:?}").to_lowercase())
+    }
+
+    /// The bytes of an expert of `rows` rows of `k` values of `ty`.
+    fn expert_bytes(ty: GgmlType, rows: usize, k: usize) -> Result<usize, GateError> {
+        let size = ty
+            .type_size()
+            .ok_or_else(|| format!("{ty:?}: no block size"))? as usize;
+        let width = ty
+            .blck_size()
+            .ok_or_else(|| format!("{ty:?}: no block width"))? as usize;
+        Ok(rows * (k / width) * size)
+    }
+
+    /// The experts at `at` of a stack of `per` bytes an expert, in that order.
+    fn gather(stack: &[u8], per: usize, at: impl IntoIterator<Item = usize>) -> Vec<u8> {
+        at.into_iter()
+            .flat_map(|e| &stack[e * per..][..per])
+            .copied()
+            .collect()
+    }
+
+    /// Layer `l`'s MXFP4 up and down stacks of `experts`, in that order, requantized to each of
+    /// [`IQ_KINDS`] on the card (`iq_quant::IqQuant`, ggml's rules, a uniform importance).
+    fn requant(cx: &Cx, l: usize, experts: &[u32]) -> Result<Vec<IqStacks>, GateError> {
+        let stream = cx.gpu.stream();
+        let (n, ff) = (cx.f.n, cx.f.ff);
+        let mut out = Vec::new();
+        for (ty, kind) in IQ_KINDS {
+            let q = IqQuant::new(cx.gpu.context(), stream, kind)?;
+            let mut roles = Vec::new();
+            for (name, rows, k) in [
+                (names::ffn_up_exps(l), ff, n),
+                (names::ffn_down_exps(l), n, ff),
+            ] {
+                let (_, t) = cx
+                    .split
+                    .find(&name)
+                    .ok_or_else(|| format!("{name}: not a tensor of the fixture"))?;
+                if t.ty != GgmlType::MXFP4 {
+                    return Err(
+                        format!("{name}: {:?}, the fixture's MXFP4 stack wanted", t.ty).into(),
+                    );
+                }
+                let src = cx.split.data(&name)?;
+                let per = expert_bytes(GgmlType::MXFP4, rows, k)?;
+                if src.len() != cx.f.n_expert * per {
+                    return Err(format!(
+                        "{name}: {} bytes, {} experts of {per} wanted",
+                        src.len(),
+                        cx.f.n_expert
+                    )
+                    .into());
+                }
+                let qw = DeviceBuffer::from_host(stream, &vec![1.0f32; IQ_BATCH * k])?;
+                let mut bytes = Vec::with_capacity(experts.len() * expert_bytes(ty, rows, k)?);
+                for batch in experts.chunks(IQ_BATCH) {
+                    let chunk = gather(src, per, batch.iter().map(|&e| e as usize));
+                    let b = q
+                        .quantize(stream, GgmlType::MXFP4, &chunk, k, 0, rows, &qw)
+                        .map_err(|e| format!("{name} as {ty:?}: {e}"))?;
+                    bytes.extend_from_slice(&b);
+                }
+                roles.push(bytes);
+            }
+            let down = roles.pop().ok_or("the down's bytes")?;
+            let up = roles.pop().ok_or("the up's bytes")?;
+            out.push(IqStacks { ty, up, down });
+        }
+        Ok(out)
+    }
+
+    /// `tensors` (`name, type, dims, bytes`) written to `<dir>/iq.gguf`, opened.
+    fn write_split(
+        dir: &Path,
+        tensors: &[(String, GgmlType, [usize; 3], Vec<u8>)],
+    ) -> Result<Split, GateError> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = dir.join("iq.gguf");
+        let decls: Vec<TensorDecl> = tensors
+            .iter()
+            .map(|(name, ty, dims, bytes)| TensorDecl {
+                name: name.clone(),
+                dims: dims.iter().map(|&d| d as u64).collect(),
+                type_id: ty.as_u32(),
+                nbytes: bytes.len() as u64,
+            })
+            .collect();
+        let layout = Layout::new(&[], decls).map_err(|e| format!("the arm's layout: {e}"))?;
+        let file = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut w = Writer::new(std::io::BufWriter::new(file), layout)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        for (name, _, _, bytes) in tensors {
+            w.tensor(name, bytes)
+                .map_err(|e| format!("{}: {name}: {e}", path.display()))?;
+        }
+        w.finish().map_err(|e| format!("{}: {e}", path.display()))?;
+        Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()).into())
+    }
+
+    /// The exact clause of one stage's card rows: each slot of the first [`IQ_EXACT_TOKENS`]
+    /// tokens, its `rows` rows (expert `ids[s]`'s rows of the stack `bytes`, `k` values a row,
+    /// dequantized by `gguf::quant::dequant_row`, exact in f32) dotted in f64 with the slot's own
+    /// q8_1 column of `act`, within [`IQ_EXACT`] of the dot's mass.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one stage: its stack, its widths, its rows, its columns and their ids"
+    )]
+    fn exact_clause(
+        name: &str,
+        ty: GgmlType,
+        bytes: &[u8],
+        (rows, k): (usize, usize),
+        got: &[f32],
+        act: &Q8Blocks32Host,
+        cols: usize,
+        ids: &[u32],
+    ) -> Result<bool, GateError> {
+        let row_bytes = expert_bytes(ty, 1, k)?;
+        let mut w = vec![0.0f32; k];
+        let (mut worst, mut over, mut first) = (0.0f64, 0usize, String::new());
+        for (s, &e) in ids.iter().enumerate() {
+            let (q, d8) = act.column(s, k, cols);
+            let x: Vec<f64> = q
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| f64::from(c) * f64::from(d8[i / 32]))
+                .collect();
+            for r in 0..rows {
+                let at = (e as usize * rows + r) * row_bytes;
+                gguf::quant::dequant_row(ty, &bytes[at..][..row_bytes], &mut w)
+                    .map_err(|err| format!("{name}: expert {e} row {r}: {err}"))?;
+                let (exact, mass) = w.iter().zip(&x).fold((0.0f64, 0.0f64), |(a, m), (&w, &x)| {
+                    let t = f64::from(w) * x;
+                    (a + t, m + t.abs())
+                });
+                let g = f64::from(got[s * rows + r]);
+                let dist = (g - exact).abs() / mass.max(1e-30);
+                if dist.is_nan() || dist > IQ_EXACT {
+                    if over == 0 {
+                        first = format!("; first slot {s} row {r}: {g:e} against {exact:e}");
+                    }
+                    over += 1;
+                }
+                worst = if dist.is_nan() {
+                    f64::NAN
+                } else {
+                    worst.max(dist)
+                };
+            }
+        }
+        Ok(clause(
+            name,
+            over == 0 && worst.is_finite(),
+            &format!(
+                "{} slots of {rows} rows: worst {worst:.2e} of the mass (band {IQ_EXACT:e}), {over} \
+                 over{first}",
+                ids.len()
+            ),
+        ))
+    }
+
+    /// The i-quant arm (set a, the first routed layer): the layer's MXFP4 stacks requantized on
+    /// the card to IQ1_S and IQ2_XXS ([`requant`], the experts the set picks), written to a
+    /// temporary file the card leg and the host leg both read; per pair of [`IQ_PAIRS`], the
+    /// card leg with every picked expert on the card against its exact dots and the host leg,
+    /// then a partial card (the experts of id ≢ 1 mod 3, in reverse order) whose card rows are
+    /// the card-only run's and whose sum, with the host leg's over the host slots, is the
+    /// card-only sum (module doc).
+    fn iq_arm(cx: &mut Cx) -> Result<bool, GateError> {
+        let l = LAYERS[0];
+        let set = ergo::A;
+        let tag0 = format!("{}_l{l}_iq", set.trim_start_matches("ref_ergo_"));
+        let man = RefManifest::open(&data_dir().join(set), &LCPP)?;
+        let m = rows_of(l, tokens_of(set)?)? as usize;
+        let (n, ff, n_used, eps) = (cx.f.n, cx.f.ff, cx.f.n_used, cx.f.post_eps);
+        let slots = m * n_used;
+        let x = tap(&man, "ffn_norm", l, m as u64)?;
+        let topk = tap_named("ffn_moe_topk").ok_or("ffn_moe_topk: not a tap")?;
+        let ref_ids: Vec<u32> = tap_ids(&man, topk, Some(l as u32), 0, m as u64)?
+            .into_iter()
+            .map(|i| u32::try_from(i).map_err(|_| format!("{tag0}: id {i}")))
+            .collect::<Result<_, _>>()?;
+        let ref_w = tap(&man, "ffn_moe_weights_scaled", l, m as u64)?;
+        // The picked experts in first-pick order, and each slot's position among them.
+        let mut experts: Vec<u32> = Vec::new();
+        let mut ids = Vec::with_capacity(slots);
+        for &e in &ref_ids {
+            if e as usize >= cx.f.n_expert {
+                return Err(format!("{tag0}: id {e} of {} experts", cx.f.n_expert).into());
+            }
+            let j = experts.iter().position(|&p| p == e).unwrap_or_else(|| {
+                experts.push(e);
+                experts.len() - 1
+            });
+            ids.push(j as u32);
+        }
+        let n_card = experts.len();
+        // The partial card: the picked experts of id ≢ 1 (mod 3), in reverse order; the rest host.
+        let place: Vec<usize> = (0..n_card).filter(|&j| experts[j] % 3 != 1).rev().collect();
+        let part_ids: Vec<u32> = ids
+            .iter()
+            .map(|&j| {
+                place
+                    .iter()
+                    .position(|&p| p == j as usize)
+                    .map_or(HOST_SLOT, |p| p as u32)
+            })
+            .collect();
+        let host_slots = part_ids.iter().filter(|&&p| p == HOST_SLOT).count();
+        if host_slots == 0 || host_slots == slots {
+            return Err(format!(
+                "{tag0}: the partial card holds {host_slots} host slots of {slots}"
+            )
+            .into());
+        }
+
+        let t0 = std::time::Instant::now();
+        let stacks = requant(cx, l, &experts)?;
+        println!(
+            "{NAME} {tag0}: {n_card} picked experts of layer {l} requantized to IQ1_S and IQ2_XXS \
+             on the card in {:.1} s (untimed); the partial card holds {} of them, {host_slots} of \
+             {slots} slots on the host",
+            t0.elapsed().as_secs_f64(),
+            place.len()
+        );
+        let mut tensors = Vec::new();
+        for s in &stacks {
+            let (up_per, down_per) = (expert_bytes(s.ty, ff, n)?, expert_bytes(s.ty, n, ff)?);
+            tensors.push((
+                iq_name(s.ty, "up", false),
+                s.ty,
+                [n, ff, n_card],
+                s.up.clone(),
+            ));
+            tensors.push((
+                iq_name(s.ty, "down", false),
+                s.ty,
+                [ff, n, n_card],
+                s.down.clone(),
+            ));
+            let p = place.len();
+            let up = gather(&s.up, up_per, place.iter().copied());
+            let down = gather(&s.down, down_per, place.iter().copied());
+            tensors.push((iq_name(s.ty, "up", true), s.ty, [n, ff, p], up));
+            tensors.push((iq_name(s.ty, "down", true), s.ty, [ff, n, p], down));
+        }
+        let dir =
+            TempDir(std::env::temp_dir().join(format!("bloomery-{NAME}-{}", std::process::id())));
+        let split = write_split(&dir.0, &tensors)?;
+        drop(tensors);
+        let stream = cx.gpu.stream();
+        let card = |t: &TensorInfo| Some(accepts::leg_card_format(t.ty));
+        let w = Weights::load_where_as(stream, &split, |_| true, &card)?;
+        let split = Arc::new(split);
+        let widths = HostWidths {
+            embd: n,
+            ff,
+            n_used,
+        };
+        let mut host = HostRun::build_at(
+            Arc::clone(&split),
+            0..IQ_PAIRS.len(),
+            false,
+            widths,
+            |src| {
+                IQ_PAIRS
+                    .iter()
+                    .map(|&(_, up_ty, dn_ty)| {
+                        let (up, down) =
+                            (iq_name(up_ty, "up", false), iq_name(dn_ty, "down", false));
+                        let spec = Relu2Spec {
+                            up: &up,
+                            down: &down,
+                            n_expert: n_card,
+                            embd: n,
+                            ff,
+                        };
+                        HostLayer::build_relu2(src, &spec)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            },
+        )?;
+        let gains = &cx
+            .gains
+            .iter()
+            .find(|(gl, _)| *gl == l)
+            .ok_or("the layer's gain rows")?
+            .1;
+        let gains_all: Vec<f32> = experts
+            .iter()
+            .flat_map(|&e| &gains[e as usize * n..][..n])
+            .copied()
+            .collect();
+        let gains_part: Vec<f32> = place
+            .iter()
+            .flat_map(|&j| &gains_all[j * n..][..n])
+            .copied()
+            .collect();
+        for i in 0..IQ_PAIRS.len() {
+            host.set_post_expert_norm(i, gains_all.clone(), eps)?;
+        }
+        let x_d = DeviceBuffer::from_host(stream, &x)?;
+        let w_d = DeviceBuffer::from_host(stream, &ref_w)?;
+        let sel = DeviceBuffer::from_host(stream, &ids)?;
+        let sel_part = DeviceBuffer::from_host(stream, &part_ids)?;
+        // Every slot one expert on: the rows the partial run must leave on its host slots.
+        let shifted: Vec<u32> = ids.iter().map(|&j| (j + 1) % n_card as u32).collect();
+        let sel_shift = DeviceBuffer::from_host(stream, &shifted)?;
+        let gain_all_d = DeviceBuffer::from_host(stream, &gains_all)?;
+        let gain_part_d = DeviceBuffer::from_host(stream, &gains_part)?;
+        let src = R8Source::rows(&split);
+        let mut hs = HostScratch::new(n, ff, n_used)?;
+        // The host leg over the slots `keep` admits, a token at a time: the routed sum.
+        let mut host_sum =
+            |hl: &HostLayer, keep: &dyn Fn(usize) -> bool| -> Result<Vec<f32>, GateError> {
+                let mut out = vec![0.0f32; m * n];
+                for t in 0..m {
+                    let list: Vec<(u32, f32)> = (t * n_used..(t + 1) * n_used)
+                        .filter(|&s| keep(s))
+                        .map(|s| (ids[s], ref_w[s]))
+                        .collect();
+                    if list.is_empty() {
+                        continue;
+                    }
+                    let xt = Tensor2::from_vec(n, 1, x[t * n..][..n].to_vec());
+                    hl.experts_into(src, &xt, &list, &mut out[t * n..][..n], &mut hs)?;
+                }
+                Ok(out)
+            };
+        let exact_slots = IQ_EXACT_TOKENS.min(m) * n_used;
+        let of = |ty: GgmlType| -> Result<&IqStacks, GateError> {
+            stacks
+                .iter()
+                .find(|s| s.ty == ty)
+                .ok_or_else(|| "a requantized type".into())
+        };
+        let mut ok = true;
+        for (i, &(p, up_ty, dn_ty)) in IQ_PAIRS.iter().enumerate() {
+            let tag = format!("{tag0}_{p}");
+            let shape = cx.bufs.shape();
+            let (up_name, down_name) = (iq_name(up_ty, "up", false), iq_name(dn_ty, "down", false));
+            let card_stacks = Relu2Stacks::of(&w, [up_name.as_str(), down_name.as_str()])?;
+            card_stacks.check(n_card, shape)?;
+            let run = Relu2Run {
+                layer: l,
+                stacks: &card_stacks,
+                normed: &x_d,
+                m,
+                sel: &sel,
+                n_card,
+            };
+            let mut acc = DeviceBuffer::<f32>::zeroed(stream, cx.cap * n)?;
+            cx.leg.enqueue_post(
+                &cx.gpu,
+                &mut cx.bufs,
+                &run,
+                Some(Relu2Post {
+                    gain: &gain_all_d,
+                    eps,
+                }),
+                Some(LegSum {
+                    w: &w_d,
+                    acc: &mut acc,
+                }),
+            )?;
+            stream.synchronize()?;
+            let card_up = cx.bufs.up().to_host_vec(stream)?[..slots * ff].to_vec();
+            let card_down = cx.bufs.down().to_host_vec(stream)?[..slots * n].to_vec();
+            let card_post =
+                cx.bufs.post().ok_or("the post rows")?.to_host_vec(stream)?[..slots * n].to_vec();
+            let card_out = acc.to_host_vec(stream)?[..m * n].to_vec();
+            let cols = shape.cap * n_used;
+            let ax = cx.bufs.act_x().readback(stream)?;
+            let ah = cx.bufs.act_h().readback(stream)?;
+            ok &= exact_clause(
+                &format!("{tag}_card_up_exact"),
+                up_ty,
+                &of(up_ty)?.up,
+                (ff, n),
+                &card_up,
+                &ax,
+                cols,
+                &ids[..exact_slots],
+            )?;
+            ok &= exact_clause(
+                &format!("{tag}_card_down_exact"),
+                dn_ty,
+                &of(dn_ty)?.down,
+                (n, ff),
+                &card_down,
+                &ah,
+                cols,
+                &ids[..exact_slots],
+            )?;
+            let hl = host.layer(i)?;
+            let h_out = host_sum(hl, &|_| true)?;
+            ok &= band_clause(
+                &format!("{tag}_card_host_moe_out"),
+                &card_out,
+                &h_out,
+                n,
+                IQ_BAND,
+            );
+
+            // The partial card, over buffers a run of every slot one expert on filled first: a
+            // host slot keeps that run's rows (its own expert's are the card-only run's), and a
+            // write there, even of a column the repeating quantizer left alone, changes them.
+            let (pu, pd) = (iq_name(up_ty, "up", true), iq_name(dn_ty, "down", true));
+            let part_stacks = Relu2Stacks::of(&w, [pu.as_str(), pd.as_str()])?;
+            part_stacks.check(place.len(), shape)?;
+            let mut bufs = Relu2Bufs::with_post(stream, shape)?;
+            let run_shift = Relu2Run {
+                sel: &sel_shift,
+                ..run
+            };
+            cx.leg.enqueue_post(
+                &cx.gpu,
+                &mut bufs,
+                &run_shift,
+                Some(Relu2Post {
+                    gain: &gain_all_d,
+                    eps,
+                }),
+                None,
+            )?;
+            stream.synchronize()?;
+            let pre_up = bufs.up().to_host_vec(stream)?;
+            let pre_down = bufs.down().to_host_vec(stream)?;
+            let pre_post = bufs.post().ok_or("the post rows")?.to_host_vec(stream)?;
+            let run_part = Relu2Run {
+                stacks: &part_stacks,
+                sel: &sel_part,
+                n_card: place.len(),
+                ..run
+            };
+            let mut acc_part = DeviceBuffer::<f32>::zeroed(stream, cx.cap * n)?;
+            cx.leg.enqueue_post(
+                &cx.gpu,
+                &mut bufs,
+                &run_part,
+                Some(Relu2Post {
+                    gain: &gain_part_d,
+                    eps,
+                }),
+                Some(LegSum {
+                    w: &w_d,
+                    acc: &mut acc_part,
+                }),
+            )?;
+            stream.synchronize()?;
+            let fault = cx.gpu.take_fault()?;
+            let part_up = bufs.up().to_host_vec(stream)?;
+            let part_down = bufs.down().to_host_vec(stream)?;
+            let part_post = bufs.post().ok_or("the post rows")?.to_host_vec(stream)?;
+            let mut bad = Vec::new();
+            if let Some(f) = fault {
+                bad.push(format!("the runs raised {f:?}"));
+            }
+            for (s, &pl) in part_ids.iter().enumerate() {
+                let (u, d) = (s * ff..(s + 1) * ff, s * n..(s + 1) * n);
+                let rows = if pl == HOST_SLOT {
+                    [
+                        (&part_up[u.clone()], &pre_up[u]),
+                        (&part_down[d.clone()], &pre_down[d.clone()]),
+                        (&part_post[d.clone()], &pre_post[d]),
+                    ]
+                } else {
+                    [
+                        (&part_up[u.clone()], &card_up[u]),
+                        (&part_down[d.clone()], &card_down[d.clone()]),
+                        (&part_post[d.clone()], &card_post[d]),
+                    ]
+                };
+                let fine = rows
+                    .iter()
+                    .all(|(g, c)| g.iter().zip(*c).all(|(a, b)| a.to_bits() == b.to_bits()));
+                if !fine {
+                    bad.push(format!(
+                        "slot {s} ({}): {}",
+                        if pl == HOST_SLOT { "host" } else { "card" },
+                        if pl == HOST_SLOT {
+                            "written"
+                        } else {
+                            "not the card-only run's rows"
+                        }
+                    ));
+                }
+            }
+            ok &= clause(
+                &format!("{tag}_partial_rows"),
+                bad.is_empty(),
+                &format!(
+                    "{} card experts of {n_card}, {host_slots} host slots of {slots}: card slots' \
+                     up, down and normed rows the card-only run's bit for bit, host slots the rows \
+                     an earlier run left, no fault: {} findings{}",
+                    place.len(),
+                    bad.len(),
+                    bad.first()
+                        .map_or(String::new(), |b| format!("; first {b}"))
+                ),
+            );
+            let h_part = host_sum(hl, &|s| part_ids[s] == HOST_SLOT)?;
+            let joined: Vec<f32> = acc_part.to_host_vec(stream)?[..m * n]
+                .iter()
+                .zip(&h_part)
+                .map(|(c, h)| c + h)
+                .collect();
+            ok &= band_clause(
+                &format!("{tag}_partial_moe_out"),
+                &joined,
+                &card_out,
+                n,
+                IQ_BAND,
+            );
+        }
+        drop(dir);
+        Ok(ok)
     }
 
     /// The refusals: each by name, nothing launched.
