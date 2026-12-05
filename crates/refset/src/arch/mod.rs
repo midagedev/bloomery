@@ -12,6 +12,7 @@ pub mod deepseek41;
 pub mod deepseek41v;
 pub mod dequant;
 pub mod draft;
+pub mod ergo;
 pub mod ernie55;
 pub mod exaone_moe;
 pub mod forced_logits;
@@ -76,6 +77,7 @@ static BY_ARCH: &[(&str, &[&Family])] = &[
     (gemma_embedding::ARCH, gemma_embedding::FAMILIES),
     (gemma_embedding2::ARCH, gemma_embedding2::FAMILIES),
     (ernie55::ARCH, ernie55::FAMILIES),
+    (ergo::ARCH, ergo::FAMILIES),
 ];
 
 /// The families of architecture `arch`; none for one the table does not hold.

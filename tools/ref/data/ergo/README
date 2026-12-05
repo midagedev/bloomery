@@ -1,0 +1,40 @@
+Amazon Ergo oracle prompts (tools/ref/ergo-dump.sh): the text of each prompt and its token ids, one decimal id a line, no chat
+template (the vocabulary adds no BOS: llama-tokenize gives the same ids with and without --no-bos). The dumper never tokenizes
+(tools/ref/cb_dump.cpp): a tokenizer difference would read as a kernel bug.
+
+Made once, on the box, by `tools/ref/ergo-ids.sh print <name>`: the tokenizer of the dump's own tree (mainline llama.cpp 9cc2807ba,
+CPU build, no patch, `just build-ergo-lcpp`) on the cut's GGUF twin (/models/fixtures/ergo-gguf/ergo-cut.gguf):
+
+    llama-tokenize -m <the GGUF> -f <text> --ids --no-escape --log-disable     # "[id, id, ...]", written one id a line
+
+`bash tools/ref/ergo-ids.sh check` holds each .ids to that call three ways (plain, --no-bos, --no-parse-special). The texts hold no
+final newline (one would be an id). `tools/ref/ergo_tok_probe.py run` holds the same ids to our tokenizer (bloomery-tokenize -m
+<the GGUF> -f <text> --ids, both parse modes) and to the real folder's tokenizer.json through the Hugging Face `tokenizers`
+package (/data/moved/models/Ergo-MXFP4): all five prompts give one list in every way (the probe's output is in the round's report).
+
+    a    31 ids  English paragraph, cut after "coming home."             txt 139 bytes   (exaone-moe's a)
+                 ids 5e11a34b7333850d750f6c219a0f159cc88c1ab95e6b87155b41ae0d4eb54d59
+                 text bcb98a9e563eabdcbd4a4c4cbb3e7b8de220e51006ba45c7bdbac07acc36149c
+    b    27 ids  Korean paragraph, cut after "단풍이"                     txt 97 bytes    (exaone-moe's b)
+                 ids 690902e6082970d078cc389276cca1c1c54df302f7fe5c4079ef3c53b9de6926
+                 text 63ed34c308dcab881c36fef27c3d51bfc8d516ab3bd687424a33c44a0d159e22
+    c    35 ids  Rust function head, cut after `HashMap::new();`         txt 115 bytes   (exaone-moe's c)
+                 ids c6c3d12104735ec000ae593b1feed4a35fa7fa642435d0060f0f5dfaa5559e17
+                 text 7d7754436326bf2bfb1b90e76ea55382d33391535524220ca34808627be7689e
+    d     5 ids  "The capital of France is"                              txt 24 bytes    (exaone-moe's d)
+                 ids 81804db679b3e7b61f1a48e3b98229f9683febce9be7ca07fd2c1c7878745854
+                 text bbaff4d2ecd5892d4a442b0f53131641bf6e6f284761dd20fc0664bc97145762
+    e  1207 ids  the head of Alice's Adventures in Wonderland, chapter I: the heading and the first 11 paragraphs, one blank line
+                 between two, cut after "the fall was over."             txt 5,031 bytes
+                 ids 7ebc29f645a5cef87b65b396aac38178098e62490eadf058d502f02b3d0af521
+                 text 2ac70eebd6c62208ae1186581f77ae29e7a61e51e43ebf9b9cf28156e4f301f9
+
+Why five: a, b, c and d are the texts of the K-EXAONE oracle (tools/ref/data/exaone-moe, the same four) and are at most 35 ids, so no
+position of one of them passes 67 with its 32 greedy tokens: a query never sees more than the 512 keys of the sliding window, and the
+window's mask is never cut in them. e is the prompt that crosses it: 1,207 ids are three ubatches (512, 512, 183) of the dump's
+`-ub 512` and put positions 512 and on past the window's edge, so a sliding layer's keys are the last 512 and a full-attention
+layer's are all of them.
+
+e's prose is public domain: the first 11 paragraphs of the text of tools/ref/data/ernie55/long.user.txt (Lewis Carroll, Alice's
+Adventures in Wonderland, 1865, as Project Gutenberg's text through the NLTK `gutenberg` corpus, each paragraph's hard line ends
+joined by one space; that file's README gives the source and its digests), cut at a paragraph end.

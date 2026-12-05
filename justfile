@@ -1371,6 +1371,28 @@ dump-ref-exaone-moe:
 build-exaone-lcpp:
     BLOOMERY_MODEL=exaone-moe ./tools/box.sh 'bash tools/ref/exaone-moe-dump.sh --build'
 
+# The Amazon Ergo oracle's tree (tools/ref/models/ergo.sh LCPP, LCPP_COMMIT): mainline llama.cpp at 9cc2807ba, fetched and built out of tree
+# once (tools/ref/build-lcpp-commit.sh: CPU, shared libraries, llama-tokenize and llama-completion; a tree at another commit is refused,
+# the lease is probed and never taken, 75 while a sitting runs). Prints the libllama md5 the sets' `# build` line names.
+# Predicted wall [derived: no earlier CPU build of a mainline tree on this box was timed in these cards; ~150 compile units of
+# libllama, ggml-cpu and the two tools at 16 niced jobs]: 4-12 min, bound 30 min.
+build-ergo-lcpp:
+    BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=720 BLOOMERY_MODEL=ergo ./tools/box.sh '. tools/ref/ref-paths.sh && bash tools/ref/build-lcpp-commit.sh build "$LCPP" "$LCPP_COMMIT"'
+
+# links tools/ref/cb_dump.cpp against the ergo oracle tree (models/ergo.sh names it): seconds, no lease
+build-ergo-dumper:
+    BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=60 BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/ergo-dump-build.sh'
+
+# The Amazon Ergo oracle sets (refset family lcpp-ergo; tools/ref/ergo-dump.sh has the layout and the taps): mainline on the CPU over the
+# five prompts of tools/ref/data/ergo from one load of the cut's GGUF twin (`just cut-ergo-gguf`, 9.1 GB), into
+# $BLOOMERY_DATA/ref_ergo_{a,b,c,d,e}: every tap for a, the layer taps for b, c and d, the window's edge for e (the one prompt past the
+# 512-key sliding window), the top-40 logprobs and 32 greedy tokens (16 for e). Run `just build-ergo-lcpp` and `just build-ergo-dumper`
+# first. Under the CPU lease and its exclusive card: BLOOMERY_BOX_ENV='BLOOMERY_LEASE_CARD=docs/cards/ergo-dump.card' just dump-ref-ergo;
+# DUMP_DRY=1 in that variable prints the dump and stops before the lease. The sets are the GGUF's, one file in every tier:
+# BLOOMERY_TIER=fixture is refused by name. Predicted wall 0.5-4 min (docs/cards/ergo-dump.card).
+dump-ref-ergo:
+    BLOOMERY_Q_CARD=none BLOOMERY_Q_PRED_S=180 BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/ergo-dump.sh'
+
 # EmbeddingGemma 2 (gemma-embedding2, its tower gemma4v), the oracle's tree: llama.cpp mainline at 6868a52cb in /home/user/llama.cpp-6868a52c, the same script as the Qwen tree (tools/ref/qvis/build-lcpp-qvis.sh) with the pin, tree, sentinel directory and targets by environment (llama-server and llama-tokenize besides the libraries); detached, pid, log and rc under /root/lcpp-emb2.
 build-emb2-lcpp:
     BLOOMERY_BOX_ENV='LCPP_BUILD_PIN=6868a52cb337450658006ad2f9281c2eb63f1666 LCPP_BUILD_TREE=/home/user/llama.cpp-6868a52c LCPP_BUILD_DIR=/root/lcpp-emb2 LCPP_BUILD_TARGETS=llama,mtmd,llama-common,llama-server,llama-tokenize' ./tools/box.sh '[ "$(id -u)" = 0 ] || { echo "build-emb2-lcpp: this recipe requires root on the box (/root/lcpp-emb2 and /home/user); run build-lcpp-qvis.sh directly with writable LCPP_BUILD_DIR and LCPP_BUILD_TREE on a local machine" >&2; exit 2; }; setsid -f bash tools/ref/qvis/build-lcpp-qvis.sh </dev/null >/dev/null 2>&1'
@@ -3026,6 +3048,16 @@ gate-ernie55-quant:
 # rate, a cut writing 18.4 GB]: under 10 min.
 cut-ergo:
     BLOOMERY_MODEL=ergo ./tools/box.sh 'cargo build --release -p bloomery-model-hf --bin fixture && target/release/fixture cut ${ERGO_HF_FOLDER:-/data/moved/models/Ergo-MXFP4} /models/fixtures/ergo --spec tools/fixture-cuts/ergo.json --card-budget 12G && target/release/fixture verify /models/fixtures/ergo --source ${ERGO_HF_FOLDER:-/data/moved/models/Ergo-MXFP4}'
+
+# The Amazon Ergo cut's GGUF twin, the file tools/ref/models/ergo.sh names in GGUF_FIXTURE and the oracle (`just dump-ref-ergo`) reads:
+# /models/fixtures/ergo-gguf/ergo-cut.gguf, written from the cut folder (`just cut-ergo`) by the quantize gate's cut test
+# (crates/model-hf/tests/ergo_quantize.rs: ERGOQ_OUT keeps the file, so the test's clauses prove it on the way): the routed stacks MXFP4
+# byte for byte, every other matrix Q8_0, the vectors F32, the cut's `bloomery.fixture.*` keys carried in. ERGO_GGUF_OUT names another path
+# (its directory is made). An existing file is never replaced: the write ends at the quantizer's own refusal. Size [derived]: 9.1 GB (the
+# Q8_0 trunk, embedding and head 5.65 GB, three routed layers at 512 wide 3.42 GB, the vectors 0.05 GB). Predicted wall [derived: the
+# gate's cold build on a track's first cargo run, minutes, then the cut test inside the gate's 151 s]: under 10 min.
+cut-ergo-gguf:
+    BLOOMERY_MODEL=ergo ./tools/box.sh 'out=${ERGO_GGUF_OUT:-/models/fixtures/ergo-gguf/ergo-cut.gguf} && mkdir -p "$(dirname "$out")" && ERGOQ_OUT="$out" bash tools/gate.sh --release -p bloomery-model-hf --test ergo_quantize -- --include-ignored --exact hw_the_ergo_cut_quantizes_to_the_gguf_of_the_ggml_org_file --nocapture'
 
 # bloomery-quantize on Amazon Ergo (crates/model-hf/tests/ergo_quantize.rs; docs/quantize.md's Ergo section), host only (--cpu, no card): a
 # toy folder of both block kinds in every stored format through `--hf --hf-arch ergo` and the rule `ffn_(up|down)_exps\.weight$=mxfp4`

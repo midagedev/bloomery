@@ -1,0 +1,16 @@
+# Round ergo3: the Ergo oracle node dumps of the cut's GGUF twin (9,131,010,624 B, /models/fixtures/ergo-gguf/ergo-cut.gguf: the
+# routed stacks MXFP4 byte for byte, every other matrix Q8_0), just dump-ref-ergo: the five prompts (31, 27, 35, 5 and 1,207 ids)
+# from ONE load into ref_ergo_{a,b,c,d,e}, with 32 greedy tokens each for a to d and 16 for e.
+# Phases, seconds [derived]: load, the tree maps the one file and repacks the MXFP4 stacks (3.4 GB) and the Q8_0 matrices the CPU
+# backend interleaves: 9.1 GB through DRAM at a few GB/s on a warm cache, < 10 s, and at the 1.1-1.7 GB/s single-stream cold
+# populate of q35oracle-dump.card ~8 s more; prompts: 1,305 ids over 4 built layers, ~0.9 G MACs an id on the trunk (attention
+# 151 M, 8 routed experts 67 M, the shared expert and the dense lead) and the head on the last id only, ~1.2 T MACs against an
+# AVX2 int8 rate of ~1.5 T MAC/s, and e's three ubatches read the 3.4 GB of routed stacks once each: < 10 s; greedy 144 steps,
+# each reading the ~3 GB of non-routed weights (the head 2.28 GB) and 8 of 256 experts a routed layer (~36 MB a layer) at ~90 GB/s,
+# ~0.04 s a step, < 8 s; the taps written, < 1 GB of f32 at 0.5 GB/s, and the install and lease witnesses: < 10 s. Central ~0.6
+# min; the bound leaves room for a cold cache and the callback copies.
+kind: exclusive
+reason: cb_dump runs llama.cpp on 32 CPU threads and pages the 9.13 GB GGUF twin into the page cache; beside a timed run or a gate
+  batch it would take their cores and their memory bandwidth, so it holds the lease; why now: the Ergo oracle sets the attention,
+  expert, block and end-to-end gates of rounds 4 to 7 are judged against (round ergo3)
+minutes: 0.5..4

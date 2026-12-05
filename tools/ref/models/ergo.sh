@@ -27,9 +27,16 @@
 #           /models/fixtures), in a directory of the family's own beside its fixture directory (ergo), because
 #           refset::fixture refuses a folder and a GGUF in one directory. The cut's `bloomery.fixture.*` keys carry into the
 #           GGUF, so the fixture tier opens it as the fixture it is. RULES is the one line `ffn_(up|down)_exps\.weight$=mxfp4`;
-#           `just gate-ergo-quant` holds what the tool writes to the cut's bytes. The file is written from the cut:
-#             target/release/bloomery-quantize --hf /models/fixtures/ergo --hf-arch ergo \
-#               /models/fixtures/ergo-gguf/ergo-cut.gguf Q8_0 --tensor-type-file RULES --cpu
+#           `just gate-ergo-quant` holds what the tool writes to the cut's bytes. The file is written from the cut by
+#           `just cut-ergo-gguf` (the quantize gate's cut test with ERGOQ_OUT set, 9.1 GB [derived]); until it is there the
+#           path names nothing and `gguf_model` ends at its named 66. The oracle (tools/ref/ergo-dump.sh) reads this file by
+#           the path this row forms.
+#
+#   LCPP    mainline llama.cpp at 9cc2807ba (the commit the plan read `src/models/ergo.cpp` at), the CPU backend alone, no patch:
+#           the `ergo` architecture is mainline's own (PR 33485), so the oracle and the public baseline are one engine. The
+#           oracle (tools/ref/ergo-dump.sh) and the tokenizer's reference (llama-tokenize) run from it. It is built, out of tree,
+#           by `just build-ergo-lcpp` (tools/ref/build-lcpp-commit.sh); ik has no ergo, and the default IK is only so IKBIN can be
+#           formed.
 #
 # SC2034: every name here is read by the file that sources this one.
 # shellcheck disable=SC2034
@@ -39,3 +46,7 @@ MODEL_NAME=ergo
 MODEL=${BLOOMERY_REF_MODEL:-/data/moved/models/Ergo-MXFP4}
 GGUF_MODEL=${BLOOMERY_REF_GGUF_MODEL:-}
 GGUF_FIXTURE=ergo-gguf/ergo-cut.gguf
+: "${LCPP:=/root/lcpp-ergo}"
+# The commit LCPP is built at, in full (`just build-ergo-lcpp`); crates/refset/src/arch/ergo's COMMIT is its first nine digits,
+# which that crate's tests hold to this line.
+: "${LCPP_COMMIT:=9cc2807ba29e14abc8acf966c0b4976820e5eb2d}"
