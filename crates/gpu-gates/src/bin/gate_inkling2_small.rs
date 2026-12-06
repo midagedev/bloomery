@@ -719,12 +719,11 @@ mod gate {
             populate: false,
             ..*host
         };
+        // No room for the pass: the headroom gone and the prompt term the plan counts the pass's
+        // own buffers in ([`Inputs::plan`]) given back to it, so what is left is none.
         let mut tight = plan.clone();
-        tight
-            .cards
-            .first_mut()
-            .ok_or("the plan holds no card")?
-            .headroom_bytes = 0;
+        let stage = tight.cards.first_mut().ok_or("the plan holds no card")?;
+        stage.headroom_bytes = -i128::from(stage.prompt_bytes);
         let here = GpuModel::<Body>::residency_hold(inputs, plan, host)?;
         let looped = GpuModel::<Body>::residency_hold(&looped, plan, host)?;
         let unpopulated = GpuModel::<Body>::residency_hold(inputs, plan, &unpopulated)?;

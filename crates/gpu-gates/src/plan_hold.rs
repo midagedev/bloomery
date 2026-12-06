@@ -81,26 +81,17 @@ pub struct Judged {
     /// The four formulas [`counted`] sums, as the plan counts them: `dense`, `experts`, `kv`,
     /// `stage_rows`.
     pub formulas: [u64; 4],
-    /// The bytes a gate pins as the plan's known shortfall ([`judge_with`]); 0 for none.
-    pub owed: u64,
+    /// Every term of the plan card by name (`CardTotals::terms`), the formulas among them: the
+    /// line prints the ones the plan sets aside, so a gap names the term it is in.
+    pub terms: [(&'static str, u64); 11],
 }
 
 /// `resident` (a load record's `resident_bytes`) against the plan card `totals` it loaded by.
 #[must_use]
 pub fn judge(resident: u64, totals: &CardTotals) -> Judged {
-    judge_with(resident, totals, 0)
-}
-
-/// [`judge`] with `owed` bytes the plan is known to leave out of its card bytes: a constant of the
-/// load the plan does not price, which the gate that passes it measured, dated and named at its
-/// call (a `PIN`), and which is a finding against the plan, not a slack of this clause. The load is
-/// held to `total + owed`; the plan's owner removes the pin by counting the bytes.
-#[must_use]
-pub fn judge_with(resident: u64, totals: &CardTotals, owed: u64) -> Judged {
     Judged {
         resident,
         counted: counted(totals),
-        owed,
         total: totals.bytes(),
         formulas: [
             totals.dense_bytes,
@@ -108,6 +99,7 @@ pub fn judge_with(resident: u64, totals: &CardTotals, owed: u64) -> Judged {
             totals.kv_bytes,
             totals.stage_rows_bytes,
         ],
+        terms: totals.terms(),
     }
 }
 
@@ -127,8 +119,7 @@ impl Judged {
     /// The bytes the load holds past what the plan counts on the card; `None` within.
     #[must_use]
     pub fn past(&self) -> Option<u64> {
-        let ceiling = self.total.saturating_add(self.owed);
-        (self.resident > ceiling).then(|| self.resident - ceiling)
+        (self.resident > self.total).then(|| self.resident - self.total)
     }
 
     /// The formula bytes the plan counts that the load does not hold; `None` where the load holds
@@ -151,10 +142,23 @@ impl Judged {
         i128::from(self.resident) - i128::from(self.counted)
     }
 
-    /// Whether the load is inside `counted <= resident <= total + owed`.
+    /// Whether the load is inside `counted <= resident <= total`.
     #[must_use]
     pub fn holds(&self) -> bool {
         self.past().is_none() && self.short().is_none()
+    }
+
+    /// The terms the plan sets aside beside its four formulas, the nonzero ones, as
+    /// `name bytes` each.
+    #[must_use]
+    pub fn set_aside_terms(&self) -> String {
+        const FORMULAS: [&str; 4] = ["dense", "experts", "kv", "stage_rows"];
+        self.terms
+            .iter()
+            .filter(|(name, bytes)| *bytes > 0 && !FORMULAS.contains(name))
+            .map(|(name, bytes)| format!("{name} {bytes}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// The reading as one line, for the gate's output.
@@ -163,24 +167,17 @@ impl Judged {
         let [dense, experts, kv, rows] = self.formulas;
         format!(
             "the load holds {} B; the plan counts {} B on the card, {} B of them the formulas \
-             (dense {dense}, experts {experts}, kv {kv}, stage_rows {rows}) and {} B set aside: \
-             the load holds {} B beside the formulas, {}",
+             (dense {dense}, experts {experts}, kv {kv}, stage_rows {rows}) and {} B set aside \
+             ({}): the load holds {} B beside the formulas, {}",
             self.resident,
             self.total,
             self.counted,
             self.set_aside(),
+            self.set_aside_terms(),
             self.beside(),
             match (self.past(), self.short()) {
-                (Some(p), _) if self.owed > 0 => {
-                    format!("{p} B PAST the plan and the {} B it owes", self.owed)
-                }
                 (Some(p), _) => format!("{p} B PAST the plan"),
                 (_, Some(s)) => format!("{s} B of the plan's formulas the load does not hold"),
-                _ if self.resident > self.total => format!(
-                    "{} B past the plan's count, inside the {} B it owes",
-                    self.resident - self.total,
-                    self.owed
-                ),
                 _ => format!(
                     "{} B of the plan's count unspent",
                     self.total - self.resident
@@ -371,32 +368,30 @@ mod tests {
         );
     }
 
-    /// A pinned shortfall moves the ceiling by exactly itself: a load that many bytes past the
-    /// plan holds, one byte more does not, and the line says which.
+    /// The line names the terms the plan sets aside beside its formulas, the nonzero ones, in the
+    /// order of `CardTotals::terms`, so a gap reads as the term it is in: the four formulas and
+    /// the zero terms are not among them.
     #[test]
-    fn an_owed_shortfall_moves_the_ceiling_by_itself() {
+    fn the_line_names_the_terms_set_aside() {
         let t = totals(1000, 400, 300, 20, 64, 10);
-        assert_eq!(t.bytes(), 1844);
-        let owing = judge_with(1844 + 50, &t, 50);
-        assert!(owing.holds(), "{}", owing.line());
+        let j = judge(1750, &t);
+        assert_eq!(
+            j.set_aside_terms(),
+            "rounding 10, scratch 64, context 10, reserves 10, prompt 10, ring 10, graphs 10"
+        );
         assert!(
-            owing
-                .line()
-                .contains("past the plan's count, inside the 50 B it owes"),
+            j.line().contains(&format!(
+                "{} B set aside ({})",
+                j.set_aside(),
+                j.set_aside_terms()
+            )),
             "{}",
-            owing.line()
+            j.line()
         );
-        let past = judge_with(1844 + 51, &t, 50);
-        assert_eq!(past.past(), Some(1));
-        assert!(
-            past.line().contains("PAST the plan and the 50 B it owes"),
-            "{}",
-            past.line()
-        );
-        assert!(
-            judge(1844 + 1, &t).past().is_some(),
-            "owing nothing, the ceiling is the plan's count"
-        );
+        // A card that sets only scratch aside names only scratch.
+        let only = judge(1750, &totals(1000, 400, 300, 20, 64, 0));
+        assert_eq!(only.set_aside_terms(), "scratch 64");
+        assert_eq!(judge(1750, &totals(1, 1, 1, 1, 0, 0)).set_aside_terms(), "");
     }
 
     /// The slope is exact: loads at two contexts differ by what the plan's formulas differ by,

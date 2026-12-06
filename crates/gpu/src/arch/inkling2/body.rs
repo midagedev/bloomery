@@ -862,13 +862,15 @@ impl GpuModel<Body> {
                 })?);
             }
         }
-        let headroom = plan
+        // The plan counts the pass's own buffers as the card's prompt term, out of its headroom
+        // ([`Inputs::plan`]): the room the pass has is the headroom with that term given back.
+        let stage = plan
             .cards
             .first()
-            .ok_or_else(|| GpuError::shape(WHAT, "a plan that holds no card"))?
-            .headroom_bytes;
+            .ok_or_else(|| GpuError::shape(WHAT, "a plan that holds no card"))?;
+        let room = stage.headroom_bytes + i128::from(stage.prompt_bytes);
         let need = i128::from(Self::pass_need(&shape, place::pass_rows(ctx), counts));
-        Ok((headroom < need).then_some(ResidencyHold::NoPassBuffers))
+        Ok((room < need).then_some(ResidencyHold::NoPassBuffers))
     }
 
     /// [`GpuModel::<Body>::open_placed`] under `residency`: a `mid` word runs the common machine

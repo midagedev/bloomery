@@ -110,9 +110,9 @@ impl Inputs {
     /// `levers`: the routed stacks by the body's rule ([`routed_rule`] of
     /// [`Program::Inkling2Body`], each stack by its own type, so a fused gate·up stack plans whole)
     /// through the expert rule, the dense tensors where their roles say, the visits' stores on the
-    /// cards that run their layers, and the prompt pass's buffers kept beside them on every card
-    /// ([`Inputs::pass_reserve`] at `native_fp4`, whether the build carries the native FP4
-    /// products).
+    /// cards that run their layers, and the prompt pass's buffers kept beside them out of every
+    /// card's expert budget ([`Inputs::pass_reserve`] at `native_fp4`, whether the build carries
+    /// the native FP4 products), counted as the stage card's prompt term.
     pub fn plan<'a>(
         &'a self,
         machine: &'a Machine,
@@ -122,7 +122,7 @@ impl Inputs {
     ) -> Result<Plan<'a>, PlacementError> {
         let rule = routed_rule(Program::Inkling2Body);
         let reserve = self.pass_reserve(ctx_max, native_fp4)?;
-        plan_routed_reserving(
+        let mut plan = plan_routed_reserving(
             &self.model,
             machine,
             ctx_max,
@@ -130,7 +130,16 @@ impl Inputs {
             levers,
             rule,
             reserve,
-        )
+        )?;
+        // The pass is reserved out of the expert budget above and is a term of the stage card's
+        // count ([`CardTotals::grow_prompt`](crate::placement::CardTotals::grow_prompt)), as every
+        // hybrid seat's is ([`crate::arch::hybrid`]): the card-byte invariant's count holds the
+        // buffers the load makes, 226,754,140 B on the inkling2 fixture at 512 rows, which the
+        // reserve alone left outside every term of the card.
+        if let Some(stage) = plan.cards.first_mut() {
+            stage.grow_prompt(reserve);
+        }
+        Ok(plan)
     }
 
     /// The card bytes of the prompt pass a load at `ctx_max` positions makes on a build that
@@ -639,6 +648,57 @@ mod tests {
             10 * (8_448 - 2_304),
             61_440,
             "what the 8-row ring would add"
+        );
+    }
+
+    /// The plan counts the prompt pass as the stage card's prompt term: the reserve the expert
+    /// budget gives up is also a term of the card's bytes, so the card bytes hold the buffers the
+    /// load makes, and the card's headroom is what the pass leaves. Without the term the pass was
+    /// outside every term of the card and only the card's assumed context covered it. The small
+    /// header's pass is 64 rows of its widths. Mutant: the term not grown leaves the prompt term
+    /// at 0 and the headroom `reserve` higher.
+    #[test]
+    fn the_plan_counts_the_pass_as_its_prompt_term() {
+        let machine = workstation::plan_gate(6);
+        let inputs = typed_inputs("inkling2-place-prompt-term");
+        let reserve = inputs
+            .pass_reserve(64, true)
+            .expect("the typed header's sites are all run");
+        assert!(reserve > 0, "the pass makes buffers");
+        let plan = inputs
+            .plan(&machine, 64, &PlanLevers::default(), true)
+            .expect("the gate machine plans the file");
+        let stage = &plan.cards[0];
+        assert_eq!(stage.prompt_bytes, reserve, "the pass is the prompt term");
+        assert_eq!(
+            stage.bytes() - stage.bytes_beside_prompt(),
+            reserve,
+            "the term is in the card's bytes"
+        );
+        assert!(
+            stage.headroom_bytes >= 0,
+            "the pass fits in the budget the experts were fitted to: {}",
+            stage.headroom_bytes
+        );
+        // The plan as it was, the reserve alone: the same placement and the headroom the pass's
+        // term gives up, so the room the pass has (`GpuModel::<Body>::residency_hold` reads the
+        // headroom with the term given back) is what it was.
+        let reserved = super::plan_routed_reserving(
+            &inputs.model,
+            &machine,
+            64,
+            &inputs.kv,
+            &PlanLevers::default(),
+            super::routed_rule(super::Program::Inkling2Body),
+            reserve,
+        )
+        .expect("the reserve alone plans");
+        assert_eq!(reserved.n_l, plan.n_l, "the same placement");
+        assert_eq!(reserved.cards[0].prompt_bytes, 0);
+        assert_eq!(
+            plan.cards[0].headroom_bytes + i128::from(plan.cards[0].prompt_bytes),
+            reserved.cards[0].headroom_bytes,
+            "the room the pass has is the headroom the reserve alone left"
         );
     }
 
