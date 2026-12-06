@@ -66,6 +66,48 @@
 //!   more. The held split (the body's batched prompt call, then steps) differs from a fresh one
 //!   pass over the longer prompt by the q8 rounding of the activations at the Q8_0 sites, so the
 //!   split is the reference.
+//! - `load_holds_the_plan`: the server's `load` record's `resident_bytes` is inside its plan's
+//!   card terms at the context it loaded (`plan_hold::judge`): at least the plan's four formulas
+//!   (dense, experts, kv, stage_rows) and at most the plan's card bytes, which the `need` record
+//!   prints and this gate's own plan at that context reproduces (`plan_hold::same_plan`: the
+//!   family's `place::read`, the census's card untiered, `Experts::Card`). A file the seat loads
+//!   placed (a Bolt file whose whole-card plan refuses at the least context a seat asks) is
+//!   skipped by name: its card holds a share of the experts. Measured on the box's RTX 5090
+//!   (2026-12-06, the `nemotron_h` fixture, `ctx` 98,304): the load holds 1,977,364,728 B, the
+//!   plan 2,080,540,672 B, 1,456,655,360 B of them the formulas (dense 646,988,800, kv 809,666,560)
+//!   and 623,885,312 B set aside (rounding 19,905,536, scratch 67,108,864, context 536,870,912).
+//!   The load holds 520,709,368 B beside the formulas, the same at 1,024 positions: the prompt
+//!   pass's rows, cut at load (`gpu::arch::nemotron_h::prefill::Prompt`, `PASS_ROWS` 512), which
+//!   this plan counts as `prompt` 0 and so leaves to the assumed context and scratch terms;
+//!   103,175,944 B of the plan's count are unspent. The real file (`BLOOMERY_TIER` unset, `ctx`
+//!   262,144, 2026-12-06): the load holds 7,453,893,112 B, the plan 7,611,951,104 B (dense
+//!   2,546,652,416, kv 4,386,531,328), the same 520,709,368 B beside the formulas, 158,057,992 B
+//!   unspent.
+//!   FAIL-first: a plan that counts half the attention planes (`nemotron_h/place.rs`'s
+//!   `kv_heads / 2`) fits a larger default whose load holds more than the plan counts, and the
+//!   clause is red (702,130,424 B past the plan, 2026-12-06); the default, the largest and the
+//!   refusal all read that one plan function, so no other clause here sees it.
+//!   The Bolt's whole-card pass is the card's room's, not the plan's reserve: the largest of at
+//!   most `PASS_ROWS_MAX` (4,096) rows whose buffers fit, so the load holds more than the plan's
+//!   `prompt` term (355,661,420 B, the 512-row reserve) and by a figure that moves with the
+//!   context. The clause replaces that term by the pass it computes from the kernels' widths
+//!   (`plan_hold::with_pass`: 4,096 rows, 2,741,608,364 B [derived: `place::pass_bytes`, whole-card
+//!   dims]) before it judges; the gate prints both. Measured on the box's RTX 5090 (2026-12-06,
+//!   the `nemotron_h_moe` fixture, `ctx` 262,144): the load holds 5,147,838,956 B, the plan with
+//!   its pass 5,216,698,284 B, 68,859,328 B unspent. FAIL-first: the plan's attention planes
+//!   halved in `nemotron_h_moe/place.rs` reads 65,358,400 B past the plan [the 134,217,728 B
+//!   halved less the 68,859,328 B unspent], red.
+//! - `load_grows_as_the_plan_counts`: the server's load and the session's own open at
+//!   [`SESSION_CTX`] positions differ in `resident_bytes` by exactly what the plan's formulas at
+//!   the two contexts differ by (`plan_hold::grows`), the constants the load holds beside the
+//!   formulas cancelling: 796,917,760 B from 1,024 to 98,304 positions, 8,192 B a position
+//!   [derived: 97,280 positions × 8,192 B], in both; on the real file 4,278,190,080 B from 1,024
+//!   to 262,144 [derived: 261,120 × 16,384 B], in both. No slack. FAIL-first: the halved planes above read as a slope
+//!   off by half the cache, however far inside the plan's card bytes the load is. The Bolt's
+//!   lesser load is at `PASS_ROWS_MAX` positions, not [`SESSION_CTX`]: its pass takes `min(4,096,
+//!   ctx)` rows, so only from 4,096 up does the pass have the server's rows and cancel. Measured
+//!   (2026-12-06, the `nemotron_h_moe` fixture): 264,241,152 B from 4,096 to 262,144 positions
+//!   [derived: 258,048 × 1,024 B], in both; the halved planes read 132,120,576 B apart, red.
 //!
 //! PIN(2026-12-06): `plan_only_names_its_default`'s one ask above a default was `--ctx
 //! <default + 1024>`, the plan the chooser's fit stops over. Since e1babd764 (2026-12-05, round
@@ -89,12 +131,14 @@ mod gate {
     use std::path::Path;
     use std::time::Duration;
 
+    use bloomery_gpu::arch::nemotron_h_moe::PASS_ROWS_MAX;
     use bloomery_gpu::model::ChainBody;
     use bloomery_gpu::{Gpu, GpuError, GpuModel, NemotronHModel, NemotronHMoeModel};
     use bloomery_gpu_gates::ctx_ladder::{
         Asked, above_default, ctx_line, default_line_held, field,
     };
     use bloomery_gpu_gates::generate::{Place, SEAT_STEPS};
+    use bloomery_gpu_gates::plan_hold;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
         Answer, SeatGate, Served, agree, chat_is_those_ids, check, greedy, rendered, server_log,
@@ -104,9 +148,10 @@ mod gate {
     use gguf::Split;
     use model::arch::Arch;
     use model::arch::nemotron_h::hparams::Hparams as NanoHparams;
+    use model::arch::nemotron_h::place as nano_place;
     use model::arch::nemotron_h_moe::hparams::Hparams as BoltHparams;
-    use model::arch::nemotron_h_moe::place::{self as moe_place, Experts};
-    use model::placement::PlanLevers;
+    use model::arch::nemotron_h_moe::place::{self as moe_place, Experts, PassDims};
+    use model::placement::{CardTotals, PlanLevers};
     use serde_json::json;
 
     const USAGE: &str = "usage: gate_nemotron_serve --dir <dir>";
@@ -463,6 +508,8 @@ mod gate {
 
     /// What the server answered, held until it is stopped and the session has the card.
     struct Answers {
+        /// The server's `load` record: its context and `resident_bytes`.
+        loaded: (u64, u64),
         prose: Vec<u32>,
         turn: Vec<u32>,
         prose_answer: Answer,
@@ -477,6 +524,109 @@ mod gate {
         let mut ids = prose[..half].to_vec();
         ids.extend(prose[half..].iter().map(|&id| id + 1));
         ids
+    }
+
+    /// The plan card the seat's whole-card load is held to at `ctx` positions: the seat's own
+    /// plan (`serve_seats/nemotron.rs` `run`: the family's `place::read`, the census's `a` card
+    /// untiered, `Experts::Card`), made again here so its terms can be read. `None` for a file the
+    /// seat loads placed (a Bolt file whose whole-card plan refuses at the least context a seat
+    /// asks): its card holds a share of the experts and the load's tally is of that share, which
+    /// is not this clause's.
+    fn whole_card_totals(
+        file: &Path,
+        body: Body,
+        ctx: u64,
+    ) -> Result<Option<CardTotals>, GateError> {
+        let split = Split::open(file).map_err(|e| format!("open {}: {e}", file.display()))?;
+        let inputs = match body {
+            Body::Nano => nano_place::read(&split),
+            Body::Bolt => moe_place::read(&split),
+        }
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+        let levers = bloomery_levers::at_main(SEAT_ACTS)?;
+        let plan_levers = PlanLevers::from_levers(&levers)?;
+        let census = gpu_census::census()?;
+        let place = Place::choose_untiered(None, &census, "nemotron")?.place;
+        let whole = (place.machine_untiered()?)(inputs.model.layers);
+        if matches!(body, Body::Bolt)
+            && inputs.plan(&whole, SEAT_STEPS.floor, &plan_levers).is_err()
+        {
+            return Ok(None);
+        }
+        let plan = inputs.plan_with(&whole, ctx, &plan_levers, Experts::Card)?;
+        Ok(Some(plan.cards[0].clone()))
+    }
+
+    /// `load_holds_the_plan` (the module header): the server's `load` record's `resident_bytes`
+    /// at its context `ctx`, against the plan's terms for the card at that context
+    /// ([`plan_hold::judge`]), the plan made here being the server's (its card bytes are the
+    /// `need` record's, `cards`).
+    fn load_holds_the_plan(
+        file: &Path,
+        body: Body,
+        (ctx, resident): (u64, u64),
+        cards: &[&str],
+    ) -> Result<bool, GateError> {
+        let Some(totals) = whole_card_totals(file, body, ctx)? else {
+            println!(
+                "load_holds_the_plan: skipped by name, the seat loads this file placed (its \
+                 whole-card plan refuses at {} positions)",
+                SEAT_STEPS.floor
+            );
+            return Ok(true);
+        };
+        let (same, line) = plan_hold::same_plan(&totals, plan_hold::need_card_bytes(cards, 0)?);
+        println!("load_holds_the_plan: ctx {ctx}: {line}: the same plan {same}");
+        let held = match whole_pass_bytes(file, body, ctx)? {
+            Some((rows, made)) => {
+                println!(
+                    "load_holds_the_plan: ctx {ctx}: the load's pass takes the card's room: {rows} \
+                     rows, {made} B [derived: `pass_bytes`], where the plan's prompt term is {} B",
+                    totals.prompt_bytes
+                );
+                plan_hold::with_pass(&totals, made)
+            }
+            None => totals,
+        };
+        let judged = plan_hold::judge(resident, &held);
+        println!("load_holds_the_plan: ctx {ctx}: {}", judged.line());
+        Ok(same && judged.holds())
+    }
+
+    /// The rows and bytes of the prompt pass a whole-card load of `file` at `ctx` positions makes
+    /// when that pass is the card's room's (the Bolt's: [`PASS_ROWS_MAX`] rows at most and `ctx`,
+    /// a multiple of 64 from 64 on, the room permitting, which the fixture's few GiB leave
+    /// whole); `None` for the body whose pass is the plan's fixed rows (the Nano's `PASS_ROWS`
+    /// rows at every context past them, a constant the slope clause cancels). The bytes are
+    /// `place::pass_bytes` of the whole-card widths (`PassDims::placed` false: no host sums), the
+    /// figure `Prompt::new` holds the allocated buffers to.
+    fn whole_pass_bytes(
+        file: &Path,
+        body: Body,
+        ctx: u64,
+    ) -> Result<Option<(usize, u64)>, GateError> {
+        if matches!(body, Body::Nano) {
+            return Ok(None);
+        }
+        let split = Split::open(file).map_err(|e| format!("open {}: {e}", file.display()))?;
+        let hp = BoltHparams::read(&split).map_err(|e| format!("{}: {e}", file.display()))?;
+        let dims = PassDims {
+            placed: false,
+            ..moe_place::pass_dims(&hp, moe_place::forms_of(&split, &hp))
+        };
+        let rows = pass_rows(ctx)?;
+        Ok(Some((
+            rows,
+            u64::try_from(moe_place::pass_bytes(&dims, rows))?,
+        )))
+    }
+
+    /// The rows a Bolt whole-card pass takes at `ctx` positions with the room to spare:
+    /// `choose_pass_rows`' largest multiple of 64 in `64..=min(PASS_ROWS_MAX, ctx)`, `ctx` itself
+    /// below 64.
+    fn pass_rows(ctx: u64) -> Result<usize, GateError> {
+        let hi = PASS_ROWS_MAX.min(usize::try_from(ctx)?);
+        Ok(if hi < 64 { hi } else { hi / 64 * 64 })
     }
 
     /// The clauses on one server: `load_and_listen` through the prefix clauses; `None` when the
@@ -531,6 +681,17 @@ mod gate {
             "load_and_listen",
             same_ctx && loaded && ctx_is_plans && in_order,
         );
+        let need = records.one(&record::NEED)?;
+        let loaded_at = (load.u64("ctx")?, load.u64("resident_bytes")?);
+        let held = load_holds_the_plan(file, body, loaded_at, &need.csv("cards")?);
+        check(
+            &mut ok,
+            "load_holds_the_plan",
+            held.unwrap_or_else(|e| {
+                println!("load_holds_the_plan: {e}");
+                false
+            }),
+        );
         let url = |p: &str| format!("http://{addr}{p}");
         let prose = tokenized(&url, PROSE)?;
         let messages = json!([{ "role": "user", "content": TURN }]);
@@ -568,6 +729,7 @@ mod gate {
         println!("server stopped: {}", s.stop()?);
         Ok((
             Some(Answers {
+                loaded: loaded_at,
                 prose,
                 turn,
                 prose_answer,
@@ -620,6 +782,61 @@ mod gate {
         Ok(resent)
     }
 
+    /// The `resident_bytes` of a model `open` opens whole on the card at `ctx` positions,
+    /// dropped again before the caller opens the next.
+    fn resident_at<B: ChainBody>(
+        file: &Path,
+        open: fn(Gpu, Split, usize) -> Result<GpuModel<B>, GpuError>,
+        ctx: usize,
+    ) -> Result<u64, GateError> {
+        let split = Split::open(file).map_err(|e| format!("open {}: {e}", file.display()))?;
+        let m = open(Gpu::new()?, split, ctx)?;
+        Ok(u64::try_from(m.resident_bytes())?)
+    }
+
+    /// `load_grows_as_the_plan_counts` (the module header): the server's load at its context
+    /// `loaded` and an open of the seat's own whole-card kind at the body's lesser context
+    /// (read before the step is captured, which allocates no tallied buffer) differ by what the
+    /// plan's formulas at the two contexts differ by ([`plan_hold::grows`]). The lesser context
+    /// is [`SESSION_CTX`] for the Nano, whose pass is `PASS_ROWS` (512)
+    /// rows at both; for the Bolt it is
+    /// [`PASS_ROWS_MAX`], the least at which its whole-card pass takes the rows it takes at the
+    /// server's context, so the pass (the card's room's, beside the plan's formulas) cancels.
+    fn load_grows_as_the_plan_counts(
+        file: &Path,
+        body: Body,
+        (hi_ctx, hi_resident): (u64, u64),
+    ) -> Result<bool, GateError> {
+        let lo_open = match body {
+            Body::Nano => SESSION_CTX,
+            Body::Bolt => PASS_ROWS_MAX,
+        };
+        let lo_ctx = u64::try_from(lo_open)?;
+        let (Some(lo), Some(hi)) = (
+            whole_card_totals(file, body, lo_ctx)?,
+            whole_card_totals(file, body, hi_ctx)?,
+        ) else {
+            println!(
+                "load_grows_as_the_plan_counts: skipped by name, the seat loads this file placed"
+            );
+            return Ok(true);
+        };
+        if hi_ctx <= lo_ctx {
+            return Err(format!(
+                "the server loaded {hi_ctx} positions, not over the {lo_ctx} the slope's lesser \
+                 load takes: no slope between them (a card budget that holds less)"
+            )
+            .into());
+        }
+        let lo_resident = match body {
+            Body::Nano => resident_at(file, NemotronHModel::open, lo_open)?,
+            Body::Bolt => resident_at(file, NemotronHMoeModel::open, lo_open)?,
+        };
+        let slope = plan_hold::grows((lo_ctx, lo_resident, &lo), (hi_ctx, hi_resident, &hi));
+        println!("load_grows_as_the_plan_counts: {}", slope.line());
+        Ok(slope.holds())
+    }
+
     /// `completion_ids` (the module header), the server stopped and the session on the card.
     fn completion_ids(file: &Path, body: Body, a: &Answers) -> Result<bool, GateError> {
         let mut ok = true;
@@ -634,6 +851,11 @@ mod gate {
             a.turn_answer.tokens.len()
         );
         check(&mut ok, "completion_ids", prose && turn);
+        let slope = load_grows_as_the_plan_counts(file, body, a.loaded).unwrap_or_else(|e| {
+            println!("load_grows_as_the_plan_counts: {e}");
+            false
+        });
+        check(&mut ok, "load_grows_as_the_plan_counts", slope);
         let held = a
             .resent
             .as_ref()

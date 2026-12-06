@@ -40,7 +40,24 @@
 //!   `BLOOMERY_RECALL_WIDE=32` at the 8-row maximum is refused, its message naming the lever and
 //!   the context; a context past both is refused with no plan record; and a server started at the
 //!   8-row maximum listens, loads that context and holds the resident bytes of one under
-//!   `BLOOMERY_RECALL_WIDE=off` (the window's conv rings are not built).
+//!   `BLOOMERY_RECALL_WIDE=off` (the window's conv rings are not built). Those servers, and a third
+//!   under `off` at [`LOW_CTX`], are also held to their plan (the two clauses below).
+//! - `load_holds_the_plan`: each of those servers' `load` record's `resident_bytes` is inside its
+//!   plan's card terms at the context it loaded (`plan_hold::judge`): at least the plan's four
+//!   formulas (dense, experts, kv, stage_rows) and at most the plan's card bytes and the
+//!   [`PLAN_OWES`] the plan is known to leave out (a pinned constant, 12,954,788 B on the fixture:
+//!   the load is that far past the plan's whole count at every context, which is the plan's to
+//!   price). The plan's card bytes are the `need` record's, and this gate's own plan at the
+//!   context reproduces them (`plan_hold::same_plan`; `Inputs::read` with no verify window, the
+//!   census's card untiered, the body's `plan`). FAIL-first: the plan counting half a position's
+//!   cost puts its card bytes under what the load holds, and the clause is red; a default, a
+//!   largest context and a refusal read from one plan function stay consistent under it, which is
+//!   why no other clause here saw it.
+//! - `load_grows_as_the_plan_counts`: the `off` servers at the edge and at [`LOW_CTX`] differ in
+//!   `resident_bytes` by exactly what the plan's formulas differ by (`plan_hold::grows`), the
+//!   constants the load holds beside them (the step and pass buffers) cancelling. FAIL-first: a
+//!   plan formula that counts half of a position's bytes reads as a slope off by that half, however
+//!   far inside the plan's card bytes the load still is.
 //!
 //! One server as a user starts it, `--port 0` and no other flag:
 //!
@@ -183,15 +200,18 @@ mod gate {
         STEP, ctx_line, default_line_held, field, holds_most, largest_ask, largest_of, step_above,
     };
     use bloomery_gpu_gates::generate;
+    use bloomery_gpu_gates::plan_hold;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
         Answer, SeatGate, Served, agree, chat_is_those_ids, check, curl, greedy, json_of, rendered,
         server_log, tokenized,
     };
     use bloomery_gpu_gates::tier::Tier;
-    use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path};
+    use bloomery_gpu_gates::{GateError, checks_failed, gpu_census, ref_model_path};
     use bloomery_record::Log;
     use gguf::Split;
+    use model::arch::inkling2::place::Inputs;
+    use model::placement::{CardTotals, PlanLevers};
     use runtime::stores::PASS_ROWS;
     use serde_json::{Value, json};
 
@@ -199,6 +219,30 @@ mod gate {
 
     /// The tokens a completion asks for.
     const N: usize = 16;
+
+    /// The bytes the Inkling 2 plan leaves out of its card bytes: what the load's `resident_bytes`
+    /// passes `total` of the `need` record by, at every context.
+    ///
+    /// PIN(2026-12-06): round planhold. Measured on the box's RTX 5090 on the inkling2 fixture
+    /// under the 8-row captured verify (`BLOOMERY_RECALL_WIDE=off`, and the unset window at the
+    /// edge, where the plan yields to it): the load holds 7,298,360,484 B at 118,784 positions
+    /// against a plan of 7,285,405,696 B, and 5,486,421,156 B at 8,192 against 5,473,466,368 B:
+    /// 12,954,788 B past the plan in all three loads. A constant in the context, so no position
+    /// formula (the slope clause holds exactly, 1,811,939,328 B both ways), and the plan's formulas
+    /// leave 737,108,132 B of the load beside them against 724,153,344 B the plan sets aside
+    /// (context 536,870,912, scratch 67,108,864 and the rest). The buffers it is are not named
+    /// here: it is the plan's to price (an OOM of 0.18 % of the card bytes at the edge of a card
+    /// the plan fills), and the pin goes when the plan counts it. FAIL-first (2026-12-06): the
+    /// plan's `Hold::RelBias` row cost halved in `place_hybrid.rs` puts the edge at 245,760
+    /// positions, where the load holds 9,378,735,268 B against a plan of 7,286,454,272 B
+    /// (2,079,326,208 B past it and the pin, 133,169,152 B past it at 8,192), and the slope reads
+    /// 3,892,314,112 B of growth against the plan's 1,946,157,056 B: both clauses red, green again
+    /// after the revert.
+    const PLAN_OWES: u64 = 12_954_788;
+
+    /// The low context of the slope clause's second server (`load_grows_as_the_plan_counts`): a
+    /// context the plan holds on the 8-row window, far under the edge's.
+    const LOW_CTX: u64 = 8192;
 
     /// Polls of a second that bound the wait for a server to listen.
     const LISTEN_POLLS: usize = 900;
@@ -1553,21 +1597,71 @@ mod gate {
         check(&mut ok, "recall_window_yields_to_the_context past", refused);
         // A server at the 8-row maximum listens and loads that context with the rings of the 8-row
         // window, the bytes of a server that asks for it.
-        let arg = c8.to_string();
-        let flags = ["--ctx", arg.as_str()];
-        let loaded =
-            |name: &str, env: &[(&str, Option<&str>)]| -> Result<Option<(u64, u64)>, GateError> {
-                let served = server_with(dir, file, &flags, env, name, &[])?;
-                let Some(log) = served.log.filter(|_| served.answers.is_some()) else {
-                    return Ok(None);
-                };
-                let Some(load) = log.first(&record::LOAD_INKLING2)? else {
-                    return Ok(None);
-                };
-                Ok(Some((load.u64("ctx")?, load.u64("resident_bytes")?)))
+        let totals_edge = window_off_totals(file, c8)?;
+        let totals_low = window_off_totals(file, LOW_CTX)?;
+        // The server at `ask` positions: (ctx, resident bytes, whether the load holds the plan's
+        // card terms at that context).
+        let loaded = |name: &str,
+                      env: &[(&str, Option<&str>)],
+                      (ask, totals): (u64, &CardTotals)|
+         -> Result<Option<(u64, u64, bool)>, GateError> {
+            let arg = ask.to_string();
+            let served = server_with(dir, file, &["--ctx", arg.as_str()], env, name, &[])?;
+            let Some(log) = served.log.filter(|_| served.answers.is_some()) else {
+                return Ok(None);
             };
-        let by_default = loaded("serve-window-edge", &WIDE)?;
-        let by_ask = loaded("serve-window-8-at-edge", &NARROW)?;
+            let Some(load) = log.first(&record::LOAD_INKLING2)? else {
+                return Ok(None);
+            };
+            let (ctx, resident) = (load.u64("ctx")?, load.u64("resident_bytes")?);
+            let held = match log.first(&record::NEED)? {
+                Some(need) if ctx == ask => {
+                    load_holds_the_plan(name, (ctx, resident), totals, &need.csv("cards")?)
+                        .unwrap_or_else(|e| {
+                            println!("{name}: load_holds_the_plan: {e}");
+                            false
+                        })
+                }
+                Some(_) => {
+                    println!("{name}: load_holds_the_plan: asked {ask} positions, loaded {ctx}");
+                    false
+                }
+                None => {
+                    println!("{name}: load_holds_the_plan: the server printed no need record");
+                    false
+                }
+            };
+            Ok(Some((ctx, resident, held)))
+        };
+        let by_default = loaded("serve-window-edge", &WIDE, (c8, &totals_edge))?;
+        let by_ask = loaded("serve-window-8-at-edge", &NARROW, (c8, &totals_edge))?;
+        // The same server at a low context: the slope between the two loads is the plan's
+        // formulas' ([`plan_hold::grows`]), the constants the load holds beside them cancelling.
+        let at_low = loaded("serve-window-8-at-low", &NARROW, (LOW_CTX, &totals_low))?;
+        let pair = |o: Option<(u64, u64, bool)>| o.map(|(ctx, resident, _)| (ctx, resident));
+        let held_all = [by_default, by_ask, at_low]
+            .iter()
+            .all(|o| o.is_some_and(|h| h.2));
+        check(&mut ok, "load_holds_the_plan", held_all);
+        let slope = match (at_low, by_ask) {
+            (Some((lo, lo_resident, _)), Some((hi, hi_resident, _))) if lo < hi => {
+                let slope = plan_hold::grows(
+                    (lo, lo_resident, &totals_low),
+                    (hi, hi_resident, &totals_edge),
+                );
+                println!("load_grows_as_the_plan_counts: {}", slope.line());
+                slope.holds()
+            }
+            other => {
+                println!(
+                    "load_grows_as_the_plan_counts: no two loads to compare ({other:?}: the low \
+                     server must load under the edge's context)"
+                );
+                false
+            }
+        };
+        check(&mut ok, "load_grows_as_the_plan_counts", slope);
+        let (by_default, by_ask) = (pair(by_default), pair(by_ask));
         let same = by_default.is_some()
             && by_default == by_ask
             && by_default.is_some_and(|(ctx, _)| ctx == c8);
@@ -1577,6 +1671,43 @@ mod gate {
         );
         check(&mut ok, "recall_window_yields_to_the_context served", same);
         Ok(ok)
+    }
+
+    /// The plan card the seat's load at `ctx` positions is held to when the load builds no
+    /// verify window's rings (the 8-row captured verify's, `BLOOMERY_RECALL_WIDE=off`, or an unset
+    /// window the plan at `ctx` cannot hold): the seat's own plan (`serve_seats/inkling2.rs` `run`:
+    /// `Inputs::read` with no window, the census's `a` card untiered, the body's `plan`), made
+    /// again here so its terms can be read. Its card bytes are the server's `need` record's
+    /// ([`plan_hold::same_plan`]).
+    fn window_off_totals(file: &Path, ctx: u64) -> Result<CardTotals, GateError> {
+        let split = Split::open(file).map_err(|e| format!("open {}: {e}", file.display()))?;
+        let inputs = Inputs::read(&split).map_err(|e| format!("{}: {e}", file.display()))?;
+        let census = gpu_census::census()?;
+        let place = generate::Place::choose_untiered(None, &census, "inkling2")?.place;
+        let machine = (place.machine_untiered()?)(inputs.model.layers);
+        let plan = inputs.plan(
+            &machine,
+            ctx,
+            &PlanLevers::default(),
+            bloomery_gpu::NATIVE_FP4,
+        )?;
+        Ok(plan.cards[0].clone())
+    }
+
+    /// `load_holds_the_plan` (the module header) on the server `name`: its `load` record's
+    /// `(ctx, resident_bytes)` against the plan's card terms at that context ([`plan_hold::judge`]),
+    /// the plan made here being the server's (`cards`, the `need` record's list).
+    fn load_holds_the_plan(
+        name: &str,
+        (ctx, resident): (u64, u64),
+        totals: &CardTotals,
+        cards: &[&str],
+    ) -> Result<bool, GateError> {
+        let (same, line) = plan_hold::same_plan(totals, plan_hold::need_card_bytes(cards, 0)?);
+        println!("{name}: load_holds_the_plan: ctx {ctx}: {line}: the same plan {same}");
+        let judged = plan_hold::judge_with(resident, totals, PLAN_OWES);
+        println!("{name}: load_holds_the_plan: ctx {ctx}: {}", judged.line());
+        Ok(same && judged.holds())
     }
 
     /// `draft_on_is_the_plain_ids` (the module header).
