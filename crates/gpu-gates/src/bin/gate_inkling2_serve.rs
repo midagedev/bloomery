@@ -20,24 +20,26 @@
 //!   or `listening` record; the `parallel` line is the default's one slot. The one `ctx` line
 //!   holds its word (`ctx_ladder::default_line_held`) and names the plan's `ctx_max`; that
 //!   context stands (`--ctx <ctx_max> --plan` exits 0) on the default's window, its `draft rule`
-//!   naming the 32 rows and no yield. The 8-row plan's largest context is read
-//!   (`BLOOMERY_RECALL_WIDE=off`), and every step from the default's up to it plans on the 8-row
-//!   window, its `draft rule` naming the yield (a card with no step between the two is a named
-//!   FAIL: the yield would not be exercised), and the step above that is refused, its text naming
-//!   the context and the 8-row plan's largest (the PIN below).
+//!   naming the 32 rows and no yield. Above the default: every step (`ctx_ladder::STEP`) up to the
+//!   32-row plan's largest context plans on the 32 rows, every step above that up to the 8-row
+//!   plan's largest on the 8-row window, its `draft rule` naming the yield (two largest contexts
+//!   that are one is a named FAIL: the yield would not be exercised), and the step above the
+//!   8-row largest is refused, its text naming the context and that largest. The two largest
+//!   contexts are the plans' own (`window_maxima`; the PIN of 2026-12-06).
 //! - `parallel_above_one_is_refused`: `--parallel 2 --plan` exits non-zero, its stderr names the
 //!   body's one sequence and no `plan` record is printed (the refusal comes before any plan).
 //! - `recall_window_yields_to_the_context` (plans, then two servers): the recall draft's default
 //!   window (32 rows) is held at the floor context when the seat decides it, so a `--ctx` the 8-row
-//!   plan holds and the 32-row plan does not is a start, not a refusal. The gate reads the two largest contexts from
-//!   the default `--plan` of the recall draft with `BLOOMERY_RECALL_WIDE` `off` and unset (the
-//!   card budget of the tier puts both under the trained limit, the 8-row one above the other),
-//!   and then: at the 8-row maximum, `BLOOMERY_DRAFT=recall` and the unset word plan (exit 0, a
-//!   plan record at that context) and their `draft rule` record names 8 rows with the reason
-//!   and no 32; at the 32-row maximum the record names 32 rows; a set `BLOOMERY_RECALL_WIDE=32`
-//!   at the 8-row maximum is refused, its message naming the lever and the context; a context
-//!   past both is refused with no plan record; and a server started at the 8-row maximum
-//!   listens, loads that context and holds the resident bytes of one under
+//!   plan holds and the 32-row plan does not is a start, not a refusal. The gate reads the two
+//!   largest contexts, each from its plan's own refusal of a `--ctx` at the trained context
+//!   (`window_maxima`: the 32-row plan's under a set `BLOOMERY_RECALL_WIDE=32`, the 8-row plan's
+//!   under `off`; the card budget of the tier puts both under the trained limit, the 8-row one
+//!   above the other), and then: at the 8-row maximum, `BLOOMERY_DRAFT=recall` and the unset word
+//!   plan (exit 0, a plan record at that context) and their `draft rule` record names 8 rows with
+//!   the reason and no 32; at the 32-row maximum the record names 32 rows; a set
+//!   `BLOOMERY_RECALL_WIDE=32` at the 8-row maximum is refused, its message naming the lever and
+//!   the context; a context past both is refused with no plan record; and a server started at the
+//!   8-row maximum listens, loads that context and holds the resident bytes of one under
 //!   `BLOOMERY_RECALL_WIDE=off` (the window's conv rings are not built).
 //!
 //! One server as a user starts it, `--port 0` and no other flag:
@@ -149,6 +151,19 @@
 //! the 8-row window up to the 8-row plan's largest context, then refused, where it read the step
 //! above as refused: the default is fitted under the 32-row plan, so the steps above it up to the
 //! 8-row maximum now start on 8 rows (`recall_window_yields_to_the_context`).
+//! PIN(2026-12-06): the two windows' plans' largest contexts are read from the plans' own
+//! refusals (`a slot holds at most N here`, the answer to a `--ctx` at the trained context), where
+//! they were the default `--plan`'s `ctx_max` under `BLOOMERY_RECALL_WIDE` `off` and unset. Since
+//! e1babd764 (2026-12-05, round ctxfit) an unset `--ctx` that fits below the bar is rounded down
+//! to a coarse cell (`placement::ctx_ask::coarse_step`: a power of two, an eighth of the context
+//! at most), so a default is the cell under the largest context its plan holds, not that largest
+//! context. On the fixture's 8 GiB card budget the 32-row plan holds at most 116,736 positions
+//! and the 8-row plan 118,784 (the box's RTX 5090, 2026-12-06; the 32-row plan counts a visit's
+//! conv ring at 35 rows against the reach's 3, 25 visits × 6,656 channels × 32 rows × 4 B =
+//! 21,299,200 B [derived], and the two refusals' needs at the trained context differ by it), and
+//! both fits round down to 114,688 (the cell of 8,192 [derived: the power of two under an eighth
+//! of 116,736]): the two defaults named one context, no step lay between them, and the step above
+//! it planned.
 
 #[cfg(feature = "deepseek41")]
 fn main() -> std::process::ExitCode {
@@ -214,8 +229,8 @@ mod gate {
     const WINDOW_DEFAULT: &str = "verify window 32 rows (BLOOMERY_RECALL_WIDE unset)";
 
     /// The recall draft on the captured verify's 8-row window (`BLOOMERY_RECALL_WIDE=off`), and
-    /// on the window the default takes (unset): the levers of a `--plan` that reads each plan's
-    /// largest context, the draft's folder removed so the word resolves to recall alone.
+    /// on the window the default takes (unset): the levers of the plans and the servers that read
+    /// each window, the draft's folder removed so the word resolves to recall alone.
     const NARROW: [(&str, Option<&str>); 3] = [
         (bloomery_levers::DRAFT, Some("recall")),
         (DSPARK_MODEL, None),
@@ -225,6 +240,15 @@ mod gate {
         (bloomery_levers::DRAFT, Some("recall")),
         (DSPARK_MODEL, None),
         (RECALL_WIDE, None),
+    ];
+
+    /// The recall draft on the widest window by name (`BLOOMERY_RECALL_WIDE=32`): a set window,
+    /// whose plan's refusal the seat keeps where the default's yields. The levers of the `--plan`
+    /// that reads the 32-row plan's largest context.
+    const WIDE_SET: [(&str, Option<&str>); 3] = [
+        (bloomery_levers::DRAFT, Some("recall")),
+        (DSPARK_MODEL, None),
+        (RECALL_WIDE, Some("32")),
     ];
 
     /// The environment variable naming the official checkpoint folder.
@@ -357,13 +381,15 @@ mod gate {
         Ok(u64::try_from(n)?)
     }
 
-    /// `plan_only_names_its_default` (the module header).
+    /// `plan_only_names_its_default` (the module header): the file's trained context `limit`, and
+    /// the two windows' plans' largest contexts ([`window_maxima`]).
     fn plan_only_names_its_default(
         dir: &Path,
         file: &Path,
+        limit: u64,
+        maxima: Option<(u64, u64)>,
     ) -> Result<(Option<u64>, bool), GateError> {
         let mut ok = true;
-        let limit = trained_ctx(file)?;
         let (status, log, text) = SEAT.plan(dir, "plan", file, &[])?;
         let place = log.first(&record::PLACE_UNSET)?;
         let planned = log.first(&record::PLAN)?;
@@ -423,17 +449,31 @@ mod gate {
                  yield {window}"
             );
             check(&mut ok, "plan_only_names_its_default window", window);
-            // Above the default: every step up to the 8-row plan's largest context plans on the 8
-            // rows, and the step past that is refused.
+            // Above the default: every step up to the 32-row plan's largest context plans on the 32
+            // rows, every step above that up to the 8-row plan's largest on the 8 rows, and the
+            // step past that is refused.
             let (some, yielded, refused) = match step_above(limit, c) {
                 None => {
                     println!("plan only: the default {c} is the target, none above it");
                     (true, true, true)
                 }
                 Some(_) => {
-                    let m8 = window_ctx_max(dir, ("plan-max-8", file), &NARROW)?;
-                    println!("plan only: the 8-row plan holds at most {m8:?} positions");
-                    steps_above_the_default(dir, (c, m8), file)?
+                    println!(
+                        "plan only: above the default {c}: the 32-row plan holds at most {:?} \
+                         positions, the 8-row plan {:?}",
+                        maxima.map(|m| m.0),
+                        maxima.map(|m| m.1)
+                    );
+                    match maxima {
+                        Some((m32, m8)) => steps_above_the_default(dir, (c, m32, m8), file)?,
+                        None => {
+                            println!(
+                                "plan only: a window's plan holds the trained context, or its refusal \
+                                 names no largest context: nothing for the yield to hold"
+                            );
+                            (false, false, false)
+                        }
+                    }
                 }
             };
             check(
@@ -454,46 +494,52 @@ mod gate {
 
     /// The steps of [`STEP`] from the one above the default `c` to the 8-row plan's largest
     /// context `m8`, each planned as the server's default: whether there is one, whether each
-    /// plans at that context with a `draft rule` naming the 8-row yield and no 32, and whether the
-    /// step above them is refused, its text naming the context (the slots' ask) and the 8-row
-    /// plan's largest. Part of `plan_only_names_its_default`.
+    /// plans at that context on the window its context's plan holds — the default's 32 rows up to
+    /// the 32-row plan's largest `m32`, its `draft rule` naming no yield, the 8 rows above it, the
+    /// `draft rule` naming the yield and no 32 — and whether the step above them is refused, its
+    /// text naming the context (the slots' ask) and `m8`. Part of `plan_only_names_its_default`.
     fn steps_above_the_default(
         dir: &Path,
-        (c, m8): (u64, Option<u64>),
+        (c, m32, m8): (u64, u64, u64),
         file: &Path,
     ) -> Result<(bool, bool, bool), GateError> {
         let step = STEP;
-        let Some(m8) = m8 else {
-            println!("plan only: the 8-row plan holds no context: nothing for the yield to hold");
-            return Ok((false, false, false));
-        };
         let first = c + step;
         let mut yielded = true;
-        let mut steps = 0;
+        let mut yields = 0;
         let mut at = first;
         while at <= m8 {
-            steps += 1;
             let got = plan_at_ctx(dir, (&format!("plan-step-{at}"), file), at, &[])?;
-            let names_yield = got
-                .rule
-                .as_ref()
-                .is_some_and(|(_, why)| why.contains(WINDOW_YIELDED) && !why.contains("32 rows"));
-            let holds = got.exits && got.planned == Some(at) && names_yield;
+            // The window the plan at this context holds: the 32 rows where the 32-row plan holds
+            // (no yield), the 8 rows above its largest (the yield).
+            let narrow = at > m32;
+            let names = got.rule.as_ref().is_some_and(|(_, why)| {
+                if narrow {
+                    why.contains(WINDOW_YIELDED) && !why.contains("32 rows")
+                } else {
+                    why.contains(WINDOW_DEFAULT) && !why.contains(WINDOW_YIELDED)
+                }
+            });
+            let holds = got.exits && got.planned == Some(at) && names;
             println!(
-                "plan only: --ctx {at} plans (exit 0) {} at that context {} on the 8 rows \
-                 {names_yield}; the draft rule {:?}",
+                "plan only: --ctx {at} plans (exit 0) {} at that context {} on the {} {}, the \
+                 draft rule naming it {names}; the draft rule {:?}",
                 got.exits,
                 got.planned == Some(at),
+                if narrow { "8 rows" } else { "32 rows" },
+                if narrow { "(the yield)" } else { "(no yield)" },
                 got.rule
             );
             yielded &= holds;
+            yields += usize::from(narrow);
             at += step;
         }
-        let some = steps > 0;
+        let some = yields > 0;
         if !some {
             println!(
-                "plan only: no step above the default {c} and up to the 8-row plan's largest \
-                 {m8}: the yield would not be exercised"
+                "plan only: no step above the default {c} and up to the 8-row plan's largest {m8} \
+                 plans on the 8 rows (the 32-row plan's largest {m32}): the yield would not be \
+                 exercised"
             );
         }
         let above = m8 + step;
@@ -1356,30 +1402,70 @@ mod gate {
         })
     }
 
-    /// The largest context a recall draft's plan holds under `env`: the default `--plan`'s
-    /// `ctx_max`.
-    fn window_ctx_max(
-        dir: &Path,
-        (name, file): (&str, &Path),
-        env: &[(&str, Option<&str>)],
-    ) -> Result<Option<u64>, GateError> {
-        let (status, log, _) = SEAT.plan_under((dir, name), file, &[], env)?;
-        match (status.success(), log.first(&record::PLAN)?) {
-            (true, Some(p)) => Ok(Some(p.u64("ctx_max")?)),
-            _ => Ok(None),
-        }
+    /// The largest context a slot's plan holds, as a refused `--ctx`'s text names it (`… asks N
+    /// positions a slot, and the card holds … bytes that takes: a slot holds at most M here`, the
+    /// chooser's own search for the largest step that holds); `None` where the text names none.
+    fn holds_most(text: &str) -> Option<u64> {
+        text.split_once("a slot holds at most ")
+            .and_then(|(_, rest)| rest.split_once(" here"))
+            .and_then(|(most, _)| most.parse().ok())
     }
 
-    /// `recall_window_yields_to_the_context` (the module header).
-    fn recall_window_yields_to_the_context(dir: &Path, file: &Path) -> Result<bool, GateError> {
+    /// The largest context a slot's plan holds under `env`, read from the plan's own refusal: a
+    /// `--plan` asked for `ask` positions, above whatever the card holds, is refused by name with
+    /// that largest ([`holds_most`]). `None` where the plan holds at `ask` (nothing above it to
+    /// ask) or its refusal names no largest.
+    fn held_most(
+        dir: &Path,
+        (name, file): (&str, &Path),
+        ask: u64,
+        env: &[(&str, Option<&str>)],
+    ) -> Result<Option<u64>, GateError> {
+        let got = plan_at_ctx(dir, (name, file), ask, env)?;
+        let most = if !got.exits && got.planned.is_none() {
+            holds_most(&got.text)
+        } else {
+            None
+        };
+        println!(
+            "window maxima {name}: --ctx {ask} exits 0 {}; its refusal names the largest context a \
+             slot holds {most:?}",
+            got.exits
+        );
+        Ok(most)
+    }
+
+    /// The largest context each window's plan holds, the 32-row window's and the 8-row window's:
+    /// each read from the refusal of a `--ctx` at the trained context `limit` down to a [`STEP`]
+    /// ([`held_most`]), the 32-row plan's under a set `BLOOMERY_RECALL_WIDE=32` (a set window keeps
+    /// its refusal), the 8-row plan's under `off`. `None` where either plan holds there or names no
+    /// largest.
+    fn window_maxima(dir: &Path, file: &Path, limit: u64) -> Result<Option<(u64, u64)>, GateError> {
+        let ask = limit / STEP * STEP;
+        let wide = held_most(dir, ("window-max-32", file), ask, &WIDE_SET)?;
+        let narrow = held_most(dir, ("window-max-8", file), ask, &NARROW)?;
+        println!(
+            "window maxima: the 32-row plan holds at most {wide:?} positions, the 8-row plan \
+             {narrow:?}, each its refusal's own"
+        );
+        Ok(wide.zip(narrow))
+    }
+
+    /// `recall_window_yields_to_the_context` (the module header), on the two windows' plans'
+    /// largest contexts ([`window_maxima`]).
+    fn recall_window_yields_to_the_context(
+        dir: &Path,
+        file: &Path,
+        maxima: Option<(u64, u64)>,
+    ) -> Result<bool, GateError> {
         let mut ok = true;
         let draft = bloomery_levers::DRAFT;
         let name = "recall_window_yields_to_the_context";
-        let (c8, c32) = (
-            window_ctx_max(dir, ("window-max-8", file), &NARROW)?,
-            window_ctx_max(dir, ("window-max-32", file), &WIDE)?,
+        let (c8, c32) = (maxima.map(|m| m.1), maxima.map(|m| m.0));
+        println!(
+            "window maxima: the 8-row plan holds {c8:?} positions, the 32-row plan {c32:?} (each \
+             read above, from its plan's refusal)"
         );
-        println!("window maxima: the 8-row plan holds {c8:?} positions, the 32-row plan {c32:?}");
         let (Some(c8), Some(c32)) = (c8, c32) else {
             check(&mut ok, name, false);
             return Ok(ok);
@@ -1784,10 +1870,14 @@ mod gate {
         std::fs::create_dir_all(&dir)?;
         let file = ref_model_path()?;
         let mut ok = true;
-        let (default_ctx, pass) = plan_only_names_its_default(&dir, &file)?;
+        // The two windows' plans' largest contexts, read once: the plan clause walks the steps
+        // between them, the recall clause asks each.
+        let limit = trained_ctx(&file)?;
+        let maxima = window_maxima(&dir, &file, limit)?;
+        let (default_ctx, pass) = plan_only_names_its_default(&dir, &file, limit, maxima)?;
         ok &= pass;
         ok &= parallel_above_one_is_refused(&dir, &file)?;
-        ok &= recall_window_yields_to_the_context(&dir, &file)?;
+        ok &= recall_window_yields_to_the_context(&dir, &file, maxima)?;
         let (answers, pass) = served(&dir, &file, default_ctx)?;
         ok &= pass;
         // The lever's other arm, on a server of its own now the first has stopped.
