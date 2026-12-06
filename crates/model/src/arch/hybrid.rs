@@ -16,7 +16,7 @@ use crate::arch::names::{output, output_norm, token_embd};
 use crate::arch::stems::{Stem, opt, req, required};
 use crate::arch::{meta_usize, metadata, mul, optional_usize, positive, spec_u32};
 use crate::placement::accepts::{program_of, routed_rule};
-use crate::placement::ctx_ask::PlanRefusal;
+use crate::placement::ctx_ask::{PlanRefusal, card_experts_floor};
 use crate::placement::workstation::{self, HostRead};
 use crate::placement::{
     self, KvBytes, Machine, ModelTensors, PlacementError, Plan, PlanLevers, Role, Unimplemented,
@@ -638,8 +638,13 @@ impl PlanInputs {
         let room = plan.plan_at(&self.room);
         placement::expert_nvme_tier(&mut plan, room, self.arena)?;
         // Under `Card` the body uploads every expert stack, so the host leg
-        // must hold none.
+        // must hold none. A card whose room leaves some on the host is short on the card by
+        // their bytes ([`card_experts_floor`], read as a short card), so a smaller context, which
+        // frees the cache's room for them, is what the plan asks for: the plan counts the token
+        // table on the card too (`Place::machine_whole`), which a card tight on its experts felt
+        // first.
         if experts == Experts::Card && plan.host.experts != 0 {
+            card_experts_floor(&plan, 0, self.model.experts)?;
             return Err(PlacementError::Experts(format!(
                 "{arch} requires every expert on one card; {} experts remain on the host",
                 plan.host.experts

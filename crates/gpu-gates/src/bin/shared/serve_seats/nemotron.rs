@@ -512,8 +512,10 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // loads placed: the plan keeps the experts the card's room holds and the
     // host tier serves the rest. A checkpoint folder always loads placed (it has no
     // whole-card open). Everything else loads whole, as before. The
-    // probe and the placed machine both carry the side seat's reserve.
-    let mut whole = place.machine_untiered()?(layers);
+    // probe and the placed machine both carry the side seat's reserve. The whole-card load uploads
+    // the token table with every other tensor, so its plan counts it on the card
+    // ([`Place::machine_whole`]); the placed machine counts it there too.
+    let mut whole = place.machine_whole()?(layers);
     beside::reserve_on(&mut whole, held);
     let placed = weights.is_folder()
         || (arch == Arch::NemotronHMoe

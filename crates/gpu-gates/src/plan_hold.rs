@@ -20,15 +20,20 @@
 //! formulas do not price), and `reserves`, `prompt`, `ring` and `graphs` (what later phases make). So
 //!
 //! ```text
-//! counted <= resident <= the plan's card bytes (every term)
+//! counted <= resident <= the plan's card bytes (every term) - context
 //! ```
 //!
-//! The upper side is the plan's own count, the `need` record's card bytes: a load that holds more
-//! than its plan counts is an out-of-memory at the edge. The lower side is the plan counting
-//! formula bytes the load does not hold, which costs context the card could carry. The slack
-//! between the two is the set-aside terms, a figure the plan prints and this module never sets: the
-//! band is loose by what the plan sets aside beyond what the load holds beside its formulas, and
-//! the second clause carries what the band cannot.
+//! The upper side is the plan's own count, the `need` record's card bytes, less its `context` term
+//! ([`Judged::ceiling`]): a load that holds more than its plan counts is an out-of-memory at the
+//! edge. The `context` term (512 MiB [assumed]) is the module images and the driver's growth,
+//! which are no buffer of the load's tally, so no tally can hold it: leaving it in the upper side
+//! a table of 282,591,232 B (Nemotron Nano) and one of 492,106,752 B (Inkling 2), which the
+//! whole-card loads put on the card and the plan then left on the host, pass unseen inside it
+//! (round tokplan, 2026-12-06; the plan counts them on the card since, `Place::machine_whole`). The lower side is the plan counting formula bytes the load does not hold,
+//! which costs context the card could carry. The slack between the two is the other set-aside
+//! terms, a figure the plan prints and this module never sets: the band is loose by what the plan
+//! sets aside beyond what the load holds beside its formulas, and the second clause carries what
+//! the band cannot.
 //!
 //! **The slope** ([`grows`]). A band cannot see a formula wrong by less than the set-aside terms.
 //! The bytes a load makes by position are the plan's `kv` and `stage_rows` formulas' by contract
@@ -78,6 +83,8 @@ pub struct Judged {
     pub counted: u64,
     /// The plan card's bytes, every term (`CardTotals::bytes`): the `need` record's.
     pub total: u64,
+    /// The plan's `context` term: bytes of the card no tally of buffers holds ([`Judged::ceiling`]).
+    pub context: u64,
     /// The four formulas [`counted`] sums, as the plan counts them: `dense`, `experts`, `kv`,
     /// `stage_rows`.
     pub formulas: [u64; 4],
@@ -93,6 +100,7 @@ pub fn judge(resident: u64, totals: &CardTotals) -> Judged {
         resident,
         counted: counted(totals),
         total: totals.bytes(),
+        context: totals.context_bytes,
         formulas: [
             totals.dense_bytes,
             totals.expert_bytes,
@@ -116,10 +124,19 @@ pub fn with_pass(totals: &CardTotals, made: u64) -> CardTotals {
 }
 
 impl Judged {
-    /// The bytes the load holds past what the plan counts on the card; `None` within.
+    /// The most a tally of the load's buffers can hold inside the plan's count: its card bytes
+    /// less the `context` term, which is no buffer.
+    #[must_use]
+    pub fn ceiling(&self) -> u64 {
+        self.total.saturating_sub(self.context)
+    }
+
+    /// The bytes the load holds past what the plan counts on the card ([`Judged::ceiling`]);
+    /// `None` within.
     #[must_use]
     pub fn past(&self) -> Option<u64> {
-        (self.resident > self.total).then(|| self.resident - self.total)
+        let ceiling = self.ceiling();
+        (self.resident > ceiling).then(|| self.resident - ceiling)
     }
 
     /// The formula bytes the plan counts that the load does not hold; `None` where the load holds
@@ -142,7 +159,7 @@ impl Judged {
         i128::from(self.resident) - i128::from(self.counted)
     }
 
-    /// Whether the load is inside `counted <= resident <= total`.
+    /// Whether the load is inside `counted <= resident <= total - context`.
     #[must_use]
     pub fn holds(&self) -> bool {
         self.past().is_none() && self.short().is_none()
@@ -166,11 +183,13 @@ impl Judged {
     pub fn line(&self) -> String {
         let [dense, experts, kv, rows] = self.formulas;
         format!(
-            "the load holds {} B; the plan counts {} B on the card, {} B of them the formulas \
+            "the load holds {} B; the plan counts {} B on the card ({} B of them the context \
+             term, which no tally holds), {} B of them the formulas \
              (dense {dense}, experts {experts}, kv {kv}, stage_rows {rows}) and {} B set aside \
              ({}): the load holds {} B beside the formulas, {}",
             self.resident,
             self.total,
+            self.context,
             self.counted,
             self.set_aside(),
             self.set_aside_terms(),
@@ -180,7 +199,7 @@ impl Judged {
                 (_, Some(s)) => format!("{s} B of the plan's formulas the load does not hold"),
                 _ => format!(
                     "{} B of the plan's count unspent",
-                    self.total - self.resident
+                    self.ceiling() - self.resident
                 ),
             }
         )
@@ -318,23 +337,26 @@ mod tests {
         assert_eq!(counted(&totals(u64::MAX, 1, 0, 0, 0, 0)), u64::MAX);
     }
 
-    /// The band is `counted <= resident <= the plan's card bytes`, both edges inside it.
+    /// The band is `counted <= resident <= the plan's card bytes - context`, both edges inside it.
     #[test]
-    fn the_band_is_counted_to_the_plans_bytes() {
-        // counted 1720, scratch 64 and six other terms of 10: the plan's bytes 1844.
+    fn the_band_is_counted_to_the_plans_bytes_less_context() {
+        // counted 1720, scratch 64 and six other terms of 10: the plan's bytes 1844, its context
+        // term 10 of them, so the most a tally can hold is 1834.
         let t = totals(1000, 400, 300, 20, 64, 10);
         assert_eq!(t.bytes(), 1844);
+        assert_eq!(judge(1750, &t).ceiling(), 1834);
         for (resident, holds) in [
             (1719, false),
             (1720, true),
             (1800, true),
-            (1844, true),
-            (1845, false),
+            (1834, true),
+            (1835, false),
+            (1844, false),
         ] {
             assert_eq!(judge(resident, &t).holds(), holds, "resident {resident}");
         }
         let past = judge(1860, &t);
-        assert_eq!((past.past(), past.short()), (Some(16), None));
+        assert_eq!((past.past(), past.short()), (Some(26), None));
         let short = judge(1700, &t);
         assert_eq!((short.past(), short.short()), (None, Some(20)));
         assert_eq!(judge(1750, &t).beside(), 30);
@@ -347,8 +369,8 @@ mod tests {
     /// as large as its slack, and the slope sees the rest.
     #[test]
     fn a_halved_term_is_past_when_it_is_more_than_the_slack() {
-        // The plan sets 100 B aside (64 scratch and six others of 6); the load holds 20 B beside
-        // the formulas, so 80 B are unspent.
+        // The plan sets 100 B aside (64 scratch and six others of 6), 6 of them the context term
+        // no tally holds; the load holds 20 B beside the formulas, so 74 B are unspent.
         let make = |kv: u64| totals(10_000, 0, kv, 0, 64, 6);
         let planes = 4_000;
         let resident = 10_000 + planes + 20;
@@ -356,9 +378,9 @@ mod tests {
         assert!(healthy.holds(), "{}", healthy.line());
         assert_eq!(healthy.set_aside(), 100);
         let seen = judge(resident, &make(planes / 2));
-        assert_eq!(seen.past(), Some(planes / 2 - 80));
+        assert_eq!(seen.past(), Some(planes / 2 - 74));
         assert!(seen.line().contains("PAST the plan"), "{}", seen.line());
-        // A halved term of 50 B is inside the 80 B the plan leaves unspent.
+        // A halved term of 50 B is inside the 74 B the plan leaves unspent.
         let small = 100;
         let resident = 10_000 + small + 20;
         assert!(judge(resident, &make(small)).holds());
@@ -366,6 +388,60 @@ mod tests {
             judge(resident, &make(small / 2)).holds(),
             "a 50 B error is inside the band's slack"
         );
+    }
+
+    /// A table the whole-card load puts on the card and the plan leaves on the host (round tokplan,
+    /// 2026-12-06: Nemotron Nano's 282,591,232 B, measured on the box's RTX 5090 at ctx 262,144) is
+    /// no formula of the plan, and the plan's assumed context term (536,870,912 B) is larger than the
+    /// table: under an upper edge of the plan's whole count the load stood inside it, with the
+    /// context term hiding the table. The upper edge less the context term sees it. Nano's real
+    /// terms: formulas 6,933,183,744 B (dense 2,546,652,416, kv 4,386,531,328), rounding 74,787,584,
+    /// scratch 67,108,864, context 536,870,912, prompt 235,526,260; the load 7,453,893,112 B.
+    #[test]
+    fn a_table_the_plan_leaves_on_the_host_is_not_hidden_by_the_context_term() {
+        let nano = CardTotals {
+            dense_bytes: 2_546_652_416,
+            expert_bytes: 0,
+            rounding_bytes: 74_787_584,
+            experts: 0,
+            kv_bytes: 4_386_531_328,
+            stage_rows_bytes: 0,
+            scratch_bytes: 67_108_864,
+            context_bytes: 536_870_912,
+            reserve_bytes: 0,
+            prompt_bytes: 235_526_260,
+            ring_bytes: 0,
+            ring_half: 0,
+            graph_bytes: 0,
+            headroom_bytes: 0,
+        };
+        assert_eq!(nano.bytes(), 7_847_477_364);
+        let with_table = judge(7_453_893_112, &nano);
+        assert!(
+            nano.bytes() >= with_table.resident,
+            "inside the plan's whole count, which is the band this module held until round tokplan"
+        );
+        assert_eq!(with_table.past(), Some(143_286_660));
+        assert!(!with_table.holds(), "{}", with_table.line());
+        assert!(
+            with_table.line().contains("143286660 B PAST the plan"),
+            "{}",
+            with_table.line()
+        );
+        // The load without the table (the plan's own dense formula) is inside it, 139,304,572 B
+        // of the plan's count unspent: the rounding and scratch less 2,591,876 B of step scratch.
+        let without = judge(7_453_893_112 - 282_591_232, &nano);
+        assert!(without.holds(), "{}", without.line());
+        assert_eq!(without.ceiling() - without.resident, 139_304_572);
+        // The plan counting the table on the card (dense 2,829,243,648 B, rounding as before)
+        // holds the load with the same unspent bytes.
+        let counted = CardTotals {
+            dense_bytes: 2_546_652_416 + 282_591_232,
+            ..nano
+        };
+        let plan_b = judge(7_453_893_112, &counted);
+        assert!(plan_b.holds(), "{}", plan_b.line());
+        assert_eq!(plan_b.ceiling() - plan_b.resident, 139_304_572);
     }
 
     /// The line names the terms the plan sets aside beside its formulas, the nonzero ones, in the
@@ -443,10 +519,12 @@ mod tests {
         assert_eq!(elastic.bytes(), 1844 - 10 + 510);
         assert_eq!(elastic.context_bytes, t.context_bytes);
         // 400 B of pass past the plan's reserve: the plan's own count refuses the load, the
-        // elastic one holds it, and one byte more is past.
+        // elastic one holds it, and one byte past its edge (the count less the context term's 10
+        // B, 1844 + 490) is past.
         assert!(judge(1844 + 400, &t).past().is_some());
         assert!(judge(1844 + 400, &elastic).holds());
-        assert_eq!(judge(1844 + 501, &elastic).past(), Some(1));
+        assert!(judge(1844 + 490, &elastic).holds());
+        assert_eq!(judge(1844 + 491, &elastic).past(), Some(1));
     }
 
     /// The need record's card list: the bytes after the last colon, a name with a colon whole,

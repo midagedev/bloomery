@@ -70,29 +70,43 @@
 //!   card terms at the context it loaded (`plan_hold::judge`): at least the plan's four formulas
 //!   (dense, experts, kv, stage_rows) and at most the plan's card bytes, which the `need` record
 //!   prints and this gate's own plan at that context reproduces (`plan_hold::same_plan`: the
-//!   family's `place::read`, the census's card untiered, `Experts::Card`). A file the seat loads
+//!   family's `place::read`, the census's whole-card machine [`Place::machine_whole`: the
+//!   stage card counts the token table the load uploads], `Experts::Card`). A file the seat loads
 //!   placed (a Bolt file whose whole-card plan refuses at the least context a seat asks) is
 //!   skipped by name: its card holds a share of the experts. Measured on the box's RTX 5090
-//!   (2026-12-06, the `nemotron_h` fixture, `ctx` 73,728): the load holds 1,776,038,136 B, the
-//!   plan 2,114,740,340 B, 1,255,328,768 B of them the formulas (dense 646,988,800, kv
-//!   608,339,968) and 859,411,572 B set aside (rounding 19,905,536, scratch 67,108,864, context
-//!   536,870,912, prompt 235,526,260). The load holds 520,709,368 B beside the formulas, the same
-//!   at 1,024 positions, and the parts of it were read off the load's tally (2026-12-06):
-//!   the prompt pass 235,526,260 B (`gpu::arch::nemotron_h::prefill::Prompt`, `PASS_ROWS` 512),
-//!   which the plan counts as `prompt` (`place::pass_reserve_bytes`; the load holds its own
-//!   allocation to that formula at its rows and refuses a pass of other bytes by name), the
-//!   token table 282,591,232 B (the whole-card load uploads it; the plan leaves it on the host,
-//!   so the plan's dense formula is the load's dense weights less it, 929,580,032 less
-//!   282,591,232), and 2,591,876 B of step scratch, activations and the heads' rows [derived:
-//!   520,709,368 less the two]. The token table is no term of the plan, so the assumed context
-//!   and scratch terms cover it and this clause does not see it; 338,702,204 B of the plan's
-//!   count are unspent. Until 2026-12-06 the plan counted `prompt` 0, the fitted default was
-//!   98,304 positions on the fixture's 3 GiB budget, and the load held 1,977,364,728 B against
-//!   2,080,540,672 B. The real file (`BLOOMERY_TIER` unset, `ctx`
-//!   262,144, 2026-12-06): the load holds 7,453,893,112 B, the plan 7,847,477,364 B (dense
-//!   2,546,652,416, kv 4,386,531,328, prompt 235,526,260: the pass is the same, the widths being
-//!   the fixture's), the same 520,709,368 B beside the formulas, 393,584,252 B unspent (7,611,951,104
-//!   B and 158,057,992 B before the pass was counted).
+//!   (2026-12-06, round tokplan, the `nemotron_h` fixture, `ctx` 40,960): the load holds
+//!   1,507,602,680 B, the plan 2,129,420,404 B, 1,269,484,544 B of them the formulas (dense
+//!   929,580,032, kv 339,904,512) and 859,935,860 B set aside (rounding 20,429,824, scratch
+//!   67,108,864, context 536,870,912, prompt 235,526,260). The load holds 238,118,136 B beside
+//!   the formulas, the same at 1,024 positions, and the parts of it were read off the load's tally
+//!   (2026-12-06): the prompt pass 235,526,260 B (`gpu::arch::nemotron_h::prefill::Prompt`,
+//!   `PASS_ROWS` 512), which the plan counts as `prompt` (`place::pass_reserve_bytes`; the load
+//!   holds its own allocation to that formula at its rows and refuses a pass of other bytes by
+//!   name), and 2,591,876 B of step scratch, activations and the heads' rows [derived: 238,118,136
+//!   less the pass]. The token table, 282,591,232 B, is in the plan's dense formula: the
+//!   whole-card load uploads it, and the seat plans over `Place::machine_whole`, whose stage card
+//!   counts it, so the plan's dense bytes are the load's dense weights (929,580,032) and the
+//!   band's upper edge, the plan's card bytes less the context term, stands 84,946,812 B over the
+//!   load. Until round tokplan (2026-12-06) the plan left the table on the host (`plan_on`), its
+//!   dense formula 646,988,800 B, the fitted default 73,728 positions and the largest 76,800 on
+//!   the fixture's 3 GiB budget, and the load held 1,776,038,136 B at it: the 536,870,912 B
+//!   context term, which no tally holds, covered the table, and the clause read the load inside
+//!   the plan while it stood 198,168,708 B past the plan's card bytes less that term (the
+//!   band's edge, `plan_hold`). A/B that priced the host table (`docs/cards/tokplan-embed-host.card`,
+//!   the 5090, `bloomery-serve` at the serving defaults, D=512, 8 rounds, same binary, the probe
+//!   lever since removed): its gather cost prefill -1.71 % ± 0.16 % (10,682.7 to 10,499.6 tok/s,
+//!   +0.84 ms a 512-row pass) and decode -0.86 % ± 0.46 % (380.30 to 377.02 tok/s, +23 us a step),
+//!   both clear of 0, so the plan counts the table on the card and the load keeps it there. Until
+//!   2026-12-06 (planfix) the plan counted `prompt` 0, the fitted default was 98,304 positions on
+//!   the fixture's 3 GiB budget, and the load held 1,977,364,728 B against 2,080,540,672 B. The
+//!   real file (`BLOOMERY_TIER` unset, `ctx` 262,144, 2026-12-06, after round tokplan): the load
+//!   holds 7,453,893,112 B, the plan 8,130,592,884 B (dense 2,829,243,648 [derived: 2,546,652,416
+//!   and the table], kv 4,386,531,328, prompt 235,526,260: the pass is the same, the widths being
+//!   the fixture's), the same 238,118,136 B beside the formulas, 139,828,860 B of the plan's count
+//!   under the context term unspent (the default stays the trained 262,144 on a 32 GB card; a
+//!   card whose room binds below it takes the table's 17,248 positions [derived: 282,591,232 B at
+//!   the real file's 16,384 B a position] off its default). Before round tokplan the plan was
+//!   7,847,477,364 B and before the pass was counted 7,611,951,104 B.
 //!   FAIL-first: a plan that counts half the attention planes (`nemotron_h/place.rs`'s
 //!   `kv_heads / 2`) fits a larger default whose load holds more than the plan counts, and the
 //!   clause is red (702,130,424 B past the plan, 2026-12-06, before the plan counted the pass);
@@ -104,37 +118,55 @@
 //!   context. The clause replaces that term by the pass it computes from the kernels' widths
 //!   (`plan_hold::with_pass`: 4,096 rows, 2,741,608,364 B [derived: `place::pass_bytes`, whole-card
 //!   dims]) before it judges; the gate prints both. Measured on the box's RTX 5090 (2026-12-06,
-//!   the `nemotron_h_moe` fixture, `ctx` 262,144): the load holds 5,147,838,956 B, the plan with
-//!   its pass 5,216,698,284 B, 68,859,328 B unspent. FAIL-first: the plan's attention planes
-//!   halved in `nemotron_h_moe/place.rs` reads 65,358,400 B past the plan [the 134,217,728 B
-//!   halved less the 68,859,328 B unspent], red.
+//!   round tokplan, the `nemotron_h_moe` fixture, `ctx` 81,920): the load holds 4,963,289,580 B,
+//!   the plan with its pass 5,602,574,252 B (dense 1,293,300,112 with the table, experts
+//!   865,075,200, kv 88,530,944), 102,413,760 B of the count under the context term unspent.
+//!   Measured at 262,144 before the table was counted (2026-12-06, planfix): the load held
+//!   5,147,838,956 B, the plan with its pass 5,216,698,284 B, 68,859,328 B unspent. FAIL-first of
+//!   the cache term, measured then and not re-run at the new default: the plan's attention planes
+//!   halved in `nemotron_h_moe/place.rs` read 65,358,400 B past the plan [the 134,217,728 B
+//!   halved less the 68,859,328 B unspent], red; the clause's slope twin below holds the cache
+//!   term at the new default.
 //! - `load_grows_as_the_plan_counts`: the server's load and the session's own open at
 //!   [`SESSION_CTX`] positions differ in `resident_bytes` by exactly what the plan's formulas at
 //!   the two contexts differ by (`plan_hold::grows`), the constants the load holds beside the
-//!   formulas cancelling: 595,591,168 B from 1,024 to 73,728 positions, 8,192 B a position
-//!   [derived: 72,704 positions × 8,192 B], in both; on the real file 4,278,190,080 B from 1,024
+//!   formulas cancelling: 327,155,712 B from 1,024 to 40,960 positions, 8,192 B a position
+//!   [derived: 39,936 positions × 8,192 B], in both; on the real file 4,278,190,080 B from 1,024
 //!   to 262,144 [derived: 261,120 × 16,384 B], in both. No slack. FAIL-first: the halved planes above read as a slope
 //!   off by half the cache, however far inside the plan's card bytes the load is. The Bolt's
 //!   lesser load is at `PASS_ROWS_MAX` positions, not [`SESSION_CTX`]: its pass takes `min(4,096,
 //!   ctx)` rows, so only from 4,096 up does the pass have the server's rows and cancel. Measured
-//!   (2026-12-06, the `nemotron_h_moe` fixture): 264,241,152 B from 4,096 to 262,144 positions
-//!   [derived: 258,048 × 1,024 B], in both; the halved planes read 132,120,576 B apart, red.
+//!   (2026-12-06, round tokplan, the `nemotron_h_moe` fixture): 79,691,776 B from 4,096 to 81,920
+//!   positions [derived: 77,824 × 1,024 B], in both (264,241,152 B from 4,096 to 262,144 before
+//!   the default moved [derived: 258,048 × 1,024 B], where the halved planes read 132,120,576 B
+//!   apart, red; at the new default the same halving reads 39,845,888 B apart [derived], not run).
 //!
 //! PIN(2026-12-06): `plan_only_names_its_default`'s one ask above a default was `--ctx
 //! <default + 1024>`, the plan the chooser's fit stops over. Since e1babd764 (2026-12-05, round
 //! ctxfit) a fitted default is its plan's largest context rounded down to a coarse cell
 //! (`placement::ctx_ask::coarse_step`: a power of two of at most an eighth of the largest), so
-//! that plan holds wherever the default is a cell. Re-measured after the plan counted the
-//! prompt pass (round planfix, 2026-12-06, the box's RTX 5090, the `nemotron_h` fixture under
-//! its 3 GiB budget [3,221,225,472 B]): the default prints `ctx rule=fitted ctx=73728 … from=262144
-//! card-short need=3222036596 room=3221225472`, 9 × 8,192 [derived]; its plan holds at most
-//! 76,800 positions (the refusal of `--ctx 1048576`), the cell of 76,800 is 8,192 [derived: the
-//! power of two under an eighth of it, 9,600]; `--ctx 74752` plans (default + 1,024),
-//! `--ctx 76800` plans, and `--ctx 77824` is refused naming 76,800 with the card's 3,221,225,472
-//! of the 3,222,036,596 B it takes. Before the pass was counted: default 98,304, largest
-//! 105,472, refusal at 106,496. The largest fell by 28,672 positions [derived: 105,472 less
-//! 76,800], 234,881,024 B at the plan's 8,192 B a position, for a prompt term of 235,526,260 B
-//! [derived: within the 1,024-position step of the search, 8,388,608 B].
+//! that plan holds wherever the default is a cell. Re-measured after the plan counted the token
+//! table on the card (round tokplan, 2026-12-06, the box's RTX 5090, the `nemotron_h` fixture
+//! under its 3 GiB budget [3,221,225,472 B]): the default prints `ctx rule=fitted ctx=40960 …
+//! from=262144 card-short need=3228328052 room=3221225472`, 5 × 8,192 [derived]; its plan holds
+//! at most 43,008 positions (the refusal of `--ctx 1048576`), the cell of 43,008 is 4,096
+//! [derived: the power of two under an eighth of it, 5,376]; `--ctx 40960` plans (the default
+//! itself), `--ctx 43008` plans, and `--ctx 44032` is refused naming 43,008 with the card's
+//! 3,221,225,472 of the 3,228,328,052 B it takes. Before the table was counted: default 73,728,
+//! largest 76,800, refusal at 77,824 (the step above it); before the pass was counted: default
+//! 98,304, largest 105,472, refusal at 106,496. The largest fell by 33,792 positions [derived:
+//! 76,800 less 43,008], 276,824,064 B at the plan's 8,192 B a position, for a table of
+//! 282,591,232 B [derived: within the 1,024-position step of the search, 8,388,608 B]. The
+//! earlier fall, 28,672 positions, was the prompt term of 235,526,260 B within the same step.
+//! The `nemotron_h_moe` fixture under its 4 GiB budget [4,294,967,296 B] moves the same way: its
+//! table, 570,425,344 B (Q8_0, 131,072 × 4,096 [derived]), is in the plan's dense formula
+//! (1,293,300,112 B, 722,874,768 B before), the whole-card plan no longer holds every expert at
+//! the trained 262,144 (a plan sweep on the box: 34 experts remain on the host at 131,072, 133 at
+//! 262,144), `hybrid::PlanInputs::plan_with` reads that spill as a short card, and the fitted
+//! default prints `ctx rule=fitted ctx=81920 … from=262144 card-short need=865075200
+//! room=861020160`; its load held 4,963,289,580 B against a plan of 5,602,574,252 B at it, 102,413,760
+//! B of the count under the context term unspent. Before, the default was the trained 262,144 and
+//! the load held 5,147,838,956 B with 68,859,328 B unspent.
 
 #[cfg(feature = "deepseek41")]
 fn main() -> std::process::ExitCode {
@@ -430,7 +462,7 @@ mod gate {
         let census = gpu_census::census()?;
         let place = Place::choose_untiered(None, &census, "nemotron")?.place;
         let n_layers = inputs.model.layers;
-        let whole = (place.machine_untiered()?)(n_layers);
+        let whole = (place.machine_whole()?)(n_layers);
         if let Err(e) = inputs.plan(&whole, SEAT_STEPS.floor, &plan_levers) {
             println!(
                 "session: the whole plan at {} positions refuses ({e}); placed at {SESSION_CTX}",
@@ -562,7 +594,7 @@ mod gate {
         let plan_levers = PlanLevers::from_levers(&levers)?;
         let census = gpu_census::census()?;
         let place = Place::choose_untiered(None, &census, "nemotron")?.place;
-        let whole = (place.machine_untiered()?)(inputs.model.layers);
+        let whole = (place.machine_whole()?)(inputs.model.layers);
         if matches!(body, Body::Bolt)
             && inputs.plan(&whole, SEAT_STEPS.floor, &plan_levers).is_err()
         {

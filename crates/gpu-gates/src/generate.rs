@@ -970,6 +970,21 @@ impl Place {
         )
     }
 
+    /// [`Place::machine_untiered`] for a load that puts the token table on the card with every
+    /// other tensor (`Weights::load` uploads them all; nothing gathers a row on the host): the
+    /// stage card holds the table ([`workstation::token_on_stage`]), as
+    /// [`Place::machine_placed`]'s does, so the plan's dense bytes are the load's. The whole-card
+    /// nemotron seats and inkling2's whole-card shape plan over this machine; a load that
+    /// gathers its rows on the host (inkling2's placed shapes) plans over the untiered one.
+    pub fn machine_whole(self) -> Result<impl Fn(usize) -> Machine + Copy, GateError> {
+        let untiered = self.machine_untiered()?;
+        Ok(move |layers| {
+            let mut machine = untiered(layers);
+            workstation::token_on_stage(&mut machine);
+            machine
+        })
+    }
+
     /// The machine a placed load plans over, by layer count: the placement's
     /// one card with the token embedding on it and the plan's own `SCRATCH`
     /// ([`workstation::placed_on`]), no tier card. A placement that names a
