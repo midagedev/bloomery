@@ -44,15 +44,20 @@
 //!   under `off` at [`LOW_CTX`], are also held to their plan (the two clauses below).
 //! - `load_holds_the_plan`: each of those servers' `load` record's `resident_bytes` is inside its
 //!   plan's card terms at the context it loaded (`plan_hold::judge`): at least the plan's four
-//!   formulas (dense, experts, kv, stage_rows) and at most the plan's card bytes and the
-//!   [`PLAN_OWES`] the plan is known to leave out (a pinned constant, 12,954,788 B on the fixture:
-//!   the load is that far past the plan's whole count at every context, which is the plan's to
-//!   price). The plan's card bytes are the `need` record's, and this gate's own plan at the
-//!   context reproduces them (`plan_hold::same_plan`; `Inputs::read` with no verify window, the
-//!   census's card untiered, the body's `plan`). FAIL-first: the plan counting half a position's
-//!   cost puts its card bytes under what the load holds, and the clause is red; a default, a
-//!   largest context and a refusal read from one plan function stay consistent under it, which is
-//!   why no other clause here saw it.
+//!   formulas (dense, experts, kv, stage_rows) and at most the plan's card bytes. The plan's card
+//!   bytes are the `need` record's, and this gate's own plan at the context reproduces them
+//!   (`plan_hold::same_plan`; `Inputs::read` with no verify window, the census's card untiered,
+//!   the body's `plan`). The plan counts the prompt pass's buffers as the card's prompt term
+//!   (`place::Inputs::plan`); until 2026-12-06 it kept them out of the expert budget and counted
+//!   them in no term, and the load stood 12,954,788 B past the plan's card bytes at every
+//!   context. The whole-card load also holds the token table on the card, which the plan leaves
+//!   on the host (492,106,752 B on the fixture, measured 2026-12-06 from the resident weights:
+//!   the plan's dense formula is the load's dense weights less it): the card's assumed context
+//!   term covers it here, so this clause does not see it. FAIL-first: the plan counting half a
+//!   position's cost puts its card bytes under what the load holds, and the clause is red; the
+//!   prompt term not grown (2026-12-06) puts the load 12,954,788 B past the plan at all three
+//!   contexts; a default, a largest context and a refusal read from one plan function stay
+//!   consistent under either, which is why no other clause here saw it.
 //! - `load_grows_as_the_plan_counts`: the `off` servers at the edge and at [`LOW_CTX`] differ in
 //!   `resident_bytes` by exactly what the plan's formulas differ by (`plan_hold::grows`), the
 //!   constants the load holds beside them (the step and pass buffers) cancelling. FAIL-first: a
@@ -219,26 +224,6 @@ mod gate {
 
     /// The tokens a completion asks for.
     const N: usize = 16;
-
-    /// The bytes the Inkling 2 plan leaves out of its card bytes: what the load's `resident_bytes`
-    /// passes `total` of the `need` record by, at every context.
-    ///
-    /// PIN(2026-12-06): round planhold. Measured on the box's RTX 5090 on the inkling2 fixture
-    /// under the 8-row captured verify (`BLOOMERY_RECALL_WIDE=off`, and the unset window at the
-    /// edge, where the plan yields to it): the load holds 7,298,360,484 B at 118,784 positions
-    /// against a plan of 7,285,405,696 B, and 5,486,421,156 B at 8,192 against 5,473,466,368 B:
-    /// 12,954,788 B past the plan in all three loads. A constant in the context, so no position
-    /// formula (the slope clause holds exactly, 1,811,939,328 B both ways), and the plan's formulas
-    /// leave 737,108,132 B of the load beside them against 724,153,344 B the plan sets aside
-    /// (context 536,870,912, scratch 67,108,864 and the rest). The buffers it is are not named
-    /// here: it is the plan's to price (an OOM of 0.18 % of the card bytes at the edge of a card
-    /// the plan fills), and the pin goes when the plan counts it. FAIL-first (2026-12-06): the
-    /// plan's `Hold::RelBias` row cost halved in `place_hybrid.rs` puts the edge at 245,760
-    /// positions, where the load holds 9,378,735,268 B against a plan of 7,286,454,272 B
-    /// (2,079,326,208 B past it and the pin, 133,169,152 B past it at 8,192), and the slope reads
-    /// 3,892,314,112 B of growth against the plan's 1,946,157,056 B: both clauses red, green again
-    /// after the revert.
-    const PLAN_OWES: u64 = 12_954_788;
 
     /// The low context of the slope clause's second server (`load_grows_as_the_plan_counts`): a
     /// context the plan holds on the 8-row window, far under the edge's.
@@ -1705,7 +1690,7 @@ mod gate {
     ) -> Result<bool, GateError> {
         let (same, line) = plan_hold::same_plan(totals, plan_hold::need_card_bytes(cards, 0)?);
         println!("{name}: load_holds_the_plan: ctx {ctx}: {line}: the same plan {same}");
-        let judged = plan_hold::judge_with(resident, totals, PLAN_OWES);
+        let judged = plan_hold::judge(resident, totals);
         println!("{name}: load_holds_the_plan: ctx {ctx}: {}", judged.line());
         Ok(same && judged.holds())
     }
