@@ -1,0 +1,26 @@
+# mxfp4b (2026-12-06): Amazon Ergo's MXFP4 file (ggml-org's, the quantizer's input: routed stacks MXFP4 byte for byte, 574.99 GB
+# routed, every other matrix Q8_0) on ws alone, against the mixed file's rows in docs/cards/ergo-mixed-ws.card (tg 6.66 / 6.30 tok/s
+# @ n=128, depth 512). The anchor is untimed: generate_ergo --host-only on this file read 0.41–0.57 s a token over 107–113 steps,
+# 3.1–3.6 GB of NVMe fills a step at the drive's 6.3–7.5 GB/s (ergo-mixed-ws.card's c02–c04 lines). One decode step [derived]:
+# 8 of 256 experts a routed layer read 574.99 / 32 = 17.97 GB of routed bytes a step; the host's 251 GiB holds at most ~230 GB of
+# them, so most of a step's bytes come from the page cache or nvme0 — the drive's leg sets the rate: 2.0–3.6 GB faulted a step at
+# 2–7.5 GB/s is 0.27–1.8 s, plus ~0.12 s of DRAM: 0.5–3.3 tok/s.
+kind: baseline
+question: how fast does the unquantized (MXFP4) Ergo file decode on ws alone against the mixed file, at the mixed rows' setup?
+term: tg tok/s @ n=128, depth 512 (the depth tables' LCG prompt), generate_ergo --room read --ctx 2048, Amazon-Ergo-MXFP4 (13
+  shards), RTX 5090, ws alone
+unit: tok/s
+reason: the untimed --host-only anchor (0.41–0.57 s a token) and the drive's fill rate (6.3–7.5 GB/s) set the band; the mixed file's timed rows are the comparison
+predict: 0.5..3.3
+condition: two rows, each one load through tools/ref/decode-measure.sh's BLOOMERY_DECODE_ARGS arm inside one hold of the RAM lock,
+  the timing lease with this card, the same witness and stamps as ergo-mixed-ws.card; generate_ergo built on the box from main
+  f254ffc85
+decide-in: the README's Ergo section may say how much slower the unquantized file runs, with both rows
+decide-below: read the plan line and the major faults first: a plan that pages more than derived or a drive shared with another job
+decide-above: read card_experts and the faults before crediting it: the page cache holding more of the paged share than derived
+# Read (2026-12-06T08:55–08:57Z, two loads, each under the RAM lock and the timing lease with this card, generate_ergo built on the
+# box from main f254ffc85, binary sha256 c28d5932746d): tg 2.673 / 2.669 tok/s @ n=128, depth 512 (step median 346 / 349 ms, the
+# last 64 steps 3.19 / 3.18 tok/s); pp 10.00 / 10.02 tok/s @ 512 ids; the plan put 184 experts on the card (2–3 a layer) and an
+# NVMe arena of 103 slots a layer, 15,078 fills of 537.6 GB over the run. Inside the band: decide-in. The mixed file decodes
+# 2.4x as fast at the same setup (6.66 / 6.30). The file was deleted from /models after this read; the vendor's MXFP4 checkpoint
+# stays at /data/moved/models/Ergo-MXFP4, from which bloomery-quantize --hf writes it again.
