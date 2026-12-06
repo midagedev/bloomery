@@ -64,6 +64,7 @@ pub mod nodes;
 pub mod oracle;
 #[path = "arch/pass_pick.rs"]
 pub mod pass_pick;
+pub mod plan_hold;
 #[cfg(feature = "gpu")]
 pub mod prefill_gate;
 pub mod prompts;
