@@ -246,6 +246,28 @@ mod gate {
         close: u32,
     }
 
+    /// `tag`'s id, when `tag` encodes to that one special id: the rule `SpecialTags::of`
+    /// (`crates/serve/src/reasoning.rs`) reads a tag by. A tag that does not (several ids, or one
+    /// ordinary id) is read by its text, and the guard that keeps the characters of `<ctrl3>`
+    /// written in ordinary tokens from standing for a call goes off with no sign.
+    fn one_special(tok: &Tokenizer, tag: &str) -> Result<u32, String> {
+        use tokenizer::attr::{CONTROL, USER_DEFINED};
+        let ids = tok.encode(tag, false, true);
+        match ids[..] {
+            [id] if tok
+                .attr(id)
+                .is_some_and(|a| a & (CONTROL | USER_DEFINED) != 0) =>
+            {
+                Ok(id)
+            }
+            _ => Err(format!(
+                "the vocabulary encodes {tag} to {ids:?}, not to one special id: the server \
+                 would read it by its text, and {tag} spelled in ordinary tokens would count as \
+                 the tag"
+            )),
+        }
+    }
+
     impl Facts {
         fn of(file: &Path) -> Result<Self, GateError> {
             let in_file = |e: String| format!("{}: {e}", file.display());
@@ -274,6 +296,10 @@ mod gate {
                 .copied()
                 .find(|&id| tok.text(id) == Some("<ctrl2>"))
                 .ok_or_else(|| in_file("the vocabulary holds no <ctrl2>".to_owned()))?;
+            // The reasoning opener and the call tags the parsers read only where their special ids wrote them.
+            for tag in ["<ctrl1>", "<ctrl3>", "<ctrl4>"] {
+                one_special(&tok, tag).map_err(in_file)?;
+            }
             Ok(Self {
                 trained: u64::try_from(trained)?,
                 layers: u64::try_from(inputs.model.layers)?,
