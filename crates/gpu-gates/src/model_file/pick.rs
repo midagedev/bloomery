@@ -916,8 +916,14 @@ mod tests {
     /// A scripted hub: a `curl` that counts its calls (`hub.calls`) and answers a listing of a
     /// repo from `listing/<owner>_<name>.json` (a repo with no such file is a 404), and a plan
     /// child that notes its start and its end (`child.log`) and the census it was handed
-    /// and the host room (`child.census`), sleeps, then answers by the parity of its header's checksum: a plan, or
-    /// a refusal.
+    /// and the host room (`child.census`), waits until the children the run overlaps are all
+    /// started (`overlap`, a count the test writes: a rendezvous, not a sleep a loaded machine
+    /// outruns), sleeps, then answers by the header's repo: a refusal for a repo of an
+    /// odd-numbered model (`refuse`, a path fragment a line), a plan for every other. The answer
+    /// is a function of the catalog's order and nothing else: a checksum of the header's whole
+    /// path decided it before and put the process id (the scratch directory's name) into the
+    /// parity, so one process in sixteen had every model's first row refused and no plan to
+    /// compare (2026-12-06, round planfix: 7 of 100 runs red, 6.25 % of ids by derivation).
     struct Scripted {
         dir: PathBuf,
         env: Env,
@@ -945,6 +951,27 @@ mod tests {
                     Scripted::cache_row(&dir, &root, row);
                 }
             }
+            // The child refuses the repos of the odd-numbered models and plans the rest: both
+            // answers are there whatever the process id. A repo two models share would be asked
+            // to answer both ways.
+            let repos = |parity: usize| -> Vec<String> {
+                let mut repos: Vec<String> = models
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % 2 == parity)
+                    .flat_map(|(_, m)| m.rows.iter().map(|r| format!("/{}/", r.repo)))
+                    .collect();
+                repos.sort();
+                repos.dedup();
+                repos
+            };
+            let (refused, planned) = (repos(1), repos(0));
+            assert!(
+                !refused.is_empty() && refused.iter().all(|r| !planned.contains(r)),
+                "the odd-numbered models' repos {refused:?} are none of the even-numbered ones' \
+                 {planned:?}"
+            );
+            std::fs::write(dir.join("refuse"), refused.join("\n") + "\n").expect("refuse list");
             let hub = script(
                 &dir,
                 "hub",
@@ -966,13 +993,18 @@ if [ -f "$d/listing/$repo.json" ]; then cat "$d/listing/$repo.json"; else echo "
                 r#"d=$(dirname "$0")
 echo s >> "$d/child.log"
 echo "$BLOOMERY_PICK_CENSUS $BLOOMERY_HOST_ROOM" >> "$d/child.census"
+want=$(cat "$d/overlap" 2>/dev/null || echo 1)
+waited=0
+while [ "$(grep -c '^s$' "$d/child.log")" -lt "$want" ] && [ "$waited" -lt 3000 ]; do
+  sleep 0.01
+  waited=$((waited + 1))
+done
 sleep 0.15
 echo e >> "$d/child.log"
-n=$(printf %s "$2" | cksum | cut -d' ' -f1)
-if [ $((n % 2)) = 0 ]; then
-  echo '{"schema":"bloomery.plan/1","seat":"glm","place":"a","place_why":"w","ctx":4096,"ctx_rule":"target","slots":1,"limit":8192,"host_bytes":0,"paged":0,"need":null}'
-else
+if printf %s "$2" | grep -qF -f "$d/refuse"; then
   echo '{"schema":"bloomery.plan/1","refused":{"code":"no-fit","message":"m","need":5}}'; exit 80
+else
+  echo '{"schema":"bloomery.plan/1","seat":"glm","place":"a","place_why":"w","ctx":4096,"ctx_rule":"target","slots":1,"limit":8192,"host_bytes":0,"paged":0,"need":null}'
 fi"#,
             );
             let client = Client {
@@ -1106,6 +1138,12 @@ fi"#,
                 host_room: Some(12345),
             };
             std::fs::remove_file(hub.dir.join("child.log")).ok();
+            // The children rendezvous: each waits for the others the pool lets overlap.
+            std::fs::write(
+                hub.dir.join("overlap"),
+                children.min(asks.len()).to_string(),
+            )
+            .expect("overlap");
             each_in(
                 Ok(hub.env.clone()),
                 &asks,
@@ -1130,10 +1168,12 @@ fi"#,
         );
         let three = run(3, true);
         assert_eq!(three, one, "the same picks at three children as at one");
-        let most = hub.most_at_once();
-        assert!(
-            (2..=3).contains(&most),
-            "children overlapped to the pool: {most}"
+        // The children wait for one another, so the overlap is the pool's number exactly: three
+        // of the four asks, never the fourth beside them.
+        assert_eq!(
+            hub.most_at_once(),
+            3,
+            "children overlapped to the pool of three"
         );
         assert_eq!(
             hub.calls("hub.calls"),
