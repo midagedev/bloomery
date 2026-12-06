@@ -893,7 +893,8 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
 
 - **A cut call.** A generation the token limit cuts inside a call answers 200 with `finish_reason` `length`: the
   call's text as `content` while its name is not whole, and on the chat route the call with the arguments read so far
-  once it is. A generation that ends on its own inside a call is a 500 naming the call.
+  once it is (Amazon Ergo's call counts as begun once its name and the `{` that opens its arguments are read). A
+  generation that ends on its own inside a call is a 500 naming the call.
 - **A block that is no call (Inkling 2).** A block header followed by prose where the function's name goes (no plain
   name before `<|content_invoke_tool_json|>`: a line break or a `<` first, or an empty name) answers 200, not 500: the
   block, header and end tag included, is `content` as the model wrote it, streamed and not, the reasoning and every
