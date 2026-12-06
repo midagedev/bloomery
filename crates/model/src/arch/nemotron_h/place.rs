@@ -100,6 +100,31 @@ pub fn pass_bytes(d: &PassDims, rows: usize) -> usize {
     f32s + u32s + route + mamba2 + forms
 }
 
+/// `sites`, each a projection site's input width and type, grouped by width: each width with the
+/// distinct types of the sites that read rows of that many values, widths and types in the order
+/// first seen. The one grouping of the pass's quantized forms: the plan groups the file's headers
+/// by it ([`pass_dims`], `T` the file type) and the load groups the sites it resolved by it
+/// (`gpu::arch::nemotron_h::prefill::Prompt::new`, `T` the site type), so the forms the plan
+/// counts ([`pass_bytes`]) and the forms the load allocates are one set whatever mix of types a
+/// file holds, a layer's sites of one width in different types included.
+#[must_use]
+pub fn sites_by_width<T: Copy + PartialEq>(
+    sites: impl IntoIterator<Item = (usize, T)>,
+) -> Vec<(usize, Vec<T>)> {
+    let mut by_width: Vec<(usize, Vec<T>)> = Vec::new();
+    for (k, ty) in sites {
+        match by_width.iter_mut().find(|(width, _)| *width == k) {
+            Some((_, tys)) => {
+                if !tys.contains(&ty) {
+                    tys.push(ty);
+                }
+            }
+            None => by_width.push((k, vec![ty])),
+        }
+    }
+    by_width
+}
+
 /// The widths of the pass of a file of `hp` whose tensors are `model`, from its headers alone:
 /// each projection site's input width and file type (a Mamba-2 layer's in and out projections, an
 /// attention layer's four, an MLP's up and down), grouped by width.
@@ -115,24 +140,19 @@ pub fn pass_dims(hp: &Hparams, model: &ModelTensors) -> PassDims {
         FFN_UP,
         FFN_DOWN,
     ];
-    let mut sites: Vec<(usize, Vec<GgmlType>)> = Vec::new();
-    for t in model.tensors.iter().filter(|t| {
-        t.layer.is_some_and(|l| {
-            t.name
-                .strip_prefix(&format!("blk.{l}."))
-                .is_some_and(|stem| STEMS.contains(&stem))
-        })
-    }) {
-        let k = t.dims.first().copied().unwrap_or(0) as usize;
-        match sites.iter_mut().find(|(width, _)| *width == k) {
-            Some((_, tys)) => {
-                if !tys.contains(&t.ty) {
-                    tys.push(t.ty);
-                }
-            }
-            None => sites.push((k, vec![t.ty])),
-        }
-    }
+    let sites = sites_by_width(
+        model
+            .tensors
+            .iter()
+            .filter(|t| {
+                t.layer.is_some_and(|l| {
+                    t.name
+                        .strip_prefix(&format!("blk.{l}."))
+                        .is_some_and(|stem| STEMS.contains(&stem))
+                })
+            })
+            .map(|t| (t.dims.first().copied().unwrap_or(0) as usize, t.ty)),
+    );
     PassDims {
         hidden: hp.n_embd,
         n_kv: hp.kv.iter().copied().max().unwrap_or(0),
@@ -196,10 +216,11 @@ mod tests {
     use super::super::spec::tests::{CONV, HEAD, INNER, KV, geo, keys, tensors};
     use super::{
         PASS_ROWS, PassDims, PlaceError, PlanInputs, describe, pass_bytes, pass_dims,
-        pass_reserve_bytes,
+        pass_reserve_bytes, sites_by_width,
     };
     use crate::arch::hybrid::Experts;
     use crate::arch::synthetic::{V, header_shaped};
+    use crate::placement::kernels::wide_act_bytes;
     use crate::placement::workstation;
     use crate::placement::{KvBytes, PlanLevers};
 
@@ -312,6 +333,93 @@ mod tests {
                 (256, vec![GgmlType::Q4_K, GgmlType::Q8_0]),
             ],
         }
+    }
+
+    /// One grouping of the pass's sites: the same widths and types in, the same groups out for
+    /// the plan's file types and the load's site types, a width's types the distinct ones in first
+    /// seen order, so a mix a file holds (per-layer types of one width, a type no dense site
+    /// reads) groups one way. The forms those groups count are the plan's one rule
+    /// ([`wide_act_bytes`]): a width read by a Q5_0 and a Q8_0 site holds the union of their
+    /// forms, and one read by a type with no dense site holds none.
+    #[test]
+    fn the_pass_groups_a_mixed_type_header_one_way() {
+        let sites = [
+            (3136, GgmlType::Q5_0),
+            (3136, GgmlType::Q8_0),
+            (3136, GgmlType::Q5_0),
+            (4096, GgmlType::Q4_K),
+            (3136, GgmlType::Q4_K),
+            (1792, GgmlType::F16),
+            (1792, GgmlType::BF16),
+        ];
+        let by_width = sites_by_width(sites);
+        assert_eq!(
+            by_width,
+            vec![
+                (3136, vec![GgmlType::Q5_0, GgmlType::Q8_0, GgmlType::Q4_K]),
+                (4096, vec![GgmlType::Q4_K]),
+                (1792, vec![GgmlType::F16, GgmlType::BF16]),
+            ]
+        );
+        // The same grouping over a stand-in type (the load's site type) is the same shape.
+        let id = |ty: GgmlType| match ty {
+            GgmlType::Q5_0 => 0u8,
+            GgmlType::Q8_0 => 1,
+            GgmlType::Q4_K => 2,
+            GgmlType::F16 => 3,
+            _ => 4,
+        };
+        let ids = sites.map(|(k, ty)| (k, id(ty)));
+        let load = sites_by_width(ids);
+        assert_eq!(
+            load.iter()
+                .map(|(k, tys)| (*k, tys.len()))
+                .collect::<Vec<_>>(),
+            by_width
+                .iter()
+                .map(|(k, tys)| (*k, tys.len()))
+                .collect::<Vec<_>>()
+        );
+        // A width's forms are the union of its sites' forms, whatever order the types come in,
+        // and the pass counts each width once.
+        let rows: usize = 512;
+        let union = |tys: &[GgmlType]| wide_act_bytes(tys.iter().copied(), rows as u64, 3136);
+        assert_eq!(
+            union(&[GgmlType::Q5_0, GgmlType::Q8_0, GgmlType::Q4_K]),
+            union(&[GgmlType::Q4_K, GgmlType::Q8_0, GgmlType::Q5_0])
+        );
+        assert!(
+            union(&[GgmlType::Q5_0, GgmlType::Q4_K]) > union(&[GgmlType::Q5_0]),
+            "a K-quant site adds the q8_1 blocks of 128 beside the Q5_0 site's blocks of 32"
+        );
+        assert_eq!(
+            union(&[GgmlType::Q5_0, GgmlType::Q5_0]),
+            union(&[GgmlType::Q5_0])
+        );
+        let dims = |sites: Vec<(usize, Vec<GgmlType>)>| PassDims {
+            hidden: 3136,
+            n_kv: 0,
+            n_head: 0,
+            in_proj: 0,
+            d_inner: 0,
+            ssm_heads: 0,
+            conv_dim: 0,
+            ff: 0,
+            sites,
+        };
+        let mixed = pass_bytes(&dims(by_width.clone()), rows);
+        let split = pass_bytes(
+            &dims(vec![
+                (3136, vec![GgmlType::Q4_K, GgmlType::Q8_0, GgmlType::Q5_0]),
+                (4096, vec![GgmlType::Q4_K]),
+                (1792, vec![GgmlType::BF16, GgmlType::F16]),
+            ]),
+            rows,
+        );
+        assert_eq!(
+            mixed, split,
+            "the order a width's types come in moves no byte"
+        );
     }
 
     /// The pass's bytes are every buffer the body cuts, term by term, and each term is in the

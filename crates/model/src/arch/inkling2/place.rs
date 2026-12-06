@@ -135,7 +135,11 @@ impl Inputs {
         // count ([`CardTotals::grow_prompt`](crate::placement::CardTotals::grow_prompt)), as every
         // hybrid seat's is ([`crate::arch::hybrid`]): the card-byte invariant's count holds the
         // buffers the load makes, 226,754,140 B on the inkling2 fixture at 512 rows, which the
-        // reserve alone left outside every term of the card.
+        // reserve alone left outside every term of the card. The reserve leaves every card's
+        // expert budget (one budget formula for the expert rule), but the term is the stage card's
+        // alone: the pass's buffers are made where the layers run and the rows of a pass live, the
+        // card that runs layer 0 (`plan.cards[0]`, as [`CardTotals::stage_rows_bytes`] is its too);
+        // a card the pass is not made on keeps its reserve as unspent room.
         if let Some(stage) = plan.cards.first_mut() {
             stage.grow_prompt(reserve);
         }
