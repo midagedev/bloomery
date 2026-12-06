@@ -120,7 +120,7 @@ unless `--mmproj` loads an image encoder, a prompt with more than 4,096 ids past
 calls that end at multiples of 4,096 positions, one a round between the other streams' rounds. The cut calls give the
 same bits and the same cached prefixes as the one call.
 
-**Seats with one slot.** The nemotron, raon1, solar2 and musespark seats serve one slot, and the decide seat one
+**Seats with one slot.** The nemotron, ergo, raon1, solar2 and musespark seats serve one slot, and the decide seat one
 request at a time; `--parallel` above 1 is refused by name there.
 
 ## 4. Speculative decoding

@@ -4,6 +4,7 @@
 
 | Model | Recommended file | How it runs |
 |---|---|---|
+| Amazon Ergo | [`Amazon-Ergo-mixed`](https://huggingface.co/midagedev/Amazon-Ergo-GGUF) (midagedev: our unofficial GGUF, 336.04 GB in 13 shards, written by `bloomery-quantize` from ggml-org's MXFP4 file with an importance matrix the engine collected on Ergo's own decode steps; the routed stacks Q3_K, IQ2_XXS and IQ1_S, the trunk Q8_0) | the trunk and part of the routed experts on the card, the host tier beside it, and the experts the host's RAM cannot hold paged from NVMe (`ergo` seat: one slot, a prompt read in passes of 512 rows, no prompt cache). One RTX 5090 with 251 GiB of RAM ran it. |
 | DeepSeek-V4.1-Flash | [`bq3km`](https://huggingface.co/midagedev/DeepSeek-V4.1-Flash-1017-GGUF) (midagedev: a Q3_K_M layout made with bloomery's own imatrix, closer to the reference than vcruz305's `Q3_K_M` at the same speed) | GPU + CPU experts; 256 GB of RAM, or less with the NVMe expert tier |
 | GLM-5.3-Flash | [`UD-Q4_K_XL`](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) (unsloth) | GPU + CPU experts (the NVMe expert tier where RAM falls short; on an integrated GPU the card computes the tier's experts at decode); sparse attention past 2,051 positions |
 | Qwen3.8-Flash-Next | [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) (unsloth) | GPU + CPU experts (the NVMe expert tier where RAM falls short) |
@@ -52,6 +53,7 @@ A 32 GB card (RTX 5090) has no column here: [One 32 GB card](#one-32-gb-card-rtx
 
 | Model | GPU | Host RAM | Disk (the file) |
 |---|---|---|---|
+| Amazon Ergo mixed (our GGUF) | one RTX 5090: the trunk and 317 of the 16,128 routed experts on the card at a context of 32,768 (474 at 2,048) | 251 GiB ran it: 245.4 GB of experts in RAM and 60.8 GB paged from NVMe at that context. No run on a smaller host is recorded | 336.04 GB (13 shards) |
 | Clef-Flash | 12 GB covers every quantization (the files run 4.80–9.68 GB) | any | 4.8–9.7 GB; a `qwen35`-layout file adds the release's head (243 MB, fetched) |
 | lev `Q4_K_M` | 6.12 GB at its default 16,384 context (the server's fit line) | any | 3.0 GB |
 | Qwen3.6-35B `Q4_K_M` | 24 GB whole, or 12–16 GB split (automatic) | 32 GB whole; about 10 GB free beside a small card | 21.2 GB |
@@ -77,8 +79,8 @@ DeepSeek-V4.1-Flash-1017's Unsloth Dynamic V3.1 files (`unsloth/DeepSeek-V4.1-Fl
 Qwen3.8-Flash-Next's Unsloth Dynamic V3.1 low-bit files (`UD-IQ2_XS` and the other `UD-IQ*`, `UD-Q2_*` variants of the repo since 2026-11-06) carry an IQ4_XS `token_embd` and Q2_0 routed downs; the card runs both (`embed_rows_iq4xs`, `q2_0_gemv_sel32` and `gemm_q2_0`). A Q5_0 routed down has no card kernel yet, so its layer's experts stay on the host (one layer of `UD-IQ2_XS`; the plan names it). `UD-IQ2_XS` was planned at `a` and `bp` and served one English and one Korean request on the RTX A6000 at ctx 8,192; its speed has not been measured.
 Sage-A1.5's `Q4_K_M` plans the same weight bytes as Qwen3.6-35B's too (21,311,258,624 B, `--plan` on both files). It passes the `qwen3` serve gate, and it answers with thinking on and off, calls tools on `/v1/chat/completions` and reads an image through its `mmproj`. `BLOOMERY_DRAFT=mtp` drafts its next-token layer on a whole-card load of one sequence; a media load, a placed load and `--parallel` above 1 refuse it by name.
 
-**The NVMe expert tier** (Qwen3.8, GLM-5.3, V4.1, MiniMax-M3, Muse Spark, Solar-Open2, Flint and the Nemotron-H MoE models): when the host RAM cannot hold the experts the plan leaves on the
-host, the plan pages the overflow through a RAM arena filled from the model file on NVMe. The tokens equal the
+**The NVMe expert tier** (Qwen3.8, GLM-5.3, V4.1, MiniMax-M3, Muse Spark, Solar-Open2, Flint, Amazon Ergo and the Nemotron-H MoE models): when the host RAM cannot hold the experts the plan leaves on the
+host, the plan pages the overflow through a RAM arena filled from the model file on NVMe (Amazon Ergo's mixed file on our workstation has no arena and pages its id tail through the file mapping). The tokens equal the
 all-RAM load's where the host computes the arena's experts; where GLM-5.3's card computes them at decode, they can
 part from it ([Serving](serving.md)). The plan line and the
 `nvtier` record name the arena and the paged bytes. The limits of a paged load are in [Serving](serving.md#54-when-the-host-cannot-hold-the-experts-either).
@@ -124,6 +126,7 @@ are in the README's status table, and a contributor's in
 | DeepSeek-V4.1-Flash `bq3km` (347.4 GB) | At ctx 16,384 the card holds about 26.6 GB of the 258.8 GB of the 15,360 routed experts, and the host leg is about 232 GB [derived from the plan line]. Each position of context adds 40,960 bytes of host shadow per slot [derived]. | By room, in the next table. |
 | GLM-5.3-Flash, MiniMax-M3, Muse Spark Open, Solar-Open2 | The card holds the dense layers, the attention, the KV cache and as many routed experts as fit; the host holds the rest, and the NVMe tier pages what the host's room cannot hold ([Serving](serving.md#54-when-the-host-cannot-hold-the-experts-either)). | No figure for 32 GB: `--plan` on the file gives it. |
 | MiMo-V2.6-Flash, MiniMax-M3.1-Flash | The same split, with no NVMe tier: a room that cannot hold the host leg is refused by name. | No figure for 32 GB: `--plan` on the file gives it. |
+| Amazon Ergo mixed (336.04 GB, our GGUF) | `bloomery-serve --model ergo` at `--ctx 32768` (its one real-file run): the card holds the trunk and 317 of the 16,128 routed experts (4.42 GB); the host tier serves the other 15,811: 245.4 GB in RAM and 60.8 GB of the id tail paged from NVMe through the file mapping. `generate_ergo --plan --room read` at a context of 2,048 puts 474 on the card (6.62 GB; 243.0 GB in RAM, 60.96 GB paged; 443 at `--ctx 8192`). | 251 GiB on the workstation the plans were read on; no figure for a smaller host. |
 
 The room is the host's `MemAvailable` less 512 MiB, at most 263.4 GB. A host of 64, 96, 128, 192 and 256 GiB reads a
 room of about 60, 94, 128, 195 and 263 GB [assumed: `MemAvailable` is about 98 % of the RAM less 6.7 GB; read `free -b`

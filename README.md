@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.3">0.4.3 release notes</a> ·
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.4">0.4.4 release notes</a> ·
   <a href="docs/models.md">Models</a> ·
   <a href="docs/serving.md">Serving</a> ·
   <a href="docs/agents.md">Agents</a> ·
@@ -50,9 +50,9 @@ fast card set, see [Which coding agent](docs/agents.md#which-coding-agent).
 - **Models larger than the cards, and larger than the host's RAM.** The routed experts live on the cards and in host
   RAM, and the engine moves the experts it calls most onto the card while it runs. bloomery serves Muse Spark Open
   816B-A42B (225.6 GB of weights) and MiniMax-M3.1-Flash (250.1 GB, or 143.9 GB as Unsloth's 2-bit GGUF) on two cards
-  with 72 GB between them. When the RAM
+  with 72 GB between them, and Amazon Ergo (336.04 GB) on one RTX 5090 with host RAM and NVMe. When the RAM
   cannot hold the host's share either, Qwen3.8, GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Muse Spark
-  Open, Solar-Open2 and the Nemotron-3.5 MoE models page the rest from NVMe.
+  Open, Solar-Open2, Amazon Ergo and the Nemotron-3.5 MoE models page the rest from NVMe.
 - **Checkpoint folders as downloaded.** MiniMax-M3.1-Flash loads from its vendor's NVFP4 safetensors folder, and
   Qwen3.8 / Qwen4-35B-A3B from their NVFP4 or FP4-Local folders, with no conversion and no requant. Everything else loads from GGUF.
 - **Apple Silicon.** A Metal backend serves Qwen4-35B-A3B, Qwen3.6-35B-A3B, and Qwen3-30B-A3B on a Mac GPU. The verified path is
@@ -124,12 +124,12 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # or the plain tarball
-tar -xzf bloomery-0.4.3-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.3-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.4-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.4-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
 The tarballs are on the [releases page](https://github.com/midagedev/bloomery/releases)
-([0.4.3](https://github.com/midagedev/bloomery/releases/tag/v0.4.3)).
+([0.4.4](https://github.com/midagedev/bloomery/releases/tag/v0.4.4)).
 
 From 0.3.11 the release carries an archive for the RTX 50 series (`linux-x86_64-cuda-sm120a`, compute capability 12.0:
 the RTX 5090 and the RTX PRO Blackwell cards), built for the Blackwell FP4 and FP8 tensor cores. The installer takes it
@@ -143,8 +143,8 @@ page.
 
 ### Windows (native)
 
-From 0.4.1 the release carries a Windows archive, `bloomery-0.4.3-windows-x86_64-cuda-sm120a.zip` in this release, on the
-[releases page](https://github.com/midagedev/bloomery/releases/tag/v0.4.3) with its `.sha256`. It is a preview: it has
+From 0.4.1 the release carries a Windows archive, `bloomery-0.4.4-windows-x86_64-cuda-sm120a.zip` in this release, on the
+[releases page](https://github.com/midagedev/bloomery/releases/tag/v0.4.4) with its `.sha256`. It is a preview: it has
 run on one RTX 5090 (Windows 11) and loads on no other kind of card.
 
 The machine needs Windows 10 or 11 on x86-64 with AVX2 and FMA, an NVIDIA card of compute capability 12.0 (the RTX 50
@@ -152,14 +152,14 @@ series and the RTX PRO Blackwell cards) and a driver for CUDA 13.1 or newer (an 
 archive carries its own Visual C++ runtime DLL, and no CUDA toolkit is needed. The installer, Homebrew and Docker do not
 take this archive: unpack the zip.
 
-From 0.4.3 the release also carries `bloomery-0.4.3-windows-x86_64-cuda-sm86.zip`, for a card of compute capability 8.6
+From 0.4.3 the release also carries `bloomery-0.4.4-windows-x86_64-cuda-sm86.zip`, for a card of compute capability 8.6
 or newer (the RTX 30 series on; the driver compiles its PTX for the card on the first start). It has started and answered
 a request on one RTX 5090 (Windows 11); no RTX 30 or 40 card has run it yet. `tools/release/build-windows.sh` builds it
 with `BLOOMERY_ARCH=sm_86`.
 
 ```powershell
-Expand-Archive bloomery-0.4.3-windows-x86_64-cuda-sm120a.zip -DestinationPath .
-cd bloomery-0.4.3-windows-x86_64-cuda-sm120a
+Expand-Archive bloomery-0.4.4-windows-x86_64-cuda-sm120a.zip -DestinationPath .
+cd bloomery-0.4.4-windows-x86_64-cuda-sm120a
 bin\bloomery-serve.exe --recommend --json                    # what this machine can serve
 bin\bloomery-serve.exe --model inkling-2-mini --port 8080    # or -m C:\models\model.gguf for a file you have
 ```
@@ -195,7 +195,7 @@ The Mac needs macOS 26.2 or newer; the binaries are signed and notarized. The se
 brew install midagedev/tap/bloomery
 bloomery-serve-metal -m PATH/Qwen3.6-35B-A3B-Q4_K_M.gguf
 
-# or the same installer as on Linux (bloomery-0.4.3-macos-arm64-metal.tar.gz on the releases page)
+# or the same installer as on Linux (bloomery-0.4.4-macos-arm64-metal.tar.gz on the releases page)
 curl -fsSL https://raw.githubusercontent.com/midagedev/bloomery/main/tools/release/install.sh | sh
 ~/.local/bin/bloomery-serve-metal -m PATH/Qwen3.6-35B-A3B-Q4_K_M.gguf
 ```
@@ -263,6 +263,7 @@ These seats serve a file or a checkpoint folder on disk (`-m PATH`):
 | `solar2` | Solar-Open2-250B, two cards | the GGUF, with `--place bp` |
 | `mistrallarge4` | Mistral Large 4 (1T, 52B active) | unsloth's `UD-IQ1_S` or Mix-256G GGUF; `--place a` on one 24 GB card |
 | `raon1` | Raon-1-mini-preview | `raon-1-mini-preview-Q4_K_M.gguf`, its DFlash2 draft file beside it |
+| `ergo` | [Amazon Ergo](https://huggingface.co/midagedev/Amazon-Ergo-GGUF) (our unofficial GGUF, 336.04 GB in 13 shards) | `Amazon-Ergo-mixed-00001-of-00013.gguf` |
 
 The server has one slot, so a second request waits for the first. `--parallel 4 --slot-ctx 32768` serves four
 requests at once with 32,768 positions each; unset, a slot takes 262,144 positions where its plan holds them, and
@@ -387,13 +388,45 @@ Ada cards (sm_89) have no report yet, and AMD GPUs are not supported yet. On an 
 accelerators for the prompt's GEMMs. What each part of the machine costs in a decode step:
 [`docs/HARDWARE.md`](docs/HARDWARE.md).
 
-## Status (0.4.3)
+## Status (0.4.4)
 
 Four common machines, one table each, tok/s. Every other record (two cards, the RTX 3090 and RTX A6000 that left our
 workstation, older releases, other cards and Macs, the reference engines) is in [`docs/numbers.md`](docs/numbers.md),
 with its machine and conditions. Each table names the release or commit it was measured on; the rows this table carried
 through 0.3.17 (the 0.3.15, 0.3.16 and 0.3.17 binaries) are in the
 [0.3.17 README](https://github.com/midagedev/bloomery/blob/v0.3.17/README.md#status-0317).
+
+0.4.4 is the first release that serves **Amazon Ergo**: `bloomery-serve --model ergo -m Amazon-Ergo-mixed-00001-of-00013.gguf`,
+one slot, its chat template read from the file, tool calls returned as `tool_calls` (OpenAI) and `tool_use` (Anthropic).
+The engine runs its forward pass on the card and the host tier, reads routed expert stacks of IQ1_S,
+IQ2_XXS and Q3_K, reads a prompt in batched passes of 512 rows, and pages the experts the host's RAM cannot hold from
+NVMe. Our GGUF is unofficial (it is not an Amazon release): [`midagedev/Amazon-Ergo-GGUF`](https://huggingface.co/midagedev/Amazon-Ergo-GGUF),
+336.04 GB in 13 shards, written by `bloomery-quantize` from ggml-org's MXFP4 file with an importance matrix the engine
+collected on Ergo's own decode steps. On our workstation (one RTX 5090 32 GB, the file on NVMe) `generate_ergo`'s plan
+at a context of 2,048 keeps 474 of the 16,128 routed experts on the card, 243.0 GB of experts in host RAM and 60.96 GB
+on the NVMe tier. Greedy, 128 tokens, one load a row, through a source build's `generate_ergo` (not through
+`bloomery-serve`), at a context of 2,048 for the 512-id rows and 8,192 for the others. The synthetic-id rows generate a
+repeated control token, so they time a step, not an answer:
+
+| Prompt | Prompt tok/s | Decode tok/s |
+|---|---|---|
+| 512 synthetic ids, two loads | 29.9 / 29.4 | 6.66 / 6.30 |
+| 4,096 synthetic ids | 32.7 | 7.03 |
+| the first 4,096 ids of this README | 26.0 | 7.15 |
+
+A Korean chat prompt of 65 ids decoded at 6.53 tok/s. Through `bloomery-serve` the file has one untimed run: at
+`--ctx 32768` the plan kept 317 of the routed experts on the card, the load took 44.3 s, and one English and one Korean
+chat were answered. Its limits are the first ones under Known limits.
+
+**Inkling 2 Small** decodes faster on one RTX 5090. Its mixed load (`UD-Q2_K_XL`, 2,228 experts on the card) now runs
+adaptive expert residency by default: after a 512-id prompt, 128 tokens at temperature 0, `--ctx-size 32768`, one fresh
+server a row, six rounds, decode read 21.20 tok/s with `BLOOMERY_RESIDENCY=off` and 26.59 tok/s at the default
+(+25.4 % ± 3.6 %), and the prompt rate did not move (83.22 against 82.83 tok/s). The serve seats then pin their engine
+thread to the worker pool's dispatcher slot: a second sitting on the same conditions read 26.88 → 30.48 tok/s
+(+13.38 % ± 3.58 %) and prompt 81.96 → 84.79 tok/s (+3.45 %). The two readings are separate sittings and are not
+multiplied. With residency on, the Small's tokens depend on the request history, as on V4.1 and GLM-5.3; the lever at
+`off` gives repeatable tokens. Every seat but the CPU, `decide` and `raon1` ones pins its thread, and
+`BLOOMERY_PIN_MAIN=0` leaves it floating.
 
 0.4.3 is a fix release. An outside report of Qwen4-35B-A3B on a 12 GB card with a small RAM drove it: a start with no
 flags on a small host fits the context instead of refusing, an unset context stops at 262,144 so it no longer turns the
@@ -541,8 +574,22 @@ release's check:
 Output is checked layer by layer against ik_llama.cpp (V4.1: PPL 2.2401 against 2.2378, same top token 97.46 %), and
 every gate is shown to fail on its defect before the fix lands ([how](docs/performance.md#how-it-is-verified)).
 
-## Known limits (0.4.3)
+## Known limits (0.4.4)
 
+- **Amazon Ergo's GGUF is ours, not Amazon's.** It is an unofficial quantization, and it has run on bloomery only.
+- **Amazon Ergo drifts more in Korean than in English and code.** Against ggml-org's MXFP4 file, the same tensor recipe
+  reads KL 0.85 on one Korean prompt against 0.30 (English) and 0.10 (code), teacher-forced on the original's answer to
+  each prompt. That is three prompts, not a benchmark; most of the Korean drift comes from the IQ1_S layers (31 to 63).
+  A smaller recipe (269.6 GB, IQ2_XXS in place of the Q3_K band) was tried and rejected: it echoed its system prompt
+  instead of answering.
+- **Amazon Ergo is slow, and 336 GB needs NVMe paging.** It decodes at about 7 tok/s on one RTX 5090 with 251 GiB of
+  RAM, reading about 9.5 GB of experts from RAM a token [derived]. The host's RAM holds 243.0 to 245.4 GB of the
+  experts and about 61 GB are paged through the file mapping with no arena (the two plans in Status), so a step reads
+  from the drive when the page cache has dropped part of the tail. The speed rows are `generate_ergo`'s on one machine;
+  no speed through `bloomery-serve` is measured, and a smaller host, a second card and a Mac have no run recorded.
+- **The `ergo` seat serves one sequence.** `--parallel` above 1 is refused by name. It keeps no prompt cache: a
+  snapshot and a resume are refused, and a request reuses what the slot holds only within the attention window's reach
+  (513 positions [derived]), so a longer cut feeds the whole prompt again.
 - Qwen4-35B-A3B image input: an image stays in the prompt cache only while the checkpoint at its end is kept. A slot
   keeps one checkpoint per 4,096 positions plus one, oldest first, so after a few turns, or at a small `--ctx-size`
   (4,096 keeps two), the next question about the same image encodes it again. The cache matches an image by its file
@@ -604,7 +651,7 @@ every gate is shown to fail on its defect before the fix lands ([how](docs/perfo
   read for it (its template has no such switch).
 - DeepSeek V4.1 on two cards (`--place bp`) is not faster than one card (`--place a`). Unset `--place` picks `a`.
 - The `nemotron`, `raon1`, `solar2` and `musespark` seats serve one slot; `--parallel` above 1 is refused by name.
-  The `nemotron`, `raon1` and `solar2` seats keep no saved prompt states.
+  The `ergo`, `nemotron`, `raon1` and `solar2` seats keep no saved prompt states.
 - `--place bp` is refused by name on the `nemotron` seat, Qwen3.6 and Qwen3-30B; they run one card plus the host tier.
 - Nemotron-3.5-Lightning `UD-Q4_K_XL` is a placed load: its whole-card expert body is IQ2_XXS, and the other expert
   types stay on the host.
