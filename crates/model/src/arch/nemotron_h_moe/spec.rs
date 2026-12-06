@@ -605,14 +605,24 @@ mod tests {
         let budget = half_expert_budget(&whole) + inputs.prompt_reserve;
         let mut small = machine;
         small.cards[0].usable_bytes = budget;
+        // PIN(2026-12-06): the refusal was the free text "requires every expert on one card; N
+        // experts remain on the host", which no search read as short. It is now the plan's short
+        // card ([`crate::placement::PlacementError::CardExpertsFloor`]: the card holds `room` B of
+        // the `need` B of experts), so an unset context searches below the cap for the context
+        // whose cache room holds them all. Stricter than the text (a named variant and its
+        // figures; `PlanRefusal::short` reads it), same intent: the spilled plan is refused. The
+        // mutant that accepts the spill reaches the `other` arm, red as before.
+        use crate::placement::ctx_ask::PlanRefusal;
         match inputs.plan(&small, 4, &levers) {
-            Err(e) => assert!(
-                e.to_string()
-                    .contains("nemotron_h_moe requires every expert on one card; ")
-                    && e.to_string().contains(" experts remain on the host"),
-                "{e}"
-            ),
-            other => panic!("{other:?}, a spilled plan, not the expert refusal"),
+            Err(
+                e @ super::super::place::PlaceError::Placement(
+                    crate::placement::PlacementError::CardExpertsFloor { need, room, .. },
+                ),
+            ) => {
+                assert!(room < need, "{room} {need}");
+                assert!(e.short().is_some(), "a search below reads {e} as short");
+            }
+            other => panic!("{other:?}, a spilled plan, not the card's expert refusal"),
         }
     }
 

@@ -664,7 +664,9 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         Some(_) => inputs.with_lanes(VERIFY_LANES),
         None => inputs,
     };
-    let mut machine = place.machine_untiered()?(inputs.model.layers);
+    // The body's load uploads every tensor, the token table (K-quant rows read by the card's
+    // `embed_rows_kquant`) included, so the plan counts it on the card ([`Place::machine_whole`]).
+    let mut machine = place.machine_whole()?(inputs.model.layers);
     if let Some(d) = &draft {
         machine.reserve(draft_reserve(Device::Card(0), d.reserve))?;
     }

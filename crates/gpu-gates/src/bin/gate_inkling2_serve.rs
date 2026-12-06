@@ -46,18 +46,31 @@
 //!   plan's card terms at the context it loaded (`plan_hold::judge`): at least the plan's four
 //!   formulas (dense, experts, kv, stage_rows) and at most the plan's card bytes. The plan's card
 //!   bytes are the `need` record's, and this gate's own plan at the context reproduces them
-//!   (`plan_hold::same_plan`; `Inputs::read` with no verify window, the census's card untiered,
-//!   the body's `plan`). The plan counts the prompt pass's buffers as the card's prompt term
-//!   (`place::Inputs::plan`); until 2026-12-06 it kept them out of the expert budget and counted
-//!   them in no term, and the load stood 12,954,788 B past the plan's card bytes at every
-//!   context. The whole-card load also holds the token table on the card, which the plan leaves
-//!   on the host (492,106,752 B on the fixture, measured 2026-12-06 from the resident weights:
-//!   the plan's dense formula is the load's dense weights less it): the card's assumed context
-//!   term covers it here, so this clause does not see it. FAIL-first: the plan counting half a
-//!   position's cost puts its card bytes under what the load holds, and the clause is red; the
-//!   prompt term not grown (2026-12-06) puts the load 12,954,788 B past the plan at all three
-//!   contexts; a default, a largest context and a refusal read from one plan function stay
-//!   consistent under either, which is why no other clause here saw it.
+//!   (`plan_hold::same_plan`; `Inputs::read` with no verify window, the census's whole-card
+//!   machine [`Place::machine_whole`], the body's `plan`). The plan counts the prompt pass's
+//!   buffers as the card's prompt term (`place::Inputs::plan`); until 2026-12-06 it kept them out
+//!   of the expert budget and counted them in no term, and the load stood 12,954,788 B past the
+//!   plan's card bytes at every context. The whole-card load also holds the token table on the
+//!   card (492,106,752 B on the fixture, measured 2026-12-06 from the resident weights), and
+//!   since round tokplan (2026-12-06) the plan counts it there (the seat plans a whole-card shape
+//!   over `Place::machine_whole`, whose stage card holds the table; a placed shape plans over the
+//!   untiered machine, its rows gathered on the host): the plan's dense formula is the load's
+//!   dense weights (1,434,128,384 B on the fixture). Measured on the box's RTX 5090 after it
+//!   (`ctx` 88,064, the edge): the load holds 6,795,044,004 B, the plan 7,501,674,076 B,
+//!   6,550,042,624 B of them the formulas (dense 1,434,128,384, experts 3,538,956,288, kv
+//!   1,576,957,952) and 951,631,452 B set aside (rounding 120,897,536, scratch 67,108,864, context
+//!   536,870,912, prompt 226,754,140); the load holds 245,001,380 B beside the formulas, 169,759,160
+//!   B of the plan's count under the context term unspent, the same at [`LOW_CTX`]. Before it the
+//!   context term, which no tally holds, covered the table and the clause did not see it: the
+//!   band's edge (the plan's card bytes less the context term) read the load 323,071,560 B past
+//!   the plan on the fixture. FAIL-first: the plan counting half a position's cost puts its card
+//!   bytes under what the load holds, and the clause is red; the prompt term not grown
+//!   (2026-12-06) puts the load 12,954,788 B past the plan at all three contexts; the table left
+//!   on the host (the seat's plan over `machine_untiered`, as on the main of 2026-12-06) puts the
+//!   load 323,071,560 B past the band's edge [measured]; a gate plan and a seat plan over different
+//!   machines differ in card bytes, so `plan_hold::same_plan` is red too [derived, not run]; a
+//!   default, a largest context and a refusal read from one plan function stay consistent under
+//!   any of them, which is why no other clause here saw it.
 //! - `load_grows_as_the_plan_counts`: the `off` servers at the edge and at [`LOW_CTX`] differ in
 //!   `resident_bytes` by exactly what the plan's formulas differ by (`plan_hold::grows`), the
 //!   constants the load holds beside them (the step and pass buffers) cancelling. FAIL-first: a
@@ -1669,7 +1682,7 @@ mod gate {
         let inputs = Inputs::read(&split).map_err(|e| format!("{}: {e}", file.display()))?;
         let census = gpu_census::census()?;
         let place = generate::Place::choose_untiered(None, &census, "inkling2")?.place;
-        let machine = (place.machine_untiered()?)(inputs.model.layers);
+        let machine = (place.machine_whole()?)(inputs.model.layers);
         let plan = inputs.plan(
             &machine,
             ctx,

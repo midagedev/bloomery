@@ -1,0 +1,35 @@
+# Round tokplan: does reading Nemotron 3 Nano's token table on the host (one dequantized row copied to the card a
+# step, a pass's rows a pass) cost prefill or decode speed beside the card's own lookup kernel? The plan leaves the
+# table on the host and the whole-card load puts it on the card (282,591,232 B, planfix); the lead's rule picks the
+# plan (B) or the load (A) by this number. Same binary, one lever (BLOOMERY_EMBED_HOST=1, a probe row that leaves
+# with the verdict); the card's table is loaded and unread in both arms.
+# [derived] (docs: tokplan paper.md) the host adds, a 512-row pass: scalar dequant of 1.61 M Q5_0 values at 1..2 /ns
+#   (0.8..1.6 ms) + a 6.4 MB pageable H2D (0.3..0.6 ms) = 1.1..2.2 ms, all exposed at D = 512 (one pass, the host has
+#   nothing ahead of it to hide under); the base pass is ~14 ms at 27 rows (gate_nemotron_serve's own request, not a
+#   timing run) and a few tens of ms at 512 rows [assumed 30..60], so -1.5..-5 % of pp.
+# [derived] decode: dequant 1.6..3.1 us + three small H2D (row, pos, n_keys) 12..18 us + a D2D node 1..2 us = 15..23 us
+#   a step against 2.33 ms [gate_nemotron_serve's request on this box, 428.5 tok/s, not a timing run]: -0.6..-1.0 %,
+#   read from the same rows, below this card's ruler at 8 rounds (0.64 %), so it is no term of this card.
+# [resource timeline, a 512-row pass] host CPU 1.1..2.2 ms of gather and enqueue before the first launch; card 30..60 ms;
+#   PCIe 6.4 MB = 0.3 ms; host DRAM 1.1 MB; NVMe 0. Wall = host gather + card at D = 512 (nothing to overlap with);
+#   at D = 4096 the gather of passes 2..8 sits under the card (the host runs ahead: no sync before the last pass).
+kind: ab
+question: does the host's token-table gather (Nano, Q5_0, 512 rows a pass) cost nemotron_h's prompt-pass rate at D = 512
+  by more than the ruler on the one RTX 5090?
+term: pp tok/s @ D=512, depth 0, NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf, bloomery-serve at the serving defaults
+  (BLOOMERY_EMBED_HOST=1 arm - unset arm) / unset arm, RTX 5090, one fresh server a round and arm, server timings
+  prompt_per_second
+unit: %
+predict: -5.0..-1.5
+rounds: 8
+condition: one lease, BLOOMERY_TIMING_GPU the 5090, no [cpu-busy], [other-busy] or [cold] tag on any row; both arms'
+  `ready` events name the same place and ctx; the arms rotate every round (BLOOMERY_AB_ROUNDS=8 just depth-serve
+  bloomery-tokplan:512 env=BLOOMERY_EMBED_HOST=1:bloomery-tokplan:512); the base arm's tg and pp rows are read
+  against 428 tok/s and the gate's 27-id prompt; ComfyUI down (witness block's card line before and after)
+decide-in: B - the plain host path costs measurable prefill; the plan counts the table on the card (a token-table term for
+  the whole-card seats), defaults re-read; design S (stage raw rows, run the card's lookup kernel, no host dequant) is
+  the proposal that could still make A win
+decide-below: B and read the host gather rate: the loss is past -5 %, so the scalar dequant or the pageable copy is
+  slower than the rates assumed; record it beside the proposal for design S
+decide-above: A - the host table costs under 1.5 % of one pass and the pass is the worst case; read tg from the same
+  rows: if tg is also inside the ruler, build A through one common owner for the three whole-card seats

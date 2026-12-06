@@ -362,6 +362,23 @@ pub fn plan_on(spec: CardSpec, layers: usize) -> Machine {
     }
 }
 
+/// `machine`'s stage card holding the token embedding whole. [`plan_on`] leaves the table on the
+/// host, where a body that gathers one row a token reads it; a load that uploads every tensor
+/// puts it on the card (the nemotron seats, inkling2's whole-card shape: 282,591,232 B on the
+/// Nemotron 3 Nano fixture, 492,106,752 B on the Inkling 2 one), so its plan counts it there.
+/// [`placed_on`] and the gates' `Place::machine_whole` both call it.
+///
+/// # Panics
+///
+/// When the machine has no stage card.
+pub fn token_on_stage(machine: &mut Machine) {
+    machine
+        .cards
+        .first_mut()
+        .expect("a plan has a stage card")
+        .token_embedding = true;
+}
+
 /// The machine a placed load runs on: [`plan_on`] with the token embedding
 /// on the card too and `scratch` bytes of scratch, the program's own figure
 /// (its m = 1 scratch and what its load's arenas hold beyond it). No expert
@@ -369,9 +386,8 @@ pub fn plan_on(spec: CardSpec, layers: usize) -> Machine {
 #[must_use]
 pub fn placed_on(spec: CardSpec, layers: usize, scratch: u64) -> Machine {
     let mut machine = plan_on(spec, layers);
-    let card = &mut machine.cards[0];
-    card.token_embedding = true;
-    card.scratch_bytes = scratch;
+    token_on_stage(&mut machine);
+    machine.cards[0].scratch_bytes = scratch;
     machine
 }
 

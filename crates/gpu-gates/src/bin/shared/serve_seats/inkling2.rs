@@ -149,7 +149,7 @@ use bloomery_gpu::model::{ChainBody, Rows, StepMode};
 use bloomery_gpu::{Gpu, GpuModel};
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
-    CardNames, ChatSurface, Helper, Pass, Seat, SeatEngine, SeatFlags, TablesAt, Vocab, arm_screen,
+    CardNames, ChatSurface, Helper, Pass, Seat, SeatEngine, SeatFlags, Vocab, arm_screen,
     model_props, note_line, parallel_line, placement_and_tiers, prefill_closing,
     refuse_plain_width, slots_of,
 };
@@ -1538,13 +1538,22 @@ fn unit<P>(probe: Probe<P>) -> Probe<()> {
 /// The machine the seat plans over at `ctx` positions: the placement's, the side model's bytes
 /// set aside ([`beside::reserve_on`]) and, under a DSpark draft, the draft's reserve
 /// ([`OpenDraft::reserve_at`]). Nothing of the lookup's: its verify runs on the body's own pass.
+/// The one place that says where the token table sits: a whole-card plan (the whole shape's, and
+/// every plan under a draft, which asks for the whole-card load) plans over `make_whole`'s
+/// machine, whose stage card counts the table the load uploads; the placed shapes plan over
+/// `make_host_table`'s, whose table stays on the host, where the placed body gathers
+/// its rows.
 fn machine_at(
-    make_machine: impl Fn(usize) -> Machine,
+    (make_host_table, make_whole): (impl Fn(usize) -> Machine, impl Fn(usize) -> Machine),
     (layers, held): (usize, Beside),
-    draft: Option<&OpenDraft>,
+    (shape, draft): (Shape, Option<&OpenDraft>),
     ctx: u64,
 ) -> Result<Machine, PlaceError> {
-    let mut machine = make_machine(layers);
+    let mut machine = if shape == Shape::Whole || draft.is_some() {
+        make_whole(layers)
+    } else {
+        make_host_table(layers)
+    };
     beside::reserve_on(&mut machine, held);
     if let Some(bytes) = draft.map(|d| d.reserve_at(ctx)) {
         machine.reserve(draft_reserve(Device::Card(0), bytes))?;
@@ -1718,8 +1727,10 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         image: vision.as_ref().and_then(|v| v.seat.reserve),
         embedding: side_seat.as_ref().and_then(|s| s.reserve),
     };
-    let make_machine = place.machine_untiered()?;
-    let mut machine = make_machine(inputs.model.layers);
+    let makers = (place.machine_untiered()?, place.machine_whole()?);
+    // The whole-card machine: the shape is read by whether the whole-card plan holds, and the
+    // card's names do not depend on where the table sits.
+    let mut machine = (makers.1)(inputs.model.layers);
     beside::reserve_on(&mut machine, held);
     // The cards' names `/props` and the plan's tiers carry are read while the plan is made.
     let card_names = CardNames::start(&machine);
@@ -1758,7 +1769,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
                    draft: Option<&OpenDraft>,
                    (c, least): (u64, Option<u64>)|
      -> Result<(), PlaceError> {
-        let machine = machine_at(make_machine, (layers, held), draft, c)?;
+        let machine = machine_at(makers, (layers, held), (shape, draft), c)?;
         let plan = plan_on(&machine, (at, &plan_levers), (shape, draft.is_some()), c)?;
         // A mixed load's default context leaves the card leg its share ([`mixed_least`]): under
         // it the plan is short on the card, and the default searches below.
@@ -1773,7 +1784,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         if a.ctx.is_some() || shape != Shape::Mixed {
             return Ok(None);
         }
-        let machine = machine_at(make_machine, (layers, held), draft, SEAT_STEPS.floor)?;
+        let machine = machine_at(makers, (layers, held), (shape, draft), SEAT_STEPS.floor)?;
         let plan = plan_on(
             &machine,
             (at, &plan_levers),
@@ -1867,7 +1878,12 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     eprintln!("{}{}", asked.line(), beside::note(&machine.cards[0]));
     let slot_ctx = usize::try_from(asked.slot_ctx)?;
     // The plan at the chosen context, on the machine the seat keeps for the load's records.
-    let machine = machine_at(make_machine, (layers, held), draft.as_ref(), asked.slot_ctx)?;
+    let machine = machine_at(
+        makers,
+        (layers, held),
+        (shape, draft.as_ref()),
+        asked.slot_ctx,
+    )?;
     let plan = plan_on(
         &machine,
         (&inputs, &plan_levers),
@@ -1905,14 +1921,9 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         );
     }
     // The plan's tiers, which a planned pick and the `plan` event say, are read from the plan the
-    // `/props` placement is made from. The plan leaves the token table on the host; the whole-card
-    // load uploads it, so there it is on the card.
-    let tables = if shape.placed() {
-        TablesAt::Host
-    } else {
-        TablesAt::Card
-    };
-    let (placement, tiers) = placement_and_tiers(NAME, &plan, card_names, tables);
+    // `/props` placement is made from: it holds the token table where the load puts it
+    // ([`machine_at`]).
+    let (placement, tiers) = placement_and_tiers(NAME, &plan, card_names);
     if let Some(tiers) = &tiers {
         start::note_tiers(tiers);
     }
