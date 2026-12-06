@@ -407,7 +407,7 @@ mod tests {
             ff: 0,
             sites,
         };
-        let mixed = pass_bytes(&dims(by_width.clone()), rows);
+        let mixed = pass_bytes(&dims(by_width), rows);
         let split = pass_bytes(
             &dims(vec![
                 (3136, vec![GgmlType::Q4_K, GgmlType::Q8_0, GgmlType::Q5_0]),

@@ -971,7 +971,8 @@ mod tests {
                 "the odd-numbered models' repos {refused:?} are none of the even-numbered ones' \
                  {planned:?}"
             );
-            std::fs::write(dir.join("refuse"), refused.join("\n") + "\n").expect("refuse list");
+            std::fs::write(dir.join("refuse"), format!("{}\n", refused.join("\n")))
+                .expect("refuse list");
             let hub = script(
                 &dir,
                 "hub",
