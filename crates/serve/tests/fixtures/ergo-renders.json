@@ -1,0 +1,991 @@
+{
+  "template": "ergo-chat-template.jinja",
+  "reference": "jinja2 3.1.2 (Python 3.12.3), the Hugging Face chat-template environment (SandboxedEnvironment with trim_blocks, lstrip_blocks and the loopcontrols extension; tojson = json.dumps with ensure_ascii=False, indent=None, separators=None, sort_keys=False as defaults; the globals strftime_now and raise_exception); a case jinja2 refused carries its error in place of a prompt. Script: crates/serve/tests/fixtures/render_ergo.py, run as `python3 render_ergo.py ergo-chat-template.jinja > ergo-renders.json`",
+  "cases": [
+    {
+      "name": "a user turn",
+      "vars": {
+        "messages": [
+          {
+            "content": "Hi",
+            "role": "user"
+          }
+        ],
+        "add_generation_prompt": true
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>Hi<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "a system turn and a user turn",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "  You are terse.\n",
+            "role": "system"
+          },
+          {
+            "content": "Hi",
+            "role": "user"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>  You are terse.\n<ctrl100>\nUser<ctrl0>Hi<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "a developer turn is the system's",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "Be brief.",
+            "role": "developer"
+          },
+          {
+            "content": "Hi",
+            "role": "user"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>Be brief.<ctrl100>\nUser<ctrl0>Hi<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "a Korean user turn",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "안녕하세요. 서울을 소개해 주세요. ☃ \"quoted\" <b>",
+            "role": "user"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>안녕하세요. 서울을 소개해 주세요. ☃ \"quoted\" <b><ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "no generation prompt",
+      "vars": {
+        "add_generation_prompt": false,
+        "messages": [
+          {
+            "content": "Hi",
+            "role": "user"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>Hi<ctrl100>"
+    },
+    {
+      "name": "thinking off closes the span the generation prompt opens",
+      "vars": {
+        "add_generation_prompt": true,
+        "enable_thinking": false,
+        "messages": [
+          {
+            "content": "Hi",
+            "role": "user"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>Hi<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+    },
+    {
+      "name": "a history with the reasoning of every assistant turn",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "What is the capital of France?",
+            "role": "user"
+          },
+          {
+            "content": "Paris.",
+            "reasoning_content": "The user asks for a capital.\n",
+            "role": "assistant"
+          },
+          {
+            "content": "And of Italy?",
+            "role": "user"
+          },
+          {
+            "content": "Hello again.",
+            "reasoning_content": "The user repeats.",
+            "role": "assistant"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>What is the capital of France?<ctrl100>\nAssistant<ctrl0><ctrl1>The user asks for a capital.\n<ctrl2>Paris.<ctrl100>\nUser<ctrl0>And of Italy?<ctrl100>\nAssistant<ctrl0><ctrl1>The user repeats.<ctrl2>Hello again.<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "an assistant turn with no reasoning still has its span",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "Hi",
+            "role": "user"
+          },
+          {
+            "content": "Hello!",
+            "role": "assistant"
+          },
+          {
+            "content": "Again?",
+            "role": "user"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>Hi<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>Hello!<ctrl100>\nUser<ctrl0>Again?<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "content parts",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "Be brief.",
+                "type": "text"
+              },
+              {
+                "text": "No lists.",
+                "type": "text"
+              }
+            ],
+            "role": "system"
+          },
+          {
+            "content": [
+              {
+                "text": "서울 날씨? ☃ \"quoted\" <b>",
+                "type": "text"
+              },
+              "a bare string part"
+            ],
+            "role": "user"
+          },
+          {
+            "content": [
+              {
+                "text": "Sunny.",
+                "type": "text"
+              },
+              {
+                "text": " Cold.",
+                "type": "text"
+              }
+            ],
+            "reasoning_content": [
+              {
+                "text": "Looked it up.",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          {
+            "content": "Thanks.",
+            "role": "user"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>Be brief.No lists.<ctrl100>\nUser<ctrl0>서울 날씨? ☃ \"quoted\" <b>a bare string part<ctrl100>\nAssistant<ctrl0><ctrl1>Looked it up.<ctrl2>Sunny. Cold.<ctrl100>\nUser<ctrl0>Thanks.<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "a null content is an empty turn",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": null,
+            "role": "system"
+          },
+          {
+            "content": null,
+            "role": "user"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0><ctrl100>\nUser<ctrl0><ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "a tool-role turn before any call is a turn of its own",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "12:00",
+            "role": "function"
+          },
+          {
+            "content": "Thanks.",
+            "role": "user"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nCodeExecutor<ctrl0>12:00<ctrl100>\nUser<ctrl0>Thanks.<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "the definitions after the default system turn",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "Hi",
+            "role": "user"
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "description": "Current weather for a city.",
+              "name": "get_weather",
+              "parameters": {
+                "properties": {
+                  "days": {
+                    "type": "integer"
+                  },
+                  "location": {
+                    "description": "City name, e.g. 서울.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "location"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "The time now.",
+              "name": "get_time",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Current weather for a city.\",\"parameters\":{\"properties\":{\"days\":{\"type\":\"integer\"},\"location\":{\"description\":\"City name, e.g. 서울.\",\"type\":\"string\"}},\"required\":[\"location\"],\"type\":\"object\"}}},{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"The time now.\",\"parameters\":{\"properties\":{},\"type\":\"object\"}}}]\n```<ctrl100>\nUser<ctrl0>Hi<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "the definitions after the request's system turn, a later system turn without them",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "You are terse.",
+            "role": "system"
+          },
+          {
+            "content": "No lists.",
+            "role": "system"
+          },
+          {
+            "content": "Weather and time in Seoul?",
+            "role": "user"
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "description": "Current weather for a city.",
+              "name": "get_weather",
+              "parameters": {
+                "properties": {
+                  "days": {
+                    "type": "integer"
+                  },
+                  "location": {
+                    "description": "City name, e.g. 서울.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "location"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "The time now.",
+              "name": "get_time",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are terse.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Current weather for a city.\",\"parameters\":{\"properties\":{\"days\":{\"type\":\"integer\"},\"location\":{\"description\":\"City name, e.g. 서울.\",\"type\":\"string\"}},\"required\":[\"location\"],\"type\":\"object\"}}},{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"The time now.\",\"parameters\":{\"properties\":{},\"type\":\"object\"}}}]\n```<ctrl100>\nSystem<ctrl0>No lists.<ctrl100>\nUser<ctrl0>Weather and time in Seoul?<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "a schema with no type, one typed alone",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "Hi",
+            "role": "user"
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "name": "save_note",
+              "parameters": {
+                "properties": {
+                  "filter": {
+                    "type": "object"
+                  },
+                  "n": {
+                    "minimum": 0.5,
+                    "type": "number"
+                  },
+                  "on": {
+                    "type": "boolean"
+                  },
+                  "tags": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "name": "typed",
+              "parameters": {
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"save_note\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"object\"},\"n\":{\"minimum\":0.5,\"type\":\"number\"},\"on\":{\"type\":\"boolean\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"text\":{\"type\":\"string\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"typed\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]\n```<ctrl100>\nUser<ctrl0>Hi<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "a call and its answer",
+      "vars": {
+        "add_generation_prompt": false,
+        "messages": [
+          {
+            "content": "Weather in Seoul?",
+            "role": "user"
+          },
+          {
+            "content": "",
+            "reasoning_content": "Look it up.",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": {
+                    "days": 3,
+                    "detail": {
+                      "hourly": true,
+                      "n": [
+                        1,
+                        2.5,
+                        null
+                      ]
+                    },
+                    "location": "서울"
+                  },
+                  "name": "get_weather"
+                },
+                "id": "c1",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "{\"temp\": 21}",
+            "role": "tool",
+            "tool_call_id": "c1"
+          },
+          {
+            "content": "21 degrees.",
+            "role": "assistant"
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "description": "Current weather for a city.",
+              "name": "get_weather",
+              "parameters": {
+                "properties": {
+                  "days": {
+                    "type": "integer"
+                  },
+                  "location": {
+                    "description": "City name, e.g. 서울.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "location"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "The time now.",
+              "name": "get_time",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Current weather for a city.\",\"parameters\":{\"properties\":{\"days\":{\"type\":\"integer\"},\"location\":{\"description\":\"City name, e.g. 서울.\",\"type\":\"string\"}},\"required\":[\"location\"],\"type\":\"object\"}}},{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"The time now.\",\"parameters\":{\"properties\":{},\"type\":\"object\"}}}]\n```<ctrl100>\nUser<ctrl0>Weather in Seoul?<ctrl100>\nAssistant<ctrl0><ctrl1>Look it up.<ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"days\":3,\"detail\":{\"hourly\":true,\"n\":[1,2.5,null]},\"location\":\"서울\"}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>{\"temp\": 21}<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>21 degrees.<ctrl100>"
+    },
+    {
+      "name": "two calls, two answers, then a user turn",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "Weather and time in Seoul?",
+            "role": "user"
+          },
+          {
+            "content": "",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": {
+                    "location": "Seoul"
+                  },
+                  "name": "get_weather"
+                },
+                "id": "",
+                "type": "function"
+              },
+              {
+                "function": {
+                  "arguments": {},
+                  "name": "get_time"
+                },
+                "id": "c2",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "12:00",
+            "role": "tool",
+            "tool_call_id": "c2"
+          },
+          {
+            "content": "21",
+            "role": "tool",
+            "tool_call_id": "c1"
+          },
+          {
+            "content": "Thanks.",
+            "role": "user"
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "description": "Current weather for a city.",
+              "name": "get_weather",
+              "parameters": {
+                "properties": {
+                  "days": {
+                    "type": "integer"
+                  },
+                  "location": {
+                    "description": "City name, e.g. 서울.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "location"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "The time now.",
+              "name": "get_time",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Current weather for a city.\",\"parameters\":{\"properties\":{\"days\":{\"type\":\"integer\"},\"location\":{\"description\":\"City name, e.g. 서울.\",\"type\":\"string\"}},\"required\":[\"location\"],\"type\":\"object\"}}},{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"The time now.\",\"parameters\":{\"properties\":{},\"type\":\"object\"}}}]\n```<ctrl100>\nUser<ctrl0>Weather and time in Seoul?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"location\":\"Seoul\"}}<ctrl4><ctrl3>{\"name\":\"get_time\",\"arguments\":{}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>12:00<ctrl100>\nCodeExecutor<ctrl0>21<ctrl100>\nUser<ctrl0>Thanks.<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "an answer matching no call is written after the calls' answers",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "Weather and time in Seoul?",
+            "role": "user"
+          },
+          {
+            "content": "",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": {
+                    "location": "Seoul"
+                  },
+                  "name": "get_weather"
+                },
+                "id": "c1",
+                "type": "function"
+              },
+              {
+                "function": {
+                  "arguments": {},
+                  "name": "get_time"
+                },
+                "id": "c2",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "orphan",
+            "role": "tool",
+            "tool_call_id": "zz"
+          },
+          {
+            "content": "12:00",
+            "role": "tool",
+            "tool_call_id": "c2"
+          },
+          {
+            "content": "21",
+            "role": "tool",
+            "tool_call_id": "c1"
+          },
+          {
+            "content": "later",
+            "role": "tool",
+            "tool_call_id": "yy"
+          },
+          {
+            "content": "Thanks.",
+            "role": "user"
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "description": "Current weather for a city.",
+              "name": "get_weather",
+              "parameters": {
+                "properties": {
+                  "days": {
+                    "type": "integer"
+                  },
+                  "location": {
+                    "description": "City name, e.g. 서울.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "location"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "The time now.",
+              "name": "get_time",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Current weather for a city.\",\"parameters\":{\"properties\":{\"days\":{\"type\":\"integer\"},\"location\":{\"description\":\"City name, e.g. 서울.\",\"type\":\"string\"}},\"required\":[\"location\"],\"type\":\"object\"}}},{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"The time now.\",\"parameters\":{\"properties\":{},\"type\":\"object\"}}}]\n```<ctrl100>\nUser<ctrl0>Weather and time in Seoul?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"location\":\"Seoul\"}}<ctrl4><ctrl3>{\"name\":\"get_time\",\"arguments\":{}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>21<ctrl100>\nCodeExecutor<ctrl0>12:00<ctrl100>\nCodeExecutor<ctrl0>orphan<ctrl100>\nCodeExecutor<ctrl0>later<ctrl100>\nUser<ctrl0>Thanks.<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "a call with no id: its answer matches no call",
+      "vars": {
+        "add_generation_prompt": false,
+        "messages": [
+          {
+            "content": "Time?",
+            "role": "user"
+          },
+          {
+            "content": "",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": {},
+                  "name": "get_time"
+                }
+              }
+            ]
+          },
+          {
+            "content": "12:00",
+            "role": "tool",
+            "tool_call_id": "c"
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "description": "The time now.",
+              "name": "get_time",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"The time now.\",\"parameters\":{\"properties\":{},\"type\":\"object\"}}}]\n```<ctrl100>\nUser<ctrl0>Time?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2><ctrl3>{\"name\":\"get_time\",\"arguments\":{}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>12:00<ctrl100>"
+    },
+    {
+      "name": "two calls of one id: each answer of it is written once",
+      "vars": {
+        "add_generation_prompt": false,
+        "messages": [
+          {
+            "content": "Weather in Seoul and Busan?",
+            "role": "user"
+          },
+          {
+            "content": "",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": {
+                    "location": "Seoul"
+                  },
+                  "name": "get_weather"
+                },
+                "id": "same",
+                "type": "function"
+              },
+              {
+                "function": {
+                  "arguments": {
+                    "location": "Busan"
+                  },
+                  "name": "get_weather"
+                },
+                "id": "same",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "21",
+            "role": "tool",
+            "tool_call_id": "same"
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "description": "Current weather for a city.",
+              "name": "get_weather",
+              "parameters": {
+                "properties": {
+                  "days": {
+                    "type": "integer"
+                  },
+                  "location": {
+                    "description": "City name, e.g. 서울.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "location"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Current weather for a city.\",\"parameters\":{\"properties\":{\"days\":{\"type\":\"integer\"},\"location\":{\"description\":\"City name, e.g. 서울.\",\"type\":\"string\"}},\"required\":[\"location\"],\"type\":\"object\"}}}]\n```<ctrl100>\nUser<ctrl0>Weather in Seoul and Busan?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"location\":\"Seoul\"}}<ctrl4><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"location\":\"Busan\"}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>21<ctrl100>"
+    },
+    {
+      "name": "a call with a string argument value",
+      "vars": {
+        "add_generation_prompt": false,
+        "messages": [
+          {
+            "content": "Note.",
+            "role": "user"
+          },
+          {
+            "content": "",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"text\": \"a\\nb\", \"n\": 1, \"ok\": false}",
+                  "name": "save_note"
+                },
+                "id": "n",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "saved",
+            "role": "tool",
+            "tool_call_id": "n"
+          },
+          {
+            "content": "Saved.",
+            "role": "assistant"
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "name": "save_note",
+              "parameters": {
+                "properties": {
+                  "filter": {
+                    "type": "object"
+                  },
+                  "n": {
+                    "minimum": 0.5,
+                    "type": "number"
+                  },
+                  "on": {
+                    "type": "boolean"
+                  },
+                  "tags": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"save_note\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"object\"},\"n\":{\"minimum\":0.5,\"type\":\"number\"},\"on\":{\"type\":\"boolean\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"text\":{\"type\":\"string\"}}}}}]\n```<ctrl100>\nUser<ctrl0>Note.<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2><ctrl3>{\"name\":\"save_note\",\"arguments\":{\"text\": \"a\\nb\", \"n\": 1, \"ok\": false}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>saved<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>Saved.<ctrl100>"
+    },
+    {
+      "name": "a call with no arguments key and no content",
+      "vars": {
+        "add_generation_prompt": false,
+        "messages": [
+          {
+            "content": "Time?",
+            "role": "user"
+          },
+          {
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "name": "get_time"
+                }
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "description": "The time now.",
+              "name": "get_time",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"The time now.\",\"parameters\":{\"properties\":{},\"type\":\"object\"}}}]\n```<ctrl100>\nUser<ctrl0>Time?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2><ctrl3>{\"name\":\"get_time\",\"arguments\":{}}<ctrl4><ctrl100>"
+    },
+    {
+      "name": "a generation prompt after a call and its answer",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "Time?",
+            "role": "user"
+          },
+          {
+            "content": "",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": {},
+                  "name": "get_time"
+                },
+                "id": "c",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "12:00",
+            "role": "tool",
+            "tool_call_id": "c"
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "description": "The time now.",
+              "name": "get_time",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"The time now.\",\"parameters\":{\"properties\":{},\"type\":\"object\"}}}]\n```<ctrl100>\nUser<ctrl0>Time?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2><ctrl3>{\"name\":\"get_time\",\"arguments\":{}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>12:00<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "a tool with no parameters takes the empty object",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "Hi",
+            "role": "user"
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "name": "bare"
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"bare\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]\n```<ctrl100>\nUser<ctrl0>Hi<ctrl100>\nAssistant<ctrl0><ctrl1>"
+    },
+    {
+      "name": "tool parameters that are no object are refused",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "Hi",
+            "role": "user"
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "name": "listed",
+              "parameters": [
+                "a"
+              ]
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "error": "TemplateError: Tool parameters must be a JSON object"
+    },
+    {
+      "name": "an unknown role is refused",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": "Hi",
+            "role": "user"
+          },
+          {
+            "content": "...",
+            "role": "narrator"
+          }
+        ]
+      },
+      "error": "TemplateError: Unsupported Ergo chat role: narrator"
+    },
+    {
+      "name": "an image part is refused",
+      "vars": {
+        "add_generation_prompt": true,
+        "messages": [
+          {
+            "content": [
+              {
+                "image": "x",
+                "type": "image"
+              }
+            ],
+            "role": "user"
+          }
+        ]
+      },
+      "error": "TemplateError: Ergo supports text content only, got image"
+    }
+  ]
+}

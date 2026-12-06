@@ -22,9 +22,10 @@
 //! arguments (`.format()`'s fields are `{}`, `{N}` and `{name}` with `!s`/`!r`; a format spec or an
 //! attribute in a field is refused by name), filters `tojson`/`from_json`/`length`/`count`/`trim`/`string`/
 //! `lower`/`upper`/`capitalize`/`default`/`items`/`safe`/`replace`/`list`/`int`/`float`/`sort`/`dictsort` (Python string
-//! conversion, optional integer count, positional or keyword arguments), tests `defined`/`undefined`/`none`/`true`/
+//! conversion, optional integer count, positional or keyword arguments) and `map(attribute=…)`/`unique`, tests `defined`/`undefined`/`none`/`true`/
 //! `false`/`boolean`/`string`/`number`/`integer`/`float`/`mapping`/`sequence`/`iterable`, and
-//! `raise_exception`/`range`, and Hugging Face's `{% generation %}` block (it renders its body,
+//! `raise_exception`/`range`/`dict`, a call's `**mapping` argument (each item a keyword argument),
+//! and Hugging Face's `{% generation %}` block (it renders its body,
 //! in a scope of its own). Whitespace is Python's `str.isspace`, and
 //! `{{ value }}` is Python's `str()`: a list or dict as its `repr`, a float in
 //! `repr`'s shortest form. Anything else is a parse or render error, never
@@ -364,8 +365,10 @@ enum Expr {
         Option<Box<Expr>>,
         Option<Box<Expr>>,
     ),
-    Call(Box<Expr>, Vec<Expr>, Vec<(String, Expr)>),
-    Filter(Box<Expr>, String, Vec<Expr>, Vec<(String, Expr)>),
+    /// A call: the callee, the positional arguments, the keyword (`name = expr`) and the `**`
+    /// mappings ([`NodeParser::args`]).
+    Call(Box<Expr>, Vec<Expr>, Vec<(String, Expr)>, Vec<Expr>),
+    Filter(Box<Expr>, String, Vec<Expr>, Vec<(String, Expr)>, Vec<Expr>),
     /// `x is [not] name [args]`: the value, the test, its arguments and the `not`.
     Test(Box<Expr>, String, Vec<Expr>, bool),
     Not(Box<Expr>),
@@ -374,6 +377,15 @@ enum Expr {
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
+}
+
+/// The arguments of a call, as [`NodeParser::args`] reads them.
+#[derive(Default)]
+struct CallArgs {
+    args: Vec<Expr>,
+    kwargs: Vec<(String, Expr)>,
+    /// The `**` mappings.
+    unpacks: Vec<Expr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1019,12 +1031,16 @@ impl Lexer {
         loop {
             if self.eat_op("|") {
                 let name = self.name()?;
-                let (args, kwargs) = if self.eat_op("(") {
+                let CallArgs {
+                    args,
+                    kwargs,
+                    unpacks,
+                } = if self.eat_op("(") {
                     self.args()?
                 } else {
-                    (Vec::new(), Vec::new())
+                    CallArgs::default()
                 };
-                e = Expr::Filter(Box::new(e), name, args, kwargs);
+                e = Expr::Filter(Box::new(e), name, args, kwargs, unpacks);
             } else if self.eat_name("is") {
                 let negate = self.eat_name("not");
                 let name = self.name()?;
@@ -1043,8 +1059,12 @@ impl Lexer {
     /// `in`, `is`, `not`) opens no argument.
     fn test_args(&mut self) -> Result<Vec<Expr>, TemplateError> {
         if self.eat_op("(") {
-            let (args, kwargs) = self.args()?;
-            if !kwargs.is_empty() {
+            let CallArgs {
+                args,
+                kwargs,
+                unpacks,
+            } = self.args()?;
+            if !kwargs.is_empty() || !unpacks.is_empty() {
                 return err("a test takes no keyword argument");
             }
             return Ok(args);
@@ -1088,8 +1108,12 @@ impl Lexer {
                     e = Expr::Index(Box::new(e), lo);
                 }
             } else if self.eat_op("(") {
-                let (args, kwargs) = self.args()?;
-                e = Expr::Call(Box::new(e), args, kwargs);
+                let CallArgs {
+                    args,
+                    kwargs,
+                    unpacks,
+                } = self.args()?;
+                e = Expr::Call(Box::new(e), args, kwargs, unpacks);
             } else {
                 return Ok(e);
             }
@@ -1105,34 +1129,36 @@ impl Lexer {
         Ok(Some(Box::new(self.expr()?)))
     }
 
-    /// Call arguments after `(`, through `)`.
-    #[allow(
-        clippy::type_complexity,
-        reason = "positional and keyword lists, read once by the caller"
-    )]
-    fn args(&mut self) -> Result<(Vec<Expr>, Vec<(String, Expr)>), TemplateError> {
-        let mut args = Vec::new();
-        let mut kwargs = Vec::new();
+    /// Call arguments after `(`, through `)`: the positional, then the keyword (`name = expr`)
+    /// and the `**` mappings in any order among themselves, as Python reads them (a positional
+    /// argument after a keyword or a `**` one is refused, as it is a syntax error there).
+    fn args(&mut self) -> Result<CallArgs, TemplateError> {
+        let mut out = CallArgs::default();
         if self.eat_op(")") {
-            return Ok((args, kwargs));
+            return Ok(out);
         }
         loop {
             let is_kw = matches!(self.peek(), Some(Tok::Name(_)))
                 && matches!(self.toks.get(self.at + 1), Some(Tok::Op("=")));
-            if is_kw {
+            let unpacks = matches!(self.peek(), Some(Tok::Op("*")))
+                && matches!(self.toks.get(self.at + 1), Some(Tok::Op("*")));
+            if unpacks {
+                self.at += 2;
+                out.unpacks.push(self.expr()?);
+            } else if is_kw {
                 let k = self.name()?;
                 self.expect_op("=")?;
                 // Python's tuple is `tojson`'s `separators`, which reads it as a pair.
                 self.tuple_in = k == "separators";
-                kwargs.push((k, self.expr()?));
+                out.kwargs.push((k, self.expr()?));
             } else {
-                if !kwargs.is_empty() {
+                if !out.kwargs.is_empty() || !out.unpacks.is_empty() {
                     return err("positional argument after keyword argument");
                 }
-                args.push(self.expr()?);
+                out.args.push(self.expr()?);
             }
             if self.eat_op(")") {
-                return Ok((args, kwargs));
+                return Ok(out);
             }
             self.expect_op(",")?;
         }
@@ -1933,15 +1959,13 @@ impl Renderer {
                 let (lo, hi, step) = (part(lo)?, part(hi)?, part(step)?);
                 slice(&o, lo, hi, step)?
             }
-            Expr::Call(callee, args, kwargs) => self.call(callee, args, kwargs)?,
-            Expr::Filter(x, name, args, kwargs) => {
+            Expr::Call(callee, args, kwargs, unpacks) => {
+                self.call(callee, args, kwargs, unpacks)?
+            }
+            Expr::Filter(x, name, args, kwargs, unpacks) => {
                 let v = self.eval(x)?;
-                let args: Vec<V> = args
-                    .iter()
-                    .map(|a| self.eval(a))
-                    .collect::<Result<_, _>>()?;
-                let kwargs = self.eval_kwargs(kwargs)?;
-                filter(v, name, &args, &kwargs, self.floats)?
+                let (args, kwargs) = self.eval_args(args, kwargs, unpacks)?;
+                filter(v, name, &args, &borrowed(&kwargs), self.floats)?
             }
             Expr::Test(x, name, args, negate) => {
                 let v = self.eval(x)?;
@@ -2001,14 +2025,42 @@ impl Renderer {
         })
     }
 
-    fn eval_kwargs<'k>(
+    /// The arguments of a call as values, evaluated in the caller's scope: the positional, and
+    /// the keyword with the `**` mappings' items after them. A `**` argument must be a mapping (an
+    /// object), and no two keyword arguments may name one key: Python refuses both.
+    #[allow(
+        clippy::type_complexity,
+        reason = "positional and keyword values, read once by the caller"
+    )]
+    fn eval_args(
         &mut self,
-        kwargs: &'k [(String, Expr)],
-    ) -> Result<Vec<(&'k str, V)>, TemplateError> {
-        kwargs
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+        unpacks: &[Expr],
+    ) -> Result<(Vec<V>, Vec<(String, V)>), TemplateError> {
+        let args: Vec<V> = args
             .iter()
-            .map(|(k, a)| Ok((k.as_str(), self.eval(a)?)))
-            .collect()
+            .map(|a| self.eval(a))
+            .collect::<Result<_, _>>()?;
+        let mut kwargs: Vec<(String, V)> = kwargs
+            .iter()
+            .map(|(k, a)| Ok((k.clone(), self.eval(a)?)))
+            .collect::<Result<_, _>>()?;
+        for u in unpacks {
+            let V::J(Value::Object(m)) = self.eval(u)? else {
+                return err("** argument must be a mapping");
+            };
+            for (k, v) in m {
+                if kwargs.iter().any(|(name, _)| *name == k) {
+                    return err(format!(
+                        "{k} given twice: two keyword arguments or a keyword argument and a ** \
+                         mapping name one key"
+                    ));
+                }
+                kwargs.push((k, V::J(v)));
+            }
+        }
+        Ok((args, kwargs))
     }
 
     fn call(
@@ -2016,17 +2068,15 @@ impl Renderer {
         callee: &Expr,
         args: &[Expr],
         kwargs: &[(String, Expr)],
+        unpacks: &[Expr],
     ) -> Result<V, TemplateError> {
-        let args: Vec<V> = args
-            .iter()
-            .map(|a| self.eval(a))
-            .collect::<Result<_, _>>()?;
+        let (args, kwargs) = self.eval_args(args, kwargs, unpacks)?;
         if let Expr::Name(n) = callee
             && let V::Macro(m) = self.lookup(n)
         {
-            return self.call_macro(&m, args, kwargs);
+            return self.call_macro(&m, args, &borrowed(&kwargs));
         }
-        let kwargs = self.eval_kwargs(kwargs)?;
+        let kwargs = borrowed(&kwargs);
         match callee {
             Expr::Name(n) if n == "namespace" => namespace(args, kwargs),
             Expr::Name(n) if n == "raise_exception" => {
@@ -2037,6 +2087,7 @@ impl Renderer {
                 err(format!("{REFUSAL}{msg}"))
             }
             Expr::Name(n) if n == "range" => range(&args, &kwargs),
+            Expr::Name(n) if n == "dict" => dict(&args, &kwargs),
             Expr::Attr(obj, method) => {
                 let o = self.eval(obj)?;
                 call_method(&o, method, &args, &kwargs)
@@ -2045,13 +2096,13 @@ impl Renderer {
         }
     }
 
-    /// Runs macro `m` on `args` and `kwargs` (evaluated here, in the caller's
-    /// scope); its value is the body's output.
+    /// Runs macro `m` on `args` and `kwargs` (evaluated in the caller's scope by
+    /// [`Renderer::eval_args`]); its value is the body's output.
     fn call_macro(
         &mut self,
         m: &Arc<Macro>,
         args: Vec<V>,
-        kwargs: &[(String, Expr)],
+        kwargs: &[(&str, V)],
     ) -> Result<V, TemplateError> {
         let name = &m.name;
         if args.len() > m.params.len() {
@@ -2063,14 +2114,14 @@ impl Renderer {
         }
         let mut given: Vec<Option<V>> = args.into_iter().map(Some).collect();
         given.resize(m.params.len(), None);
-        for (k, e) in kwargs {
+        for (k, v) in kwargs {
             let Some(i) = m.params.iter().position(|(p, _)| p == k) else {
                 return err(format!("macro {name} takes no argument {k}"));
             };
             if given[i].is_some() {
                 return err(format!("macro {name}: argument {k} given twice"));
             }
-            given[i] = Some(self.eval(e)?);
+            given[i] = Some(v.clone());
         }
         if self.calls >= MAX_MACRO_DEPTH {
             return err(format!(
@@ -2675,6 +2726,12 @@ fn filter(
     if matches!(name, "select" | "reject" | "selectattr" | "rejectattr") {
         return select_filter(v, name, args, kwargs);
     }
+    if name == "map" {
+        return map_filter(v, args, kwargs);
+    }
+    if name == "unique" {
+        return unique_filter(v, args, kwargs);
+    }
     match name {
         "int" => return int_filter(v, args, kwargs),
         "float" => return float_filter(v, args, kwargs),
@@ -2739,6 +2796,121 @@ fn filter(
         })),
         other => return err(format!("unsupported filter |{other}")),
     })
+}
+
+/// A call's keyword arguments as the builtins take them: each key borrowed from its owned name.
+fn borrowed(kwargs: &[(String, V)]) -> Vec<(&str, V)> {
+    kwargs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect()
+}
+
+/// What a value is, for an error's "not …".
+fn kind_of(v: &V) -> &'static str {
+    match v {
+        V::Undef => "an undefined value",
+        V::J(Value::Null) => "none",
+        V::J(Value::Bool(_)) => "a bool",
+        V::J(Value::Number(_)) => "a number",
+        V::J(Value::String(_)) => "a string",
+        V::J(Value::Array(_)) => "a list",
+        V::J(Value::Object(_)) => "an object",
+        V::Ns(_) => "a namespace",
+        V::Range(_) => "a range",
+        V::Macro(_) => "a macro",
+    }
+}
+
+/// Python's `dict(mapping, **overrides)`: the mapping's items, then each keyword argument's (a key
+/// repeated keeps its place and takes the later value); with no positional argument, the keyword
+/// arguments alone. Amazon Ergo's chat template builds a tool's schema with
+/// `dict(schema.value, **{key: value})`. Refused by name, as `dict()` raises: two positional
+/// arguments, a positional argument that is not an object (a mapping here).
+fn dict(args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError> {
+    if args.len() > 1 {
+        return err("dict() takes at most 1 positional argument");
+    }
+    let mut out = Map::new();
+    match args.first() {
+        Some(V::J(Value::Object(m))) => out.extend(m.iter().map(|(k, v)| (k.clone(), v.clone()))),
+        Some(other) => {
+            return err(format!(
+                "dict() argument must be a mapping, not {}",
+                kind_of(other)
+            ));
+        }
+        None => {}
+    }
+    for (k, v) in kwargs {
+        out.insert((*k).to_owned(), v.clone().into_json(JsonUse::Element)?);
+    }
+    Ok(V::J(Value::Object(out)))
+}
+
+/// jinja2's `map(attribute='a.b')`: each item's attribute, as [`attribute_of`] reads it. The
+/// filter's other forms (`map('filter')`, `default=`) are refused by name, and so is an item
+/// without the attribute, where jinja2 gives an undefined value (no list here holds one). Amazon
+/// Ergo's chat template reads the ids of a history's tool calls with `map(attribute='id')`.
+fn map_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError> {
+    if !args.is_empty() {
+        return err("|map: only map(attribute=…) is supported");
+    }
+    if kwargs.iter().any(|(k, _)| *k == "default") {
+        return err("|map: default= is not supported");
+    }
+    let [(_, attr)] = kwargs else {
+        return err("|map needs attribute=");
+    };
+    let path = attribute_path("map", attr)?;
+    let items = elements(v).map_err(|other| {
+        TemplateError(format!(
+            "|map needs a list, a mapping, a string or a range, not {}",
+            kind_of(&other)
+        ))
+    })?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match attribute_of("map", &path, V::J(item))? {
+            V::Undef => {
+                let spelled: Vec<String> = path.iter().map(Step::label).collect();
+                return err(format!(
+                    "|map: attribute `{}` of an item is undefined",
+                    spelled.join(".")
+                ));
+            }
+            v => out.push(v.into_json(JsonUse::Element)?),
+        }
+    }
+    Ok(V::J(Value::Array(out)))
+}
+
+/// jinja2's `unique`: each item once, at its first place, two items one where `==` says so
+/// ([`eq`]: `1` and `1.0`). An item Python cannot hash (a list, an object) is refused by name, as
+/// `unique()` raises; so are the filter's `case_sensitive` and `attribute` arguments.
+fn unique_filter(v: V, args: &[V], kwargs: &[(&str, V)]) -> Result<V, TemplateError> {
+    if !args.is_empty() || !kwargs.is_empty() {
+        return err("|unique takes no arguments");
+    }
+    let items = elements(v).map_err(|other| {
+        TemplateError(format!(
+            "|unique needs a list, a mapping, a string or a range, not {}",
+            kind_of(&other)
+        ))
+    })?;
+    let mut out: Vec<Value> = Vec::new();
+    for item in items {
+        if matches!(item, Value::Array(_) | Value::Object(_)) {
+            return err(format!("|unique: {item} is not a value Python can hash"));
+        }
+        if !out
+            .iter()
+            .any(|kept| eq(&V::J(kept.clone()), &V::J(item.clone())))
+        {
+            out.push(item);
+        }
+    }
+    Ok(V::J(Value::Array(out)))
 }
 
 /// Bind positional and keyword arguments once, retaining references to the values.
@@ -5322,6 +5494,25 @@ mod tests {
         renders_as_jinja2(LFM3, LFM3_RENDERS, 13);
     }
 
+    const ERGO: &str = include_str!("../../serve/tests/fixtures/ergo-chat-template.jinja");
+    const ERGO_RENDERS: &str = include_str!("../../serve/tests/fixtures/ergo-renders.json");
+
+    /// Amazon Ergo's chat template (the GGUF's own `tokenizer.chat_template`, byte for byte the
+    /// fixture cut's and the mixed file's first shard) renders as Python's jinja2 renders it in the
+    /// Hugging Face environment, on every case of `ergo-renders.json`: the default system prompt, a
+    /// system turn, a developer turn, a Korean turn, no generation prompt, thinking off, the
+    /// reasoning span of every assistant turn, the content parts, a null content, a tool-role turn
+    /// before any call, the tool definitions after the system turn (the schemas built with
+    /// `dict(…, **…)`), a call and its answer, two calls' answers in the order of their ids, an
+    /// answer matching no call, a call with no id, two calls of one id (the ids read with `map`
+    /// and `unique`), a string argument value, a call with no arguments key, a tool with no
+    /// parameters, and the template's own refusals by their texts. Mutants: `**` arguments ignored
+    /// at the call, and `unique` keeping every item: the schema and the one-id cases go red.
+    #[test]
+    fn ergo_template_renders_as_jinja2() {
+        renders_as_jinja2(ERGO, ERGO_RENDERS, 26);
+    }
+
     /// `| list` is jinja2's `do_list` (`list(value)`): a sequence's copy, a string's characters,
     /// a mapping's keys, a range's items; anything else is a named error, as `list()` raising is.
     #[test]
@@ -5350,6 +5541,132 @@ mod tests {
                 "|list needs a list, a mapping, a string or a range",
             ),
             ("{{ u | list }}", "|list of an undefined value"),
+        ] {
+            let e = render_err(src, vars.clone());
+            assert!(e.contains(want), "{src}: {e}");
+        }
+    }
+
+    /// A call's `**mapping` argument is Python's: its items are keyword arguments after the
+    /// written ones, for a macro (each binds its parameter), a filter call, `namespace` and the
+    /// `dict` global (a mapping's items, then each keyword argument's: a key repeated keeps its
+    /// place and takes the later value). Each expected string is Python 3.12's own in the HF
+    /// environment. Refused by name, as Python refuses them: a `**` of a non-mapping, a key two
+    /// sources name, a positional argument after a keyword one, `dict` of two positional arguments
+    /// or of a non-mapping. Amazon Ergo's chat template builds a tool's schema with
+    /// `dict(schema.value, **{key: value})` (`ergo_template_renders_as_jinja2`).
+    #[test]
+    fn call_kwargs_unpack_follows_python() {
+        let vars = json!({});
+        for (src, want) in [
+            (
+                "{{ dict({'a': 1, 'b': 2}, **{'b': 3, 'c': 4}) | tojson(separators=(',', ':')) }}",
+                r#"{"a":1,"b":3,"c":4}"#,
+            ),
+            ("{{ dict() | tojson }}", "{}"),
+            ("{{ dict(a=1) | tojson }}", r#"{"a": 1}"#),
+            (
+                "{{ dict({'a': 1}, a=2) | tojson(separators=(',', ':')) }}",
+                r#"{"a":2}"#,
+            ),
+            (
+                "{% macro f(a, b=10) %}{{ a }}-{{ b }}{% endmacro %}\
+                 {{ f(**{'a': 1, 'b': 2}) }}|{{ f(1, **{'b': 3}) }}|{{ f(**{'b': 4}, a=5) }}",
+                "1-2|1-3|5-4",
+            ),
+            (
+                "{{ [3, 1, 2] | sort(**{'reverse': true}) | tojson }}",
+                "[3, 2, 1]",
+            ),
+            ("{{ namespace(**{'a': 1}).a }}", "1"),
+        ] {
+            assert_eq!(render(src, vars.clone()), want, "{src}");
+        }
+        for (src, want) in [
+            ("{{ dict(**[1]) }}", "** argument must be a mapping"),
+            ("{{ dict(**{'a': 1}, a=2) }}", "given twice"),
+            (
+                "{% macro f(a) %}{{ a }}{% endmacro %}{{ f(1, **{'a': 2}) }}",
+                "given twice",
+            ),
+            ("{{ dict(1) }}", "dict() argument must be a mapping"),
+            (
+                "{{ dict({'a': 1}, {'b': 2}) }}",
+                "dict() takes at most 1 positional argument",
+            ),
+            (
+                "{{ dict(none, **{'a': 1}) }}",
+                "dict() argument must be a mapping",
+            ),
+        ] {
+            let e = render_err(src, vars.clone());
+            assert!(e.contains(want), "{src}: {e}");
+        }
+        // A positional argument after a `**` one is a syntax error in Python: refused at the parse.
+        let e = ChatTemplate::parse("{{ dict(**{'a': 1}, 2) }}")
+            .err()
+            .expect("a positional argument after a ** argument");
+        assert!(
+            e.0.contains("positional argument after keyword argument"),
+            "{e}"
+        );
+    }
+
+    /// `| map(attribute='a.b')` is jinja2's `make_attrgetter` over each item (where jinja2 gives an
+    /// undefined value for an item without the attribute, this refuses it by name: no list here
+    /// holds one), and `| unique` keeps each item once at its first place, as Python's set holds
+    /// it (`1` and `1.0` one item; a list or an object, which Python cannot hash, refused by name).
+    /// The other forms of both (`map('filter')`, `default=`, `case_sensitive=`, `attribute=` on
+    /// `unique`) are refused by name. Amazon Ergo's chat template reads the ids of a history's
+    /// calls with `selectattr('id', 'defined') | map(attribute='id') | unique | list`.
+    #[test]
+    fn map_and_unique_follow_jinja2() {
+        let vars = json!({"calls": [{"id": "a"}, {"id": "b"}, {"id": "a"}, {}]});
+        for (src, want) in [
+            (
+                "{{ calls | selectattr('id', 'defined') | map(attribute='id') | unique | list \
+                 | tojson(separators=(',', ':')) }}",
+                r#"["a","b"]"#,
+            ),
+            (
+                "{{ [{'n': 1}, {'n': 2}, {'n': 1}] | map(attribute='n') | tojson }}",
+                "[1, 2, 1]",
+            ),
+            ("{{ [3, 1, 3, 2, 1] | unique | tojson }}", "[3, 1, 2]"),
+            ("{{ ['b', 'a', 'b'] | unique | join(',') }}", "b,a"),
+            ("{{ 'abca' | unique | join }}", "abc"),
+            ("{{ [1, 1.0, 2] | unique | tojson }}", "[1, 2]"),
+        ] {
+            assert_eq!(render(src, vars.clone()), want, "{src}");
+        }
+        for (src, want) in [
+            (
+                "{{ [1] | map('lower') }}",
+                "|map: only map(attribute=…) is supported",
+            ),
+            ("{{ [1] | map }}", "|map needs attribute="),
+            (
+                "{{ [1] | map(attribute='x', default=1) }}",
+                "|map: default=",
+            ),
+            (
+                "{{ [{'a': 1}] | map(attribute='b') | tojson }}",
+                "|map: attribute `b` of an item is undefined",
+            ),
+            ("{{ 5 | map(attribute='x') }}", "|map needs a list"),
+            (
+                "{{ [{'a': [1]}] | unique }}",
+                r#"|unique: {"a":[1]} is not a value Python can hash"#,
+            ),
+            (
+                "{{ [[1]] | unique }}",
+                "|unique: [1] is not a value Python can hash",
+            ),
+            (
+                "{{ [1] | unique(attribute='x') }}",
+                "|unique takes no arguments",
+            ),
+            ("{{ none | unique }}", "|unique needs a list"),
         ] {
             let e = render_err(src, vars.clone());
             assert!(e.contains(want), "{src}: {e}");

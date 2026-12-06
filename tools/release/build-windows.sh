@@ -61,7 +61,7 @@ cd "$ROOT"
 BINS=(bloomery-serve bloomery-quantize)
 TRIPLE=x86_64-pc-windows-msvc
 HOST_CPU=x86-64-v3
-FEATURES=glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint
+FEATURES=glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,ergo
 # Windows' own DLLs, and the driver's. A name is compared in lower case.
 SYSTEM_DLLS='^(kernel32|kernelbase|ntdll|advapi32|user32|shell32|ole32|oleaut32|ws2_32|bcrypt|bcryptprimitives|crypt32|secur32|userenv|psapi|dbghelp|iphlpapi|shlwapi|synchronization|powrprof|winmm|version|setupapi|cfgmgr32|ucrtbase|api-ms-win-[a-z0-9-]+|ext-ms-win-[a-z0-9-]+|nvcuda)\.dll$'
 # The functions that hold instructions past x86-64-v3 because they run only after a CPU check: tools/release/build.sh's

@@ -203,6 +203,37 @@ pub fn pass_bytes(inputs: &PlanInputs, rows: usize) -> Result<u64, GpuError> {
     Geometry::of(inputs)?.bytes(rows)
 }
 
+/// The rows a unit of the pass of a load of `inputs` at `ctx` positions holds: [`PASS_ROWS`], or
+/// fewer where a layer's store keeps a shorter chunk (a window layer's ring, the reach it takes
+/// back below its written end; a ring as long as its context, a plane) or the context is shorter.
+/// [`attach`] reads this rule off the load's bindings (`Binding::chunk_rows`); this is it before
+/// any load, for the record a serving run prints of the pass its load will make. The plan's prompt
+/// reserve ([`pass_bytes`]) is counted for [`PASS_ROWS`] rows, the most.
+#[must_use]
+pub fn unit_rows(inputs: &PlanInputs, ctx: usize) -> usize {
+    let positions = u64::try_from(ctx).unwrap_or(u64::MAX);
+    let chunk = |window: Option<u32>| {
+        // The capacity owner the binding's load sizes by (`attention_h128::admit`); a store as
+        // long as its context (a plane, a ring padded to no more) holds every position.
+        let capacity = runtime::stores::Rows::Ring.count(window.map(u64::from), positions);
+        match window.map(u64::from).filter(|_| capacity != positions) {
+            Some(window) => runtime::stores::ring_cut_reach(capacity, window),
+            None => positions,
+        }
+    };
+    let least = inputs
+        .spec
+        .layers
+        .iter()
+        .map(|s| match &s.mixer {
+            Mixer::Gqa(g) => chunk(g.window),
+            _ => u64::MAX,
+        })
+        .min()
+        .unwrap_or(u64::MAX);
+    PASS_ROWS.min(least.min(positions) as usize)
+}
+
 /// A unit's rows on the card: the layer's input and output, the attention join's output, the
 /// blocks' normed rows, up rows, their squares, down rows, the shared expert's normed output, the
 /// card's sum and the block's output; the router's scores, picks and weights, the card's places;

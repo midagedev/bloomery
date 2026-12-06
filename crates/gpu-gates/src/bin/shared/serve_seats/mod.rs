@@ -22,7 +22,9 @@
 //! input; [`musespark`] the Muse Spark seat, one sequence on one card with the
 //! routed experts the card does not hold on the host, whose chat surface is
 //! the recipient protocol; [`nemotron`] the Nemotron 3 Nano seat, one
-//! sequence on one card, opened as `gate_nemotron_e2e` opens it.
+//! sequence on one card, opened as `gate_nemotron_e2e` opens it; [`ergo`] the
+//! Amazon Ergo seat, one sequence on one card with the routed experts the card
+//! does not hold on the host tier, its prompt the body's batched pass.
 //! [`hybrid`] holds the open, load record and calls of the one-chain seat
 //! ([`solar2`], [`flint`], [`kimi_k3`], [`hy4`], [`ernie55`]). [`host_seat`] is the host seat: the file's own host forward with
 //! no card (deepseek2 today), served through `serve::TargetEngine`.
@@ -163,6 +165,10 @@ pub mod inkling2;
 // in the gpu crate.
 #[cfg(feature = "deepseek41")]
 pub mod raon1;
+// The ergo seat sits behind `deepseek41` for the nemotron seat's reason, and behind `ergo` for
+// its body (crates/gpu-ergo): one sequence on one card, its prompt the body's batched pass.
+#[cfg(all(feature = "deepseek41", feature = "ergo"))]
+pub mod ergo;
 // The seat side of a plane state (`minimaxm3`, `musespark`): the prompt-cache methods of a seat whose
 // body keeps rows of positions alone.
 #[cfg(feature = "deepseek41")]
@@ -372,6 +378,14 @@ pub const SEATS: &[Seat] = &[
         "mistrallarge4",
         Serves::Arch(&[Arch::MistralLarge4]),
         ["  mistrallarge4 Mistral Large 4 1T-A52B -m <path>"]
+    ),
+    // The row with its module: a build without the `ergo` feature serves no ergo seat.
+    #[cfg(feature = "ergo")]
+    seat!(
+        ergo,
+        "ergo",
+        Serves::Arch(&[Arch::Ergo]),
+        ["  ergo    Amazon Ergo                  -m <path>"]
     ),
     seat!(
         host_seat,

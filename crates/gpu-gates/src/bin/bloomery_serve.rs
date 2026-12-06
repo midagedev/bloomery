@@ -2256,6 +2256,9 @@ models (the --model word is optional with a model file: the file's architecture 
                 (seat("nemotron"), "nemotron"),
                 (seat("raon1"), "raon1"),
                 (seat("musespark"), "musespark"),
+                // The ergo seat with its module: a build without the `ergo` feature has neither.
+                #[cfg(feature = "ergo")]
+                (seat("ergo"), "ergo"),
             ] {
                 for n in ["2", "auto"] {
                     let e = refusal(Some(Word::Seat(seat)), &format!("--hf o/r --parallel {n}"));

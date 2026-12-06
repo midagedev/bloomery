@@ -1224,3 +1224,13 @@ required-features = ["ergo"]
 name = "gate_ergo_prefill"
 required-features = ["ergo"]
 # --- end ergopp ---
+
+# --- ergoserve (round ergoserve, appended; the lead merges in order) ---
+# gate_ergo_serve: the ergo seat of bloomery-serve over the fixture's GGUF twin (gate_ergo_serve's doc): the default context planned
+# and its pass priced, a second slot refused by name, the load pinned at that context, the file's tokenizer and chat template served,
+# generate_ergo's ids on the same prompts, a prefix kept within the window rings' reach and kept none below it, a rollback past it
+# refused by name. Fixture tier only.
+[[bin]]
+name = "gate_ergo_serve"
+required-features = ["deepseek41", "ergo"]
+# --- end ergoserve ---

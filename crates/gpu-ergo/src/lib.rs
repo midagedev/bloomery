@@ -17,7 +17,7 @@ pub use body::{
     ErgoBody, ErgoModel, ErgoRouter, MoeRow, ProbeRow, Route, RouteRow, StepInput, plant_routes,
     set_taps,
 };
-pub use pass::{PASS_ROWS, attach as attach_pass, pass_bytes, prompt_units};
+pub use pass::{PASS_ROWS, attach as attach_pass, pass_bytes, prompt_units, unit_rows};
 pub use prefill::{PrefillMode, prefill_inputs, prefill_mode, prompt, prompt_steps};
 
 #[cfg(test)]

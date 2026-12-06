@@ -21,7 +21,7 @@ use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::host::swap_source::{ResidencyGlue, ResidencySpec};
 use bloomery_gpu::hybrid::{Chain, HostResidency, Hybrid, SlotMap};
 use bloomery_gpu::model::{
-    ChainBody, HostServed, StepMode, hosted_hybrid_tiered, refuse_scratch_past, stage_run,
+    ChainBody, HostServed, Rollback, StepMode, hosted_hybrid_tiered, refuse_scratch_past, stage_run,
 };
 use bloomery_gpu::rope_table::{RopeRows, RopeSpec, RopeTable};
 use bloomery_gpu::routed_block::{RouteBlock, RouteBufs, RouteDims, RouteLayer, RouterEntry};
@@ -682,6 +682,24 @@ impl ErgoBody {
     pub fn pass(&self) -> Option<&crate::pass::Pass> {
         self.pass.as_ref()
     }
+    /// Whether a cut to `n` positions keeps what a prompt at `n` reads: a full layer's plane holds
+    /// every position, and a windowed layer's ring holds `[end - rows, end)`, of which the prompt
+    /// at `n` reads down to `n - window + 1` ([`runtime::stores::cut_depth_keeps`]). The depth is
+    /// measured from the greatest written end (`at`), not the position the model stands at: a
+    /// rollback never restores a ring, and rows written past a cut stay there until written over.
+    /// Every layer must keep its keys; a layer that does not refuses the cut for the body.
+    pub fn cut_keeps(&self, pos: u32, n: u32) -> bool {
+        let end = self.at.max(pos);
+        n <= end
+            && self.bindings.iter().all(|b| {
+                runtime::stores::cut_depth_keeps(
+                    u64::from(end - n),
+                    b.capacity() as u64,
+                    self.ctx as u64,
+                    b.window() as u64,
+                )
+            })
+    }
     pub fn hybrid(&self) -> &Hybrid<HostRun> {
         self.shell.hybrid()
     }
@@ -808,6 +826,23 @@ impl TierBody for ErgoBody {
     }
     fn serve_chain(&mut self, chain: Chain) -> Result<(), GpuError> {
         self.shell.hybrid.serve_captured_of(chain)
+    }
+}
+
+/// Take back the positions from `pos` on, so the next step runs at `pos`: the ring's rows are
+/// addressed by position, so the prompt at `pos` writes over the rows it took back and reads the
+/// keys below `pos` where every layer still holds them ([`ErgoBody::cut_keeps`]). A cut a window
+/// layer's ring cannot serve is refused by name and the body stands where it did; nothing is
+/// enqueued.
+impl Rollback for ErgoBody {
+    fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
+        if !self.cut_keeps(pos, pos) {
+            return Err(shape(format!(
+                "rollback to {pos} from the written end {} loses ring keys; reset and refeed",
+                self.at
+            )));
+        }
+        Ok(())
     }
 }
 

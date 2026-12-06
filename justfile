@@ -1165,7 +1165,7 @@ release-build-windows *ARGS:
 # `<verdict>.d/tapes/` holds them, and publishing is the maintainer's own command, never this recipe's:
 # `python3 tools/release/tape.py publish <verdict> [--dry-run]` (docs/performance.md, "A headline number's tape").
 release-sitting VERSION CELLS *ARGS:
-    ./tools/box.sh '{{precheck}} && case " {{ARGS}} " in *" --binary tree "*) cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,vision,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve;; esac && bash tools/release/sitting.sh --version {{VERSION}} --cells {{CELLS}} --hold-owner {{env_var_or_default("BLOOMERY_HOLD_OWNER", "rel")}} {{ARGS}}'
+    ./tools/box.sh '{{precheck}} && case " {{ARGS}} " in *" --binary tree "*) cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,vision,gemma-embedding2,hf,checkpoint,ergo --release --bin bloomery-serve;; esac && bash tools/release/sitting.sh --version {{VERSION}} --cells {{CELLS}} --hold-owner {{env_var_or_default("BLOOMERY_HOLD_OWNER", "rel")}} {{ARGS}}'
 
 build-decode:
     ./tools/box.sh 'cargo build --release -p bloomery-model --bin bloomery-decode'
@@ -4830,6 +4830,25 @@ gate-gpu-ergo-e2e:
 gate-gpu-ergo-prefill:
     BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ergo-prefill && __g=$(. tools/ref/ref-paths.sh && gguf_model) && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features ergo --release --bin gate_ergo_prefill && env -u BLOOMERY_CARD_BUDGET -u BLOOMERY_FIXTURE_MODEL BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ergo_prefill --gguf "$__g"'
 # --- end ergo-prefill ---
+
+# --- ergo-serve (round ergoserve) ---
+# The ergo seat of bloomery-serve on the fixture's GGUF twin (gate_ergo_serve's doc): the seat serves one sequence on one card and
+# feeds its prompt through the body's batched pass. `--plan` names the default context and prices the pass (`prompt_pass`), and
+# under BLOOMERY_PREFILL=steps plans no pass; `--parallel 2` is refused by name. One server as a user starts it loads pinned at the
+# context its line named (`pin_main` on, `pinned`), tokenizes an English and a Korean sentence as the file's own vocabulary does,
+# renders the file's chat template (one turn, a system turn, a history), answers a chat on /v1/chat/completions and /v1/messages with
+# the reasoning split off, keeps a resent answer's held sequence, keeps a prefix cut within the window rings' reach and none below it
+# (the slot is reset and the prompt fed again); `generate_ergo` beside the gate answers the server's ids on the same prompts; the body
+# opened as the seat opens it answers them too and refuses a rollback past the reach by name; a server under BLOOMERY_PIN_MAIN=0
+# leaves its engine thread floating, and one under BLOOMERY_PREFILL=steps serves the pass server's ids. The server is built with the
+# seats' release feature list beside `ergo` (its bin requires them: crates/gpu-gates/Cargo.toml). Fixture-only
+# (tools/ref/fixture-only.sh): the file is the cut's GGUF twin, which the fixture tier's gguf_model names. One card (any idle one).
+# Predicted wall [derived: a cold build over a new remote directory as the sibling serve gates' (every seat's device crate), then
+# three server loads, two generate_ergo loads and one in-process load of the 9.1 GB fixture at 1-2 s each from the page cache, and
+# about 30 requests at a few ms a step]: under 30 min.
+gate-gpu-ergo-serve:
+    BLOOMERY_TIER=fixture BLOOMERY_MODEL=ergo ./tools/box.sh 'bash tools/ref/fixture-only.sh gate-gpu-ergo-serve && __g=$(. tools/ref/ref-paths.sh && gguf_model) && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint,ergo --release --bin bloomery-serve --bin gate_ergo_serve --bin generate_ergo && D=target/ergo-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_ergo_serve --gguf "$__g" --dir $D'
+# --- end ergo-serve ---
 
 # --- inkling2-model ---
 # inkling2 (the Mini and the Small, one program) header gate: the reader's refusals on synthetic headers (a loop that is not

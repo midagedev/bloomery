@@ -447,7 +447,8 @@ static ROWS: &[ArchRules] = &[
             clamp: "B:145-170: squared ReLU everywhere; the loader reads no clamp key",
             router_norm: "T:392: the kept scores over their sum + 1e-20 (G:2546-2564 clamps the sum at F16's least value where the file carries no expert_weights_norm_eps)",
             rope_fallback: "B:24-25: hparams.rope_pattern = is_swa_impl, the full attention layers NoPE",
-            chat: "the file's own template, read by models' formats table (no parser of this family's markup runs yet)",
+            chat: "the file's own template, read by models' formats table (its reasoning span, `<ctrl1>` … `<ctrl2>`; no parser of the \
+                   family's tool-call markup runs yet)",
         },
     },
 ];

@@ -1322,6 +1322,13 @@ impl ReasoningFormat {
         close: "<|end_message|>",
     };
 
+    /// Amazon Ergo's reasoning block: `<ctrl1>…<ctrl2>`, which every assistant turn of its
+    /// chat template opens behind the `Assistant<ctrl0>` header, the answer following the close.
+    pub const ERGO: ReasoningFormat = ReasoningFormat::ThinkSpan {
+        open: "<ctrl1>",
+        close: "<ctrl2>",
+    };
+
     /// The tags of the reasoning span, of either format: what opens it and what ends it.
     #[must_use]
     pub const fn think(self) -> (&'static str, &'static str) {
