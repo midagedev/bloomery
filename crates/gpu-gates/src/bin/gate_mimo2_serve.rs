@@ -85,11 +85,18 @@
 //!   or `fitted`, the trained context or a step of 1024 under it down to
 //!   4096, the limit the trained context) and names the plan's `ctx_max`;
 //!   the plan at it stands (`--parallel 1 --ctx <ctx_max> --plan` exits 0
-//!   with the same `ctx_max`); and the step above it, when there is one,
-//!   does not (`--parallel 1 --ctx <step above> --plan` is refused).
-//!   FAIL-first: a seat that defaults to 4096 regardless names a context
-//!   whose step above stands, and the hold is red; a seat on two default slots
-//!   prints `slots=2`, and the `parallel` line hold is red.
+//!   with the same `ctx_max`); and above a default that fitted, the plan's
+//!   own largest context — read from its refusal of the trained context
+//!   (`ctx_ladder::above_default`) — bounds the default: the default is that
+//!   largest or its coarse cell, the plan at the largest stands, and the step
+//!   above it does not (`--parallel 1 --ctx <largest + 1024> --plan` is
+//!   refused naming the largest).
+//!   FAIL-first: a seat that defaults to 4096 regardless, or to any other
+//!   step that is neither its plan's largest nor that largest's cell, is red;
+//!   a seat whose refusal names no largest, whose largest does not plan, or
+//!   whose plan stands above the largest its refusal names, is red on that
+//!   ask; a seat on two default slots prints `slots=2`, and the `parallel`
+//!   line hold is red.
 //! - `refusals_before_any_load`: `--ctx 1 --parallel 2` — a split that
 //!   leaves a slot no position — exits non-zero within [`REFUSE_WITHIN`],
 //!   its stderr names the split and no `load` record is printed. On a
@@ -104,11 +111,14 @@
 //! - `slots_total_is_planned`: the plan counts every slot's positions. At
 //!   the one-slot default context `c` (`--parallel 1 --plan`), `--parallel 2
 //!   --ctx c --plan` exits 0 and its `parallel` line splits it (`slots=2
-//!   slot_ctx=⌊c/2⌋ pass=one`); `--parallel 2 --ctx <the step above c>`, a total the
-//!   one-slot plan refuses, exits non-zero within [`REFUSE_WITHIN`], its
-//!   stderr names the set total's refusal (`ctx_ask::AskError::DoesNotFit`)
-//!   and no `load` record is printed (a default that is the target has no
-//!   step above and the second half is a named skip). FAIL-first: a seat whose plan counts one slot
+//!   slot_ctx=⌊c/2⌋ pass=one`); `--parallel 2 --ctx <the step above the largest
+//!   the one-slot plan holds>` (its own refusal's word, `ctx_ladder::largest_of`),
+//!   a total the one-slot plan refuses, exits non-zero within [`REFUSE_WITHIN`],
+//!   its stderr names the set total's refusal (`ctx_ask::AskError::DoesNotFit`)
+//!   and no `load` record is printed (a default that is the target has nothing
+//!   above it and the second half is a named skip; the default's own next step
+//!   is not that total where the default is a coarse cell, the PIN below).
+//!   FAIL-first: a seat whose plan counts one slot
 //!   (`plan_with_slots` at one, over a slot's share) loads and is still
 //!   running at the bound; the refusal half is red.
 //!
@@ -250,6 +260,30 @@
 //!   can see a seat that feeds one id short. FAIL-first: a server fed one id
 //!   short answers the session's short run, and `server_ids_are_the_session_ids`
 //!   is red on the prompt whose ids move.
+//!
+//! PIN(2026-12-06): `plan_only_names_its_default`'s one ask above a default was
+//! `--parallel 1 --ctx <default + 1024>`, the plan the chooser's fit stops
+//! over, and `slots_total_is_planned` asked two slots for that same total.
+//! Since e1babd764 (2026-12-05, round ctxfit) a fitted default is its plan's
+//! largest context rounded down to a coarse cell
+//! (`placement::ctx_ask::coarse_step`: a power of two of at most an eighth of
+//! the largest), so that plan holds wherever the default is a cell; both asks
+//! moved to the step above the largest the one-slot plan holds, its own
+//! refusal's word (`ctx_ladder::above_default`, `ctx_ladder::largest_of`;
+//! the derivation and the fixtures' readings are `ctx_ladder.rs`'s). Read on
+//! the box's RTX 5090 (2026-12-06) by plan-only probes of this seat on the
+//! `mimo2` fixture, which this gate does not run (`tools/ref/real-only.sh`):
+//! at the fixture's budget the default is the target (`ctx rule=target
+//! ctx=262144 … bar=262144 max=561152`, its plan refused at 1,048,576 naming
+//! 561,152), where nothing is asked; under a card budget of 3,800,000,000 B
+//! the default is `ctx rule=fitted ctx=229376 … from=262144 card-short
+//! need=3801075712 room=3800000000`, the cell of 16,384 [derived: the power of
+//! two under an eighth of 233,472] under a plan that holds 233,472 positions
+//! (the refusal of `--ctx 1048576`); `--ctx 233472` plans and `--ctx 234496`
+//! is refused naming 233,472, where the old ask, `--ctx 230400`, would plan.
+//! `slots_total_is_planned`'s two-slot ask was not read: on that fixture
+//! `--parallel 2 --ctx 562176` plans where the one-slot plan is refused at
+//! 562,176 naming 561,152 (the target's case skips that half).
 
 #[cfg(all(feature = "mimo2", feature = "glm5next"))]
 fn main() -> std::process::ExitCode {
@@ -281,7 +315,8 @@ mod gate {
     use std::time::{Duration, Instant};
 
     use bloomery_gpu_gates::ctx_ladder::{
-        STEP, ctx_line, default_line_held, field, floor_of, short_of, step_above,
+        Asked, STEP, above_default, ctx_line, default_line_held, field, floor_of, largest_ask,
+        largest_of, short_of, step_above,
     };
     use bloomery_gpu_gates::generate::Place;
     use bloomery_gpu_gates::record::{self, Log};
@@ -820,26 +855,27 @@ mod gate {
                     Some(p) => p.u64("ctx_max")? == c,
                     None => false,
                 };
-            // The step above it does not: the default fitted only under a
-            // context the machine could not hold.
-            let above_short = match step_above(limit, c) {
-                None => {
-                    println!("plan only: the default {c} is the target, none above it");
-                    true
-                }
-                Some(above) => {
-                    let above_arg = above.to_string();
-                    let (st, _, _) = plan_run(
-                        dir,
-                        "plan-past-default",
-                        file,
-                        &["--parallel", "1", "--ctx", &above_arg],
-                    )?;
-                    let refused = st.is_some_and(|s| !s.success());
-                    println!("plan only: --ctx {above}, the step above, is refused {refused}");
-                    refused
-                }
+            // Above the default: the plan's own largest context, read from its refusal of the
+            // trained context. The default is that largest or its coarse cell, the plan at the
+            // largest stands, and the step above the largest is refused naming it (the PIN at
+            // the module header).
+            let ask = |name: &'static str, ctx: u64| -> Result<Asked, GateError> {
+                let arg = ctx.to_string();
+                let (st, log, text) =
+                    plan_run(dir, name, file, &["--parallel", "1", "--ctx", &arg])?;
+                let planned = match log.first(&record::PLAN)? {
+                    Some(p) => Some(p.u64("ctx_max")?),
+                    None => None,
+                };
+                Ok(Asked {
+                    exits: st.is_some_and(|s| s.success()),
+                    planned,
+                    text,
+                })
             };
+            let above = above_default(limit, c, ask)?;
+            println!("plan only: {}", above.say(c));
+            let above_short = above.held();
             println!("plan only: {c} stands {stands}");
             default_ok = line_ok && held && stands && above_short;
         }
@@ -1207,25 +1243,55 @@ mod gate {
         println!(
             "two slots over the one-slot default context {c}: the parallel line {want:?} {split}"
         );
-        // The step above the default the one-slot plan refused; two slots
-        // plan the same total, so the refusal is the total's, not a slot's
-        // share.
-        let above = trained.and_then(|t| step_above(t, c));
-        let refused = if let Some(above) = above {
-            let next = above.to_string();
-            refusal(
-                dir,
-                file,
-                "refuse-total",
-                &["--parallel", "2", "--ctx", &next, "--port", "0"],
-                &PLAN_REFUSAL,
-            )?
-        } else {
-            println!(
-                "skip slots_total_is_planned (refusal half): the one-slot default {c} is the \
-                 target, no total the one-slot plan refused"
+        // Above the default: the largest context the one-slot plan holds, its own refusal's word
+        // at the trained context (the default is that largest or its coarse cell, the PIN at the
+        // module header). Two slots plan the same total, so the refusal is the total's, not a
+        // slot's share.
+        // `trained` is the file's context, `None` where it states none: then no step above is
+        // the default's to ask.
+        let fitted = trained.is_some_and(|t| step_above(t, c).is_some());
+        let mut largest = None;
+        if let Some(t) = trained
+            && fitted
+        {
+            let ask = largest_ask(t).to_string();
+            let (st, log, text) =
+                plan_run(dir, "plan-most", file, &["--parallel", "1", "--ctx", &ask])?;
+            largest = largest_of(
+                st.is_some_and(|s| s.success()),
+                log.first(&record::PLAN)?.is_some(),
+                &text,
             );
-            true
+            println!(
+                "one-slot plan: --ctx {ask}: its refusal names the largest context a slot holds \
+                 {largest:?}"
+            );
+        }
+        let refused = match largest {
+            Some(largest) => {
+                let next = (largest + STEP).to_string();
+                refusal(
+                    dir,
+                    file,
+                    "refuse-total",
+                    &["--parallel", "2", "--ctx", &next, "--port", "0"],
+                    &PLAN_REFUSAL,
+                )?
+            }
+            None if fitted => {
+                println!(
+                    "slots_total_is_planned: the one-slot plan's refusal names no largest context \
+                     above the default {c}: no total to ask two slots for"
+                );
+                false
+            }
+            None => {
+                println!(
+                    "skip slots_total_is_planned (refusal half): the one-slot default {c} is the \
+                     target, no total the one-slot plan refused"
+                );
+                true
+            }
         };
         check(ok, "slots_total_is_planned", split && refused);
         Ok(())

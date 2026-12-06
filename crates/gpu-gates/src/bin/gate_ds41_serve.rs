@@ -100,7 +100,9 @@
 //! waited for. A server with no `--ctx` (`<dir>/ctx-default`, one slot)
 //! prints its one `ctx` line before its load: the seats' fit, its word
 //! held against this gate's own plans (`ctx_default_is_the_largest_step_held`,
-//! [`ctx_default`]). A server asked for [`SLOTS_OVER`] slots of [`GATE_CTX`]
+//! [`ctx_default`]: the default is the largest context those plans hold on
+//! the steps above it, or that largest's coarse cell since e1babd764;
+//! PIN(2026-12-06)). A server asked for [`SLOTS_OVER`] slots of [`GATE_CTX`]
 //! each (`<dir>/slots-over`, `--ctx` their total), whose plan counts that many
 //! sequences, ends before it loads (s4): no `plan` record, and the seats'
 //! common refusal names the share a slot asks and what the card or the host
@@ -318,7 +320,9 @@ mod gate {
 
     use bloomery_gpu_gates::beside::Beside;
     use bloomery_gpu_gates::bind::nvidia_smi_index;
-    use bloomery_gpu_gates::ctx_ladder::{self, ctx_line, default_line_held, step_above};
+    use bloomery_gpu_gates::ctx_ladder::{
+        self, Fit, ctx_line, default_line_held, fit_of, step_above, walk_up,
+    };
     use bloomery_gpu_gates::generate::{Place, stage_host_page};
     use bloomery_gpu_gates::logits_band::{Parted, Pick, parted};
     use bloomery_gpu_gates::prompts::{HEAD_MARGIN_V41, MARGIN_FLOOR};
@@ -1670,10 +1674,25 @@ mod gate {
     /// its load, and is stopped there. The line holds its word under the
     /// model's limit (the trained context within [`KERNEL_POSITIONS`];
     /// `ctx_ladder::default_line_held`), and this gate's own one-slot plans
-    /// at the server's free card bytes agree: the card holds the default, and
-    /// not the step above it when it fitted. Mutants: a default that starts a
-    /// step low (the step above holds); a default of two slots (the line
-    /// names two).
+    /// at the server's free card bytes agree: the card holds the default; the
+    /// largest context they hold on the steps above the default
+    /// (`ctx_ladder::walk_up`) is what the default is held to, itself or its
+    /// coarse cell (`ctx_ladder::fit_of`); and they do not hold the step above
+    /// that largest.
+    ///
+    /// PIN(2026-12-06): the plans were asked for the default and the step
+    /// above it, the short plan. Since e1babd764 (2026-12-05, round ctxfit) a
+    /// fitted default is its plan's largest context rounded down to a coarse
+    /// cell (`placement::ctx_ask::coarse_step`: a power of two of at most an
+    /// eighth of the largest), so that step holds wherever the default is a
+    /// cell: the plans are walked to their largest and the default is held to
+    /// it. The derivation and the fixtures' readings are `ctx_ladder.rs`'s;
+    /// this gate's weekly is real-only (`tools/ref/real-only.sh`), and on the
+    /// box's RTX 5090 (2026-12-06) the `v41` fixture holds its target (`ctx
+    /// rule=target ctx=262144 … bar=262144 max=1048576`), so the fitted arm
+    /// was not read on a fixture. Mutants: a default that starts a step low
+    /// (neither the largest nor that largest's cell); a default of two slots
+    /// (the line names two).
     fn ctx_default(a: &Args, levers: &PlanLevers) -> Result<bool, GateError> {
         let dir = a.dir.join("ctx-default");
         std::fs::create_dir_all(&dir)?;
@@ -1718,17 +1737,28 @@ mod gate {
             Ok(inputs.plan(&machine, c, levers).is_ok())
         };
         let ctx = ctx_ladder::field(&line, "ctx").ok_or("the `ctx` line names no ctx")?;
-        let above = step_above(limit.0, ctx);
+        // The largest context the gate's own plans hold on the steps above the default: each
+        // step planned until one is short (PIN(2026-12-06), above).
+        let largest = walk_up(limit.0, ctx, &at)?;
+        let fit = fit_of(limit.0, ctx, Some(largest));
+        let above = step_above(limit.0, largest);
         let (at_ctx, at_above) = (at(ctx)?, above.map(at).transpose()?);
         println!(
             "ctx: the gate's plans: at {ctx} {at_ctx}, at the step above {above:?} {at_above:?}; \
-             the limit {limit:?}"
+             their largest context on the steps above the default {largest}, the default against \
+             it {fit:?}; the limit {limit:?}"
         );
         let mut ok = true;
+        // The line holds its word, and the gate's own plans agree: the card holds the default;
+        // the default is the largest their steps hold above it or that largest's coarse cell,
+        // and they do not hold the step above that largest.
         check(
             &mut ok,
             "ctx_default_is_the_largest_step_held",
-            default_line_held(&line, 1, limit) == Some(true) && at_ctx && at_above != Some(true),
+            default_line_held(&line, 1, limit) == Some(true)
+                && at_ctx
+                && matches!(fit, Fit::Cell { .. } | Fit::Target)
+                && at_above != Some(true),
         );
         Ok(ok)
     }

@@ -63,12 +63,15 @@
 //!
 //! - `dspark_plan_holds_the_draft` (with `--draft`; `Tag::FileBound`: the draft is the real file's,
 //!   its Markov tables and head the real vocabulary wide, so the fixture tier defers it): the plan
-//!   under `BLOOMERY_DRAFT=dspark` (`BLOOMERY_DSPARK_MODEL` the draft) at no `--ctx` fits a smaller
-//!   context than the plain plan, the draft's card bytes ([`draft_file::card_bytes`]) set aside
-//!   before the fit; the context the plain plan chose, asked of the drafted plan, is refused by
-//!   name with the largest context that fits (the drafted default's), and that context plans and
-//!   exits 0. FAIL-first: a seat whose plan leaves the draft's bytes out fits the one context
-//!   either way, exits 0 on the plain plan's context, and the clause is red.
+//!   under `BLOOMERY_DRAFT=dspark` (`BLOOMERY_DSPARK_MODEL` the draft) at no `--ctx` holds a
+//!   smaller largest context than the plain plan, the draft's card bytes
+//!   ([`draft_file::card_bytes`]) set aside before the fit — each largest is its plan's
+//!   refusal's own word at the trained context — and each default is its plan's largest context
+//!   or that largest's coarse cell; the plain plan's largest context, asked of the drafted plan,
+//!   is refused by name with the drafted plan's largest, and that context plans and exits 0.
+//!   FAIL-first: a seat whose plan leaves the draft's bytes out holds the one largest context
+//!   either way, exits 0 on the plain plan's largest, and the clause is red; a default that is
+//!   neither its plan's largest nor that largest's cell is red.
 //!
 //! One server as a user starts it, `--port 0` and `--ctx` [`CTX`] (shared, `shared/serve_gate.rs`):
 //! `load_and_listen`, `chat_answers_a_turn`, `chat_splits_the_reasoning_at_the_models_tags` and
@@ -110,7 +113,9 @@
 //! - `default_ctx_serves_the_dspark_draft` (with `--draft`; `Tag::FileBound`): one more server as a
 //!   user starts it with `BLOOMERY_DRAFT=dspark`, `--port 0` and no `--ctx`: it listens at the
 //!   context the drafted plan fitted (its `ctx` line, `load` and `listening` records, the plan
-//!   clause's), which is under the plain default's, its `load draft=dspark` record's `reserve` is
+//!   clause's), which is not over the plain default's (the draft's cost is the two plans' largest
+//!   contexts', the plan clause's: one coarse cell can leave the two defaults equal), its
+//!   `load draft=dspark` record's `reserve` is
 //!   the formula's bytes and its `resident` is within them, and a greedy `/completion` of
 //!   [`DRAFT_TOKENS`] tokens answers them with the draft's window in the loop
 //!   (`timings.draft_n` above 0). FAIL-first: a plan that leaves the draft's bytes out fits the
@@ -164,6 +169,18 @@
 //!   (`kinds.len() != span_len`) and the clause is red; a walk that stages one row fewer than the
 //!   span holds ends the call with a named error (`a call that staged … media rows`) and the
 //!   clause is red.
+//!
+//! PIN(2026-12-06): `dspark_plan_holds_the_draft` read the draft's cost off the two defaults —
+//! the drafted default under the plain one, the plain default asked of the drafted plan refused
+//! naming the drafted default, the drafted server's context under the plain default's. Since
+//! e1babd764 (2026-12-05, round ctxfit) a fitted default is its plan's largest context rounded
+//! down to a coarse cell (`placement::ctx_ask::coarse_step`, `ctx_ladder::is_cell_of`), so two
+//! plans whose largest contexts fall in one cell share a default, and a refusal names the
+//! drafted plan's largest, not its default: the cost is read where the plans put it, their
+//! largest contexts (`dspark_plan_holds_the_draft`). Not read on a fixture: the clause is
+//! `Tag::FileBound`, and on the box's RTX 5090 (2026-12-06) this seat's fixture defaults to
+//! 14,336, a largest under 16,384 and so its own cell (`ctx rule=fitted ctx=14336 … from=262144
+//! card-short need=2147835708 room=2147483648`), where the two readings are one.
 
 #[cfg(all(feature = "deepseek41", feature = "mistrallarge4"))]
 fn main() -> std::process::ExitCode {
@@ -190,7 +207,7 @@ mod gate {
     use std::process::ExitStatus;
     use std::time::Duration;
 
-    use bloomery_gpu_gates::ctx_ladder::{ctx_line, field};
+    use bloomery_gpu_gates::ctx_ladder::{Fit, ctx_line, field, fit_of, holds_most, largest_ask};
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
         SeatGate, Served, base64, chatted, check, curl, greedy, no_residency_host,
@@ -692,8 +709,33 @@ mod gate {
         )?)
     }
 
+    /// The largest context the seat's plan of `file` holds under `levers`: its refusal's word
+    /// at the trained context down to a `ctx_ladder::STEP` (`largest_ask`, [`holds_most`]), the
+    /// ask itself where the plan holds there (a set context is never cut, and none above the
+    /// model's limit is the plan's to hold); `None` where the run neither plans nor is refused
+    /// by name with a largest.
+    fn plan_holds_most(
+        c: &serve_gate::Clauses,
+        dir: &Path,
+        name: &str,
+        (file, limit): (&Path, u64),
+        levers: &[(&str, Option<&str>)],
+    ) -> Result<Option<u64>, GateError> {
+        let ask = largest_ask(limit);
+        let (status, log, text) =
+            seat(c).plan_under((dir, name), file, &["--ctx", &ask.to_string()], levers)?;
+        let planned = log.first(&record::PLAN)?.is_some();
+        Ok(match (status.success(), planned) {
+            (true, true) => Some(ask),
+            (false, false) => holds_most(&text),
+            _ => None,
+        })
+    }
+
     /// `dspark_plan_holds_the_draft` (the module header). Returns the clause and the context the
     /// drafted plan chose, which the server clause holds its load to.
+    ///
+    /// PIN(2026-12-06): the module header's paragraph.
     fn dspark_plan_holds_the_draft(
         c: &serve_gate::Clauses,
         dir: &Path,
@@ -703,47 +745,74 @@ mod gate {
         let file = ref_model_path()?;
         let draft_str = draft.to_str().ok_or("the --draft path is not UTF-8")?;
         let plain_levers = [(bloomery_levers::DRAFT, None), (DSPARK_MODEL, None)];
+        let draft_levers = dspark_levers(draft_str);
         let (plain_status, _, plain) =
             seat(c).plan_under((dir, "plan-dspark-plain"), &file, &[], &plain_levers)?;
-        let (status, log, drafted) = seat(c).plan_under(
-            (dir, "plan-dspark-default"),
-            &file,
-            &[],
-            &dspark_levers(draft_str),
-        )?;
+        let (status, log, drafted) =
+            seat(c).plan_under((dir, "plan-dspark-default"), &file, &[], &draft_levers)?;
         let (plain_ctx, drafted_ctx) = (planned_ctx(&plain), planned_ctx(&drafted));
         let bytes = draft_bytes(draft)?;
+        // Each plan's largest context is its refusal's own word at the trained context, where
+        // the draft's card bytes cost the drafted plan context (PIN(2026-12-06), the module
+        // header: a default is that largest or its coarse cell, so the two defaults alone can
+        // read equal).
+        let split = Split::open(&file).map_err(|e| format!("open {}: {e}", file.display()))?;
+        let limit = split
+            .arch_get_u64("context_length")
+            .ok_or("the file states no context_length")?;
+        let plain_most = plan_holds_most(
+            c,
+            dir,
+            "plan-dspark-plain-most",
+            (&file, limit),
+            &plain_levers,
+        )?;
+        let drafted_most = plan_holds_most(
+            c,
+            dir,
+            "plan-dspark-drafted-most",
+            (&file, limit),
+            &draft_levers,
+        )?;
         let shrinks = plain_status.success()
             && status.success()
             && log.first(&record::PLAN)?.is_some()
-            && matches!((plain_ctx, drafted_ctx), (Some(a), Some(b)) if b < a);
-        // The plain plan's context asked of the drafted plan is refused with the largest context
-        // that fits, the drafted default's; that context plans.
+            && matches!((plain_most, drafted_most), (Some(p), Some(d)) if d < p);
+        // Each default is its plan's largest context or that largest's coarse cell.
+        let cell = |default: Option<u64>, most: Option<u64>| {
+            default
+                .is_some_and(|d| matches!(fit_of(limit, d, most), Fit::Cell { .. } | Fit::Target))
+        };
+        let cells = cell(plain_ctx, plain_most) && cell(drafted_ctx, drafted_most);
+        // The plain plan's largest context asked of the drafted plan is refused with the drafted
+        // plan's largest; that context plans.
         let mut refused = false;
         let mut fits = false;
-        if let (Some(a), Some(b)) = (plain_ctx, drafted_ctx) {
+        if let (Some(p), Some(d)) = (plain_most, drafted_most) {
             let (status, log, text) = seat(c).plan_under(
                 (dir, "plan-dspark-plain-ctx"),
                 &file,
-                &["--ctx", &a.to_string()],
-                &dspark_levers(draft_str),
+                &["--ctx", &p.to_string()],
+                &draft_levers,
             )?;
             refused = !status.success()
                 && log.first(&record::PLAN)?.is_none()
-                && text.contains(&format!("a slot holds at most {b} here"));
+                && holds_most(&text) == Some(d);
             let (status, log, _) = seat(c).plan_under(
                 (dir, "plan-dspark-fitted-ctx"),
                 &file,
-                &["--ctx", &b.to_string()],
-                &dspark_levers(draft_str),
+                &["--ctx", &d.to_string()],
+                &draft_levers,
             )?;
             fits = status.success() && log.first(&record::PLAN)?.is_some();
         }
         println!(
             "dspark plan: the draft's card bytes {} B (weights {}, rings {}, rounding {}, scratch \
-             {}); the plain plan's context {plain_ctx:?}, the drafted plan's {drafted_ctx:?} \
-             (smaller, exit 0, plan record {shrinks}); the plain context asked of the drafted \
-             plan is refused naming the largest that fits {refused}; the largest plans {fits}",
+             {}); the plain plan's largest context {plain_most:?} and default {plain_ctx:?}, the \
+             drafted plan's largest {drafted_most:?} and default {drafted_ctx:?} (the largest \
+             smaller, exit 0, plan record {shrinks}); each default its plan's largest or that \
+             largest's coarse cell {cells}; the plain largest asked of the drafted plan is refused \
+             naming the drafted plan's largest {refused}; that largest plans {fits}",
             bytes.total(),
             bytes.weights,
             bytes.kv,
@@ -753,7 +822,7 @@ mod gate {
         check(
             &mut ok,
             "dspark_plan_holds_the_draft",
-            shrinks && refused && fits,
+            shrinks && cells && refused && fits,
         );
         Ok((ok, drafted_ctx))
     }
@@ -818,7 +887,10 @@ mod gate {
             && named == planned
             && named == Some(load.u64("ctx")?)
             && named == Some(listen.u64("ctx")?)
-            && plain.is_some_and(|p| named.is_some_and(|n| n < p))
+            // Not over the plain default's: the draft's cost is read at the two plans' largest
+            // contexts above, which one coarse cell can leave the two defaults equal
+            // (PIN(2026-12-06), the module header).
+            && plain.is_some_and(|p| named.is_some_and(|n| n <= p))
             && reserve == bytes.total()
             && resident <= reserve
             && answer.tokens.len() == DRAFT_TOKENS

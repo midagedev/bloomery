@@ -49,11 +49,17 @@
 //!   default's one `ctx` line holds its word (`ctx_ladder::default_line_held`:
 //!   the trained context verified to `place::ORACLE_POSITIONS`, or a step
 //!   under it, `target` or `fitted`) and this gate's own plans agree: the
-//!   card holds the default, and not the step above it when it fitted
-//!   (`ctx_default_is_the_largest_step_held`); the flag winning below the
-//!   floor; and a context past `place::ORACLE_POSITIONS` refused by name
-//!   before it listens. FAIL-first: a default that starts a step low names a
-//!   context whose step above the card holds;
+//!   card holds the default; the largest context they hold on the steps above
+//!   it (`ctx_ladder::walk_up`) is what the default is held to — that largest
+//!   or its coarse cell (`ctx_ladder::fit_of`) — and the card does not hold
+//!   the step above that largest (`ctx_default_is_the_largest_step_held`;
+//!   PIN(2026-12-06): since e1babd764 (2026-12-05) a fitted default is rounded
+//!   to that cell, so the step above the default holds; [`ctx`]); the flag
+//!   winning below the floor; and a context past `place::ORACLE_POSITIONS`
+//!   refused by name before it listens. FAIL-first: a default that starts a
+//!   step low, or lands on any step that is neither the largest the gate's
+//!   plans hold nor that largest's cell, is red; a card that holds the step
+//!   above that largest is red;
 //!
 //! - the load prints `load draft=off (BLOOMERY_DRAFT=off)` and the word as a
 //!   `residency lever` record (`why=set`), no `residency host` and no verify
@@ -306,7 +312,9 @@ mod gate {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    use bloomery_gpu_gates::ctx_ladder::{self, ctx_line, default_line_held, step_above};
+    use bloomery_gpu_gates::ctx_ladder::{
+        self, Fit, ctx_line, default_line_held, fit_of, step_above, walk_up,
+    };
     use bloomery_gpu_gates::generate::Place;
     use bloomery_gpu_gates::gpu_census;
     use bloomery_gpu_gates::record::{self, Log};
@@ -1163,13 +1171,28 @@ mod gate {
     /// prints its `ctx` and `plan` lines before any load and is stopped
     /// there. Its one `ctx` line holds its word under the model's limit
     /// ([`glm_limit`], `ctx_ladder::default_line_held`), and this gate's own
-    /// plans of the file at the card's free bytes agree: the default holds,
-    /// and the step above it, when it fitted, does not. A server asked for
-    /// [`FLAG_CTX`] takes it (below the floor, a value no default context can
-    /// coincide with); one asked past the oracle is refused by name before it
-    /// listens. Mutants: a default that starts a step low (the step above
-    /// holds); a default that keeps the target whatever the card (the
-    /// server's own plan refuses it by name before any line).
+    /// plans of the file at the card's free bytes agree: the default holds;
+    /// the largest context they hold on the steps above the default
+    /// ([`walk_up`]) is what the default is held to, itself or its coarse cell
+    /// ([`fit_of`]); and the step above that largest does not hold.
+    ///
+    /// PIN(2026-12-06): the plans were asked for the default and the step
+    /// above it, the short plan. Since e1babd764 (2026-12-05, round ctxfit) a
+    /// fitted default is its plan's largest context rounded down to a coarse
+    /// cell (`placement::ctx_ask::coarse_step`: a power of two of at most an
+    /// eighth of the largest), so that step holds wherever the default is a
+    /// cell: the plans are walked to their largest and the default is held to
+    /// it. The derivation and the fixtures' readings are `ctx_ladder.rs`'s;
+    /// this gate is real-only (`tools/ref/real-only.sh`), and on the box's RTX
+    /// 5090 (2026-12-06) its fixture cannot plan (`disk-short`, exit 82), so
+    /// the fitted arm was not read here.
+    ///
+    /// A server asked for [`FLAG_CTX`] takes it (below the floor, a value no
+    /// default context can coincide with); one asked past the oracle is
+    /// refused by name before it listens. Mutants: a default that starts a
+    /// step low (neither the largest nor that largest's cell); a default that
+    /// keeps the target whatever the card (the server's own plan refuses it by
+    /// name before any line).
     fn ctx(dir: &Path, levers: &bloomery_levers::Levers) -> Result<bool, GateError> {
         let own = dir.join("ctx");
         std::fs::create_dir_all(&own)?;
@@ -1226,20 +1249,29 @@ mod gate {
         let free = Some(server_card_free(&err_log)?);
         let at = |c: u64| card_at(&inputs, &plan_levers, usize::try_from(c)?, free);
         let ctx = ctx_ladder::field(&line, "ctx").ok_or("the `ctx` line names no ctx")?;
-        let above = step_above(limit.0, ctx);
+        // The largest context the gate's own plans hold on the steps above the default: each
+        // step planned until one is short (PIN(2026-12-06), the module header).
+        let largest = walk_up(limit.0, ctx, |c| -> Result<bool, GateError> {
+            Ok(at(c)?.is_some())
+        })?;
+        let fit = fit_of(limit.0, ctx, Some(largest));
+        let above = step_above(limit.0, largest);
         let (at_ctx, at_above) = (at(ctx)?, above.map(at).transpose()?);
         println!(
             "ctx: the gate's plans: at {ctx} {at_ctx:?}, at the step above {above:?} {at_above:?}; \
-             the limit {limit:?}"
+             their largest context on the steps above the default {largest}, the default against \
+             it {fit:?}; the limit {limit:?}"
         );
         let mut ok = true;
         // The line holds its word, and the gate's own plans agree: the card
-        // holds the default, and not the step above it when it fitted.
+        // holds the default; the default is the largest their steps hold above it or that
+        // largest's coarse cell, and they do not hold the step above that largest.
         check(
             &mut ok,
             "ctx_default_is_the_largest_step_held",
             default_line_held(&line, 1, limit) == Some(true)
                 && at_ctx.is_some()
+                && matches!(fit, Fit::Cell { .. } | Fit::Target)
                 && at_above.is_none_or(|a| a.is_none()),
         );
 

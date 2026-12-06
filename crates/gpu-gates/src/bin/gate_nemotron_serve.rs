@@ -22,9 +22,14 @@
 //!   its word (`ctx_ladder::default_line_held`: `target` or `fitted`, the trained context or a
 //!   step of 1024 under it down to 4096, the limit the trained context) and names the plan's
 //!   `ctx_max`; the plan at it stands (`--ctx <ctx_max> --plan` exits 0 with the same `ctx_max`);
-//!   and the step above it, when there is one, does not (`--ctx <step above> --plan` is refused).
-//!   FAIL-first: a seat that defaults to 4096 regardless names a context whose step above stands,
-//!   and the hold is red.
+//!   and above a default that fitted, the plan's own largest context — read from its refusal of
+//!   the trained context (`ctx_ladder::above_default`) — bounds the default: the default is that
+//!   largest or its coarse cell, the plan at the largest stands, and the step above it does not
+//!   (`--ctx <largest + 1024> --plan` is refused naming the largest).
+//!   FAIL-first: a seat that defaults to 4096 regardless, or to any other step that is neither
+//!   its plan's largest nor that largest's cell, is red; a seat whose refusal names no largest,
+//!   whose largest does not plan, or whose plan stands above the largest its refusal names, is
+//!   red on that ask.
 //! - `parallel_above_one_is_refused`: `--parallel 2 --plan` exits non-zero, its stderr names the
 //!   body's one sequence, and no `plan` record is printed (the refusal comes before any plan).
 //!
@@ -61,6 +66,18 @@
 //!   more. The held split (the body's batched prompt call, then steps) differs from a fresh one
 //!   pass over the longer prompt by the q8 rounding of the activations at the Q8_0 sites, so the
 //!   split is the reference.
+//!
+//! PIN(2026-12-06): `plan_only_names_its_default`'s one ask above a default was `--ctx
+//! <default + 1024>`, the plan the chooser's fit stops over. Since e1babd764 (2026-12-05, round
+//! ctxfit) a fitted default is its plan's largest context rounded down to a coarse cell
+//! (`placement::ctx_ask::coarse_step`: a power of two of at most an eighth of the largest), so
+//! that plan holds wherever the default is a cell. Measured on the box's RTX 5090 (2026-12-06,
+//! the `nemotron_h` fixture under its 3 GiB budget [3,221,225,472 B]): the default prints `ctx
+//! rule=fitted ctx=98304 … from=262144 card-short need=3221391360 room=3221225472`, 12 × 8,192
+//! [derived]; its plan holds at most 105,472 positions (the refusal of `--ctx 1048576`), the
+//! cell of 105,472 is 8,192 [derived: the power of two under an eighth of it]; `--ctx 99328`
+//! plans (the old ask, no more refused), `--ctx 105472` plans, and `--ctx 106496` is refused
+//! naming 105,472 with the default line's own need and room.
 
 #[cfg(feature = "deepseek41")]
 fn main() -> std::process::ExitCode {
@@ -74,7 +91,9 @@ mod gate {
 
     use bloomery_gpu::model::ChainBody;
     use bloomery_gpu::{Gpu, GpuError, GpuModel, NemotronHModel, NemotronHMoeModel};
-    use bloomery_gpu_gates::ctx_ladder::{ctx_line, default_line_held, field, step_above};
+    use bloomery_gpu_gates::ctx_ladder::{
+        Asked, above_default, ctx_line, default_line_held, field,
+    };
     use bloomery_gpu_gates::generate::{Place, SEAT_STEPS};
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
@@ -196,22 +215,26 @@ mod gate {
                     None => false,
                 };
             println!("plan only: --ctx {c} stands {stands}");
-            let above_short = match step_above(limit, c) {
-                None => {
-                    println!("plan only: the default {c} is the target, none above it");
-                    true
-                }
-                Some(above) => {
-                    let above_arg = above.to_string();
-                    let (st, _, _) =
-                        SEAT.plan(dir, "plan-past-default", file, &["--ctx", &above_arg])?;
-                    println!(
-                        "plan only: --ctx {above}, the step above, is refused {}",
-                        !st.success()
-                    );
-                    !st.success()
-                }
+            // Above the default: the plan's own largest context, read from its refusal of the
+            // trained context. The default is that largest or its coarse cell, the plan at the
+            // largest stands, and the step above the largest is refused naming it (the PIN at
+            // the module header).
+            let ask = |name: &'static str, ctx: u64| -> Result<Asked, GateError> {
+                let arg = ctx.to_string();
+                let (st, log, text) = SEAT.plan(dir, name, file, &["--ctx", &arg])?;
+                let planned = match log.first(&record::PLAN)? {
+                    Some(p) => Some(p.u64("ctx_max")?),
+                    None => None,
+                };
+                Ok(Asked {
+                    exits: st.success(),
+                    planned,
+                    text,
+                })
             };
+            let above = above_default(limit, c, ask)?;
+            println!("plan only: {}", above.say(c));
+            let above_short = above.held();
             default_ok = line_ok && held && stands && above_short;
         }
         check(

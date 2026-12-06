@@ -179,7 +179,9 @@ mod gate {
     use bloomery_gpu::arch::inkling2::Body;
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu::{Gpu, GpuModel};
-    use bloomery_gpu_gates::ctx_ladder::{STEP, ctx_line, default_line_held, field, step_above};
+    use bloomery_gpu_gates::ctx_ladder::{
+        STEP, ctx_line, default_line_held, field, holds_most, largest_ask, largest_of, step_above,
+    };
     use bloomery_gpu_gates::generate;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
@@ -546,14 +548,13 @@ mod gate {
         let got = plan_at_ctx(dir, ("plan-past-8", file), above, &[])?;
         let ask =
             format!("--ctx {above} over {DEFAULT_SLOTS} slot(s) asks {above} positions a slot");
-        let most = format!("a slot holds at most {m8} here");
-        let refused = !got.exits
-            && got.planned.is_none()
-            && got.text.contains(&ask)
-            && got.text.contains(&most);
+        // The refusal's own largest (`ctx_ladder::holds_most`) is the 8-row maximum.
+        let most = holds_most(&got.text);
+        let refused =
+            !got.exits && got.planned.is_none() && got.text.contains(&ask) && most == Some(m8);
         println!(
             "plan only: --ctx {above}, the step above the 8-row maximum, exits non-zero {} with \
-             no plan record {} and names {ask:?} and {most:?}: {refused}",
+             no plan record {} and names {ask:?} and the largest {most:?}: {refused}",
             !got.exits,
             got.planned.is_none()
         );
@@ -1402,19 +1403,10 @@ mod gate {
         })
     }
 
-    /// The largest context a slot's plan holds, as a refused `--ctx`'s text names it (`… asks N
-    /// positions a slot, and the card holds … bytes that takes: a slot holds at most M here`, the
-    /// chooser's own search for the largest step that holds); `None` where the text names none.
-    fn holds_most(text: &str) -> Option<u64> {
-        text.split_once("a slot holds at most ")
-            .and_then(|(_, rest)| rest.split_once(" here"))
-            .and_then(|(most, _)| most.parse().ok())
-    }
-
-    /// The largest context a slot's plan holds under `env`, read from the plan's own refusal: a
-    /// `--plan` asked for `ask` positions, above whatever the card holds, is refused by name with
-    /// that largest ([`holds_most`]). `None` where the plan holds at `ask` (nothing above it to
-    /// ask) or its refusal names no largest.
+    /// The largest context a slot's plan holds under `env`, read from the plan's own refusal
+    /// (`ctx_ladder::largest_of`): a `--plan` asked for `ask` positions, above whatever the card
+    /// holds, is refused by name with that largest (`ctx_ladder::holds_most`). `None` where the
+    /// plan holds at `ask` (nothing above it to ask) or its refusal names no largest.
     fn held_most(
         dir: &Path,
         (name, file): (&str, &Path),
@@ -1422,11 +1414,7 @@ mod gate {
         env: &[(&str, Option<&str>)],
     ) -> Result<Option<u64>, GateError> {
         let got = plan_at_ctx(dir, (name, file), ask, env)?;
-        let most = if !got.exits && got.planned.is_none() {
-            holds_most(&got.text)
-        } else {
-            None
-        };
+        let most = largest_of(got.exits, got.planned.is_some(), &got.text);
         println!(
             "window maxima {name}: --ctx {ask} exits 0 {}; its refusal names the largest context a \
              slot holds {most:?}",
@@ -1437,11 +1425,11 @@ mod gate {
 
     /// The largest context each window's plan holds, the 32-row window's and the 8-row window's:
     /// each read from the refusal of a `--ctx` at the trained context `limit` down to a [`STEP`]
-    /// ([`held_most`]), the 32-row plan's under a set `BLOOMERY_RECALL_WIDE=32` (a set window keeps
-    /// its refusal), the 8-row plan's under `off`. `None` where either plan holds there or names no
-    /// largest.
+    /// ([`largest_ask`], [`held_most`]), the 32-row plan's under a set `BLOOMERY_RECALL_WIDE=32`
+    /// (a set window keeps its refusal), the 8-row plan's under `off`. `None` where either plan
+    /// holds there or names no largest.
     fn window_maxima(dir: &Path, file: &Path, limit: u64) -> Result<Option<(u64, u64)>, GateError> {
-        let ask = limit / STEP * STEP;
+        let ask = largest_ask(limit);
         let wide = held_most(dir, ("window-max-32", file), ask, &WIDE_SET)?;
         let narrow = held_most(dir, ("window-max-8", file), ask, &NARROW)?;
         println!(

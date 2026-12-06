@@ -341,19 +341,24 @@
 //!   the same server, on either card: the default is a context an unset
 //!   `--ctx` takes — the file's trained context (read by the seat's own
 //!   `trained_ctx`), or a `CTX_GRAN` step under it, the base a slot (4096)
-//!   the least — and either the target or one a step under a context whose
-//!   whole load does not fit (the placed plan there was short too, which the
+//!   the least — and either the target or the largest context under it whose
+//!   whole load fits, or that largest's coarse cell (`ctx_ladder::walk_up`,
+//!   `ctx_ladder::fit_of`: since e1babd764 (2026-12-05) a fitted default is
+//!   rounded to the cell; PIN(2026-12-06)); the whole load does not fit the
+//!   step above that largest (the placed plan there was short too, which the
 //!   `ctx` line's `fitted` word holds). The fit is the seat's own whole-fit
 //!   line at the default — the census reading, its verdict, what the card
-//!   had, the need term by term — with its cache term moved a step above.
-//!   FAIL-first: a default that starts a step under the target defaults
-//!   under the target where the whole load fits the target.
+//!   had, the need term by term — with its cache term moved to each step
+//!   above it. FAIL-first: a default that starts a step under the target
+//!   defaults under the target where the whole load fits the target; a
+//!   default off its largest's cell.
 //! - `default_ctx_line_names_its_rule`, on the main server's default arm
 //!   (`--parallel 1`) and `ctx_default`'s placed arm (`--parallel 2`): the
 //!   one `ctx` line of an unset `--ctx` (`placement::ctx_ask::Chosen::line`)
 //!   names a rule word and holds the relations the word claims: `target`
 //!   the target, `fitted` a step under it, its `from` the target and its
-//!   `need` past its `room` (the step above was short); its slots are
+//!   `need` past its `room` (a plan above the largest the default's cell is
+//!   under was short); its slots are
 //!   the arm's, its `total` the slots' sum, its `limit` the file's trained
 //!   context. The answer is also what the server serves (`/props`' `n_ctx`
 //!   the slot context, the plan's `ctx_max` the total on the placed arm).
@@ -576,8 +581,8 @@ mod gate {
     use bloomery_gpu::route_softmax::MAX_TOKENS;
     use bloomery_gpu_gates::beside;
     use bloomery_gpu_gates::ctx_ladder::{
-        ctx_line, default_line_held, field as field_u64, fits as default_fits, step_above,
-        target_of,
+        Fit, ctx_line, default_line_held, field as field_u64, fit_of, fits as default_fits,
+        step_above, target_of, walk_up,
     };
     use bloomery_gpu_gates::generate::Place;
     use bloomery_gpu_gates::qwen_seat::{self, decode_mma};
@@ -1230,7 +1235,7 @@ mod gate {
 
     /// The seat's `--ctx` against the file and this gate's card, beyond the
     /// main server's own default arm ([`served`]: unset, the largest step
-    /// under the target the load holds,
+    /// under the target the load holds or that largest's coarse cell,
     /// `ctx_default_is_the_largest_step_held`): a load under `--place` takes
     /// the context its plan holds, its two slots resident on either file
     /// (`placed_slots_are_resident`), and the q8_0 cache's load at the main
@@ -1546,20 +1551,36 @@ mod gate {
 
     /// `ctx_default_is_the_largest_step_held`, on the default arm's server
     /// (no `--ctx`, `--parallel 1`, its stderr `log`, its default `n`): the
-    /// default is the largest step under the target the load holds. `n` is a
+    /// default is the largest step under the target the load holds, or that
+    /// largest's coarse cell. `n` is a
     /// context the default takes ([`default_fits`]); the seat's one whole-fit
     /// line at `n` — the census reading the load was decided on, its `fits`,
     /// what the card had and the need term by term — with the cache term
-    /// moved from `n` rows to the step above `n` ([`step_above`]) says the
-    /// whole load did not fit there, so the seat did not fit under a context
-    /// the card held whole (the placed plan there was short too, which the
+    /// moved from `n` rows to each step above `n` ([`walk_up`]) says which
+    /// steps the whole load holds: their largest is the default's largest
+    /// ([`fit_of`]), and the whole load does not fit the step above it, so
+    /// the seat did not fit under a context the card held whole beyond the
+    /// cell (the placed plan there was short too, which the
     /// `ctx` line's `fitted` word holds). The need is a sum (`Card::floor_bytes`) whose
     /// other terms read no context at or past the floor, and the cache at a
     /// context is the allocator's bytes of [`cache_planes`] there, the list
     /// [`whole_fit_counts_the_planes_granules`] holds equal to the verdict's
     /// own. A line missing or without its terms is a named error.
     /// FAIL-first: a default that starts a step under the target defaults
-    /// under the target where the whole load fits the target, red here.
+    /// under the target where the whole load fits the target, red here; so is
+    /// a default off its largest's cell.
+    ///
+    /// PIN(2026-12-06): the cache term was moved to the step above the
+    /// default, which had to say the whole load does not fit. Since e1babd764
+    /// (2026-12-05, round ctxfit) a fitted default is the largest context its
+    /// plan holds rounded down to a coarse cell
+    /// (`placement::ctx_ask::coarse_step`: a power of two of at most an eighth
+    /// of the largest), so the whole load fits the step above the default
+    /// wherever the default is a cell: the steps above the default are walked
+    /// to the largest the whole load holds and the default is held to it. On
+    /// the box's RTX 5090 (2026-12-06) the `qwen3moe` fixture's default is its
+    /// target (`whole fit at ctx 262144: … fits … of 33096269824 B the card
+    /// had`), so the fixture tier's recipe reads the target arm alone.
     fn ctx_default_is_the_largest_step_held(
         model: &Path,
         split: &Split,
@@ -1589,14 +1610,26 @@ mod gate {
                 .ok_or_else(|| format!("the whole load's need at {ctx} passes u64 bytes").into())
         };
         let target = target_of(trained);
-        let above = step_above(trained, n);
+        // The largest step under the target the whole load holds, walked from the default:
+        // each step's need is the line's other terms and the cache there, asked until one
+        // passes the card's bytes (PIN(2026-12-06), above).
+        let largest = walk_up(trained, n, |c| Ok::<_, GateError>(need_at(c)? <= budget))?;
+        let fit = fit_of(trained, n, Some(largest));
+        let above = step_above(trained, largest);
         let at_above = above.map(need_at).transpose()?;
         println!(
-            "default arm: the default {n} under the target {target} (the file's trained {trained}),              the whole load {} there; it needs {need} B at {n}, {at_above:?} B at the step above              {above:?}, of {budget} B the card had ({census})",
+            "default arm: the default {n} under the target {target} (the file's trained \
+             {trained}), the whole load {} there; it needs {need} B at {n}, {at_above:?} B at the \
+             step above the largest it holds, {largest} ({above:?}); the default against that \
+             largest {fit:?}; of {budget} B the card had ({census})",
             if whole { "fits" } else { "does not fit" },
         );
-        let held =
-            default_fits(trained, n) && (n == target || at_above.is_some_and(|b| b > budget));
+        let held = default_fits(trained, n)
+            && match fit {
+                Fit::Target => true,
+                Fit::Cell { .. } => at_above.is_some_and(|b| b > budget),
+                Fit::Unnamed | Fit::OffCell { .. } => false,
+            };
         check(ok, "ctx_default_is_the_largest_step_held", held);
         Ok(())
     }
@@ -3417,8 +3450,9 @@ mod gate {
         );
 
         // The seat's default `--ctx` on this server (no `--ctx`, `--parallel
-        // 1`): the largest step under the target the load holds, on either
-        // card ([`ctx_default_is_the_largest_step_held`]).
+        // 1`): the largest step under the target the load holds, or that
+        // largest's coarse cell, on either card
+        // ([`ctx_default_is_the_largest_step_held`]).
         // FAIL-first: a choice that keeps the target whatever the card
         // makes the load a plan the card cannot hold (the spawn never
         // listens), and one that starts a step low is red there.
