@@ -129,12 +129,15 @@
 //!   pins the wiring (marks, points, keep, cut), not the rings' content: the fixture's ids and
 //!   logits do not move whether the rings are restored, zeroed or left, and the copy's round trip
 //!   is `gate-gpu-lib`'s checkpoint tests.
-//! - `overrun_mark_is_a_named_miss`: after a turn answered at length (the written end more than
+//! - `mark_survives_a_long_answer`: after a turn answered at length (the written end more than
 //!   the window rings' slack past the mark: the ring rows of the first keys the mark's pass reads
-//!   now hold later positions), the first turn again keeps nothing (`cache_n` 0), its `cache
-//!   reuse` record says `overrun`, and its ids are the fresh run's: a restore there would read
-//!   keys the ring no longer holds. The premise (the written end past the slack) first, under its
-//!   own name.
+//!   now hold later positions), the first turn again keeps the mark (`cache_n` the prefix's
+//!   length), its `cache reuse` record says `checkpoint` with `kept` the mark and none says
+//!   `overrun`, and its ids are the fresh run's: the checkpoint holds the window rows of the keys
+//!   the mark's pass reads, and the restore puts them back. The premise (the written end past the
+//!   slack) first, under its own name. The ids pin the wiring, not the rows' content (the
+//!   fixture's ids do not move whether the rings are restored or left): the copy's round trip
+//!   is `gate-gpu-lib`'s `hw_a_window_point_restores_the_rows_a_later_write_took`.
 //!
 //! The server stopped, the file's own body on the card, opened as the seat opens it and fed as
 //! the seat feeds it (the body's prompt rule, then a step an id):
@@ -186,6 +189,12 @@
 //! the 8-row window up to the 8-row plan's largest context, then refused, where it read the step
 //! above as refused: the default is fitted under the 32-row plan, so the steps above it up to the
 //! 8-row maximum now start on 8 rows (`recall_window_yields_to_the_context`).
+//! PIN(2026-12-06): `overrun_mark_is_a_named_miss` is `mark_survives_a_long_answer`: a checkpoint
+//! copies the windowed visits' last 1,023 keys beside the conv rings (`Body::checkpoint`), so a
+//! turn that wrote the rings more than 513 positions past the mark no longer takes its restore
+//! (`reason=overrun`, the whole conversation read again: 40.1 s for a 4,119-id prompt where its
+//! 2,483 new ids take ~14 s [measured, 0.4.4 on the Small, RTX 5090, the lead's tool loop]); the
+//! clause now asserts the miss's opposite, the restore.
 //! PIN(2026-12-06): the two windows' plans' largest contexts are read from the plans' own
 //! refusals (`a slot holds at most N here`, the answer to a `--ctx` at the trained context), where
 //! they were the default `--plan`'s `ctx_max` under `BLOOMERY_RECALL_WIDE` `off` and unset. Since
@@ -865,11 +874,12 @@ mod gate {
         restarts: bool,
         /// The long answer moved the written end past the window rings' slack.
         past_slack: bool,
-        /// The first turn again kept nothing, named `overrun`, and answered the fresh run's ids.
-        miss_named: bool,
+        /// The first turn again kept the mark, named `checkpoint`, with no record saying
+        /// `overrun`, and answered the fresh run's ids.
+        survives: bool,
     }
 
-    /// `shared_prefix_restarts_at_its_mark` and `overrun_mark_is_a_named_miss` (the module
+    /// `shared_prefix_restarts_at_its_mark` and `mark_survives_a_long_answer` (the module
     /// header) on the server at `err_log`, whose load holds `ctx` positions.
     fn mark_restart(
         url: &dyn Fn(&str) -> String,
@@ -935,7 +945,7 @@ mod gate {
             kept_b.tokens == fresh_b.tokens,
             kept_c.tokens == fresh_c.tokens
         );
-        // The long answer, then the second turn again: its mark is overrun.
+        // The long answer, then the second turn again: the written end is past the mark's slack.
         let (_, long) = greedy(url, a.clone(), LONG, dir, "mark-long", true)?;
         let end = long["timings"]["n_past"]
             .as_u64()
@@ -945,26 +955,39 @@ mod gate {
             "mark: the long answer ends at {end} ({} past the mark, the slack {slack}): {past_slack}",
             end.saturating_sub(mark)
         );
-        let (again, _) = greedy(url, b.clone(), N, dir, "mark-overrun", true)?;
+        let (again, _) = greedy(url, b.clone(), N, dir, "mark-after-long", true)?;
         let records = server_log(err_log, record::BLOOMERY_SERVE_INKLING2)?;
-        let named = records
-            .all(&record::CACHE_REUSE)?
+        let reuse = records.all(&record::CACHE_REUSE)?;
+        let word = |r: &bloomery_record::Fields| r.text("reason").ok().map(str::to_owned);
+        let overrun = reuse
             .iter()
-            .filter_map(|r| r.text("reason").ok().map(str::to_owned))
+            .filter_map(word)
             .filter(|why| why.starts_with("overrun"))
             .count();
-        let miss_named = again.cache_n == 0 && again.tokens == fresh_b.tokens && named > 0;
+        // The request's own record is the server's last: nothing was asked after it.
+        let last = reuse.last();
+        let named = last
+            .and_then(word)
+            .filter(|why| why.starts_with("checkpoint"));
+        let kept = last.and_then(|r| r.u64("kept").ok());
+        let survives = again.cache_n == mark
+            && again.tokens == fresh_b.tokens
+            && named.is_some()
+            && kept == Some(mark)
+            && overrun == 0;
         println!(
-            "mark: the second turn after the long answer kept {} (0 expected), its ids equal the fresh \
-             run's {}, {named} cache reuse record(s) say overrun: {miss_named}",
+            "mark: the second turn after the long answer kept {} of the mark {mark}, its ids equal the \
+             fresh run's {}, its cache reuse record says {:?} with kept {kept:?}, {overrun} record(s) say \
+             overrun: {survives}",
             again.cache_n,
-            again.tokens == fresh_b.tokens
+            again.tokens == fresh_b.tokens,
+            named.as_deref().map(|w| w.split(':').next().unwrap_or(w)),
         );
         Ok(MarkRuns {
             within_slack,
             restarts,
             past_slack,
-            miss_named,
+            survives,
         })
     }
 
@@ -1101,7 +1124,7 @@ mod gate {
                 within_slack: false,
                 restarts: false,
                 past_slack: false,
-                miss_named: false,
+                survives: false,
             }
         });
         check(
@@ -1116,10 +1139,10 @@ mod gate {
         );
         check(
             &mut ok,
-            "overrun_mark_is_a_named_miss premise",
+            "mark_survives_a_long_answer premise",
             marks.past_slack,
         );
-        check(&mut ok, "overrun_mark_is_a_named_miss", marks.miss_named);
+        check(&mut ok, "mark_survives_a_long_answer", marks.survives);
         println!("server stopped: {}", s.stop()?);
         runs.push(turn_answer);
         Ok((

@@ -266,14 +266,13 @@ pub const fn rollback_floor(end: u32, reach: u32) -> u32 {
     end.saturating_sub(reach)
 }
 
-/// The lowest position a copy of a body's conv rings alone restores to, given the end its window
-/// rings were last written to. A restore puts the conv rings back and leaves every window ring as
-/// it stands; the pass at `at` appends row `at` and reads the keys of `[at - window + 1, at)`,
-/// which a ring of `rows` over `window` still holds while the written end is at most
-/// `at + `[`ring_cut_reach`]. A plane (no ring) takes any restore: 0. `rings` are the
-/// `(rows, window)` of the rings alone.
+/// The lowest position a body takes back to by position, no copy, given the end its window rings
+/// were last written to (or stand at after a restore, [`ring_written_end`]): the pass at `at`
+/// appends row `at` and reads the keys of `[at - window + 1, at)`, which a ring of `rows` over
+/// `window` still holds while the written end is at most `at + `[`ring_cut_reach`]. A plane (no
+/// ring) takes any position: 0. `rings` are the `(rows, window)` of the rings alone.
 #[must_use]
-pub fn ring_restore_floor(end: u32, rings: impl IntoIterator<Item = (u64, u64)>) -> u32 {
+pub fn ring_floor(end: u32, rings: impl IntoIterator<Item = (u64, u64)>) -> u32 {
     rings
         .into_iter()
         .map(|(rows, window)| ring_cut_reach(rows, window))
@@ -281,6 +280,23 @@ pub fn ring_restore_floor(end: u32, rings: impl IntoIterator<Item = (u64, u64)>)
         .map_or(0, |reach| {
             rollback_floor(end, u32::try_from(reach).unwrap_or(u32::MAX))
         })
+}
+
+/// The end a body's window rings stand at after a restore of a copy taken at `at` that holds the
+/// rows of the keys the pass at `at` reads ([`window_keep_runs`]): `at` plus the least
+/// [`ring_cut_reach`], so [`ring_floor`] of it is `at` itself. The rows of the positions below
+/// those keys, and the rows past `at`, are whatever the ring held before the restore, so no
+/// position below `at` is taken back by position; a pass or step writes the rows past `at` before
+/// it reads them, and every position written past the end moves the floor up from there. No ring:
+/// `at`.
+#[must_use]
+pub fn ring_written_end(at: u32, rings: impl IntoIterator<Item = (u64, u64)>) -> u32 {
+    let reach = rings
+        .into_iter()
+        .map(|(rows, window)| ring_cut_reach(rows, window))
+        .min()
+        .map_or(0, |r| u32::try_from(r).unwrap_or(u32::MAX));
+    at.saturating_add(reach)
 }
 
 /// Rows of a pooled key plane over `ctx` positions in pools of `pool`, the
@@ -705,7 +721,7 @@ mod tests {
         conv_ring_rows_for, cut_depth_keeps, delta_carry_bytes, delta_lane_bytes,
         delta_record_bytes, delta_record_words, dense_kv_bytes, index_ring_bytes, index_ring_rows,
         kv_plane_bytes, kv_row_bytes, mamba2_bytes, mamba2_lens, ple_ring_bytes, ple_ring_rows,
-        pooled_rows, recurrent_bytes, ring_cut_reach, ring_restore_floor, ring_rows,
+        pooled_rows, recurrent_bytes, ring_cut_reach, ring_floor, ring_rows, ring_written_end,
         rollback_floor, rollback_reach, rollback_reach_for, selecting_bytes, selecting_rows_bytes,
         window_keep_runs, window_rows,
     };
@@ -1147,29 +1163,26 @@ mod tests {
         }
     }
 
-    /// A restore of the conv rings alone finds the keys its pass reads while the window rings were
-    /// written at most [`ring_cut_reach`] past it, against a ring simulated write by write
-    /// (position `p` at row `p mod rows`): at every written end and restore position the floor
-    /// grants no position whose keys `[at - window + 1, at)` an overwrite took, and from the
-    /// first position whose keys all exist it grants exactly the ones that survive. Inkling 2's
-    /// ring of 1,536 rows over 1,024 keys, written to 2,071 positions, restores from 1,558 up; a
-    /// plane has no floor; the tightest of two rings binds. Mutants: the slack taken without its
-    /// `+ 1` (`rows - window`), or the conv ring's reach (8) in its place, fails the simulation.
+    /// A pass at a position below the written end finds the keys it reads while the window rings
+    /// were written at most [`ring_cut_reach`] past it, against a ring simulated write by write
+    /// (position `p` at row `p mod rows`): at every written end and position the floor grants no
+    /// position whose keys `[at - window + 1, at)` an overwrite took, and from the first position
+    /// whose keys all exist it grants exactly the ones that survive. Inkling 2's ring of 1,536
+    /// rows over 1,024 keys, written to 2,071 positions, takes back to 1,558 up; a plane has no
+    /// floor; the tightest of two rings binds. Mutants: the slack taken without its `+ 1`
+    /// (`rows - window`), or the conv ring's reach (8) in its place, fails the simulation.
     #[test]
-    fn a_restore_of_the_conv_rings_alone_is_bounded_by_the_window_rings_slack() {
-        assert_eq!(ring_restore_floor(2071, [(1536, 1024)]), 1558);
-        assert_eq!(ring_restore_floor(2071, []), 0);
-        assert_eq!(ring_restore_floor(300, [(1536, 1024)]), 0);
-        assert_eq!(
-            ring_restore_floor(2071, [(1536, 1024), (1030, 1024)]),
-            2071 - 7
-        );
+    fn the_window_rings_floor_is_bounded_by_their_slack() {
+        assert_eq!(ring_floor(2071, [(1536, 1024)]), 1558);
+        assert_eq!(ring_floor(2071, []), 0);
+        assert_eq!(ring_floor(300, [(1536, 1024)]), 0);
+        assert_eq!(ring_floor(2071, [(1536, 1024), (1030, 1024)]), 2071 - 7);
         for (rows, window) in [(1536u64, 1024u64), (13, 8), (10, 8), (8, 8), (2, 2)] {
             for end in 0..3 * rows {
                 // A row holds the highest position written to it; position `p` is intact while
                 // no position `p + rows` was written, below the end.
                 let intact = |p: u64| p + rows >= end;
-                let floor = u64::from(ring_restore_floor(
+                let floor = u64::from(ring_floor(
                     u32::try_from(end).expect("a position"),
                     [(rows, window)],
                 ));
@@ -1185,6 +1198,89 @@ mod tests {
                             found,
                             "rows {rows} window {window} end {end} at {at}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    /// After a restore of a copy at `at` that holds the rows of `[at - window + 1, at)`
+    /// ([`window_keep_runs`]) and any run of writes from `at` on, the floor grants no position
+    /// whose keys are not what the copy and the writes left, against a ring simulated row by
+    /// row: the restored rows hold their own positions, every other row a stale mark, and a
+    /// write puts its position in its row. The floor is `at` until a write passes the slack
+    /// ([`ring_written_end`] puts the end `ring_cut_reach` past `at`), then the written end's.
+    /// Mutants, both red (run 2026-12-06): the end one short of the slack past `at` (`reach - 1`)
+    /// puts the floor at `at - 1`, and `at` itself as the end puts it `reach` below `at`, onto
+    /// rows the restore did not write: the stands-at-its-point assertion fails in both.
+    #[test]
+    fn a_restored_ring_stands_at_its_point_and_moves_up_with_the_writes() {
+        assert_eq!(ring_written_end(1850, [(1536, 1024)]), 1850 + 513);
+        assert_eq!(
+            ring_floor(ring_written_end(1850, [(1536, 1024)]), [(1536, 1024)]),
+            1850
+        );
+        assert_eq!(ring_written_end(1850, []), 1850);
+        assert_eq!(
+            ring_written_end(1850, [(1536, 1024), (1030, 1024)]),
+            1850 + 7
+        );
+        // Every point and run of writes for the small rings; for Inkling 2's, the edges of the
+        // slack and of the wrap, which the small rings' every case already covers in the large.
+        let edges = [
+            0u64, 1, 7, 8, 512, 513, 514, 1023, 1024, 1535, 1536, 1850, 3071,
+        ];
+        for (rows, window) in [(1536u64, 1024u64), (13, 8), (10, 8), (8, 8), (2, 2)] {
+            let rings = [(rows, window)];
+            let big = rows > 100;
+            let ats: Vec<u64> = if big {
+                edges.to_vec()
+            } else {
+                (0..2 * rows).collect()
+            };
+            let extras: Vec<u64> = if big {
+                edges.to_vec()
+            } else {
+                (0..2 * rows).collect()
+            };
+            for &at in &ats {
+                let restored = ring_written_end(u32::try_from(at).expect("a position"), rings);
+                assert_eq!(
+                    u64::from(ring_floor(restored, rings)),
+                    at,
+                    "rows {rows} window {window} at {at}: a restore stands at its point"
+                );
+                for &extra in &extras {
+                    // The ring row by row: the position it holds, `None` for a stale mark.
+                    let mut ring: Vec<Option<u64>> = vec![None; rows as usize];
+                    for p in at.saturating_sub(window - 1)..at {
+                        ring[(p % rows) as usize] = Some(p);
+                    }
+                    for p in at..at + extra {
+                        ring[(p % rows) as usize] = Some(p);
+                    }
+                    let end = restored.max(u32::try_from(at + extra).expect("a position"));
+                    let floor = u64::from(ring_floor(end, rings));
+                    assert_eq!(
+                        floor,
+                        at.max((at + extra).saturating_sub(ring_cut_reach(rows, window))),
+                        "rows {rows} window {window} at {at} extra {extra}"
+                    );
+                    let top = at + extra;
+                    let qs: Vec<u64> = if big {
+                        vec![floor, floor + 1, (floor + top) / 2, top]
+                    } else {
+                        (floor..=top).collect()
+                    };
+                    for q in qs.into_iter().filter(|q| (floor..=top).contains(q)) {
+                        for p in q.saturating_sub(window - 1)..q {
+                            assert_eq!(
+                                ring[(p % rows) as usize],
+                                Some(p),
+                                "rows {rows} window {window} at {at} extra {extra}: a pass at \
+                                 {q} reads {p}"
+                            );
+                        }
                     }
                 }
             }
