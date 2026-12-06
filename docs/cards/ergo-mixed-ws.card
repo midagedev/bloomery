@@ -1,0 +1,81 @@
+# ergobench (2026-12-06): Amazon Ergo's mixed file on ws alone — /models/Ergo-mixed-GGUF/Amazon-Ergo-mixed-00001-of-00013.gguf, 13
+# shards, 336,043,776,352 B (the Q3_K band of tools/quant-rules/ergo-mixed.rules: up 9–31 and down 9–30 at Q3_K, up and down 1–8
+# at IQ2_XXS, the rest IQ1_S; the trunk Q8_0 and F32), this tree's generate_ergo at --room read, one RTX 5090 (32,607 MiB, 600 W)
+# and the Threadripper PRO 5975WX host (MemTotal 263,738,876 kB), the file on nvme0 (3.7 TB, MODEL PSEIN004TA87MC0).
+# The model (the ggml-org header, crates/model/tests/ergo_hdr.kv.json): 64 layers of width 8192, one dense and 63 routed; 256 experts,
+# top 8, of width 4096 a routed layer beside a shared expert of 8192; attention over a 512-key window on 48 layers and NoPE on 16; a
+# 262,144-word head. The weights by type (ergofinal's plan): routed Q3_K 45 stacks 166,094,438,400 B, IQ2_XXS 16 stacks
+# 35,433,480,192 B, IQ1_S 65 stacks 109,051,904,000 B (310,579,822,592 B); trunk Q8_0 24.39 GB and F32 1.07 GB.
+# One decode step [derived], no expert on the card: it reads 8 of the 256 experts of each routed layer's two stacks, 1/32 of every
+# stack — an IQ1_S layer 104.9 MB, an IQ2_XXS layer 138.4 MB, a Q3_K layer 230.7 MB (layers 1–8 IQ2_XXS, 9–30 Q3_K, 31 Q3_K over
+# IQ1_S, 32–63 IQ1_S) — 310,579,822,592 / 32 = 9.71 GB a step off the host. The plan of this file on ws (2026-12-06T02:23:39Z,
+# generate_ergo --plan through tools/gpu-gate.sh, the headers only; /data/stage/ergobench/plan-{given,read}.txt):
+# `plan place=ergo card=GeForce_RTX_5090 ctx_max=2048 card_experts=474 (6615465984 B) host_experts=15654 (243004866560 B)
+# host_shadow=0 B n_l=11..12 on 40 layers card_budget=none paged=60959490048 nvme=id-tail arena=0 arena_slots=0
+# room=260587528192 plan_room=260050657280 devices=[stage:GeForce_RTX_5090:cuda0:33766244352]` at --room read (the CLI's
+# --room given plans the same experts at room 263376371712: host 246327279616 B, paged 57637076992 B), `prompt_reserve=1798234192
+# prefill=batch`, card_experts_per_layer 12 on layers 1–8 and 32–57 and 11 on 58–63, none on the dense layer and the 23 Q3_K
+# layers. The card takes 474 of the 16,128 experts (the relu² leg runs the I-quant stacks alone), 4.7 % of the picks on the 40
+# layers it holds any; the host serves 15654: 243.0 GB resident and 60.96 GB of the id tail on the NVMe tier with no arena
+# (arena=0), so a step reads 7.59 GB of resident experts and refers 1.9 GB to the paged ids — served from the page cache
+# while their pages stay in it, faulted from nvme0 when they do not.
+# The anchors are untimed development prints of generate_ergo --host-only --room read, 48 greedy tokens after 59–65 prompt steps,
+# this host (ergoladder's out/logs and out/free-text.txt, 2026-12-06). The 269.61 GB file (d04–d06: routed 244.14 GB, its plan pages
+# nothing, nvme_bytes=0): 0.12 s a token for 7.63 GB, 63.6 GB/s off DRAM. The file whose routed stacks are all MXFP4 (c02–c04:
+# 574.99 GB routed, nvme_bytes 565.86 GB, an arena of 103 slots a layer): over its 107–113 steps a run its tier lines read
+# 86–101 misses and 3.1–3.6 GB of fills a step at 0.41–0.57 s a token — the fills went at 6.3–7.5 GB/s, the drive's rate — and
+# 81 % of the picks on paged ids hit. The 375.30 GB MXFP4-band copy (g-c1: nvme_bytes 107.87 GB, the id tail with no arena, the
+# path this file's plan takes): 0.21–0.29 s a token for 10.93 GB, 7.56 GB resident and 3.37 GB paged — 38–52 GB/s — with
+# 130,381 major faults over its 48 steps, about 350 MB a step if a fault reads a 128 KB window.
+# The timeline of one decode step at depth 512 [derived]: card 12–32 ms (the attention's 160 MB, the shared expert's 143 MB and
+# the card's experts a layer, the 2.28 GB head; the shared expert and the card leg run under the host's leg), PCIe about 4 MB (a 32 KB
+# row each way a routed layer), host DRAM 7.59 GB at 63.6 GB/s = 119 ms, the paged 1.9 GB through the file mapping: all of it
+# from the page cache at the copy's 38–52 GB/s (37–50 ms) makes the step 156–169 ms, 5.9–6.4 tok/s; a tenth to a third of it
+# faulted from nvme0 at 2–7 GB/s (27–285 ms) makes it 183–454 ms, 2.2–5.5 tok/s. What the page cache keeps of the id tail
+# between two steps — about 18 GiB stand beside the host set and the OS — against the routing's skew sets the rate: the LCG
+# prompt routes near uniformly, a text prompt less so. The major faults each arm's witness reads (before and after) and the
+# binary's majflt count are the term's reading.
+# A 512-row prompt unit of the pass [derived]: 4,096 picks over 256 experts are 255.0 distinct experts a layer, so a unit reads each
+# routed stack once — 243 GB from DRAM (3.8 s at 63.6 GB/s) and 61 GB of the id tail through the mapping (8–30 s: the page cache's
+# 38–52 GB/s to nvme0's 2–7 GB/s by fault) — and multiplies 34.6 TFLOP (each pick 2 x 33.5 M MACs, 4,096 picks, 63 layers) on
+# 32 AVX2 cores at an assumed 1.5–3 TFLOP/s (12–23 s): 12–57 s a unit, 9–43 tok/s. A short prompt is no cheaper: 59 rows are 472
+# picks, 215 distinct experts a layer, 84 % of every stack. The host's batch rate on the I-quants is a term no derivation here
+# closes; it is read and decides nothing.
+# Before the timed arms, three untimed loads (English, Korean, code: the ladder's three prompts, 96 greedy tokens each) read whether
+# the file answers; their walls are no measurement. The load [derived]: the card's trunk (22–25 GB over PCIe) beside the host set's
+# populate (243 GB through the page cache: seconds while the copy's pages are still cached, 33–110 s cold at 2.2–7.5 GB/s).
+# The smoke as run (untimed, 02:25:38–02:28:36Z, one hold of the RAM lock, this card at sha256 d16881787c…): load_s 38.3 / 25.3 /
+# 18.2 s, the pass unit of 59–65 rows 8.5 / 7.8 / 8.2 s, decode 5.3 / 6.2 / 6.1 tok/s over 95 steps (the stamps: step ms median
+# 168 / 157 / 163, min 133 / 133 / 131), and all three answers read right: the English two sentences on Rayleigh scattering, the
+# Korean two on ice's density, a correct iterative Fibonacci. The sampler beside each load (a second's grain): the populate read
+# 198 / 60 / 83 GB from nvme0, the pass unit 49 / 24 / 28 GB, the 95 steps 28 / 22 / 25 GB — 225–290 MB a step, 12–15 % of the
+# 1.9 GB a step refers to the id tail: the page cache served the rest. The band stands as derived, written before these.
+kind: profile
+question: how fast does Amazon Ergo's mixed file decode on ws alone — one RTX 5090, the 5975WX host, the id tail of each routed layer
+  on the NVMe tier with no arena — and is the step the sum of its terms, the host's DRAM leg at the anchors' 63.6 GB/s and the id
+  tail's reads through the page cache?
+term: tg tok/s @ n=128, depth 512 (the depth tables' LCG prompt), generate_ergo --room read, Amazon-Ergo-mixed (336.04 GB), RTX
+  5090, ws alone
+unit: tok/s
+predict: 2.5..6.0
+condition: each row is one load, through tools/ref/decode-measure.sh's BLOOMERY_DECODE_ARGS arm (BLOOMERY_DECODE_BIN names
+  generate_ergo, built on the box from this tree), inside one hold of flock -w 7200 /root/bloomery-ram.lock; the runner takes the
+  timing lease with this card and names the card in view (tools/ref/timing-card.sh's local mode), reads the card's name and power
+  limit and the kernel journal before the lease, and witnesses each side of every arm: the lease's holder, /proc/pressure/io,
+  MemAvailable and Cached, the major faults, the card's compute processes, the four busiest processes, the binary's sha256; an NVRM
+  Xid since the lease, or a card that stops answering, fails the arm. The runner stamps every line the binary prints with its own
+  clock; tg is (n - 1) over the stamps of the first and the last token line and pp the prompt's ids over the stamps of the load line
+  and the first token line (the binary's own walls line is printed beside them). Two rows of the depth-512 arm and one each of depth
+  4096 (LCG prompt), a 4,096-id text prompt (README.md's first 4,096 ids) and the smoke's Korean chat prompt (65 ids), each with
+  -n 128; the smoke loads come first in their own hold. A row
+  whose witness shows a foreign compute process on the card or a build on the host is read again. Read and deciding nothing: tg at
+  depth 4096 in 2.4..6.0, pp4096 in 9..43.
+decide-in: the step is its terms: the mixed file's number for the card's table takes the depth-512 rows' mean with the plan lines,
+  the major faults and the stamps' per-step spread; the depth-4096 and the text-prompt rows stand beside it as read
+decide-below: under 2.5 tok/s: read the major faults (the binary's count and the witness's pgmajfault before and after) and the io
+  pressure witness first — the id tail faulted from nvme0 over the derived share (the page cache keeping too little of it, a drive
+  shared with another round's reads) or a Q3_K host dot under the I-quants' bytes a second are the candidates; one probe of the
+  term the lines name (the faults against the steps, or qdot-rate-mt's Q3_K@8192 row under the lease) before any lever
+decide-above: over 6.0 tok/s: read the plan's card_experts_per_layer and the major faults before crediting the terms — card experts
+  past the derived share or a page cache holding the whole id tail move the step without the host leg's rate moving; re-derive the
+  paged term from the faults and take the row as read
