@@ -119,6 +119,9 @@
 #                            `<name>/bin/bloomery-serve` every @portable arm's binary must equal by sha256, read before
 #                            the lease; the witness blocks' `binary:` line names the tarball and the sha256. Required
 #                            by a @portable arm, refused beside none
+#   DEPTH_SERVE_SHIPPED      1 times a release already shipped: a @portable arm equal to the tarball's member by sha256
+#                            skips the tree freshness walk (main moved on since the tag). Unset, a tarball older than
+#                            the tree's sources is refused (rc 3), as a sitting before a tag must
 #   DEPTH_SERVE_FOLD         `off` (default: one fresh server a row) or `depths` (one server an arm group and round,
 #                            above); a row of a later request of a server ends ` [shared]`
 #   DEPTH_SERVE_AFTER        a command line (bash -c) run under the lease (lease_bounded) on round 1's last server of
@@ -603,6 +606,17 @@ ds_resolve_bins() {
       [ -n "$DRY" ] || ds_refuse 2 "arm '${A_LABEL[i]}': no tree $dir"
       echo "[dry] tree ${A_TREE[i]}: no $dir (a run refuses, rc 2)"
       A_SHA+=(-) A_MTIME+=(-) A_IDENT+=(-)
+      continue
+    fi
+    # DEPTH_SERVE_SHIPPED=1 times a release already shipped: a @portable arm whose bytes are the tarball's member is that
+    # binary by sha256, so its age against the tree's sources asks nothing (main moved on since the tag; an overwrite's
+    # sitting would otherwise refuse the very binary it was asked to time). Unset, the freshness rule below holds, so a
+    # sitting before a tag still refuses a tarball older than the tree it is meant to ship.
+    if [ -n "${DEPTH_SERVE_SHIPPED:-}" ] && [ "${A_KIND[i]}" = portable ] && [ -n "$TB_SHA" ] && [ -x "${A_BIN[i]}" ] \
+      && [ "$(ds_sha256 "${A_BIN[i]}")" = "$TB_SHA" ]; then
+      A_SHA+=("${TB_SHA:0:12}") A_MTIME+=("$(date -u -r "${A_BIN[i]}" +%Y-%m-%dT%H:%M:%SZ)")
+      A_IDENT+=("$TB_SHA (the member $TB_MEMBER of $TB)")
+      echo "[binary] ${A_BIN[i]} is the member $TB_MEMBER of $TB: sha256 $TB_SHA (the tarball fixes the bytes; no freshness walk of the tree)"
       continue
     fi
     # assert_fresh_binary walks the tree it stands in (its dep-info's sources, the Cargo files): from the arm's own.
@@ -2060,6 +2074,10 @@ time.sleep(60)  # port-holder' "$ST_PORT" "$C/listener-pid" &
   st_run q@portable:6
   st_check refuse-portable-stale 3 "[stale-binary] $C/home/repo/q/$PORTABLE_BIN" "is older than its sources" "crates/x/src/lib.rs"
   st_absent refuse-portable-stale-before-the-lease "[lease-stub]"
+  # A release already shipped (DEPTH_SERVE_SHIPPED=1): the member's sha256 is the identity and the tree's age asks nothing.
+  ST_ENV=(BLOOMERY_DRY=1 DEPTH_SERVE_SHIPPED=1 "DEPTH_SERVE_TARBALL=$ST_TB")
+  st_run q@portable:6
+  st_check portable-stale-member 0 "[binary] $C/home/repo/q/$PORTABLE_BIN is the member" "no freshness walk of the tree"
   ST_ENV=()
 
   # --- the plan: every load of one arm group prints the same decisions (its readings may move), else `plan drifted`.
