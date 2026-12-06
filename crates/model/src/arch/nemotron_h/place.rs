@@ -9,12 +9,150 @@
 //! with the context, and a Mamba-2 layer's scan state and conv ring, which do
 //! not; an MLP layer holds nothing ([`Holds`]).
 
-use gguf::Split;
+use gguf::{GgmlType, Split};
 
 use super::hparams::{Hparams, Kind};
+use super::names::{ATTN_K, ATTN_OUTPUT, ATTN_Q, ATTN_V, FFN_DOWN, FFN_UP, SSM_IN, SSM_OUT};
 use super::spec;
 pub use crate::arch::hybrid::{Holds, KvLayout, PlaceError, PlanInputs};
-use crate::placement::PlacementError;
+use crate::placement::kernels::wide_act_bytes;
+use crate::placement::{ModelTensors, PlacementError};
+
+/// The most ids one prompt pass takes: the rows the body cuts its pass buffers for
+/// (`min(PASS_ROWS, ctx)`), which the plan reserves ([`pass_reserve_bytes`]). The body holds this
+/// equal to its own by assertion.
+pub const PASS_ROWS: usize = 512;
+
+/// The kernels' constants the pass's buffers are sized by: the flash's head width, its segments a
+/// row's head and the rows of one flash run (`MAX_PASS_ROWS`), the GEMM routes' column tile and the
+/// word record's leading word. The body holds each equal to the kernels' by assertion.
+pub const HEAD: usize = 128;
+/// See [`HEAD`].
+pub const FLASH_SEGMENTS: usize = 80;
+/// See [`HEAD`].
+pub const MAX_PASS_ROWS: usize = 8;
+/// See [`HEAD`].
+pub const GEMM_BN: usize = 64;
+/// See [`HEAD`].
+pub const WORD_HEAD: usize = 1;
+
+/// The widths a prompt pass's buffers are cut from, every one a fact of the file or the kernels
+/// ([`pass_bytes`]): the body collects the same from its loaded layers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PassDims {
+    /// `embedding_length`.
+    pub hidden: usize,
+    /// The key heads of an attention layer (0 where no layer is attention).
+    pub n_kv: usize,
+    /// The query heads of an attention layer.
+    pub n_head: usize,
+    /// A Mamba-2 layer's in-projection row (`Ssm::d_in_proj`).
+    pub in_proj: usize,
+    /// A Mamba-2 layer's inner width.
+    pub d_inner: usize,
+    /// A Mamba-2 layer's scan heads.
+    pub ssm_heads: usize,
+    /// A Mamba-2 layer's conv channels.
+    pub conv_dim: usize,
+    /// The widest dense MLP's feed-forward width (0 where no layer is an MLP).
+    pub ff: usize,
+    /// The widths the projection sites read, each with the file types of the sites that read
+    /// rows of that many values: the pass keeps one set of quantized forms a width, in the forms
+    /// its types read ([`wide_act_bytes`]).
+    pub sites: Vec<(usize, Vec<GgmlType>)>,
+}
+
+/// The device bytes the pass's buffers hold at `rows` rows of `d`: every buffer the body's
+/// `Prompt::new` allocates, by the same widths, four bytes a value. The one formula of those
+/// bytes: the plan keeps them as its prompt term ([`pass_reserve_bytes`]) and the body asserts it
+/// allocated exactly them. Terms: the pass's two residual streams and the chain's `xn` and
+/// `delta` (`4 · hidden`); the Mamba-2 in-projection and `y` rows; the query and attention rows
+/// (`2 · n_head · HEAD`); the key and value rows twice, as computed and regrouped head-major
+/// (`4 · n_kv · HEAD`); the MLP's up and activation rows (`2 · ff`); the flash's partials for at
+/// most [`MAX_PASS_ROWS`] rows; the embedding's position and key-count words a row, the word
+/// record and its ids; the one-expert GEMM table; the Mamba-2 pass scratch (the conv outputs and
+/// two words a scan head); and the quantized wide forms a site width reads. A width that is 0
+/// holds one value a row, as the buffers' `max(1)` does.
+#[must_use]
+pub fn pass_bytes(d: &PassDims, rows: usize) -> usize {
+    let f = size_of::<f32>();
+    let z = |n: usize| rows * n.max(1) * f;
+    let kv_width = d.n_kv * HEAD;
+    let attn_rows = rows.min(MAX_PASS_ROWS);
+    let f32s = 4 * z(d.hidden)
+        + z(d.in_proj)
+        + z(d.d_inner)
+        + 2 * z(d.n_head * HEAD)
+        + 4 * z(kv_width)
+        + 2 * z(d.ff)
+        + attn_rows * d.n_head * FLASH_SEGMENTS * (HEAD + 2) * f;
+    let u32s = (2 * rows + WORD_HEAD + d.n_kv + rows) * size_of::<u32>();
+    let route = {
+        let tiles = rows / GEMM_BN + 1.min(rows);
+        (rows + 2 * tiles + 2 + rows) * size_of::<u32>()
+    };
+    let mamba2 = rows * d.conv_dim * f + 2 * rows * d.ssm_heads * f;
+    let forms: usize = d
+        .sites
+        .iter()
+        .map(|(k, tys)| wide_act_bytes(tys.iter().copied(), rows as u64, *k as u64) as usize)
+        .sum();
+    f32s + u32s + route + mamba2 + forms
+}
+
+/// The widths of the pass of a file of `hp` whose tensors are `model`, from its headers alone:
+/// each projection site's input width and file type (a Mamba-2 layer's in and out projections, an
+/// attention layer's four, an MLP's up and down), grouped by width.
+#[must_use]
+pub fn pass_dims(hp: &Hparams, model: &ModelTensors) -> PassDims {
+    const STEMS: [&str; 8] = [
+        SSM_IN,
+        SSM_OUT,
+        ATTN_Q,
+        ATTN_K,
+        ATTN_V,
+        ATTN_OUTPUT,
+        FFN_UP,
+        FFN_DOWN,
+    ];
+    let mut sites: Vec<(usize, Vec<GgmlType>)> = Vec::new();
+    for t in model.tensors.iter().filter(|t| {
+        t.layer.is_some_and(|l| {
+            t.name
+                .strip_prefix(&format!("blk.{l}."))
+                .is_some_and(|stem| STEMS.contains(&stem))
+        })
+    }) {
+        let k = t.dims.first().copied().unwrap_or(0) as usize;
+        match sites.iter_mut().find(|(width, _)| *width == k) {
+            Some((_, tys)) => {
+                if !tys.contains(&t.ty) {
+                    tys.push(t.ty);
+                }
+            }
+            None => sites.push((k, vec![t.ty])),
+        }
+    }
+    PassDims {
+        hidden: hp.n_embd,
+        n_kv: hp.kv.iter().copied().max().unwrap_or(0),
+        n_head: hp.n_head,
+        in_proj: hp.ssm.d_in_proj,
+        d_inner: hp.ssm.d_inner,
+        ssm_heads: hp.ssm.n_heads,
+        conv_dim: hp.ssm.conv_dim,
+        ff: hp.ff.iter().copied().max().unwrap_or(0),
+        sites,
+    }
+}
+
+/// The card bytes the plan keeps for a load's prompt pass: [`pass_bytes`] at [`PASS_ROWS`] rows,
+/// the rows the body cuts at every context from [`PASS_ROWS`] positions up (below it the pass is
+/// `ctx` rows and this reserve is more than it holds).
+#[must_use]
+pub fn pass_reserve_bytes(hp: &Hparams, model: &ModelTensors) -> u64 {
+    pass_bytes(&pass_dims(hp, model), PASS_ROWS) as u64
+}
 
 /// `split`'s hyperparameters, then its tensors' roles, then its description,
 /// the first that fails being the error; then a file with a feature the
@@ -28,7 +166,8 @@ pub fn read(split: &Split) -> Result<PlanInputs, PlacementError> {
 pub fn describe(split: &Split) -> Result<PlanInputs, PlacementError> {
     let hp = Hparams::read(split)?;
     let read = spec::read(split)?;
-    PlanInputs::new(read.tensors, read.spec, kv_layout(&hp), 0)
+    let reserve = pass_reserve_bytes(&hp, &read.tensors);
+    PlanInputs::new(read.tensors, read.spec, kv_layout(&hp), reserve)
 }
 
 /// The store each layer of `hp` holds: a Mamba-2 layer its scan, an attention
@@ -51,10 +190,14 @@ pub fn kv_layout(hp: &Hparams) -> KvLayout {
 
 #[cfg(test)]
 mod tests {
-    use gguf::Split;
+    use gguf::{GgmlType, Split};
 
+    use super::super::hparams::Hparams;
     use super::super::spec::tests::{CONV, HEAD, INNER, KV, geo, keys, tensors};
-    use super::{PlaceError, PlanInputs, describe};
+    use super::{
+        PASS_ROWS, PassDims, PlaceError, PlanInputs, describe, pass_bytes, pass_dims,
+        pass_reserve_bytes,
+    };
     use crate::arch::hybrid::Experts;
     use crate::arch::synthetic::{V, header_shaped};
     use crate::placement::workstation;
@@ -65,6 +208,11 @@ mod tests {
     const KINDS: &str = "mpampa";
 
     fn inputs(tag: &str) -> PlanInputs {
+        read_both(tag).1
+    }
+
+    /// The synthetic header's hyperparameters and the inputs read from it.
+    fn read_both(tag: &str) -> (Hparams, PlanInputs) {
         let g = geo();
         let path = header_shaped(
             tag,
@@ -77,9 +225,10 @@ mod tests {
             &tensors(&g, true),
         );
         let split = Split::open(&path).expect("the synthetic header opens");
+        let hp = Hparams::read(&split).expect("the synthetic header reads");
         let inputs = describe(&split).expect("the synthetic header describes");
         let _ = std::fs::remove_file(&path);
-        inputs
+        (hp, inputs)
     }
 
     /// The conv channels and the scan state the synthetic layers hold.
@@ -137,6 +286,99 @@ mod tests {
         assert_eq!(small.cards[0].dense_bytes, large.cards[0].dense_bytes);
         assert_eq!(small.host.experts + small.host.expert_bytes, 0);
         assert_eq!(small.nvme_bytes, 0);
+    }
+
+    /// The widths of a small pass, every buffer of `Prompt::new` by hand at 16 rows (four bytes a
+    /// value): the residual streams, `xn` and `delta` 4 · 64 · 64 = 16,384; the in-projection
+    /// 64 · 200 = 12,800 and `y` 64 · 80 = 5,120; `q` and `attn` 2 · 64 · 512 = 65,536; `k`, `v`
+    /// and the regrouped pair 4 · 64 · 256 = 65,536; `up` and `act` 2 · 64 · 128 = 16,384; the
+    /// flash partials 8 rows · 4 heads · 80 segments · 130 values · 4 B = 1,331,200; the words
+    /// (2 · 16 + 1 + 2 + 16) · 4 = 204; the one-expert table (16 + 2 · 1 + 2 + 16) · 4 = 144; the
+    /// Mamba-2 scratch 16 · 96 · 4 + 2 · 16 · 4 · 4 = 6,656; the forms: a Q8_0 site at 64 values
+    /// 16 · 80 = 1,280, and at 256 values a Q4_K site's q8_1 planes (2,088 B a column · 16 =
+    /// 33,408) beside a Q8_0 site's blocks of 32 (16 · 4 steps · 80 = 5,120).
+    fn small() -> PassDims {
+        PassDims {
+            hidden: 64,
+            n_kv: 2,
+            n_head: 4,
+            in_proj: 200,
+            d_inner: 80,
+            ssm_heads: 4,
+            conv_dim: 96,
+            ff: 128,
+            sites: vec![
+                (64, vec![GgmlType::Q8_0]),
+                (256, vec![GgmlType::Q4_K, GgmlType::Q8_0]),
+            ],
+        }
+    }
+
+    /// The pass's bytes are every buffer the body cuts, term by term, and each term is in the
+    /// sum: a term dropped from the formula moves the figure by exactly its bytes.
+    #[test]
+    fn the_pass_is_every_buffer_the_body_cuts() {
+        let d = small();
+        let hand = 16_384 + 12_800 + 5_120 + 65_536 + 65_536 + 16_384 + 1_331_200 // f32 rows
+            + 204 + 144 + 6_656 // words, the table, the Mamba-2 scratch
+            + 1_280 + 33_408 + 5_120; // the wide forms
+        assert_eq!(hand, 1_559_772);
+        assert_eq!(pass_bytes(&d, 16), hand);
+        // No attention layer: the key and value rows (four buffers of 16 rows) shrink to one
+        // value a row, and the word record loses its two key-head words.
+        let mut none = small();
+        none.n_kv = 0;
+        assert_eq!(
+            pass_bytes(&d, 16) - pass_bytes(&none, 16),
+            (4 * 64 * 256 - 4 * 64) + 2 * 4
+        );
+        // The forms of the second width are the 33,408 + 5,120 bytes of that width's sites.
+        let mut forms = small();
+        forms.sites.pop();
+        assert_eq!(pass_bytes(&d, 16) - pass_bytes(&forms, 16), 33_408 + 5_120);
+        // 32 rows: every row buffer doubles but the flash's partials (at most 8 rows), the word
+        // record's head and key-head words and the table's tile.
+        assert_eq!(
+            pass_bytes(&d, 32),
+            2 * 181_760 + 1_331_200 + 396 + 272 + 2 * 6_656 + 2 * 39_808
+        );
+        assert_eq!(pass_bytes(&d, 32), 1_788_316);
+    }
+
+    /// The plan reserves the pass its file's headers give: the reserve is [`pass_bytes`] of the
+    /// widths [`pass_dims`] reads at [`PASS_ROWS`] rows, the card's prompt term holds it, and a
+    /// plan counts it beside the same plan with none (the card's bytes differ by exactly it).
+    #[test]
+    fn the_plan_reserves_the_pass_the_file_gives() {
+        let (hp, inputs) = read_both("nemotron-place-pass");
+        let dims = pass_dims(&hp, &inputs.model);
+        // The synthetic file's sites: every width is hidden 32 (the Mamba-2 and attention
+        // inputs, the attention output's `n_head · HEAD` and the MLP's up) or the MLP's 64.
+        let widths: Vec<usize> = dims.sites.iter().map(|(k, _)| *k).collect();
+        assert_eq!(widths.len(), 2, "{widths:?}");
+        assert!(widths.contains(&32) && widths.contains(&64), "{widths:?}");
+        assert_eq!(
+            (dims.hidden, dims.n_kv, dims.n_head, dims.ff, dims.d_inner),
+            (32, KV as usize, 4, 64, INNER as usize)
+        );
+        let reserve = pass_bytes(&dims, PASS_ROWS);
+        assert!(reserve > 0);
+        assert_eq!(reserve as u64, pass_reserve_bytes(&hp, &inputs.model));
+        assert_eq!(inputs.prompt_reserve, reserve as u64);
+        let machine = workstation::plan_gate(inputs.model.layers);
+        let levers = PlanLevers::default();
+        let reserved = inputs.plan(&machine, 4_096, &levers).expect("a plan");
+        assert_eq!(reserved.cards[0].prompt_bytes, reserve as u64);
+        let mut unreserved = inputs.clone();
+        unreserved.prompt_reserve = 0;
+        let bare = unreserved
+            .plan(&machine, 4_096, &levers)
+            .expect("a plan with no pass");
+        assert_eq!(bare.cards[0].prompt_bytes, 0);
+        assert_eq!(
+            reserved.cards[0].bytes() - bare.cards[0].bytes(),
+            reserve as u64
+        );
     }
 
     /// A file with no routed stacks has no expert to place: every arm of

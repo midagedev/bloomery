@@ -21,7 +21,7 @@ use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
 use model::arch::Arch;
 use model::arch::nemotron_h::hparams::{Hparams, Kind};
-use model::arch::nemotron_h::{names, spec};
+use model::arch::nemotron_h::{names, place, spec};
 use std::ops::Range;
 
 const WHAT: &str = "nemotron_h::Body::load";
@@ -108,9 +108,25 @@ impl Body {
             ctx,
         };
         let ff = hp.ff.iter().copied().max().unwrap_or(0);
+        let rows = PASS_ROWS.min(ctx);
+        let prompt = Prompt::new(stream, rows, &sh, (hp.n_head, ff), &layers)?;
+        // The plan reserves the pass by the file's headers (`place::pass_reserve_bytes`, the same
+        // formula at `PASS_ROWS` rows): the buffers the load made are that formula's, or the plan
+        // counts bytes the load does not hold.
+        let counted = place::pass_bytes(&place::pass_dims(&hp, &read.tensors), rows);
+        if prompt.bytes() != counted {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "the prompt pass holds {} device bytes at {rows} rows; the plan's formula \
+                     (place::pass_bytes) counts {counted}",
+                    prompt.bytes()
+                ),
+            ));
+        }
         Ok(Body {
             k: Kernels::load(gpu)?,
-            prompt: Prompt::new(stream, PASS_ROWS.min(ctx), &sh, (hp.n_head, ff), &layers)?,
+            prompt,
             acts: Acts::new(stream, layers.iter().flat_map(Layer::sites))?,
             s: Scratch::new(stream, &sh, hp.n_head, ff)?,
             r: DeviceBuffer::zeroed(stream, hidden)?,

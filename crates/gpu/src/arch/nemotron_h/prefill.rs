@@ -33,17 +33,27 @@ use crate::tensor::WindowMut;
 use crate::weights::{DevWeight, Weights};
 use crate::{Gpu, GpuError, Window, launch_u32};
 use cuda_core::{CudaStream, DeviceBuffer};
+use model::arch::nemotron_h::place;
 
 const WHAT: &str = "nemotron_h::prefill";
 
 /// The most ids one pass of [`GpuModel::prefill`] takes.
 pub const PASS_ROWS: usize = 512;
 
+// The plan's reserve for the pass is the formula of `place::pass_bytes`, which counts these sizes
+// as the kernels fix them ([`Body::load`] holds the allocated bytes to it).
+const _: () = assert!(PASS_ROWS == place::PASS_ROWS);
+const _: () = assert!(HEAD == place::HEAD);
+const _: () = assert!(crate::flash_gqa::SEGMENTS == place::FLASH_SEGMENTS);
+const _: () = assert!(MAX_PASS_ROWS == place::MAX_PASS_ROWS);
+const _: () = assert!(crate::gemm::GEMM_BN == place::GEMM_BN);
+
 /// The pass's word record: the first position, then one row word a key head
 /// (head `h` at `P_ROWS + h`, the plane row `h · ctx + pos` the pass's first
 /// K/V row lands at), then the pass's ids from [`Prompt::ids_at`].
 const P_POS: usize = 0;
 const P_ROWS: usize = 1;
+const _: () = assert!(P_ROWS == place::WORD_HEAD);
 
 /// One input width's quantized forms: the width and its forms.
 struct ActAt {
