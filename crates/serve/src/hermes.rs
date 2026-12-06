@@ -119,11 +119,12 @@ impl HermesScan {
         loop {
             if self.inside {
                 let Some(end) = self.specials.find(&self.buf, CALL_CLOSE) else {
-                    out.open = partial_call(&self.buf.text).map(|(name, args)| Progress {
-                        index: self.calls,
-                        name,
-                        args,
-                    });
+                    out.open =
+                        partial_call(&self.buf.text, CALL_CLOSE).map(|(name, args)| Progress {
+                            index: self.calls,
+                            name,
+                            args,
+                        });
                     return Ok(out);
                 };
                 let (name, arguments) = parse_call(&self.buf.text[..end], self.calls)?;
@@ -189,11 +190,12 @@ pub(crate) fn quote(s: &str) -> String {
     s.chars().take(QUOTE).collect()
 }
 
-/// One call's body, the text between `<tool_call>` and `</tool_call>`: its
-/// function name and its arguments as a JSON object's text. The body holds
-/// `name` and `arguments` and nothing else, as the template writes a call;
-/// anything else is named, never guessed into a call.
-fn parse_call(body: &str, index: usize) -> Result<(String, String), HermesError> {
+/// One call's body, the text between `<tool_call>` and `</tool_call>` (or
+/// Amazon Ergo's tags, [`crate::ergocall`]): its function name and its
+/// arguments as a JSON object's text. The body holds `name` and `arguments` and
+/// nothing else, as the template writes a call; anything else is named, never
+/// guessed into a call.
+pub(crate) fn parse_call(body: &str, index: usize) -> Result<(String, String), HermesError> {
     let not_json = || HermesError::NotJson {
         index,
         found: quote(body.trim()),
@@ -242,15 +244,16 @@ fn parse_call(body: &str, index: usize) -> Result<(String, String), HermesError>
     Ok((name, arguments.to_string()))
 }
 
-/// The call at the start of `body`, the text after `<tool_call>` whose close
-/// has not come, as far as `body` reads it: the name once it and the opening
-/// brace of an `arguments` object that follows it are read (the template's
-/// order; any other shape, an `arguments` string included, is read when the
-/// call closes), and the arguments [`parse_call`] will close with, as a
-/// prefix — [`compact_prefix`]. A tail that could still become `</tool_call>`
-/// is not read.
-fn partial_call(body: &str) -> Option<(String, String)> {
-    let body = &body[..body.len() - partial_suffix(body, CALL_CLOSE)];
+/// The call at the start of `body`, the text after the call's opening tag whose
+/// `close` has not come, as far as `body` reads it: the name once it and the
+/// opening brace of an `arguments` object that follows it are read (the
+/// template's order; any other shape, an `arguments` string included, is read
+/// when the call closes), and the arguments [`parse_call`] will close with, as
+/// a prefix — [`compact_prefix`]. A tail that could still become `close` is not
+/// read. The same body is Amazon Ergo's between its own tags
+/// ([`crate::ergocall`]).
+pub(crate) fn partial_call(body: &str, close: &str) -> Option<(String, String)> {
+    let body = &body[..body.len() - partial_suffix(body, close)];
     let t = body.trim_start().strip_prefix('{')?.trim_start();
     let t = t
         .strip_prefix("\"name\"")?

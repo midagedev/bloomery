@@ -61,6 +61,21 @@
 //! - `chat_thinking_off_answers_in_the_content`: a chat whose `chat_template_kwargs` turn thinking
 //!   off (`enable_thinking` false: the template closes the span its generation prompt opens)
 //!   answers in `content` and not in `reasoning_content`: the prompt ends with the close tag.
+//! - `tool_call_parses_into_tool_calls`: a chat request that lists a function (its `city` an enum)
+//!   and forces it by name, thinking off (the span closed in the prompt, so the program starts at
+//!   once), answers one `tool_calls` entry of that function with its arguments a JSON object
+//!   inside the declared schema and `finish_reason` `tool_calls`: a 200, where the server refused
+//!   every request that carried tools (501) before it parsed the template's markup
+//!   (`serve::ergocall`: `<ctrl3>{"name":…,"arguments":{…}}<ctrl4>`). The fixture's weights never
+//!   write a call of their own, so the call is the server's forced program over the model's
+//!   logits, parsed by the markup's scan, with the real vocabulary's `<ctrl3>` and `<ctrl4>`.
+//! - `tool_choice_auto_is_served`: the same tools under `tool_choice` `"auto"` answer a 200 (the
+//!   watch for `<ctrl3>` armed, the reply free until the model opens a call): not the 501.
+//! - `tool_choice_none_reads_no_call`: the same request with `tool_choice` `"none"` answers no
+//!   `tool_calls` and a `finish_reason` other than `tool_calls`. On the fixture's weights the
+//!   reply holds no call either way, so this half carries the served route's outcome only; the
+//!   scan's refusal to read a call at `none` is held by the host test
+//!   `hw_ergo_tool_choice_none_reads_no_call` (`gate-serve`).
 //! - `messages_is_200`: `/v1/messages` of the turn is a 200 whose `usage.input_tokens` and
 //!   `cache_read_input_tokens` sum to the
 //!   template's id count and whose text is inside the completion's.
@@ -169,6 +184,9 @@ mod gate {
 
     /// The chat turn the file answers.
     const TURN: &str = "Name three primary colours.";
+
+    /// The turn that asks for a call.
+    const TOOL_ASK: &str = "What is the weather in Seoul?";
 
     /// A Korean sentence the tokenizer clause runs.
     const KOREAN: &str = "오늘 서울의 날씨는 맑고 선선합니다. 한강을 따라 걷기 좋은 날입니다.";
@@ -789,6 +807,116 @@ mod gate {
         Ok(in_content)
     }
 
+    /// The one function the tool clauses list: `get_weather`, its `city` an enum of two.
+    fn tools() -> Value {
+        json!([{ "type": "function", "function": {
+            "name": "get_weather",
+            "description": "Current weather for a city.",
+            "parameters": {
+                "type": "object",
+                "properties": { "city": { "type": "string", "enum": ["Seoul", "Busan"] } },
+                "required": ["city"],
+            },
+        } }])
+    }
+
+    /// A chat request of [`TOOL_ASK`] that lists [`tools`] and asks `choice`, at temperature 0,
+    /// thinking off (the prompt closes the span, so a forced call starts at once).
+    fn tool_request(choice: Value) -> Value {
+        json!({
+            "messages": [{ "role": "user", "content": TOOL_ASK }],
+            "tools": tools(),
+            "tool_choice": choice,
+            "temperature": 0,
+            "max_tokens": 96,
+            "stream": false,
+            "chat_template_kwargs": { "enable_thinking": false },
+        })
+    }
+
+    /// The `tool_calls` of a chat answer's first choice and its finish reason.
+    fn calls_of(v: &Value) -> (Vec<Value>, String) {
+        let choice = &v["choices"][0];
+        (
+            choice["message"]["tool_calls"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            choice["finish_reason"].as_str().unwrap_or("").to_owned(),
+        )
+    }
+
+    /// `tool_call_parses_into_tool_calls` (the module header).
+    fn tool_call_parses_into_tool_calls(
+        url: &dyn Fn(&str) -> String,
+        dir: &Path,
+    ) -> Result<bool, GateError> {
+        let body =
+            tool_request(json!({ "type": "function", "function": { "name": "get_weather" } }));
+        let (st, text) = curl(&url("/v1/chat/completions"), Some(&body), false)?;
+        std::fs::write(dir.join("tool-forced.json"), &text)?;
+        let v = json_of("/v1/chat/completions", st, &text)?;
+        let (calls, finish) = calls_of(&v);
+        let one = calls.len() == 1;
+        let function = calls.first().map(|c| &c["function"]);
+        let named = function.is_some_and(|f| f["name"] == "get_weather");
+        let args: Option<Value> = function
+            .and_then(|f| f["arguments"].as_str())
+            .and_then(|a| serde_json::from_str(a).ok());
+        let in_schema = args.as_ref().is_some_and(|a| {
+            a.as_object().is_some_and(|o| o.len() == 1)
+                && matches!(a["city"].as_str(), Some("Seoul" | "Busan"))
+        });
+        println!(
+            "forced call: {} call(s); function {:?}; arguments {args:?}; finish {finish:?}; \
+             named {named}, in schema {in_schema}",
+            calls.len(),
+            function.map(|f| &f["name"]),
+        );
+        Ok(one && named && in_schema && finish == "tool_calls")
+    }
+
+    /// `tool_choice_auto_is_served` (the module header).
+    fn tool_choice_auto_is_served(
+        url: &dyn Fn(&str) -> String,
+        dir: &Path,
+    ) -> Result<bool, GateError> {
+        let (st, text) = curl(
+            &url("/v1/chat/completions"),
+            Some(&tool_request(json!("auto"))),
+            false,
+        )?;
+        std::fs::write(dir.join("tool-auto.json"), &text)?;
+        // `json_of` refuses any status but 200: a 501 here is the server naming no parser.
+        let v = json_of("/v1/chat/completions", st, &text)?;
+        let (calls, finish) = calls_of(&v);
+        println!(
+            "tool_choice auto: HTTP {st}; {} call(s); finish {finish:?}",
+            calls.len()
+        );
+        Ok(v["choices"][0]["message"].is_object())
+    }
+
+    /// `tool_choice_none_reads_no_call` (the module header).
+    fn tool_choice_none_reads_no_call(
+        url: &dyn Fn(&str) -> String,
+        dir: &Path,
+    ) -> Result<bool, GateError> {
+        let (st, text) = curl(
+            &url("/v1/chat/completions"),
+            Some(&tool_request(json!("none"))),
+            false,
+        )?;
+        std::fs::write(dir.join("tool-none.json"), &text)?;
+        let v = json_of("/v1/chat/completions", st, &text)?;
+        let (calls, finish) = calls_of(&v);
+        println!(
+            "tool_choice none: {} call(s); finish {finish:?}",
+            calls.len()
+        );
+        Ok(calls.is_empty() && finish != "tool_calls")
+    }
+
     /// `messages_is_200` (the module header): `/v1/messages` of the turn against the completion's.
     fn messages_is_200(
         url: &dyn Fn(&str) -> String,
@@ -929,6 +1057,21 @@ mod gate {
             &mut ok,
             "chat_thinking_off_answers_in_the_content",
             chat_thinking_off_answers_in_the_content(&url, &d),
+        );
+        runs(
+            &mut ok,
+            "tool_call_parses_into_tool_calls",
+            tool_call_parses_into_tool_calls(&url, &d),
+        );
+        runs(
+            &mut ok,
+            "tool_choice_auto_is_served",
+            tool_choice_auto_is_served(&url, &d),
+        );
+        runs(
+            &mut ok,
+            "tool_choice_none_reads_no_call",
+            tool_choice_none_reads_no_call(&url, &d),
         );
         runs(
             &mut ok,

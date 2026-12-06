@@ -5269,6 +5269,7 @@ fn tool_scan(state: &State, b: &Map<String, Value>) -> Result<Option<Tools>, Api
         ToolFormat::Mistral => Tools::Mistral,
         ToolFormat::Inkling => Tools::Inkling,
         ToolFormat::ErnieXml => Tools::ErnieXml(ArgTypes::of_tools(b.get("tools"))),
+        ToolFormat::ErgoCall => Tools::ErgoCall,
         ToolFormat::Unparsed => {
             return Err(ApiError {
                 retry_after: false,
@@ -5277,8 +5278,8 @@ fn tool_scan(state: &State, b: &Map<String, Value>) -> Result<Option<Tools>, Api
                 kind: "not_supported_error",
                 message: "the chat template's tool-call markup has no parser in this server \
                           (DSML, GLM's and Solar's key/value markup, Hermes' and Qwen's XML, \
-                          Muse's recipient markup, Mistral's [TOOL_CALLS], Inkling's blocks and ERNIE 5.5's \
-                          XML are parsed): send \
+                          Muse's recipient markup, Mistral's [TOOL_CALLS], Inkling's blocks, ERNIE 5.5's \
+                          XML and Amazon Ergo's <ctrl3> JSON are parsed): send \
                           the request without tools or with tool_choice \"none\""
                     .to_owned(),
             });

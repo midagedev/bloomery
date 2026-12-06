@@ -50,9 +50,9 @@
 //! takes decides (`Place::choose_untiered`: the body serves no tier card), on one census reading.
 //! A placement with a tier card is refused before any plan by name. The plan is the file's
 //! ([`Tiered::read`]: every feature no program runs is refused, each named, but the template's
-//! tool-call parser, which no server has: a chat request that names tools is refused by name) over the host's room
-//! (`BLOOMERY_HOST_ROOM` replaces the reading); the routed experts the room cannot hold go to the
-//! NVMe expert tier.
+//! tool-call parser, which the server owns now: `serve::ergocall` reads the template's `<ctrl3>` JSON calls)
+//! over the host's room (`BLOOMERY_HOST_ROOM` replaces the reading); the routed experts the room
+//! cannot hold go to the NVMe expert tier.
 //!
 //! `--ctx` is the one slot's context (`--ctx 0` is refused), chosen as every serving seat's is
 //! (`generate::choose_ctx`): a set value past the file's trained context stops by name; unset, the
@@ -364,9 +364,11 @@ impl Tiered for Ergo {
     }
 
     /// The file as it is ([`model::arch::ergo::place::plan_inputs`], `generate_ergo`'s read) with
-    /// the start's refusals kept for all but one feature: the tool-call parser, which no server
-    /// has for this template's markup (a chat request that names tools is refused by name, 501,
-    /// before any prompt). Every other feature no program runs is refused, each named.
+    /// the start's refusals kept for all but one feature: the tool-call parser. The server reads
+    /// this template's markup itself (`serve::ergocall`, found from the rendered template at
+    /// start), while the file's description still lists the parser as a need
+    /// (`models::Need::ToolParser`, pinned in `crates/model/tests/ergo_meta.rs`), so the seat
+    /// filters it out. Every other feature no program runs is refused, each named.
     fn read(split: &Split) -> Result<PlanInputs<Self::H>, PlacementError> {
         let inputs = place::plan_inputs(split)?;
         let parser = model::arch::models::Need::ToolParser.to_string();

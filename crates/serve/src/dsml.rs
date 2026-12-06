@@ -2,7 +2,8 @@
 //! generation into `reasoning_content`, `content` and `tool_calls` under the
 //! tool-call markup its template teaches ([`ToolFormat`]: DSML here, GLM's and
 //! Solar-Open's in [`crate::glmxml`], Hermes' in [`crate::hermes`], Qwen3-Coder's in
-//! [`crate::qwenxml`], Mistral's in [`crate::mistral`], ERNIE 5.5's in [`crate::erniexml`]).
+//! [`crate::qwenxml`], Mistral's in [`crate::mistral`], ERNIE 5.5's in [`crate::erniexml`],
+//! Amazon Ergo's in [`crate::ergocall`]).
 //!
 //! The markup is the template's own (its `tools_header` and the assistant
 //! `tool_calls` branch), in one of two spellings ([`Spelling`]):
@@ -48,6 +49,7 @@ use crate::constrain::{
     object_parameters, value,
 };
 use crate::engine::Tokenizer;
+use crate::ergocall::{self, ErgoCallError, ErgoScan};
 use crate::erniexml::{ErnieScan, ErnieXmlError};
 use crate::glmxml::{self, ArgTypes, KvError, KvScan, KvSpelling};
 use crate::hermes::{self, HermesError, HermesScan};
@@ -575,6 +577,9 @@ pub enum ToolFormat {
     /// ERNIE 5.5's XML ([`crate::erniexml`]): a `<ernie:tool_call>` block around
     /// `<invoke name="NAME">` and `<parameter name="KEY">` elements.
     ErnieXml,
+    /// Amazon Ergo's JSON ([`crate::ergocall`]): each call one `{"name":…,"arguments":{…}}`
+    /// object between `<ctrl3>` and `<ctrl4>`, the calls back to back after the content.
+    ErgoCall,
     /// None the server parses: a chat request that asks for tool calls is
     /// refused.
     Unparsed,
@@ -616,7 +621,8 @@ impl ToolFormat {
     /// then a rendered assistant call for a template the source cannot type by
     /// spelling — a key/value spelling whose whole call the render holds (Hy4's template
     /// builds its tags from a suffix variable), or Hermes' when some rendered
-    /// `<tool_call>`…`</tool_call>` holds a JSON body naming `name` and `arguments`.
+    /// `<tool_call>`…`</tool_call>` holds a JSON body naming `name` and `arguments`, or Amazon
+    /// Ergo's when some rendered `<ctrl3>`…`<ctrl4>` does.
     /// A template whose probe render fails teaches nothing this server parses.
     #[must_use]
     pub fn of_chat_template(t: &ChatTemplate) -> ToolFormat {
@@ -631,8 +637,10 @@ impl ToolFormat {
             KvSpelling::of_rendered(&rendered, PROBE_NAME, PROBE_KEY, PROBE_VALUE)
         {
             ToolFormat::KvMarkup(spelling)
-        } else if hermes_markup(&rendered) {
+        } else if json_call_markup(&rendered, hermes::CALL_OPEN, hermes::CALL_CLOSE) {
             ToolFormat::Hermes
+        } else if json_call_markup(&rendered, ergocall::CALL_OPEN, ergocall::CALL_CLOSE) {
+            ToolFormat::ErgoCall
         } else {
             spelled
         }
@@ -720,17 +728,18 @@ fn probe_framing(t: &ChatTemplate) -> Option<Framing> {
     )
 }
 
-/// Whether a rendered template spells the Hermes call markup: some
-/// `<tool_call>`…`</tool_call>` whose body is a JSON object naming `name` and
-/// `arguments` (Qwen3's header spells it with placeholders, its assistant
-/// branch with the call itself; Qwen3.8's `<function>` body does not match).
-fn hermes_markup(rendered: &str) -> bool {
+/// Whether a rendered template spells a call as a JSON body between `open` and `close`: some
+/// `open`…`close` whose body is a JSON object naming `name` and `arguments`. Hermes' tags are
+/// `<tool_call>` and `</tool_call>` (Qwen3's header spells it with placeholders, its assistant
+/// branch with the call itself; Qwen3.8's `<function>` body does not match), Amazon Ergo's
+/// `<ctrl3>` and `<ctrl4>`.
+fn json_call_markup(rendered: &str, open: &str, close: &str) -> bool {
     let mut at = 0;
-    while let Some(open) = rendered[at..].find(hermes::CALL_OPEN) {
-        let body = at + open + hermes::CALL_OPEN.len();
-        match rendered[body..].find(hermes::CALL_CLOSE) {
-            Some(close) => {
-                let inner = rendered[body..body + close].trim();
+    while let Some(found) = rendered[at..].find(open) {
+        let body = at + found + open.len();
+        match rendered[body..].find(close) {
+            Some(len) => {
+                let inner = rendered[body..body + len].trim();
                 if inner.starts_with('{')
                     && inner.ends_with('}')
                     && inner.contains("\"name\"")
@@ -738,7 +747,7 @@ fn hermes_markup(rendered: &str) -> bool {
                 {
                     return true;
                 }
-                at = body + close;
+                at = body + len;
             }
             None => return false,
         }
@@ -771,6 +780,9 @@ pub enum Tools {
     InklingText,
     /// ERNIE 5.5's XML, typing each argument by the request's tool schemas.
     ErnieXml(ArgTypes),
+    /// Amazon Ergo's JSON between `<ctrl3>` and `<ctrl4>`: the model writes the arguments as
+    /// JSON itself.
+    ErgoCall,
 }
 
 #[derive(Clone, Debug)]
@@ -783,6 +795,7 @@ enum Scan {
     Mistral(MistralScan),
     Inkling(InklingScan),
     Ernie(ErnieScan),
+    Ergo(ErgoScan),
 }
 
 /// A generation whose tool-call markup does not parse: which scan refused,
@@ -807,6 +820,9 @@ pub enum MarkupError {
     /// The ERNIE 5.5 scan's refusal.
     #[error("{0}")]
     Ernie(#[from] ErnieXmlError),
+    /// The Amazon Ergo scan's refusal.
+    #[error("{0}")]
+    Ergo(#[from] ErgoCallError),
     /// A call's arguments were streamed as they were read and the markup does
     /// not end them that way ([`crate::callstream`]).
     #[error(
@@ -914,6 +930,7 @@ impl ChatParser {
                     Scan::Inkling(inkling(InklingScan::new(extract).without_calls()))
                 }
                 Tools::ErnieXml(types) => Scan::Ernie(ErnieScan::new(types)),
+                Tools::ErgoCall => Scan::Ergo(ErgoScan::default()),
             }),
             streamer: None,
             open: None,
@@ -988,6 +1005,7 @@ impl ChatParser {
             Some(Scan::Hermes(h)) => h.read_specials(tok),
             Some(Scan::Kv(k)) => k.read_specials(tok),
             Some(Scan::Ernie(e)) => e.read_specials(tok),
+            Some(Scan::Ergo(e)) => e.read_specials(tok),
             Some(Scan::Dsml(_) | Scan::Recipient(_) | Scan::Mistral(_) | Scan::Inkling(_))
             | None => {}
         }
@@ -1060,6 +1078,7 @@ impl ChatParser {
             Some(Scan::Mistral(m)) => Some(m.push(&split.content)?),
             Some(Scan::Inkling(i)) => Some(i.push(&split.content)?),
             Some(Scan::Ernie(e)) => Some(e.push_stream(&split.content, &split.specials)?),
+            Some(Scan::Ergo(e)) => Some(e.push(&split.content, &split.specials)?),
         };
         self.stream(scanned.as_ref())?;
         Ok(self.emit(split, scanned))
@@ -1102,6 +1121,7 @@ impl ChatParser {
             Some(Scan::Inkling(i)) => Some(ended(i.finish(), InklingError::unclosed, cut, whole)?),
             Some(Scan::Qwen(q)) => Some(ended(q.finish(), QwenXmlError::unclosed, cut, sent)?),
             Some(Scan::Ernie(e)) => Some(ended(e.finish(), ErnieXmlError::unclosed, cut, sent)?),
+            Some(Scan::Ergo(e)) => Some(ended(e.finish(), ErgoCallError::unclosed, cut, whole)?),
             // The scan closes a message the stream ends inside as its call on its own.
             Some(Scan::Recipient(m)) => Some(m.finish()),
         };
@@ -1250,6 +1270,7 @@ impl ToolFormat {
             ToolFormat::Mistral => mistral::call_parts(funs, mode),
             ToolFormat::Inkling => crate::inkling::call_parts(funs, mode),
             ToolFormat::ErnieXml => crate::erniexml::call_parts(funs, mode),
+            ToolFormat::ErgoCall => ergocall::call_parts(funs, mode),
             ToolFormat::Unparsed => Err(Refusal {
                 message: "the chat template's tool-call markup has no inverse in this server: \
                           send the request without tool_choice \"required\" or a named function"

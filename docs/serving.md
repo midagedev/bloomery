@@ -887,8 +887,9 @@ A request field is read, refused or ignored.
 
 **Tool calls on every generative model.** DeepSeek-V4.1-Flash (DSML), GLM-5.3-Flash (its XML), Qwen3-30B (Hermes
 JSON), Qwen3.6-35B and Qwen3.8-Flash-Next (the `<function=…><parameter=…>` markup, a value on lines of its own) and
-MiMo-V2.6 (the same tags, a value bare between them) parse into `tool_calls` and `tool_use` blocks. Which framing a
-template uses is read from the call it renders, and a `tool_choice` that forces a call writes it in that framing.
+MiMo-V2.6 (the same tags, a value bare between them) and Amazon Ergo (`<ctrl3>{"name":…,"arguments":{…}}<ctrl4>`, calls
+back to back after the reasoning span) parse into `tool_calls` and `tool_use` blocks. Which framing a template uses is
+read from the call it renders, and a `tool_choice` that forces a call writes it in that framing.
 
 - **A cut call.** A generation the token limit cuts inside a call answers 200 with `finish_reason` `length`: the
   call's text as `content` while its name is not whole, and on the chat route the call with the arguments read so far

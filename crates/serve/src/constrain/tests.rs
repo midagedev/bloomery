@@ -14,6 +14,7 @@ use crate::api::logprobs::Ask as Probs;
 use crate::callstream::CallPiece;
 use crate::dsml::{ChatParser, DsmlScan, MarkupError, Spelling, ToolFormat, Tools};
 use crate::engine::{Decoder, Drafted, Engine, EngineError, Sampler, SamplingParams, Tokenizer};
+use crate::ergocall::ErgoScan;
 use crate::erniexml::ErnieScan;
 use crate::genloop::{
     Event, GenError, GenParams, Outcome, Slot, StopKind, Timings, generate, generate_in_quanta,
@@ -1191,6 +1192,11 @@ fn markup(format: ToolFormat) -> [String; 2] {
             "<ernie:tool_call>\n<invoke name=\"get_weather\"><parameter name=\"days\">2</parameter><parameter name=\"unit\">celsius</parameter></invoke>\n</ernie:tool_call>",
             "<ernie:tool_call>\n<invoke name=\"search\"><parameter name=\"deep\">false</parameter><parameter name=\"query\">cats</parameter></invoke>\n</ernie:tool_call>",
         ],
+        // The template's own spelling (a compact wrapper), the arguments the program's.
+        ToolFormat::ErgoCall => [
+            "<ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"unit\": \"celsius\", \"days\": 2}}<ctrl4>",
+            "<ctrl3>{\"name\":\"search\",\"arguments\":{\"query\": \"cats\", \"deep\": false}}<ctrl4>",
+        ],
         ToolFormat::Unparsed => unreachable!("no markup"),
     };
     texts.map(|t| match format {
@@ -1254,6 +1260,12 @@ fn scanned(format: ToolFormat, tools: &Value, text: &str) -> Vec<(String, Value)
             out.calls.extend(s.finish().expect("closes").calls);
             out
         }
+        ToolFormat::ErgoCall => {
+            let mut s = ErgoScan::default();
+            let mut out = s.push(text, &[]).expect("parses");
+            out.calls.extend(s.finish().expect("closes").calls);
+            out
+        }
         ToolFormat::Unparsed => unreachable!("no markup"),
     };
     assert!(
@@ -1294,6 +1306,7 @@ fn each_formats_inverse_reads_back_through_its_scanner() {
         ToolFormat::Mistral,
         ToolFormat::Inkling,
         ToolFormat::ErnieXml,
+        ToolFormat::ErgoCall,
     ] {
         let [weather, search] = markup(format);
         let required = json!({"tools": tools, "tool_choice": "required"});
@@ -1360,6 +1373,7 @@ fn a_forced_call_obeys_the_tools_when_greedy_does_not() {
         ToolFormat::Mistral,
         ToolFormat::Inkling,
         ToolFormat::ErnieXml,
+        ToolFormat::ErgoCall,
     ] {
         let c = build(
             &tok,
@@ -1489,6 +1503,9 @@ fn numeric_tool_arguments_keep_their_values() {
                 ToolFormat::ErnieXml => format!(
                     "<ernie:tool_call>\n<invoke name=\"f\"><parameter name=\"n\">{value}</parameter></invoke>\n</ernie:tool_call>"
                 ),
+                ToolFormat::ErgoCall => {
+                    format!("<ctrl3>{{\"name\":\"f\",\"arguments\":{{\"n\":{value}}}}}<ctrl4>")
+                }
                 _ => unreachable!("a parsed format"),
             };
             let mut whole = parser(format, &tools);
@@ -1592,7 +1609,7 @@ fn call_body(params: &Value) -> Value {
         {"type": "function", "function": {"name": "f", "parameters": params}}]})
 }
 
-const FORMATS: [ToolFormat; 9] = [
+const FORMATS: [ToolFormat; 10] = [
     ToolFormat::Hermes,
     QWEN,
     QWEN_COMPACT,
@@ -1602,10 +1619,11 @@ const FORMATS: [ToolFormat; 9] = [
     ToolFormat::Dsml(Spelling::Joined),
     ToolFormat::Dsml(Spelling::Spaced),
     ToolFormat::ErnieXml,
+    ToolFormat::ErgoCall,
 ];
 
 /// Every closing tag a chat format's scanner looks for, in one string.
-const TAGS: &str = "x</tool_call></arg_value><|tool_arg:end|><|tool_call:end|></｜DSML｜parameter></｜DSML｜ parameter>\n</parameter>\n</function>y";
+const TAGS: &str = "x</tool_call></arg_value><|tool_arg:end|><|tool_call:end|></｜DSML｜parameter></｜DSML｜ parameter>\n</parameter>\n</function><ctrl4>y";
 
 /// A stop id in the program would end the generation with the program
 /// unspent and call it a clean stop: the text that tokenises to one is
@@ -2146,6 +2164,7 @@ fn parser(format: ToolFormat, tools: &Value) -> ChatParser {
         ToolFormat::Mistral => Tools::Mistral,
         ToolFormat::Inkling => Tools::Inkling,
         ToolFormat::ErnieXml => Tools::ErnieXml(ArgTypes::of_tools(Some(tools))),
+        ToolFormat::ErgoCall => Tools::ErgoCall,
         ToolFormat::Unparsed => unreachable!("no markup"),
     };
     ChatParser::with_tools("", ReasoningFormat::None, Some(scan))
@@ -2184,6 +2203,7 @@ fn a_response_string_beside_scanned_tools_cannot_open_a_call() {
             ToolFormat::Dsml(Spelling::Spaced),
             "<｜DSML｜ calls></｜DSML｜ calls>",
         ),
+        (ToolFormat::ErgoCall, "<ctrl3><ctrl4>"),
     ];
     let mut bad = Vec::new();
     for (format, block) in blocks {
@@ -4797,7 +4817,10 @@ fn city_call(format: ToolFormat, keys: &[&str]) -> String {
     for (i, k) in keys.iter().enumerate() {
         let (v, text) = value(k);
         members.push(match format {
-            ToolFormat::Hermes | ToolFormat::Mistral | ToolFormat::Inkling => format!(
+            ToolFormat::Hermes
+            | ToolFormat::Mistral
+            | ToolFormat::Inkling
+            | ToolFormat::ErgoCall => format!(
                 "{}\"{k}\": {}",
                 if i == 0 { "" } else { ", " },
                 if text {
@@ -4850,6 +4873,9 @@ fn city_call(format: ToolFormat, keys: &[&str]) -> String {
         ToolFormat::ErnieXml => format!(
             "<ernie:tool_call>\n<invoke name=\"get_weather\">{members}</invoke>\n</ernie:tool_call>"
         ),
+        ToolFormat::ErgoCall => {
+            format!("<ctrl3>{{\"name\":\"get_weather\",\"arguments\":{{{members}}}}}<ctrl4>")
+        }
         ToolFormat::Unparsed => unreachable!("a parsed format"),
     };
     match format {
@@ -4886,6 +4912,7 @@ fn optional_parameters_may_be_left_out_in_schema_order() {
         ToolFormat::Dsml(Spelling::Spaced),
         ToolFormat::Mistral,
         ToolFormat::ErnieXml,
+        ToolFormat::ErgoCall,
     ] {
         for keys in subsets {
             let body = json!({"tools": tools, "tool_choice": "auto"});
@@ -4917,6 +4944,7 @@ fn optional_parameters_may_be_left_out_in_schema_order() {
         ToolFormat::MuseSpark,
         ToolFormat::Inkling,
         ToolFormat::ErnieXml,
+        ToolFormat::ErgoCall,
     ] {
         for keys in subsets {
             let body = json!({"tools": tools, "tool_choice": "required"});
@@ -4989,6 +5017,7 @@ fn an_object_with_no_required_property_may_be_empty() {
                     | ToolFormat::MuseSpark
                     | ToolFormat::Inkling
                     | ToolFormat::ErnieXml
+                    | ToolFormat::ErgoCall
                     | ToolFormat::Unparsed => {
                         unreachable!("not in this loop")
                     }
@@ -5024,6 +5053,7 @@ fn an_object_with_no_required_property_may_be_empty() {
                     | ToolFormat::MuseSpark
                     | ToolFormat::Inkling
                     | ToolFormat::ErnieXml
+                    | ToolFormat::ErgoCall
                     | ToolFormat::Unparsed => {
                         unreachable!("not in this loop")
                     }
