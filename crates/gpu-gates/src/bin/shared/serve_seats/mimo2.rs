@@ -154,6 +154,15 @@ use serve::{CacheNote, Saved, ServeError};
 use super::rounds;
 use super::tiered::{self, CacheFlag, Tiered};
 
+// The engine thread's pin, the seats' one owner, by path: every seat that pins includes it the
+// same way, the per-model seat binaries' root modules among them ([`pin::engine`]).
+#[path = "pin.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "each seat that pins includes the seats' one owner by path; the one-binary server holds several"
+)]
+mod pin;
+
 const NAME: &str = "bloomery-serve-mimo2";
 
 const USAGE: &str = "usage: bloomery-serve --model mimo2 [-m PATH | --hf <repo>[:<quant>]] \
@@ -307,7 +316,7 @@ impl Mimo {
     /// first use), the `load` record on stderr, on the calling thread, pinned
     /// to the dispatcher's cpu slot when asked.
     fn open(a: tiered::Open<Flags>) -> Result<Mimo, GateError> {
-        let pinned = a.pin_main && threads::pool().pin_caller();
+        let pinned = pin::engine(a.pin_main);
         let file = Split::open(&a.path).map_err(|e| format!("open {}: {e}", a.path.display()))?;
         let mut log = Log {
             t: Instant::now(),

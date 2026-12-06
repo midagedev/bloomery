@@ -717,8 +717,12 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         class: Class::A,
         kind: Kind::Flag,
         default: Unset::Is("1"),
-        doc: "A binary that owns its main thread pins it to the dispatcher's cpu slot; `0` \
-              leaves it floating. The `load` line prints the ask and the outcome.",
+        doc: "A binary that owns its main thread pins it to the pool's dispatcher cpu slot; `0` \
+              leaves it floating. The same lever pins the `engine` thread a seat of \
+              `bloomery-serve` opens on, the thread its step and pass call the pool from (a host \
+              leg's step, a pass over the host tier) and its load's reads too: every seat but the \
+              host, the decide and the raon1 ones. A seat's `load` line prints the ask and the outcome \
+              (`pin_main`, `pinned`).",
         site: Site::Parsed {
             left: &[
                 InPlace {

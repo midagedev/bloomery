@@ -1,0 +1,85 @@
+# seatpin-ab: the serve seats' dispatcher pin. The Inkling 2 Small at the serving default (BLOOMERY_RESIDENCY unset,
+# mid-p0-s1 since 52a15019f) on two binaries: arm A main 29944a84e's bloomery-serve, built from the clean tree
+# (~/repo/bloomery-seatpin-base, sha256 70c510c19facbe82, ws 2026-12-06 07:41-07:45 KST), whose inkling2 seat pins no
+# thread; arm B this tree's (~/repo/bloomery-seatpin), whose inkling2, nemotron and qwen3 seats pin the `engine` thread
+# they open on to the pool's dispatcher slot under BLOOMERY_PIN_MAIN (serve_seats/pin.rs). One lease, two arms, decode at
+# depth 512, --ctx-size 32768 both arms, no lever set: the pin is the only difference between the arms' servers.
+# The term (from the code): `bind::SeatEngine::spawn` opens a seat on a thread named `engine`, and that thread is the
+# caller of every pool job the seat runs; the host pool runs a job as 32 chunks behind one barrier and the caller runs the
+# last chunk itself. Unpinned, the caller floats onto an SMT sibling of a pinned worker and every barrier waits for it
+# (threads::Pool::pin_caller's doc). No byte moves: host DRAM reads, PCIe, the card and NVMe are the same in both arms.
+# The probe (inkpin, 2026-12-06, untimed, one server of main's binary, BLOOMERY_RESIDENCY=off, adjacent like-for-like
+# requests, docs/cards/inksmall-1206.card): the dispatcher sat on psr 55 and 48, the SMT siblings of pool workers on cpus
+# 23 and 16; `taskset -pc 31` on it: unpinned 21.90, 22.01, 21.14 tok/s, pinned 25.23, 25.06, unpinned again 22.01,
+# 21.14, pinned again 25.23: +14.4..14.6 % on the three adjacent like-for-like pairs, pp 83.0 -> 85.8. That is 5.8 ms
+# off a 45.4..45.7 ms step [derived: 1000/21.90 - 1000/25.06 and 1000/22.01 - 1000/25.23].
+# The prediction, in the ab's unit (arm B - arm A) / arm A:
+#   arm A, the serving default: 25.6..27.2 tok/s (26.59 tok/s, sd 2.12 %, n=6, docs/cards/inksmall-1206.card, 07:16 KST;
+#     the host's rate that day: 21.20 for the off arm, its full rate)
+#   arm B: A less 5.8 ms a step if the float's cost is a cost per barrier (the same pool jobs a step runs under either
+#     residency word): 37.6 -> 31.8 ms, +18 % [derived]; A less 5.8 ms x 0.74 if it scales with the host leg's bytes
+#     (the mid-p0-s1 leg reads (1 - 0.355) / (1 - 0.124) = 0.74 of the off leg's, inkres-ab.card's derivation):
+#     37.6 -> 33.3 ms, +12.9 % [derived]. The band is 10..18: the scaled reading inside it, the per-barrier one at
+#     its upper edge.
+# A resource timeline of one decode step at the serving default, 37.6 ms [derived: 1000/26.59]: card and boundary 9.8 ms
+# (ink2s0's S2 dev print, inkres-ab.card), host leg 27.8 ms of DRAM reads (0.645 x 4.146 GB = 2.67 GB a step over 31
+# workers and the caller), the flips' PCIe copies about 65 MB (2.5 ms at 26 GB/s, under the leg's shadow), NVMe none.
+# The pin moves the caller to a cpu of its own (cpu 31, the pool's dispatcher slot): the leg's bytes and its host cpu
+# time are unchanged; what falls is the time each barrier waits for the caller on a sibling.
+# Outcome (2026-12-06 08:31:02-08:36:57 KST, ws; arm A's bloomery-serve sha256 70c510c19facbe82, arm B's 2ee0bee6e76abb11; the
+# card at the lease sha256 82fe654fee8087b1; one lease inside the RAM-lock hold, 12 servers, 12 rows, no [cold], [cpu-busy] or
+# [other-busy] row and so no rerun; the box quiet at the start: no holder of either lock, no compute app on the card, io pressure
+# some avg10 0.37, MemAvailable 257.0 GB): A 26.88 tok/s (sd 3.90 %, [25.00..27.72]) against B 30.48 tok/s (sd 0.49 %,
+# [30.22..30.64]): +3.60 tok/s, +13.38 % ± 3.58 % (h 3.73 %), decide-in, at the byte-scaled end of the band (12.9 % there, 18 %
+# per barrier): 4.39 ms off a 37.20 ms step [derived: 1000/26.88 - 1000/30.48]. pp 81.96 against 84.79 tok/s (+3.45 % ± 0.26 %).
+# Arm A ran at its full rate (26.59 tok/s in inksmall-1206.card): decide-above's caveat does not arise. The hooks, at both reads
+# of a decode: arm A's dispatcher (the engine thread, tid 2444984) on psr 48, Cpus_allowed_list 0-63; arm B's (tid 2447300) on
+# psr 31, Cpus_allowed_list 31. Every row: residency=mid-p0-s1 why=place with a `residency host` record, plan card_experts=2228
+# host_experts=16204 n_l=46..47 on 48 layers, pool threads=32 caller=31; arm A's `load` record carries no pin words, arm B's
+# says pin_main=on pinned=true.
+# A cost outside the term: arm B's load is the longer. The `load` records' `in`: 8.48 s against 13.03 s (means of six; the
+# runner's seconds to listening 9.7 against 14.2), all of it in `load phases` host_set_s: 4.13 s (4.08..4.21) against 8.90 s
+# (8.85..8.94), the other phases alike. A probe after the sitting (untimed, 08:51-08:52 KST, one load a binary inside the RAM
+# lock and the card's gate lock, /proc of the server read every 0.2 s; another round's gate_ergo_e2e held the card's gate lock
+# when the RAM lock was taken, and the first load began once it was free): a plan with a churn pool runs the host set's
+# populate walk after the upload on the engine thread (crates/gpu/src/model.rs, `placed_pre`), and the walk's 16 scoped threads
+# inherit its cpu mask. A's binary: the walk's 19-20 engine-named threads on 11-19 cpus, together 115-395 % of one cpu,
+# host_set 4.25 s. B's binary: all on cpu 31, together at most 120 % of one cpu, host_set 8.99 s. B's binary with the probe
+# widening every engine-named thread but the dispatcher to 0-63 as each appeared: on 12-19 cpus, host_set 4.22 s, `load` in
+# 8.3 s. So the pin costs the Small 4.77 s a server start until the walk's threads float, as the read-ahead's helpers and the
+# `beside` helper do (threads::helper::float_caller): about 1.1k generated tokens in a server's life pay it back [derived:
+# 4.77 s / 4.39 ms].
+# Not separated here: the pin also gives the pool its CCD map, so arm B's host leg ran the default ccd lanes where arm A's ran
+# flat ones (model::ops::Lanes::host_tier); BLOOMERY_HOST_LANES is on none of the inkling2, nemotron and qwen3 seats' lists, so
+# a flat third arm needs it there first. One clause of the header over-claims, written before the sitting: the engine thread is
+# the thread the seat's step and pass call the pool from, not the caller of every pool job the seat runs.
+kind: ab
+question: does pinning the seat's engine thread (the pool's dispatcher) to the pool's dispatcher slot raise the Inkling 2
+  Small's decode rate at the serving default by 10..18 % over main 29944a84e's serve, which pins no thread?
+term: tg tok/s @ N=128, depth 512, ctx 32768, bloomery-serve, Inkling-2-Small-UD-Q2_K_XL, RTX 5090, server
+  timings.predicted_per_second
+unit: %
+predict: 10..18
+rounds: 6
+sd: 2.9 % the larger row scatter of the two arms on this binary at D=512, ctx 32768 (docs/cards/inksmall-1206.card: the
+  off arm's sd 2.90 % over six rows, the mid-p0-s1 arm's 2.12 %)
+condition: one lease (tools/ref/depth-serve.sh, arms bloomery-seatpin-base:512 then bloomery-seatpin:512, six rounds,
+  DEPTH_SERVE_CTX=32768, one fresh server a row, the arms rotate; the recipe's card-precheck before it and no build
+  inside: both binaries were built on the box beforehand, arm A from the clean tree at main 29944a84e), BLOOMERY_RESIDENCY
+  unset on every server, the lease taken inside the hold of flock -w 7200 /root/bloomery-ram.lock (the RAM lock's
+  holders, MemAvailable, /proc/pressure/io and the card's and the host's compute processes read at the start, under the
+  hold and at the end, the 5090 alone), no [cold] or [other-busy] row among the counted rows and a [other-busy] run
+  rerun once, the plan record of every row n_l=46..47 and ctx 32768 and every row's `residency lever` record naming
+  mid-p0-s1 with a `residency host` record; arm B's sha256 read before the lease and its `load` record saying
+  pin_main=on pinned=true, arm A's `load` record carrying no pin words; a read-only DEPTH_SERVE_AFTER hook on round 1's
+  server of each arm sends one more request and reads where the pool's dispatcher (the engine thread) and serve-engine
+  sit (psr, affinity) at a decode, changing nothing
+decide-in: the mean difference in 10..18 %: the pin lands with this tree (the inkling2, nemotron and qwen3 seats pin
+  their engine thread through serve_seats/pin.rs, the census in serve_seats/mod.rs holds every seat to it) and the
+  Small's number for the serving default takes arm B's mean; pp is read but decides nothing here
+decide-below: under 10 %: read the hooks' lines first (arm B's dispatcher on cpu 31 with a one-cpu mask at the decode,
+  arm A's on an SMT sibling with 0-63): a dispatcher that is not where its arm says is a seat or pool defect, not a
+  reading of the term; both right and a gain under the band means the float cost less at the mid leg than at the off
+  leg (fewer barriers or a shorter wait each): one nsys of a decode step per arm before any next lever
+decide-above: over 18 %: read arm A's rows for a [cold], [cpu-busy] or a slow first row before crediting the pin, and
+  rerun arm A alone once; an arm A mean under 25 tok/s makes the ratio larger without arm B being faster

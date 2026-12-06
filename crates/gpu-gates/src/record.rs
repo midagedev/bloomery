@@ -2380,7 +2380,7 @@ pub static LISTENING_DECIDE: Kind = Kind {
 pub static LOAD_QWEN3: Kind = Kind {
     name: "load_qwen3",
     head: "load",
-    doc: "The Qwen3 seat's model on device 0: its architecture, resident bytes (every resident sequence's), the K/V planes' format and what chose it (`cache_from`: flag, lever or default, as `setup38`'s), the cache rows the model was loaded with (`ctx`; `slot_ctx` the same number, each resident sequence's), the resident sequences it holds (`slots`; 1 when the server's slots take one sequence in turns), layers, the prompt ubatch and the step graph's nodes, and the load's wall.",
+    doc: "The Qwen3 seat's model on device 0: its architecture, resident bytes (every resident sequence's), the K/V planes' format and what chose it (`cache_from`: flag, lever or default, as `setup38`'s), the cache rows the model was loaded with (`ctx`; `slot_ctx` the same number, each resident sequence's), the resident sequences it holds (`slots`; 1 when the server's slots take one sequence in turns), layers, the prompt ubatch and the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the engine thread's pin took (`pinned`), and the load's wall.",
     parts: &[
         key("arch", Word, ""),
         key("resident_bytes", U64, "B"),
@@ -2392,6 +2392,8 @@ pub static LOAD_QWEN3: Kind = Kind {
         key("layers", U64, ""),
         key("ubatch", U64, "positions"),
         key("graph_nodes", U64, ""),
+        key("pin_main", Word, ""),
+        key("pinned", Bool, ""),
         lit(" in "),
         pos("load_s", F64(1), "s"),
         lit(" s"),
@@ -2644,11 +2646,11 @@ pub static LISTENING_MISTRALLARGE4: Kind = Kind {
     ],
 };
 
-/// The nemotron_h seat's load.
+/// The nemotron_h seat's load, which `generate_qwen3moe` prints for a nemotron engine too.
 pub static LOAD_NEMOTRON: Kind = Kind {
     name: "load_nemotron",
     head: "load",
-    doc: "The nemotron_h seat's model on its card: its architecture, resident bytes (the weights, the K/V planes of `ctx` rows, the scan stores and the step's scratch), the cache rows the model was loaded with (`ctx`), the resident sequences it holds (`slots`: one, the body has no more), layers, the step graph's nodes, and the load's wall.",
+    doc: "The nemotron_h seat's model on its card: its architecture, resident bytes (the weights, the K/V planes of `ctx` rows, the scan stores and the step's scratch), the cache rows the model was loaded with (`ctx`), the resident sequences it holds (`slots`: one, the body has no more), layers, the step graph's nodes, and the load's wall. The seat, which pins its engine thread, adds `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the pin took (`pinned`); `generate_qwen3moe`, which pins no thread, leaves both out.",
     parts: &[
         key("arch", Word, ""),
         key("resident_bytes", U64, "B"),
@@ -2656,6 +2658,8 @@ pub static LOAD_NEMOTRON: Kind = Kind {
         key("slots", U64, ""),
         key("layers", U64, ""),
         key("graph_nodes", U64, ""),
+        opt("pin_main", Word, ""),
+        opt("pinned", Bool, ""),
         lit(" in "),
         pos("load_s", F64(1), "s"),
         lit(" s"),
@@ -2738,7 +2742,7 @@ pub static LISTENING_RAON1: Kind = Kind {
 pub static LOAD_INKLING2: Kind = Kind {
     name: "load_inkling2",
     head: "load",
-    doc: "The inkling2 seat's model on its card: its architecture, resident bytes (the weights, the stores of `ctx` rows a visit and the step's scratch), the cache rows the model was loaded with (`ctx`), the resident sequences it holds (`slots`: one, the body has no more), the stored layers, the passes the core runs (1 where the trunk has no loop), the visits the walk makes over them (a looped trunk's core layers are visited once a pass), the step graph's nodes, and the load's wall.",
+    doc: "The inkling2 seat's model on its card: its architecture, resident bytes (the weights, the stores of `ctx` rows a visit and the step's scratch), the cache rows the model was loaded with (`ctx`), the resident sequences it holds (`slots`: one, the body has no more), the stored layers, the passes the core runs (1 where the trunk has no loop), the visits the walk makes over them (a looped trunk's core layers are visited once a pass), the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the engine thread's pin took (`pinned`), and the load's wall.",
     parts: &[
         key("arch", Word, ""),
         key("resident_bytes", U64, "B"),
@@ -2748,6 +2752,8 @@ pub static LOAD_INKLING2: Kind = Kind {
         key("passes", U64, ""),
         key("visits", U64, ""),
         key("graph_nodes", U64, ""),
+        key("pin_main", Word, ""),
+        key("pinned", Bool, ""),
         lit(" in "),
         pos("load_s", F64(1), "s"),
         lit(" s"),
@@ -6180,7 +6186,7 @@ mod tests {
         headroom_after=68550098944";
     const LOAD_QWEN3_LINE: &str = "load arch=qwen3moe resident_bytes=24165631476 cache=f16 \
         cache_from=default ctx=23552 slots=2 slot_ctx=23552 layers=48 ubatch=4096 \
-        graph_nodes=604 in 1.5 s";
+        graph_nodes=604 pin_main=on pinned=true in 1.5 s";
     /// A `residency pass` line of an older text: the reread fields came after it.
     const PASS_OLD: &str = "residency pass pass=driver boundary=119 kept=1 landed=3 late=0 \
         made=0 in_flight=0 bytes=0 end_us=0 boundary_us=4 wait_us=0 issue_us=0 stage_us=0 \
@@ -6721,6 +6727,81 @@ mod tests {
             q3.one(&LOAD_QWEN3).and_then(|f| f.u64("slot_ctx")),
             Ok(23_552)
         );
+    }
+
+    /// A seat that pins its engine thread prints `BLOOMERY_PIN_MAIN`'s ask and whether the pin
+    /// took on its `load` line, and the reader hands both back by name. On a kind only a seat
+    /// prints both are required keys, each on its own: a line without them, or with one of them,
+    /// opens the record and does not read whole. `load_nemotron` is `generate_qwen3moe`'s kind
+    /// too, and that binary pins no thread, so there the two are optional: its line reads whole
+    /// without the words and reads neither, under the generate binary's kinds and under the
+    /// seat's. Mutants: a key dropped from a kind (the line with the words no longer reads
+    /// whole); a seat-only kind's key made optional (the line with the other word alone reads
+    /// whole); the shared kind's key made required (the generate binary's line no longer reads
+    /// whole).
+    #[test]
+    fn a_seats_load_line_carries_the_pin_ask_and_the_outcome() {
+        let pin = |line: &str, kinds: &'static [&'static Kind], kind: &Kind| {
+            Log::of(line, kinds)
+                .one(kind)
+                .and_then(|f| Ok((f.word("pin_main")?.to_owned(), f.bool("pinned")?)))
+        };
+        let words = [" pin_main=on pinned=true", " pin_main=off pinned=false"];
+        let nemotron = "load arch=nemotron_h resident_bytes=1 ctx=2 slots=1 layers=3 graph_nodes=4";
+        let seats = [
+            (
+                BLOOMERY_SERVE_INKLING2,
+                &LOAD_INKLING2,
+                "load arch=inkling2 resident_bytes=1 ctx=2 slots=1 layers=3 passes=1 visits=4 \
+                 graph_nodes=5",
+                true,
+            ),
+            (
+                BLOOMERY_SERVE_QWEN3,
+                &LOAD_QWEN3,
+                "load arch=qwen3moe resident_bytes=1 cache=f16 \
+                 cache_from=default ctx=2 slots=1 slot_ctx=2 layers=3 ubatch=512 graph_nodes=4",
+                true,
+            ),
+            (BLOOMERY_SERVE_NEMOTRON, &LOAD_NEMOTRON, nemotron, false),
+        ];
+        for (kinds, kind, head, seat_only) in seats {
+            for (word, expected) in words
+                .iter()
+                .zip([("on".to_owned(), true), ("off".to_owned(), false)])
+            {
+                let line = format!("{head}{word} in 1.5 s");
+                assert_eq!(pin(&line, kinds, kind), Ok(expected), "{line}");
+            }
+            if !seat_only {
+                continue;
+            }
+            for lacking in ["", " pin_main=on", " pinned=true"] {
+                let line = format!("{head}{lacking} in 1.5 s");
+                assert!(
+                    matches!(
+                        Log::of(&line, kinds).one(kind),
+                        Err(ReadError::Broken { .. })
+                    ),
+                    "{}: a load line without both pin words read whole: {line}",
+                    kind.name
+                );
+            }
+        }
+        let bare = format!("{nemotron} in 1.5 s");
+        for kinds in [GENERATE_QWEN3MOE, BLOOMERY_SERVE_NEMOTRON] {
+            let bare = Log::of(&bare, kinds)
+                .one(&LOAD_NEMOTRON)
+                .expect("generate_qwen3moe's nemotron load line reads whole: it pins no thread");
+            assert_eq!(
+                bare.values()
+                    .iter()
+                    .filter(|(name, _)| *name == "pin_main" || *name == "pinned")
+                    .count(),
+                0,
+                "a line that prints neither word reads neither"
+            );
+        }
     }
 
     /// A save whose copy runs off the request path is three lines, each read

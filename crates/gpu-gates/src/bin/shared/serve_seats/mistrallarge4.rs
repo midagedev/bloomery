@@ -177,6 +177,15 @@ use super::xstream_rule::{Stage, plans_ring, xstream_rule};
 use crate::draft::Draft;
 use crate::quiet::Quiet;
 
+// The engine thread's pin, the seats' one owner, by path: every seat that pins includes it the
+// same way, the per-model seat binaries' root modules among them ([`pin::engine`]).
+#[path = "pin.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "each seat that pins includes the seats' one owner by path; the one-binary server holds several"
+)]
+mod pin;
+
 /// The binary's name, its records' owner and the `note` line's.
 const NAME: &str = "bloomery-serve-mistrallarge4";
 
@@ -344,7 +353,7 @@ impl MistralLarge4 {
     /// body loads under `a.residency`, is set to that group once the step is captured, and the
     /// expert stream's word is resolved last.
     fn open(a: Open<Flags>) -> Result<MistralLarge4, GateError> {
-        let pinned = a.pin_main && threads::pool().pin_caller();
+        let pinned = pin::engine(a.pin_main);
         let t = Instant::now();
         // The DSpark draft's file is read before the target's load, which takes a minute: its
         // header gives the layers the target's feature tap reads.

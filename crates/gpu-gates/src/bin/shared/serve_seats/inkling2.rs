@@ -200,6 +200,15 @@ mod quiet;
 )]
 mod draft_open;
 
+// The engine thread's pin, the seats' one owner, by path: this seat's open runs on the `engine`
+// thread `SeatEngine::spawn` starts, and pins it first ([`pin::engine`]).
+#[path = "pin.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "each seat that pins includes the seats' one owner by path; the one-binary server holds several"
+)]
+mod pin;
+
 use quiet::Quiet;
 use refset::arch::draft::DsparkForm;
 
@@ -213,8 +222,9 @@ const USAGE: &str = "usage: bloomery-serve --model inkling2 [-m PATH | --hf <rep
 
 /// The levers this seat acts on: the plan's card budget, the start screen, how a
 /// structured-output request's fixed runs are fed, the draft word ([`draft_asked`]) and the
-/// width chooser's mode, which a drafted window reads, and the recall draft's verify window
-/// (`BLOOMERY_RECALL_WIDE`: the load's conv rings and the draft's window both).
+/// width chooser's mode, which a drafted window reads, the recall draft's verify window
+/// (`BLOOMERY_RECALL_WIDE`: the load's conv rings and the draft's window both), the engine
+/// thread's pin ([`pin::engine`]) and the host set's load a mixed or hosted load reads.
 pub const ACTS_ON: &[&str] = &[
     bloomery_levers::CARD_BUDGET,
     bloomery_levers::SCREEN,
@@ -227,6 +237,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::INK2_LOOPCD_REF,
     bloomery_levers::INK2_PASS_ACT,
     bloomery_levers::RECALL_WIDE,
+    bloomery_levers::PIN_MAIN,
     bloomery_levers::HOST_POPULATE,
     bloomery_levers::HOST_LOCK,
     bloomery_levers::CARD_DONTNEED,
@@ -766,6 +777,9 @@ struct OpenSeat {
     window: Option<place::WideVerify>,
     /// The placed load's inputs, for a file whose experts the card leg does not run.
     placed: Option<PlacedOpen>,
+    /// `BLOOMERY_PIN_MAIN`'s ask: the engine thread this open runs on is pinned to the pool's
+    /// dispatcher slot under it ([`pin::engine`]).
+    pin_main: bool,
     /// The image encoder `--mmproj` seated for the plan: its presence makes the load a media
     /// load, and its tower loads after the model's captures.
     #[cfg(feature = "vision")]
@@ -802,8 +816,11 @@ impl Inkling2 {
     /// The model `a.model` opens on the planned card, the step graph captured, the `load`
     /// record on stderr, then the draft beside it: the lookup's verify captured, the DSpark
     /// draft loaded on the target's card with its `load draft=dspark` record and its verifies
-    /// captured.
+    /// captured. The calling thread, the engine thread, pinned to the
+    /// dispatcher's cpu slot first ([`pin::engine`]), whatever the shape: a placed load's
+    /// host legs call the pool from it, and a whole-card load reads its file on the pool.
     fn open(a: OpenSeat) -> Result<Inkling2, GateError> {
+        let pinned = pin::engine(a.pin_main);
         let t = Instant::now();
         let file = (a.model)()?;
         let opened = t.elapsed();
@@ -856,6 +873,8 @@ impl Inkling2 {
             .u("passes", m.body(NAME)?.passes())
             .u("visits", m.body(NAME)?.visit_table().len())
             .u("graph_nodes", nodes)
+            .w("pin_main", if a.pin_main { "on" } else { "off" })
+            .w("pinned", pinned)
             .f("load_s", total.as_secs_f64())
             .eprint();
         record::eprint_load_phases(&m, total, opened);
@@ -1936,6 +1955,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             host: levers.host(),
             residency,
         }),
+        pin_main: levers.pin_main(),
         #[cfg(feature = "vision")]
         vision,
     };

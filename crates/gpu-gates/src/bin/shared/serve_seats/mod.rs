@@ -34,6 +34,16 @@
 //! `placement::ctx_ask::choose` (the fit), and a set value's bound and the
 //! slot count it buys (one slot at the whole context while `--parallel` names
 //! none) are `placement::ctx`.
+//!
+//! The seats' one owner of the engine thread's pin is `pin.rs`: a seat that
+//! implements [`Seat`] opens on the `engine` thread `SeatEngine::spawn`
+//! starts, the thread its step and pass call the pool from, and pins it first
+//! under `BLOOMERY_PIN_MAIN`. Each seat that pins includes that file by path
+//! (`#[path = "pin.rs"] mod pin;`) and calls `pin::engine` with the lever's
+//! ask: the per-model seat binaries (`bloomery-serve-ds41`,
+//! `bloomery-serve-qwen38`) include their seat at the binary's root, where
+//! `super` is no sibling of the seats. The test at the end of this file holds
+//! every seat to the call.
 
 #[cfg(feature = "deepseek41")]
 mod drafted;
@@ -372,3 +382,116 @@ pub const SEATS: &[Seat] = &[
         ]
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    /// The modules that implement [`super::Seat`] and pin no engine thread, each with the fact
+    /// that keeps it out. A seat whose steps run on a thread that is no engine thread of its
+    /// own (`host_seat`, the server's `serve-engine`; `decide`, its `decide-backbone` worker)
+    /// implements no [`super::Seat`] and is not read here.
+    const UNPINNED: [(&str, &str); 1] = [(
+        "raon1.rs",
+        "a whole-card body: its plan keeps nothing on the host tier and no step or pass of the \
+         seat calls a pool job (the load's own reads do)",
+    )];
+
+    /// Every module of this folder that implements [`super::Seat`] opens on the `engine` thread
+    /// `SeatEngine::spawn` starts, the thread its step and pass call the pool from: it pins that
+    /// thread through the seats' one owner with the lever's ask as the argument, prints the ask and the
+    /// outcome on its `load` record, and calls the pool's own `pin_caller` nowhere, which is the
+    /// owner's alone, one call for each `impl Seat` of the file: a seat left out of the pin is
+    /// this test's red, not a seat's omission. A seat that is to
+    /// pin nothing is a row of [`UNPINNED`] with its why, and a row whose seat pins, or is no
+    /// seat, is red too. Mutants: a seat's `pin::engine` call dropped (one of qwen3.rs's two too), or given `true` for the
+    /// lever's ask; `pin_caller` called in a seat; a pin word left off a seat's load record.
+    #[test]
+    fn every_seat_pins_its_engine_thread_through_the_one_owner() {
+        let seats =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/shared/serve_seats");
+        let asks = ["pin::engine(a.pin_main)", "pin::engine(levers.pin_main())"];
+        // The pool's pin call, spelled in two pieces so this file's own text does not hold it.
+        let call = ["pin_call", "er("].concat();
+        // The load record's two words as a seat writes them: a `Record`'s key, or a word of a
+        // line the seat formats itself.
+        let words = [
+            [r#""pin_main""#, "pin_main={}"],
+            [r#""pinned""#, "pinned={}"],
+        ];
+        let mut bad: Vec<String> = Vec::new();
+        let mut pinned = 0;
+        let mut seen = UNPINNED.map(|(name, _)| (name, false));
+        for entry in std::fs::read_dir(&seats).expect("the seats' folder") {
+            let path = entry.expect("a seat file").path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("a seat's name");
+            let text = std::fs::read_to_string(&path).expect("a seat's source");
+            if text.contains(&call) != (name == "pin.rs") {
+                bad.push(format!(
+                    "{name}: the pool's pin call is pin.rs's alone (a seat calls pin::engine)"
+                ));
+            }
+            let impls = text
+                .lines()
+                .filter(|l| l.trim_start().starts_with("impl") && l.contains(" Seat for "))
+                .count();
+            let seat = impls > 0;
+            // One call a Seat impl: a file of two seats (qwen3.rs) with one call dropped is red.
+            let called = asks.iter().map(|a| text.matches(a).count()).sum::<usize>();
+            let calls = called > 0 && called >= impls;
+            if let Some((_, found)) = seen.iter_mut().find(|(n, _)| *n == name) {
+                if !seat || calls {
+                    bad.push(format!(
+                        "{name}: the UNPINNED row no longer holds (implements Seat {seat}, calls \
+                         pin::engine {calls}): a row is for a Seat that pins nothing; drop it, or \
+                         name the file that replaced the seat"
+                    ));
+                }
+                *found = true;
+                continue;
+            }
+            if !seat {
+                continue;
+            }
+            if !calls {
+                bad.push(format!(
+                    "{name}: a seat opens on an engine thread and pins it nowhere: call pin::engine \
+                     with the lever's ask at the top of its open (serve_seats/pin.rs), or name it in \
+                     UNPINNED with why"
+                ));
+            }
+            if !words
+                .iter()
+                .all(|spellings| spellings.iter().any(|w| text.contains(w)))
+            {
+                bad.push(format!(
+                    "{name}: the seat's load record prints BLOOMERY_PIN_MAIN's ask and whether the \
+                     pin took (pin_main, pinned)"
+                ));
+            }
+            pinned += 1;
+        }
+        for (name, found) in seen {
+            if !found {
+                bad.push(format!(
+                    "UNPINNED names {name}, which is not a file of the seats' folder"
+                ));
+            }
+        }
+        if pinned < 11 {
+            bad.push(format!(
+                "the seats were not found: {pinned} Seat modules read under {}",
+                seats.display()
+            ));
+        }
+        assert!(
+            bad.is_empty(),
+            "a seat that opens on an engine thread pins it through serve_seats/pin.rs:\n{}",
+            bad.join("\n")
+        );
+    }
+}

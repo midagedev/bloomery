@@ -126,6 +126,7 @@ mod gate {
         bloomery_levers::CARD_BUDGET,
         bloomery_levers::SCREEN,
         bloomery_levers::SCHEMAJUMP,
+        bloomery_levers::PIN_MAIN,
         bloomery_levers::HOST_POPULATE,
         bloomery_levers::HOST_LOCK,
         bloomery_levers::CARD_DONTNEED,

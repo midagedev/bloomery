@@ -83,8 +83,10 @@
 //! when it holds the embedding model), the `plan` record (its `ctx_max` the
 //! slot's), the `parallel` line (`rule=slots slots=1 slot_ctx=C total=C
 //! from=<word> pass=one`); then the `load` record (architecture, resident
-//! bytes, the slot's context, slots, layers, the step graph's nodes and the
-//! load's wall), on a placed load whose plan paged routed experts the
+//! bytes, the slot's context, slots, layers, the step graph's nodes,
+//! `BLOOMERY_PIN_MAIN`'s ask (`pin_main`) and whether the engine thread's
+//! pin took (`pinned`), and the load's wall), on a placed load whose plan
+//! paged routed experts the
 //! `nvtier` record (the arena's budget, the paged bytes and its counters),
 //! at load and again after each prompt call, and, once the port is bound,
 //! the `listening` record (`record::BLOOMERY_SERVE_NEMOTRON`). `--plan` ends
@@ -93,7 +95,13 @@
 //!
 //! The levers this seat acts on ([`ACTS_ON`]) are parsed once, at `main`
 //! (`bloomery_levers::at_main`), which refuses by name a lever set outside
-//! them: the plan's card budget and the start screen. The seat sits behind
+//! them: the plan's card budget, the start screen, how a structured-output
+//! request's fixed runs are fed, a placed load's page-cache drops
+//! (`BLOOMERY_CARD_DONTNEED`), the engine thread's pin (`BLOOMERY_PIN_MAIN`:
+//! the thread the seat opens and steps on, which a placed load's host legs and
+//! the load's own reads call the pool from, is pinned to the dispatcher's cpu
+//! slot first) and the host set's load a placed Bolt
+//! load reads. The seat sits behind
 //! the `deepseek41` feature: the server surface it binds through (`bind`, the
 //! `serve` and `sampler` crates) is scoped to it; it runs no V4.1 code.
 
@@ -126,6 +134,16 @@ use model::placement::{Machine, PlanLevers};
 use serve::{CacheNote, EngineProps, Saved, ServeError};
 use tokenizer::Tokenizer;
 
+// The engine thread's pin, the seats' one owner, by path: this seat's open
+// runs on the `engine` thread `SeatEngine::spawn` starts, and pins it first
+// ([`pin::engine`]).
+#[path = "pin.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "each seat that pins includes the seats' one owner by path; the one-binary server holds several"
+)]
+mod pin;
+
 use super::folder;
 
 const NAME: &str = "bloomery-serve-nemotron";
@@ -136,12 +154,14 @@ const USAGE: &str = "usage: bloomery-serve --model nemotron [-m PATH | --hf <rep
                      [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget, the start screen, how a
-/// structured-output request's fixed runs are fed, and the host set's load a placed
-/// Bolt load reads (a whole-card load takes none).
+/// structured-output request's fixed runs are fed, the engine thread's pin
+/// ([`pin::engine`]) and the host set's load a placed Bolt load reads (a
+/// whole-card load takes none).
 pub const ACTS_ON: &[&str] = &[
     bloomery_levers::CARD_BUDGET,
     bloomery_levers::SCREEN,
     bloomery_levers::SCHEMAJUMP,
+    bloomery_levers::PIN_MAIN,
     bloomery_levers::HOST_POPULATE,
     bloomery_levers::HOST_LOCK,
     bloomery_levers::CARD_DONTNEED,
@@ -228,6 +248,9 @@ struct OpenSeat {
     model: OpenModel,
     /// The slot's positions the K/V planes are sized for.
     ctx: usize,
+    /// `BLOOMERY_PIN_MAIN`'s ask: the engine thread this open runs on is
+    /// pinned to the pool's dispatcher slot under it ([`pin::engine`]).
+    pin_main: bool,
 }
 
 /// What a placed Bolt load is opened from on the engine thread: the plan's
@@ -315,12 +338,15 @@ impl<B: ChainBody> Nemotron<B> {
     /// `open` (the family's `GpuModel::open` on the planned card, or a placed load, which opens
     /// the card its plan names) and carrying its prompt path `prefill`,
     /// in graph mode with its step captured, the `load` record on stderr
-    /// naming the body's architecture.
+    /// naming the body's architecture, on the calling thread, pinned to the
+    /// dispatcher's cpu slot when asked ([`pin::engine`]: a placed load's host legs and the
+    /// load's own reads call the pool from this thread).
     fn open(
         a: OpenSeat,
         open: impl FnOnce(Model) -> Result<GpuModel<B>, GpuError>,
         prefill: fn(&mut GpuModel<B>, &[u32]) -> Result<u32, GpuError>,
     ) -> Result<Nemotron<B>, GateError> {
+        let pinned = pin::engine(a.pin_main);
         let t = Instant::now();
         let model = (a.model)()?;
         let opened = t.elapsed();
@@ -336,6 +362,8 @@ impl<B: ChainBody> Nemotron<B> {
             .u("slots", 1)
             .u("layers", m.layers().len())
             .u("graph_nodes", nodes)
+            .w("pin_main", if a.pin_main { "on" } else { "off" })
+            .w("pinned", pinned)
             .f("load_s", total.as_secs_f64())
             .eprint();
         record::eprint_load_phases(&m, total, opened);
@@ -546,6 +574,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         device: card_device,
         model,
         ctx: slot_ctx,
+        pin_main: levers.pin_main(),
     };
     let vocab = Arc::new(Vocab::new(tokenizer)?);
     // The family's `GpuModel::open` and prompt path, the engine thread's body.

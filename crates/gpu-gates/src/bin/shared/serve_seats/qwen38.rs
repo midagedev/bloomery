@@ -122,7 +122,9 @@
 //! and each slot's context, the cap as `ctx_max`, `ctx_train` and
 //! `verified`, the deepest context the reference sets hold our numbers to
 //! ik's at (`refset::arch::qwen4exp::VERIFIED_POSITIONS`, `/props`'
-//! `engine.ctx_verified`), which bounds nothing. One `ctx` line on stderr
+//! `engine.ctx_verified`), which bounds nothing; before its wall it prints
+//! `pin_main` and `pinned`, `BLOOMERY_PIN_MAIN`'s ask and whether the engine
+//! thread's pin took ([`pin::engine`]). One `ctx` line on stderr
 //! names the rule (`set`, `target` or `fitted`, with the target it fitted
 //! under and the memory the context one step above was short of), the slot
 //! context, the slots, their total and the limit with its source. The
@@ -560,6 +562,15 @@ use super::xstream_rule::{Stage, plans_ring, xstream_rule};
 mod ubatch_rule;
 use route_trace38::{TraceRun, experts_name};
 use ubatch_rule::ubatch_rule;
+
+// The engine thread's pin, the seats' one owner, by path: this seat is also the per-model
+// `bloomery-serve-qwen38`'s root module, where `super` is the binary ([`pin::engine`]).
+#[path = "pin.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "each seat that pins includes the seats' one owner by path; the one-binary server holds several"
+)]
+mod pin;
 
 const USAGE: &str = "usage: bloomery-serve-qwen38 [--host H] [--port P] \
                      [--place a|gate|bp|<stage>[+<tier>…]] [--ctx-size C] [--alias NAME] \
@@ -3016,11 +3027,10 @@ impl Q38 {
     /// sequences parked after the captures ([`Session::add_slots`]).
     fn open(a: SeatArgs) -> Result<Q38, GateError> {
         const WHAT: &str = "bloomery-serve-qwen38";
-        if a.pin_main {
-            // The engine thread runs every step; give it the pool's
-            // dispatcher slot.
-            let _ = threads::pool().pin_caller();
-        }
+        // The engine thread runs every step, and the host tier's legs call
+        // the pool from it: the dispatcher slot is its own under the lever
+        // ([`pin::engine`]).
+        let pinned = pin::engine(a.pin_main);
         let t = Instant::now();
         let media = a.vision.is_some();
         let model: Model38 = match a.folder {
@@ -3144,7 +3154,8 @@ impl Q38 {
         eprint_noted(&format!(
             "load arch=qwen4exp resident_bytes={} ctx={} slots={} slot_ctx={} ctx_max={cap} \
              ctx_train={} verified={VERIFIED_POSITIONS} layers={} mode=graph store_bytes={} \
-             prefill={} ubatch={} place={} card_layers={} in {:.1} s (runtime value)",
+             prefill={} ubatch={} place={} card_layers={} pin_main={} pinned={} in {:.1} s \
+             (runtime value)",
             m.resident_bytes(),
             a.ctx,
             a.slots,
@@ -3156,6 +3167,8 @@ impl Q38 {
             m.body(WHAT)?.ubatch_rows(),
             a.place.name(),
             m.body(WHAT)?.card_layers(),
+            if a.pin_main { "on" } else { "off" },
+            pinned,
             total.as_secs_f64()
         ));
         record::eprint_load_phases(&m, total, opened);

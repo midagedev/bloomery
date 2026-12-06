@@ -164,6 +164,15 @@ use super::tiered::{self, CacheFlag, Open, Tiered};
 
 use super::xstream_rule::{Stage, plans_ring, xstream_rule};
 
+// The engine thread's pin, the seats' one owner, by path: every seat that pins includes it the
+// same way, the per-model seat binaries' root modules among them ([`pin::engine`]).
+#[path = "pin.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "each seat that pins includes the seats' one owner by path; the one-binary server holds several"
+)]
+mod pin;
+
 /// The binary's name, its records' owner and the `note` line's.
 const NAME: &str = "bloomery-serve-musespark";
 
@@ -237,7 +246,7 @@ impl Muse {
     /// the host tier), and the expert stream is resolved last, after the
     /// capture, for a started ring takes the card's free bytes past its keep.
     fn open(a: Open<CacheFlag>) -> Result<Muse, GateError> {
-        let pinned = a.pin_main && threads::pool().pin_caller();
+        let pinned = pin::engine(a.pin_main);
         let t = Instant::now();
         let file = Split::open(&a.path).map_err(|e| format!("open {}: {e}", a.path.display()))?;
         let inputs = MuseInputs::read(&file)?;

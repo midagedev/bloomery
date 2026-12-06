@@ -175,6 +175,15 @@ use super::xstream_rule::{Stage, plans_ring, xstream_rule};
 use bloomery_gpu_minimaxm3::Body;
 use bloomery_gpu_minimaxm3::prefill::set_prefill_group;
 
+// The engine thread's pin, the seats' one owner, by path: every seat that pins includes it the
+// same way, the per-model seat binaries' root modules among them ([`pin::engine`]).
+#[path = "pin.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "each seat that pins includes the seats' one owner by path; the one-binary server holds several"
+)]
+mod pin;
+
 /// The binary's name, its records' owner and the `note` line's.
 const NAME: &str = "bloomery-serve-minimaxm3";
 
@@ -239,7 +248,7 @@ impl MiniMax {
     /// many sequences. The shared session open plans one sequence, so this
     /// seat does not use it.
     fn open(a: Open<CacheFlag>) -> Result<MiniMax, GateError> {
-        let pinned = a.pin_main && threads::pool().pin_caller();
+        let pinned = pin::engine(a.pin_main);
         let t = Instant::now();
         let file = match a.folder {
             Some(f) => minimaxm3_folder::model(f.header, f.source)?,

@@ -272,6 +272,15 @@ use super::served::{self, ServedDraft};
 use crate::draft::{Draft, open_dspark};
 use crate::{dspark, place};
 
+// The engine thread's pin, the seats' one owner, by path: this seat is also the per-model
+// `bloomery-serve-ds41`'s root module, where `super` is the binary ([`pin::engine`]).
+#[path = "pin.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "each seat that pins includes the seats' one owner by path; the one-binary server holds several"
+)]
+mod pin;
+
 const USAGE: &str = "usage: bloomery-serve-ds41 [--host H] [--port P] \
                      [--place a|gate|bp|<stage>[+<tier>…]] [--ctx C] [--alias NAME] \
                      [--cache-ram MIB] [--parallel N|auto] [--slot-ctx S] [--queue-depth Q] [--plan] \
@@ -1287,7 +1296,7 @@ impl V41 {
     /// the calling thread, pinned to the dispatcher's cpu slot when asked.
     fn open(mut a: SeatArgs) -> Result<V41, GateError> {
         let trace = a.trace.take();
-        let pinned = a.pin_main && threads::pool().pin_caller();
+        let pinned = pin::engine(a.pin_main);
         let t = Instant::now();
         let file = Split::open(&a.path).map_err(|e| format!("open {}: {e}", a.path.display()))?;
         // The plan counts every resident sequence, which the session's own

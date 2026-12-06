@@ -59,6 +59,15 @@ use {
 use super::hybrid_draft::SeatDraft;
 use super::tiered::{self, BuildMachine, Open, PassAttempt, PassPlan, Tiered, Walk};
 
+// The engine thread's pin, the seats' one owner, by path: every seat that pins includes it the
+// same way, the per-model seat binaries' root modules among them ([`pin::engine`]).
+#[path = "pin.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "each seat that pins includes the seats' one owner by path; the one-binary server holds several"
+)]
+mod pin;
+
 /// The open of a family's prompt pass ([`Family::pass`]): the body by the plan its pass inputs
 /// made, with the pass's buffers beside it, under the seat's residency word.
 pub type PassOpen<F> = Box<
@@ -479,7 +488,7 @@ fn mtp_asked<F: Family>() -> Result<Option<WidthMode>, GateError> {
 /// the dispatcher's cpu slot when asked.
 fn open_session<F: Family>(mut a: Open<Flags<F>>) -> Result<Hybrid<F>, GateError> {
     record::require(record::groups::hybrid::GROUP, "hybrid seat");
-    let pinned = a.pin_main && threads::pool().pin_caller();
+    let pinned = pin::engine(a.pin_main);
     let file: Model = match a.folder.take() {
         Some(f) => super::folder::model(f.header, f.source)?,
         None => Split::open(&a.path)

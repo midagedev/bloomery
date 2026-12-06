@@ -307,6 +307,15 @@ use vision::arch::glm5v;
 use super::drafted::{ParkedDraft, SlotDrafts};
 use crate::glm_place;
 
+// The engine thread's pin, the seats' one owner, by path: every seat that pins includes it the
+// same way, the per-model seat binaries' root modules among them ([`pin::engine`]).
+#[path = "pin.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "each seat that pins includes the seats' one owner by path; the one-binary server holds several"
+)]
+mod pin;
+
 /// The seat's name, as its records and errors print it.
 const WHAT: &str = "bloomery-serve-glm";
 
@@ -1274,7 +1283,7 @@ impl Glm {
     /// `capture` line of its nodes); else the one-lane load under it
     /// (`open_resident_slots`). Either plans and serves the seat's slots.
     fn open(a: SeatArgs) -> Result<Glm, GateError> {
-        let pinned = a.pin_main && threads::pool().pin_caller();
+        let pinned = pin::engine(a.pin_main);
         let t = Instant::now();
         let file = Split::open(&a.path).map_err(|e| format!("open {}: {e}", a.path.display()))?;
         let mut log = Log {

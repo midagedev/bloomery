@@ -46,6 +46,12 @@
 //!   names the body's arch word, one slot and a captured step graph, and its `ctx` and the
 //!   `listening` record's are the `ctx` line's: the context the plan chose is the context the load
 //!   made.
+//! - `engine_thread_is_pinned`: the `load` record says `pin_main=on pinned=true`. The seat opens on
+//!   an `engine` thread of its own, the thread its step and pass call the pool from, and pins it
+//!   to the pool's dispatcher cpu slot under `BLOOMERY_PIN_MAIN`'s default (`serve_seats/pin.rs`): `pinned` is
+//!   the pin call's own answer on that thread. Then a second server under `BLOOMERY_PIN_MAIN=0`
+//!   loads and listens, and its `load` record says `pin_main=off pinned=false`: the seat acts on
+//!   the lever (a set `0` is not refused by name) and leaves the thread floating.
 //! - `tokenize_is_the_oracles` (b): `/tokenize` of the text of each oracle prompt
 //!   (`tools/ref/data/inkling2/{a..e}.txt`) at `add_special` false answers the ids the family's
 //!   reference tokenizer made of it (`{a..e}.ids`).
@@ -923,6 +929,18 @@ mod gate {
             same_ctx && loaded && ctx_is_plans && in_order,
         );
         let counts = (load.u64("layers")?, load.u64("visits")?);
+        // The engine thread's pin under the lever's default: the record names the ask and the
+        // outcome ([`engine_thread_floats_under_pin_main_off`] reads the lever's other arm).
+        let (ask, took) = (
+            load.word("pin_main").map(str::to_owned),
+            load.bool("pinned"),
+        );
+        let pinned = ask.as_deref() == Ok("on") && took == Ok(true);
+        println!(
+            "serve at {addr}: the load record says pin_main={ask:?} pinned={took:?}: the engine \
+             thread is pinned under the lever's default {pinned}"
+        );
+        check(&mut ok, "engine_thread_is_pinned", pinned);
         let reach = reach_of(&records)?;
         println!(
             "serve at {addr}: the conv rings take back at most {reach} positions (the load's draft rule)"
@@ -1192,6 +1210,29 @@ mod gate {
         println!("{name}: server stopped: {}", s.stop()?);
         let log = server_log(&err_log, record::BLOOMERY_SERVE_INKLING2).ok();
         Ok(ServedOnce { answers, log })
+    }
+
+    /// `engine_thread_is_pinned`'s second server (the module header): one under
+    /// `BLOOMERY_PIN_MAIN=0` loads and listens (no request is sent), and its `load` record says
+    /// `pin_main=off pinned=false`. The seat reads the lever, so the set `0` is not refused by
+    /// name, and leaves its engine thread floating.
+    fn engine_thread_floats_under_pin_main_off(dir: &Path, file: &Path) -> Result<bool, GateError> {
+        let pin = bloomery_levers::PIN_MAIN;
+        let ServedOnce { answers, log } =
+            server_with(dir, file, &[], &[(pin, Some("0"))], "serve-pin-off", &[])?;
+        let record = log
+            .as_ref()
+            .and_then(|l| l.one(&record::LOAD_INKLING2).ok());
+        let (ask, took) = record.as_ref().map_or((None, None), |r| {
+            (r.word("pin_main").ok(), r.bool("pinned").ok())
+        });
+        let floats = answers.is_some() && ask == Some("off") && took == Some(false);
+        println!(
+            "pin off: the server under {pin}=0 listened {}; its load record says \
+             pin_main={ask:?} pinned={took:?}: the engine thread floats {floats}",
+            answers.is_some()
+        );
+        Ok(floats)
     }
 
     /// The drafted windows a server's `mtp width` records count over its requests, and of them
@@ -1749,6 +1790,8 @@ mod gate {
         ok &= recall_window_yields_to_the_context(&dir, &file)?;
         let (answers, pass) = served(&dir, &file, default_ctx)?;
         ok &= pass;
+        // The lever's other arm, on a server of its own now the first has stopped.
+        ok &= engine_thread_floats_under_pin_main_off(&dir, &file)?;
         // The server stopped, the body on the card: the one in-process load both clauses read.
         let mut m = open_body(&file)?;
         if let Some(a) = &answers {
@@ -1769,7 +1812,9 @@ mod gate {
              ids, renders the chat template, parses a forced call and reads none at none, answers \
              the body's ids, keeps a prefix down to the body's floor, restarts a shared conversation at \
              its user message's mark and names a mark the window rings cannot serve, takes a \
-             rollback within the conv ring's reach and refuses a deeper one by name, answers the plain run's ids under \
+             rollback within the conv ring's reach and refuses a deeper one by name, pins its engine \
+             thread under the pin lever's default and leaves it floating under 0, answers the plain \
+             run's ids under \
              the lookup, the recall and the DSpark drafts, and names what the draft word resolved to"
         );
         Ok(())

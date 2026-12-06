@@ -91,9 +91,14 @@
 //! prompt cache: a save and a resume are refused by name. The
 //! `load` record (architecture, resident bytes — every slot's sequences —,
 //! context, slots, each slot's context, layers, ubatch,
-//! the step graph's nodes, the load's wall) then the `listening` record go
+//! the step graph's nodes, `BLOOMERY_PIN_MAIN`'s ask and whether the engine
+//! thread's pin took, the load's wall) then the `listening` record go
 //! to stderr (`record::BLOOMERY_SERVE_QWEN3`). An engine error ends the
 //! process with the crash block and exit code 70, as every seat's.
+//!
+//! `BLOOMERY_PIN_MAIN` (default on) pins the seat's engine thread to the pool's dispatcher slot
+//! before its load ([`pin::engine`]): a placed load's host legs
+//! and every load's own reads call the pool from that thread. `0` leaves it floating.
 //!
 //! `--parallel N` (`-np N`) serves N slots, on both files N
 //! resident sequences inside the one model (`GpuModel::add_slots` on the
@@ -275,6 +280,16 @@ use super::served::{self, ServedDraft};
 use super::{folder, qwen3_folder};
 use crate::dspark_hf;
 use crate::quiet::Quiet;
+
+// The engine thread's pin, the seats' one owner, by path: this seat's opens
+// run on the `engine` thread `SeatEngine::spawn` starts, and pin it first
+// ([`pin::engine`]).
+#[path = "pin.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "each seat that pins includes the seats' one owner by path; the one-binary server holds several"
+)]
+mod pin;
 
 const NAME: &str = "bloomery-serve-qwen3";
 
@@ -1191,6 +1206,9 @@ impl<B: Body3> Q3<B> {
     /// `slots` resident sequences parked after them (each capturing on its
     /// first use), the session over it; the `load` record on stderr. The
     /// opened body is held to `pass`, the shape the `parallel` line named.
+    /// The calling thread, the engine thread, is pinned to the dispatcher's
+    /// cpu slot under `BLOOMERY_PIN_MAIN` first ([`pin::engine`]): a placed load's host
+    /// legs and the load's own reads call the pool from it.
     #[allow(
         clippy::too_many_arguments,
         reason = "the seat's one engine-thread call takes its plan, cards, planes and optional draft"
@@ -1208,6 +1226,7 @@ impl<B: Body3> Q3<B> {
         width: WidthMode,
         draft_off: Option<String>,
     ) -> Result<Q3<B>, GateError> {
+        let pinned = pin::engine(levers.pin_main());
         let t = Instant::now();
         let file = at()?;
         let arch = file
@@ -1297,6 +1316,8 @@ impl<B: Body3> Q3<B> {
             .u("layers", s.model().layers().len())
             .u("ubatch", B::ubatch(s.model())?)
             .u("graph_nodes", nodes)
+            .w("pin_main", if levers.pin_main() { "on" } else { "off" })
+            .w("pinned", pinned)
             .f("load_s", total.as_secs_f64())
             .eprint();
         if B::PRINTS_MTP_OFF
@@ -1630,7 +1651,10 @@ impl Q35Mtp {
     /// The whole-card load with the file's next-token layer ([`GpuModel::open_mtp`]),
     /// the step captured, one slot, and the draft opened eager over [`Prompt35`].
     /// The `load` record, then `load draft=mtp`. A host-expert placed load and a
-    /// media load are refused by name: they do not reach this open.
+    /// media load are refused by name: they do not reach this open. The calling
+    /// thread, the engine thread, is pinned to the dispatcher's cpu slot under
+    /// `BLOOMERY_PIN_MAIN` first ([`pin::engine`]): the load's own reads call
+    /// the pool from it.
     #[allow(
         clippy::too_many_arguments,
         reason = "the seat's one engine-thread call takes its plan, cards and planes"
@@ -1648,6 +1672,7 @@ impl Q35Mtp {
         if matches!(load, Q3Load::Placed { whole: None, .. }) {
             return Err(format!("BLOOMERY_DRAFT=mtp: {}", placed_no_verify()).into());
         }
+        let pinned = pin::engine(levers.pin_main());
         let t = Instant::now();
         let file = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let arch = file.architecture().unwrap_or("<missing>").to_owned();
@@ -1713,6 +1738,8 @@ impl Q35Mtp {
             .u("layers", s.model().layers().len())
             .u("ubatch", s.model().ubatch()?)
             .u("graph_nodes", nodes)
+            .w("pin_main", if levers.pin_main() { "on" } else { "off" })
+            .w("pinned", pinned)
             .f("load_s", total.as_secs_f64())
             .eprint();
         Record::new(&record::LOAD_DRAFT_Q3)
@@ -2703,7 +2730,7 @@ fn check_mtp_inputs(slots: usize, media: bool) -> Result<(), GateError> {
 
 /// The levers the seat acts on for `args`: a placed load (`--place`) acts on the placement's levers
 /// too; set beside an unplaced one, they are refused by name. Every load reads its ubatch size in
-/// place.
+/// place, and pins its engine thread under `BLOOMERY_PIN_MAIN` ([`pin::engine`]), placed or whole.
 fn acts_on(args: &[String]) -> Vec<&'static str> {
     let mut acts_on = vec![
         bloomery_levers::DRAFT,
@@ -2712,6 +2739,7 @@ fn acts_on(args: &[String]) -> Vec<&'static str> {
         bloomery_levers::STEP_STATS,
         bloomery_levers::SCREEN,
         bloomery_levers::SCHEMAJUMP,
+        bloomery_levers::PIN_MAIN,
         UBATCH_ENV,
     ];
     if bloomery_gpu_gates::llama_launch::serve_option(args, "--place") {
