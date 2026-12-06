@@ -368,6 +368,9 @@ impl Summary {
 /// zeros when it ran none.
 pub fn print_stats(probes: &[Probe], warm: usize) {
     record::require(record::groups::host_stats::STATS, "host_stats::print_stats");
+    let Some(first) = probes.first() else {
+        return;
+    };
     let mut summary = Summary::new();
     for (k, w) in probes.windows(2).enumerate() {
         let i = k + 1;
@@ -377,7 +380,7 @@ pub fn print_stats(probes: &[Probe], warm: usize) {
             summary.push(&d, &w[1]);
         }
     }
-    if let Some(r) = summary.record(probes[0].vram_free) {
+    if let Some(r) = summary.record(first.vram_free) {
         r.print();
     }
 }
@@ -472,6 +475,14 @@ pub fn lower_median(sorted: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // No read and one read print nothing and do not panic: a run that generated no step (a plan-only or a zero-token
+    // smoke) hands an empty list. Mutant: `probes[0]` read before the guard (b1c8e1d5e) panics here.
+    #[test]
+    fn no_or_one_read_prints_nothing() {
+        print_stats(&[], 0);
+        print_stats(&[probe(hybrid(0, 0, 0), Tiers::default(), None)], 0);
+    }
 
     fn probe(hybrid: HybridStats, tiers: Tiers, wall: Option<Duration>) -> Probe {
         Probe {
