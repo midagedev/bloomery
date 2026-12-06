@@ -73,20 +73,31 @@
 //!   family's `place::read`, the census's card untiered, `Experts::Card`). A file the seat loads
 //!   placed (a Bolt file whose whole-card plan refuses at the least context a seat asks) is
 //!   skipped by name: its card holds a share of the experts. Measured on the box's RTX 5090
-//!   (2026-12-06, the `nemotron_h` fixture, `ctx` 98,304): the load holds 1,977,364,728 B, the
-//!   plan 2,080,540,672 B, 1,456,655,360 B of them the formulas (dense 646,988,800, kv 809,666,560)
-//!   and 623,885,312 B set aside (rounding 19,905,536, scratch 67,108,864, context 536,870,912).
-//!   The load holds 520,709,368 B beside the formulas, the same at 1,024 positions: the prompt
-//!   pass's rows, cut at load (`gpu::arch::nemotron_h::prefill::Prompt`, `PASS_ROWS` 512), which
-//!   this plan counts as `prompt` 0 and so leaves to the assumed context and scratch terms;
-//!   103,175,944 B of the plan's count are unspent. The real file (`BLOOMERY_TIER` unset, `ctx`
-//!   262,144, 2026-12-06): the load holds 7,453,893,112 B, the plan 7,611,951,104 B (dense
-//!   2,546,652,416, kv 4,386,531,328), the same 520,709,368 B beside the formulas, 158,057,992 B
-//!   unspent.
+//!   (2026-12-06, the `nemotron_h` fixture, `ctx` 73,728): the load holds 1,776,038,136 B, the
+//!   plan 2,114,740,340 B, 1,255,328,768 B of them the formulas (dense 646,988,800, kv
+//!   608,339,968) and 859,411,572 B set aside (rounding 19,905,536, scratch 67,108,864, context
+//!   536,870,912, prompt 235,526,260). The load holds 520,709,368 B beside the formulas, the same
+//!   at 1,024 positions, and the parts of it were read off the load's tally (2026-12-06):
+//!   the prompt pass 235,526,260 B (`gpu::arch::nemotron_h::prefill::Prompt`, `PASS_ROWS` 512),
+//!   which the plan counts as `prompt` (`place::pass_reserve_bytes`; the load holds its own
+//!   allocation to that formula at its rows and refuses a pass of other bytes by name), the
+//!   token table 282,591,232 B (the whole-card load uploads it; the plan leaves it on the host,
+//!   so the plan's dense formula is the load's dense weights less it, 929,580,032 less
+//!   282,591,232), and 2,591,876 B of step scratch, activations and the heads' rows [derived:
+//!   520,709,368 less the two]. The token table is no term of the plan, so the assumed context
+//!   and scratch terms cover it and this clause does not see it; 338,702,204 B of the plan's
+//!   count are unspent. Until 2026-12-06 the plan counted `prompt` 0, the fitted default was
+//!   98,304 positions on the fixture's 3 GiB budget, and the load held 1,977,364,728 B against
+//!   2,080,540,672 B. The real file (`BLOOMERY_TIER` unset, `ctx`
+//!   262,144, 2026-12-06): the load holds 7,453,893,112 B, the plan 7,847,477,364 B (dense
+//!   2,546,652,416, kv 4,386,531,328, prompt 235,526,260: the pass is the same, the widths being
+//!   the fixture's), the same 520,709,368 B beside the formulas, 393,584,252 B unspent (7,611,951,104
+//!   B and 158,057,992 B before the pass was counted).
 //!   FAIL-first: a plan that counts half the attention planes (`nemotron_h/place.rs`'s
 //!   `kv_heads / 2`) fits a larger default whose load holds more than the plan counts, and the
-//!   clause is red (702,130,424 B past the plan, 2026-12-06); the default, the largest and the
-//!   refusal all read that one plan function, so no other clause here sees it.
+//!   clause is red (702,130,424 B past the plan, 2026-12-06, before the plan counted the pass);
+//!   the default, the largest and the refusal all read that one plan function, so no other
+//!   clause here sees it.
 //!   The Bolt's whole-card pass is the card's room's, not the plan's reserve: the largest of at
 //!   most `PASS_ROWS_MAX` (4,096) rows whose buffers fit, so the load holds more than the plan's
 //!   `prompt` term (355,661,420 B, the 512-row reserve) and by a figure that moves with the
@@ -100,8 +111,8 @@
 //! - `load_grows_as_the_plan_counts`: the server's load and the session's own open at
 //!   [`SESSION_CTX`] positions differ in `resident_bytes` by exactly what the plan's formulas at
 //!   the two contexts differ by (`plan_hold::grows`), the constants the load holds beside the
-//!   formulas cancelling: 796,917,760 B from 1,024 to 98,304 positions, 8,192 B a position
-//!   [derived: 97,280 positions × 8,192 B], in both; on the real file 4,278,190,080 B from 1,024
+//!   formulas cancelling: 595,591,168 B from 1,024 to 73,728 positions, 8,192 B a position
+//!   [derived: 72,704 positions × 8,192 B], in both; on the real file 4,278,190,080 B from 1,024
 //!   to 262,144 [derived: 261,120 × 16,384 B], in both. No slack. FAIL-first: the halved planes above read as a slope
 //!   off by half the cache, however far inside the plan's card bytes the load is. The Bolt's
 //!   lesser load is at `PASS_ROWS_MAX` positions, not [`SESSION_CTX`]: its pass takes `min(4,096,
@@ -113,13 +124,17 @@
 //! <default + 1024>`, the plan the chooser's fit stops over. Since e1babd764 (2026-12-05, round
 //! ctxfit) a fitted default is its plan's largest context rounded down to a coarse cell
 //! (`placement::ctx_ask::coarse_step`: a power of two of at most an eighth of the largest), so
-//! that plan holds wherever the default is a cell. Measured on the box's RTX 5090 (2026-12-06,
-//! the `nemotron_h` fixture under its 3 GiB budget [3,221,225,472 B]): the default prints `ctx
-//! rule=fitted ctx=98304 … from=262144 card-short need=3221391360 room=3221225472`, 12 × 8,192
-//! [derived]; its plan holds at most 105,472 positions (the refusal of `--ctx 1048576`), the
-//! cell of 105,472 is 8,192 [derived: the power of two under an eighth of it]; `--ctx 99328`
-//! plans (the old ask, no more refused), `--ctx 105472` plans, and `--ctx 106496` is refused
-//! naming 105,472 with the default line's own need and room.
+//! that plan holds wherever the default is a cell. Re-measured after the plan counted the
+//! prompt pass (round planfix, 2026-12-06, the box's RTX 5090, the `nemotron_h` fixture under
+//! its 3 GiB budget [3,221,225,472 B]): the default prints `ctx rule=fitted ctx=73728 … from=262144
+//! card-short need=3222036596 room=3221225472`, 9 × 8,192 [derived]; its plan holds at most
+//! 76,800 positions (the refusal of `--ctx 1048576`), the cell of 76,800 is 8,192 [derived: the
+//! power of two under an eighth of it, 9,600]; `--ctx 74752` plans (default + 1,024),
+//! `--ctx 76800` plans, and `--ctx 77824` is refused naming 76,800 with the card's 3,221,225,472
+//! of the 3,222,036,596 B it takes. Before the pass was counted: default 98,304, largest
+//! 105,472, refusal at 106,496. The largest fell by 28,672 positions [derived: 105,472 less
+//! 76,800], 234,881,024 B at the plan's 8,192 B a position, for a prompt term of 235,526,260 B
+//! [derived: within the 1,024-position step of the search, 8,388,608 B].
 
 #[cfg(feature = "deepseek41")]
 fn main() -> std::process::ExitCode {
