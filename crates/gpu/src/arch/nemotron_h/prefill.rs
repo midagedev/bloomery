@@ -28,7 +28,7 @@ use crate::gemm::GemmRoute;
 use crate::head::Head;
 use crate::mamba2::{Mamba2PassScratch, StepsArgs};
 use crate::model::{GpuModel, MAX_PASS_ROWS};
-use crate::site::{WideActs, WideForms, WideKernels};
+use crate::site::{WideActs, WideKernels};
 use crate::tensor::WindowMut;
 use crate::weights::{DevWeight, Weights};
 use crate::{Gpu, GpuError, Window, launch_u32};
@@ -37,12 +37,15 @@ use model::arch::nemotron_h::place;
 
 const WHAT: &str = "nemotron_h::prefill";
 
-/// The most ids one pass of [`GpuModel::prefill`] takes.
-pub const PASS_ROWS: usize = 512;
+/// The most ids one pass of [`GpuModel::prefill`] takes: the plan's own constant, the rows the
+/// body cuts its pass buffers for ([`place::PASS_ROWS`]), so the plan's reserve and the load's
+/// buffers cannot count different rows.
+pub use model::arch::nemotron_h::place::PASS_ROWS;
 
 // The plan's reserve for the pass is the formula of `place::pass_bytes`, which counts these sizes
-// as the kernels fix them ([`Body::load`] holds the allocated bytes to it).
-const _: () = assert!(PASS_ROWS == place::PASS_ROWS);
+// as the kernels fix them ([`Body::load`] holds the allocated bytes to it). The kernels' constants
+// are owned by the kernels, which the model crate (where `place` lives) cannot name, so each is tied
+// to the plan's copy by an assertion; a number that is the body's own is the plan's, above and below.
 const _: () = assert!(HEAD == place::HEAD);
 const _: () = assert!(crate::flash_gqa::SEGMENTS == place::FLASH_SEGMENTS);
 const _: () = assert!(MAX_PASS_ROWS == place::MAX_PASS_ROWS);
@@ -52,8 +55,7 @@ const _: () = assert!(crate::gemm::GEMM_BN == place::GEMM_BN);
 /// (head `h` at `P_ROWS + h`, the plane row `h · ctx + pos` the pass's first
 /// K/V row lands at), then the pass's ids from [`Prompt::ids_at`].
 const P_POS: usize = 0;
-const P_ROWS: usize = 1;
-const _: () = assert!(P_ROWS == place::WORD_HEAD);
+const P_ROWS: usize = place::WORD_HEAD;
 
 /// One input width's quantized forms: the width and its forms.
 struct ActAt {
@@ -104,19 +106,15 @@ impl Prompt {
             Ok(DeviceBuffer::zeroed(stream, rows * n.max(1))?)
         };
         let kv_width = sh.n_kv * HEAD;
+        // The sites grouped by width as the plan groups the file's headers
+        // ([`place::sites_by_width`], the one grouping), a width's forms the union of its sites'.
         let mut acts: Vec<ActAt> = Vec::new();
-        let mut forms: Vec<(usize, WideForms)> = Vec::new();
-        for s in layers.iter().flat_map(Layer::sites) {
-            let want = WideActs::wants(s.ty).without_f32();
-            match forms.iter_mut().find(|f| f.0 == s.k) {
-                Some(f) => f.1 = f.1.union(want),
-                None => forms.push((s.k, want)),
-            }
-        }
-        for (k, want) in forms {
+        for (k, tys) in
+            place::sites_by_width(layers.iter().flat_map(Layer::sites).map(|s| (s.k, s.ty)))
+        {
             acts.push(ActAt {
                 k,
-                acts: WideActs::new(stream, want, rows, k)?,
+                acts: WideActs::new(stream, WideActs::wants_of(&tys).without_f32(), rows, k)?,
             });
         }
         let n_words = P_ROWS + sh.n_kv + rows;
