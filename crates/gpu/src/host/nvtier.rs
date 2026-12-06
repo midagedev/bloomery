@@ -2401,9 +2401,10 @@ impl NvTier {
             #[cfg(test)]
             release_pause: Mutex::new(None),
         });
-        let dropper = std::thread::Builder::new()
-            .name("nvtier-drop".into())
-            .spawn({
+        // Floating, as the readers: the tier may be built on a thread pinned
+        // to one cpu, whose mask a plain spawn would hand the dropper.
+        let (dropper, _) =
+            threads::helper::spawn_helper("nvtier-drop", threads::helper::Placement::Float, {
                 let drops = Arc::clone(&drops);
                 move || drops.run()
             })

@@ -1182,6 +1182,21 @@ type ChunkResult = (
 /// A walk and each chunk's count, in chunk order.
 type Walked = (Walk, Vec<u64>);
 
+/// One walk thread: float off the spawner's cpu mask, then walk its chunk. A pinned caller (a
+/// seat's dispatcher on one cpu, `PIN_MAIN`) would hand its one-cpu mask to every chunk thread and
+/// run the whole walk on that cpu. The read-ahead helpers float the same way.
+fn float_then_walk(
+    c: &Chunk<'_>,
+    page: u64,
+    op: &(impl Fn(&[u8]) -> Result<u64, String> + Sync),
+) -> ChunkResult {
+    if let Err(e) = threads::helper::float_caller() {
+        let e = PlacementError::Host(format!("{}: a walk thread could not float: {e}", c.file));
+        return (Vec::new(), Err(e));
+    }
+    walk_chunk(c, page, op)
+}
+
 /// Run `op` over every page run of `set` in `src`'s mappings — the split's
 /// and the sidecar's — one thread per chunk ([`chunks`]), a chunk's runs in
 /// order. `op` returns a count each chunk sums (the resident pages of a residency
@@ -1201,7 +1216,7 @@ fn walk(
     let results: Vec<ChunkResult> = thread::scope(|scope| {
         let handles: Vec<_> = work
             .iter()
-            .map(|c| (c, scope.spawn(move || walk_chunk(c, set.page, op))))
+            .map(|c| (c, scope.spawn(move || float_then_walk(c, set.page, op))))
             .collect();
         handles
             .into_iter()
@@ -1606,6 +1621,63 @@ mod tests {
         assert_eq!(files.len(), 1, "the set's one file");
         assert_eq!(files[0].pages, 1, "the set's one page");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A walk started on a thread pinned to one cpu runs its chunks on threads that float: each
+    /// chunk's `op` sees a mask wider than the spawner's one cpu (Linux, a machine of two cpus or
+    /// more). Mutant: `walk` spawning `walk_chunk` directly, the chunk threads inheriting the pin.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_walk_from_a_pinned_thread_floats_its_chunks() {
+        if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+            return;
+        }
+        let page = super::page_bytes().unwrap();
+        let dir = std::env::temp_dir().join(format!("host-lock-float-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("one.gguf");
+        let n = usize::try_from(66 * page / 4).unwrap();
+        let decl = TensorDecl {
+            name: "w".to_string(),
+            dims: vec![n as u64],
+            type_id: 0,
+            nbytes: 4 * n as u64,
+        };
+        let layout = Layout::new(&[], vec![decl]).unwrap();
+        let mut w = Writer::new(BufWriter::new(File::create(&path).unwrap()), layout).unwrap();
+        w.tensor("w", &vec![0u8; 4 * n]).unwrap();
+        w.finish().unwrap();
+        let split = Split::open(&path).unwrap();
+        let runs: Vec<Range<u64>> = (0..32).map(|i| 2 * i..2 * i + 1).collect();
+        let set = HostSet {
+            page,
+            shards: vec![(0, runs)],
+            side: None,
+            held: None,
+        };
+        let narrow = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    os::set_mask(&[0]).unwrap();
+                    assert_eq!(
+                        threads::helper::mask().unwrap(),
+                        vec![0],
+                        "the spawner is pinned"
+                    );
+                    let (_, walked) = walk(R8Source::rows(&split), &set, |_| {
+                        Ok(u64::from(threads::helper::mask().unwrap().len() < 2))
+                    });
+                    walked.unwrap().1.iter().sum::<u64>()
+                })
+                .join()
+                .unwrap()
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            narrow, 0,
+            "runs walked on a one-cpu mask, inherited from the pinned spawner"
+        );
+        println!("walk: every chunk of a pinned spawner's walk floats");
     }
 
     /// A walk whose `op` panics in a chunk hands back the span that chunk

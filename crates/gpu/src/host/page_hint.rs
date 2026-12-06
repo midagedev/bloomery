@@ -174,9 +174,10 @@ impl Hinter {
             tally: Tally::default(),
         });
         let s = Arc::clone(&shared);
-        let thread = std::thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || {
+        // Floating: a hinter may be started on a thread pinned to one cpu (a
+        // seat's dispatcher), whose mask a plain spawn would hand it.
+        let (thread, _) =
+            threads::helper::spawn_helper(name, threads::helper::Placement::Float, move || {
                 loop {
                     let job = {
                         let mut slot = s.slot();
