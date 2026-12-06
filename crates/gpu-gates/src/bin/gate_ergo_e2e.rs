@@ -69,14 +69,16 @@
 //! - `tier_paged` (`paged`): the plan pages each routed layer's id tail past [`PAGED_KEEP`] through an
 //!   arena of the floor's slots; the load's tier covers each routed layer at those slots and serves
 //!   its NVMe ids and none the host keeps; over the arm's run it missed, filled and evicted, and read
-//!   no arena id through the file mapping.
+//!   no arena id through the file mapping. The I-quant fixture's paged arm adds a tail walk by plant
+//!   ([`tail_routes`]): every NVMe id of a layer is picked, so the run's evictions are at least the
+//!   plan's own count whatever the router picks.
 //! - `reset_rewinds` (`full`): set a again after a reset gives the same logits bit for bit.
 //! - `finite_and_fault_clean`: every row read is finite and the fault word clean, after each arm.
 //!
 //! The I-quant arms (`--iq PATH`, the file `tools/ref/ergo-iq-fixture.sh` writes: the cut's three routed layers
-//! retyped as the 1.8 bpw file's pairs, [`IQ_PAIRS`]): engine invariants over the `host`, `full`, `zero` and `paged`
+//! retyped as the 1.8 bpw file's pairs, [`IQ_PAIRS`]): engine invariants over the `zero`, `host`, `full` and `paged`
 //! plans of that file, as `iq_arms` lists them (`iq_file`, `iq_load_<arm>`, `iq_graph_is_eager_<arm>`,
-//! `iq_<arm>_bits_host`, `tier_paged`). The frozen sets are the cut's MXFP4 dumps and describe
+//! `iq_<arm>_near_zero`, `iq_paged_bits_host`, `tier_paged`). The frozen sets are the cut's MXFP4 dumps and describe
 //! no other file, so no clause there compares with another engine.
 //!
 //! The importance collector's clauses ([`imatrix_clause`], last; `--imatrix DIR` keeps its two files there,
@@ -136,6 +138,21 @@
 //! (`model::ops`'s `sum_squares`): `imatrix_down` goes red (worst 1.0, 167,936 sums past the band); a collector reset
 //! that kept the host side's sums (`imatrix::Collector::reset`): `imatrix_repeat` goes red, the first walk's clauses
 //! green.
+//!
+//! FAIL-first of the I-quant arms' re-authoring (round ergoe2e, 2026-12-06; each mutant applied to the box's copy of the tree,
+//! its run red, the source put back and `cmp`'d with its pre-mutant copy): the plan arm refusing IQ1_S and IQ2_XXS on the card
+//! again (`placement::accepts::ergo_leg_card`, 87ab99cbb's widening undone and nothing else): `iq_load_host`, `iq_load_full` and
+//! `iq_load_paged` red, the card experts `[0, 0, 0, 0]` where the arms hold every expert (`full`) or some (`host`, `paged`) —
+//! the plan's the same zeros, so the plan alone could not go red; the slot map's card places rotated by one from the stacks',
+//! both stacks of a layer
+//! (`host/slots.rs of_plan_tiers`: a pick runs the next expert's rows), under [`IQ_BAND`] doubled to 0.1: `iq_host_near_zero`
+//! and `iq_full_near_zero` red at every step, the worst 8.603e-1 and 1.490e0, and the three `iq_load` lines red on the gain rows
+//! gathered where the plan's card is the id prefix (the up stack's row rotated alone is refused by name at the load: a layer's
+//! two stacks put other experts on the card); the NVMe tier's fill reading each expert's runs one id low (`host/nvtier.rs
+//! stack_runs`): `iq_paged_bits_host` red at step 0 in both of its walks; the plant skipped at the router (`routed_block.rs`):
+//! the two `near_zero` clauses red with `the plant took` false at the free chain's rows, `iq_paged_bits_host` red on the host
+//! arm's tail walk, and `tier_paged` red with the free walks' 74 misses and no eviction; the tail walk's ids taken from the ids
+//! the plan keeps (this file): `iq_paged_bits_host` red on its premise and `tier_paged` red with no eviction.
 
 #[cfg(feature = "ergo")]
 fn main() -> std::process::ExitCode {
@@ -394,14 +411,52 @@ mod gate {
         Ok(cli)
     }
 
-    /// The arm's plan inputs and plan: the description's own inputs at the workstation's plan room
+    /// One arm's load, and what its plan says of it.
+    struct Load {
+        m: ErgoModel,
+        /// Per layer, the experts the plan puts on the card, ascending: none on a dense layer and on `zero`.
+        card: Vec<Vec<u32>>,
+        /// Per layer, the experts the plan leaves resident on the host ([`Device::Host`], the NVMe tier's aside), ascending.
+        host: Vec<Vec<u32>>,
+        paged: Option<PagedPlan>,
+    }
+
+    /// Per layer, the experts the plan puts on the devices `on` holds — its routed up stack's segments there — ascending;
+    /// none on a dense layer. The load's slot map reads these segments (the down stack's are the up's: a layer whose two
+    /// disagree is refused there).
+    fn plan_ids(plan: &Plan<'_>, on: impl Fn(&Device) -> bool) -> Vec<Vec<u32>> {
+        let model = plan.model;
+        (0..model.layers)
+            .map(|l| {
+                let mut ids: Vec<u32> = plan
+                    .rows
+                    .iter()
+                    .filter(|row| model.tensors[row.tensor].name == names::ffn_up_exps(l))
+                    .flat_map(|row| &row.segments)
+                    .filter(|s| on(&s.device))
+                    .flat_map(|s| s.experts.iter().flat_map(|e| e.ids().to_vec()))
+                    .collect();
+                ids.sort_unstable();
+                ids
+            })
+            .collect()
+    }
+
+    /// Whether a routed layer's `n` card experts are the arm's: every one on `full`, some but not all on `host`, `perm`
+    /// and `paged`, none on `zero`.
+    fn want_n(arm: Arm, n: usize) -> bool {
+        match arm {
+            Arm::Full => n == ergo::N_EXPERT as usize,
+            Arm::Host | Arm::Perm | Arm::Paged => n > 0 && n < ergo::N_EXPERT as usize,
+            Arm::Zero => n == 0,
+        }
+    }
+
+    /// The arm's plan inputs, plan and load: the description's own inputs at the workstation's plan room
     /// (no reading of the box's bytes), the gate plan on the gate card; `host` and `perm` at the
     /// load's floor and [`HOST_EXTRA`], `zero` at the floor alone (no byte left for an expert);
     /// `perm` with the card's experts moved to the id tail.
-    fn open(
-        path: &Path,
-        arm: Arm,
-    ) -> Result<(ErgoModel, Vec<usize>, Option<PagedPlan>), GateError> {
+    fn open(path: &Path, arm: Arm) -> Result<Load, GateError> {
         let levers = bloomery_levers::at_main(&[])?;
         let split = Split::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         // The file as it is: the gate feeds ids, so the tool-call parser the template asks for
@@ -436,9 +491,15 @@ mod gate {
         } else {
             None
         };
-        let mut m = ErgoBody::open_placed(split, &plan, &inputs, 0, levers.host())?;
-        let card = m.body_parts(NAME)?.2.card_experts();
-        Ok((m, card, paged))
+        let card = plan_ids(&plan, |d| matches!(d, Device::Card(_)));
+        let host = plan_ids(&plan, |d| *d == Device::Host);
+        let m = ErgoBody::open_placed(split, &plan, &inputs, 0, levers.host())?;
+        Ok(Load {
+            m,
+            card,
+            host,
+            paged,
+        })
     }
 
     /// What the `paged` arm's plan pages: the routed-expert bytes on the NVMe tier, the arena's bytes
@@ -490,15 +551,33 @@ mod gate {
         })
     }
 
+    /// The I-quant paged arm's tail walk ([`tail_routes`]), for [`tier_clause`]: what it makes the tier do by
+    /// construction, and what it read of the walk.
+    struct Tail {
+        /// The tier's counters before the walk (after the arm's free walks).
+        before: NvTierStats,
+        /// Every NVMe id of every routed layer, each picked at least once over the walk: the run's least misses.
+        picked: u64,
+        /// The least evictions over the run: a layer's first `n` NVMe ids take `n` fills and its arena keeps
+        /// `slots` of them, so `n − slots` of each layer with more ids than slots.
+        evictions: u64,
+        /// The router took the plant at every step.
+        took: bool,
+        /// Every row of the walk finite and the fault word clean after it.
+        health: bool,
+    }
+
     /// The `paged` arm's tier clause: the plan pages each routed layer's host ids past its first
     /// [`PAGED_KEEP`] (the id tail) through an arena of the floor's slots; the load's tier covers each
     /// routed layer at those slots, its arena serving the layer's NVMe ids and none the host keeps;
     /// and over the arm's run (`before` read at the load) the tier missed, filled and evicted while
-    /// no arena id was read through the file mapping.
+    /// no arena id was read through the file mapping. With `tail` (the I-quant fixture's arm), the
+    /// run's misses and evictions are at least the tail walk's own counts ([`Tail`]).
     fn tier_clause(
         paged: &PagedPlan,
         tier: Option<&NvTier>,
         before: Option<NvTierStats>,
+        tail: Option<&Tail>,
         ok: &mut bool,
     ) {
         let split = paged.bytes > 0
@@ -538,7 +617,8 @@ mod gate {
                 && !host.iter().any(|&id| t.serves(*l, id))
         });
         let carve = after.slots_per_layer == paged.slots;
-        let d = |f: fn(&NvTierStats) -> u64| f(&after).saturating_sub(f(&before));
+        let since = |b: &NvTierStats, f: fn(&NvTierStats) -> u64| f(&after).saturating_sub(f(b));
+        let d = |f: fn(&NvTierStats) -> u64| since(&before, f);
         let (misses, fills, evictions, mapping, bytes) = (
             d(|s| s.misses),
             d(|s| s.fills),
@@ -547,16 +627,36 @@ mod gate {
             d(|s| s.fill_bytes),
         );
         let counts = misses > 0 && fills > 0 && evictions > 0 && mapping == 0 && bytes > 0;
+        // The tail walk's own counters, and the least the run's are held to ([`Tail`]).
+        let mut tail_detail = String::new();
+        let mut bounds = true;
+        if let Some(tail) = tail {
+            let (own, own_fills, own_evictions, own_mapping) = (
+                since(&tail.before, |s| s.misses),
+                since(&tail.before, |s| s.fills),
+                since(&tail.before, |s| s.evictions),
+                since(&tail.before, |s| s.mapping_reads),
+            );
+            bounds =
+                misses >= tail.picked && evictions >= tail.evictions && tail.took && tail.health;
+            tail_detail = format!(
+                "; the tail walk by plant (the plant took at every step: {}, every row finite and the \
+                 fault word clean: {}): its own misses {own}, fills {own_fills}, evictions \
+                 {own_evictions}, mapping reads {own_mapping}; the run's misses at least {} and evictions \
+                 at least {} by construction ({bounds})",
+                tail.took, tail.health, tail.picked, tail.evictions
+            );
+        }
         check(
             ok,
             "tier_paged",
             &format!(
                 "{detail}; the tier covers and serves each layer's NVMe ids ({covers}), carves {} \
                  slots ({carve}); the run's misses {misses}, fills {fills} ({bytes} B), evictions \
-                 {evictions}, mapping reads {mapping} ({counts})",
+                 {evictions}, mapping reads {mapping} ({counts}){tail_detail}",
                 after.slots_per_layer
             ),
-            plan_ok && covers && carve && counts,
+            plan_ok && covers && carve && counts && bounds,
         );
     }
 
@@ -581,6 +681,79 @@ mod gate {
             out.push(Fnv1a64::default().f32s(&row).value());
         }
         Ok((out, finite))
+    }
+
+    /// Set a's ids.
+    fn set_a() -> Result<Vec<u32>, GateError> {
+        Ok(prompt_tables::tokens(&set_of(ergo::A)?)?.to_vec())
+    }
+
+    /// What a walk read after one of its steps: the step's logits row and its `after`'s reading.
+    type Step<T> = (Vec<f32>, T);
+
+    /// Set a's ids fed one step each from a reset, the step's logits row read after each and `after` run on the model
+    /// beside the routes that step was given: with `plant`, step `p` takes `plant[p]`'s routes ([`plant_routes`]: a
+    /// plant stands for its step alone and none after the walk); without, the router's own picks. The steps in order,
+    /// and whether every row was finite. `after` reads what needs the taps armed ([`set_taps`]).
+    fn stroll<T>(
+        m: &mut ErgoModel,
+        vocab: usize,
+        plant: Option<&[Vec<Option<Route>>]>,
+        mut after: impl FnMut(&mut ErgoModel, &[Option<Route>]) -> Result<T, GateError>,
+    ) -> Result<(Vec<Step<T>>, bool), GateError> {
+        let ids = set_a()?;
+        let empty: [Option<Route>; 0] = [];
+        let given = |p: usize| plant.map_or(empty.as_slice(), |routes| &routes[p]);
+        if let Some(routes) = plant
+            && routes.len() != ids.len()
+        {
+            return Err(format!(
+                "{} steps' routes planted over set a's {} ids",
+                routes.len(),
+                ids.len()
+            )
+            .into());
+        }
+        m.reset()?;
+        let mut row = vec![0.0f32; vocab];
+        let mut steps = Vec::with_capacity(ids.len());
+        let mut finite = true;
+        for (p, &id) in ids.iter().enumerate() {
+            if plant.is_some() {
+                plant_routes(m, Some(given(p)))?;
+            }
+            m.step(&[id])?;
+            m.logits_into(&mut row)?;
+            finite &= row.iter().all(|v| v.is_finite());
+            let read = after(m, given(p))?;
+            steps.push((row.clone(), read));
+        }
+        plant_routes(m, None)?;
+        Ok((steps, finite))
+    }
+
+    /// A walk's steps' logits rows' FNV-1a 64, in step order ([`stroll`]'s reading against another walk's).
+    fn digests_of<T>(steps: &[Step<T>]) -> Vec<u64> {
+        steps
+            .iter()
+            .map(|(row, _)| Fnv1a64::default().f32s(row).value())
+            .collect()
+    }
+
+    /// The routes the step just took, per layer: the picks in rank order and their weights on a routed layer, `None` on
+    /// a dense one (the probes' read: the taps armed).
+    fn routes_of(m: &mut ErgoModel) -> Result<Vec<Option<Route>>, GateError> {
+        let (gpu, _, body) = m.body_parts(NAME)?;
+        Ok(body
+            .probes(gpu)?
+            .into_iter()
+            .map(|p| p.route.map(|r| (r.ids, r.weights)))
+            .collect())
+    }
+
+    /// Whether the card holds its experts in id order from 0: place `p` expert `p`.
+    fn in_id_order(ids: &[u32]) -> bool {
+        ids.iter().enumerate().all(|(p, &e)| e as usize == p)
     }
 
     /// Move each routed layer's card experts from the id prefix the planner gives (`0 .. n`) to the
@@ -1513,20 +1686,160 @@ mod gate {
         (GgmlType::IQ1_S, GgmlType::IQ1_S),
     ];
 
+    /// The card leg against the host leg on the same I-quant stacks, end to end: a step's logits row's RMS error over
+    /// the host-only arm's row's RMS ([`rel`]).
+    // PIN(2026-12-06): `gate_ergo_moe`'s `IQ_BAND` (crates/gpu-gates/src/bin/gate_ergo_moe.rs), restated — a gate's
+    // constants are its own binary's — and no other number: not a new band. That gate's derivation (its module doc, the
+    // round iqcard, commit 87ab99cbb): the two legs read the same weight bytes and differ by their activation roundings
+    // alone, the card's q8_1 in 32-value blocks and the host's Q8_K in 256-value blocks, a step 1.3 to 2 times as large,
+    // its square on the squared ReLU; one independent 32-value rounding sits at 5.1e-3 of the sums [derived], so the
+    // host's sums 0.9 – 2.0e-2 from the exact dots and the card's at 5.1e-3, the two legs at 1.0 – 2.1e-2 [derived];
+    // its first sitting (2026-12-05, RTX 5090, set a's 99 picked experts) measured 1.9 – 2.2e-2 with the inputs frozen,
+    // and 0.05 is 2.2 times the worst. Here the inputs are frozen the same way, the `zero` arm's own routes planted at
+    // every step ([`Reference`]), and the row is the step's logits over three routed layers: measured (2026-12-06, RTX
+    // 5090, set a) `host` 1.637e-2 at step 2 and `full` 1.784e-2 at step 30, so 0.05 is some 2.8 times the worst. Free,
+    // the chain is not held to it: the two legs' rows part where the router exchanges picks between them (5 and 9 of set
+    // a's 93 routed rows; 3 and 7 of its 31 logits rows past the band, the worst 2.91e-1 at step 1), so the clause reads
+    // the planted walk and the free chain's distance is printed above it, held by nothing.
+    const IQ_BAND: f64 = 0.05;
+
+    /// The host-only reference the card-holding I-quant arms are held to: the `zero` arm's eager walk over set a, each
+    /// step's logits row and the route it took per layer (the picks in rank order and their weights, `None` on the dense
+    /// layer).
+    struct Reference {
+        rows: Vec<Vec<f32>>,
+        routes: Vec<Vec<Option<Route>>>,
+    }
+
+    impl Reference {
+        /// The reference of the `zero` arm's walk ([`stroll`]'s steps, read by [`routes_of`]).
+        fn of(steps: &[Step<Vec<Option<Route>>>]) -> Self {
+            Self {
+                rows: steps.iter().map(|(row, _)| row.clone()).collect(),
+                routes: steps.iter().map(|(_, r)| r.clone()).collect(),
+            }
+        }
+    }
+
+    /// The `host` arm of the I-quant arms, the `paged` arm's reference: what its plan said and its two walks' digests, the
+    /// free one's and the tail walk's ([`tail_routes`]).
+    struct HostArm {
+        /// The plan's card experts, per layer.
+        card: Vec<Vec<u32>>,
+        /// Per layer, the ids the `paged` arm's plan pages: the host's resident ids past [`PAGED_KEEP`].
+        tail: Vec<Vec<u32>>,
+        free: Vec<u64>,
+        tail_bits: Vec<u64>,
+        /// The tail walk's plant took at every step, and its rows were finite with the fault word clean.
+        tail_took: bool,
+        tail_health: bool,
+    }
+
+    /// Each of a walk's logits rows against the reference's at its step ([`rel`]): the worst (a NaN row counts as the
+    /// worst), the step it sits at, and the steps past `band` (a NaN row past it).
+    fn distances<T>(
+        steps: &[Step<T>],
+        reference: &Reference,
+        band: f64,
+    ) -> (f64, usize, Vec<usize>) {
+        let (mut worst, mut at, mut past) = (0.0, 0, Vec::new());
+        for (p, ((row, _), want)) in steps.iter().zip(&reference.rows).enumerate() {
+            let d = rel(row, want);
+            if d.is_nan() || d > worst {
+                worst = d;
+                at = p;
+            }
+            if d.is_nan() || d > band {
+                past.push(p);
+            }
+        }
+        (worst, at, past)
+    }
+
+    /// The (step, layer) rows of a free walk where the router's picks are not the reference's, as sets.
+    fn exchanges(steps: &[Step<Vec<Option<Route>>>], reference: &Reference) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (p, ((_, ours), theirs)) in steps.iter().zip(&reference.routes).enumerate() {
+            for (l, (ours, theirs)) in ours.iter().zip(theirs).enumerate() {
+                let same = match (ours, theirs) {
+                    (Some((o, _)), Some((t, _))) => {
+                        let (mut o, mut t) = (o.clone(), t.clone());
+                        o.sort_unstable();
+                        t.sort_unstable();
+                        o == t
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    out.push((p, l));
+                }
+            }
+        }
+        out
+    }
+
+    /// The routes of the tail walk over `tail` (per layer, the ids the `paged` arm's plan pages, ascending): at each of set
+    /// a's steps and each routed layer, [`ergo::N_USED`] of the layer's ids in id order from `N_USED · step` on (the list's
+    /// end wrapping to its start), their weights equal; `None` on a dense layer. The walk's `8 · 31` picks a layer cover
+    /// every id at least once (each four to six times over 49 or 50 ids). Refused by name: a layer with more ids than the
+    /// walk picks.
+    // PIN(2026-12-06): since 87ab99cbb the relu² card leg reads IQ1_S and IQ2_XXS, so on the I-quant fixture the paged arm's
+    // card holds 175, 174 and 174 of a layer's experts and its host 81, 82 and 82: the id tail past PAGED_KEEP is 49, 50 and
+    // 50 ids (224 before), and the free walk, whose picks the router makes, reached 74 of them in all — about 25 a layer,
+    // inside the arena's 37 slots — so it missed 74 times and evicted nothing (this gate's run on main, 2026-12-06:
+    // `tier_paged` red on `evictions > 0` alone, the tier covering and serving each layer and reading no id through the
+    // mapping). A free walk proves the eviction path on the I-quant strides no more, so the arm walks the tail by plant:
+    // 49 and 50 ids through 37 slots evict at least 12, 13 and 13 whatever the router picks ([`Tail`]), and the walk's
+    // logits rows are the `host` arm's under the same plant bit for bit (`iq_paged_bits_host`). Measured on the first green
+    // run (2026-12-06): the walk's own 692 misses and 655 evictions over its 31 steps, beside the free walks' 74 and none.
+    fn tail_routes(tail: &[Vec<u32>]) -> Result<Vec<Vec<Option<Route>>>, GateError> {
+        let used = ergo::N_USED as usize;
+        let steps = set_a()?.len();
+        if let Some(l) = (0..tail.len()).find(|&l| tail[l].len() > used * steps) {
+            return Err(format!(
+                "layer {l} pages {} ids: the tail walk's {steps} steps pick {}",
+                tail[l].len(),
+                used * steps
+            )
+            .into());
+        }
+        Ok((0..steps)
+            .map(|p| {
+                tail.iter()
+                    .map(|ids| {
+                        (!ids.is_empty()).then(|| {
+                            let picks: Vec<u32> =
+                                (0..used).map(|j| ids[(p * used + j) % ids.len()]).collect();
+                            (picks, vec![1.0 / used as f32; used])
+                        })
+                    })
+                    .collect()
+            })
+            .collect())
+    }
+
     /// The I-quant fixture's arms (`--iq`), engine invariants on a file the frozen sets do not describe
-    /// (they are the cut's MXFP4 dumps): one load each of the `host`, `full`, `zero` and `paged` plans
-    /// over the file, set a's ids fed a step at a time.
+    /// (they are the cut's MXFP4 dumps): one load each of the `zero`, `host`, `full` and `paged` plans
+    /// over the file, set a's ids fed a step at a time. The relu² card leg reads IQ1_S and IQ2_XXS since
+    /// 87ab99cbb, so the `host`, `full` and `paged` plans hold experts on the card and `zero` alone runs
+    /// the host tier only.
     /// - `iq_file`: the three routed layers' (up, down) types are [`IQ_PAIRS`], read from the header.
-    /// - `iq_load_<arm>`: no routed layer holds an expert on the card, on `full`'s whole-card plan and
-    ///   `host`'s quarter alike (the relu² card leg reads MXFP4 alone, `placement::accepts::ergo_leg_card`:
-    ///   a layer with a stack it does not read keeps every expert on the host), and an NVMe tier is
-    ///   built on `paged` alone.
+    /// - `iq_load_<arm>`: the load's card experts are the plan's, layer by layer — every expert on `full`,
+    ///   some and not all on `host` and `paged`, none on `zero`; a card leg the plan keeps off the file is
+    ///   red — each layer's in the id order from 0 the plan gives (or its gain rows gathered), and an NVMe
+    ///   tier is built on `paged` alone.
     /// - `iq_graph_is_eager_<arm>`: the captured chain's logits rows after each of the walk's steps equal
     ///   the eager walk's bit for bit, and every row is finite with the fault word clean.
-    /// - `iq_<arm>_bits_host` (`full`, `zero`, `paged`; `tier_paged`'s clause with the last over the
-    ///   I-quant stacks' strides): the arm's eager walk equals the `host` arm's bit for bit: an
-    ///   I-quant expert the host leg reads is the same read whatever card budget the plan has and
-    ///   from an arena slot as from the file mapping.
+    /// - `iq_host_near_zero`, `iq_full_near_zero`: the arm's logits rows under the `zero` arm's own routes,
+    ///   planted at every step, within [`IQ_BAND`] of the `zero` arm's — the card leg against the host leg on
+    ///   the same stacks, the picks frozen as `gate_ergo_moe` freezes them. The free chain's distance from the
+    ///   reference is printed before it and holds nothing.
+    /// - `iq_paged_bits_host` (`paged` against `host`: the same card experts, the host ids split at
+    ///   [`PAGED_KEEP`]): the free walk and the tail walk's logits rows equal the `host` arm's bit for bit: an
+    ///   I-quant expert the host leg reads is the same read from an arena slot as from the file mapping,
+    ///   the slot evicted and refilled or not.
+    /// - `tier_paged` over the arm's whole run, the tail walk's counts its floor (module doc).
     ///
     /// The dots' own correctness is `qdot`'s (the f64 bounds of `iq1s_dot_is_within_its_f64_bound` and its
     /// IQ2_XXS twin) and `crates/model/tests/union.rs`'s (the relu² union call bit for bit the
@@ -1552,62 +1865,197 @@ mod gate {
             pairs == want,
         );
         drop(split);
-        let mut host_bits: Option<Vec<u64>> = None;
-        for arm in [Arm::Host, Arm::Full, Arm::Zero, Arm::Paged] {
-            let (mut m, card, paged) = open(iq, arm)?;
+        let routed = |l: usize| ergo::is_routed(l as u32);
+        let took_step = |m: &mut ErgoModel, r: &[Option<Route>]| plant_took(m, r);
+        let (mut reference, mut host): (Option<Reference>, Option<HostArm>) = (None, None);
+        for arm in [Arm::Zero, Arm::Host, Arm::Full, Arm::Paged] {
+            let Load {
+                m,
+                card: planned,
+                host: resident,
+                paged,
+            } = open(iq, arm)?;
+            let mut m = m;
             let tier = m.body_parts(NAME)?.2.hybrid().nvme_tier().cloned();
             let before = tier.as_ref().map(|t| t.stats());
+            let card = m.body_parts(NAME)?.2.card_experts();
+            let gathered: Vec<Option<bool>> = {
+                let (_, _, body) = m.body_parts(NAME)?;
+                (0..dims.2).map(|l| body.gain_gathered(l)).collect()
+            };
             println!(
                 "{NAME}: iq arm {} loaded, {} resident bytes, card experts {card:?}",
                 arm.word(),
                 m.resident_bytes()
             );
+            // PIN(2026-12-06): the load's card experts are the plan's and the arm's. Before 87ab99cbb this read "no routed layer
+            // holds a card expert", true while the relu² card leg read MXFP4 alone (`placement::accepts::ergo_leg_card` kept
+            // every I-quant expert on the host); since it the stacks sit on the card (175, 174 and 174 of a layer on `host` and
+            // `paged`, 256 on `full`). The plan alone cannot go red when the plan itself keeps them off, so the arm's own count is
+            // asserted beside it (module doc: the FAIL-first list).
+            let planned_n: Vec<usize> = planned.iter().map(Vec::len).collect();
+            let order: Vec<Option<bool>> = (0..dims.2)
+                .map(|l| routed(l).then(|| in_id_order(&planned[l])))
+                .collect();
             check(
                 ok,
                 &format!("iq_load_{}", arm.word()),
-                &format!("card experts {card:?}, an NVMe tier {}", tier.is_some()),
+                &format!(
+                    "card experts {card:?} against the plan's {planned_n:?}, the plan's card the id prefix from 0 {order:?} and the load's gain rows gathered as that says, an NVMe tier {}",
+                    tier.is_some()
+                ),
                 tier.is_some() == (arm == Arm::Paged)
-                    && (0..dims.2).all(|l| !ergo::is_routed(l as u32) || card[l] == 0),
+                    && (0..dims.2).all(|l| {
+                        !routed(l)
+                            || (want_n(arm, card[l])
+                                && card[l] == planned[l].len()
+                                && gathered[l] == order[l].map(|prefix| !prefix))
+                    }),
             );
+
+            // The captured chain first, then the eager walk with the taps armed: it reads the step's route beside its row.
             let mut health = true;
-            let mut walks = Vec::with_capacity(2);
-            for mode in [StepMode::Graph, StepMode::Eager] {
-                m.set_mode(mode);
-                let (bits, finite) = walk(&mut m, dims.1)?;
-                health &= finite && healthy(&mut m, &[])?;
-                walks.push(bits);
-            }
-            let first = walks[0].iter().zip(&walks[1]).position(|(a, b)| a != b);
+            m.set_mode(StepMode::Graph);
+            let (graph, finite) = walk(&mut m, dims.1)?;
+            health &= finite && healthy(&mut m, &[])?;
+            set_taps(&mut m, true)?;
+            let (eager, finite) = stroll(&mut m, dims.1, None, |m, _| routes_of(m))?;
+            health &= finite && healthy(&mut m, &[])?;
+            let free = digests_of(&eager);
+            let first = graph.iter().zip(&free).position(|(a, b)| a != b);
             check(
                 ok,
                 &format!("iq_graph_is_eager_{}", arm.word()),
                 &format!(
                     "set a's {} steps' logits rows: the captured chain's the eager walk's bit for bit                      (first difference {first:?}), every row finite and the fault word clean ({health})",
-                    walks[0].len()
+                    graph.len()
                 ),
-                first.is_none() && walks[0].len() == walks[1].len() && health,
+                first.is_none() && graph.len() == free.len() && health,
             );
-            let bits = walks.pop().unwrap_or_default();
-            match (arm, &host_bits) {
-                (Arm::Host, _) => host_bits = Some(bits),
-                (_, Some(want)) => {
-                    let first = want.iter().zip(&bits).position(|(a, b)| a != b);
-                    check(
-                        ok,
-                        &format!("iq_{}_bits_host", arm.word()),
-                        &format!(
-                            "set a's {} steps' logits rows against the host arm's {}: first \
-                             difference {first:?}",
-                            bits.len(),
-                            want.len()
-                        ),
-                        want.len() == bits.len() && first.is_none(),
-                    );
+
+            if arm == Arm::Zero {
+                reference = Some(Reference::of(&eager));
+            } else if matches!(arm, Arm::Host | Arm::Full) {
+                let Some(zero) = &reference else {
+                    return Err("the iq zero arm left no reference to compare with".into());
+                };
+                // The free chain against the reference, printed and held by nothing: the cut's router sits on near ties
+                // ([`GREEDY_DEFERRED`]), and a pick exchanged between the legs moves the step's logits by more than the band.
+                let swaps = exchanges(&eager, zero);
+                let (worst, at, past) = distances(&eager, zero, IQ_BAND);
+                println!(
+                    "  probe iq {} free set a: the router's picks not the zero arm's at (step, layer) {swaps:?}; the logits rows {worst:.3e} from the zero arm's at worst (step {at}), {} of {} past the band {IQ_BAND}",
+                    arm.word(),
+                    past.len(),
+                    eager.len()
+                );
+                // PIN(2026-12-06): this replaced `iq_<arm>_bits_host`, each arm's rows bit for bit the `host` arm's — true while
+                // every I-quant arm ran the host tier only, false since 87ab99cbb (the two legs' rows 1.6e-2 apart, [`IQ_BAND`]'s
+                // PIN). Bit for bit stays where the leg mix is the same (`iq_paged_bits_host`).
+                let (planted, finite) = stroll(&mut m, dims.1, Some(&zero.routes), took_step)?;
+                let clean = finite && healthy(&mut m, &[])?;
+                let took = planted.iter().all(|(_, took)| *took);
+                let (worst, at, past) = distances(&planted, zero, IQ_BAND);
+                check(
+                    ok,
+                    &format!("iq_{}_near_zero", arm.word()),
+                    &format!(
+                        "set a's {} steps' logits rows, the zero arm's (host-only) routes planted at every step (the plant took at every step: {took}): worst {worst:.3e} of the zero arm's rows at step {at} (band {IQ_BAND}), steps past it {past:?}; every row finite and the fault word clean ({clean})",
+                        planted.len()
+                    ),
+                    took && worst <= IQ_BAND
+                        && past.is_empty()
+                        && planted.len() == zero.rows.len()
+                        && clean,
+                );
+                if arm == Arm::Host {
+                    // The paged arm's reference: its plan pages this arm's host ids past PAGED_KEEP.
+                    const KEEP: usize = PAGED_KEEP as usize;
+                    if let Some(l) = (0..dims.2).find(|&l| routed(l) && resident[l].len() <= KEEP) {
+                        return Err(format!(
+                            "layer {l}: the host plan keeps {} ids, none past PAGED_KEEP = {PAGED_KEEP} to page",
+                            resident[l].len()
+                        )
+                        .into());
+                    }
+                    let tail: Vec<Vec<u32>> = resident
+                        .iter()
+                        .map(|ids| ids.get(KEEP..).unwrap_or_default().to_vec())
+                        .collect();
+                    let routes = tail_routes(&tail)?;
+                    let (walked, finite) = stroll(&mut m, dims.1, Some(&routes), took_step)?;
+                    let tail_took = walked.iter().all(|(_, took)| *took);
+                    let tail_health = finite && healthy(&mut m, &[])?;
+                    host = Some(HostArm {
+                        card: planned,
+                        tail,
+                        free,
+                        tail_bits: digests_of(&walked),
+                        tail_took,
+                        tail_health,
+                    });
                 }
-                (_, None) => return Err("the iq host arm left no walk to compare with".into()),
-            }
-            if let Some(paged) = &paged {
-                tier_clause(paged, tier.as_deref(), before, ok);
+            } else if arm == Arm::Paged {
+                let (Some(host), Some(paged)) = (&host, paged.as_ref()) else {
+                    return Err(
+                        "the iq paged arm without the host arm's walks or a paged plan".into(),
+                    );
+                };
+                let routes = tail_routes(&host.tail)?;
+                let same_card = planned == host.card;
+                let same_tail = paged.homes.len() == (0..dims.2).filter(|&l| routed(l)).count()
+                    && paged
+                        .homes
+                        .iter()
+                        .all(|(l, _, nvme)| nvme.as_slice() == host.tail[*l]);
+                let tail_before = tier.as_ref().map(|t| t.stats());
+                let (walked, finite) = stroll(&mut m, dims.1, Some(&routes), took_step)?;
+                let tail_bits = digests_of(&walked);
+                let tail = Tail {
+                    before: tail_before.unwrap_or_default(),
+                    picked: paged
+                        .homes
+                        .iter()
+                        .map(|(_, _, nvme)| nvme.len() as u64)
+                        .sum(),
+                    evictions: paged
+                        .homes
+                        .iter()
+                        .map(|(_, _, nvme)| (nvme.len() as u64).saturating_sub(paged.slots))
+                        .sum(),
+                    took: walked.iter().all(|(_, took)| *took),
+                    health: finite && healthy(&mut m, &[])?,
+                };
+                // PIN(2026-12-06): the bit equality is the clause's own, unchanged; its premises are the card change's (the two
+                // plans must hold one card set for it to hold) and its second walk is the tail's ([`tail_routes`]'s PIN).
+                let (free_first, tail_first) = (
+                    host.free.iter().zip(&free).position(|(a, b)| a != b),
+                    host.tail_bits
+                        .iter()
+                        .zip(&tail_bits)
+                        .position(|(a, b)| a != b),
+                );
+                check(
+                    ok,
+                    "iq_paged_bits_host",
+                    &format!(
+                        "set a's {} steps' logits rows against the host arm's {} and the tail walk's {} against the host arm's {} (every NVMe id picked by plant): first differences {free_first:?} and {tail_first:?}; the two plans' card experts one set ({same_card}), the paged ids the host arm's host ids past PAGED_KEEP ({same_tail}); the host arm's own tail walk took its plant at every step and ran clean ({})",
+                        free.len(),
+                        host.free.len(),
+                        tail_bits.len(),
+                        host.tail_bits.len(),
+                        host.tail_took && host.tail_health
+                    ),
+                    same_card
+                        && same_tail
+                        && host.tail_took
+                        && host.tail_health
+                        && free.len() == host.free.len()
+                        && tail_bits.len() == host.tail_bits.len()
+                        && free_first.is_none()
+                        && tail_first.is_none(),
+                );
+                tier_clause(paged, tier.as_deref(), before, Some(&tail), ok);
             }
             m.set_mode(StepMode::Eager);
         }
@@ -1867,7 +2315,9 @@ mod gate {
             .map(|&l| host::layer(R8Source::rows(&split), &spec, l))
             .collect::<Result<Vec<_>, _>>()?;
         let ff = legs.first().map_or(0, HostLayer::ff);
-        let (mut m, card, _) = open(path, Arm::Zero)?;
+        let Load { m, .. } = open(path, Arm::Zero)?;
+        let mut m = m;
+        let card = m.body_parts(NAME)?.2.card_experts();
         let collector = bloomery_gpu_ergo::collect::attach(&mut m)?;
         set_taps(&mut m, true)?;
         println!(
@@ -2109,7 +2559,9 @@ mod gate {
         for &arm in &arms {
             let mut health = true;
             let t = std::time::Instant::now();
-            let (mut m, card, paged) = open(&path, arm)?;
+            let Load { m, paged, .. } = open(&path, arm)?;
+            let mut m = m;
+            let card = m.body_parts(NAME)?.2.card_experts();
             let tier = m.body_parts(NAME)?.2.hybrid().nvme_tier().cloned();
             let before = tier.as_ref().map(|t| t.stats());
             println!(
@@ -2123,11 +2575,6 @@ mod gate {
                 (0..dims.2).map(|l| body.gain_gathered(l)).collect()
             };
             let routed = |l: usize| ergo::is_routed(l as u32);
-            let want_n = |n: usize| match arm {
-                Arm::Full => n == 256,
-                Arm::Host | Arm::Perm | Arm::Paged => n > 0 && n < 256,
-                Arm::Zero => n == 0,
-            };
             check(
                 &mut ok,
                 &format!("load_{}", arm.word()),
@@ -2137,7 +2584,8 @@ mod gate {
                 ),
                 tier.is_some() == (arm == Arm::Paged)
                     && (0..dims.2).all(|l| {
-                        !routed(l) || (want_n(card[l]) && gathered[l] == Some(arm == Arm::Perm))
+                        !routed(l)
+                            || (want_n(arm, card[l]) && gathered[l] == Some(arm == Arm::Perm))
                     }),
             );
             if arm != Arm::Perm {
@@ -2216,7 +2664,7 @@ mod gate {
                 );
             }
             if let Some(paged) = &paged {
-                tier_clause(paged, tier.as_deref(), before, &mut ok);
+                tier_clause(paged, tier.as_deref(), before, None, &mut ok);
             }
             m.set_mode(StepMode::Eager);
             check(
