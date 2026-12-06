@@ -6,13 +6,13 @@
 //! inkling2 arch, so it needs no feature.
 //!
 //! Every store is positional except the visits' conv rings, so a cut keeps `n` from the body's
-//! floor up ([`Body::rollback_floor`]), the empty model, or a checkpoint of the conv rings alone:
-//! each prompt call takes one at its end ([`prompt_marked`]), and the server's marks (where a user
-//! message opens) cut a call so a mark is one, which a request that shares the conversation up to
-//! it restarts from. A restore leaves the windowed visits' K/V rings as they stand, so it serves
-//! while their written end is within [`Body::restore_floor`]'s slack of the point (513 positions
-//! of the Mini's 1,536-row rings over a 1,024-key window); a point further below the written end
-//! is a named miss ([`runtime::seqstate::Why::Overrun`]).
+//! floor up ([`Body::rollback_floor`]), the empty model, or a checkpoint: each prompt call takes
+//! one at its end ([`prompt_marked`]), and the server's marks (where a user message opens) cut a
+//! call so a mark is one, which a request that shares the conversation up to it restarts from. A
+//! checkpoint holds the conv rings and, of each windowed visit's K/V ring (1,536 rows over a
+//! 1,024-key window), the rows of the 1,023 keys a pass at the point reads
+//! (`Body::checkpoint`), so it serves however far the written end moved past it: a turn that
+//! generated thousands of ids leaves the conversation's mark as good as it was.
 //!
 //! A block draft reads the rows entering the visits its file names and the final normed row
 //! ([`Tapped`], [`TappedPrompt`]): the seat attaches the body's draft taps at the open, before
@@ -45,7 +45,7 @@ impl Prompt for Body {
 
 impl Keep for Body {
     /// [`Body::kept`]: every position from the floor up, the empty model, or the nearest
-    /// checkpoint at or below `n` that the window rings still serve.
+    /// checkpoint at or below `n`.
     fn keepable(m: &GpuModel<Body>, n: u32) -> u32 {
         <Body as Keep>::kept(m, n).at
     }

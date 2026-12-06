@@ -27,15 +27,14 @@
 //!   below the end the body has written to, and `Rollback for Body` refuses a deeper one by
 //!   name. A request keeps the prefix it shares with what the slot holds down to that floor
 //!   ([`Body::rollback_floor`]); below it, the nearest checkpoint ([`Body::kept`]): a copy of
-//!   the conv rings alone, taken where a prompt call ends. The server's marks (where a user
-//!   message opens) cut a call ([`Seat::splits`]), so a point stands at each mark, and a
-//!   request that shares a conversation up to one restarts there instead of at 0. A restore
-//!   leaves each windowed visit's K/V ring as it stands, and a ring of 1,536 rows over a
-//!   1,024-key window keeps the keys a pass at the point reads only while the written end is at
-//!   most 513 positions past it ([`Body::restore_floor`]): a mark followed by a longer tail (the
-//!   prompt after it and the reply) is a named miss (`overrun` in the keep sentence), the
-//!   request runs from 0. Copying the window rows as well would lift that bound. A shorter
-//!   shared prefix with no point is kept 0, the slot reset and the prompt fed again. The draft
+//!   the conv rings and of each windowed visit's K/V rows of the 1,023 keys a pass at the point
+//!   reads, taken where a prompt call ends. The server's marks (where a user message opens) cut
+//!   a call ([`Seat::splits`]), so a point stands at each mark, and a request that shares a
+//!   conversation up to one restarts there instead of at 0, however long the tail (the prompt
+//!   after it and the reply) grew: the restore puts the window rows back, so no written end
+//!   passes a point (the `overrun` word of the keep sentence is a body's whose points hold the
+//!   conv rings alone). A shorter shared prefix with no point is kept 0, the slot reset and the
+//!   prompt fed again. The draft
 //!   is the other path that asks a body for a rollback: a verify writes its rows' end, and the
 //!   commit of its kept rows takes back at most a draft block's rows less one, inside the
 //!   reach. The seat runs no prompt cache and takes no snapshot.
@@ -916,9 +915,8 @@ impl Inkling2 {
     }
 
     /// The body's keep rule ([`Session::keep_query`]): `n` from the body's floor up to the held
-    /// sequence, else the nearest checkpoint at or below `n` that the window rings still serve,
-    /// else nothing; the sentence names the rule that kept less (a checkpoint the written end
-    /// has passed is `overrun`).
+    /// sequence, else the nearest checkpoint at or below `n`, else nothing; the sentence names
+    /// the rule that kept less.
     fn body_keep(&self, n: usize) -> (usize, Option<String>) {
         self.s.keep_query(n)
     }

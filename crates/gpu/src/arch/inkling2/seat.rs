@@ -39,8 +39,9 @@ impl Rollback for Body {
     /// is measured from the written end: the conv ring holds [`Body::rollback_reach`] positions
     /// below it ([`runtime::stores::PASS_ROWS`], or the verify window a wider load's ring was
     /// built for), and the written end stays, so a second rollback is as deep as the first and
-    /// the span between. Below it a checkpoint at `pos` puts the conv rings back at the next
-    /// device call ([`Body::cut_to`]); any other position is refused by name.
+    /// the span between. Below it a checkpoint at `pos` puts the conv rings and the windowed
+    /// visits' K/V rows the point reads back at the next device call ([`Body::cut_to`]); any
+    /// other position is refused by name.
     fn rollback(&mut self, pos: u32) -> Result<(), GpuError> {
         self.cut_to(pos)
     }

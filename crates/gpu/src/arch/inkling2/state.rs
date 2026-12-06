@@ -22,6 +22,7 @@
 
 use crate::DeviceBufferRaw;
 use crate::GpuError;
+use crate::checkpoint::RingWindow;
 use chain::linear::Ring;
 use cuda_core::{CudaStream, DeviceBuffer};
 
@@ -70,6 +71,52 @@ pub(super) fn shapes(
             }
         })
         .collect()
+}
+
+/// The window rows a checkpoint holds beside the conv rings ([`RingWindow`]): a K and a V plane
+/// of each visit whose planes are a ring of `rows` rows ([`shapes`] gives every one the same),
+/// over a window of `window` keys; none when no visit rings, since a plane holds every position.
+pub(super) fn ring_window(shapes: &[StoreShape], window: usize) -> Option<RingWindow> {
+    let mut rings = shapes.iter().filter(|s| s.ring);
+    let first = rings.next()?;
+    debug_assert!(
+        shapes
+            .iter()
+            .filter(|s| s.ring)
+            .all(|s| (s.n_kv, s.head, s.rows) == (first.n_kv, first.head, first.rows)),
+        "ring visits of one shape"
+    );
+    Some(RingWindow {
+        planes: 2 * (1 + rings.count()),
+        n_kv: first.n_kv,
+        head: first.head,
+        rows: first.rows,
+        window,
+    })
+}
+
+/// What a checkpoint copies from the visits' stores and a restore writes back to them, in run
+/// order: every visit's conv ring, then each ring visit's K and V planes (`planes` pairs up with
+/// [`ring_window`]'s count). Planes of a visit that holds every position are not among them.
+pub(super) fn lend(
+    stores: &mut [VisitStore],
+) -> (Vec<&mut DeviceBuffer<f32>>, Vec<&mut DeviceBuffer<u16>>) {
+    let mut rings = Vec::with_capacity(stores.len());
+    let mut planes = Vec::new();
+    for s in stores.iter_mut() {
+        let VisitStore {
+            kc,
+            vc,
+            conv,
+            shape,
+        } = s;
+        rings.push(conv);
+        if shape.ring {
+            planes.push(kc);
+            planes.push(vc);
+        }
+    }
+    (rings, planes)
 }
 
 /// One visit's stores read back: the K and V planes and the conv ring as the card holds them.

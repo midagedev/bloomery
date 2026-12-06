@@ -3915,8 +3915,8 @@ pub static BLOOMERY_SERVE_RAON1: &[&Kind] = kinds![
 /// `--mmproj`, the load and its phases, the DSpark draft's load, the encoder's
 /// `vision` record, the address, each request's note of the prefix it
 /// kept less of than it shared (a prefix is kept from the checkpoint at the
-/// chat template's user mark while the tail written past it stays within the
-/// window rings' reach, and named as overrun past it) and the width chooser's
+/// chat template's user mark, however far the tail was written past it: the
+/// checkpoint holds the window rings' keys the mark reads) and the width chooser's
 /// record at a drafted request's end; on a mixed load the `residency lever`
 /// record ahead of the plan and, under a `mid` word, the churn pool's
 /// `residency host` record after it.

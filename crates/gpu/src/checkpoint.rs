@@ -35,6 +35,13 @@
 //! A body whose every store is a plane of positions takes no checkpoint: its
 //! state is the rows alone ([`planes`]).
 //!
+//! A body whose windowed visits keep their K/V rows in rings also copies, at each point, the
+//! rows of the keys the pass at the point reads ([`RingWindow`]): a restore then serves however
+//! far the rings were written past the point. Those rows are u16 planes copied by strided 2-D
+//! copies ([`Checkpoints::take_with`], [`Checkpoints::apply_with`]); the f32 stores' calls
+//! ([`Checkpoints::take`], [`Checkpoints::apply`]) refuse by name a checkpoint made with
+//! them, and so does everything that reads a point's slot as f32s alone (a saved state).
+//!
 //! A state's byte form, what a slot file carries, is [`bytes`]'; a restore
 //! from it onto a model, read as it is put, is [`restore`]'s skeleton.
 
@@ -53,6 +60,7 @@ use runtime::seqstate::{self, Cut, Floors, Kept, Ledger, Price, Stats, Take, Why
 
 use crate::graph::cu;
 use crate::model::ChainBody;
+use crate::tensor::{Pitched, dtoh_2d, htod_2d};
 use crate::{Gpu, GpuError, GpuModel};
 
 const WHAT: &str = "checkpoint";
@@ -61,7 +69,116 @@ const WHAT: &str = "checkpoint";
 /// copy holds — none when made, and none again after a copy that failed.
 struct Slot {
     bufs: Vec<PinnedHostBuffer<f32>>,
+    /// One pinned buffer a window plane ([`RingWindow::planes`]): the plane's rows of the keys
+    /// below the point, `[n_kv][keep][head]` in position order. Empty with no window.
+    wins: Vec<PinnedHostBuffer<u16>>,
     holds: Option<u32>,
+}
+
+/// The window rows a point holds beside its f32 stores: the K and V planes of the windowed visits
+/// that keep a ring (`[n_kv][rows][head]` u16, position `p` at row `p mod rows`), and of each the
+/// rows of the `window - 1` positions below the point's ([`runtime::stores::window_keep_runs`]) —
+/// the keys the pass at the point reads. Every visit's ring is the same shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingWindow {
+    /// Planes copied: a K and a V a ring visit.
+    pub planes: usize,
+    /// Key heads of a plane.
+    pub n_kv: usize,
+    /// Values of a head's row.
+    pub head: usize,
+    /// Rows of a head's ring.
+    pub rows: usize,
+    /// The keys a windowed pass attends, itself among them.
+    pub window: usize,
+}
+
+impl RingWindow {
+    /// The rows a point keeps of each head: the keys below the position, `window - 1`.
+    #[must_use]
+    pub const fn keep(&self) -> usize {
+        self.window - 1
+    }
+
+    /// The u16 values of one plane's copy.
+    #[must_use]
+    pub const fn plane_len(&self) -> usize {
+        self.n_kv * self.keep() * self.head
+    }
+
+    /// The u16 values of a whole plane in the card's stores.
+    #[must_use]
+    pub const fn store_len(&self) -> usize {
+        self.n_kv * self.rows * self.head
+    }
+
+    /// The host bytes the planes of one point copy.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        (self.planes * self.plane_len() * size_of::<u16>()) as u64
+    }
+
+    /// Refused by name unless the copy moves something and the ring holds the window.
+    fn check(&self) -> Result<(), GpuError> {
+        let RingWindow {
+            planes,
+            n_kv,
+            head,
+            rows,
+            window,
+        } = *self;
+        if planes == 0 || n_kv == 0 || head == 0 || window < 2 || window > rows {
+            return Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!(
+                    "a window copy of {planes} planes of {n_kv} heads of {head} values over a \
+                     ring of {rows} rows and a window of {window} keys: a copy needs a plane, a \
+                     head, a value and a window of two keys within its ring"
+                ),
+            });
+        }
+        let big = [n_kv, rows, head, planes]
+            .iter()
+            .try_fold(size_of::<u16>(), |a, &n| a.checked_mul(n));
+        if big.is_none() {
+            return Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!(
+                    "a window copy of {planes} planes of {n_kv}x{rows}x{head} overflows"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// The 2-D copies that move one plane's window rows of a point at `at`, as
+    /// `(card byte, host byte, shape)`: one a run of [`runtime::stores::window_keep_runs`] (two
+    /// where the span wraps the ring), `n_kv` rows of the run's width, the card's `rows` rows
+    /// apart and the host's `keep` rows apart, the second run after the first so the host rows
+    /// stand in position order.
+    fn copies(&self, at: u32) -> Vec<(usize, usize, Pitched)> {
+        let row = self.head * size_of::<u16>();
+        let runs =
+            runtime::stores::window_keep_runs(u64::from(at), self.window as u64, self.rows as u64);
+        let mut host_row = 0;
+        let mut out = Vec::with_capacity(2);
+        for run in runs.iter().filter(|r| !r.is_empty()) {
+            // The ring's rows are below `rows`, a usize: the casts hold.
+            let (first, len) = (run.start as usize, (run.end - run.start) as usize);
+            out.push((
+                first * row,
+                host_row * row,
+                Pitched {
+                    width: len * row,
+                    rows: self.n_kv,
+                    dev_pitch: self.rows * row,
+                    host_pitch: self.keep() * row,
+                },
+            ));
+            host_row += len;
+        }
+        out
+    }
 }
 
 /// A take opened inside a prompt group ([`Checkpoints::open_take`]): the
@@ -92,6 +209,8 @@ pub struct Checkpoints {
     ledger: Option<Ledger>,
     /// f32s of each copied store, in the body's order.
     lens: Vec<usize>,
+    /// The window rows each point holds beside the stores, or none.
+    win: Option<RingWindow>,
     slots: Vec<Slot>,
     /// The ledger's points and the slot each fills, ascending by position:
     /// the ledger's own map, kept beside it from what its calls return.
@@ -126,6 +245,16 @@ pub fn price(lens: &[usize], every: u32) -> Price {
     }
 }
 
+/// [`price`] of checkpoints that also hold the window rows `win` names: the stores' bytes and the
+/// planes'.
+#[must_use]
+pub fn price_windowed(lens: &[usize], win: &RingWindow, every: u32) -> Price {
+    Price {
+        point_bytes: point_bytes(lens) + win.bytes(),
+        every,
+    }
+}
+
 /// [`Price::budget`] of `price` at `ctx` positions, refused by name as the
 /// rule refuses: the one figure a sequence's `Checkpoints` is made with and
 /// a plan reserves a sequence.
@@ -148,12 +277,39 @@ impl Checkpoints {
         ctx: usize,
         every: u32,
     ) -> Result<Checkpoints, GpuError> {
+        Checkpoints::sequence_of(cuda, lens, None, ctx, every)
+    }
+
+    /// [`Checkpoints::sequence`] of points that also hold the window rows `win` names
+    /// ([`RingWindow`]), budgeted at the stores' bytes and the planes' ([`price_windowed`]).
+    pub fn sequence_windowed(
+        cuda: &Arc<CudaContext>,
+        lens: Vec<usize>,
+        win: RingWindow,
+        ctx: usize,
+        every: u32,
+    ) -> Result<Checkpoints, GpuError> {
+        win.check()?;
+        Checkpoints::sequence_of(cuda, lens, Some(win), ctx, every)
+    }
+
+    fn sequence_of(
+        cuda: &Arc<CudaContext>,
+        lens: Vec<usize>,
+        win: Option<RingWindow>,
+        ctx: usize,
+        every: u32,
+    ) -> Result<Checkpoints, GpuError> {
         let positions = u64::try_from(ctx).map_err(|_| GpuError::Shape {
             what: WHAT,
             detail: format!("a context of {ctx} positions passes u64"),
         })?;
-        let granted = budget(price(&lens, every), positions)?;
-        let ckpt = Checkpoints::new(cuda, lens, granted, every)?;
+        let price = match &win {
+            Some(w) => price_windowed(&lens, w, every),
+            None => price(&lens, every),
+        };
+        let granted = budget(price, positions)?;
+        let ckpt = Checkpoints::new_with(cuda, lens, win, granted, every)?;
         seqstate::check_ledger(granted, ckpt.capacity(), ckpt.bytes()).map_err(|e| {
             GpuError::Shape {
                 what: WHAT,
@@ -165,27 +321,50 @@ impl Checkpoints {
 
     /// Checkpoints of stores of `lens` f32s, as many as `budget` bytes of
     /// host slots hold, taken inside a prompt call every `every` positions.
-    /// Refused by name when not one fits.
+    /// Refused by name when not one fits. The tests' constructor: a body's is
+    /// [`Checkpoints::sequence`].
+    #[cfg(test)]
     fn new(
         ctx: &Arc<CudaContext>,
         lens: Vec<usize>,
         budget: u64,
         every: u32,
     ) -> Result<Checkpoints, GpuError> {
-        let cap = seqstate::capacity(budget, point_bytes(&lens)).map_err(refused)?;
+        Checkpoints::new_with(ctx, lens, None, budget, every)
+    }
+
+    /// [`Checkpoints::new`] of points that also hold the window rows `win` names.
+    fn new_with(
+        ctx: &Arc<CudaContext>,
+        lens: Vec<usize>,
+        win: Option<RingWindow>,
+        budget: u64,
+        every: u32,
+    ) -> Result<Checkpoints, GpuError> {
+        let bytes = point_bytes(&lens) + win.as_ref().map_or(0, RingWindow::bytes);
+        let cap = seqstate::capacity(budget, bytes).map_err(refused)?;
         let ledger = Ledger::new(cap, every).map_err(refused)?;
+        let planes = win.as_ref().map_or((0, 0), |w| (w.planes, w.plane_len()));
         let slots = (0..cap)
             .map(|_| {
                 let bufs = lens
                     .iter()
                     .map(|&n| PinnedHostBuffer::<f32>::zeroed(ctx, n))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(Slot { bufs, holds: None })
+                let wins = (0..planes.0)
+                    .map(|_| PinnedHostBuffer::<u16>::zeroed(ctx, planes.1))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Slot {
+                    bufs,
+                    wins,
+                    holds: None,
+                })
             })
             .collect::<Result<Vec<_>, GpuError>>()?;
         Ok(Checkpoints {
             ledger: Some(ledger),
             lens,
+            win,
             slots,
             points: Vec::new(),
             open: 0,
@@ -207,6 +386,7 @@ impl Checkpoints {
         Checkpoints {
             ledger: None,
             lens: Vec::new(),
+            win: None,
             slots: Vec::new(),
             points: Vec::new(),
             open: 0,
@@ -222,10 +402,16 @@ impl Checkpoints {
         &self.lens
     }
 
-    /// Bytes one checkpoint copies.
+    /// The window rows a point holds beside the stores, or none.
+    #[must_use]
+    pub fn window(&self) -> Option<RingWindow> {
+        self.win
+    }
+
+    /// Bytes one checkpoint copies: the stores' and the window planes'.
     #[must_use]
     pub fn bytes(&self) -> u64 {
-        point_bytes(&self.lens)
+        point_bytes(&self.lens) + self.win.as_ref().map_or(0, RingWindow::bytes)
     }
 
     /// Checkpoints the budget holds.
@@ -368,16 +554,33 @@ impl Checkpoints {
     }
 
     /// Carry out the waiting cut on `stores`: each from its slot, or each
-    /// zeroed. Waits for the copies. Nothing when no cut waits.
+    /// zeroed. Waits for the copies. Nothing when no cut waits. Refused by
+    /// name, with a cut waiting, by checkpoints that hold window rows: they
+    /// restore through [`Checkpoints::apply_with`].
     pub fn apply(
         &mut self,
         stream: &CudaStream,
         stores: &mut [&mut DeviceBuffer<f32>],
     ) -> Result<(), GpuError> {
+        self.apply_with(stream, stores, &mut [])
+    }
+
+    /// [`Checkpoints::apply`] of checkpoints that hold window rows: a restore also writes each
+    /// plane's rows of the keys below the point back to the rows they were copied from, and
+    /// leaves every other row of the ring as it stands; the empty model leaves the planes (a
+    /// row is written by its own step or pass before it is read). `planes` are the
+    /// [`RingWindow::planes`] planes, in the order [`Checkpoints::take_with`] copied them.
+    pub fn apply_with(
+        &mut self,
+        stream: &CudaStream,
+        stores: &mut [&mut DeviceBuffer<f32>],
+        planes: &mut [&mut DeviceBuffer<u16>],
+    ) -> Result<(), GpuError> {
         let Some(cut) = self.ledger.as_ref().and_then(Ledger::pending) else {
             return Ok(());
         };
         self.check(stores)?;
+        self.check_planes(planes)?;
         match cut {
             Cut::Stay => {}
             Cut::Empty => {
@@ -392,6 +595,9 @@ impl Checkpoints {
                 })?;
                 seqstate::restorable(slot, src.holds, at).map_err(refused)?;
                 put_slot(stream, src, stores)?;
+                if let Some(win) = &self.win {
+                    put_window(stream, src, (win, at), planes)?;
+                }
             }
         }
         stream.synchronize()?;
@@ -410,9 +616,24 @@ impl Checkpoints {
         at: u32,
         stores: &mut [&mut DeviceBuffer<f32>],
     ) -> Result<Take, GpuError> {
+        self.take_with(stream, at, stores, &mut [])
+    }
+
+    /// [`Checkpoints::take`] of checkpoints that hold window rows: the copy also takes each
+    /// plane's rows of the keys below `at` ([`RingWindow`]). `planes` are the
+    /// [`RingWindow::planes`] planes, whole, in a fixed order the restore ([`Checkpoints::apply_with`])
+    /// repeats.
+    pub fn take_with(
+        &mut self,
+        stream: &CudaStream,
+        at: u32,
+        stores: &mut [&mut DeviceBuffer<f32>],
+        planes: &mut [&mut DeviceBuffer<u16>],
+    ) -> Result<Take, GpuError> {
         self.unread("a take")?;
-        self.apply(stream, stores)?;
+        self.apply_with(stream, stores, planes)?;
         self.check(stores)?;
+        self.check_planes(planes)?;
         let Some(ledger) = self.ledger.as_mut() else {
             // No store to copy: the K/V rows below `at` are the state.
             return Ok(Take::Held);
@@ -420,7 +641,7 @@ impl Checkpoints {
         let take = ledger.take(at).map_err(refused)?;
         if let Take::Copy { slot, evicted, .. } = take {
             self.took(at, slot, evicted);
-            if let Err(e) = self.copy_into(stream, slot, at, stores) {
+            if let Err(e) = self.copy_into(stream, slot, at, (stores, planes)) {
                 // The slot holds part of a copy: no point may name it.
                 self.clear();
                 return Err(e);
@@ -440,6 +661,7 @@ impl Checkpoints {
         at: u32,
         stores: &mut [&mut DeviceBuffer<f32>],
     ) -> Result<Option<Pending>, GpuError> {
+        self.plain("an open take")?;
         self.unread("an open take")?;
         self.apply(stream, stores)?;
         self.check(stores)?;
@@ -612,6 +834,7 @@ impl Checkpoints {
     /// point stands there, its slot holds another position, or `dst` is
     /// another length. Host memory only.
     pub fn read_point(&self, at: u32, dst: &mut [f32]) -> Result<(), GpuError> {
+        self.plain("a read of a point")?;
         let src = self.slot_of(at)?;
         self.fits(dst.len())?;
         let mut off = 0;
@@ -627,6 +850,7 @@ impl Checkpoints {
     /// Refused by name as it refuses for a point that does not stand or whose
     /// slot holds another position. Host memory only.
     pub fn point_stores(&self, at: u32) -> Result<impl Iterator<Item = &[f32]> + '_, GpuError> {
+        self.plain("a read of a point's stores")?;
         Ok(self
             .slot_of(at)?
             .bufs
@@ -645,6 +869,7 @@ impl Checkpoints {
         at: u32,
         stores: &mut [&mut DeviceBuffer<f32>],
     ) -> Result<(), GpuError> {
+        self.plain("a load of a point")?;
         self.check(stores)?;
         put_slot(stream, self.slot_of(at)?, stores)
     }
@@ -668,6 +893,7 @@ impl Checkpoints {
         dst: *mut f32,
         dst_len: usize,
     ) -> Result<(), GpuError> {
+        self.plain("a copy of points out")?;
         let one: usize = self.lens.iter().sum();
         if dst_len != one * ats.len() {
             return Err(GpuError::Shape {
@@ -748,6 +974,7 @@ impl Checkpoints {
     /// `src` is another length; a slot left half written names no point.
     /// Host memory only.
     pub fn adopt(&mut self, at: u32, src: &[f32]) -> Result<(), GpuError> {
+        self.plain("an adopt")?;
         self.unread("an adopt")?;
         self.fits(src.len())?;
         let take = self.ledger_mut()?.take(at).map_err(refused)?;
@@ -796,23 +1023,29 @@ impl Checkpoints {
         stream: &CudaStream,
         slot: usize,
         at: u32,
-        stores: &[&mut DeviceBuffer<f32>],
+        (stores, planes): (&[&mut DeviceBuffer<f32>], &[&mut DeviceBuffer<u16>]),
     ) -> Result<(), GpuError> {
+        let win = self.win;
         let dst = self.slots.get_mut(slot).ok_or(GpuError::State {
             what: WHAT,
             missing: "the checkpoint's slot",
         })?;
         dst.holds = None;
-        let mut sent = Ok(());
+        let mut sent: Result<(), GpuError> = Ok(());
         for (s, h) in stores.iter().zip(dst.bufs.iter_mut()) {
             // SAFETY: the stream is synchronized below before this returns,
             // whether or not every copy was enqueued, and `h` is neither
             // read nor freed before then: the slots are only touched through
             // `&mut self`.
-            sent = unsafe { s.copy_to_pinned_host_async(stream, h) };
+            sent = unsafe { s.copy_to_pinned_host_async(stream, h) }.map_err(GpuError::from);
             if sent.is_err() {
                 break;
             }
+        }
+        if sent.is_ok()
+            && let Some(win) = &win
+        {
+            sent = take_window(stream, win, at, planes, &mut dst.wins);
         }
         let synced = stream.synchronize();
         sent?;
@@ -837,6 +1070,45 @@ impl Checkpoints {
             what: WHAT,
             missing: "a ledger (these checkpoints copy no store)",
         })
+    }
+
+    /// Refused by name unless `planes` are the window planes this was made for, in order: none
+    /// for checkpoints with no window, else [`RingWindow::planes`] of [`RingWindow::store_len`]
+    /// u16s.
+    fn check_planes(&self, planes: &[&mut DeviceBuffer<u16>]) -> Result<(), GpuError> {
+        let want = self
+            .win
+            .as_ref()
+            .map_or((0, 0), |w| (w.planes, w.store_len()));
+        let bad = planes.len() != want.0 || planes.iter().any(|p| p.len() != want.1);
+        if bad {
+            return Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!(
+                    "{} window planes of {:?} u16s; the checkpoints copy {} of {}",
+                    planes.len(),
+                    planes.iter().map(|p| p.len()).collect::<Vec<_>>(),
+                    want.0,
+                    want.1
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Refused by name by checkpoints that hold window rows: `what` reads or writes a point as
+    /// its f32 stores alone, which would drop the planes.
+    fn plain(&self, what: &str) -> Result<(), GpuError> {
+        match &self.win {
+            None => Ok(()),
+            Some(_) => Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!(
+                    "{what} on checkpoints that hold window rows: a point is its f32 stores \
+                     and the planes' rows, and this takes the stores alone"
+                ),
+            }),
+        }
     }
 
     /// Refused by name unless `stores` are the stores of the lengths this
@@ -947,6 +1219,79 @@ fn put_slot(
         sent = unsafe { s.copy_from_pinned_host_async(stream, h) };
         if sent.is_err() {
             break;
+        }
+    }
+    let synced = stream.synchronize();
+    sent?;
+    synced?;
+    Ok(())
+}
+
+/// `planes`' window rows of the point at `at` into the slot's `wins`, one 2-D copy a run
+/// ([`RingWindow`]), enqueued on `stream` and not waited for: the caller synchronizes before the
+/// slot is read or freed, whether or not every copy was enqueued.
+fn take_window(
+    stream: &CudaStream,
+    win: &RingWindow,
+    at: u32,
+    planes: &[&mut DeviceBuffer<u16>],
+    wins: &mut [PinnedHostBuffer<u16>],
+) -> Result<(), GpuError> {
+    let copies = win.copies(at);
+    for (plane, host) in planes.iter().zip(wins.iter_mut()) {
+        let bytes = host.num_bytes();
+        let base = host.as_mut_ptr().cast::<u8>();
+        for &(dev_off, host_off, shape) in &copies {
+            // SAFETY: `base + host_off` is inside the slot's buffer, which `dtoh_2d`
+            // checks against `bytes - host_off`; the buffer is neither read nor freed
+            // before the caller's synchronize, and the slots are only touched through
+            // `&mut Checkpoints`.
+            unsafe {
+                dtoh_2d(
+                    stream,
+                    plane,
+                    dev_off,
+                    base.add(host_off),
+                    bytes.saturating_sub(host_off),
+                    shape,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The slot's window rows of the point at `at` written back to `planes`, one 2-D copy a run,
+/// each to the rows it was copied from; waits for the copies.
+fn put_window(
+    stream: &CudaStream,
+    src: &Slot,
+    (win, at): (&RingWindow, u32),
+    planes: &mut [&mut DeviceBuffer<u16>],
+) -> Result<(), GpuError> {
+    let copies = win.copies(at);
+    let mut sent = Ok(());
+    'planes: for (plane, host) in planes.iter_mut().zip(&src.wins) {
+        let bytes = host.num_bytes();
+        let base = host.as_ptr().cast::<u8>();
+        for &(dev_off, host_off, shape) in &copies {
+            // SAFETY: as `put_slot`'s: the stream is synchronized below before this
+            // returns, whether or not every copy was enqueued, and the slot is neither
+            // written nor freed before then; `base + host_off` is inside it, which
+            // `htod_2d` checks against `bytes - host_off`.
+            sent = unsafe {
+                htod_2d(
+                    stream,
+                    plane,
+                    dev_off,
+                    base.add(host_off),
+                    bytes.saturating_sub(host_off),
+                    shape,
+                )
+            };
+            if sent.is_err() {
+                break 'planes;
+            }
         }
     }
     let synced = stream.synchronize();
@@ -1320,5 +1665,170 @@ mod tests {
             .expect("a restore of the sealed take");
         assert_eq!(a.to_host_vec(&stream).expect("a"), [1.0; 4]);
         assert_eq!(b.to_host_vec(&stream).expect("b"), [2.0; 3]);
+    }
+
+    /// Inkling 2's window rows as a point copies them: 40 ring visits' K and V planes (80) of 8
+    /// key heads of 128 values, 1,536 rows over a 1,024-key window, keep the 1,023 keys below the
+    /// point, 167,608,320 B [derived: 80 × 8 × 1,023 × 128 × 2], the figure Metal's point of the
+    /// Mini holds beside its conv rings (171,442,176 B less 3,833,856). The copies are one a run
+    /// of `window_keep_runs`: the prefix mark 1,850 wraps the ring, rows 827..1,536 then 0..314,
+    /// the second after the first in the host's rows (position order); a point whose keys do not
+    /// wrap is one copy. Each copy is 8 head rows of the run's width, the card's rows 1,536 apart
+    /// and the host's 1,023. Mutants: `window` rows kept, the runs' host rows not stacked (the
+    /// second at row 0), a pitch of the ring's rows on the host.
+    #[test]
+    fn a_window_point_is_the_keys_below_it_in_one_copy_a_run() {
+        let w = RingWindow {
+            planes: 80,
+            n_kv: 8,
+            head: 128,
+            rows: 1536,
+            window: 1024,
+        };
+        assert_eq!((w.keep(), w.plane_len()), (1023, 8 * 1023 * 128));
+        assert_eq!(w.bytes(), 167_608_320);
+        assert_eq!(w.store_len(), 8 * 1536 * 128);
+        let row = 128 * 2;
+        let shape = |rows: usize| Pitched {
+            width: rows * row,
+            rows: 8,
+            dev_pitch: 1536 * row,
+            host_pitch: 1023 * row,
+        };
+        assert_eq!(
+            w.copies(1850),
+            [(827 * row, 0, shape(709)), (0, 709 * row, shape(314))]
+        );
+        assert_eq!(w.copies(1023), [(0, 0, shape(1023))]);
+        // Every point's copies move exactly the keep rows, onto disjoint host rows.
+        for at in [0u32, 1, 1022, 1023, 1024, 1535, 1536, 1537, 4119, 5747] {
+            let copies = w.copies(at);
+            let rows: usize = copies.iter().map(|c| c.2.width / row).sum();
+            assert_eq!(rows, 1023, "at {at}");
+            assert_eq!(copies[0].1, 0, "at {at}");
+            if let [a, b] = copies[..] {
+                assert_eq!(b.1, a.2.width, "at {at}: the host rows stack");
+            }
+        }
+        for bad in [
+            RingWindow { window: 1, ..w },
+            RingWindow { window: 1537, ..w },
+            RingWindow { planes: 0, ..w },
+            RingWindow { n_kv: 0, ..w },
+            RingWindow { head: 0, ..w },
+        ] {
+            assert!(bad.check().is_err(), "{bad:?}");
+        }
+        assert!(w.check().is_ok());
+    }
+
+    /// A point of window rows gives back the rows a later write took, and only those: a ring of
+    /// 12 rows over a window of 8 keys (7 kept) with two heads of 4 values and two ring visits
+    /// (four planes), written to the point, copied, written on 30 positions (the ring wraps
+    /// twice and every row holds a later position), cut back and restored: the rows of the 7
+    /// positions below the point hold those positions again, in every plane and head, wrapped
+    /// or not, and every other row holds what the later writes left, as does the conv store.
+    /// Points at 5 (keys below 0 and so fewer than a window of positions), 12, 20, 26 (wrapped)
+    /// and 35. A restore of a point taken without its planes ([`Checkpoints::take`]) and a take
+    /// with the wrong planes are refused by name. Mutants, each red on the box (2026-12-06, at 5,
+    /// plane 0): the copy of the first run only (a wrapped point restores some of its rows),
+    /// host rows not stacked (the second run lands on the first's), a restore that writes
+    /// nothing.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_window_point_restores_the_rows_a_later_write_took() {
+        const ROWS: usize = 12;
+        const HEAD: usize = 4;
+        const HEADS: usize = 2;
+        const PLANES: usize = 4;
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let win = RingWindow {
+            planes: PLANES,
+            n_kv: HEADS,
+            head: HEAD,
+            rows: ROWS,
+            window: 8,
+        };
+        // The value a write of position `p` leaves in plane `i`, head `h`, value `e`.
+        let tag = |i: usize, h: usize, p: usize, e: usize| (p * 64 + i * 16 + h * 4 + e) as u16;
+        // The planes after positions `0..upto` were written, position `p` at row `p mod ROWS`.
+        let written = |upto: usize| -> Vec<Vec<u16>> {
+            (0..PLANES)
+                .map(|i| {
+                    let mut v = vec![0u16; HEADS * ROWS * HEAD];
+                    for p in 0..upto {
+                        for h in 0..HEADS {
+                            for e in 0..HEAD {
+                                v[(h * ROWS + p % ROWS) * HEAD + e] = tag(i, h, p, e);
+                            }
+                        }
+                    }
+                    v
+                })
+                .collect()
+        };
+        for at in [5usize, 12, 20, 26, 35] {
+            let mut c = Checkpoints::sequence_windowed(&ctx, vec![3], win, 512, 0)
+                .expect("checkpoints with a window");
+            assert_eq!(c.bytes(), 3 * 4 + 4 * 2 * 7 * 4 * 2, "a point's bytes");
+            let before = written(at);
+            let later = written(at + 30);
+            let mut planes: Vec<DeviceBuffer<u16>> = before
+                .iter()
+                .map(|v| DeviceBuffer::from_host(&stream, v).expect("a plane"))
+                .collect();
+            let mut conv = DeviceBuffer::from_host(&stream, &[1.0f32, 2.0, 3.0]).expect("a conv");
+            let at32 = u32::try_from(at).expect("a position");
+            let take = {
+                let mut lent: Vec<&mut DeviceBuffer<u16>> = planes.iter_mut().collect();
+                c.take_with(&stream, at32, &mut [&mut conv], &mut lent)
+                    .expect("a take with its planes")
+            };
+            assert!(matches!(take, Take::Copy { .. }), "{take:?}");
+            for (p, v) in planes.iter_mut().zip(&later) {
+                p.copy_from_host(&stream, v).expect("later writes");
+            }
+            conv.copy_from_host(&stream, &[9.0, 9.0, 9.0])
+                .expect("conv");
+            c.cut(at32, at32 + 30).expect("a cut to the point");
+            {
+                let mut lent: Vec<&mut DeviceBuffer<u16>> = planes.iter_mut().collect();
+                c.apply_with(&stream, &mut [&mut conv], &mut lent)
+                    .expect("a restore with its planes");
+            }
+            assert_eq!(conv.to_host_vec(&stream).expect("conv"), [1.0, 2.0, 3.0]);
+            // The rows of the 7 positions below the point, as they were at the point.
+            let kept: Vec<usize> = (0..7).map(|k| (at + 12 * 4 - 7 + k) % ROWS).collect();
+            for (i, plane) in planes.iter().enumerate() {
+                let got = plane.to_host_vec(&stream).expect("a plane");
+                let mut want = later[i].clone();
+                for h in 0..HEADS {
+                    for &r in &kept {
+                        let at_ = (h * ROWS + r) * HEAD;
+                        want[at_..at_ + HEAD].copy_from_slice(&before[i][at_..at_ + HEAD]);
+                    }
+                }
+                assert_eq!(got, want, "at {at}, plane {i}");
+            }
+        }
+        // A point of planes is not a point of stores alone, in either direction.
+        let mut c =
+            Checkpoints::sequence_windowed(&ctx, vec![3], win, 512, 0).expect("checkpoints");
+        let mut conv = DeviceBuffer::from_host(&stream, &[1.0f32; 3]).expect("a conv");
+        let plain = c
+            .take(&stream, 9, &mut [&mut conv])
+            .expect_err("a take with no planes");
+        assert!(plain.to_string().contains("0 window planes"), "{plain}");
+        let mut one = DeviceBuffer::<u16>::zeroed(&stream, HEADS * ROWS * HEAD).expect("a plane");
+        let few = c
+            .take_with(&stream, 9, &mut [&mut conv], &mut [&mut one])
+            .expect_err("a take with one plane of four");
+        assert!(few.to_string().contains("1 window planes"), "{few}");
+        let mut dst = [0.0f32; 3];
+        let read = c
+            .read_point(9, &mut dst)
+            .expect_err("a read of a point of planes as stores");
+        assert!(read.to_string().contains("hold window rows"), "{read}");
+        assert!(c.adopt(9, &[0.0; 3]).is_err());
     }
 }
