@@ -297,6 +297,14 @@ mod gate_card;
 #[cfg(all(feature = "mimo2", feature = "glm5next"))]
 #[allow(
     dead_code,
+    reason = "the shared clauses serve several gates; each takes the helpers it reads"
+)]
+#[path = "shared/serve_gate.rs"]
+mod serve_gate;
+
+#[cfg(all(feature = "mimo2", feature = "glm5next"))]
+#[allow(
+    dead_code,
     reason = "the shared runner serves several gates; each takes the helpers it reads"
 )]
 #[path = "shared/e2e.rs"]
@@ -314,6 +322,7 @@ mod gate {
     use std::process::ExitStatus;
     use std::time::{Duration, Instant};
 
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::ctx_ladder::{
         Asked, STEP, above_default, ctx_line, default_line_held, field, floor_of, largest_ask,
         largest_of, short_of, step_above,
@@ -337,6 +346,7 @@ mod gate {
 
     use crate::e2e::ik_last;
     use crate::mimo2_open::{N_VOCAB, last_argmax, open};
+    use crate::serve_gate;
 
     const USAGE: &str = "usage: gate_mimo2_serve --dir <dir> [--after-refusals]";
 
@@ -1870,6 +1880,27 @@ mod gate {
             );
             after_refusals(&a.dir, &file, &levers, cards, &mut ok)?;
         } else {
+            // Two slots held to each slot alone and to one slot: the seat's body runs two rows a
+            // pass (`pass=one`), the machine off as every server whose ids are compared.
+            ok &= serve_gate::slots_together_as_alone(
+                &serve_gate::Slots {
+                    gate: "gate_mimo2_serve",
+                    command: Box::new(
+                        || -> Result<(std::process::Command, Vec<String>), GateError> {
+                            let mut cmd = serve_cmd()?;
+                            cmd.env(bloomery_levers::RESIDENCY, "off");
+                            cmd.env(bloomery_levers::CARD_BUDGET, gate_budget().to_string());
+                            let args = ["--model", "mimo2", "-m", utf8(&file)?].map(str::to_owned);
+                            Ok((cmd, args.to_vec()))
+                        },
+                    ),
+                    slot_ctx: CTX as u64,
+                    erase: true,
+                    pass: Pass::One,
+                    twist: serve_gate::Twist::default(),
+                },
+                &a.dir,
+            )?;
             let base = plan_only_names_its_default(&a.dir, &file, cards, &mut ok)?;
             host_room_fits_the_default(&a.dir, &file, (&levers, cards), base.as_ref(), &mut ok)?;
             residency_default_is_the_machine(&a.dir, &file, &mut ok)?;

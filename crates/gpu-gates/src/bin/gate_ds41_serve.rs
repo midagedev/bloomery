@@ -298,6 +298,14 @@ fn main() -> std::process::ExitCode {
 mod serve_levers;
 
 #[cfg(feature = "deepseek41")]
+#[allow(
+    dead_code,
+    reason = "the shared clauses serve several gates; each takes the helpers it reads"
+)]
+#[path = "shared/serve_gate.rs"]
+mod serve_gate;
+
+#[cfg(feature = "deepseek41")]
 #[path = "shared/ds41_dspark.rs"]
 mod dspark;
 
@@ -319,7 +327,7 @@ mod gate {
     use std::time::Duration;
 
     use bloomery_gpu_gates::beside::Beside;
-    use bloomery_gpu_gates::bind::nvidia_smi_index;
+    use bloomery_gpu_gates::bind::{Pass, nvidia_smi_index};
     use bloomery_gpu_gates::ctx_ladder::{
         self, Fit, ctx_line, default_line_held, fit_of, step_above, walk_up,
     };
@@ -347,6 +355,7 @@ mod gate {
     use vision::arch::deepseek41v::card::CardBytes;
 
     use crate::dspark;
+    use crate::serve_gate;
 
     const USAGE: &str = "usage: gate_ds41_serve --gen <generate_ds41 log> --prompt <text> --ids <a,b,…> --dir <out> [--plain <the plain run's --dir> | --place bp | --slots | --need-path | --mmproj]";
     /// Where the first `/completion`'s ids go in `--dir`, for the draft run.
@@ -3545,6 +3554,24 @@ mod gate {
             rules.ratios, rules.window
         );
         std::fs::create_dir_all(&a.dir)?;
+        // Two slots held to each slot alone and to one slot, before the main server holds the
+        // card: the V4.1 seat runs two rows a pass (`pass=one`).
+        let together = serve_gate::slots_together_as_alone(
+            &serve_gate::Slots {
+                gate: "gate_ds41_serve",
+                command: Box::new(
+                    || -> Result<(std::process::Command, Vec<String>), GateError> {
+                        let args = ["--host", "127.0.0.1", "--place", "gate"].map(str::to_owned);
+                        Ok((std::process::Command::new(Served::exe()?), args.to_vec()))
+                    },
+                ),
+                slot_ctx: 4096,
+                erase: true,
+                pass: Pass::One,
+                twist: serve_gate::Twist::default(),
+            },
+            &a.dir,
+        )?;
         let exe = Served::exe()?;
         let err_log = a.dir.join("server.err");
         let mut served = Served::spawn(&SERVER_ARGS, &a.dir)?;
@@ -3553,7 +3580,7 @@ mod gate {
         let url = |p: &str| format!("http://{addr}{p}");
         println!("server listening on {addr}");
 
-        let mut ok = true;
+        let mut ok = together;
         let (st, body) = curl(&url("/health"), None, false)?;
         println!("health {st} {body}");
         check(&mut ok, "health_ok", st == 200 && body.contains("\"ok\""));

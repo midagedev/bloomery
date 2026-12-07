@@ -23,14 +23,22 @@
 //!
 //! Every seat is held to its plan's card bytes at the most context it serves
 //! ([`card_bytes_hold_at_max_ctx`], the arm `serve_client` owns).
+//!
+//! A seat that serves a second slot is held to what its slots do together
+//! ([`slots_together_as_alone`]): two requests in flight at once answer the ids each answers
+//! alone, and the ids one slot answers in turn.
 
 use std::path::Path;
-use std::time::Duration;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
+use bloomery_gpu_gates::bind::Pass;
 use bloomery_gpu_gates::record;
 use bloomery_gpu_gates::serve_client::{
     MAX_CTX, MaxCtx, PREFIX_TEXT, SeatGate, Served, card_bytes_hold_at_max_ctx, check,
-    completion_raw, curl, greedy, ids_of, json_of, repeated_ids, server_log, tokenized,
+    completion_raw, curl, greedy, ids_of, json_of, plan_run, repeated_ids, server_log, slot_action,
+    slot_erased, tokenized,
 };
 use bloomery_gpu_gates::tier::{self, Tag};
 use bloomery_gpu_gates::{GateError, checks_failed, ref_model_path};
@@ -244,15 +252,26 @@ pub fn parallel_above_one_is_refused(c: &Clauses, dir: &Path) -> Result<bool, Ga
     Ok(ok)
 }
 
+/// The `pass=` word of a `parallel` line, `None` for a line that is none.
+fn pass_word_of(line: &str) -> Option<&str> {
+    line.strip_prefix("parallel rule=slots ")?
+        .rsplit_once(" pass=")
+        .map(|(_, word)| word)
+}
+
 /// `plan_names_the_slots`: `--ctx` 2·[`Clauses::ctx`] `--parallel 2 --plan` exits 0 and its
-/// stderr carries the `parallel` line of two slots a slot's [`Clauses::ctx`] wide that a round
-/// of several serves in turns (`pass=turns`), and `--ctx` [`Clauses::ctx`] `--plan` carries the
-/// one slot's (`pass=one`): the seat's body holds resident sequences, a select and a step each.
-/// The one owner of what every seat that serves a second slot is held to; a seat that holds one
-/// sequence is held to [`parallel_above_one_is_refused`] instead. FAIL-first: a seat that serves
-/// several slots in one pass prints `pass=one` for two and the clause is red; one that divides
-/// the context between its slots prints another `slot_ctx` and the clause is red.
-pub fn plan_names_the_slots(c: &Clauses, dir: &Path) -> Result<bool, GateError> {
+/// stderr carries the `parallel` line of two slots a slot's [`Clauses::ctx`] wide whose `pass=` is
+/// the word `pass` the seat's body declares (`turns`: a round of several is a select and a step
+/// each; `one`: the busy rows are one pass of the body), and `--ctx` [`Clauses::ctx`] `--plan`
+/// carries the one slot's (`pass=one`: a load of one slot runs no round of several,
+/// [`Pass::of`]). The one owner of what every seat that serves a second slot is held to; a seat
+/// that holds one sequence is held to [`parallel_above_one_is_refused`] instead. The plan line
+/// prints the word and no width: how many slots one pass takes is the body's own (`SlotRows`) and
+/// is held by [`slots_together_as_alone`]'s round counts. FAIL-first: a seat that serves several
+/// slots in one pass while its gate declares `turns` (or the reverse) prints another word and the
+/// clause is red naming both words; one that divides the context between its slots prints another
+/// `slot_ctx` and the clause is red.
+pub fn plan_names_the_slots(c: &Clauses, dir: &Path, pass: Pass) -> Result<bool, GateError> {
     let mut ok = true;
     let file = ref_model_path()?;
     let seat = SeatGate {
@@ -260,33 +279,35 @@ pub fn plan_names_the_slots(c: &Clauses, dir: &Path) -> Result<bool, GateError> 
         kinds: c.kinds,
     };
     let total = (2 * c.ctx).to_string();
-    let (status, _, text) = seat.plan(
+    let (status, _, text_two) = seat.plan(
         dir,
         "plan-two-slots",
         &file,
         &["--ctx", &total, "--parallel", "2"],
     )?;
-    let two = status.success()
-        && text.lines().any(|l| {
-            l.starts_with(&format!(
-                "parallel rule=slots slots=2 slot_ctx={} total={total} ",
-                c.ctx
-            )) && l.ends_with(" pass=turns")
-        });
+    let two_prefix = format!(
+        "parallel rule=slots slots=2 slot_ctx={} total={total} ",
+        c.ctx
+    );
+    let two_line = text_two.lines().find(|l| l.starts_with(&two_prefix));
+    let two = status.success() && two_line.and_then(pass_word_of) == Some(pass.word());
     let ctx = c.ctx.to_string();
-    let (status, _, text) = seat.plan(dir, "plan-one-slot", &file, &["--ctx", &ctx])?;
-    let one = status.success()
-        && text.lines().any(|l| {
-            l.starts_with(&format!(
-                "parallel rule=slots slots=1 slot_ctx={} total={} ",
-                c.ctx, c.ctx
-            )) && l.ends_with(" pass=one")
-        });
+    let (status, _, text_one) = seat.plan(dir, "plan-one-slot", &file, &["--ctx", &ctx])?;
+    let one_prefix = format!(
+        "parallel rule=slots slots=1 slot_ctx={} total={} ",
+        c.ctx, c.ctx
+    );
+    let one_line = text_one.lines().find(|l| l.starts_with(&one_prefix));
+    let one = status.success() && one_line.and_then(pass_word_of) == Some(Pass::One.word());
     println!(
-        "ctx {total} --parallel 2: two slots, pass=turns {two}; ctx {ctx}: one slot, pass=one {one}"
+        "ctx {total} --parallel 2: two slots, the seat declares pass={} and the line says {:?} \
+         {two}; ctx {ctx}: one slot, pass=one, the line says {:?} {one}",
+        pass.word(),
+        two_line.and_then(pass_word_of),
+        one_line.and_then(pass_word_of),
     );
     if !(two && one) {
-        println!("plan-two-slots stderr:\n{text}");
+        println!("plan-two-slots stderr:\n{text_two}\nplan-one-slot stderr:\n{text_one}");
     }
     check(&mut ok, "plan_names_the_slots", two && one);
     Ok(ok)
@@ -887,4 +908,739 @@ fn live_slot_keeps_the_prefix(
         }
     }
     Ok(holds)
+}
+
+/// The clause that holds a seat's slots to each other, one owner for every seat that serves a
+/// second slot.
+pub const TOGETHER: &str = "slots_together_as_alone";
+
+/// The two prompts of the clause's pair: they share no first word, so two slots running them hold
+/// two different sequences.
+const TOGETHER_P: [&str; 2] = [
+    "The three primary colours are",
+    "Write one sentence about why the sea is salty, then list three ocean animals:",
+];
+
+/// The tokens each request of the pair makes at most.
+const TOGETHER_N: u64 = 64;
+
+/// The twist pair's requests: a schema request (the enum an intent takes, the one decision its
+/// answer holds) and a plain prompt under the output-language filter, long enough that the
+/// schema request, which makes a few engine calls, ends inside it.
+const TWIST_ASK: &str = "Classify this support message. Message: \"I was charged twice for my \
+    order and I want my money back now!\" Give its intent as JSON:";
+const TWIST_LANG_N: u64 = 192;
+const TWIST_INTENTS: [&str; 4] = ["cancel", "other", "refund", "tracking"];
+
+/// What a seat gives [`slots_together_as_alone`]: its server, the context of one slot, and the
+/// shape its body declares for a round of several slots.
+pub struct Slots<'a> {
+    /// The gate's own name, as the lines name it.
+    pub gate: &'static str,
+    /// The seat's server: its binary and the environment the seat's gate sets on it, and the
+    /// arguments that name the file and the placement. The clause adds `--port 0`, `--ctx`,
+    /// `--parallel` and, where [`Slots::erase`], `--slot-save-path` (the slot actions' directory), and
+    /// `BLOOMERY_RESIDENCY=off` where the load is placed.
+    pub command: Box<dyn Fn() -> Result<(Command, Vec<String>), GateError> + 'a>,
+    /// The context of one slot.
+    pub slot_ctx: u64,
+    /// Whether the seat's server takes `--slot-save-path`, so that the slot action `erase` is the
+    /// reset before a request that repeats an earlier one. A seat without it (the qwen3 seat)
+    /// gets a fresh server of two slots for each such request.
+    pub erase: bool,
+    /// What the seat's body declares: `parallel`'s `pass=` word at two slots ([`Pass`]).
+    pub pass: Pass,
+    /// The twist pair's requests the server does not take, each with its reason.
+    pub twist: Twist,
+}
+
+/// The requests of the clause's twist pair a seat cannot run through the common server, each a
+/// reason the clause prints: `None` runs it.
+#[derive(Clone, Copy, Default)]
+pub struct Twist {
+    /// The schema request (`response_format`, the schema jump).
+    pub jump: Option<&'static str>,
+    /// The output-language request (`output_lang`, the script filter).
+    pub lang: Option<&'static str>,
+}
+
+impl<'a> Slots<'a> {
+    /// The seat of `c`: `bloomery-serve --model <c.model> -m <the profile's file>`.
+    pub fn of(c: &'a Clauses, pass: Pass) -> Slots<'a> {
+        Slots {
+            gate: c.gate,
+            command: Box::new(move || -> Result<(Command, Vec<String>), GateError> {
+                seat(c).command(&ref_model_path()?)
+            }),
+            slot_ctx: c.ctx,
+            erase: true,
+            pass,
+            twist: Twist::default(),
+        }
+    }
+}
+
+/// What a `--plan` run of the seat at one slot count prints that the clause compares: where the
+/// experts sit (`plan`'s place and counts; none for a whole-card load of a seat that prints no
+/// plan) and the `parallel` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Planned {
+    place: Option<String>,
+    card_experts: Option<String>,
+    host_experts: Option<String>,
+    n_l: Option<String>,
+}
+
+impl Planned {
+    /// The `key=value` facts of the first `plan` line.
+    fn of(lines: &[String]) -> Planned {
+        let line = lines.iter().find(|l| l.starts_with("plan "));
+        let word = |key: &str| {
+            let k = format!(" {key}=");
+            line.and_then(|l| l.split_once(&k))
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .map(str::to_owned)
+        };
+        Planned {
+            place: word("place"),
+            card_experts: word("card_experts"),
+            host_experts: word("host_experts"),
+            n_l: word("n_l"),
+        }
+    }
+
+    /// Whether the plan puts experts on the host: the load is placed, and the residency machine
+    /// moves experts between the tiers by the history of requests.
+    fn placed(&self) -> bool {
+        self.host_experts
+            .as_deref()
+            .and_then(|n| n.parse::<u64>().ok())
+            .is_some_and(|n| n > 0)
+    }
+}
+
+/// One request's answer.
+struct Ran {
+    ids: Vec<u32>,
+    content: String,
+    slot: Option<u64>,
+    /// `timings.constrained`, `Null` for a request that follows no program.
+    constrained: serde_json::Value,
+    start: Instant,
+    end: Instant,
+}
+
+/// `body` to `/completion` on `addr`, its answer in `<dir>/<name>.json`.
+fn ran(addr: &str, dir: &Path, name: &str, body: &serde_json::Value) -> Result<Ran, GateError> {
+    let start = Instant::now();
+    let (st, text) = curl(&format!("http://{addr}/completion"), Some(body), false)?;
+    let end = Instant::now();
+    std::fs::write(dir.join(format!("{name}.json")), &text)?;
+    let v = json_of("/completion", st, &text)?;
+    Ok(Ran {
+        ids: ids_of(&v["tokens"])?,
+        content: v["content"].as_str().unwrap_or("").to_owned(),
+        slot: v["id_slot"].as_u64(),
+        constrained: v["timings"]["constrained"].clone(),
+        start,
+        end,
+    })
+}
+
+/// A greedy request of `prompt`: [`TOGETHER_N`] tokens, no prompt cache, its ids returned.
+fn plain_body(prompt: &str, n: u64) -> serde_json::Value {
+    json!({
+        "prompt": prompt, "n_predict": n, "temperature": 0, "cache_prompt": false,
+        "return_tokens": true,
+    })
+}
+
+/// The first position where `a` and `b` part, `None` where they are the same ids.
+fn first_apart(a: &[u32], b: &[u32]) -> Option<usize> {
+    a.iter()
+        .zip(b)
+        .position(|(x, y)| x != y)
+        .or_else(|| (a.len() != b.len()).then_some(a.len().min(b.len())))
+}
+
+/// Whether `got` answers `want`'s ids, one line naming the first position they part at, and both
+/// runs' ids, where they do not.
+fn same_ids(what: &str, got: &[u32], want: &[u32]) -> bool {
+    match first_apart(got, want) {
+        None if !got.is_empty() => true,
+        None => {
+            println!("{what}: no ids answered");
+            false
+        }
+        Some(at) => {
+            println!(
+                "{what}: the ids part at position {at} ({} against {} ids): {got:?} against \
+                 {want:?}",
+                got.len(),
+                want.len()
+            );
+            false
+        }
+    }
+}
+
+/// How many of the slots `/slots` lists are busy.
+fn busy_slots(text: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| {
+            v.as_array().map(|slots| {
+                slots
+                    .iter()
+                    .filter(|s| s["is_processing"].as_bool() == Some(true))
+                    .count() as u64
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// `/metrics`' `rounds_total` of the width `width`: the decode rounds that stepped or passed that
+/// many slots (0 where none ran).
+fn rounds_of_width(addr: &str, width: u64) -> Result<f64, GateError> {
+    let (st, body) = curl(&format!("http://{addr}/metrics"), None, false)?;
+    if st != 200 {
+        return Err(format!("/metrics: HTTP {st}: {body}").into());
+    }
+    let key = format!("llamacpp:rounds_total{{width=\"{width}\"}} ");
+    match body.lines().find_map(|l| l.strip_prefix(&key)) {
+        None => Ok(0.0),
+        Some(v) => v
+            .trim()
+            .parse()
+            .map_err(|e| format!("/metrics: {key}{v:?}: {e}").into()),
+    }
+}
+
+/// Two requests in flight on `addr`: their answers, the most slots `/slots` showed busy while
+/// they ran, the decode rounds of width two the server booked meanwhile and, where the pair was
+/// staggered, whether the long request was seen decoding before the short one was posted.
+struct Pair {
+    ran: [Ran; 2],
+    peak: u64,
+    rounds2: f64,
+    long_decoding: bool,
+}
+
+impl Pair {
+    /// Whether the two were in the engine together: a round of two slots ran, or `/slots` showed
+    /// both busy.
+    fn overlapped(&self) -> bool {
+        self.peak >= 2 || self.rounds2 > 0.0
+    }
+
+    /// Whether the short request (the first) ran wholly inside the long one's decode (the second,
+    /// seen decoding before the short was posted, answered after it): the evidence for a pair of
+    /// which one makes no decode round of its own.
+    fn inside(&self) -> bool {
+        self.long_decoding
+            && self.ran[0].start > self.ran[1].start
+            && self.ran[0].end < self.ran[1].end
+    }
+}
+
+/// Whether `/slots`' `text` shows a slot that has decoded a token of its request.
+fn decoding(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| {
+            v.as_array().map(|slots| {
+                slots.iter().any(|s| {
+                    s["is_processing"].as_bool() == Some(true)
+                        && s["next_token"]["n_decoded"]
+                            .as_u64()
+                            .is_some_and(|n| n >= 1)
+                })
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// [`Pair`] of `first` and `second`, each `(name, body)`: both posted at once, or (`stagger`)
+/// `second` posted first and `first` once `/slots` shows it decoding (the short request beside a
+/// long one).
+fn flight(
+    addr: &str,
+    dir: &Path,
+    first: (&str, &serde_json::Value),
+    second: (&str, &serde_json::Value),
+    stagger: bool,
+) -> Result<Pair, GateError> {
+    let before = rounds_of_width(addr, 2)?;
+    let stop = AtomicBool::new(false);
+    let (a, b, peak, long_decoding) = std::thread::scope(|sc| {
+        let watch = sc.spawn(|| {
+            let mut peak = 0;
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok((200, text)) = curl(&format!("http://{addr}/slots"), None, false) {
+                    peak = peak.max(busy_slots(&text));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            peak
+        });
+        let b = sc.spawn(|| ran(addr, dir, second.0, second.1).map_err(|e| e.to_string()));
+        let mut seen = !stagger;
+        for _ in 0..if stagger { 1000 } else { 0 } {
+            if matches!(curl(&format!("http://{addr}/slots"), None, false), Ok((200, t)) if decoding(&t))
+            {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let a = sc.spawn(|| ran(addr, dir, first.0, first.1).map_err(|e| e.to_string()));
+        let (a, b) = (a.join(), b.join());
+        stop.store(true, Ordering::Relaxed);
+        (a, b, watch.join(), seen)
+    });
+    let peak = peak.map_err(|_| "the /slots watcher panicked")?;
+    let a = a.map_err(|_| format!("{}: the request's thread panicked", first.0))??;
+    let b = b.map_err(|_| format!("{}: the request's thread panicked", second.0))??;
+    let rounds2 = rounds_of_width(addr, 2)? - before;
+    Ok(Pair {
+        ran: [a, b],
+        peak,
+        rounds2,
+        long_decoding,
+    })
+}
+
+/// [`flight`] of two requests posted at once.
+fn together(
+    addr: &str,
+    dir: &Path,
+    first: (&str, &serde_json::Value),
+    second: (&str, &serde_json::Value),
+) -> Result<Pair, GateError> {
+    flight(addr, dir, first, second, false)
+}
+
+/// A server of the seat at `slots` slots into `<dir>/<name>`, `--slot-save-path
+/// <dir>/<name>/save` (the slot actions, `erase` the reset between runs, need a directory), and
+/// `BLOOMERY_RESIDENCY=off` where `residency_off`: its address, the handle and its stderr log.
+fn slots_server(
+    s: &Slots,
+    dir: &Path,
+    name: &str,
+    slots: u64,
+    residency_off: bool,
+) -> Result<(Served, String, std::path::PathBuf), GateError> {
+    let d = dir.join(name);
+    let save = d.join("save");
+    std::fs::create_dir_all(&save)?;
+    let (mut cmd, mut all) = (s.command)()?;
+    if residency_off {
+        cmd.env(bloomery_levers::RESIDENCY, "off");
+    }
+    let total = (slots * s.slot_ctx).to_string();
+    let save = save
+        .to_str()
+        .ok_or("the gate's directory is not UTF-8")?
+        .to_owned();
+    for a in [
+        "--port",
+        "0",
+        "--ctx",
+        &total,
+        "--parallel",
+        &slots.to_string(),
+    ] {
+        all.push(a.to_owned());
+    }
+    if s.erase {
+        all.extend(["--slot-save-path".to_owned(), save]);
+    }
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let mut served = Served::spawn_cmd(cmd, &all, &d)?;
+    let err_log = d.join("server.err");
+    let addr = served.address(&err_log, LISTEN_POLLS, Duration::from_secs(1))?;
+    Ok((served, addr, err_log))
+}
+
+/// The clause's server of two slots and the reset a run that follows other traffic on it takes.
+struct Two<'a> {
+    s: &'a Slots<'a>,
+    dir: &'a Path,
+    residency_off: bool,
+    served: Served,
+    addr: String,
+    restarts: u32,
+}
+
+impl Two<'_> {
+    /// The address of the server in the state of its load: both slots erased where the seat takes
+    /// the slot actions, else a fresh server of two slots (the old one stopped).
+    fn fresh(&mut self) -> Result<String, GateError> {
+        if self.s.erase {
+            reset(&self.addr, 2, self.s.slot_ctx)?;
+        } else {
+            self.restarts += 1;
+            self.served.stop()?;
+            let name = format!("two-restart-{}", self.restarts);
+            let (served, addr, _) = slots_server(self.s, self.dir, &name, 2, self.residency_off)?;
+            self.served = served;
+            self.addr = addr;
+        }
+        Ok(self.addr.clone())
+    }
+}
+
+/// Both slots of the server on `addr` erased: the reset a request that repeats an earlier one on
+/// the same server follows, so the repeat runs from an empty sequence.
+fn reset(addr: &str, slots: u64, slot_ctx: u64) -> Result<(), GateError> {
+    let url = |p: &str| format!("http://{addr}{p}");
+    for slot in 0..slots {
+        let (st, v) = slot_action(&url, slot, "erase", &json!({}))?;
+        if st != 200 {
+            return Err(format!("slot {slot} erase: HTTP {st}").into());
+        }
+        slot_erased(&v, slot, slot_ctx)?;
+    }
+    Ok(())
+}
+
+/// `slots_together_as_alone`: a seat's two slots decode what each decodes alone. On the profile's
+/// file (the fixture under the fixture tier):
+///
+/// 1. A server of two slots takes two different greedy requests ([`TOGETHER_P`], [`TOGETHER_N`]
+///    tokens, no prompt cache) posted at once; the two were in the engine together (`/slots`
+///    showed both busy, or `/metrics` booked a decode round of width two) — a pair that never
+///    overlapped is a failure of the clause by name, not a pass.
+/// 2. On that server each is sent alone, after both slots are erased; the ids equal step 1's
+///    (together == alone, one server).
+/// 3. A fresh server of one slot answers both in turn; the ids equal step 1's (two slots == one
+///    slot). Where the plan changes with the slot count (a placed load: another count of card
+///    experts or another placement), the step is skipped by name with both plans' facts printed,
+///    and the servers run with `BLOOMERY_RESIDENCY=off` so the placement's history cannot differ
+///    between runs on one server.
+/// 4. The twist pair on the step 1 server: a schema request ([`Twist::jump`]: `response_format`
+///    with an enum, the schema jump, whose answer takes the jump arm and no decode step) beside a
+///    plain request under `output_lang: "ko"` (the script filter, whose request needs the logits
+///    row); each answers the same together as alone, after a reset.
+/// 5. The `parallel` lines of the plans at one and two slots name the pass the seat declares
+///    ([`plan_names_the_slots`]'s rule, held here for a seat that has no shared plan clause).
+///
+/// A request is never compared with its own repeat on one server after other traffic without the
+/// reset between: a seat whose repeat differs from its first run is a finding the clause prints
+/// with both runs' ids and the first position they part at, not a pair the clause reshapes.
+/// FAIL-first (the round's `gap046clause` log): a seat's `swap_seq` that moves nothing parts step
+/// 2 or 3; the pair posted one after the other fails the overlap; a pass word the seat's body does
+/// not print fails the plan lines; a jump request answered by decode steps (`BLOOMERY_SCHEMAJUMP=off`)
+/// fails the twist's arm.
+pub fn slots_together_as_alone(s: &Slots, dir: &Path) -> Result<bool, GateError> {
+    let mut ok = true;
+    if !tier::run_clause(TOGETHER, Tag::SelfConsistency)? {
+        return Ok(ok);
+    }
+    let began = Instant::now();
+    let d = dir.join("slots-together");
+    std::fs::create_dir_all(&d)?;
+
+    // The plans at one and two slots: the pass word, and where the experts sit.
+    let mut plans = Vec::new();
+    for slots in [1u64, 2] {
+        let name = format!("plan-{slots}");
+        let pd = d.join(&name);
+        std::fs::create_dir_all(&pd)?;
+        let (cmd, mut all) = (s.command)()?;
+        all.extend([
+            "--ctx".to_owned(),
+            (slots * s.slot_ctx).to_string(),
+            "--parallel".to_owned(),
+            slots.to_string(),
+        ]);
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let (status, lines) = plan_run(cmd, &all, &pd.join("server.err"))?;
+        if !status.success() {
+            println!("{name}: --plan {status}:\n{}", lines.join("\n"));
+            check(&mut ok, TOGETHER, false);
+            return Ok(ok);
+        }
+        plans.push((lines.clone(), Planned::of(&lines)));
+    }
+    let word = |lines: &[String], slots: u64| {
+        let prefix = format!(
+            "parallel rule=slots slots={slots} slot_ctx={} total={} ",
+            s.slot_ctx,
+            slots * s.slot_ctx
+        );
+        lines
+            .iter()
+            .find(|l| l.starts_with(&prefix))
+            .and_then(|l| pass_word_of(l))
+            .map(str::to_owned)
+    };
+    let (one_word, two_word) = (word(&plans[0].0, 1), word(&plans[1].0, 2));
+    let words =
+        one_word.as_deref() == Some(Pass::One.word()) && two_word.as_deref() == Some(s.pass.word());
+    println!(
+        "slots: plan lines: one slot pass={one_word:?} (want one), two slots pass={two_word:?} \
+         (the seat declares {})",
+        s.pass.word()
+    );
+    check(&mut ok, "slots_together_as_alone_plan_lines", words);
+    let (one_plan, two_plan) = (&plans[0].1, &plans[1].1);
+    let apart = one_plan != two_plan;
+    let residency_off = apart || two_plan.placed() || one_plan.placed();
+
+    // Steps 1 and 2 and the twist, on a server of two slots.
+    let (served, addr, _) = match slots_server(s, &d, "two", 2, residency_off) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("slots: the two-slot server never listened: {e}");
+            check(&mut ok, TOGETHER, false);
+            return Ok(ok);
+        }
+    };
+    let mut two = Two {
+        s,
+        dir: &d,
+        residency_off,
+        served,
+        addr: addr.clone(),
+        restarts: 0,
+    };
+    let together_ids = match two_slot_steps(s, &d, &mut two, &mut ok) {
+        Ok(ids) => ids,
+        Err(e) => {
+            println!("slots: a request of the two-slot server failed: {e}");
+            check(&mut ok, "slots_together_as_alone_requests", false);
+            check(&mut ok, TOGETHER, false);
+            return Ok(ok);
+        }
+    };
+    println!("two-slot server stopped: {}", two.served.stop()?);
+
+    // Step 3, on a fresh server of one slot.
+    if apart {
+        println!(
+            "skip slots_together_as_alone_one_slot: the plan changes with the slot count: one \
+             slot {one_plan:?}, two slots {two_plan:?}; the two-slot server ran with \
+             BLOOMERY_RESIDENCY=off so the placement's history cannot part its runs"
+        );
+    } else {
+        let (mut one, addr, _) = match slots_server(s, &d, "one", 1, residency_off) {
+            Ok(v) => v,
+            Err(e) => {
+                println!("slots: the one-slot server never listened: {e}");
+                check(&mut ok, TOGETHER, false);
+                return Ok(ok);
+            }
+        };
+        let od = d.join("one");
+        let mut turns = 0;
+        for (i, body) in pair_bodies().iter().enumerate() {
+            let r = match ran(&addr, &od, &format!("turn_{i}"), body) {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("slots: a request of the one-slot server failed: {e}");
+                    check(&mut ok, "slots_together_as_alone_requests", false);
+                    check(&mut ok, TOGETHER, false);
+                    return Ok(ok);
+                }
+            };
+            turns += usize::from(same_ids(
+                &format!("request {i}: one slot against two slots together"),
+                &r.ids,
+                &together_ids[i],
+            ));
+        }
+        println!("slots: two slots==one slot {turns}/2 (a fresh server of one slot, in turn)");
+        check(&mut ok, "slots_together_as_alone_one_slot", turns == 2);
+        println!("one-slot server stopped: {}", one.stop()?);
+    }
+    println!(
+        "slots: added wall {:.1} s [side reading, no lease]",
+        began.elapsed().as_secs_f64()
+    );
+    let clean = ok;
+    check(&mut ok, TOGETHER, clean);
+    Ok(ok)
+}
+
+/// Steps 1 and 2 and the twist pair (4) on the two-slot server `two` (`d` the clause's directory):
+/// the ids the pair answered together. A request the server fails (the engine refuses a step, the
+/// server errors) is an `Err` the caller names.
+fn two_slot_steps(
+    s: &Slots,
+    d: &Path,
+    two: &mut Two,
+    ok: &mut bool,
+) -> Result<[Vec<u32>; 2], GateError> {
+    let td = d.join("two");
+    let pair_bodies = pair_bodies();
+    let addr = two.addr.clone();
+    let first = together(
+        &addr,
+        &td,
+        ("together_a", &pair_bodies[0]),
+        ("together_b", &pair_bodies[1]),
+    )?;
+    let overlapped = first.overlapped();
+    println!(
+        "slots: together overlapped {overlapped} (peak busy slots {}, decode rounds of width 2 \
+         +{}); on slots {:?} and {:?}; {} and {} ids",
+        first.peak,
+        first.rounds2,
+        first.ran[0].slot,
+        first.ran[1].slot,
+        first.ran[0].ids.len(),
+        first.ran[1].ids.len()
+    );
+    check(ok, "slots_together_as_alone_overlap", overlapped);
+    let mut alone = Vec::new();
+    for (i, body) in pair_bodies.iter().enumerate() {
+        let addr = two.fresh()?;
+        alone.push(ran(&addr, &td, &format!("alone_{i}"), body)?);
+    }
+    let same_alone = (0..2)
+        .map(|i| {
+            same_ids(
+                &format!("request {i}: alone against together"),
+                &alone[i].ids,
+                &first.ran[i].ids,
+            )
+        })
+        .filter(|&same| same)
+        .count();
+    println!(
+        "slots: together==alone {same_alone}/2 (each alone {})",
+        if s.erase {
+            "on the same server after both slots were erased"
+        } else {
+            "on a fresh server of two slots: the seat takes no slot actions"
+        }
+    );
+    check(ok, "slots_together_as_alone_alone", same_alone == 2);
+
+    // The twist pair, on the same server.
+    *ok &= twist_pair(s, two, &td)?;
+    Ok([first.ran[0].ids.clone(), first.ran[1].ids.clone()])
+}
+
+/// The two greedy requests of steps 1 to 3.
+fn pair_bodies() -> [serde_json::Value; 2] {
+    [
+        plain_body(TOGETHER_P[0], TOGETHER_N),
+        plain_body(TOGETHER_P[1], TOGETHER_N),
+    ]
+}
+
+/// The twist pair (step 4 of [`slots_together_as_alone`]) on the two-slot server `two`.
+fn twist_pair(s: &Slots, two: &mut Two, dir: &Path) -> Result<bool, GateError> {
+    let mut ok = true;
+    let jump_body = json!({
+        "prompt": TWIST_ASK, "n_predict": TOGETHER_N, "temperature": 0, "cache_prompt": false,
+        "return_tokens": true,
+        "response_format": { "type": "json_schema", "json_schema": { "name": "intent", "schema": {
+            "type": "object",
+            "properties": { "intent": { "type": "string", "enum": TWIST_INTENTS } },
+            "required": ["intent"],
+            "additionalProperties": false,
+        } } },
+    });
+    let mut lang_body = plain_body(TOGETHER_P[1], TWIST_LANG_N);
+    lang_body["output_lang"] = json!("ko");
+    // A request the seat cannot run through the common server is replaced by a plain one, so the
+    // pair still runs; the reason is printed.
+    let (a_body, a_what) = match s.twist.jump {
+        None => (jump_body, "schema jump"),
+        Some(why) => {
+            println!("slots: twist: the schema request is skipped: {why}");
+            (plain_body(TOGETHER_P[0], TOGETHER_N), "plain")
+        }
+    };
+    let (b_body, b_what) = match s.twist.lang {
+        None => (lang_body, "output_lang ko"),
+        Some(why) => {
+            println!("slots: twist: the output-language request is skipped: {why}");
+            (plain_body(TOGETHER_P[1], TWIST_LANG_N), "plain")
+        }
+    };
+    // The long request first, the short one posted once the long one decodes: the short one's
+    // few engine calls (the schema request makes no decode round of its own) run inside it.
+    let addr = two.fresh()?;
+    let pair = flight(&addr, dir, ("twist_a", &a_body), ("twist_b", &b_body), true)?;
+    println!(
+        "slots: twist {a_what} + {b_what}: the first ran inside the second's decode {} (the \
+         second seen decoding first {}; peak busy slots {}, decode rounds of width 2 +{}); on \
+         slots {:?} and {:?}",
+        pair.inside(),
+        pair.long_decoding,
+        pair.peak,
+        pair.rounds2,
+        pair.ran[0].slot,
+        pair.ran[1].slot
+    );
+    check(
+        &mut ok,
+        "slots_together_as_alone_twist_overlap",
+        pair.inside(),
+    );
+    let mut alone = Vec::new();
+    for (i, body) in [&a_body, &b_body].into_iter().enumerate() {
+        let addr = two.fresh()?;
+        alone.push(ran(&addr, dir, &format!("twist_alone_{i}"), body)?);
+    }
+    // The schema request: its answer is one of the enum, taken on the jump arm with no decode
+    // step, together and alone.
+    if s.twist.jump.is_none() {
+        let mut jump = true;
+        for (what, r) in [("together", &pair.ran[0]), ("alone", &alone[0])] {
+            let c = &r.constrained;
+            let intent = serde_json::from_str::<serde_json::Value>(&r.content)
+                .ok()
+                .and_then(|v| v["intent"].as_str().map(str::to_owned));
+            let count = |k: &str| c[k].as_u64().unwrap_or(u64::MAX);
+            let took = c["arm"] == "jump"
+                && count("next_calls") == 0
+                && count("lead") > 0
+                && intent
+                    .as_deref()
+                    .is_some_and(|i| TWIST_INTENTS.contains(&i));
+            println!(
+                "slots: twist schema request {what}: answer {:?} intent {intent:?}; constrained {c}: \
+                 jump arm with no decode step {took}",
+                r.content
+            );
+            jump &= took;
+        }
+        let kept = |k: &str| pair.ran[0].constrained[k] == alone[0].constrained[k];
+        let counts = [
+            "spans",
+            "span_ids",
+            "decisions",
+            "free_steps",
+            "lead",
+            "tail",
+        ]
+        .iter()
+        .all(|k| kept(k));
+        println!(
+            "slots: twist schema request: the program's counts equal together and alone {counts}"
+        );
+        check(
+            &mut ok,
+            "slots_together_as_alone_twist_jump_arm",
+            jump && counts,
+        );
+    }
+    let same = (0..2)
+        .map(|i| {
+            same_ids(
+                &format!("twist request {i}: alone against together"),
+                &alone[i].ids,
+                &pair.ran[i].ids,
+            )
+        })
+        .filter(|&same| same)
+        .count();
+    println!("slots: twist together==alone {same}/2");
+    check(&mut ok, "slots_together_as_alone_twist_alone", same == 2);
+    Ok(ok)
 }

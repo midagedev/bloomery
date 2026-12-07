@@ -94,6 +94,7 @@ mod gate {
     use std::path::Path;
     use std::time::Duration;
 
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
         SeatGate, Served, base64, chatted, check, curl, file_template, greedy, scripted_call,
@@ -483,7 +484,10 @@ mod gate {
             cut: serve_gate::Cut::Checkpoint,
         };
         std::fs::create_dir_all(&dir)?;
-        let mut ok = serve_gate::plan_names_the_slots(&c, &dir)?;
+        // The body takes a select and a step a slot (`Slots::swap_seq`): a round of several is
+        // turns, and its pair of slots is held to each slot alone (`slots_together_as_alone`).
+        let mut ok = serve_gate::plan_names_the_slots(&c, &dir, Pass::Turns)?;
+        ok &= serve_gate::slots_together_as_alone(&serve_gate::Slots::of(&c, Pass::Turns), &dir)?;
         ok &= serve_gate::served_with(&c, &dir, serve_gate::Ask::THINK_SPAN)?;
         check(
             &mut ok,

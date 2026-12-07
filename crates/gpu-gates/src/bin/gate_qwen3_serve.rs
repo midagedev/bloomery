@@ -556,6 +556,14 @@ fn main() -> std::process::ExitCode {
 mod systemone_clause;
 
 #[cfg(feature = "deepseek41")]
+#[allow(
+    dead_code,
+    reason = "the shared clauses serve several gates; each takes the helpers it reads"
+)]
+#[path = "shared/serve_gate.rs"]
+mod serve_gate;
+
+#[cfg(feature = "deepseek41")]
 #[path = "shared/qwen3moe_place.rs"]
 #[allow(
     dead_code,
@@ -580,6 +588,7 @@ mod gate {
     use bloomery_gpu::linear::{KHeadMap, LinearShape};
     use bloomery_gpu::route_softmax::MAX_TOKENS;
     use bloomery_gpu_gates::beside;
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::ctx_ladder::{
         Fit, ctx_line, default_line_held, field as field_u64, fit_of, fits as default_fits,
         step_above, target_of, walk_up,
@@ -612,6 +621,7 @@ mod gate {
     use vision::arch::qwen3vl::{self, TokenLimits};
 
     use crate::q3place;
+    use crate::serve_gate;
 
     const USAGE: &str = "usage: gate_qwen3_serve --model <gguf> [--model <gguf> ...] --dir <dir> \
                          [--images | --only-images | --only-mixed | --only-mtp]";
@@ -5113,6 +5123,24 @@ mod gate {
             // the qwen35moe arm runs these slot clauses instead; `Park::Ids`
             // keeps its pure tests in `crates/serve/tests/slots`.
             slots_flow_together(model, &dir, &WHOLE_SLOTS, &mut ok)?;
+            // The seat's bodies run the busy rows of a round as one pass (`Body`, `Body35`:
+            // `pass=one` while no expert tier card sits beside the load): two slots in flight
+            // answer what each answers alone and what one slot answers in turn.
+            ok &= serve_gate::slots_together_as_alone(
+                &serve_gate::Slots {
+                    gate: "gate_qwen3_serve",
+                    command: Box::new(|| -> Result<(Command, Vec<String>), GateError> {
+                        let m = model.to_str().ok_or("the model path is not UTF-8")?;
+                        let args = ["--model", "qwen3", "-m", m].map(str::to_owned);
+                        Ok((serve_cmd()?, args.to_vec()))
+                    }),
+                    slot_ctx: 4096,
+                    erase: false,
+                    pass: Pass::One,
+                    twist: serve_gate::Twist::default(),
+                },
+                &dir,
+            )?;
             if routed(seat) {
                 // The placed arms' budget, one search a file: the tier's (the
                 // real tier's 12 GiB, the searched split on a fixture). The arm

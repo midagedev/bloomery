@@ -174,6 +174,7 @@ mod gate {
     use std::process::ExitStatus;
     use std::time::Duration;
 
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
         Answer, SeatGate, Served, check, curl, greedy, held_ms, ids_of, json_of, metric,
@@ -842,6 +843,8 @@ mod gate {
         std::fs::create_dir_all(&dir)?;
         let two = gpu_census::census()?.len() >= 2;
         let mut ok = slots_total_is_planned(&c, &dir)?;
+        // The body takes a select and a step a slot (`pass=turns`, the header's first clause).
+        ok &= serve_gate::slots_together_as_alone(&serve_gate::Slots::of(&c, Pass::Turns), &dir)?;
         ok &= place_bp_follows_the_cards(&c, &dir, two)?;
         ok &= residency_default_is_the_machine(&c, &dir)?;
         ok &= serve_gate::served(&c, &dir)?;

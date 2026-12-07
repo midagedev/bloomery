@@ -556,6 +556,14 @@ mod qwen38_captures;
 mod systemone_clause;
 
 #[cfg(feature = "gpu")]
+#[allow(
+    dead_code,
+    reason = "the shared clauses serve several gates; each takes the helpers it reads"
+)]
+#[path = "shared/serve_gate.rs"]
+mod serve_gate;
+
+#[cfg(feature = "gpu")]
 mod gate {
     use super::qwen38_levers::ACTS_ON;
     use std::fs::File;
@@ -572,6 +580,7 @@ mod gate {
     };
     use bloomery_gpu::host::xstream::XSTREAM_ROOM;
     use bloomery_gpu::kv_format::{KvChoice, KvQ8};
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::ctx_ladder::{
         self, Fit, ctx_line, default_line_held, fit_of, holds_most, step_above, walk_up,
     };
@@ -600,6 +609,8 @@ mod gate {
     use refset::arch::qwen4exp::mtp::draft_file;
     use serde_json::{Value, json};
     use threads::helper::{Placement, spawn_helper};
+
+    use crate::serve_gate;
 
     const USAGE: &str = "usage: gate_qwen38_serve --arm plain|drafted|lookup --gen <generate_qwen3moe log> \
                          --prompt <text> --ids <a,b,…> --dir <out>";
@@ -7192,11 +7203,35 @@ mod gate {
         let reference = gen_tokens(&a.gen_log)?;
         std::fs::create_dir_all(&a.dir)?;
         census()?;
+        // Two slots held to each slot alone and to one slot, before the main server holds the
+        // card: the plain arm's seat (draft off, residency off), the busy rows of a round one pass
+        // of the body (`pass=one`).
+        let together = match a.arm {
+            Arm::Plain => serve_gate::slots_together_as_alone(
+                &serve_gate::Slots {
+                    gate: "gate_qwen38_serve",
+                    command: Box::new(|| -> Result<(Command, Vec<String>), GateError> {
+                        let mut cmd = Command::new(Served38::exe()?);
+                        cmd.env(bloomery_levers::DRAFT, "off")
+                            .env(bloomery_levers::RESIDENCY, "off")
+                            .env_remove(bloomery_levers::MTP_WIDTH);
+                        let args = ["--host", "127.0.0.1", "--place", "gate"].map(str::to_owned);
+                        Ok((cmd, args.to_vec()))
+                    }),
+                    slot_ctx: CTX as u64,
+                    erase: true,
+                    pass: Pass::One,
+                    twist: serve_gate::Twist::default(),
+                },
+                &a.dir,
+            )?,
+            Arm::Drafted | Arm::Lookup => true,
+        };
         let ok = match a.arm {
             Arm::Plain => plain(&a.dir, &levers, &a.prompt, &reference)?,
             Arm::Drafted => drafted_main(&a.dir, &levers, &a.prompt, &a.ids, &reference)?,
             Arm::Lookup => lookup_main(&a.dir, &a.prompt, &reference)?,
-        };
+        } & together;
         if ok {
             println!("gate-gpu-qwen38-serve: PASS");
             Ok(())

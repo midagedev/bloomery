@@ -172,6 +172,7 @@ mod gate {
     use std::path::Path;
     use std::time::Duration;
 
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
         ChatReply, SeatGate, Served, answered, check, completion, completion_raw, curl,
@@ -1439,7 +1440,9 @@ mod gate {
             cut: serve_gate::Cut::WhereItStands,
         };
         let two = gpu_census::census()?.len() >= 2;
-        let mut ok = serve_gate::plan_names_the_slots(&c, &dir)?;
+        // The flint body takes a select and a step a slot: a round of several is turns.
+        let mut ok = serve_gate::plan_names_the_slots(&c, &dir, Pass::Turns)?;
+        ok &= serve_gate::slots_together_as_alone(&serve_gate::Slots::of(&c, Pass::Turns), &dir)?;
         ok &= place_bp_follows_the_cards(&dir, two)?;
         ok &= serve_gate::served_with(&c, &dir, ASK)?;
         ok &= tools_request_is_served(&dir)?;

@@ -207,6 +207,7 @@ mod gate {
     use std::process::ExitStatus;
     use std::time::Duration;
 
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::ctx_ladder::{Fit, ctx_line, field, fit_of, holds_most, largest_ask};
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
@@ -1325,7 +1326,9 @@ mod gate {
         let c = clauses()?;
         std::fs::create_dir_all(&dir)?;
         let two = gpu_census::census()?.len() >= 2;
-        let mut ok = serve_gate::plan_names_the_slots(&c, &dir)?;
+        // The seat's tiered body takes a select and a step a slot: a round of several is turns.
+        let mut ok = serve_gate::plan_names_the_slots(&c, &dir, Pass::Turns)?;
+        ok &= serve_gate::slots_together_as_alone(&serve_gate::Slots::of(&c, Pass::Turns), &dir)?;
         ok &= place_bp_follows_the_cards(&c, &dir, two)?;
         ok &= place_unset_runs_a(&c, &dir, two)?;
         ok &= residency_lever_is_honoured(&c, &dir)?;
