@@ -179,8 +179,9 @@ where
 /// counterpart for follow the same rule, so they need the key too: the
 /// generation and tokenizer routes, `/props`, `/slots` and `/slots/{id}`'s
 /// actions, `/metrics`, `/v1/models` (`/models`), `/v1/messages` and its
-/// `count_tokens`, `/residency/reset`, `POST /shutdown` (loopback-only as
-/// well) and the decision server's routes (`/v1/systemone`).
+/// `count_tokens`, `GET /cache`, `POST /cache/clear`, `/residency/reset`,
+/// `POST /shutdown` (loopback-only as well) and the decision server's routes
+/// (`/v1/systemone`).
 ///
 /// A key file line may narrow its key past llama-server's: `scope=` limits
 /// the routes it reaches ([`Scope`]; a route outside them is a 403), and
@@ -209,10 +210,10 @@ struct Key {
 /// `inference`, `read` and `admin`, comma-separated: `inference` the model
 /// routes (generation, token counts, the tokenizer, embeddings, the stored
 /// responses, the decision routes) and the model list; `read` the status
-/// routes (`GET /props`, `/slots`, `/metrics`) and the model list; `admin`
-/// every route, as a key with no `scope=` reaches. The routes neither of the
-/// first two names (slot actions, `/residency/reset`, `/shutdown`) need
-/// `admin`.
+/// routes (`GET /props`, `/slots`, `/metrics`, `/cache`) and the model list;
+/// `admin` every route, as a key with no `scope=` reaches. The routes neither
+/// of the first two names (slot actions, `POST /cache/clear`,
+/// `/residency/reset`, `/shutdown`) need `admin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Scope(u8);
 
@@ -269,7 +270,7 @@ impl Scope {
         };
         match method {
             _ if model_info => Scope(Scope::INFERENCE.0 | Scope::READ.0),
-            "GET" if matches!(path, "/props" | "/slots" | "/metrics") => Scope::READ,
+            "GET" if matches!(path, "/props" | "/slots" | "/metrics" | "/cache") => Scope::READ,
             "POST" if MODEL_ROUTES.contains(&path) || decision::request::ROUTES.contains(&path) => {
                 Scope::INFERENCE
             }
@@ -530,9 +531,15 @@ mod tests {
             ("POST", "/apply-template"),
             ("POST", "/v1/systemone"),
         ];
-        let status = [("GET", "/props"), ("GET", "/slots"), ("GET", "/metrics")];
+        let status = [
+            ("GET", "/props"),
+            ("GET", "/slots"),
+            ("GET", "/metrics"),
+            ("GET", "/cache"),
+        ];
         let admin = [
             ("POST", "/slots/0"),
+            ("POST", "/cache/clear"),
             ("POST", "/residency/reset"),
             ("POST", "/shutdown"),
             ("GET", "/no-such-route"),

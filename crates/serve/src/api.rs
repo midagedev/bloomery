@@ -105,6 +105,10 @@ use self::listener::Listener;
 /// own steps.
 #[path = "anthropic.rs"]
 mod anthropic;
+/// `GET /cache` and `POST /cache/clear`, a child of this module so they run
+/// the slot actions' own steps.
+#[path = "cacheapi.rs"]
+mod cacheapi;
 /// The embeddings endpoints over the side model, a child of this module so
 /// they read a prompt as the completion path does.
 #[path = "embeddings.rs"]
@@ -605,6 +609,10 @@ impl Server {
             place: _,
         } = self;
         let shared = Arc::clone(&state.shared);
+        // Stated before the thread runs: a read the moment the server is
+        // spawned (`/metrics`' `cache_ttl_seconds`, `GET /cache`) finds the
+        // policy, not the zero the counters start at.
+        worker::announce(&slot, &shared);
         thread::Builder::new()
             .name("serve-engine".to_owned())
             .spawn(move || worker::serve(slot, shared))
@@ -1821,10 +1829,12 @@ fn route(state: &Arc<State>, req: &Request, w: &mut TcpStream) -> io::Result<boo
         ("POST", "/api/show") => body(req).and_then(|b| show(state, &b)),
         ("GET", path::PROPS) => Ok(props(state)),
         ("GET", path::SLOTS) => Ok(slots(state)),
+        ("GET", "/cache") => Ok(cacheapi::get(state)),
         ("GET", path::METRICS) => return metrics(state, req, w),
         ("POST", p) if p.starts_with("/slots/") => {
             return slot_action(state, req, w, &p["/slots/".len()..]);
         }
+        ("POST", "/cache/clear") => return cacheapi::clear(state, req, w),
         ("POST", "/residency/reset") => return residency_reset(state, req, w),
         ("POST", "/shutdown") => return post_shutdown(state, req, w),
         ("POST", path::COMPLETION | "/completions") => return completion(state, req, w),
@@ -3003,7 +3013,7 @@ fn metrics(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> 
         } else {
             0.0
         };
-        let rows: [(&str, &str, &str, String); 24] = [
+        let rows: [(&str, &str, &str, String); 27] = [
             (
                 "counter",
                 "prompt_tokens_total",
@@ -3150,6 +3160,24 @@ fn metrics(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> 
                 "Sequences a free slot held, dropped for idling past the cache time to live; \
                  bloomery's own",
                 s.n_seq_expired_total.to_string(),
+            ),
+            (
+                "gauge",
+                "prompt_cache_bytes",
+                "Host bytes the prompt cache's states hold, as GET /cache lists them; bloomery's own",
+                s.cache.used_bytes.to_string(),
+            ),
+            (
+                "gauge",
+                "prompt_cache_entries",
+                "States the prompt cache holds, as GET /cache lists them; bloomery's own",
+                s.cache.entries.len().to_string(),
+            ),
+            (
+                "gauge",
+                "prompt_cache_limit_bytes",
+                "Host bytes the prompt cache may hold, --cache-ram (0: it is off); bloomery's own",
+                s.cache.limit_bytes.to_string(),
             ),
         ];
         let swap: [(&str, &str, &str, String); 7] = [
@@ -4951,7 +4979,17 @@ fn slot_job(
     let t0 = Instant::now();
     match action {
         SlotAction::Erase => match slot.erase() {
-            Ok(n) => (Ok(json!({ "id_slot": id, "n_erased": n })), None),
+            Ok(n) => {
+                // llama-server's erase drops the slot's sequence and nothing else; so
+                // does this one. The prompt cache stays, and the answer says so
+                // (`POST /cache/clear` drops it).
+                let (_, bytes, states) = slot.cache_states();
+                let kept = json!({ "touched": false, "entries": states.len(), "bytes": bytes });
+                (
+                    Ok(json!({ "id_slot": id, "n_erased": n, "prompt_cache": kept })),
+                    None,
+                )
+            }
             Err(e) => (Err(engine_error(&e)), Some(e)),
         },
         SlotAction::Save(f) => match slot.save(&dir.join(&f)) {

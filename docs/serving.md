@@ -339,6 +339,80 @@ refused: the cache is host memory beside the load, so it always has a budget.
 - Saving runs off the request path. `timings.cache_ms` and `/metrics`' `prompt_cache_seconds_total` count the cache's
   work.
 
+**Looking at the cache, and emptying it.** What the server keeps of past requests is of two kinds, each with an id:
+a slot's held sequence on the card (`s0`, `s1`, …) and a saved state in the prompt cache (`p0`, `p1`, …; an id is
+not given again after its state leaves). `GET /cache` lists them with their tokens, host bytes (a state's; a slot's
+is `null`, the card is not asked), the seconds they have idled and the seconds left of `--cache-ttl`, and the prompt
+cache's use against `--cache-ram`:
+
+```json
+{"object": "cache",
+ "ram": {"limit_bytes": 1048576, "used_bytes": 56, "pinned_bytes": 0},
+ "ttl_s": 600.0,
+ "entries": [
+   {"id": "s0", "kind": "slot", "slot": 0, "tokens": 10, "bytes": null, "state": "idle",
+    "age_s": 0.002, "ttl_left_s": 599.998},
+   {"id": "p0", "kind": "prompt", "tokens": 10, "bytes": 56, "name": null, "parent": null,
+    "parent_alive": null, "pinned": false, "shared_bytes": null, "own_bytes": null,
+    "age_s": 0.003, "ttl_left_s": 599.997}]}
+```
+
+`state` is `idle` for a slot that holds a sequence or nothing, `running` while a request runs on it (its tokens are the
+request's so far; no idle time) and `held` while a slot action holds it. `ttl_s` and `ttl_left_s` are `null` with no
+`--cache-ttl`, and a slot that holds nothing idles from nothing (`age_s` `null`). The listing is the engine thread's
+published view and never calls the engine, so it answers while a generation runs. It carries no prompt text or ids. A
+key of `read` scope may call it. `/metrics` carries the same totals as `prompt_cache_bytes`, `prompt_cache_entries` and
+`prompt_cache_limit_bytes`.
+
+**Named caches are pinned states.** A prompt-cache state may carry a `name`, a `parent` (the name of the cache it was
+made from) and `pinned`; a named state is pinned, and there is no second store. A pinned state is exempt from the three
+things that drop a state: the byte budget's LRU, `--cache-ttl` (its `ttl_left_s` is `null`; it never wakes the
+expiry), and a newer state of the same conversation (which replaces an unpinned state that it extends). The room the
+card's staging pool asks for is not made of a pinned state either. Its bytes count against `--cache-ram` all the same
+(`ram.pinned_bytes` is their part of `used_bytes`). A name is 1 to 128 bytes of printable text with no space at either
+end and not spelled like an id (`p3`, `s0`); it is unique. Making a pinned state that does not fit beside the pinned
+ones is refused by name, `cache_over_budget`, and no pinned state is evicted for it; the other refusals are
+`cache_name_invalid`, `cache_exists` (the name is taken) and `cache_busy`. `parent_alive` says whether the parent is
+still in the cache: it is `false` once the parent was cleared or overwritten (a child holds its own state, so it
+stays) and `null` for a state with no parent. `shared_bytes` is what a state shares with its parent and `own_bytes` the
+rest; a host state is a flat copy and no seat reports sharing yet, so both are `null`, never 0. Creating a named state
+(a fork, a request's `cache` field) is not part of this section.
+
+`POST /cache/clear` drops what its body names, and a body that names nothing is a 400, so an empty body never clears
+everything. One selector: `{"all": true}` (every unpinned state and every slot's sequence), `{"kind": "prompt"}`
+(every unpinned state), `{"kind": "slot", "slot": 0}`, `{"ids": ["p1", "s0"]}` and `{"names": ["base"]}` (the last two
+may be given together). A pinned state leaves only by its name or id, or with `{"all": true, "pinned": true}`;
+`{"all": true}` and `{"kind": "prompt"}` leave it, and `left_pinned` says how many they left. `pinned` is a boolean
+beside `all` and nowhere else. Clearing a parent leaves its children, which hold their own state; `orphaned` names the
+ones left with their parent gone.
+
+```json
+{"cleared": [{"id": "p0", "kind": "prompt", "name": null, "pinned": false, "tokens": 10, "bytes": 56},
+             {"id": "s0", "kind": "slot", "slot": 0, "tokens": 10, "bytes": null}],
+ "freed": {"host_bytes": 56, "slot_positions": 10},
+ "left_pinned": 0,
+ "orphaned": [],
+ "gave_back": null,
+ "timings": {"clear_ms": 0.1}}
+```
+
+`freed.host_bytes` is the prompt-cache bytes that went. `gave_back`, the K/V room a sequence's end returns to the
+card's pool, is `null`, not 0, until a seat returns it (`--kv-giveback reset`; no seat does yet). An id or a name
+that names a state no longer in the cache is a 404 and the clear drops nothing, even of the others it named. A slot that
+runs a request is a 503 at once, as the slot actions answer: a clear of the prompt cache or of `all` needs every slot
+free, since a state's copy may still be landing. On an engine whose slots take turns, one call clears one slot (or the
+prompt cache); `all`, or ids of several slots, is a 501 that says so. It needs `admin` scope.
+
+`POST /slots/N?action=erase` is llama-server's and stays so: it drops the slot's sequence and does not touch the prompt
+cache. Its answer says so: `"prompt_cache": {"touched": false, "entries": 1, "bytes": 56}` is what the cache still
+holds.
+
+**`--cache-ttl SECONDS`** drops a prompt-cache state and the sequence a free slot holds once it has idled that long
+(`0`, the default, never). A request is never served a sequence past it: when a slot's sequence falls due while a
+request waits or a turn runs on an engine whose slots take turns, the slot stays free for that request, which drops
+the sequence before its prompt. `/metrics` counts both drops (`prompt_cache_expired_total`,
+`slot_sequences_expired_total`) and `cache_ttl_seconds` states the setting from the moment the server answers.
+
 **Slot files.** `--slot-save-path DIR` lets llama-server's slot actions save a slot to a file and restore it. The
 qwen3 seat refuses it.
 
@@ -494,9 +568,10 @@ A key file line can narrow its key with fields after it, separated by whitespace
 (`sk-app scope=inference inflight=2 rate=30/m burst=5`). A key with none reaches every route unlimited.
 
 - `scope=` takes `inference` (generation, token counts, the tokenizer, embeddings, stored responses, `/v1/systemone`),
-  `read` (`GET /props`, `/slots`, `/metrics`) or `admin` (every route, the default), comma-separated. `inference` and
-  `read` both reach the model list and lookups. A route outside the scope answers 403 (`permission_error`) and closes
-  the connection. Slot actions, `/residency/reset` and `/shutdown` need `admin`.
+  `read` (`GET /props`, `/slots`, `/metrics`, `/cache`) or `admin` (every route, the default), comma-separated.
+  `inference` and `read` both reach the model list and lookups. A route outside the scope answers 403
+  (`permission_error`) and closes the connection. Slot actions, `POST /cache/clear`, `/residency/reset` and `/shutdown`
+  need `admin`.
 - `inflight=N` is the most requests the key may have answered at once. A request holds its place until its answer is
   written and the engine has left its generation, also after a cancel or a disconnect.
 - `rate=N/s` or `rate=N/m` is a bucket of `burst=B` requests (`N` unless set) that refills `N` a second or a minute.
@@ -833,6 +908,8 @@ maximum absolute difference; the tool applies no acceptance band. The gates are 
 
 - **llama-server's routes**: `/completion`, `/apply-template`, `/tokenize`, `/detokenize`, `/slots`, `/metrics`,
   `/props`, `/health`, streaming, `cache_prompt`. OpenAI SDKs, curl and llama-server tutorials apply as they are.
+- **The cache**: `GET /cache` and `POST /cache/clear`, bloomery's own (section 6): what the slots and the prompt cache
+  hold, and the clear that names what it drops.
 - **OpenAI chat completions**: `/v1/chat/completions`, with tool calls and `reasoning_content` (section 11.3).
 - **OpenAI text completions**: `POST /v1/completions` runs `/completion` in OpenAI's shape (`object:
   "text_completion"`, `choices`, `usage`, a stream ending in `data: [DONE]`). One prompt a request: a `prompt` array

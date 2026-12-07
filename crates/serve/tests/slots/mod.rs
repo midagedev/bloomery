@@ -16,9 +16,11 @@
 //! the engine does not hold leaving the engine's slot and moving no state,
 //! a parked idle state taken into the prompt cache without a copy, and the
 //! idle states the turns stop parking taken into it too. A prompt run a call a
-//! round beside the decoding slots is [`yields`]'s; a target whose recurrent
+//! round beside the decoding slots is [`yields`]'s; what `GET /cache` lists and `POST /cache/clear` drops
+//! is [`cache`]'s; a target whose recurrent
 //! state keeps a conversation only at its marks is [`recurrent`]'s.
 
+mod cache;
 mod kvsave;
 mod recurrent;
 mod yields;
@@ -393,9 +395,15 @@ fn hw_slot_ids_past_the_slots_are_400() {
     assert_eq!(gen_thread.join().expect("generation").status, 200);
     let one = call(addr, "POST", "/slots/1?action=erase", None);
     assert_eq!(one.status, 200, "{}", one.body);
-    assert_eq!(one.json(), json!({"id_slot": 1, "n_erased": 0}));
+    assert_eq!(
+        one.json(),
+        json!({"id_slot": 1, "n_erased": 0, "prompt_cache": {"touched": false, "entries": 0, "bytes": 0}})
+    );
     let zero = call(addr, "POST", "/slots/0?action=erase", None);
-    assert_eq!(zero.json(), json!({"id_slot": 0, "n_erased": 10}));
+    assert_eq!(
+        zero.json(),
+        json!({"id_slot": 0, "n_erased": 10, "prompt_cache": {"touched": false, "entries": 0, "bytes": 0}})
+    );
     super::common::drop_dir(&dir);
 }
 
@@ -1955,7 +1963,10 @@ fn hw_an_erase_of_another_slot_leaves_the_engines_slot_its_ids() {
     assert_eq!(n_pasts(addr), [json!(15), json!(0)], "the fixture");
     let erased = call(addr, "POST", "/slots/1?action=erase", None);
     assert_eq!(erased.status, 200, "{}", erased.body);
-    assert_eq!(erased.json(), json!({"id_slot": 1, "n_erased": 0}));
+    assert_eq!(
+        erased.json(),
+        json!({"id_slot": 1, "n_erased": 0, "prompt_cache": {"touched": false, "entries": 0, "bytes": 0}})
+    );
     assert_eq!(
         n_pasts(addr),
         [json!(15), json!(0)],
@@ -1999,7 +2010,10 @@ fn hw_an_erase_of_a_parked_slot_moves_no_state() {
     assert_eq!((swaps(), parked()), (2.0, 76.0), "the fixture");
     let erased = call(addr, "POST", "/slots/1?action=erase", None);
     assert_eq!(erased.status, 200, "{}", erased.body);
-    assert_eq!(erased.json(), json!({"id_slot": 1, "n_erased": 15}));
+    assert_eq!(
+        erased.json(),
+        json!({"id_slot": 1, "n_erased": 15, "prompt_cache": {"touched": false, "entries": 0, "bytes": 0}})
+    );
     assert_eq!(
         (swaps(), parked()),
         (2.0, 0.0),

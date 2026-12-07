@@ -126,7 +126,7 @@ use crate::engine::{
     StateError, Tokenizer,
 };
 use crate::media::{Held, MediaFeed, MediaSpan, common_prefix, keep_whole_spans};
-use crate::promptcache::{PromptCache, Taken};
+use crate::promptcache::{Drained, Listed, Naming, Placed, PromptCache, Refused, Taken, Which};
 use crate::reasoning::{ThinkEntry, ThinkSplit, ThinkTags};
 use crate::sampling;
 use crate::script::{ActiveScript, ScriptGuard};
@@ -847,6 +847,9 @@ fn plain_why(p: &GenParams, greedy: bool, pick: &Pick) -> &'static str {
     }
 }
 
+/// Why `POST /cache/clear` drops a state, as its [`CacheNote::Evict`] names it.
+const CLEARED: &str = "cleared by POST /cache/clear";
+
 /// The engine and its slots: what each slot's cache holds — the ids, one per
 /// position, and the image spans among them ([`Held`]) — and the host prompt
 /// cache of states the slots held before ([`PromptCache`]), one for every
@@ -980,6 +983,109 @@ impl Slot {
         }
         self.refresh()?;
         Ok(self.drop_expired(now))
+    }
+
+    /// The count of changes to what [`Slot::cache_states`] lists
+    /// ([`PromptCache::changes`]).
+    pub(crate) fn cache_changes(&self) -> u64 {
+        self.cache.changes()
+    }
+
+    /// The prompt cache's budget, the host bytes its states hold now and the
+    /// states, least recently used first: what `GET /cache` shows, read
+    /// without the engine.
+    pub(crate) fn cache_states(&self) -> (u64, u64, Vec<Listed>) {
+        (self.cache.budget(), self.cache.bytes(), self.cache.list())
+    }
+
+    /// Whether the prompt cache holds the state named `id`.
+    pub(crate) fn has_cached(&self, id: u64) -> bool {
+        self.cache.has(id)
+    }
+
+    /// `state` of `held` into the prompt cache as a request's end would put
+    /// it: a test's way to a cache with states in it.
+    #[cfg(test)]
+    pub(crate) fn seed_cache(&mut self, held: Held, state: Arc<dyn Saved>) {
+        self.cache.insert(held, state, 0.0, true);
+    }
+
+    /// The id of the named cache `name`.
+    pub(crate) fn cache_id_of(&self, name: &str) -> Option<u64> {
+        self.cache.id_of_name(name)
+    }
+
+    /// The prompt-cache states `which` selects leave, each noted, and are
+    /// returned oldest first with the pinned ones the selection spared and the
+    /// caches left with their parent gone. A state whose copy still runs is
+    /// landed first (waited for, as a request that takes it back waits), so
+    /// its staging is free when it drops; a copy that fails takes its state
+    /// out of the cache on its own and is not among the returned. Nothing
+    /// else is touched: the slots keep what they hold. An engine failure is
+    /// the server's.
+    pub(crate) fn clear_cache(&mut self, which: Which<'_>) -> Result<Drained, EngineError> {
+        for p in self.cache.in_flight_of(which) {
+            self.land(&p)?;
+        }
+        let gone = self.cache.drain(which);
+        for d in &gone.dropped {
+            self.engine.note(&CacheNote::Evict {
+                positions: d.tokens,
+                bytes: d.bytes,
+                why: CLEARED,
+            });
+        }
+        Ok(gone)
+    }
+
+    /// Keeps `state` of `held` as the named, pinned cache `naming` says
+    /// ([`PromptCache::insert_named`]), noted as any save is; the entry's id,
+    /// or why it is refused. `copied`: the state is a snapshot taken for it
+    /// (`false` for a slot's own state taken as it is).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the fork round (F1) is the caller")
+    )]
+    pub(crate) fn keep_named(
+        &mut self,
+        held: Held,
+        state: Arc<dyn Saved>,
+        naming: Naming,
+        ms: f64,
+        copied: bool,
+    ) -> Result<u64, Refused> {
+        let placed = self.cache.insert_named(held, state, naming, ms, copied)?;
+        self.noted(placed)
+    }
+
+    /// [`Slot::keep_named`] of a state whose copy still runs
+    /// ([`Engine::snapshot_begin`]): the entry stays until the copy lands, as
+    /// any state's does ([`Slot::refresh`]).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the fork round (F1) is the caller")
+    )]
+    pub(crate) fn keep_named_pending(
+        &mut self,
+        held: Held,
+        pending: Pending,
+        naming: Naming,
+        ms: f64,
+    ) -> Result<u64, Refused> {
+        let placed = self.cache.insert_named_pending(held, pending, naming, ms)?;
+        self.noted(placed)
+    }
+
+    /// The notes of a named cache's placing, told to the engine; its id.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the fork round (F1) is the caller")
+    )]
+    fn noted(&self, placed: Placed) -> Result<u64, Refused> {
+        for note in &placed.notes {
+            self.engine.note(note);
+        }
+        Ok(placed.id.expect("a named state is kept or refused"))
     }
 
     /// [`PromptCache::expire`] at `now` with each drop noted, for a caller
@@ -2094,6 +2200,20 @@ impl Slot {
         self.held = stored;
         self.prompts[self.cur] = n;
         Ok((n, r.bytes))
+    }
+
+    /// The selected slot's held sequence dropped for its age at the start of
+    /// the request that took the slot: `erase`, except that a state the slot
+    /// was handed back ([`Slot::hand_back`]) goes with the ids and the engine,
+    /// which holds another slot's rows, is left as it is. Returns how many
+    /// positions the slot held.
+    pub(crate) fn drop_idle(&mut self) -> Result<usize, EngineError> {
+        if self.away.take().is_none() {
+            return self.erase();
+        }
+        let held = std::mem::take(&mut self.held);
+        self.prompts[self.cur] = 0;
+        Ok(held.len())
     }
 
     /// Drops the whole cache and the ids it held; returns how many it held.

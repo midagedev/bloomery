@@ -67,7 +67,8 @@ use crate::genloop::{
 };
 use crate::live::{Ending, Finished, Ring};
 use crate::media::{Held, MediaFeed};
-use crate::sched::{Board, Reserve, SlotView, Use};
+use crate::promptcache::Listed;
+use crate::sched::{Board, Refusal, Reserve, SlotView, Use};
 use crate::swap::{Entry, NoRoom, Park, ParkTable, QUANTUM, Turn};
 
 /// The server's counters, `/metrics`' totals.
@@ -131,6 +132,36 @@ pub(crate) struct Stats {
     pub n_cache_expired_total: u64,
     /// Slot sequences dropped for idling past it.
     pub n_seq_expired_total: u64,
+    /// What `GET /cache` shows and `/metrics`' cache gauges read, as the
+    /// engine thread last published it ([`Worker::publish_cache`]).
+    pub cache: CacheView,
+}
+
+/// The prompt cache and the slots' held sequences as `GET /cache` reads them:
+/// published by the engine thread whenever either changes, so the route
+/// answers without the engine, whatever call it is in. The instants are the
+/// ones the ages count from, so an age read now is current even when the view
+/// is not.
+#[derive(Clone, Default)]
+pub(crate) struct CacheView {
+    /// `--cache-ram`: the host bytes the prompt cache may hold (0: it is off).
+    pub limit_bytes: u64,
+    /// The host bytes its states hold.
+    pub used_bytes: u64,
+    /// `--cache-ttl`; `None` drops nothing for its age.
+    pub ttl: Option<Duration>,
+    /// The prompt cache's states, least recently used first.
+    pub entries: Vec<Listed>,
+    /// Each slot's held sequence.
+    pub slots: Vec<SlotHeld>,
+}
+
+/// What a slot held when it was last free: its positions and since when no
+/// request has used it. A slot that runs a request is read from the board.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SlotHeld {
+    pub tokens: usize,
+    pub idle_since: Option<Instant>,
 }
 
 impl Stats {
@@ -525,6 +556,10 @@ struct Worker {
     /// The clock of the cache time to live over the slots' held sequences;
     /// `None` without one, when nothing here ever runs.
     idle: Option<Idle>,
+    /// What `GET /cache` shows of the slots, read at each pass of the loop.
+    seen: Seen,
+    /// [`Slot::cache_changes`] when the view was last published.
+    view_at: u64,
 }
 
 /// When each slot's held sequence began to idle: the cache time to live's
@@ -537,6 +572,12 @@ struct Idle {
     /// Per slot: the board's release count the clock was read at, and the
     /// time of that reading; `None` while the slot is busy or empty.
     since: Vec<Option<(u64, Instant)>>,
+    /// Per slot: its sequence is past the time to live and could not be
+    /// reserved to be dropped (a request waited, or a turn is running), so
+    /// the request that takes the slot drops it first
+    /// ([`Worker::drop_stale`]): nothing is served from a sequence past its
+    /// time to live, as no cached state is.
+    stale: Vec<bool>,
 }
 
 impl Idle {
@@ -544,6 +585,7 @@ impl Idle {
         Idle {
             ttl,
             since: vec![None; slots],
+            stale: vec![false; slots],
         }
     }
 
@@ -590,10 +632,94 @@ impl Idle {
         }
     }
 
+    /// `slot`'s sequence is past the time to live and is left to the request
+    /// that takes the slot, which drops it first ([`Idle::take_stale`]). The
+    /// clock is not restarted: the sequence is due, and is reserved as soon as
+    /// nothing keeps its drop from running.
+    fn defer(&mut self, slot: usize) {
+        self.stale[slot] = true;
+    }
+
+    /// Whether `slot`'s sequence is past the time to live and its request is
+    /// to drop it first; the sequence is then gone from the clock.
+    fn take_stale(&mut self, slot: usize) -> bool {
+        let stale = std::mem::take(&mut self.stale[slot]);
+        if stale {
+            self.since[slot] = None;
+        }
+        stale
+    }
+
     /// `slot`'s drop was reserved: it holds nothing from here.
     fn dropped(&mut self, slot: usize) {
         self.since[slot] = None;
+        self.stale[slot] = false;
     }
+}
+
+/// When each slot's held sequence began to idle, for what `GET /cache` shows
+/// ([`CacheView::slots`]): [`Idle`]'s reading without the time to live behind
+/// it, so a server with none shows idle times too. A slot no request runs is
+/// read from the board at each pass of the thread's loop ([`Seen::observe`])
+/// with the positions it holds and the board's release count; the clock is
+/// read only at a reading that finds either changed.
+struct Seen {
+    /// Per slot: the positions it held, the release count and the time of the
+    /// reading that found them; `None` while a request runs on it.
+    since: Vec<Option<(usize, u64, Instant)>>,
+    /// A reading changed since the view was last published.
+    changed: bool,
+}
+
+impl Seen {
+    fn new(slots: usize) -> Seen {
+        Seen {
+            since: vec![None; slots],
+            changed: true,
+        }
+    }
+
+    /// Reads the slots: `read(i)` is whether no request runs on slot `i`, the
+    /// positions it holds and the board's count of its releases.
+    fn observe(
+        &mut self,
+        mut clock: impl FnMut() -> Instant,
+        read: impl Fn(usize) -> (bool, usize, u64),
+    ) {
+        let mut now = None;
+        for (i, since) in self.since.iter_mut().enumerate() {
+            let (rests, held, used) = read(i);
+            let next = match (rests, *since) {
+                (false, _) => None,
+                (true, Some((h, u, t))) if h == held && u == used => Some((h, u, t)),
+                (true, _) => Some((held, used, *now.get_or_insert_with(&mut clock))),
+            };
+            self.changed |= next != *since;
+            *since = next;
+        }
+    }
+
+    /// The slots as the view holds them.
+    fn view(&self) -> Vec<SlotHeld> {
+        self.since
+            .iter()
+            .map(|s| SlotHeld {
+                tokens: s.map_or(0, |(h, _, _)| h),
+                idle_since: s.filter(|&(h, _, _)| h > 0).map(|(_, _, t)| t),
+            })
+            .collect()
+    }
+}
+
+/// `slot`'s held sequence of `n` positions dropped for idling `ttl`: counted
+/// for `/metrics` and said on stderr.
+fn note_seq_expired(sh: &Shared, slot: usize, n: usize, ttl: Duration) {
+    relock(&sh.stats).n_seq_expired_total += 1;
+    sh.note(format!(
+        "bloomery-serve: slot {slot}: the {n} positions it held idled {} s, the cache time to \
+         live: dropped",
+        ttl.as_secs_f64()
+    ));
 }
 
 /// `slot`'s held sequence dropped through [`Slot::erase`], the reset the
@@ -603,12 +729,7 @@ fn expire_action(sh: &Arc<Shared>, slot: usize, ttl: Duration) -> Action {
     Action {
         run: Box::new(move |s: &mut Slot| match s.erase() {
             Ok(n) => {
-                relock(&sh.stats).n_seq_expired_total += 1;
-                sh.note(format!(
-                    "bloomery-serve: slot {slot}: the {n} positions it held idled {} s, the cache time to \
-                     live: dropped",
-                    ttl.as_secs_f64()
-                ));
+                note_seq_expired(&sh, slot, n, ttl);
                 Acted {
                     failure: None,
                     reply: Box::new(|| {}),
@@ -621,6 +742,23 @@ fn expire_action(sh: &Arc<Shared>, slot: usize, ttl: Duration) -> Action {
         }),
         drops: true,
     }
+}
+
+/// What the server states before its engine thread runs, so a read right
+/// after [`crate::Server::spawn`] finds it: the cache time to live, and the
+/// cache view with the policy and no state yet.
+pub(crate) fn announce(slot: &Slot, sh: &Shared) {
+    let (limit_bytes, used_bytes, entries) = slot.cache_states();
+    let ttl = slot.cache_ttl();
+    let mut s = relock(&sh.stats);
+    s.cache_ttl_s = ttl.map_or(0.0, |t| t.as_secs_f64());
+    s.cache = CacheView {
+        limit_bytes,
+        used_bytes,
+        ttl,
+        entries,
+        slots: vec![SlotHeld::default(); slot.slots()],
+    };
 }
 
 /// Runs the engine thread until the engine fails, the thread panics or the
@@ -658,7 +796,7 @@ pub(crate) fn serve(slot: Slot, sh: Arc<Shared>) {
     };
     let waits_from = slot.engine.waits();
     let idle = slot.cache_ttl().map(|ttl| Idle::new(ttl, n));
-    relock(&sh.stats).cache_ttl_s = slot.cache_ttl().map_or(0.0, |t| t.as_secs_f64());
+    let view_at = slot.cache_changes();
     let mut w = Worker {
         slot,
         sh: Arc::clone(&sh),
@@ -669,6 +807,8 @@ pub(crate) fn serve(slot: Slot, sh: Arc<Shared>) {
         ended: Vec::new(),
         waits_from,
         idle,
+        seen: Seen::new(n),
+        view_at,
     };
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
         if w.turns.is_some() {
@@ -862,7 +1002,9 @@ impl Worker {
                         &self.sh,
                         &mut b,
                         Instant::now,
+                        false,
                     );
+                    Worker::watch(&mut self.seen, |i| self.slot.held_of(i).len(), &b);
                     let actions = b.take_actions();
                     let admitted = b.admit(|i| self.slot.held_of(i), None);
                     if !actions.is_empty()
@@ -872,6 +1014,12 @@ impl Worker {
                         || self.sh.stopped()
                     {
                         break (actions, admitted);
+                    }
+                    if self.view_stale() {
+                        drop(b);
+                        self.publish_cache();
+                        b = relock(&self.sh.board);
+                        continue;
                     }
                     let timed_out;
                     (b, timed_out) = self.park(b);
@@ -982,15 +1130,25 @@ impl Worker {
     /// live as an action that drops it ([`expire_action`]): the board gives it
     /// to the engine thread with the other actions, and the slot is held
     /// until it runs, so no request takes it between. Without a time to live
-    /// nothing happens and `clock` is not read. A reservation the board
-    /// refuses (a request waits, the engine failed) starts the slot's clock
-    /// again.
+    /// nothing happens and `clock` is not read.
+    ///
+    /// A due slot that cannot be reserved now is left to the request that
+    /// takes it, which drops the sequence before its prompt
+    /// ([`Idle::defer`], [`Worker::drop_stale`]), so that no request is served
+    /// from a sequence past the time to live, as none is from a cached state
+    /// (`reuse` drops those first): a request waits (the board reserves
+    /// no slot ahead of a waiter, and the waiter takes a free slot in the
+    /// same pass), or `defer` is set because the slots take turns and one is
+    /// running: the reservation would keep the slot from every request until
+    /// the running one ends. Any other refusal (the engine failed) starts the
+    /// slot's clock again.
     fn reserve_stale<R>(
         idle: &mut Option<Idle>,
         held: impl Fn(usize) -> usize,
         sh: &Arc<Shared>,
         b: &mut Board<R, Action>,
         clock: impl FnOnce() -> Instant,
+        defer: bool,
     ) {
         let Some(idle) = idle else {
             return;
@@ -1001,11 +1159,34 @@ impl Worker {
             (s.state == Use::Free, held(i), s.last_used)
         });
         for i in idle.due(now) {
+            if defer {
+                idle.defer(i);
+                continue;
+            }
             match b.reserve(Reserve::One(i), expire_action(sh, i, idle.ttl)) {
                 Ok(()) => idle.dropped(i),
+                Err(Refusal::Busy) if b.slots()[i].state == Use::Free => idle.defer(i),
                 Err(_) => idle.restart(i, now),
             }
         }
+    }
+
+    /// `slot`'s sequence dropped for its age before the request that took it
+    /// starts, when the sequence was past the time to live and could not be
+    /// reserved ([`Worker::reserve_stale`]). Counted and said as the
+    /// reserved drop is. Nothing without a time to live or for a sequence
+    /// still inside it.
+    fn drop_stale(&mut self, slot: usize) -> Result<(), EngineError> {
+        let Some(idle) = &mut self.idle else {
+            return Ok(());
+        };
+        if !idle.take_stale(slot) {
+            return Ok(());
+        }
+        let ttl = idle.ttl;
+        let n = self.slot.drop_idle()?;
+        note_seq_expired(&self.sh, slot, n, ttl);
+        Ok(())
     }
 
     /// The slots whose requests ended this round hand their states to the
@@ -1118,7 +1299,11 @@ impl Worker {
                     }
                 }
             }
+            Worker::watch(&mut self.seen, |i| self.slot.held_of(i).len(), &b);
         }
+        // The view is current before the answer: a client that reads
+        // `GET /cache` after it finds what the action did.
+        self.publish_cache();
         (acted.reply)();
         Ok(())
     }
@@ -1161,7 +1346,7 @@ impl Worker {
         }
         let n = held.ids.len();
         let mut job = Gen::new(&self.slot, sampler, n, &p);
-        let kept = match self.slot.select(slot) {
+        let kept = match self.slot.select(slot).and_then(|()| self.drop_stale(slot)) {
             Ok(()) => job.open(&mut self.slot, held, &p),
             Err(e) => Err(GenError::Engine(e)),
         };
@@ -1466,11 +1651,50 @@ impl Worker {
     /// prompt cache save, a change of hands), so a scrape of an idle server
     /// reads them, and the prompt cache's count of the states it dropped for
     /// their age.
-    fn publish_waits(&self) {
+    fn publish_waits(&mut self) {
         let waits = self.slot.engine.waits().since(self.waits_from);
-        let mut s = relock(&self.sh.stats);
-        s.waits = waits;
-        s.n_cache_expired_total = self.slot.cache_expired();
+        {
+            let mut s = relock(&self.sh.stats);
+            s.waits = waits;
+            s.n_cache_expired_total = self.slot.cache_expired();
+        }
+        self.publish_cache();
+    }
+
+    /// Reads the slots no request runs on for the view, at a pass of the
+    /// loop ([`Seen::observe`]); the board is already held there.
+    fn watch<R>(seen: &mut Seen, held: impl Fn(usize) -> usize, b: &Board<R, Action>) {
+        seen.observe(Instant::now, |i| {
+            let s = &b.slots()[i];
+            (s.state != Use::Running, held(i), s.last_used)
+        });
+    }
+
+    /// Whether the prompt cache or a slot's sequence changed since the view
+    /// was published.
+    fn view_stale(&self) -> bool {
+        self.seen.changed || self.slot.cache_changes() != self.view_at
+    }
+
+    /// The view `GET /cache` reads ([`CacheView`]), published when it has
+    /// changed: a check of two counters otherwise, so a decode round pays
+    /// nothing for it. The view is brought up before the thread waits for
+    /// work and after every action.
+    fn publish_cache(&mut self) {
+        if !self.view_stale() {
+            return;
+        }
+        let (limit_bytes, used_bytes, entries) = self.slot.cache_states();
+        let view = CacheView {
+            limit_bytes,
+            used_bytes,
+            ttl: self.slot.cache_ttl(),
+            entries,
+            slots: self.seen.view(),
+        };
+        self.view_at = self.slot.cache_changes();
+        self.seen.changed = false;
+        relock(&self.sh.stats).cache = view;
     }
 
     /// An engine failure in a call every running request waits on: each gets
@@ -1558,7 +1782,12 @@ impl Worker {
                 v.stopping_word.clone_from(&o.stopping_word);
             }
             b.release(a.slot);
+            Worker::watch(&mut self.seen, |i| self.slot.held_of(i).len(), &b);
         }
+        // Booked with the slot's release, before the last message, so a
+        // client that reads `GET /cache` after its answer finds the slot
+        // holding what the request fed.
+        self.publish_cache();
         if let Some(t) = &mut self.turns {
             t.stuck = false;
             self.show_turns();
@@ -1593,13 +1822,23 @@ impl Worker {
             let (actions, admitted) = {
                 let mut b = relock(&self.sh.board);
                 loop {
+                    // An action waits for the engine to be free of requests
+                    // (below), so a slot reserved to drop its sequence while
+                    // a turn runs would be taken from every request until it
+                    // ends: the slot is left free, and the request that takes
+                    // it drops the sequence first.
+                    let turn = !self.active.is_empty()
+                        || !self.t().pending.is_empty()
+                        || !self.t().deferred.is_empty();
                     Worker::reserve_stale(
                         &mut self.idle,
                         |i| self.slot.held_of(i).len(),
                         &self.sh,
                         &mut b,
                         Instant::now,
+                        turn,
                     );
+                    Worker::watch(&mut self.seen, |i| self.slot.held_of(i).len(), &b);
                     let actions = b.take_actions();
                     let admitted = b.admit(|i| self.slot.held_of(i), Some(self.t().on));
                     let t = self.t();
@@ -1611,6 +1850,12 @@ impl Worker {
                         || self.sh.stopped()
                     {
                         break (actions, admitted);
+                    }
+                    if self.view_stale() {
+                        drop(b);
+                        self.publish_cache();
+                        b = relock(&self.sh.board);
+                        continue;
                     }
                     let timed_out;
                     (b, timed_out) = self.park(b);
@@ -2092,7 +2337,9 @@ mod tests {
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
-    use super::{Acted, Action, Idle, ReqName, Shared, Worker, finish_line, progress_line, serve};
+    use super::{
+        Acted, Action, Idle, ReqName, Seen, Shared, Worker, finish_line, progress_line, serve,
+    };
     use crate::api::{End, EngineFailure, relock};
     use crate::engine::{Engine, EngineError, Waits};
     use crate::genloop::{Jump, Slot, StopKind, Timings, cause_word};
@@ -2426,6 +2673,8 @@ mod tests {
             ended: Vec::new(),
             waits_from: Waits::default(),
             idle: ttl.map(|t| Idle::new(t, 2)),
+            seen: Seen::new(2),
+            view_at: 0,
         };
         let far = base + Duration::from_secs(86_400);
         let w = worker(None);
@@ -2465,7 +2714,7 @@ mod tests {
         let mut idle = Some(Idle::new(TTL, 2));
         let held = |i: usize| 4 * usize::from(i == 0);
         let mut pass = |board: &mut Board<(), Action>, at: Instant| {
-            Worker::reserve_stale(&mut idle, held, &sh, board, move || at);
+            Worker::reserve_stale(&mut idle, held, &sh, board, move || at, false);
         };
         pass(&mut board, base);
         assert!(board.take_actions().is_empty(), "not yet due");
@@ -2501,8 +2750,8 @@ mod tests {
         let mut idle = Some(Idle::new(TTL, 2));
         let mut board: Board<(), Action> = Board::new(2, 4, Box::new(FifoPicker));
         board.kill("down");
-        Worker::reserve_stale(&mut idle, held, &sh, &mut board, || base);
-        Worker::reserve_stale(&mut idle, held, &sh, &mut board, || base + TTL);
+        Worker::reserve_stale(&mut idle, held, &sh, &mut board, || base, false);
+        Worker::reserve_stale(&mut idle, held, &sh, &mut board, || base + TTL, false);
         let idle = idle.expect("a clock");
         assert_eq!(idle.due(base + TTL), Vec::<usize>::new());
         assert_eq!(
@@ -2525,8 +2774,142 @@ mod tests {
             &sh,
             &mut board,
             || panic!("the clock was read"),
+            false,
         );
         assert!(board.take_actions().is_empty());
         assert_eq!(board.free(), 2);
+    }
+    /// A slot whose sequence is due and cannot be reserved is left to the
+    /// request that takes it, which drops the sequence before its prompt:
+    /// while a request waits (the board reserves nothing ahead of it, and the
+    /// waiter takes a free slot in the same pass) and while a turn runs
+    /// (`defer`, where a reservation would keep every request off the slot
+    /// until the turn ends). Its clock is not restarted, so it is reserved at
+    /// the first pass nothing keeps it from, and the flag ends with the drop.
+    /// Mutants: the refusal restarting the clock as a dead board's does, the
+    /// turn's reservation made, the flag left set by the reserved drop.
+    #[test]
+    fn a_due_slot_that_cannot_be_reserved_is_left_to_the_request_that_takes_it() {
+        let base = Instant::now();
+        let sh = shared(2);
+        let held = |i: usize| 4 * usize::from(i == 0);
+        // A request waits at the pass the sequence is due.
+        let mut board: Board<(), Action> = Board::new(2, 4, Box::new(FifoPicker));
+        let mut idle = Some(Idle::new(TTL, 2));
+        Worker::reserve_stale(&mut idle, held, &sh, &mut board, || base, false);
+        board
+            .enqueue(crate::media::Held::default(), ())
+            .expect("the request queues");
+        Worker::reserve_stale(&mut idle, held, &sh, &mut board, || base + TTL, false);
+        assert!(
+            board.take_actions().is_empty(),
+            "nothing reserved ahead of a waiter"
+        );
+        assert_eq!(board.slots()[0].state, Use::Free, "the waiter may take it");
+        let clock = idle.as_mut().expect("a clock");
+        assert_eq!(
+            clock.due(base + TTL),
+            [0],
+            "still due: the clock did not restart"
+        );
+        assert_eq!(clock.next(), Some(base + TTL));
+        assert!(clock.take_stale(0), "its request drops the sequence first");
+        assert!(!clock.take_stale(0), "once");
+        assert!(
+            clock.due(base + TTL).is_empty(),
+            "the sequence left the clock with it"
+        );
+        // A turn runs and nothing waits: the slot stays free, flagged.
+        let mut board: Board<(), Action> = Board::new(2, 4, Box::new(FifoPicker));
+        let mut idle = Some(Idle::new(TTL, 2));
+        Worker::reserve_stale(&mut idle, held, &sh, &mut board, || base, true);
+        Worker::reserve_stale(&mut idle, held, &sh, &mut board, || base + TTL, true);
+        assert!(
+            board.take_actions().is_empty(),
+            "no reservation during a turn"
+        );
+        assert_eq!(board.slots()[0].state, Use::Free, "the slot stays usable");
+        assert_eq!(board.free(), 2);
+        // The first pass with no turn reserves it, and the flag goes.
+        Worker::reserve_stale(&mut idle, held, &sh, &mut board, || base + TTL, false);
+        assert_eq!(
+            board.take_actions().len(),
+            1,
+            "reserved once nothing keeps it"
+        );
+        assert_eq!(board.slots()[0].state, Use::Held);
+        let clock = idle.as_mut().expect("a clock");
+        assert!(!clock.take_stale(0), "a reserved drop leaves no flag");
+        assert_eq!(clock.next(), None, "and no clock");
+    }
+
+    /// The view's clock of a slot no request runs on starts at the first
+    /// reading that finds its positions or its release count changed, reads
+    /// no clock at one that finds neither, and a slot that holds nothing has
+    /// none. Mutants: the clock read at every reading, a release that does
+    /// not start it again, an empty slot with an idle time.
+    #[test]
+    fn the_views_idle_clock_starts_at_a_change_and_reads_no_clock_otherwise() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let mut seen = Seen::new(3);
+        let mut reads = 0;
+        // Slot 0 rests with 5 positions, released once; slot 1 runs a
+        // request; slot 2 rests holding nothing.
+        let read = |i: usize| match i {
+            0 => (true, 5, 1),
+            1 => (false, 7, 1),
+            _ => (true, 0, 0),
+        };
+        seen.observe(
+            || {
+                reads += 1;
+                at(1)
+            },
+            read,
+        );
+        assert_eq!(reads, 1, "one clock read for the whole reading");
+        assert!(seen.changed);
+        let held = seen.view();
+        assert_eq!((held[0].tokens, held[0].idle_since), (5, Some(at(1))));
+        assert_eq!(
+            (held[1].tokens, held[1].idle_since),
+            (0, None),
+            "a running slot is the board's"
+        );
+        assert_eq!(
+            (held[2].tokens, held[2].idle_since),
+            (0, None),
+            "an empty one idles from nothing"
+        );
+        seen.changed = false;
+        seen.observe(|| panic!("the clock was read"), read);
+        assert!(!seen.changed, "nothing changed");
+        // Slot 0 ran a request since: released again, 9 positions.
+        seen.observe(|| at(5), |i| if i == 0 { (true, 9, 2) } else { read(i) });
+        assert!(seen.changed);
+        let held = seen.view();
+        assert_eq!((held[0].tokens, held[0].idle_since), (9, Some(at(5))));
+    }
+
+    /// What the server states before its thread runs: the time to live for
+    /// `/metrics`, and the cache view with the policy (the budget, the time
+    /// to live) and a place for each slot. Mutants: the time to live left to
+    /// the thread, the budget left out.
+    #[test]
+    fn the_policy_is_stated_before_the_engine_thread_runs() {
+        let sh = shared(2);
+        let slot = Slot::with_slots(
+            Box::new(MockEngine::new(64).with_slots(2).with_cache_ram(4096)),
+            2,
+        )
+        .with_cache_ttl(Some(TTL));
+        super::announce(&slot, &sh);
+        let s = relock(&sh.stats);
+        assert_eq!(s.cache_ttl_s, TTL.as_secs_f64());
+        assert_eq!(s.cache.ttl, Some(TTL));
+        assert_eq!(s.cache.limit_bytes, 4096);
+        assert_eq!((s.cache.used_bytes, s.cache.entries.len()), (0, 0));
+        assert_eq!(s.cache.slots.len(), 2);
     }
 }

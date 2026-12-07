@@ -2525,7 +2525,10 @@ fn hw_slot_save_erase_restore_round_trip() {
 
     let r = erase(addr);
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.json(), json!({"id_slot": 0, "n_erased": 10}));
+    assert_eq!(
+        r.json(),
+        json!({"id_slot": 0, "n_erased": 10, "prompt_cache": {"touched": false, "entries": 0, "bytes": 0}})
+    );
     assert_eq!(kv_tokens(addr), 0.0);
     let cold = post(addr, "/completion", &slot_b()).json();
     assert_eq!(
@@ -2698,7 +2701,10 @@ fn hw_slot_action_errors() {
     // escape is refused by name.
     let r = bad(addr, "/slots/0?action=er%61se", None);
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.json(), json!({"id_slot": 0, "n_erased": 0}));
+    assert_eq!(
+        r.json(),
+        json!({"id_slot": 0, "n_erased": 0, "prompt_cache": {"touched": false, "entries": 0, "bytes": 0}})
+    );
     assert_error(
         &bad(addr, "/slots/0?action=%zz", None),
         400,
