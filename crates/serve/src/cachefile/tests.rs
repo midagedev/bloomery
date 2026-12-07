@@ -486,8 +486,9 @@ fn round_trip_several_entries() {
     assert_eq!(fs::read(s.path("again.bcache")).unwrap(), on_disk);
 }
 
-/// A listing reads the trailer and the manifest and nothing else: a file whose header and entry bytes are
-/// wrecked lists, and the wreck is found where the bytes are read.
+/// A listing reads the header, the trailer and the manifest and nothing of an entry: a file whose entry bytes are
+/// wrecked lists, and the wreck is found where the bytes are read; a file whose header is wrecked is refused by
+/// the listing as it is by an open.
 #[test]
 fn a_listing_reads_the_trailer_and_the_manifest_only() {
     let s = Scratch::new("listonly");
@@ -514,15 +515,18 @@ fn a_listing_reads_the_trailer_and_the_manifest_only() {
     assert_eq!((offset, entry, chunk), (e.off, Some(0), Some(0)));
     assert!(matches!(defect, Defect::ChunkCrc { .. }), "{defect:?}");
 
+    // 2026-12-07 (k1fix2, finding 9): a listing reads the header too (17 bytes, one more read of the file), so a
+    // file that lists is a file that opens. Before it did not, and about one mutation in eight of a fuzz run
+    // listed and then failed to open.
     bytes[..17].fill(0xEE);
     fs::write(&path, &bytes).unwrap();
-    assert_eq!(
-        CacheFile::list(&path).unwrap().contents,
-        want,
-        "the header is not read"
-    );
-    let (offset, _, _, defect) = corrupt_parts(refused(CacheFile::open(&path)));
-    assert_eq!((offset, defect), (0, Defect::Magic));
+    for e in [
+        refused(CacheFile::list(&path)),
+        refused(CacheFile::open(&path)),
+    ] {
+        let (offset, _, _, defect) = corrupt_parts(e);
+        assert_eq!((offset, defect), (0, Defect::Magic));
+    }
 }
 
 /// A file cut anywhere is corrupt at an offset named by what is missing, never read as another file.
@@ -678,7 +682,7 @@ fn a_flipped_byte_names_its_chunk() {
     let (_, _, c, _) = corrupt_parts(r.drain().unwrap_err());
     assert_eq!(c, Some(2));
 
-    // The manifest, the trailer's checksum and an entry's length word each fail by name.
+    // The manifest, the trailer's checksum and (at its entry) an entry's length word each fail by name.
     fs::write(&path, &pristine).unwrap();
     let start = manifest_start(&pristine) as u64;
     flip(&path, start + 3);
@@ -689,10 +693,15 @@ fn a_flipped_byte_names_its_chunk() {
     flip(&path, pristine.len() as u64 - 12);
     let (_, _, _, d) = corrupt_parts(refused(CacheFile::open(&path)));
     assert!(matches!(d, Defect::ManifestCrc { .. }), "{d:?}");
+    // 2026-12-07 (k1fix2, finding 9): the length word is checked where the entry's bytes are about to be read
+    // (`CacheFile::entry`), not at `open`, so that `list` ok implies `open` ok without a read for each entry of a
+    // listing. The file lists and opens; the entry it belongs to is refused, by name and place.
     fs::write(&path, &pristine).unwrap();
     flip(&path, e.off - 8);
-    let (o, entry, _, d) = corrupt_parts(refused(CacheFile::open(&path)));
-    assert_eq!((o, entry), (e.off - 8, Some(0)));
+    assert!(CacheFile::list(&path).is_ok());
+    let mut cf = CacheFile::open(&path).unwrap();
+    let (o, entry, chunk, d) = corrupt_parts(refused(cf.entry(0)));
+    assert_eq!((o, entry, chunk), (e.off - 8, Some(0), None));
     assert!(matches!(d, Defect::Frame(_)), "{d:?}");
 }
 
@@ -780,24 +789,34 @@ fn a_version_mismatch_and_an_unknown_key_are_refused() {
     let (_, _, _, d) = corrupt_parts(refused(CacheFile::list(&path)));
     assert!(matches!(d, Defect::Manifest(_)), "{d:?}");
 
-    // The header says another version, or has flags: a listing never reads them, an open does.
+    // The header says another version, or has flags: a listing reads the header (k1fix2, 2026-12-07: it did
+    // not, and a file could list and not open), so the listing and the open refuse alike.
     fs::write(&path, &pristine).unwrap();
     let mut bytes = pristine.clone();
     bytes[9..13].copy_from_slice(&2u32.to_le_bytes());
     fs::write(&path, &bytes).unwrap();
-    assert!(CacheFile::list(&path).is_ok());
-    assert!(matches!(
+    for e in [
+        refused(CacheFile::list(&path)),
         refused(CacheFile::open(&path)),
-        CacheError::Version {
-            file: 2,
-            supported: 1
-        }
-    ));
+    ] {
+        assert!(matches!(
+            e,
+            CacheError::Version {
+                file: 2,
+                supported: 1
+            }
+        ));
+    }
     let mut bytes = pristine;
     bytes[13..17].copy_from_slice(&1u32.to_le_bytes());
     fs::write(&path, &bytes).unwrap();
-    let (o, _, _, d) = corrupt_parts(refused(CacheFile::open(&path)));
-    assert_eq!((o, d), (13, Defect::Flags(1)));
+    for e in [
+        refused(CacheFile::list(&path)),
+        refused(CacheFile::open(&path)),
+    ] {
+        let (o, _, _, d) = corrupt_parts(e);
+        assert_eq!((o, d), (13, Defect::Flags(1)));
+    }
 }
 
 /// Entries that do not follow the header and one another, or end short of the manifest, are corrupt at the
@@ -1183,7 +1202,9 @@ fn a_file_of_another_context_is_refused_naming_ctx() {
 fn pinned_parent_and_messages_round_trip() {
     let s = Scratch::new("fields");
     let root = s.root();
-    let text = r#"{"messages":[{"role":"user","content":"안녕 \"é\"\n"},{"role":"assistant","content":[{"type":"text","text":"x"}]}],"z":1,"a":1.50,"big":12345678901234567890123,"tiny":1e-7,"none":null}"#;
+    // 2026-12-07 (k1fix2, finding 9): `messages` is an array, so the text the round trip is held to is an array
+    // (before, it was one object): the same keys, numbers and escapes inside its one element.
+    let text = r#"[{"messages":[{"role":"user","content":"안녕 \"é\"\n"},{"role":"assistant","content":[{"type":"text","text":"x"}]}],"z":1,"a":1.50,"big":12345678901234567890123,"tiny":1e-7,"none":null}]"#;
     let messages = Messages::from_json(text).unwrap();
     let tree: Value = serde_json::from_str(text).unwrap();
     assert_eq!(serde_json::to_string(&tree).unwrap(), text);
@@ -1193,7 +1214,8 @@ fn pinned_parent_and_messages_round_trip() {
         "a tree and its text are the same messages"
     );
     assert_eq!(messages.to_value().unwrap(), tree);
-    let null = Messages::from_json("null").unwrap();
+    // An array of one null is messages; `null` itself is not (finding 9, tested in its own test).
+    let null = Messages::from_json("[null]").unwrap();
     let empty = Messages::from_json("[]").unwrap();
     let parent = Parent {
         name: "base".to_owned(),
@@ -1249,7 +1271,7 @@ fn pinned_parent_and_messages_round_trip() {
         (e[3].name.as_deref(), e[3].parent.as_ref(), e[3].pinned),
         (None, None, false)
     );
-    assert_eq!(e[3].messages, None, "no messages is not null messages");
+    assert_eq!(e[3].messages, None, "no messages is not messages of null");
     // On disk: the messages as written, and an entry with none of the fields names `pinned` only.
     let bytes = fs::read(s.path("f.bcache")).unwrap();
     let json: Value =
@@ -2409,7 +2431,7 @@ fn every_error_has_its_code_and_travels_through_io() {
         (
             CacheError::EntryNameInvalid {
                 name: "n".into(),
-                reason: "r",
+                reason: "r".into(),
             },
             "cache_name_invalid",
         ),
@@ -2433,7 +2455,20 @@ fn every_error_has_its_code_and_travels_through_io() {
             CacheError::ManifestTooLarge {
                 bytes: 9,
                 max: 8,
-                largest: Some((1, 7)),
+                largest: Some(Largest {
+                    entry: 1,
+                    field: "messages",
+                    bytes: 7,
+                }),
+            },
+            "cache_manifest_too_large",
+        ),
+        (
+            CacheError::ManifestTooMany {
+                field: "media",
+                entry: Some(1),
+                count: 9,
+                max: 8,
             },
             "cache_manifest_too_large",
         ),
@@ -2485,9 +2520,9 @@ fn craft(s: &Scratch, name: &str, f: impl FnOnce(String) -> String) -> (PathBuf,
 /// or messages has.
 const ENTRY_TAIL: &str = "\"pinned\":false}]}";
 
-/// JSON text of `n` bytes that is one string.
+/// JSON text of `n` bytes that is an array of one string (`messages` are an array).
 fn string_text(n: usize) -> String {
-    format!("\"{}\"", "x".repeat(n - 2))
+    format!("[\"{}\"]", "x".repeat(n - 4))
 }
 
 /// JSON text of about `n` bytes that is a list of numbers (each costs a value in a tree).
@@ -2668,7 +2703,7 @@ fn messages_and_the_manifest_nest_to_a_bounded_depth() {
             || refused(Messages::from_json("{")).code() == "cache_messages_invalid"
     );
     // Brackets in a string are no nesting.
-    assert!(Messages::from_json(&format!("\"{}\"", "[".repeat(1000))).is_ok());
+    assert!(Messages::from_json(&format!("[\"{}\"]", "[".repeat(1000))).is_ok());
 
     let s = Scratch::new("depth");
     let inside = |d: usize| {
@@ -2730,8 +2765,8 @@ fn a_file_whose_messages_pass_their_cap_is_corrupt() {
     );
 }
 
-/// One listing of a folder is bounded in files and in manifest bytes, and says what it left: a count, never a
-/// silent stop.
+/// One page of a listing of a folder is bounded in files and in bytes held, and says what it left: a count and
+/// a cursor, never a silent stop.
 #[test]
 fn one_list_call_is_bounded_and_says_what_it_left() {
     let s = Scratch::new("listcaps");
@@ -2743,12 +2778,15 @@ fn one_list_call_is_bounded_and_says_what_it_left() {
     assert_eq!((all.files.len(), all.truncated, all.unread), (5, false, 0));
 
     // At most three files looked at.
-    let some = root.list_within(3, u64::MAX).unwrap();
+    let some = root.list_within(3, u64::MAX, None).unwrap();
     assert_eq!(
         (some.files.len(), some.truncated, some.unread),
         (3, true, 2)
     );
-    // At most so many bytes of manifests: two fit, the other three are counted.
+    // At most so many bytes held: a file is charged what it read or what its listing holds, whichever is the
+    // larger (2026-12-07, k1fix2, findings 1 and 3: before, the length its trailer claimed). The five files are
+    // alike, so one costs a fifth of the page; two fit in two files' bytes and one more, and the other three
+    // are counted, with the cursor that leads to them.
     let one_manifest = manifest_len_of(&s.path("a.bcache"));
     assert!(
         all.files
@@ -2756,13 +2794,21 @@ fn one_list_call_is_bounded_and_says_what_it_left() {
             .all(|l| manifest_len_of(&s.path(&l.file_name)) == one_manifest),
         "the five files are alike"
     );
-    let some = root.list_within(10, 2 * one_manifest + 1).unwrap();
+    assert_eq!(all.charged % 5, 0);
+    let cost = all.charged / 5;
+    assert!(
+        cost >= one_manifest,
+        "a file is charged at least the bytes it read"
+    );
+    let some = root.list_within(10, 2 * cost + 1, None).unwrap();
     assert_eq!(
         (some.files.len(), some.truncated, some.unread),
         (2, true, 3)
     );
-    let exact = root.list_within(10, 5 * one_manifest).unwrap();
+    assert_eq!(some.next.as_deref(), Some("b.bcache"));
+    let exact = root.list_within(10, 5 * cost, None).unwrap();
     assert_eq!((exact.files.len(), exact.truncated), (5, false));
+    assert_eq!(exact.next, None);
 
     // The real bound: past LIST_FILES_MAX files, the rest are counted (empty files, which list as errors).
     let big = Scratch::new("listmax");
@@ -2772,7 +2818,7 @@ fn one_list_call_is_bounded_and_says_what_it_left() {
     let listed = big.root().list().unwrap();
     assert_eq!(listed.files.len(), LIST_FILES_MAX);
     assert_eq!((listed.truncated, listed.unread), (true, 3));
-    assert_eq!(LIST_MANIFEST_BYTES_MAX, 256 << 20);
+    assert_eq!(LIST_BYTES_MAX, 256 << 20);
     assert_eq!(MANIFEST_MAX, 16 << 20);
 }
 
@@ -2820,7 +2866,7 @@ fn what_the_writer_accepts_the_reader_accepts() {
     }
 
     // The whole manifest: three entries of the largest messages and a fourth sized so that the manifest is
-    // `MANIFEST_MAX + delta` bytes. The fixed part is measured by a save with an empty fourth.
+    // `MANIFEST_MAX + delta` bytes. The fixed part is measured by a save with an empty fourth (`[""]`, 4 bytes).
     let plan = |last: usize| -> Vec<Planned> {
         (0..4)
             .map(|i| {
@@ -2833,12 +2879,12 @@ fn what_the_writer_accepts_the_reader_accepts() {
             })
             .collect()
     };
-    save_with(&root, "base", &opts(), &identity(), &plan(2)).unwrap();
-    let fixed = manifest_len_of(&s.path("base.bcache")) - 2;
+    save_with(&root, "base", &opts(), &identity(), &plan(4)).unwrap();
+    let fixed = manifest_len_of(&s.path("base.bcache")) - 4;
     fs::remove_file(s.path("base.bcache")).unwrap();
     for delta in [-2i64, -1, 0, 1, 2] {
         let last = usize::try_from(i64::try_from(MANIFEST_MAX - fixed).unwrap() + delta).unwrap();
-        assert!(last > 2 && last <= MESSAGES_MAX, "{last}");
+        assert!(last > 4 && last <= MESSAGES_MAX, "{last}");
         let r = save_with(&root, "t", &opts(), &identity(), &plan(last));
         if delta <= 0 {
             let saved = r.unwrap_or_else(|e| panic!("{delta}: {e}"));
@@ -2897,7 +2943,7 @@ fn the_entry_that_tips_the_manifest_is_refused_before_its_state() {
         unreachable!()
     };
     assert_eq!(bytes, 5 * MESSAGES_MAX as u64);
-    assert_eq!(largest.map(|(_, b)| b), Some(MESSAGES_MAX as u64));
+    assert_eq!(largest.map(|l| l.bytes), Some(MESSAGES_MAX as u64));
     assert_eq!(s.names(), Vec::<String>::new());
 }
 
@@ -3095,11 +3141,37 @@ fn bad_entry_names() -> Vec<String> {
         "\u{7f}",
         "nul\0x",
         "../../etc/passwd\u{1b}[31m",
+        // The cache name rule's own clauses (2026-12-07, k1fix2, finding 6: one rule, one owner):
+        "a:b",
+        "a*b",
+        " lead",
+        "trail ",
+        "trail.",
+        "a..b",
+        "NUL",
+        "con.txt",
+        "p7",
+        "s12",
+        "x\u{202e}y",
+        "x\u{2066}y",
+        "x\u{200b}y",
+        "x\u{ad}y",
+        "\u{fffd}",
     ]
     .into_iter()
     .map(str::to_owned)
     .chain(["n".repeat(ENTRY_NAME_MAX + 1)])
     .collect()
+}
+
+/// Whether `text` holds no control character and no format or separator character of the kinds that reorder or
+/// hide what is shown (bidi controls, zero-width, line and paragraph separators, soft hyphen, tags).
+fn unseen_free(text: &str) -> bool {
+    !text.chars().any(|c| {
+        c.is_control()
+            || matches!(u32::from(c),
+                0xAD | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xE0001 | 0xE0020..=0xE007F)
+    })
 }
 
 fn named(name: &str) -> EntrySpec {
@@ -3109,8 +3181,9 @@ fn named(name: &str) -> EntrySpec {
     }
 }
 
-/// An entry's name is 1 to 128 bytes of plain characters, no `/` or `\`, not starting with `.`, once in the file:
-/// refused before the entry's first byte, with a name no terminal sees raw.
+/// An entry's name follows the cache name rule (`slotfile::valid_cache_name`: 1 to 128 bytes, a plain file name,
+/// no format character, not spelled as an id) and is once in the file: refused before the entry's first byte,
+/// with a name no terminal sees raw.
 #[test]
 fn an_entry_name_is_checked_at_write() {
     let s = Scratch::new("entrynames");
@@ -3120,18 +3193,19 @@ fn an_entry_name_is_checked_at_write() {
         let e = refused(w.begin_entry(named(&bad), &held(5, Vec::new())));
         assert_eq!(e.code(), "cache_name_invalid", "{bad:?}");
         assert!(
-            !e.to_string().chars().any(char::is_control),
+            unseen_free(&e.to_string()),
             "{bad:?} reached the message raw: {e}"
         );
         assert_eq!(s.names(), Vec::<String>::new(), "{bad:?}");
     }
-    // Names that are fine: 128 bytes, a space, Hangul, a dot inside, a colon.
+    // Names that are fine: 128 bytes, a space, Hangul, a dot inside, a plus. (`a:b` was fine under the
+    // container's own rule and is refused under the cache name rule, which is the server's.)
     for good in [
         "n".repeat(ENTRY_NAME_MAX),
         "a b".into(),
         "안녕 하세요".into(),
         "x.y".into(),
-        "a:b".into(),
+        "p".into(),
         "base+ex".into(),
     ] {
         let saved = save_with(
@@ -3198,7 +3272,7 @@ fn an_entry_name_is_checked_at_read() {
             "{bad:?}: {d:?}"
         );
         assert!(
-            !shown.chars().any(char::is_control),
+            unseen_free(&shown),
             "{bad:?} reached the message raw: {shown}"
         );
     }
@@ -3538,3 +3612,8 @@ fn an_entry_header_that_holds_an_image_the_manifest_does_not_list_is_corrupt() {
         "{d:?}"
     );
 }
+
+mod bounds;
+mod fix2;
+mod fuzz;
+mod paging;

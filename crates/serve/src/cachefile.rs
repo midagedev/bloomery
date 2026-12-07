@@ -13,16 +13,20 @@
 //! | m | the manifest, JSON (UTF-8) |
 //! | 20 | the trailer: the manifest's length (u64), its crc32 (u32), `BLMCEND\0` |
 //!
-//! A reader that lists a file reads the trailer and the manifest and nothing else (when the trailer is no
-//! version-1 trailer it reads the header too, to say a newer version by name instead of "cut short"); the
-//! manifest names every entry's offset and length and holds a crc32 for each [`CHUNK`] of its bytes.
+//! A reader that lists a file reads the header (17 bytes), the trailer and the manifest and nothing of an
+//! entry, and [`CacheFile::open`] reads exactly the same: a file that lists is a file that opens, and the
+//! reverse. The manifest names every entry's offset and length and holds a crc32 for each [`CHUNK`] of its
+//! bytes. An entry's own length word (the 8 bytes before it) is checked against the manifest where the entry is
+//! about to be read ([`CacheFile::entry`]), not at the listing.
 //!
 //! **What a restore may rely on.** [`EntryReader`] verifies each chunk before it hands any byte of that chunk
 //! over, so no unchecked byte is ever returned and a failure names its entry, chunk and byte offset. It does
 //! not verify the entry before the first byte is handed over: a failure at chunk k comes after the chunks
 //! 0..k-1 were handed over, so a caller that restores into an engine must be able to discard a half-restored
 //! state. A caller that cannot takes [`EntryReader::verify_all`] first (a pass that checks every chunk and
-//! hands no byte over), at the cost of reading the entry twice. An old bare `BLMSLOT` file (what `/slots`
+//! hands no byte over), at the cost of reading the entry twice; that pass says what the file held while it ran
+//! and no more (a file rewritten in place after it is not covered: see its doc for what the caller holds).
+//! An old bare `BLMSLOT` file (what `/slots`
 //! saves) is read as a file of one entry ([`Contents::Bare`]) with no checksums at all: it is unverified,
 //! [`Listing::verified`] says `false`, and [`EntryReader::verify_all`] answers [`Verified::Unchecked`].
 //!
@@ -31,13 +35,13 @@
 //! only into a context of the same size), and, when any entry holds an image, the image encoder (the projector's
 //! digest and the two token limits). A bare slot file cannot name an encoder: one that holds an image spans
 //! lists with no encoder and [`Listing::check_identity`] refuses it by `encoder`. Each entry carries its `name`
-//! (1 to [`ENTRY_NAME_MAX`] bytes, no control character, no `/` or `\`, not starting with `.`, unique in the
-//! file), its `parent` (`{name, digest}`: the parent entry's own `digest`), `pinned`, `messages`, its image
+//! (the cache name rule, `slotfile::valid_cache_name`: 1 to [`ENTRY_NAME_MAX`] bytes of a plain file name,
+//! no format character, not spelled as an id; and unique in the file), its `parent` (`{name, digest}`: the parent entry's own `digest`), `pinned`, `messages`, its image
 //! spans and its own `digest`.
 //!
 //! **`messages` is opaque.** It is the caller's JSON, kept as the text it was given ([`Messages`]); this module
-//! checks only that it is well-formed JSON of bounded depth and at most [`MESSAGES_MAX`] bytes, and never
-//! expands it into a tree. Image data belongs in `media` (the spans and the engine's rows), never in
+//! checks only that it is one JSON array (or absent: `null` and a scalar are no messages) of bounded depth and
+//! at most [`MESSAGES_MAX`] bytes, and never expands it into a tree. Image data belongs in `media` (the spans and the engine's rows), never in
 //! `messages`.
 //!
 //! **The digest is an identity, not a security claim.** An entry's `digest` is the sha256 of its length, its
@@ -47,11 +51,18 @@
 //! (`cache_corrupt`, naming the entry): that finds a damaged or hand-edited manifest, not a forged file.
 //!
 //! **Bounds on a file read from disk.** The file is untrusted. A manifest is read only up to
-//! [`MANIFEST_MAX`] bytes, an entry's `messages` up to [`MESSAGES_MAX`], and one [`CacheRoot::list`] looks at
-//! at most [`LIST_FILES_MAX`] files and reads at most [`LIST_MANIFEST_BYTES_MAX`] bytes of manifests, saying
-//! `truncated` with the count it left unread. The writer enforces the same constants before it writes what the
-//! reader would refuse ([`CacheError::MessagesTooLarge`], [`CacheError::ManifestTooLarge`]), so a save that
-//! returns `Ok` is a file a listing reads.
+//! [`MANIFEST_MAX`] bytes and held as text (not as a tree): an entry's `messages` up to [`MESSAGES_MAX`], a
+//! list of numbers or of spans read one element at a time and refused past its cap ([`MEDIA_MAX`] spans an
+//! entry, [`SHARDS_MAX`] shards, a crc32 per chunk of the entry's room) before it is allocated, an object of any
+//! number of keys holds the keys of its level and no more. What a listing of one file holds at its peak is at
+//! most 4 times its manifest (3.02 times measured at the densest valid manifest: `tests/bounds.rs`). One page
+//! of [`CacheRoot::list`] collects at most [`LIST_NAMES_MAX`] names, opens at most [`LIST_FILES_MAX`] cache
+//! files and holds at most [`LIST_BYTES_MAX`] bytes of them (what they read, or what their listings hold, the
+//! larger), and says what it left: `next`, the cursor of the page that follows, and `unread`, the count. The
+//! writer enforces the same constants before it writes what the reader would refuse
+//! ([`CacheError::MessagesTooLarge`], [`CacheError::ManifestTooLarge`], [`CacheError::ManifestTooMany`]), at
+//! `begin_entry` and before any byte of the entry's state, so a save that returns `Ok` is a file a listing
+//! reads.
 //!
 //! A write goes to a partial file in the same folder and becomes the named file in one rename that refuses an
 //! existing name (unless the caller asked to overwrite), after `sync_all`, then the folder is synced. A write
@@ -64,13 +75,14 @@
 //! pipe under a running server reads no file outside the folder and holds nothing up.
 //!
 //! Every failure is one [`CacheError`], a variant per `error.code` of the cache design; the manifest is
-//! read strictly (an unknown key is corruption at this version; a newer writer raises
-//! [`CONTAINER_VERSION`], which a reader refuses by name). No `Display` of an error prints a control character
-//! raw: a name from a file reaches a terminal escaped.
+//! read strictly (an unknown key is corruption at this version, and so is a key that comes twice in one object;
+//! a newer writer raises [`CONTAINER_VERSION`], which a reader refuses by name). A string a file holds is cut
+//! to `SHOWN_MAX` characters where an error is made, and no `Display` of an error prints a control, format
+//! or separator character raw: a name from a file reaches a terminal escaped.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::min;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -121,21 +133,43 @@ pub const MANIFEST_MAX: u64 = 16 << 20;
 /// The most bytes of one entry's `messages` (the JSON text as given), at the writer's `begin_entry` and at the
 /// reader's parse alike.
 pub const MESSAGES_MAX: usize = 4 << 20;
-/// The deepest nesting of `messages`' arrays and objects. The manifest around it adds [`MANIFEST_FRAME_DEPTH`].
+/// The deepest nesting of `messages`' arrays and objects. The manifest around it adds `MANIFEST_FRAME_DEPTH`.
 pub const MESSAGES_DEPTH_MAX: usize = 64;
 /// The nesting a manifest has before `messages` starts: the manifest, its `entries`, one entry.
 const MANIFEST_FRAME_DEPTH: usize = 3;
-/// The most files one [`CacheRoot::list`] looks at (opens or lists); the rest are counted as unread.
+/// The most image spans one entry lists, in a container's manifest and in a bare slot file's table, at the
+/// writer's `begin_entry` and at the reader alike. The largest context the engine serves is 1,048,576
+/// positions (`deepseek41.context_length`, docs/v41-placement.md); the smallest image the encoders make by
+/// default is 8 tokens (`vision::size::MIN_TOKENS`); 1,048,576 / 8 = 131,072. At the cap a bare file's table
+/// is 6.3 MB and a manifest's spans are 11.7 MB of text (`MEDIA_SPAN_TEXT_MIN` bytes each), so one entry at
+/// the cap still fits [`MANIFEST_MAX`]. An entry of images below 8 tokens apiece (`--image-min-tokens` under
+/// the default) that has more spans than this is refused by name, never cut.
+pub const MEDIA_MAX: usize = 1_048_576 / 8;
+/// The fewest bytes one image span takes as manifest text: `{"at":0,"len":1,"key":"` + 64 hex digits + `"}`.
+const MEDIA_SPAN_TEXT_MIN: u64 = 23 + 64 + 2;
+/// The most files one [`CacheRoot::list`] page opens; the rest are left for the next page.
 pub const LIST_FILES_MAX: usize = 4096;
-/// The most bytes of manifests one [`CacheRoot::list`] reads; a file whose manifest does not fit what is left
-/// is counted as unread.
-pub const LIST_MANIFEST_BYTES_MAX: u64 = 256 << 20;
-/// The longest entry name, in bytes.
-pub const ENTRY_NAME_MAX: usize = 128;
+/// The most bytes one [`CacheRoot::list`] page may hold at once: per file the larger of what it read (a
+/// manifest, a bare file's span table) and what its listing holds ([`held_bytes`]). A file whose own bytes do
+/// not fit what is left ends the page there; the first file of a page is always taken. A file is admitted on
+/// the bytes it reads and charged what its listing holds after it is parsed, so the last file of a page can
+/// carry the charge past this by what its listing holds beyond what it read (0.49 of the manifest at the
+/// densest, measured: `bounds.rs`) and no file after it is admitted: a page holds at most this and one
+/// manifest more.
+pub const LIST_BYTES_MAX: u64 = 256 << 20;
+/// The most names one [`CacheRoot::list`] page collects before it opens any file: the first of the folder's
+/// names, in order, after the cursor. A name is at most 255 bytes, so this is at most [`LIST_NAME_BYTES_MAX`].
+pub const LIST_NAMES_MAX: usize = 16_384;
+/// The most bytes of file names a page holds (the names alone, before any file is opened).
+pub const LIST_NAME_BYTES_MAX: usize = 4 << 20;
+/// The longest entry name, in bytes: the cache name rule's own (`slotfile::valid_cache_name`).
+pub const ENTRY_NAME_MAX: usize = slotfile::CACHE_NAME_MAX;
 /// The most shards a model's identity lists: a model of more files than this is no model of this server.
-const SHARDS_MAX: usize = 4096;
-/// The most characters of a name or a stored digest an error keeps and shows.
-const SHOWN_MAX: usize = 64;
+pub const SHARDS_MAX: usize = 4096;
+/// The most characters of a string a file holds that an error keeps and shows: a name, a key, a stored digest
+/// (`sha256:` and 64 hex digits are 71, so a digest shows whole). A string is cut to this when the error is
+/// made, not when it is shown.
+const SHOWN_MAX: usize = 80;
 /// How many names a save tries when the partial's name is taken.
 const PARTIAL_TRIES: u32 = 16;
 
@@ -217,7 +251,7 @@ pub enum Defect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diff {
     pub field: &'static str,
-    /// The file's value.
+    /// The file's value, cut to `SHOWN_MAX` characters where the difference is made.
     pub file: String,
     /// The server's value.
     pub server: String,
@@ -230,9 +264,10 @@ pub enum CacheError {
     /// `cache_invalid_name`: the name is no one plain path component.
     #[error("cache name {name:?} is refused: it {reason}")]
     InvalidName { name: String, reason: &'static str },
-    /// `cache_name_invalid`: an entry's name is refused. `name` is the name cut to [`SHOWN_MAX`] characters.
-    #[error("entry name {name:?} is refused: it {reason}")]
-    EntryNameInvalid { name: String, reason: &'static str },
+    /// `cache_name_invalid`: an entry's name is refused by the cache name rule (`slotfile::valid_cache_name`,
+    /// which `reason` says in its own words). `name` is the name cut to `SHOWN_MAX` characters.
+    #[error("entry name {name:?} is refused: {reason}")]
+    EntryNameInvalid { name: String, reason: String },
     /// `cache_name_duplicate`: the file has an entry of this name already. `name` is cut as above.
     #[error("the file has an entry named {name:?} already")]
     EntryNameDuplicate { name: String },
@@ -246,15 +281,25 @@ pub enum CacheError {
     #[error("messages are refused: {}", plain(.why))]
     MessagesInvalid { why: String },
     /// `cache_manifest_too_large`: the manifest the save would write is past [`MANIFEST_MAX`], which no reader
-    /// takes. `largest` is the entry whose `messages` are the largest, and their bytes.
+    /// takes. `largest` is the part of an entry that takes the most of it.
     #[error(
-        "the manifest is {bytes} bytes; at most {max} fit{}; image data belongs in `media`, not in `messages`",
+        "the manifest is {bytes} bytes; at most {max} fit{}",
         largest_note(.largest)
     )]
     ManifestTooLarge {
         bytes: u64,
         max: u64,
-        largest: Option<(usize, u64)>,
+        largest: Option<Largest>,
+    },
+    /// `cache_manifest_too_large` as well (a manifest no reader takes), for a list that is past its own cap
+    /// before the manifest's size is: `field` (`shards`, or an entry's `media`) holds `count` where at most
+    /// `max` fit ([`SHARDS_MAX`], [`MEDIA_MAX`]). `entry` is the entry it is in, `None` for the model's.
+    #[error("{}{field} lists {count}; at most {max} fit", entry_note(.entry))]
+    ManifestTooMany {
+        field: &'static str,
+        entry: Option<usize>,
+        count: u64,
+        max: u64,
     },
     /// `cache_path_escape`: the path is a link or no file.
     #[error("{}: {why}", plain(&.path.to_string_lossy()))]
@@ -313,29 +358,88 @@ fn place(entry: &Option<usize>, chunk: &Option<u64>) -> String {
     s
 }
 
-/// `s` with each control character written as an escape, so no error text a file's bytes reach moves a cursor
-/// or recolours a terminal.
-fn plain(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| {
-            if c.is_control() {
-                c.escape_default().collect::<Vec<_>>()
-            } else {
-                vec![c]
-            }
-        })
-        .collect()
+/// The characters of Unicode general category Cf (format: zero-width spaces and joiners, bidi controls, the byte
+/// order mark, soft hyphen, tag characters) and the line and paragraph separators (Zl, Zp), as inclusive ranges
+/// (Unicode 16.0). They print as nothing or reorder what is around them, so a name that holds one reads as
+/// another name on a terminal. The cache name rule refuses them in a name (`slotfile`); this list is for the
+/// text of an error, which shows what a file holds whether or not a name rule would let it through.
+const UNSEEN: [(u32, u32); 21] = [
+    (0x00AD, 0x00AD),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x180E, 0x180E),
+    (0x200B, 0x200F),
+    (0x2028, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+];
+
+/// Whether `c` is shown raw by [`plain`]: no control character, no format or separator character ([`UNSEEN`]).
+fn shown_raw(c: char) -> bool {
+    let u = u32::from(c);
+    !c.is_control() && !UNSEEN.iter().any(|&(a, b)| (a..=b).contains(&u))
 }
 
-/// `s` cut to [`SHOWN_MAX`] characters, for an error that holds a name or a digest from a file.
+/// `s` with each control, format and separator character written as an escape, so no error text a file's bytes
+/// reach moves a cursor, recolours a terminal or reorders what is shown (U+202E).
+fn plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if shown_raw(c) {
+            out.push(c);
+        } else if c.is_ascii() {
+            out.extend(c.escape_default());
+        } else {
+            out.extend(c.escape_unicode());
+        }
+    }
+    out
+}
+
+/// `s` cut to [`SHOWN_MAX`] characters, for an error that holds a name, a key or a digest from a file: cut
+/// where the error is made, so a file's megabyte of text is never held by its error.
 fn cut(s: &str) -> String {
     s.chars().take(SHOWN_MAX).collect()
 }
 
-fn largest_note(largest: &Option<(usize, u64)>) -> String {
-    largest.map_or_else(String::new, |(entry, bytes)| {
-        format!("; entry {entry}'s `messages` is the largest, {bytes} bytes")
+/// The part of an entry that takes the most of a manifest: which entry, which field (`messages`, or `media` at
+/// `MEDIA_SPAN_TEXT_MIN` bytes a span), and how many bytes of the manifest it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Largest {
+    pub entry: usize,
+    pub field: &'static str,
+    pub bytes: u64,
+}
+
+fn largest_note(largest: &Option<Largest>) -> String {
+    largest.map_or_else(String::new, |l| {
+        let hint = if l.field == "messages" {
+            "image data belongs in `media`, not in `messages`"
+        } else {
+            "an entry that holds fewer images, or a smaller context, fits"
+        };
+        format!(
+            "; entry {}'s `{}` is the largest, {} bytes; {hint}",
+            l.entry, l.field, l.bytes
+        )
     })
+}
+
+fn entry_note(entry: &Option<usize>) -> String {
+    entry.map_or_else(String::new, |i| format!("entry {i}'s "))
 }
 
 fn show_diffs(differs: &[Diff]) -> String {
@@ -356,7 +460,9 @@ impl CacheError {
             CacheError::EntryNameDuplicate { .. } => "cache_name_duplicate",
             CacheError::MessagesTooLarge { .. } => "cache_messages_too_large",
             CacheError::MessagesInvalid { .. } => "cache_messages_invalid",
-            CacheError::ManifestTooLarge { .. } => "cache_manifest_too_large",
+            CacheError::ManifestTooLarge { .. } | CacheError::ManifestTooMany { .. } => {
+                "cache_manifest_too_large"
+            }
             CacheError::PathEscape { .. } => "cache_path_escape",
             CacheError::NotFound { .. } => "cache_not_found",
             CacheError::Exists { .. } => "cache_exists",
@@ -493,11 +599,12 @@ impl Identity {
     #[must_use]
     pub fn differs(&self, server: &Identity, media: bool) -> Vec<Diff> {
         let mut diffs = Vec::new();
+        // The file's value is cut as the error is made: a file's 16 MB `arch` is no 16 MB error.
         let mut cmp = |field: &'static str, file: &str, server: &str| {
             if file != server {
                 diffs.push(Diff {
                     field,
-                    file: file.to_owned(),
+                    file: cut(file),
                     server: server.to_owned(),
                 });
             }
@@ -531,7 +638,7 @@ impl Identity {
                 (None, server) => diffs.push(no_encoder(server.as_ref())),
                 (Some(file), None) => diffs.push(Diff {
                     field: "encoder",
-                    file: file.show(),
+                    file: cut(&file.show()),
                     server: NONE.to_owned(),
                 }),
             }
@@ -687,7 +794,8 @@ impl PartialEq for Messages {
 impl Eq for Messages {}
 
 impl Messages {
-    /// `text` as messages: it must be one JSON value, nested no deeper than [`MESSAGES_DEPTH_MAX`].
+    /// `text` as messages: it must be one JSON array (a conversation's messages are a list: `null` and a
+    /// scalar, a string or an object are no messages), nested no deeper than [`MESSAGES_DEPTH_MAX`].
     ///
     /// # Errors
     /// [`CacheError::MessagesInvalid`].
@@ -697,9 +805,14 @@ impl Messages {
                 why: format!("nested deeper than {MESSAGES_DEPTH_MAX} levels"),
             });
         }
-        RawValue::from_string(text.to_owned())
-            .map(Messages)
-            .map_err(|e| CacheError::MessagesInvalid { why: e.to_string() })
+        let raw = RawValue::from_string(text.to_owned())
+            .map_err(|e| CacheError::MessagesInvalid { why: e.to_string() })?;
+        match json_shape(raw.get()) {
+            "an array" => Ok(Messages(raw)),
+            other => Err(CacheError::MessagesInvalid {
+                why: format!("messages are a JSON array; this is {other}"),
+            }),
+        }
     }
 
     /// `value` as messages, number for number and key for key.
@@ -732,8 +845,8 @@ impl Messages {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntrySpec {
     pub kind: EntryKind,
-    /// The user's name for the entry: 1 to [`ENTRY_NAME_MAX`] bytes, no control character, no `/` or `\`, not
-    /// starting with `.`, and no other entry of the file has it; `begin_entry` refuses a name that breaks this.
+    /// The user's name for the entry: what `slotfile::valid_cache_name` takes (the one name rule), and no
+    /// other entry of the file has it; `begin_entry` refuses a name that breaks this.
     pub name: Option<String>,
     /// The entry this one was forked from.
     pub parent: Option<Parent>,
@@ -822,23 +935,14 @@ impl Entry {
     }
 }
 
-/// Why `name` is no entry name, or `None` when it is: 1 to [`ENTRY_NAME_MAX`] bytes, no control character, no
-/// `/` or `\`, not starting with `.`. The name is shown on a terminal and in a path-like key, so what could
-/// move a cursor or climb a folder is out.
-fn why_not_entry_name(name: &str) -> Option<&'static str> {
-    if name.is_empty() {
-        Some("is empty")
-    } else if name.len() > ENTRY_NAME_MAX {
-        Some("is longer than 128 bytes")
-    } else if name.chars().any(char::is_control) {
-        Some("holds a control character")
-    } else if name.contains(['/', '\\']) {
-        Some("holds `/` or `\\`")
-    } else if name.starts_with('.') {
-        Some("starts with `.`")
-    } else {
-        None
-    }
+/// Why `name` is no entry name, or `None` when it is: the cache name rule's own words
+/// ([`slotfile::valid_cache_name`], the one rule the server's named caches and a container's entries follow:
+/// 1 to [`ENTRY_NAME_MAX`] bytes, no space at either end, no leading dot, no format character, a plain file name
+/// that is no Windows device name, not spelled as an id).
+fn why_not_entry_name(name: &str) -> Option<String> {
+    slotfile::valid_cache_name(name)
+        .err()
+        .map(|why| why.to_string())
 }
 
 /// The manifest of a container: everything a listing shows and every check a load makes.
@@ -876,15 +980,28 @@ impl Manifest {
     }
 }
 
-/// The entry whose `messages` are the largest (the first of several as large), and their bytes; `None` when no
-/// entry has messages.
-fn largest_messages(entries: &[Entry]) -> Option<(usize, u64)> {
+/// The part of an entry that takes the most of the manifest (the first of several as large): an entry's
+/// `messages` at their text's bytes, its `media` at [`MEDIA_SPAN_TEXT_MIN`] bytes a span (their least). `None`
+/// when no entry has either.
+fn largest_part(entries: &[Entry]) -> Option<Largest> {
     entries
         .iter()
         .enumerate()
-        .filter_map(|(i, e)| e.messages.as_ref().map(|m| (i, len64(m.as_str().len()))))
-        .fold(None, |best: Option<(usize, u64)>, this| match best {
-            Some((_, bytes)) if bytes >= this.1 => best,
+        .flat_map(|(entry, e)| {
+            let messages = e.messages.as_ref().map(|m| Largest {
+                entry,
+                field: "messages",
+                bytes: len64(m.as_str().len()),
+            });
+            let media = (!e.media.is_empty()).then(|| Largest {
+                entry,
+                field: "media",
+                bytes: len64(e.media.len()) * MEDIA_SPAN_TEXT_MIN,
+            });
+            [messages, media].into_iter().flatten()
+        })
+        .fold(None, |best: Option<Largest>, this| match best {
+            Some(b) if b.bytes >= this.bytes => best,
             _ => Some(this),
         })
 }
@@ -977,6 +1094,18 @@ impl Serialize for EntryOut<'_> {
     }
 }
 
+/// What kind of value the JSON text `text` (already known to be one value) is, by its first byte.
+fn json_shape(text: &str) -> &'static str {
+    match text.trim_start().as_bytes().first() {
+        Some(b'[') => "an array",
+        Some(b'{') => "an object",
+        Some(b'"') => "a string",
+        Some(b'n') => "null",
+        Some(b't' | b'f') => "a boolean",
+        _ => "a number",
+    }
+}
+
 /// Whether `bytes`, read as JSON, nest arrays and objects deeper than `max`. One pass, no recursion: it runs
 /// before any parser sees the text, so the parser's own depth is bounded by what this lets through.
 fn json_depth_over(bytes: &[u8], max: usize) -> bool {
@@ -1007,37 +1136,174 @@ fn json_depth_over(bytes: &[u8], max: usize) -> bool {
     false
 }
 
-/// `s` as the key a message names it by: control characters escaped.
+/// `s` as the key a message names it by: cut where the message is made, control and format characters
+/// escaped.
 fn key_text(s: &str) -> String {
-    plain(s)
+    plain(&cut(s))
 }
 
-/// A JSON object read key by key: what is taken is gone, and `done` refuses what is left. A member stays the
-/// JSON text it was until it is taken, so reading a level of the manifest copies that level's text once and
-/// expands nothing: a large `messages`, or a long list of numbers, costs what its text costs.
+const MEDIA_ROOM: &str = "an entry lists no more spans than it has positions, and at most 131072";
+const _: () = assert!(MEDIA_MAX == 131_072);
+
+/// The keys each level of the manifest has. A key outside its level's list is corruption at this version (a
+/// newer writer's keys come with a newer container version); a key twice in one object is corruption too.
+const MANIFEST_KEYS: &[&str] = &[
+    "version",
+    "created_unix",
+    "build",
+    "model",
+    "server",
+    "state_format",
+    "entries",
+];
+const BUILD_KEYS: &[&str] = &["version", "git"];
+const MODEL_KEYS: &[&str] = &[
+    "family", "arch", "quant", "n_vocab", "digest", "shards", "encoder",
+];
+const ENCODER_KEYS: &[&str] = &["mmproj_digest", "image_min_tokens", "image_max_tokens"];
+const SERVER_KEYS: &[&str] = &["ctx"];
+const ENTRY_KEYS: &[&str] = &[
+    "kind",
+    "slot",
+    "tokens",
+    "off",
+    "len",
+    "media",
+    "chunk_crc32",
+    "digest",
+    "pinned",
+    "name",
+    "parent",
+    "messages",
+];
+const PARENT_KEYS: &[&str] = &["name", "digest"];
+const SPAN_KEYS: &[&str] = &["at", "len", "key"];
+
+/// A JSON object read key by key. Only the keys of its level are kept, each as the text of its value, so
+/// reading a level copies that level's text once and expands nothing: a large `messages`, or a long list of
+/// numbers, costs what its text costs. A key outside the level is remembered by its cut name and its value is
+/// skipped, never held, and a key that comes twice is remembered, so an object of a million keys holds as much
+/// as one of seven. What is taken is gone, and `done` refuses what is left.
 struct Obj {
-    map: BTreeMap<String, Box<RawValue>>,
+    keys: &'static [&'static str],
+    vals: Vec<Option<Box<RawValue>>>,
+    /// The first key of the level that came twice.
+    twice: Option<&'static str>,
+    /// The first key outside the level, cut to [`SHOWN_MAX`] characters.
+    unknown: Option<String>,
     at: String,
 }
 
+/// What a key of an object is: one of its level's keys, by place, or another, by its cut text.
+enum Key {
+    Known(usize),
+    Unknown(String),
+}
+
+struct KeySeed(&'static [&'static str]);
+
+impl<'de> de::DeserializeSeed<'de> for KeySeed {
+    type Value = Key;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Key, D::Error> {
+        struct Pick(&'static [&'static str]);
+        impl Visitor<'_> for Pick {
+            type Value = Key;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a key")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Key, E> {
+                Ok(match self.0.iter().position(|k| *k == v) {
+                    Some(i) => Key::Known(i),
+                    None => Key::Unknown(cut(v)),
+                })
+            }
+        }
+        d.deserialize_str(Pick(self.0))
+    }
+}
+
+/// The members of one object: each of its level's keys' value text by place, the first key that came twice,
+/// the first key outside the level.
+type Members = (
+    Vec<Option<Box<RawValue>>>,
+    Option<&'static str>,
+    Option<String>,
+);
+
+struct Fields(&'static [&'static str]);
+
+impl<'de> Visitor<'de> for Fields {
+    type Value = Members;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Members, A::Error> {
+        let mut vals: Vec<Option<Box<RawValue>>> = (0..self.0.len()).map(|_| None).collect();
+        let (mut twice, mut unknown) = (None, None);
+        while let Some(key) = map.next_key_seed(KeySeed(self.0))? {
+            match key {
+                Key::Known(i) => {
+                    let value: Box<RawValue> = map.next_value()?;
+                    if vals[i].is_some() {
+                        twice.get_or_insert(self.0[i]);
+                    } else {
+                        vals[i] = Some(value);
+                    }
+                }
+                Key::Unknown(name) => {
+                    map.next_value::<de::IgnoredAny>()?;
+                    unknown.get_or_insert(name);
+                }
+            }
+        }
+        Ok((vals, twice, unknown))
+    }
+}
+
 impl Obj {
-    /// The manifest's own bytes, whose error is the parser's (it names the line and column).
-    fn top(bytes: &[u8]) -> Result<Obj, String> {
-        serde_json::from_slice(bytes)
-            .map(|map| Obj {
-                map,
-                at: String::new(),
-            })
-            .map_err(|e| e.to_string())
+    fn from_members(
+        (vals, twice, unknown): Members,
+        keys: &'static [&'static str],
+        at: String,
+    ) -> Obj {
+        Obj {
+            keys,
+            vals,
+            twice,
+            unknown,
+            at,
+        }
+    }
+
+    /// The manifest's own bytes, whose error is the parser's for text that is no JSON (it names the line and
+    /// column), and one fixed sentence for JSON that is no object: a type error of the parser quotes the value
+    /// it found, which for a manifest that is one string is the whole string.
+    fn top(bytes: &[u8], keys: &'static [&'static str]) -> Result<Obj, String> {
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        let members = de
+            .deserialize_map(Fields(keys))
+            .and_then(|members| de.end().map(|()| members))
+            .map_err(|e| {
+                if e.is_data() {
+                    "the manifest: expected an object".to_owned()
+                } else {
+                    e.to_string()
+                }
+            })?;
+        Ok(Obj::from_members(members, keys, String::new()))
     }
 
     /// A member's text, already known to be JSON: it is an object or it is not.
-    fn new(raw: &RawValue, at: &str) -> Result<Obj, String> {
-        serde_json::from_str(raw.get())
-            .map(|map| Obj {
-                map,
-                at: at.to_owned(),
-            })
+    fn new(raw: &RawValue, at: &str, keys: &'static [&'static str]) -> Result<Obj, String> {
+        let mut de = serde_json::Deserializer::from_str(raw.get());
+        de.deserialize_map(Fields(keys))
+            .and_then(|members| de.end().map(|()| members))
+            .map(|members| Obj::from_members(members, keys, at.to_owned()))
             .map_err(|_| match at.trim_end_matches('.') {
                 "" => "the manifest: expected an object".to_owned(),
                 at => format!("{at}: expected an object"),
@@ -1048,9 +1314,20 @@ impl Obj {
         format!("{}{k}", self.at)
     }
 
+    fn index(&self, k: &str) -> usize {
+        self.keys
+            .iter()
+            .position(|x| *x == k)
+            .unwrap_or_else(|| panic!("`{k}` is no key of this level of the manifest"))
+    }
+
+    fn take_opt(&mut self, k: &str) -> Option<Box<RawValue>> {
+        let i = self.index(k);
+        self.vals[i].take()
+    }
+
     fn take(&mut self, k: &str) -> Result<Box<RawValue>, String> {
-        self.map
-            .remove(k)
+        self.take_opt(k)
             .ok_or_else(|| format!("{}: missing", self.key(k)))
     }
 
@@ -1066,7 +1343,7 @@ impl Obj {
     }
 
     fn opt_string(&mut self, k: &str) -> Result<Option<String>, String> {
-        match self.map.remove(k) {
+        match self.take_opt(k) {
             None => Ok(None),
             Some(raw) => serde_json::from_str(raw.get())
                 .map(Some)
@@ -1074,10 +1351,14 @@ impl Obj {
         }
     }
 
-    fn opt_object(&mut self, k: &str) -> Result<Option<Obj>, String> {
-        match self.map.remove(k) {
+    fn opt_object(
+        &mut self,
+        k: &str,
+        keys: &'static [&'static str],
+    ) -> Result<Option<Obj>, String> {
+        match self.take_opt(k) {
             None => Ok(None),
-            Some(raw) => Obj::new(&raw, &format!("{}.", self.key(k))).map(Some),
+            Some(raw) => Obj::new(&raw, &format!("{}.", self.key(k)), keys).map(Some),
         }
     }
 
@@ -1087,15 +1368,27 @@ impl Obj {
             .map_err(|_| format!("{}: expected true or false", self.key(k)))
     }
 
-    fn object(&mut self, k: &str) -> Result<Obj, String> {
+    fn object(&mut self, k: &str, keys: &'static [&'static str]) -> Result<Obj, String> {
         let raw = self.take(k)?;
-        Obj::new(&raw, &format!("{}.", self.key(k)))
+        Obj::new(&raw, &format!("{}.", self.key(k)), keys)
     }
 
-    /// An array's elements, each still its own JSON text.
-    fn array(&mut self, k: &str) -> Result<Vec<Box<RawValue>>, String> {
+    /// An array of objects read one element at a time, each straight from the text into the keys of its level
+    /// and made into a `T` by `item` before the next is read: the array holds what `item` makes of its
+    /// elements and no more, an element that is no object, or is refused by `item`, ends the read where it is,
+    /// and no element is copied whole. Refused past `cap` elements as it is read; `room` says why that many.
+    /// `at` names an element's place (`entries[3].`) for the errors of its keys.
+    fn each<T>(
+        &mut self,
+        k: &str,
+        cap: usize,
+        room: &str,
+        keys: &'static [&'static str],
+        at: impl Fn(usize) -> String,
+        item: impl FnMut(usize, Obj) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
         let raw = self.take(k)?;
-        serde_json::from_str(raw.get()).map_err(|_| format!("{}: expected an array", self.key(k)))
+        each_of(&raw, &self.key(k), cap, room, keys, at, item)
     }
 
     /// An array of numbers read straight into `T`s (4 or 8 bytes each), refused past `cap` elements as it is
@@ -1118,7 +1411,10 @@ impl Obj {
             .ok()
             .filter(|_| de.end().is_ok());
         match list {
-            Some(list) => Ok(list),
+            Some(mut list) => {
+                list.shrink_to_fit();
+                Ok(list)
+            }
             None if too_many.get() => Err(format!(
                 "{}: more than {cap} elements; the file has room for no more",
                 self.key(k)
@@ -1128,13 +1424,121 @@ impl Obj {
     }
 
     fn done(self) -> Result<(), String> {
-        match self.map.keys().next() {
+        if let Some(k) = self.twice {
+            return Err(format!("{}: the key comes twice", self.key(k)));
+        }
+        match &self.unknown {
             None => Ok(()),
             Some(k) => Err(format!(
                 "{}: unknown key (a newer writer's keys come with a newer container version, \
                  which this reader refuses by name)",
                 self.key(&key_text(k))
             )),
+        }
+    }
+}
+
+/// The elements of the array `raw` (the value of `key`), each an object of the keys `keys`. See [`Obj::each`].
+fn each_of<T>(
+    raw: &RawValue,
+    key: &str,
+    cap: usize,
+    room: &str,
+    keys: &'static [&'static str],
+    at: impl Fn(usize) -> String,
+    mut item: impl FnMut(usize, Obj) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    let why = RefCell::new(None);
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    let list = de
+        .deserialize_seq(Each {
+            cap,
+            keys,
+            at: &at,
+            why: &why,
+            item: &mut item,
+            out: PhantomData,
+        })
+        .ok()
+        .filter(|_| de.end().is_ok());
+    match (list, why.into_inner()) {
+        (Some(mut list), _) => {
+            list.shrink_to_fit();
+            Ok(list)
+        }
+        (None, Some(Refusal::TooMany)) => Err(format!("{key}: more than {cap} elements; {room}")),
+        (None, Some(Refusal::Item(why))) => Err(why),
+        (None, None) => Err(format!("{key}: expected an array")),
+    }
+}
+
+/// Why an array's read stopped.
+enum Refusal {
+    TooMany,
+    Item(String),
+}
+
+/// An array of objects read element by element up to `cap` elements, each made into a `T` by `item` as it is
+/// read.
+struct Each<'a, T, A, F> {
+    cap: usize,
+    keys: &'static [&'static str],
+    at: &'a A,
+    why: &'a RefCell<Option<Refusal>>,
+    item: &'a mut F,
+    out: PhantomData<T>,
+}
+
+/// One element of an array of objects: the members of its level's keys.
+struct ElementSeed(&'static [&'static str]);
+
+impl<'de> de::DeserializeSeed<'de> for ElementSeed {
+    type Value = Members;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Members, D::Error> {
+        d.deserialize_map(Fields(self.0))
+    }
+}
+
+impl<'de, T, A, F> Visitor<'de> for Each<'_, T, A, F>
+where
+    A: Fn(usize) -> String,
+    F: FnMut(usize, Obj) -> Result<T, String>,
+{
+    type Value = Vec<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Vec<T>, S::Error> {
+        let mut list = Vec::new();
+        loop {
+            let i = list.len();
+            // The whole text is JSON already (it was read once as the manifest's), so an element that does not
+            // read as an object is not one.
+            let members = match seq.next_element_seed(ElementSeed(self.keys)) {
+                Ok(Some(members)) => members,
+                Ok(None) => return Ok(list),
+                Err(e) => {
+                    let place = (self.at)(i);
+                    let place = place.trim_end_matches('.');
+                    *self.why.borrow_mut() =
+                        Some(Refusal::Item(format!("{place}: expected an object")));
+                    return Err(e);
+                }
+            };
+            if i == self.cap {
+                *self.why.borrow_mut() = Some(Refusal::TooMany);
+                return Err(de::Error::custom("too many elements"));
+            }
+            match (self.item)(i, Obj::from_members(members, self.keys, (self.at)(i))) {
+                Ok(x) => list.push(x),
+                Err(why) => {
+                    *self.why.borrow_mut() = Some(Refusal::Item(why));
+                    return Err(de::Error::custom("an element is refused"));
+                }
+            }
         }
     }
 }
@@ -1180,8 +1584,8 @@ impl From<String> for Unreadable {
 
 /// The manifest in `bytes`, which are dropped as soon as the top level of it is read (each level after that is
 /// read from the text of the one before, so the peak is the manifest twice, not three times). `entries_room` is
-/// the bytes of the file the entries lie in, between the header and the manifest: no entry has more chunks than
-/// that holds.
+/// the bytes of the file the entries lie in, between the header and the manifest: no entry takes fewer than
+/// [`FRAME_LEN`] of them, and no entry has more chunks than that holds.
 fn parse_manifest(bytes: Vec<u8>, entries_room: u64) -> Result<Manifest, Unreadable> {
     let depth = MANIFEST_FRAME_DEPTH + MESSAGES_DEPTH_MAX;
     if json_depth_over(&bytes, depth) {
@@ -1189,7 +1593,7 @@ fn parse_manifest(bytes: Vec<u8>, entries_room: u64) -> Result<Manifest, Unreada
             "nested deeper than {depth} levels (an entry's `messages` nest at most {MESSAGES_DEPTH_MAX})"
         )));
     }
-    let top = Obj::top(&bytes);
+    let top = Obj::top(&bytes, MANIFEST_KEYS);
     drop(bytes);
     let mut o = top?;
     let version = o.u64("version")?;
@@ -1199,18 +1603,18 @@ fn parse_manifest(bytes: Vec<u8>, entries_room: u64) -> Result<Manifest, Unreada
         )?));
     }
     let created_unix = o.u64("created_unix")?;
-    let mut b = o.object("build")?;
+    let mut b = o.object("build", BUILD_KEYS)?;
     let build = Build {
         version: b.string("version")?,
         git: b.string("git")?,
     };
     b.done()?;
-    let mut m = o.object("model")?;
+    let mut m = o.object("model", MODEL_KEYS)?;
     let (family, arch, quant) = (m.string("family")?, m.string("arch")?, m.string("quant")?);
     let n_vocab = m.u64("n_vocab")?;
     let digest = m.string("digest")?;
     let shards = m.list("shards", SHARDS_MAX, "unsigned integers")?;
-    let encoder = match m.opt_object("encoder")? {
+    let encoder = match m.opt_object("encoder", ENCODER_KEYS)? {
         None => None,
         Some(mut e) => {
             let encoder = Encoder {
@@ -1223,18 +1627,23 @@ fn parse_manifest(bytes: Vec<u8>, entries_room: u64) -> Result<Manifest, Unreada
         }
     };
     m.done()?;
-    let mut s = o.object("server")?;
+    let mut s = o.object("server", SERVER_KEYS)?;
     let ctx = s.u64("ctx")?;
     s.done()?;
     let state_format = o.string("state_format")?;
-    let raw_entries = o.array("entries")?;
+    let raw_entries = o.take("entries")?;
     o.done()?;
     let crc_max = usize::try_from(chunks_of(entries_room)).unwrap_or(usize::MAX);
-    let entries = raw_entries
-        .into_iter()
-        .enumerate()
-        .map(|(i, raw)| parse_entry(&raw, i, crc_max))
-        .collect::<Result<Vec<_>, _>>()?;
+    let entry_cap = usize::try_from(entries_room / FRAME_LEN).unwrap_or(usize::MAX);
+    let entries = each_of(
+        &raw_entries,
+        "entries",
+        entry_cap,
+        "the file has room for no more",
+        ENTRY_KEYS,
+        |i| format!("entries[{i}]."),
+        |i, o| parse_entry(o, i, crc_max),
+    )?;
     Ok(Manifest {
         created_unix,
         build,
@@ -1253,8 +1662,21 @@ fn parse_manifest(bytes: Vec<u8>, entries_room: u64) -> Result<Manifest, Unreada
     })
 }
 
-fn parse_entry(raw: &RawValue, i: usize, crc_max: usize) -> Result<Entry, String> {
-    let mut o = Obj::new(raw, &format!("entries[{i}]."))?;
+fn parse_span(mut s: Obj) -> Result<MediaSpan, String> {
+    let fit = |v: u64, key: String| usize::try_from(v).map_err(|_| format!("{key}: passes usize"));
+    let (at, n) = (s.u64("at")?, s.u64("len")?);
+    let key = s.string("key")?;
+    let key = unhex_key(&key).ok_or_else(|| format!("{}: expected 64 hex digits", s.key("key")))?;
+    let span = MediaSpan {
+        at: fit(at, s.key("at"))?,
+        len: fit(n, s.key("len"))?,
+        key: ImageKey(key),
+    };
+    s.done()?;
+    Ok(span)
+}
+
+fn parse_entry(mut o: Obj, i: usize, crc_max: usize) -> Result<Entry, String> {
     let kind = match o.string("kind")?.as_str() {
         "slot" => EntryKind::Slot(o.u64("slot")?),
         "prompt" => match o.take("slot")?.get() {
@@ -1265,32 +1687,28 @@ fn parse_entry(raw: &RawValue, i: usize, crc_max: usize) -> Result<Entry, String
             return Err(format!(
                 "{}: {:?} is neither \"slot\" nor \"prompt\"",
                 o.key("kind"),
-                plain(other)
+                plain(&cut(other))
             ));
         }
     };
     let (tokens, off, len) = (o.u64("tokens")?, o.u64("off")?, o.u64("len")?);
-    let mut media = Vec::new();
-    for (j, s) in o.array("media")?.into_iter().enumerate() {
-        let mut s = Obj::new(&s, &format!("entries[{i}].media[{j}]."))?;
-        let fit =
-            |v: u64, key: String| usize::try_from(v).map_err(|_| format!("{key}: passes usize"));
-        let (at, n) = (s.u64("at")?, s.u64("len")?);
-        let key = s.string("key")?;
-        let key =
-            unhex_key(&key).ok_or_else(|| format!("{}: expected 64 hex digits", s.key("key")))?;
-        media.push(MediaSpan {
-            at: fit(at, s.key("at"))?,
-            len: fit(n, s.key("len"))?,
-            key: ImageKey(key),
-        });
-        s.done()?;
-    }
-    let chunk_crc32 = o.list("chunk_crc32", crc_max, "32-bit integers")?;
+    // A span holds a position at least, so an entry has no more spans than ids, and no more than a context holds.
+    let media_cap = usize::try_from(tokens).map_or(MEDIA_MAX, |t| t.min(MEDIA_MAX));
+    let media = o.each(
+        "media",
+        media_cap,
+        MEDIA_ROOM,
+        SPAN_KEYS,
+        |j| format!("entries[{i}].media[{j}]."),
+        |_, s| parse_span(s),
+    )?;
+    // The entry's own chunks are all it can have checksums for: `check_layout` holds the count to it.
+    let own_chunks = usize::try_from(chunks_of(len)).unwrap_or(usize::MAX);
+    let chunk_crc32 = o.list("chunk_crc32", crc_max.min(own_chunks), "32-bit integers")?;
     let digest = o.string("digest")?;
     let pinned = o.boolean("pinned")?;
     let name = o.opt_string("name")?;
-    let parent = match o.opt_object("parent")? {
+    let parent = match o.opt_object("parent", PARENT_KEYS)? {
         None => None,
         Some(mut p) => {
             let parent = Parent {
@@ -1301,7 +1719,7 @@ fn parse_entry(raw: &RawValue, i: usize, crc_max: usize) -> Result<Entry, String
             Some(parent)
         }
     };
-    let messages = match o.map.remove("messages") {
+    let messages = match o.take_opt("messages") {
         None => None,
         Some(raw) if raw.get().len() > MESSAGES_MAX => {
             return Err(format!(
@@ -1310,7 +1728,15 @@ fn parse_entry(raw: &RawValue, i: usize, crc_max: usize) -> Result<Entry, String
                 raw.get().len()
             ));
         }
-        Some(raw) => Some(Messages(raw)),
+        Some(raw) => match json_shape(raw.get()) {
+            "an array" => Some(Messages(raw)),
+            other => {
+                return Err(format!(
+                    "{}: expected an array; this is {other}",
+                    o.key("messages")
+                ));
+            }
+        },
     };
     o.done()?;
     Ok(Entry {
@@ -1379,9 +1805,8 @@ fn check_layout(m: &Manifest, manifest_start: u64) -> Result<(), CacheError> {
     Ok(())
 }
 
-/// Checks what each entry says of itself against what the format says it may be: its name (1 to
-/// [`ENTRY_NAME_MAX`] bytes, plain, unique in the file) and its digest, made again from the manifest's own
-/// fields. Run after [`check_layout`], so a manifest that misplaces an entry is named for that first.
+/// Checks what each entry says of itself against what the format says it may be: its name (the cache name rule,
+/// unique in the file) and its digest, made again from the manifest's own fields. Run after [`check_layout`], so a manifest that misplaces an entry is named for that first.
 fn check_entries(m: &Manifest) -> Result<(), CacheError> {
     let mut names = HashSet::new();
     for (i, e) in m.entries.iter().enumerate() {
@@ -1394,7 +1819,7 @@ fn check_entries(m: &Manifest) -> Result<(), CacheError> {
                 })
             };
             if let Some(reason) = why_not_entry_name(name) {
-                return Err(name_defect(reason));
+                return Err(name_defect(&reason));
             }
             if !names.insert(name.as_str()) {
                 return Err(name_defect("is the name of another entry of the file"));
@@ -1538,6 +1963,116 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().expect("eight bytes"))
 }
 
+/// What a listing may still take, so that one call of [`CacheRoot::list`] holds a bounded number of bytes
+/// whatever the files in the folder say of themselves. Every read of a file's own words (a manifest, a bare
+/// file's span table) is asked of it first, by the bytes that will be read and never by a length the file only
+/// claims (a trailer that names more than the file holds is refused before it asks); once read, what the
+/// listing holds beyond what was read is charged too ([`held_bytes`]). The first read of a budget is always
+/// let through, so that a page of a folder makes progress whatever its bound.
+struct Budget {
+    left: u64,
+    /// Whether a read was let through.
+    any: bool,
+    /// Everything charged so far.
+    charged: u64,
+}
+
+impl Budget {
+    fn new(left: u64) -> Budget {
+        Budget {
+            left,
+            any: false,
+            charged: 0,
+        }
+    }
+
+    /// The budget of a call that is no listing of a folder: it refuses nothing.
+    fn unlimited() -> Budget {
+        Budget::new(u64::MAX)
+    }
+
+    /// Whether `need` bytes may be read now; when they may, they are charged.
+    fn admit(&mut self, need: u64) -> bool {
+        if self.any && need > self.left {
+            return false;
+        }
+        self.any = true;
+        self.charge(need);
+        true
+    }
+
+    fn charge(&mut self, bytes: u64) {
+        self.left = self.left.saturating_sub(bytes);
+        self.charged = self.charged.saturating_add(bytes);
+    }
+}
+
+/// Why a read of a listing stopped: the file is no listing, or the budget has no room for the file.
+enum Stop {
+    Failed(CacheError),
+    Over,
+}
+
+impl From<CacheError> for Stop {
+    fn from(e: CacheError) -> Stop {
+        Stop::Failed(e)
+    }
+}
+
+impl Stop {
+    /// The error of a call that has no budget to run out of ([`Budget::unlimited`] never says `Over`).
+    fn error(self) -> CacheError {
+        match self {
+            Stop::Failed(e) => e,
+            Stop::Over => CacheError::Io {
+                op: "list",
+                path: PathBuf::new(),
+                source: io::Error::other("the listing's byte budget has no room for the file"),
+            },
+        }
+    }
+}
+
+/// The bytes a listing holds on the heap and inline: what its `Budget` is charged beyond the bytes read. An
+/// upper bound by the requested sizes (an allocator's rounding is not in it); the tests hold it to the bytes a
+/// metered allocator counts.
+#[must_use]
+pub fn held_bytes(l: &Listing) -> u64 {
+    use std::mem::size_of;
+    let media = |m: &Vec<MediaSpan>| m.capacity() * size_of::<MediaSpan>();
+    let bytes = match &l.contents {
+        Contents::Bare(b) => size_of::<Bare>() + media(&b.media),
+        Contents::Container(m) => {
+            let id = &m.identity;
+            let mut n = size_of::<Manifest>()
+                + m.build.version.capacity()
+                + m.build.git.capacity()
+                + id.family.capacity()
+                + id.arch.capacity()
+                + id.quant.capacity()
+                + id.digest.capacity()
+                + id.state_format.capacity()
+                + id.shards.capacity() * size_of::<u64>()
+                + id.encoder
+                    .as_ref()
+                    .map_or(0, |e| e.mmproj_digest.capacity())
+                + m.entries.capacity() * size_of::<Entry>();
+            for e in &m.entries {
+                n += media(&e.media)
+                    + e.chunk_crc32.capacity() * size_of::<u32>()
+                    + e.digest.capacity()
+                    + e.name.as_ref().map_or(0, String::capacity)
+                    + e.parent
+                        .as_ref()
+                        .map_or(0, |p| p.name.capacity() + p.digest.capacity())
+                    + e.messages.as_ref().map_or(0, |m| m.as_str().len());
+            }
+            n
+        }
+    };
+    len64(bytes)
+}
+
 /// The trailer of a file `len` bytes long, when it ends in a version-1 end mark.
 fn read_trailer(
     file: &mut File,
@@ -1552,17 +2087,22 @@ fn read_trailer(
     Ok((t[12..] == END_MARK).then_some(t))
 }
 
-/// The bytes of the manifest a file's trailer names, `None` for a file with no version-1 trailer (a bare slot
-/// file, a cut container). What [`CacheRoot::list`] charges against its budget before it reads the manifest.
-fn manifest_len(file: &mut File, path: &Path) -> Result<Option<u64>, CacheError> {
-    let len = file.metadata().map_err(io_err("stat", path))?.len();
-    Ok(read_trailer(file, path, len)?.map(|t| u64_at(&t, 0)))
+/// What the file holds, read against `budget`: a container's header, trailer and manifest, or a bare slot
+/// file's header and span table. The one reading [`CacheFile::list`], [`CacheFile::open`] and
+/// [`CacheRoot::list`] share, so that a file one lists is a file the others open (what the others read after
+/// it is an entry's own bytes: its length word, its header, its chunks).
+fn read_listing(file: &mut File, path: &Path, budget: &mut Budget) -> Result<Listing, Stop> {
+    let before = budget.charged;
+    let listing = read_contents(file, path, budget)?;
+    let read = budget.charged - before;
+    budget.charge(held_bytes(&listing).saturating_sub(read));
+    Ok(listing)
 }
 
-fn read_listing(file: &mut File, path: &Path) -> Result<Listing, CacheError> {
+fn read_contents(file: &mut File, path: &Path, budget: &mut Budget) -> Result<Listing, Stop> {
     let len = file.metadata().map_err(io_err("stat", path))?.len();
     if let Some(t) = read_trailer(file, path, len)? {
-        let m = read_manifest(file, path, len, &t)?;
+        let m = read_manifest(file, path, len, &t, budget)?;
         return Ok(Listing {
             file_len: len,
             contents: Contents::Container(m),
@@ -1575,7 +2115,7 @@ fn read_listing(file: &mut File, path: &Path) -> Result<Listing, CacheError> {
     if n >= slotfile::MAGIC.len() && head[..slotfile::MAGIC.len()] == slotfile::MAGIC {
         return Ok(Listing {
             file_len: len,
-            contents: Contents::Bare(read_bare(file, path, len)?),
+            contents: Contents::Bare(read_bare(file, path, len, budget)?),
         });
     }
     if n >= MAGIC.len() && head[..MAGIC.len()] == MAGIC {
@@ -1588,13 +2128,15 @@ fn read_listing(file: &mut File, path: &Path) -> Result<Listing, CacheError> {
             None,
             None,
             Defect::TrailerMark,
-        ));
+        )
+        .into());
     }
     Err(if len < HEADER_LEN + TRAILER_LEN {
         corrupt(len, None, None, Defect::TooShort)
     } else {
         corrupt(0, None, None, Defect::Magic)
-    })
+    }
+    .into())
 }
 
 /// The header's magic, version and flags.
@@ -1621,10 +2163,11 @@ fn read_manifest(
     path: &Path,
     len: u64,
     trailer: &[u8; TRAILER_BYTES],
-) -> Result<Manifest, CacheError> {
+    budget: &mut Budget,
+) -> Result<Manifest, Stop> {
     let at_trailer = len - TRAILER_LEN;
     let Some(room) = at_trailer.checked_sub(HEADER_LEN) else {
-        return Err(corrupt(len, None, None, Defect::TooShort));
+        return Err(corrupt(len, None, None, Defect::TooShort).into());
     };
     let (mlen, stored) = (u64_at(trailer, 0), u32_at(trailer, 8));
     let allowed = min(room, MANIFEST_MAX);
@@ -1637,19 +2180,24 @@ fn read_manifest(
                 len: mlen,
                 room: allowed,
             },
-        ));
+        )
+        .into());
+    }
+    // The header is the first 17 bytes of the file: one more read, before the manifest's, so that a file whose
+    // header is no header costs the budget nothing and a listing refuses what an open would.
+    let mut head = [0u8; HEADER_BYTES];
+    read_exact_at(file, path, 0, &mut head)?;
+    check_header(&head)?;
+    // Here `mlen` is what the file holds (`mlen <= room`), not only what the trailer says.
+    if !budget.admit(mlen) {
+        return Err(Stop::Over);
     }
     let start = at_trailer - mlen;
     let mut bytes = vec![0u8; usize::try_from(mlen).expect("a manifest fits memory")];
     read_exact_at(file, path, start, &mut bytes)?;
     let computed = crc32fast::hash(&bytes);
     if computed != stored {
-        return Err(corrupt(
-            start,
-            None,
-            None,
-            Defect::ManifestCrc { stored, computed },
-        ));
+        return Err(corrupt(start, None, None, Defect::ManifestCrc { stored, computed }).into());
     }
     let manifest = match parse_manifest(bytes, room - mlen) {
         Ok(m) => m,
@@ -1657,10 +2205,11 @@ fn read_manifest(
             return Err(CacheError::Version {
                 file,
                 supported: CONTAINER_VERSION,
-            });
+            }
+            .into());
         }
         Err(Unreadable::Bad(why)) => {
-            return Err(corrupt(start, None, None, Defect::Manifest(why)));
+            return Err(corrupt(start, None, None, Defect::Manifest(why)).into());
         }
     };
     check_layout(&manifest, start)?;
@@ -1668,10 +2217,10 @@ fn read_manifest(
     Ok(manifest)
 }
 
-fn read_bare(file: &mut File, path: &Path, len: u64) -> Result<Bare, CacheError> {
+fn read_bare(file: &mut File, path: &Path, len: u64, budget: &mut Budget) -> Result<Bare, Stop> {
     let mut h = [0u8; 24];
     if len < len64(h.len()) {
-        return Err(corrupt(len, None, None, Defect::Truncated));
+        return Err(corrupt(len, None, None, Defect::Truncated).into());
     }
     read_exact_at(file, path, 0, &mut h)?;
     let version = u32_at(&h, 8);
@@ -1679,7 +2228,8 @@ fn read_bare(file: &mut File, path: &Path, len: u64) -> Result<Bare, CacheError>
         return Err(CacheError::Version {
             file: version,
             supported: slotfile::VERSION,
-        });
+        }
+        .into());
     }
     let (n_vocab, tokens) = (u32_at(&h, 12), u64_at(&h, 16));
     let ids_end = tokens
@@ -1692,14 +2242,31 @@ fn read_bare(file: &mut File, path: &Path, len: u64) -> Result<Bare, CacheError>
         let mut m = [0u8; 8];
         read_exact_at(file, path, ids_end, &mut m)?;
         let count = u64::from_le_bytes(m);
+        // The table must be in the file and no longer than the positions: the file's own bytes decide.
         let spans_end = count
             .checked_mul(48)
             .and_then(|b| b.checked_add(ids_end + 8))
-            .filter(|&end| count <= tokens && end <= len && end - ids_end <= MANIFEST_MAX)
+            .filter(|&end| count <= tokens && end <= len)
             .ok_or_else(|| corrupt(ids_end, None, None, Defect::Truncated))?;
+        if count > len64(MEDIA_MAX) {
+            return Err(corrupt(
+                ids_end,
+                None,
+                None,
+                Defect::EntryHeader(format!(
+                    "the file lists {count} image spans; at most {MEDIA_MAX} fit"
+                )),
+            )
+            .into());
+        }
+        // The count word and the table: what is read, and the table is what the listing then holds.
+        if !budget.admit(spans_end - ids_end) {
+            return Err(Stop::Over);
+        }
         let mut raw =
             vec![0u8; usize::try_from(spans_end - ids_end - 8).expect("spans fit memory")];
         read_exact_at(file, path, ids_end + 8, &mut raw)?;
+        media.reserve_exact(raw.len() / 48);
         for s in raw.as_chunks::<48>().0 {
             let fit = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
             media.push(MediaSpan {
@@ -1752,37 +2319,19 @@ fn open_file(path: &Path) -> Result<File, CacheError> {
 }
 
 impl CacheFile {
-    /// Opens the file at `path`, reads its trailer and manifest and checks the header and each entry's length
-    /// word. `path` is taken as given: [`CacheRoot::open`] checks a name first. A link at `path` is refused, not
-    /// followed.
+    /// Opens the file at `path` and reads its listing: the header, the trailer and the manifest, the very read
+    /// [`CacheFile::list`] makes, so that a file that lists opens and the reverse. `path` is taken as given:
+    /// [`CacheRoot::open`] checks a name first. A link at `path` is refused, not followed. What is not read
+    /// here is an entry's own bytes: its length word is checked by [`CacheFile::entry`], its chunks and its
+    /// header by the reader it gives.
     ///
     /// # Errors
     /// [`CacheError::NotFound`], [`CacheError::PathEscape`], [`CacheError::Version`], [`CacheError::Corrupt`]
     /// (with the byte offset), [`CacheError::Io`].
     pub fn open(path: &Path) -> Result<CacheFile, CacheError> {
         let mut file = open_file(path)?;
-        let listing = read_listing(&mut file, path)?;
-        if let Contents::Container(m) = &listing.contents {
-            let mut head = [0u8; HEADER_BYTES];
-            read_exact_at(&mut file, path, 0, &mut head)?;
-            check_header(&head)?;
-            for (i, e) in m.entries.iter().enumerate() {
-                let mut w = [0u8; 8];
-                read_exact_at(&mut file, path, e.off - FRAME_LEN, &mut w)?;
-                if u64::from_le_bytes(w) != e.len {
-                    return Err(corrupt(
-                        e.off - FRAME_LEN,
-                        Some(i),
-                        None,
-                        Defect::Frame(format!(
-                            "its length word says {}; the manifest says {}",
-                            u64::from_le_bytes(w),
-                            e.len
-                        )),
-                    ));
-                }
-            }
-        }
+        let listing =
+            read_listing(&mut file, path, &mut Budget::unlimited()).map_err(Stop::error)?;
         Ok(CacheFile {
             file,
             path: path.to_owned(),
@@ -1790,16 +2339,15 @@ impl CacheFile {
         })
     }
 
-    /// Reads the listing of the file at `path` and nothing else: the trailer and the manifest. When the file
-    /// ends in no version-1 trailer its header is read too, so that a container of another version is
-    /// `cache_version` and not "cut short".
+    /// Reads the listing of the file at `path` and nothing else: [`CacheFile::open`]'s read, whose handle is
+    /// dropped. The header (17 bytes), the trailer and the manifest are what is read; a bare slot file's header
+    /// and span table. A file this lists is a file [`CacheFile::open`] takes.
     ///
     /// # Errors
-    /// As [`CacheFile::open`], except that the header (of a file with a trailer) and the length words are not
-    /// read.
+    /// As [`CacheFile::open`].
     pub fn list(path: &Path) -> Result<Listing, CacheError> {
         let mut file = open_file(path)?;
-        read_listing(&mut file, path)
+        read_listing(&mut file, path, &mut Budget::unlimited()).map_err(Stop::error)
     }
 
     /// What the file holds.
@@ -1808,10 +2356,15 @@ impl CacheFile {
         &self.listing
     }
 
-    /// A reader of entry `index`: its bytes, each chunk checked before it is passed on.
+    /// A reader of entry `index`: its bytes, each chunk checked before it is passed on. The entry's length word,
+    /// the 8 bytes before its first byte, is read here and held to the manifest's length: the word is
+    /// redundant with the manifest, so that a file whose word is wrong lists and opens, and is refused by the
+    /// entry it belongs to, at the place the bytes are about to be read (one read next to them, not one per
+    /// entry at every open).
     ///
     /// # Errors
-    /// [`CacheError::NotFound`] for an index the file has no entry for.
+    /// [`CacheError::NotFound`] for an index the file has no entry for, [`CacheError::Corrupt`] for a length
+    /// word that is not the manifest's, [`CacheError::Io`].
     pub fn entry(&mut self, index: usize) -> Result<EntryReader<'_>, CacheError> {
         let CacheFile {
             file,
@@ -1824,6 +2377,25 @@ impl CacheFile {
                 let e = m.entries.get(index).ok_or_else(|| CacheError::NotFound {
                     what: format!("entry {index} of {:?}", display_name(path)),
                 })?;
+                let mut w = [0u8; 8];
+                read_exact_at(file, path, e.off - FRAME_LEN, &mut w).map_err(|e| match e {
+                    CacheError::Corrupt { offset, defect, .. } => {
+                        corrupt(offset, Some(index), None, defect)
+                    }
+                    e => e,
+                })?;
+                if u64::from_le_bytes(w) != e.len {
+                    return Err(corrupt(
+                        e.off - FRAME_LEN,
+                        Some(index),
+                        None,
+                        Defect::Frame(format!(
+                            "its length word says {}; the manifest says {}",
+                            u64::from_le_bytes(w),
+                            e.len
+                        )),
+                    ));
+                }
                 (
                     e.off,
                     e.len,
@@ -1971,10 +2543,26 @@ impl EntryReader<'_> {
     }
 
     /// Checks every chunk of the entry against the manifest's crc32s, handing no byte over: a pass that reads
-    /// the whole entry once, so that a restore that must not be left half done can run it first and then read
-    /// the entry (a second read, mostly from the page cache). It does not move the reader: the bytes not yet
-    /// returned are the same after it. A bare slot file has no checksums to check against:
-    /// [`Verified::Unchecked`], never `Ok` as if it were checked.
+    /// the whole entry once (the reader does not move: the bytes not yet returned are the same after it). A
+    /// bare slot file has no checksums to check against: [`Verified::Unchecked`], never `Ok` as if it were
+    /// checked.
+    ///
+    /// **What `Ok(Verified::Chunks(n))` says:** every chunk, read in this pass, matched its crc32, so the entry
+    /// as the file held it during the pass is the entry the manifest names. It does not say what a later read
+    /// finds. A file rewritten in place after the pass (the same file, its bytes changed under the open handle)
+    /// is not covered: the restore that follows fails at the first chunk it finds changed, after the chunks
+    /// before it were handed over, as it would without the pass. A file replaced by a rename (what this
+    /// module's own writer does: a partial, then one rename) is safe for a handle already open: the handle
+    /// keeps reading the file it opened, whole and the same as the pass read it.
+    ///
+    /// **What the caller must hold:** the server serialises a save and a restore of one name, so that the
+    /// file a restore reads is not replaced between the pass and the restore (a rename-over would not hurt the
+    /// open handle, but a second restore of a name saved meanwhile would read the new file); and a restore
+    /// into an engine must be able to discard a half-restored state in every case (the pass makes that rare,
+    /// never impossible: a drive that fails mid-read, a file changed in place, a file cut). No helper here
+    /// restores from one handle after verifying it: bytes are handed over as they are read, so a failure at
+    /// chunk k leaves chunks 0..k handed over whatever check follows, and only a restore that can be thrown
+    /// away, or one that holds the whole entry, makes the promise the pass cannot.
     ///
     /// # Errors
     /// [`CacheError::Corrupt`] at the first bad chunk, naming the entry, the chunk and its byte offset;
@@ -2346,8 +2934,9 @@ pub struct CacheWriter {
     build: Build,
     created_unix: u64,
     entries: Vec<Entry>,
-    /// The bytes of `messages` of the entries begun so far: a lower bound of the manifest.
-    messages_bytes: u64,
+    /// The bytes the entries begun so far take of the manifest at the least (their `messages` and their `media`
+    /// at [`MEDIA_SPAN_TEXT_MIN`] bytes a span): a lower bound of the manifest.
+    manifest_floor: u64,
 }
 
 /// What a finished save wrote.
@@ -2372,14 +2961,19 @@ impl CacheWriter {
     /// under the identity's vocabulary), and returns the writer the engine's state goes to. The state is
     /// written to it as a `Write`, in any pieces; the entry is whole at [`EntryWriter::finish`].
     ///
+    /// Every limit a reader holds the file to is held here first, before a byte of the entry is written, and
+    /// each refusal names the field it is about.
+    ///
     /// # Errors
     /// Before a byte of the entry is written: [`CacheError::IdentityMismatch`] (`encoder`) when `held` has an
     /// image and the file's identity has no [`Encoder`]; [`CacheError::EntryNameInvalid`] and
-    /// [`CacheError::EntryNameDuplicate`] for a name the reader would refuse; [`CacheError::MessagesTooLarge`]
-    /// for `messages` past [`MESSAGES_MAX`] and [`CacheError::ManifestTooLarge`] when the `messages` of the
-    /// entries so far already pass [`MANIFEST_MAX`]. Then [`CacheError::DiskFull`] and [`CacheError::Io`]
-    /// from the write, [`CacheError::Io`] for a vocabulary or an image span the slot file's layout refuses
-    /// (the writer is dropped and its partial removed).
+    /// [`CacheError::EntryNameDuplicate`] for a name the reader would refuse;
+    /// [`CacheError::ManifestTooMany`] for more shards than [`SHARDS_MAX`] or more image spans than
+    /// [`MEDIA_MAX`]; [`CacheError::MessagesTooLarge`] for `messages` past [`MESSAGES_MAX`] and
+    /// [`CacheError::ManifestTooLarge`] when what the entries so far take of the manifest at the least (their
+    /// `messages`, their `media`) already passes [`MANIFEST_MAX`]. Then [`CacheError::DiskFull`] and
+    /// [`CacheError::Io`] from the write, [`CacheError::Io`] for a vocabulary or an image span the slot file's
+    /// layout refuses (the writer is dropped and its partial removed).
     pub fn begin_entry(mut self, spec: EntrySpec, held: &Held) -> Result<EntryWriter, CacheError> {
         if !held.media.is_empty() && self.identity.encoder.is_none() {
             return Err(CacheError::IdentityMismatch {
@@ -2397,31 +2991,56 @@ impl CacheWriter {
                 return Err(CacheError::EntryNameDuplicate { name: cut(name) });
             }
         }
-        if let Some(messages) = &spec.messages {
-            let bytes = len64(messages.as_str().len());
-            let entry = self.entries.len();
-            if messages.as_str().len() > MESSAGES_MAX {
-                return Err(CacheError::MessagesTooLarge {
-                    entry,
-                    bytes,
-                    max: len64(MESSAGES_MAX),
-                });
-            }
-            // The manifest holds at least the messages of every entry: past the cap already, no later entry
-            // can bring it under, and the bytes of this one's state are not worth writing.
-            let so_far = self.messages_bytes.saturating_add(bytes);
-            if so_far > MANIFEST_MAX {
-                let largest = largest_messages(&self.entries)
-                    .filter(|&(_, b)| b >= bytes)
-                    .or(Some((entry, bytes)));
-                return Err(CacheError::ManifestTooLarge {
-                    bytes: so_far,
-                    max: MANIFEST_MAX,
-                    largest,
-                });
-            }
-            self.messages_bytes = so_far;
+        let entry = self.entries.len();
+        self.check_shards()?;
+        if held.media.len() > MEDIA_MAX {
+            return Err(CacheError::ManifestTooMany {
+                field: "media",
+                entry: Some(entry),
+                count: len64(held.media.len()),
+                max: len64(MEDIA_MAX),
+            });
         }
+        let messages_bytes = spec
+            .messages
+            .as_ref()
+            .map_or(0, |m| len64(m.as_str().len()));
+        if messages_bytes > len64(MESSAGES_MAX) {
+            return Err(CacheError::MessagesTooLarge {
+                entry,
+                bytes: messages_bytes,
+                max: len64(MESSAGES_MAX),
+            });
+        }
+        // The manifest holds at least the messages and the spans of every entry: past the cap already, no later
+        // entry can bring it under, and the bytes of this one's state are not worth writing.
+        let media_bytes = len64(held.media.len()) * MEDIA_SPAN_TEXT_MIN;
+        let so_far = self
+            .manifest_floor
+            .saturating_add(messages_bytes)
+            .saturating_add(media_bytes);
+        if so_far > MANIFEST_MAX {
+            let this = [(messages_bytes, "messages"), (media_bytes, "media")]
+                .into_iter()
+                .filter(|&(bytes, _)| bytes > 0)
+                .max_by_key(|&(bytes, _)| bytes)
+                .map(|(bytes, field)| Largest {
+                    entry,
+                    field,
+                    bytes,
+                });
+            let before = largest_part(&self.entries);
+            let largest = match (before, this) {
+                (Some(b), Some(t)) if b.bytes >= t.bytes => Some(b),
+                (_, this) => this,
+            };
+            return Err(CacheError::ManifestTooLarge {
+                bytes: so_far,
+                max: MANIFEST_MAX,
+                largest,
+            });
+        }
+        self.manifest_floor = so_far;
         let n_vocab = usize::try_from(self.identity.n_vocab).map_err(|_| CacheError::Io {
             op: "entry header",
             path: self.sink.partial.clone(),
@@ -2452,6 +3071,20 @@ impl CacheWriter {
         Ok(w)
     }
 
+    /// The identity lists no more shards than a reader takes ([`SHARDS_MAX`]).
+    fn check_shards(&self) -> Result<(), CacheError> {
+        let count = self.identity.shards.len();
+        if count > SHARDS_MAX {
+            return Err(CacheError::ManifestTooMany {
+                field: "shards",
+                entry: None,
+                count: len64(count),
+                max: len64(SHARDS_MAX),
+            });
+        }
+        Ok(())
+    }
+
     /// Writes the manifest and the trailer, syncs the file, renames it to its name (refusing a name taken
     /// since [`CacheRoot::create`] unless the save overwrites) and syncs the folder. The manifest is made first
     /// and held to [`MANIFEST_MAX`], the cap every reader has, so a save that returns `Ok` is a file a listing
@@ -2462,10 +3095,12 @@ impl CacheWriter {
     /// `false`, not an `Err` (a retry would meet `cache_exists` for a file that is whole).
     ///
     /// # Errors
-    /// [`CacheError::ManifestTooLarge`] (naming the entry whose `messages` are the largest),
+    /// [`CacheError::ManifestTooLarge`] (naming the part of an entry that takes the most of it),
+    /// [`CacheError::ManifestTooMany`] (more shards than a reader takes, in a file that never began an entry),
     /// [`CacheError::Exists`], [`CacheError::DiskFull`], [`CacheError::Io`]; a filesystem that cannot refuse an
     /// existing name in a rename says so in [`CacheError::Io`] (save to another folder, or overwrite).
     pub fn finish(self) -> Result<Saved, CacheError> {
+        self.check_shards()?;
         let CacheWriter {
             mut sink,
             identity,
@@ -2489,7 +3124,7 @@ impl CacheWriter {
             return Err(CacheError::ManifestTooLarge {
                 bytes: len64(json.len()),
                 max: MANIFEST_MAX,
-                largest: largest_messages(&manifest.entries),
+                largest: largest_part(&manifest.entries),
             });
         }
         let mut trailer = [0u8; TRAILER_BYTES];
@@ -2748,15 +3383,25 @@ pub struct Listed {
     pub listing: Result<Listing, CacheError>,
 }
 
-/// What one [`CacheRoot::list`] call found.
+/// What one page of [`CacheRoot::list`] found.
 #[derive(Debug)]
 pub struct FolderListing {
-    /// The files it looked at, by name.
+    /// The cache files and old slot files it looked at, by name, in the order of their names.
     pub files: Vec<Listed>,
-    /// Whether it stopped short of the folder's files ([`LIST_FILES_MAX`], [`LIST_MANIFEST_BYTES_MAX`]).
+    /// Whether the page stopped short of the folder's names: the same as `next.is_some()`.
     pub truncated: bool,
-    /// How many files it left unlooked at or unread.
+    /// How many files of the names the page collected it left unlooked at or unread (the files that end in
+    /// [`SUFFIX`]; a name of another kind is no cache file until it is opened, so it is no part of the count).
+    /// A lower bound of what is left when the folder has more names than a page collects: `next` leads to the
+    /// rest.
     pub unread: usize,
+    /// The cursor of the next page, when there is one: the last name the page went through, to give to
+    /// [`CacheRoot::list_after`]. The pages of one folder, followed by their cursors, hold every file once, in
+    /// the order of the names, and no file is skipped or repeated while the folder does not change.
+    pub next: Option<String>,
+    /// The bytes the page charged to its budget ([`LIST_BYTES_MAX`]): per file the larger of what it read and
+    /// what its listing holds ([`held_bytes`]).
+    pub charged: u64,
 }
 
 /// The cache folder: canonicalised once, every name checked against it.
@@ -2829,7 +3474,7 @@ impl CacheRoot {
             build,
             created_unix: opts.created_unix,
             entries: Vec::new(),
-            messages_bytes: 0,
+            manifest_floor: 0,
         })
     }
 
@@ -2871,37 +3516,55 @@ impl CacheRoot {
         fs::remove_file(&path).map_err(io_err("remove", &path))
     }
 
-    /// What the folder holds that is a cache file (a name ending in [`SUFFIX`]) or an old slot file (a file
-    /// that starts with the slot magic), by name; each is read for its trailer and manifest alone. A file
-    /// that cannot be listed is listed with its error. Partial files, folders and other files are skipped.
+    /// One page of what the folder holds that is a cache file (a name ending in [`SUFFIX`]) or an old slot
+    /// file (a file that starts with the slot magic), by name, in the order of the names (bytewise); each is
+    /// read for its header, trailer and manifest alone. A file that cannot be listed is listed with its error.
+    /// Partial files, folders and other files are skipped, and they cost the page no part of its bounds.
     ///
-    /// One call is bounded: it looks at no more than [`LIST_FILES_MAX`] files and reads no more than
-    /// [`LIST_MANIFEST_BYTES_MAX`] bytes of manifests (a file whose manifest does not fit what is left is not
-    /// read). What it leaves is counted, never dropped silently: [`FolderListing::truncated`] is `true` and
-    /// [`FolderListing::unread`] says how many files were left. Which files those are depends on the order the
-    /// system lists the folder in.
+    /// The first page of the folder; the next is [`CacheRoot::list_after`] of [`FolderListing::next`], until
+    /// it is `None`. A page is bounded: it collects at most [`LIST_NAMES_MAX`] names ([`LIST_NAME_BYTES_MAX`]
+    /// bytes of them), opens at most [`LIST_FILES_MAX`] cache files and holds at most [`LIST_BYTES_MAX`] bytes
+    /// of them. What it leaves it says, never drops: [`FolderListing::next`] is the cursor and
+    /// [`FolderListing::unread`] the count.
     ///
     /// # Errors
     /// [`CacheError::Io`] for a folder that cannot be read.
     pub fn list(&self) -> Result<FolderListing, CacheError> {
-        self.list_within(LIST_FILES_MAX, LIST_MANIFEST_BYTES_MAX)
+        self.list_after(None)
     }
 
-    /// [`CacheRoot::list`] with the two bounds as arguments, which a test sets small.
-    fn list_within(
+    /// The page of [`CacheRoot::list`] that follows the names up to `after` (a name this folder need not
+    /// hold: the names that sort after it, bytewise, are the page's).
+    ///
+    /// # Errors
+    /// [`CacheError::Io`] for a folder that cannot be read.
+    pub fn list_after(&self, after: Option<&str>) -> Result<FolderListing, CacheError> {
+        self.list_within(LIST_FILES_MAX, LIST_BYTES_MAX, after)
+    }
+
+    /// The first `names_max` names after `after` (and no more than `name_bytes_max` bytes of them) of the files
+    /// this folder holds that a listing may want (a name ending in [`SUFFIX`] that is a file or a link, or the
+    /// name of any other file), in order, and whether the folder has names after them. The folder is walked
+    /// whole, the names kept are the smallest: the memory is the bound of the names, not the folder's. A file
+    /// system's names are at most 255 bytes (Linux, macOS) so [`LIST_NAMES_MAX`] names come to 4.18 MB, under
+    /// [`LIST_NAME_BYTES_MAX`]; the bytes bound is for Windows, whose 255 UTF-16 units are up to 765 bytes.
+    fn page_names(
         &self,
-        files_max: usize,
-        manifest_bytes_max: u64,
-    ) -> Result<FolderListing, CacheError> {
+        after: Option<&str>,
+        names_max: usize,
+        name_bytes_max: usize,
+    ) -> Result<(Vec<String>, bool), CacheError> {
         let rd = fs::read_dir(&self.dir).map_err(io_err("read folder", &self.dir))?;
-        let mut files = Vec::new();
-        let (mut looked_at, mut unread, mut manifest_bytes) = (0usize, 0usize, 0u64);
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        let (mut bytes, mut more) = (0usize, false);
         for item in rd {
             let item = item.map_err(io_err("read folder", &self.dir))?;
             let Some(file_name) = item.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let is_cache = file_name.ends_with(SUFFIX);
+            if after.is_some_and(|after| file_name.as_str() <= after) {
+                continue;
+            }
             // The kind comes with the folder's own listing: no file is touched to skip a folder or a partial.
             let Ok(kind) = item.file_type() else {
                 continue;
@@ -2909,78 +3572,116 @@ impl CacheRoot {
             let wanted = if file_name.ends_with(PARTIAL_END) {
                 false
             } else if kind.is_symlink() {
-                is_cache
+                file_name.ends_with(SUFFIX)
             } else {
                 kind.is_file()
             };
             if !wanted {
                 continue;
             }
-            if looked_at == files_max {
-                unread += 1;
-                continue;
+            bytes += file_name.len();
+            names.insert(file_name);
+            while names.len() > names_max || bytes > name_bytes_max {
+                let Some(last) = names.pop_last() else { break };
+                bytes -= last.len();
+                more = true;
             }
-            looked_at += 1;
-            let path = item.path();
+        }
+        Ok((names.into_iter().collect(), more))
+    }
+
+    /// [`CacheRoot::list_after`] with the bounds as arguments, which a test sets small.
+    fn list_within(
+        &self,
+        files_max: usize,
+        bytes_max: u64,
+        after: Option<&str>,
+    ) -> Result<FolderListing, CacheError> {
+        let files_max = files_max.max(1);
+        let (names, more) = self.page_names(after, LIST_NAMES_MAX, LIST_NAME_BYTES_MAX)?;
+        let mut files = Vec::new();
+        let mut budget = Budget::new(bytes_max);
+        let mut looked_at = 0usize;
+        // The last name the page went through; the next page begins after it.
+        let mut cursor = after.map(str::to_owned);
+        let mut stopped_at = names.len();
+        for (at, file_name) in names.iter().enumerate() {
+            let is_cache = file_name.ends_with(SUFFIX);
+            if is_cache && looked_at == files_max {
+                stopped_at = at;
+                break;
+            }
+            let path = self.dir.join(file_name);
             let modified = |m: fs::Metadata| {
                 m.modified()
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_secs())
             };
-            if kind.is_symlink() {
-                files.push(Listed {
-                    file_name,
-                    modified_unix: item.metadata().ok().and_then(modified),
-                    listing: Err(CacheError::PathEscape {
-                        path,
-                        why: Escape::Symlink,
-                    }),
-                });
-                continue;
-            }
             let mut file = match open_file(&path) {
                 Ok(file) => file,
                 // Gone between the folder's listing and the open: not there.
-                Err(CacheError::NotFound { .. }) => continue,
-                // Swapped for a link or a pipe since: a cache file's name says what it was, any other is no cache file.
-                Err(e) if is_cache => {
-                    files.push(Listed {
-                        file_name,
-                        modified_unix: None,
-                        listing: Err(e),
-                    });
+                Err(CacheError::NotFound { .. }) => {
+                    cursor = Some(file_name.clone());
                     continue;
                 }
-                Err(_) => continue,
-            };
-            if !is_cache && !slot_magic(&mut file) {
-                continue;
-            }
-            let listing = match manifest_len(&mut file, &path) {
-                // A manifest past the cap is refused unread, so it costs the budget nothing.
-                Ok(Some(n)) if n <= MANIFEST_MAX => {
-                    if n > manifest_bytes_max - manifest_bytes {
-                        unread += 1;
-                        continue;
-                    }
-                    manifest_bytes += n;
-                    read_listing(&mut file, &path)
+                // A link, or a name swapped for a link or a pipe since: a cache file's name says what it was,
+                // any other is no cache file.
+                Err(e) if is_cache => {
+                    looked_at += 1;
+                    files.push(Listed {
+                        file_name: file_name.clone(),
+                        modified_unix: fs::symlink_metadata(&path).ok().and_then(modified),
+                        listing: Err(e),
+                    });
+                    cursor = Some(file_name.clone());
+                    continue;
                 }
-                Ok(_) => read_listing(&mut file, &path),
-                Err(e) => Err(e),
+                Err(_) => {
+                    cursor = Some(file_name.clone());
+                    continue;
+                }
             };
+            if !is_cache {
+                if !slot_magic(&mut file) {
+                    cursor = Some(file_name.clone());
+                    continue;
+                }
+                if looked_at == files_max {
+                    stopped_at = at;
+                    break;
+                }
+            }
+            let listing = match read_listing(&mut file, &path, &mut budget) {
+                Ok(listing) => Ok(listing),
+                Err(Stop::Failed(e)) => Err(e),
+                // The file's own bytes do not fit what is left: this is where the next page starts.
+                Err(Stop::Over) => {
+                    stopped_at = at;
+                    break;
+                }
+            };
+            looked_at += 1;
             files.push(Listed {
-                file_name,
+                file_name: file_name.clone(),
                 modified_unix: file.metadata().ok().and_then(modified),
                 listing,
             });
+            cursor = Some(file_name.clone());
         }
-        files.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+        let unread = names[stopped_at..]
+            .iter()
+            .filter(|n| n.ends_with(SUFFIX))
+            .count();
+        let next = (stopped_at < names.len() || more)
+            .then_some(cursor)
+            .flatten();
         Ok(FolderListing {
             files,
-            truncated: unread > 0,
+            truncated: next.is_some(),
             unread,
+            next,
+            charged: budget.charged,
         })
     }
 
