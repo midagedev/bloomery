@@ -32,6 +32,9 @@ pub struct Wants {
     pub image: Option<u64>,
     /// `BLOOMERY_METAL_MX8`, the value the process holds: the layout of an MXFP8 coda.
     pub mx8: Option<&'static str>,
+    /// `--cache-ram` and `--slot-save-path`: the flags given, as the words a refusal names them in
+    /// ([`super::flags::cache_asked`]); `None` asks for no saved sequence state.
+    pub cache: Option<&'static str>,
 }
 
 /// The classes a start gives a fit refusal. The type is the plan's ([`crate::plan::Unfit`]); the
@@ -104,6 +107,15 @@ pub fn of_path(path: &Path, wants: &Wants, cap: usize, free: u64) -> Result<Fits
     if wants.image.is_some() && !takes.image {
         return Err(Unfit::Usage(format!(
             "{}: a {named} file takes no image input on Metal (--mmproj)",
+            path.display()
+        )));
+    }
+    if let Some(flags) = wants.cache
+        && !takes.cache
+    {
+        return Err(Unfit::Usage(format!(
+            "{}: a {named} file keeps no saved sequence state on Metal yet: its session has no byte \
+             form of its sequence, which {flags} would hold",
             path.display()
         )));
     }
@@ -279,8 +291,9 @@ mod tests {
 
     /// A flag a family does not take is refused in its own class before the shape is read: a draft
     /// of a file whose family serves none is a usage refusal, the MXFP8 lever beside a file with no
-    /// such coda a lever's; where the family takes the flag, the flag refuses nothing and the file's
-    /// shape is judged. Mutant: `takes` swapped, or the gate dropped.
+    /// such coda a lever's, the cache flags of a family with no byte form of its sequence a usage
+    /// refusal too; where the family takes the flag, the flag refuses nothing and the file's shape
+    /// is judged. Mutant: `takes` swapped, or the gate dropped.
     #[test]
     fn a_flag_the_family_does_not_take_is_refused_in_its_class() {
         let dir = scratch("flags");
@@ -298,6 +311,10 @@ mod tests {
             image: Some(1 << 30),
             ..Wants::default()
         };
+        let cache = Wants {
+            cache: Some("--cache-ram and --slot-save-path"),
+            ..Wants::default()
+        };
         let a = bare_file(&dir, no_draft);
         let b = bare_file(&dir, other);
         for path in [&a, &b] {
@@ -313,6 +330,31 @@ mod tests {
         assert!(
             refused.to_string().contains("BLOOMERY_METAL_MX8=rows"),
             "{refused}"
+        );
+        // The cache flags: a family whose session keeps no byte form of its sequence (the default
+        // session and qwen4exp) refuses them in the usage class, naming the flags, before the shape
+        // is read; the family that keeps one (the first row) is refused nothing by them and its
+        // shape is judged. Mutants: `takes.cache` read the wrong way, the gate dropped.
+        let qwen4 = bare_file(&dir, crate::arch::FAMILIES[1].arch);
+        for path in [&b, &qwen4] {
+            let refused = of_path(path, &cache, 4096, u64::MAX).unwrap_err();
+            assert_eq!(refused.code(), Code::Usage, "{refused}");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("--cache-ram and --slot-save-path"),
+                "{refused}"
+            );
+            assert!(
+                refused.to_string().contains("no saved sequence state"),
+                "{refused}"
+            );
+        }
+        assert!(crate::arch::FAMILIES[0].cache && !crate::arch::FAMILIES[1].cache);
+        assert_eq!(
+            of_path(&a, &cache, 4096, u64::MAX).unwrap_err().code(),
+            Code::Unsupported,
+            "a family that keeps a byte form is refused nothing by the flags"
         );
         for (path, wants) in [(&a, &mx8), (&b, &draft), (&a, &Wants::default())] {
             let judged = of_path(path, wants, 4096, u64::MAX).unwrap_err();

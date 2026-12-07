@@ -19,9 +19,9 @@ owner	ctx	0	\bchoose_ctx\w*\(|\bfit_at\(	placement sizing and the context: the c
 owner	ctx_floor	1	\bfit_rooms\(|\bresolve_kv\(|\bfrom_levers_with\(|\bKvDefault::SERVER\b|\bKvDefault::of\(	the K/V floor: the plan spreads the routed experts at a floor below the serving context (BLOOMERY_KV_FLOOR; unset, KvDefault::SERVER, 8,192 positions) and the stores grow past it on demand (rooms fitted a page at a time, room/kv.rs fit_rooms; dense attention demotes card experts through the residency machine, selecting attention spills K/V to the host)
 owner	tools	0	\bToolFormat::|\bchat_of\(|\bchat_from_template\(|ChatSurface::read\(	tool calls: the chat surface reads the template's markup (serve ToolFormat)
 owner	images	1	\bvision_seat::|const PROJECTORS: &'static \[&'static str\] = &\[[a-z]|\bTowerMedia\b|image: true	image input where the family has a vision tower (vision_seat, --mmproj)
-owner	prompt_cache	1	&a\.cache, true\)|\btakes_cache_ram\(	the prompt cache: the seat saves a finished sequence's state in host RAM (Seat::snapshot, --cache-ram) and a later request with the same prefix resumes from it
-owner	slot_file	1	\bfn save_state\(&mut self, out: &mut dyn Write\)|\bfn save_slot_state\(	slot files: the seat writes a slot's sequence state to a file and reads it back (Seat::save_state and restore_state, --slot-save-path; a TargetEngine's are target_seq's save_slot_state and restore_state, over the target's byte form)
-owner	cache_file	1	\bfn read_saved\(	cache files: the seat writes a cached state's bytes (Saved::write_state) and reads them back as a state a resume puts back (Seat::read_saved), so POST /cache/save and /cache/load keep a named cache across a restart (--slot-save-path)
+owner	prompt_cache	1	&a\.cache, true\)|\btakes_cache_ram\(|\bfn seq_bytes_mut\(&mut self\) -> Option<&mut dyn runtime::seqbytes::SeqBytes>	the prompt cache: the seat saves a finished sequence's state in host RAM (Seat::snapshot, --cache-ram) and a later request with the same prefix resumes from it; a Metal target's resume reads its byte form back (Target::seq_bytes_mut)
+owner	slot_file	1	\bfn save_state\(&mut self, out: &mut dyn Write\)|\bfn seq_bytes\(&self\) -> Option<&dyn runtime::seqbytes::SeqBytes>	slot files: the seat writes a slot's sequence state to a file and reads it back (Seat::save_state and restore_state, --slot-save-path); a Metal target's file holds its byte form (Target::seq_bytes)
+owner	cache_file	1	\bfn read_saved\(|\bfn seq_bytes\(&self\) -> Option<&dyn runtime::seqbytes::SeqBytes>	cache files: the seat writes a cached state's bytes (Saved::write_state) and reads them back as a state a resume puts back (Seat::read_saved), so POST /cache/save and /cache/load keep a named cache across a restart (--slot-save-path); a Metal target's bytes are its byte form (Target::seq_bytes)
 owner	kv_share	1	\bfn share_prefix\(&mut self, from: usize, n: usize\)	K/V sharing between slots: a second slot takes a common prefix from the first slot's rows instead of prefilling it (Seat::share_keep and share_prefix)
 owner	draft_sampled	1	\bfn drafts_sampled\(&self\) -> bool	drafting under sampling: a request with temperature above 0 runs the draft too (Seat::drafts_sampled), not the plain step
 owner	giveback	1	\bset_kv_giveback\(	K/V give-back: --kv-giveback reset restores the card experts a long sequence demoted for its K/V pages when a reset ends the sequence (set_kv_giveback); applies where the plan fits K/V rooms (ctx_floor)
@@ -547,9 +547,9 @@ cell	qwen35moe	metal	ctx	missing	unset, the cache holds at most 32768 rows; --ct
 cell	qwen35moe	metal	ctx_floor	na	one pool of unified memory: every weight is resident, there is no host tier	
 cell	qwen35moe	metal	tools	attached	crates/metal/src/bin/bloomery_serve_metal.rs	ChatSurface::read(
 cell	qwen35moe	metal	images	missing	--mmproj takes qwen4exp files only (metal/src/arch/mod.rs DEFAULT image: false)	
-cell	qwen35moe	metal	prompt_cache	missing	the session keeps no byte form of its sequence (runtime::seqbytes::SeqBytes; Target::seq_bytes is None), so the start refuses --cache-ram by name (bloomery_serve_metal.rs takes_cache); the Inkling 2 session has one	
-cell	qwen35moe	metal	slot_file	missing	the session keeps no byte form of its sequence (Target::seq_bytes is None), so the start refuses --slot-save-path by name (bloomery_serve_metal.rs no_slot_files)	
-cell	qwen35moe	metal	cache_file	missing	the session keeps no byte form of its sequence (Target::seq_bytes is None), so the start refuses --slot-save-path by name (bloomery_serve_metal.rs no_slot_files)	
+cell	qwen35moe	metal	prompt_cache	missing	the session keeps no byte form of its sequence (runtime::seqbytes::SeqBytes; Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --cache-ram by name (agent::fit::of_path before the fetch, agent::flags::hold_cache at the open); the Inkling 2 session has one	
+cell	qwen35moe	metal	slot_file	missing	the session keeps no byte form of its sequence (Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --slot-save-path by name (agent::fit::of_path before the fetch, Args::refuse_slot_files at the open)	
+cell	qwen35moe	metal	cache_file	missing	the session keeps no byte form of its sequence (Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --slot-save-path by name (agent::fit::of_path before the fetch, Args::refuse_slot_files at the open)	
 cell	qwen35moe	metal	kv_share	na	the Mac server runs one slot over one pool of memory: there is no second slot to share with	
 cell	qwen35moe	metal	draft_sampled	missing	a request that samples reads the logits row, which leaves the draft off until the next reset (bloomery_serve_metal.rs)	
 cell	qwen35moe	metal	giveback	na	one pool of unified memory: no K/V room past a floor, so no room is given back	
@@ -571,14 +571,14 @@ cell	qwen38	metal	ctx	missing	unset, the cache holds at most 32768 rows; --ctx a
 cell	qwen38	metal	ctx_floor	na	one pool of unified memory: every weight is resident, there is no host tier	
 cell	qwen38	metal	tools	attached	crates/metal/src/bin/bloomery_serve_metal.rs	ChatSurface::read(
 cell	qwen38	metal	images	attached	crates/metal/src/arch/mod.rs	image: true
-cell	qwen38	metal	prompt_cache	missing	the session keeps no byte form of its sequence (runtime::seqbytes::SeqBytes; Target::seq_bytes is None), so the start refuses --cache-ram by name (bloomery_serve_metal.rs takes_cache); the Inkling 2 session has one	
-cell	qwen38	metal	slot_file	missing	the session keeps no byte form of its sequence (Target::seq_bytes is None), so the start refuses --slot-save-path by name (bloomery_serve_metal.rs no_slot_files)	
-cell	qwen38	metal	cache_file	missing	the session keeps no byte form of its sequence (Target::seq_bytes is None), so the start refuses --slot-save-path by name (bloomery_serve_metal.rs no_slot_files)	
+cell	qwen38	metal	prompt_cache	missing	the session keeps no byte form of its sequence (runtime::seqbytes::SeqBytes; Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --cache-ram by name (agent::fit::of_path before the fetch, agent::flags::hold_cache at the open); the Inkling 2 session has one	
+cell	qwen38	metal	slot_file	missing	the session keeps no byte form of its sequence (Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --slot-save-path by name (agent::fit::of_path before the fetch, Args::refuse_slot_files at the open)	
+cell	qwen38	metal	cache_file	missing	the session keeps no byte form of its sequence (Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --slot-save-path by name (agent::fit::of_path before the fetch, Args::refuse_slot_files at the open)	
 cell	qwen38	metal	kv_share	na	the Mac server runs one slot over one pool of memory: there is no second slot to share with	
 cell	qwen38	metal	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	qwen38	metal	giveback	na	one pool of unified memory: no K/V room past a floor, so no room is given back	
 cell	qwen38	metal	cut	attached	crates/metal/src/arch/qwen4exp/session.rs	fn keepable(
-row	inkling2	metal	crates/metal/src/arch/inkling2/ crates/metal/src/session/ crates/metal/src/arch/mod.rs crates/metal/src/bin/bloomery_serve_metal.rs crates/serve/src/target_seq.rs crates/model/src/arch/inkling2/
+row	inkling2	metal	crates/metal/src/arch/inkling2/ crates/metal/src/session/ crates/metal/src/arch/mod.rs crates/metal/src/bin/bloomery_serve_metal.rs crates/model/src/arch/inkling2/
 name	inkling2	metal	bloomery-serve-metal	Inkling 2 Mini
 cell	inkling2	metal	host	na	one pool of unified memory: every weight is resident, there is no host tier	
 cell	inkling2	metal	nvme	na	one pool of unified memory: every weight is resident, there is no host tier	
@@ -595,9 +595,9 @@ cell	inkling2	metal	ctx	missing	unset, the cache holds at most 32768 rows; --ctx
 cell	inkling2	metal	ctx_floor	na	one pool of unified memory: every weight is resident, there is no host tier	
 cell	inkling2	metal	tools	attached	crates/metal/src/bin/bloomery_serve_metal.rs	ChatSurface::read(
 cell	inkling2	metal	images	missing	the Metal inkling2 session takes no --mmproj (metal/src/arch/mod.rs image: false)	
-cell	inkling2	metal	prompt_cache	attached	crates/metal/src/bin/bloomery_serve_metal.rs	&a.cache, true)
-cell	inkling2	metal	slot_file	attached	crates/serve/src/target_seq.rs	fn save_slot_state(
-cell	inkling2	metal	cache_file	attached	crates/serve/src/target_seq.rs	fn read_saved(
+cell	inkling2	metal	prompt_cache	attached	crates/metal/src/arch/inkling2/target.rs	fn seq_bytes_mut(&mut self) -> Option<&mut dyn runtime::seqbytes::SeqBytes>
+cell	inkling2	metal	slot_file	attached	crates/metal/src/arch/inkling2/target.rs	fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>
+cell	inkling2	metal	cache_file	attached	crates/metal/src/arch/inkling2/target.rs	fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>
 cell	inkling2	metal	kv_share	na	the Mac server runs one slot over one pool of memory: there is no second slot to share with	
 cell	inkling2	metal	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	inkling2	metal	giveback	na	one pool of unified memory: no K/V room past a floor, so no room is given back	

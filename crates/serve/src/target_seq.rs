@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use runtime::seqbytes::{SeqBytes, StateFault};
 
+use crate::slotfile::Counting;
 use crate::{EngineError, Keeps, Saved, SavedState, StateBytes, StateError};
 
 /// A target's byte-form failure as the server's: the request's refusal of bytes that are no state
@@ -18,20 +19,6 @@ fn state_error(e: StateFault) -> StateError {
         StateFault::Format(m) => StateError::Format(m),
         StateFault::Io(e) => StateError::Io(e),
         StateFault::Engine(m) => StateError::Engine(EngineError(m)),
-    }
-}
-
-/// A reader that counts the bytes read through it.
-struct Counted<'a> {
-    inner: &'a mut dyn Read,
-    n: u64,
-}
-
-impl Read for Counted<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.n += n as u64;
-        Ok(n)
     }
 }
 
@@ -65,11 +52,11 @@ pub(crate) fn restore_state(
     seq: &mut dyn SeqBytes,
     input: &mut dyn Read,
 ) -> Result<SavedState, StateError> {
-    let mut counted = Counted { inner: input, n: 0 };
+    let mut counted = Counting::new(input);
     let at = seq.restore(&mut counted).map_err(state_error)?;
     Ok(SavedState {
         n_tokens: at as usize,
-        n_bytes: counted.n,
+        n_bytes: counted.bytes,
     })
 }
 

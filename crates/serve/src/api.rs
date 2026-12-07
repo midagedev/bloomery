@@ -530,6 +530,7 @@ impl Server {
             slot_save_path: config.slot_save_path,
             side: None,
             starts: flag::Starts::default(),
+            no_slot_files: None,
             api_keys: config.api_keys,
             info,
             start_unix: unix_now(),
@@ -577,6 +578,19 @@ impl Server {
         Arc::get_mut(&mut self.state)
             .expect("the state is shared only once the server starts")
             .starts = starts;
+        self
+    }
+
+    /// The server with `why` as the reason its slot and cache file routes answer 501 when it has
+    /// no slot save directory: a caller whose engine keeps no saved state to put in a file says so
+    /// (`This server does not support <route>: <why>`) instead of naming a flag that start refuses
+    /// ([`Server::with_starts`]'s `slot_save`). Unset, the answer names the flag the caller's
+    /// [`flag::Starts`] gives, or that the server has no slot save directory.
+    #[must_use]
+    pub fn with_no_slot_files(mut self, why: &'static str) -> Server {
+        Arc::get_mut(&mut self.state)
+            .expect("the state is shared only once the server starts")
+            .no_slot_files = Some(why);
         self
     }
 
@@ -885,6 +899,9 @@ struct State {
     /// The flags the caller starts the optional parts with, which the 501 answers name
     /// ([`Server::with_starts`]).
     starts: flag::Starts,
+    /// Why the server has no slot save directory and can have none ([`Server::with_no_slot_files`]),
+    /// which the 501 of a slot or cache file route says in place of a flag to start it with.
+    no_slot_files: Option<&'static str>,
     /// The API keys every request is checked against before it dispatches;
     /// an empty set checks nothing.
     api_keys: ApiKeys,
@@ -961,6 +978,16 @@ impl SlotQueue {
 }
 
 impl State {
+    /// The 501 text of a route that needs the slot save directory (`what`, held by `part`) the
+    /// server has none of: the caller's reason it can have none ([`Server::with_no_slot_files`]),
+    /// else the flag its command line starts one with, else that it has none.
+    pub(crate) fn no_slot_dir(&self, what: &str, part: &str) -> String {
+        match self.no_slot_files {
+            Some(why) => format!("This server does not support {what}: {why}"),
+            None => flag::Starts::not_served(what, part, self.starts.slot_save.as_slice()),
+        }
+    }
+
     /// The positions the slots can hold in all, every slot the whole
     /// `ctx_max`: the KV cache's room `/metrics`' usage ratio is read against.
     fn room(&self) -> usize {
@@ -5314,11 +5341,7 @@ fn slot_action(state: &State, req: &Request, w: &mut TcpStream, id: &str) -> io:
                 param: None,
                 code: 501,
                 kind: "not_supported_error",
-                message: flag::Starts::not_served(
-                    "slots action",
-                    "slot save directory",
-                    state.starts.slot_save.as_slice(),
-                ),
+                message: state.no_slot_dir("slots action", "slot save directory"),
             },
         );
     };

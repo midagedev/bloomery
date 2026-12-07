@@ -58,9 +58,12 @@
 //! `POST /cache/save`, `/cache/load` and the slot actions, which keep and read the same
 //! bytes in a file. A saved sequence is restored whole: the cache holds no point to cut
 //! it back to. The other families' sessions keep no byte form of their sequence yet, so
-//! `--cache-ram` and `--slot-save-path` on their files are refused by name at the start;
-//! `--cache-ram` with a draft is refused too (a draft holds rows a restored state does not
-//! carry).
+//! `--cache-ram` and `--slot-save-path` on their files are refused by name (64) by the start's
+//! fit check, before a model picked by name is fetched (`agent::fit::of_path`, the family's
+//! `Takes::cache`; a file named by `--hf` is read after its download, as for `--draft`), and
+//! again at the open; their servers answer the slot and cache file routes 501 saying they keep no
+//! saved sequence state. A `--slot-save-path` that is no directory is refused (64) before
+//! anything is fetched or loaded (`agent::flags::check_files`).
 //!
 //! `--mmproj FILE` takes images with a Qwen4 (`qwen4exp`) file: the encoder
 //! file's seat is held against the text model (`vision::seat`), its tower opens
@@ -153,13 +156,19 @@ mod cli {
         TargetEngine,
     };
 
-    /// What this server starts the optional parts with: no embedding model (`parse` takes no flag
-    /// for one), and the slot save directory `--slot-save-path` names, so the 501 of a slot or
-    /// cache file route says that flag.
+    /// What a family that keeps a byte form of its sequence starts the optional parts with: no
+    /// embedding model (`parse` takes no flag for one), and the slot save directory
+    /// `--slot-save-path` names, so the 501 of a slot or cache file route says that flag.
     const STARTS: serve::flag::Starts = serve::flag::Starts {
         side_model: &[],
         slot_save: Some("--slot-save-path"),
     };
+
+    /// Why the other families' servers have no slot save directory: their start refuses
+    /// `--slot-save-path` (and `--cache-ram`) by name, so the 501 of a slot or cache file route
+    /// says this and names no flag to start one with.
+    const NO_SAVED_STATE: &str = "this model family keeps no saved sequence state on the Mac \
+        server yet, so there is nothing to put in a file";
 
     pub(super) fn run() -> ExitCode {
         serve::event::enable();
@@ -257,18 +266,25 @@ mod cli {
         )?))
     }
 
-    /// The server over `engine` on the `listener` the start bound first, with [`STARTS`] as the
-    /// flags its 501 answers name.
+    /// The server over `engine` on the `listener` the start bound first. Its 501 answers for a slot
+    /// or cache file route name the flag that starts them ([`STARTS`]) only where the file's
+    /// `family` takes it ([`bloomery_metal::arch::Takes::cache`]); any other family's say they have
+    /// nothing to keep ([`NO_SAVED_STATE`]), since its start refuses that flag.
     fn bind(
         engine: Box<dyn serve::Engine>,
         config: ServerConfig,
         slots: SlotConfig,
         listener: Listener,
         script_filter: Option<serve::script::ScriptFilter>,
+        family: &str,
     ) -> Result<Server, String> {
-        let server = Server::bind_listener(listener, engine, config, slots)
-            .map_err(|e| e.to_string())?
-            .with_starts(STARTS);
+        let server =
+            Server::bind_listener(listener, engine, config, slots).map_err(|e| e.to_string())?;
+        let server = if bloomery_metal::arch::takes(Some(family)).cache {
+            server.with_starts(STARTS)
+        } else {
+            server.with_no_slot_files(NO_SAVED_STATE)
+        };
         Ok(match script_filter {
             Some(f) => server.with_script_filter(f),
             None => server,
@@ -309,7 +325,7 @@ mod cli {
             ));
         }
         let arch = split.architecture().unwrap_or("unnamed");
-        bloomery_metal::agent::flags::hold_cache(arch, &a.cache, false)?;
+        bloomery_metal::agent::flags::hold_cache(arch, &a.cache)?;
         a.refuse_slot_files(arch)?;
         let judged = fit::at_open(split, path, a.ctx, CTX_DEFAULT)?;
         if let Some(note) = judged.note() {
@@ -425,7 +441,7 @@ mod cli {
             slot_save_path: None,
             api_keys: a.api_keys,
         };
-        let server = bind(engine, config, slots, listener, a.script_filter)?;
+        let server = bind(engine, config, slots, listener, a.script_filter, &arch)?;
         let addr = server.local_addr().map_err(|e| e.to_string())?;
         eprintln!("bloomery-serve-metal: listening on http://{addr}");
         Ok(server)
@@ -454,20 +470,14 @@ mod cli {
         use super::{Args, CTX_DEFAULT, bind, fit};
 
         /// What a cache file of this server belongs to ([`cacheid::identity_of`]). A
-        /// `--slot-save-path` that is no directory is refused by name here, before the load.
+        /// `--slot-save-path` that is no directory was refused before the fetch
+        /// (`flags::check_files`).
         fn cache_identity(
-            dir: &std::path::Path,
             model: &std::path::Path,
             ctx: usize,
             n_vocab: usize,
             session: &Session,
         ) -> Result<serve::cachefile::Identity, Refusal> {
-            if !dir.is_dir() {
-                return Err(Refusal::new(
-                    Code::Usage,
-                    format!("--slot-save-path {}: no such directory", dir.display()),
-                ));
-            }
             Ok(cacheid::identity_of(model, ctx, n_vocab, session)?)
         }
 
@@ -486,7 +496,8 @@ mod cli {
                     ),
                 ));
             }
-            bloomery_metal::agent::flags::hold_cache(ARCH, &a.cache, true)?;
+            bloomery_metal::agent::flags::hold_cache(ARCH, &a.cache)?;
+            a.refuse_slot_files(ARCH)?;
             let path = &model.path;
             let split = file.header();
             let judged = fit::at_open(split, path, a.ctx, CTX_DEFAULT)?;
@@ -524,7 +535,7 @@ mod cli {
             let head_rows = session.vocab_cut();
             let identity = match &a.slot_save_path {
                 None => None,
-                Some(dir) => Some(cache_identity(dir, path, ctx, head_rows, &session)?),
+                Some(_) => Some(cache_identity(path, ctx, head_rows, &session)?),
             };
             let engine = TargetEngine::new(
                 session,
@@ -553,7 +564,7 @@ mod cli {
                 slot_save_path: a.slot_save_path,
                 api_keys: a.api_keys,
             };
-            let server = bind(engine, config, slots, listener, a.script_filter)?;
+            let server = bind(engine, config, slots, listener, a.script_filter, ARCH)?;
             let addr = server.local_addr().map_err(|e| e.to_string())?;
             eprintln!("bloomery-serve-metal: listening on http://{addr}");
             Ok(server)
@@ -598,7 +609,7 @@ mod cli {
                     ),
                 ));
             }
-            bloomery_metal::agent::flags::hold_cache(ARCH, &a.cache, false)?;
+            bloomery_metal::agent::flags::hold_cache(ARCH, &a.cache)?;
             a.refuse_slot_files(ARCH)?;
             let path = &model.path;
             let split = file.header();
@@ -665,7 +676,7 @@ mod cli {
                 slot_save_path: None,
                 api_keys: a.api_keys,
             };
-            let server = bind(engine, config, slots, listener, a.script_filter)?;
+            let server = bind(engine, config, slots, listener, a.script_filter, ARCH)?;
             let addr = server.local_addr().map_err(|e| e.to_string())?;
             eprintln!("bloomery-serve-metal: listening on http://{addr}");
             Ok(server)
@@ -725,12 +736,13 @@ mod cli {
             flags::parse(None, &args)
         }
 
-        /// The server's answer to `method path`, whole: its status and body.
-        fn ask(addr: SocketAddr, method: &str, path: &str) -> (u16, String) {
+        /// The server's answer to `method path` with `body`, whole: its status and body.
+        fn ask(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
             let mut s = TcpStream::connect(addr).expect("connect");
             let request = format!(
                 "{method} {path} HTTP/1.0\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
-                 Content-Length: 2\r\n\r\n{{}}"
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
             );
             s.write_all(request.as_bytes()).expect("write");
             let mut raw = String::new();
@@ -762,20 +774,34 @@ mod cli {
             );
         }
 
-        /// The Metal server's 501 answers name no flag its command line refuses: it takes no
-        /// embedding model, says it has none, and every flag a 501 does name (the slot save
-        /// directory's `--slot-save-path`) is one `parse` takes. Mutant: [`STARTS`] naming
-        /// `--embd-model`, which the server ends 64 on.
+        /// Each of the three starts binds its server with its own family, which decides what the 501
+        /// of a slot or cache file route says, and holds the cache flags against that same family
+        /// (`hold_cache` and `refuse_slot_files`). Read as text, since a start needs a model.
+        /// Mutants: a start that binds with another start's family, or none.
         #[test]
-        fn the_501_answers_name_no_flag_the_server_refuses() {
-            for flag in ["--embd-model", "--embd-hf"] {
-                let e = parsed(&["-m", "x", flag, "y"]).expect_err(flag);
-                assert!(
-                    e.message.starts_with(&format!("unknown flag {flag}")),
-                    "{}",
-                    e.message
-                );
+        fn every_start_binds_and_holds_the_cache_flags_with_its_own_family() {
+            let src = include_str!("bloomery_serve_metal.rs");
+            let bound = |family: &str| {
+                [
+                    "bind(engine, config, slots, listener, a.script_filter, ",
+                    family,
+                    ")?",
+                ]
+                .concat()
+            };
+            let held = |family: &str| ["flags::hold_cache(", family, ", &a.cache)?"].concat();
+            let refused = |family: &str| ["a.refuse_slot_files(", family, ")?"].concat();
+            for (family, binds) in [("&arch", 1), ("ARCH", 2)] {
+                assert_eq!(src.matches(&bound(family)).count(), binds, "{family}");
             }
+            assert_eq!(src.matches(&held("arch")).count(), 1, "the generic start");
+            assert_eq!(src.matches(&held("ARCH")).count(), 2, "the two families");
+            assert_eq!(src.matches(&refused("arch")).count(), 1);
+            assert_eq!(src.matches(&refused("ARCH")).count(), 2);
+        }
+
+        /// A server over the mock engine bound as the start of `family` binds it.
+        fn served_as(family: &str) -> SocketAddr {
             let config = ServerConfig {
                 model_alias: "mock".to_owned(),
                 model_path: "mock.gguf".to_owned(),
@@ -787,35 +813,91 @@ mod cli {
                 api_keys: ApiKeys::default(),
             };
             let listener = Listener::early(("127.0.0.1", 0)).expect("a listener");
-            let addr = bind(
+            bind(
                 Box::new(MockEngine::new(64)),
                 config,
                 SlotConfig::default(),
                 listener,
                 None,
+                family,
             )
             .expect("bind")
             .spawn()
-            .expect("spawn");
-            for (method, path, says) in [
-                ("POST", "/v1/embeddings", "it has no embeddings side model"),
-                ("POST", "/embedding", "it has no embeddings side model"),
-                (
-                    "POST",
-                    "/slots/0?action=save",
-                    "Start it with `--slot-save-path`",
-                ),
-                ("GET", "/cache/files", "Start it with `--slot-save-path`"),
-            ] {
-                let (status, body) = ask(addr, method, path);
-                assert_eq!(status, 501, "{path}: {body}");
-                assert!(body.contains(says), "{path}: {body}");
-                for flag in body.split('`').skip(1).step_by(2) {
-                    let taken = parsed(&["-m", "x", flag, "y"]);
+            .expect("spawn")
+        }
+
+        /// The Metal server's 501 answers name no flag its start refuses, for each of the three
+        /// starts: it takes no embedding model and says it has none; a slot or cache file route of
+        /// the family that keeps a byte form of its sequence (Inkling 2) names the one flag that
+        /// starts it, which `parse` takes and its start does not refuse; the routes of every other
+        /// family say it keeps no saved sequence state and name no flag, since its start refuses
+        /// `--slot-save-path` by name. Mutants: [`STARTS`] naming `--embd-model`, which the server
+        /// ends 64 on; a `bind` that gives every family the flag (the dead-end advice).
+        #[test]
+        fn the_501_answers_name_no_flag_the_server_refuses() {
+            for flag in ["--embd-model", "--embd-hf"] {
+                let e = parsed(&["-m", "x", flag, "y"]).expect_err(flag);
+                assert!(
+                    e.message.starts_with(&format!("unknown flag {flag}")),
+                    "{}",
+                    e.message
+                );
+            }
+            let with_dir = parsed(&["-m", "x", "--slot-save-path", "/d"]).expect("parses");
+            // The three starts: the generic one (any family but the two below), qwen4exp, inkling2.
+            for family in ["qwen35moe", qwen4::ARCH, ink2::ARCH] {
+                let keeps = bloomery_metal::arch::takes(Some(family)).cache;
+                assert_eq!(
+                    with_dir.refuse_slot_files(family).is_ok(),
+                    keeps,
+                    "{family}: the start takes the flag exactly where the family keeps a state"
+                );
+                let addr = served_as(family);
+                for (method, path, body) in [
+                    ("POST", "/v1/embeddings", "{}"),
+                    ("POST", "/embedding", "{}"),
+                ] {
+                    let (status, text) = ask(addr, method, path, body);
+                    assert_eq!(status, 501, "{family} {path}: {text}");
                     assert!(
-                        taken.is_ok() || !taken.err().unwrap().message.contains("unknown flag"),
-                        "{path} names {flag}, which the server refuses: {body}"
+                        text.contains("it has no embeddings side model"),
+                        "{family} {path}: {text}"
                     );
+                }
+                for (method, path, body) in [
+                    ("POST", "/slots/0?action=save", "{}"),
+                    ("POST", "/slots/0?action=restore", "{}"),
+                    ("GET", "/cache/files", "{}"),
+                    ("POST", "/cache/save", r#"{"file":"x","all":true}"#),
+                    ("POST", "/cache/load", r#"{"file":"x"}"#),
+                    ("POST", "/cache/files/delete", r#"{"file":"x"}"#),
+                ] {
+                    let (status, text) = ask(addr, method, path, body);
+                    assert_eq!(status, 501, "{family} {path}: {text}");
+                    let named: Vec<&str> = text.split('`').skip(1).step_by(2).collect();
+                    if keeps {
+                        assert!(
+                            text.contains("Start it with `--slot-save-path`"),
+                            "{family} {path}: {text}"
+                        );
+                        for flag in named {
+                            let taken = parsed(&["-m", "x", flag, "y"]);
+                            assert!(
+                                taken.is_ok()
+                                    || !taken.err().unwrap().message.contains("unknown flag"),
+                                "{family} {path} names {flag}, which the server refuses: {text}"
+                            );
+                        }
+                    } else {
+                        assert!(
+                            text.contains("keeps no saved sequence state on the Mac server yet"),
+                            "{family} {path}: {text}"
+                        );
+                        assert!(
+                            named.is_empty() && !text.contains("--slot-save-path"),
+                            "{family} {path} names a flag its start refuses: {text}"
+                        );
+                    }
                 }
             }
         }

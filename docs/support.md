@@ -175,10 +175,10 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 
 **Cache and state**
 
-- Prompt cache (`prompt_cache`): the prompt cache: the seat saves a finished sequence's state in host RAM (Seat::snapshot, --cache-ram) and a later request with the same prefix resumes from it
+- Prompt cache (`prompt_cache`): the prompt cache: the seat saves a finished sequence's state in host RAM (Seat::snapshot, --cache-ram) and a later request with the same prefix resumes from it; a Metal target's resume reads its byte form back (Target::seq_bytes_mut)
 - Checkpoints (`checkpoint`): prefix checkpoints of state a K/V keep cannot restore (checkpoint.rs)
-- Slot files (`slot_file`): slot files: the seat writes a slot's sequence state to a file and reads it back (Seat::save_state and restore_state, --slot-save-path; a TargetEngine's are target_seq's save_slot_state and restore_state, over the target's byte form)
-- Cache files (`cache_file`): cache files: the seat writes a cached state's bytes (Saved::write_state) and reads them back as a state a resume puts back (Seat::read_saved), so POST /cache/save and /cache/load keep a named cache across a restart (--slot-save-path)
+- Slot files (`slot_file`): slot files: the seat writes a slot's sequence state to a file and reads it back (Seat::save_state and restore_state, --slot-save-path); a Metal target's file holds its byte form (Target::seq_bytes)
+- Cache files (`cache_file`): cache files: the seat writes a cached state's bytes (Saved::write_state) and reads them back as a state a resume puts back (Seat::read_saved), so POST /cache/save and /cache/load keep a named cache across a restart (--slot-save-path); a Metal target's bytes are its byte form (Target::seq_bytes)
 - Prefix cut (`cut`): prefix cut: a request that diverges inside the held sequence keeps the shared prefix (Keep::keepable and cut); how deep (any position, a checkpoint, the ring's reach) is in the call site
 - K/V give-back (`giveback`): K/V give-back: --kv-giveback reset restores the card experts a long sequence demoted for its K/V pages when a reset ends the sequence (set_kv_giveback); applies where the plan fits K/V rooms (ctx_floor)
 
@@ -270,8 +270,8 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 47. MLA latent K/V only, no window or recurrent state: a prefix is its K/V rows
 48. the host seat takes no --slot-save-path: the start refuses it by name (it runs no prompt cache)
 49. no card: the host engine holds no K/V room to give back
-50. the session keeps no byte form of its sequence (runtime::seqbytes::SeqBytes; Target::seq_bytes is None), so the start refuses --cache-ram by name (bloomery_serve_metal.rs takes_cache); the Inkling 2 session has one
-51. the session keeps no byte form of its sequence (Target::seq_bytes is None), so the start refuses --slot-save-path by name (bloomery_serve_metal.rs no_slot_files)
+50. the session keeps no byte form of its sequence (runtime::seqbytes::SeqBytes; Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --cache-ram by name (agent::fit::of_path before the fetch, agent::flags::hold_cache at the open); the Inkling 2 session has one
+51. the session keeps no byte form of its sequence (Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --slot-save-path by name (agent::fit::of_path before the fetch, Args::refuse_slot_files at the open)
 52. one pool of unified memory: no K/V room past a floor, so no room is given back
 53. Qwen3-30B-A3B has no image input: the qwen3 seat refuses --mmproj for its files by name
 54. no vision tower in crates/vision/src/arch reads this family's checkpoint

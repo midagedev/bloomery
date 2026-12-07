@@ -31,6 +31,11 @@ pub struct Takes {
     pub mx8: bool,
     /// `--mmproj`: the session takes images (`session::media`).
     pub image: bool,
+    /// `--cache-ram` and `--slot-save-path`: the session keeps a byte form of its sequence
+    /// ([`runtime::seqbytes::SeqBytes`], what the target's `seq_bytes` answers), which the prompt
+    /// cache and the cache files hold. A family with none is refused both flags by name, before
+    /// anything is fetched ([`crate::agent::fit::of_path`]).
+    pub cache: bool,
 }
 
 /// The families that are not the default session, a row each.
@@ -40,21 +45,25 @@ pub const FAMILIES: &[Takes] = &[
         draft: false,
         mx8: true,
         image: false,
+        cache: true,
     },
     Takes {
         arch: qwen4exp::ARCH,
         draft: false,
         mx8: false,
         image: true,
+        cache: false,
     },
 ];
 
-/// What the session every other architecture string goes to takes: a draft, and no MXFP8 coda.
+/// What the session every other architecture string goes to takes: a draft, and no MXFP8 coda, no
+/// image and no byte form of its sequence.
 pub const DEFAULT: Takes = Takes {
     arch: "",
     draft: true,
     mx8: false,
     image: false,
+    cache: false,
 };
 
 /// What the family of a file of architecture `arch` takes of the flags.

@@ -73,6 +73,9 @@ pub trait SeqBytes {
 
     /// The positions `state` holds, after the target's own check of its header and its length
     /// against the target's shape (the form, the geometry and the context), the target untouched.
+    /// Bytes in hand that end inside the header or short of (or past) the length the header's
+    /// positions give are no state of this target: they answer [`StateFault::Format`], never the
+    /// stream's [`StateFault::Io`], which only a [`SeqBytes::restore`] over a stream can meet.
     ///
     /// # Errors
     /// [`StateFault::Format`] for bytes that are no state of this target.

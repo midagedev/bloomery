@@ -1188,10 +1188,7 @@ pub fn run(
             Session::open(&device, library, &file, CTX).map_err(|e| e.to_string())
         };
         let result = match &pinned {
-            Ok(p) => {
-                let prompt: Vec<u32> = p.ids.iter().copied().cycle().take(600).collect();
-                cache::k_cache(&open, &path, CTX, &prompt, &p.ids[..20])
-            }
+            Ok(p) => cache::k_cache(&open, &path, CTX, &p.ids),
             Err(e) => Err(e.clone()),
         };
         report.clause("k_cache", result);

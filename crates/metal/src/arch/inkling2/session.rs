@@ -220,6 +220,23 @@ pub struct Session {
     checkpoints: Checkpoints,
 }
 
+/// The element ranges of a window ring of `rows` rows over `window` keys that a point at `at`
+/// copies and a restore writes back ([`window_keep_runs`]'s rows), every key head's in order: one
+/// run a head, or two where the keys wrap the ring. The one owner of the ranges a checkpoint
+/// ([`Session::checkpoint`], [`Session::cut`]) and a saved state (`state.rs`) take.
+fn window_element_ranges(rows: usize, window: usize, at: u32) -> Vec<Range<usize>> {
+    let runs = window_keep_runs(u64::from(at), window as u64, rows as u64);
+    let mut ranges = Vec::with_capacity(2 * KV_HEADS);
+    for h in 0..KV_HEADS {
+        for r in runs.iter().filter(|r| !r.is_empty()) {
+            // The ring's rows are below `rows`, a usize: the casts hold.
+            let (a, e) = (r.start as usize, r.end as usize);
+            ranges.push((h * rows + a) * HEAD..(h * rows + e) * HEAD);
+        }
+    }
+    ranges
+}
+
 impl Session {
     /// The instance whose library a session of `file` runs on: the Mini's own
     /// row ([`INKLING2_MINI`]). The family's own kernels (`kernels::inkling2`)
@@ -855,17 +872,7 @@ impl Session {
         if c.ring_rows >= c.ctx {
             return None;
         }
-        let rows = c.ring_rows;
-        let runs = window_keep_runs(u64::from(at), c.window as u64, rows as u64);
-        let mut ranges = Vec::with_capacity(2 * KV_HEADS);
-        for h in 0..KV_HEADS {
-            for r in runs.iter().filter(|r| !r.is_empty()) {
-                // The ring's rows are below `rows`, a usize: the casts hold.
-                let (a, e) = (r.start as usize, r.end as usize);
-                ranges.push((h * rows + a) * HEAD..(h * rows + e) * HEAD);
-            }
-        }
-        Some(ranges)
+        Some(window_element_ranges(c.ring_rows, c.window, at))
     }
 
     /// Take back the positions from `n` on. A cut to 0 resets; a cut to the

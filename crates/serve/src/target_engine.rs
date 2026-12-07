@@ -1497,7 +1497,7 @@ mod tests {
     fn a_state_the_target_did_not_restore_is_refused() {
         let state = held(&[5, 6, 7, 8], false).snapshot().expect("a snapshot");
         let mut e = held(&[1], true);
-        let err = e.resume(&state).err().expect("a refusal");
+        let err = e.resume(&state).expect_err("a refusal");
         assert!(
             matches!(&err, StateError::Format(m) if m.contains("stands at 1")),
             "{err}"

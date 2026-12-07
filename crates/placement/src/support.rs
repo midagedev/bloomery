@@ -211,13 +211,13 @@ impl Owner {
                 "image input where the family has a vision tower (vision_seat, --mmproj)"
             }
             Owner::PromptCache => {
-                "the prompt cache: the seat saves a finished sequence's state in host RAM (Seat::snapshot, --cache-ram) and a later request with the same prefix resumes from it"
+                "the prompt cache: the seat saves a finished sequence's state in host RAM (Seat::snapshot, --cache-ram) and a later request with the same prefix resumes from it; a Metal target's resume reads its byte form back (Target::seq_bytes_mut)"
             }
             Owner::SlotFile => {
-                "slot files: the seat writes a slot's sequence state to a file and reads it back (Seat::save_state and restore_state, --slot-save-path; a TargetEngine's are target_seq's save_slot_state and restore_state, over the target's byte form)"
+                "slot files: the seat writes a slot's sequence state to a file and reads it back (Seat::save_state and restore_state, --slot-save-path); a Metal target's file holds its byte form (Target::seq_bytes)"
             }
             Owner::CacheFile => {
-                "cache files: the seat writes a cached state's bytes (Saved::write_state) and reads them back as a state a resume puts back (Seat::read_saved), so POST /cache/save and /cache/load keep a named cache across a restart (--slot-save-path)"
+                "cache files: the seat writes a cached state's bytes (Saved::write_state) and reads them back as a state a resume puts back (Seat::read_saved), so POST /cache/save and /cache/load keep a named cache across a restart (--slot-save-path); a Metal target's bytes are its byte form (Target::seq_bytes)"
             }
             Owner::KvShare => {
                 "K/V sharing between slots: a second slot takes a common prefix from the first slot's rows instead of prefilling it (Seat::share_keep and share_prefix)"
@@ -269,11 +269,15 @@ impl Owner {
             Owner::Images => {
                 r"\bvision_seat::|const PROJECTORS: &'static \[&'static str\] = &\[[a-z]|\bTowerMedia\b|image: true"
             }
-            Owner::PromptCache => r"&a\.cache, true\)|\btakes_cache_ram\(",
-            Owner::SlotFile => {
-                r"\bfn save_state\(&mut self, out: &mut dyn Write\)|\bfn save_slot_state\("
+            Owner::PromptCache => {
+                r"&a\.cache, true\)|\btakes_cache_ram\(|\bfn seq_bytes_mut\(&mut self\) -> Option<&mut dyn runtime::seqbytes::SeqBytes>"
             }
-            Owner::CacheFile => r"\bfn read_saved\(",
+            Owner::SlotFile => {
+                r"\bfn save_state\(&mut self, out: &mut dyn Write\)|\bfn seq_bytes\(&self\) -> Option<&dyn runtime::seqbytes::SeqBytes>"
+            }
+            Owner::CacheFile => {
+                r"\bfn read_saved\(|\bfn seq_bytes\(&self\) -> Option<&dyn runtime::seqbytes::SeqBytes>"
+            }
             Owner::KvShare => r"\bfn share_prefix\(&mut self, from: usize, n: usize\)",
             Owner::DraftSampled => r"\bfn drafts_sampled\(&self\) -> bool",
             Owner::Giveback => r"\bset_kv_giveback\(",
@@ -516,8 +520,8 @@ const NO_DRAFT: &str =
 const NO_ROOMS: &str = "no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back";
 const GIVEBACK_OFF: &str = "--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it";
 const ENCODER: &str = "an encoder: one pass a request, no token generated";
-const NO_PROMPT_CACHE_METAL: &str = "the session keeps no byte form of its sequence (runtime::seqbytes::SeqBytes; Target::seq_bytes is None), so the start refuses --cache-ram by name (bloomery_serve_metal.rs takes_cache); the Inkling 2 session has one";
-const NO_SLOT_FILE_METAL: &str = "the session keeps no byte form of its sequence (Target::seq_bytes is None), so the start refuses --slot-save-path by name (bloomery_serve_metal.rs no_slot_files)";
+const NO_PROMPT_CACHE_METAL: &str = "the session keeps no byte form of its sequence (runtime::seqbytes::SeqBytes; Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --cache-ram by name (agent::fit::of_path before the fetch, agent::flags::hold_cache at the open); the Inkling 2 session has one";
+const NO_SLOT_FILE_METAL: &str = "the session keeps no byte form of its sequence (Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --slot-save-path by name (agent::fit::of_path before the fetch, Args::refuse_slot_files at the open)";
 const NO_SLOT_METAL: &str =
     "the Mac server runs one slot over one pool of memory: there is no second slot to share with";
 const NO_ROOMS_UNIFIED: &str =
@@ -1243,7 +1247,6 @@ pub const ROWS: &[Row] = &[
         "crates/metal/src/session/",
         "crates/metal/src/arch/mod.rs",
         "crates/metal/src/bin/bloomery_serve_metal.rs",
-        "crates/serve/src/target_seq.rs",
         "crates/model/src/arch/inkling2/",
     ], {
         host: na("one pool of unified memory: every weight is resident, there is no host tier"),
@@ -1261,9 +1264,9 @@ pub const ROWS: &[Row] = &[
         ctx_floor: na("one pool of unified memory: every weight is resident, there is no host tier"),
         tools: at("crates/metal/src/bin/bloomery_serve_metal.rs", "ChatSurface::read("),
         images: missing("the Metal inkling2 session takes no --mmproj (metal/src/arch/mod.rs image: false)"),
-        prompt_cache: at("crates/metal/src/bin/bloomery_serve_metal.rs", "&a.cache, true)"),
-        slot_file: at("crates/serve/src/target_seq.rs", "fn save_slot_state("),
-        cache_file: at("crates/serve/src/target_seq.rs", "fn read_saved("),
+        prompt_cache: at("crates/metal/src/arch/inkling2/target.rs", "fn seq_bytes_mut(&mut self) -> Option<&mut dyn runtime::seqbytes::SeqBytes>"),
+        slot_file: at("crates/metal/src/arch/inkling2/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),
+        cache_file: at("crates/metal/src/arch/inkling2/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),
         kv_share: na(NO_SLOT_METAL),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS_UNIFIED),

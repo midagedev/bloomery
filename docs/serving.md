@@ -403,21 +403,39 @@ refused: the cache is host memory beside the load, so it always has a budget.
   `/metrics`' `prompt_cache_snapshots_skipped_total`, and makes the state that covers the rest the most recent one with
   its idle time begun again, so a prefix in use does not age out for want of a copy (a pinned state is left as it is).
 
-**The Mac server's prompt cache** (`bloomery-serve-metal`, Inkling 2 files only). `--cache-ram MIB` keeps the sequence the
-slot held in host RAM when another request takes the slot, and a later request whose prompt starts with all of that
-sequence restores it and prompts only the rest (`timings.cache_n` is the restored positions, `timings.prompt_n` the
-tail). `--cache-ttl`, `GET /cache` and `POST /cache/clear` act on it as on the seats above; `--slot-save-path DIR` adds
-`POST /cache/save`, `POST /cache/load`, `GET /cache/files`, `POST /cache/files/delete` and the slot actions, over the same
-bytes in a file (the file names the model's sampled digest, the vocabulary, the context and the byte form
-`inkling2-seq-v1`, so a file of another model or another `--ctx-size` is refused by name). The unified memory makes
-a save one host copy of the session's buffers after the stream's sync, with no device copy and no staging. A saved
-sequence holds each position of the windowless visits' K/V rows, the last 1023 keys of each windowed visit and the
-conv rings: on the Mini checkpoint (48 visits, 8 windowless) that is 3,833,856 + 167,608,320 + 32,768 bytes a position
-[derived from the layout, not measured], so 8192 positions are 439,877,632 bytes and `--cache-ram` must hold the
-sequence it is asked to keep. A saved sequence is restored whole: the entry has no earlier point to cut back to, so a
-request that shares only the first part of it prompts every id again. The other Mac families refuse `--cache-ram` and
-`--slot-save-path` by name at the start (exit 64) until their sessions keep a byte form of their sequence, and a draft
-(`--draft`) refuses `--cache-ram` too, since a draft holds rows a restored state does not carry.
+**The Mac server's prompt cache** (`bloomery-serve-metal`, Inkling 2 files only). The CUDA seats above keep their cache on
+by default (the budget there is the lesser of 8 GiB and half the host RAM the plan leaves); **the Mac server's is off
+unless `--cache-ram MIB` is given.** `--cache-ram MIB` keeps the sequence the slot held in host RAM when another request
+takes the slot, and a later request whose prompt starts with all of that sequence restores it and prompts only the rest
+(`timings.cache_n` is the restored positions, `timings.prompt_n` the tail). `--cache-ttl`, `GET /cache` and
+`POST /cache/clear` act on it as on the seats above. `--slot-save-path DIR` adds `POST /cache/save`, `POST /cache/load`,
+`GET /cache/files`, `POST /cache/files/delete` and the slot actions, over the same bytes in a file; it does not turn the
+cache on, so `--slot-save-path` alone leaves `POST /cache/load` answering 409 `cache_off` (a loaded entry has nowhere to
+live); the slot actions do not need the cache. A cache file names the model's sampled digest, the vocabulary, the
+context and the byte form `inkling2-seq-v1`, so a cache file of another model or another `--ctx-size` is refused by
+name. A slot file (`/slots?action=save|restore`) checks the vocabulary size, the state's geometry and the context size
+only: a slot file saved under another checkpoint of the same shape is not detected, and restores as if it were this
+one's.
+
+The unified memory makes a save one host copy of the session's buffers after the stream's sync, with no device copy and
+no staging. A saved sequence holds every visit's conv ring whole, every position's K/V rows of the windowless visits and,
+of each windowed visit, the rows its next position reads: all of the sequence's positions while it is shorter than the
+window, else the last window − 1 of them, in ring order; a 52-byte header and one flag byte a visit come first. On the
+Mini checkpoint (48 visits, 8 windowless, window 1,024, 4,096 bytes a row of a visit) a state is 100 bytes of header
++ 3,833,856 bytes of conv rings (a fixed part) + 32,768 bytes a position (the windowless visits) + 163,840 bytes a position
+of the windowed visits up to 1,023 positions, 167,608,320 bytes past that. That is **1 position 4,030,564 bytes, 100
+positions 23,494,756, 8,192 positions 439,877,732, 32,768 positions 1,245,184,100** [derived from the layout, not measured;
+`a_state_holds_only_what_the_sequence_holds` in `state.rs` pins the arithmetic], and 171,442,276 + 32,768 a position from 1,023 positions on. `--cache-ram`
+must hold the sequence it is asked to keep. A saved sequence is restored whole: the entry has no earlier point to cut
+back to, so a request that shares only the first part of it prompts every id again. The other Mac families refuse
+`--cache-ram` and `--slot-save-path` by name at the start (exit 64, before any model is loaded and, for a catalog name or
+`-m`, before anything is fetched; an `--hf` repo's family is known only after its download) until their sessions keep a
+byte form of their sequence, and their servers answer the cache and slot routes with a 501 that says so.
+
+A server started with no `--ctx-size` fits its context to the memory free at that start, so the same command can open two
+contexts on two days, and a cache file saved under one is refused under the other (`cache_identity_mismatch`, field
+`ctx`; the answer names both contexts and the `--ctx-size` that opens the file). Give `--ctx-size` when a file is to
+outlive a start.
 
 **Looking at the cache, and emptying it.** What the server keeps of past requests is of two kinds, each with an id:
 a slot's held sequence on the card (`s0`, `s1`, …) and a saved state in the prompt cache (`p0`, `p1`, …; an id is

@@ -145,6 +145,7 @@ fn begin(
         draft: args.draft.is_some(),
         image: image_bytes(&args)?,
         mx8: args.mx8,
+        cache: flags::cache_asked(&args),
     };
     let target = agent.model.as_deref().map(target_of).transpose()?;
     if let (Some(target), Some(_)) = (&target, &args.model) {
@@ -640,6 +641,9 @@ mod tests {
         fitted: Option<(Wants, u64)>,
         /// What each plan of a row was asked: its variant and the flags.
         planned: Vec<(&'static str, Wants)>,
+        /// The file's family keeps no byte form of its sequence, so the header refuses the cache
+        /// flags (the check `fit::of_path` makes of a family's `Takes::cache`).
+        no_byte_form: bool,
     }
 
     impl Fake {
@@ -659,11 +663,19 @@ mod tests {
                 opened: None,
                 fitted: None,
                 planned: Vec::new(),
+                no_byte_form: false,
             }
         }
 
         /// The cache rows a start under `wants` serves, or why the header refuses them.
         fn judge(&self, wants: &Wants) -> Result<usize, Unfit> {
+            if let Some(flags) = wants.cache
+                && self.no_byte_form
+            {
+                return Err(Unfit::Usage(format!(
+                    "fake: a file keeps no saved sequence state, which {flags} would hold"
+                )));
+            }
             let ctx = wants.ctx.unwrap_or(crate::agent::fit::CTX_DEFAULT);
             if let Some(limit) = self.limit
                 && ctx > limit
@@ -1583,9 +1595,89 @@ mod tests {
             draft: true,
             image: None,
             mx8: Some("rows"),
+            cache: None,
         };
         assert_eq!(fake.planned, [("mlx-4bit", wants)]);
         assert_eq!(fake.fitted, Some((wants, 64 * GB)));
+    }
+
+    /// A family that keeps no byte form of its sequence refuses `--cache-ram` and
+    /// `--slot-save-path` in the usage class (64) before anything is fetched or loaded: a pick by
+    /// name at the plan of its rows (no `resolve`, no `open`), a file by path at the fit check
+    /// (no `open`), the flags named in the refusal. A family that keeps one is asked nothing more.
+    /// Mutants: the flags not carried into [`Wants`] (the start serves), the refusal left to the
+    /// open (a fetch and a load first: `resolve` and `open` appear in the calls).
+    #[test]
+    fn a_family_with_no_byte_form_refuses_the_cache_flags_before_the_fetch() {
+        for (flags, named) in [
+            ("--cache-ram 256", "--cache-ram"),
+            ("--slot-save-path DIR", "--slot-save-path"),
+            (
+                "--cache-ram 256 --slot-save-path DIR",
+                "--cache-ram and --slot-save-path",
+            ),
+        ] {
+            let flags = flags.replace("DIR", &here());
+            let mut fake = Fake::new(64 * GB);
+            fake.no_byte_form = true;
+            let (done, out) = start(&mut fake, &format!("--model qwen3-coder {flags} --port 0"));
+            assert_eq!(done, Some(64), "{flags}: {:?}", out.stderr);
+            assert!(
+                !fake.calls.contains(&"resolve") && !fake.calls.contains(&"open"),
+                "{flags}: the refusal came after the fetch: {:?}",
+                fake.calls
+            );
+            assert!(
+                fake.planned.iter().all(|(_, w)| w.cache == Some(named)),
+                "{flags}: {:?}",
+                fake.planned
+            );
+            let said = parsed(&out).pop().expect("an error")["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                said.contains(named) && said.contains("no saved sequence state"),
+                "{said}"
+            );
+
+            let mut fake = Fake::new(64 * GB);
+            fake.no_byte_form = true;
+            let (done, out) = start(&mut fake, &format!("-m {} {flags} --port 0", here()));
+            assert_eq!(done, Some(64), "{flags}: {:?}", out.stderr);
+            assert!(
+                !fake.calls.contains(&"open"),
+                "{flags}: the refusal came at the open: {:?}",
+                fake.calls
+            );
+            assert_eq!(fake.fitted.expect("fitted").0.cache, Some(named));
+
+            // A family that keeps a byte form is refused nothing, and no flag asks nothing.
+            let mut fake = Fake::new(64 * GB);
+            let (done, out) = start(&mut fake, &format!("-m {} {flags} --port 0", here()));
+            assert_eq!(done, None, "{flags}: {:?}", out.stderr);
+        }
+        let mut fake = Fake::new(64 * GB);
+        fake.no_byte_form = true;
+        let (done, out) = start(&mut fake, &format!("-m {} --port 0", here()));
+        assert_eq!(done, None, "no flag, no refusal: {:?}", out.stderr);
+        assert_eq!(fake.fitted.expect("fitted").0.cache, None);
+    }
+
+    /// A `--slot-save-path` that is no directory ends a dry run and a start alike at 64 before
+    /// anything is read, fetched or loaded. Mutant: the check left to the open.
+    #[test]
+    fn a_slot_save_directory_that_is_not_one_ends_the_start_before_anything_runs() {
+        for mode in ["--dry-run --json", "--port 0"] {
+            let mut fake = Fake::new(64 * GB);
+            let (done, out) = start(
+                &mut fake,
+                &format!("--model lfm3-1.7b {mode} --slot-save-path /no/such/directory"),
+            );
+            assert_eq!(done, Some(64), "{mode}: {:?}", out.stderr);
+            assert_eq!(parsed(&out)[0]["code"], "usage", "{mode}");
+            assert!(fake.calls.is_empty(), "{mode}: {:?}", fake.calls);
+        }
     }
 
     /// A file a flag names that is not there ends a dry run and a start alike, `no-model`, before

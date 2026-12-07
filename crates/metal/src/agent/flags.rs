@@ -142,22 +142,32 @@ const OWNS_NO_BYTE_FORM: Owns = Owns {
 
 /// The cache flags `cache` held against the family a start opened (`family`): `--cache-ram` is
 /// refused by name, in the support table's words, where the family's session keeps no byte form of
-/// its sequence (`keeps_prompt_cache` false). `parse` takes the flag for the families that keep one
-/// (the Inkling 2 session's), so only the start knows the file's family.
+/// its sequence ([`crate::arch::Takes::cache`] false). `parse` takes the flag for the families that
+/// keep one (the Inkling 2 session's), so only the start knows the file's family. The start's fit
+/// check refuses it first, before anything is fetched ([`crate::agent::fit::of_path`]); this holds
+/// the open itself for a file that reaches it another way.
 ///
 /// # Errors
 /// The refusal, in the usage class.
-pub fn hold_cache(
-    family: &str,
-    cache: &CachePolicy,
-    keeps_prompt_cache: bool,
-) -> Result<(), Refusal> {
-    let owns = if keeps_prompt_cache {
+pub fn hold_cache(family: &str, cache: &CachePolicy) -> Result<(), Refusal> {
+    let owns = if crate::arch::takes(Some(family)).cache {
         OWNS
     } else {
         OWNS_NO_BYTE_FORM
     };
     cache.refuse(family, owns).map_err(usage)
+}
+
+/// The cache flags a start was given that a family keeping no byte form of its sequence refuses,
+/// as the words the fit check names them in: `--cache-ram`, `--slot-save-path`, or both.
+#[must_use]
+pub fn cache_asked(a: &Args) -> Option<&'static str> {
+    match (a.cache.ram.is_some(), a.slot_save_path.is_some()) {
+        (false, false) => None,
+        (true, false) => Some("--cache-ram"),
+        (false, true) => Some("--slot-save-path"),
+        (true, true) => Some("--cache-ram and --slot-save-path"),
+    }
 }
 
 /// The merged tokens an image takes at most when no flag says: a quarter of mtmd's 4,096, so
@@ -338,14 +348,16 @@ pub struct Args {
 }
 
 impl Args {
-    /// `--slot-save-path` on a family whose session keeps no byte form of its sequence (`family`),
-    /// refused by name at its start: the files hold that byte form. `parse` takes the flag for the
-    /// families that keep it (the Inkling 2 session's), so only the start knows the file's family.
+    /// `--slot-save-path` on a family whose session keeps no byte form of its sequence
+    /// ([`crate::arch::Takes::cache`] false, `family`), refused by name at its start: the files hold
+    /// that byte form. `parse` takes the flag for the families that keep it (the Inkling 2
+    /// session's), so only the start knows the file's family. The start's fit check refuses it
+    /// first, before anything is fetched ([`crate::agent::fit::of_path`]).
     ///
     /// # Errors
     /// The refusal, in the usage class.
     pub fn refuse_slot_files(&self, family: &str) -> Result<(), Refusal> {
-        if self.slot_save_path.is_some() {
+        if self.slot_save_path.is_some() && !crate::arch::takes(Some(family)).cache {
             return Err(usage(format!(
                 "--slot-save-path: the {family} seat runs no slot_file (docs/support.tsv: slot_file \
                  missing)"
@@ -482,15 +494,16 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
     Ok(a)
 }
 
-/// The files the flags name, which a start reads whatever model it runs: the template and the MTP
-/// sidecar. A file that is not there is `no-model`, said before anything is picked or fetched, so
-/// that a dry run and a start end alike. The same pre-flight fixes the checkpoint budget
+/// The files the flags name, which a start reads whatever model it runs: the template, the MTP
+/// sidecar, the image encoder file and the slot save directory. A file that is not there is
+/// `no-model`, and a directory that is not one a usage refusal, said before anything is picked or
+/// fetched, so that a dry run and a start end alike. The same pre-flight fixes the checkpoint budget
 /// `--checkpoint-budget` names ([`CachePolicy::apply_budget`]), which the first price of the start
 /// would otherwise read from the environment.
 ///
 /// # Errors
-/// The first flag whose file cannot be read, as `no-model`; a budget the process fixed at another
-/// figure already, as a usage refusal.
+/// The first flag whose file cannot be read, as `no-model`; a `--slot-save-path` that is no
+/// directory, or a budget the process fixed at another figure already, as a usage refusal.
 pub fn check_files(a: &Args) -> Result<(), Refusal> {
     a.cache.apply_budget().map_err(usage)?;
     a.template_file
@@ -511,6 +524,16 @@ pub fn check_files(a: &Args) -> Result<(), Refusal> {
             Code::NoModel,
             format!("--mmproj {}: no such file", image.mmproj.display()),
         ));
+    }
+    // A flag value that is no directory is the flag's refusal (64), as it was when the server
+    // bound its slot save directory: a typo here costs no fetch and no load.
+    if let Some(dir) = &a.slot_save_path
+        && !dir.is_dir()
+    {
+        return Err(usage(format!(
+            "--slot-save-path {}: no such directory",
+            dir.display()
+        )));
     }
     Ok(())
 }
@@ -675,17 +698,31 @@ mod tests {
         assert_eq!(a.cache.ram, Some(256 << 20), "MiB to bytes");
         assert_eq!(a.slot_save_path, Some(PathBuf::from("/d")));
         assert_eq!(
-            hold_cache("qwen38", &a.cache, false).unwrap_err().message,
+            hold_cache("qwen38", &a.cache).unwrap_err().message,
             "--cache-ram: the qwen38 seat runs no prompt_cache (docs/support.tsv: prompt_cache missing)"
         );
-        assert!(hold_cache("inkling2", &a.cache, true).is_ok());
+        assert!(hold_cache("inkling2", &a.cache).is_ok());
         assert_eq!(
             a.refuse_slot_files("qwen38").unwrap_err().message,
             "--slot-save-path: the qwen38 seat runs no slot_file (docs/support.tsv: slot_file missing)"
         );
         let none = parsed("--hf o/r").unwrap();
-        assert!(hold_cache("qwen38", &none.cache, false).is_ok());
+        assert!(hold_cache("qwen38", &none.cache).is_ok());
         assert!(none.refuse_slot_files("qwen38").is_ok());
+        // A family that keeps a byte form takes `--slot-save-path` (the Inkling 2 session's), and
+        // the words the fit check names the asked flags in are the flags given. Mutants: a
+        // `refuse_slot_files` that ignores the family, a `cache_asked` that names one flag.
+        assert!(a.refuse_slot_files("inkling2").is_ok());
+        assert_eq!(cache_asked(&a), Some("--cache-ram and --slot-save-path"));
+        assert_eq!(
+            cache_asked(&parsed("--hf o/r --cache-ram 0").unwrap()),
+            Some("--cache-ram")
+        );
+        assert_eq!(
+            cache_asked(&parsed("--hf o/r --slot-save-path /d").unwrap()),
+            Some("--slot-save-path")
+        );
+        assert_eq!(cache_asked(&none), None);
         let e = parsed("--hf o/r --checkpoint-budget 0").unwrap_err();
         assert!(
             e.message
@@ -780,7 +817,8 @@ mod tests {
     }
 
     /// A file a flag names that is not there is `no-model` before anything is picked: the
-    /// template, and the sidecar of `--draft mtp`. Mutant: a `check_files` that returns `Ok`.
+    /// template, and the sidecar of `--draft mtp`; a slot save directory that is none is a usage
+    /// refusal. Mutant: a `check_files` that returns `Ok`.
     #[test]
     fn a_flag_that_names_a_missing_file_is_no_model() {
         let dir = std::env::temp_dir().join(format!("bloomery-flags-{}", std::process::id()));
@@ -800,6 +838,23 @@ mod tests {
         assert!(e.message.contains("--mtp"), "{}", e.message);
         let sidecar = format!("-m /x --draft mtp --mtp {}", dir.display());
         assert!(check_files(&parsed(&sidecar).expect("parses")).is_ok());
+        // The slot save directory is a flag's directory, checked here with the files, so that a
+        // typo ends the start (64) before the fetch and the load; a directory that is there passes.
+        // Mutant: the directory check left to the open.
+        let no_dir = format!("-m /x --slot-save-path {}", gone.display());
+        let e = check_files(&parsed(&no_dir).expect("parses")).unwrap_err();
+        assert_eq!(e.code, Code::Usage);
+        assert_eq!(
+            e.message,
+            format!("--slot-save-path {}: no such directory", gone.display())
+        );
+        let a_file = format!("-m /x --slot-save-path {}", there.display());
+        assert!(
+            check_files(&parsed(&a_file).expect("parses")).is_err(),
+            "a file is no directory"
+        );
+        let a_dir = format!("-m /x --slot-save-path {}", dir.display());
+        assert!(check_files(&parsed(&a_dir).expect("parses")).is_ok());
         std::fs::remove_dir_all(dir).expect("cleaned");
     }
 

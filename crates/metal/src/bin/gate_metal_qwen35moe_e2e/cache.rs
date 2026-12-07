@@ -17,13 +17,34 @@
 //!    file still on disk), the file is loaded (`POST /cache/load`), and C restores from it
 //!    (`cache_n` the file's positions) to the same picks. The server is not made twice in one
 //!    process: a second session does not fit beside the first on the gate's Mac.
+//! 7. a slot file round trip below the window: slot 0's sequence is saved (`POST
+//!    /slots/0?action=save`), the server cleared, the file restored (`action=restore`) and saved
+//!    again: the second file's bytes equal the first's, and its positions are the first's.
+//!
+//! Then the same on a sequence past the window and past the ring (`ring_rows + 100` ids, so its
+//! window of keys wraps the ring in two runs), on the one server:
+//! 8. request P of those ids (cold), then its slot file `deep1`; request X of other ids, which
+//!    takes the slot and leaves its own checkpoints in the session; `deep1` restored (a restore
+//!    resets the session first, so X's checkpoints go) and saved again as `deep2`, whose bytes
+//!    equal `deep1`'s;
+//! 9. request R, P's ids and one that is not P's pick: it shares P's ids with the restored slot
+//!    and no checkpoint is left to cut back to, so it prompts every id (`cache_n` 0) to the plain
+//!    session's picks;
+//! 10. `deep1` restored again and request Q, P's ids and picks and a tail: it keeps the whole
+//!    restored sequence (`cache_n` its positions, `prompt_n` the tail) to the plain session's
+//!    picks.
 //!
 //! Mutants (one-off host edits, recorded in the round that proves the clause, like the host
 //! mutants of `mutants.rs`): a seat whose `resume` returns Ok without restoring leaves `cache_n`
 //! at the entry's positions (the server trusts a seat's Ok) and moves C's picks off the plain
 //! session's, which the clause reads; a session whose `restore` returns Ok(n) with its rows
 //! untouched is refused by the engine (bytes left over, or a position that is not the state's), so
-//! the server prompts every id and `cache_n` reads 0.
+//! the server prompts every id and `cache_n` reads 0. A `restore_stores` that does not reset the
+//! session leaves X's checkpoint at P's length, which R cuts back to (`cache_n` P's length, not
+//! 0, and picks off the plain session's); a window of `window - 2` keys, a wrap run dropped, or a
+//! restore that reads another row than a save took reads in step 8's byte comparison and in Q's
+//! picks. The byte form's own checks (every header field, `peek` on every cut, the rows of every
+//! position) are Mac unit tests (`arch/inkling2/state.rs`).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -164,19 +185,128 @@ fn complete(addr: SocketAddr, prompt: &[u32], what: &str) -> Result<Answer, Stri
     Ok(answer)
 }
 
-/// The `kind` entries of `GET /cache` with their `tokens`.
+/// The `kind` entries of `GET /cache` with their `tokens`; an entry with none is a named failure,
+/// not an empty one.
 fn listed(addr: SocketAddr, kind: &str, what: &str) -> Result<Vec<u64>, String> {
     let (status, v) = http(addr, "GET", "/cache", None)?;
     if status != 200 {
         return Err(format!("{what}: GET /cache answered {status}: {v}"));
     }
-    Ok(v["entries"]
+    v["entries"]
         .as_array()
         .ok_or_else(|| format!("{what}: no entries in {v}"))?
         .iter()
         .filter(|e| e["kind"] == kind)
-        .map(|e| e["tokens"].as_u64().unwrap_or(0))
-        .collect())
+        .map(|e| {
+            e["tokens"]
+                .as_u64()
+                .ok_or_else(|| format!("{what}: a {kind} entry of GET /cache has no tokens: {e}"))
+        })
+        .collect()
+}
+
+/// `POST /cache/clear` of everything the server holds, the pinned states too: a state a file was
+/// loaded into is pinned, and `{"all": true}` alone leaves it.
+fn clear_all(addr: SocketAddr, what: &str) -> Result<(), String> {
+    let (status, cleared) = http(
+        addr,
+        "POST",
+        "/cache/clear",
+        Some(&json!({"all": true, "pinned": true})),
+    )?;
+    if status != 200 {
+        return Err(format!(
+            "{what}: POST /cache/clear answered {status}: {cleared}"
+        ));
+    }
+    Ok(())
+}
+
+/// `POST /slots/0?action=<action>` of the file `filename` under the cache folder: the answer's
+/// JSON, the field `n` (`n_saved` or `n_restored`) checked against `positions`.
+fn slot_file(
+    addr: SocketAddr,
+    action: &str,
+    filename: &str,
+    n: &str,
+    positions: u64,
+    what: &str,
+) -> Result<(), String> {
+    let (status, v) = http(
+        addr,
+        "POST",
+        &format!("/slots/0?action={action}"),
+        Some(&json!({ "filename": filename })),
+    )?;
+    if status != 200 {
+        return Err(format!("{what}: slot {action} answered {status}: {v}"));
+    }
+    let got = v[n]
+        .as_u64()
+        .ok_or_else(|| format!("{what}: no {n} in {v}"))?;
+    is(got, positions, what, n)
+}
+
+/// The slot's sequence saved to `first`, the server cleared, `first` restored and saved to
+/// `second`: both files, whole, hold the same bytes (the restore wrote every row the save read,
+/// where the save read it), and each says `positions`. The clear empties the slot and resets the
+/// session, so the restore is into a session that holds none of it.
+fn slot_round_trip(
+    addr: SocketAddr,
+    dir: &Path,
+    names: (&str, &str),
+    positions: u64,
+    what: &str,
+) -> Result<(), String> {
+    slot_file(
+        addr,
+        "save",
+        names.0,
+        "n_saved",
+        positions,
+        &format!("{what}: the first save"),
+    )?;
+    clear_all(addr, what)?;
+    slot_file(
+        addr,
+        "restore",
+        names.0,
+        "n_restored",
+        positions,
+        &format!("{what}: the restore"),
+    )?;
+    slot_file(
+        addr,
+        "save",
+        names.1,
+        "n_saved",
+        positions,
+        &format!("{what}: the second save"),
+    )?;
+    files_equal(dir, names, positions, what)
+}
+
+/// The files `names` under `dir` hold the same bytes, whole.
+fn files_equal(dir: &Path, names: (&str, &str), positions: u64, what: &str) -> Result<(), String> {
+    let read = |name: &str| {
+        std::fs::read(dir.join(name))
+            .map_err(|e| format!("{what}: {}: {e}", dir.join(name).display()))
+    };
+    let (a, b) = (read(names.0)?, read(names.1)?);
+    if a != b {
+        let at = a.iter().zip(&b).position(|(x, y)| x != y);
+        return Err(format!(
+            "{what}: save, restore, save: the second file ({} bytes) is not the first ({} bytes); \
+             the first byte that differs is {at:?}",
+            b.len(),
+            a.len()
+        ));
+    }
+    println!(
+        "k_cache {what}: save, restore, save: {} bytes, {positions} positions, equal",
+        a.len()
+    );
+    Ok(())
 }
 
 /// A server over a fresh session on a loopback port, with the cache budget and `dir` for files.
@@ -238,25 +368,63 @@ fn is(got: u64, want: u64, what: &str, field: &str) -> Result<(), String> {
     Err(format!("{what}: {field} is {got}; it must be {want}"))
 }
 
-/// `k_cache`: see the module's doc. `open` makes a fresh session each call; `prompt` is A's prompt
-/// and `tail` what C adds to A's prompt and picks.
+/// The ids of request A, the first of the pin's ids repeated.
+const SHORT: usize = 600;
+
+/// The ids the long sequence runs past the session's ring rows, so that its window of keys wraps
+/// the ring.
+const PAST_RING: usize = 100;
+
+/// `k_cache`: see the module's doc. `open` makes a fresh session each call; `ids` are the pin's,
+/// from which A's prompt, C's tail and the long sequence's ids are made.
 pub fn k_cache(
     open: &dyn Fn() -> Result<InkSession, String>,
     path: &Path,
     ctx: usize,
-    prompt: &[u32],
-    tail: &[u32],
+    ids: &[u32],
 ) -> Clause {
+    let tail = ids.get(..20).ok_or("the pin holds fewer than 20 ids")?;
+    let prompt: Vec<u32> = ids.iter().copied().cycle().take(SHORT).collect();
     let mut s = open()?;
+    let (window, ring) = (s.checked().window, s.checked().ring_rows);
+    let long = ring + PAST_RING;
+    if ring >= ctx || long + 2 * GEN + tail.len() >= ctx {
+        return Err(format!(
+            "a cache of {ctx} rows holds no sequence of {long} ids (a ring of {ring} rows over a \
+             window of {window}) and its picks: the clause cannot reach the wrapped window"
+        ));
+    }
+    let head_rows = s.vocab_cut();
     s.reset().map_err(|e| e.to_string())?;
-    let first = plain(&mut s, prompt, GEN)?;
-    let mut extended = prompt.to_vec();
+    let first = plain(&mut s, &prompt, GEN)?;
+    let mut extended = prompt.clone();
     extended.extend(&first);
     extended.extend(tail);
     let at = prompt.len() + GEN - 1;
     let more = plain(&mut s, &extended[at..], GEN)?;
+    // The long sequence P, past the window and the ring, its extension Q, and R, which is P and
+    // one id that is not P's first pick.
+    s.reset().map_err(|e| e.to_string())?;
+    let deep: Vec<u32> = ids.iter().copied().cycle().take(long).collect();
+    let deep_first = plain(&mut s, &deep, GEN)?;
+    let at2 = deep.len() + GEN - 1;
+    let mut q_ids = deep.clone();
+    q_ids.extend(&deep_first);
+    q_ids.extend(tail);
+    let deep_more = plain(&mut s, &q_ids[at2..], GEN)?;
+    let pick = deep_first[0] as usize;
+    let off = if pick + 1 < head_rows {
+        pick + 1
+    } else {
+        pick - 1
+    };
+    let mut r_ids = deep.clone();
+    r_ids.push(u32::try_from(off).map_err(|e| e.to_string())?);
+    s.reset().map_err(|e| e.to_string())?;
+    let r_picks = plain(&mut s, &r_ids, GEN)?;
     drop(s);
     let other: Vec<u32> = prompt.iter().map(|&t| t + 1).collect();
+    let deep_other: Vec<u32> = deep.iter().map(|&t| t + 1).collect();
     let tail_n = (extended.len() - at) as u64;
 
     let dir: PathBuf =
@@ -265,12 +433,14 @@ pub fn k_cache(
     let run = || -> Result<Verdict, String> {
         let addr = start(open, path, ctx, &dir)?;
 
-        let a = complete(addr, prompt, "request A (cold)")?;
+        let a = complete(addr, &prompt, "request A (cold)")?;
         is(a.cache_n, 0, "request A (cold)", "cache_n")?;
         same(&a.ids, &first, "request A (cold)")?;
         let held = listed(addr, "slot", "after A")?;
         is(
-            held.first().copied().unwrap_or(0),
+            held.first()
+                .copied()
+                .ok_or("after A: GET /cache lists no slot")?,
             at as u64,
             "after A",
             "slot 0 tokens",
@@ -361,14 +531,87 @@ pub fn k_cache(
         is(e.prompt_n, tail_n, "request C (file loaded)", "prompt_n")?;
         same(&e.ids, &more, "request C (file loaded)")?;
 
+        // A slot file below the window: saved, the server cleared, restored, saved again.
+        slot_round_trip(
+            addr,
+            &dir,
+            ("below1.bin", "below2.bin"),
+            (extended.len() + GEN - 1) as u64,
+            "a sequence below the window",
+        )?;
+
+        // The long sequence, past the window and the ring.
+        clear_all(addr, "before the long sequence")?;
+        let p = complete(addr, &deep, "request P (past the ring, cold)")?;
+        is(p.cache_n, 0, "request P", "cache_n")?;
+        same(&p.ids, &deep_first, "request P")?;
+        let held = listed(addr, "slot", "after P")?;
+        is(
+            held.first()
+                .copied()
+                .ok_or("after P: GET /cache lists no slot")?,
+            at2 as u64,
+            "after P",
+            "slot 0 tokens",
+        )?;
+        let slot = |action: &str, file: &str, n: &str, what: &str| {
+            slot_file(addr, action, file, n, at2 as u64, what)
+        };
+        slot("save", "deep1.bin", "n_saved", "P's slot file")?;
+        // X takes the slot and leaves its own checkpoint (at its end) in the session.
+        let x = complete(addr, &deep_other, "request X (shares nothing with P)")?;
+        is(x.cache_n, 0, "request X", "cache_n")?;
+        let entries = listed(addr, "prompt", "after X")?;
+        if entries != [at2 as u64] {
+            return Err(format!(
+                "after X: GET /cache lists prompt entries of {entries:?} tokens; P's sequence, \
+                 {at2} tokens, must be the one entry"
+            ));
+        }
+        slot(
+            "restore",
+            "deep1.bin",
+            "n_restored",
+            "P's file over X's slot",
+        )?;
+        slot("save", "deep2.bin", "n_saved", "the restored P saved again")?;
+        files_equal(
+            &dir,
+            ("deep1.bin", "deep2.bin"),
+            at2 as u64,
+            "a sequence past the window and the ring",
+        )?;
+        // R diverges from the restored P at P's length, where X's checkpoint would be: a restore
+        // leaves none, so R prompts every id.
+        let r = complete(addr, &r_ids, "request R (diverges inside the restored P)")?;
+        is(r.cache_n, 0, "request R", "cache_n")?;
+        is(r.prompt_n, r_ids.len() as u64, "request R", "prompt_n")?;
+        same(&r.ids, &r_picks, "request R")?;
+        slot("restore", "deep1.bin", "n_restored", "P's file again")?;
+        let q = complete(addr, &q_ids, "request Q (continues the restored P)")?;
+        is(q.cache_n, at2 as u64, "request Q", "cache_n")?;
+        is(
+            q.prompt_n,
+            (q_ids.len() - at2) as u64,
+            "request Q",
+            "prompt_n",
+        )?;
+        same(&q.ids, &deep_more, "request Q")?;
+
         Ok(Verdict::Noted(format!(
             "{} prompt ids, {GEN} picks {first:?}; B shares nothing and parks A's {at} positions; C \
              ({} ids) restores them (cache_n {at}, prompt_n {tail_n}) and picks {more:?}, the plain \
-             session's; after a clear C prompts all {} ids (cache_n 0) to the same picks; the saved file loaded into the emptied \
-             server restores {at} positions to C again",
+             session's; after a clear C prompts all {} ids (cache_n 0) to the same picks; the saved \
+             file loaded into the emptied server restores {at} positions to C again; a slot file \
+             below the window saves, restores and saves to the same bytes; a sequence of {at2} \
+             positions (past the window {window} and the ring {ring}) does too, R inside it prompts \
+             all {} ids (cache_n 0) and Q after it restores {at2} positions (prompt_n {}), both to \
+             the plain session's picks",
             prompt.len(),
             extended.len(),
             extended.len(),
+            r_ids.len(),
+            q_ids.len() - at2,
         )))
     };
     let verdict = run();

@@ -262,11 +262,7 @@ fn root(state: &State) -> Result<CacheRoot, Refusal> {
         return Err(Refusal::new(
             501,
             "cache_dir_not_set",
-            crate::flag::Starts::not_served(
-                "cache files",
-                "slot save directory (the cache folder)",
-                state.starts.slot_save.as_slice(),
-            ),
+            state.no_slot_dir("cache files", "slot save directory (the cache folder)"),
         ));
     };
     let root = CacheRoot::new(dir).map_err(|e| Refusal::cache(&e))?;
@@ -925,13 +921,10 @@ fn load_from(state: &State, req: &Request, peer: io::Result<SocketAddr>) -> Resu
     };
     if let Err(e) = listing.check_identity(&server) {
         let mut r = Refusal::cache(&e);
-        let ctx_differs = matches!(&e, CacheError::IdentityMismatch { differs } if differs.iter().any(|d| d.field == "ctx"));
-        if ctx_differs {
-            r.message.push_str(
-                ". A saved state opens only in a context of the size it was saved in (the engine \
-                 checks it inside the state): start the server with the file's --ctx-size, or save \
-                 again",
-            );
+        if let CacheError::IdentityMismatch { differs } = &e
+            && let Some(d) = differs.iter().find(|d| d.field == "ctx")
+        {
+            r.message.push_str(&ctx_remedy(d));
         }
         return Err(r
             .with("file", identity_json(&manifest.identity))
@@ -1353,6 +1346,19 @@ fn delete_from(
     Ok(json!({ "file": file, "file_name": file_name, "deleted": true }))
 }
 
+/// What follows a refusal that names `ctx` among its differences: the file's context and the
+/// server's, and the way out. A server started with no `--ctx-size` fits its context to the free
+/// memory of the start, so the same command can open two contexts on two days; the flag fixes it.
+fn ctx_remedy(d: &cachefile::Diff) -> String {
+    format!(
+        ". A saved state opens only in a context of the size it was saved in (the engine checks it \
+         inside the state): the file holds {} positions of context and this server's slots hold {}. \
+         Start the server with --ctx-size {} (a server given none fits its context to what is free \
+         at the start, so it can differ from one start to the next), or save again",
+        d.file, d.server, d.file
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -1362,6 +1368,7 @@ mod tests {
     use crate::MockEngine;
     use crate::api::testserve::mock_config;
     use crate::api::{Server, SlotConfig, State};
+    use crate::cachefile::Diff;
     use crate::flag::ApiKeys;
     use crate::http::Request;
 
@@ -1376,6 +1383,58 @@ mod tests {
         )
         .expect("bind");
         server.start().expect("start").0
+    }
+
+    /// The refusal of a file saved at another context names both contexts and the flag that gives
+    /// the file's. Mutant: the values left out of the sentence.
+    #[test]
+    fn the_context_refusal_names_both_contexts_and_the_flag() {
+        let d = Diff {
+            field: "ctx",
+            file: "4096".to_owned(),
+            server: "2048".to_owned(),
+        };
+        let m = super::ctx_remedy(&d);
+        assert!(m.contains("holds 4096 positions of context"), "{m}");
+        assert!(m.contains("slots hold 2048"), "{m}");
+        assert!(m.contains("--ctx-size 4096"), "{m}");
+    }
+
+    /// A server with no cache folder answers its cache file routes 501 `cache_dir_not_set` in the words
+    /// its caller gave it: the flag that starts a folder where the caller takes one, that it has none
+    /// where it takes none, and its reason where it can have none (`with_no_slot_files`, which wins over
+    /// the flag), so a start that refuses the flag is never told to use it. Mutant: the reason ignored.
+    #[test]
+    fn the_501_of_a_server_with_no_folder_says_why_it_has_none_or_the_flag_to_start_one() {
+        let bind = || {
+            Server::bind_with(
+                "127.0.0.1:0",
+                Box::new(MockEngine::new(64)),
+                mock_config(),
+                SlotConfig::default(),
+            )
+            .expect("bind")
+        };
+        let said = |server: Server| {
+            let state = server.start().expect("start").0;
+            let Err(e) = super::root(&state) else {
+                panic!("a server with no folder refuses");
+            };
+            assert_eq!((e.status, e.name), (501, "cache_dir_not_set"));
+            e.message
+        };
+        let flag = crate::flag::Starts {
+            side_model: &[],
+            slot_save: Some("--slot-save-path"),
+        };
+        assert!(said(bind()).contains("it has no slot save directory"));
+        assert!(said(bind().with_starts(flag)).contains("Start it with `--slot-save-path`"));
+        let why = "its sessions keep no saved sequence state yet";
+        let m = said(bind().with_starts(flag).with_no_slot_files(why));
+        assert_eq!(
+            m,
+            format!("This server does not support cache files: {why}")
+        );
     }
 
     fn req(origin: Option<&str>) -> Request {
