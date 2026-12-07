@@ -130,6 +130,9 @@ pub(crate) struct Stats {
     pub cache_ttl_s: f64,
     /// Prompt-cache states dropped for idling past the time to live.
     pub n_cache_expired_total: u64,
+    /// States of finished requests the cache did not copy, because it
+    /// restores all but a short tail of them (`BLOOMERY_CACHE_TAIL`).
+    pub n_snapshots_skipped_total: u64,
     /// Slot sequences dropped for idling past it.
     pub n_seq_expired_total: u64,
     /// What `GET /cache` shows and `/metrics`' cache gauges read, as the
@@ -1262,12 +1265,15 @@ impl Worker {
     /// prompt cache ([`Slot::seal`]): an engine that copies on a stream of
     /// its own begins each copy here, after the round's step and before any
     /// request is admitted to the slot, so the next request that cuts the
-    /// slot finds its state saved. An engine failure is fatal.
+    /// slot finds its state saved, unless the tail rule skips it, which asks
+    /// how many requests wait ([`Slot::set_queued`]). An engine failure is
+    /// fatal.
     fn seal_ended(&mut self) -> Result<(), Dead> {
         for slot in std::mem::take(&mut self.ended) {
             if self.sh.stopped() {
                 break;
             }
+            self.slot.set_queued(relock(&self.sh.board).waiting());
             if let Err(e) = self.slot.seal(slot) {
                 let f = self.fail(&e);
                 return Err(self.end(f));
@@ -1731,6 +1737,7 @@ impl Worker {
             let mut s = relock(&self.sh.stats);
             s.waits = waits;
             s.n_cache_expired_total = self.slot.cache_expired();
+            s.n_snapshots_skipped_total = self.slot.snapshots_skipped();
         }
         self.publish_cache();
     }

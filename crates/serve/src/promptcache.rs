@@ -178,6 +178,24 @@ pub(crate) struct Pick {
     pub kept: usize,
 }
 
+/// What a state would lose by not being copied ([`PromptCache::lost_tail`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Lost {
+    /// The rows of the state the cache cannot restore.
+    pub rows: usize,
+    /// The id and host bytes of the state that restores the rest, `None` when
+    /// none restores any.
+    cover: Option<(u64, u64)>,
+}
+
+impl Lost {
+    /// The host bytes of the state that covers the rest: what a copy of the
+    /// state would hold, near enough, for an engine that cannot size it.
+    pub(crate) fn cover_bytes(&self) -> Option<u64> {
+        self.cover.map(|(_, bytes)| bytes)
+    }
+}
+
 pub(crate) struct PromptCache {
     budget: u64,
     /// How long a state may idle; `None` never drops one for its age.
@@ -596,6 +614,40 @@ impl PromptCache {
         self.entries
             .iter()
             .any(|e| e.held.starts_with(req) && keeps_prefixes(&*e.state, req.ids.len(), |n| n))
+    }
+
+    /// What a state of `held` would lose by not being copied: the rows of it
+    /// the cache cannot restore, which is `held` less what the state that
+    /// keeps the most of it ([`PromptCache::best`], the rule `take` ranks by)
+    /// keeps, so for a hybrid state it is the rows past the nearest carried
+    /// checkpoint. With no state that keeps any of it, all of `held`.
+    pub(crate) fn lost_tail(&self, held: &Held) -> Lost {
+        let pick = self.best(held, 0);
+        Lost {
+            rows: held.ids.len() - pick.map_or(0, |p| p.kept),
+            cover: pick.map(|p| {
+                let e = &self.entries[p.index];
+                (e.id, e.state.n_bytes())
+            }),
+        }
+    }
+
+    /// The state `lost` names as the one that covers the rest is made the
+    /// most recent and its idle time begun again, as [`PromptCache::take`]
+    /// does for a state taken back: a state the cache did not copy again
+    /// stands for the one the slot holds, so it must not age, or leave the
+    /// byte budget before, or expire under `--cache-ttl` while it is in use.
+    /// A pinned state is left as it is: it never ages or leaves, and a listing
+    /// shows it where it was.
+    pub(crate) fn touch(&mut self, lost: &Lost) {
+        let Some((id, _)) = lost.cover else { return };
+        let Some(i) = self.entries.iter().position(|e| e.id == id && !e.pinned) else {
+            return;
+        };
+        let mut e = self.entries.remove(i);
+        e.used = Instant::now();
+        self.changes += 1;
+        self.entries.push(e);
     }
 
     /// Keeps `state` of `held` (as many ids as it holds positions): the

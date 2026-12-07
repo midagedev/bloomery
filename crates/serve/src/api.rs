@@ -3101,7 +3101,7 @@ fn metrics(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> 
         } else {
             0.0
         };
-        let rows: [(&str, &str, &str, String); 27] = [
+        let rows: [(&str, &str, &str, String); 28] = [
             (
                 "counter",
                 "prompt_tokens_total",
@@ -3241,6 +3241,13 @@ fn metrics(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> 
                 "prompt_cache_expired_total",
                 "Prompt-cache states dropped for idling past the cache time to live; bloomery's own",
                 s.n_cache_expired_total.to_string(),
+            ),
+            (
+                "counter",
+                "prompt_cache_snapshots_skipped_total",
+                "States of finished requests the cache did not copy, because it restores all but \
+                 a short tail of them (BLOOMERY_CACHE_TAIL); bloomery's own",
+                s.n_snapshots_skipped_total.to_string(),
             ),
             (
                 "counter",

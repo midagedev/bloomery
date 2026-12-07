@@ -140,6 +140,7 @@ const V2FENCE: &str = "v2fence";
 const SESSION: &str = "session";
 const ISA_OWNER: &str = "isa-owner";
 const Q4PAGE: &str = "q4page";
+const CACHE046: &str = "cache046";
 
 const OPS: &str = "crates/model/src/ops.rs";
 const METAL_STREAM: &str = "crates/metal/src/stream.rs";
@@ -150,6 +151,7 @@ const DECODE: &str = "crates/model/src/bin/bloomery-decode.rs";
 const QDOT: &str = "crates/qdot/src/lib.rs";
 const PAGE_HINT: &str = "crates/gpu/src/host/page_hint.rs";
 const SEQSTATE: &str = "crates/runtime/src/seqstate.rs";
+const GENLOOP: &str = "crates/serve/src/genloop.rs";
 
 /// What an unset name that is no lever means.
 const OWNERS: Unset = Unset::Means("its owner's default");
@@ -2267,6 +2269,40 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
             at: &[InPlace {
                 file: SEQSTATE,
                 round: Q4PAGE,
+            }],
+            phase: Phase::Load,
+            by: Readers::Every,
+        },
+    },
+    LeverSpec {
+        name: "BLOOMERY_CACHE_TAIL",
+        class: Class::A,
+        kind: Kind::Count {
+            min: 0,
+            max: u64::MAX,
+            trim: false,
+        },
+        default: Unset::Is("512"),
+        doc: "`bloomery-serve`, a seat with a prompt cache (`--cache-ram`): the most rows of a \
+              finished request's state the cache may fail to restore for the state not to be \
+              copied. A request ends with its state worth a copy only for what the cache does \
+              not hold already, and a bulk job (one long prefix, many short items over it) \
+              leaves a state the cache restores all but the item's rows of, which the next \
+              item waits for the copy of. The state is not copied when it holds at least \
+              8,192 positions, the cache restores all but at most this many rows of it, and, \
+              where the copy would run off the request path, the next request is predicted \
+              before it would land (the slot's last arrival gaps, 0 with a request queued, \
+              against the bytes of the snapshot at the rate the last copy landed at); where \
+              the copy is taken on the request path, the rows alone decide. The state that \
+              covers the rest is made the most recent, its idle time begun again, as a take \
+              does. A request that wants the rows reads them again. The tokens do not change; \
+              `0` copies as before, the same-binary arm. Each skip is a `cache skip` record \
+              (`why=tail=<rows> limit=<bound> at=<where>`, where being `seal`, `save_held` or \
+              `offer`) and counts in `/metrics`' `prompt_cache_snapshots_skipped_total`.",
+        site: Site::Direct {
+            at: &[InPlace {
+                file: GENLOOP,
+                round: CACHE046,
             }],
             phase: Phase::Load,
             by: Readers::Every,

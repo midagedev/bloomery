@@ -126,12 +126,21 @@ use crate::engine::{
     StateError, Tokenizer,
 };
 use crate::media::{Held, MediaFeed, MediaSpan, common_prefix, keep_whole_spans};
-use crate::promptcache::{Drained, Listed, Naming, Placed, PromptCache, Refused, Taken, Which};
+use crate::promptcache::{
+    Drained, Listed, Lost, Naming, Placed, PromptCache, Refused, Taken, Which,
+};
 use crate::reasoning::{ThinkEntry, ThinkSplit, ThinkTags};
 use crate::sampling;
 use crate::script::{ActiveScript, ScriptGuard};
 use crate::slotfile::{self, Counting};
 use crate::stop::{Pushed, StopScan};
+
+/// The tail rule: when a finished request's state is not copied.
+#[path = "cachetail.rs"]
+pub(crate) mod cachetail;
+#[cfg(test)]
+#[path = "cachetail_tests.rs"]
+mod cachetail_tests;
 
 /// Request knobs after parsing, llama-server defaults filled in.
 #[derive(Clone, Debug)]
@@ -901,6 +910,19 @@ pub(crate) struct Slot {
     /// What became of the named cache the engine would not take back for the
     /// request [`Slot::reuse`] runs ([`NAMED_KEPT`], [`NAMED_DROPPED`]).
     refused: Option<&'static str>,
+    /// The tail rule's bound in rows, 0 off ([`cachetail`]).
+    tail: usize,
+    /// Each slot's request ends and the arrivals that followed.
+    gaps: Vec<cachetail::Gap>,
+    /// The copy stream's rate, as the last copy that landed ran.
+    rate: cachetail::Rate,
+    /// The requests waiting for a slot when the request that ended last did,
+    /// as the worker read the board ([`Slot::set_queued`]).
+    queued: usize,
+    /// The states the tail rule did not copy, over the slot's life.
+    skipped: u64,
+    /// The clock the arrivals' gaps read: `Instant::now`, and a test's own.
+    clock: fn() -> Instant,
 }
 
 /// [`Timings::cache_refused`]: the engine could not take a named cache back
@@ -982,7 +1004,42 @@ impl Slot {
             sealed: vec![None; n],
             jump: true,
             refused: None,
+            tail: cachetail::from_env(),
+            gaps: vec![cachetail::Gap::default(); n],
+            rate: cachetail::Rate::default(),
+            queued: 0,
+            skipped: 0,
+            clock: Instant::now,
         }
+    }
+
+    /// The slot whose tail rule has the bound `rows` in place of the lever's
+    /// (`BLOOMERY_CACHE_TAIL`); 0 turns it off ([`cachetail`]).
+    #[cfg(test)]
+    pub(crate) fn with_cache_tail(mut self, rows: usize) -> Slot {
+        self.tail = rows;
+        self
+    }
+
+    /// The slot whose arrivals' gaps are read off `clock`: a test moves time
+    /// without sleeping.
+    #[cfg(test)]
+    pub(crate) fn with_gap_clock(mut self, clock: fn() -> Instant) -> Slot {
+        self.clock = clock;
+        self
+    }
+
+    /// The states the tail rule did not copy, over the slot's life:
+    /// `/metrics`' `prompt_cache_snapshots_skipped_total`.
+    pub(crate) fn snapshots_skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// The requests waiting for a slot as the next [`Slot::seal`] sees them:
+    /// the worker reads the board before it seals the slots whose requests
+    /// ended, and one that waits arrives the moment its slot's request ends.
+    pub(crate) fn set_queued(&mut self, waiting: usize) {
+        self.queued = waiting;
     }
 
     /// Whether a request that follows a program takes the jump arm (the
@@ -1352,6 +1409,7 @@ impl Slot {
     /// no prefix it shared is noted.
     fn reuse(&mut self, req: &Held, want: bool) -> Result<usize, EngineError> {
         self.refused = None;
+        self.gaps[self.cur].arrived((self.clock)());
         let away = self.away.take();
         let sealed = self.sealed[self.cur].take();
         // The slot's own state copy lands before its rows are cut, reset or
@@ -1546,7 +1604,7 @@ impl Slot {
     /// else the engine's snapshot. A snapshot the engine refuses is noted and
     /// not kept; an engine failure is the request's error.
     fn save_held(&mut self, away: Option<&Arc<dyn Saved>>) -> Result<(), EngineError> {
-        if self.cache.covers(&self.held) {
+        if self.cache.covers(&self.held) || self.tail_skips(self.cur, "save_held") {
             return Ok(());
         }
         if away.is_none() && !self.snapshot_fits()? {
@@ -1578,9 +1636,100 @@ impl Slot {
     /// it; the slot drops it after. `copied`: a snapshot was taken for it,
     /// not a parked state handed over as it is.
     pub(crate) fn offer(&mut self, slot: usize, state: Arc<dyn Saved>, copied: bool) {
-        if self.cache.enabled() && !self.cache.covers(self.held_of(slot)) {
+        if self.cache.enabled()
+            && !self.cache.covers(self.held_of(slot))
+            && !self.tail_skips(slot, "offer")
+        {
             self.keep(slot, state, copied, None, Instant::now());
         }
+    }
+
+    /// What the state `slot` holds loses by not being copied, when the tail
+    /// rule looks at it: the bound is on, the state is at least
+    /// [`cachetail::FLOOR`] positions, and the cache holds a state that
+    /// restores all of it but `rows` ([`PromptCache::lost_tail`]). Without
+    /// such a state there is nothing to skip for, whatever the bound.
+    fn tail_lost(&self, slot: usize) -> Option<Lost> {
+        let held = self.held_of(slot);
+        if !cachetail::applies(self.tail, held.len()) {
+            return None;
+        }
+        let lost = self.cache.lost_tail(held);
+        lost.cover_bytes().map(|_| lost)
+    }
+
+    /// Whether the state `slot` holds is not copied under the tail rule where
+    /// the copy is taken on the request path or already taken
+    /// ([`Slot::save_held`], [`Slot::offer`]): no arrival to predict, the rows
+    /// decide ([`cachetail::skips`]). A skip is [counted](Slot::tail_skipped)
+    /// and noted.
+    fn tail_skips(&mut self, slot: usize, at: &'static str) -> bool {
+        let Some(lost) = self.tail_lost(slot) else {
+            return false;
+        };
+        if !cachetail::skips(self.tail, self.held_of(slot).len(), lost.rows, None) {
+            return false;
+        }
+        self.tail_skipped(slot, at, &lost, None);
+        true
+    }
+
+    /// [`Slot::tail_skips`] for a copy that would run off the request path
+    /// ([`Slot::seal`]): the next request must also be predicted before the
+    /// copy would land, `gap_ms` from the slot's arrivals (0 with a request
+    /// queued) against `copy_est_ms` from the bytes the snapshot would hold
+    /// at the rate the last copy landed at. With no history of arrivals, no
+    /// copy landed yet or no size for the snapshot, the state is copied as it
+    /// always was.
+    fn tail_skips_seal(&mut self, slot: usize) -> Result<bool, EngineError> {
+        let held = self.held_of(slot).len();
+        if !cachetail::applies(self.tail, held) {
+            return Ok(false);
+        }
+        let Some(gap_ms) = self.gaps[slot].predicted_ms(self.queued) else {
+            return Ok(false);
+        };
+        let Some(lost) = self.tail_lost(slot) else {
+            return Ok(false);
+        };
+        let bytes = match self.engine.snapshot_size() {
+            Ok(Some(bytes)) => Some(bytes),
+            Ok(None) => lost.cover_bytes(),
+            Err(StateError::Engine(e)) => return Err(e),
+            Err(_) => None,
+        };
+        let Some(copy_est_ms) = bytes.and_then(|b| self.rate.estimate_ms(b)) else {
+            return Ok(false);
+        };
+        let wait = cachetail::Wait {
+            gap_ms,
+            copy_est_ms,
+        };
+        if !cachetail::skips(self.tail, held, lost.rows, Some(wait)) {
+            return Ok(false);
+        }
+        self.tail_skipped(slot, "seal", &lost, Some(wait));
+        Ok(true)
+    }
+
+    /// A state of `slot` the tail rule did not copy: the state that covers
+    /// the rest is made the most recent, its idle time begun again
+    /// ([`PromptCache::touch`]), so a prefix a bulk job keeps in use never
+    /// ages under the byte budget or `--cache-ttl` for want of a copy; the
+    /// skip is counted and noted.
+    fn tail_skipped(
+        &mut self,
+        slot: usize,
+        at: &'static str,
+        lost: &Lost,
+        wait: Option<cachetail::Wait>,
+    ) {
+        self.cache.touch(lost);
+        self.skipped += 1;
+        let positions = self.held_of(slot).len();
+        self.engine.note(&CacheNote::tail_skip(
+            positions, lost.rows, self.tail, at, wait,
+        ));
     }
 
     /// `state` of what `slot` holds into the prompt cache, timed from `t`;
@@ -1632,14 +1781,18 @@ impl Slot {
     /// `fragmented`. A state that passes the whole pool gives up nothing.
     /// Nothing happens for an engine that copies on the request path, a cache
     /// that is off, a slot that holds nothing or a state a cached one already
-    /// keeps all of.
+    /// keeps all of, nor for a long state the cache restores all but a short
+    /// tail of when the next request is predicted before the copy would land
+    /// ([`cachetail`]; the state that covers the rest is made the most
+    /// recent, and the skip is noted and counted).
     pub(crate) fn seal(&mut self, slot: usize) -> Result<(), EngineError> {
         if !self.cache.enabled() || !self.engine.snapshots_async() {
             return Ok(());
         }
         self.select(slot)?;
+        self.gaps[slot].ended((self.clock)());
         self.refresh()?;
-        if self.held.is_empty() || self.cache.covers(&self.held) {
+        if self.held.is_empty() || self.cache.covers(&self.held) || self.tail_skips_seal(slot)? {
             return Ok(());
         }
         self.settle(slot)?;
@@ -1825,6 +1978,7 @@ impl Slot {
                 *s = None;
             }
         }
+        self.rate.landed(p.state().n_bytes(), landed.copy_ms);
         if self.cache.settle(p) {
             self.engine.note(&CacheNote::Landed {
                 positions: p.state().n_tokens(),

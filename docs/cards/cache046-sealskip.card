@@ -1,0 +1,44 @@
+# cache046 A1 (2026-12-07): a finished request's snapshot is not started when it would only be in the way
+# (BLOOMERY_CACHE_TAIL, unset = 512, 0 = today).
+# Paper: the item ladder's measured rows (f3a run 1, one RTX 5090, Qwen4-35B-A3B UD-Q4_K_XL, m = 256, 100
+# items a cell): the default cache 8.98 items/s at cache_n 9,221 and 3.77 at 132,101; the same lives with
+# --cache-ram 0 (arm S5, no snapshot of a finished item) 19.49 and 13.76 = x2.17 and x3.65.
+# The rule takes the S5 rows without turning the cache off: after the first copy (before the counted items)
+# each item's state is skipped (tail <= 512 rows, state >= 8,192, next arrival predicted before the copy
+# lands).
+# Derived: rule on 9k 19.3..19.5 items/s (+115..+118 % over 8.98); 132k 13.4..13.76 (+255..+265 % over 3.77);
+# a copy every 100 items (61 ms at 9k, 206 ms at 132k) would cost 0.6 ms and 2.1 ms an item. The band is wider
+# than that for a missed first prediction.
+# The pair is read in one sitting: the card's term is the 132k cell, where the base is slowest; the 9k cell of
+# the same lives is judged against +105..+120 in the decisions.
+kind: ab
+question: does skipping the snapshot of a finished item, when the cache already restores all but a short tail
+  of it and the next item is predicted before the copy would land, lift the item ladder's items/s at a 132k
+  cached prefix toward the --cache-ram 0 row?
+term: items/s @ m=256, cache_n 132,101, ctx 262,144, --parallel 1, Qwen4-35B-A3B-UD-Q4_K_XL, one RTX 5090 600
+  W, bloomery-serve at the serving defaults, 100 items, tools/ref/item-ladder.sh arm S1 cell d128k -
+  (BLOOMERY_CACHE_TAIL unset - BLOOMERY_CACHE_TAIL=0) / (=0), paired by round; the d8k cell (cache_n 9,221) of
+  the same lives is the second read
+unit: %
+predict: +240..+270
+rounds: 2
+condition: one lease: tools/ref/lease-hold.sh --card docs/cards/cache046-sealskip.card -- bash
+  tools/ref/item-ladder.sh --arms S1 --out DIR, run once with the lever unset and once with
+  BLOOMERY_CACHE_TAIL=0 in each round (the order rotated, one binary, the file warm in the page cache), the
+  5090 alone (no ComfyUI, no /root/bloomery-comfy-hold, no other compute process, checked by the runner at
+  each life's start and at the end), no [cold], [cpu-busy] or [other-busy] row among the counted rows, every
+  counted row's cache_n constant (the runner's invariant), the rule's lives show the skip counter
+  prompt_cache_snapshots_skipped_total at least 98 of 100 over each depth cell and one 'cache skip' line per
+  skip in the server log, the lever-0 lives show 0, and every cell's 100 answers are equal between the two
+  lives (the A/A the ladder prints)
+decide-in: land A1 with the lever on by default (the lead's review round, then the PR), and open the bulk-pass
+  round B1 on the same sitting's rows: the copy no longer bounds items/s, the 28 ms prompt-call intercept does
+decide-below: read the rule lives' skip lines first: a counter far under 98 per cell, or gap_ms at or above
+  copy_est_ms on the lines, puts the loss in the predictor (the rate before the first landed copy, the gap
+  mean) and the fix in cachetail.rs; a counter at 98 or more with the ratio still under +240 % at 132k puts
+  the loss in the item's own walk (an nsys of one m = 256 call, the restore term), not the copy, and the card
+  is re-derived before another run
+decide-above: credit it only once the lever-0 rows read near the ladder's 3.77 and 8.98 items/s (a slow base
+  inflates the ratio); a rule arm above the --cache-ram 0 rows (13.76 / 19.49) means that arm carries a cost
+  the rule does not (the cache's lookup or its restore), so re-derive the restore term from both arms'
+  cache_ms before the number is quoted

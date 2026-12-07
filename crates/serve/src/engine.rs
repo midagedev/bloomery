@@ -1139,6 +1139,36 @@ pub enum CacheNote {
     },
 }
 
+impl CacheNote {
+    /// The `Skip` of a state not copied under the tail rule
+    /// ([`crate::genloop::cachetail`]): its reason opens `tail=<rows> limit=<bound>
+    /// at=<where> [gap_ms=<ms> copy_est_ms=<ms>]` and names what the cache
+    /// holds instead. `at` is where the copy would have been taken (`seal`,
+    /// `save_held` or `offer`); a seal says how soon the next request is
+    /// predicted and how long the copy would take.
+    pub(crate) fn tail_skip(
+        positions: usize,
+        rows: usize,
+        limit: usize,
+        at: &'static str,
+        wait: Option<crate::genloop::cachetail::Wait>,
+    ) -> CacheNote {
+        let why = match wait {
+            Some(w) => format!(
+                "tail={rows} limit={limit} at={at} gap_ms={:.1} copy_est_ms={:.1}: the cache \
+                 restores all but the last {rows} rows, and the next request is predicted \
+                 before the copy would land",
+                w.gap_ms, w.copy_est_ms
+            ),
+            None => format!(
+                "tail={rows} limit={limit} at={at}: the cache restores all but the last {rows} \
+                 rows, which are not worth a copy here"
+            ),
+        };
+        CacheNote::Skip { positions, why }
+    }
+}
+
 impl std::fmt::Display for CacheNote {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

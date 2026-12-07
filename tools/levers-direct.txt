@@ -14,6 +14,7 @@ crates/gpu/src/hybrid.rs	BLOOMERY_HYBRID_NL	v2fence
 crates/gpu/src/arch/qwen3moe/ubatch.rs	BLOOMERY_QWEN3_UBATCH	[03]
 crates/gpu/src/host/page_hint.rs	BLOOMERY_HINT_STEP	q4page
 crates/runtime/src/seqstate.rs	BLOOMERY_CKPT_BUDGET	q4page
+crates/serve/src/genloop.rs	BLOOMERY_CACHE_TAIL	cache046
 crates/model/src/arch/deepseek2/attn.rs	BLOOMERY_FLASH_SIMD,BLOOMERY_KV_PREFETCH,BLOOMERY_KV_PREFETCH_ROWS,BLOOMERY_FLASH_SEGMENTS,BLOOMERY_ATTN_BUNDLE,BLOOMERY_ATTN_HALVES	v2fence
 crates/model/src/profile.rs	BLOOMERY_PROFILE	v2fence
 crates/model/src/bin/bloomery-decode.rs	BLOOMERY_PROFILE,BLOOMERY_PIN_MAIN,BLOOMERY_POPULATE,BLOOMERY_WEIGHTS	v2fence

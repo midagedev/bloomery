@@ -373,6 +373,17 @@ refused: the cache is host memory beside the load, so it always has a budget.
   a shared system prompt stays in the live slot for another question.
 - Saving runs off the request path. `timings.cache_ms` and `/metrics`' `prompt_cache_seconds_total` count the cache's
   work.
+- A finished request's state is not saved when the save would only be in the way. The cache already holds a state
+  that restores all of it but its last `BLOOMERY_CACHE_TAIL` rows (default 512; `0` saves every state, as before), the
+  state is at least 8,192 positions long, and the next request on the slot is expected before the copy would land
+  (from the slot's last three gaps between an end and the next arrival, and the rate of the last copy; a request
+  already queued arrives at once; with no history the state is saved). This is a bulk job's shape: one long prefix
+  and many short items, where a copy of every item's state (61 ms at 9,221 positions) is read by nobody and the next
+  item waits for it. A request that comes back to a state not saved reads those last rows again, at most
+  `BLOOMERY_CACHE_TAIL` of them; what a request restores is otherwise the same. Each skip is one log line
+  (`cache skip positions=N why=tail=ROWS limit=T at=seal|save_held|offer …`), counted in `/metrics`'
+  `prompt_cache_snapshots_skipped_total`, and makes the state that covers the rest the most recent one, so a prefix
+  in use does not age out for want of a copy (a pinned state is left as it is).
 
 **Looking at the cache, and emptying it.** What the server keeps of past requests is of two kinds, each with an id:
 a slot's held sequence on the card (`s0`, `s1`, …) and a saved state in the prompt cache (`p0`, `p1`, …; an id is
