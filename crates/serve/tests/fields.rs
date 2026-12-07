@@ -2,7 +2,7 @@
 //! engine: each is a 400 naming it on every route that reaches the generation's parameters
 //! (`/completion`, `/v1/completions`, `/v1/chat/completions`, `/v1/responses`), the values that
 //! ask for nothing are served as they were, a field no list names is still ignored, and the 400s
-//! that were there before (`api::unserved_samplers` and the rest of `gen_params`) answer as before.
+//! that were there before (`gen_params`' own list: `n`, `grammar`, the probabilities) answer as before.
 //!
 //! The lists here are written out, not read from the table, so a field dropped from the table
 //! turns its test red.
@@ -50,7 +50,7 @@ fn every_route(addr: SocketAddr, extra: &Value) -> Vec<(&'static str, Reply)> {
 }
 
 /// The fields with a value that asks for something, as they would be sent to a one-slot server
-/// with `repeat_penalty` 1.1 (what `penalize_nl` false and `id_slot` 1 need to be refused).
+/// (`id_slot` 1 is no slot of it).
 fn refused() -> Vec<(&'static str, Value)> {
     vec![
         ("n_cmpl", json!(2)),
@@ -71,7 +71,6 @@ fn refused() -> Vec<(&'static str, Value)> {
         ("n_discard", json!(128)),
         ("min_keep", json!(2)),
         ("tfs_z", json!(0.9)),
-        ("penalize_nl", json!(false)),
         ("adaptive_target", json!(0.5)),
         ("id_slot", json!(1)),
     ]
@@ -96,8 +95,6 @@ fn neutral() -> Vec<(&'static str, Value)> {
         ("min_keep", json!(0)),
         ("min_keep", json!(1)),
         ("tfs_z", json!(1.0)),
-        ("penalize_nl", json!(true)),
-        ("penalize_nl", json!(false)),
         ("adaptive_target", json!(-1.0)),
         ("id_slot", json!(-1)),
         ("id_slot", json!(0)),
@@ -190,25 +187,6 @@ fn a_refused_stream_is_the_same_400_before_any_event() {
     }
 }
 
-#[test]
-#[ignore = "gate: just gate-serve"]
-fn penalize_nl_false_is_refused_only_beside_a_penalty() {
-    let addr = start(N_CTX);
-    for (path, r) in every_route(addr, &json!({"penalize_nl": false})) {
-        assert_eq!(r.status, 200, "{path}: {}", r.body);
-    }
-    for (path, r) in every_route(
-        addr,
-        &json!({"penalize_nl": false, "frequency_penalty": 0.5}),
-    ) {
-        assert_refused(path, &r, "penalize_nl");
-    }
-    // `true` is what the penalties do, so it is served with or without one.
-    for (path, r) in every_route(addr, &json!({"penalize_nl": true, "repeat_penalty": 1.1})) {
-        assert_eq!(r.status, 200, "{path}: {}", r.body);
-    }
-}
-
 /// A server of `parallel` slots on the mock engine.
 fn start_parallel(parallel: usize) -> SocketAddr {
     let config = ServerConfig {
@@ -258,29 +236,8 @@ fn id_slot_names_a_slot_only_where_there_is_no_choice() {
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn the_refusals_that_were_there_before_answer_as_before() {
-    // `api::unserved_samplers`: the six samplers, each at a value that turns it on.
     let addr = start(N_CTX);
-    let samplers = [
-        ("typical_p", json!(0.5)),
-        ("mirostat", json!(2)),
-        ("dry_multiplier", json!(0.8)),
-        ("xtc_probability", json!(0.5)),
-        ("top_n_sigma", json!(1.0)),
-        ("dynatemp_range", json!(0.5)),
-    ];
-    for (field, v) in samplers {
-        for (path, r) in every_route(addr, &json!({ field: v })) {
-            assert_eq!(r.status, 400, "{path} {field}: {}", r.body);
-            let e = &r.json()["error"];
-            assert_eq!(e["param"], field, "{path}: {e}");
-            assert_eq!(
-                e["message"],
-                format!("{field} is not supported by this server"),
-                "{path}: {e}"
-            );
-        }
-    }
-    // The rest of `gen_params`' list, on the route that keeps it whole: a grammar and `n` above 1.
+    // `gen_params`' own list, on the route that keeps it whole: a grammar and `n` above 1.
     for (extra, field) in [
         (json!({"grammar": "root ::= \"a\""}), "grammar"),
         (json!({"n": 2}), "n"),
@@ -306,13 +263,14 @@ fn the_refusals_that_were_there_before_answer_as_before() {
 fn a_refusal_that_was_there_before_is_named_before_a_new_one() {
     // Both are set: the earlier refusal's field is the one the 400 names, as before the table.
     let addr = start(N_CTX);
-    for (path, r) in every_route(addr, &json!({"n_cmpl": 3, "typical_p": 0.5})) {
-        assert_eq!(r.status, 400, "{path}: {}", r.body);
-        assert_eq!(
-            r.json()["error"]["param"],
-            "typical_p",
-            "{path}: {}",
-            r.body
-        );
-    }
+    let r = post(
+        addr,
+        "/completion",
+        &with(
+            json!({"prompt": "ab", "n_predict": 1}),
+            &json!({"n_cmpl": 3, "n": 2}),
+        ),
+    );
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.json()["error"]["param"], "n", "{}", r.body);
 }

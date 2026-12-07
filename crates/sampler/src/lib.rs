@@ -9,6 +9,11 @@
 //! top-k survivors, not the vocabulary. Every stage keeps at least one
 //! candidate (the reference's `min_keep = max(1, 0)`).
 //!
+//! A request that turns on one of the samplers beyond those five (typical-p, mirostat, DRY, XTC,
+//! top-n-sigma, dynamic temperature: [`Extras`]), or names its own order, takes the general
+//! chain of `chain.rs` instead; one that does not takes the path above, unchanged bit for bit
+//! (`tests/pinned.rs`) and with no per-token cost beyond one branch.
+//!
 //! Candidates are ordered by (logit descending, id ascending) — the engine's
 //! greedy tie rule (`argmax_take` in `crates/gpu/src/elem.rs`) — so a draw is
 //! a function of the logits, the recent tokens and the seed alone, and
@@ -16,6 +21,12 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+
+mod chain;
+mod dry;
+mod extras;
+
+pub use extras::{Breakers, Dry, Extras, Mirostat, Stage};
 
 /// The sampling chain's knobs. Each stage has a value that switches it off:
 /// `temperature <= 0` is greedy (the argmax, after the penalties),
@@ -66,6 +77,18 @@ impl Default for SamplerParams {
 }
 
 impl SamplerParams {
+    /// A logit `k` times in the window after the penalties
+    /// (`llama_sampler_penalties_apply`): a logit `<= 0` is multiplied by the repetition
+    /// penalty and a positive one divided by it, then `k * frequency + presence` is subtracted.
+    fn penalized(&self, logit: f32, k: u32) -> f32 {
+        let l = if logit <= 0.0 {
+            logit * self.repeat_penalty
+        } else {
+            logit / self.repeat_penalty
+        };
+        sanitize(l - (k as f32 * self.frequency_penalty + self.presence_penalty))
+    }
+
     /// Plain greedy decoding: the argmax of the logits as given.
     #[must_use]
     pub fn greedy() -> Self {
@@ -128,12 +151,29 @@ pub struct Sampler {
     row: Vec<f32>,
     // Occurrences of each token in the penalty window; zero again before `sample` returns.
     count: Vec<u32>,
+    extras: Extras,
+    plan: chain::Plan,
+    // Mirostat's `mu`, the surprise it allows; `2 tau` until the first draw.
+    mu: f64,
+    // XTC's coin, a stream of its own.
+    xtc_rng: Xoshiro256,
+    dry: dry::Scratch,
+    // Scratch of the chain's stages.
+    prob: Vec<f64>,
+    order: Vec<usize>,
+    tmp: Vec<Candidate>,
 }
 
 impl Sampler {
     /// A sampler over `params`, or the first parameter that is not a finite
     /// number in its range.
     pub fn new(params: SamplerParams) -> Result<Self, ParamError> {
+        Self::with_extras(params, Extras::default())
+    }
+
+    /// A sampler over `params` and the samplers and order of `extras`, or the first parameter
+    /// that is not a finite number in its range. With `Extras::default()` it is [`Sampler::new`]'s.
+    pub fn with_extras(params: SamplerParams, extras: Extras) -> Result<Self, ParamError> {
         let check = |param, value: f32, ok: bool, rule| {
             if ok {
                 Ok(())
@@ -163,6 +203,14 @@ impl Sampler {
         check("frequency_penalty", f, f.is_finite(), "a finite number")?;
         let pr = params.presence_penalty;
         check("presence_penalty", pr, pr.is_finite(), "a finite number")?;
+        extras.check()?;
+        let plan = if extras.mirostat != Mirostat::Off {
+            chain::Plan::Mirostat(extras.mirostat)
+        } else if extras.any_on() || !extras.plain_order(&params) {
+            chain::Plan::Chain(extras.stages(&params))
+        } else {
+            chain::Plan::Plain
+        };
         Ok(Self {
             params,
             rng: Xoshiro256::seeded(params.seed),
@@ -170,6 +218,14 @@ impl Sampler {
             cum: Vec::new(),
             row: Vec::new(),
             count: Vec::new(),
+            mu: 2.0 * f64::from(extras.mirostat_tau),
+            xtc_rng: chain::xtc_rng(params.seed),
+            dry: dry::Scratch::default(),
+            prob: Vec::new(),
+            order: Vec::new(),
+            tmp: Vec::new(),
+            extras,
+            plan,
         })
     }
 
@@ -177,6 +233,28 @@ impl Sampler {
     #[must_use]
     pub fn params(&self) -> SamplerParams {
         self.params
+    }
+
+    /// The samplers and order beyond [`SamplerParams`] this sampler was built with.
+    #[must_use]
+    pub fn extras(&self) -> &Extras {
+        &self.extras
+    }
+
+    /// Mirostat's `mu` after the draws so far; `None` unless mirostat is on.
+    #[must_use]
+    pub fn mirostat_mu(&self) -> Option<f64> {
+        matches!(self.plan, chain::Plan::Mirostat(_)).then_some(self.mu)
+    }
+
+    /// The stages the chain runs, in order, for a request that does not take the plain path;
+    /// `None` on the plain path (penalties, top-k, top-p, min-p, temperature) and for mirostat.
+    #[must_use]
+    pub fn stages(&self) -> Option<&[Stage]> {
+        match &self.plan {
+            chain::Plan::Chain(s) => Some(s),
+            _ => None,
+        }
     }
 
     /// Draw the next token from one row of `logits` (id = index), penalizing
@@ -188,6 +266,9 @@ impl Sampler {
     /// logit, ties to the lower id, a NaN never winning.
     #[must_use]
     pub fn sample(&mut self, logits: &[f32], recent: &[u32]) -> u32 {
+        if !matches!(self.plan, chain::Plan::Plain) {
+            return self.sample_chain(logits, recent);
+        }
         let p = self.params;
         self.cand.clear();
         if logits.is_empty() {
@@ -239,10 +320,20 @@ impl Sampler {
     /// is multiplied by the repetition penalty and a positive one divided by
     /// it, then `count * frequency + presence` is subtracted, in `f32`.
     fn penalize(&mut self, logits: &[f32], window: &[u32]) {
-        let p = self.params;
-        let n = logits.len();
         self.row.clear();
         self.row.extend(logits.iter().map(|&v| sanitize(v)));
+        self.penalize_row(window);
+    }
+
+    /// The penalties over `self.row` in place; the token `extras.penalty_exempt` names (the
+    /// newline of `penalize_nl: false`) keeps the logit it had before them.
+    fn penalize_row(&mut self, window: &[u32]) {
+        let p = self.params;
+        let n = self.row.len();
+        let saved = self
+            .extras
+            .penalty_exempt
+            .and_then(|e| self.row.get(e as usize).map(|&v| (e as usize, v)));
         if self.count.len() < n {
             self.count.resize(n, 0);
         }
@@ -255,16 +346,13 @@ impl Sampler {
         for &t in window {
             let i = t as usize;
             if i < n && self.count[i] > 0 {
-                let k = self.count[i] as f32;
+                let k = self.count[i];
                 self.count[i] = 0;
-                let l = self.row[i];
-                let l = if l <= 0.0 {
-                    l * p.repeat_penalty
-                } else {
-                    l / p.repeat_penalty
-                };
-                self.row[i] = sanitize(l - (k * p.frequency_penalty + p.presence_penalty));
+                self.row[i] = p.penalized(self.row[i], k);
             }
+        }
+        if let Some((i, v)) = saved {
+            self.row[i] = v;
         }
     }
 
@@ -321,14 +409,22 @@ impl Sampler {
     /// (`llama_sample_temp_impl`, `llama_sample_token_with_rng_impl`). A single
     /// survivor is returned without drawing.
     fn draw(&mut self) -> u32 {
+        let inv_t = 1.0 / f64::from(self.params.temperature);
+        let i = self.draw_at(inv_t);
+        self.cand.get(i).map_or(0, |c| c.id)
+    }
+
+    /// The index in `cand` (sorted, best first) of a seeded draw from the softmax of its logits
+    /// scaled by `inv_t`; 0 for one candidate, which draws nothing. Leaves the running sums of
+    /// the weights in `cum`.
+    fn draw_at(&mut self, inv_t: f64) -> usize {
         let [first, rest @ ..] = self.cand.as_slice() else {
             return 0;
         };
         if rest.is_empty() {
-            return first.id;
+            return 0;
         }
         let max = first.logit;
-        let inv_t = 1.0 / f64::from(self.params.temperature);
         self.cum.clear();
         let mut total = 0.0;
         for c in &self.cand {
@@ -338,11 +434,19 @@ impl Sampler {
         let u = self.rng.next_f64() * total;
         // `u < total` in exact arithmetic; the clamp covers a product that
         // rounds up to `total` (the reference pads its last bin for the same reason).
-        let i = self
-            .cum
+        self.cum
             .partition_point(|&c| c <= u)
-            .min(self.cand.len() - 1);
-        self.cand[i].id
+            .min(self.cand.len() - 1)
+    }
+
+    /// The share of candidate `i` in the draw [`draw_at`](Self::draw_at) just made.
+    fn draw_share(&self, i: usize) -> f64 {
+        match (self.cum.get(i), self.cum.last()) {
+            (Some(&c), Some(&total)) if self.cand.len() > 1 => {
+                (c - if i > 0 { self.cum[i - 1] } else { 0.0 }) / total
+            }
+            _ => 1.0,
+        }
     }
 }
 

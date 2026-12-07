@@ -2751,9 +2751,7 @@ pub(crate) fn sampler_of(
     factory: &SamplerFactory,
     p: &GenParams,
 ) -> Result<Option<Sampler>, SamplerRefused> {
-    (p.sampling.temperature > 0.0 || p.sampling.penalizes())
-        .then(|| factory(&p.sampling))
-        .transpose()
+    p.sampling.draws().then(|| factory(&p.sampling)).transpose()
 }
 
 impl Gen {
@@ -2896,7 +2894,7 @@ impl Gen {
                 && p.constraint.is_some()
                 && p.logprobs.is_none()
                 && p.reasoning_budget.is_none()
-                && !p.sampling.penalizes(),
+                && !p.sampling.reads_history(),
             span: None,
             lead: Vec::new(),
             end,
@@ -3099,10 +3097,11 @@ impl Gen {
         p: &GenParams,
     ) -> Result<Kept, GenError> {
         // The history the draws read opens on the prompt's tail, the whole
-        // prompt's last `repeat_last_n` ids — the cached part included, as
-        // llama-server feeds `prompt.tokens` whole into the sampler.
+        // prompt's last `history_window` ids (the penalties' window, or DRY's
+        // if longer) — the cached part included, as llama-server feeds
+        // `prompt.tokens` whole into the sampler.
         if self.pick.sampler.is_some() {
-            self.history = prompt_tail(held, p.sampling.repeat_last_n);
+            self.history = prompt_tail(held, p.sampling.history_window());
         }
         // A request that passes has its first token from the prompt's step:
         // the passes make at most the rest.

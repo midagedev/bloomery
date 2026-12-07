@@ -1362,6 +1362,13 @@ pub struct SamplingParams {
     pub repeat_last_n: usize,
     /// The effective seed (a request's `-1` is replaced by a clock-derived one).
     pub seed: u64,
+    /// The samplers beyond the five above (typical-p, mirostat, DRY, XTC, top-n-sigma, dynamic
+    /// temperature), the newline's exemption from the penalties and the chain's order; every
+    /// sampler off, in llama-server's default order, by default.
+    pub extras: sampler::Extras,
+    /// The request's `dry_sequence_breakers` as it sent them (`None`: llama-server's default
+    /// four), which `generation_settings` reports back; `extras` holds them as token ids.
+    pub dry_breakers: Option<Vec<String>>,
 }
 
 impl Default for SamplingParams {
@@ -1376,6 +1383,8 @@ impl Default for SamplingParams {
             presence_penalty: 0.0,
             repeat_last_n: 64,
             seed: u64::from(u32::MAX),
+            extras: sampler::Extras::default(),
+            dry_breakers: None,
         }
     }
 }
@@ -1391,6 +1400,34 @@ impl SamplingParams {
                 || self.presence_penalty != 0.0)
     }
 
+    /// The sampler crate's parameters for the five samplers of its plain path.
+    #[must_use]
+    pub fn chain_params(&self) -> sampler::SamplerParams {
+        crate::sampling::sampler_params(self)
+    }
+
+    /// Whether a request draws with a sampler rather than the engine's argmax: at a positive
+    /// temperature, with a penalty that changes a logit, or with a sampler that moves the best
+    /// candidate at a temperature of 0 ([`sampler::Extras::alters_greedy`]).
+    #[must_use]
+    pub fn draws(&self) -> bool {
+        self.temperature > 0.0
+            || self.penalizes()
+            || self.extras.alters_greedy(&self.chain_params())
+    }
+
+    /// Whether a draw reads the ids before it: a penalty, or DRY.
+    #[must_use]
+    pub fn reads_history(&self) -> bool {
+        self.penalizes() || self.extras.dry_window() > 0
+    }
+
+    /// How many of the latest ids a draw is handed: the penalties' window, or DRY's if longer.
+    #[must_use]
+    pub fn history_window(&self) -> usize {
+        self.repeat_last_n.max(self.extras.dry_window())
+    }
+
     /// The most of a row's best logits llama.cpp's chain reads: the `top_k`
     /// best after the penalties (the best one at temperature 0), and one more
     /// for each id the window can penalize, which can make room for the next.
@@ -1398,6 +1435,12 @@ impl SamplingParams {
     /// raise a logit (a repeat penalty under 1, a negative frequency or
     /// presence penalty).
     pub(crate) fn best_read(&self) -> Option<usize> {
+        // A sampler beyond the five, or an order of them other than the plain path's, reads
+        // statistics of the whole row (top-n-sigma, typical-p, dynamic temperature) or lowers
+        // ids beyond the window (DRY): the whole row.
+        if !self.extras.reads_best_only(&self.chain_params()) {
+            return None;
+        }
         let k = if self.temperature <= 0.0 {
             1
         } else {
@@ -1434,8 +1477,153 @@ pub type SamplerFactory =
 
 #[cfg(test)]
 mod tests {
-    use super::{CacheNote, Waits};
+    use super::{CacheNote, SamplingParams, Waits};
+    use sampler::{Breakers, Dry, Extras, Mirostat};
+    use std::sync::Arc;
     use std::time::Duration;
+
+    fn dry(window: usize) -> Dry {
+        Dry {
+            multiplier: 0.8,
+            base: 1.75,
+            allowed_length: 2,
+            penalty_last_n: window,
+            breakers: Arc::new(Breakers::none()),
+        }
+    }
+
+    /// A request that sets none of the new samplers is served as it was: the best candidates
+    /// alone (`top_k` of them) come back from the card, a greedy one takes the engine's argmax,
+    /// and the history it is handed is the penalties' window. Each sampler that reads more
+    /// takes the whole row, a sampler where the argmax would be, or the longer window.
+    /// Mutants: the `reads_best_only` guard of `best_read` dropped; `draws` blind to the extras.
+    #[test]
+    fn a_sampler_beyond_the_five_reads_the_whole_row_and_its_history() {
+        let base = SamplingParams {
+            temperature: 0.8,
+            top_k: 40,
+            repeat_last_n: 64,
+            ..SamplingParams::default()
+        };
+        assert_eq!(base.best_read(), Some(40));
+        assert!(base.draws());
+        assert!(!base.reads_history());
+        assert_eq!(base.history_window(), 64);
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            ..base.clone()
+        };
+        assert_eq!(greedy.best_read(), Some(1));
+        assert!(
+            !greedy.draws(),
+            "a plain greedy request is the engine's argmax"
+        );
+        for (name, extras) in [
+            (
+                "typical_p",
+                Extras {
+                    typical_p: 0.9,
+                    ..Extras::default()
+                },
+            ),
+            (
+                "top_n_sigma",
+                Extras {
+                    top_n_sigma: 1.0,
+                    ..Extras::default()
+                },
+            ),
+            (
+                "dynatemp",
+                Extras {
+                    dynatemp_range: 0.5,
+                    ..Extras::default()
+                },
+            ),
+            (
+                "xtc",
+                Extras {
+                    xtc_probability: 0.5,
+                    ..Extras::default()
+                },
+            ),
+            (
+                "mirostat",
+                Extras {
+                    mirostat: Mirostat::V2,
+                    ..Extras::default()
+                },
+            ),
+            (
+                "dry",
+                Extras {
+                    dry: Some(dry(128)),
+                    ..Extras::default()
+                },
+            ),
+        ] {
+            let on = SamplingParams {
+                extras,
+                ..base.clone()
+            };
+            assert_eq!(on.best_read(), None, "{name} reads the whole row");
+            assert!(on.draws(), "{name}");
+        }
+        // DRY's window is the history a draw is handed when it is longer than the penalties'.
+        let long = SamplingParams {
+            extras: Extras {
+                dry: Some(dry(128)),
+                ..Extras::default()
+            },
+            ..base.clone()
+        };
+        assert!(long.reads_history());
+        assert_eq!(long.history_window(), 128);
+        let short = SamplingParams {
+            extras: Extras {
+                dry: Some(dry(16)),
+                ..Extras::default()
+            },
+            ..base.clone()
+        };
+        assert_eq!(short.history_window(), 64);
+        // At a temperature of 0 a sampler that moves the best candidate draws; mirostat, which
+        // takes the best at 0 itself, does not.
+        let at_zero = |extras| SamplingParams {
+            temperature: 0.0,
+            extras,
+            ..base.clone()
+        };
+        assert!(
+            at_zero(Extras {
+                dry: Some(dry(64)),
+                ..Extras::default()
+            })
+            .draws()
+        );
+        assert!(
+            at_zero(Extras {
+                xtc_probability: 0.5,
+                ..Extras::default()
+            })
+            .draws()
+        );
+        assert!(
+            !at_zero(Extras {
+                mirostat: Mirostat::V2,
+                ..Extras::default()
+            })
+            .draws()
+        );
+        // A chain order that leaves out the temperature stage draws at 1, whatever 0 says.
+        assert!(
+            at_zero(Extras {
+                order: Some(vec![sampler::Stage::TopK]),
+                ..Extras::default()
+            })
+            .draws()
+        );
+    }
 
     /// The note of a prefix kept less of than shared prints how far past the kept checkpoint the
     /// stores were written between `held` and `reason` where the engine says it, and the line of

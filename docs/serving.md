@@ -59,12 +59,25 @@ lists every route.
 0.95, `min_p` 0.05, `repeat_penalty` 1, `repeat_last_n` 64, no token limit but the context (`n_predict` -1) and
 `cache_prompt` true. Send `"temperature": 0` for greedy output.
 
+**Samplers.** Beyond temperature, top-k, top-p, min-p and the penalties, a request can turn on `typical_p`, `mirostat`
+1 or 2 (with `mirostat_tau` and `mirostat_eta`), DRY (`dry_multiplier`, `dry_base`, `dry_allowed_length`,
+`dry_penalty_last_n`, `dry_sequence_breakers`), XTC (`xtc_probability`, `xtc_threshold`), `top_n_sigma`, and dynamic
+temperature (`dynatemp_range`, `dynatemp_exponent`). Each follows llama.cpp's formula and llama-server's clamps
+(`mirostat` 0 to 2, `xtc_*` 0 to 1, a `dry_base` below 1 is 1.75). `penalize_nl` false leaves the newline token (the
+vocabulary's one token of the byte 0x0A) out of the penalties. `samplers` is the order the chain runs in, as names, as
+aliases (`top-k`, `nucleus`, `temp`) or as the character string (`"edskypmxt"`); unset it is llama-server's default
+order (`penalties`, `dry`, `top_n_sigma`, `top_k`, `typ_p`, `top_p`, `min_p`, `xtc`, `temperature`), and a sampler the
+list leaves out does not run. Mirostat replaces the chain and ignores the others, as in llama.cpp. A request that sets
+none of these draws the ids it drew before they existed; with one on, the draw reads the whole logits row (one row
+copy per token). A drafted request draws the same ids as an undrafted one of the same seed. `infill` and `adaptive_p`
+in `samplers`, and `tfs_z` below 1 (llama.cpp removed tail-free sampling), are a 400.
+
 **Unknown fields are ignored**, as in llama-server. A misspelled field is therefore no error: `"temprature": 0`
 answers 200 and samples at the default temperature. A field the server knows but cannot honor is a 400 that names it
 (section 11.2). That includes the llama-server fields it has no code for, when they ask for something: `n_cmpl` other
 than 1, `response_fields`, `lora`, `n_cache_reuse`, `t_max_predict_ms`, `grammar_lazy`, `grammar_triggers`, `n_indent`,
 `thinking_forced_open`, `parse_tool_calls`, `image_data`, `n_keep`, `n_discard`, `min_keep` other than 0 or 1, `tfs_z`
-below 1, `penalize_nl` false while a penalty is on, `adaptive_target` of 0 or more, and an `id_slot` that picks a slot
+below 1, `adaptive_target` of 0 or more, and an `id_slot` that picks a slot
 (a server of one slot takes 0). A value that asks for nothing (`null`, `0`, `[]`, `false`, `tfs_z` 1 and the like) is
 served, so a client that sends every default still works. The list is `crates/serve/src/fields.rs`.
 
@@ -1026,9 +1039,10 @@ A request field is read, refused or ignored.
 
 - **Read.** Sampling fields such as `temperature` reject wrong types and non-finite values; `n_predict` and
   `repeat_last_n` keep llama-server's count limits. `null` is unset.
-- **Refused by name** (a 400 naming the field): `samplers` in another order than llama-server's default for the stages
-  that are on, or naming a sampler this server lacks; `typical_p`, mirostat, `dry_*`, `xtc_*`, `top_n_sigma` and
-  `dynatemp_*` when turned on; `n_predict` or `max_tokens` outside -1 to i32::MAX; a non-empty `grammar`;
+- **Refused by name** (a 400 naming the field): `samplers` naming a sampler this server lacks (`infill`, `adaptive_p`)
+  or one llama-server has no name for; `dry_allowed_length` or `dry_penalty_last_n` below 0 and a
+  `dry_sequence_breakers` that is not a non-empty array of at most 64 distinct strings; `n_predict` or `max_tokens`
+  outside -1 to i32::MAX; a non-empty `grammar`;
   probabilities on a route that renders none (`/completion` takes `n_probs`, `/v1/chat/completions` takes `logprobs`
   and `top_logprobs`); `n` above 1 outside the routes of section 11.1. `/tokenize` refuses a missing or non-string
   `content`.

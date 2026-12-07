@@ -2044,83 +2044,74 @@ fn stop_list(v: Option<&Value>) -> Result<Vec<String>, ApiError> {
     }
 }
 
-/// The llama.cpp samplers this server has none of: each is a 400 naming it
-/// when its own field turns it on, `typical_p < 1`, `mirostat > 0` (llama-server
-/// clamps it to `0..=2`), `dry_multiplier` other than 0, `xtc_probability > 0`,
-/// `top_n_sigma > 0` or `dynatemp_range > 0` (the off ranges of llama.cpp's
-/// `llama-sampler.cpp`). A secondary field can also leave a sampler off
-/// (`dry_penalty_last_n` 0, `xtc_threshold > 0.5`); that does not lift the
-/// refusal. The secondary fields pass at any value of the type they take, except
-/// the values llama-server's schema refuses: `dry_allowed_length` or
-/// `dry_penalty_last_n` below 0, and a `dry_sequence_breakers` that is not a
-/// non-empty array of strings. `null` is unset.
-fn unserved_samplers(o: &Map<String, Value>) -> Result<(), ApiError> {
-    let on = [
-        (
-            "typical_p",
-            get_f32(o, "typical_p")?.is_some_and(|p| p < 1.0),
-        ),
-        ("mirostat", get_i(o, "mirostat")?.is_some_and(|m| m > 0)),
-        (
-            "dry_multiplier",
-            get_f32(o, "dry_multiplier")?.is_some_and(|m| m != 0.0),
-        ),
-        (
-            "xtc_probability",
-            get_f32(o, "xtc_probability")?.is_some_and(|p| p > 0.0),
-        ),
-        (
-            "top_n_sigma",
-            get_f32(o, "top_n_sigma")?.is_some_and(|n| n > 0.0),
-        ),
-        (
-            "dynatemp_range",
-            get_f32(o, "dynatemp_range")?.is_some_and(|r| r > 0.0),
-        ),
-    ];
-    if let Some((field, _)) = on.iter().find(|(_, hit)| *hit) {
-        return Err(invalid(format!("{field} is not supported by this server")).at(field));
-    }
-    for k in [
-        "mirostat_tau",
-        "mirostat_eta",
-        "dry_base",
-        "xtc_threshold",
-        "dynatemp_exponent",
-    ] {
-        get_f32(o, k)?;
-    }
-    for k in ["dry_allowed_length", "dry_penalty_last_n"] {
-        get_i_in(o, k, 0)?;
-    }
+/// The request's fields for the samplers beyond top-k, top-p, min-p, temperature and the
+/// penalties, typed for [`sampling::extras`], which clamps them as llama-server's schema does:
+/// `typical_p`, `mirostat` (with `mirostat_tau`, `mirostat_eta`), DRY (`dry_multiplier`,
+/// `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers`), XTC
+/// (`xtc_probability`, `xtc_threshold`), `top_n_sigma`, `dynatemp_range` and
+/// `dynatemp_exponent`, `penalize_nl`, and the order in `samplers` ([`sampler_order`]). A value
+/// of another type, or a number that is not finite, is a 400 naming the field, and so are the
+/// values llama-server's schema refuses: `dry_allowed_length` or `dry_penalty_last_n` below 0,
+/// and a `dry_sequence_breakers` that is not a non-empty array of strings. `null` is unset.
+fn sampler_fields(o: &Map<String, Value>) -> Result<sampling::Fields, ApiError> {
     let takes = "a non-empty array of strings";
-    match o.get("dry_sequence_breakers") {
-        None | Some(Value::Null) => Ok(()),
-        Some(Value::Array(a)) if !a.is_empty() && a.iter().all(Value::is_string) => Ok(()),
-        Some(Value::Array(_)) => Err(invalid(format!(
-            "dry_sequence_breakers must be {takes}, as llama-server takes it"
-        ))
-        .at("dry_sequence_breakers")),
-        Some(v) => Err(wrong_type("dry_sequence_breakers", takes, v)),
-    }
+    let breakers = match o.get("dry_sequence_breakers") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) if !a.is_empty() && a.iter().all(Value::is_string) => Some(
+            a.iter()
+                .filter_map(|s| s.as_str().map(str::to_owned))
+                .collect(),
+        ),
+        Some(Value::Array(_)) => {
+            return Err(invalid(format!(
+                "dry_sequence_breakers must be {takes}, as llama-server takes it"
+            ))
+            .at("dry_sequence_breakers"));
+        }
+        Some(v) => return Err(wrong_type("dry_sequence_breakers", takes, v)),
+    };
+    Ok(sampling::Fields {
+        typical_p: get_f32(o, "typical_p")?,
+        mirostat: get_i(o, "mirostat")?,
+        mirostat_tau: get_f32(o, "mirostat_tau")?,
+        mirostat_eta: get_f32(o, "mirostat_eta")?,
+        dry_multiplier: get_f32(o, "dry_multiplier")?,
+        dry_base: get_f32(o, "dry_base")?,
+        dry_allowed_length: get_i_in(o, "dry_allowed_length", 0)?,
+        dry_penalty_last_n: get_i_in(o, "dry_penalty_last_n", 0)?,
+        dry_sequence_breakers: breakers,
+        xtc_probability: get_f32(o, "xtc_probability")?,
+        xtc_threshold: get_f32(o, "xtc_threshold")?,
+        top_n_sigma: get_f32(o, "top_n_sigma")?,
+        dynatemp_range: get_f32(o, "dynatemp_range")?,
+        dynatemp_exponent: get_f32(o, "dynatemp_exponent")?,
+        penalize_nl: get_b(o, "penalize_nl")?,
+        samplers: sampler_order(o)?,
+    })
 }
 
-/// The order this server samples in, by llama-server's sampler names; `/props`
-/// and `generation_settings` report it.
-const SAMPLERS: [&str; 5] = ["penalties", "top_k", "top_p", "min_p", "temperature"];
+/// The order this server samples in by default, by llama-server's sampler names
+/// (`common_params_sampling::samplers`); `/props` and `generation_settings` report it.
+const SAMPLERS: [&str; 9] = [
+    "penalties",
+    "dry",
+    "top_n_sigma",
+    "top_k",
+    "typ_p",
+    "top_p",
+    "min_p",
+    "xtc",
+    "temperature",
+];
 
-/// A request's `samplers`, which llama-server reads as the order its samplers
-/// run in: an array of names (any ASCII case; its aliases `top-k`, `topk`, `nucleus`,
-/// `temp`, `typ` and the like) or a string of one character a sampler. This
-/// server runs one order, [`SAMPLERS`], so only that order is taken, after
-/// every sampler that changes nothing at this request's values drops out of
-/// both lists (llama-server's `dry`, `typ_p`, `top_n_sigma` and `xtc` always;
-/// the penalties, `top_k`, `top_p` and `min_p` at their off values, and
-/// `temperature` at 1); another
-/// order, a name or character no sampler has (llama-server skips those with a
-/// warning), or a sampler this server lacks is a 400 naming `samplers`. `null`
-/// is unset.
-fn sampler_order(o: &Map<String, Value>, sp: &SamplingParams) -> Result<(), ApiError> {
+/// A request's `samplers`, which llama-server reads as the order its samplers run in: an
+/// array of names (any ASCII case; its aliases `top-k`, `topk`, `nucleus`, `temp`, `typ` and the
+/// like) or a string of one character a sampler. The chain runs exactly the samplers it names, in
+/// that order (a sampler it leaves out does not run, whatever its field says; an empty list draws
+/// from the plain softmax). A name or character no sampler has (llama-server skips those with
+/// a warning), and `infill` and `adaptive_p`, which this server lacks, are a 400 naming
+/// `samplers`. `null` is unset: the default order ([`SAMPLERS`]).
+fn sampler_order(o: &Map<String, Value>) -> Result<Option<Vec<sampler::Stage>>, ApiError> {
     const NAMES: [(&str, char); 11] = [
         ("dry", 'd'),
         ("top_k", 'k'),
@@ -2152,8 +2143,8 @@ fn sampler_order(o: &Map<String, Value>, sp: &SamplingParams) -> Result<(), ApiE
             })
     };
     let by_char = |c: char| NAMES.iter().find(|(_, x)| *x == c).map(|(name, _)| *name);
-    let order: Option<Vec<&str>> = match o.get("samplers") {
-        None | Some(Value::Null) => return Ok(()),
+    let names: Vec<Option<&str>> = match o.get("samplers") {
+        None | Some(Value::Null) => return Ok(None),
         Some(Value::Array(a)) => a.iter().map(|x| x.as_str().and_then(by_name)).collect(),
         Some(Value::String(s)) => s.chars().map(by_char).collect(),
         Some(v) => {
@@ -2164,38 +2155,38 @@ fn sampler_order(o: &Map<String, Value>, sp: &SamplingParams) -> Result<(), ApiE
             ));
         }
     };
-    // A sampler that changes nothing at this request's values drops out of
-    // both lists before they are compared, so its place in the order cannot
-    // matter: dry, typ_p, top_n_sigma and xtc always (gen_params runs
-    // unserved_samplers first, which refuses each one whose field turns it
-    // on), the penalties when none applies, and top_k, top_p and min_p at
-    // their off values. Temperature drops out only at 1, which divides by 1:
-    // at `<= 0` it keeps only the best candidate, and llama-server without it
-    // draws at temperature 1.
-    // Under that greedy pick top_k, top_p and min_p change nothing either,
-    // but only while no penalty runs, since a penalty before them can change
-    // which candidate is best.
-    let neutral = sp.temperature <= 0.0 && !sp.penalizes();
-    let off = |name: &str| match name {
-        "dry" | "typ_p" | "top_n_sigma" | "xtc" => true,
-        "penalties" => !sp.penalizes(),
-        "top_k" => neutral || sp.top_k <= 0,
-        "top_p" => neutral || sp.top_p >= 1.0,
-        "min_p" => neutral || sp.min_p <= 0.0,
-        "temperature" => sp.temperature == 1.0,
-        _ => false,
-    };
-    let on = |names: &[&'static str]| -> Vec<&'static str> {
-        names.iter().copied().filter(|name| !off(name)).collect()
-    };
-    if order.as_deref().map(on) == Some(on(&SAMPLERS)) {
-        return Ok(());
-    }
-    Err(invalid(format!(
-        "samplers must be this server's order {SAMPLERS:?} (or \"ekpmt\"), not {}",
-        o["samplers"]
-    ))
-    .at("samplers"))
+    names
+        .into_iter()
+        .map(|name| {
+            Ok(match name {
+                Some("dry") => sampler::Stage::Dry,
+                Some("top_k") => sampler::Stage::TopK,
+                Some("typ_p") => sampler::Stage::TypicalP,
+                Some("top_p") => sampler::Stage::TopP,
+                Some("top_n_sigma") => sampler::Stage::TopNSigma,
+                Some("min_p") => sampler::Stage::MinP,
+                Some("temperature") => sampler::Stage::Temperature,
+                Some("xtc") => sampler::Stage::Xtc,
+                Some("penalties") => sampler::Stage::Penalties,
+                Some(lacking) => {
+                    return Err(invalid(format!(
+                        "samplers names {lacking}, a sampler this server does not have: {}",
+                        o["samplers"]
+                    ))
+                    .at("samplers"));
+                }
+                None => {
+                    return Err(invalid(format!(
+                        "samplers names a sampler that does not exist (llama-server skips it; \
+                         this server refuses it): {}",
+                        o["samplers"]
+                    ))
+                    .at("samplers"));
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()
+        .map(Some)
 }
 
 /// Knobs shared by both generation endpoints. The token limit is the first set
@@ -2210,8 +2201,9 @@ fn sampler_order(o: &Map<String, Value>, sp: &SamplingParams) -> Result<(), ApiE
 /// A field this server cannot honor is a 400 naming it, never a 200 that ignores it:
 /// `n_probs > 0`, a non-empty `grammar`, `logprobs` other than `false` (a bool, or
 /// OpenAI's text completion count), `top_logprobs > 0`, `n > 1` (the OpenAI
-/// chat and text completion routes take it out first, [`take_choices`]), the samplers [`unserved_samplers`] names, and a `samplers` other
-/// than this server's order ([`sampler_order`]). `null` counts as absent. Other
+/// chat and text completion routes take it out first, [`take_choices`]). The samplers beyond
+/// top-k, top-p, min-p, temperature and the penalties are read by [`sampler_fields`], and a
+/// `samplers` order by [`sampler_order`]. `null` counts as absent. Other
 /// unknown fields are ignored. `logit_bias` is read by [`logit_bias`].
 ///
 /// Structured output ([`constrain::request`]) is served for a `response_format`
@@ -2261,7 +2253,7 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
     if let Some((field, _)) = refused.iter().find(|(_, hit)| *hit) {
         return Err(invalid(format!("{field} is not supported by this server")).at(field));
     }
-    unserved_samplers(o)?;
+    let sampler_fields = sampler_fields(o)?;
     let constraint = constrain::request(
         o,
         &constrain::Ask {
@@ -2318,7 +2310,7 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
     let repeat_last_n = get_i_in(o, "repeat_last_n", 0)?.map_or(d.repeat_last_n, |n| {
         usize::try_from(n).expect("a count in 0..=i32::MAX fits usize")
     });
-    let sampling = SamplingParams {
+    let mut sampling = SamplingParams {
         temperature: get_f32(o, "temperature")?.unwrap_or(if starts_at_once {
             0.0
         } else {
@@ -2347,10 +2339,12 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
         )?,
         repeat_last_n,
         seed,
+        extras: sampler::Extras::default(),
+        dry_breakers: sampler_fields.dry_sequence_breakers.clone(),
     };
-    sampler_order(o, &sampling)?;
-    crate::fields::refuse(o, &sampling, state.parallel)
+    sampling.extras = sampling::extras(sampler_fields, &*state.tok, sampling.penalizes())
         .map_err(|r| invalid(r.message).at(r.param))?;
+    crate::fields::refuse(o, state.parallel).map_err(|r| invalid(r.message).at(r.param))?;
     let ignore_eos = get_b(o, "ignore_eos")?.unwrap_or(false);
     let reasoning_budget = reasoning_budget(o)?;
     let logit_bias = logit_bias(o, state.info.n_vocab)?;
@@ -2625,8 +2619,15 @@ fn gate_think_span(p: &mut GenParams, prompt: &str) {
 
 /// llama-server's `generation_settings`, with the values this server applies.
 /// Knobs it does not implement are reported at their neutral setting.
-/// Its f32 values are widened to f64 before JSON serialization.
+/// Its f32 values are widened to f64 before JSON serialization. The samplers beyond top-k,
+/// top-p, min-p and the penalties are reported as the request set them, DRY at its off value
+/// (`dry_multiplier` 0) when a window of 0, mirostat or a multiplier of 0 turned it off.
 fn generation_settings(state: &State, p: &GenParams) -> Value {
+    let x = &p.sampling.extras;
+    let order: Vec<&str> = match &x.order {
+        Some(stages) => stages.iter().map(|s| s.name()).collect(),
+        None => SAMPLERS.to_vec(),
+    };
     let logit_bias: Vec<Value> = p
         .logit_bias
         .iter()
@@ -2638,23 +2639,23 @@ fn generation_settings(state: &State, p: &GenParams) -> Value {
         "model": state.alias,
         "seed": p.sampling.seed,
         "temperature": f64::from(p.sampling.temperature),
-        "dynatemp_range": 0.0,
-        "dynatemp_exponent": 1.0,
+        "dynatemp_range": f64::from(x.dynatemp_range),
+        "dynatemp_exponent": f64::from(x.dynatemp_exponent),
         "top_k": p.sampling.top_k,
         "top_p": f64::from(p.sampling.top_p),
         "min_p": f64::from(p.sampling.min_p),
         "tfs_z": 1.0,
-        "typical_p": 1.0,
+        "typical_p": f64::from(x.typical_p),
         "repeat_last_n": p.sampling.repeat_last_n,
         "repeat_penalty": f64::from(p.sampling.repeat_penalty),
         "presence_penalty": f64::from(p.sampling.presence_penalty),
         "frequency_penalty": f64::from(p.sampling.frequency_penalty),
         "penalty_prompt_tokens": [],
         "use_penalty_prompt_tokens": false,
-        "mirostat": 0,
-        "mirostat_tau": 5.0,
-        "mirostat_eta": 0.1,
-        "penalize_nl": false,
+        "mirostat": x.mirostat as u8,
+        "mirostat_tau": f64::from(x.mirostat_tau),
+        "mirostat_eta": f64::from(x.mirostat_eta),
+        "penalize_nl": x.penalty_exempt.is_none(),
         "stop": p.stop,
         "max_tokens": p.n_predict,
         "n_keep": 0,
@@ -2665,21 +2666,34 @@ fn generation_settings(state: &State, p: &GenParams) -> Value {
         "n_probs": p.logprobs.as_ref().map_or(0, logprobs::Ask::asked),
         "min_keep": 0,
         "grammar": "",
-        "samplers": SAMPLERS,
+        "samplers": order,
     });
-    // The samplers [`unserved_samplers`] refuses, at llama-server's off values
-    // (one `json!` over every key passes the macro's recursion limit).
-    for (k, off) in [
-        ("top_n_sigma", json!(-1.0)),
-        ("xtc_probability", json!(0.0)),
-        ("xtc_threshold", json!(0.1)),
-        ("dry_multiplier", json!(0.0)),
-        ("dry_base", json!(1.75)),
-        ("dry_allowed_length", json!(2)),
-        ("dry_penalty_last_n", json!(64)),
-        ("dry_sequence_breakers", json!(["\n", ":", "\"", "*"])),
+    // One `json!` over every key passes the macro's recursion limit.
+    let dry = x.dry.as_ref();
+    let breakers: Vec<&str> = match &p.sampling.dry_breakers {
+        Some(b) => b.iter().map(String::as_str).collect(),
+        None => sampling::DEFAULT_BREAKERS.to_vec(),
+    };
+    for (k, value) in [
+        ("top_n_sigma", json!(f64::from(x.top_n_sigma))),
+        ("xtc_probability", json!(f64::from(x.xtc_probability))),
+        ("xtc_threshold", json!(f64::from(x.xtc_threshold))),
+        (
+            "dry_multiplier",
+            json!(dry.map_or(0.0, |d| f64::from(d.multiplier))),
+        ),
+        ("dry_base", json!(dry.map_or(1.75, |d| f64::from(d.base)))),
+        (
+            "dry_allowed_length",
+            json!(dry.map_or(2, |d| d.allowed_length)),
+        ),
+        (
+            "dry_penalty_last_n",
+            json!(dry.map_or(64, |d| d.penalty_last_n)),
+        ),
+        ("dry_sequence_breakers", json!(breakers)),
     ] {
-        v[k] = off;
+        v[k] = value;
     }
     v
 }
@@ -6933,13 +6947,14 @@ mod tests {
         }
     }
 
-    /// The llama.cpp samplers this server lacks are a 400 naming them where
-    /// llama-server would change a token, and pass where it would not (each
-    /// field's off range in `llama-sampler.cpp`, including `top_n_sigma` 0);
-    /// their secondary fields pass at any value of their type, except the
-    /// values llama-server's schema refuses.
+    /// The samplers beyond top-k, top-p, min-p, temperature and the penalties take their fields
+    /// at any value of their type, clamped as llama-server's schema does (`mirostat` to 0..=2,
+    /// `xtc_probability` and `xtc_threshold` to 0..=1, `dry_base` below 1 its default), echo them
+    /// in `generation_settings` as the sampler gets them, and refuse what llama-server's schema
+    /// refuses: `dry_allowed_length` or `dry_penalty_last_n` below 0, a `dry_sequence_breakers`
+    /// that is not a non-empty array of strings, a field of another type.
     #[test]
-    fn samplers_this_server_lacks_are_refused_only_when_on() {
+    fn the_new_samplers_take_their_fields_as_llama_server_does() {
         let (addr, _state, _ended) = super::testserve::spawn(
             Box::new(crate::MockEngine::new(64)),
             super::testserve::mock_config(),
@@ -6951,7 +6966,20 @@ mod tests {
             }
             roundtrip(addr, "POST", "/completion", &body.to_string())
         };
-        let on = [
+        let settings = |extra: Value| -> Value {
+            let (status, text) = ask(extra.clone());
+            assert_eq!(status, 200, "{extra}: {text}");
+            let v: Value = serde_json::from_str(&text).expect("JSON");
+            v["generation_settings"].clone()
+        };
+        // The settings carry the f32 the sampler gets, widened (see
+        // `generation_settings_keep_widened_f32_json_text`).
+        let widen = |v: &Value| match v.as_f64() {
+            Some(x) if v.is_f64() => json!(f64::from(x as f32)),
+            _ => v.clone(),
+        };
+        // What was refused until now: each is a 200, and the settings carry what was sent.
+        for (k, v) in [
             ("typical_p", json!(0.9)),
             ("mirostat", json!(1)),
             ("mirostat", json!(2)),
@@ -6960,23 +6988,16 @@ mod tests {
             ("xtc_probability", json!(0.5)),
             ("top_n_sigma", json!(1.0)),
             ("dynatemp_range", json!(0.5)),
-        ];
-        for (k, v) in on {
-            let (status, text) = ask(json!({ k: v }));
-            assert_eq!(status, 400, "{k} {v}: {text}");
-            assert_eq!(
-                message_of(&text),
-                format!("{k} is not supported by this server")
-            );
+        ] {
+            let g = settings(json!({ k: v }));
+            if k != "dry_multiplier" {
+                assert_eq!(g[k], widen(&v), "{k}");
+            }
         }
         let chat = json!({"messages": [{"role": "user", "content": "ab"}], "max_tokens": 1,
             "typical_p": 0.9});
         let (status, text) = roundtrip(addr, "POST", "/v1/chat/completions", &chat.to_string());
-        assert_eq!(status, 400, "{text}");
-        assert_eq!(
-            message_of(&text),
-            "typical_p is not supported by this server"
-        );
+        assert_eq!(status, 200, "{text}");
         let off = json!({
             "typical_p": 1.0, "mirostat": 0, "mirostat_tau": 5.0, "mirostat_eta": 0.1,
             "dry_multiplier": 0.0, "dry_base": 1.75, "dry_allowed_length": 2,
@@ -6984,18 +7005,34 @@ mod tests {
             "xtc_probability": 0.0, "xtc_threshold": 0.1, "top_n_sigma": -1.0,
             "dynatemp_range": 0.0, "dynatemp_exponent": 1.0,
         });
-        let (status, text) = ask(off.clone());
-        assert_eq!(status, 200, "{text}");
-        // The settings report each of them at llama-server's off value, the
-        // one this request sent, so a client reads what the server applies.
-        let v: Value = serde_json::from_str(&text).expect("JSON");
+        let g = settings(off.clone());
         for (k, want) in off.as_object().expect("an object") {
-            assert_eq!(&v["generation_settings"][k], want, "{k}");
+            assert_eq!(g[k], widen(want), "{k}");
         }
+        // DRY on reports its values and the breakers as sent; mirostat turns it off.
+        let g = settings(json!({
+            "dry_multiplier": 0.8, "dry_base": 2.0, "dry_allowed_length": 3,
+            "dry_penalty_last_n": 128, "dry_sequence_breakers": ["abc", "x"],
+        }));
+        assert_eq!(g["dry_multiplier"], json!(0.800000011920929));
+        assert_eq!(g["dry_base"], json!(2.0));
+        assert_eq!(g["dry_allowed_length"], json!(3));
+        assert_eq!(g["dry_penalty_last_n"], json!(128));
+        assert_eq!(g["dry_sequence_breakers"], json!(["abc", "x"]));
+        let g = settings(json!({"dry_multiplier": 0.8, "mirostat": 2}));
+        assert_eq!(g["dry_multiplier"], json!(0.0));
+        assert_eq!(g["mirostat"], json!(2));
+        // The clamps: mirostat to 0..=2, XTC to 0..=1, DRY's base below 1 its default.
+        let g = settings(json!({"mirostat": 7, "xtc_probability": 2.5, "xtc_threshold": -3.0}));
+        assert_eq!(g["mirostat"], json!(2));
+        assert_eq!(g["xtc_probability"], json!(1.0));
+        assert_eq!(g["xtc_threshold"], json!(0.0));
+        let g = settings(json!({"mirostat": -1, "dry_multiplier": 1.0, "dry_base": 0.5}));
+        assert_eq!(g["mirostat"], json!(0));
+        assert_eq!(g["dry_base"], json!(1.75));
+        // Values outside the neutral range, null, and the secondary fields at any value.
         for extra in [
             json!({"typical_p": 1.5}),
-            json!({"mirostat": -1}),
-            json!({"xtc_probability": -0.2}),
             json!({"top_n_sigma": 0.0}),
             json!({"dynatemp_range": -1.0}),
             json!({"mirostat_tau": 9.0, "dry_base": 0.5, "xtc_threshold": 0.9}),
@@ -7024,8 +7061,16 @@ mod tests {
                 "dry_sequence_breakers must be a non-empty array of strings, as llama-server takes it".to_string(),
             ),
             (
+                json!({"dry_sequence_breakers": ["a", 1]}),
+                "dry_sequence_breakers must be a non-empty array of strings, as llama-server takes it".to_string(),
+            ),
+            (
                 json!({"dynatemp_exponent": "1"}),
                 "dynatemp_exponent must be a number, not a string".to_string(),
+            ),
+            (
+                json!({"typical_p": "0.9"}),
+                "typical_p must be a number, not a string".to_string(),
             ),
         ] {
             let (status, text) = ask(extra.clone());
@@ -7700,15 +7745,13 @@ mod tests {
         }
     }
 
-    /// `samplers` is taken only in this server's order, by llama-server's
-    /// names, their aliases or its characters, with every sampler that is off
-    /// at the request's values dropped from both lists (so llama-server's
-    /// default list passes, and an off stage may stand anywhere); another
-    /// order of the stages that are on, an unknown name or character, or a
-    /// sampler this server lacks that is on is a 400, on every generation
-    /// route.
+    /// `samplers` is the order the chain runs in: llama-server's names, their aliases or its
+    /// characters, in any order (a sampler left out does not run, an empty list is the plain
+    /// softmax), echoed in `generation_settings`; a name or character no sampler has, a name of
+    /// a sampler this server lacks (`infill`, `adaptive_p`) and a value of another type are a 400,
+    /// on every generation route.
     #[test]
-    fn samplers_are_taken_only_in_this_servers_order() {
+    fn samplers_are_the_order_the_chain_runs_in() {
         let (addr, _state, _ended) = super::testserve::spawn(
             Box::new(crate::MockEngine::new(64)),
             super::testserve::mock_config(),
@@ -7719,151 +7762,90 @@ mod tests {
             } else {
                 json!({"messages": [{"role": "user", "content": "ab"}], "max_tokens": 1})
             };
-            // A penalty turns the penalties stage on, so its place counts.
             body["repeat_penalty"] = json!(1.1);
             body["samplers"] = samplers.clone();
             roundtrip(addr, "POST", path, &body.to_string())
         };
+        let default_order = json!([
+            "penalties",
+            "dry",
+            "top_n_sigma",
+            "top_k",
+            "typ_p",
+            "top_p",
+            "min_p",
+            "xtc",
+            "temperature"
+        ]);
         for path in ["/completion", "/v1/completions", "/v1/chat/completions"] {
             for ok in [
-                json!([
-                    "penalties",
-                    "dry",
-                    "top_n_sigma",
-                    "top_k",
-                    "typ_p",
-                    "top_p",
-                    "min_p",
-                    "xtc",
-                    "temperature"
-                ]),
+                default_order.clone(),
                 json!("edskypmxt"),
                 json!(["penalties", "top_k", "top_p", "min_p", "temperature"]),
-                json!(["Penalties", "top-k", "nucleus", "minp", "temp"]),
+                json!([
+                    "Penalties",
+                    "top-k",
+                    "nucleus",
+                    "minp",
+                    "temp",
+                    "typ",
+                    "top-n-sigma"
+                ]),
                 json!("ekpmt"),
+                json!(["dry", "top_k", "penalties", "top_p", "min_p", "temperature"]),
+                json!(["top_k", "penalties", "top_p", "min_p", "temperature"]),
+                json!([]),
+                json!(""),
+                json!(["penalties", "penalties", "top_k", "temperature"]),
                 Value::Null,
             ] {
                 let (status, text) = ask(path, &ok);
                 assert_eq!(status, 200, "{path} {ok}: {text}");
             }
-            for bad in [
-                json!(["dry", "top_k", "penalties", "top_p", "min_p", "temperature"]),
-                json!(["top_k", "penalties", "top_p", "min_p", "temperature"]),
-                json!([
-                    "penalties",
-                    "top_k",
-                    "top_p",
-                    "min_p",
-                    "temperature",
-                    "adaptive_p"
-                ]),
-                json!(["penalties", "top_k", "top_p", "min_p", "warmth"]),
-                json!([]),
-                json!("kpmte"),
-                json!("ekpmtz"),
-                json!(["penalties", 1, "top_p", "min_p", "temperature"]),
-                json!([
-                    "penalties",
-                    "penalties",
-                    "top_k",
-                    "top_p",
-                    "min_p",
-                    "temperature"
-                ]),
-                json!(["penalties", "top_\u{212A}", "top_p", "min_p", "temperature"]),
-                json!("EKPMT"),
+            for (bad, want) in [
+                (
+                    json!(["penalties", "top_k", "top_p", "min_p", "warmth"]),
+                    "samplers names a sampler that does not exist",
+                ),
+                (
+                    json!("ekpmtz"),
+                    "samplers names a sampler that does not exist",
+                ),
+                (
+                    json!("EKPMT"),
+                    "samplers names a sampler that does not exist",
+                ),
+                (
+                    json!(["penalties", 1, "top_p", "min_p", "temperature"]),
+                    "samplers names a sampler that does not exist",
+                ),
+                (
+                    json!(["penalties", "top_\u{212A}", "top_p", "min_p", "temperature"]),
+                    "samplers names a sampler that does not exist",
+                ),
+                (
+                    json!([
+                        "penalties",
+                        "top_k",
+                        "top_p",
+                        "min_p",
+                        "temperature",
+                        "adaptive_p"
+                    ]),
+                    "samplers names adaptive_p, a sampler this server does not have",
+                ),
+                (
+                    json!(["infill", "temperature"]),
+                    "samplers names infill, a sampler this server does not have",
+                ),
+                (
+                    json!("ekpmta"),
+                    "samplers names adaptive_p, a sampler this server",
+                ),
             ] {
                 let (status, text) = ask(path, &bad);
                 assert_eq!(status, 400, "{path} {bad}: {text}");
-                assert!(
-                    message_of(&text).starts_with("samplers must be this server's order"),
-                    "{path} {bad}: {text}"
-                );
-            }
-            let mut on = if path == "/v1/chat/completions" {
-                json!({"messages": [{"role": "user", "content": "ab"}], "max_tokens": 1})
-            } else {
-                json!({"prompt": "ab", "max_tokens": 1})
-            };
-            on["samplers"] = json!("edskypmxt");
-            for (field, value) in [
-                ("typical_p", json!(0.9)),
-                ("dry_multiplier", json!(0.5)),
-                ("xtc_probability", json!(0.5)),
-                ("top_n_sigma", json!(1.0)),
-            ] {
-                let mut body = on.clone();
-                body[field] = value;
-                let (status, text) = roundtrip(addr, "POST", path, &body.to_string());
-                assert_eq!(status, 400, "{path} {field}: {text}");
-                assert_eq!(
-                    message_of(&text),
-                    format!("{field} is not supported by this server")
-                );
-            }
-            // A stage at its off value drops out of the comparison: with no
-            // penalty the penalties stage may stand anywhere, top_k 0 may be
-            // left out, and a greedy request orders none of the later stages.
-            let plain = if path == "/v1/chat/completions" {
-                json!({"messages": [{"role": "user", "content": "ab"}], "max_tokens": 1})
-            } else {
-                json!({"prompt": "ab", "max_tokens": 1})
-            };
-            for (extra, samplers) in [
-                (
-                    json!({}),
-                    json!(["top_k", "top_p", "penalties", "min_p", "temperature"]),
-                ),
-                (
-                    json!({"top_k": 0}),
-                    json!(["penalties", "top_p", "min_p", "temperature"]),
-                ),
-                (
-                    json!({"temperature": 0}),
-                    json!(["temperature", "min_p", "top_k"]),
-                ),
-                (
-                    json!({"temperature": 1}),
-                    json!(["penalties", "top_k", "top_p", "min_p"]),
-                ),
-                (
-                    json!({"temperature": 0, "repeat_penalty": 1.1}),
-                    json!(["penalties", "top_k", "top_p", "min_p", "temperature"]),
-                ),
-            ] {
-                let mut body = plain.clone();
-                for (k, v) in extra.as_object().expect("an object") {
-                    body[k] = v.clone();
-                }
-                body["samplers"] = samplers.clone();
-                let (status, text) = roundtrip(addr, "POST", path, &body.to_string());
-                assert_eq!(status, 200, "{path} {extra} {samplers}: {text}");
-            }
-            // Temperature is never off, and a penalty before a greedy pick makes
-            // the stages around it count again.
-            for (extra, samplers) in [
-                (
-                    json!({"top_k": 0}),
-                    json!(["penalties", "top_p", "temperature"]),
-                ),
-                (json!({"temperature": 0}), json!(["min_p", "top_k"])),
-                (json!({"temperature": 0}), json!([])),
-                (
-                    json!({"temperature": 0, "repeat_penalty": 1.1}),
-                    json!(["temperature", "penalties"]),
-                ),
-                (
-                    json!({"temperature": 0, "repeat_penalty": 1.1}),
-                    json!(["top_p", "penalties", "temperature"]),
-                ),
-            ] {
-                let mut body = plain.clone();
-                for (k, v) in extra.as_object().expect("an object") {
-                    body[k] = v.clone();
-                }
-                body["samplers"] = samplers.clone();
-                let (status, text) = roundtrip(addr, "POST", path, &body.to_string());
-                assert_eq!(status, 400, "{path} {extra} {samplers}: {text}");
+                assert!(message_of(&text).starts_with(want), "{path} {bad}: {text}");
             }
             let (status, text) = ask(path, &json!(5));
             assert_eq!(status, 400, "{text}");
@@ -7873,6 +7855,23 @@ mod tests {
                  not a number"
             );
         }
+        // The order is reported back: the request's, or llama-server's default.
+        let (status, text) = ask("/completion", &json!("ptk"));
+        assert_eq!(status, 200, "{text}");
+        let v: Value = serde_json::from_str(&text).expect("JSON");
+        assert_eq!(
+            v["generation_settings"]["samplers"],
+            json!(["top_p", "temperature", "top_k"])
+        );
+        let (status, text) = roundtrip(
+            addr,
+            "POST",
+            "/completion",
+            r#"{"prompt":"ab","n_predict":1}"#,
+        );
+        assert_eq!(status, 200, "{text}");
+        let v: Value = serde_json::from_str(&text).expect("JSON");
+        assert_eq!(v["generation_settings"]["samplers"], default_order);
     }
 
     /// `/props` names how the template turns thinking off, in the words of

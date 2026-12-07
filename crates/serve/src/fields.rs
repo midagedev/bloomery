@@ -22,8 +22,6 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
-use crate::engine::SamplingParams;
-
 /// A 400 for one field: `param` is the field, `message` says why it is refused.
 pub(crate) struct Refusal {
     pub(crate) param: &'static str,
@@ -31,9 +29,7 @@ pub(crate) struct Refusal {
 }
 
 /// What a neutral value may depend on, beyond the field's own value.
-struct Context<'a> {
-    /// The request's sampling, after its fields are read.
-    sampling: &'a SamplingParams,
+struct Context {
     /// The slots the server runs.
     slots: usize,
 }
@@ -56,12 +52,12 @@ enum Neutral {
     /// What `text` says, which needs the request or the server beyond the field.
     When {
         text: &'static str,
-        holds: fn(&Value, &Context<'_>) -> bool,
+        holds: fn(&Value, &Context) -> bool,
     },
 }
 
 impl Neutral {
-    fn holds(&self, v: &Value, c: &Context<'_>) -> bool {
+    fn holds(&self, v: &Value, c: &Context) -> bool {
         match self {
             Neutral::Is(ns) => v.as_f64().is_some_and(|x| ns.contains(&x)),
             Neutral::AtLeast(n) => v.as_f64().is_some_and(|x| x >= *n),
@@ -102,19 +98,9 @@ struct Field {
     neutral: Neutral,
 }
 
-/// `penalize_nl`: `true` is what the penalties do here (the newline is penalized like every other
-/// token); `false` asks for the newline to be left out of them, which changes a logit only while
-/// a penalty is on.
-fn newline_is_penalized_anyway(v: &Value, c: &Context<'_>) -> bool {
-    match v.as_bool() {
-        Some(asked) => asked || !c.sampling.penalizes(),
-        None => false,
-    }
-}
-
 /// `id_slot`: -1 is any slot. 0 is the one slot of a server that runs one, which is where the
 /// request runs.
-fn slot_is_the_only_one(v: &Value, c: &Context<'_>) -> bool {
+fn slot_is_the_only_one(v: &Value, c: &Context) -> bool {
     match v.as_f64() {
         Some(n) => n == -1.0 || (n == 0.0 && c.slots == 1),
         None => false,
@@ -199,16 +185,8 @@ const TABLE: &[Field] = &[
     },
     Field {
         name: "tfs_z",
-        why: "tail-free sampling is not in the sampler chain",
+        why: "tail-free sampling was removed from llama.cpp's sampler chain and this server has none",
         neutral: Neutral::AtLeast(1.0),
-    },
-    Field {
-        name: "penalize_nl",
-        why: "the newline is penalized like every other token",
-        neutral: Neutral::When {
-            text: "true, or false while no penalty is on",
-            holds: newline_is_penalized_anyway,
-        },
     },
     Field {
         name: "adaptive_target",
@@ -226,13 +204,9 @@ const TABLE: &[Field] = &[
 ];
 
 /// The first field of `o` in [`TABLE`] that is set to something this server does not do, as a
-/// refusal naming it. `sampling` is the request's, read; `slots` is the server's `--parallel`.
-pub(crate) fn refuse(
-    o: &Map<String, Value>,
-    sampling: &SamplingParams,
-    slots: usize,
-) -> Result<(), Refusal> {
-    let context = Context { sampling, slots };
+/// refusal naming it. `slots` is the server's `--parallel`.
+pub(crate) fn refuse(o: &Map<String, Value>, slots: usize) -> Result<(), Refusal> {
+    let context = Context { slots };
     for field in TABLE {
         if let Some(v) = o.get(field.name).filter(|v| !v.is_null())
             && !field.neutral.holds(v, &context)
@@ -254,7 +228,6 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{Neutral, TABLE, refuse};
-    use crate::engine::SamplingParams;
 
     /// Every field the table must hold, with a value that asks for something: the table's names
     /// are checked against this list, so a row that is dropped (or added) turns a test red, and
@@ -279,7 +252,6 @@ mod tests {
             ("n_discard", json!(128)),
             ("min_keep", json!(2)),
             ("tfs_z", json!(0.9)),
-            ("penalize_nl", json!(false)),
             ("adaptive_target", json!(0.5)),
             ("id_slot", json!(1)),
         ]
@@ -308,8 +280,6 @@ mod tests {
             ("tfs_z", json!(1.0)),
             ("tfs_z", json!(1)),
             ("tfs_z", json!(2.5)),
-            ("penalize_nl", json!(true)),
-            ("penalize_nl", json!(false)),
             ("adaptive_target", json!(-1.0)),
             ("adaptive_target", json!(-0.5)),
             ("id_slot", json!(-1)),
@@ -321,19 +291,6 @@ mod tests {
         let mut o = serde_json::Map::new();
         o.insert(field.to_owned(), v.clone());
         o
-    }
-
-    /// The sampling a request that sets no penalty has.
-    fn plain() -> SamplingParams {
-        SamplingParams::default()
-    }
-
-    /// The same with a repeat penalty on.
-    fn penalizing() -> SamplingParams {
-        SamplingParams {
-            repeat_penalty: 1.1,
-            ..plain()
-        }
     }
 
     #[test]
@@ -367,9 +324,8 @@ mod tests {
     #[test]
     fn a_value_that_asks_for_something_is_refused_by_name() {
         for (field, v) in &refused() {
-            // `id_slot` 1 is no slot of a server of one; `penalize_nl` false asks for the
-            // newline's exemption only while a penalty is on.
-            let r = refuse(&body(field, v), &penalizing(), 1)
+            // `id_slot` 1 is no slot of a server of one.
+            let r = refuse(&body(field, v), 1)
                 .err()
                 .unwrap_or_else(|| panic!("{field} {v} was not refused"));
             assert_eq!(r.param, *field);
@@ -387,18 +343,18 @@ mod tests {
     fn a_value_that_asks_for_nothing_passes() {
         for (field, v) in &neutral() {
             assert!(
-                refuse(&body(field, v), &plain(), 1).is_ok(),
+                refuse(&body(field, v), 1).is_ok(),
                 "{field} {v} was refused"
             );
         }
         for f in TABLE {
             assert!(
-                refuse(&body(f.name, &Value::Null), &penalizing(), 4).is_ok(),
+                refuse(&body(f.name, &Value::Null), 4).is_ok(),
                 "{} null was refused",
                 f.name
             );
         }
-        assert!(refuse(&serde_json::Map::new(), &plain(), 1).is_ok());
+        assert!(refuse(&serde_json::Map::new(), 1).is_ok());
     }
 
     #[test]
@@ -427,19 +383,15 @@ mod tests {
             ("lora", json!({})),
             ("grammar_lazy", json!(0)),
             ("response_fields", json!("")),
-            ("penalize_nl", json!(0)),
             ("id_slot", json!("0")),
         ] {
-            assert!(
-                refuse(&body(field, &v), &plain(), 1).is_err(),
-                "{field} {v} passed"
-            );
+            assert!(refuse(&body(field, &v), 1).is_err(), "{field} {v} passed");
         }
     }
 
     #[test]
     fn the_numbers_cut_where_the_table_says() {
-        let edge = |field: &str, v: Value| refuse(&body(field, &v), &plain(), 1).is_ok();
+        let edge = |field: &str, v: Value| refuse(&body(field, &v), 1).is_ok();
         // At least 1 passes, below it does not.
         assert!(edge("tfs_z", json!(1.0)) && !edge("tfs_z", json!(0.999)));
         // At most 0 passes, above it does not.
@@ -455,51 +407,21 @@ mod tests {
     }
 
     #[test]
-    fn penalize_nl_false_is_refused_only_while_a_penalty_is_on() {
-        let off = json!({"penalize_nl": false});
-        let on = json!({"penalize_nl": true});
-        let (off, on) = (
-            off.as_object().expect("an object"),
-            on.as_object().expect("an object"),
-        );
-        assert!(refuse(off, &plain(), 1).is_ok());
-        assert_eq!(
-            refuse(off, &penalizing(), 1).err().map(|r| r.param),
-            Some("penalize_nl")
-        );
-        // `true` is what the penalties do here, with or without one.
-        assert!(refuse(on, &plain(), 1).is_ok());
-        assert!(refuse(on, &penalizing(), 1).is_ok());
-        // A window of 0 turns the penalties off whatever their values.
-        let windowless = SamplingParams {
-            repeat_last_n: 0,
-            ..penalizing()
-        };
-        assert!(refuse(off, &windowless, 1).is_ok());
-    }
-
-    #[test]
     fn id_slot_zero_is_a_slot_only_on_a_server_of_one() {
         let zero = json!({"id_slot": 0});
         let zero = zero.as_object().expect("an object");
-        assert!(refuse(zero, &plain(), 1).is_ok());
-        assert_eq!(
-            refuse(zero, &plain(), 2).err().map(|r| r.param),
-            Some("id_slot")
-        );
+        assert!(refuse(zero, 1).is_ok());
+        assert_eq!(refuse(zero, 2).err().map(|r| r.param), Some("id_slot"));
         let any = json!({"id_slot": -1});
-        assert!(refuse(any.as_object().expect("an object"), &plain(), 4).is_ok());
+        assert!(refuse(any.as_object().expect("an object"), 4).is_ok());
         let other = json!({"id_slot": 1});
-        assert!(refuse(other.as_object().expect("an object"), &plain(), 1).is_err());
+        assert!(refuse(other.as_object().expect("an object"), 1).is_err());
     }
 
     #[test]
     fn a_misspelled_or_unknown_field_is_not_the_tables_business() {
         for k in ["temprature", "n_kep", "lora_adapters", "tfs", "slot_id"] {
-            assert!(
-                refuse(&body(k, &json!(5)), &plain(), 1).is_ok(),
-                "{k} was refused"
-            );
+            assert!(refuse(&body(k, &json!(5)), 1).is_ok(), "{k} was refused");
         }
     }
 
@@ -508,10 +430,7 @@ mod tests {
         let mut o = serde_json::Map::new();
         o.insert("lora".into(), json!([1]));
         o.insert("n_cmpl".into(), json!(3));
-        assert_eq!(
-            refuse(&o, &plain(), 1).err().map(|r| r.param),
-            Some("n_cmpl")
-        );
+        assert_eq!(refuse(&o, 1).err().map(|r| r.param), Some("n_cmpl"));
     }
 
     #[test]
