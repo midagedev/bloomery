@@ -359,6 +359,11 @@
 //!   `withdrawn_most` both 2), and the same call with the failure lifted
 //!   restores 2 slots on each layer (its mutants: a fill that restores layer by
 //!   layer with no rollback; the rollback skipped).
+//! - phases: the machine's reading of the last reset and of the last fill is the
+//!   last call's own: after a reset that ran, a reset refused (a prompt call open)
+//!   reads no phase, and after a fill that ran, a refused fill (0 bytes) reads none
+//!   (their mutant: the readings assigned only at the end of a call that got there,
+//!   which leaves the earlier call's wall under a refusal).
 
 #[cfg(feature = "gpu")]
 fn main() -> std::process::ExitCode {
@@ -377,8 +382,9 @@ mod gate {
     use bloomery_gpu::host::lane::{ADVISE_THREADS, LANE_THREADS, LaneStats, RING_SLOTS};
     use bloomery_gpu::host::slots::{HOST, Slot, SlotMap};
     use bloomery_gpu::host::swap::{
-        CallCfg, CallPick, CallReport, CardTable, HostSite, Leak, LeakReason, MachineCfg,
-        Nvfp4From, PassReport, Piece, SlotState, SwapMachine, SwapSource, Transform, set_leak_sink,
+        CallCfg, CallPick, CallReport, CardTable, FillPhases, HostSite, Leak, LeakReason,
+        MachineCfg, Nvfp4From, PassReport, Piece, ResetPhases, SlotState, SwapMachine, SwapSource,
+        Transform, set_leak_sink,
     };
     use bloomery_gpu::host::xstream::land_batch_size;
     use bloomery_gpu::hybrid::{Boundary, BoundaryShape, HostExperts, HostTier};
@@ -5846,6 +5852,74 @@ mod gate {
         Ok(ok)
     }
 
+    /// phases: `last_reset_phases` and `last_fill_phases` read the last call's own wall. A reset
+    /// that ran reads a drain and a total; the next reset, refused for the prompt call open,
+    /// reads none of it. A fill that ran (layers 2..=4 released 2 slots each, the same fill after)
+    /// reads its pages backed; the next fill, refused for naming 0 bytes, reads none. Its mutant:
+    /// a call that assigns its reading only when it gets to the end, which leaves the earlier
+    /// call's under a refusal (what the readings were before the reset and the fill cleared them
+    /// at their entry).
+    fn phases_are_the_last_calls(
+        gpu: &Gpu,
+        pm: &probe_kernels::LoadedModule,
+    ) -> Result<bool, GateError> {
+        let stream = gpu.stream();
+        let mut r = plain(gpu, pm, Faults::default(), DELAY)?;
+        let m = r.machine.as_mut().ok_or("gate_swap: no machine")?;
+        m.reset(stream, &mut r.slots)?;
+        let ran = m.last_reset_phases();
+        let reset_ran = ran.total > Duration::ZERO && ran.drains >= 1;
+        m.boundary(stream, &mut r.slots)?;
+        m.begin_call(stream, CallCfg { floor: 1 })?;
+        let refused = m.reset(stream, &mut r.slots).err().map(|e| e.to_string());
+        let said = refused
+            .as_deref()
+            .is_some_and(|e| e.contains("no prompt call open"));
+        let reset_clear = m.last_reset_phases() == ResetPhases::default();
+        let ended = m.end_call(stream, &mut r.slots, true).is_ok();
+
+        let rooms = Arc::new(PageRooms::new(gpu)?);
+        let warm = [0u32, 1, 2, 3];
+        let rows: Vec<&[u32]> = (0..12).map(|_| &warm[..]).collect();
+        let trace = tail_trace(&rows);
+        let faults = Faults {
+            rooms: Some(Arc::clone(&rooms)),
+            ..Faults::default()
+        };
+        let mut f = start(gpu, pm, map_with(8)?, faults, cfg_pin(DELAY, 1))?;
+        drive(gpu, &mut f, &trace, 0..9, Copies::Prompt, Hold::None)?;
+        let m = f.machine.as_mut().ok_or("gate_swap: no machine")?;
+        for l in LAYERS.start..=LAYERS.start + 2 {
+            m.release_tail(stream, &mut f.slots, l, 2)?;
+        }
+        m.fill_bytes(1 << 40)?;
+        let did = m.last_fill_phases();
+        let fill_ran = did.total > Duration::ZERO && did.back_calls > 0;
+        let zero = m.fill_bytes(0).err().map(|e| e.to_string());
+        let zero_said = zero.as_deref().is_some_and(|e| e.contains("0 bytes"));
+        let fill_clear = m.last_fill_phases() == FillPhases::default();
+        let ok = reset_ran
+            && said
+            && reset_clear
+            && ended
+            && fill_ran
+            && zero_said
+            && fill_clear
+            && r.err.is_none()
+            && f.err.is_none();
+        println!(
+            "phases: a reset that ran read total {:?} over {} drains {reset_ran}; the next, \
+             {refused:?} (the prompt call open) named {said}, reads no phase {reset_clear}, the call \
+             ends {ended}; a fill that ran read total {:?} over {} backing calls {fill_ran}; the next, {zero:?} named {zero_said}, reads no phase {fill_clear} {}",
+            ran.total,
+            ran.drains,
+            did.total,
+            did.back_calls,
+            verdict(ok)
+        );
+        Ok(ok)
+    }
+
     fn lane_stats(run: &Run) -> Result<LaneStats, GateError> {
         Ok(run
             .machine
@@ -6153,6 +6227,7 @@ mod gate {
         ok &= tail_restore(&gpu, &pm)?;
         ok &= tail_pages(&gpu, &pm)?;
         ok &= tail_fill_rolls_back(&gpu, &pm)?;
+        ok &= phases_are_the_last_calls(&gpu, &pm)?;
         drop((a, b, h));
         let all: Vec<LeakReason> = leaks()?.iter().map(|l| l.reason).collect();
         let only_stall = all == [LeakReason::Join];

@@ -1,0 +1,65 @@
+# cache046 givefix: the second give-back pair (docs/cards/cache046-giveback-pair.card has the first and its RESULT). Written before the run.
+# The first pair left one reading the code does not explain: after the long request, off's short request ran 4.22 % above its
+# own fresh S0 (tg 40.189 against 38.560 tok/s, pp +2.55 %) and reset's ran -0.02 % (38.534 against 38.540, pp -0.29 %), so reset's
+# short request read 4.12 % below off's. The pool model (docs/cards/cache046-pool.card, R0) said the other sign: off's pool is 274
+# experts short (R0's slope, tg 0.0052..0.0106 %/expert: -1.4..-2.9 %), reset's is whole. Three readings fit the one pair:
+#  H_A (adaptation): the 98,000-id request moved 1,806 experts off the plan layout (the reset's `send_back` count in give1land's side
+#      reading); off keeps that layout, which fits the prose corpus the short request is cut from, and reset's relayout puts the
+#      machine back to the seed layout (bit-identical to a fresh load, the small gate's clause), so reset's short request reads as S0.
+#      Off then gains A net of the pool loss: (1 + A)(1 - d) = 1.0422. b, the second request's own bias, is 0.
+#  H_B (bias): the second request on a server is faster by b = 4 % whatever the layout; reset's relayout loses the warm state.
+#  H_N (noise): 4.22 % is a draw from the 2.4 % interval (p ~ 0.07); X = +1.4..+2.9 % (the pool model alone).
+# They separate on two readings of this sitting, both new: b = S1b against S1a on an untouched pool (H_B +4 %, the others 0) and
+# off's S2a against its own S1b (H_A +4.2 %, the others -1.4..-2.9 %).
+# Request names (the table's): S1a = S0, the runner's fresh request; S1b = S1; L1 the long one; S2a = S2, the first short after it
+# (the reset under reset); S2b = S3, a second short after it (its reset is plain: S2a held 640 positions, under the floor 8192).
+# Predictions [derived from the first pair's numbers; tg tok/s, pp tok/s in brackets; the model is H_A, b = 0]:
+#  S1a   off 38.56 [183.8]   reset 38.54 [186.2]   the first pair's S0, the same request on the same pool: the noise pair.
+#  S1b   both arms 38.5 [185]  within 2.4 % of S1a and of each other (nothing differs between the arms before L1).
+#  L1    wall 573 s both arms (572.96 / 573.28 s before): the third noise pair, no restore in either.
+#  S2a   off 40.2 [188.5] (S1b x 1.0422, pp x 1.0255)   reset 38.5 [185.6] (the seed layout: S1b x 0.9998, pp x 0.9971).
+#  S2b   equal to S2a in each arm within 2.4 %: nothing happened between them.
+#  walls S2a 5.9 s off, 7.8 s reset (the reset's 1.72 s is outside the server's timings); S1a, S1b, S2b 5.9 s.
+#  reset line at S2a (side reading of give1land, one clear after one 98,000-id request, no lease): seed_ms 1,400..1,650, m_sent ~1,806,
+#  m_copies ~1,998; moves=0 and no phase work at S1b, L1 and S2b; the off call prints none.
+#  X = the one term: (S2a / S1b) of reset over (S2a / S1b) of off, tg, in percent: 38.534 / 40.189 - 1 = -4.12 % [derived: first pair],
+#  uncertainty of that one reading 1.96 x 1.2 % = 2.4 [derived: 1.2 % = the ratio of two requests, 0.85 % each, ink2floor-ab.card sd],
+#  so the band -6.5..-1.8. One sitting reads X with 1.96 x 0.85 % x 2 = 3.3 % [derived: a ratio of ratios of four requests], wider than
+#  the band: a draw from H_A lands above -1.8 about one time in eight [derived], so X_b (S2b, the same state) is read beside X_a and the
+#  decision takes both. H_B predicts X = -1.2..-2.7 and b = +4 [derived: (1 / 1.0422) over (1 - d)]; H_N X = +1.4..+2.9 and b = 0: the three overlap on X alone, and the
+#  discriminants are b and off's S2a against S1b, which the table prints.
+# Resource timeline per call [derived: the first pair's calls, 1,313 s cold and 1,179 s warm, 573 s a long request]: S (5.9 s): host CPU
+#  and card both busy the whole request (decode 3.3 s at 38.5 tok/s, prefill 2.8 s), PCIe and NVMe idle, DRAM the host experts' read.
+#  L1 (573 s): card and host busy, PCIe ~35 MB/s of expert flips (1,806 x 10.8 MB over 573 s), NVMe idle. The reset (1.72 s, S2a): host
+#  CPU 1.52 s (send 0.30, copy issue 0.03, drain wait 1.18), PCIe 21.5 GB at 17.7 GB/s, DRAM the same bytes read, card SMs idle: the
+#  wall is the PCIe copy's, one resource, not a sum. Load: NVMe 40 s warm, ~166 s cold. The wall is L1 and nothing else: 10..13 min.
+kind: profile
+question: on a server that has just answered a 98,000-id request, does the short request that follows run slower with --kv-giveback
+  reset than with off once the server's first-request bias is out of both (the pair's short request is the server's second, third and
+  fourth, not its first), and is the first pair's 4.12 % gap the layout the reset discards, a first-request bias, or noise?
+term: X, tg tok/s of the short request after the long one (S2a), reset arm over off arm, each over its own arm's S1b (the short request
+  before the long one), in percent, Inkling-2-Small-UD-Q2_K_XL, one RTX 5090 600 W, bloomery-serve at the serving defaults except
+  --ctx-size 98304 and --kv-giveback, place a, residency mid-p0-s1, ctx 98304, S 512 ids with 128 tokens, L 98,000 ids with 8 tokens
+unit: %
+predict: -6.5..-1.8
+condition: two calls of tools/ref/giveback-pair-run.sh <arm> --order SLSS, the reset call first and the off call second (the first pair
+  ran off first: a call-order effect must not repeat as an arm effect), each under its own lease and BLOOMERY_AB_ROUNDS=1 with one arm
+  <tree>:512 of the tree's own bloomery-serve (built after the last source edit, the freshness walk checks it), the runner's other
+  settings as the first pair's (DEPTH_SERVE_CTX=98304 DEPTH_SERVE_N=128, --kv-giveback,<arm>, BLOOMERY_ARM_BOUND=3000
+  DEPTH_SERVE_AFTER_BOUND=2800, GIVEBACK_PAIR_BOUND=1500; the script sets them and GIVEBACK_PAIR_ORDER=SLSS); the timed request is S1a,
+  the hook sends S1b, L1, S2a, S2b, and `giveback-pair-run.sh table OFF_LOG RESET_LOG` prints the calls as one table with b, X_a and
+  X_b. The 5090 alone (no ComfyUI, no /root/bloomery-comfy-hold, no other compute process, checked at each start and end); no [cold],
+  [cpu-busy] or [other-busy] row on the sitting's rows; both calls' plan lines equal (card_experts 2,290..2,310, kv_floor=8192); the
+  reset call's log holds `kv_giveback reset wall_ms=` lines with moves=0 at S1b, L1 and S2b and moves>0 with seed_ms, m_sent and
+  m_copies at S2a only, the off call's none; every PAIR line's prompt_n and cache_n are the ids sent and 0; the sitting's two noise pairs
+  (S1a tg and S1b tg between the arms, L1 wall) sit inside 2.4 %, else the table says so and nothing is decided
+decide-in: X_a or X_b inside -6.5..-1.8: reset costs the short request about 4 %, and the cause is read from the table, not guessed: b
+  near 0 and off's S2a above its S1b by 3..6 % is H_A, the layout the reset discards; report it with the table, the default stays off,
+  and the next round is the partial relay (copy back only the slots the fill restored, which keeps the request's layout) with its own pair
+decide-below: X below -6.5 %: more than any of the three readings gives: read the reset's phases (seed_ms, m_copies, m_sent against the
+  side reading) and the S2b reading (a persistent cost against a first-use one) before any cause is written; the default stays off and
+  the partial relay waits for the cause
+decide-above: X_a and X_b both above -1.8 %: the first pair's gap is not reproduced: b near +4 is H_B (the second request's own gain, so
+  the first pair's off S1 was not the layout), b near 0 is H_N; either way reset costs the short request no rate and the question is its
+  1.72 s wall against the +1.4..+2.9 % the whole pool buys for later requests, break-even 1.72 s / (0.02 x 6 s) = 14 short requests a long
+  one [derived], so the default stays off at that wall and the partial relay's ~0.3 s (give1land [derived]) is what a third pair prices

@@ -98,7 +98,8 @@ pub struct GivePhases {
     /// and the machine's reset split of it.
     pub seed: Duration,
     pub seed_phases: ResetPhases,
-    /// The body's whole reset, [`ChainBody::reset`](crate::model::ChainBody::reset)'s wall.
+    /// The body's whole reset: [`ChainBody::reset`](crate::model::ChainBody::reset)'s wall and
+    /// [`ChainBody::reset_tail`](crate::model::ChainBody::reset_tail)'s, the give-back's.
     pub body: Duration,
 }
 
@@ -482,7 +483,8 @@ impl ElasticBody for Body {
             .as_ref()
             .is_some_and(|p| p.host.tier_poisoned())
             .then(|| {
-                "the host tier is poisoned (its refusal lifts after this reset): the restore waits                  for the next one"
+                "the host tier is poisoned (its refusal lifts after this reset): the restore waits \
+                 for the next one"
                     .to_owned()
             })
     }

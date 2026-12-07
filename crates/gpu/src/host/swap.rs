@@ -3603,6 +3603,9 @@ impl SwapMachine {
         slots: &mut SlotMap,
     ) -> Result<ResetReport, GpuError> {
         const WHAT: &str = "SwapMachine::reset";
+        // A refusal before the reset ran leaves the reading of what ran: none, never the last
+        // reset's ([`SwapMachine::last_reset_phases`]).
+        self.reset_phases = ResetPhases::default();
         self.refuse_if_broken(WHAT)?;
         self.refuse_in_call(WHAT)?;
         let t0 = Instant::now();
@@ -3611,6 +3614,7 @@ impl SwapMachine {
             drain_in: t0.elapsed(),
             ..ResetPhases::default()
         };
+        self.reset_phases = phases;
         self.refuse_staging_failure(WHAT, None)?;
         let r = self.relayout(stream, slots, &mut phases);
         let out = self.after_change(r, || "reset".to_string());
@@ -3633,6 +3637,7 @@ impl SwapMachine {
         order: &[&[u32]],
     ) -> Result<ResetReport, GpuError> {
         const WHAT: &str = "SwapMachine::reseed";
+        self.reset_phases = ResetPhases::default();
         self.refuse_if_broken(WHAT)?;
         self.refuse_in_call(WHAT)?;
         let t0 = Instant::now();
@@ -3641,6 +3646,7 @@ impl SwapMachine {
             drain_in: t0.elapsed(),
             ..ResetPhases::default()
         };
+        self.reset_phases = phases;
         self.refuse_staging_failure(WHAT, None)?;
         self.rule.reseed(order).map_err(|e| rule_err(WHAT, e))?;
         let r = self.relayout(stream, slots, &mut phases);
@@ -4321,6 +4327,8 @@ impl SwapMachine {
     /// machine.
     pub fn fill_bytes(&mut self, bytes: u64) -> Result<Filled, GpuError> {
         const WHAT: &str = "SwapMachine::fill_bytes";
+        // As [`SwapMachine::reset`]: a fill that ends early reads none of the last fill's wall.
+        self.fill_phases = FillPhases::default();
         self.refuse_if_broken(WHAT)?;
         if bytes == 0 {
             return Err(GpuError::shape(WHAT, "0 bytes: name the bytes to fill"));
@@ -4410,7 +4418,8 @@ impl SwapMachine {
         Ok(out)
     }
 
-    /// Where the last [`SwapMachine::fill_bytes`] spent its wall; all zero before the first, and
+    /// Where the last [`SwapMachine::fill_bytes`] spent its wall; all zero before the first and
+    /// for a fill that ended in an error (none of an earlier fill's wall is left standing), and
     /// the search alone for a fill that restored nothing.
     #[must_use]
     pub fn last_fill_phases(&self) -> FillPhases {
@@ -4418,7 +4427,9 @@ impl SwapMachine {
     }
 
     /// Where the last [`SwapMachine::reset`] (or [`SwapMachine::reseed`]) spent its wall; all zero
-    /// before the first, and the part that ran for one that was refused.
+    /// before the first, and for one refused before it drained the copy stream; the drain's wall
+    /// alone (`drain_in`) for one refused after it, and the part that ran for one that failed
+    /// after its first change.
     #[must_use]
     pub fn last_reset_phases(&self) -> ResetPhases {
         self.reset_phases

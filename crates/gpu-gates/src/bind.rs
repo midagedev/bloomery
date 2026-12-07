@@ -1689,6 +1689,10 @@ enum Cmd {
         out: Vec<u32>,
     },
     Reset,
+    /// Read the seat's give-back total ([`Seat::gave_back_bytes`]): a read of the seat's own
+    /// counter, answered ahead of everything the thread tracks between two calls
+    /// ([`gave_back_reply`]).
+    GaveBack,
     /// Take back the positions from this one on.
     Rollback(u32),
     /// The longest prefix of at most this many positions a rollback keeps
@@ -1823,7 +1827,7 @@ enum Extra {
     },
     /// A `ResidencyReset`'s report; `None` for a seat with no residency.
     Residency(Option<ResidencyReset>),
-    /// A `Reset`'s answer besides its result: the seat's give-back total after it
+    /// A `GaveBack`'s answer: the seat's give-back total as it stands
     /// ([`Seat::gave_back_bytes`]).
     GaveBack(Option<u64>),
     /// A `StepSlots`' rows, their answers set and their lent rows filled.
@@ -2206,9 +2210,9 @@ pub struct SeatEngine {
     /// The request's reply (`serve::Engine::will_reply`), which each keep
     /// query carries.
     reply: Option<usize>,
-    /// [`Seat::gave_back_bytes`] as the last reset left it (the opened seat's before the first):
-    /// a reset's reply carries the seat's total, so the read costs no round trip.
-    gave_back: Option<u64>,
+    /// Whether the opened seat has a K/V give-back at all ([`Seat::gave_back_bytes`] is `Some`):
+    /// a seat with none answers every read `None` and is never asked.
+    has_giveback: bool,
 }
 
 /// The handle's side of the engine thread: its channels and the logits buffer
@@ -2264,7 +2268,7 @@ impl SeatEngine {
                     Option<SharedMediaModel>,
                     Option<NonZeroUsize>,
                     EngineProps,
-                    Option<u64>,
+                    bool,
                 ),
                 String,
             >,
@@ -2292,7 +2296,7 @@ impl SeatEngine {
                         g.media_model(),
                         g.prompt_quantum(),
                         g.props(props),
-                        g.gave_back_bytes(),
+                        g.gave_back_bytes().is_some(),
                     )))
                     .is_err()
                 {
@@ -2307,6 +2311,14 @@ impl SeatEngine {
                 // seat stands past it.
                 let mut launched = None;
                 while let Ok(cmd) = receive_command(&cmds) {
+                    // A read of the seat's own counter moves nothing the loop tracks: it does not
+                    // end a step launched ahead and it is no call.
+                    if matches!(cmd, Cmd::GaveBack) {
+                        if replies.send(gave_back_reply(&g)).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     let ran_ahead = launched.take();
                     let call = one_slot_call(&cmd);
                     let select = match &cmd {
@@ -2398,10 +2410,6 @@ impl SeatEngine {
                         Cmd::SaveWait(p) => {
                             (Ok(0), None, Extra::Polled(p.flight().wait().map(Some)))
                         }
-                        Cmd::Reset => {
-                            let (result, logits) = serve_cmd(&mut g, Cmd::Reset, n_vocab);
-                            (result, logits, Extra::GaveBack(g.gave_back_bytes()))
-                        }
                         Cmd::ResidencyReset => match g.residency_reset() {
                             Ok(r) => (Ok(0), None, Extra::Residency(r)),
                             Err(e) => (
@@ -2484,23 +2492,24 @@ impl SeatEngine {
                     }
                 }
             })?;
-        let (ctx_max, rows, slots, drafts, media, quantum, props, counts, gave_back) = match loaded
-            .recv()
-        {
-            Ok(Ok((c, rows, n, d, ds, sa, counts, m, q, props, gave_back))) => (
-                c.min(defined),
-                rows,
-                n,
-                [d, ds, sa],
-                m,
-                q,
-                props,
-                counts,
-                gave_back,
-            ),
-            Ok(Err(e)) => return Err(e.into()),
-            Err(mpsc::RecvError) => return Err("the engine thread ended during the load".into()),
-        };
+        let (ctx_max, rows, slots, drafts, media, quantum, props, counts, has_giveback) =
+            match loaded.recv() {
+                Ok(Ok((c, rows, n, d, ds, sa, counts, m, q, props, has_giveback))) => (
+                    c.min(defined),
+                    rows,
+                    n,
+                    [d, ds, sa],
+                    m,
+                    q,
+                    props,
+                    counts,
+                    has_giveback,
+                ),
+                Ok(Err(e)) => return Err(e.into()),
+                Err(mpsc::RecvError) => {
+                    return Err("the engine thread ended during the load".into());
+                }
+            };
         // The seat counts its rounds and serves several slots: its `slots round` and `slot call`
         // records print from now on.
         if counts {
@@ -2528,7 +2537,7 @@ impl SeatEngine {
             cache_ram,
             note: S::note,
             reply: None,
-            gave_back,
+            has_giveback,
         })
     }
 
@@ -2537,6 +2546,17 @@ impl SeatEngine {
     #[must_use]
     pub fn slots(&self) -> usize {
         self.slots
+    }
+}
+
+/// The engine thread's answer to [`Cmd::GaveBack`]: the seat's total now, with the position it
+/// stands at, and nothing else moved.
+fn gave_back_reply<S: Seat>(g: &S) -> Reply {
+    Reply {
+        result: Ok(0),
+        logits: None,
+        pos: g.pos(),
+        extra: Extra::GaveBack(g.gave_back_bytes()),
     }
 }
 
@@ -2589,6 +2609,19 @@ impl Link {
         self.rx
             .recv()
             .map_err(|_| EngineError("the engine thread ended mid-call".to_owned()))
+    }
+
+    /// The seat's give-back total ([`Seat::gave_back_bytes`]) as the engine thread reads it now.
+    /// A thread that does not answer reads `None`, as the keep queries read none: the next call
+    /// reports the thread.
+    fn gave_back(&self) -> Option<u64> {
+        match self.ask(Cmd::GaveBack) {
+            Ok(Reply {
+                extra: Extra::GaveBack(total),
+                ..
+            }) => total,
+            _ => None,
+        }
     }
 
     /// The selected slot's state as a value ([`Seat::snapshot`]), its
@@ -3172,10 +3205,11 @@ fn serve_cmd<S: Seat>(
         | Cmd::StepSlots(..)
         | Cmd::PassSlots(..)
         | Cmd::ResidencyReset
+        | Cmd::GaveBack
         | Cmd::Close => Err(
             "a keep, split, pass, step or pass of several slots, save, resume, slot file's save \
-             or restore, residency reset or close of the seat reached the step loop; the \
-             engine thread answers it"
+             or restore, give-back read, residency reset or close of the seat reached the step \
+             loop; the engine thread answers it"
                 .to_owned(),
         ),
         Cmd::Pos => Ok(0),
@@ -4050,15 +4084,18 @@ impl Engine for SeatEngine {
     }
 
     fn reset(&mut self) -> Result<(), EngineError> {
-        let reply = self.link.ask(Cmd::Reset)?;
-        if let Extra::GaveBack(total) = reply.extra {
-            self.gave_back = total;
-        }
-        reply.result.map(|_| ()).map_err(EngineError)
+        self.link.call(Cmd::Reset).map(|_| ())
     }
 
+    /// The seat's total as it stands, asked of the engine thread each time: a reset reaches the
+    /// seat through more than one command (a cut to 0, a restore from a slot file, a reset), so
+    /// no total kept on this side stays right. A seat with no give-back is never asked.
     fn gave_back_bytes(&self) -> Option<u64> {
-        self.gave_back
+        if self.has_giveback {
+            self.link.gave_back()
+        } else {
+            None
+        }
     }
 
     fn residency_reset(&mut self) -> Result<Option<ResidencyReset>, EngineError> {
@@ -6124,6 +6161,146 @@ mod tests {
             .expect_err("an image the default refuses");
             assert!(e.contains("this seat takes no image input"), "{e}");
             assert_eq!(g.took.len(), 1, "the refused call reached no prefill");
+        }
+    }
+
+    mod give_back {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+        use std::thread::JoinHandle;
+
+        use serve::{CacheNote, Saved};
+
+        use super::super::{Cmd, Link, Reply, Seat, gave_back_reply};
+        use crate::GateError;
+
+        /// A seat with a K/V give-back: a reset gives back `each` bytes, and so does a cut to
+        /// position 0 (a session's cut to 0 is a reset); a cut anywhere else gives nothing back.
+        struct Gives {
+            pos: usize,
+            total: u64,
+            each: u64,
+        }
+
+        impl Seat for Gives {
+            fn pos(&self) -> usize {
+                self.pos
+            }
+            fn ctx_max(&self) -> usize {
+                1 << 10
+            }
+            fn prefill(&mut self, _: &[u32]) -> Result<u32, GateError> {
+                Err("this seat serves resets alone".into())
+            }
+            fn step(&mut self, _: u32) -> Result<u32, GateError> {
+                Err("this seat serves resets alone".into())
+            }
+            fn logits_into(&self, _: &mut [f32]) -> Result<(), GateError> {
+                Err("this seat serves resets alone".into())
+            }
+            fn reset(&mut self) -> Result<(), GateError> {
+                self.total += self.each;
+                self.pos = 0;
+                Ok(())
+            }
+            fn gave_back_bytes(&self) -> Option<u64> {
+                Some(self.total)
+            }
+            fn rollback(&mut self, pos: u32) -> Result<(), GateError> {
+                if pos == 0 {
+                    return self.reset();
+                }
+                self.pos = pos as usize;
+                Ok(())
+            }
+            fn keep(&self, _: usize) -> (usize, Option<String>) {
+                (0, None)
+            }
+            fn splits(&self, _: usize, _: usize, _: &[usize]) -> Vec<usize> {
+                Vec::new()
+            }
+            fn note(_: &CacheNote) {}
+            fn snapshot(&mut self) -> Result<Arc<dyn Saved>, GateError> {
+                Err("this seat serves resets alone".into())
+            }
+            fn resume(&mut self, _: &dyn Saved) -> Result<(), GateError> {
+                Err("this seat serves resets alone".into())
+            }
+        }
+
+        /// A link to a thread that answers the commands that reach a seat's counter as the engine
+        /// thread does (a reset and a cut through the seat, a read through
+        /// [`gave_back_reply`]); joining it hands the seat back.
+        fn give_link(seat: Gives) -> (Link, JoinHandle<Gives>) {
+            let (tx, cmds) = mpsc::channel::<Cmd>();
+            let (replies, rx) = mpsc::channel::<Reply>();
+            let worker = std::thread::spawn(move || {
+                let mut seat = seat;
+                for cmd in cmds {
+                    let reply = match cmd {
+                        Cmd::GaveBack => gave_back_reply(&seat),
+                        Cmd::Reset => {
+                            seat.reset().expect("the seat resets");
+                            answered(&seat)
+                        }
+                        Cmd::Rollback(pos) => {
+                            seat.rollback(pos).expect("the seat cuts");
+                            answered(&seat)
+                        }
+                        _ => panic!("the give-back thread answers resets, cuts and reads only"),
+                    };
+                    if replies.send(reply).is_err() {
+                        break;
+                    }
+                }
+                seat
+            });
+            let link = Link {
+                tx: Some(tx),
+                rx,
+                logits: Vec::new(),
+                scratch: Vec::new(),
+            };
+            (link, worker)
+        }
+
+        /// The reply of a command that carries no give-back total.
+        fn answered(seat: &Gives) -> Reply {
+            Reply {
+                result: Ok(0),
+                logits: None,
+                pos: seat.pos(),
+                extra: super::super::Extra::None,
+            }
+        }
+
+        /// The seat's total is read where it stands, whichever command moved it: after a reset,
+        /// after a cut to 0 (the session's reset by another command) and after a cut that is no
+        /// reset. A total kept on the handle's side and refreshed by the reset command alone
+        /// reads 0 after the cut to 0, and the next clear then reports that cut's bytes as its
+        /// own. Mutants: the read answered from a value cached at the last `Reset`; the reply's
+        /// total left `None`.
+        #[test]
+        fn the_give_back_total_is_read_from_the_seat_after_any_command_that_moved_it() {
+            let (mut link, worker) = give_link(Gives {
+                pos: 40,
+                total: 0,
+                each: 4096,
+            });
+            assert_eq!(link.gave_back(), Some(0), "the opened seat's total");
+            link.call(Cmd::Reset).expect("a reset");
+            assert_eq!(link.gave_back(), Some(4096), "after a reset");
+            link.call(Cmd::Rollback(0)).expect("a cut to 0");
+            assert_eq!(
+                link.gave_back(),
+                Some(8192),
+                "after a cut to 0, which no reset command answered"
+            );
+            link.call(Cmd::Rollback(10)).expect("a cut to 10");
+            assert_eq!(link.gave_back(), Some(8192), "a cut that is no reset");
+            drop(link);
+            let seat = worker.join().expect("the seat's thread");
+            assert_eq!(seat.total, 8192);
         }
     }
 

@@ -32,6 +32,11 @@
 //!   the card, no K/V floor, so nothing to give back) exits non-zero, its stderr names the flag and the
 //!   load's shape, and no `plan` record is printed (the seat's early refusal, before the plan). A seat
 //!   that took the flag and gave nothing back would print the plan and exit 0.
+//! - `give_back_is_read_off_the_seat` (the first served clause, before any request): the seat attaches the K/V
+//!   give-back whatever the flag says, so `GET /cache` carries `gave_back` 0 (the engine's running total, read
+//!   from the seat through its engine thread; `null` is a seat with none) and a `POST /cache/clear` of the empty slot
+//!   answers `gave_back` 0 too. A handle that did not ask the seat for its total (`SeatEngine::gave_back_bytes`
+//!   answering `None`) reads `null` in both.
 //! - `recall_window_yields_to_the_context` (plans, then two servers): the recall draft's default
 //!   window (32 rows) is held at the floor context when the seat decides it, so a `--ctx` the 8-row
 //!   plan holds and the 32-row plan does not is a start, not a refusal. The gate reads the two
@@ -748,6 +753,26 @@ mod gate {
         )
     }
 
+    /// `give_back_is_read_off_the_seat` (the module header): the running total in the listing and a
+    /// clear's own, both 0 on a seat that attaches the give-back with the flag off.
+    fn give_back_is_read_off_the_seat(
+        url: &dyn Fn(&str) -> String,
+        dir: &Path,
+    ) -> Result<bool, GateError> {
+        let (st, text) = curl(&url("/cache"), None, false)?;
+        std::fs::write(dir.join("cache-gave-back.json"), &text)?;
+        let listing = json_of("/cache", st, &text)?;
+        let body = json!({ "kind": "slot", "slot": 0 });
+        let (st, text) = curl(&url("/cache/clear"), Some(&body), false)?;
+        std::fs::write(dir.join("clear-gave-back.json"), &text)?;
+        let cleared = json_of("/cache/clear", st, &text)?;
+        println!(
+            "gave_back: GET /cache {}; POST /cache/clear {}",
+            listing["gave_back"], cleared["gave_back"]
+        );
+        Ok(listing["gave_back"] == json!(0) && cleared["gave_back"] == json!(0))
+    }
+
     /// `tool_call_parses_into_tool_calls` (the module header).
     fn tool_call_parses_into_tool_calls(
         url: &dyn Fn(&str) -> String,
@@ -1105,6 +1130,10 @@ mod gate {
             });
             check(&mut ok, name, pass);
         };
+        run(
+            "give_back_is_read_off_the_seat",
+            give_back_is_read_off_the_seat(&url, &d),
+        );
         run("tokenize_is_the_oracles", tokenize_is_the_oracles(&url));
         run(
             "chat_renders_through_the_template",

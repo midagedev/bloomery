@@ -170,6 +170,17 @@ pub trait ChainBody: Sized {
     /// the bits it writes in a fresh process ([`GpuModel::reset`]).
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError>;
 
+    /// What a reset does once [`ChainBody::reset`] has returned `Ok`: the caches are empty and
+    /// the model stands at 0, and this work may still fail without making the reset a half one
+    /// (the inkling2 body's K/V give-back, which restores the experts the ended sequence
+    /// demoted). [`GpuModel::reset`] runs it before it lifts a refusal's poison, as the tier
+    /// that is poisoned holds the restore for the next reset, then completes the model's own
+    /// reset whatever this returned and returns its error last. `Ok` by default.
+    fn reset_tail(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        let _ = gpu;
+        Ok(())
+    }
+
     /// The rms epsilon the output head normalizes with, read from the file at
     /// load by this body's plan.
     fn head_eps(&self) -> f32;
@@ -1302,11 +1313,46 @@ impl<B: ChainBody> GpuModel<B> {
     ///
     /// A residency machine's map stays where use has taken it
     /// ([`GpuModel::residency_reset`] is the explicit call).
+    ///
+    /// The sequence's reset is the first thing and it is whole: once the body's caches are empty
+    /// ([`ChainBody::reset`]) the model stands at 0, whatever else the reset then fails at, so a
+    /// later request never reads the position the dropped sequence stood at. A body that fails
+    /// before it has emptied its caches leaves the model as it was. What the body does after
+    /// ([`ChainBody::reset_tail`]) and the lift of the poison are the reset's error only: the
+    /// tail's error is returned once the lift has run, and when the lift fails too, both are
+    /// named. A tail that broke the residency machine leaves it broken, and every later host
+    /// service refuses by name, which poisons the slots of the call that meets it as any broken
+    /// machine does; the reset itself poisons nothing.
     pub fn reset(&mut self) -> Result<(), GpuError> {
+        const WHAT: &str = "GpuModel::reset";
         let _busy = watchdog::busy(&self.watch, watchdog::RESET, self.reads);
-        self.settle_ahead("GpuModel::reset")?;
+        self.settle_ahead(WHAT)?;
         // The body owns its row store, so it owns what "empty" means there.
         self.body.reset(&self.gpu)?;
+        // From here the sequence is gone: the position and the calls in flight go with it,
+        // before anything that can fail.
+        self.one_pass = None;
+        self.slot_rows = None;
+        // The pass's other slots keep their waiting rows: each is refused by
+        // its body until its own commit or reset.
+        self.slots_waiting = None;
+        self.stand_at(0);
+        // Before the lift: a tier whose refusal poison is not lifted yet holds the restore.
+        let tail = self.body.reset_tail(&self.gpu);
+        match (tail, self.lift_reset_poison()) {
+            (Ok(()), lifted) => lifted,
+            (Err(tail), Ok(())) => Err(tail),
+            (Err(tail), Err(lift)) => Err(GpuError::protocol(
+                WHAT,
+                format!("{tail}; and the poison's lift after it failed too: {lift}"),
+            )),
+        }
+    }
+
+    /// What a reset lifts once the sequence is gone ([`GpuModel::reset`]): the fault word and the
+    /// poison of this slot's sequence, and the host tier's refusal; or, with parked slots still
+    /// under a poison, the poison of every slot for a tier refusal this model never recorded.
+    fn lift_reset_poison(&mut self) -> Result<(), GpuError> {
         // Empty caches hold nothing a fault condemned — once every slot the
         // fault ran on is reset ([`SlotFault`]), and on a model with no
         // parked slot, whose word no other sequence can have raised.
@@ -1334,12 +1380,6 @@ impl<B: ChainBody> GpuModel<B> {
             poison.slots.lift(selected);
             self.poisoned = Some(poison);
         }
-        self.one_pass = None;
-        self.slot_rows = None;
-        // The pass's other slots keep their waiting rows: each is refused by
-        // its body until its own commit or reset.
-        self.slots_waiting = None;
-        self.stand_at(0);
         Ok(())
     }
 
@@ -3631,9 +3671,143 @@ impl<B: Instrumented> Engine for GpuModel<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::{beside, refuse_partial_folder, refuse_reserve_past, sidecar_unread_note};
+    use super::{
+        ChainBody, GpuModel, NoHost, PoisonWhy, Resident, SlotFault, SlotSet, beside,
+        refuse_partial_folder, refuse_reserve_past, sidecar_unread_note,
+    };
+    use crate::head::Head;
+    use crate::weights::Weights;
+    use crate::{Gpu, GpuError};
+    use cuda_core::CudaStream;
+    use model::arch::Arch;
+    use std::ops::Range;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
+
+    /// A body of no layer whose reset and reset tail each fail on request: what
+    /// [`GpuModel::reset`] does around them is the thing under test.
+    #[derive(Default)]
+    struct Toy {
+        fail_reset: bool,
+        fail_tail: bool,
+        resets: u32,
+        tails: u32,
+    }
+
+    impl ChainBody for Toy {
+        type Input = ();
+        type Host = NoHost;
+        const UNHOSTED_POOL: bloomery_levers::UnhostedPool =
+            bloomery_levers::UnhostedPool::NotCarried;
+
+        fn arch() -> Arch {
+            Arch::NemotronH
+        }
+
+        fn decode_input(&mut self, _: u32, _: u32) -> Result<(), GpuError> {
+            Ok(())
+        }
+
+        fn refresh(&mut self, _: &CudaStream, _: &()) -> Result<(), GpuError> {
+            Ok(())
+        }
+
+        fn enqueue_chain(&mut self, _: &Gpu, _: &Weights, _: &mut Head) -> Result<(), GpuError> {
+            Ok(())
+        }
+
+        fn reset(&mut self, _: &Gpu) -> Result<(), GpuError> {
+            self.resets += 1;
+            if self.fail_reset {
+                return Err(GpuError::shape("Toy::reset", "the caches would not clear"));
+            }
+            Ok(())
+        }
+
+        fn reset_tail(&mut self, _: &Gpu) -> Result<(), GpuError> {
+            self.tails += 1;
+            if self.fail_tail {
+                return Err(GpuError::shape(
+                    "Toy::reset_tail",
+                    "the seed would not copy",
+                ));
+            }
+            Ok(())
+        }
+
+        fn head_eps(&self) -> f32 {
+            1e-6
+        }
+
+        fn resident_bytes(&self) -> usize {
+            0
+        }
+
+        fn layers(&self) -> Range<usize> {
+            0..0
+        }
+
+        fn host(&mut self) -> Option<&mut NoHost> {
+            None
+        }
+    }
+
+    /// A model over [`Toy`] standing at position 5 with one slot poisoned.
+    fn toy_at_5() -> GpuModel<Toy> {
+        let mut model = GpuModel::new(Resident {
+            gpu: Gpu::new().expect("a Gpu on device 0"),
+            weights: Weights::empty(),
+            body: Toy::default(),
+            head: None,
+            ctx_max: 16,
+        });
+        model.stand_at(5);
+        model.poisoned = Some(SlotFault {
+            slots: SlotSet::every(1, "test").expect("one slot"),
+            why: PoisonWhy::SlotKeep {
+                slot: 0,
+                error: "planted".to_owned(),
+            },
+        });
+        model
+    }
+
+    /// A reset whose body work after the sequence is empty (the K/V give-back's restore and its
+    /// seed) fails is a reset of the sequence all the same: the model stands at 0 and lifts its
+    /// poison, the error is the tail's by name, and the next reset runs both again. A body that
+    /// fails before it has emptied its caches leaves the model where it was and runs no tail.
+    /// Mutants: `GpuModel::reset` returning at the tail's error (`?`) before it stands at 0 and
+    /// lifts (the position reads 5, the poison stays); the tail run when the body's reset failed
+    /// (`tails` reads 1); the reset failing before the body's with the position moved.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_reset_whose_tail_fails_leaves_the_model_at_0() {
+        let mut model = toy_at_5();
+        model.body.fail_tail = true;
+        let e = model.reset().expect_err("the tail's error");
+        assert!(
+            e.to_string().contains("Toy::reset_tail"),
+            "the tail's error, by name: {e}"
+        );
+        assert_eq!(model.pos(), 0, "the sequence's reset is whole");
+        assert!(model.poisoned.is_none(), "the lift ran");
+        assert_eq!((model.body.resets, model.body.tails), (1, 1));
+        model.stand_at(7);
+        model.body.fail_tail = false;
+        model.reset().expect("both succeed");
+        assert_eq!(
+            (model.pos(), model.body.resets, model.body.tails),
+            (0, 2, 2)
+        );
+
+        let mut model = toy_at_5();
+        model.body.fail_reset = true;
+        let e = model.reset().expect_err("the body's error");
+        assert!(e.to_string().contains("Toy::reset"), "{e}");
+        assert_eq!(model.pos(), 5, "a body that did not empty its caches");
+        assert!(model.poisoned.is_some(), "and no lift");
+        assert_eq!(model.body.tails, 0, "no tail after a failed reset");
+    }
 
     /// A sidecar the load leaves unread is named: no sidecar directory, no paged bytes or an
     /// arena granted say nothing; a sidecar over a paged plan with no arena names its path and

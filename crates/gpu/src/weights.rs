@@ -419,6 +419,20 @@ pub struct Weights {
     room_stream: Option<Arc<CudaStream>>,
 }
 
+#[cfg(test)]
+impl Weights {
+    /// A set that holds no tensor: for a test that drives a model's reset or position through a
+    /// body that reads no weight.
+    pub(crate) fn empty() -> Weights {
+        Weights {
+            by_name: BTreeMap::new(),
+            tied: false,
+            rooms: BTreeMap::new(),
+            room_stream: None,
+        }
+    }
+}
+
 impl Drop for Weights {
     fn drop(&mut self) {
         // A roomed stack's tensor is a view over its room's range: taken apart without a free

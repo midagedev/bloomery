@@ -2219,6 +2219,14 @@ mod tests {
             (rest, f.kv_floor.as_deref()),
             (line("--place a"), Some("off"))
         );
+        // A second flag replaces the first, as `CachePolicy::add` does for the other cache flags
+        // (the placement flags that may be given once refuse a second by name: `once`).
+        let (f, rest) = take(&line("--kv-floor 4096 --port 80 --kv-floor off")).expect("twice");
+        assert_eq!(
+            (rest, f.kv_floor.as_deref()),
+            (line("--port 80"), Some("off")),
+            "the later flag wins"
+        );
         assert!(
             flags("")
                 .levers(&target("qwen38"))

@@ -123,6 +123,7 @@ fn render(view: &CacheView, slots: &[(Use, usize)], now: Instant) -> Value {
             "pinned_bytes": pinned_bytes,
         },
         "ttl_s": view.ttl.map(secs),
+        "gave_back": view.gave_back,
         "entries": entries,
     })
 }
@@ -1007,6 +1008,7 @@ mod tests {
             ttl: Some(Duration::from_secs(600)),
             entries,
             slots: vec![SlotHeld::default()],
+            gave_back: None,
         };
         let v = render(&view, &[(Use::Free, 0)], Instant::now());
         let by = |id: &str| {
@@ -1406,3 +1408,8 @@ mod wait_tests;
 #[cfg(test)]
 #[path = "cacheapi_origin_tests.rs"]
 mod origin_tests;
+
+/// The running give-back total `GET /cache` carries.
+#[cfg(test)]
+#[path = "cacheapi_giveback_tests.rs"]
+mod giveback_tests;

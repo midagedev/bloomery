@@ -413,6 +413,7 @@ cache's use against `--cache-ram`:
 {"object": "cache",
  "ram": {"limit_bytes": 1048576, "used_bytes": 56, "pinned_bytes": 0},
  "ttl_s": 600.0,
+ "gave_back": null,
  "entries": [
    {"id": "s0", "kind": "slot", "slot": 0, "tokens": 10, "bytes": null, "state": "idle",
     "age_s": 0.002, "ttl_left_s": 599.998},
@@ -481,7 +482,10 @@ which hold their own state; `orphaned` names the ones left with their parent gon
 `freed.host_bytes` is the prompt-cache bytes that went. `gave_back` is the card bytes the clear's own resets gave back
 to the pool by `--kv-giveback reset` (below): `null`, not 0, on a seat that has no give-back, and 0 where it has one and
 the flag is off or the reset owed nothing. The number is read from the seat's own total before and after the clear,
-so it counts what this clear gave back and never what earlier requests did. An id or a name
+so it counts what this clear gave back and never what earlier requests did. The seat's total is read where it stands
+whatever moved it (a reset, a cut to position 0, a restore), not kept at the last reset command. `GET /cache` carries
+the running total as its own top-level `gave_back` (the engine's whole life so far, as of the last publish; `null` on
+a seat with no give-back). An id or a name
 that names a state no longer in the cache is a 404 and the clear drops nothing, even of the others it named. A clear of
 one slot (`{"kind": "slot", "slot": 0}`, or ids of one slot) whose slot runs a request is a 503 at once with
 `Retry-After: 1`, as the slot actions answer, and the message says what holds the slot: `slot 0 is processing a
@@ -544,7 +548,9 @@ run on the same card and file (one run, no lease; a 98,000-token request, then `
 layout, which sends 1,806 experts that the long request had swapped in back to the host and copies 1,998 seed experts
 (21.5 GB) to the card, and only 71.0 ms is the restored slots' own pages. So the cost scales with how far the request
 moved the pool from the plan, not with the bytes restored, and the return also drops what the request had learned of the
-routing.
+routing. A second pair (two short requests before the long one and two after it, `tools/ref/giveback-pair-run.sh <arm>
+--order SLSS`, predictions in `docs/cards/cache046-giveback-pair2.card`) separates that from a first-request bias; it has
+not been run.
 
 **Slot files.** `--slot-save-path DIR` lets llama-server's slot actions save a slot to a file and restore it. The
 qwen3 seat refuses it.

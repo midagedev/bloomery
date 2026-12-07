@@ -47,7 +47,7 @@ pub trait ElasticBody: KvRoomBody {
     /// them is a bulk copy (the machine's reset to the grown seed) runs it here; a body whose
     /// rule promotes into the slots by its own flips leaves the default, which does nothing.
     /// Called once, after a fill that restored at least one slot, by [`give_back`] (the K/V
-    /// rooms' reset give-back: the inkling2 body's `Body::reset` through
+    /// rooms' reset give-back: the inkling2 body's `Body::reset_tail` through
     /// `give_back_at_reset`); the quiet-boundary fill ([`settle_to_margin`]) does not call it.
     ///
     /// # Errors

@@ -157,6 +157,10 @@ pub(crate) struct CacheView {
     pub entries: Vec<Listed>,
     /// Each slot's held sequence.
     pub slots: Vec<SlotHeld>,
+    /// The device bytes the engine's resets have given back to the card's pool over its life
+    /// ([`crate::Engine::gave_back_bytes`]), as of the last publish; `None` for an engine with no
+    /// K/V give-back.
+    pub gave_back: Option<u64>,
 }
 
 /// What a slot held when it was last free: its positions and since when no
@@ -793,6 +797,7 @@ pub(crate) fn announce(slot: &Slot, sh: &Shared) {
         ttl,
         entries,
         slots: vec![SlotHeld::default(); slot.slots()],
+        gave_back: slot.engine.gave_back_bytes(),
     };
 }
 
@@ -1774,6 +1779,7 @@ impl Worker {
             ttl: self.slot.cache_ttl(),
             entries,
             slots: self.seen.view(),
+            gave_back: self.slot.engine.gave_back_bytes(),
         };
         self.view_at = self.slot.cache_changes();
         self.seen.changed = false;
@@ -2997,6 +3003,21 @@ mod tests {
         assert_eq!(s.cache.limit_bytes, 4096);
         assert_eq!((s.cache.used_bytes, s.cache.entries.len()), (0, 0));
         assert_eq!(s.cache.slots.len(), 2);
+    }
+
+    /// The give-back total is stated before the thread runs as well: 0 for an engine with a give-back that has given
+    /// nothing back, `None` for one with none. Mutant: the announced view's `gave_back` left `None`.
+    #[test]
+    fn the_give_back_total_is_stated_before_the_engine_thread_runs() {
+        let sh = shared(1);
+        let slot = Slot::new(Box::new(
+            MockEngine::new(64).with_giveback(crate::MockGiveback::Off),
+        ));
+        super::announce(&slot, &sh);
+        assert_eq!(relock(&sh.stats).cache.gave_back, Some(0));
+        let slot = Slot::new(Box::new(MockEngine::new(64)));
+        super::announce(&slot, &sh);
+        assert_eq!(relock(&sh.stats).cache.gave_back, None);
     }
 
     /// A slot's drop that was left to the request that takes it

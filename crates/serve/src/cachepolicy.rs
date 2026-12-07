@@ -9,9 +9,8 @@
 //!
 //! A seat that cannot honour a flag refuses it by name at the start and never ignores it:
 //! [`CachePolicy::refuse`] holds the seat's [`Owns`] (what the support table says it attaches)
-//! against the flags given. A flag nothing acts on yet is refused the same way, behind
-//! [`GIVEBACK_WIRED`]. A server started with none of the five
-//! behaves as it did before they existed: the default policy is today's values ([`CachePolicy::default`]).
+//! against the flags given. A server started with none of the five behaves as it did before they
+//! existed: the default policy is today's values ([`CachePolicy::default`]).
 
 use std::fmt;
 use std::time::Duration;
@@ -48,12 +47,6 @@ pub const FLAGS: [&str; 5] = [
 /// parser that is handed the flag is refused ([`CachePolicy::refuse`]).
 pub const KV_FLOOR_LEVER: &str = "BLOOMERY_KV_FLOOR";
 
-/// Whether any seat acts on `--kv-giveback reset`. One does (the inkling2 seat, whose `giveback`
-/// cell is attached): [`CachePolicy::refuse`] holds the flag against the seat's own cell, so every
-/// other seat refuses `reset` by name in the table's words. A flag nothing acts on would
-/// set this false and every seat would refuse it.
-pub const GIVEBACK_WIRED: bool = true;
-
 /// The longest `--cache-ttl`: a year, past which 0 says never. A larger figure is refused by name,
 /// so that no clock sum made from it overflows.
 pub const TTL_MAX: u64 = 365 * 24 * 3600;
@@ -83,20 +76,11 @@ const HELP: [(&str, &str); 5] = [
 ];
 
 /// The five flags' usage, one line each, for a `--help` that lists them: the flag and its value,
-/// then what it sets, and `(refused: it arrives in a later round)` on one no seat acts on yet.
+/// then what it sets.
 #[must_use]
 pub fn help() -> String {
-    let later = [false, false, false, !GIVEBACK_WIRED, false];
     HELP.iter()
-        .zip(later)
-        .map(|((usage, what), later)| {
-            let note = if later {
-                " (refused: it arrives in a later round)"
-            } else {
-                ""
-            };
-            format!("  {usage:<26}{what}{note}\n")
-        })
+        .map(|(usage, what)| format!("  {usage:<26}{what}\n"))
         .collect()
 }
 
@@ -351,8 +335,7 @@ impl CachePolicy {
     /// The refusals, in the order of [`FLAGS`]: `--cache-ram` on a seat with no prompt cache,
     /// `--kv-floor` on a seat with no K/V floor and, on one with a floor, in any parser the
     /// launcher did not take it out for ([`KV_FLOOR_LEVER`]), `--kv-giveback reset` on a seat that
-    /// does not attach the give-back (and on every seat while [`GIVEBACK_WIRED`] is false), and
-    /// `--checkpoint-budget` on a seat with no checkpoints. `--cache-ttl`
+    /// does not attach the give-back, and `--checkpoint-budget` on a seat with no checkpoints. `--cache-ttl`
     /// is no refusal on any seat: every server's slots act on it ([`CachePolicy::ttl`]).
     pub fn refuse(&self, seat: &str, owns: Owns) -> Result<(), String> {
         let unowned = |flag: &str, owner: &str, has: Has| {
@@ -361,7 +344,6 @@ impl CachePolicy {
                 has.state()
             )
         };
-        let later = |flag: &str| format!("{flag}: arrives in a later round");
         if self.ram.is_some() && owns.prompt_cache != Has::Yes {
             return Err(unowned(CACHE_RAM, "prompt_cache", owns.prompt_cache));
         }
@@ -374,13 +356,8 @@ impl CachePolicy {
                  it as {KV_FLOOR_LEVER} before any seat reads its arguments; set {KV_FLOOR_LEVER}"
             ));
         }
-        if self.giveback() == Giveback::Reset {
-            if !GIVEBACK_WIRED {
-                return Err(later(KV_GIVEBACK));
-            }
-            if owns.kv_giveback != Has::Yes {
-                return Err(unowned(KV_GIVEBACK, "giveback", owns.kv_giveback));
-            }
+        if self.giveback() == Giveback::Reset && owns.kv_giveback != Has::Yes {
+            return Err(unowned(KV_GIVEBACK, "giveback", owns.kv_giveback));
         }
         if self.ckpt_budget.is_some() && owns.checkpoint != Has::Yes {
             return Err(unowned(CHECKPOINT_BUDGET, "checkpoint", owns.checkpoint));
@@ -740,11 +717,11 @@ mod tests {
     }
 
     /// `--cache-ttl` is acted on by every server's slots, so no seat refuses it, whatever it
-    /// attaches; a flag nothing acts on yet is refused behind its const, and a request for what the
-    /// seat does without is no refusal. The test reads the const, so landing the action flips it.
-    /// Mutants: the old refusal of a TTL above 0 restored, a refusal that fires on `--cache-ttl 0`.
+    /// attaches; `--kv-giveback reset` goes by the seat's own cell, and a request for what the
+    /// seat does without is no refusal. Mutants: the old refusal of a TTL above 0 restored, a
+    /// refusal that fires on `--cache-ttl 0`.
     #[test]
-    fn a_flag_nothing_acts_on_yet_is_refused_behind_its_const() {
+    fn the_ttl_is_no_refusal_and_the_give_back_goes_by_the_seats_cell() {
         let all = Owns {
             prompt_cache: Has::Yes,
             ctx_floor: Has::Yes,
@@ -761,13 +738,19 @@ mod tests {
                 );
             }
         }
-        assert_eq!(refused(&[(KV_GIVEBACK, "reset")]).is_err(), !GIVEBACK_WIRED);
-        if !GIVEBACK_WIRED {
-            assert_eq!(
-                refused(&[(KV_GIVEBACK, "reset")]),
-                Err("--kv-giveback: arrives in a later round".to_owned())
-            );
-        }
+        assert_eq!(
+            refused(&[(KV_GIVEBACK, "reset")]),
+            Ok(()),
+            "a seat that attaches it"
+        );
+        assert_eq!(
+            policy(&[(KV_GIVEBACK, "reset")])
+                .unwrap()
+                .refuse("mimo2", Owns::NONE),
+            Err("--kv-giveback: the mimo2 seat runs no giveback (docs/support.tsv: giveback missing)"
+                .to_owned()),
+            "a seat that does not"
+        );
         // What the seat does without the flag is no refusal: no expiry, the room kept.
         assert_eq!(refused(&[(CACHE_TTL, "0")]), Ok(()));
         assert_eq!(refused(&[(KV_GIVEBACK, "off")]), Ok(()));
@@ -905,7 +888,7 @@ mod tests {
     }
 
     /// The flag list and the usage agree: every flag has one usage line, and the lines name the
-    /// flags in order, the ones nothing acts on yet marked.
+    /// flags in order.
     #[test]
     fn the_help_lists_the_five_flags_one_line_each() {
         let help = help();
@@ -914,17 +897,9 @@ mod tests {
         for (line, flag) in lines.iter().zip(FLAGS) {
             assert!(line.trim_start().starts_with(flag), "{line:?} names {flag}");
         }
-        assert_eq!(
-            lines[3].ends_with("(refused: it arrives in a later round)"),
-            !GIVEBACK_WIRED
-        );
-        // The ones a start acts on carry no mark: the floor is the launcher's lever now.
-        assert!(
-            !lines[0].contains("refused")
-                && !lines[1].contains("refused")
-                && !lines[2].contains("refused")
-                && !lines[4].contains("refused")
-        );
+        // Every flag is acted on: no line carries a refusal mark (the floor is the launcher's
+        // lever now, the give-back goes by the seat's cell).
+        assert!(lines.iter().all(|l| !l.contains("(refused")), "{help}");
         // The TTL's line says what expires and what the next request does.
         assert!(
             lines[1].contains("prompt-cache state")

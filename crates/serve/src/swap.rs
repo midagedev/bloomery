@@ -474,4 +474,24 @@ mod tests {
         assert_eq!(room(&mut t, 40, &[0]), Ok(vec![(1, 30)]));
         assert!(t.room(80, &[0]).is_err(), "slot 0 is kept: 30 + 80 > 100");
     }
+
+    /// The swap engine answers for its inner engine's K/V give-back: the total goes through as the
+    /// inner engine's resets move it, and an inner engine with none stays `None`. A wrapper that
+    /// leaves the trait's default would read `None` for a seat that has one, and a clear through
+    /// it would say `gave_back: null`. Mutant: the forward dropped.
+    #[test]
+    fn a_swap_engine_reports_the_inner_engines_give_back() {
+        use crate::{MockEngine, MockGiveback};
+        let with = MockEngine::new(64).with_giveback(MockGiveback::Reset {
+            floor: 2,
+            bytes: 512,
+        });
+        let mut e = SwapEngine::new(Box::new(with), 2, Park::Ids).expect("one slot inside");
+        assert_eq!(e.gave_back_bytes(), Some(0));
+        e.prefill(&[1, 2, 3]).expect("fits");
+        e.reset().expect("mock reset");
+        assert_eq!(e.gave_back_bytes(), Some(512), "the inner engine's total");
+        let none = SwapEngine::new(Box::new(MockEngine::new(64)), 2, Park::Ids).expect("one slot");
+        assert_eq!(none.gave_back_bytes(), None);
+    }
 }

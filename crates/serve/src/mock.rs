@@ -2007,6 +2007,41 @@ mod tests {
         assert_eq!(e.next_after(&[a, b], None).expect("fits"), t.eos());
     }
 
+    /// The mock's give-back follows its own doc: a reset of a sequence that held *more than*
+    /// `floor` positions gives back `bytes`, one that held the floor or less owes nothing, and a
+    /// mock with no give-back reads `None`. Mutants: the comparison read `>=` (a sequence of
+    /// exactly the floor gives back); the total not carried (`None` for an engine with one).
+    #[test]
+    fn a_mock_gives_back_only_for_a_sequence_past_its_floor() {
+        let mut m = MockEngine::new(64).with_giveback(MockGiveback::Reset {
+            floor: 4,
+            bytes: 4096,
+        });
+        assert_eq!(
+            m.gave_back_bytes(),
+            Some(0),
+            "a give-back that has given nothing"
+        );
+        m.prefill(&[1, 2, 3, 4]).expect("fits");
+        m.reset().expect("mock reset");
+        assert_eq!(
+            m.gave_back_bytes(),
+            Some(0),
+            "exactly the floor owes nothing"
+        );
+        m.prefill(&[1, 2, 3, 4, 5]).expect("fits");
+        m.reset().expect("mock reset");
+        assert_eq!(m.gave_back_bytes(), Some(4096), "one past the floor does");
+        m.prefill(&[1, 2, 3]).expect("fits");
+        m.reset().expect("mock reset");
+        assert_eq!(
+            m.gave_back_bytes(),
+            Some(4096),
+            "a shorter one adds nothing"
+        );
+        assert_eq!(MockEngine::new(64).gave_back_bytes(), None, "no give-back");
+    }
+
     #[test]
     fn bigram_echo_and_eos() {
         let mut m = MockEngine::new(64);

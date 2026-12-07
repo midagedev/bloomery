@@ -1516,7 +1516,7 @@ pub type SamplerFactory =
 
 #[cfg(test)]
 mod tests {
-    use super::{CacheNote, SamplingParams, Waits};
+    use super::{CacheNote, Engine, SamplingParams, Waits};
     use sampler::{Breakers, Dry, Extras, Mirostat};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1725,5 +1725,13 @@ mod tests {
                 format!("Engine::waits {name} total must only grow")
             );
         }
+    }
+
+    /// An engine that says nothing of a K/V give-back has none: the default reads `None`, which
+    /// `POST /cache/clear` answers as `null`, never `Some(0)`, which is an engine whose give-back
+    /// is off (the scripted mock overrides nothing here). Mutant: the default `Some(0)`.
+    #[test]
+    fn an_engine_that_names_no_give_back_has_none() {
+        assert_eq!(crate::ScriptedEngine::new(64, "x").gave_back_bytes(), None);
     }
 }

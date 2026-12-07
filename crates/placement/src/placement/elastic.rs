@@ -214,6 +214,11 @@ impl GiveBackRule {
     /// R3 gate's mutant that put [`FILL_HOLD`] in the rule's place restored nothing at the first
     /// reset, and the short request after it read rel 4.971e-1 from a fresh load's row (commit
     /// d6eec79a5's message).
+    ///
+    /// On the reset path a hold of 1 acts the same: the body ticks the boundary clock just before
+    /// it asks [`GiveBackRule::due`], and every give-back that stamped `last_give_back` (a K/V
+    /// fit) ran at an earlier boundary, so the gap is 1 or more there. The rule itself waits for
+    /// none, which `due` at a gap of 0 shows.
     pub const RESET: GiveBackRule = GiveBackRule { hold: 0 };
 
     /// Whether the boundary `stats` stands at restores: a layer has a `withdrawn` slot and the
@@ -418,6 +423,25 @@ mod tests {
         assert_eq!(stats.boundary - stats.last_give_back.unwrap(), FILL_HOLD);
         assert!(fill_allowed_after(5, Some(5), 0));
         assert!(!fill_allowed_after(5, Some(5), 1));
+    }
+
+    /// The tallies count what they say: each `held` is one boundary a give-back was due and
+    /// restored nothing, and the rule that waits for none restores at the very boundary of the
+    /// last give-back (`due` at a gap of 0), which only a hold of 0 does.
+    ///
+    /// FAIL-first: a `held` that adds 0 reads 0 on the first assertion; a `RESET` of hold 1 is
+    /// false on the second.
+    #[test]
+    fn the_held_count_counts_and_a_reset_waits_for_no_boundary() {
+        let mut s = ElasticStats::default();
+        s.held();
+        s.held();
+        assert_eq!(s.held, 2);
+        s.tick();
+        s.gave_back(1);
+        assert_eq!(s.boundary, s.last_give_back.unwrap());
+        assert!(GiveBackRule::RESET.due(&s, 1), "a gap of 0 boundaries");
+        assert!(!GiveBackRule { hold: 1 }.due(&s, 1));
     }
 
     /// Nothing withdrawn is nothing due, whatever the hold; the restore's room is the free
