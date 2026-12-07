@@ -50,7 +50,9 @@ flate2 = "1.1.10"
 # `preserve_order`: an object keeps the key order it was parsed or built in, as a Python dict
 # does, so a chat template's `tojson` and `.items()` see a request's objects as jinja2 does.
 # `arbitrary_precision`: tool arguments keep JSON numbers outside the f64 range.
-serde_json = { version = "=1.0.151", features = ["preserve_order", "arbitrary_precision"] }
+# `raw_value`: a cache file's manifest keeps an entry's `messages` as the JSON text it was given (`cachefile`),
+# never expanded into a tree on a listing.
+serde_json = { version = "=1.0.151", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
 # A `logit_bias` key named twice, which `serde_json`'s map keeps only the last of.
 serde = "=1.0.229"
 thiserror.workspace = true

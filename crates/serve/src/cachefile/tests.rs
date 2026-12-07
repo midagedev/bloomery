@@ -1,7 +1,87 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::{Cell, RefCell};
 use std::fs::OpenOptions;
 use std::sync::atomic::AtomicBool;
 
 use super::*;
+
+// ------------------------------------------------------ allocation meter
+
+/// Counts the bytes the measuring thread holds: the test binary's allocator, which adds a thread-local sum
+/// beside every call (nothing is counted until a test turns its own thread on).
+struct Metered;
+
+thread_local! {
+    static ON: Cell<bool> = const { Cell::new(false) };
+    static LIVE: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+fn note(delta: isize) {
+    let _ = ON.try_with(|on| {
+        if on.get() {
+            let _ = LIVE.try_with(|live| {
+                let now = live.get().saturating_add_signed(delta);
+                live.set(now);
+                let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+            });
+        }
+    });
+}
+
+// SAFETY: every call is `System`'s own; the thread-local sums read and write plain integers.
+unsafe impl GlobalAlloc for Metered {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's layout, passed on unchanged.
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            note(isize::try_from(layout.size()).unwrap_or(isize::MAX));
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's layout, passed on unchanged.
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            note(isize::try_from(layout.size()).unwrap_or(isize::MAX));
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` and `layout` are the pair the caller got from this allocator.
+        unsafe { System.dealloc(ptr, layout) };
+        note(-isize::try_from(layout.size()).unwrap_or(isize::MAX));
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: `ptr` and `layout` are the pair the caller got from this allocator.
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            let (new, old) = (
+                isize::try_from(new_size).unwrap_or(isize::MAX),
+                isize::try_from(layout.size()).unwrap_or(isize::MAX),
+            );
+            note(new - old);
+        }
+        p
+    }
+}
+
+#[global_allocator]
+static METER: Metered = Metered;
+
+/// Runs `f` and returns what it returned and the most bytes this thread held at once while it ran, counted
+/// from zero at the start (what `f` already held is not in it; what it frees of that only lowers the count).
+fn peak_bytes<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    LIVE.with(|live| live.set(0));
+    PEAK.with(|peak| peak.set(0));
+    ON.with(|on| on.set(true));
+    let out = f();
+    ON.with(|on| on.set(false));
+    (out, PEAK.with(Cell::get))
+}
 
 type Edit = fn(&mut Value);
 
@@ -212,6 +292,43 @@ fn rewrite_manifest(path: &Path, f: impl FnOnce(&mut Value)) {
     let json = serde_json::to_vec(&v).unwrap();
     set_manifest(&mut bytes, start, &json);
     fs::write(path, bytes).unwrap();
+}
+
+/// [`rewrite_manifest`] with `f`, then each entry's digest made again from the entry's own fields: a manifest
+/// that is wrong about the bytes and right about itself.
+fn rewrite_manifest_consistent(path: &Path, f: impl FnOnce(&mut Value)) {
+    rewrite_manifest(path, |v| {
+        f(v);
+        for e in v["entries"].as_array_mut().unwrap() {
+            let crcs: Vec<u32> = e["chunk_crc32"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| u32::try_from(c.as_u64().unwrap()).unwrap())
+                .collect();
+            let media: Vec<MediaSpan> = e["media"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| span_of_key(m["key"].as_str().unwrap()))
+                .collect();
+            e["digest"] = json!(entry_digest(
+                e["tokens"].as_u64().unwrap(),
+                e["len"].as_u64().unwrap(),
+                &crcs,
+                &media
+            ));
+        }
+    });
+}
+
+/// A span whose key is the hex `key` (its place does not enter an entry's digest).
+fn span_of_key(key: &str) -> MediaSpan {
+    MediaSpan {
+        at: 0,
+        len: 0,
+        key: ImageKey(unhex_key(key).expect("64 hex digits")),
+    }
 }
 
 /// The file's bytes with `json` as the manifest (its crc and a trailer to match).
@@ -485,7 +602,7 @@ fn a_truncated_file_is_corrupt_with_its_offset() {
             d,
             Defect::ManifestLength {
                 len: 90 << 20,
-                room: READ_MAX
+                room: MANIFEST_MAX
             }
         );
     }
@@ -1067,8 +1184,17 @@ fn pinned_parent_and_messages_round_trip() {
     let s = Scratch::new("fields");
     let root = s.root();
     let text = r#"{"messages":[{"role":"user","content":"안녕 \"é\"\n"},{"role":"assistant","content":[{"type":"text","text":"x"}]}],"z":1,"a":1.50,"big":12345678901234567890123,"tiny":1e-7,"none":null}"#;
-    let messages: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(serde_json::to_string(&messages).unwrap(), text);
+    let messages = Messages::from_json(text).unwrap();
+    let tree: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(serde_json::to_string(&tree).unwrap(), text);
+    assert_eq!(
+        Messages::from_value(&tree).unwrap(),
+        messages,
+        "a tree and its text are the same messages"
+    );
+    assert_eq!(messages.to_value().unwrap(), tree);
+    let null = Messages::from_json("null").unwrap();
+    let empty = Messages::from_json("[]").unwrap();
     let parent = Parent {
         name: "base".to_owned(),
         digest: "sha256:parentstate".to_owned(),
@@ -1087,7 +1213,7 @@ fn pinned_parent_and_messages_round_trip() {
         ),
         (
             EntrySpec {
-                messages: Some(Value::Null),
+                messages: Some(null.clone()),
                 ..EntrySpec::new(EntryKind::Prompt)
             },
             held(5, Vec::new()),
@@ -1095,7 +1221,7 @@ fn pinned_parent_and_messages_round_trip() {
         ),
         (
             EntrySpec {
-                messages: Some(json!([])),
+                messages: Some(empty.clone()),
                 ..EntrySpec::new(EntryKind::Slot(1))
             },
             held(5, Vec::new()),
@@ -1113,15 +1239,12 @@ fn pinned_parent_and_messages_round_trip() {
     assert!(e[0].pinned);
     assert_eq!(e[0].messages.as_ref(), Some(&messages));
     assert_eq!(
-        serde_json::to_string(e[0].messages.as_ref().unwrap()).unwrap(),
+        e[0].messages.as_ref().unwrap().as_str(),
         text,
         "the messages come back as the bytes they went in as"
     );
-    assert_eq!(
-        (e[1].pinned, e[1].messages.as_ref()),
-        (false, Some(&Value::Null))
-    );
-    assert_eq!(e[2].messages, Some(json!([])));
+    assert_eq!((e[1].pinned, e[1].messages.as_ref()), (false, Some(&null)));
+    assert_eq!(e[2].messages, Some(empty));
     assert_eq!(
         (e[3].name.as_deref(), e[3].parent.as_ref(), e[3].pinned),
         (None, None, false)
@@ -1330,8 +1453,10 @@ fn an_entry_past_the_context_and_a_header_that_disagrees() {
     let mut cf = root.open("w.bcache").unwrap();
     let err = refused(cf.entry(0).unwrap().read_held(39));
     assert_eq!(err.code(), "cache_over_ctx");
-    // The manifest says five positions; the entry's own header says forty.
-    rewrite_manifest(&s.path("w.bcache"), |v| {
+    // The manifest says five positions; the entry's own header says forty. The digest is made again from the
+    // edited fields, so this is a manifest that is consistent with itself and wrong about the entry (a manifest
+    // whose digest did not follow its fields is refused earlier, by name: `a_forged_digest_...`).
+    rewrite_manifest_consistent(&s.path("w.bcache"), |v| {
         v["entries"][0]["tokens"] = json!(5)
     });
     let mut cf = root.open("w.bcache").unwrap();
@@ -1450,6 +1575,23 @@ fn a_symbolic_link_is_refused_by_name() {
             ..
         }
     ));
+    // The path-taking calls refuse the link themselves: the check is on the open handle, not on a look at the
+    // path before it (`a_name_swapped_for_a_link_...` is the race).
+    for e in [
+        refused(CacheFile::open(&s.path("link.bcache"))),
+        refused(CacheFile::list(&s.path("link.bcache"))),
+    ] {
+        assert!(
+            matches!(
+                e,
+                CacheError::PathEscape {
+                    why: Escape::Symlink,
+                    ..
+                }
+            ),
+            "{e}"
+        );
+    }
     assert_eq!(
         fs::read(&secret).unwrap(),
         b"outside",
@@ -1462,7 +1604,7 @@ fn a_symbolic_link_is_refused_by_name() {
             .is_symlink()
     );
     // The listing names the link's error and skips the other link and the folder.
-    let listed = root.list().unwrap();
+    let listed = root.list().unwrap().files;
     assert_eq!(
         listed
             .iter()
@@ -1535,10 +1677,11 @@ fn a_write_that_fails_leaves_no_file_and_no_partial() {
     assert_eq!(s.names(), Vec::<String>::new());
 }
 
-/// A write that met a full drive says so by name, and every write after it fails the same way: a caller
-/// that ignored the first error never finishes a file with a hole in it.
+/// The record a failed write leaves (a unit test of `Sink::fail`, which the real write path calls: that path is
+/// `a_full_drive_is_disk_full_through_the_real_write_path`): a full drive is named, and every write after the
+/// failure fails the same way, so a caller that ignored the first error never finishes a file with a hole in it.
 #[test]
-fn a_full_drive_is_disk_full_and_stays_failed() {
+fn a_failed_write_is_named_and_replayed() {
     let s = Scratch::new("full");
     let mut w = s.root().create("a", &opts(), identity(), build()).unwrap();
     let e = w.sink.fail(io::Error::from(ErrorKind::StorageFull));
@@ -1719,7 +1862,24 @@ fn the_file_and_its_partial_are_mode_0600() {
     assert_eq!(mode(&s.path("w.bcache")), 0o600);
 }
 
-/// A window written out every `sync_window` bytes: counted, and the file is whole.
+thread_local! {
+    static FLUSHED: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn record_flush(_: &File, at: u64, len: u64) -> Result<(), os::OsError> {
+    FLUSHED.with(|f| f.borrow_mut().push((at, len)));
+    Ok(())
+}
+
+fn refuse_flush(_: &File, _: u64, _: u64) -> Result<(), os::OsError> {
+    Err(os::OsError::Io(io::Error::from(
+        ErrorKind::PermissionDenied,
+    )))
+}
+
+/// A window is written out every `sync_window` bytes: what the save asks the system to flush is what the test
+/// reads, window by window (the offset and the length each call got), not a count the writer keeps itself; the
+/// windows meet end to end from the file's first byte, and a flush the system refuses fails the save.
 #[test]
 fn the_page_cache_is_flushed_a_window_at_a_time() {
     let s = Scratch::new("windows");
@@ -1727,15 +1887,26 @@ fn the_page_cache_is_flushed_a_window_at_a_time() {
     let planned = one(3 * CHUNK_BYTES + 1000);
     let mut o = opts();
     o.sync_window = CHUNK;
+    o.flush_window = record_flush;
+    FLUSHED.with(|f| f.borrow_mut().clear());
     let saved = save_with(&root, "w", &o, &identity(), &planned).unwrap();
+    let before_data = HEADER_LEN + FRAME_LEN;
     assert_eq!(
-        saved.synced_windows, 3,
-        "a window for each full chunk; the short last chunk waits for the sync"
+        FLUSHED.with(|f| f.borrow().clone()),
+        [
+            (0, before_data + CHUNK),
+            (before_data + CHUNK, CHUNK),
+            (before_data + 2 * CHUNK, CHUNK),
+        ],
+        "a window for each full chunk, end to end from the first byte; the short last chunk waits for the sync"
     );
-    assert_eq!(
-        save(&root, "d", &planned).synced_windows,
-        0,
-        "the default window is 64 MiB"
+    assert_eq!(saved.synced_windows, 3);
+    FLUSHED.with(|f| f.borrow_mut().clear());
+    o.sync_window = SYNC_WINDOW;
+    save_with(&root, "d", &o, &identity(), &planned).unwrap();
+    assert!(
+        FLUSHED.with(|f| f.borrow().is_empty()),
+        "the default window is 64 MiB: nothing was flushed"
     );
     let mut cf = root.open("w.bcache").unwrap();
     let mut want = header_of(&planned[0].1);
@@ -1745,6 +1916,13 @@ fn the_page_cache_is_flushed_a_window_at_a_time() {
         fs::read(s.path("w.bcache")).unwrap(),
         fs::read(s.path("d.bcache")).unwrap()
     );
+    // A flush the system refuses is the save's failure, by name, and leaves nothing.
+    let mut bad = opts();
+    bad.sync_window = CHUNK;
+    bad.flush_window = refuse_flush;
+    let e = refused(save_with(&root, "x", &bad, &identity(), &planned));
+    assert_eq!(e.code(), "cache_io");
+    assert_eq!(s.names(), ["d.bcache", "w.bcache"]);
 }
 
 /// An entry reads the same whatever the pieces the reader takes it in.
@@ -1807,7 +1985,7 @@ fn an_old_bare_slot_file_is_listed_as_one_entry() {
     fs::write(s.path(".bloomery-slot-1-1..partial"), file.clone()).unwrap();
     save(&root, "w", &one(10));
 
-    let listed = root.list().unwrap();
+    let listed = root.list().unwrap().files;
     let names: Vec<&str> = listed.iter().map(|l| l.file_name.as_str()).collect();
     assert_eq!(
         names,
@@ -1854,12 +2032,40 @@ fn an_old_bare_slot_file_is_listed_as_one_entry() {
     assert!(matches!(cf.entry(1), Err(CacheError::NotFound { .. })));
     let mut cf = root.open("v1.bin").unwrap();
     assert_eq!(cf.entry(0).unwrap().read_held(4096).unwrap(), plain);
-    // Its identity is its vocabulary.
-    let listing = &listed[0].listing.as_ref().unwrap();
-    listing.check_identity(&identity()).unwrap();
+    // Its identity is its vocabulary, and, when it holds an image, an encoder it cannot name: the container
+    // cannot verify what encoded those rows, so it refuses the file by `encoder` (the `/slots restore` route,
+    // which does not go through the container, is unchanged). It lists with no encoder and unverified.
+    let image = listed[0].listing.as_ref().unwrap();
+    let plain_file = listed[1].listing.as_ref().unwrap();
+    assert!(!image.verified() && !plain_file.verified());
+    assert_eq!((image.encoder(), plain_file.encoder()), (None, None));
+    plain_file.check_identity(&identity()).unwrap();
+    let encoder_diff = |n: usize| Diff {
+        field: "encoder",
+        file: format!(
+            "{NONE}: a bare slot file names no encoder, though it holds {n} image span(s)"
+        ),
+        server: NONE.to_owned(),
+    };
+    let CacheError::IdentityMismatch { differs } = refused(image.check_identity(&identity()))
+    else {
+        unreachable!()
+    };
+    assert_eq!(differs, [encoder_diff(1)], "an image in a bare file");
+    // A server that has an encoder does not make the file's unknown one known.
+    let CacheError::IdentityMismatch { differs } =
+        refused(image.check_identity(&identity_with_encoder()))
+    else {
+        unreachable!()
+    };
+    assert_eq!(differs.len(), 1);
+    assert_eq!(
+        (differs[0].field, differs[0].server.as_str()),
+        ("encoder", "sha256:mm (64..1024 tokens)")
+    );
     let mut srv = identity();
     srv.n_vocab = 9;
-    let CacheError::IdentityMismatch { differs } = refused(listing.check_identity(&srv)) else {
+    let CacheError::IdentityMismatch { differs } = refused(plain_file.check_identity(&srv)) else {
         unreachable!()
     };
     assert_eq!(
@@ -1869,6 +2075,14 @@ fn an_old_bare_slot_file_is_listed_as_one_entry() {
             file: "8".to_owned(),
             server: "9".to_owned()
         }]
+    );
+    // Both at once: the vocabulary first, then the encoder.
+    let CacheError::IdentityMismatch { differs } = refused(image.check_identity(&srv)) else {
+        unreachable!()
+    };
+    assert_eq!(
+        differs.iter().map(|d| d.field).collect::<Vec<_>>(),
+        ["n_vocab", "encoder"]
     );
     // A listed old file can be deleted; a file that is neither kind cannot.
     root.remove("slot0.bin").unwrap();
@@ -1899,7 +2113,7 @@ fn a_broken_bare_slot_file_is_listed_with_its_error() {
     let at = 24 + 4 * 6;
     many[at..at + 8].copy_from_slice(&99u64.to_le_bytes());
     fs::write(s.path("many.bin"), many).unwrap();
-    let listed = s.root().list().unwrap();
+    let listed = s.root().list().unwrap().files;
     let by = |n: &str| {
         listed
             .iter()
@@ -1991,6 +2205,26 @@ fn sweep_removes_a_dead_partial_and_nothing_else() {
     assert!(swept.to_string().contains("removed"), "{swept}");
     // A second sweep finds nothing more.
     assert!(sweep_partials(&s.0).unwrap().removed.is_empty());
+}
+
+/// A pid this process may not signal is a live process: its partial stays. Pid 1 is there on every machine this
+/// runs on and is not ours unless the test runs as root; the answer `kill` gives for a process we may not
+/// signal is classified on its own, so the arm is held whoever runs the test.
+#[cfg(unix)]
+#[test]
+fn a_partial_of_a_process_we_may_not_signal_is_kept() {
+    assert_eq!(exists_after_kill_error(Some(libc::EPERM)), Some(true));
+    assert_eq!(exists_after_kill_error(Some(libc::ESRCH)), Some(false));
+    assert_eq!(exists_after_kill_error(Some(libc::EINVAL)), None);
+    assert_eq!(exists_after_kill_error(None), None);
+    assert_eq!(pid_alive(1), Some(true), "init exists, signalled or not");
+    let s = Scratch::new("sweep-eperm");
+    let init = ".bloomery-cache-1-0..partial";
+    fs::write(s.path(init), b"x").unwrap();
+    let swept = s.root().sweep_partials().unwrap();
+    assert_eq!(swept.kept, [init]);
+    assert!(swept.removed.is_empty(), "{swept}");
+    assert!(s.path(init).exists());
 }
 
 #[test]
@@ -2172,6 +2406,37 @@ fn every_error_has_its_code_and_travels_through_io() {
             },
             "cache_io",
         ),
+        (
+            CacheError::EntryNameInvalid {
+                name: "n".into(),
+                reason: "r",
+            },
+            "cache_name_invalid",
+        ),
+        (
+            CacheError::EntryNameDuplicate { name: "n".into() },
+            "cache_name_duplicate",
+        ),
+        (
+            CacheError::MessagesTooLarge {
+                entry: 2,
+                bytes: 9,
+                max: 8,
+            },
+            "cache_messages_too_large",
+        ),
+        (
+            CacheError::MessagesInvalid { why: "w".into() },
+            "cache_messages_invalid",
+        ),
+        (
+            CacheError::ManifestTooLarge {
+                bytes: 9,
+                max: 8,
+                largest: Some((1, 7)),
+            },
+            "cache_manifest_too_large",
+        ),
     ];
     for (e, code) in all {
         assert_eq!(e.code(), code);
@@ -2199,5 +2464,1077 @@ fn every_error_has_its_code_and_travels_through_io() {
     assert!(
         matches!(&e, CacheError::Io { op: "read", source, .. } if source.kind() == ErrorKind::NotFound),
         "{e}"
+    );
+}
+
+// ============================================================ the container's review: untrusted files
+
+/// A file saved as `name` with one small entry, its manifest text then rewritten by `f` (the trailer follows).
+fn craft(s: &Scratch, name: &str, f: impl FnOnce(String) -> String) -> (PathBuf, Saved) {
+    let saved = save(&s.root(), name, &one(100));
+    let path = s.path(&format!("{name}.bcache"));
+    let mut bytes = fs::read(&path).unwrap();
+    let start = manifest_start(&bytes);
+    let text = String::from_utf8(bytes[start..bytes.len() - 20].to_vec()).unwrap();
+    set_manifest(&mut bytes, start, f(text).as_bytes());
+    fs::write(&path, bytes).unwrap();
+    (path, saved)
+}
+
+/// Where an entry of `craft` ends its manifest text: after `pinned`, the last key an entry with no name, parent
+/// or messages has.
+const ENTRY_TAIL: &str = "\"pinned\":false}]}";
+
+/// JSON text of `n` bytes that is one string.
+fn string_text(n: usize) -> String {
+    format!("\"{}\"", "x".repeat(n - 2))
+}
+
+/// JSON text of about `n` bytes that is a list of numbers (each costs a value in a tree).
+fn numbers_text(n: usize) -> String {
+    format!("[{}0]", "0,".repeat(n / 2 - 1))
+}
+
+fn text_messages(n: usize) -> Messages {
+    Messages::from_json(&string_text(n)).unwrap()
+}
+
+fn with_messages(m: Messages) -> EntrySpec {
+    EntrySpec {
+        messages: Some(m),
+        ..spec(EntryKind::Prompt)
+    }
+}
+
+/// The manifest's length as the file's trailer says it.
+fn manifest_len_of(path: &Path) -> u64 {
+    let bytes = fs::read(path).unwrap();
+    u64::from_le_bytes(
+        bytes[bytes.len() - 20..bytes.len() - 12]
+            .try_into()
+            .unwrap(),
+    )
+}
+
+// ----------------------------------------------------------- F1: memory on read
+
+/// A file made on purpose to fill the reader's memory: valid in every way but its size, its manifest 66 MB of a
+/// list of numbers (as a tree of values that took 2.98 GB and 1.7 s of a listing). The trailer's length alone
+/// refuses it, by name, before one byte of the manifest is read: the allocation is the proof.
+#[test]
+fn a_manifest_past_the_cap_is_refused_unread() {
+    let s = Scratch::new("bigmanifest");
+    let (path, _) = craft(&s, "big", |text| {
+        text.replacen(
+            ENTRY_TAIL,
+            &format!(
+                "\"pinned\":false,\"messages\":{}}}]}}",
+                numbers_text(66_000_000)
+            ),
+            1,
+        )
+    });
+    assert!(manifest_len_of(&path) > 66_000_000);
+    let (r, peak) = peak_bytes(|| CacheFile::list(&path));
+    let (offset, entry, chunk, d) = corrupt_parts(refused(r));
+    assert_eq!((entry, chunk), (None, None));
+    assert!(offset > 0);
+    assert!(
+        matches!(d, Defect::ManifestLength { len, room } if len > 66_000_000 && room == MANIFEST_MAX),
+        "{d:?}"
+    );
+    assert!(
+        peak < 1 << 20,
+        "{peak} bytes were allocated for a manifest refused by its length"
+    );
+    // The folder's list says the same of it, and only of it.
+    let listed = s.root().list().unwrap();
+    assert!(!listed.truncated);
+    assert!(matches!(
+        listed.files[0].listing,
+        Err(CacheError::Corrupt {
+            defect: Defect::ManifestLength { .. },
+            ..
+        })
+    ));
+}
+
+/// A manifest of 15 MiB that fits the cap is read as text: four entries whose `messages` are lists of millions
+/// of numbers are held at what their text costs, not a value for each number. Counted from before the read to its
+/// peak, the whole listing holds under twice the manifest (the bound the spec asks for is four times).
+#[test]
+fn a_manifest_near_the_cap_is_held_as_text_not_as_a_tree() {
+    let s = Scratch::new("nearcap");
+    let n = MESSAGES_MAX - 100_000;
+    let planned: Vec<Planned> = (0..4)
+        .map(|i| {
+            (
+                with_messages(Messages::from_json(&numbers_text(n)).unwrap()),
+                held(5, Vec::new()),
+                body(10, i),
+            )
+        })
+        .collect();
+    let saved = save_with(&s.root(), "near", &opts(), &identity(), &planned).unwrap();
+    let path = s.path("near.bcache");
+    let mlen = usize::try_from(manifest_len_of(&path)).unwrap();
+    assert!(
+        (15 << 20) < mlen && mlen <= usize::try_from(MANIFEST_MAX).unwrap(),
+        "{mlen}"
+    );
+    let (listing, peak) = peak_bytes(|| CacheFile::list(&path).unwrap());
+    eprintln!(
+        "a manifest of {mlen} bytes: peak {peak} bytes while listing ({:.2}x)",
+        peak as f64 / mlen as f64
+    );
+    assert_eq!(manifest_of(&listing), &saved.manifest);
+    assert!(
+        peak < 4 * mlen,
+        "listing a {mlen} byte manifest held {peak} bytes at its peak"
+    );
+    assert!(peak < 2 * mlen + (1 << 20), "{peak} for {mlen}");
+    // What a tree would cost, for the record: the messages as a tree are many times the text.
+    let tree = peak_bytes(|| {
+        saved.manifest.entries[0]
+            .messages
+            .as_ref()
+            .unwrap()
+            .to_value()
+            .unwrap()
+    })
+    .1;
+    assert!(
+        tree > 8 * n,
+        "a tree of the same messages is {tree} bytes for {n} of text"
+    );
+}
+
+/// Lists of numbers are read into numbers, each refused past what the file could hold: a manifest padded with
+/// checksums is cut at the file's room for chunks, and one with more shards than a model has is cut at the cap.
+/// Neither is held as a value per number.
+#[test]
+fn a_list_longer_than_the_file_could_hold_is_refused_as_it_is_read() {
+    let s = Scratch::new("longlists");
+    let first = save(&s.root(), "probe", &one(100)).manifest.entries[0].chunk_crc32[0];
+    let zeros = "0,".repeat(4_000_000);
+    let (path, _) = craft(&s, "crcs", |text| {
+        text.replacen(
+            &format!("\"chunk_crc32\":[{first}]"),
+            &format!("\"chunk_crc32\":[{zeros}0]"),
+            1,
+        )
+    });
+    let mlen = usize::try_from(manifest_len_of(&path)).unwrap();
+    let (r, peak) = peak_bytes(|| CacheFile::list(&path));
+    let (_, _, _, d) = corrupt_parts(refused(r));
+    let Defect::Manifest(m) = d else {
+        panic!("{d:?}")
+    };
+    assert!(
+        m.contains("entries[0].chunk_crc32") && m.contains("more than 1 elements"),
+        "{m}"
+    );
+    assert!(peak < 4 * mlen, "{peak} bytes for a manifest of {mlen}");
+
+    let (path, _) = craft(&s, "shards", |text| {
+        text.replacen(
+            "\"shards\":[10,20]",
+            &format!("\"shards\":[{}0]", "0,".repeat(SHARDS_MAX)),
+            1,
+        )
+    });
+    let (_, _, _, d) = corrupt_parts(refused(CacheFile::list(&path)));
+    let Defect::Manifest(m) = d else {
+        panic!("{d:?}")
+    };
+    assert!(
+        m.contains("model.shards") && m.contains("more than 4096"),
+        "{m}"
+    );
+}
+
+/// `messages` nests to a bounded depth: the writer's text, a file's, and the manifest as a whole. A manifest
+/// nested a million levels deep is an error, not a stack overflow.
+#[test]
+fn messages_and_the_manifest_nest_to_a_bounded_depth() {
+    let nested = |d: usize| format!("{}{}", "[".repeat(d), "]".repeat(d));
+    assert!(Messages::from_json(&nested(MESSAGES_DEPTH_MAX)).is_ok());
+    let e = refused(Messages::from_json(&nested(MESSAGES_DEPTH_MAX + 1)));
+    assert_eq!(e.code(), "cache_messages_invalid");
+    assert!(
+        refused(Messages::from_json("[1,"))
+            .to_string()
+            .contains("EOF")
+            || refused(Messages::from_json("{")).code() == "cache_messages_invalid"
+    );
+    // Brackets in a string are no nesting.
+    assert!(Messages::from_json(&format!("\"{}\"", "[".repeat(1000))).is_ok());
+
+    let s = Scratch::new("depth");
+    let inside = |d: usize| {
+        move |text: String| {
+            text.replacen(
+                ENTRY_TAIL,
+                &format!("\"pinned\":false,\"messages\":{}}}]}}", nested(d)),
+                1,
+            )
+        }
+    };
+    let (path, _) = craft(&s, "ok", inside(MESSAGES_DEPTH_MAX));
+    let listing = CacheFile::list(&path).unwrap();
+    assert_eq!(
+        manifest_of(&listing).entries[0]
+            .messages
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        nested(MESSAGES_DEPTH_MAX)
+    );
+    for (i, d) in [MESSAGES_DEPTH_MAX + 1, 100_000, 8_000_000]
+        .into_iter()
+        .enumerate()
+    {
+        let (path, _) = craft(&s, &format!("deep{i}"), inside(d));
+        let (_, _, _, defect) = corrupt_parts(refused(CacheFile::list(&path)));
+        assert!(
+            matches!(&defect, Defect::Manifest(m) if m.contains("nested deeper")),
+            "{d}: {defect:?}"
+        );
+    }
+    // The review's own probe: the manifest is nothing but brackets.
+    let (path, _) = craft(&s, "brackets", |_| nested(1_000_000));
+    let (_, _, _, defect) = corrupt_parts(refused(CacheFile::list(&path)));
+    assert!(matches!(defect, Defect::Manifest(_)), "{defect:?}");
+}
+
+/// An entry's `messages` past the cap is refused by the reader even when the whole manifest is under its cap.
+#[test]
+fn a_file_whose_messages_pass_their_cap_is_corrupt() {
+    let s = Scratch::new("bigmessages");
+    let at = |n: usize| {
+        move |text: String| {
+            text.replacen(
+                ENTRY_TAIL,
+                &format!("\"pinned\":false,\"messages\":{}}}]}}", string_text(n)),
+                1,
+            )
+        }
+    };
+    let (path, _) = craft(&s, "fits", at(MESSAGES_MAX));
+    assert!(CacheFile::list(&path).is_ok());
+    let (path, _) = craft(&s, "over", at(MESSAGES_MAX + 1));
+    let (_, _, _, d) = corrupt_parts(refused(CacheFile::list(&path)));
+    assert!(
+        matches!(&d, Defect::Manifest(m) if m.contains("entries[0].messages") && m.contains("at most")),
+        "{d:?}"
+    );
+}
+
+/// One listing of a folder is bounded in files and in manifest bytes, and says what it left: a count, never a
+/// silent stop.
+#[test]
+fn one_list_call_is_bounded_and_says_what_it_left() {
+    let s = Scratch::new("listcaps");
+    let root = s.root();
+    for name in ["a", "b", "c", "d", "e"] {
+        save(&root, name, &one(10));
+    }
+    let all = root.list().unwrap();
+    assert_eq!((all.files.len(), all.truncated, all.unread), (5, false, 0));
+
+    // At most three files looked at.
+    let some = root.list_within(3, u64::MAX).unwrap();
+    assert_eq!(
+        (some.files.len(), some.truncated, some.unread),
+        (3, true, 2)
+    );
+    // At most so many bytes of manifests: two fit, the other three are counted.
+    let one_manifest = manifest_len_of(&s.path("a.bcache"));
+    assert!(
+        all.files
+            .iter()
+            .all(|l| manifest_len_of(&s.path(&l.file_name)) == one_manifest),
+        "the five files are alike"
+    );
+    let some = root.list_within(10, 2 * one_manifest + 1).unwrap();
+    assert_eq!(
+        (some.files.len(), some.truncated, some.unread),
+        (2, true, 3)
+    );
+    let exact = root.list_within(10, 5 * one_manifest).unwrap();
+    assert_eq!((exact.files.len(), exact.truncated), (5, false));
+
+    // The real bound: past LIST_FILES_MAX files, the rest are counted (empty files, which list as errors).
+    let big = Scratch::new("listmax");
+    for i in 0..(LIST_FILES_MAX + 3) {
+        fs::write(big.path(&format!("f{i}.bcache")), b"").unwrap();
+    }
+    let listed = big.root().list().unwrap();
+    assert_eq!(listed.files.len(), LIST_FILES_MAX);
+    assert_eq!((listed.truncated, listed.unread), (true, 3));
+    assert_eq!(LIST_MANIFEST_BYTES_MAX, 256 << 20);
+    assert_eq!(MANIFEST_MAX, 16 << 20);
+}
+
+// ------------------------------------------------- F2: the writer and the reader share the caps
+
+/// A save that returns `Ok` is a file a listing reads, at every size around the two caps; a save past a cap is
+/// refused by name with nothing left on the drive. `messages` of exactly the cap are taken, one byte more is
+/// `cache_messages_too_large`; a manifest of exactly the cap is taken, one byte more is `cache_manifest_too_large`.
+#[test]
+fn what_the_writer_accepts_the_reader_accepts() {
+    let s = Scratch::new("caps");
+    let root = s.root();
+    for n in [
+        MESSAGES_MAX - 1,
+        MESSAGES_MAX,
+        MESSAGES_MAX + 1,
+        MESSAGES_MAX + 2,
+    ] {
+        let r = save_with(
+            &root,
+            "m",
+            &opts(),
+            &identity(),
+            &[(
+                with_messages(text_messages(n.min(MESSAGES_MAX + 2))),
+                held(5, Vec::new()),
+                body(10, 1),
+            )],
+        );
+        if n <= MESSAGES_MAX {
+            let saved = r.unwrap_or_else(|e| panic!("{n}: {e}"));
+            let listing =
+                CacheFile::list(&s.path("m.bcache")).unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert_eq!(manifest_of(&listing), &saved.manifest, "{n}");
+            fs::remove_file(s.path("m.bcache")).unwrap();
+        } else {
+            let e = refused(r);
+            assert_eq!(e.code(), "cache_messages_too_large", "{n}");
+            assert!(
+                matches!(e, CacheError::MessagesTooLarge { entry: 0, bytes, max } if bytes == n as u64 && max == MESSAGES_MAX as u64),
+                "{n}"
+            );
+            assert_eq!(s.names(), Vec::<String>::new(), "{n}: nothing is left");
+        }
+    }
+
+    // The whole manifest: three entries of the largest messages and a fourth sized so that the manifest is
+    // `MANIFEST_MAX + delta` bytes. The fixed part is measured by a save with an empty fourth.
+    let plan = |last: usize| -> Vec<Planned> {
+        (0..4)
+            .map(|i| {
+                let n = if i < 3 { MESSAGES_MAX } else { last };
+                (
+                    with_messages(text_messages(n)),
+                    held(5, Vec::new()),
+                    body(10, i),
+                )
+            })
+            .collect()
+    };
+    save_with(&root, "base", &opts(), &identity(), &plan(2)).unwrap();
+    let fixed = manifest_len_of(&s.path("base.bcache")) - 2;
+    fs::remove_file(s.path("base.bcache")).unwrap();
+    for delta in [-2i64, -1, 0, 1, 2] {
+        let last = usize::try_from(i64::try_from(MANIFEST_MAX - fixed).unwrap() + delta).unwrap();
+        assert!(last > 2 && last <= MESSAGES_MAX, "{last}");
+        let r = save_with(&root, "t", &opts(), &identity(), &plan(last));
+        if delta <= 0 {
+            let saved = r.unwrap_or_else(|e| panic!("{delta}: {e}"));
+            let path = s.path("t.bcache");
+            assert_eq!(
+                i64::try_from(manifest_len_of(&path)).unwrap(),
+                i64::try_from(MANIFEST_MAX).unwrap() + delta
+            );
+            let listing = CacheFile::list(&path).unwrap_or_else(|e| panic!("{delta}: {e}"));
+            assert_eq!(manifest_of(&listing), &saved.manifest, "{delta}");
+            fs::remove_file(path).unwrap();
+        } else {
+            let e = refused(r);
+            assert_eq!(e.code(), "cache_manifest_too_large", "{delta}");
+            let shown = e.to_string();
+            assert!(
+                shown.contains("entry 0's `messages` is the largest")
+                    && shown.contains("belongs in `media`"),
+                "{shown}"
+            );
+            assert!(
+                matches!(e, CacheError::ManifestTooLarge { bytes, max, .. } if bytes == MANIFEST_MAX + u64::try_from(delta).unwrap() && max == MANIFEST_MAX)
+            );
+            assert_eq!(
+                s.names(),
+                Vec::<String>::new(),
+                "{delta}: no partial, no file"
+            );
+        }
+    }
+}
+
+/// Messages past the manifest cap are refused as soon as the entry that tips it begins, before the bytes of that
+/// entry's state are written (the writer's partial is the proof: nothing of the state is there, and it is gone).
+#[test]
+fn the_entry_that_tips_the_manifest_is_refused_before_its_state() {
+    let s = Scratch::new("tip");
+    let root = s.root();
+    let mut w = root.create("tip", &opts(), identity(), build()).unwrap();
+    for i in 0..4 {
+        let e = w
+            .begin_entry(
+                with_messages(text_messages(MESSAGES_MAX)),
+                &held(5, Vec::new()),
+            )
+            .unwrap();
+        w = e.finish().unwrap_or_else(|e| panic!("{i}: {e}"));
+    }
+    // 4 x 4 MiB = the cap exactly, with the rest of the manifest on top: the fifth cannot fit either.
+    let e = refused(w.begin_entry(
+        with_messages(text_messages(MESSAGES_MAX)),
+        &held(5, Vec::new()),
+    ));
+    assert_eq!(e.code(), "cache_manifest_too_large");
+    let CacheError::ManifestTooLarge { bytes, largest, .. } = e else {
+        unreachable!()
+    };
+    assert_eq!(bytes, 5 * MESSAGES_MAX as u64);
+    assert_eq!(largest.map(|(_, b)| b), Some(MESSAGES_MAX as u64));
+    assert_eq!(s.names(), Vec::<String>::new());
+}
+
+// -------------------------------------------------------- F3: a name swapped under the reader
+
+/// The review's race: a name swapped, over and over, between a regular cache file and a link to a file outside
+/// the folder, while the server opens it. Whatever the interleaving, no open reads the outside file: the
+/// handle is checked, not the path before the open. (Reverted to a look at the path and a plain open, the same
+/// loop reads the outside file hundreds of times.)
+#[cfg(unix)]
+#[test]
+fn a_name_swapped_for_a_link_while_opening_reads_nothing_outside_the_folder() {
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    let s = Scratch::new("race");
+    let outside = Scratch::new("race-outside");
+    let mut o = opts();
+    o.created_unix = 222;
+    save_with(&outside.root(), "secret", &o, &identity(), &one(10)).unwrap();
+    let secret = outside.path("secret.bcache");
+    let root = s.root();
+    save(&root, "x", &one(10));
+    let link = s.path("x.bcache");
+    let real = fs::read(&link).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flipper = {
+        let (stop, link, secret) = (stop.clone(), link.clone(), secret);
+        std::thread::spawn(move || {
+            let tmp = link.with_extension("swap");
+            while !stop.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(&tmp);
+                symlink(&secret, &tmp).unwrap();
+                fs::rename(&tmp, &link).unwrap(); // the name is a link
+                fs::write(&tmp, &real).unwrap();
+                fs::rename(&tmp, &link).unwrap(); // the name is a file again
+            }
+        })
+    };
+    let (mut outside_hits, mut refused_as_link, mut inside, mut opens) = (0u32, 0u32, 0u32, 0u32);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        opens += 1;
+        match root.open("x.bcache") {
+            Ok(cf) => match &cf.listing().contents {
+                Contents::Container(m) if m.created_unix == 222 => outside_hits += 1,
+                _ => inside += 1,
+            },
+            Err(CacheError::PathEscape { .. }) => refused_as_link += 1,
+            Err(_) => {}
+        }
+        // The listing and the path-taking calls take the same care.
+        if let Ok(l) = CacheFile::list(&link)
+            && matches!(&l.contents, Contents::Container(m) if m.created_unix == 222)
+        {
+            outside_hits += 1;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    flipper.join().unwrap();
+    assert_eq!(
+        outside_hits, 0,
+        "{outside_hits} of {opens} opens read the file outside the folder"
+    );
+    assert!(
+        refused_as_link > 0 && inside > 0,
+        "the swap was not seen: {refused_as_link} refused, {inside} read, of {opens}"
+    );
+}
+
+/// A pipe in the place of a cache file holds nothing up: the open returns at once and refuses it by name (a
+/// plain open of a pipe waits for a writer for ever, and the server with it).
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_the_place_of_a_file_does_not_hang_the_server() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let s = Scratch::new("fifo");
+    let fifo = s.path("p.bcache");
+    let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is a NUL-terminated path that lives across the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let root = s.root();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send((
+            root.open("p.bcache").map(drop),
+            CacheFile::list(&fifo).map(drop),
+            CacheFile::open(&fifo).map(drop),
+            root.remove("p.bcache"),
+        ));
+    });
+    let (open, list, direct, remove) = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the opens returned: none waited for a writer");
+    for r in [open, list, direct] {
+        assert!(
+            matches!(
+                r,
+                Err(CacheError::PathEscape {
+                    why: Escape::NotRegular,
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+    }
+    assert!(remove.is_err(), "a pipe is no cache file to remove");
+}
+
+// ----------------------------------------------------------------- F4, F5
+
+/// An image in a bare slot file lists with no encoder and unverified, and a container lists with its encoder
+/// and verified (the bare file's refusal is `an_old_bare_slot_file_is_listed_as_one_entry`).
+#[test]
+fn a_listing_says_whether_it_is_verified_and_what_encoder_it_names() {
+    let s = Scratch::new("verified");
+    save_with(
+        &s.root(),
+        "c",
+        &opts(),
+        &identity_with_encoder(),
+        &[(
+            spec(EntryKind::Prompt),
+            held(6, vec![span(1, 2, 7)]),
+            body(9, 1),
+        )],
+    )
+    .unwrap();
+    let l = CacheFile::list(&s.path("c.bcache")).unwrap();
+    assert!(l.verified());
+    assert_eq!(l.encoder(), Some(&encoder()));
+    fs::write(
+        s.path("b.bin"),
+        bare_slot(&held(6, vec![span(1, 2, 7)]), slotfile::VERSION, b"x"),
+    )
+    .unwrap();
+    let l = CacheFile::list(&s.path("b.bin")).unwrap();
+    assert!(!l.verified());
+    assert_eq!(l.encoder(), None);
+}
+
+fn failing_dir_sync(_: &Path) -> Result<(), os::OsError> {
+    Err(os::OsError::Io(io::Error::from(
+        ErrorKind::PermissionDenied,
+    )))
+}
+
+/// The rename is the commit. A folder sync that fails after it leaves a final, whole file: the save is `Ok` and
+/// says `dir_synced: false` (an `Err` would have a retry meet `cache_exists` for a file that is complete).
+#[test]
+fn a_folder_sync_that_fails_after_the_rename_is_a_whole_save_that_says_so() {
+    let s = Scratch::new("dirsync");
+    let root = s.root();
+    let mut o = opts();
+    o.dir_sync = failing_dir_sync;
+    let saved = save_with(&root, "w", &o, &identity(), &one(100))
+        .expect("the file is final and whole: the save is Ok");
+    assert!(!saved.dir_synced);
+    assert_eq!(
+        s.names(),
+        ["w.bcache"],
+        "the file is there and no partial is"
+    );
+    let mut cf = root.open("w.bcache").unwrap();
+    assert_eq!(manifest_of(cf.listing()), &saved.manifest);
+    assert_eq!(
+        read_entry(&mut cf, 0).unwrap().len() as u64,
+        saved.manifest.entries[0].len
+    );
+    assert_eq!(
+        refused(save_with(&root, "w", &o, &identity(), &one(100))).code(),
+        "cache_exists",
+        "which is why a retry of a whole save must not be asked for"
+    );
+    assert!(
+        save(&root, "v", &one(10)).dir_synced,
+        "the system's own sync says so"
+    );
+}
+
+// -------------------------------------------------------------- F6: names and digests
+
+fn bad_entry_names() -> Vec<String> {
+    [
+        "",
+        ".",
+        "..",
+        ".hidden",
+        "a/b",
+        "a\\b",
+        "x\ny",
+        "tab\tx",
+        "esc\u{1b}[31m",
+        "\u{7f}",
+        "nul\0x",
+        "../../etc/passwd\u{1b}[31m",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(["n".repeat(ENTRY_NAME_MAX + 1)])
+    .collect()
+}
+
+fn named(name: &str) -> EntrySpec {
+    EntrySpec {
+        name: Some(name.to_owned()),
+        ..spec(EntryKind::Prompt)
+    }
+}
+
+/// An entry's name is 1 to 128 bytes of plain characters, no `/` or `\`, not starting with `.`, once in the file:
+/// refused before the entry's first byte, with a name no terminal sees raw.
+#[test]
+fn an_entry_name_is_checked_at_write() {
+    let s = Scratch::new("entrynames");
+    let root = s.root();
+    for bad in bad_entry_names() {
+        let w = root.create("n", &opts(), identity(), build()).unwrap();
+        let e = refused(w.begin_entry(named(&bad), &held(5, Vec::new())));
+        assert_eq!(e.code(), "cache_name_invalid", "{bad:?}");
+        assert!(
+            !e.to_string().chars().any(char::is_control),
+            "{bad:?} reached the message raw: {e}"
+        );
+        assert_eq!(s.names(), Vec::<String>::new(), "{bad:?}");
+    }
+    // Names that are fine: 128 bytes, a space, Hangul, a dot inside, a colon.
+    for good in [
+        "n".repeat(ENTRY_NAME_MAX),
+        "a b".into(),
+        "안녕 하세요".into(),
+        "x.y".into(),
+        "a:b".into(),
+        "base+ex".into(),
+    ] {
+        let saved = save_with(
+            &root,
+            "ok",
+            &opts(),
+            &identity(),
+            &[(named(&good), held(5, Vec::new()), body(9, 1))],
+        )
+        .unwrap_or_else(|e| panic!("{good:?}: {e}"));
+        assert_eq!(
+            saved.manifest.entries[0].name.as_deref(),
+            Some(good.as_str())
+        );
+        fs::remove_file(s.path("ok.bcache")).unwrap();
+    }
+    // A name is once in a file; another file may have it.
+    let w = root.create("dup", &opts(), identity(), build()).unwrap();
+    let w = w
+        .begin_entry(named("same"), &held(5, Vec::new()))
+        .unwrap()
+        .finish()
+        .unwrap();
+    let w = w
+        .begin_entry(spec(EntryKind::Prompt), &held(5, Vec::new()))
+        .unwrap()
+        .finish()
+        .unwrap();
+    let e = refused(w.begin_entry(named("same"), &held(5, Vec::new())));
+    assert_eq!(e.code(), "cache_name_duplicate");
+    assert!(
+        matches!(&e, CacheError::EntryNameDuplicate { name } if name == "same"),
+        "{e}"
+    );
+    assert_eq!(s.names(), Vec::<String>::new());
+}
+
+/// A file whose manifest holds a name no writer would make is `cache_corrupt`, naming the entry; so is one that
+/// holds a name twice. The text of the error holds no control character.
+#[test]
+fn an_entry_name_is_checked_at_read() {
+    let s = Scratch::new("entrynames-read");
+    let root = s.root();
+    save(
+        &root,
+        "w",
+        &[
+            (named("a"), held(5, Vec::new()), body(10, 1)),
+            (named("b"), held(5, Vec::new()), body(10, 2)),
+        ],
+    );
+    let path = s.path("w.bcache");
+    let pristine = fs::read(&path).unwrap();
+    for bad in bad_entry_names() {
+        fs::write(&path, &pristine).unwrap();
+        rewrite_manifest(&path, |v| v["entries"][1]["name"] = json!(bad));
+        let e = refused(CacheFile::list(&path));
+        let shown = e.to_string();
+        let (offset, entry, _, d) = corrupt_parts(e);
+        assert_eq!(entry, Some(1), "{bad:?}");
+        assert!(offset > 0);
+        assert!(
+            matches!(&d, Defect::EntryName { name, .. } if name.chars().count() <= SHOWN_MAX),
+            "{bad:?}: {d:?}"
+        );
+        assert!(
+            !shown.chars().any(char::is_control),
+            "{bad:?} reached the message raw: {shown}"
+        );
+    }
+    fs::write(&path, &pristine).unwrap();
+    rewrite_manifest(&path, |v| v["entries"][1]["name"] = json!("a"));
+    let (_, entry, _, d) = corrupt_parts(refused(CacheFile::list(&path)));
+    assert_eq!(entry, Some(1));
+    assert!(
+        matches!(&d, Defect::EntryName { name, reason } if name == "a" && reason.contains("another entry")),
+        "{d:?}"
+    );
+    // An unknown key with a control character in it is shown escaped as well.
+    fs::write(&path, &pristine).unwrap();
+    rewrite_manifest(&path, |v| v["\u{1b}[31mred"] = json!(1));
+    let shown = refused(CacheFile::list(&path)).to_string();
+    assert!(
+        shown.contains("unknown key") && !shown.chars().any(char::is_control),
+        "{shown}"
+    );
+    // So is a path.
+    let shown = CacheError::PathEscape {
+        path: PathBuf::from("dir/\u{1b}[2Jx.bcache"),
+        why: Escape::Symlink,
+    }
+    .to_string();
+    assert!(!shown.chars().any(char::is_control), "{shown}");
+}
+
+/// The digest an entry carries is the one its fields make, made again by the reader: a forged or stale one is
+/// `cache_corrupt` naming the entry. (An identity as strong as the chunk crc32s, not a proof against a forger:
+/// a file made to have the matching digest passes, as `rewrite_manifest_consistent` shows.)
+#[test]
+fn a_forged_digest_is_corrupt_naming_the_entry() {
+    let s = Scratch::new("digest-forged");
+    let root = s.root();
+    save(&root, "w", &[one(100).remove(0), one(200).remove(0)]);
+    let path = s.path("w.bcache");
+    let pristine = fs::read(&path).unwrap();
+    let cases: [(&str, usize, Edit); 3] = [
+        ("forged text", 1, |v| {
+            v["entries"][1]["digest"] = json!("sha256:forged")
+        }),
+        ("a field moved under it", 1, |v| {
+            v["entries"][1]["tokens"] = json!(4)
+        }),
+        ("a chunk checksum moved under it", 0, |v| {
+            let crc = v["entries"][0]["chunk_crc32"][0].as_u64().unwrap();
+            v["entries"][0]["chunk_crc32"][0] = json!(crc ^ 1);
+        }),
+    ];
+    for (what, index, edit) in cases {
+        fs::write(&path, &pristine).unwrap();
+        rewrite_manifest(&path, edit);
+        let (_, entry, _, d) = corrupt_parts(refused(CacheFile::list(&path)));
+        assert_eq!(entry, Some(index), "{what}");
+        assert!(
+            matches!(&d, Defect::EntryDigest { stored, computed } if stored != computed),
+            "{what}: {d:?}"
+        );
+    }
+    // A stored digest of a megabyte is shown cut.
+    fs::write(&path, &pristine).unwrap();
+    rewrite_manifest(&path, |v| {
+        v["entries"][0]["digest"] = json!("d".repeat(1 << 20))
+    });
+    let e = refused(CacheFile::list(&path));
+    assert!(
+        e.to_string().len() < 500,
+        "{} bytes of error",
+        e.to_string().len()
+    );
+    // A manifest that is consistent with itself is read as it says (it is no proof of anything else).
+    fs::write(&path, &pristine).unwrap();
+    rewrite_manifest_consistent(&path, |v| v["entries"][1]["tokens"] = json!(4));
+    assert_eq!(CacheFile::list(&path).unwrap().tokens(), [5, 4]);
+}
+
+// ----------------------------------------------------------------- F7: verify_all
+
+/// `verify_all` checks every chunk and hands no byte over: it names the first bad chunk, it leaves the reader
+/// where it was (the entry still reads whole after it, and a reader half-way through is still half-way), and a
+/// bare slot file, which has no checksums, answers `Unchecked` instead of passing as checked.
+#[test]
+fn verify_all_checks_every_chunk_and_hands_nothing_over() {
+    let s = Scratch::new("verifyall");
+    let root = s.root();
+    let planned = one(2 * CHUNK_BYTES + 1000);
+    let saved = save(&root, "w", &planned);
+    let e = saved.manifest.entries[0].clone();
+    let path = s.path("w.bcache");
+    let mut want = header_of(&planned[0].1);
+    want.extend_from_slice(&planned[0].2);
+
+    let mut cf = root.open("w.bcache").unwrap();
+    let mut r = cf.entry(0).unwrap();
+    assert_eq!(r.verify_all().unwrap(), Verified::Chunks(3));
+    assert_eq!(r.remaining(), e.len, "nothing was handed over");
+    let mut got = vec![0u8; 100];
+    r.read_exact(&mut got).unwrap();
+    assert_eq!(r.verify_all().unwrap(), Verified::Chunks(3));
+    assert_eq!(r.remaining(), e.len - 100, "the reader did not move");
+    let mut rest = Vec::new();
+    r.read_to_end(&mut rest).unwrap();
+    got.extend_from_slice(&rest);
+    assert_eq!(got, want, "the entry reads whole around a verify");
+
+    // The first bad chunk is named, whichever it is; nothing before it is handed over by the pass.
+    let pristine = fs::read(&path).unwrap();
+    for chunk in 0..3u64 {
+        fs::write(&path, &pristine).unwrap();
+        flip(&path, e.off + chunk * CHUNK + 7);
+        let mut cf = root.open("w.bcache").unwrap();
+        let mut r = cf.entry(0).unwrap();
+        let (offset, entry, c, d) = corrupt_parts(r.verify_all().unwrap_err());
+        assert_eq!(
+            (offset, entry, c),
+            (e.off + chunk * CHUNK, Some(0), Some(chunk))
+        );
+        assert!(matches!(d, Defect::ChunkCrc { .. }), "{d:?}");
+        assert_eq!(
+            r.remaining(),
+            e.len,
+            "chunk {chunk}: nothing was handed over"
+        );
+    }
+    // A file cut after it was opened.
+    fs::write(&path, &pristine).unwrap();
+    let mut cf = root.open("w.bcache").unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(e.off + CHUNK + 5)
+        .unwrap();
+    let (_, entry, c, d) = corrupt_parts(cf.entry(0).unwrap().verify_all().unwrap_err());
+    assert_eq!((entry, c, d), (Some(0), Some(1), Defect::Truncated));
+    // A bare file: nothing to check against, and it says so.
+    fs::write(
+        s.path("b.bin"),
+        bare_slot(&held(6, Vec::new()), slotfile::VERSION, b"state"),
+    )
+    .unwrap();
+    let mut cf = root.open("b.bin").unwrap();
+    assert_eq!(
+        cf.entry(0).unwrap().verify_all().unwrap(),
+        Verified::Unchecked
+    );
+}
+
+// ----------------------------------------------------------------------- F8
+
+/// A reader of the first 100 bytes of `file` as entry 3 of a container with `crcs` (`None`: a bare file).
+fn reader_of<'f>(file: &'f mut File, crcs: Option<&'f [u32]>) -> EntryReader<'f> {
+    EntryReader {
+        file,
+        path: Path::new("f.bin"),
+        index: 3,
+        start: 0,
+        len: 100,
+        tokens: 0,
+        media: &[],
+        n_vocab: 8,
+        crcs,
+        loaded: 0,
+        chunk: 0,
+        buf: Vec::new(),
+        at: 0,
+        delivered: 0,
+    }
+}
+
+/// A container's chunk with no stored crc32 is an error, never a skip. (No manifest that passed `check_layout` has
+/// fewer checksums than chunks: the reader holds the line itself, built here by hand.) A bare entry has none by
+/// nature and reads.
+#[test]
+fn a_chunk_with_no_stored_checksum_is_an_error_not_a_skip() {
+    let s = Scratch::new("nocrc");
+    let path = s.path("f.bin");
+    fs::write(&path, body(100, 1)).unwrap();
+    let mut file = File::open(&path).unwrap();
+    let mut r = reader_of(&mut file, Some(&[]));
+    let e = r.read(&mut [0u8; 10]).unwrap_err();
+    let (_, entry, chunk, d) = corrupt_parts(CacheError::from_io("read", &path, e));
+    assert_eq!((entry, chunk), (Some(3), Some(0)));
+    assert!(
+        matches!(&d, Defect::Frame(m) if m.contains("no stored checksum")),
+        "{d:?}"
+    );
+    assert_eq!(r.verify_all().unwrap_err().code(), "cache_corrupt");
+    let mut file = File::open(&path).unwrap();
+    let mut r = reader_of(&mut file, None);
+    let mut got = Vec::new();
+    r.read_to_end(&mut got).unwrap();
+    assert_eq!(got, body(100, 1), "a bare file's entry is read as it is");
+}
+
+/// A container of a newer version that ends in another trailer is `cache_version`, from a listing and from an
+/// open, never "cut short"; a version-1 file cut short still is.
+#[test]
+fn a_newer_container_with_another_trailer_is_a_version_not_cut_short() {
+    let s = Scratch::new("newer");
+    let path = s.path("n.bcache");
+    let mut head = Vec::new();
+    head.extend_from_slice(&MAGIC);
+    head.extend_from_slice(&2u32.to_le_bytes());
+    head.extend_from_slice(&0u32.to_le_bytes());
+    head.extend_from_slice(&[0xAB; 100]);
+    fs::write(&path, &head).unwrap();
+    for e in [
+        refused(CacheFile::list(&path)),
+        refused(CacheFile::open(&path)),
+    ] {
+        assert!(
+            matches!(
+                e,
+                CacheError::Version {
+                    file: 2,
+                    supported: 1
+                }
+            ),
+            "{e}"
+        );
+        assert_eq!(e.code(), "cache_version");
+    }
+    head[9..13].copy_from_slice(&1u32.to_le_bytes());
+    fs::write(&path, &head).unwrap();
+    let (_, _, _, d) = corrupt_parts(refused(CacheFile::list(&path)));
+    assert_eq!(d, Defect::TrailerMark, "version 1, no trailer: cut short");
+}
+
+/// A rename the filesystem answers with the error of a flag it does not have (`EINVAL`, `ENOSYS`, `ENOTSUP`) is
+/// a named error that says so; a name taken is `cache_exists`; any other failure is the call's.
+#[cfg(unix)]
+#[test]
+fn a_filesystem_without_a_no_replace_rename_says_so() {
+    let target = Path::new("/folder/w.bcache");
+    for code in [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP] {
+        let e = rename_failure(io::Error::from_raw_os_error(code), "w.bcache", target);
+        assert!(
+            matches!(&e, CacheError::Io { op, .. } if op.contains("no rename that refuses an existing name")),
+            "{code}: {e}"
+        );
+        assert_eq!(e.code(), "cache_io");
+    }
+    let e = rename_failure(
+        io::Error::from_raw_os_error(libc::EXDEV),
+        "w.bcache",
+        target,
+    );
+    assert!(matches!(&e, CacheError::Io { op: "rename", .. }), "{e}");
+    let e = rename_failure(
+        io::Error::from(ErrorKind::AlreadyExists),
+        "w.bcache",
+        target,
+    );
+    assert!(
+        matches!(&e, CacheError::Exists { file_name } if file_name == "w.bcache"),
+        "{e}"
+    );
+}
+
+/// A real full drive through the real write path (`/dev/full` answers every write with ENOSPC, on Linux): the
+/// first write of a file and the write of a chunk each say `cache_disk_full`, later writes fail with the same
+/// answer, and nothing is left in the folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_drive_is_disk_full_through_the_real_write_path() {
+    let s = Scratch::new("devfull");
+    let root = s.root();
+    let full = || OpenOptions::new().write(true).open("/dev/full").unwrap();
+    // The entry's length word is the first write `begin_entry` makes.
+    let mut w = root.create("a", &opts(), identity(), build()).unwrap();
+    w.sink.file = full();
+    let e = refused(w.begin_entry(spec(EntryKind::Prompt), &held(3, Vec::new())));
+    assert_eq!(e.code(), "cache_disk_full", "{e}");
+    assert_eq!(s.names(), Vec::<String>::new());
+    // A chunk's write, with the entry begun on the real partial.
+    let w = root.create("a", &opts(), identity(), build()).unwrap();
+    let mut e = w
+        .begin_entry(spec(EntryKind::Prompt), &held(3, Vec::new()))
+        .unwrap();
+    e.w.sink.file = full();
+    let err = e.write_all(&body(CHUNK_BYTES + 5, 1)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::StorageFull);
+    match CacheError::from_io("write", Path::new(""), err) {
+        CacheError::DiskFull { dir, needed, .. } => {
+            assert_eq!((dir.as_path(), needed), (root.dir(), opts().needed_bytes()));
+        }
+        other => panic!("{other}"),
+    }
+    let later = e.write_all(b"more").unwrap_err();
+    assert!(
+        later.to_string().contains("an earlier write failed"),
+        "{later}"
+    );
+    assert_eq!(refused(e.finish()).code(), "cache_io");
+    assert_eq!(s.names(), Vec::<String>::new(), "no file, no partial");
+}
+
+// -------------------------------------------------------------- the review's mutants
+
+/// M1: an entry whose own header holds an image the manifest does not list. The manifest here is consistent with
+/// itself (the digest follows its fields, no encoder is named because no image is listed), so the identity check
+/// passes and only the comparison of the entry's header with the manifest's image spans can refuse it (the ids
+/// alone agree: six and six).
+#[test]
+fn an_entry_header_that_holds_an_image_the_manifest_does_not_list_is_corrupt() {
+    let s = Scratch::new("m1");
+    let root = s.root();
+    let path = s.path("i.bcache");
+    save_with(
+        &root,
+        "i",
+        &opts(),
+        &identity_with_encoder(),
+        &[(
+            spec(EntryKind::Prompt),
+            held(6, vec![span(1, 2, 7)]),
+            body(50, 4),
+        )],
+    )
+    .unwrap();
+    rewrite_manifest_consistent(&path, |v| {
+        v["entries"][0]["media"] = json!([]);
+        v["model"].as_object_mut().unwrap().remove("encoder");
+    });
+    let listing = CacheFile::list(&path).unwrap();
+    assert!(!manifest_of(&listing).has_media());
+    listing
+        .check_identity(&identity())
+        .expect("the manifest lists no image, so it needs no encoder");
+    let mut cf = root.open("i.bcache").unwrap();
+    let (_, entry, _, d) = corrupt_parts(refused(cf.entry(0).unwrap().read_held(4096)));
+    assert_eq!(entry, Some(0));
+    assert!(
+        matches!(&d, Defect::EntryHeader(m) if m.contains("1 image spans") && m.contains("lists 6 and 0")),
+        "{d:?}"
     );
 }

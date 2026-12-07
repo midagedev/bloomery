@@ -13,39 +13,77 @@
 //! | m | the manifest, JSON (UTF-8) |
 //! | 20 | the trailer: the manifest's length (u64), its crc32 (u32), `BLMCEND\0` |
 //!
-//! A reader that lists a file reads the trailer and the manifest and nothing else; the manifest names every
-//! entry's offset and length and holds a crc32 for each [`CHUNK`] of its bytes. A reader that restores an entry
-//! checks a chunk before it passes the chunk on ([`EntryReader`]), so a broken file stops at its first bad chunk
-//! by name and byte offset, before the engine has read it. An old bare `BLMSLOT` file (what `/slots` saves) is
-//! read as a file of one entry ([`Contents::Bare`]).
+//! A reader that lists a file reads the trailer and the manifest and nothing else (when the trailer is no
+//! version-1 trailer it reads the header too, to say a newer version by name instead of "cut short"); the
+//! manifest names every entry's offset and length and holds a crc32 for each [`CHUNK`] of its bytes.
+//!
+//! **What a restore may rely on.** [`EntryReader`] verifies each chunk before it hands any byte of that chunk
+//! over, so no unchecked byte is ever returned and a failure names its entry, chunk and byte offset. It does
+//! not verify the entry before the first byte is handed over: a failure at chunk k comes after the chunks
+//! 0..k-1 were handed over, so a caller that restores into an engine must be able to discard a half-restored
+//! state. A caller that cannot takes [`EntryReader::verify_all`] first (a pass that checks every chunk and
+//! hands no byte over), at the cost of reading the entry twice. An old bare `BLMSLOT` file (what `/slots`
+//! saves) is read as a file of one entry ([`Contents::Bare`]) with no checksums at all: it is unverified,
+//! [`Listing::verified`] says `false`, and [`EntryReader::verify_all`] answers [`Verified::Unchecked`].
 //!
 //! The manifest's identity (`Identity`) is what a load compares with the server's before any entry is read: the
-//! model, the vocabulary, the state format, the slot context for equality (the engine opens a saved state only
-//! into a context of the same size), and, when any entry holds an image, the image encoder (the projector's
-//! digest and the two token limits). Each entry carries its `name`, its `parent` (`{name, digest}`: the parent
-//! entry's own `digest`), `pinned`, `messages` (the caller's JSON, kept as given), its image spans and its own
-//! `digest`, which the writer makes from the entry's chunk checksums ([`entry_digest`]).
+//! model, the vocabulary, the state format, the slot context for equality (the engine opens a saved state
+//! only into a context of the same size), and, when any entry holds an image, the image encoder (the projector's
+//! digest and the two token limits). A bare slot file cannot name an encoder: one that holds an image spans
+//! lists with no encoder and [`Listing::check_identity`] refuses it by `encoder`. Each entry carries its `name`
+//! (1 to [`ENTRY_NAME_MAX`] bytes, no control character, no `/` or `\`, not starting with `.`, unique in the
+//! file), its `parent` (`{name, digest}`: the parent entry's own `digest`), `pinned`, `messages`, its image
+//! spans and its own `digest`.
+//!
+//! **`messages` is opaque.** It is the caller's JSON, kept as the text it was given ([`Messages`]); this module
+//! checks only that it is well-formed JSON of bounded depth and at most [`MESSAGES_MAX`] bytes, and never
+//! expands it into a tree. Image data belongs in `media` (the spans and the engine's rows), never in
+//! `messages`.
+//!
+//! **The digest is an identity, not a security claim.** An entry's `digest` is the sha256 of its length, its
+//! positions, its chunks' crc32s and its image keys ([`entry_digest`]); it is as strong as those crc32s are
+//! (32 bits a chunk), so a file made on purpose can carry any digest it likes for bytes that match. A reader
+//! recomputes the digest from the manifest's own fields and refuses a file whose stored one differs
+//! (`cache_corrupt`, naming the entry): that finds a damaged or hand-edited manifest, not a forged file.
+//!
+//! **Bounds on a file read from disk.** The file is untrusted. A manifest is read only up to
+//! [`MANIFEST_MAX`] bytes, an entry's `messages` up to [`MESSAGES_MAX`], and one [`CacheRoot::list`] looks at
+//! at most [`LIST_FILES_MAX`] files and reads at most [`LIST_MANIFEST_BYTES_MAX`] bytes of manifests, saying
+//! `truncated` with the count it left unread. The writer enforces the same constants before it writes what the
+//! reader would refuse ([`CacheError::MessagesTooLarge`], [`CacheError::ManifestTooLarge`]), so a save that
+//! returns `Ok` is a file a listing reads.
 //!
 //! A write goes to a partial file in the same folder and becomes the named file in one rename that refuses an
 //! existing name (unless the caller asked to overwrite), after `sync_all`, then the folder is synced. A write
-//! that fails leaves no final file and removes its partial; a crash leaves a partial that [`sweep_partials`]
-//! removes when its process is gone. The file is of its owner alone (mode 0600 on Linux and macOS; on Windows
-//! the file takes the access list its folder passes down, `os::open_private`): it holds the
-//! conversation's ids and K/V.
+//! that fails before the rename leaves no final file and removes its partial; once the rename is done the file
+//! is final and complete, and a failed folder sync is `dir_synced: false` in [`Saved`], not an error. A crash
+//! leaves a partial that [`sweep_partials`] removes when its process is gone. The file is of its owner alone
+//! (mode 0600 on Linux and macOS; on Windows the file takes the access list its folder passes down,
+//! `os::open_private`): it holds the conversation's ids and K/V. Files are read through `os::open_regular`:
+//! the handle is opened without following a link and must be a regular file, so a name swapped for a link or a
+//! pipe under a running server reads no file outside the folder and holds nothing up.
 //!
 //! Every failure is one [`CacheError`], a variant per `error.code` of the cache design; the manifest is
 //! read strictly (an unknown key is corruption at this version; a newer writer raises
-//! [`CONTAINER_VERSION`], which a reader refuses by name).
+//! [`CONTAINER_VERSION`], which a reader refuses by name). No `Display` of an error prints a control character
+//! raw: a name from a file reaches a terminal escaped.
 
+use std::cell::Cell;
 use std::cmp::min;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{Map, Value, json};
+use serde::de::{self, Deserializer as _, SeqAccess, Visitor};
+use serde::ser::{SerializeMap, SerializeSeq};
+use serde::{Serialize, Serializer};
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::engine::StateError;
@@ -76,9 +114,28 @@ const SLACK_MIN: u64 = 1 << 30;
 /// A leftover write's name ends in this; `.bloomery-<kind>-<pid>-<n>` starts it.
 const PARTIAL_END: &str = "..partial";
 const PARTIAL_START: &str = ".bloomery-";
-/// The most bytes a reader allocates for what a file's own words size: a manifest, a bare file's span table.
-/// A manifest of this size lists the chunks of tens of terabytes.
-const READ_MAX: u64 = 64 << 20;
+/// The most bytes a reader allocates for what a file's own words size: a manifest, a bare file's span table. A
+/// manifest of this size lists the chunks of a hundred terabytes. The writer refuses to make a manifest past it
+/// ([`CacheError::ManifestTooLarge`]), so what a save returns `Ok` for a listing reads.
+pub const MANIFEST_MAX: u64 = 16 << 20;
+/// The most bytes of one entry's `messages` (the JSON text as given), at the writer's `begin_entry` and at the
+/// reader's parse alike.
+pub const MESSAGES_MAX: usize = 4 << 20;
+/// The deepest nesting of `messages`' arrays and objects. The manifest around it adds [`MANIFEST_FRAME_DEPTH`].
+pub const MESSAGES_DEPTH_MAX: usize = 64;
+/// The nesting a manifest has before `messages` starts: the manifest, its `entries`, one entry.
+const MANIFEST_FRAME_DEPTH: usize = 3;
+/// The most files one [`CacheRoot::list`] looks at (opens or lists); the rest are counted as unread.
+pub const LIST_FILES_MAX: usize = 4096;
+/// The most bytes of manifests one [`CacheRoot::list`] reads; a file whose manifest does not fit what is left
+/// is counted as unread.
+pub const LIST_MANIFEST_BYTES_MAX: u64 = 256 << 20;
+/// The longest entry name, in bytes.
+pub const ENTRY_NAME_MAX: usize = 128;
+/// The most shards a model's identity lists: a model of more files than this is no model of this server.
+const SHARDS_MAX: usize = 4096;
+/// The most characters of a name or a stored digest an error keeps and shows.
+const SHOWN_MAX: usize = 64;
 /// How many names a save tries when the partial's name is taken.
 const PARTIAL_TRIES: u32 = 16;
 
@@ -124,18 +181,27 @@ pub enum Defect {
     /// The file ends in no trailer: it is cut, or it is no cache file.
     #[error("the trailer's end mark is missing: the file is cut short")]
     TrailerMark,
-    /// The trailer names a manifest the file has no room for, or one past what a reader allocates.
+    /// The trailer names a manifest the file has no room for, or one past what a reader allocates
+    /// ([`MANIFEST_MAX`]).
     #[error("the trailer names a manifest of {len} bytes; at most {room} fit")]
     ManifestLength { len: u64, room: u64 },
     /// The manifest's bytes do not match the crc32 the trailer holds.
     #[error("manifest crc32 {computed:08x}; the trailer holds {stored:08x}")]
     ManifestCrc { stored: u32, computed: u32 },
     /// The manifest is not JSON of the layout, or it names what the file cannot hold.
-    #[error("manifest: {0}")]
+    #[error("manifest: {}", plain(.0))]
     Manifest(String),
     /// An entry's place does not follow from the ones before it, or its chunks do not fit its length.
-    #[error("entry layout: {0}")]
+    #[error("entry layout: {}", plain(.0))]
     Frame(String),
+    /// An entry's name is no name, or another entry of the file has it (what the writer refuses at
+    /// `begin_entry`).
+    #[error("entry name {name:?}: {reason}")]
+    EntryName { name: String, reason: String },
+    /// The digest an entry carries is not the one its own fields make: the manifest was changed or damaged.
+    /// (The digest is an identity as strong as the chunk crc32s, not a proof against a forger.)
+    #[error("entry digest {stored:?} is not the {computed:?} its own fields make")]
+    EntryDigest { stored: String, computed: String },
     /// A chunk's bytes do not match the crc32 the manifest holds.
     #[error("chunk crc32 {computed:08x}; the manifest holds {stored:08x}")]
     ChunkCrc { stored: u32, computed: u32 },
@@ -143,7 +209,7 @@ pub enum Defect {
     #[error("the file ends before the bytes its layout names")]
     Truncated,
     /// The entry's own header (ids, image spans) is not what the manifest says of it.
-    #[error("entry header: {0}")]
+    #[error("entry header: {}", plain(.0))]
     EntryHeader(String),
 }
 
@@ -164,8 +230,34 @@ pub enum CacheError {
     /// `cache_invalid_name`: the name is no one plain path component.
     #[error("cache name {name:?} is refused: it {reason}")]
     InvalidName { name: String, reason: &'static str },
+    /// `cache_name_invalid`: an entry's name is refused. `name` is the name cut to [`SHOWN_MAX`] characters.
+    #[error("entry name {name:?} is refused: it {reason}")]
+    EntryNameInvalid { name: String, reason: &'static str },
+    /// `cache_name_duplicate`: the file has an entry of this name already. `name` is cut as above.
+    #[error("the file has an entry named {name:?} already")]
+    EntryNameDuplicate { name: String },
+    /// `cache_messages_too_large`: an entry's `messages` is past [`MESSAGES_MAX`].
+    #[error(
+        "entry {entry}'s messages are {bytes} bytes; at most {max} fit (image data belongs in `media`, not in `messages`)"
+    )]
+    MessagesTooLarge { entry: usize, bytes: u64, max: u64 },
+    /// `cache_messages_invalid`: the text given as `messages` is no JSON, or is nested deeper than
+    /// [`MESSAGES_DEPTH_MAX`].
+    #[error("messages are refused: {}", plain(.why))]
+    MessagesInvalid { why: String },
+    /// `cache_manifest_too_large`: the manifest the save would write is past [`MANIFEST_MAX`], which no reader
+    /// takes. `largest` is the entry whose `messages` are the largest, and their bytes.
+    #[error(
+        "the manifest is {bytes} bytes; at most {max} fit{}; image data belongs in `media`, not in `messages`",
+        largest_note(.largest)
+    )]
+    ManifestTooLarge {
+        bytes: u64,
+        max: u64,
+        largest: Option<(usize, u64)>,
+    },
     /// `cache_path_escape`: the path is a link or no file.
-    #[error("{}: {why}", .path.display())]
+    #[error("{}: {why}", plain(&.path.to_string_lossy()))]
     PathEscape { path: PathBuf, why: Escape },
     /// `cache_not_found`: no such file (or entry).
     #[error("{what} not found")]
@@ -199,7 +291,7 @@ pub enum CacheError {
     OverCtx { tokens: u64, slot_ctx: u64 },
     /// `cache_io`: the drive or the system refused a call (no code of the design: a call that is none of the
     /// above).
-    #[error("{op} {}: {source}", .path.display())]
+    #[error("{op} {}: {source}", plain(&.path.to_string_lossy()))]
     Io {
         op: &'static str,
         path: PathBuf,
@@ -221,6 +313,31 @@ fn place(entry: &Option<usize>, chunk: &Option<u64>) -> String {
     s
 }
 
+/// `s` with each control character written as an escape, so no error text a file's bytes reach moves a cursor
+/// or recolours a terminal.
+fn plain(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
+/// `s` cut to [`SHOWN_MAX`] characters, for an error that holds a name or a digest from a file.
+fn cut(s: &str) -> String {
+    s.chars().take(SHOWN_MAX).collect()
+}
+
+fn largest_note(largest: &Option<(usize, u64)>) -> String {
+    largest.map_or_else(String::new, |(entry, bytes)| {
+        format!("; entry {entry}'s `messages` is the largest, {bytes} bytes")
+    })
+}
+
 fn show_diffs(differs: &[Diff]) -> String {
     differs
         .iter()
@@ -235,6 +352,11 @@ impl CacheError {
     pub fn code(&self) -> &'static str {
         match self {
             CacheError::InvalidName { .. } => "cache_invalid_name",
+            CacheError::EntryNameInvalid { .. } => "cache_name_invalid",
+            CacheError::EntryNameDuplicate { .. } => "cache_name_duplicate",
+            CacheError::MessagesTooLarge { .. } => "cache_messages_too_large",
+            CacheError::MessagesInvalid { .. } => "cache_messages_invalid",
+            CacheError::ManifestTooLarge { .. } => "cache_manifest_too_large",
             CacheError::PathEscape { .. } => "cache_path_escape",
             CacheError::NotFound { .. } => "cache_not_found",
             CacheError::Exists { .. } => "cache_exists",
@@ -548,20 +670,78 @@ pub struct Parent {
     pub digest: String,
 }
 
+/// An entry's `messages`: the caller's JSON, held as the text it was given. It is opaque to this module: the
+/// text is checked to be well-formed JSON nested no deeper than [`MESSAGES_DEPTH_MAX`] and is never expanded
+/// into a tree here, on a listing or an open. A reader that wants the tree asks for it
+/// ([`Messages::to_value`]). The size cap ([`MESSAGES_MAX`]) is the writer's `begin_entry`'s and the reader's
+/// parse's.
+#[derive(Debug, Clone)]
+pub struct Messages(Box<RawValue>);
+
+impl PartialEq for Messages {
+    fn eq(&self, other: &Messages) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Messages {}
+
+impl Messages {
+    /// `text` as messages: it must be one JSON value, nested no deeper than [`MESSAGES_DEPTH_MAX`].
+    ///
+    /// # Errors
+    /// [`CacheError::MessagesInvalid`].
+    pub fn from_json(text: &str) -> Result<Messages, CacheError> {
+        if json_depth_over(text.as_bytes(), MESSAGES_DEPTH_MAX) {
+            return Err(CacheError::MessagesInvalid {
+                why: format!("nested deeper than {MESSAGES_DEPTH_MAX} levels"),
+            });
+        }
+        RawValue::from_string(text.to_owned())
+            .map(Messages)
+            .map_err(|e| CacheError::MessagesInvalid { why: e.to_string() })
+    }
+
+    /// `value` as messages, number for number and key for key.
+    ///
+    /// # Errors
+    /// [`CacheError::MessagesInvalid`].
+    pub fn from_value(value: &Value) -> Result<Messages, CacheError> {
+        let text = serde_json::to_string(value)
+            .map_err(|e| CacheError::MessagesInvalid { why: e.to_string() })?;
+        Messages::from_json(&text)
+    }
+
+    /// The JSON text, as given.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.get()
+    }
+
+    /// The tree of the text: what a caller that reads the messages pays for, once, when it asks.
+    ///
+    /// # Errors
+    /// The parser's error, for text the parser's own recursion limit refuses.
+    pub fn to_value(&self) -> Result<Value, serde_json::Error> {
+        serde_json::from_str(self.as_str())
+    }
+}
+
 /// What a caller says of an entry it writes. Everything but `kind` is written as given and never read by
 /// this module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntrySpec {
     pub kind: EntryKind,
-    /// The user's name for the entry.
+    /// The user's name for the entry: 1 to [`ENTRY_NAME_MAX`] bytes, no control character, no `/` or `\`, not
+    /// starting with `.`, and no other entry of the file has it; `begin_entry` refuses a name that breaks this.
     pub name: Option<String>,
     /// The entry this one was forked from.
     pub parent: Option<Parent>,
     /// Whether the entry is exempt from eviction and expiry where it is loaded.
     pub pinned: bool,
-    /// The messages the entry's prompt was made from, as the caller's JSON: kept as it is, number for number
-    /// and key for key, never interpreted.
-    pub messages: Option<Value>,
+    /// The messages the entry's prompt was made from, as the caller's JSON: kept as the text it was given
+    /// ([`Messages`]), at most [`MESSAGES_MAX`] bytes. Image data belongs in `media`, not here.
+    pub messages: Option<Messages>,
 }
 
 impl EntrySpec {
@@ -593,20 +773,22 @@ pub struct Entry {
     pub name: Option<String>,
     pub parent: Option<Parent>,
     pub pinned: bool,
-    pub messages: Option<Value>,
+    pub messages: Option<Messages>,
     /// The crc32 of each [`CHUNK`] of its bytes, the last chunk the short one.
     pub chunk_crc32: Vec<u32>,
     /// The entry's own digest, made by the writer at the end of the entry ([`entry_digest`]) from what it
-    /// already holds, so it costs no pass over the bytes. The same bytes under the same ids and image keys
-    /// have the same digest in any file, at any offset and under any name; a child's [`Parent::digest`] is
-    /// its parent's.
+    /// already holds, so it costs no pass over the bytes, and recomputed from the manifest's own fields by every
+    /// reader, which refuses a file whose stored digest differs. The same bytes under the same ids and image
+    /// keys have the same digest in any file, at any offset and under any name; a child's [`Parent::digest`] is
+    /// its parent's. It is an identity as strong as the chunk crc32s, not a security claim.
     pub digest: String,
 }
 
 /// The digest of an entry: `sha256:` and the hex of the sha256 over, in order, a domain tag, the entry's
 /// positions (u64), its byte length (u64), the number of its chunks (u64) and each chunk's crc32 (u32), the
 /// number of its image spans (u64) and each span's 32-byte key; all little-endian. The chunk checksums
-/// stand for the bytes (the ids, the image spans and the engine's state), so a flipped byte changes it.
+/// stand for the bytes (the ids, the image spans and the engine's state), so a flipped byte changes it. It
+/// identifies content with the strength of the chunk crc32s, 32 bits a chunk: an identity, not a security claim.
 #[must_use]
 pub fn entry_digest(tokens: u64, len: u64, chunk_crc32: &[u32], media: &[MediaSpan]) -> String {
     let mut sha = Sha256::new();
@@ -640,6 +822,25 @@ impl Entry {
     }
 }
 
+/// Why `name` is no entry name, or `None` when it is: 1 to [`ENTRY_NAME_MAX`] bytes, no control character, no
+/// `/` or `\`, not starting with `.`. The name is shown on a terminal and in a path-like key, so what could
+/// move a cursor or climb a folder is out.
+fn why_not_entry_name(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("is empty")
+    } else if name.len() > ENTRY_NAME_MAX {
+        Some("is longer than 128 bytes")
+    } else if name.chars().any(char::is_control) {
+        Some("holds a control character")
+    } else if name.contains(['/', '\\']) {
+        Some("holds `/` or `\\`")
+    } else if name.starts_with('.') {
+        Some("starts with `.`")
+    } else {
+        None
+    }
+}
+
 /// The manifest of a container: everything a listing shows and every check a load makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -669,8 +870,32 @@ impl Manifest {
         }
     }
 
-    fn to_json(&self) -> Value {
-        let id = &self.identity;
+    /// The manifest's JSON text, each entry's `messages` as the text it was given.
+    fn to_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&ManifestOut(self))
+    }
+}
+
+/// The entry whose `messages` are the largest (the first of several as large), and their bytes; `None` when no
+/// entry has messages.
+fn largest_messages(entries: &[Entry]) -> Option<(usize, u64)> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.messages.as_ref().map(|m| (i, len64(m.as_str().len()))))
+        .fold(None, |best: Option<(usize, u64)>, this| match best {
+            Some((_, bytes)) if bytes >= this.1 => best,
+            _ => Some(this),
+        })
+}
+
+/// The manifest as it is written: the fields in a fixed order, `entries` last.
+struct ManifestOut<'a>(&'a Manifest);
+
+impl Serialize for ManifestOut<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let m = self.0;
+        let id = &m.identity;
         let mut model = json!({
             "family": id.family,
             "arch": id.arch,
@@ -686,126 +911,219 @@ impl Manifest {
                 "image_max_tokens": e.image_max_tokens,
             });
         }
-        json!({
-            "version": CONTAINER_VERSION,
-            "created_unix": self.created_unix,
-            "build": { "version": self.build.version, "git": self.build.git },
-            "model": model,
-            "server": { "ctx": id.ctx },
-            "state_format": id.state_format,
-            "entries": self.entries.iter().map(Entry::to_json).collect::<Vec<_>>(),
-        })
+        let mut map = s.serialize_map(None)?;
+        map.serialize_entry("version", &CONTAINER_VERSION)?;
+        map.serialize_entry("created_unix", &m.created_unix)?;
+        map.serialize_entry(
+            "build",
+            &json!({ "version": m.build.version, "git": m.build.git }),
+        )?;
+        map.serialize_entry("model", &model)?;
+        map.serialize_entry("server", &json!({ "ctx": id.ctx }))?;
+        map.serialize_entry("state_format", &id.state_format)?;
+        map.serialize_entry("entries", &EntriesOut(&m.entries))?;
+        map.end()
     }
 }
 
-impl Entry {
-    fn to_json(&self) -> Value {
-        let (kind, slot) = match self.kind {
+struct EntriesOut<'a>(&'a [Entry]);
+
+impl Serialize for EntriesOut<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(self.0.len()))?;
+        for e in self.0 {
+            seq.serialize_element(&EntryOut(e))?;
+        }
+        seq.end()
+    }
+}
+
+/// One entry as it is written: its fields as a JSON object, then `messages` as the text it was given.
+struct EntryOut<'a>(&'a Entry);
+
+impl Serialize for EntryOut<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let e = self.0;
+        let (kind, slot) = match e.kind {
             EntryKind::Slot(i) => ("slot", json!(i)),
             EntryKind::Prompt => ("prompt", Value::Null),
         };
-        let mut e = json!({
-            "kind": kind,
-            "slot": slot,
-            "tokens": self.tokens,
-            "off": self.off,
-            "len": self.len,
-            "media": self.media.iter().map(|s| json!({
-                "at": s.at,
-                "len": s.len,
-                "key": hex(&s.key.0),
-            })).collect::<Vec<_>>(),
-            "chunk_crc32": self.chunk_crc32,
-            "digest": self.digest,
-        });
-        e["pinned"] = json!(self.pinned);
-        if let Some(n) = &self.name {
-            e["name"] = json!(n);
+        let mut map = s.serialize_map(None)?;
+        map.serialize_entry("kind", kind)?;
+        map.serialize_entry("slot", &slot)?;
+        map.serialize_entry("tokens", &e.tokens)?;
+        map.serialize_entry("off", &e.off)?;
+        map.serialize_entry("len", &e.len)?;
+        map.serialize_entry(
+            "media",
+            &e.media
+                .iter()
+                .map(|s| json!({ "at": s.at, "len": s.len, "key": hex(&s.key.0) }))
+                .collect::<Vec<_>>(),
+        )?;
+        map.serialize_entry("chunk_crc32", &e.chunk_crc32)?;
+        map.serialize_entry("digest", &e.digest)?;
+        map.serialize_entry("pinned", &e.pinned)?;
+        if let Some(n) = &e.name {
+            map.serialize_entry("name", n)?;
         }
-        if let Some(p) = &self.parent {
-            e["parent"] = json!({ "name": p.name, "digest": p.digest });
+        if let Some(p) = &e.parent {
+            map.serialize_entry("parent", &json!({ "name": p.name, "digest": p.digest }))?;
         }
-        if let Some(m) = &self.messages {
-            e["messages"] = m.clone();
+        if let Some(m) = &e.messages {
+            map.serialize_entry("messages", &*m.0)?;
         }
-        e
+        map.end()
     }
 }
 
-/// A JSON object read key by key: what is taken is gone, and `done` refuses what is left.
+/// Whether `bytes`, read as JSON, nest arrays and objects deeper than `max`. One pass, no recursion: it runs
+/// before any parser sees the text, so the parser's own depth is bounded by what this lets through.
+fn json_depth_over(bytes: &[u8], max: usize) -> bool {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'[' | b'{' => {
+                    depth += 1;
+                    if depth > max {
+                        return true;
+                    }
+                }
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// `s` as the key a message names it by: control characters escaped.
+fn key_text(s: &str) -> String {
+    plain(s)
+}
+
+/// A JSON object read key by key: what is taken is gone, and `done` refuses what is left. A member stays the
+/// JSON text it was until it is taken, so reading a level of the manifest copies that level's text once and
+/// expands nothing: a large `messages`, or a long list of numbers, costs what its text costs.
 struct Obj {
-    map: Map<String, Value>,
+    map: BTreeMap<String, Box<RawValue>>,
     at: String,
 }
 
 impl Obj {
-    fn new(v: Value, at: &str) -> Result<Obj, String> {
-        match v {
-            Value::Object(map) => Ok(Obj {
+    /// The manifest's own bytes, whose error is the parser's (it names the line and column).
+    fn top(bytes: &[u8]) -> Result<Obj, String> {
+        serde_json::from_slice(bytes)
+            .map(|map| Obj {
+                map,
+                at: String::new(),
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// A member's text, already known to be JSON: it is an object or it is not.
+    fn new(raw: &RawValue, at: &str) -> Result<Obj, String> {
+        serde_json::from_str(raw.get())
+            .map(|map| Obj {
                 map,
                 at: at.to_owned(),
-            }),
-            _ => Err(match at.trim_end_matches('.') {
+            })
+            .map_err(|_| match at.trim_end_matches('.') {
                 "" => "the manifest: expected an object".to_owned(),
                 at => format!("{at}: expected an object"),
-            }),
-        }
+            })
     }
 
     fn key(&self, k: &str) -> String {
         format!("{}{k}", self.at)
     }
 
-    fn take(&mut self, k: &str) -> Result<Value, String> {
+    fn take(&mut self, k: &str) -> Result<Box<RawValue>, String> {
         self.map
             .remove(k)
             .ok_or_else(|| format!("{}: missing", self.key(k)))
     }
 
     fn u64(&mut self, k: &str) -> Result<u64, String> {
-        let v = self.take(k)?;
-        v.as_u64()
-            .ok_or_else(|| format!("{}: expected an unsigned integer", self.key(k)))
+        let raw = self.take(k)?;
+        serde_json::from_str(raw.get())
+            .map_err(|_| format!("{}: expected an unsigned integer", self.key(k)))
     }
 
     fn string(&mut self, k: &str) -> Result<String, String> {
-        match self.take(k)? {
-            Value::String(s) => Ok(s),
-            _ => Err(format!("{}: expected a string", self.key(k))),
-        }
+        let raw = self.take(k)?;
+        serde_json::from_str(raw.get()).map_err(|_| format!("{}: expected a string", self.key(k)))
     }
 
     fn opt_string(&mut self, k: &str) -> Result<Option<String>, String> {
         match self.map.remove(k) {
             None => Ok(None),
-            Some(Value::String(s)) => Ok(Some(s)),
-            Some(_) => Err(format!("{}: expected a string", self.key(k))),
+            Some(raw) => serde_json::from_str(raw.get())
+                .map(Some)
+                .map_err(|_| format!("{}: expected a string", self.key(k))),
         }
     }
 
     fn opt_object(&mut self, k: &str) -> Result<Option<Obj>, String> {
         match self.map.remove(k) {
             None => Ok(None),
-            Some(v) => Obj::new(v, &format!("{}.", self.key(k))).map(Some),
+            Some(raw) => Obj::new(&raw, &format!("{}.", self.key(k))).map(Some),
         }
     }
 
     fn boolean(&mut self, k: &str) -> Result<bool, String> {
-        match self.take(k)? {
-            Value::Bool(b) => Ok(b),
-            _ => Err(format!("{}: expected true or false", self.key(k))),
-        }
+        let raw = self.take(k)?;
+        serde_json::from_str(raw.get())
+            .map_err(|_| format!("{}: expected true or false", self.key(k)))
     }
 
     fn object(&mut self, k: &str) -> Result<Obj, String> {
-        let v = self.take(k)?;
-        Obj::new(v, &format!("{}.", self.key(k)))
+        let raw = self.take(k)?;
+        Obj::new(&raw, &format!("{}.", self.key(k)))
     }
 
-    fn array(&mut self, k: &str) -> Result<Vec<Value>, String> {
-        match self.take(k)? {
-            Value::Array(a) => Ok(a),
-            _ => Err(format!("{}: expected an array", self.key(k))),
+    /// An array's elements, each still its own JSON text.
+    fn array(&mut self, k: &str) -> Result<Vec<Box<RawValue>>, String> {
+        let raw = self.take(k)?;
+        serde_json::from_str(raw.get()).map_err(|_| format!("{}: expected an array", self.key(k)))
+    }
+
+    /// An array of numbers read straight into `T`s (4 or 8 bytes each), refused past `cap` elements as it is
+    /// read, so a list of tiny numbers is never held as one value each.
+    fn list<T: for<'de> serde::Deserialize<'de>>(
+        &mut self,
+        k: &str,
+        cap: usize,
+        what: &str,
+    ) -> Result<Vec<T>, String> {
+        let raw = self.take(k)?;
+        let too_many = Cell::new(false);
+        let mut de = serde_json::Deserializer::from_str(raw.get());
+        let list = de
+            .deserialize_seq(Capped {
+                cap,
+                too_many: &too_many,
+                item: PhantomData,
+            })
+            .ok()
+            .filter(|_| de.end().is_ok());
+        match list {
+            Some(list) => Ok(list),
+            None if too_many.get() => Err(format!(
+                "{}: more than {cap} elements; the file has room for no more",
+                self.key(k)
+            )),
+            None => Err(format!("{}: expected {what}", self.key(k))),
         }
     }
 
@@ -815,9 +1133,36 @@ impl Obj {
             Some(k) => Err(format!(
                 "{}: unknown key (a newer writer's keys come with a newer container version, \
                  which this reader refuses by name)",
-                self.key(k)
+                self.key(&key_text(k))
             )),
         }
+    }
+}
+
+/// A list read element by element up to `cap` elements.
+struct Capped<'a, T> {
+    cap: usize,
+    too_many: &'a Cell<bool>,
+    item: PhantomData<T>,
+}
+
+impl<'de, T: serde::Deserialize<'de>> Visitor<'de> for Capped<'_, T> {
+    type Value = Vec<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a list")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+        let mut list = Vec::new();
+        while let Some(x) = seq.next_element::<T>()? {
+            if list.len() == self.cap {
+                self.too_many.set(true);
+                return Err(de::Error::custom("too many elements"));
+            }
+            list.push(x);
+        }
+        Ok(list)
     }
 }
 
@@ -833,9 +1178,20 @@ impl From<String> for Unreadable {
     }
 }
 
-fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Unreadable> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|e| Unreadable::Bad(e.to_string()))?;
-    let mut o = Obj::new(value, "")?;
+/// The manifest in `bytes`, which are dropped as soon as the top level of it is read (each level after that is
+/// read from the text of the one before, so the peak is the manifest twice, not three times). `entries_room` is
+/// the bytes of the file the entries lie in, between the header and the manifest: no entry has more chunks than
+/// that holds.
+fn parse_manifest(bytes: Vec<u8>, entries_room: u64) -> Result<Manifest, Unreadable> {
+    let depth = MANIFEST_FRAME_DEPTH + MESSAGES_DEPTH_MAX;
+    if json_depth_over(&bytes, depth) {
+        return Err(Unreadable::Bad(format!(
+            "nested deeper than {depth} levels (an entry's `messages` nest at most {MESSAGES_DEPTH_MAX})"
+        )));
+    }
+    let top = Obj::top(&bytes);
+    drop(bytes);
+    let mut o = top?;
     let version = o.u64("version")?;
     if version != u64::from(CONTAINER_VERSION) {
         return Err(Unreadable::Version(u32::try_from(version).map_err(
@@ -853,14 +1209,7 @@ fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Unreadable> {
     let (family, arch, quant) = (m.string("family")?, m.string("arch")?, m.string("quant")?);
     let n_vocab = m.u64("n_vocab")?;
     let digest = m.string("digest")?;
-    let shards = m
-        .array("shards")?
-        .iter()
-        .map(|v| {
-            v.as_u64()
-                .ok_or_else(|| "model.shards: expected unsigned integers".to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let shards = m.list("shards", SHARDS_MAX, "unsigned integers")?;
     let encoder = match m.opt_object("encoder")? {
         None => None,
         Some(mut e) => {
@@ -878,13 +1227,14 @@ fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Unreadable> {
     let ctx = s.u64("ctx")?;
     s.done()?;
     let state_format = o.string("state_format")?;
-    let entries = o
-        .array("entries")?
+    let raw_entries = o.array("entries")?;
+    o.done()?;
+    let crc_max = usize::try_from(chunks_of(entries_room)).unwrap_or(usize::MAX);
+    let entries = raw_entries
         .into_iter()
         .enumerate()
-        .map(|(i, v)| parse_entry(v, i))
+        .map(|(i, raw)| parse_entry(&raw, i, crc_max))
         .collect::<Result<Vec<_>, _>>()?;
-    o.done()?;
     Ok(Manifest {
         created_unix,
         build,
@@ -903,25 +1253,26 @@ fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Unreadable> {
     })
 }
 
-fn parse_entry(v: Value, i: usize) -> Result<Entry, String> {
-    let mut o = Obj::new(v, &format!("entries[{i}]."))?;
+fn parse_entry(raw: &RawValue, i: usize, crc_max: usize) -> Result<Entry, String> {
+    let mut o = Obj::new(raw, &format!("entries[{i}]."))?;
     let kind = match o.string("kind")?.as_str() {
         "slot" => EntryKind::Slot(o.u64("slot")?),
-        "prompt" => match o.take("slot")? {
-            Value::Null => EntryKind::Prompt,
+        "prompt" => match o.take("slot")?.get() {
+            "null" => EntryKind::Prompt,
             _ => return Err(format!("{}: a prompt entry holds no slot", o.key("slot"))),
         },
         other => {
             return Err(format!(
-                "{}: {other:?} is neither \"slot\" nor \"prompt\"",
-                o.key("kind")
+                "{}: {:?} is neither \"slot\" nor \"prompt\"",
+                o.key("kind"),
+                plain(other)
             ));
         }
     };
     let (tokens, off, len) = (o.u64("tokens")?, o.u64("off")?, o.u64("len")?);
     let mut media = Vec::new();
     for (j, s) in o.array("media")?.into_iter().enumerate() {
-        let mut s = Obj::new(s, &format!("entries[{i}].media[{j}]."))?;
+        let mut s = Obj::new(&s, &format!("entries[{i}].media[{j}]."))?;
         let fit =
             |v: u64, key: String| usize::try_from(v).map_err(|_| format!("{key}: passes usize"));
         let (at, n) = (s.u64("at")?, s.u64("len")?);
@@ -935,15 +1286,7 @@ fn parse_entry(v: Value, i: usize) -> Result<Entry, String> {
         });
         s.done()?;
     }
-    let chunk_crc32 = o
-        .array("chunk_crc32")?
-        .iter()
-        .map(|c| {
-            c.as_u64()
-                .and_then(|c| u32::try_from(c).ok())
-                .ok_or_else(|| format!("entries[{i}].chunk_crc32: expected 32-bit integers"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let chunk_crc32 = o.list("chunk_crc32", crc_max, "32-bit integers")?;
     let digest = o.string("digest")?;
     let pinned = o.boolean("pinned")?;
     let name = o.opt_string("name")?;
@@ -958,7 +1301,17 @@ fn parse_entry(v: Value, i: usize) -> Result<Entry, String> {
             Some(parent)
         }
     };
-    let messages = o.map.remove("messages");
+    let messages = match o.map.remove("messages") {
+        None => None,
+        Some(raw) if raw.get().len() > MESSAGES_MAX => {
+            return Err(format!(
+                "{}: {} bytes; at most {MESSAGES_MAX} fit",
+                o.key("messages"),
+                raw.get().len()
+            ));
+        }
+        Some(raw) => Some(Messages(raw)),
+    };
     o.done()?;
     Ok(Entry {
         kind,
@@ -1026,10 +1379,43 @@ fn check_layout(m: &Manifest, manifest_start: u64) -> Result<(), CacheError> {
     Ok(())
 }
 
+/// Checks what each entry says of itself against what the format says it may be: its name (1 to
+/// [`ENTRY_NAME_MAX`] bytes, plain, unique in the file) and its digest, made again from the manifest's own
+/// fields. Run after [`check_layout`], so a manifest that misplaces an entry is named for that first.
+fn check_entries(m: &Manifest) -> Result<(), CacheError> {
+    let mut names = HashSet::new();
+    for (i, e) in m.entries.iter().enumerate() {
+        let bad = |defect: Defect| corrupt(e.off, Some(i), None, defect);
+        if let Some(name) = &e.name {
+            let name_defect = |reason: &str| {
+                bad(Defect::EntryName {
+                    name: cut(name),
+                    reason: reason.to_owned(),
+                })
+            };
+            if let Some(reason) = why_not_entry_name(name) {
+                return Err(name_defect(reason));
+            }
+            if !names.insert(name.as_str()) {
+                return Err(name_defect("is the name of another entry of the file"));
+            }
+        }
+        let computed = entry_digest(e.tokens, e.len, &e.chunk_crc32, &e.media);
+        if computed != e.digest {
+            return Err(bad(Defect::EntryDigest {
+                stored: cut(&e.digest),
+                computed,
+            }));
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- listing
 
 /// An old bare `BLMSLOT` file, as a listing shows it: one entry, no model's identity but its vocabulary, no
-/// checksums.
+/// checksums (it is unverified: nothing in the file can say a byte of its state is the byte that was
+/// written), and no image encoder (one that holds image spans cannot be matched to the server's).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bare {
     /// The slot file's own version (1 or 2).
@@ -1076,22 +1462,58 @@ impl Listing {
         }
     }
 
-    /// `Ok` when the file's model is `server`'s; a bare slot file knows its vocabulary alone, so that is all
-    /// that is compared (the engine's own check of its state is the rest).
+    /// The image encoder the file names: a container's when it has one, `None` for a bare slot file, which
+    /// has no place to name one (a listing shows it as `encoder: null`).
+    #[must_use]
+    pub fn encoder(&self) -> Option<&Encoder> {
+        match &self.contents {
+            Contents::Container(m) => m.identity.encoder.as_ref(),
+            Contents::Bare(_) => None,
+        }
+    }
+
+    /// Whether the file's entries carry checksums that every restore checks: `true` for a container, `false`
+    /// for a bare slot file, which no reader can check (a listing shows it as `verified: false`).
+    #[must_use]
+    pub fn verified(&self) -> bool {
+        matches!(self.contents, Contents::Container(_))
+    }
+
+    /// `Ok` when the file's model is `server`'s; a bare slot file knows its vocabulary alone, so that is what
+    /// is compared (the engine's own check of its state is the rest), and a bare slot file that holds an image
+    /// is refused by `encoder`: its writer's encoder is unknown, and an image row of another encoder is no
+    /// row of this one (the `/slots restore` route does not go through here).
     ///
     /// # Errors
     /// [`CacheError::IdentityMismatch`].
     pub fn check_identity(&self, server: &Identity) -> Result<(), CacheError> {
         match &self.contents {
             Contents::Container(m) => m.check_identity(server),
-            Contents::Bare(b) if b.n_vocab == server.n_vocab => Ok(()),
-            Contents::Bare(b) => Err(CacheError::IdentityMismatch {
-                differs: vec![Diff {
-                    field: "n_vocab",
-                    file: b.n_vocab.to_string(),
-                    server: server.n_vocab.to_string(),
-                }],
-            }),
+            Contents::Bare(b) => {
+                let mut differs = Vec::new();
+                if b.n_vocab != server.n_vocab {
+                    differs.push(Diff {
+                        field: "n_vocab",
+                        file: b.n_vocab.to_string(),
+                        server: server.n_vocab.to_string(),
+                    });
+                }
+                if !b.media.is_empty() {
+                    differs.push(Diff {
+                        field: "encoder",
+                        file: format!(
+                            "{NONE}: a bare slot file names no encoder, though it holds {} image span(s)",
+                            b.media.len()
+                        ),
+                        server: server.encoder.as_ref().map_or_else(|| NONE.to_owned(), Encoder::show),
+                    });
+                }
+                if differs.is_empty() {
+                    Ok(())
+                } else {
+                    Err(CacheError::IdentityMismatch { differs })
+                }
+            }
         }
     }
 }
@@ -1116,21 +1538,38 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().expect("eight bytes"))
 }
 
+/// The trailer of a file `len` bytes long, when it ends in a version-1 end mark.
+fn read_trailer(
+    file: &mut File,
+    path: &Path,
+    len: u64,
+) -> Result<Option<[u8; TRAILER_BYTES]>, CacheError> {
+    if len < TRAILER_LEN {
+        return Ok(None);
+    }
+    let mut t = [0u8; TRAILER_BYTES];
+    read_exact_at(file, path, len - TRAILER_LEN, &mut t)?;
+    Ok((t[12..] == END_MARK).then_some(t))
+}
+
+/// The bytes of the manifest a file's trailer names, `None` for a file with no version-1 trailer (a bare slot
+/// file, a cut container). What [`CacheRoot::list`] charges against its budget before it reads the manifest.
+fn manifest_len(file: &mut File, path: &Path) -> Result<Option<u64>, CacheError> {
+    let len = file.metadata().map_err(io_err("stat", path))?.len();
+    Ok(read_trailer(file, path, len)?.map(|t| u64_at(&t, 0)))
+}
+
 fn read_listing(file: &mut File, path: &Path) -> Result<Listing, CacheError> {
     let len = file.metadata().map_err(io_err("stat", path))?.len();
-    if len >= TRAILER_LEN {
-        let mut t = [0u8; TRAILER_BYTES];
-        read_exact_at(file, path, len - TRAILER_LEN, &mut t)?;
-        if t[12..] == END_MARK {
-            let m = read_manifest(file, path, len, &t)?;
-            return Ok(Listing {
-                file_len: len,
-                contents: Contents::Container(m),
-            });
-        }
+    if let Some(t) = read_trailer(file, path, len)? {
+        let m = read_manifest(file, path, len, &t)?;
+        return Ok(Listing {
+            file_len: len,
+            contents: Contents::Container(m),
+        });
     }
-    // No trailer: an old bare slot file, or a container cut short.
-    let mut head = [0u8; MAGIC.len()];
+    // No version-1 trailer: an old bare slot file, a container of another version, or a container cut short.
+    let mut head = [0u8; HEADER_BYTES];
     let n = usize::try_from(min(len, len64(head.len()))).expect("a head fits usize");
     read_exact_at(file, path, 0, &mut head[..n])?;
     if n >= slotfile::MAGIC.len() && head[..slotfile::MAGIC.len()] == slotfile::MAGIC {
@@ -1139,18 +1578,42 @@ fn read_listing(file: &mut File, path: &Path) -> Result<Listing, CacheError> {
             contents: Contents::Bare(read_bare(file, path, len)?),
         });
     }
-    Err(if n == MAGIC.len() && head == MAGIC {
-        corrupt(
+    if n >= MAGIC.len() && head[..MAGIC.len()] == MAGIC {
+        // A newer writer may end its file in another trailer: its version is the answer, not "cut short".
+        if n == HEADER_BYTES {
+            check_header(&head)?;
+        }
+        return Err(corrupt(
             len.saturating_sub(TRAILER_LEN),
             None,
             None,
             Defect::TrailerMark,
-        )
-    } else if len < HEADER_LEN + TRAILER_LEN {
+        ));
+    }
+    Err(if len < HEADER_LEN + TRAILER_LEN {
         corrupt(len, None, None, Defect::TooShort)
     } else {
         corrupt(0, None, None, Defect::Magic)
     })
+}
+
+/// The header's magic, version and flags.
+fn check_header(head: &[u8; HEADER_BYTES]) -> Result<(), CacheError> {
+    if head[..9] != MAGIC {
+        return Err(corrupt(0, None, None, Defect::Magic));
+    }
+    let version = u32_at(head, 9);
+    if version != CONTAINER_VERSION {
+        return Err(CacheError::Version {
+            file: version,
+            supported: CONTAINER_VERSION,
+        });
+    }
+    let flags = u32_at(head, 13);
+    if flags != 0 {
+        return Err(corrupt(13, None, None, Defect::Flags(flags)));
+    }
+    Ok(())
 }
 
 fn read_manifest(
@@ -1164,13 +1627,16 @@ fn read_manifest(
         return Err(corrupt(len, None, None, Defect::TooShort));
     };
     let (mlen, stored) = (u64_at(trailer, 0), u32_at(trailer, 8));
-    let room = min(room, READ_MAX);
-    if mlen > room {
+    let allowed = min(room, MANIFEST_MAX);
+    if mlen > allowed {
         return Err(corrupt(
             at_trailer,
             None,
             None,
-            Defect::ManifestLength { len: mlen, room },
+            Defect::ManifestLength {
+                len: mlen,
+                room: allowed,
+            },
         ));
     }
     let start = at_trailer - mlen;
@@ -1185,7 +1651,7 @@ fn read_manifest(
             Defect::ManifestCrc { stored, computed },
         ));
     }
-    let manifest = match parse_manifest(&bytes) {
+    let manifest = match parse_manifest(bytes, room - mlen) {
         Ok(m) => m,
         Err(Unreadable::Version(file)) => {
             return Err(CacheError::Version {
@@ -1198,6 +1664,7 @@ fn read_manifest(
         }
     };
     check_layout(&manifest, start)?;
+    check_entries(&manifest)?;
     Ok(manifest)
 }
 
@@ -1228,7 +1695,7 @@ fn read_bare(file: &mut File, path: &Path, len: u64) -> Result<Bare, CacheError>
         let spans_end = count
             .checked_mul(48)
             .and_then(|b| b.checked_add(ids_end + 8))
-            .filter(|&end| count <= tokens && end <= len && end - ids_end <= READ_MAX)
+            .filter(|&end| count <= tokens && end <= len && end - ids_end <= MANIFEST_MAX)
             .ok_or_else(|| corrupt(ids_end, None, None, Defect::Truncated))?;
         let mut raw =
             vec![0u8; usize::try_from(spans_end - ids_end - 8).expect("spans fit memory")];
@@ -1260,41 +1727,45 @@ pub struct CacheFile {
     listing: Listing,
 }
 
+/// `path` opened for reading as a regular file no link was followed to (`os::open_regular`: the check is made
+/// on the handle, so a name swapped under a running server cannot lead outside the folder or hold the open on a
+/// pipe).
+fn open_file(path: &Path) -> Result<File, CacheError> {
+    os::open_regular(path).map_err(|e| match e {
+        os::OpenRefused::Symlink => CacheError::PathEscape {
+            path: path.to_owned(),
+            why: Escape::Symlink,
+        },
+        os::OpenRefused::NotRegular => CacheError::PathEscape {
+            path: path.to_owned(),
+            why: Escape::NotRegular,
+        },
+        os::OpenRefused::Failed(os::OsError::Io(source))
+            if source.kind() == ErrorKind::NotFound =>
+        {
+            CacheError::NotFound {
+                what: format!("cache file {:?}", display_name(path)),
+            }
+        }
+        os::OpenRefused::Failed(e) => io_err("open", path)(os_to_io(e)),
+    })
+}
+
 impl CacheFile {
     /// Opens the file at `path`, reads its trailer and manifest and checks the header and each entry's length
-    /// word. `path` is taken as given: [`CacheRoot::open`] checks a name first.
+    /// word. `path` is taken as given: [`CacheRoot::open`] checks a name first. A link at `path` is refused, not
+    /// followed.
     ///
     /// # Errors
-    /// [`CacheError::NotFound`], [`CacheError::Version`], [`CacheError::Corrupt`] (with the byte offset),
-    /// [`CacheError::Io`].
+    /// [`CacheError::NotFound`], [`CacheError::PathEscape`], [`CacheError::Version`], [`CacheError::Corrupt`]
+    /// (with the byte offset), [`CacheError::Io`].
     pub fn open(path: &Path) -> Result<CacheFile, CacheError> {
-        let mut file = File::open(path).map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                CacheError::NotFound {
-                    what: format!("cache file {:?}", display_name(path)),
-                }
-            } else {
-                io_err("open", path)(e)
-            }
-        })?;
+        let mut file = open_file(path)?;
         let listing = read_listing(&mut file, path)?;
         if let Contents::Container(m) = &listing.contents {
             let mut head = [0u8; HEADER_BYTES];
             read_exact_at(&mut file, path, 0, &mut head)?;
-            if head[..9] != MAGIC {
-                return Err(corrupt(0, None, None, Defect::Magic));
-            }
-            let version = u32_at(&head, 9);
-            if version != CONTAINER_VERSION {
-                return Err(CacheError::Version {
-                    file: version,
-                    supported: CONTAINER_VERSION,
-                });
-            }
-            let flags = u32_at(&head, 13);
-            if flags != 0 {
-                return Err(corrupt(13, None, None, Defect::Flags(flags)));
-            }
+            check_header(&head)?;
             for (i, e) in m.entries.iter().enumerate() {
                 let mut w = [0u8; 8];
                 read_exact_at(&mut file, path, e.off - FRAME_LEN, &mut w)?;
@@ -1319,20 +1790,15 @@ impl CacheFile {
         })
     }
 
-    /// Reads the listing of the file at `path` and nothing else: the trailer and the manifest.
+    /// Reads the listing of the file at `path` and nothing else: the trailer and the manifest. When the file
+    /// ends in no version-1 trailer its header is read too, so that a container of another version is
+    /// `cache_version` and not "cut short".
     ///
     /// # Errors
-    /// As [`CacheFile::open`], except that the header and the length words are not read.
+    /// As [`CacheFile::open`], except that the header (of a file with a trailer) and the length words are not
+    /// read.
     pub fn list(path: &Path) -> Result<Listing, CacheError> {
-        let mut file = File::open(path).map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                CacheError::NotFound {
-                    what: format!("cache file {:?}", display_name(path)),
-                }
-            } else {
-                io_err("open", path)(e)
-            }
-        })?;
+        let mut file = open_file(path)?;
         read_listing(&mut file, path)
     }
 
@@ -1364,17 +1830,13 @@ impl CacheFile {
                     e.tokens,
                     &e.media[..],
                     m.identity.n_vocab,
-                    &e.chunk_crc32[..],
+                    Some(&e.chunk_crc32[..]),
                 )
             }
-            Contents::Bare(b) if index == 0 => (
-                0,
-                listing.file_len,
-                b.tokens,
-                &b.media[..],
-                b.n_vocab,
-                &[][..],
-            ),
+            // A bare slot file has no checksums: its entry is read as it is, and says so (`verify_all`).
+            Contents::Bare(b) if index == 0 => {
+                (0, listing.file_len, b.tokens, &b.media[..], b.n_vocab, None)
+            }
             Contents::Bare(_) => {
                 return Err(CacheError::NotFound {
                     what: format!("entry {index} of {:?}", display_name(path)),
@@ -1407,10 +1869,21 @@ fn display_name(path: &Path) -> String {
     )
 }
 
+/// What [`EntryReader::verify_all`] could say of an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verified {
+    /// Every one of this many chunks matched its crc32.
+    Chunks(u64),
+    /// The file holds no checksums (a bare slot file): nothing was checked, and the entry is unverified.
+    Unchecked,
+}
+
 /// The bytes of one entry, read a chunk at a time and each chunk's crc32 checked before any of its bytes is
-/// returned: a file that is broken stops at its first bad chunk, before the engine has taken a byte of it.
-/// Its errors come out of `read` as `io::Error`s that [`CacheError::from_io`] turns back into the named error.
-/// A bare slot file's entry has no checksums and is read as it is.
+/// returned: no unchecked byte is handed over, and a broken file stops at its first bad chunk. That chunk may
+/// not be the first: a failure at chunk k comes after the chunks 0..k-1 were handed over, so a caller that
+/// restores into an engine must be able to discard a half-restored state, or call [`EntryReader::verify_all`]
+/// first. Its errors come out of `read` as `io::Error`s that [`CacheError::from_io`] turns back into the named
+/// error. A bare slot file's entry has no checksums: it is read as it is, unverified.
 #[derive(Debug)]
 pub struct EntryReader<'f> {
     file: &'f mut File,
@@ -1421,7 +1894,8 @@ pub struct EntryReader<'f> {
     tokens: u64,
     media: &'f [MediaSpan],
     n_vocab: u64,
-    crcs: &'f [u32],
+    /// The crc32 of each chunk; `None` for a bare slot file, which has none.
+    crcs: Option<&'f [u32]>,
     /// Bytes of the entry read from the file so far.
     loaded: u64,
     chunk: u64,
@@ -1462,21 +1936,68 @@ impl EntryReader<'_> {
             }
             e => e,
         })?;
-        let index = usize::try_from(self.chunk).expect("a chunk index fits usize");
-        if let Some(&stored) = self.crcs.get(index) {
-            let computed = crc32fast::hash(&self.buf);
-            if computed != stored {
-                return Err(corrupt(
-                    at,
-                    Some(self.index),
-                    Some(self.chunk),
-                    Defect::ChunkCrc { stored, computed },
-                ));
-            }
-        }
+        self.check_chunk(self.chunk, at, &self.buf)?;
         self.loaded += len64(want);
         self.chunk += 1;
         Ok(())
+    }
+
+    /// Holds chunk `chunk`, read from file offset `at`, to the crc32 the manifest has for it. A container's
+    /// entry with no stored crc32 for a chunk is corrupt, never skipped; a bare slot file's entry has none for
+    /// any chunk and is let through (it is unverified).
+    fn check_chunk(&self, chunk: u64, at: u64, bytes: &[u8]) -> Result<(), CacheError> {
+        let Some(crcs) = self.crcs else {
+            return Ok(());
+        };
+        let index = usize::try_from(chunk).expect("a chunk index fits usize");
+        let Some(&stored) = crcs.get(index) else {
+            return Err(corrupt(
+                at,
+                Some(self.index),
+                Some(chunk),
+                Defect::Frame(format!("chunk {chunk} has no stored checksum")),
+            ));
+        };
+        let computed = crc32fast::hash(bytes);
+        if computed != stored {
+            return Err(corrupt(
+                at,
+                Some(self.index),
+                Some(chunk),
+                Defect::ChunkCrc { stored, computed },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks every chunk of the entry against the manifest's crc32s, handing no byte over: a pass that reads
+    /// the whole entry once, so that a restore that must not be left half done can run it first and then read
+    /// the entry (a second read, mostly from the page cache). It does not move the reader: the bytes not yet
+    /// returned are the same after it. A bare slot file has no checksums to check against:
+    /// [`Verified::Unchecked`], never `Ok` as if it were checked.
+    ///
+    /// # Errors
+    /// [`CacheError::Corrupt`] at the first bad chunk, naming the entry, the chunk and its byte offset;
+    /// [`CacheError::Io`].
+    pub fn verify_all(&mut self) -> Result<Verified, CacheError> {
+        if self.crcs.is_none() {
+            return Ok(Verified::Unchecked);
+        }
+        let mut buf = vec![0u8; usize::try_from(min(CHUNK, self.len)).expect("a chunk fits usize")];
+        let chunks = chunks_of(self.len);
+        for chunk in 0..chunks {
+            let from = chunk * CHUNK;
+            let want = usize::try_from(min(CHUNK, self.len - from)).expect("a chunk fits usize");
+            let at = self.start + from;
+            read_exact_at(self.file, self.path, at, &mut buf[..want]).map_err(|e| match e {
+                CacheError::Corrupt { offset, defect, .. } => {
+                    corrupt(offset, Some(self.index), Some(chunk), defect)
+                }
+                e => e,
+            })?;
+            self.check_chunk(chunk, at, &buf[..want])?;
+        }
+        Ok(Verified::Chunks(chunks))
     }
 
     /// Reads the entry's own header (its ids and image spans, `slotfile::read_header`) and holds it to
@@ -1577,10 +2098,32 @@ pub struct SaveOptions {
     pub sync_window: u64,
     /// The free bytes of a folder's drive; `os::free_bytes`, a test's own.
     pub free_probe: FreeProbe,
+    /// What writes a full window out and drops its pages from the page cache; [`flush_window`], a test's own.
+    pub flush_window: FlushWindow,
+    /// What syncs the folder after the rename; `os::sync_dir`, a test's own.
+    pub dir_sync: DirSync,
 }
 
 /// How a save asks for the free bytes of a folder's drive.
 pub type FreeProbe = fn(&Path) -> Result<u64, os::OsError>;
+
+/// How a save writes out a window of the file: the file, the window's offset and its length.
+pub type FlushWindow = fn(&File, u64, u64) -> Result<(), os::OsError>;
+
+/// How a save syncs the folder that holds the file.
+pub type DirSync = fn(&Path) -> Result<(), os::OsError>;
+
+/// Writes the window `at .. at + len` of `file` to the drive and drops its pages from the page cache. The
+/// write-out is the part that can fail; dropping pages is advice (pages kept in the cache cost memory, nothing
+/// else), so a refusal of it is not an error.
+///
+/// # Errors
+/// What `os::sync_range` raises.
+pub fn flush_window(file: &File, at: u64, len: u64) -> Result<(), os::OsError> {
+    os::sync_range(file, at, len)?;
+    let _ = os::fadvise_dontneed(file, at, len);
+    Ok(())
+}
 
 impl SaveOptions {
     /// A save of about `estimate_bytes`, now, refusing an existing name.
@@ -1592,6 +2135,8 @@ impl SaveOptions {
             overwrite: false,
             sync_window: SYNC_WINDOW,
             free_probe: os::free_bytes,
+            flush_window,
+            dir_sync: os::sync_dir,
         }
     }
 
@@ -1621,6 +2166,8 @@ struct Sink {
     windows: u32,
     needed: u64,
     free_probe: FreeProbe,
+    flush_window: FlushWindow,
+    dir_sync: DirSync,
     chunk: Vec<u8>,
     /// What the first failed write was: later writes fail with it.
     failed: Option<(ErrorKind, String)>,
@@ -1706,6 +2253,8 @@ impl Sink {
             windows: 0,
             needed,
             free_probe: opts.free_probe,
+            flush_window: opts.flush_window,
+            dir_sync: opts.dir_sync,
             chunk: Vec::with_capacity(CHUNK_BYTES),
             failed: None,
         };
@@ -1767,11 +2316,9 @@ impl Sink {
         self.chunk.clear();
         if self.pos - self.synced >= self.sync_window {
             let (at, len) = (self.synced, self.pos - self.synced);
-            if let Err(e) = os::sync_range(&self.file, at, len) {
+            if let Err(e) = (self.flush_window)(&self.file, at, len) {
                 return Err(self.fail(os_to_io(e)));
             }
-            // Advice: pages kept in the cache cost memory, nothing else.
-            let _ = os::fadvise_dontneed(&self.file, at, len);
             self.synced = self.pos;
             self.windows += 1;
         }
@@ -1799,6 +2346,8 @@ pub struct CacheWriter {
     build: Build,
     created_unix: u64,
     entries: Vec<Entry>,
+    /// The bytes of `messages` of the entries begun so far: a lower bound of the manifest.
+    messages_bytes: u64,
 }
 
 /// What a finished save wrote.
@@ -1810,6 +2359,10 @@ pub struct Saved {
     pub bytes: u64,
     /// How many windows were written out and dropped from the page cache while writing.
     pub synced_windows: u32,
+    /// Whether the folder was synced after the rename. `false` means the file is final and complete (the rename
+    /// was done) but its new name may not survive a power loss before the next sync of the folder; the save did
+    /// not fail.
+    pub dir_synced: bool,
     /// The manifest as written: each entry's positions, bytes and chunk count.
     pub manifest: Manifest,
 }
@@ -1820,8 +2373,11 @@ impl CacheWriter {
     /// written to it as a `Write`, in any pieces; the entry is whole at [`EntryWriter::finish`].
     ///
     /// # Errors
-    /// [`CacheError::IdentityMismatch`] (`encoder`) when `held` has an image and the file's identity has no
-    /// [`Encoder`], before a byte of the entry is written; [`CacheError::DiskFull`] and [`CacheError::Io`]
+    /// Before a byte of the entry is written: [`CacheError::IdentityMismatch`] (`encoder`) when `held` has an
+    /// image and the file's identity has no [`Encoder`]; [`CacheError::EntryNameInvalid`] and
+    /// [`CacheError::EntryNameDuplicate`] for a name the reader would refuse; [`CacheError::MessagesTooLarge`]
+    /// for `messages` past [`MESSAGES_MAX`] and [`CacheError::ManifestTooLarge`] when the `messages` of the
+    /// entries so far already pass [`MANIFEST_MAX`]. Then [`CacheError::DiskFull`] and [`CacheError::Io`]
     /// from the write, [`CacheError::Io`] for a vocabulary or an image span the slot file's layout refuses
     /// (the writer is dropped and its partial removed).
     pub fn begin_entry(mut self, spec: EntrySpec, held: &Held) -> Result<EntryWriter, CacheError> {
@@ -1829,6 +2385,42 @@ impl CacheWriter {
             return Err(CacheError::IdentityMismatch {
                 differs: vec![no_encoder(None)],
             });
+        }
+        if let Some(name) = &spec.name {
+            if let Some(reason) = why_not_entry_name(name) {
+                return Err(CacheError::EntryNameInvalid {
+                    name: cut(name),
+                    reason,
+                });
+            }
+            if self.entries.iter().any(|e| e.name.as_ref() == Some(name)) {
+                return Err(CacheError::EntryNameDuplicate { name: cut(name) });
+            }
+        }
+        if let Some(messages) = &spec.messages {
+            let bytes = len64(messages.as_str().len());
+            let entry = self.entries.len();
+            if messages.as_str().len() > MESSAGES_MAX {
+                return Err(CacheError::MessagesTooLarge {
+                    entry,
+                    bytes,
+                    max: len64(MESSAGES_MAX),
+                });
+            }
+            // The manifest holds at least the messages of every entry: past the cap already, no later entry
+            // can bring it under, and the bytes of this one's state are not worth writing.
+            let so_far = self.messages_bytes.saturating_add(bytes);
+            if so_far > MANIFEST_MAX {
+                let largest = largest_messages(&self.entries)
+                    .filter(|&(_, b)| b >= bytes)
+                    .or(Some((entry, bytes)));
+                return Err(CacheError::ManifestTooLarge {
+                    bytes: so_far,
+                    max: MANIFEST_MAX,
+                    largest,
+                });
+            }
+            self.messages_bytes = so_far;
         }
         let n_vocab = usize::try_from(self.identity.n_vocab).map_err(|_| CacheError::Io {
             op: "entry header",
@@ -1861,10 +2453,18 @@ impl CacheWriter {
     }
 
     /// Writes the manifest and the trailer, syncs the file, renames it to its name (refusing a name taken
-    /// since [`CacheRoot::create`] unless the save overwrites) and syncs the folder.
+    /// since [`CacheRoot::create`] unless the save overwrites) and syncs the folder. The manifest is made first
+    /// and held to [`MANIFEST_MAX`], the cap every reader has, so a save that returns `Ok` is a file a listing
+    /// reads.
+    ///
+    /// Only a failure before the rename is an error, and it removes the partial: the file is final and
+    /// complete once the rename is done, so a folder sync that fails after it is [`Saved::dir_synced`]
+    /// `false`, not an `Err` (a retry would meet `cache_exists` for a file that is whole).
     ///
     /// # Errors
-    /// [`CacheError::Exists`], [`CacheError::DiskFull`], [`CacheError::Io`]. Any of them removes the partial.
+    /// [`CacheError::ManifestTooLarge`] (naming the entry whose `messages` are the largest),
+    /// [`CacheError::Exists`], [`CacheError::DiskFull`], [`CacheError::Io`]; a filesystem that cannot refuse an
+    /// existing name in a rename says so in [`CacheError::Io`] (save to another folder, or overwrite).
     pub fn finish(self) -> Result<Saved, CacheError> {
         let CacheWriter {
             mut sink,
@@ -1872,6 +2472,7 @@ impl CacheWriter {
             build,
             created_unix,
             entries,
+            ..
         } = self;
         let manifest = Manifest {
             created_unix,
@@ -1879,11 +2480,18 @@ impl CacheWriter {
             identity,
             entries,
         };
-        let json = serde_json::to_vec(&manifest.to_json()).map_err(|e| CacheError::Io {
+        let json = manifest.to_json().map_err(|e| CacheError::Io {
             op: "manifest",
             path: sink.partial.clone(),
             source: io::Error::other(e),
         })?;
+        if len64(json.len()) > MANIFEST_MAX {
+            return Err(CacheError::ManifestTooLarge {
+                bytes: len64(json.len()),
+                max: MANIFEST_MAX,
+                largest: largest_messages(&manifest.entries),
+            });
+        }
         let mut trailer = [0u8; TRAILER_BYTES];
         trailer[..8].copy_from_slice(&len64(json.len()).to_le_bytes());
         trailer[8..12].copy_from_slice(&crc32fast::hash(&json).to_le_bytes());
@@ -1900,24 +2508,52 @@ impl CacheWriter {
         } else {
             os::rename_noreplace(&sink.partial, &sink.target).map_err(os_to_io)
         };
-        renamed.map_err(|e| {
-            if e.kind() == ErrorKind::AlreadyExists {
-                CacheError::Exists {
-                    file_name: sink.file_name.clone(),
-                }
-            } else {
-                io_err("rename", &sink.target)(e)
-            }
-        })?;
+        renamed.map_err(|e| rename_failure(e, &sink.file_name, &sink.target))?;
         sink.committed = true;
-        os::sync_dir(&sink.dir).map_err(os_err("sync folder", &sink.dir))?;
+        // The file is final and whole from here: what the folder's sync says is reported, not raised.
+        let dir_synced = (sink.dir_sync)(&sink.dir).is_ok();
         Ok(Saved {
             file_name: sink.file_name.clone(),
             bytes: sink.pos,
             synced_windows: sink.windows,
+            dir_synced,
             manifest,
         })
     }
+}
+
+/// The error of a rename that did not happen: a name taken since the save began, a filesystem that has no
+/// rename that refuses an existing name (it answers the flag with `EINVAL`, `ENOSYS` or `ENOTSUP`), or the call's
+/// own failure.
+fn rename_failure(e: io::Error, file_name: &str, target: &Path) -> CacheError {
+    if e.kind() == ErrorKind::AlreadyExists {
+        CacheError::Exists {
+            file_name: file_name.to_owned(),
+        }
+    } else if lacks_noreplace(&e) {
+        CacheError::Io {
+            op: concat!(
+                "rename (this filesystem has no rename that refuses an existing name: ",
+                "save to a folder on another filesystem, or save with overwrite)"
+            ),
+            path: target.to_owned(),
+            source: e,
+        }
+    } else {
+        io_err("rename", target)(e)
+    }
+}
+
+#[cfg(unix)]
+fn lacks_noreplace(e: &io::Error) -> bool {
+    e.raw_os_error().is_some_and(|code| {
+        [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+    })
+}
+
+#[cfg(not(unix))]
+fn lacks_noreplace(_: &io::Error) -> bool {
+    false
 }
 
 /// One entry being written: the engine's state goes to it as a `Write`, cut into [`CHUNK`]s whose crc32 is
@@ -2112,6 +2748,17 @@ pub struct Listed {
     pub listing: Result<Listing, CacheError>,
 }
 
+/// What one [`CacheRoot::list`] call found.
+#[derive(Debug)]
+pub struct FolderListing {
+    /// The files it looked at, by name.
+    pub files: Vec<Listed>,
+    /// Whether it stopped short of the folder's files ([`LIST_FILES_MAX`], [`LIST_MANIFEST_BYTES_MAX`]).
+    pub truncated: bool,
+    /// How many files it left unlooked at or unread.
+    pub unread: usize,
+}
+
 /// The cache folder: canonicalised once, every name checked against it.
 #[derive(Debug, Clone)]
 pub struct CacheRoot {
@@ -2182,22 +2829,25 @@ impl CacheRoot {
             build,
             created_unix: opts.created_unix,
             entries: Vec::new(),
+            messages_bytes: 0,
         })
     }
 
-    /// Opens the file `file_name` (a listed name: a `.bcache` file or an old slot file).
+    /// Opens the file `file_name` (a listed name: a `.bcache` file or an old slot file). The name is checked
+    /// as a name; the file is checked on the open handle ([`CacheFile::open`]), so a link put at the name
+    /// after any look at it is refused, not followed.
     ///
     /// # Errors
     /// [`CacheError::InvalidName`], [`CacheError::PathEscape`], [`CacheError::NotFound`] and what
     /// [`CacheFile::open`] raises.
     pub fn open(&self, file_name: &str) -> Result<CacheFile, CacheError> {
-        let (path, exists) = self.resolve(file_name)?;
-        if !exists {
-            return Err(CacheError::NotFound {
+        refuse_name(file_name)?;
+        match CacheFile::open(&self.dir.join(file_name)) {
+            Err(CacheError::NotFound { .. }) => Err(CacheError::NotFound {
                 what: format!("cache file {file_name:?}"),
-            });
+            }),
+            other => other,
         }
-        CacheFile::open(&path)
     }
 
     /// Deletes the file `file_name`, a `.bcache` file or an old slot file and no other.
@@ -2225,49 +2875,113 @@ impl CacheRoot {
     /// that starts with the slot magic), by name; each is read for its trailer and manifest alone. A file
     /// that cannot be listed is listed with its error. Partial files, folders and other files are skipped.
     ///
+    /// One call is bounded: it looks at no more than [`LIST_FILES_MAX`] files and reads no more than
+    /// [`LIST_MANIFEST_BYTES_MAX`] bytes of manifests (a file whose manifest does not fit what is left is not
+    /// read). What it leaves is counted, never dropped silently: [`FolderListing::truncated`] is `true` and
+    /// [`FolderListing::unread`] says how many files were left. Which files those are depends on the order the
+    /// system lists the folder in.
+    ///
     /// # Errors
     /// [`CacheError::Io`] for a folder that cannot be read.
-    pub fn list(&self) -> Result<Vec<Listed>, CacheError> {
+    pub fn list(&self) -> Result<FolderListing, CacheError> {
+        self.list_within(LIST_FILES_MAX, LIST_MANIFEST_BYTES_MAX)
+    }
+
+    /// [`CacheRoot::list`] with the two bounds as arguments, which a test sets small.
+    fn list_within(
+        &self,
+        files_max: usize,
+        manifest_bytes_max: u64,
+    ) -> Result<FolderListing, CacheError> {
         let rd = fs::read_dir(&self.dir).map_err(io_err("read folder", &self.dir))?;
-        let mut out = Vec::new();
+        let mut files = Vec::new();
+        let (mut looked_at, mut unread, mut manifest_bytes) = (0usize, 0usize, 0u64);
         for item in rd {
             let item = item.map_err(io_err("read folder", &self.dir))?;
             let Some(file_name) = item.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let path = item.path();
-            // An entry that vanished between the read and the stat is not there.
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
             let is_cache = file_name.ends_with(SUFFIX);
-            let listing = if file_name.ends_with(PARTIAL_END) {
+            // The kind comes with the folder's own listing: no file is touched to skip a folder or a partial.
+            let Ok(kind) = item.file_type() else {
                 continue;
-            } else if meta.file_type().is_symlink() {
-                if !is_cache {
-                    continue;
-                }
-                Err(CacheError::PathEscape {
-                    path: path.clone(),
-                    why: Escape::Symlink,
-                })
-            } else if !meta.is_file() || !(is_cache || has_slot_magic(&path)) {
-                continue;
-            } else {
-                CacheFile::list(&path)
             };
-            out.push(Listed {
-                file_name,
-                modified_unix: meta
-                    .modified()
+            let wanted = if file_name.ends_with(PARTIAL_END) {
+                false
+            } else if kind.is_symlink() {
+                is_cache
+            } else {
+                kind.is_file()
+            };
+            if !wanted {
+                continue;
+            }
+            if looked_at == files_max {
+                unread += 1;
+                continue;
+            }
+            looked_at += 1;
+            let path = item.path();
+            let modified = |m: fs::Metadata| {
+                m.modified()
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()),
+                    .map(|d| d.as_secs())
+            };
+            if kind.is_symlink() {
+                files.push(Listed {
+                    file_name,
+                    modified_unix: item.metadata().ok().and_then(modified),
+                    listing: Err(CacheError::PathEscape {
+                        path,
+                        why: Escape::Symlink,
+                    }),
+                });
+                continue;
+            }
+            let mut file = match open_file(&path) {
+                Ok(file) => file,
+                // Gone between the folder's listing and the open: not there.
+                Err(CacheError::NotFound { .. }) => continue,
+                // Swapped for a link or a pipe since: a cache file's name says what it was, any other is no cache file.
+                Err(e) if is_cache => {
+                    files.push(Listed {
+                        file_name,
+                        modified_unix: None,
+                        listing: Err(e),
+                    });
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            if !is_cache && !slot_magic(&mut file) {
+                continue;
+            }
+            let listing = match manifest_len(&mut file, &path) {
+                // A manifest past the cap is refused unread, so it costs the budget nothing.
+                Ok(Some(n)) if n <= MANIFEST_MAX => {
+                    if n > manifest_bytes_max - manifest_bytes {
+                        unread += 1;
+                        continue;
+                    }
+                    manifest_bytes += n;
+                    read_listing(&mut file, &path)
+                }
+                Ok(_) => read_listing(&mut file, &path),
+                Err(e) => Err(e),
+            };
+            files.push(Listed {
+                file_name,
+                modified_unix: file.metadata().ok().and_then(modified),
                 listing,
             });
         }
-        out.sort_by(|a, b| a.file_name.cmp(&b.file_name));
-        Ok(out)
+        files.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+        Ok(FolderListing {
+            files,
+            truncated: unread > 0,
+            unread,
+        })
     }
 
     /// [`sweep_partials`] of this folder.
@@ -2279,12 +2993,15 @@ impl CacheRoot {
     }
 }
 
+/// Whether the file at `path` starts with the slot magic, read through a handle that followed no link.
 fn has_slot_magic(path: &Path) -> bool {
+    open_file(path).is_ok_and(|mut f| slot_magic(&mut f))
+}
+
+/// Whether `file`, read from its start, begins with the slot magic.
+fn slot_magic(file: &mut File) -> bool {
     let mut head = [0u8; 8];
-    File::open(path)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .is_ok()
-        && head == slotfile::MAGIC
+    read_exact_at(file, Path::new(""), 0, &mut head).is_ok() && head == slotfile::MAGIC
 }
 
 // ------------------------------------------------------------------ sweep
@@ -2317,7 +3034,11 @@ fn partial_pid(name: &str) -> Option<u32> {
 }
 
 /// Whether process `pid` exists; `None` when this platform cannot say (Windows: no call of
-/// `bloomery_os` asks, so a partial is left there).
+/// `bloomery_os` asks, so a partial is left there). A pid this process may not signal (`EPERM`) exists, so it
+/// is alive: its partial is kept. The question is asked of this machine's pid namespace only: a process of
+/// another namespace (a container that shares the folder) has a pid that means nothing here, so its live
+/// partial can be swept (a pid no process here has) or kept past its writer's death (a pid some other process
+/// here has). A cache folder is for the processes of one pid namespace.
 #[cfg(unix)]
 fn pid_alive(pid: u32) -> Option<bool> {
     let pid = libc::pid_t::try_from(pid).ok().filter(|&p| p > 0)?;
@@ -2326,7 +3047,14 @@ fn pid_alive(pid: u32) -> Option<bool> {
     if rc == 0 {
         return Some(true);
     }
-    match io::Error::last_os_error().raw_os_error() {
+    exists_after_kill_error(io::Error::last_os_error().raw_os_error())
+}
+
+/// What the error of `kill(pid, 0)` says of the process: `ESRCH` no such process; `EPERM` it exists and this
+/// process may not signal it (another user's, or init), so it is alive; any other error says nothing.
+#[cfg(unix)]
+fn exists_after_kill_error(errno: Option<i32>) -> Option<bool> {
+    match errno {
         Some(libc::ESRCH) => Some(false),
         Some(libc::EPERM) => Some(true),
         _ => None,
@@ -2340,7 +3068,9 @@ fn pid_alive(_pid: u32) -> Option<bool> {
 
 /// Removes the partial files of `dir` (`.bloomery-<kind>-<pid>-<n>..partial`: a cache save's and a slot
 /// save's) whose process is gone, which a crash leaves. A partial whose process is alive or not known to be
-/// gone, and every other file, stay. On Windows no process is known to be gone, so none is removed.
+/// gone (a pid this process may not signal is alive), and every other file, stay. On Windows no process is
+/// known to be gone, so none is removed. The pid is looked up in this machine's pid namespace only: do not
+/// share one folder between pid namespaces (see `pid_alive`).
 ///
 /// # Errors
 /// [`CacheError::Io`] for a folder that cannot be read or a partial that cannot be removed.

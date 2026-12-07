@@ -579,6 +579,119 @@ pub fn open_private(path: &Path, create: bool) -> Result<File, OsError> {
     Ok(file)
 }
 
+/// Why [`open_regular`] refused a path: a link, a file that is no regular
+/// file, or a call the system refused.
+#[derive(Debug)]
+pub enum OpenRefused {
+    /// A symbolic link stands at `path`; it was not followed.
+    Symlink,
+    /// What the open reached is no regular file (a folder, a pipe, a socket,
+    /// a device).
+    NotRegular,
+    /// The system refused the call (no such file, no permission).
+    Failed(OsError),
+}
+
+impl std::fmt::Display for OpenRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Symlink => f.write_str("is a symbolic link, which is not followed"),
+            Self::NotRegular => f.write_str("is not a regular file"),
+            Self::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Failed(e) => Some(e),
+            Self::Symlink | Self::NotRegular => None,
+        }
+    }
+}
+
+/// `path` opened for reads as a regular file that no link was followed to:
+/// the check is made on the open handle, so a name swapped for a link or a
+/// pipe between a look at the path and the open cannot get through.
+///
+/// Linux and macOS: `O_NOFOLLOW | O_NONBLOCK` (a pipe opens at once instead
+/// of waiting for a writer), then `fstat` on the handle, a regular file
+/// only, then `O_NONBLOCK` is cleared. Windows: `FILE_FLAG_OPEN_REPARSE_POINT`
+/// (a link is opened as itself, not followed), then the handle's own
+/// attributes: a link or a file that is no regular file is refused. The
+/// Windows body is written from the same pattern as [`open_private`] and is
+/// not built or run by this crate's Linux and macOS tests.
+///
+/// # Errors
+/// [`OpenRefused::Symlink`], [`OpenRefused::NotRegular`] and
+/// [`OpenRefused::Failed`].
+#[cfg(unix)]
+pub fn open_regular(path: &Path) -> Result<File, OpenRefused> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let failed = |e: std::io::Error| OpenRefused::Failed(OsError::Io(e));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                OpenRefused::Symlink
+            } else {
+                failed(e)
+            }
+        })?;
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Err(OpenRefused::NotRegular);
+    }
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is the descriptor of `file`, which lives across both calls.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(failed(std::io::Error::last_os_error()));
+    }
+    // SAFETY: as above; the new flags are the old ones less `O_NONBLOCK`.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(failed(std::io::Error::last_os_error()));
+    }
+    Ok(file)
+}
+
+/// `path` opened for reads as a regular file that no link was followed to:
+/// the check is made on the open handle, so a name swapped for a link or a
+/// pipe between a look at the path and the open cannot get through.
+///
+/// Linux and macOS: `O_NOFOLLOW | O_NONBLOCK` (a pipe opens at once instead
+/// of waiting for a writer), then `fstat` on the handle, a regular file
+/// only, then `O_NONBLOCK` is cleared. Windows: `FILE_FLAG_OPEN_REPARSE_POINT`
+/// (a link is opened as itself, not followed), then the handle's own
+/// attributes: a link or a file that is no regular file is refused. The
+/// Windows body is written from the same pattern as [`open_private`] and is
+/// not built or run by this crate's Linux and macOS tests.
+///
+/// # Errors
+/// [`OpenRefused::Symlink`], [`OpenRefused::NotRegular`] and
+/// [`OpenRefused::Failed`].
+#[cfg(windows)]
+pub fn open_regular(path: &Path) -> Result<File, OpenRefused> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let failed = |e: std::io::Error| OpenRefused::Failed(OsError::Io(e));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(failed)?;
+    let meta = file.metadata().map_err(failed)?;
+    if meta.file_type().is_symlink() {
+        Err(OpenRefused::Symlink)
+    } else if !meta.is_file() {
+        Err(OpenRefused::NotRegular)
+    } else {
+        Ok(file)
+    }
+}
+
 /// The directory whose files are host memory that processes of this machine
 /// map shared, with no drive behind them.
 ///
@@ -5678,6 +5791,68 @@ mod tests {
         reopened.expect("the file opens again");
         linked.expect("the link is made");
         through.expect_err("a link is refused, not followed");
+    }
+
+    /// A read open takes a regular file and nothing else: a link is named as a link, a folder and a pipe are no
+    /// regular file (the pipe at once, with no writer to wait for), a name that is not there is the system's
+    /// refusal, and a file it opens reads in blocking mode.
+    #[test]
+    fn a_regular_open_refuses_what_is_no_regular_file() {
+        use super::OpenRefused;
+        use std::io::Read;
+        let (file, link, dir) = (
+            scratch("regular"),
+            scratch("regular-link"),
+            scratch("regular-dir"),
+        );
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(&file, b"bloomery").expect("the file is written");
+        std::fs::create_dir(&dir).expect("the folder is made");
+        super::symlink(&file, &link).expect("the link is made");
+        let opened = super::open_regular(&file);
+        let through = super::open_regular(&link);
+        let folder = super::open_regular(&dir);
+        let missing = super::open_regular(&dir.join("not-there"));
+        let _ = super::remove_symlink(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&file);
+        let mut text = String::new();
+        opened
+            .expect("a regular file opens")
+            .read_to_string(&mut text)
+            .expect("it reads");
+        assert_eq!(text, "bloomery");
+        assert!(matches!(through, Err(OpenRefused::Symlink)), "{through:?}");
+        assert!(matches!(folder, Err(OpenRefused::NotRegular)), "{folder:?}");
+        assert!(
+            matches!(&missing, Err(OpenRefused::Failed(OsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound),
+            "{missing:?}"
+        );
+    }
+
+    /// A pipe in the place of a file does not hold the open: an open that waits for a writer would never return.
+    #[cfg(unix)]
+    #[test]
+    fn a_regular_open_does_not_wait_on_a_pipe() {
+        use super::OpenRefused;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let p = scratch("regular-fifo");
+        let c = CString::new(p.as_os_str().as_bytes()).expect("a path with no NUL");
+        // SAFETY: `c` is a NUL-terminated path that lives across the call.
+        let made = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "the pipe is made");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = p.clone();
+        std::thread::spawn(move || {
+            let r = super::open_regular(&path).map(drop);
+            let _ = tx.send(r);
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = std::fs::remove_file(&p);
+        let got = got.expect("the open returned: it did not wait for a writer");
+        assert!(matches!(got, Err(OpenRefused::NotRegular)), "{got:?}");
     }
 
     /// A stamp names the file its path id names, its length, and two times:
