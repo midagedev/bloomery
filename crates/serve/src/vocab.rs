@@ -98,6 +98,10 @@ impl Tokenizer for Vocab {
         self.tok.decode(ids)
     }
 
+    fn piece_bytes(&self, id: u32) -> std::borrow::Cow<'_, [u8]> {
+        std::borrow::Cow::Borrowed(self.tok.piece(id, true))
+    }
+
     fn decoder(&self) -> Box<dyn Decoder> {
         Box::new(VocabDecoder {
             tok: Arc::clone(&self.tok),

@@ -299,7 +299,8 @@ const USAGE: &str = "usage: bloomery-serve --model qwen3 [-m PATH | --hf <repo>[
                      [-ub N | --ubatch-size N] [--chat-template-file PATH] \
                      [--mmproj FILE | --no-mmproj] \
                      [--image-min-tokens N] \
-                     [--image-max-tokens N] [--api-key KEY] [--api-key-file FNAME]";
+                     [--image-max-tokens N] [--api-key KEY] [--api-key-file FNAME] \
+                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE]";
 
 /// What shapes the load beside its context and slots ([`q3place::ServeOpts`]),
 /// `--mmproj`'s part read by [`vision_seat::images_of`], `embedding` the side model's reserve on
@@ -382,6 +383,8 @@ pub(crate) struct Args {
     plan_only: bool,
     /// `--chat-template-file`, replacing the file's own template.
     template_file: TemplateFile,
+    /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`: default script filter.
+    script_filter: Option<serve::script::ScriptFilter>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, GateError> {
@@ -403,8 +406,10 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
         api_keys: serve::flag::ApiKeys::default(),
         plan_only: false,
         template_file: TemplateFile::default(),
+        script_filter: None,
     };
     let mut slots = SlotFlags::default();
+    let mut script = serve::flag::ScriptFlags::default();
     let mut it = args.iter().map(String::as_str);
     while let Some(flag) = it.next() {
         if flag == "--help" || flag == "-h" {
@@ -455,6 +460,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
                 }
             },
             f if serve::flag::KEYS.contains(&f) => a.api_keys.add(f, v)?,
+            f if serve::flag::SCRIPT.contains(&f) => script.add(f, v)?,
             "--park-ram" => {
                 return Err(
                     "--park-ram names a budget of parked states; the qwen3 seat parks none — \
@@ -467,6 +473,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
         }
     }
     (a.ctx, a.parallel, a.auto) = slots.asked(a.ctx)?;
+    a.script_filter = script.finish()?;
     if let Some(total) = a.ctx {
         slot_ctx(total, a.parallel.unwrap_or(1))?;
     }
@@ -3180,6 +3187,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             queue_depth: a.queue_depth,
             schema_jump,
             side,
+            script_filter: a.script_filter,
         },
     )?
     // The seat's parser takes the side seat's flags but no `--slot-save-path`.

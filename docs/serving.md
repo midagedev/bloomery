@@ -880,6 +880,26 @@ A request field is read, refused or ignored.
   the bias reorders the ids the schema allows and lets in no other. `logprobs` report the model's own row, before the
   bias. Other forms (an array of pairs, `false`, a token's text), a key that is no id, a value out of range and an id
   named twice are refused.
+- **`output_lang`**, **`output_lang_bias`**, **`output_lang_scope`** (server defaults via `--output-lang`,
+  `--output-lang-bias`, `--output-lang-scope`): decoding-time script filter that suppresses foreign-script mixing
+  (such as Chinese Han characters, Japanese kana, CJK fullwidth punctuation, or Cyrillic slipping into Korean answers)
+  without LoRA or weight edits. Works across `/v1/chat/completions`, `/v1/messages`, `/completion`, `/v1/completions`,
+  and `/v1/responses`, on greedy, sampled, structured-output, and drafted (`drafts_sampled`) paths alike.
+  - `output_lang`: comma-separated language or script preset (`ko`, `ja`, `zh`, `en`/`latin`, `ru`, `ar`, `th`, `hi`,
+    `he`, or composable scripts `hangul`, `hanja`/`han`/`cjk`, `kana`, `cjk_punct`), or `false` / `null` / `"off"` /
+    `"none"` / `""` to disable a server default for one request. Under `ko`, Hangul, ASCII (English terms, code,
+    markdown), common math/Greek symbols (`α..ω`, `Α..Ω`), emoji, Korean corner brackets (`「」『』`), and special/stop
+    tokens stay allowed while CJK ideographs, kana, Chinese fullwidth punctuation (`，`, `。`, `：`, `（）`, `【】`), and
+    other foreign scripts are penalized. Multi-byte UTF-8 byte-level BPE fragments are tracked with exact prefix
+    reachability so split-byte tokens cannot bypass the filter or corrupt UTF-8.
+  - `output_lang_bias`: `"hard"` (`-inf` ban) or a finite negative number (default `-5.0` soft bias, calibrated to stop
+    accidental leakage while still allowing explicit translation/i18n requests to break through).
+  - `output_lang_scope`: `"answer"` (default — pauses inside `<think>...</think>` so reasoning keeps its native quality
+    and activates on the final answer) or `"all"`.
+  - When a server default is configured, `GET /props` includes `"output_lang": {"lang": ..., "bias": ..., "scope": ...}`.
+    Unknown languages, non-negative biases, or `output_lang_bias`/`output_lang_scope` without an active `output_lang`
+    are 400s naming the field. See [`research/output-lang-filter.md`](research/output-lang-filter.md) for the design,
+    bias sweep, and multi-model GB10 benchmarks.
 - **Special-token spellings in client text are text.** llama-server parses special tokens in the rendered chat prompt,
   so a message that spells `<|im_start|>` writes a turn marker. This server keeps what a client sends as text: a
   special-token spelling in a user, system or tool message, a role or name, a tool call's name or arguments, a tool's
@@ -1007,7 +1027,7 @@ Structured output is served for `response_format` of type `json_schema` or `json
   incomplete JSON with a `length` finish.
 - **Drafts.** A forced `tool_choice` is a program the server reads a row at a time, so a draft that does not take such
   requests (Inkling 2's recall draft) is off for it: the request runs plain steps, its `timings` carry no draft counts,
-  and `draft_off` is `"constraint"` unless `ignore_eos`, `logit_bias`, sampling or `logprobs` holds first.
+  and `draft_off` is `"constraint"` unless `ignore_eos`, `logit_bias`, `output_lang`, sampling or `logprobs` holds first.
 - **Thinking.** A JSON `response_format` closes an open think span at once and writes the document after it. A forced
   call lets the model reason freely until it generates the span's close itself, and the call starts after that; a
   model that ends before closing the span is a 500 naming the missing call.

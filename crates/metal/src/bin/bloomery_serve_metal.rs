@@ -250,10 +250,15 @@ mod cli {
         config: ServerConfig,
         slots: SlotConfig,
         listener: Listener,
+        script_filter: Option<serve::script::ScriptFilter>,
     ) -> Result<Server, String> {
-        Ok(Server::bind_listener(listener, engine, config, slots)
+        let server = Server::bind_listener(listener, engine, config, slots)
             .map_err(|e| e.to_string())?
-            .with_starts(STARTS))
+            .with_starts(STARTS);
+        Ok(match script_filter {
+            Some(f) => server.with_script_filter(f),
+            None => server,
+        })
     }
 
     /// The server over the model `model` names, on `listener`. The classes the flags and the file
@@ -407,7 +412,7 @@ mod cli {
             queue_depth: a.queue_depth,
             ..SlotConfig::default()
         };
-        let server = bind(engine, config, slots, listener)?;
+        let server = bind(engine, config, slots, listener, a.script_filter)?;
         let addr = server.local_addr().map_err(|e| e.to_string())?;
         eprintln!("bloomery-serve-metal: listening on http://{addr}");
         Ok(server)
@@ -506,7 +511,7 @@ mod cli {
                 queue_depth: a.queue_depth,
                 ..SlotConfig::default()
             };
-            let server = bind(engine, config, slots, listener)?;
+            let server = bind(engine, config, slots, listener, a.script_filter)?;
             let addr = server.local_addr().map_err(|e| e.to_string())?;
             eprintln!("bloomery-serve-metal: listening on http://{addr}");
             Ok(server)
@@ -620,7 +625,7 @@ mod cli {
                 queue_depth: a.queue_depth,
                 ..SlotConfig::default()
             };
-            let server = bind(engine, config, slots, listener)?;
+            let server = bind(engine, config, slots, listener, a.script_filter)?;
             let addr = server.local_addr().map_err(|e| e.to_string())?;
             eprintln!("bloomery-serve-metal: listening on http://{addr}");
             Ok(server)
@@ -725,6 +730,7 @@ mod cli {
                 config,
                 SlotConfig::default(),
                 listener,
+                None,
             )
             .expect("bind")
             .spawn()

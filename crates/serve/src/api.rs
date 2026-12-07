@@ -93,6 +93,7 @@ use crate::qwenxml::ParamKinds;
 use crate::reasoning::{ReasoningFormat, ThinkEntry, ThinkTags};
 use crate::sampling;
 use crate::sched::{Board, Refusal, Reserve, SlotConfig, Use, default_depth};
+use crate::script;
 use crate::slotfile;
 use crate::swap::Park;
 use crate::video::{self, VideoSupport};
@@ -478,6 +479,8 @@ impl Server {
             depth,
             tok,
             vocab,
+            script_filter: None,
+            script_cache: script::FilterCache::default(),
             fatal_linger: config.fatal_linger,
             tool_format,
             caps,
@@ -567,6 +570,21 @@ impl Server {
         Arc::get_mut(&mut self.state)
             .expect("the state is shared only once the server starts")
             .think = think;
+        self
+    }
+
+    /// The server with `filter` as its default output-language script filter
+    /// (`--output-lang`), inherited by requests that do not override it. The
+    /// vocabulary classification is compiled once here so requests pay no
+    /// load-time scan.
+    #[must_use]
+    pub fn with_script_filter(mut self, filter: script::ScriptFilter) -> Server {
+        {
+            let s = Arc::get_mut(&mut self.state)
+                .expect("the state is shared only once the server starts");
+            let _ = s.script_cache.get(&*s.tok, filter.scripts);
+            s.script_filter = Some(filter);
+        }
         self
     }
 
@@ -766,6 +784,11 @@ struct State {
     /// What structured output needs of the vocabulary, read once when the
     /// server binds ([`crate::constrain::Vocab`]).
     vocab: Arc<constrain::Vocab>,
+    /// Default output-language script filter (`--output-lang`), inherited by
+    /// requests that do not override `output_lang`.
+    script_filter: Option<script::ScriptFilter>,
+    /// Lazily compiled per-vocabulary script tables, keyed by script set.
+    script_cache: script::FilterCache,
     fatal_linger: Duration,
     template: ChatTemplate,
     /// The tool-call markup the template teaches, read from its source once.
@@ -2295,6 +2318,7 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
     let ignore_eos = get_b(o, "ignore_eos")?.unwrap_or(false);
     let reasoning_budget = reasoning_budget(o)?;
     let logit_bias = logit_bias(o, state.info.n_vocab)?;
+    let script = script_filter(state, o)?;
     if starts_at_once {
         program_ends_itself(ignore_eos, reasoning_budget)?;
     }
@@ -2320,6 +2344,7 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
         logprobs: None,
         constraint,
         logit_bias,
+        script,
     };
     Ok(p)
 }
@@ -2407,6 +2432,86 @@ fn program_ends_itself(ignore_eos: bool, budget: Option<usize>) -> Result<(), Ap
         return Ok(());
     };
     Err(invalid(why).at(field))
+}
+
+/// Per-request output-language script filter (`output_lang`,
+/// `output_lang_bias`, `output_lang_scope`), inheriting `state.script_filter`
+/// when `output_lang` is absent and explicitly disabling it on `null`, `false`,
+/// `""`, `"off"`, or `"none"`.
+fn script_filter(
+    state: &State,
+    o: &Map<String, Value>,
+) -> Result<Option<script::ActiveScript>, ApiError> {
+    let scripts = match o.get("output_lang") {
+        None => state.script_filter.map(|f| f.scripts),
+        Some(Value::Null | Value::Bool(false)) => None,
+        Some(Value::String(s)) => {
+            script::ScriptSet::parse_opt(s).map_err(|e| invalid(e).at("output_lang"))?
+        }
+        Some(v) => {
+            return Err(invalid(format!(
+                "output_lang must be a language string (e.g. \"ko\", \"off\") or false/null, \
+                 not {v}"
+            ))
+            .at("output_lang"));
+        }
+    };
+    let req_bias = match o.get("output_lang_bias") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            Some(script::Strength::parse(s).map_err(|e| invalid(e).at("output_lang_bias"))?)
+        }
+        Some(Value::Number(n)) => {
+            let v = n.as_f64().map(|x| x as f32).ok_or_else(|| {
+                invalid(format!("output_lang_bias is not a number: {n}")).at("output_lang_bias")
+            })?;
+            Some(script::Strength::soft(v).map_err(|e| invalid(e).at("output_lang_bias"))?)
+        }
+        Some(v) => {
+            return Err(invalid(format!(
+                "output_lang_bias must be \"hard\" or a finite negative number, not {v}"
+            ))
+            .at("output_lang_bias"));
+        }
+    };
+    let req_scope = match o.get("output_lang_scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            Some(script::Scope::parse(s).map_err(|e| invalid(e).at("output_lang_scope"))?)
+        }
+        Some(v) => {
+            return Err(invalid(format!(
+                "output_lang_scope must be \"answer\" or \"all\", not {v}"
+            ))
+            .at("output_lang_scope"));
+        }
+    };
+    let Some(scripts) = scripts else {
+        if req_bias.is_some() {
+            return Err(invalid(
+                "output_lang_bias requires output_lang to be active (set output_lang or start the \
+                 server with --output-lang)",
+            )
+            .at("output_lang_bias"));
+        }
+        if req_scope.is_some() {
+            return Err(invalid(
+                "output_lang_scope requires output_lang to be active (set output_lang or start \
+                 the server with --output-lang)",
+            )
+            .at("output_lang_scope"));
+        }
+        return Ok(None);
+    };
+    let default = state.script_filter;
+    let strength = req_bias.unwrap_or_else(|| default.map_or_default(|f| f.strength));
+    let scope = req_scope.unwrap_or_else(|| default.map_or_default(|f| f.scope));
+    let compiled = state.script_cache.get(&*state.tok, scripts);
+    Ok(Some(script::ActiveScript {
+        compiled,
+        strength,
+        scope,
+    }))
 }
 
 /// `reasoning_budget`: absent or `null` unrestricted, `-1` unrestricted
@@ -2544,6 +2649,7 @@ fn default_params(state: &State) -> GenParams {
         logprobs: None,
         constraint: None,
         logit_bias: Vec::new(),
+        script: None,
     }
 }
 
@@ -2652,6 +2758,17 @@ fn props(state: &State) -> Value {
     });
     if let Some(side) = &state.side {
         props["embedding_model"] = json!({ "alias": side.name, "path": side.path });
+    }
+    if let Some(f) = state.script_filter {
+        let bias = match f.strength {
+            script::Strength::Hard => json!("hard"),
+            script::Strength::Soft(b) => json!(f64::from(b)),
+        };
+        props["output_lang"] = json!({
+            "lang": f.scripts.describe(),
+            "bias": bias,
+            "scope": f.scope.as_str(),
+        });
     }
     props
 }
@@ -5002,7 +5119,11 @@ fn completion_plan(state: &State, b: &Map<String, Value>) -> Result<CompletionPl
         .constraint
         .as_ref()
         .is_some_and(constrain::Constraint::follows_reasoning);
-    if p.reasoning_budget.is_some() || p.reasoning_loop || after_span {
+    let script_after_span = p
+        .script
+        .as_ref()
+        .is_some_and(|s| s.scope == script::Scope::Answer);
+    if p.reasoning_budget.is_some() || p.reasoning_loop || after_span || script_after_span {
         let text = match b.get("prompt") {
             Some(Value::String(s)) => s.clone(),
             _ => state.tok.decode(&ids),

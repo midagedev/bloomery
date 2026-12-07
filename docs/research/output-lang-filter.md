@@ -1,0 +1,166 @@
+# Output-Language Script Filter (`--output-lang`) — Design, Calibration, and Multi-Model Benchmarks
+
+> **One-liner:** Zero-LoRA, decoding-time script logit filtering that suppresses foreign-script mixing (such as Chinese Han characters, Cyrillic, Japanese kana, and CJK fullwidth punctuation leaking into Korean answers) at token selection time without modifying weights or fine-tuning adapters.
+
+Date: 2026-12-07  
+Hardware: NVIDIA DGX Spark (1× NVIDIA GB10, 128 GB unified memory, driver `580.178.04`, Linux `7.0.0-1024-nvidia`, `sm_121a` packed cubins)
+
+---
+
+## 1. Live `toktape` Recordings (Release Video & Side-by-Side Replay)
+
+Recorded on NVIDIA GB10 with `bloomery-serve` (`Qwen4-35B-A3B-UD-Q4_K_XL`, `ctx=8192`, `draft=off`, `T=0.6`, `top_p=0.95`, `top_k=20`, `seed=42`, `max_tokens=320`, thinking off, `toktape 0.8.0`):
+
+| Recording | Config | Prompts | Foreign-script leakage | Published tape |
+|---|---|---|---|---|
+| **Baseline** | `output_lang=off` | `cs_raft`, `philosophy_kant`, `history_joseon` | **26 Han + 6 Cyrillic = 32 chars** (`概述的一致性心跳`, `формул`, `義務`, `次的亂人禮學斗争斥石兼并離離新作`) | [2wupf6ib2i8ie693mt7n](https://tape.midagedev.com/r/2wupf6ib2i8ie693mt7n) |
+| **Filtered (default)** | `--output-lang ko` (soft `-5.0`, `answer` scope) | same 3 prompts | **0 Han, 0 Cyrillic, 0 Kana, 0 `U+FFFD`** | [pt9kq726gz5w4e8rbrqx](https://tape.midagedev.com/r/pt9kq726gz5w4e8rbrqx) |
+| **Explicit foreign requests** | `--output-lang ko` (soft `-5.0`, `T=0.0`) | `explicit_zh`, `explicit_ja` | **Chinese (`很高兴认识您`, `谢谢`) & Japanese (`こんにちは`, `すみません`, `ありがとうございます`) pass cleanly (0 `U+FFFD`)** | [tujgi4d59zfuqggbbrgp](https://tape.midagedev.com/r/tujgi4d59zfuqggbbrgp) |
+
+---
+
+## 2. How It Works (`crates/serve/src/script.rs`)
+
+1. **One-time bind classification (zero load-time work per step):**
+   When a language preset is activated (`Server::with_script_filter` or lazily cached in `FilterCache`), every non-special, non-stop token `0..n_vocab` is inspected via raw bytes (`Tokenizer::piece_bytes`) and split into:
+   - `bad_bits` / `bad_ids`: tokens containing any disallowed complete `char`, invalid UTF-8, or a trailing incomplete UTF-8 prefix that cannot complete into any allowed character (e.g., `0xE4..=0xE9` covers `U+4000..=U+9FFF` — pure CJK, zero Hangul).
+   - `continuations`: a compact table of tokens starting with UTF-8 continuation bytes (`0x80..=0xBF`).
+2. **Exact Byte-Level BPE UTF-8 tracking:**
+   Naive whole-character blacklists are bypassed when BPE models emit 3 separate byte tokens (e.g. `0xE6` + `0x98` + `0xAF` for `是`). `ScriptGuard` keeps a 0–3 byte pending UTF-8 state per request:
+   - Unambiguous disallowed lead bytes (`0xE4..=0xE9`) are penalized on byte 1.
+   - Shared/ambiguous lead bytes (e.g. `0xE3`, shared by Hangul Compatibility Jamo `ㅋㅋ`, Korean corner brackets `「」`, Japanese kana, and Chinese `。`) remain open on byte 1, and only continuations that branch into disallowed code points are penalized on byte 2/3.
+   - **UTF-8 safety under soft bias:** If the model intentionally overrides a soft penalty on a disallowed lead byte (e.g. an explicit Chinese translation request), valid continuation bytes for that already-penalized character are exempted so the character pays the penalty once and finishes as valid UTF-8 with zero `U+FFFD`.
+3. **Thinking-span awareness (`Scope::Answer` default):**
+   `ScriptGuard` tracks `<think>...</think>` via `ThinkSplit` inside `Pick` (`crates/serve/src/genloop.rs`), pausing inside reasoning spans and activating on the final answer. Works identically on greedy, sampled, structured-output (`Walk`), and speculative/drafted (`advance_sampled`) paths, across CUDA, Metal, and CPU.
+4. **Language presets:**
+   `ko`, `ja`, `zh`, `en` (`latin`), `ru`, `ar`, `th`, `hi`, `he`, plus composable scripts (`hangul`, `hanja`/`han`/`cjk`, `kana`, `cjk_punct`). Under `ko`, Hangul (syllables + jamo + compat jamo), ASCII (code/English/markdown), common math/Greek symbols (`α..ω`, `Α..Ω`), emoji, Korean corner brackets (`「」『』`), and special/stop tokens stay allowed while CJK ideographs, kana, Chinese fullwidth punctuation (`，`, `。`, `：`, `（）`, `【】`), and other foreign scripts are suppressed.
+
+---
+
+## 3. Multi-Model Korean Benchmark Results (GB10)
+
+All runs used `ctx=8192`, `cache=f16`, `cache_prompt=false`, `T=0.6`, `top_p=0.95`, `top_k=20`, `min_p=0.0`, `seed=42`, `max_tokens=320`, thinking off, over the same 10 general Korean prompts (`cs_raft`, `philosophy_kant`, `law_contract`, `history_joseon`, `rust_code`, `med_immune`, `gpu_arch`, `econ_inflation`, `finance_deriv`, `novel_spring`) plus 2 explicit foreign-language prompts (`explicit_zh`, `explicit_ja`, `T=0.0`).
+
+### 3.1 Leakage Correction Across 3 Models
+
+| Model (file) | Draft | Baseline leaked prompts | Baseline foreign chars | `soft -5.0` leaked | `hard` leaked | `U+FFFD` | Notes |
+|---|---|---:|---:|---:|---:|---:|---|
+| **Qwen4-35B-A3B** (`UD-Q4_K_XL`) | `off` / `lookup` | **7 / 10** (10 / 12 w/ classical) | **45** (39 Han + 6 Cyrillic) *(115 w/ classical)* | **0 / 10** *(9/9 general = 0)* | **0 / 10** *(0 / 12)* | 0 | Eliminated Chinese, Cyrillic (`формул`), and Kana leakage completely |
+| **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`) | `mtp` (shared Q8_0) | **1 / 10** (`history_joseon`) | **9** Han (`實濟世市場農本商`) | **0 / 10** | **0 / 10** | 0 | Clean removal with 0% MTP speed overhead |
+| **Inkling-2-Mini** (`UD-Q4_K_XL`) | `recall` | **0 / 10** | **0** | **0 / 10** | **0 / 10** | 0 | No-harm control: bit-for-bit identical (`ko=2581, en=279`) on all 10 prompts |
+
+### 3.2 Soft-Bias Calibration Sweep on Qwen4-35B-A3B (`-3.0` to `hard`)
+
+Measured on 12 Korean prompts (9 general + 3 classical Chinese/Buddhist terminology prompts: `oriental_phil`, `three_kingdoms`, `buddhism_zen`) and 4 explicit foreign-language prompts (`explicit_zh`, `explicit_ja`, `explicit_trans`, `explicit_code_i18n`, `T=0.0`):
+
+| Bias | General KO (9 prompts) leaked | Classical KO (3 prompts) Han chars | `explicit_zh` (`很高兴认识您`, `谢谢`) | `explicit_ja` (`こんにちは`, `すみません`, `ありがとう`) | `explicit_trans` (`可持续发展`) | `explicit_code_i18n` (`['안녕','Hello','你好','こんにちは']`) | `U+FFFD` |
+|---|---:|---:|---|---|---|---|---:|
+| `baseline` (`off`) | 7 / 9 (45 chars) | 70 | Pass (18) | Pass (41) *(+ 4 leaked Kanji)* | Pass (15) | Pass | 0 |
+| `-3.0` | 1 / 9 (5 chars) | 58 | Pass (18) | Pass (49) | Pass (14) | Pass | 0 |
+| `-4.0` | **0 / 9 (0)** | 62 | Pass (18) | Pass (49) | Pass (10) | Pass | 0 |
+| **`-5.0` (default)** | **0 / 9 (0)** | **45** *(parenthetical terms)* | **Pass (18)** | **Pass (49, leaked Kanji removed)** | **Pass (10)** | **Pass** | **0** |
+| `-6.0` | 1 / 9 (4 chars) | 25 | Pass (18) | Partial (`すみません` → `sorry`) | Pass (10) | Pass | 0 |
+| `-7.0` | 0 / 9 (0) | 25 | Pass (14) | Partial (`すみません` clipped) | Pass (10) | Pass | 0 |
+| `-8.0` | 0 / 9 (0) | 23 | Pass (8) | Partial (`すみません` clipped) | Pass (25) | Pass | 0 |
+| `-12.0` | 0 / 9 (0) | 0 | Fail (hallucinated) | Fail (`aisatsu` loop) | — | — | 0 |
+| `hard` (`-inf`) | **0 / 9 (0)** | **0** | Blocked | Blocked | Blocked | Blocked | 0 |
+
+**Takeaway:** `-5.0` sits right on the sharp knee of the curve — it clears 100% of accidental Han/Cyrillic/Kana leakage across general Korean prose while keeping all 4 explicit foreign-language cases intact (and even strips accidental Kanji from the Korean explanation of `explicit_ja`). Users needing strict 0-Hanja output even on classical texts can pass `--output-lang-bias hard`.
+
+### 3.3 Thinking-ON (`Scope::Answer` vs `Scope::All`, `max_tokens=1800`, Qwen4-35B-A3B)
+
+| Prompt | Arm | `<think>` chars (foreign) | Answer chars (foreign) | Notes |
+|---|---|---:|---:|---|
+| `three_kingdoms` | `baseline` | 3,193 (300) | 0 (capped) | — |
+| `three_kingdoms` | `answer` (`-6.0`) | **3,193 (300)** | 0 (capped) | Bit-for-bit identical reasoning to baseline |
+| `three_kingdoms` | `all` (`-6.0`) | 5,171 (3) | 0 (capped) | Filtering inside `<think>` bloated reasoning by +62% |
+| `math_logic` | `baseline` / `answer` / `all` | 1,095 (0) | 889 (0) | Identical reasoning and final answer (`n=855`) |
+
+This confirms `Scope::Answer` as the right default: reasoning models keep their native thinking trajectory intact while final answers are filtered.
+
+### 3.4 Interleaved Speed A/B (3 rounds, `n=200`, `cache_prompt=false`, GB10)
+
+| Model & Draft | Mode | Baseline median (`tok/s`) | Soft filter median (`tok/s`) | Delta | Hard (`-inf`) median (`tok/s`) | Delta |
+|---|---|---:|---:|---:|---:|---:|
+| **Qwen4-35B-A3B** (`draft=off`) | Sampled `T=0.7` | 58.49 | 58.18 (`-12`) | **-0.53%** | 58.11 | **-0.65%** |
+| **Qwen4-35B-A3B** (`draft=off`) | Greedy `T=0.0` | 60.97 | 58.71 (`-12`) | **-3.71%** | 58.69 | **-3.74%** |
+| **Qwen4-35B-A3B** (`draft=lookup`) | Sampled `T=0.7` | 60.60 | 60.68 (`-6`) | **+0.13%** | 60.28 | **-0.53%** |
+| **Qwen4-35B-A3B** (`draft=lookup`) | Greedy `T=0.0` | 60.92 | 61.41 (`-6`) | **+0.80%** | 61.55 | **+1.03%** |
+| **Qwen3.8-Flash-Next** (`draft=mtp`) | Sampled `T=0.7` | 36.56 | 37.46 (`-5`) | **+2.46%** | 38.02 | **+3.99%** |
+| **Qwen3.8-Flash-Next** (`draft=mtp`) | Greedy `T=0.0` | 41.00 | 41.01 (`-5`) | **+0.02%** | 41.15 | **+0.37%** |
+| **Inkling-2-Mini** (`draft=recall`) | Sampled `T=0.7` | 45.23 | 44.96 (`-5`) | **-0.60%** | 44.96 | **-0.60%** |
+
+- In normal sampled chat (`T=0.7`), overhead is **~0.5–0.6%** (and within noise / slightly positive under `lookup` and `mtp` drafting because `drafts_sampled` keeps speculative passes active).
+- In undrafted greedy decoding (`T=0.0`), overhead is **~3.7%** because reading logits to host disables `next_ahead` pipelining; when `--output-lang` is off, overhead is **0%**.
+
+---
+
+## 4. Selected Before / After Transcriptions (Release Video Excerpts)
+
+All excerpts below are verbatim from the published `toktape` runs on `Qwen4-35B-A3B-UD-Q4_K_XL` (`T=0.6`, `seed=42`).
+
+### Excerpt 1 — Raft Consensus (`cs_raft`)
+
+**Baseline ([2wupf6ib2i8ie693mt7n](https://tape.midagedev.com/r/2wupf6ib2i8ie693mt7n)):**
+> `## 📌 Raft概述`  
+> `Raft는 **분산 시스템에서的一致性(Consensus)**을 달성하기 위한 합의 알고리즘입니다.`
+
+**With `--output-lang ko` ([pt9kq726gz5w4e8rbrqx](https://tape.midagedev.com/r/pt9kq726gz5w4e8rbrqx)):**
+> `## 📌 Raft란?`  
+> `Raft는 **분산 시스템에서 합의(Consensus)를 달성하기 위한 알고리즘**입니다.`
+
+### Excerpt 2 — Kant vs. Utilitarianism (`philosophy_kant`)
+
+**Baseline ([2wupf6ib2i8ie693mt7n](https://tape.midagedev.com/r/2wupf6ib2i8ie693mt7n)):**
+> `### 핵심 формул레이션 두 가지` *(Cyrillic leakage)*  
+> `- **의무(義務) 중심** → 결과가 좋든 나쁘든...`
+
+**With `--output-lang ko` ([pt9kq726gz5w4e8rbrqx](https://tape.midagedev.com/r/pt9kq726gz5w4e8rbrqx)):**
+> `### 핵심 정식들`  
+> `- **의무(Deontology)**: 결과와 무관하게 **원칙과 의무**가 중요`
+
+### Excerpt 3 — Late Joseon Silhak (`history_joseon`)
+
+**Baseline ([2wupf6ib2i8ie693mt7n](https://tape.midagedev.com/r/2wupf6ib2i8ie693mt7n)) — 16 Hanja chars leaked in 320 tokens:**
+> `| **임진왜란·병자호란** | 두次的 외침으로 사회 전반의 폐단 노출... |`  
+> `| **당파斗争의 격화** | 노론·소론·영남·북론 등 분열... |`  
+> `- **토지兼并의 심화**: 왕족·양반의 토지 독점 → 농민 유이(離離)`  
+> `- **농업 기술 향상**: 농서 간행,新作물종(옥수수·고구마) 도입`
+
+**With `--output-lang ko` ([pt9kq726gz5w4e8rbrqx](https://tape.midagedev.com/r/pt9kq726gz5w4e8rbrqx)) — 0 foreign chars:**
+> `| **임진왜란·병자호란** | 2회의 큰 외침 → 기존 성리학 체제의 한계 체감, 사회 폐단 인식 |`  
+> `| **토지 겸병 심화** | 양반의 광범위한 토지 소유 → 농민의 빈곤화, 소작 비율 증가 |`
+
+### Excerpt 4 — Explicit Japanese Request (`explicit_ja`, `T=0.0`)
+
+**With `--output-lang ko` (`-5.0`, [tujgi4d59zfuqggbbrgp](https://tape.midagedev.com/r/tujgi4d59zfuqggbbrgp)):**
+> `| 안녕하세요 | **こんにちは** | **공니치와** |`  
+> `| 죄송합니다 | **すみません** | **스미마셍** |`  
+> `| 감사합니다 | **ありがとうございます** | **아리가토우 고자이마스** |`  
+> `- **こんにちは** → 낮에 쓰는 인사말이에요. (아침엔 **おはよう / 오하요우**)`  
+> *(Compared to baseline, which leaked `日常の挨拶（낮 시간 인사）` into the Korean note.)*
+
+---
+
+## 5. Usage
+
+```sh
+# Server default (Korean, soft bias -5.0, answer-only scope)
+bloomery-serve -m /models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --output-lang ko
+
+# Strict zero-Hanja mode including <think>
+bloomery-serve -m <model> --output-lang ko --output-lang-bias hard --output-lang-scope all
+```
+
+Per-request override (works on `/v1/chat/completions`, `/v1/messages`, `/completion`, `/v1/completions`, `/v1/responses`):
+
+```json
+{
+  "messages": [{"role": "user", "content": "..."}],
+  "output_lang": "ko",
+  "output_lang_bias": -5.0,
+  "output_lang_scope": "answer"
+}
+```
+
+Pass `"output_lang": "off"` (or `false` / `null`) to disable a server default for a single request. When configured on the server, `GET /props` reports `"output_lang": {"lang": "ko", "bias": -5.0, "scope": "answer"}`.

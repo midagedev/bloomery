@@ -78,7 +78,8 @@ const NAME: &str = "bloomery-serve-host";
 
 const USAGE: &str = "usage: bloomery-serve --model host [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
-                     [--queue-depth Q] [--plan] [--api-key KEY] [--api-key-file FNAME]";
+                     [--queue-depth Q] [--plan] [--api-key KEY] [--api-key-file FNAME] \
+                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE]";
 
 /// The levers this seat acts on: the start screen and how a structured-output
 /// request's fixed runs are fed.
@@ -324,6 +325,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             queue_depth: a.queue_depth,
             schema_jump: levers.schema_jump(),
             side: None,
+            script_filter: a.script_filter,
         },
     )?
     // The seat refuses `--embd-model`, `--embd-hf` and `--slot-save-path` ([`parse`], [`run`]), so

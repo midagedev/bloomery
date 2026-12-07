@@ -293,6 +293,7 @@ fn params(constraint: Option<Constraint>, think: ThinkEntry) -> GenParams {
         logprobs: None,
         constraint,
         logit_bias: Vec::new(),
+        script: None,
     }
 }
 

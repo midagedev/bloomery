@@ -325,7 +325,8 @@ const USAGE: &str = "usage: bloomery-serve [--model glm] [--host H] [--port P] \
                      [--chat-template-file PATH] [--prefill batch|steps] [--parallel N|auto] \
                      [--slot-ctx S] [--queue-depth Q] [--plan] [--mmproj FILE | --no-mmproj] \
                      [--image-min-tokens N] [--image-max-tokens N] [--api-key KEY] \
-                     [--api-key-file FNAME]";
+                     [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
+                     [--output-lang-scope SCOPE]";
 
 /// `generate_glm5next`'s default context: the unset draft rule reads a
 /// slot's window bound at it before the context is chosen.
@@ -748,6 +749,8 @@ pub(crate) struct Args {
     /// `--api-key`/`--api-key-file`: the keys every request is checked
     /// against ([`serve::flag::ApiKeys`]).
     api_keys: serve::flag::ApiKeys,
+    /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`: default script filter.
+    script_filter: Option<serve::script::ScriptFilter>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, GateError> {
@@ -767,8 +770,10 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
         queue_depth: None,
         vision: vision_seat::Flags::default(),
         api_keys: serve::flag::ApiKeys::default(),
+        script_filter: None,
     };
     let mut slots = SlotFlags::default();
+    let mut script = serve::flag::ScriptFlags::default();
     let mut it = args.iter().map(|s| s.as_str());
     while let Some(flag) = it.next() {
         if flag == "--help" || flag == "-h" {
@@ -794,6 +799,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
             "--slot-save-path" => a.slot_save_path = Some(PathBuf::from(v)),
             "--queue-depth" => a.queue_depth = Some(number(flag, v)?),
             f if serve::flag::KEYS.contains(&f) => a.api_keys.add(f, v)?,
+            f if serve::flag::SCRIPT.contains(&f) => script.add(f, v)?,
             "--park-ram" => {
                 return Err(format!(
                     "--park-ram {v}: it holds the states of slots that take the model in turns; \
@@ -812,6 +818,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
         }
     }
     (a.ctx, a.parallel, a.auto) = slots.asked(a.ctx)?;
+    a.script_filter = script.finish()?;
     if a.ctx == Some(0) {
         return Err("--ctx 0: the stores hold no position".into());
     }
@@ -1185,6 +1192,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             queue_depth: a.queue_depth,
             schema_jump: levers.schema_jump(),
             side,
+            script_filter: a.script_filter,
         },
     )?;
     Record::new(&record::LISTENING_GLM)

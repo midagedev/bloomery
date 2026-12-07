@@ -286,7 +286,8 @@ const USAGE: &str = "usage: bloomery-serve-ds41 [--host H] [--port P] \
                      [--cache-ram MIB] [--parallel N|auto] [--slot-ctx S] [--queue-depth Q] [--plan] \
                      [--slot-save-path DIR] [--chat-template-file PATH] \
                      [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N] [--api-key KEY] \
-                     [--api-key-file FNAME]";
+                     [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
+                     [--output-lang-scope SCOPE]";
 
 /// What the server says when it serves the chat template (the file's, or
 /// `--chat-template-file`'s) with its DSML tags respelled ([`respell`]).
@@ -342,6 +343,8 @@ pub(crate) struct Args {
     /// `--plan`: the lines before the load (`ctx`, `parallel`), then exit;
     /// nothing is opened on a card.
     plan_only: bool,
+    /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`: default script filter.
+    script_filter: Option<serve::script::ScriptFilter>,
 }
 
 /// The flags of `args`, and `--place`'s word: the placement is chosen against the devices
@@ -363,10 +366,12 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
         vision: vision_seat::Flags::default(),
         api_keys: serve::flag::ApiKeys::default(),
         plan_only: false,
+        script_filter: None,
     };
     let mut park_ram = false;
     let mut place_flag = None;
     let mut slots = SlotFlags::default();
+    let mut script = serve::flag::ScriptFlags::default();
     let mut it = args.iter().map(|s| s.as_str());
     while let Some(flag) = it.next() {
         if flag == "--help" || flag == "-h" {
@@ -393,6 +398,7 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
             "--slot-save-path" => a.slot_save_path = Some(PathBuf::from(v)),
             TemplateFile::FLAG => a.template_file.set(v),
             f if serve::flag::KEYS.contains(&f) => a.api_keys.add(f, v)?,
+            f if serve::flag::SCRIPT.contains(&f) => script.add(f, v)?,
             "--park-ram" => {
                 mib_bytes(flag, v)?;
                 park_ram = true;
@@ -402,6 +408,7 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
         }
     }
     (a.ctx, a.parallel, a.auto) = slots.asked(a.ctx)?;
+    a.script_filter = script.finish()?;
     if park_ram {
         return Err(
             "--park-ram holds the states of slots that take the model in turns; this seat's \
@@ -933,6 +940,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             queue_depth: a.queue_depth,
             schema_jump: levers.schema_jump(),
             side,
+            script_filter: a.script_filter,
         },
     )?;
     Record::new(&record::LISTENING)

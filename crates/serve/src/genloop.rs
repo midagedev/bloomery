@@ -129,6 +129,7 @@ use crate::media::{Held, MediaFeed, MediaSpan, common_prefix, keep_whole_spans};
 use crate::promptcache::{PromptCache, Taken};
 use crate::reasoning::{ThinkEntry, ThinkSplit, ThinkTags};
 use crate::sampling;
+use crate::script::{ActiveScript, ScriptGuard};
 use crate::slotfile::{self, Counting};
 use crate::stop::{Pushed, StopScan};
 
@@ -181,6 +182,8 @@ pub(crate) struct GenParams {
     /// OpenAI's `logit_bias`: each id's addition to its logit before every
     /// pick, by id, none zero; empty changes nothing.
     pub logit_bias: Vec<(u32, f32)>,
+    /// Output-language script filter (`output_lang`), `None` when disabled.
+    pub script: Option<ActiveScript>,
 }
 
 /// llama-server's `timings` object, as the server clocked it.
@@ -507,11 +510,11 @@ impl Bias {
     /// other copy keeps the signs.
     fn apply(&self, logits: &[f32], greedy: bool, row: &mut Vec<f32>) {
         row.clear();
-        row.extend(
-            logits
-                .iter()
-                .map(|&l| if greedy && l == 0.0 { 0.0 } else { l }),
-        );
+        if greedy {
+            row.extend(logits.iter().map(|&l| if l == 0.0 { 0.0 } else { l }));
+        } else {
+            row.extend_from_slice(logits);
+        }
         let at = |id: u32| usize::try_from(id).ok();
         for &(id, b) in &self.add {
             if let Some(l) = at(id).and_then(|i| row.get_mut(i)) {
@@ -561,6 +564,8 @@ struct Pick {
     /// The request's change to its rows: its `logit_bias`, and the stop ids
     /// under `ignore_eos`.
     bias: Bias,
+    /// Stateful output-language script filter (`output_lang`), `None` when disabled.
+    script: Option<ScriptGuard>,
     /// Whether the request is greedy: one that changes its rows draws
     /// through [`biased`] only where the change can move the engine's argmax
     /// ([`Bias::moves`]).
@@ -632,9 +637,14 @@ struct FreeText {
 
 impl Pick {
     /// Whether the request reads its rows: it draws (it samples or changes
-    /// its rows), asks for probabilities or follows a program.
+    /// its rows), asks for probabilities, follows a program, or runs an
+    /// output-language script filter.
     fn reads_rows(&self) -> bool {
-        self.sampler.is_some() || self.probs.is_some() || self.walk.is_some() || self.held.is_some()
+        self.sampler.is_some()
+            || self.probs.is_some()
+            || self.walk.is_some()
+            || self.held.is_some()
+            || self.script.is_some()
     }
 
     /// The id taken from `row` for the next generated token: `forced` when
@@ -650,6 +660,9 @@ impl Pick {
         let id = forced.unwrap_or_else(|| self.choose(row, history, g));
         if let Some(c) = self.probs.as_mut() {
             c.pick(id, row);
+        }
+        if let Some(s) = self.script.as_mut() {
+            s.observe(id);
         }
         self.answered += 1;
         if free && let Err(e) = self.read(id) {
@@ -720,10 +733,14 @@ impl Pick {
         if let Some(walk) = self.walk.as_mut()
             && !walk.in_free_text()
         {
-            let row = if self.bias.add.is_empty() || walk.fixed_next() {
+            let script_active = self.script.as_ref().is_some_and(ScriptGuard::active);
+            let row = if (self.bias.add.is_empty() && !script_active) || walk.fixed_next() {
                 row
             } else {
                 self.bias.apply(row, false, &mut self.biased_row);
+                if let Some(s) = self.script.as_mut() {
+                    s.apply(&mut self.biased_row);
+                }
                 &self.biased_row
             };
             let picked = match self.sampler.as_mut() {
@@ -743,14 +760,20 @@ impl Pick {
             });
         }
         // Free text is one path: an unwatched request's, a held program's
-        // reasoning and a waiting watch's. A program's request keeps its bias
-        // out of its sampler, as the walk applies it ([`Gen::new`]), so its
+        // reasoning and a waiting watch's. A program's or script-filtered
+        // request keeps its bias out of its sampler ([`Gen::new`]), so its
         // free text draws from the copy made here by [`biased`]'s rule.
-        let moves = g.is_none_or(|g| self.bias.moves(g));
+        let script_active = self.script.as_ref().is_some_and(ScriptGuard::active);
+        let moves = g
+            .is_none_or(|g| self.bias.moves(g) || self.script.as_ref().is_some_and(|s| s.moves(g)));
         let program = self.walk.is_some() || self.held.is_some();
-        let biased = program && !self.bias.is_empty() && (!self.greedy || moves);
+        let has_inline_bias = (program || self.script.is_some()) && !self.bias.is_empty();
+        let biased = (has_inline_bias || script_active) && (!self.greedy || moves);
         let row = if biased {
             self.bias.apply(row, self.greedy, &mut self.biased_row);
+            if let Some(s) = self.script.as_mut() {
+                s.apply(&mut self.biased_row);
+            }
             &self.biased_row
         } else {
             row
@@ -801,6 +824,8 @@ fn plain_why(p: &GenParams, greedy: bool, pick: &Pick) -> &'static str {
         "ignore_eos"
     } else if !p.logit_bias.is_empty() {
         "logit_bias"
+    } else if p.script.is_some() {
+        "output_lang"
     } else if !greedy {
         "sampling"
     } else if pick.probs.is_some() {
@@ -2424,7 +2449,7 @@ pub(crate) struct Gen {
 /// anywhere in the row.
 fn best_read(p: &GenParams, bias: &Bias, greedy: bool) -> Option<usize> {
     let raises = bias.add.iter().any(|&(_, b)| b > 0.0);
-    if p.logprobs.is_some() || p.constraint.is_some() || raises {
+    if p.logprobs.is_some() || p.constraint.is_some() || p.script.is_some() || raises {
         return None;
     }
     let k = if greedy { 1 } else { p.sampling.best_read()? };
@@ -2460,8 +2485,8 @@ impl Gen {
         };
         let greedy = sampler.is_none();
         let best = best_read(p, &bias, greedy);
-        // A program picks from its own biased copy of the row ([`Pick::choose`]).
-        let sampler = if bias.is_empty() || p.constraint.is_some() {
+        // A program or script filter picks from its own biased copy of the row ([`Pick::choose`]).
+        let sampler = if bias.is_empty() || p.constraint.is_some() || p.script.is_some() {
             sampler
         } else {
             Some(biased(sampler, bias.clone()))
@@ -2496,9 +2521,19 @@ impl Gen {
                 vocab: Arc::clone(&slot.vocab),
                 split: held.is_some().then(split),
             });
+        let script = p.script.as_ref().map(|active| {
+            ScriptGuard::new(
+                active,
+                Arc::clone(&slot.vocab),
+                p.think_entry,
+                p.think,
+                p.think_split.clone(),
+            )
+        });
         let pick = Pick {
             sampler,
             bias,
+            script,
             greedy,
             probs: p.logprobs.as_ref().map(Ask::collector),
             walk,
@@ -2604,8 +2639,15 @@ impl Gen {
     /// free text take the engine's argmax.
     pub(crate) fn logits_out(&mut self) -> Option<&mut [f32]> {
         let k = &mut self.pick;
+        let script_active = k.script.as_ref().is_some_and(ScriptGuard::active);
         let unread = k.walk.as_mut().is_some_and(Walk::fixed_next)
-            || (k.in_free_text() && k.greedy && k.bias.is_empty());
+            || (k.in_free_text() && k.greedy && k.bias.is_empty() && !script_active)
+            || (k.greedy
+                && k.sampler.is_none()
+                && k.bias.is_empty()
+                && k.walk.is_none()
+                && k.held.is_none()
+                && !script_active);
         if unread && k.probs.is_none() {
             return None;
         }
@@ -3898,6 +3940,7 @@ mod cache_tests {
             logprobs: None,
             constraint: None,
             logit_bias: Vec::new(),
+            script: None,
         };
         let factory = sampling::reference_factory();
         let mut tim = Timings::default();
@@ -4080,6 +4123,7 @@ mod cache_tests {
             logprobs: None,
             constraint: None,
             logit_bias: Vec::new(),
+            script: None,
         };
         let mut tim = Timings::default();
         let r = generate(
@@ -4185,6 +4229,7 @@ mod cache_tests {
             logprobs: None,
             constraint: None,
             logit_bias: Vec::new(),
+            script: None,
         };
         let factory = sampling::reference_factory();
         let mut tim = Timings::default();
@@ -4228,6 +4273,7 @@ mod cache_tests {
             logprobs: Some(Ask::new(2, MockTokenizer.n_vocab())),
             constraint: None,
             logit_bias: Vec::new(),
+            script: None,
         };
         let mut tim = Timings::default();
         generate(
@@ -4933,6 +4979,7 @@ mod media_tests {
             logprobs: None,
             constraint: None,
             logit_bias: Vec::new(),
+            script: None,
         };
         let factory = sampling::reference_factory();
         let sampler = sampler_of(&factory, &params).expect("the reference refuses none");
@@ -5403,6 +5450,7 @@ mod think_tests {
             logprobs: None,
             constraint: None,
             logit_bias: Vec::new(),
+            script: None,
         };
         set(&mut p);
         let mut tim = Timings::default();
@@ -5778,6 +5826,7 @@ mod sampled_tests {
                 logprobs: None,
                 constraint: None,
                 logit_bias: Vec::new(),
+                script: None,
             };
             let mut tim = Timings::default();
             generate(
@@ -5827,6 +5876,7 @@ mod sampled_tests {
                 logprobs: None,
                 constraint: None,
                 logit_bias: Vec::new(),
+                script: None,
             };
             let mut tim = Timings::default();
             generate(
@@ -5938,6 +5988,7 @@ mod sampled_tests {
             logprobs: None,
             constraint: None,
             logit_bias: Vec::new(),
+            script: None,
         };
         let mut text = String::new();
         let mut specials = Vec::new();
