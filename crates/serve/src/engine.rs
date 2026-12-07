@@ -552,6 +552,15 @@ pub trait Engine: Send {
     fn residency_reset(&mut self) -> Result<Option<ResidencyReset>, EngineError> {
         Ok(None)
     }
+    /// The device bytes this engine's resets have given back to the card's pool over its life
+    /// (`--kv-giveback reset`: the card experts a long sequence demoted for its K/V pages,
+    /// restored when a reset ended it), a total that only grows. `None` (the default): the
+    /// engine has no give-back, and `POST /cache/clear` answers `gave_back: null`; `Some(0)`
+    /// is an engine with one that has given nothing back (the flag is off, or no reset owed
+    /// any). A clear reads it around its resets and reports the difference.
+    fn gave_back_bytes(&self) -> Option<u64> {
+        None
+    }
     /// The server's last call, made once its engine thread leaves its loop,
     /// which leaves the engine to the process exit: prints the records the
     /// engine still holds of its last requests, then ends the load on every

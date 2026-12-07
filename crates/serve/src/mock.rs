@@ -120,6 +120,21 @@ pub struct MockEngine {
     /// the context already: a `next_ahead` of it next takes it, and any
     /// other call leaves it there.
     stepped: Option<u32>,
+    /// Its K/V give-back, when it has one ([`MockEngine::with_giveback`]), and the bytes its
+    /// resets have given back so far.
+    giveback: Option<MockGiveback>,
+    gave_back: u64,
+}
+
+/// What a mock's K/V give-back does at a reset ([`MockEngine::with_giveback`]): the seat's
+/// `--kv-giveback`, as a number a test can set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MockGiveback {
+    /// The mock has a give-back and the flag is off: a reset gives nothing back.
+    Off,
+    /// `--kv-giveback reset`: a reset of a sequence that held more than `floor` positions gives
+    /// back `bytes`; a shorter one owed nothing and gives back none.
+    Reset { floor: usize, bytes: u64 },
 }
 
 /// The mock's copy stream: how long a copy takes, what the engine saw, and
@@ -272,6 +287,18 @@ impl MockEngine {
             shares: false,
             runs_ahead: false,
             stepped: None,
+            giveback: None,
+            gave_back: 0,
+        }
+    }
+
+    /// The same mock with a K/V give-back ([`Engine::gave_back_bytes`] answers `Some`): `give`
+    /// says what a reset gives back.
+    #[must_use]
+    pub fn with_giveback(self, give: MockGiveback) -> Self {
+        MockEngine {
+            giveback: Some(give),
+            ..self
         }
     }
 
@@ -675,8 +702,17 @@ impl Engine for MockEngine {
     fn reset(&mut self) -> Result<(), EngineError> {
         self.rewrites();
         self.stepped = None;
+        if let Some(MockGiveback::Reset { floor, bytes }) = self.giveback
+            && self.ctx.len() > floor
+        {
+            self.gave_back += bytes;
+        }
         self.ctx.clear();
         Ok(())
+    }
+
+    fn gave_back_bytes(&self) -> Option<u64> {
+        self.giveback.map(|_| self.gave_back)
     }
 
     fn keepable(&self, n: usize) -> usize {

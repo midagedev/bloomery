@@ -103,6 +103,7 @@ use runtime::layer::hosted;
 use runtime::seqstate::{Floors, Kept, Price, Take};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[path = "loop_cd.rs"]
 mod loop_cd;
@@ -3196,13 +3197,18 @@ impl ChainBody for Body {
     /// sequence reached, and the experts the sequence demoted for them are restored
     /// ([`Body::give_back_at_reset`]); off, a reset leaves the pool as the sequence left it.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        let t0 = Instant::now();
         let stream = gpu.stream();
+        self.giveback.phases = rooms::GivePhases::default();
         for store in &mut self.stores {
             store.clear(stream)?;
         }
+        self.giveback.phases.clear = t0.elapsed();
         self.settle_rooms()?;
         if let Some(p) = self.placed.as_mut() {
+            let t = Instant::now();
             p.reset(stream)?;
+            self.giveback.phases.settle = t.elapsed();
         }
         self.held = 0;
         self.end = 0;
@@ -3213,7 +3219,9 @@ impl ChainBody for Body {
             media.stage.end();
         }
         // After the sequence's own state is empty: a restore that fails leaves a reset body.
-        self.give_back_at_reset(gpu)
+        let done = self.give_back_at_reset(gpu);
+        self.giveback.phases.body = t0.elapsed();
+        done
     }
 
     /// `attention.layer_norm_rms_epsilon`: every norm's, the head's included.

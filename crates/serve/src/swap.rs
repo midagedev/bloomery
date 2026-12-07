@@ -176,6 +176,9 @@ impl Engine for SwapEngine {
     fn residency_reset(&mut self) -> Result<Option<ResidencyReset>, EngineError> {
         self.inner.residency_reset()
     }
+    fn gave_back_bytes(&self) -> Option<u64> {
+        self.inner.gave_back_bytes()
+    }
     fn close(&mut self) -> Result<(), EngineError> {
         self.inner.close()
     }

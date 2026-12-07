@@ -6,7 +6,7 @@ not edit it by hand. `python3 tools/support.py render` rewrites it, and `python3
 tools/support.py check` fails when it is stale. `bloomery-serve --support` prints the same
 table without reading a model.
 
-24 rows, 504 cells: 211 yes, 140 n/a, 153 no.
+24 rows, 504 cells: 212 yes, 140 n/a, 152 no.
 
 ## How to read it
 
@@ -73,7 +73,7 @@ table without reading a model.
 | Mistral Large 4 (`--model mistrallarge4`) | yes | n/a [43] | yes | yes | n/a [35] |
 | Hy4-Flash (`--model hy4`) | no [37] | yes | no [34] | yes | no [31] |
 | ERNIE 5.5 Flash Preview (`--model ernie55`) | no [37] | yes | no [34] | yes | n/a [35] |
-| Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [32] | yes | no [34] | yes | no [31] |
+| Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [32] | yes | no [34] | yes | yes |
 | Amazon Ergo (`--model ergo`) | no [32] | no [44] | no [34] | yes | n/a [35] |
 | DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [45] | n/a [46] | no [47] | yes | n/a [48] |
 | Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`) | no [49] | yes | no [50] | yes | n/a [51] |
@@ -179,7 +179,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - Checkpoints (`checkpoint`): prefix checkpoints of state a K/V keep cannot restore (checkpoint.rs)
 - Slot files (`slot_file`): slot files: the seat writes a slot's sequence state to a file and reads it back (Seat::save_state and restore_state, --slot-save-path)
 - Prefix cut (`cut`): prefix cut: a request that diverges inside the held sequence keeps the shared prefix (Keep::keepable and cut); how deep (any position, a checkpoint, the ring's reach) is in the call site
-- K/V give-back (`giveback`): K/V give-back: --kv-giveback reset returns a finished sequence's K/V room (set_kv_giveback); applies where the plan fits K/V rooms (ctx_floor)
+- K/V give-back (`giveback`): K/V give-back: --kv-giveback reset restores the card experts a long sequence demoted for its K/V pages when a reset ends the sequence (set_kv_giveback); applies where the plan fits K/V rooms (ctx_floor)
 
 **Requests**
 
@@ -211,7 +211,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Mistral Large 4 (`--model mistrallarge4`)**, 3 missing: K/V floor [5], K/V share between slots [57], Draft under sampling [2]
 - **Hy4-Flash (`--model hy4`)**, 7 missing: Spark node [13], Block draft [7], Lookup draft [8], Prompt cache [37], Slot files [34], K/V share between slots [57], K/V give-back [31]
 - **ERNIE 5.5 Flash Preview (`--model ernie55`)**, 7 missing: Spark node [13], Block draft [7], Lookup draft [8], Parallel slots [64], K/V floor [5], Prompt cache [37], Slot files [34]
-- **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 6 missing: Spark node [13], Parallel slots [65], Prompt cache [32], Slot files [34], Draft under sampling [2], K/V give-back [31]
+- **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 5 missing: Spark node [13], Parallel slots [65], Prompt cache [32], Slot files [34], Draft under sampling [2]
 - **Amazon Ergo (`--model ergo`)**, 11 missing: Spark node [13], Expert stream [3], Residency [19], Prompt stream [6], Checkpoints [44], Block draft [7], Lookup draft [8], Parallel slots [66], K/V floor [5], Prompt cache [32], Slot files [34]
 - **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**, 5 missing: Block draft [7], Lookup draft [8], Parallel slots [67], Prompt cache [45], Slot files [47]
 - **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`)**, 7 missing: Block draft [25], Parallel slots [68], Context fit [24], Images [55], Prompt cache [49], Slot files [50], Draft under sampling [26]
@@ -250,7 +250,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 28. the Metal qwen4exp session takes no draft (draft: false)
 29. the Metal inkling2 session takes no draft (metal/src/arch/mod.rs draft: false)
 30. keeps a prefix by its own rule (body/seq.rs keep_why) over its windowed and compressed rows, not the common Checkpoints
-31. --kv-giveback reset is refused by name (serve::cachepolicy GIVEBACK_WIRED is false): no seat returns a sequence's K/V room yet
+31. --kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it
 32. the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache
 33. attention only (every layer GQA over its own K/V, no window): a prefix is its K/V rows
 34. no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)

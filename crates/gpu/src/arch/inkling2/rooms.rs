@@ -16,6 +16,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cuda_core::CudaStream;
 use model::arch::place_hybrid::REL_BIAS_ROOMS;
@@ -23,6 +24,7 @@ use model::placement::elastic::GiveBackRule;
 
 use super::super::state::{StoreShape, VisitStore};
 use super::Body;
+use crate::host::swap::{FillPhases, ResetPhases};
 use crate::room::elastic::{
     Elastic, ElasticBody, ElasticStats, FilledBytes, give_back, give_back_due,
 };
@@ -68,6 +70,81 @@ pub(super) struct GiveBackState {
     moves: VecDeque<Elastic>,
     /// Experts the restores' seeds copied onto the card, over the load's life.
     seeded: u64,
+    /// Where the last reset's wall went ([`Body::kv_giveback_phases`]).
+    pub(super) phases: GivePhases,
+}
+
+/// Where one reset's wall went ([`Body::kv_giveback_phases`], read after the reset): each phase's
+/// host wall and what it handled. A measurement kept beside the reset, never an input to it, and
+/// reset to zero at the start of every reset: a phase the reset did not reach reads 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GivePhases {
+    /// The stores' rings cleared.
+    pub clear: Duration,
+    /// The K/V rooms' pages given back ([`Body::settle_rooms`]): the wall, with the context
+    /// synchronized first, and the device bytes unmapped.
+    pub unmap: Duration,
+    pub unmap_bytes: u64,
+    /// The host tier's settling check ([`crate::host::placed::PlacedHost::reset`]).
+    pub settle: Duration,
+    /// The card read the restore stands on: the engine stream drained, the deferred frees
+    /// settled, the free bytes read.
+    pub card_read: Duration,
+    /// The withdrawn slots' pages backed again ([`ElasticBody::fill_expert_bytes`]): the wall of
+    /// the call and the machine's own split of it.
+    pub fill: Duration,
+    pub fill_phases: FillPhases,
+    /// The restored slots' experts copied in ([`ElasticBody::seed_filled`]): the wall of the call
+    /// and the machine's reset split of it.
+    pub seed: Duration,
+    pub seed_phases: ResetPhases,
+    /// The body's whole reset, [`ChainBody::reset`](crate::model::ChainBody::reset)'s wall.
+    pub body: Duration,
+}
+
+impl GivePhases {
+    /// The phases as `key=value` words for the seat's `kv_giveback reset` line: milliseconds to a
+    /// tenth, counts and bytes whole. The `m_` words are the machine's reset (the seed copy), the
+    /// `f_` words its fill.
+    #[must_use]
+    pub fn words(&self) -> String {
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let (f, m) = (&self.fill_phases, &self.seed_phases);
+        format!(
+            "body_ms={:.1} clear_ms={:.1} unmap_ms={:.1} unmap_bytes={} settle_ms={:.1} \
+             card_read_ms={:.1} fill_ms={:.1} f_plan_ms={:.1} f_check_ms={:.1} f_back_ms={:.1} \
+             f_back_calls={} f_back_bytes={} f_commit_ms={:.1} seed_ms={:.1} m_drain_in_ms={:.1} \
+             m_send_ms={:.1} m_sent={} m_copy_issue_ms={:.1} m_copy_drain_ms={:.1} m_drains={} \
+             m_copies={} m_copy_bytes={} m_lane_read_ms={:.1} m_commit_ms={:.1} m_released={} \
+             m_total_ms={:.1}",
+            ms(self.body),
+            ms(self.clear),
+            ms(self.unmap),
+            self.unmap_bytes,
+            ms(self.settle),
+            ms(self.card_read),
+            ms(self.fill),
+            ms(f.plan),
+            ms(f.check),
+            ms(f.back),
+            f.back_calls,
+            f.back_bytes,
+            ms(f.commit),
+            ms(self.seed),
+            ms(m.drain_in),
+            ms(m.send_back),
+            m.sent,
+            ms(m.copy_issue),
+            ms(m.copy_drain),
+            m.drains,
+            m.copies,
+            m.copy_bytes,
+            ms(m.lane_read),
+            ms(m.commit),
+            m.released,
+            ms(m.total),
+        )
+    }
 }
 
 /// The moves a load keeps for its debug ring: a server that never drains them holds this many.
@@ -216,13 +293,19 @@ impl Body {
             KvGiveback::Off => usize::MAX,
             KvGiveback::Reset => self.kv_rooms.as_ref().map_or(usize::MAX, |r| r.floor),
         };
-        match self.kv_rooms.as_mut() {
-            Some(r) => r
-                .rooms
-                .iter_mut()
-                .try_for_each(|room| room.settle_within(within)),
-            None => Ok(()),
-        }
+        let t = Instant::now();
+        let Some(r) = self.kv_rooms.as_mut() else {
+            return Ok(());
+        };
+        let before: usize = r.rooms.iter().map(Roomed::mapped).sum();
+        let done = r
+            .rooms
+            .iter_mut()
+            .try_for_each(|room| room.settle_within(within));
+        let after: usize = r.rooms.iter().map(Roomed::mapped).sum();
+        self.giveback.phases.unmap = t.elapsed();
+        self.giveback.phases.unmap_bytes = before.saturating_sub(after) as u64;
+        done
     }
 
     /// Whether a reset restores what the sequence it ends demoted ([`KvGiveback`]); the setting
@@ -268,6 +351,13 @@ impl Body {
         self.giveback.stats
     }
 
+    /// Where the last reset's wall went ([`GivePhases`]); all zero before the first, and with the
+    /// give-back off the rooms' unmapping and the stores' clearing alone.
+    #[must_use]
+    pub fn kv_giveback_phases(&self) -> GivePhases {
+        self.giveback.phases
+    }
+
     /// The experts the restores' seeds copied onto the card over the load's life.
     #[must_use]
     pub fn kv_seeded(&self) -> u64 {
@@ -309,9 +399,11 @@ impl Body {
             .iter()
             .map(|room| room.unbacked_within(r.floor))
             .sum();
+        let t = Instant::now();
         gpu.stream().synchronize()?;
         gpu.settle_frees()?;
         let (free, _) = gpu.mem_info()?;
+        self.giveback.phases.card_read = t.elapsed();
         let mut moved = Vec::new();
         let done = give_back(
             self,
@@ -334,13 +426,19 @@ impl ElasticBody for Body {
     /// ([`crate::host::placed::PlacedHost::fill_expert_bytes`]); the slots hold no expert until
     /// [`ElasticBody::seed_filled`].
     fn fill_expert_bytes(&mut self, room: u64) -> Result<FilledBytes, GpuError> {
-        match self.placed.as_mut() {
+        let t = Instant::now();
+        let filled = match self.placed.as_mut() {
             Some(p) => p.host.fill_expert_bytes(room),
             None => Err(GpuError::state(
                 WHAT,
                 "a residency machine to fill expert slots from",
             )),
+        };
+        self.giveback.phases.fill = t.elapsed();
+        if let Some((_, fill)) = self.placed.as_ref().and_then(|p| p.host.last_phases()) {
+            self.giveback.phases.fill_phases = fill;
         }
+        filled
     }
 
     /// The machine's reset to the seed the fill grew: this body's rule only swaps a hot host
@@ -353,8 +451,13 @@ impl ElasticBody for Body {
                 "a residency machine to copy the restored slots' experts in",
             ));
         };
-        let report = p.host.seed_filled()?;
-        self.giveback.seeded += report.copies as u64;
+        let t = Instant::now();
+        let report = p.host.seed_filled();
+        self.giveback.phases.seed = t.elapsed();
+        if let Some((reset, _)) = self.placed.as_ref().and_then(|p| p.host.last_phases()) {
+            self.giveback.phases.seed_phases = reset;
+        }
+        self.giveback.seeded += report?.copies as u64;
         Ok(())
     }
 

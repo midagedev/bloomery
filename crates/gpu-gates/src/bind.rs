@@ -614,15 +614,7 @@ pub fn cache_owns(seat: &str, took_ram: bool) -> serve::cachepolicy::Owns {
             held => held,
         },
         ctx_floor: has_of(support_of(seat, Owner::CtxFloor)),
-        // The give-back's cell is the support table's `giveback` owner, which another round adds
-        // (R-G1, 2026-12-07: missing on every seat). Until the lead flips inkling2's cell to
-        // attached, the one seat that sets `KvGiveback::Reset` (`serve_seats/inkling2.rs`) says
-        // so here; then this line reads `has_of(support_of(seat, Owner::Giveback))`.
-        kv_giveback: if seat == "inkling2" {
-            Has::Yes
-        } else {
-            Has::Missing
-        },
+        kv_giveback: has_of(support_of(seat, Owner::Giveback)),
         // A seat that serves several families takes `--checkpoint-budget` when one attaches
         // checkpoints; its open holds the file's own ([`hold_family`]).
         checkpoint: has_of(support_any(seat, Owner::Checkpoint)),
@@ -1831,6 +1823,9 @@ enum Extra {
     },
     /// A `ResidencyReset`'s report; `None` for a seat with no residency.
     Residency(Option<ResidencyReset>),
+    /// A `Reset`'s answer besides its result: the seat's give-back total after it
+    /// ([`Seat::gave_back_bytes`]).
+    GaveBack(Option<u64>),
     /// A `StepSlots`' rows, their answers set and their lent rows filled.
     StepSlots(Vec<SlotStep>),
     /// A `PassSlots`' rows, their kept ids and drafted counts set.
@@ -2046,6 +2041,13 @@ pub trait Seat: 'static {
     }
     /// Empty caches at position 0.
     fn reset(&mut self) -> Result<(), GateError>;
+    /// The device bytes this seat's resets have given back to the card's pool over its life, a
+    /// total that only grows (`serve::Engine::gave_back_bytes`): `None` for a seat with no K/V
+    /// give-back, the default; `Some(0)` for one that has it and has given nothing back (the flag
+    /// is off, or no reset owed any).
+    fn gave_back_bytes(&self) -> Option<u64> {
+        None
+    }
     /// Take back the positions from `pos` on; `pos` is one [`Seat::keep`]
     /// granted.
     fn rollback(&mut self, pos: u32) -> Result<(), GateError>;
@@ -2204,6 +2206,9 @@ pub struct SeatEngine {
     /// The request's reply (`serve::Engine::will_reply`), which each keep
     /// query carries.
     reply: Option<usize>,
+    /// [`Seat::gave_back_bytes`] as the last reset left it (the opened seat's before the first):
+    /// a reset's reply carries the seat's total, so the read costs no round trip.
+    gave_back: Option<u64>,
 }
 
 /// The handle's side of the engine thread: its channels and the logits buffer
@@ -2259,6 +2264,7 @@ impl SeatEngine {
                     Option<SharedMediaModel>,
                     Option<NonZeroUsize>,
                     EngineProps,
+                    Option<u64>,
                 ),
                 String,
             >,
@@ -2286,6 +2292,7 @@ impl SeatEngine {
                         g.media_model(),
                         g.prompt_quantum(),
                         g.props(props),
+                        g.gave_back_bytes(),
                     )))
                     .is_err()
                 {
@@ -2391,6 +2398,10 @@ impl SeatEngine {
                         Cmd::SaveWait(p) => {
                             (Ok(0), None, Extra::Polled(p.flight().wait().map(Some)))
                         }
+                        Cmd::Reset => {
+                            let (result, logits) = serve_cmd(&mut g, Cmd::Reset, n_vocab);
+                            (result, logits, Extra::GaveBack(g.gave_back_bytes()))
+                        }
                         Cmd::ResidencyReset => match g.residency_reset() {
                             Ok(r) => (Ok(0), None, Extra::Residency(r)),
                             Err(e) => (
@@ -2473,10 +2484,20 @@ impl SeatEngine {
                     }
                 }
             })?;
-        let (ctx_max, rows, slots, drafts, media, quantum, props, counts) = match loaded.recv() {
-            Ok(Ok((c, rows, n, d, ds, sa, counts, m, q, props))) => {
-                (c.min(defined), rows, n, [d, ds, sa], m, q, props, counts)
-            }
+        let (ctx_max, rows, slots, drafts, media, quantum, props, counts, gave_back) = match loaded
+            .recv()
+        {
+            Ok(Ok((c, rows, n, d, ds, sa, counts, m, q, props, gave_back))) => (
+                c.min(defined),
+                rows,
+                n,
+                [d, ds, sa],
+                m,
+                q,
+                props,
+                counts,
+                gave_back,
+            ),
             Ok(Err(e)) => return Err(e.into()),
             Err(mpsc::RecvError) => return Err("the engine thread ended during the load".into()),
         };
@@ -2507,6 +2528,7 @@ impl SeatEngine {
             cache_ram,
             note: S::note,
             reply: None,
+            gave_back,
         })
     }
 
@@ -4028,7 +4050,15 @@ impl Engine for SeatEngine {
     }
 
     fn reset(&mut self) -> Result<(), EngineError> {
-        self.link.call(Cmd::Reset).map(|_| ())
+        let reply = self.link.ask(Cmd::Reset)?;
+        if let Extra::GaveBack(total) = reply.extra {
+            self.gave_back = total;
+        }
+        reply.result.map(|_| ()).map_err(EngineError)
+    }
+
+    fn gave_back_bytes(&self) -> Option<u64> {
+        self.gave_back
     }
 
     fn residency_reset(&mut self) -> Result<Option<ResidencyReset>, EngineError> {
@@ -5432,13 +5462,13 @@ mod tests {
     /// The cache flags are the common set's, held against the seat the usage names: a seat whose
     /// own flags take `--cache-ram` keeps a prompt cache and one that does not refuses the flag
     /// in the support table's words, `--kv-floor` and `--checkpoint-budget` go by the seat's
-    /// `ctx_floor` and `checkpoint` cells (`nemotron` is `nemotron_h`'s row), and a flag no seat
-    /// acts on yet is refused behind its const. `--checkpoint-budget` is left out of the accepted
-    /// lines: it fixes a process-wide figure other tests read.
+    /// `ctx_floor` and `checkpoint` cells (`nemotron` is `nemotron_h`'s row), and `--kv-giveback
+    /// reset` goes by the seat's `giveback` cell (taken on inkling2's, refused in the cell's state
+    /// elsewhere). `--checkpoint-budget` is left out of the accepted lines: it fixes a
+    /// process-wide figure other tests read.
     #[test]
     fn the_seats_hold_the_cache_flags_against_their_support_row() {
         use super::SeatFlags;
-        use serve::cachepolicy::GIVEBACK_WIRED;
         let _note = crate::start::slot_note_tests();
         let parse = |usage: &str, ram: bool, args: &[&str]| {
             let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
@@ -5481,12 +5511,12 @@ mod tests {
             (
                 nemotron,
                 &["--kv-giveback", "reset"][..],
-                "--kv-giveback: the nemotron seat runs no giveback (docs/support.tsv: giveback missing)",
+                "--kv-giveback: the nemotron seat runs no giveback (docs/support.tsv: giveback na)",
             ),
             (
                 mimo2,
                 &["--kv-giveback", "reset"][..],
-                "--kv-giveback: the mimo2 seat runs no giveback (docs/support.tsv: giveback missing)",
+                "--kv-giveback: the mimo2 seat runs no giveback (docs/support.tsv: giveback na)",
             ),
         ] {
             assert_eq!(
@@ -5572,14 +5602,9 @@ mod tests {
         }
         // The one seat whose row attaches the give-back takes it; the others are refused above.
         assert_eq!(
-            parse(inkling2, false, &["--kv-giveback", "reset"])
-                .map(|p| p.giveback())
-                .map_err(|e| e.contains("arrives in a later round")),
-            if GIVEBACK_WIRED {
-                Ok(serve::cachepolicy::Giveback::Reset)
-            } else {
-                Err(true)
-            }
+            parse(inkling2, false, &["--kv-giveback", "reset"]).map(|p| p.giveback()),
+            Ok(serve::cachepolicy::Giveback::Reset),
+            "the inkling2 row attaches the give-back, so its seat takes the flag"
         );
         for seat in ["ds41", "kimik3", "qwen38", "hy4"] {
             let usage = format!("usage: bloomery-serve --model {seat} [--place W]");

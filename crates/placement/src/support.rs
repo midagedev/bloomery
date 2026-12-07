@@ -220,7 +220,7 @@ impl Owner {
                 "drafting under sampling: a request with temperature above 0 runs the draft too (Seat::drafts_sampled), not the plain step"
             }
             Owner::Giveback => {
-                "K/V give-back: --kv-giveback reset returns a finished sequence's K/V room (set_kv_giveback); applies where the plan fits K/V rooms (ctx_floor)"
+                "K/V give-back: --kv-giveback reset restores the card experts a long sequence demoted for its K/V pages when a reset ends the sequence (set_kv_giveback); applies where the plan fits K/V rooms (ctx_floor)"
             }
             Owner::Cut => {
                 "prefix cut: a request that diverges inside the held sequence keeps the shared prefix (Keep::keepable and cut); how deep (any position, a checkpoint, the ring's reach) is in the call site"
@@ -502,7 +502,7 @@ const GREEDY_DRAFT: &str = "the draft verifies greedy requests only: the seat ha
 const NO_DRAFT: &str =
     "no draft is attached (the three draft cells are off): nothing drafts a request that samples";
 const NO_ROOMS: &str = "no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back";
-const GIVEBACK_OFF: &str = "--kv-giveback reset is refused by name (serve::cachepolicy GIVEBACK_WIRED is false): no seat returns a sequence's K/V room yet";
+const GIVEBACK_OFF: &str = "--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it";
 const ENCODER: &str = "an encoder: one pass a request, no token generated";
 const NO_PROMPT_CACHE_METAL: &str = "the Metal server keeps no prompt cache (bloomery_serve_metal.rs: no prompt cache); --cache-ram is refused by name";
 const NO_SLOT_FILE_METAL: &str =
@@ -1089,7 +1089,7 @@ pub const ROWS: &[Row] = &[
         slot_file: missing(NO_SLOT_FILE),
         kv_share: na(ONE_SLOT_NO_SHARE),
         draft_sampled: missing(GREEDY_DRAFT),
-        giveback: missing(GIVEBACK_OFF),
+        giveback: at("crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs", "set_kv_giveback(KvGiveback::Reset)"),
         cut: at("crates/app/src/arch/inkling2.rs", "cut_checkpointed("),
     }),
     row!(ErgoBody, Cuda, "--model ergo", ["Amazon Ergo"], [

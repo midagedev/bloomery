@@ -23,7 +23,7 @@ owner	prompt_cache	1	&a\.cache, true\)|\btakes_cache_ram\(	the prompt cache: the
 owner	slot_file	1	\bfn save_state\(&mut self, out: &mut dyn Write\)	slot files: the seat writes a slot's sequence state to a file and reads it back (Seat::save_state and restore_state, --slot-save-path)
 owner	kv_share	1	\bfn share_prefix\(&mut self, from: usize, n: usize\)	K/V sharing between slots: a second slot takes a common prefix from the first slot's rows instead of prefilling it (Seat::share_keep and share_prefix)
 owner	draft_sampled	1	\bfn drafts_sampled\(&self\) -> bool	drafting under sampling: a request with temperature above 0 runs the draft too (Seat::drafts_sampled), not the plain step
-owner	giveback	1	\bset_kv_giveback\(	K/V give-back: --kv-giveback reset returns a finished sequence's K/V room (set_kv_giveback); applies where the plan fits K/V rooms (ctx_floor)
+owner	giveback	1	\bset_kv_giveback\(	K/V give-back: --kv-giveback reset restores the card experts a long sequence demoted for its K/V pages when a reset ends the sequence (set_kv_giveback); applies where the plan fits K/V rooms (ctx_floor)
 owner	cut	1	\bfn keepable\(|\bkeep_positions\(|\bkeep_point\(|\bcut_keeps\(|\bkeepable_at\(|\bcut_checkpointed\(|\bn\.min\(self\.pos\(\)\)	prefix cut: a request that diverges inside the held sequence keeps the shared prefix (Keep::keepable and cut); how deep (any position, a checkpoint, the ring's reach) is in the call site
 row	deepseek41	cuda	crates/gpu-deepseek41/ crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs crates/gpu-gates/src/bin/shared/ds41_place.rs crates/model/src/arch/deepseek41/ crates/app/src/arch/deepseek41/
 name	deepseek41	cuda	--model ds41	DeepSeek-V4.1-Flash
@@ -46,7 +46,7 @@ cell	deepseek41	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve
 cell	deepseek41	cuda	slot_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs	fn save_state(&mut self, out: &mut dyn Write)
 cell	deepseek41	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	deepseek41	cuda	draft_sampled	missing	the draft verifies greedy requests only: the seat has no drafts_sampled, so a request that samples takes the plain step	
-cell	deepseek41	cuda	giveback	missing	--kv-giveback reset is refused by name (serve::cachepolicy GIVEBACK_WIRED is false): no seat returns a sequence's K/V room yet	
+cell	deepseek41	cuda	giveback	missing	--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it	
 cell	deepseek41	cuda	cut	attached	crates/app/src/arch/deepseek41/mod.rs	keep_point(
 row	qwen3moe	cuda	crates/gpu/src/arch/qwen3moe/body.rs crates/gpu/src/arch/qwen3moe/placed.rs crates/gpu/src/arch/qwen3moe/tier_leg.rs crates/gpu/src/arch/qwen3moe/hostleg.rs crates/gpu/src/arch/qwen3moe/swap.rs crates/gpu/src/arch/qwen3moe/prefill.rs crates/gpu/src/arch/qwen3moe/wide.rs crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs crates/gpu-gates/src/bin/shared/qwen3moe_place.rs crates/model/src/arch/qwen3moe/ crates/app/src/arch/qwen3moe/
 name	qwen3moe	cuda	--model qwen3	Qwen3-30B-A3B-Instruct-2507
@@ -115,7 +115,7 @@ cell	qwen38	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_sea
 cell	qwen38	cuda	slot_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs	fn save_state(&mut self, out: &mut dyn Write)
 cell	qwen38	cuda	kv_share	attached	crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs	fn share_prefix(&mut self, from: usize, n: usize)
 cell	qwen38	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs	fn drafts_sampled(&self) -> bool
-cell	qwen38	cuda	giveback	missing	--kv-giveback reset is refused by name (serve::cachepolicy GIVEBACK_WIRED is false): no seat returns a sequence's K/V room yet	
+cell	qwen38	cuda	giveback	missing	--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it	
 cell	qwen38	cuda	cut	attached	crates/app/src/arch/qwen3moe/mod.rs	fn keepable(
 row	glm5next	cuda	crates/gpu-glm5next/ crates/gpu-gates/src/bin/shared/serve_seats/glm.rs crates/gpu-gates/src/bin/shared/glm5next_place.rs crates/model/src/arch/glm5next/ crates/app/src/arch/glm5next/
 name	glm5next	cuda	--model glm	GLM-5.3-Flash
@@ -322,7 +322,7 @@ cell	kimi-k3	cuda	prompt_cache	missing	the one-chain seat's snapshot is the shar
 cell	kimi-k3	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	kimi-k3	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	kimi-k3	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
-cell	kimi-k3	cuda	giveback	missing	--kv-giveback reset is refused by name (serve::cachepolicy GIVEBACK_WIRED is false): no seat returns a sequence's K/V room yet	
+cell	kimi-k3	cuda	giveback	missing	--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it	
 cell	kimi-k3	cuda	cut	attached	crates/app/src/arch/kimi_k3/mod.rs	cut_checkpointed(
 row	musespark	cuda	crates/gpu/src/arch/musespark/ crates/gpu-gates/src/bin/shared/serve_seats/musespark.rs crates/model/src/arch/musespark/ crates/app/src/arch/musespark/ crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs
 name	musespark	cuda	--model musespark	Muse Spark Open 816B-A42B
@@ -414,7 +414,7 @@ cell	hy4	cuda	prompt_cache	missing	the one-chain seat's snapshot is the shared r
 cell	hy4	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	hy4	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	hy4	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
-cell	hy4	cuda	giveback	missing	--kv-giveback reset is refused by name (serve::cachepolicy GIVEBACK_WIRED is false): no seat returns a sequence's K/V room yet	
+cell	hy4	cuda	giveback	missing	--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it	
 cell	hy4	cuda	cut	attached	crates/app/src/arch/hy4/mod.rs	cut_checkpointed(
 row	ernie55	cuda	crates/gpu-ernie55/ crates/gpu-gates/src/bin/shared/serve_seats/ernie55.rs crates/model/src/arch/ernie55/ crates/app/src/arch/ernie55/ crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs
 name	ernie55	cuda	--model ernie55	ERNIE 5.5 Flash Preview
@@ -460,7 +460,7 @@ cell	inkling2	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (N
 cell	inkling2	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
 cell	inkling2	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	inkling2	cuda	draft_sampled	missing	the draft verifies greedy requests only: the seat has no drafts_sampled, so a request that samples takes the plain step	
-cell	inkling2	cuda	giveback	missing	--kv-giveback reset is refused by name (serve::cachepolicy GIVEBACK_WIRED is false): no seat returns a sequence's K/V room yet	
+cell	inkling2	cuda	giveback	attached	crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs	set_kv_giveback(KvGiveback::Reset)
 cell	inkling2	cuda	cut	attached	crates/app/src/arch/inkling2.rs	cut_checkpointed(
 row	ergo	cuda	crates/gpu-ergo/ crates/gpu-gates/src/bin/shared/serve_seats/ergo.rs crates/model/src/arch/ergo/ crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs
 name	ergo	cuda	--model ergo	Amazon Ergo

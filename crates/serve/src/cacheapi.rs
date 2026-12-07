@@ -362,9 +362,12 @@ fn ids_of(v: &Value, slots: usize) -> Result<(Vec<u64>, Vec<usize>), ApiError> {
 /// one slot that runs a request is a 503 at once, as for `/slots`' actions; a
 /// clear that needs every slot (the prompt cache, `all`, several slots) waits
 /// for them to fall idle with no request admitted meanwhile, and is a 503 that
-/// says what still ran past [`super::RESERVE_WAIT`]. `gave_back`, the K/V room a sequence's end
-/// returns to the pool, is `null`, not 0, until a server returns it
-/// (`--kv-giveback reset`).
+/// says what still ran past [`super::RESERVE_WAIT`]. `gave_back` is the device bytes the clear's
+/// resets gave back to the card's pool (`--kv-giveback reset`: the card experts a long sequence
+/// demoted for its K/V pages, restored when it ends), read through the engine's own total
+/// ([`crate::Engine::gave_back_bytes`]) before and after the slots are erased. It is `null`, not
+/// 0, where the seat has no give-back, and 0 where it has one and the flag is off or the reset
+/// owed nothing.
 pub(super) fn clear(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
     match clear_from(state, req, w.peer_addr()) {
         Ok(v) => send_json(w, req, 200, &v),
@@ -498,6 +501,7 @@ fn job(
         Err(e) => return (Err(engine_error(&e)), Some(e)),
     };
     let mut erased = Vec::new();
+    let gave_before = slot.engine.gave_back_bytes();
     for &i in &slots {
         // The engine thread selected the lone slot as its action's rules
         // say (off the engine when the slots take turns).
@@ -534,6 +538,12 @@ fn job(
             "bytes": Value::Null,
         })
     }));
+    // The engine's total after the resets less its total before them: what these resets gave
+    // back, never the engine's life total.
+    let gave_back = slot
+        .engine
+        .gave_back_bytes()
+        .map(|after| after.saturating_sub(gave_before.unwrap_or(0)));
     let host_bytes: u64 = drained.dropped.iter().map(|d| d.bytes).sum();
     let positions: usize = erased.iter().map(|&(_, n)| n).sum();
     (
@@ -542,7 +552,7 @@ fn job(
             "freed": { "host_bytes": host_bytes, "slot_positions": positions },
             "left_pinned": drained.spared_pinned,
             "orphaned": drained.orphaned,
-            "gave_back": Value::Null,
+            "gave_back": gave_back,
             "timings": { "clear_ms": ms_since(t0) },
         })),
         None,
@@ -558,10 +568,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{Selector, job, render};
-    use crate::MockEngine;
     use crate::api::testserve::{mock_config, roundtrip};
     use crate::api::{End, Server, SlotConfig, State};
-    use crate::cachepolicy::GIVEBACK_WIRED;
     use crate::engine::Saved;
     use crate::flag::ApiKeys;
     use crate::genloop::Slot;
@@ -569,20 +577,7 @@ mod tests {
     use crate::promptcache::{Naming, Parent};
     use crate::sched::Use;
     use crate::worker::{CacheView, SlotHeld};
-
-    /// `gave_back` is `null` because no seat returns K/V pages to a pool: [`super::job`] states no
-    /// figure for it. The day a seat does (`GIVEBACK_WIRED` true), the test build stops here until
-    /// the clear reads the pages the seat gave back, so the answer never keeps stating `null` for a
-    /// figure it has.
-    #[test]
-    fn gave_back_is_null_until_a_seat_gives_pages_back() {
-        const {
-            assert!(
-                !GIVEBACK_WIRED,
-                "a seat gives K/V pages back: POST /cache/clear's `gave_back` must carry them (cacheapi::job)"
-            );
-        }
-    }
+    use crate::{MockEngine, MockGiveback};
 
     fn slot() -> Slot {
         Slot::with_slots(Box::new(MockEngine::new(64).with_cache_ram(1 << 20)), 1)
@@ -664,6 +659,108 @@ mod tests {
             .iter()
             .map(|e| e["id"].as_str().expect("id"))
             .collect()
+    }
+
+    /// A one-slot slot over a mock engine with `give` for its give-back, holding six positions
+    /// (past a floor of four).
+    fn slot_holding_six(give: Option<MockGiveback>) -> Slot {
+        let engine = MockEngine::new(64).with_cache_ram(1 << 20);
+        let engine = match give {
+            Some(g) => engine.with_giveback(g),
+            None => engine,
+        };
+        let mut slot = Slot::with_slots(Box::new(engine), 1);
+        slot.engine.prefill(&[1, 2, 3, 4, 5, 6]).expect("prefill");
+        slot
+    }
+
+    const RESET: MockGiveback = MockGiveback::Reset {
+        floor: 4,
+        bytes: 4096,
+    };
+
+    /// `gave_back` of a clear is what the clear's own reset gave back: a seat with no give-back
+    /// says `null` (not 0); one with it off says 0 after a sequence past the floor; one with it
+    /// on says the bytes of that reset, and a second clear of what is now empty says 0, not the
+    /// engine's life total, and a sequence that never passed the floor owed nothing and says 0.
+    /// Mutants: `null` always; the life total (`after` with no `before` taken off, which the
+    /// second clear reads as 4,096); the figure read before the erase (0 on the first clear);
+    /// the flag-off engine reporting `None`.
+    #[test]
+    fn a_clear_reports_the_bytes_its_reset_gave_back_and_null_where_there_is_no_give_back() {
+        let gave = |slot: &mut Slot| run(slot, Selector::Slot(0))["gave_back"].clone();
+        assert_eq!(gave(&mut slot_holding_six(None)), Value::Null);
+        assert_eq!(
+            gave(&mut slot_holding_six(Some(MockGiveback::Off))),
+            json!(0)
+        );
+        let mut slot = slot_holding_six(Some(RESET));
+        assert_eq!(gave(&mut slot), json!(4096));
+        assert_eq!(gave(&mut slot), json!(0), "the clear of an empty slot");
+        slot.engine.prefill(&[1, 2, 3, 4, 5, 6]).expect("prefill");
+        assert_eq!(
+            gave(&mut slot),
+            json!(4096),
+            "a second long sequence, its own"
+        );
+        slot.engine.prefill(&[1, 2, 3]).expect("prefill");
+        assert_eq!(
+            gave(&mut slot),
+            json!(0),
+            "three positions are under the floor"
+        );
+    }
+
+    /// A clear that resets nothing (the prompt cache's, no slot named) reports 0 on a seat that
+    /// has a give-back and `null` on one that has none: the clear of the prompt cache changed no
+    /// sequence. Mutant: the figure read as the engine's total.
+    #[test]
+    fn a_clear_of_the_prompt_cache_alone_gave_nothing_back() {
+        let mut slot = slot_holding_six(Some(RESET));
+        slot.engine
+            .reset()
+            .expect("a reset before the clear: the engine's total is 4,096");
+        let v = run(&mut slot, Selector::Prompt);
+        assert_eq!(v["gave_back"], json!(0), "{v}");
+        let v = run(&mut slot_holding_six(None), Selector::Prompt);
+        assert_eq!(v["gave_back"], Value::Null, "{v}");
+    }
+
+    /// Over HTTP: after a request that passes the mock's floor, `POST /cache/clear` of the slot
+    /// answers the bytes its reset gave back, and the same clear again 0; a server whose engine
+    /// has no give-back answers `null` and one with it off 0. Mutants: the figure not reaching
+    /// the answer (`null`), the life total.
+    #[test]
+    fn over_http_a_clear_answers_the_bytes_the_give_back_returned() {
+        let ask = r#"{"prompt":"ab ab ab ab ab","n_predict":3}"#;
+        for (give, first, again) in [
+            (Some(RESET), json!(4096), json!(0)),
+            (Some(MockGiveback::Off), json!(0), json!(0)),
+            (None, Value::Null, Value::Null),
+        ] {
+            let engine = MockEngine::new(64).with_cache_ram(1 << 20);
+            let engine = match give {
+                Some(g) => engine.with_giveback(g),
+                None => engine,
+            };
+            let server = Server::bind_with(
+                "127.0.0.1:0",
+                Box::new(engine),
+                mock_config(),
+                SlotConfig::default(),
+            )
+            .expect("bind");
+            let addr = server.local_addr().expect("addr");
+            let (_state, _end) = server.start().expect("start");
+            let case = format!("{give:?}");
+            let (status, body) = roundtrip(addr, "POST", "/completion", &[], ask);
+            assert_eq!(status, 200, "{case}: {body}");
+            let (status, v) = post_clear(addr, r#"{"kind":"slot","slot":0}"#);
+            assert_eq!(status, 200, "{case}: {v}");
+            assert_eq!(v["gave_back"], first, "{case}: {v}");
+            let (_, v) = post_clear(addr, r#"{"kind":"slot","slot":0}"#);
+            assert_eq!(v["gave_back"], again, "{case}: the second clear: {v}");
+        }
     }
 
     /// What a clear leaves of the pinned states: `{"kind":"prompt"}` and `{"all":true}` drop the

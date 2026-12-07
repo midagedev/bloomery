@@ -135,7 +135,8 @@
 //! chooser's `mtp width` record at each
 //! drafted request's end (`record::MTP_WIDTH`), under `--kv-giveback reset` the `elastic` records
 //! of a reset's restore and `stat elastic` after them (a reset that moved nothing prints none), and
-//! one `kv_giveback reset wall_ms=<ms> moves=<n>` line a reset, its whole wall
+//! one `kv_giveback reset wall_ms=<ms> moves=<n> <phases>` line a reset, its whole wall and where it went
+//! (`bloomery_gpu::arch::inkling2::GivePhases::words`)
 //! and, once the port is bound, the `listening`
 //! record (`record::BLOOMERY_SERVE_INKLING2`). `--plan` ends the process after the `parallel`
 //! line, nothing loaded.
@@ -1038,9 +1039,10 @@ impl Inkling2 {
             elastic::stat(&body.kv_giveback_stats()).eprint();
         }
         eprintln!(
-            "kv_giveback reset wall_ms={:.1} moves={}",
+            "kv_giveback reset wall_ms={:.1} moves={} {}",
             wall.as_secs_f64() * 1e3,
-            moves.len()
+            moves.len(),
+            body.kv_giveback_phases().words()
         );
         Ok(())
     }
@@ -1289,6 +1291,15 @@ impl Seat for Inkling2 {
         self.s.model().logits_into(&mut padded)?;
         row.copy_from_slice(&padded[..row.len()]);
         Ok(())
+    }
+
+    /// What the K/V give-back's resets have restored over the load's life
+    /// ([`bloomery_gpu::arch::inkling2::Body::kv_giveback_stats`]'s `fill_bytes`): this seat's
+    /// row attaches the give-back, so the answer is `Some` whatever the flag says (0 with it off,
+    /// where no reset restores anything).
+    fn gave_back_bytes(&self) -> Option<u64> {
+        let body = self.s.model().body(NAME).ok()?;
+        Some(body.kv_giveback_stats().fill_bytes)
     }
 
     /// The model's reset: every ring and store back to empty, the position to 0; the draft

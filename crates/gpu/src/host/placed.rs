@@ -27,6 +27,7 @@ use super::handoff::{Handoff, HandoffKernels, HandoffSlots, TierSink};
 use super::run::HostRun;
 use super::served::{ResidencyParts, TierBody};
 use super::shell::TierShell;
+use super::swap::{FillPhases, ResetPhases};
 use crate::card_leg::{LegRun, LegStacks};
 use crate::card_slots::Places;
 use crate::hybrid::{Chain, Hybrid, SlotMap};
@@ -490,6 +491,17 @@ impl PlacedHost {
     #[must_use]
     pub fn withdrawn_most(&self) -> usize {
         self.shell.glue.withdrawn_most(&self.shell.hybrid)
+    }
+
+    /// Where the machine's last reset and last fill spent their wall
+    /// ([`super::swap::SwapMachine::last_reset_phases`], [`super::swap::SwapMachine::last_fill_phases`]); `None` on a load
+    /// that runs no machine.
+    #[must_use]
+    pub fn last_phases(&self) -> Option<(ResetPhases, FillPhases)> {
+        self.shell
+            .hybrid
+            .swap()
+            .map(|m| (m.last_reset_phases(), m.last_fill_phases()))
     }
 
     /// Whether the host tier is poisoned ([`crate::host::HostTier::is_poisoned`]).

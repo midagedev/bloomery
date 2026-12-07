@@ -1783,6 +1783,56 @@ pub fn set_leak_sink(sink: fn(&Leak)) -> bool {
     LEAK_SINK.set(sink).is_ok()
 }
 
+/// Where a reset's wall went ([`SwapMachine::reset`], read after it through
+/// [`SwapMachine::last_reset_phases`]): each phase's host wall and what it handled, so a reset
+/// that costs more than its bytes over the link says which phase did. A measurement kept beside
+/// the reset, never an input to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResetPhases {
+    /// The copy stream drained before anything changed.
+    pub drain_in: Duration,
+    /// Flips in flight cancelled and the live experts off the seed sent to the host
+    /// (`prepare_victim`, the host send, the map words, the slot freed), with how many were sent.
+    pub send_back: Duration,
+    pub sent: usize,
+    /// The seed experts copied back, the host thread's issue of the copies (ring ticket, lane
+    /// hand-off, the stream's waits and copies), beside the drains between batches of
+    /// [`RING_SLOTS`]: `copy_issue` without the drains, `copy_drain` the drains' waits, `drains`
+    /// how many, `copies` and `copy_bytes` what they moved.
+    pub copy_issue: Duration,
+    pub copy_drain: Duration,
+    pub drains: usize,
+    pub copies: usize,
+    pub copy_bytes: u64,
+    /// The lane's own stamps of those copies summed: the time its threads spent reading the
+    /// experts' bytes from the host source into the staging ring. A sum over threads, so it can
+    /// pass the wall; 0 where a job's stamps were gone.
+    pub lane_read: Duration,
+    /// The copied experts live in the host map, the ledger and the card's copy, the host pages
+    /// released (`released` of them, whose bytes the report counts), the rule at its seed, every
+    /// layer's maps checked.
+    pub commit: Duration,
+    pub released: usize,
+    /// The whole reset.
+    pub total: Duration,
+}
+
+/// Where a fill's wall went ([`SwapMachine::fill_bytes`], read through
+/// [`SwapMachine::last_fill_phases`]): the search for the largest `k`, the refusals checked before
+/// the first change, the pages backed again (`restore_stacks` over every layer: the memory mapped
+/// and its zeroing enqueued), and the rule and ledger changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FillPhases {
+    pub plan: Duration,
+    pub check: Duration,
+    pub back: Duration,
+    /// `restore_stacks` calls made (a layer each) and the device bytes they backed.
+    pub back_calls: usize,
+    pub back_bytes: u64,
+    pub commit: Duration,
+    pub total: Duration,
+}
+
 /// What a reset did ([`SwapMachine::reset`]), for the `residency reset`
 /// record.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2162,6 +2212,10 @@ pub struct SwapMachine {
     /// The experts the machine's thread read in again since a boundary last
     /// took them (`host_serves`).
     rereads: Rereads,
+    /// Where the last reset's and the last fill's wall went
+    /// ([`SwapMachine::last_reset_phases`], [`SwapMachine::last_fill_phases`]).
+    reset_phases: ResetPhases,
+    fill_phases: FillPhases,
     lane: Lane,
     shared: Arc<Shared>,
 }
@@ -2359,6 +2413,8 @@ impl SwapMachine {
             picks: Vec::new(),
             land,
             rereads,
+            reset_phases: ResetPhases::default(),
+            fill_phases: FillPhases::default(),
             lane,
             shared,
         };
@@ -3549,11 +3605,18 @@ impl SwapMachine {
         const WHAT: &str = "SwapMachine::reset";
         self.refuse_if_broken(WHAT)?;
         self.refuse_in_call(WHAT)?;
+        let t0 = Instant::now();
         self.drain_copies(WHAT)?;
+        let mut phases = ResetPhases {
+            drain_in: t0.elapsed(),
+            ..ResetPhases::default()
+        };
         self.refuse_staging_failure(WHAT, None)?;
-        let r = self.relayout(stream, slots);
+        let r = self.relayout(stream, slots, &mut phases);
         let out = self.after_change(r, || "reset".to_string());
         self.mirror_landing();
+        phases.total = t0.elapsed();
+        self.reset_phases = phases;
         out
     }
 
@@ -3572,12 +3635,19 @@ impl SwapMachine {
         const WHAT: &str = "SwapMachine::reseed";
         self.refuse_if_broken(WHAT)?;
         self.refuse_in_call(WHAT)?;
+        let t0 = Instant::now();
         self.drain_copies(WHAT)?;
+        let mut phases = ResetPhases {
+            drain_in: t0.elapsed(),
+            ..ResetPhases::default()
+        };
         self.refuse_staging_failure(WHAT, None)?;
         self.rule.reseed(order).map_err(|e| rule_err(WHAT, e))?;
-        let r = self.relayout(stream, slots);
+        let r = self.relayout(stream, slots, &mut phases);
         let out = self.after_change(r, || "reseed".to_string());
         self.mirror_landing();
+        phases.total = t0.elapsed();
+        self.reset_phases = phases;
         out
     }
 
@@ -3589,12 +3659,19 @@ impl SwapMachine {
         &mut self,
         stream: &CudaStream,
         slots: &mut SlotMap,
+        phases: &mut ResetPhases,
     ) -> Result<ResetReport, GpuError> {
         let mut report = ResetReport::default();
+        let t = Instant::now();
         let cancelled = self.cancel_in_flight(&mut report)?;
-        let back = self.send_back(slots)?;
-        let placed = self.copy_back(stream, slots, &back)?;
-        self.commit(stream, slots, &placed, &cancelled, &mut report)?;
+        let (back, sent) = self.send_back(slots)?;
+        phases.send_back = t.elapsed();
+        phases.sent = sent;
+        let placed = self.copy_back(stream, slots, &back, phases)?;
+        let t = Instant::now();
+        let done = self.commit(stream, slots, &placed, &cancelled, &mut report, phases);
+        phases.commit = t.elapsed();
+        done?;
         Ok(report)
     }
 
@@ -3629,9 +3706,10 @@ impl SwapMachine {
     /// not host-resident once read in again goes all the same, `send_on`),
     /// its slot spare; the seed experts not live, per layer, which the reset
     /// copies back.
-    fn send_back(&mut self, slots: &mut SlotMap) -> Result<Vec<(usize, u32)>, GpuError> {
+    fn send_back(&mut self, slots: &mut SlotMap) -> Result<(Vec<(usize, u32)>, usize), GpuError> {
         const WHAT: &str = "SwapMachine::reset";
         let mut back = Vec::new();
+        let mut sent = 0;
         for (i, l) in self.layers.clone().enumerate() {
             let seed = self.rule.seed(i).map_err(|e| rule_err(WHAT, e))?;
             let live: Vec<u32> = (0..self.n_expert as u32)
@@ -3655,6 +3733,7 @@ impl SwapMachine {
                     self.ledger.row_mut(l)[s as usize] = SlotState::Spare;
                 }
                 self.changed.push((l, id, HOST));
+                sent += 1;
             }
             back.extend(
                 seed.iter()
@@ -3662,7 +3741,7 @@ impl SwapMachine {
                     .map(|&id| (l, id)),
             );
         }
-        Ok(back)
+        Ok((back, sent))
     }
 
     /// The copies of `back`'s seed experts into spare slots, reserved, behind
@@ -3672,8 +3751,11 @@ impl SwapMachine {
         stream: &CudaStream,
         slots: &SlotMap,
         back: &[(usize, u32)],
+        phases: &mut ResetPhases,
     ) -> Result<Vec<(usize, u32, u32)>, GpuError> {
         const WHAT: &str = "SwapMachine::reset";
+        let t0 = Instant::now();
+        let first_job = self.jobs_issued;
         self.boundary_event.record(stream)?;
         self.copy_waits_boundary = false;
         // The seed's copies stage as they are issued, whatever the window
@@ -3687,7 +3769,10 @@ impl SwapMachine {
         let mut placed = Vec::with_capacity(back.len());
         for &(l, id) in back {
             if !placed.is_empty() && placed.len() % RING_SLOTS == 0 {
+                let t = Instant::now();
                 self.drain_copies(WHAT)?;
+                phases.copy_drain += t.elapsed();
+                phases.drains += 1;
             }
             let spare = self.ledger.spare(l).ok_or_else(|| {
                 GpuError::protocol(
@@ -3695,13 +3780,23 @@ impl SwapMachine {
                     format!("layer {l}: no free slot for seed expert {id}"),
                 )
             })?;
-            self.copy_into(slots, l, id, spare, None, Gate::Boundary)?;
+            phases.copy_bytes += self.copy_into(slots, l, id, spare, None, Gate::Boundary)?;
             self.ledger.row_mut(l)[spare as usize] = SlotState::Reserved(id);
             placed.push((l, id, spare));
         }
+        let t = Instant::now();
         self.drain_copies(WHAT)?;
+        phases.copy_drain += t.elapsed();
+        phases.drains += 1;
         self.shared.flush.store(false, Ordering::Release);
         self.refuse_staging_failure(WHAT, None)?;
+        phases.copies = placed.len();
+        phases.copy_issue = t0.elapsed().saturating_sub(phases.copy_drain);
+        // The lane's stamp of each job this reset issued: the time its threads read the bytes.
+        phases.lane_read = (first_job..self.jobs_issued)
+            .filter_map(|n| self.shared.stamps.of(n))
+            .map(|s| Duration::from_nanos(s.read))
+            .sum();
         Ok(placed)
     }
 
@@ -3716,6 +3811,7 @@ impl SwapMachine {
         placed: &[(usize, u32, u32)],
         cancelled: &[Flip],
         report: &mut ResetReport,
+        phases: &mut ResetPhases,
     ) -> Result<(), GpuError> {
         const WHAT: &str = "SwapMachine::reset";
         for &(l, id, spare) in placed {
@@ -3724,11 +3820,13 @@ impl SwapMachine {
             self.ledger.row_mut(l)[spare as usize] = SlotState::Live(id);
             self.changed.push((l, id, spare));
             report.dropped_bytes += self.shared.source.release_host(l, id)?;
+            phases.released += 1;
         }
         for f in cancelled {
             let l = f.layer_of(self.layers.start);
             if matches!(slots.slot(l, f.evict), Some(Slot::Card(_))) {
                 report.dropped_bytes += self.shared.source.release_host(l, f.evict)?;
+                phases.released += 1;
             }
         }
         report.copies = placed.len();
@@ -4227,6 +4325,8 @@ impl SwapMachine {
         if bytes == 0 {
             return Err(GpuError::shape(WHAT, "0 bytes: name the bytes to fill"));
         }
+        let t0 = Instant::now();
+        let mut phases = FillPhases::default();
         let source = Arc::clone(&self.shared.source);
         let held = self.held_layers();
         if held.is_empty() {
@@ -4260,9 +4360,13 @@ impl SwapMachine {
             bytes: backing,
             layers: Vec::new(),
         };
+        phases.plan = t0.elapsed();
         if found == 0 {
+            phases.total = phases.plan;
+            self.fill_phases = phases;
             return Ok(out);
         }
+        let t = Instant::now();
         for &l in &held {
             self.restore_checked(l, found, WHAT)?;
             let i = self.rule_layer(l, WHAT)?;
@@ -4270,8 +4374,10 @@ impl SwapMachine {
                 .give_cap(i, found)
                 .map_err(|e| rule_err(WHAT, e))?;
         }
+        phases.check = t.elapsed();
         // The pages first, every layer's, zeroed on the copy stream ahead of any fill of the
         // slots; the rule and the ledger change only once all are backed.
+        let t = Instant::now();
         let mut at: Vec<(usize, usize)> = Vec::with_capacity(held.len());
         for &l in &held {
             let len = self.ledger.row(l).map_or(0, <[SlotState]>::len);
@@ -4286,6 +4392,10 @@ impl SwapMachine {
                 Err(e) => return Err(self.unback(&at, e)),
             }
         }
+        phases.back = t.elapsed();
+        phases.back_calls = out.layers.len();
+        phases.back_bytes = out.layers.iter().map(|&(_, b)| b).sum();
+        let t = Instant::now();
         for &(l, from) in &at {
             let i = self.rule_layer(l, WHAT)?;
             let r = self.rule.give(i, found).map_err(|e| rule_err(WHAT, e));
@@ -4294,7 +4404,24 @@ impl SwapMachine {
                 *st = SlotState::Spare;
             }
         }
+        phases.commit = t.elapsed();
+        phases.total = t0.elapsed();
+        self.fill_phases = phases;
         Ok(out)
+    }
+
+    /// Where the last [`SwapMachine::fill_bytes`] spent its wall; all zero before the first, and
+    /// the search alone for a fill that restored nothing.
+    #[must_use]
+    pub fn last_fill_phases(&self) -> FillPhases {
+        self.fill_phases
+    }
+
+    /// Where the last [`SwapMachine::reset`] (or [`SwapMachine::reseed`]) spent its wall; all zero
+    /// before the first, and the part that ran for one that was refused.
+    #[must_use]
+    pub fn last_reset_phases(&self) -> ResetPhases {
+        self.reset_phases
     }
 
     /// A fill that failed backing the last layer of `layers` (each with the slot its restored

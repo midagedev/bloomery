@@ -449,8 +449,10 @@ which hold their own state; `orphaned` names the ones left with their parent gon
  "timings": {"clear_ms": 0.1}}
 ```
 
-`freed.host_bytes` is the prompt-cache bytes that went. `gave_back`, the K/V room a sequence's end returns to the
-card's pool, is `null`, not 0, until a seat returns it (`--kv-giveback reset`; no seat does yet). An id or a name
+`freed.host_bytes` is the prompt-cache bytes that went. `gave_back` is the card bytes the clear's own resets gave back
+to the pool by `--kv-giveback reset` (below): `null`, not 0, on a seat that has no give-back, and 0 where it has one and
+the flag is off or the reset owed nothing. The number is read from the seat's own total before and after the clear,
+so it counts what this clear gave back and never what earlier requests did. An id or a name
 that names a state no longer in the cache is a 404 and the clear drops nothing, even of the others it named. A clear of
 one slot (`{"kind": "slot", "slot": 0}`, or ids of one slot) whose slot runs a request is a 503 at once with
 `Retry-After: 1`, as the slot actions answer, and the message says what holds the slot: `slot 0 is processing a
@@ -490,6 +492,28 @@ holds.
 request waits or a turn runs on an engine whose slots take turns, the slot stays free for that request, which drops
 the sequence before its prompt, and when that request leaves before it runs, the next one to take the slot drops it. `/metrics` counts both drops (`prompt_cache_expired_total`,
 `slot_sequences_expired_total`) and `cache_ttl_seconds` states the setting from the moment the server answers.
+
+**`--kv-giveback off|reset`** (Inkling 2 only; `off` by default). On a mixed load the plan spreads the routed experts at
+a K/V floor (`--kv-floor`, 8,192 positions at the serving defaults), and a sequence that grows past it takes card room
+from experts: the residency machine demotes card experts to the host for its K/V pages. With `off`, a reset leaves the
+pool as the sequence left it, so the next, shorter request runs with fewer experts on the card until the server stops.
+With `reset`, the reset that ends a sequence also gives the K/V pages past the floor back, backs the demoted experts'
+slots again and copies their experts in from the host, so the next sequence starts with the plan's pool. The rest of
+the seats refuse `reset` by name in the support table's words (`bloomery-serve --support`, `docs/support.md`, the K/V
+give-back column), and the Inkling 2 seat refuses it where the load has no K/V floor or no residency machine (a whole-card
+or host-only load). The seat prints one `kv_giveback reset wall_ms=` line a reset with the phases of its wall, and the
+reset's elastic records. **The default stays `off`.** Measured once on one RTX 5090 (600 W), Inkling-2-Small-UD-Q2_K_XL,
+`--ctx-size 98304`, place `a`: after a 98,000-token request, the 512-token request ran at 38.534 tok/s with `reset` against
+38.540 tok/s on the same server's first request (-0.02 %), and a second 98,000-token request took 573.65 s with `reset`
+against 575.21 s with `off` (-0.27 %, inside the pair's 2.4 % noise); one pair, n = 1, `docs/cards/cache046-giveback-pair.card`.
+That reset took 1,721.6 ms to restore 2,130,706,432 bytes, which is measured and about 16 times the 107 ms the link's
+speed predicts [derived]: the short request after the long one took 7.8 s with `reset` and 5.9 s with `off`. A second
+run on the same card and file (one run, no lease; a 98,000-token request, then `POST /cache/clear`) read the reset at
+1,677.1 ms and the `kv_giveback reset` line says where it goes: 1,517.9 ms of it is the machine's return to its plan
+layout, which sends 1,806 experts that the long request had swapped in back to the host and copies 1,998 seed experts
+(21.5 GB) to the card, and only 71.0 ms is the restored slots' own pages. So the cost scales with how far the request
+moved the pool from the plan, not with the bytes restored, and the return also drops what the request had learned of the
+routing.
 
 **Slot files.** `--slot-save-path DIR` lets llama-server's slot actions save a slot to a file and restore it. The
 qwen3 seat refuses it.

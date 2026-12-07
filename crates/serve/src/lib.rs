@@ -84,7 +84,7 @@ pub use engine::{
     SavedState, SharedPrefix, SlotDraw, SlotPass, SlotRow, StateError, Tokenizer, Waits,
 };
 pub use jinja::{ChatTemplate, TemplateError};
-pub use mock::{DraftMock, MockEngine, MockTokenizer, SaveStats, ScriptedEngine};
+pub use mock::{DraftMock, MockEngine, MockGiveback, MockTokenizer, SaveStats, ScriptedEngine};
 pub use sched::{FifoPicker, SlotConfig, SlotPicker, SlotSummary, WaitingRequest};
 pub use swap::{Park, QUANTUM, SwapEngine};
 pub use target_engine::{DraftWindow, MediaTarget, TargetEngine, Undrafted};
