@@ -2349,6 +2349,8 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
         seed,
     };
     sampler_order(o, &sampling)?;
+    crate::fields::refuse(o, &sampling, state.parallel)
+        .map_err(|r| invalid(r.message).at(r.param))?;
     let ignore_eos = get_b(o, "ignore_eos")?.unwrap_or(false);
     let reasoning_budget = reasoning_budget(o)?;
     let logit_bias = logit_bias(o, state.info.n_vocab)?;

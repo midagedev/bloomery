@@ -61,7 +61,12 @@ lists every route.
 
 **Unknown fields are ignored**, as in llama-server. A misspelled field is therefore no error: `"temprature": 0`
 answers 200 and samples at the default temperature. A field the server knows but cannot honor is a 400 that names it
-(section 11.2).
+(section 11.2). That includes the llama-server fields it has no code for, when they ask for something: `n_cmpl` other
+than 1, `response_fields`, `lora`, `n_cache_reuse`, `t_max_predict_ms`, `grammar_lazy`, `grammar_triggers`, `n_indent`,
+`thinking_forced_open`, `parse_tool_calls`, `image_data`, `n_keep`, `n_discard`, `min_keep` other than 0 or 1, `tfs_z`
+below 1, `penalize_nl` false while a penalty is on, `adaptive_target` of 0 or more, and an `id_slot` that picks a slot
+(a server of one slot takes 0). A value that asks for nothing (`null`, `0`, `[]`, `false`, `tfs_z` 1 and the like) is
+served, so a client that sends every default still works. The list is `crates/serve/src/fields.rs`.
 
 **The model's name** in `/v1/models` and in every answer is `--alias`, else the GGUF's `general.name`, else the seat's
 default. llama-server uses the file name instead; this name stays the same when a file is renamed or split. A file

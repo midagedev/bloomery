@@ -42,6 +42,7 @@ pub mod ernie;
 pub mod erniexml;
 pub mod event;
 pub mod exit;
+mod fields;
 pub mod flag;
 mod genloop;
 pub mod glmxml;
