@@ -692,15 +692,20 @@ fn req_tag(name: &ReqName) -> String {
 /// The finish line, the one stderr line a request's end prints: its prompt
 /// and generated phases, its stop cause, where its context stands, and, for
 /// a request that followed a program (a forced or watched tool call, a JSON
-/// reply), the arm it took.
+/// reply), the arm it took, and, where the output-language filter's answer carries
+/// a broken sequence, `output_lang cut <n>` ([`Timings::script_cut`]).
 fn finish_line(name: &ReqName, t: &Timings, cause: &str) -> String {
     let arm = match &t.jump {
         Some(j) if j.arm => "; constrained jump",
         Some(_) => "; constrained step",
         None => "",
     };
+    let cut = match t.script_cut {
+        0 => String::new(),
+        n => format!("; output_lang cut {n}"),
+    };
     format!(
-        "bloomery-serve: request {}: prompt {}; generated {}; stop {cause}; ctx {}/{}{arm}",
+        "bloomery-serve: request {}: prompt {}; generated {}; stop {cause}; ctx {}/{}{arm}{cut}",
         req_tag(name),
         phase(t.prompt_n, t.prompt_ms, Some(t.cache_n)),
         phase(t.predicted_n, t.predicted_ms, None),
@@ -2027,6 +2032,36 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// A request whose answer the output-language filter left with a broken
+    /// sequence says so on its finish line, and a request that did not prints
+    /// the line it always did.
+    #[test]
+    fn the_finish_line_names_a_cut_character() {
+        let name = ReqName {
+            id: 9,
+            route: "/completion".to_owned(),
+            choice: 0,
+            choices: 1,
+        };
+        let clean = Timings {
+            n_ctx: 64,
+            ..Timings::default()
+        };
+        let cut = Timings {
+            script_cut: 2,
+            ..clean
+        };
+        let line = finish_line(&name, &cut, "length");
+        assert_eq!(
+            line,
+            format!(
+                "{}; output_lang cut 2",
+                finish_line(&name, &clean, "length")
+            )
+        );
+        assert!(!finish_line(&name, &clean, "length").contains("output_lang"));
     }
 
     /// The stop cause words: the generation's own stop, and the two ways a

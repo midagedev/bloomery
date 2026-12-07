@@ -226,6 +226,11 @@ pub(crate) struct Timings {
     /// What a request that follows a program asked of the engine after its
     /// prompt (ours; `None` for free text).
     pub jump: Option<Jump>,
+    /// Sequences the answer carries broken under the output-language filter
+    /// ([`ScriptGuard::cuts`]): bytes written as U+FFFD, an invalid run, a special id
+    /// inside a character, or a generation that ended inside one. Booked once, where
+    /// the generation finishes (ours; `0` without the filter).
+    pub script_cut: usize,
 }
 
 /// The engine calls and picks of a request that follows a program, after its
@@ -259,8 +264,9 @@ impl Timings {
     /// per-token fields, which serialize as `null` exactly as nlohmann writes
     /// them. The draft's two counts are there once a pass proposed, as
     /// llama-server's are; `draft_off` is there when the request ran plain
-    /// steps on a drafting engine, naming why; a request that follows a
-    /// program adds `constrained`, its [`Jump`] counts.
+    /// steps on a drafting engine, naming why; `script_cut` is there when the
+    /// output-language filter's answer carries a broken sequence; a request
+    /// that follows a program adds `constrained`, its [`Jump`] counts.
     pub(crate) fn to_json(&self) -> Value {
         let (pn, dn) = (self.prompt_n as f64, self.predicted_n as f64);
         let mut v = json!({
@@ -283,6 +289,9 @@ impl Timings {
         }
         if let Some(why) = self.draft_off {
             v["draft_off"] = json!(why);
+        }
+        if self.script_cut > 0 {
+            v["script_cut"] = json!(self.script_cut);
         }
         if let Some(j) = &self.jump {
             v["constrained"] = json!({
@@ -3507,6 +3516,9 @@ impl Gen {
             sink(Event::Text(&rest, &specials, &self.tim))?;
         }
         self.tim.predicted_ms = ms_since(self.t1);
+        if let Some(s) = self.pick.script.as_ref() {
+            self.tim.script_cut = s.cuts() + usize::from(s.mid_char());
+        }
         let content = self.scan.text().to_owned();
         self.specials.retain(|&(at, _)| at < content.len());
         Ok(Outcome {
@@ -6022,6 +6034,18 @@ mod sampled_tests {
             &mut tim,
         );
         (r, text, specials)
+    }
+
+    /// `script_cut` is in the timings JSON of a request whose answer the output-language
+    /// filter left with a broken sequence, and only of that one.
+    #[test]
+    fn timings_name_a_cut_character_only_where_there_is_one() {
+        assert!(Timings::default().to_json().get("script_cut").is_none());
+        let cut = Timings {
+            script_cut: 3,
+            ..Timings::default()
+        };
+        assert_eq!(cut.to_json()["script_cut"], 3);
     }
 
     /// A llama-bpe special id pushed from an empty decoder keeps its whole text in its

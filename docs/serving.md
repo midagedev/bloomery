@@ -899,7 +899,11 @@ A request field is read, refused or ignored.
     structured output. `/v1/systemone`'s `probabilities` and `confidence` are read from the model's own row, not the
     filtered one. The server keeps the compiled tables of the 16 most recently used `output_lang` sets.
   - `output_lang_bias`: `"hard"` (`-inf` ban) or a finite negative number (default `-5.0` soft bias, calibrated to stop
-    accidental leakage while still allowing explicit translation/i18n requests to break through).
+    accidental leakage while still allowing explicit translation/i18n requests to break through). Under `hard`, a
+    stream that stands inside a character (after a lead byte the set allows, such as `0xE3`) draws only from the ids that
+    finish it, so a banned continuation cannot leave a cut character (U+FFFD) behind it. A sequence the answer still
+    carries broken (a token limit inside a character, a vocabulary with no piece that finishes it) is named: the
+    response's `timings.script_cut` and the request's stderr finish line (`output_lang cut <n>`).
   - `output_lang_scope`: `"answer"` (default — pauses inside `<think>...</think>` or the model's configured `ThinkTags`
     so reasoning keeps its native quality and activates on the final answer; block-protocol models without tag spans are
     filtered throughout) or `"all"`. `logprobs` report the model's unbiased row before script filtering, matching

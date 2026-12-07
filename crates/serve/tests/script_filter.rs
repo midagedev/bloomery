@@ -35,6 +35,11 @@ use serve::{
 /// 15: `"k"`
 /// 16: `" "`
 /// 17: `"\n"`
+/// 18: `[0xE3]` (a lead byte the Korean set allows: `ㅋ`, `「`, `〈`)
+/// 19: `[0x80]` (continuation: `E3 80` can still reach `〈`, `「`)
+/// 20: `[0x82]` (continuation completing `。` after `E3 80`, banned under Korean)
+/// 21: `[0x88]` (continuation completing `〈` after `E3 80`, allowed under Korean)
+/// 22: `"P"` (ASCII)
 struct ScriptVocab {
     pieces: Vec<Vec<u8>>,
 }
@@ -61,6 +66,11 @@ impl ScriptVocab {
                 b"k".to_vec(),
                 b" ".to_vec(),
                 b"\n".to_vec(),
+                vec![0xE3],
+                vec![0x80],
+                vec![0x82],
+                vec![0x88],
+                b"P".to_vec(),
             ],
         })
     }
@@ -261,7 +271,7 @@ impl RowEngine {
 }
 
 fn row_of(scores: &[(u32, f32)]) -> Vec<f32> {
-    let mut r = vec![-50.0f32; 18];
+    let mut r = vec![-50.0f32; 23];
     for &(id, v) in scores {
         r[id as usize] = v;
     }
@@ -889,4 +899,79 @@ fn completion_endpoint_respects_think_scope_and_reports_draft_off() {
         v["timings"]["draft_off"], "output_lang",
         "greedy-only drafting engine names output_lang as draft_off reason"
     );
+}
+
+#[test]
+fn hard_after_an_allowed_lead_the_draw_finishes_the_character_over_http() {
+    // Step 0: the model takes the lead `[0xE3]` (18, allowed under Korean: `ㅋ`, `「`, `〈`).
+    // Step 1: `[0x80]` (19), a prefix `E3 80` that still reaches `〈` and `「`.
+    // Step 2: the continuation the model wants is `[0x82]` (20, `。`, banned); `P` (22, ASCII)
+    // is not banned as a token but cuts the character, and `[0x88]` (21, `〈`) is the one
+    // continuation the set allows. A row that kept `P` wrote `E3 80 P`, a U+FFFD before the
+    // `P` (the Hy4 answer `(�PHY)` of 2026-12-07). The three cases are the engine's argmax
+    // on the banned continuation, on `P` (the greedy path reads its argmax unmoved unless the
+    // guard says it moves), and a sampled draw.
+    // Step 3: EOS.
+    let rows = |step2: Vec<(u32, f32)>| {
+        vec![
+            row_of(&[(18, 12.0), (3, 7.0)]),
+            row_of(&[(19, 12.0), (3, 7.0)]),
+            row_of(&step2),
+            row_of(&[(0, 10.0)]),
+        ]
+    };
+    let greedy = json!({"prompt": "hi", "temperature": 0.0, "cache_prompt": false});
+    let sampled = json!({
+        "prompt": "hi", "temperature": 0.8, "top_k": 5, "seed": 42, "cache_prompt": false,
+    });
+    for (what, body, step2) in [
+        (
+            "greedy, argmax the banned continuation",
+            &greedy,
+            vec![(20, 12.0), (22, 8.0), (21, 1.0)],
+        ),
+        (
+            "greedy, argmax P",
+            &greedy,
+            vec![(22, 12.0), (20, 8.0), (21, 1.0)],
+        ),
+        ("sampled", &sampled, vec![(20, 12.0), (22, 8.0), (21, 1.0)]),
+    ] {
+        let addr = start(
+            RowEngine::new(rows(step2)),
+            PLAIN_TEMPLATE,
+            Some(ScriptFilter::new(ScriptSet::KOREAN).with_strength(Strength::Hard)),
+        );
+        let (st, v) = post(addr, "/completion", body);
+        assert_eq!(st, 200, "{what}: {v}");
+        assert_eq!(
+            v["content"], "〈",
+            "{what}: a lead the set allows is followed by a continuation it allows"
+        );
+        assert!(
+            v["timings"].get("script_cut").is_none(),
+            "{what}: no character was cut: {v}"
+        );
+    }
+}
+
+#[test]
+fn a_generation_that_ends_inside_a_character_names_the_cut() {
+    // Step 0: the lead `[0xE3]` (18), then the token limit: the stream ends inside the
+    // character and the decoder writes U+FFFD for it. The filter cannot finish what the
+    // limit cuts, so `timings.script_cut` says it did.
+    let engine = RowEngine::new(vec![row_of(&[(18, 12.0), (3, 7.0)])]);
+    let addr = start(
+        engine,
+        PLAIN_TEMPLATE,
+        Some(ScriptFilter::new(ScriptSet::KOREAN).with_strength(Strength::Hard)),
+    );
+    let (st, v) = post(
+        addr,
+        "/completion",
+        &json!({"prompt": "hi", "temperature": 0.0, "n_predict": 1, "cache_prompt": false}),
+    );
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["content"], "\u{FFFD}", "the limit cut the character");
+    assert_eq!(v["timings"]["script_cut"], 1, "the cut is named: {v}");
 }

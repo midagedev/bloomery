@@ -22,6 +22,16 @@
 //!   `pending` into an allowed character — or cleanly finishes a character that
 //!   already paid a soft penalty on its lead byte — is exempted so multi-byte
 //!   BPE sequences neither bypass the filter nor break into U+FFFD.
+//! - Under [`Strength::Hard`] a stream that stands inside a character keeps only
+//!   those exempted continuations: every other id (ASCII, a whole character, a
+//!   stop or special id) would cut the character into U+FFFD, and a lead byte the
+//!   set allows (`0xE3`, shared by `ㅋ`, `「` and `。`) whose continuations the
+//!   set bans left nothing else for the draw to take. Soft leaves such ids alone:
+//!   its penalty moves the draw, it never leaves a row with nothing else in it.
+//!   A vocabulary with no piece that finishes the character keeps its row.
+//! - A sequence the stream left broken (an invalid byte run, a special id or the end
+//!   of the generation inside a character) is counted ([`ScriptGuard::cuts`]) and
+//!   named by the request's `timings.script_cut` and its finish line.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -42,11 +52,12 @@ pub enum Strength {
     /// requests break through when the model is overwhelmingly confident.
     Soft(f32),
     /// Sets disallowed tokens' logits to `-inf`: a token the model draws from its own
-    /// row never carries a character outside the set. It is a ban on the draw, not on
-    /// the output. Text a constrained program fixes is written as the program says:
-    /// forced runs (a schema's keys and literals, a forced call) take their ids without
-    /// a row (`Gen::take_lead`, `Gen::plan_span`), and where every id the program allows
-    /// here is blocked the program wins and takes one (`Walk::pick`).
+    /// row never carries a character outside the set, and inside a character it never
+    /// leaves one cut (only an id that continues it keeps its logit). It is a ban on
+    /// the draw, not on the output. Text a constrained program fixes is written as the
+    /// program says: forced runs (a schema's keys and literals, a forced call) take their
+    /// ids without a row (`Gen::take_lead`, `Gen::plan_span`), and where every id the
+    /// program allows here is blocked the program wins and takes one (`Walk::pick`).
     Hard,
 }
 
@@ -680,27 +691,38 @@ impl CompiledFilter {
         }
     }
 
-    /// Whether `id` is penalized given the stream's incomplete UTF-8 tail `pending`.
-    fn is_penalized(&self, id: u32, pending: &[u8]) -> bool {
-        if !self.bad_bits.has(id) {
-            return false;
-        }
+    /// Whether `id` is penalized given the stream's incomplete UTF-8 tail `pending`:
+    /// a statically bad id unless it is a continuation that finishes the character, and
+    /// under [`Strength::Hard`] every id that is not such a continuation, where the
+    /// vocabulary holds one ([`CompiledFilter::apply`] reads the row for it).
+    fn is_penalized(&self, id: u32, pending: &[u8], strength: Strength) -> bool {
         if pending.is_empty() {
-            return true;
+            return self.bad_bits.has(id);
         }
         let already_disallowed = !prefix_can_allow(pending, self.scripts);
-        let exempt = self
+        let exempt = |ct: &ContToken| ct.exempt_for(pending, self.scripts, already_disallowed);
+        let continues = self
             .continuations
             .binary_search_by_key(&id, |c| c.id)
             .ok()
-            .is_some_and(|i| {
-                self.continuations[i].exempt_for(pending, self.scripts, already_disallowed)
-            });
-        !exempt
+            .is_some_and(|i| exempt(&self.continuations[i]));
+        if continues {
+            return false;
+        }
+        self.bad_bits.has(id)
+            || (matches!(strength, Strength::Hard) && self.continuations.iter().any(exempt))
     }
 
     /// Applies `strength` in place to `row`, honoring `pending` for mid-char
     /// continuation tokens. `saved` is reused scratch.
+    ///
+    /// Inside a character (`pending` non-empty) the continuations that finish it
+    /// keep their logit under either strength. Under [`Strength::Hard`] every other
+    /// id goes to `-inf` as well when one of them has a finite logit in `row`: a
+    /// token that does not continue the character writes U+FFFD, whether the set bans
+    /// it or not, and the draw has the continuations to take instead. With none in
+    /// the vocabulary or none finite in the row, the row is banned as outside a character
+    /// (an all `-inf` row is an error, a cut the lesser one; [`ScriptGuard::cuts`] counts it).
     fn apply(
         &self,
         row: &mut [f32],
@@ -719,7 +741,10 @@ impl CompiledFilter {
                 }
             }
         }
+        let seals = matches!(strength, Strength::Hard)
+            && saved.iter().any(|&(_, orig)| orig > f32::NEG_INFINITY);
         match strength {
+            Strength::Hard if seals => row.fill(f32::NEG_INFINITY),
             Strength::Hard => {
                 for &id in &self.bad_ids {
                     if let Some(l) = row.get_mut(id as usize) {
@@ -813,6 +838,8 @@ pub(crate) struct ScriptGuard {
     saved: Vec<(u32, f32)>,
     /// Reused scratch for concatenating `pending` with the next token's bytes.
     utf8_buf: Vec<u8>,
+    /// Sequences the stream left broken: bytes the decoder writes as U+FFFD ([`ScriptGuard::cuts`]).
+    cuts: usize,
 }
 
 struct ThinkTracker {
@@ -855,6 +882,7 @@ impl ScriptGuard {
             think,
             saved: Vec::new(),
             utf8_buf: Vec::new(),
+            cuts: 0,
         }
     }
 
@@ -868,7 +896,26 @@ impl ScriptGuard {
     /// active and `g` itself is penalized, since every script bias is `< 0`).
     #[must_use]
     pub(crate) fn moves(&self, g: u32) -> bool {
-        self.active() && self.compiled.is_penalized(g, self.pending())
+        self.active() && self.compiled.is_penalized(g, self.pending(), self.strength)
+    }
+
+    /// How many sequences the stream left broken so far: an invalid byte run the
+    /// answer carries, or a special id taken inside a character. Each is bytes the
+    /// decoder writes as U+FFFD. Under `hard` it stays 0 except where the vocabulary
+    /// holds no piece that finishes a character (the row is then left as it was) or a
+    /// forced run ends mid-character; a generation that ends inside a character
+    /// is [`ScriptGuard::mid_char`] besides.
+    #[must_use]
+    pub(crate) fn cuts(&self) -> usize {
+        self.cuts
+    }
+
+    /// Whether the stream stands inside a character: the generation ending now (the
+    /// token limit, the context) leaves a partial sequence, which the decoder writes
+    /// as U+FFFD.
+    #[must_use]
+    pub(crate) fn mid_char(&self) -> bool {
+        self.pending_len > 0
     }
 
     /// Applies the filter in place to `row` when active.
@@ -920,6 +967,8 @@ impl ScriptGuard {
 
     fn advance_utf8(&mut self, id: u32) {
         if self.vocab.is_special(id) {
+            // A special id written inside a character leaves the character cut.
+            self.cuts += usize::from(self.pending_len > 0);
             self.pending_len = 0;
             return;
         }
@@ -944,7 +993,10 @@ impl ScriptGuard {
                     let valid = e.valid_up_to();
                     i += valid;
                     match e.error_len() {
-                        Some(bad) => i += bad,
+                        Some(bad) => {
+                            i += bad;
+                            self.cuts += 1;
+                        }
                         None => {
                             let rem = &self.utf8_buf[i..];
                             if rem.len() <= 3 && utf8_prefix_range(rem).is_some() {
@@ -1691,5 +1743,223 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A byte-level BPE vocabulary: two specials (0 `<|eos|>`, 1 `<|im_end|>`), every byte
+    /// alone (id `2 + byte`), and the pieces that cut a character in the places a real
+    /// vocabulary does: a character whole (`안`, `理`, `。`), a lead with its next byte
+    /// (`E3 80`, `E7 90`), a lead behind an ASCII byte (`(` `E7`), and a continuation with
+    /// an ASCII byte behind it (`86` `P`).
+    fn byte_level_vocab(with_continuations: bool) -> ByteTok {
+        let mut pieces: Vec<Vec<u8>> = vec![b"<|eos|>".to_vec(), b"<|im_end|>".to_vec()];
+        pieces.extend((0..=255u8).map(|b| vec![b]));
+        pieces.extend([
+            "안".as_bytes().to_vec(),
+            "理".as_bytes().to_vec(),
+            "。".as_bytes().to_vec(),
+            vec![0xE3, 0x80],
+            vec![0xE7, 0x90],
+            vec![b'(', 0xE7],
+            vec![0x86, b'P'],
+        ]);
+        if !with_continuations {
+            // A vocabulary that holds no piece starting on a continuation byte: a lead
+            // byte taken there can only be followed by a piece that cuts it.
+            pieces = pieces
+                .into_iter()
+                .map(|p| if is_utf8_cont(p[0]) { b"~".to_vec() } else { p })
+                .collect();
+        }
+        ByteTok {
+            pieces,
+            specials: vec![0, 1],
+            eos: 0,
+        }
+    }
+
+    /// The id of the single-byte piece `b` in [`byte_level_vocab`].
+    fn byte_id(b: u8) -> u32 {
+        2 + u32::from(b)
+    }
+
+    fn guard_with(
+        tok: &Arc<ByteTok>,
+        compiled: &Arc<CompiledFilter>,
+        strength: Strength,
+    ) -> ScriptGuard {
+        let active = ActiveScript {
+            compiled: Arc::clone(compiled),
+            strength,
+            scope: Scope::All,
+        };
+        ScriptGuard::new(
+            &active,
+            Arc::clone(tok) as Arc<dyn Tokenizer>,
+            ThinkEntry::Closed,
+            ThinkTags::THINK,
+            None,
+        )
+    }
+
+    fn guard_over(tok: &Arc<ByteTok>, scripts: ScriptSet, strength: Strength) -> ScriptGuard {
+        guard_with(
+            tok,
+            &Arc::new(CompiledFilter::build(&**tok, scripts)),
+            strength,
+        )
+    }
+
+    /// The row of `guard` with every logit 0 after the filter, its finite ids.
+    fn finite_ids(guard: &mut ScriptGuard, n: usize) -> Vec<u32> {
+        let mut row = vec![0.0f32; n];
+        guard.apply(&mut row);
+        (0..n)
+            .filter(|&i| row[i] > f32::NEG_INFINITY)
+            .map(|i| u32::try_from(i).expect("a vocabulary fits u32"))
+            .collect()
+    }
+
+    /// Hard promises that a drawn token leaves the answer valid UTF-8 with no character
+    /// outside the set, also when the stream stands inside a character: a lead byte the
+    /// set allows (`E3` for `ㅋ`, `「`), then every id the row keeps must continue it, or
+    /// the next piece cuts it into U+FFFD (`(�PHY)`, the Hy4 answer that wrote `理`).
+    /// Walks every stream state a hard row leads to (the pending bytes of each) on a
+    /// byte-level vocabulary and checks every finite id against the stream.
+    ///
+    /// FAIL-first: a row with a lead byte pending kept every id that is not a banned
+    /// continuation finite, `P`, `<|eos|>` and `안` among them.
+    #[test]
+    fn hard_never_cuts_a_character_the_stream_stands_in() {
+        let tok = Arc::new(byte_level_vocab(true));
+        let n = tok.n_vocab();
+        let presets = ["ko", "ja", "zh", "en", "ru", "th", "hi", "he", "ko,ja"];
+        for preset in presets {
+            let scripts = ScriptSet::parse_opt(preset)
+                .expect("a preset parses")
+                .expect("a preset names a set");
+            let compiled = Arc::new(CompiledFilter::build(&*tok, scripts));
+            let mut seen: Vec<Vec<u8>> = vec![Vec::new()];
+            let mut queue: Vec<Vec<u32>> = vec![Vec::new()];
+            while let Some(path) = queue.pop() {
+                let mut guard = guard_with(&tok, &compiled, Strength::Hard);
+                for &id in &path {
+                    guard.observe(id);
+                }
+                let pending = guard.pending().to_vec();
+                let finite = finite_ids(&mut guard, n);
+                assert!(
+                    !finite.is_empty(),
+                    "{preset}: no id left after {pending:02X?}"
+                );
+                for id in finite {
+                    let joined = [pending.as_slice(), &tok.piece_bytes(id)].concat();
+                    assert!(
+                        !tail_is_bad(&joined, scripts),
+                        "{preset}: id {id} ({:02X?}) stays finite after {pending:02X?} and \
+                         leaves {joined:02X?}, a cut or foreign character",
+                        tok.piece_bytes(id)
+                    );
+                    let mut next = path.clone();
+                    next.push(id);
+                    let mut after = guard_with(&tok, &compiled, Strength::Hard);
+                    for &i in &next {
+                        after.observe(i);
+                    }
+                    let state = after.pending().to_vec();
+                    if !seen.contains(&state) {
+                        seen.push(state);
+                        queue.push(next);
+                    }
+                }
+            }
+            assert!(
+                seen.len() > 1,
+                "{preset}: the walk reached no state inside a character"
+            );
+        }
+    }
+
+    /// The Hy4 case, by mechanism: `E3 80` is taken (the Korean set allows `〈` and `「`
+    /// there), the model's mass is on `82` (`。`, banned) and then on ASCII `P`; the draw
+    /// must come from the continuations the set allows, and the greedy path's argmax `P`
+    /// must be seen as moved.
+    ///
+    /// FAIL-first: `P` stayed finite and was the pick, `E3 80 P` is a cut character.
+    #[test]
+    fn hard_after_a_lead_the_pick_is_a_continuation_the_set_allows() {
+        let tok = Arc::new(byte_level_vocab(true));
+        let n = tok.n_vocab();
+        let mut guard = guard_over(&tok, ScriptSet::KOREAN, Strength::Hard);
+        guard.observe(byte_id(0xE3));
+        guard.observe(byte_id(0x80));
+        let (banned, ascii, allowed) = (byte_id(0x82), byte_id(b'P'), byte_id(0x88));
+        let mut row = vec![-50.0f32; n];
+        row[banned as usize] = 12.0;
+        row[ascii as usize] = 8.0;
+        row[allowed as usize] = 1.0;
+        assert!(guard.moves(ascii), "the argmax P cuts the character");
+        assert!(guard.moves(banned), "the argmax 。 is banned");
+        assert!(!guard.moves(allowed), "the argmax 〈 stands");
+        guard.apply(&mut row);
+        let pick = (0..n).max_by(|&a, &b| row[a].total_cmp(&row[b])).unwrap();
+        assert_eq!(pick, allowed as usize, "the draw finishes 〈");
+        let bytes = [0xE3, 0x80, 0x88];
+        assert_eq!(std::str::from_utf8(&bytes), Ok("〈"));
+    }
+
+    /// Soft keeps what it was: a penalty on the drawn token, so a lead the model took is
+    /// still followed by the continuation it wants, and `P` pays nothing.
+    #[test]
+    fn soft_after_a_lead_leaves_a_token_that_is_not_banned_alone() {
+        let tok = Arc::new(byte_level_vocab(true));
+        let n = tok.n_vocab();
+        let mut guard = guard_over(&tok, ScriptSet::KOREAN, Strength::Soft(-5.0));
+        guard.observe(byte_id(0xE3));
+        guard.observe(byte_id(0x80));
+        let ascii = byte_id(b'P');
+        assert!(!guard.moves(ascii), "soft does not move a token it keeps");
+        let mut row = vec![0.0f32; n];
+        guard.apply(&mut row);
+        assert_eq!(row[ascii as usize], 0.0, "P pays nothing under soft");
+        assert_eq!(row[byte_id(0x82) as usize], -5.0, "。 pays the soft bias");
+    }
+
+    /// A vocabulary with no piece that continues the lead cannot finish the character
+    /// whatever the filter does: the row keeps what it had (a row of -inf would be an
+    /// error where a cut is the lesser one) and the guard counts the cut.
+    #[test]
+    fn hard_in_a_vocabulary_with_no_continuation_keeps_its_row() {
+        let tok = Arc::new(byte_level_vocab(false));
+        let n = tok.n_vocab();
+        let mut guard = guard_over(&tok, ScriptSet::KOREAN, Strength::Hard);
+        guard.observe(byte_id(0xE3));
+        let mut row = vec![0.0f32; n];
+        guard.apply(&mut row);
+        assert_eq!(row[byte_id(b'P') as usize], 0.0, "nothing finishes E3");
+        assert!(row.iter().any(|l| l.is_finite()));
+    }
+
+    /// What the guard counts as a cut: an id that does not continue a character the
+    /// stream stands in, a special id inside one, a continuation byte on a boundary.
+    /// A character that is only unfinished (the stream stands in it) is `mid_char`.
+    #[test]
+    fn the_guard_counts_what_it_leaves_broken() {
+        let tok = Arc::new(byte_level_vocab(true));
+        let mut guard = guard_over(&tok, ScriptSet::KOREAN, Strength::Soft(-5.0));
+        let eos = 0;
+        assert_eq!((guard.cuts(), guard.mid_char()), (0, false));
+        guard.observe(byte_id(0xE3));
+        assert_eq!((guard.cuts(), guard.mid_char()), (0, true), "unfinished");
+        guard.observe(byte_id(b'P'));
+        assert_eq!((guard.cuts(), guard.mid_char()), (1, false), "P cut it");
+        guard.observe(byte_id(0xE3));
+        guard.observe(eos);
+        assert_eq!((guard.cuts(), guard.mid_char()), (2, false), "EOS cut it");
+        guard.observe(byte_id(0x80));
+        assert_eq!(guard.cuts(), 3, "a continuation byte on a boundary");
+        for id in [byte_id(0xEC), byte_id(0x9D), byte_id(0xB4)] {
+            guard.observe(id);
+        }
+        assert_eq!((guard.cuts(), guard.mid_char()), (3, false), "이 is whole");
     }
 }
