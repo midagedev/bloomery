@@ -282,11 +282,64 @@ impl Engine for Stalled {
     fn describe(&self) -> String {
         self.inner.describe()
     }
+    fn slots(&self) -> usize {
+        self.inner.slots()
+    }
+    fn select_slot(&mut self, slot: usize) -> Result<(), EngineError> {
+        self.inner.select_slot(slot)
+    }
     fn save_state(&self, out: &mut dyn std::io::Write) -> Result<SavedState, StateError> {
         self.inner.save_state(out)
     }
     fn restore_state(&mut self, input: &mut dyn std::io::Read) -> Result<SavedState, StateError> {
         self.inner.restore_state(input)
+    }
+}
+
+/// The mock with a pause in every step: a request lasts long enough that, with more clients than
+/// slots in a closed loop, the queue is never empty and no two slots are idle together by chance.
+struct Slow(MockEngine);
+
+impl Engine for Slow {
+    fn tokenizer(&self) -> std::sync::Arc<dyn Tokenizer> {
+        self.0.tokenizer()
+    }
+    fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
+        self.0.prefill(ids)
+    }
+    fn next(&mut self, last: u32, out: Option<&mut [f32]>) -> Result<u32, EngineError> {
+        std::thread::sleep(Duration::from_millis(2));
+        self.0.next(last, out)
+    }
+    fn reset(&mut self) -> Result<(), EngineError> {
+        self.0.reset()
+    }
+    fn keepable(&self, n: usize) -> usize {
+        self.0.keepable(n)
+    }
+    fn cut(&mut self, n: usize) -> Result<(), EngineError> {
+        self.0.cut(n)
+    }
+    fn ctx_max(&self) -> usize {
+        self.0.ctx_max()
+    }
+    fn cache_ram(&self) -> u64 {
+        self.0.cache_ram()
+    }
+    fn describe(&self) -> String {
+        self.0.describe()
+    }
+    fn slots(&self) -> usize {
+        self.0.slots()
+    }
+    fn select_slot(&mut self, slot: usize) -> Result<(), EngineError> {
+        self.0.select_slot(slot)
+    }
+    fn save_state(&self, out: &mut dyn std::io::Write) -> Result<SavedState, StateError> {
+        self.0.save_state(out)
+    }
+    fn restore_state(&mut self, input: &mut dyn std::io::Read) -> Result<SavedState, StateError> {
+        self.0.restore_state(input)
     }
 }
 
@@ -298,13 +351,27 @@ fn held_in_a_step() -> (
     std::sync::Arc<Latch>,
     std::thread::JoinHandle<Reply>,
 ) {
+    held_in_a_step_on(1)
+}
+
+/// [`held_in_a_step`] on `parallel` slots: the request on `zzzz` runs on one slot, the other holds
+/// the second conversation or nothing.
+fn held_in_a_step_on(
+    parallel: usize,
+) -> (
+    SocketAddr,
+    std::sync::Arc<Latch>,
+    std::thread::JoinHandle<Reply>,
+) {
     let latch = std::sync::Arc::new(Latch::default());
     let engine = Stalled {
-        inner: MockEngine::new(4096).with_cache_ram(1 << 20),
+        inner: MockEngine::new(4096)
+            .with_slots(parallel)
+            .with_cache_ram(1 << 20),
         latch: latch.clone(),
         armed: false,
     };
-    let addr = start(Box::new(engine), 1, Some(TTL), ApiKeys::default());
+    let addr = start(Box::new(engine), parallel, Some(TTL), ApiKeys::default());
     two_conversations(addr);
     let held = std::thread::spawn(move || {
         post(
@@ -622,21 +689,19 @@ fn hw_clear_by_ids_by_slot_and_all_names_what_went() {
     let _ = (p0, s0);
 }
 
-/// A slot that runs a request is a 503 at once with `Retry-After`, as `/slots`' actions answer, saying
-/// which slot runs it, for the clear that names it, for `all` and for the prompt cache (a copy of a
-/// state may be landing while a request runs); the request goes on and ends, and the clear then goes
-/// through. Mutants: the clear reserving nothing; the 503 without `Retry-After`.
+/// A clear of one slot that runs a request is a 503 at once with `Retry-After`, as `/slots`' actions
+/// answer, saying which slot runs it, for `kind` slot and for one slot's `ids`; the request goes on and
+/// ends, and the clear then goes through. A clear that needs every slot (`all`, the prompt cache, where a
+/// state's copy may still be landing) is not refused: it waits for the slots to fall idle, drops nothing
+/// meanwhile, and runs when the request ends (until 2026-12-07 it was a 503 at once, which under steady
+/// traffic it stayed for ever). Mutants: the clear reserving nothing; the 503 without `Retry-After`; the
+/// all-slots clear answered 503 at once.
 #[test]
 #[ignore = "gate: just gate-serve"]
-fn hw_clear_while_a_request_runs_is_a_503() {
+fn hw_clear_while_a_request_runs_is_a_503_for_one_slot_and_waits_for_all() {
     let (addr, latch, held) = held_in_a_step();
     let before = listing(addr);
-    for body in [
-        r#"{"kind":"slot","slot":0}"#,
-        r#"{"ids":["s0"]}"#,
-        r#"{"all":true}"#,
-        r#"{"kind":"prompt"}"#,
-    ] {
+    for body in [r#"{"kind":"slot","slot":0}"#, r#"{"ids":["s0"]}"#] {
         let r = clear(addr, body);
         assert_error(
             &r,
@@ -646,14 +711,178 @@ fn hw_clear_while_a_request_runs_is_a_503() {
         );
         assert_eq!(r.header("retry-after"), Some("1"), "{body}");
     }
+    let (tx, rx) = mpsc::channel();
+    for body in [r#"{"all":true}"#, r#"{"kind":"prompt"}"#] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((body, clear(addr, body)));
+        });
+    }
+    assert!(
+        rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "a clear that needs every slot answered while a request ran"
+    );
     assert_eq!(
         ids(&listing(addr)),
         ids(&before),
-        "a refused clear dropped something"
+        "a clear that waits dropped something"
     );
     latch.release();
     assert_eq!(held.join().expect("the held request").status, 200);
-    let r = clear(addr, r#"{"all":true}"#);
+    for _ in 0..2 {
+        let (body, r) = rx.recv_timeout(BOUND).expect("a waiting clear never ran");
+        assert_eq!(r.status, 200, "{body}: {}", r.body);
+    }
+}
+
+/// With two slots, a request held in a step on one and a conversation idle on the other: a clear of
+/// everything waits, and a request that arrives while it waits queues behind it and is admitted after it
+/// (the slot that is free is not given away), so it finds the conversation cleared. Mutants: the board
+/// admitting while a clear waits (the request finds its prefix kept and the clear never gets the slots
+/// under traffic); the clear 503 at once.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_waiting_clear_holds_back_the_requests_that_come_after_it() {
+    let (addr, latch, held) = held_in_a_step_on(2);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(clear(addr, r#"{"all":true}"#));
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the clear answered while a request ran"
+    );
+    // A request for the conversation the idle slot holds: it queues, and no slot takes it.
+    let late = std::thread::spawn(move || {
+        post(
+            addr,
+            "/completion",
+            &json!({"prompt": "xyzxyzxy", "n_predict": 3, "temperature": 0}),
+        )
+    });
+    crate::wait_deferred(addr, 1, BOUND);
+    let slots = get(addr, "/slots").json();
+    let running = slots
+        .as_array()
+        .expect("slots")
+        .iter()
+        .filter(|s| s["is_processing"] == true)
+        .count();
+    assert_eq!(
+        running, 1,
+        "a request took the free slot ahead of the clear: {slots}"
+    );
+    latch.release();
+    assert_eq!(held.join().expect("the held request").status, 200);
+    let r = rx.recv_timeout(BOUND).expect("the clear never ran");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let late = late.join().expect("the late request");
+    assert_eq!(late.status, 200, "{}", late.body);
+    assert_eq!(
+        late.json()["timings"]["cache_n"],
+        0,
+        "the late request ran before the clear: {}",
+        late.body
+    );
+}
+
+/// Steady traffic does not starve a clear: six clients in a closed loop on two slots, the queue never
+/// empty, and a clear of everything and one of the prompt cache each answer 200 inside the bound, again
+/// and again, while every request of the loop is answered 200 with the ids it would have had alone.
+/// Mutant: no hold on the admissions, which leaves the slots idle together by chance alone (a clear
+/// waits seconds, and a 503 after 30 s when the loop never lets up).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_clear_gets_its_turn_under_steady_traffic() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let engine = Slow(MockEngine::new(4096).with_slots(2).with_cache_ram(1 << 20));
+    let addr = start(Box::new(engine), 2, None, ApiKeys::default());
+    let body = |p: &str, n: usize| json!({"prompt": p, "n_predict": n, "temperature": 0});
+    // Six clients on two slots, each with its own length so the two slots do not end together: a
+    // request is always queued, and no two slots are idle at once unless the board holds the admissions
+    // back for the clear.
+    let loops = [
+        ("abcabcab", 16),
+        ("xyzxyzxy", 21),
+        ("mnomnomn", 27),
+        ("abcabcab", 13),
+        ("xyzxyzxy", 18),
+        ("mnomnomn", 24),
+    ];
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let clients: Vec<_> = loops
+        .into_iter()
+        .map(|(p, len)| {
+            let want = post(addr, "/completion", &body(p, len)).json()["content"].clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut n = 0;
+                while !stop.load(Ordering::SeqCst) {
+                    let r = post(addr, "/completion", &body(p, len));
+                    assert_eq!(r.status, 200, "{p}: {}", r.body);
+                    assert_eq!(r.json()["content"], want, "{p}: another request's ids");
+                    n += 1;
+                }
+                n
+            })
+        })
+        .collect();
+    for k in 0..6 {
+        let sel = if k % 2 == 0 {
+            r#"{"all":true}"#
+        } else {
+            r#"{"kind":"prompt"}"#
+        };
+        let t0 = std::time::Instant::now();
+        let r = clear(addr, sel);
+        assert_eq!(r.status, 200, "clear {k} {sel}: {}", r.body);
+        // [derived] a clear waits for the requests running, the longest 27 steps of 2 ms (54 ms); a
+        // second is some 20 times that. With the admissions left open the slots are idle together only
+        // by chance and a clear waited seconds (a mutant run, mean ~2 s a clear).
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "clear {k} took {:?}",
+            t0.elapsed()
+        );
+    }
+    stop.store(true, Ordering::SeqCst);
+    for c in clients {
+        assert!(c.join().expect("a client") > 0, "a client ran no request");
+    }
+}
+
+/// On an engine whose slots take turns the prompt cache's clear waits for the live request the same way
+/// (the engine serves one request at a time: the clear runs when its turn ends and none is live).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_clear_on_a_turn_taking_engine_waits_for_the_live_request() {
+    let latch = std::sync::Arc::new(Latch::default());
+    let engine = Stalled {
+        inner: MockEngine::new(4096).with_cache_ram(1 << 20),
+        latch: latch.clone(),
+        armed: false,
+    };
+    let addr = start_swap(Box::new(engine), 2, ROOMY);
+    two_conversations(addr);
+    let held = std::thread::spawn(move || {
+        post(
+            addr,
+            "/completion",
+            &json!({"prompt": "zzzzzzzz", "n_predict": 3, "temperature": 0}),
+        )
+    });
+    assert!(latch.wait_entered(BOUND), "the engine thread never stepped");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(clear(addr, r#"{"kind":"prompt"}"#));
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the clear answered while a request was live"
+    );
+    latch.release();
+    assert_eq!(held.join().expect("the live request").status, 200);
+    let r = rx.recv_timeout(BOUND).expect("the clear never ran");
     assert_eq!(r.status, 200, "{}", r.body);
 }
 

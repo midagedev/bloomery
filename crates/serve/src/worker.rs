@@ -576,8 +576,12 @@ struct Idle {
     /// reserved to be dropped (a request waited, or a turn is running), so
     /// the request that takes the slot drops it first
     /// ([`Worker::drop_stale`]): nothing is served from a sequence past its
-    /// time to live, as no cached state is.
-    stale: Vec<bool>,
+    /// time to live, as no cached state is. The value is the slot's release
+    /// count at the deferral, which names the sequence that fell due: the
+    /// flag lasts while the slot is not released, however the board shows it
+    /// (a request admitted to it, waiting its turn, shows it running), and a
+    /// release (a save, a restore, an erase, a clear) ends it.
+    stale: Vec<Option<u64>>,
 }
 
 impl Idle {
@@ -585,7 +589,7 @@ impl Idle {
         Idle {
             ttl,
             since: vec![None; slots],
-            stale: vec![false; slots],
+            stale: vec![None; slots],
         }
     }
 
@@ -595,22 +599,23 @@ impl Idle {
     /// positions starts its clock at its first reading, and again at any
     /// reading that finds it released since the one before.
     ///
-    /// A reading that moves a slot's clock (it began again, or ended) takes
-    /// the slot's stale flag with it ([`Idle::defer`]): what fell due is no
-    /// longer what the slot holds, as after a save, a restore, an erase or a
-    /// clear that ran on the slot since.
+    /// A reading that finds a slot released since the deferral takes the
+    /// slot's stale flag ([`Idle::defer`]): what fell due is no longer what
+    /// the slot holds, as after a save, a restore, an erase or a clear that
+    /// ran on the slot. A reading that finds the slot busy takes nothing: a
+    /// request admitted to a due slot that waits its turn is not a release,
+    /// and the sequence is still the one that fell due.
     fn observe(&mut self, now: Instant, read: impl Fn(usize) -> (bool, usize, u64)) {
         for (i, since) in self.since.iter_mut().enumerate() {
             let (free, held, used) = read(i);
-            let next = match (free && held > 0, *since) {
+            *since = match (free && held > 0, *since) {
                 (false, _) => None,
                 (true, Some((u, t))) if u == used => Some((u, t)),
                 (true, _) => Some((used, now)),
             };
-            if next != *since {
-                self.stale[i] = false;
+            if self.stale[i].is_some_and(|at| at != used) {
+                self.stale[i] = None;
             }
-            *since = next;
         }
     }
 
@@ -646,25 +651,41 @@ impl Idle {
     /// clock is not restarted: the sequence is due, and is reserved as soon as
     /// nothing keeps its drop from running.
     fn defer(&mut self, slot: usize) {
-        self.stale[slot] = true;
+        self.stale[slot] = self.since[slot].map(|(used, _)| used);
     }
 
     /// Whether `slot`'s sequence is past the time to live and its request is
     /// to drop it first; the sequence is then gone from the clock. Only while
-    /// the sequence is the one that fell due: its clock still running
-    /// ([`Idle::observe`] takes the flag when the clock moves).
-    fn take_stale(&mut self, slot: usize) -> bool {
-        let stale = std::mem::take(&mut self.stale[slot]) && self.since[slot].is_some();
+    /// the slot holds positions (`held`) and has not been released since the
+    /// deferral (`used`, the board's count of its releases now).
+    fn take_stale(&mut self, slot: usize, held: usize, used: u64) -> bool {
+        let stale = self.stale[slot].take() == Some(used) && held > 0;
         if stale {
             self.since[slot] = None;
         }
         stale
     }
 
+    /// A release that served no request (its client left, or the engine
+    /// could not take it): `slot`'s count went from `before` to `after`, and
+    /// the flag it carried goes with the slot, since the sequence that fell
+    /// due is still what the slot holds.
+    fn carry(&mut self, slot: usize, before: u64, after: u64) {
+        if self.stale[slot] == Some(before) {
+            self.stale[slot] = Some(after);
+        }
+    }
+
+    /// Whether `slot`'s sequence is flagged as the one that fell due, with
+    /// the slot's release count at `used`.
+    fn is_stale(&self, slot: usize, used: u64) -> bool {
+        self.stale[slot] == Some(used)
+    }
+
     /// `slot`'s drop was reserved: it holds nothing from here.
     fn dropped(&mut self, slot: usize) {
         self.since[slot] = None;
-        self.stale[slot] = false;
+        self.stale[slot] = None;
     }
 }
 
@@ -1191,13 +1212,50 @@ impl Worker {
         let Some(idle) = &mut self.idle else {
             return Ok(());
         };
-        if !idle.take_stale(slot) {
+        let used = relock(&self.sh.board).slots()[slot].last_used;
+        if !idle.take_stale(slot, self.slot.held_of(slot).len(), used) {
             return Ok(());
         }
         let ttl = idle.ttl;
         let n = self.slot.drop_idle()?;
         note_seq_expired(&self.sh, slot, n, ttl);
         Ok(())
+    }
+
+    /// [`Worker::drop_stale`] for a request that took `slot` and ended before
+    /// it ran: only a sequence that fell due, and only then is the engine
+    /// called. An engine failure is fatal.
+    fn drop_stale_unrun(&mut self, slot: usize) -> Result<(), Dead> {
+        let used = relock(&self.sh.board).slots()[slot].last_used;
+        if !self
+            .idle
+            .as_ref()
+            .is_some_and(|idle| idle.is_stale(slot, used))
+        {
+            return Ok(());
+        }
+        match self.slot.select(slot).and_then(|()| self.drop_stale(slot)) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let f = self.fail(&e);
+                Err(self.end(f))
+            }
+        }
+    }
+
+    /// Frees `slot` of a request that took it and did not run (its client
+    /// left, or the engine could not park the request on it): the release
+    /// moves the slot's count, and a due sequence's flag moves with it
+    /// ([`Idle::carry`]), since nothing was served from the sequence.
+    fn release_unrun(&mut self, slot: usize) {
+        let mut b = relock(&self.sh.board);
+        let before = b.slots()[slot].last_used;
+        b.release(slot);
+        let after = b.slots()[slot].last_used;
+        drop(b);
+        if let Some(idle) = &mut self.idle {
+            idle.carry(slot, before, after);
+        }
     }
 
     /// The slots whose requests ended this round hand their states to the
@@ -1331,6 +1389,10 @@ impl Worker {
             && (sub.client.check().is_err() || sub.events.send(Msg::Started(slot)).is_err())
         {
             relock(&self.sh.stats).n_cancelled_before_prompt_total += 1;
+            // The request never read what the slot holds, and its release
+            // would start the sequence's clock again and end the flag a due
+            // one carries: a sequence past the time to live goes now.
+            self.drop_stale_unrun(slot)?;
             relock(&self.sh.board).release(slot);
             return Ok(false);
         }
@@ -1979,14 +2041,14 @@ impl Worker {
         let p = self.t_mut().pending.remove(0);
         if p.sub.client.check().is_err() || p.sub.events.send(Msg::Started(p.slot)).is_err() {
             relock(&self.sh.stats).n_cancelled_before_prompt_total += 1;
-            relock(&self.sh.board).release(p.slot);
+            self.release_unrun(p.slot);
             self.show_turns();
             return Ok(());
         }
         match self.switch(p.slot, true)? {
             Switched::Refused(why) => {
                 relock(&self.sh.stats).n_swap_refused_total += 1;
-                relock(&self.sh.board).release(p.slot);
+                self.release_unrun(p.slot);
                 self.show_turns();
                 p.sub.events.last(Msg::Refused(why));
                 return Ok(());
@@ -2825,8 +2887,11 @@ mod tests {
             "still due: the clock did not restart"
         );
         assert_eq!(clock.next(), Some(base + TTL));
-        assert!(clock.take_stale(0), "its request drops the sequence first");
-        assert!(!clock.take_stale(0), "once");
+        assert!(
+            clock.take_stale(0, 4, 0),
+            "its request drops the sequence first"
+        );
+        assert!(!clock.take_stale(0, 4, 0), "once");
         assert!(
             clock.due(base + TTL).is_empty(),
             "the sequence left the clock with it"
@@ -2851,7 +2916,7 @@ mod tests {
         );
         assert_eq!(board.slots()[0].state, Use::Held);
         let clock = idle.as_mut().expect("a clock");
-        assert!(!clock.take_stale(0), "a reserved drop leaves no flag");
+        assert!(!clock.take_stale(0, 4, 0), "a reserved drop leaves no flag");
         assert_eq!(clock.next(), None, "and no clock");
     }
 
@@ -2928,83 +2993,77 @@ mod tests {
     /// A slot's drop that was left to the request that takes it
     /// ([`Idle::defer`]) is forgotten once the slot is no longer the sequence
     /// that fell due: it was released again (a save, a restore or a clear
-    /// that ran on it), erased, or is busy. The request that takes it then
-    /// keeps what the slot holds: no reset, no expiry counted, nothing said.
-    /// A slot whose reading did not move keeps the flag. Mutants: `observe`
-    /// not clearing the flag; `take_stale` honouring the flag without a clock.
+    /// that ran on it) or erased. The request that takes it then keeps what
+    /// the slot holds. A slot that reads busy keeps the flag: a request
+    /// admitted to a due slot that waits its turn on an engine whose slots
+    /// take turns is not a release (the slot's count did not move), and the
+    /// sequence is still the one that fell due. A reading that moved nothing
+    /// keeps it too, and a slot with no positions honours none. Mutants:
+    /// `take_stale` honouring the flag whatever the count, a busy reading
+    /// clearing the flag. (The row "a request runs on it" pinned that last
+    /// meaning until 2026-12-07, a request admitted to the slot being read
+    /// as a release: a turn-taking engine then served a sequence past its
+    /// time to live; it is now the row "waits its turn", which keeps it. The
+    /// worker's own steps are in `worker_stale_tests.rs`.)
     #[test]
     fn a_deferred_drop_is_forgotten_when_the_slot_ran_something_since() {
         let base = Instant::now();
         let held = |i: usize| (true, 5 * usize::from(i == 0), 1);
-        for (what, after) in [
-            ("restored, released again", (true, 5, 2)),
-            ("erased: holds nothing", (true, 0, 2)),
-            ("erased and refilled", (true, 7, 3)),
-            ("a request runs on it", (false, 5, 1)),
+        for (what, after, keeps) in [
+            ("restored, released again", (true, 5, 2), false),
+            ("erased: holds nothing", (true, 0, 2), false),
+            ("erased and refilled", (true, 7, 3), false),
+            (
+                "a request admitted to it waits its turn",
+                (false, 5, 1),
+                true,
+            ),
+            ("a reading that moved nothing", (true, 5, 1), true),
         ] {
             let mut idle = Idle::new(TTL, 2);
             idle.observe(base, held);
             assert_eq!(idle.due(base + TTL), [0], "{what}");
             idle.defer(0);
             idle.observe(base + TTL, |i| if i == 0 { after } else { held(i) });
-            assert!(
-                !idle.take_stale(0),
-                "{what}: the flag outlived the sequence"
+            let (_, positions, used) = after;
+            assert_eq!(
+                idle.take_stale(0, positions, used),
+                keeps,
+                "{what}: the flag and the sequence disagree"
             );
         }
+        // A flag with no positions behind it is nothing, and is taken once.
         let mut idle = Idle::new(TTL, 2);
         idle.observe(base, held);
         idle.defer(0);
-        idle.observe(base + TTL, held);
-        assert!(idle.take_stale(0), "a reading that moved nothing keeps it");
+        assert!(!idle.take_stale(0, 0, 1), "no positions");
+        assert!(!idle.take_stale(0, 5, 1), "taken with the first ask");
+        // A release between the deferral and the taker that no pass has read
+        // yet: the count the taker sees is not the one the flag was set at.
+        let mut idle = Idle::new(TTL, 2);
+        idle.observe(base, held);
+        idle.defer(0);
+        assert!(
+            !idle.take_stale(0, 5, 2),
+            "released since, before a pass saw it"
+        );
         // A flag set with no clock behind it is nothing.
         let mut idle = Idle::new(TTL, 2);
         idle.defer(1);
-        assert!(!idle.take_stale(1));
-
-        // The request that takes the slot: the restored sequence is kept.
-        let resets = Arc::new(AtomicUsize::new(0));
-        let worker = |idle: Idle| Worker {
-            slot: Slot::with_slots(
-                Box::new(Resets {
-                    inner: MockEngine::new(64).with_slots(2),
-                    resets: Arc::clone(&resets),
-                }),
-                2,
-            )
-            .with_cache_ttl(Some(TTL)),
-            sh: shared(2),
-            active: Vec::new(),
-            prompting: Vec::new(),
-            quantum: None,
-            turns: None,
-            ended: Vec::new(),
-            waits_from: Waits::default(),
-            idle: Some(idle),
-            seen: Seen::new(2),
-            view_at: 0,
-        };
+        assert!(!idle.take_stale(1, 5, 1));
+        // A release that served no request carries the flag to its new
+        // count; any other release does not.
         let mut idle = Idle::new(TTL, 2);
         idle.observe(base, held);
         idle.defer(0);
-        let mut w = worker(idle);
-        // A restore ran on slot 0 since, and released it.
-        w.idle
-            .as_mut()
-            .expect("a clock")
-            .observe(base + TTL, |i| if i == 0 { (true, 5, 2) } else { held(i) });
-        w.drop_stale(0).expect("nothing to drop");
-        assert_eq!(resets.load(Ordering::SeqCst), 0, "the sequence was reset");
-        assert_eq!(relock(&w.sh.stats).n_seq_expired_total, 0);
-        assert!(w.sh.notes().is_empty(), "{:?}", w.sh.notes());
-        // The control: the sequence that fell due is dropped, once, said.
+        idle.carry(0, 1, 2);
+        idle.observe(base + TTL, |i| if i == 0 { (true, 5, 2) } else { held(i) });
+        assert!(idle.take_stale(0, 5, 2), "carried to the new count");
         let mut idle = Idle::new(TTL, 2);
         idle.observe(base, held);
         idle.defer(0);
-        let mut w = worker(idle);
-        w.drop_stale(0).expect("dropped");
-        assert_eq!(resets.load(Ordering::SeqCst), 1);
-        assert_eq!(relock(&w.sh.stats).n_seq_expired_total, 1);
+        idle.carry(0, 7, 8);
+        assert!(idle.take_stale(0, 5, 1), "a release it was not set at");
     }
 
     /// A clear that erases every slot ([`Reserve::All`]) publishes what each
@@ -3069,3 +3128,9 @@ mod tests {
         }
     }
 }
+
+/// The stale flag's tests: a sequence past its time to live is never served, on
+/// a free slot's request, a turn-taking engine's pending one or a cancelled one.
+#[cfg(test)]
+#[path = "worker_stale_tests.rs"]
+mod stale_tests;

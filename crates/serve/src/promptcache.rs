@@ -92,7 +92,8 @@ pub(crate) enum Refused {
     /// The name is not one (`cache_name_invalid`), and which clause of the
     /// one name rule ([`valid_cache_name`]) says so.
     BadName(NameError),
-    /// The name is taken (`cache_exists`), by the entry `id`.
+    /// The name is taken (`cache_exists`), by the entry `id`; names that
+    /// differ only in letter case are one name.
     Exists { id: u64 },
     /// The pinned states, with this one, would pass the budget
     /// (`cache_over_budget`): nothing is evicted for it, a pinned state never.
@@ -795,10 +796,13 @@ impl PromptCache {
         let mut replaced = None;
         if let Some(n) = &naming {
             valid_cache_name(&n.name).map_err(Refused::BadName)?;
+            // Two names that differ only in letter case are one name: they are
+            // one file on macOS and Windows (`to_lowercase()` forms).
+            let lowered = n.name.to_lowercase();
             if let Some(i) = self
                 .entries
                 .iter()
-                .position(|e| e.name.as_deref() == Some(n.name.as_str()))
+                .position(|e| e.name.as_ref().is_some_and(|x| x.to_lowercase() == lowered))
             {
                 if !n.overwrite {
                     return Err(Refused::Exists {
@@ -967,7 +971,7 @@ mod tests {
         }
     }
 
-    fn state(n: usize, bytes: u64, hole: Option<usize>) -> Arc<dyn Saved> {
+    pub(super) fn state(n: usize, bytes: u64, hole: Option<usize>) -> Arc<dyn Saved> {
         Arc::new(Fake { n, bytes, hole })
     }
 
@@ -989,7 +993,7 @@ mod tests {
         }
     }
 
-    fn ids(n: usize, seed: u32) -> Held {
+    pub(super) fn ids(n: usize, seed: u32) -> Held {
         Held::from((0..n as u32).map(|i| i * 7 + seed).collect::<Vec<_>>())
     }
 
@@ -1573,7 +1577,7 @@ mod tests {
         let rest = c.drain(Which::Unpinned);
         assert_eq!(rest.dropped.iter().map(|d| d.id).collect::<Vec<_>>(), [0]);
     }
-    fn named(name: &str) -> Naming {
+    pub(super) fn named(name: &str) -> Naming {
         Naming {
             name: name.to_owned(),
             parent: None,
@@ -2153,3 +2157,8 @@ mod tests {
         );
     }
 }
+
+/// The names of the prompt cache's entries compare by their lower-case forms.
+#[cfg(test)]
+#[path = "promptcache_name_tests.rs"]
+mod name_tests;

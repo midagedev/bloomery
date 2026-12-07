@@ -21,10 +21,15 @@
 //! bloomery's; llama-server floors the prefix and then takes the least
 //! recently used free slot alone.
 //!
-//! A slot action (save, restore, erase) reserves its slot, and a residency
-//! reset every slot, only while the slot is free and no request waits, so
-//! neither ever goes ahead of a waiting request. A request that would wait
-//! past the queue's depth is refused at once, never queued.
+//! A slot action (save, restore, erase) reserves its slot only while the slot
+//! is free and no request waits, so it never goes ahead of a waiting request.
+//! An action on every slot (a residency reset, a clear of the prompt cache or
+//! of everything) waits instead of being refused ([`Board::reserve_or_wait`]):
+//! from the moment it waits no request is admitted, the requests queued stay
+//! queued in their order and the ones running finish, and it takes the slots
+//! as they all fall idle, so under steady traffic it still gets its turn;
+//! the caller bounds the wait ([`Board::withdraw`]). A request that would
+//! wait past the queue's depth is refused at once, never queued.
 //!
 //! The board holds no engine: the HTTP threads read and change it under its
 //! lock while the engine thread is inside a call, so `/health`, `/slots`,
@@ -165,6 +170,12 @@ pub(crate) enum Reserve {
     All,
 }
 
+/// How long an action on every slot waits for the slots to fall idle
+/// ([`Board::reserve_or_wait`]) before its caller answers 503 and takes it
+/// back ([`Board::withdraw`]): long enough for the requests running to end,
+/// short enough that the requests queued behind it are held back for no more.
+pub(crate) const RESERVE_WAIT: Duration = Duration::from_secs(30);
+
 /// Why a request or an action was not taken.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
@@ -194,6 +205,21 @@ pub(crate) struct Board<R, A> {
     clock: u64,
     picker: Box<dyn SlotPicker>,
     dead: Option<String>,
+    /// The actions on every slot that wait for the slots to fall idle, oldest
+    /// first, each with its id ([`Board::reserve_or_wait`]): while one waits
+    /// no request is admitted.
+    draining: VecDeque<(u64, A)>,
+    next_drain: u64,
+}
+
+/// What [`Board::reserve_or_wait`] did with an action.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Reserved {
+    /// The slots are reserved and the action is the engine thread's.
+    Now,
+    /// The action waits for every slot to fall idle, and no request is
+    /// admitted meanwhile; the id is [`Board::withdraw`]'s.
+    Waiting(u64),
 }
 
 impl<R, A> Board<R, A> {
@@ -214,6 +240,8 @@ impl<R, A> Board<R, A> {
             clock: 0,
             picker,
             dead: None,
+            draining: VecDeque::new(),
+            next_drain: 0,
         }
     }
 
@@ -277,18 +305,24 @@ impl<R, A> Board<R, A> {
     /// Reserves the slots of an action: free, and no request waiting. `slot`
     /// in `Reserve::One` is below the slot count; the caller checked it.
     pub(crate) fn reserve(&mut self, what: Reserve, action: A) -> Result<(), Refusal> {
+        self.try_reserve(what, action)
+            .map_err(|(refusal, _)| refusal)
+    }
+
+    /// [`Board::reserve`], the action handed back with the refusal.
+    fn try_reserve(&mut self, what: Reserve, action: A) -> Result<(), (Refusal, A)> {
         if let Some(reason) = &self.dead {
-            return Err(Refusal::Dead(reason.clone()));
+            return Err((Refusal::Dead(reason.clone()), action));
         }
         let free = match what {
             Reserve::One(i) => self.slots[i].state == Use::Free,
             Reserve::All => self.free() == self.slots.len(),
         };
         if !free {
-            return Err(Refusal::Busy);
+            return Err((Refusal::Busy, action));
         }
         let Some(ticket) = self.tickets.try_draw() else {
-            return Err(Refusal::Busy);
+            return Err((Refusal::Busy, action));
         };
         // The action takes its slots at once: the turn passes on.
         self.tickets.pass(ticket);
@@ -301,8 +335,58 @@ impl<R, A> Board<R, A> {
         Ok(())
     }
 
-    /// The actions reserved since the last call, in order.
+    /// [`Board::reserve`] for an action that may wait: an action on every
+    /// slot that finds them busy, or a request waiting, or another such
+    /// action ahead of it, is kept and takes the slots when every one is
+    /// free, in the order they came; from here until it has them no request
+    /// is admitted ([`Board::admit`]). The requests queued stay queued, so
+    /// the slots fall idle as the running ones end, and the admissions go on
+    /// after the action. An action on one slot is [`Board::reserve`].
+    pub(crate) fn reserve_or_wait(
+        &mut self,
+        what: Reserve,
+        action: A,
+    ) -> Result<Reserved, Refusal> {
+        if what != Reserve::All {
+            return self.reserve(what, action).map(|()| Reserved::Now);
+        }
+        if let Some(reason) = &self.dead {
+            return Err(Refusal::Dead(reason.clone()));
+        }
+        let action = if self.draining.is_empty() {
+            match self.try_reserve(what, action) {
+                Ok(()) => return Ok(Reserved::Now),
+                Err((_, action)) => action,
+            }
+        } else {
+            action
+        };
+        let id = self.next_drain;
+        self.next_drain += 1;
+        self.draining.push_back((id, action));
+        Ok(Reserved::Waiting(id))
+    }
+
+    /// Takes back the waiting action `id` ([`Board::reserve_or_wait`]) that
+    /// has not taken the slots: `None` when it has (it is the engine
+    /// thread's, or ran). The admissions it held back resume.
+    pub(crate) fn withdraw(&mut self, id: u64) -> Option<A> {
+        let at = self.draining.iter().position(|(d, _)| *d == id)?;
+        self.draining.remove(at).map(|(_, action)| action)
+    }
+
+    /// The actions reserved since the last call, in order. The oldest waiting
+    /// action on every slot is reserved first when every slot is free.
     pub(crate) fn take_actions(&mut self) -> Vec<(Reserve, A)> {
+        if self.dead.is_none()
+            && self.free() == self.slots.len()
+            && let Some((_, action)) = self.draining.pop_front()
+        {
+            for s in &mut self.slots {
+                s.state = Use::Held;
+            }
+            self.actions.push_back((Reserve::All, action));
+        }
         self.actions.drain(..).collect()
     }
 
@@ -322,7 +406,7 @@ impl<R, A> Board<R, A> {
         on: Option<usize>,
     ) -> Vec<(usize, Held, R)> {
         let mut out = Vec::new();
-        if self.dead.is_some() {
+        if self.dead.is_some() || !self.draining.is_empty() {
             return out;
         }
         loop {
@@ -379,11 +463,17 @@ impl<R, A> Board<R, A> {
     }
 
     /// Refuses every later request and action with `reason`, and hands back
-    /// what waits: the requests' payloads and the actions.
+    /// what waits: the requests' payloads and the actions, those waiting for
+    /// the slots among them.
     pub(crate) fn kill(&mut self, reason: &str) -> (Vec<R>, Vec<A>) {
         self.dead = Some(reason.to_owned());
         let waiting = self.waiting.drain(..).map(|w| w.payload).collect();
-        let actions = self.actions.drain(..).map(|(_, a)| a).collect();
+        let actions = self
+            .actions
+            .drain(..)
+            .map(|(_, a)| a)
+            .chain(self.draining.drain(..).map(|(_, a)| a))
+            .collect();
         (waiting, actions)
     }
 }
@@ -902,3 +992,8 @@ mod tests {
         b.reserve(Reserve::All, ()).expect("nothing waits");
     }
 }
+
+/// An action on every slot that waits for them ([`Board::reserve_or_wait`]).
+#[cfg(test)]
+#[path = "sched_drain_tests.rs"]
+mod drain_tests;

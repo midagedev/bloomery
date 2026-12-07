@@ -72,6 +72,47 @@ impl Request {
     }
 }
 
+/// Whether a request that carries `Origin: origin` came from a page that is
+/// this machine's or this server's own: the origin's scheme is not `http` or
+/// `https` (an app's webview: `tauri://localhost`), or its host is a loopback
+/// address or name (`127.0.0.0/8`, `::1`, `localhost`, `*.localhost`), or its
+/// host and port are the request's `Host` (`host`). `null` (a sandboxed page,
+/// a `file:` page), anything that is not `scheme://host[:port]` and any other
+/// origin are not. A browser sets the header from the page's real origin and
+/// no page can change it, so this tells a web page from a client that sends
+/// none; it does not hold against a page whose own name resolves to this
+/// server (DNS rebinding makes its `Host` its origin): a key does.
+pub(crate) fn origin_is_local(origin: &str, host: Option<&str>) -> bool {
+    let Some((scheme, authority)) = origin.trim().split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty() || authority.is_empty() || authority.contains(['/', '@', '?', '#', ' ']) {
+        return false;
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return true;
+    }
+    let name = match authority.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map(|(ip, _)| ip),
+        None => authority
+            .rsplit_once(':')
+            .map_or(Some(authority), |(n, port)| {
+                port.bytes().all(|b| b.is_ascii_digit()).then_some(n)
+            }),
+    };
+    let Some(name) = name else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    let lower = lower.trim_end_matches('.');
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(crate::api::shutdown_allowed)
+        || host.is_some_and(|h| h.trim().eq_ignore_ascii_case(authority))
+}
+
 /// What a path names below `/v1/<collection>/` (or `/<collection>/`), as sent; `None` for
 /// another path or an empty rest.
 pub(crate) fn below<'a>(path: &'a str, collection: &str) -> Option<&'a str> {
@@ -448,12 +489,16 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-fn head(req: &Request, status: u16, ctype: &str, extra: &[(&str, String)]) -> String {
+/// The head of a response; `cors` says whether it carries `Access-Control-Allow-Origin: *`.
+fn head(req: &Request, status: u16, ctype: &str, extra: &[(&str, String)], cors: bool) -> String {
     let version = if req.http10 { "HTTP/1.0" } else { "HTTP/1.1" };
     let mut h = format!(
-        "{version} {status} {}\r\nContent-Type: {ctype}\r\nServer: bloomery-serve\r\nAccess-Control-Allow-Origin: *\r\n",
+        "{version} {status} {}\r\nContent-Type: {ctype}\r\nServer: bloomery-serve\r\n",
         reason(status)
     );
+    if cors {
+        h.push_str("Access-Control-Allow-Origin: *\r\n");
+    }
     for (k, v) in extra {
         h.push_str(k);
         h.push_str(": ");
@@ -472,8 +517,23 @@ pub(crate) fn respond(
     extra: &[(&str, String)],
     body: &[u8],
 ) -> io::Result<()> {
+    respond_cors(w, req, status, ctype, extra, body, true)
+}
+
+/// [`respond`] that says whether the response lets any web page read it
+/// (`Access-Control-Allow-Origin: *`): the preflight of a route that changes
+/// state does not, for an origin that is not local ([`origin_is_local`]).
+pub(crate) fn respond_cors(
+    w: &mut impl Write,
+    req: &Request,
+    status: u16,
+    ctype: &str,
+    extra: &[(&str, String)],
+    body: &[u8],
+    cors: bool,
+) -> io::Result<()> {
     let _lease = req.end_lease();
-    let mut h = head(req, status, ctype, extra);
+    let mut h = head(req, status, ctype, extra, cors);
     h.push_str(&format!("Content-Length: {}\r\n", body.len()));
     h.push_str(if req.keep_alive {
         "Connection: keep-alive\r\n\r\n"
@@ -503,6 +563,7 @@ impl<'a, W: Write> EventStream<'a, W> {
             status,
             ctype,
             &[("Cache-Control", "no-cache".to_owned())],
+            true,
         );
         if chunked {
             h.push_str("Transfer-Encoding: chunked\r\n");
@@ -741,3 +802,8 @@ mod tests {
         }
     }
 }
+
+/// [`origin_is_local`]: the origins a page may send to a route that changes state.
+#[cfg(test)]
+#[path = "http_origin_tests.rs"]
+mod origin_tests;

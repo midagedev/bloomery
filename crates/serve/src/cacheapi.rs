@@ -358,9 +358,11 @@ fn ids_of(v: &Value, slots: usize) -> Result<(Vec<u64>, Vec<usize>), ApiError> {
 }
 
 /// `POST /cache/clear`: drops what the body names and answers with what went
-/// and the host bytes it gave back; see [`selector`] for the body. A slot, or
-/// any slot when the prompt cache is named, that runs a request is a 503 at
-/// once, as for `/slots`' actions. `gave_back`, the K/V room a sequence's end
+/// and the host bytes it gave back; see [`selector`] for the body. A clear of
+/// one slot that runs a request is a 503 at once, as for `/slots`' actions; a
+/// clear that needs every slot (the prompt cache, `all`, several slots) waits
+/// for them to fall idle with no request admitted meanwhile, and is a 503 that
+/// says what still ran past [`super::RESERVE_WAIT`]. `gave_back`, the K/V room a sequence's end
 /// returns to the pool, is `null`, not 0, until a server returns it
 /// (`--kv-giveback reset`).
 pub(super) fn clear(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
@@ -370,13 +372,15 @@ pub(super) fn clear(state: &State, req: &Request, w: &mut TcpStream) -> io::Resu
     }
 }
 
-/// [`clear`]'s answer for a request from `peer`: the gate of the routes that
-/// change the cache ([`super::cache_write_gate`]) first, then the body.
+/// [`clear`]'s answer for a request from `peer`: the gates of the routes that
+/// change the cache first ([`super::cross_origin_gate`] against a web page,
+/// [`super::cache_write_gate`] against another machine), then the body.
 fn clear_from(
     state: &State,
     req: &Request,
     peer: io::Result<SocketAddr>,
 ) -> Result<Value, ApiError> {
+    super::cross_origin_gate(!state.api_keys.is_empty(), req)?;
     super::cache_write_gate(!state.api_keys.is_empty(), peer)?;
     selector(req, state.parallel).and_then(|sel| reserve(state, sel))
 }
@@ -637,7 +641,7 @@ mod tests {
     }
 
     /// [`four`]'s states put into `slot`.
-    fn fill_four(slot: &mut Slot) {
+    pub(super) fn fill_four(slot: &mut Slot) {
         unnamed(slot, &[1, 2, 3, 4]);
         named(slot, "base", None, &[10, 11, 12]);
         named(slot, "child", Some("base"), &[10, 11, 12, 13]);
@@ -1295,3 +1299,13 @@ mod tests {
         assert_eq!(slot.cache_states().2.len(), 4, "nothing was cleared");
     }
 }
+
+/// The bound on the wait of an action on every slot.
+#[cfg(test)]
+#[path = "cacheapi_wait_tests.rs"]
+mod wait_tests;
+
+/// The routes that change state against a web page's `Origin`.
+#[cfg(test)]
+#[path = "cacheapi_origin_tests.rs"]
+mod origin_tests;

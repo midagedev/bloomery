@@ -369,20 +369,30 @@ made from) and `pinned`; a named state is pinned, and there is no second store. 
 things that drop a state: the byte budget's LRU, `--cache-ttl` (its `ttl_left_s` is `null`; it never wakes the
 expiry), and a newer state of the same conversation (which replaces an unpinned state that it extends). The room the
 card's staging pool asks for is not made of a pinned state either. Its bytes count against `--cache-ram` all the same
-(`ram.pinned_bytes` is their part of `used_bytes`). A name is 1 to 128 bytes, one rule everywhere a name is made or read, and a plain file name: no
-space (any Unicode whitespace) at either end, no leading or trailing dot and no `..`, none of `/ \ : * ? " < > |` or
-the look-alikes of the dot and the slashes (U+FF0E, U+2215, U+2216), no control character, no formatting character
-(zero-width, bidirectional marks, the soft hyphen, U+FEFF), not U+FFFD, and not a Windows device name (`NUL`, `CON`,
-`COM1`, and the like, with or without an extension) on any platform, since a name travels between machines. It is not
-spelled like an id (`p` or `s` and digits, as in `p3`, `s0`), and it is unique. Making a pinned state that does not fit beside the pinned
+(`ram.pinned_bytes` is their part of `used_bytes`). A name is 1 to 128 bytes, one rule everywhere a name is made or read,
+and a plain file name: no space (any Unicode whitespace) at either end, no leading or trailing dot and no `..`, none of
+`/ \ : * ? " < > |` or the look-alikes of the dot and the slashes (U+FF0E, U+2215, U+2216), no control character, not
+U+FFFD. It has no formatting character, that is, none of Unicode's category Cf (zero-width characters, bidirectional
+marks, the soft hyphen, U+FEFF, the tag characters): the zero-width joiner and non-joiner (U+200D, U+200C) are
+refused too, so an emoji sequence joined by ZWJ is not a name. It has no other invisible character either (U+034F,
+the Hangul fillers, the variation selectors including U+FE0F, the blank Braille pattern, and the like). A name is
+composed: no combining mark (U+0300 to U+036F) and no conjoining Hangul jamo, so a decomposed `é` or `한` is refused
+with a message that tells the client to send Unicode normalization form NFC (a letter that has no composed form, such as
+a `q` with an acute accent, cannot be in a name). Inside a name the only white space is the space U+0020 (a no-break
+space, an ideographic space or a line separator is refused). It is not a Windows device name (`NUL`, `CON`, `COM1`,
+`CONIN$`, `CONOUT$`, and the like, with or without an extension: what comes before the first dot decides, so
+`nul.tar.gz` is `NUL`) on any platform, since a name travels between machines. It is not spelled like an id (`p` or `s`
+and digits, as in `p3`, `s0`), and it is unique, with letter case ignored: `Base` and `base` are one name (one file on
+macOS and Windows), the second is `cache_exists`, while a lookup by name stays exact. Making a pinned state that does not fit beside the pinned
 ones is refused by name, `cache_over_budget`, and no pinned state is evicted for it; the other refusals are
 `cache_name_invalid`, `cache_exists` (the name is taken) and `cache_busy`. `parent_alive` says whether the parent is
 still in the cache: it is `false` once the parent was cleared or overwritten (a child holds its own state, so it
 stays) and `null` for a state with no parent. `shared_bytes` is what a state shares with its parent and `own_bytes` the
 rest; a host state is a flat copy and no seat reports sharing yet, so both are `null`, never 0. A pinned state the
 engine will not take back for a request is dropped only when the refusal is final for that state (its model, layout or
-bytes are not ones this engine takes); a refusal that may pass (no room in the staging pool now, a failed read) leaves it
-cached. A pinned state whose copy failed is gone for good. Either way the request runs from a full prefill, its `timings` carry
+bytes are not ones this engine takes); a refusal that may pass (an engine that answers a state with no room now, or a
+failed read, so) leaves it cached. No seat answers a resume that way today: a seat's refusal at a resume is final, or
+it is an engine failure, which ends the server. A pinned state whose copy failed is gone for good. Either way the request runs from a full prefill, its `timings` carry
 `cache_refused` saying which, and the log line names the cache. Creating a named state (a fork, a request's `cache` field) is not part of this section.
 
 `POST /cache/clear` drops what its body names, and a body that names nothing is a 400, so an empty body never clears
@@ -406,14 +416,35 @@ which hold their own state; `orphaned` names the ones left with their parent gon
 
 `freed.host_bytes` is the prompt-cache bytes that went. `gave_back`, the K/V room a sequence's end returns to the
 card's pool, is `null`, not 0, until a seat returns it (`--kv-giveback reset`; no seat does yet). An id or a name
-that names a state no longer in the cache is a 404 and the clear drops nothing, even of the others it named. A slot that
-runs a request is a 503 at once with `Retry-After: 1`, as the slot actions answer: a clear of the prompt cache or of
-`all` needs every slot free, since a state's copy may still be landing. The message says what holds the slots: `slot 0
-is processing a request`, `slots 0 and 1 are processing requests`, an action still running on a slot, or requests
-waiting for one, which the clear does not go ahead of. On an engine whose slots take turns, one call clears one slot (or
-the prompt cache); `all`, or ids of several slots, is a 501 that says so. It needs `admin` scope. With no API key it
+that names a state no longer in the cache is a 404 and the clear drops nothing, even of the others it named. A clear of
+one slot (`{"kind": "slot", "slot": 0}`, or ids of one slot) whose slot runs a request is a 503 at once with
+`Retry-After: 1`, as the slot actions answer, and the message says what holds the slot: `slot 0 is processing a
+request`, an action still running on it, or requests waiting for it. A clear that needs every slot free (`{"all": true}`
+and `{"kind": "prompt"}`, since a state's copy may still be landing, and `POST /residency/reset`) waits for them: from
+then on the server admits no new request (those that arrive queue behind the clear and run after it, in the order they
+came), the requests already running finish, and when every slot is idle the clear runs and admissions go on. It waits at
+most 30 s. Past that it is a 503 with `Retry-After: 1` that says the slots did not fall idle in 30 s, nothing ran, and
+what still ran (`slot 0 is processing a request`); the requests queued behind it are not failed and the admissions are
+open again. So a long generation delays a clear by what it has left, and the requests that come meanwhile by the same,
+and a clear that meets one longer than 30 s is a 503 to try again. On an engine whose slots take turns the requests
+already admitted still take their turns and the clear runs after the last of them; one call clears one slot (or the
+prompt cache): `all`, or ids of several slots, is a 501 that says so. It needs `admin` scope. With no API key it
 answers a loopback peer only, as `/shutdown` does, and any other peer gets the same 403 (`permission_error`) that says
 so; with keys the key's scope is the gate and the peer does not matter. `GET /cache` is open to any peer, as before.
+The loopback rule reads the TCP peer, nothing else: behind a reverse proxy on the same host every peer is loopback, so
+it lets through whatever the proxy forwards. Set a key there.
+
+**A browser page cannot change the cache or a slot.** With no API key, a request to a route that changes state
+(`POST /cache/clear`, the slot actions `POST /slots/N?action=…`, `POST /residency/reset`, `POST /shutdown`) that
+carries an `Origin` header is refused with a 403 (`cross_origin_write`), unless the origin is local: its scheme is not `http` or `https`
+(an app's webview, `tauri://localhost`), its host is a loopback address or name (`127.0.0.0/8`, `::1`, `localhost`,
+`*.localhost`), or it equals the request's `Host`. A browser sets `Origin` from the page it runs, and a page cannot
+change it, so this keeps a page the operator happens to have open from emptying the cache of a server on the same
+machine. A request with no `Origin` (curl, an SDK, any client that is not a browser) is not read, so clients of `/slots`
+on a network work as before, and the loopback-peer rule above stays on `/cache/clear` alone. The `OPTIONS` preflight of
+these routes answers a non-local origin without `Access-Control-Allow-Origin`, so the browser sends nothing. With keys
+the key's scope decides and `Origin` is not read. This is a guard against a page, not authentication: a page whose own
+name resolves to the server (DNS rebinding) sends its name as both `Origin` and `Host` and passes it. A key stops that.
 
 `POST /slots/N?action=erase` is llama-server's and stays so: it drops the slot's sequence and does not touch the prompt
 cache. Its answer says so: `"prompt_cache": {"touched": false, "entries": 1, "bytes": 56}` is what the cache still
@@ -422,7 +453,7 @@ holds.
 **`--cache-ttl SECONDS`** drops a prompt-cache state and the sequence a free slot holds once it has idled that long
 (`0`, the default, never). A request is never served a sequence past it: when a slot's sequence falls due while a
 request waits or a turn runs on an engine whose slots take turns, the slot stays free for that request, which drops
-the sequence before its prompt. `/metrics` counts both drops (`prompt_cache_expired_total`,
+the sequence before its prompt, and when that request leaves before it runs, the next one to take the slot drops it. `/metrics` counts both drops (`prompt_cache_expired_total`,
 `slot_sequences_expired_total`) and `cache_ttl_seconds` states the setting from the moment the server answers.
 
 **Slot files.** `--slot-save-path DIR` lets llama-server's slot actions save a slot to a file and restore it. The
@@ -567,7 +598,8 @@ whose experts are not NVFP4 run the same under all three words. A word that is n
 
 ### 8.1 API keys and binding
 
-The server binds `127.0.0.1` by default. `--host 0.0.0.0` without a key serves anyone who can reach the port.
+The server binds `127.0.0.1` by default. `--host 0.0.0.0` without a key serves anyone who can reach the port. With no
+key, the routes that change state also refuse a request that carries a foreign browser `Origin` (section 6).
 
 `--api-key` takes a comma-separated list (a quoted item may hold commas), and `--api-key-file` a file of one key a
 line (`#` lines are comments; blank lines are skipped; a key holds no whitespace). Both add to one set, read once at

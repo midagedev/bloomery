@@ -219,8 +219,10 @@ impl<T: Read> Read for Counting<T> {
 }
 
 /// The names Windows may open as a device whatever directory they are in, each
-/// with or without an extension (`NUL.bin` is `NUL`), in any letter case: the
-/// list of Microsoft's "Naming Files, Paths, and Namespaces".
+/// with or without an extension (`NUL.bin` and `NUL.tar.gz` are `NUL`: the
+/// stem is what comes before the first dot), in any letter case: the list of
+/// Microsoft's "Naming Files, Paths, and Namespaces", and the console handles
+/// `CONIN$` and `CONOUT$`.
 const WINDOWS_DEVICE_NAMES: &[&str] = &[
     "CON",
     "PRN",
@@ -252,6 +254,8 @@ const WINDOWS_DEVICE_NAMES: &[&str] = &[
     "LPT\u{B9}",
     "LPT\u{B2}",
     "LPT\u{B3}",
+    "CONIN$",
+    "CONOUT$",
 ];
 
 /// Whether `name` is one of [`WINDOWS_DEVICE_NAMES`], before its first dot.
@@ -335,8 +339,43 @@ const FORMAT_CHARS: [(u32, u32); 21] = [
 
 /// Whether `c` is of category Cf ([`FORMAT_CHARS`]).
 fn is_format_char(c: char) -> bool {
+    in_ranges(c, &FORMAT_CHARS)
+}
+
+/// The invisible characters that are not of category Cf, as inclusive ranges
+/// (Unicode 16.0; all Mn, Lo or So): the combining grapheme joiner, the
+/// Hangul fillers, the Khmer inherent vowels, the Mongolian and the
+/// ordinary variation selectors, the blank Braille pattern. They print as
+/// nothing (or as a blank cell), so two names that read the same may differ.
+const INVISIBLE_CHARS: [(u32, u32); 10] = [
+    (0x034F, 0x034F),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180D),
+    (0x180F, 0x180F),
+    (0x2800, 0x2800),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFFA0, 0xFFA0),
+    (0xE0100, 0xE01EF),
+];
+
+/// The characters a composed (NFC) name cannot hold, as inclusive ranges: the
+/// combining diacritical marks and the conjoining Hangul jamo (the three
+/// blocks). A decomposed `é` (`e` and U+0301) or `한` (three jamo) reads as
+/// the composed one and is another string, so two names that read the same
+/// would be two caches. The check is one of ranges, not of normalization: no
+/// dependency, and a letter that has no composed form is refused with them.
+const DECOMPOSED_CHARS: [(u32, u32); 4] = [
+    (0x0300, 0x036F),
+    (0x1100, 0x11FF),
+    (0xA960, 0xA97F),
+    (0xD7B0, 0xD7FF),
+];
+
+fn in_ranges(c: char, ranges: &[(u32, u32)]) -> bool {
     let u = u32::from(c);
-    FORMAT_CHARS.iter().any(|&(a, b)| (a..=b).contains(&u))
+    ranges.iter().any(|&(a, b)| (a..=b).contains(&u))
 }
 
 /// Why a name is no cache's ([`valid_cache_name`]): one variant a clause, and
@@ -351,8 +390,16 @@ pub(crate) enum NameError {
     LeadingDot,
     /// A format character ([`FORMAT_CHARS`]).
     Format,
+    /// An invisible character that is not a format character
+    /// ([`INVISIBLE_CHARS`]).
+    Invisible,
+    /// A combining mark or a conjoining jamo: a name is composed
+    /// ([`DECOMPOSED_CHARS`]).
+    Decomposed,
     /// Not a base file name ([`valid_filename`]), or a Windows device name.
     Filename,
+    /// White space inside the name that is not the space U+0020.
+    InnerSpace,
     /// Spelled as an id, `p<digits>` or `s<digits>`.
     IdLike,
 }
@@ -366,10 +413,23 @@ impl std::fmt::Display for NameError {
             NameError::Format => {
                 "a name has no formatting character (zero-width, bidi, U+FEFF, ...)"
             }
+            NameError::Invisible => {
+                "a name has no invisible character (combining grapheme joiner, Hangul filler, \
+                 variation selector, Khmer inherent vowel, blank Braille pattern, ...)"
+            }
+            NameError::Decomposed => {
+                "a name is composed: no combining mark (U+0300 to U+036F) and no conjoining \
+                 Hangul jamo, so send it in Unicode normalization form NFC (\"\u{e9}\" as U+00E9, \
+                 not \"e\" and U+0301); a letter that has no composed form is not a name"
+            }
             NameError::Filename => {
                 "a name is a plain file name: no path separator, none of : * ? \" < > |, no \
                  control character, no \"..\", no trailing dot or space, not U+FFFD, no Windows \
                  device name (NUL, CON, COM1, ...)"
+            }
+            NameError::InnerSpace => {
+                "inside a name the only white space is the space U+0020 (no no-break space, \
+                 em space, ideographic space or line separator)"
             }
             NameError::IdLike => "a name is not spelled as an id (p<n> or s<n>)",
         })
@@ -379,12 +439,16 @@ impl std::fmt::Display for NameError {
 /// The one rule for the name of a cache, which the prompt cache's named states
 /// and the cache files' names both follow: 1 to [`CACHE_NAME_MAX`] bytes; no
 /// space at either end (any Unicode white space); no leading dot; no format
-/// character; a base file name ([`valid_filename`]: no separator, no `..`, no
-/// reserved character, no control character, not U+FFFD, no trailing dot) that
-/// is no Windows device name on any host, since a name made on one machine is
-/// a file name on another; and not spelled as an id (`p<digits>`,
-/// `s<digits>`), so a name and an id never name two things. The first clause
-/// that fails is the error.
+/// character (every category Cf one, the zero-width joiner and non-joiner
+/// included: an emoji sequence joined by ZWJ is not a name); no other invisible
+/// character ([`INVISIBLE_CHARS`]); no combining mark and no conjoining jamo
+/// ([`DECOMPOSED_CHARS`]: a name is composed, NFC); a base file name
+/// ([`valid_filename`]: no separator, no `..`, no reserved character, no
+/// control character, not U+FFFD, no trailing dot) that is no Windows device
+/// name on any host, since a name made on one machine is a file name on
+/// another; inside it no white space but U+0020; and not spelled as an id
+/// (`p<digits>`, `s<digits>`), so a name and an id never name two things. The
+/// first clause that fails is the error.
 pub(crate) fn valid_cache_name(name: &str) -> Result<(), NameError> {
     if name.is_empty() || name.len() > CACHE_NAME_MAX {
         return Err(NameError::Length);
@@ -398,8 +462,17 @@ pub(crate) fn valid_cache_name(name: &str) -> Result<(), NameError> {
     if name.chars().any(is_format_char) {
         return Err(NameError::Format);
     }
+    if name.chars().any(|c| in_ranges(c, &INVISIBLE_CHARS)) {
+        return Err(NameError::Invisible);
+    }
+    if name.chars().any(|c| in_ranges(c, &DECOMPOSED_CHARS)) {
+        return Err(NameError::Decomposed);
+    }
     if !valid_filename(name) || is_windows_device_name(name) {
         return Err(NameError::Filename);
+    }
+    if name.chars().any(|c| c.is_whitespace() && c != ' ') {
+        return Err(NameError::InnerSpace);
     }
     let digits = name.get(1..).filter(|d| !d.is_empty());
     if matches!(name.as_bytes()[0], b'p' | b's')
@@ -727,3 +800,9 @@ mod tests {
         assert!(matches!(read(&cut), Err(StateError::Io(_))), "a cut table");
     }
 }
+
+/// The clauses a name rule gained after the first review: composed names, inner white space, invisible
+/// characters, the console devices, and the format table pinned range by range.
+#[cfg(test)]
+#[path = "slotfile_name_tests.rs"]
+mod name_tests;
