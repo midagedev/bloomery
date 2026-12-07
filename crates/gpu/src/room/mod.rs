@@ -581,7 +581,17 @@ impl Room {
     /// to the spare, after the device has finished every call that could
     /// read one, and the next sequence's reach counted from none.
     pub(crate) fn settle(&mut self) -> Result<(), GpuError> {
-        let keep = self.wanted(self.reach);
+        self.settle_within(usize::MAX)
+    }
+
+    /// [`Room::settle`] for a sequence that is dropped for good (a reset the next request
+    /// cannot reuse): the pages the rows past the first `within` positions lie on are given
+    /// back whatever the sequence reached, so a long sequence's pages past what the plan
+    /// reserved (a K/V floor) do not stay backed until the next sequence's end. The pages of
+    /// the first `within` positions the sequence reached stay, as [`Room::settle`]'s do.
+    pub(crate) fn settle_within(&mut self, within: usize) -> Result<(), GpuError> {
+        let reach = self.reach.min(within);
+        let keep = self.wanted(reach);
         let give: Vec<usize> = (0..self.pages.len())
             .filter(|&i| self.own(i).is_some() && (!keep[i] || self.is_shared(i)))
             .collect();
@@ -596,10 +606,22 @@ impl Room {
         self.fitted = if reached {
             0
         } else {
-            self.fitted.min(self.covered(self.reach))
+            self.fitted.min(self.covered(reach))
         };
         self.reach = 0;
         Ok(())
+    }
+
+    /// The device bytes of the pages the rows of the first `positions` positions lie on that
+    /// hold no memory of their own: what a sequence that reaches `positions` still asks of
+    /// the card ([`Room::asks`] of a room that backed none). A host-backed page is not a
+    /// card byte and counts for none.
+    pub(crate) fn unbacked_within(&self, positions: usize) -> u64 {
+        let want = self.wanted(positions);
+        let pages = (0..want.len())
+            .filter(|&i| want[i] && self.own(i).is_none())
+            .count();
+        (pages * self.page) as u64
     }
 
     /// The device bytes [`Room::restore`]`(from, to)` would back: the pages
@@ -1035,6 +1057,22 @@ impl<V: Views> Roomed<V> {
         &mut self.rooms
     }
 
+    /// [`Room::settle_within`] over every room.
+    pub(crate) fn settle_within(&mut self, within: usize) -> Result<(), GpuError> {
+        self.rooms
+            .iter_mut()
+            .try_for_each(|r| r.settle_within(within))
+    }
+
+    /// The device bytes the first `positions` positions' pages still lack, over every room
+    /// ([`Room::unbacked_within`]).
+    pub(crate) fn unbacked_within(&self, positions: usize) -> u64 {
+        self.rooms
+            .iter()
+            .map(|r| r.unbacked_within(positions))
+            .sum()
+    }
+
     /// Every page the rows of the first `positions` positions lie on backed
     /// by its own memory, zeroed ([`Room::fit`]). Never inside a capture.
     pub(crate) fn fit(&mut self, positions: usize) -> Result<(), GpuError> {
@@ -1372,6 +1410,63 @@ mod tests {
         }
         panic!(
             "the device's free bytes did not settle within eight pages over {keep} B in 64 holds"
+        );
+    }
+
+    /// A sequence dropped for good gives back the pages past a limit whatever it reached
+    /// (`settle_within`), where the plain settle keeps every page the reach needs until the
+    /// next sequence's end: after a fit of five positions (eight pages of the two buffers'
+    /// two heads) a settle within one position leaves the four pages of the first row of each
+    /// head, `unbacked_within` counts the pages the first five positions then lack (four) and
+    /// none for the first position, and a fit of five backs them again (eight).
+    ///
+    /// FAIL-first: a `settle_within` that reads the reach for the limit (the plain settle)
+    /// keeps eight pages on the first assertion; one that gives every page back keeps 0.
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_a_settle_within_gives_back_the_pages_past_the_limit() {
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let page = vmm::allocation_granularity(ctx.cu_device()).expect("the granularity");
+        let (row, ctx_rows) = (page / 4, 18);
+        let half = row / size_of::<u16>();
+        let runs: Vec<Run> = (0..2)
+            .map(|h| Run {
+                at: h * ctx_rows * row,
+                row,
+                per: 1,
+                rows: ctx_rows,
+            })
+            .collect();
+        let len = 2 * ctx_rows * half;
+        let mut r: Roomed<[DeviceBuffer<u16>; 2]> =
+            Roomed::new(Arc::clone(&stream), len, &runs, "the tests' planes", |b| b)
+                .expect("a room");
+        r.fit(5).expect("a fit");
+        assert_eq!(r.mapped(), 8 * page, "a fit of five backs eight pages");
+        assert_eq!(r.unbacked_within(5), 0, "every page of five is backed");
+        r.settle_within(1).expect("a settle within one position");
+        assert_eq!(
+            r.mapped(),
+            4 * page,
+            "a limit of one keeps the first pages though the reach was five"
+        );
+        assert_eq!(r.unbacked_within(1), 0, "the first position's pages stay");
+        assert_eq!(
+            r.unbacked_within(5),
+            4 * page as u64,
+            "the pages of five that the settle gave back"
+        );
+        r.fit(5).expect("a fit again");
+        assert_eq!(
+            r.mapped(),
+            8 * page,
+            "a fit backs the given-back pages again"
+        );
+        r.settle_within(usize::MAX).expect("a plain settle");
+        assert_eq!(
+            r.mapped(),
+            8 * page,
+            "no limit is the plain settle: the reach of five keeps its pages"
         );
     }
 

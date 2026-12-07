@@ -67,6 +67,17 @@
 //!   within the mixed load's band of the load planned at the context. The fixture's NVFP4 gate·up
 //!   halves have no residency machine (`swap_source`'s NVFP4 arm reads no halves), so the clause
 //!   runs on the real file.
+//! - `small_floor_gives_back` (on the mid arm, after the floor's growth, the gate's load dropped): the
+//!   K/V give-back ([`floor_gives_back`]): a session past the floor demotes card experts, and a
+//!   reset with the give-back on (`Body::set_kv_giveback(KvGiveback::Reset)`) restores them: the
+//!   rooms' pages past the floor go back first and the withdrawn slots are backed and seeded, the
+//!   pool per layer what the load held, every live expert reading back its source bytes, and a
+//!   short request after it runs on that pool with no new demotion and the ids and logits row of
+//!   a fresh load's. With the give-back off (the default) the same reset leaves the pool demoted,
+//!   the withdrawn slots withdrawn and the pages the sequence reached backed, as before. FAIL-first
+//!   mutants (box): no fill at the reset; the fill before the settle (the card has no room for
+//!   the slots' pages); the fill held for `FILL_HOLD` boundaries (the constant taken for the
+//!   rule's hold); no seed after the fill.
 //! - `small_residency_lever` and `small_residency_holds` (the default arm: `BLOOMERY_RESIDENCY`
 //!   unset, as `just gate-inkling2-small-host` runs it beside the `off` arm; the arm's load is the
 //!   `mid` load of the word the record names, and every clause above and below runs on it): the
@@ -104,8 +115,9 @@ mod gate {
     use crate::residency_clauses::{
         c7_clause, layer_seeds, passes_clause, seeds, transform_check, transform_verdict_after,
     };
+    use bloomery_gpu::ElasticBody;
     use bloomery_gpu::GpuModel;
-    use bloomery_gpu::arch::inkling2::Body;
+    use bloomery_gpu::arch::inkling2::{Body, KvGiveback};
     use bloomery_gpu::host::PassKind;
     use bloomery_gpu::host::route_trace::{RouteTrace, TraceHeader};
     use bloomery_gpu::host::run::HostRun;
@@ -172,6 +184,11 @@ mod gate {
     const FLOOR_PROMPT: usize = 16_384;
     /// The steps [`floor_grows_by_demotion`] reads past the prompt.
     const FLOOR_STEPS: usize = 8;
+    /// The ids [`floor_gives_back`]'s long request runs: the first page of every key head's run
+    /// (8,192 positions) and [`FLOOR_HEAD`] ids into the second, so the rooms' fit asks one new
+    /// page set past the floor and the machine demotes once, as [`floor_grows_by_demotion`]'s
+    /// first fit does.
+    const GIVE_PROMPT: usize = 8_192 + FLOOR_HEAD;
     /// PIN(2026-12-07) [provisional — the clause's first run]: the relative L2 difference
     /// between the demoted load's and the reference's logits rows after the prompt
     /// ([`rel`]) [`floor_grows_by_demotion`] holds: [`XS_REL`]'s band, the host's dots against the
@@ -396,6 +413,264 @@ mod gate {
             ok &= same;
         }
         println!("{WHAT}: next ids {want_ids:?} and {got_ids:?}");
+        Ok(ok)
+    }
+
+    /// The card experts of each layer of the machine, in layer order: the pool a give-back
+    /// restores.
+    fn pools(m: &GpuModel<Body>) -> Result<Vec<usize>, GateError> {
+        let p = m
+            .body(NAME)?
+            .placed()
+            .ok_or("the load has no placed side")?;
+        let slots = p.hybrid().slots();
+        let mut out = Vec::new();
+        for l in slots.layers() {
+            out.push(slots.on_card(l)?);
+        }
+        Ok(out)
+    }
+
+    /// `small_floor_gives_back` (the `mid` arm, after the floor's growth, the gate's own load
+    /// dropped): the Small's mixed load planned at the K/V floor, opened three times as
+    /// [`floor_grows_by_demotion`] opens its floored one: a fresh load that runs the short
+    /// request ([`FLOOR_HEAD`] ids and [`FLOOR_STEPS`] steps) and two that run the long one
+    /// ([`GIVE_PROMPT`] ids, a buffer taking the card's free bytes less [`FLOOR_LEAVE`] after the
+    /// head so the rooms' fit demotes card experts), reset, and run the short request. The
+    /// buffer is held through the reset and the short request: the restore finds the bytes it
+    /// needs only in the pages the settle gave back.
+    ///
+    /// With the give-back on (`KvGiveback::Reset`, the second load): the long request demotes
+    /// (`Body::kv_gave`, a withdrawn slot, fewer card experts), the reset restores: no slot
+    /// withdrawn, every layer's card experts the load's own, one fill of the bytes the demotion
+    /// freed (`ElasticStats::fill_bytes`), the seed copying at least one expert into every
+    /// restored slot (`Body::kv_seeded`), none held, the pages past the floor given back
+    /// (`Body::room_mapped` falls), and every live expert reading back its source bytes
+    /// ([`static_after`]); the short request then demotes nothing and gives the fresh load's ids,
+    /// its logits row within [`FLOOR_REL`] (printed: the seed returns the machine to a fresh
+    /// load's state, so the row is expected to agree to the bit).
+    ///
+    /// With it off (the third load, the default): the same reset leaves the pool as the long
+    /// request left it: the same withdrawn slots and card experts, the same pages backed, no
+    /// fill, no boundary ticked, nothing seeded.
+    /// FAIL-first (box, `.mutants/cache046r3-*.patch`): a reset that fills nothing (the
+    /// withdrawn slots stay), the fill before the settle (the room holds one slot of two, the
+    /// pool stays under the plan), the rule's hold the constant `FILL_HOLD` (nothing fills at
+    /// the boundary after the demotion), and a fill with no seed (the slots hold no expert:
+    /// the pool stays under the plan).
+    fn floor_gives_back(
+        (inputs, machine): (&Inputs, &model::placement::Machine),
+        host: HostCfg,
+        residency: Residency,
+    ) -> Result<bool, GateError> {
+        use app::Prompt;
+        const WHAT: &str = "small_floor_gives_back";
+        let whole = inputs
+            .plan(
+                machine,
+                FLOOR_CTX as u64,
+                &PlanLevers::default(),
+                bloomery_gpu::NATIVE_FP4,
+            )
+            .map_err(|e| format!("{WHAT}: the plan: {e}"))?
+            .n_l
+            .iter()
+            .sum::<u64>();
+        let floored = PlanLevers {
+            card_experts_cap: Some(whole * FLOOR_CAP_TENTHS / 10),
+            kv_floor: Some(FLOOR),
+            ..PlanLevers::default()
+        };
+        let vocab = inputs.hp.n_vocab_unpadded as u64;
+        let ids: Vec<u32> = (0..GIVE_PROMPT as u64)
+            .map(|i| ((i * 7_919 + 13) % vocab) as u32)
+            .collect();
+        let n_vocab = inputs.hp.n_vocab_unpadded;
+        let row = |mut v: Vec<f32>| -> Result<Vec<f32>, GateError> {
+            if v.len() < n_vocab {
+                return Err(format!(
+                    "{WHAT}: a logits row of {} values for {n_vocab} tokens",
+                    v.len()
+                )
+                .into());
+            }
+            v.truncate(n_vocab);
+            Ok(v)
+        };
+        // What one load read: the short request's logits row and ids, and, for a load that ran
+        // the long one, the state before and after the reset between.
+        struct Ran {
+            short: (Vec<f32>, Vec<u32>),
+            long: Option<Long>,
+            gave_after: usize,
+            packed: Option<bool>,
+        }
+        struct Long {
+            pools: [Vec<usize>; 3],
+            withdrawn: [usize; 2],
+            mapped: [usize; 2],
+            gave: bloomery_gpu::arch::inkling2::KvGave,
+            stats: bloomery_gpu::ElasticStats,
+            seeded: u64,
+            moves: Vec<bloomery_gpu::Elastic>,
+        }
+        let run = |mode: KvGiveback, long: bool| -> Result<Ran, GateError> {
+            let split =
+                Split::open(small::MODEL).map_err(|e| format!("open {}: {e}", small::MODEL))?;
+            let plan = inputs
+                .plan(
+                    machine,
+                    FLOOR_CTX as u64,
+                    &floored,
+                    bloomery_gpu::NATIVE_FP4,
+                )
+                .map_err(|e| format!("{WHAT}: the plan: {e}"))?;
+            let mut m =
+                GpuModel::<Body>::open_placed_with(split, &plan, inputs, 0, host, residency)?;
+            if !m.body(WHAT)?.kv_roomed() {
+                return Err(format!("{WHAT}: the floored load holds no rooms").into());
+            }
+            if mode != KvGiveback::Off {
+                m.body_parts(WHAT)?.2.set_kv_giveback(mode)?;
+            }
+            m.reset()?;
+            let pool0 = pools(&m)?;
+            let mut ballast = None;
+            let mut seen = None;
+            if long {
+                <Body as Prompt>::prompt(&mut m, &ids[..FLOOR_HEAD])?;
+                m.gpu().settle_frees()?;
+                let (free, _) = m.gpu().mem_info()?;
+                ballast = Some(cuda_core::DeviceBuffer::<u8>::zeroed(
+                    m.gpu().stream(),
+                    free.saturating_sub(FLOOR_LEAVE),
+                )?);
+                <Body as Prompt>::prompt(&mut m, &ids[FLOOR_HEAD..])
+                    .map_err(|e| format!("{WHAT}: the prompt past the floor: {e}"))?;
+                let body = m.body(WHAT)?;
+                let (pool1, w1, k1) = (pools(&m)?, body.withdrawn_slots(), body.room_mapped());
+                m.reset()?;
+                let moves = m.body_parts(WHAT)?.2.take_moves();
+                let body = m.body(WHAT)?;
+                seen = Some(Long {
+                    pools: [pool0, pool1, pools(&m)?],
+                    withdrawn: [w1, body.withdrawn_slots()],
+                    mapped: [k1, body.room_mapped()],
+                    gave: body.kv_gave().ok_or("a floored load without its tally")?,
+                    stats: body.kv_giveback_stats(),
+                    seeded: body.kv_seeded(),
+                    moves,
+                });
+            }
+            let packed = if long && mode == KvGiveback::Reset {
+                Some(static_after(&m, "the reset's give-back")?)
+            } else {
+                None
+            };
+            let first = <Body as Prompt>::prompt(&mut m, &ids[..FLOOR_HEAD])?;
+            let mut next = vec![first];
+            while next.len() < FLOOR_STEPS {
+                let last = *next.last().ok_or("an empty answer")?;
+                next.push(m.step(&[last])?);
+            }
+            let logits = row(m.logits()?)?;
+            let gave_after = m.body(WHAT)?.kv_gave().map_or(0, |g| g.times);
+            drop(ballast);
+            Ok(Ran {
+                short: (logits, next),
+                long: seen,
+                gave_after,
+                packed,
+            })
+        };
+        let fresh = run(KvGiveback::Off, false)?;
+        let on = run(KvGiveback::Reset, true)?;
+        let off = run(KvGiveback::Off, true)?;
+        let mut ok = true;
+        let (Some(l_on), Some(l_off)) = (on.long.as_ref(), off.long.as_ref()) else {
+            return Err(format!("{WHAT}: a load that ran the long request read nothing").into());
+        };
+        let total = |p: &[usize]| p.iter().sum::<usize>();
+        // The long request demoted, on both loads: slots withdrawn, fewer card experts.
+        for (name, l) in [("on", l_on), ("off", l_off)] {
+            let demoted =
+                l.gave.times > 0 && l.withdrawn[0] > 0 && total(&l.pools[1]) < total(&l.pools[0]);
+            println!(
+                "{WHAT} {name} demoted: gave back {:?}, {} slots a layer withdrawn, card experts \
+                    {} of {} {}",
+                l.gave,
+                l.withdrawn[0],
+                total(&l.pools[1]),
+                total(&l.pools[0]),
+                verdict(demoted)
+            );
+            ok &= demoted;
+        }
+        // On: the reset restored the pool, once, by the bytes the demotion freed.
+        let restored = l_on.withdrawn[1] == 0
+            && l_on.pools[2] == l_on.pools[0]
+            && l_on.stats.fills == 1
+            && l_on.stats.fill_bytes == l_on.gave.freed
+            && l_on.stats.held == 0
+            && l_on.seeded >= l_on.gave.slot_layers as u64
+            && l_on.mapped[1] < l_on.mapped[0];
+        println!(
+            "{WHAT} on restored: {} slots a layer withdrawn, card experts {} of {}, stats {:?}, \
+                {} experts seeded, rooms mapped {} B after {} B, the demotion freed {} B, moves {:?} {}",
+            l_on.withdrawn[1],
+            total(&l_on.pools[2]),
+            total(&l_on.pools[0]),
+            l_on.stats,
+            l_on.seeded,
+            l_on.mapped[1],
+            l_on.mapped[0],
+            l_on.gave.freed,
+            l_on.moves,
+            verdict(restored)
+        );
+        ok &= restored;
+        ok &= on.packed == Some(true);
+        // Off: the reset left everything as the long request did.
+        let kept = l_off.withdrawn[1] == l_off.withdrawn[0]
+            && l_off.pools[2] == l_off.pools[1]
+            && l_off.stats.fills == 0
+            && l_off.stats.held == 0
+            && l_off.stats.boundary == 0
+            && l_off.seeded == 0
+            && l_off.mapped[1] == l_off.mapped[0];
+        println!(
+            "{WHAT} off kept: {} slots a layer withdrawn after the reset (before {}), card experts \
+                {} (before {}), stats {:?}, {} seeded, rooms mapped {} B (before {}) {}",
+            l_off.withdrawn[1],
+            l_off.withdrawn[0],
+            total(&l_off.pools[2]),
+            total(&l_off.pools[1]),
+            l_off.stats,
+            l_off.seeded,
+            l_off.mapped[1],
+            l_off.mapped[0],
+            verdict(kept)
+        );
+        ok &= kept;
+        // The short request after the restore: no new demotion, the fresh load's ids and row.
+        let diff = rel(&on.short.0, &fresh.short.0);
+        let same =
+            on.short.1 == fresh.short.1 && diff <= FLOOR_REL && on.gave_after == l_on.gave.times;
+        println!(
+            "{WHAT} short after the restore: ids {:?} against the fresh load's {:?}, rel {diff:.3e} \
+             (band {FLOOR_REL:.1e}), gave back {} times of the long request's {} {}",
+            on.short.1,
+            fresh.short.1,
+            on.gave_after,
+            l_on.gave.times,
+            verdict(same)
+        );
+        ok &= same;
+        println!(
+            "{WHAT} short with the give-back off (printed, no verdict): ids {:?}, rel {:.3e}",
+            off.short.1,
+            rel(&off.short.0, &fresh.short.0)
+        );
         Ok(ok)
     }
 
@@ -1345,12 +1620,19 @@ mod gate {
         {
             ok &= xstream_arm(&mut m, &inputs.hp)?;
         }
-        if matches!(residency, Residency::Mid { .. })
-            && tier::run_clause("small_floor_grows_by_demotion", Tag::FileBound)?
-        {
-            // The gate's load leaves the card before the clause's two loads take it.
+        let grows = matches!(residency, Residency::Mid { .. })
+            && tier::run_clause("small_floor_grows_by_demotion", Tag::FileBound)?;
+        let gives = matches!(residency, Residency::Mid { .. })
+            && tier::run_clause("small_floor_gives_back", Tag::FileBound)?;
+        if grows || gives {
+            // The gate's load leaves the card before the floor clauses' loads take it.
             drop(m);
+        }
+        if grows {
             ok &= floor_grows_by_demotion((&inputs, &machine), levers.host(), residency)?;
+        }
+        if gives {
+            ok &= floor_gives_back((&inputs, &machine), levers.host(), residency)?;
         }
         println!("{}", tier::tally_line());
         if !ok {

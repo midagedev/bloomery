@@ -9,13 +9,18 @@
 //! rooms' own entry: it takes back what the fill holds before a fit would
 //! leave the card under its margin, then runs the same retry loop.
 //!
+//! [`give_back`] is the K/V rooms' sequence-end move: a reset that drops a sequence which demoted
+//! experts for its pages restores them to the plan the K/V floor made
+//! ([`GiveBackRule`]), once the rooms gave the pages past the floor back; the rule's hold is an
+//! argument, and the body copies the restored slots' experts in ([`ElasticBody::seed_filled`]).
+//!
 //! Every give-back and every fill is counted ([`ElasticStats`]) and reported
 //! to the caller ([`Elastic`]) so a binary prints it as a record line; a gate's
 //! steady state after warm-up holds the give-back count at zero. Nothing here
 //! names a model: a family implements the trait by naming its machine parts.
 
 pub use ::model::placement::elastic::ElasticStats;
-use ::model::placement::elastic::{fill_allowed, fill_slots};
+use ::model::placement::elastic::{GiveBackRule, fill_allowed, fill_slots};
 
 use super::kv::{FreedBytes, KvRoomBody};
 use crate::GpuError;
@@ -36,6 +41,20 @@ pub trait ElasticBody: KvRoomBody {
     /// The machine's layer count and the bytes one slot takes on it: the
     /// quantum's terms. `None` for a body with no machine.
     fn expert_quantum(&self) -> Option<(u64, u64)>;
+
+    /// The experts a fill's slots hold: [`ElasticBody::fill_expert_bytes`] backs the slots'
+    /// pages and the machine's capacity grows, and a body whose only way to put an expert in
+    /// them is a bulk copy (the machine's reset to the grown seed) runs it here; a body whose
+    /// rule promotes into the slots by its own flips leaves the default, which does nothing.
+    /// Called once, after a fill that restored at least one slot.
+    ///
+    /// # Errors
+    ///
+    /// The machine's refusal; the slots were restored and not seeded, which breaks the machine
+    /// as every error after a first change does.
+    fn seed_filled(&mut self) -> Result<(), GpuError> {
+        Ok(())
+    }
 
     /// The slots the machine has withdrawn on every layer it holds stacks of:
     /// the fewest over those layers, which is what one fill can restore a
@@ -229,9 +248,95 @@ pub fn settle_to_margin<B: ElasticBody>(
     Ok(())
 }
 
+/// Whether a reset has something to give back: a layer holds a withdrawn slot and `rule`'s
+/// hold after the last give-back is over. False costs nothing: the caller reads no card and
+/// syncs no stream.
+pub fn give_back_due<B: ElasticBody>(body: &mut B, rule: GiveBackRule) -> bool {
+    let withdrawn = body.withdrawn_slots();
+    rule.due(body.elastic_stats(), withdrawn)
+}
+
+/// The give-back of a sequence's end (`site` names the reset): the withdrawn slots `rule`
+/// allows restored from `free` card bytes less `keep` (the plan's own unbacked pages, which
+/// the next sequence backs), the rooms having given their pages past the floor back first.
+/// The slots the room holds are backed ([`ElasticBody::fill_expert_bytes`]) and their experts
+/// copied in ([`ElasticBody::seed_filled`]), and the move goes to `report` and the counters
+/// ([`Elastic::Fill`], `margin` carrying `keep`). A room that holds no slot, a machine that
+/// refuses the restore (unchanged) and a restore that leaves slots withdrawn are
+/// [`Elastic::Held`] with the numbers, counted in [`ElasticStats::held`]: the card keeps the
+/// plan it has and says why, never a pool that looks whole and is not.
+///
+/// # Errors
+///
+/// The seed's failure after a restore: the slots are backed and hold no expert.
+pub fn give_back<B: ElasticBody>(
+    body: &mut B,
+    site: &'static str,
+    (free, keep): (u64, u64),
+    rule: GiveBackRule,
+    mut report: impl FnMut(Elastic),
+) -> Result<(), GpuError> {
+    body.elastic_stats().settled();
+    let withdrawn = body.withdrawn_slots();
+    let room = rule.room(free, keep);
+    if room == 0 {
+        body.elastic_stats().held();
+        report(Elastic::Held {
+            site,
+            why: format!(
+                "the card holds {free} B free and the floor's pages keep {keep} B: no byte for a \
+                 slot ({withdrawn} slots a layer withdrawn)"
+            ),
+        });
+        return Ok(());
+    }
+    let filled = match body.fill_expert_bytes(room) {
+        Ok(f) => f,
+        Err(e) => {
+            body.elastic_stats().held();
+            report(Elastic::Held {
+                site,
+                why: format!("the residency machine refused the restore of {room} B: {e}"),
+            });
+            return Ok(());
+        }
+    };
+    if filled.slots == 0 {
+        body.elastic_stats().held();
+        report(Elastic::Held {
+            site,
+            why: format!("{room} B hold no whole slot of the {withdrawn} withdrawn"),
+        });
+        return Ok(());
+    }
+    body.seed_filled()?;
+    let boundary = body.elastic_stats().boundary;
+    body.elastic_stats().filled(filled.bytes);
+    report(Elastic::Fill {
+        site,
+        boundary,
+        free,
+        margin: keep,
+        filled,
+    });
+    let left = body.withdrawn_slots();
+    if left > 0 {
+        body.elastic_stats().held();
+        report(Elastic::Held {
+            site,
+            why: format!(
+                "{} of {withdrawn} slots a layer restored by {room} B: {left} stay withdrawn",
+                filled.slots
+            ),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::model::placement::elastic::FILL_HOLD;
 
     struct Body {
         calls: Vec<String>,
@@ -240,6 +345,10 @@ mod tests {
         stats: ElasticStats,
         quantum: Option<(u64, u64)>,
         withdrawn: usize,
+        /// Slots a fill restores a layer (0: the room holds none), and whether it is refused.
+        fills: usize,
+        fill_refused: bool,
+        seeded: usize,
     }
 
     fn oom() -> GpuError {
@@ -281,11 +390,22 @@ mod tests {
     impl ElasticBody for Body {
         fn fill_expert_bytes(&mut self, room: u64) -> Result<FilledBytes, GpuError> {
             self.calls.push(format!("fill {room}"));
+            if self.fill_refused {
+                return Err(GpuError::state("test", "a prompt call is open"));
+            }
+            let slots = self.fills.min(self.withdrawn);
+            self.withdrawn -= slots;
             Ok(FilledBytes {
                 bytes: room,
-                slots: 1,
+                slots,
                 layers: 3,
             })
+        }
+
+        fn seed_filled(&mut self) -> Result<(), GpuError> {
+            self.calls.push("seed".to_owned());
+            self.seeded += 1;
+            Ok(())
         }
 
         fn expert_quantum(&self) -> Option<(u64, u64)> {
@@ -313,6 +433,9 @@ mod tests {
             stats: ElasticStats::default(),
             quantum: Some((3, 100)),
             withdrawn: 4,
+            fills: 1,
+            fill_refused: false,
+            seeded: 0,
         }
     }
 
@@ -405,6 +528,133 @@ mod tests {
             .expect("the hold");
         assert!(held.calls.is_empty());
         assert!(matches!(seen.last(), Some(Elastic::Held { .. })));
+    }
+
+    /// A reset's give-back restores at the boundary the demotion was made at (the rule's hold
+    /// is the argument, 0), asks the room the card holds past the floor's keep, copies the
+    /// restored experts in after the fill, and counts and reports the move with its keep.
+    ///
+    /// FAIL-first: a give-back that waits `FILL_HOLD` (the const for the rule's hold) restores
+    /// nothing on the first assertion; one that skips `seed_filled` shows no `seed` call.
+    #[test]
+    fn a_reset_give_back_fills_at_once_and_seeds_the_slots() {
+        let mut b = body(0, true);
+        b.fills = 4;
+        b.stats.tick();
+        b.stats.gave_back(1_000);
+        b.stats.tick();
+        assert!(
+            give_back_due(&mut b, GiveBackRule::RESET),
+            "no hold after the demotion"
+        );
+        let mut seen = Vec::new();
+        give_back(&mut b, "reset", (5_000, 800), GiveBackRule::RESET, |e| {
+            seen.push(e)
+        })
+        .expect("the give-back");
+        assert_eq!(b.calls, ["fill 4200", "seed"]);
+        assert_eq!(
+            (b.stats.fills, b.stats.fill_bytes, b.stats.held),
+            (1, 4_200, 0)
+        );
+        assert_eq!(b.withdrawn, 0);
+        assert!(matches!(
+            seen.as_slice(),
+            [Elastic::Fill {
+                site: "reset",
+                boundary: 2,
+                free: 5_000,
+                margin: 800,
+                ..
+            }]
+        ));
+        let held = GiveBackRule { hold: FILL_HOLD };
+        let mut c = body(0, true);
+        c.stats.tick();
+        c.stats.gave_back(1_000);
+        c.stats.tick();
+        assert!(
+            !give_back_due(&mut c, held),
+            "a hold of FILL_HOLD waits for the 16th reset"
+        );
+    }
+
+    /// A room that holds no byte past the keep, a restore the machine refuses and a restore of
+    /// some slots only are held with the numbers, counted, the pool never reported whole; a
+    /// refused restore seeds nothing.
+    ///
+    /// FAIL-first: a give-back that seeds after a refusal shows `seed` in the second calls; one
+    /// that does not report the slots left withdrawn leaves the last report out.
+    #[test]
+    fn a_reset_give_back_that_cannot_restore_says_why_and_keeps_the_plan() {
+        let mut none = body(0, true);
+        let mut seen = Vec::new();
+        give_back(&mut none, "reset", (700, 800), GiveBackRule::RESET, |e| {
+            seen.push(e)
+        })
+        .expect("held");
+        assert!(none.calls.is_empty(), "no byte past the keep: no fill");
+        assert_eq!(none.stats.held, 1);
+        assert!(matches!(
+            seen.as_slice(),
+            [Elastic::Held { why, .. }] if why.contains("keep 800 B")
+        ));
+        let mut refused = body(0, true);
+        refused.fill_refused = true;
+        seen.clear();
+        give_back(
+            &mut refused,
+            "reset",
+            (5_000, 800),
+            GiveBackRule::RESET,
+            |e| seen.push(e),
+        )
+        .expect("held");
+        assert_eq!(refused.calls, ["fill 4200"]);
+        assert_eq!(
+            (refused.seeded, refused.stats.held, refused.stats.fills),
+            (0, 1, 0)
+        );
+        assert!(matches!(
+            seen.as_slice(),
+            [Elastic::Held { why, .. }] if why.contains("a prompt call is open")
+        ));
+        let mut some = body(0, true);
+        some.fills = 3;
+        seen.clear();
+        give_back(&mut some, "reset", (5_000, 800), GiveBackRule::RESET, |e| {
+            seen.push(e)
+        })
+        .expect("a partial");
+        assert_eq!(
+            (
+                some.withdrawn,
+                some.seeded,
+                some.stats.fills,
+                some.stats.held
+            ),
+            (1, 1, 1, 1)
+        );
+        assert!(matches!(
+            seen.as_slice(),
+            [Elastic::Fill { .. }, Elastic::Held { why, .. }] if why.contains("1 stay withdrawn")
+        ));
+        let mut empty = body(0, true);
+        empty.fills = 0;
+        seen.clear();
+        give_back(
+            &mut empty,
+            "reset",
+            (5_000, 800),
+            GiveBackRule::RESET,
+            |e| seen.push(e),
+        )
+        .expect("held");
+        assert_eq!((empty.seeded, empty.stats.held), (0, 1));
+        assert!(matches!(
+            seen.as_slice(),
+            [Elastic::Held { why, .. }] if why.contains("no whole slot")
+        ));
     }
 
     /// A body with no machine settles to a held report, never an error.

@@ -31,6 +31,8 @@ use crate::card_leg::{LegRun, LegStacks};
 use crate::card_slots::Places;
 use crate::hybrid::{Chain, Hybrid, SlotMap};
 use crate::kquant::Act;
+use crate::model::HostServed;
+use crate::room::elastic::FilledBytes;
 use crate::room::kv::FreedBytes;
 use crate::tensor::{Window, WindowMut};
 use crate::{DeviceTensor, Gpu, GpuError};
@@ -443,6 +445,58 @@ impl PlacedHost {
             slots: freed.k,
             layers: freed.layers.len(),
         })
+    }
+
+    /// At most `room` device bytes of the stage card's withdrawn expert slots backed again by the
+    /// residency machine ([`ResidencyGlue::fill_bytes`]): the same lowest `k` slots on every
+    /// machine layer, the largest `k` whose pages fit, `k` of 0 when none does. The slots hold
+    /// no expert until [`PlacedHost::seed_filled`] copies them in. Refused by name, the machine
+    /// unchanged, on a load that runs none and as the machine refuses.
+    ///
+    /// [`ResidencyGlue::fill_bytes`]: super::swap_source::ResidencyGlue::fill_bytes
+    pub fn fill_expert_bytes(&mut self, room: u64) -> Result<FilledBytes, GpuError> {
+        let TierShell { glue, hybrid, .. } = &mut self.shell;
+        let filled = glue.fill_bytes(hybrid, room)?;
+        Ok(FilledBytes {
+            bytes: filled.bytes,
+            slots: filled.k,
+            layers: filled.layers.len(),
+        })
+    }
+
+    /// The machine's layer count and the bytes one slot takes on it
+    /// ([`ResidencyGlue::quantum`]); `None` on a load that runs no machine.
+    ///
+    /// [`ResidencyGlue::quantum`]: super::swap_source::ResidencyGlue::quantum
+    #[must_use]
+    pub fn expert_quantum(&self) -> Option<(u64, u64)> {
+        self.shell.glue.quantum(&self.shell.hybrid)
+    }
+
+    /// The slots a fill could restore every machine layer ([`ResidencyGlue::withdrawn_slots`]);
+    /// 0 on a load that runs no machine or one that withdrew nothing.
+    ///
+    /// [`ResidencyGlue::withdrawn_slots`]: super::swap_source::ResidencyGlue::withdrawn_slots
+    #[must_use]
+    pub fn withdrawn_slots(&self) -> usize {
+        self.shell.glue.withdrawn_slots(&self.shell.hybrid)
+    }
+
+    /// The machine back to its seed at a quiet boundary ([`HostServed::residency_reset`]), the
+    /// seed a fill grew: every restored slot gets the expert the seed names for it, copied
+    /// from the host in one pass, and the experts the history moved off the seed return to it.
+    /// The report's `copies` count what was copied; the flips in flight are cancelled and the
+    /// heat the rule held is cleared, as a fresh load's. Refused by name as the machine
+    /// refuses; an error after its first change breaks the machine.
+    pub fn seed_filled(&mut self) -> Result<crate::host::swap::ResetReport, GpuError> {
+        let stream = Arc::clone(&self.stream);
+        match self.residency_reset(&stream)? {
+            Some(report) => Ok(report),
+            None => Err(GpuError::state(
+                self.shell.what,
+                "a residency machine to copy the restored slots' experts in",
+            )),
+        }
     }
 
     /// The host tier's union slabs for the one-column step ([`HostRun::prepare_union`] at one

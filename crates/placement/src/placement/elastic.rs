@@ -13,6 +13,13 @@
 //! oscillates between the two settles instead of thrashing. A K/V fit that
 //! would leave the card under its margin takes back what the fill holds first
 //! ([`fill_first`]), never a planned expert.
+//!
+//! A *reset give-back* ([`GiveBackRule`]) is the same fill at the one boundary where a long
+//! request's K/V ends: the experts a request past the K/V floor demoted for its pages come
+//! back when the sequence is dropped, to the plan the floor made, not past it. It is held for
+//! nothing ([`GiveBackRule::RESET`], a hold of 0 boundaries: the demotion it undoes was made
+//! by the sequence that just ended) and keeps only the floor's own unbacked pages free, since
+//! the plan already counted them.
 
 /// Quanta of free bytes above the margin a fill leaves untouched.
 pub const FILL_KEEP_QUANTA: u64 = 2;
@@ -38,6 +45,9 @@ pub struct ElasticStats {
     pub give_back_bytes: u64,
     pub fills: u64,
     pub fill_bytes: u64,
+    /// Quiet boundaries a give-back was due and nothing was restored: the room held no slot,
+    /// or the machine refused (the record line names which).
+    pub held: u64,
     /// Quiet boundaries since the load.
     pub boundary: u64,
     /// The boundary the last give-back ran at, for the fill's hold.
@@ -64,6 +74,11 @@ impl ElasticStats {
     pub fn filled(&mut self, bytes: u64) {
         self.fills += 1;
         self.fill_bytes = self.fill_bytes.saturating_add(bytes);
+    }
+
+    /// A give-back was due now and restored nothing.
+    pub fn held(&mut self) {
+        self.held += 1;
     }
 
     /// The card was read for a settle now.
@@ -167,7 +182,48 @@ pub fn fill_first(asks: u64, free: u64, margin: u64, page: u64, held: u64) -> u6
 /// last one ([`Some`]`(at)`) at least [`FILL_HOLD`] boundaries ago.
 #[must_use]
 pub fn fill_allowed(boundary: u64, last_give_back: Option<u64>) -> bool {
-    last_give_back.is_none_or(|at| boundary.saturating_sub(at) >= FILL_HOLD)
+    fill_allowed_after(boundary, last_give_back, FILL_HOLD)
+}
+
+/// [`fill_allowed`] with the hold a caller names: no give-back yet, or the last one at least
+/// `hold` boundaries ago (a hold of 0 never waits).
+#[must_use]
+pub fn fill_allowed_after(boundary: u64, last_give_back: Option<u64>, hold: u64) -> bool {
+    last_give_back.is_none_or(|at| boundary.saturating_sub(at) >= hold)
+}
+
+/// When and how much a reset gives back of what the sequence it ends demoted: the one rule
+/// every family that restores at a reset reads, with the hold as its argument (the constant
+/// [`FILL_HOLD`] is the quiet-boundary fill's, tuned for a card that oscillates between a
+/// fill and a K/V fit; a reset's give-back undoes the demotion of the sequence that just
+/// ended, so a hold of [`GiveBackRule::RESET`] waits for none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GiveBackRule {
+    /// Quiet boundaries after a give-back before this rule restores.
+    pub hold: u64,
+}
+
+impl GiveBackRule {
+    /// The reset's rule: a sequence's end restores at once.
+    pub const RESET: GiveBackRule = GiveBackRule { hold: 0 };
+
+    /// Whether the boundary `stats` stands at restores: a layer has a `withdrawn` slot and the
+    /// hold after the last give-back is over. False costs nothing: no stream sync, no card
+    /// read.
+    #[must_use]
+    pub fn due(self, stats: &ElasticStats, withdrawn: usize) -> bool {
+        withdrawn > 0 && fill_allowed_after(stats.boundary, stats.last_give_back, self.hold)
+    }
+
+    /// The device bytes a restore may back: the card's `free` bytes less `keep`, what the
+    /// plan counted as still to come (the K/V floor's pages not yet backed). Not a quantum
+    /// more: the restore returns the card to the plan, whose headroom the plan itself
+    /// reserved, so the extra quanta [`FILL_KEEP_QUANTA`] holds above a margin for a fill
+    /// past the plan are not asked of it. 0 when `free` does not pass `keep`.
+    #[must_use]
+    pub fn room(self, free: u64, keep: u64) -> u64 {
+        free.saturating_sub(keep)
+    }
 }
 
 /// The most card bytes a fill could ever take back from a plan's card: the
@@ -323,6 +379,52 @@ mod tests {
         assert!(!fill_allowed(10, Some(10)));
         assert!(!fill_allowed(10 + FILL_HOLD - 1, Some(10)));
         assert!(fill_allowed(10 + FILL_HOLD, Some(10)));
+    }
+
+    /// A reset's give-back is held for the hold its rule names: a hold of 0 restores at the
+    /// boundary the demotion was made at, the quiet fill's `FILL_HOLD` waits 16 resets for it.
+    ///
+    /// FAIL-first: a rule that reads the constant `FILL_HOLD` for its own `hold` (the
+    /// hold not taken as an argument) is false on the first assertion.
+    #[test]
+    fn a_reset_give_back_is_not_held_by_the_fill_hold() {
+        let mut stats = ElasticStats::default();
+        stats.tick();
+        stats.gave_back(1 << 30);
+        assert_eq!(stats.last_give_back, Some(1));
+        stats.tick();
+        assert!(
+            GiveBackRule::RESET.due(&stats, 2),
+            "the reset restores at once"
+        );
+        assert!(!fill_allowed(stats.boundary, stats.last_give_back));
+        let held = GiveBackRule { hold: FILL_HOLD };
+        assert!(!held.due(&stats, 2), "a hold of FILL_HOLD waits");
+        for _ in 0..FILL_HOLD - 2 {
+            stats.tick();
+        }
+        assert!(!held.due(&stats, 2));
+        stats.tick();
+        assert!(held.due(&stats, 2));
+        assert_eq!(stats.boundary - stats.last_give_back.unwrap(), FILL_HOLD);
+        assert!(fill_allowed_after(5, Some(5), 0));
+        assert!(!fill_allowed_after(5, Some(5), 1));
+    }
+
+    /// Nothing withdrawn is nothing due, whatever the hold; the restore's room is the free
+    /// bytes past what the floor's pages keep, never negative.
+    ///
+    /// FAIL-first: a `due` that drops the withdrawn test is true on the first assertion; a
+    /// `room` that keeps two quanta more (the fill's extra) reads 600 on the third.
+    #[test]
+    fn a_reset_give_back_needs_a_withdrawn_slot_and_asks_the_free_bytes_past_the_keep() {
+        let mut stats = ElasticStats::default();
+        stats.tick();
+        assert!(!GiveBackRule::RESET.due(&stats, 0));
+        assert!(GiveBackRule::RESET.due(&stats, 1));
+        assert_eq!(GiveBackRule::RESET.room(1_000, 400), 600);
+        assert_eq!(GiveBackRule::RESET.room(400, 1_000), 0);
+        assert_eq!(GiveBackRule::RESET.room(400, 400), 0);
     }
 
     /// The place bound is the stacks' slots whatever the live count does: after

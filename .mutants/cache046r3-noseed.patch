@@ -1,0 +1,12 @@
+--- a/crates/gpu/src/arch/inkling2/rooms.rs
++++ b/crates/gpu/src/arch/inkling2/rooms.rs
+@@ -353,8 +353,7 @@
+                 "a residency machine to copy the restored slots' experts in",
+             ));
+         };
+-        let report = p.host.seed_filled()?;
+-        self.giveback.seeded += report.copies as u64;
++        let _ = p;
+         Ok(())
+     }
+ 

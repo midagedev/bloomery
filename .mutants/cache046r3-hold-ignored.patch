@@ -1,0 +1,12 @@
+--- a/crates/placement/src/placement/elastic.rs
++++ b/crates/placement/src/placement/elastic.rs
+@@ -189,7 +189,8 @@
+ /// `hold` boundaries ago (a hold of 0 never waits).
+ #[must_use]
+ pub fn fill_allowed_after(boundary: u64, last_give_back: Option<u64>, hold: u64) -> bool {
+-    last_give_back.is_none_or(|at| boundary.saturating_sub(at) >= hold)
++    let _ = hold;
++    last_give_back.is_none_or(|at| boundary.saturating_sub(at) >= FILL_HOLD)
+ }
+ 
+ /// When and how much a reset gives back of what the sequence it ends demoted: the one rule

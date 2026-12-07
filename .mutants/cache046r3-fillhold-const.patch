@@ -1,0 +1,11 @@
+--- a/crates/gpu/src/arch/inkling2/rooms.rs
++++ b/crates/gpu/src/arch/inkling2/rooms.rs
+@@ -298,7 +298,7 @@
+             return Ok(());
+         }
+         self.giveback.stats.tick();
+-        if !give_back_due(self, GiveBackRule::RESET) {
++        if !give_back_due(self, GiveBackRule { hold: model::placement::elastic::FILL_HOLD }) {
+             return Ok(());
+         }
+         let Some(r) = self.kv_rooms.as_ref() else {

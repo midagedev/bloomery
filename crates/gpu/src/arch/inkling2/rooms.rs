@@ -7,22 +7,28 @@
 //! rows a launch writes ([`Body::fit`]) before the launch runs, never inside a capture; a fit that
 //! runs out of card bytes asks the placed load's residency machine for expert bytes
 //! ([`fit_rooms`]): dense attention demotes card experts first. A reset settles them
-//! ([`Body::settle_rooms`]).
+//! ([`Body::settle_rooms`]), and with the give-back on ([`KvGiveback::Reset`]) it also restores
+//! what the sequence it ends demoted ([`Body::give_back_at_reset`]).
 //!
 //! What is no room stays flat and counted at the context: the windowed visits' rings, the conv
 //! rings. A load with no floor (the whole-card load, `BLOOMERY_KV_FLOOR=off`, residency off)
 //! holds its planes flat, zeroed at load, as before.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use cuda_core::CudaStream;
 use model::arch::place_hybrid::REL_BIAS_ROOMS;
+use model::placement::elastic::GiveBackRule;
 
 use super::super::state::{StoreShape, VisitStore};
 use super::Body;
-use crate::GpuError;
+use crate::room::elastic::{
+    Elastic, ElasticBody, ElasticStats, FilledBytes, give_back, give_back_due,
+};
 use crate::room::kv::{FreedBytes, KvRoomBody, fit_rooms};
-use crate::room::{Backing, Room, Roomed, Run};
+use crate::room::{Backing, Roomed, Run};
+use crate::{Gpu, GpuError};
 
 /// The rooms' name in a refusal.
 const WHAT: &str = "inkling2 K/V rooms";
@@ -32,6 +38,48 @@ const WHAT: &str = "inkling2 K/V rooms";
 pub(super) struct KvRooms {
     rooms: Vec<Roomed<()>>,
     gave: KvGave,
+    /// The positions the plan reserved the rooms' pages for ([`model::placement::Plan::kv_floor`]):
+    /// the pages of the first `floor` positions are the plan's, the ones past it the machine
+    /// demoted experts for.
+    floor: usize,
+}
+
+/// Whether a reset restores what the sequence it ends demoted for its K/V pages past the floor.
+/// The default is [`KvGiveback::Off`]: a demoted pool stays demoted until the load is dropped
+/// (the machine's own reset moves content to the seed and leaves the withdrawn slots withdrawn).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvGiveback {
+    /// A reset leaves the pool as the sequence left it (today's behaviour).
+    #[default]
+    Off,
+    /// A reset gives the rooms' pages past the floor back, then restores the withdrawn expert
+    /// slots to the plan the floor made and copies their experts in, as the seed holds them
+    /// ([`GiveBackRule::RESET`]).
+    Reset,
+}
+
+/// The give-back's state on a load: the setting, the counters ([`ElasticStats`]: give-backs, fills,
+/// bytes, the quiet-boundary clock the hold counts in, the boundaries a restore was held) and the
+/// last [`GIVE_BACK_RING`] moves, oldest first ([`Body::take_elastic_moves`]).
+#[derive(Debug, Default)]
+pub(super) struct GiveBackState {
+    mode: KvGiveback,
+    stats: ElasticStats,
+    moves: VecDeque<Elastic>,
+    /// Experts the restores' seeds copied onto the card, over the load's life.
+    seeded: u64,
+}
+
+/// The moves a load keeps for its debug ring: a server that never drains them holds this many.
+const GIVE_BACK_RING: usize = 32;
+
+impl GiveBackState {
+    fn push(&mut self, e: Elastic) {
+        if self.moves.len() == GIVE_BACK_RING {
+            self.moves.pop_front();
+        }
+        self.moves.push_back(e);
+    }
 }
 
 /// What the residency machine gave back for the rooms' growth over the load's life
@@ -49,7 +97,7 @@ pub struct KvGave {
 }
 
 impl KvRooms {
-    /// Every visit's stores of `shapes`, in run order: with `floored`, each visit `windowed`
+    /// Every visit's stores of `shapes`, in run order: with a `floor`, each visit `windowed`
     /// leaves unset ([`super::state::shapes`]'s flags) holds its K and V planes in one room
     /// ([`roomed_store`]), every other visit's planes flat and zeroed ([`VisitStore::new`]);
     /// without, every visit's flat. The rooms come back beside the stores, `None` when no
@@ -58,12 +106,12 @@ impl KvRooms {
         stream: &Arc<CudaStream>,
         shapes: &[StoreShape],
         windowed: impl Iterator<Item = bool>,
-        floored: bool,
+        floor: Option<usize>,
     ) -> Result<(Vec<VisitStore>, Option<KvRooms>), GpuError> {
         let mut rooms = Vec::new();
         let mut stores = Vec::with_capacity(shapes.len());
         for (&shape, windowed) in shapes.iter().zip(windowed) {
-            if floored && !windowed {
+            if floor.is_some() && !windowed {
                 let (store, room) = roomed_store(stream, shape)?;
                 stores.push(store);
                 rooms.push(room);
@@ -71,9 +119,10 @@ impl KvRooms {
                 stores.push(VisitStore::new(stream, shape)?);
             }
         }
-        let rooms = (!rooms.is_empty()).then_some(KvRooms {
+        let rooms = floor.filter(|_| !rooms.is_empty()).map(|floor| KvRooms {
             rooms,
             gave: KvGave::default(),
+            floor,
         });
         Ok((stores, rooms))
     }
@@ -158,16 +207,171 @@ impl Body {
     }
 
     /// Every room's pages past the reach of the sequence it ends given back, the sequence's end
-    /// ([`Room::settle`]): after the device has finished every call that could read one.
+    /// ([`Room::settle`]): after the device has finished every call that could read one. With
+    /// the give-back on ([`KvGiveback::Reset`]) the pages past the plan's floor go back whatever
+    /// the sequence reached ([`Room::settle_within`]): the sequence is dropped, and the restore
+    /// that follows needs those card bytes now, not at the next sequence's end.
     pub(super) fn settle_rooms(&mut self) -> Result<(), GpuError> {
+        let within = match self.giveback.mode {
+            KvGiveback::Off => usize::MAX,
+            KvGiveback::Reset => self.kv_rooms.as_ref().map_or(usize::MAX, |r| r.floor),
+        };
         match self.kv_rooms.as_mut() {
             Some(r) => r
                 .rooms
                 .iter_mut()
-                .flat_map(|room| room.rooms_mut().iter_mut())
-                .try_for_each(Room::settle),
+                .try_for_each(|room| room.settle_within(within)),
             None => Ok(()),
         }
+    }
+
+    /// Whether a reset restores what the sequence it ends demoted ([`KvGiveback`]); the setting
+    /// a load starts with is [`KvGiveback::Off`].
+    #[must_use]
+    pub fn kv_giveback(&self) -> KvGiveback {
+        self.giveback.mode
+    }
+
+    /// Set the give-back. [`KvGiveback::Reset`] is refused by name on a load that holds no rooms
+    /// (its plan spread no experts at a K/V floor: nothing is demoted for pages) and on one with
+    /// no residency machine (nothing to restore the slots of).
+    ///
+    /// # Errors
+    ///
+    /// As above.
+    pub fn set_kv_giveback(&mut self, mode: KvGiveback) -> Result<(), GpuError> {
+        if mode == KvGiveback::Reset {
+            if self.kv_rooms.is_none() {
+                return Err(GpuError::state(
+                    WHAT,
+                    "a load planned at a K/V floor (its windowless planes in rooms) for a give-back \
+                     at a reset",
+                ));
+            }
+            if self.withdrawn_slots_machine().is_none() {
+                return Err(GpuError::state(
+                    WHAT,
+                    "a residency machine for a give-back at a reset (BLOOMERY_RESIDENCY off holds \
+                     none)",
+                ));
+            }
+        }
+        self.giveback.mode = mode;
+        Ok(())
+    }
+
+    /// The give-back's counters over the load's life: the gave-back and filled bytes and counts
+    /// the K/V fits and the resets made, the quiet-boundary clock (a reset a tick) and the
+    /// boundaries a restore was held ([`ElasticStats::held`]).
+    #[must_use]
+    pub fn kv_giveback_stats(&self) -> ElasticStats {
+        self.giveback.stats
+    }
+
+    /// The experts the restores' seeds copied onto the card over the load's life.
+    #[must_use]
+    pub fn kv_seeded(&self) -> u64 {
+        self.giveback.seeded
+    }
+
+    /// The machine's withdrawn slots on every layer, `None` on a load with no residency machine
+    /// ([`ElasticBody::withdrawn_slots`] reads 0 for both a load with none and a card that
+    /// withdrew nothing).
+    fn withdrawn_slots_machine(&self) -> Option<usize> {
+        let p = self.placed.as_ref()?;
+        p.host.expert_quantum().map(|_| p.host.withdrawn_slots())
+    }
+
+    /// A reset's give-back ([`KvGiveback::Reset`]), after the rooms gave their pages past the
+    /// floor back and the host tier settled: when a layer holds a withdrawn slot, the engine
+    /// stream drains, the card's free bytes are read (the pages given back settled) and the
+    /// withdrawn slots the room past the floor's own unbacked pages holds are restored and
+    /// seeded ([`give_back`]); the moves and why a restore was held are kept for
+    /// [`ElasticBody::take_moves`]. Nothing on a load with the give-back off, and no card read,
+    /// sync or allocation where nothing is withdrawn.
+    ///
+    /// # Errors
+    ///
+    /// The card's free bytes unreadable, and the seed's failure after a restore.
+    pub(super) fn give_back_at_reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        if self.giveback.mode != KvGiveback::Reset {
+            return Ok(());
+        }
+        self.giveback.stats.tick();
+        if !give_back_due(self, GiveBackRule::RESET) {
+            return Ok(());
+        }
+        let Some(r) = self.kv_rooms.as_ref() else {
+            return Ok(());
+        };
+        let keep: u64 = r
+            .rooms
+            .iter()
+            .map(|room| room.unbacked_within(r.floor))
+            .sum();
+        gpu.stream().synchronize()?;
+        gpu.settle_frees()?;
+        let (free, _) = gpu.mem_info()?;
+        let mut moved = Vec::new();
+        let done = give_back(
+            self,
+            "reset",
+            (free as u64, keep),
+            GiveBackRule::RESET,
+            |e| {
+                moved.push(e);
+            },
+        );
+        for e in moved {
+            self.giveback.push(e);
+        }
+        done
+    }
+}
+
+impl ElasticBody for Body {
+    /// The withdrawn slots' pages backed again on every machine layer
+    /// ([`crate::host::placed::PlacedHost::fill_expert_bytes`]); the slots hold no expert until
+    /// [`ElasticBody::seed_filled`].
+    fn fill_expert_bytes(&mut self, room: u64) -> Result<FilledBytes, GpuError> {
+        match self.placed.as_mut() {
+            Some(p) => p.host.fill_expert_bytes(room),
+            None => Err(GpuError::state(
+                WHAT,
+                "a residency machine to fill expert slots from",
+            )),
+        }
+    }
+
+    /// The machine's reset to the seed the fill grew: this body's rule only swaps a hot host
+    /// expert for a cold card one, so no flip would put an expert in a restored slot, and the
+    /// reset copies the seed's experts in at once, in one pass, as a fresh load holds them.
+    fn seed_filled(&mut self) -> Result<(), GpuError> {
+        let Some(p) = self.placed.as_mut() else {
+            return Err(GpuError::state(
+                WHAT,
+                "a residency machine to copy the restored slots' experts in",
+            ));
+        };
+        let report = p.host.seed_filled()?;
+        self.giveback.seeded += report.copies as u64;
+        Ok(())
+    }
+
+    fn expert_quantum(&self) -> Option<(u64, u64)> {
+        self.placed.as_ref()?.host.expert_quantum()
+    }
+
+    fn withdrawn_slots(&self) -> usize {
+        self.placed.as_ref().map_or(0, |p| p.host.withdrawn_slots())
+    }
+
+    fn elastic_stats(&mut self) -> &mut ElasticStats {
+        &mut self.giveback.stats
+    }
+
+    fn take_moves(&mut self) -> Vec<Elastic> {
+        std::mem::take(&mut self.giveback.moves).into()
     }
 }
 
@@ -194,6 +398,14 @@ impl KvRoomBody for Body {
     /// ([`crate::host::placed::PlacedHost::free_expert_bytes`]); a load with no placed host has
     /// none and is refused by name.
     fn gave_back(&mut self, asked: u64, freed: &FreedBytes) {
+        self.giveback.stats.gave_back(freed.bytes);
+        if self.giveback.mode == KvGiveback::Reset {
+            self.giveback.push(Elastic::GiveBack {
+                site: "fit",
+                asked,
+                freed: *freed,
+            });
+        }
         if let Some(r) = self.kv_rooms.as_mut() {
             r.gave = KvGave {
                 times: r.gave.times + 1,

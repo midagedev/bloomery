@@ -657,6 +657,9 @@ pub struct Body {
     /// The windowless visits' K/V rooms of a load whose plan spreads its experts at a floor
     /// ([`rooms`]); `None` where the planes are flat.
     kv_rooms: Option<rooms::KvRooms>,
+    /// What a reset restores of the experts a sequence past the floor demoted, and its counters
+    /// ([`rooms::KvGiveback`]); off at the load.
+    giveback: rooms::GiveBackState,
     /// A media load's staging of a call's rows and its record of the images the sequence holds
     /// ([`GpuModel::enable_media`], [`super::seat`]); `None` on a text load.
     pub(super) media: Option<Media>,
@@ -1469,14 +1472,18 @@ impl Body {
         vector(w, names::TOKEN_EMBD_NORM.to_owned(), n)?;
         vector(w, names::OUTPUT_RES_QUERY.to_owned(), n)?;
         let shapes = store_shapes(&hp, &visits, ctx, window);
-        let floored = placed
+        let floor = placed
             .as_ref()
-            .is_some_and(|(open, _)| open.plan.kv_floor.is_some());
+            .and_then(|(open, _)| open.plan.kv_floor)
+            .map(|f| {
+                usize::try_from(f).map_err(|e| GpuError::shape(WHAT, format!("the K/V floor: {e}")))
+            })
+            .transpose()?;
         let (stores, kv_rooms) = rooms::KvRooms::stores(
             &gpu.stream_handle(),
             &shapes,
             visits.iter().map(|v| hp.windowed[v.layer as usize]),
-            floored,
+            floor,
         )?;
         let ring = match stores.iter().find(|s| s.shape.ring) {
             Some(s) => {
@@ -1562,6 +1569,7 @@ impl Body {
             layers,
             stores,
             kv_rooms,
+            giveback: rooms::GiveBackState::default(),
             acts,
             hp,
             media: None,
@@ -3183,7 +3191,10 @@ impl ChainBody for Body {
     /// Every conv ring back to zero in place (a captured chain keeps their addresses), and the
     /// K/V rooms' pages past the ended sequence's reach given back ([`Body::settle_rooms`]). The
     /// K and V planes need nothing else: no row at or past the live count is read, and every row
-    /// below it is written by its own step first.
+    /// below it is written by its own step first. With the give-back on
+    /// ([`rooms::KvGiveback::Reset`]) the pages past the plan's floor go back whatever the
+    /// sequence reached, and the experts the sequence demoted for them are restored
+    /// ([`Body::give_back_at_reset`]); off, a reset leaves the pool as the sequence left it.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
         let stream = gpu.stream();
         for store in &mut self.stores {
@@ -3193,6 +3204,7 @@ impl ChainBody for Body {
         if let Some(p) = self.placed.as_mut() {
             p.reset(stream)?;
         }
+        self.give_back_at_reset(gpu)?;
         self.held = 0;
         self.end = 0;
         self.conv_end = 0;

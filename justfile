@@ -4913,9 +4913,11 @@ gate-inkling2-e2e:
 #   `off` — BLOOMERY_RESIDENCY=off, every expert where the plan placed it: set d's decode on that load. Each arm's word goes through
 #     `env`, so a LOAD prefix (a command, not a shell) still sees it.
 # LOAD is a command prefix each arm's gate runs under, none by default: the box's parallel rounds pass its RAM lock (one real-model load at a
-# time over the host's page cache), `just gate-inkling2-small-host 'flock -w 7200 /root/bloomery-ram.lock'`.
+# time over the host's page cache), `just gate-inkling2-small-host 'flock -w 7200 /root/bloomery-ram.lock'`. The `unset` arm runs under
+# BLOOMERY_GATE_BOUND 1800 s (the default 900 cut it off in the floor clauses after the give-back's clause joined them [measured 2026-12-07:
+# gate_inkling2_small ran 902 s, exit 124, in small_floor_grows_by_demotion's tail]).
 gate-inkling2-small-host LOAD='':
-    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-inkling2-small-host && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_small && {{LOAD}} env -u BLOOMERY_RESIDENCY BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_small && {{LOAD}} env BLOOMERY_RESIDENCY=off BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_small'
+    BLOOMERY_MODEL=inkling2 ./tools/box.sh 'bash tools/ref/real-only.sh gate-inkling2-small-host && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu --release --bin gate_inkling2_small && {{LOAD}} env -u BLOOMERY_RESIDENCY BLOOMERY_GATE_BOUND=${BLOOMERY_GATE_BOUND:-1800} BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_small && {{LOAD}} env BLOOMERY_RESIDENCY=off BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_inkling2_small'
 
 # A Unsloth UD file as downloaded (an i-quant fused gate·up stack with its per-expert `.scale` tensor beside it, folded into the blocks' `d`
 # at load) against its scale-folded copy (gate_inkling2_fold's doc): both on the card one after the other, the same seeded prompt and

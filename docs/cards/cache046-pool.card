@@ -1,0 +1,27 @@
+kind: ab
+question: at ctx 98,304 does the Inkling 2 Small's floor plan (pool 2,300, what a give-back restores to) decode a short
+  request faster than the same binary planned at the context (pool ~2,028, what a 98k session leaves after demotion)?
+term: tg tok/s @ N=128, depth 512, Inkling-2-Small-UD-Q2_K_XL, one RTX 5090 600 W, bloomery-serve at the serving
+  defaults except --ctx-size 98304, place a, residency mid-p0-s1, xstream admit - (floor unset - off) / off, paired by round
+unit: %
+predict: +1.2..+3.0
+rounds: 8
+sd: 0.85 % docs/cards/ink2floor-ab.card's own rows (90-ab.log), the floor arm's @512 tg, sd 0.85 % over 4 rounds
+  (the off arm 0.17 %, pooled 0.61 %); the larger arm's sd is used
+condition: one call of just depth-serve, DEPTH_SERVE_CTX=98304, arms env=BLOOMERY_KV_FLOOR=off:bloomery-ink2floor:512 and bloomery-ink2floor:512 (the landed ink2floor tree's binary),
+  BLOOMERY_AB_ROUNDS=8, DEPTH_SERVE_IDS the 4,096-id prose corpus as in ink2floor-ab.card; the 5090 alone (no ComfyUI, no
+  /root/bloomery-comfy-hold, no other compute process, checked at each start and end); no [cold], [cpu-busy] or
+  [other-busy] row among the counted rows; every off row's plan card_experts 2,020..2,035 (derived 2,028) and kv_floor=off;
+  every unset row's kv_floor=8192 and card_experts 2,290..2,310
+decide-in: build R3 (the give-back). The restore is worth ~1-3 % at 98k sessions; ship --kv-giveback off by default,
+  then spot-check one long-then-short pair (5.4) before moving the default to reset
+decide-below: under +1.2 %: read the floor rows' plan line first (a pool that was not 2,300 means the floor's plan moved
+  with ctx). If the plans held, the capacity is not worth restoring below 100k tokens: run the same card at ctx 131072
+  (derived +2.5..+3.3 %) once; if that is also under +1.2 %, drop the give-back's default change and R3's attach from 0.4.6
+decide-above: over +3.0 %: the last demoted experts are worth more than the linear read (the curve is convex, the machine
+  demotes hotter experts than derived): re-derive the 32k case (listed above at <= 1.1 %) before judging the default
+result (2026-12-07, lead): one call of just depth-serve, 8 rounds, the landed ink2floor tree's binary (sha256 94f2b4679526),
+  RTX 5090 600 W, [cold 0/8] [cpu-busy 0/8] [other-busy 0/8] both arms; plans every row: off card_experts=2034 kv_floor=off,
+  unset card_experts=2300 kv_floor=8192. off tg 37.86 tok/s (sd 0.57 %), unset 38.95 (sd 1.17 %): tg +1.08 tok/s
+  (+2.86 %) ± 1.01 % [clears 0]; pp 182.46 -> 187.43 (+2.72 % ± 1.34 %). Inside the band (+1.2..+3.0): decide-in, build
+  R3 with --kv-giveback off by default, then the long-then-short spot check before moving the default.

@@ -1,0 +1,11 @@
+--- a/crates/gpu/src/arch/inkling2/rooms.rs
++++ b/crates/gpu/src/arch/inkling2/rooms.rs
+@@ -214,7 +214,7 @@
+     pub(super) fn settle_rooms(&mut self) -> Result<(), GpuError> {
+         let within = match self.giveback.mode {
+             KvGiveback::Off => usize::MAX,
+-            KvGiveback::Reset => self.kv_rooms.as_ref().map_or(usize::MAX, |r| r.floor),
++            KvGiveback::Reset => usize::MAX,
+         };
+         match self.kv_rooms.as_mut() {
+             Some(r) => r

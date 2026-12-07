@@ -1,0 +1,11 @@
+--- a/crates/gpu/src/room/elastic.rs
++++ b/crates/gpu/src/room/elastic.rs
+@@ -290,7 +290,7 @@
+         });
+         return Ok(());
+     }
+-    let filled = match body.fill_expert_bytes(room) {
++    let filled = match Ok::<FilledBytes, GpuError>(FilledBytes::default()) {
+         Ok(f) => f,
+         Err(e) => {
+             body.elastic_stats().held();

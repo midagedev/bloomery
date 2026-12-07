@@ -1,0 +1,12 @@
+--- a/crates/gpu/src/room/mod.rs
++++ b/crates/gpu/src/room/mod.rs
+@@ -590,7 +590,8 @@
+     /// reserved (a K/V floor) do not stay backed until the next sequence's end. The pages of
+     /// the first `within` positions the sequence reached stay, as [`Room::settle`]'s do.
+     pub(crate) fn settle_within(&mut self, within: usize) -> Result<(), GpuError> {
+-        let reach = self.reach.min(within);
++        let _ = within;
++        let reach = self.reach;
+         let keep = self.wanted(reach);
+         let give: Vec<usize> = (0..self.pages.len())
+             .filter(|&i| self.own(i).is_some() && (!keep[i] || self.is_shared(i)))
