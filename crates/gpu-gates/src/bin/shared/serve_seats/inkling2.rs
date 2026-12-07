@@ -167,8 +167,8 @@ use bloomery_gpu_gates::start;
 use bloomery_gpu_gates::vision_seat::{self, PleImage, TextFacts};
 use bloomery_gpu_gates::{GateError, gpu_census, ref_model_path};
 use bloomery_levers::{
-    DraftWord, HostCfg, Ink2PassAct, Levers, RECALL_WIDE_MAX, RecallWide, ResidencyPick,
-    UnhostedPool,
+    DraftWord, HostCfg, Ink2PassAct, KvFloor, KvHost, Levers, RECALL_WIDE_MAX, RecallWide,
+    ResidencyPick, UnhostedPool,
 };
 use gguf::Split;
 use model::arch::Arch;
@@ -178,7 +178,7 @@ use model::arch::place_hybrid::PlaceError;
 use model::placement::accepts::fused_w13_runs;
 use model::placement::ctx_ask::{Chosen, DEFAULT_SLOTS, Probe, card_experts_floor, probe_of};
 use model::placement::workstation::{DeviceId, draft_reserve};
-use model::placement::{Device, Machine, PlacementError, Plan, PlanLevers, Role};
+use model::placement::{Device, KvDefault, Machine, PlacementError, Plan, PlanLevers, Role};
 use runtime::Target as _;
 use runtime::width::Mode as WidthMode;
 #[cfg(feature = "vision")]
@@ -231,7 +231,8 @@ const USAGE: &str = "usage: bloomery-serve --model inkling2 [-m PATH | --hf <rep
 /// structured-output request's fixed runs are fed, the draft word ([`draft_asked`]) and the
 /// width chooser's mode, which a drafted window reads, the recall draft's verify window
 /// (`BLOOMERY_RECALL_WIDE`: the load's conv rings and the draft's window both), the engine
-/// thread's pin ([`pin::engine`]) and the host set's load a mixed or hosted load reads.
+/// thread's pin ([`pin::engine`]), the host set's load a mixed or hosted load reads and the K/V
+/// floor a mixed load under the residency machine plans its experts at ([`ctx_floor`]).
 pub const ACTS_ON: &[&str] = &[
     bloomery_levers::CARD_BUDGET,
     bloomery_levers::SCREEN,
@@ -251,6 +252,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::R8,
     bloomery_levers::RESIDENCY,
     bloomery_levers::XSTREAM,
+    bloomery_levers::KV_FLOOR,
 ];
 
 /// Why the seat takes no sequence state: it runs no prompt cache.
@@ -412,6 +414,47 @@ fn hosted_plan<'a>(
         return Err(PlaceError::Broken(broken));
     }
     Ok(plan)
+}
+
+/// The levers a mixed load under the residency machine plans its experts by: the common K/V
+/// floor ([`KvDefault::of`] the inputs' rooms, the windowless visits' K and V planes; unset the
+/// server's 8,192 positions, `BLOOMERY_KV_FLOOR` as set, `off` the whole context), so every card
+/// byte the cache does not hold at the floor goes to experts, and a session past it demotes card
+/// experts for its planes' pages (`Body::fit`, the machine's give-back): dense attention gives up
+/// experts first. The context was chosen on the plans at the context, so at the cap the
+/// machine's pool is the plan's at the context. `None`, the plan at the context, for every other
+/// load: a whole-card or host-only load, or a mixed one with the machine `off`, has no card expert
+/// to give back, and a floor set there is refused by name.
+fn ctx_floor(
+    levers: &Levers,
+    base: &PlanLevers,
+    inputs: &Inputs,
+    shape: Shape,
+    pick: Option<ResidencyPick>,
+) -> Result<Option<PlanLevers>, GateError> {
+    let runs = shape == Shape::Mixed && pick.is_some_and(|p| p.word != "off");
+    let set = levers.kv_floor_set();
+    let default = KvDefault::of(&inputs.kv).filter(|_| runs);
+    match (default, set) {
+        (Some(default), set) => {
+            let host = levers.kv_host_set().and_then(KvHost::parse);
+            Ok(Some(base.clone().resolve_kv(set, host, default)))
+        }
+        (None, KvFloor::At(n)) => Err(format!(
+            "{}={n}: the inkling2 seat plans its experts at a K/V floor only on a mixed load              whose residency machine runs (it gives card experts back as the planes grow); this              load is {}",
+            bloomery_levers::KV_FLOOR,
+            match (shape, pick) {
+                (Shape::Whole, _) => "whole on the card".to_owned(),
+                (Shape::Hosted, _) => "host-only".to_owned(),
+                (Shape::Mixed, p) => format!(
+                    "mixed with BLOOMERY_RESIDENCY={}",
+                    p.map_or("off", |p| p.word)
+                ),
+            }
+        )
+        .into()),
+        (None, KvFloor::Unset | KvFloor::Off) => Ok(None),
+    }
 }
 
 /// Which plan shape the seat loads by.
@@ -1794,7 +1837,12 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         None => Inputs::read(split)?,
     };
     let hp = Hparams::read(split).map_err(|e| format!("{}: {e}", path.display()))?;
-    let plan_levers = PlanLevers::from_levers(&levers)?;
+    // The shape and the context are read off plans at the context; a mixed load under the
+    // residency machine plans its experts at the K/V floor once both are chosen ([`ctx_floor`]).
+    let plan_levers = PlanLevers {
+        kv_floor: None,
+        ..PlanLevers::from_levers(&levers)?
+    };
     let (slots, from) = slots_of(a.parallel, a.ctx.is_some(), DEFAULT_SLOTS)?;
     let census = gpu_census::census()?;
     let chosen = Place::choose_untiered(a.place, &census, "inkling2")?;
@@ -1996,15 +2044,29 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             eprintln!("{detail}");
         }
     }
+    // A draft asks for the whole-card load ([`plan_on`]), which gives no expert back.
+    let floored = ctx_floor(
+        &levers,
+        &plan_levers,
+        &inputs,
+        shape,
+        pick.filter(|_| !drafted),
+    )?;
+    let plan = match &floored {
+        Some(at) => plan_on(&machine, (&inputs, at), (shape, drafted), asked.slot_ctx)?,
+        None => plan,
+    };
     record::plan(place.name(), &machine, &plan).eprint();
     vision_seat::print_seat(vision.as_ref());
     if shape == Shape::Mixed {
         let least = mixed_least(&inputs, draft.as_ref())?;
         eprintln!(
-            "mixed n_l={:?} of {} experts a layer, host_expert_bytes={}{}",
+            "mixed n_l={:?} of {} experts a layer, host_expert_bytes={}, kv_floor={}{}",
             plan.n_l,
             inputs.hp.n_expert,
             plan.host.expert_bytes,
+            plan.kv_floor
+                .map_or_else(|| "off".to_owned(), |f| f.to_string()),
             if let Some(least @ 1..) = least {
                 format!(
                     "; --ctx unset keeps the card at least {least} of them a layer (the floor \
@@ -2057,7 +2119,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         placed: host_experts.then(|| PlacedOpen {
             inputs,
             machine: machine.clone(),
-            levers: plan_levers.clone(),
+            levers: floored.unwrap_or(plan_levers),
             host: levers.host(),
             residency,
         }),

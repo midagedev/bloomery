@@ -1,7 +1,7 @@
 //! The support table: for every family a backend serves, what it attaches of the common owners
 //! (the host tier, the NVMe tier, the tier card and node, the expert stream, adaptive residency,
-//! the prompt stream, prefix checkpoints, the three drafts, parallel slots, the context fit, tool
-//! calls and images). One row a (family, backend), one [`Cell`] an owner: [`Cell::Attached`] names
+//! the prompt stream, prefix checkpoints, the three drafts, parallel slots, the context fit, the K/V
+//! floor, tool calls and images). One row a (family, backend), one [`Cell`] an owner: [`Cell::Attached`] names
 //! the call site, [`Cell::NotApplicable`] the architecture or placement fact that makes it so, and
 //! [`Cell::Missing`] what is off, with the [`Waiver`] a family's first release needs for it.
 //!
@@ -94,12 +94,13 @@ pub enum Owner {
     DraftLookup,
     Parallel,
     Ctx,
+    CtxFloor,
     Tools,
     Images,
 }
 
 /// How many owners a row has cells for.
-pub const OWNERS: usize = 14;
+pub const OWNERS: usize = 15;
 
 impl Owner {
     /// Every owner, in the table's column order.
@@ -116,6 +117,7 @@ impl Owner {
         Owner::DraftLookup,
         Owner::Parallel,
         Owner::Ctx,
+        Owner::CtxFloor,
         Owner::Tools,
         Owner::Images,
     ];
@@ -136,6 +138,7 @@ impl Owner {
             Owner::DraftLookup => "draft_lookup",
             Owner::Parallel => "parallel",
             Owner::Ctx => "ctx",
+            Owner::CtxFloor => "ctx_floor",
             Owner::Tools => "tools",
             Owner::Images => "images",
         }
@@ -173,6 +176,9 @@ impl Owner {
             Owner::Ctx => {
                 "placement sizing and the context: the common fit up to 262,144 (generate::choose_ctx)"
             }
+            Owner::CtxFloor => {
+                "the K/V floor: the plan spreads the routed experts at a floor below the serving context (BLOOMERY_KV_FLOOR; unset, KvDefault::SERVER, 8,192 positions) and the stores grow past it on demand (rooms fitted a page at a time, room/kv.rs fit_rooms; dense attention demotes card experts through the residency machine, selecting attention spills K/V to the host)"
+            }
             Owner::Tools => {
                 "tool calls: the chat surface reads the template's markup (serve ToolFormat)"
             }
@@ -208,6 +214,9 @@ impl Owner {
                 r"\bAutoSlots\b|const RESIDENT: bool = true|type Sequences = ResidentSequences"
             }
             Owner::Ctx => r"\bchoose_ctx\w*\(|\bfit_at\(",
+            Owner::CtxFloor => {
+                r"\bfit_rooms\(|\bresolve_kv\(|\bfrom_levers_with\(|\bKvDefault::SERVER\b|\bKvDefault::of\("
+            }
             Owner::Tools => {
                 r"\bToolFormat::|\bchat_of\(|\bchat_from_template\(|ChatSurface::read\("
             }
@@ -359,6 +368,7 @@ macro_rules! row {
         draft_lookup: $draft_lookup:expr,
         parallel: $parallel:expr,
         ctx: $ctx:expr,
+        ctx_floor: $ctx_floor:expr,
         tools: $tools:expr,
         images: $images:expr $(,)?
     }) => {
@@ -368,7 +378,8 @@ macro_rules! row {
             paths: &[$($path),*],
             cells: [
                 $host, $nvme, $node, $xstream, $residency, $prompt_stream, $checkpoint,
-                $draft_mtp, $draft_block, $draft_lookup, $parallel, $ctx, $tools, $images,
+                $draft_mtp, $draft_block, $draft_lookup, $parallel, $ctx, $ctx_floor, $tools,
+                $images,
             ],
         }
     };
@@ -395,6 +406,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "Draft::Lookup"),
         parallel: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "AutoSlots"),
         ctx: at("crates/gpu-gates/src/bin/shared/ds41_place.rs", "choose_ctx("),
+        ctx_floor: at("crates/gpu-deepseek41/src/body.rs", "fit_rooms("),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "ChatSurface::read("),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "vision_seat::"),
     }),
@@ -423,6 +435,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs", "Draft::Lookup"),
         parallel: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs", "AutoSlots"),
         ctx: at("crates/gpu-gates/src/bin/shared/qwen3moe_place.rs", "choose_ctx("),
+        ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs", "ChatSurface::read("),
         images: na("Qwen3-30B-A3B has no image input: the qwen3 seat refuses --mmproj for its files by name"),
     }),
@@ -453,6 +466,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs", "Draft::Lookup"),
         parallel: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs", "AutoSlots"),
         ctx: at("crates/gpu-gates/src/bin/shared/qwen3moe_place.rs", "choose_ctx("),
+        ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs", "ChatSurface::read("),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs", "vision_seat::"),
     }),
@@ -483,6 +497,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "DraftWord::Lookup"),
         parallel: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "AutoSlots"),
         ctx: at("crates/gpu-gates/src/bin/shared/qwen38_place.rs", "choose_ctx_of("),
+        ctx_floor: at("crates/gpu/src/arch/qwen3moe/body38.rs", "fit_rooms("),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "ChatSurface::read("),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "vision_seat::"),
     }),
@@ -505,6 +520,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: at("crates/gpu-gates/src/bin/shared/serve_seats/glm.rs", "AutoSlots"),
         ctx: at("crates/gpu-gates/src/bin/shared/glm5next_place.rs", "choose_ctx_of("),
+        ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/glm.rs", "ChatSurface::read("),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/glm.rs", "vision_seat::"),
     }),
@@ -528,6 +544,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: at("crates/gpu-gates/src/bin/shared/serve_seats/mimo2.rs", "const RESIDENT: bool = true"),
         ctx: at("crates/gpu-gates/src/bin/shared/routed_legs/mimo2.rs", "choose_ctx("),
+        ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/mimo2/place.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
     }),
@@ -551,6 +568,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: missing("one sequence: --parallel above 1 is refused by name"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/solar2/place.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
     }),
@@ -574,6 +592,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: at("crates/gpu-gates/src/bin/shared/serve_seats/minimaxm3.rs", "const RESIDENT: bool = true"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/minimaxm3/place.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
     }),
@@ -594,6 +613,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: missing("one sequence: --parallel above 1 is refused by name"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs", "choose_ctx("),
+        ctx_floor: na("a dense trunk: no routed experts, so no expert leaves the card"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs", "ChatSurface::read("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
     }),
@@ -614,6 +634,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: missing("one sequence: --parallel above 1 is refused by name"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs", "choose_ctx("),
+        ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs", "ChatSurface::read("),
         images: missing("crates/vision reads the RADIO tower (nemotron_omni projector); the nemotron seat takes no --mmproj"),
     }),
@@ -635,6 +656,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: na("an encoder: one pass a request, no token generated"),
         parallel: na("an encoder: one pass a request, no token generated"),
         ctx: na("an encoder: one pass a request, no token generated: a request's text is one pass of at most the trained context"),
+        ctx_floor: na("an encoder: one pass a request, no token generated"),
         tools: na("an encoder: one pass a request, no token generated"),
         images: at("crates/gpu-gates/src/side_seat.rs", "vision_seat::"),
     }),
@@ -656,6 +678,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: missing("one sequence: --parallel above 1 is refused by name"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/raon1.rs", "choose_ctx("),
+        ctx_floor: na("whole on the card: its plan keeps nothing on the host tier"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/raon1.rs", "ChatSurface::read("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
     }),
@@ -679,6 +702,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: missing("one sequence: --parallel above 1 is refused by name"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: at("crates/gpu/src/arch/kimi_k3/body.rs", "fit_rooms("),
         tools: at("crates/model/src/arch/kimi_k3/spec.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
     }),
@@ -701,6 +725,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: missing("one sequence: --parallel above 1 is refused by name"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/musespark/spec.rs", "ToolFormat::"),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
     }),
@@ -726,6 +751,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: at("crates/app/src/arch/flint.rs", "type Sequences = ResidentSequences"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/flint/spec.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
     }),
@@ -748,6 +774,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: at("crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs", "Draft::Lookup"),
         parallel: at("crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs", "const RESIDENT: bool = true"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/mistrallarge4/spec.rs", "chat_of("),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs", "const PROJECTORS: &'static [&'static str] = &[pixtral"),
     }),
@@ -771,6 +798,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: at("crates/app/src/arch/hy4/mod.rs", "type Sequences = ResidentSequences"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: at("crates/gpu-hy4/src/rooms.rs", "fit_rooms("),
         tools: at("crates/model/src/arch/hy4/spec.rs", "ToolFormat::"),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs", "const PROJECTORS: &'static [&'static str] = &[vision"),
     }),
@@ -794,6 +822,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: missing("one sequence: --parallel above 1 is refused by name"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/ernie55/spec.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
     }),
@@ -815,6 +844,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: at("crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs", "DraftWord::Lookup"),
         parallel: missing("one sequence: --parallel above 1 is refused by name"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs", "choose_ctx("),
+        ctx_floor: at("crates/gpu/src/arch/inkling2/rooms.rs", "fit_rooms("),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs", "ChatSurface::read("),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs", "vision_seat::"),
     }),
@@ -836,6 +866,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: missing("one sequence: --parallel above 1 is refused by name"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
+        ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/ergo/spec.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
     }),
@@ -855,6 +886,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
         parallel: missing("one sequence: --parallel above 1 is refused by name"),
         ctx: na("the host cache grows as positions are fed: no context is fitted, the trained context bounds it"),
+        ctx_floor: na("no card: the host engine runs the whole model"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/host_seat.rs", "ChatSurface::read("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
     }),
@@ -877,6 +909,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: at("crates/metal/src/bin/bloomery_serve_metal.rs", "Lookup::new"),
         parallel: missing("one slot: --parallel is refused (64)"),
         ctx: missing("unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes"),
+        ctx_floor: na("one pool of unified memory: every weight is resident, there is no host tier"),
         tools: at("crates/metal/src/bin/bloomery_serve_metal.rs", "ChatSurface::read("),
         images: missing("--mmproj takes qwen4exp files only (metal/src/arch/mod.rs DEFAULT image: false)"),
     }),
@@ -899,6 +932,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the Metal qwen4exp session takes no draft (draft: false)"),
         parallel: missing("one slot: --parallel is refused (64)"),
         ctx: missing("unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes"),
+        ctx_floor: na("one pool of unified memory: every weight is resident, there is no host tier"),
         tools: at("crates/metal/src/bin/bloomery_serve_metal.rs", "ChatSurface::read("),
         images: at("crates/metal/src/arch/mod.rs", "image: true"),
     }),
@@ -921,6 +955,7 @@ pub const ROWS: &[Row] = &[
         draft_lookup: missing("the Metal inkling2 session takes no draft (metal/src/arch/mod.rs draft: false)"),
         parallel: missing("one slot: --parallel is refused (64)"),
         ctx: missing("unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes"),
+        ctx_floor: na("one pool of unified memory: every weight is resident, there is no host tier"),
         tools: at("crates/metal/src/bin/bloomery_serve_metal.rs", "ChatSurface::read("),
         images: missing("the Metal inkling2 session takes no --mmproj (metal/src/arch/mod.rs image: false)"),
     }),
@@ -993,7 +1028,7 @@ const fn mark(cell: &Cell) -> &'static str {
 /// The short column heads of [`table`], in [`Owner::ALL`]'s order.
 const HEADS: [&str; OWNERS] = [
     "host", "nvme", "node", "xstrm", "resid", "pstrm", "ckpt", "mtp", "block", "lookup", "par",
-    "ctx", "tools", "image",
+    "ctx", "floor", "tools", "image",
 ];
 
 /// The table for a reader: a line a row (`yes` attached, `-` not applicable, `MISSING`, `waived`),

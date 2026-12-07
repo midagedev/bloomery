@@ -1,0 +1,10 @@
+--- a/crates/gpu/src/arch/inkling2/pass.rs
++++ b/crates/gpu/src/arch/inkling2/pass.rs
+@@ -565,7 +565,6 @@
+         let start = self.pos();
+         let history = {
+             let (gpu, _, body) = self.body_parts(CALL)?;
+-            body.fit(start as usize, ids.len())?;
+             body.stream_begin(gpu.stream(), ids.len(), start)?
+         };
+         let token = self.run_rows(ids.len(), CALL, |gpu, w, body, head, pos| {

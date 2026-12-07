@@ -36,7 +36,10 @@ pub struct Inputs {
     pub model: ModelTensors,
     /// The typed model description.
     pub spec: ModelSpec,
-    /// The trunk's stores, a visit a slot ([`KvLayout::of_visits`]).
+    /// The trunk's stores, a visit a slot ([`KvLayout::of_visits`]), the windowless visits' K and
+    /// V planes declared as rooms ([`KvLayout::rel_bias_rooms`]): a plan under a K/V floor
+    /// (`BLOOMERY_KV_FLOOR`, the mixed load's server default) spreads the experts at the floor's
+    /// positions of those planes and every other term at the context.
     pub kv: KvLayout,
     /// The wide verify window the stores are counted for and a body opened from these inputs
     /// builds its conv rings for ([`Inputs::with_verify_window`]); `None` the captured verify's.
@@ -49,7 +52,7 @@ impl Inputs {
     pub fn describe(split: &Split) -> Result<Inputs, PlacementError> {
         let read = spec::read(split)?;
         let hp = Hparams::read(split)?;
-        let kv = KvLayout::of_visits(&read.spec)?;
+        let kv = KvLayout::of_visits(&read.spec)?.with_rooms(KvLayout::rel_bias_rooms(&read.spec));
         Ok(Inputs {
             hp,
             model: read.tensors,
@@ -69,7 +72,8 @@ impl Inputs {
     ///
     /// A layer whose stores [`KvLayout::of`] does not size, by layer.
     pub fn with_verify_window(self, window: WideVerify) -> Result<Inputs, PlacementError> {
-        let kv = KvLayout::of_visits_with_pass(&self.spec, Some(window.rows()))?;
+        let kv = KvLayout::of_visits_with_pass(&self.spec, Some(window.rows()))?
+            .with_rooms(KvLayout::rel_bias_rooms(&self.spec));
         Ok(Inputs {
             kv,
             verify_window: Some(window),
@@ -703,6 +707,72 @@ mod tests {
             plan.cards[0].headroom_bytes + i128::from(plan.cards[0].prompt_bytes),
             reserved.cards[0].headroom_bytes,
             "the room the pass has is the headroom the reserve alone left"
+        );
+    }
+
+    /// The windowless visits' K and V planes are the inputs' rooms, and they are exactly the part
+    /// of the stores that grows with the context: past the window rings' rows (16,384 and 8,192
+    /// positions, both over [`runtime::stores::ring_rows`] of the header's window), every layer's
+    /// bytes move by its rooms' bytes and by nothing else; a windowed layer (every one but 2)
+    /// declares none, and the windowless layer 2 declares each of its three visits' two planes of
+    /// 2 key-head runs of 32 B a position. A plan under a floor of 8,192 at 16,384 positions
+    /// then holds the floor's planes and every other term at the context: its cache term is the
+    /// unset plan's less the rooms' bytes between the two, and it names its floor. Mutants: no
+    /// layer declared (the floor's plan is the context's: its term does not move), the visits not
+    /// counted (layer 2's rooms a third of its growth).
+    #[test]
+    fn the_windowless_planes_are_rooms_the_floor_spreads_at() {
+        let (lo, hi) = (8_192u64, 16_384u64);
+        assert!(
+            runtime_rows(16, hi) < lo,
+            "the rings are under both contexts"
+        );
+        let inputs = typed_inputs("inkling2-place-rooms");
+        let kv = &inputs.kv;
+        let rooms = kv.rooms().expect("the inputs declare their rooms");
+        for l in 0..6 {
+            assert_eq!(
+                kv.layer_bytes(l, hi) - kv.layer_bytes(l, lo),
+                rooms.bytes(l, hi) - rooms.bytes(l, lo),
+                "layer {l}: the stores grow by their rooms alone"
+            );
+        }
+        for l in [0, 1, 3, 4, 5] {
+            assert_eq!(rooms.bytes(l, hi), 0, "layer {l} is windowed");
+        }
+        assert_eq!(
+            rooms.bytes(2, hi),
+            3 * 2 * 2 * 32 * hi,
+            "three visits' K and V"
+        );
+        assert_eq!(rooms.buffers(2).len(), 3 * 2, "a K and a V plane a visit");
+        assert!(
+            rooms.buffers(2).iter().all(|b| b.runs == 2 && b.row == 32),
+            "a run a key head, 16 f16 values a position: {:?}",
+            rooms.buffers(2)
+        );
+        let machine = workstation::plan_gate(6);
+        let unset = inputs
+            .plan(&machine, hi, &PlanLevers::default(), true)
+            .expect("the gate machine plans the file");
+        let floored = PlanLevers {
+            kv_floor: Some(lo),
+            ..PlanLevers::default()
+        };
+        let plan = inputs
+            .plan(&machine, hi, &floored, true)
+            .expect("the gate machine plans the file at a floor");
+        let grown: u64 = (0..6)
+            .map(|l| rooms.bytes(l, hi) - rooms.bytes(l, lo))
+            .sum();
+        assert!(grown > 0);
+        assert_eq!(plan.kv_floor, Some(lo));
+        assert_eq!(unset.kv_floor, None);
+        assert_eq!(plan.ctx_max, hi);
+        assert_eq!(
+            plan.cards[0].kv_bytes + grown,
+            unset.cards[0].kv_bytes,
+            "the floor's plan holds the floor's planes, the rest at the context"
         );
     }
 

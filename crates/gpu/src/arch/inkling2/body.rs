@@ -110,6 +110,8 @@ mod loop_cd;
 pub(super) mod pass;
 #[path = "placed.rs"]
 pub(super) mod placed;
+#[path = "rooms.rs"]
+pub(super) mod rooms;
 use loop_cd::{LoopCdArgs, LoopCdKernels};
 
 /// What a placed load is made from, and its stage card: `None` on the whole-card load.
@@ -652,6 +654,9 @@ pub struct Body {
     /// The host tier and the host embedding of a placed load ([`placed`]); `None` on the
     /// whole-card load.
     placed: Option<Placed>,
+    /// The windowless visits' K/V rooms of a load whose plan spreads its experts at a floor
+    /// ([`rooms`]); `None` where the planes are flat.
+    kv_rooms: Option<rooms::KvRooms>,
     /// A media load's staging of a call's rows and its record of the images the sequence holds
     /// ([`GpuModel::enable_media`], [`super::seat`]); `None` on a text load.
     pub(super) media: Option<Media>,
@@ -1464,10 +1469,15 @@ impl Body {
         vector(w, names::TOKEN_EMBD_NORM.to_owned(), n)?;
         vector(w, names::OUTPUT_RES_QUERY.to_owned(), n)?;
         let shapes = store_shapes(&hp, &visits, ctx, window);
-        let stores = shapes
-            .iter()
-            .map(|&s| VisitStore::new(stream, s))
-            .collect::<Result<Vec<_>, _>>()?;
+        let floored = placed
+            .as_ref()
+            .is_some_and(|(open, _)| open.plan.kv_floor.is_some());
+        let (stores, kv_rooms) = rooms::KvRooms::stores(
+            &gpu.stream_handle(),
+            &shapes,
+            visits.iter().map(|v| hp.windowed[v.layer as usize]),
+            floored,
+        )?;
         let ring = match stores.iter().find(|s| s.shape.ring) {
             Some(s) => {
                 u32::try_from(s.shape.rows).map_err(|e| GpuError::shape(WHAT, e.to_string()))?
@@ -1551,6 +1561,7 @@ impl Body {
             visits,
             layers,
             stores,
+            kv_rooms,
             acts,
             hp,
             media: None,
@@ -3139,6 +3150,7 @@ impl ChainBody for Body {
             ));
         }
         self.apply_cut(stream)?;
+        self.fit(input.pos as usize, 1)?;
         self.fence(input.pos + 1)?;
         let tau = state::tau_of(input.pos, self.hp.log_floor, self.hp.log_alpha);
         self.step_in
@@ -3168,14 +3180,16 @@ impl ChainBody for Body {
         self.walk(gpu, w, head)
     }
 
-    /// Every conv ring back to zero in place (a captured chain keeps their addresses). The K and
-    /// V planes need nothing: no row at or past the live count is read, and every row below it is
-    /// written by its own step first.
+    /// Every conv ring back to zero in place (a captured chain keeps their addresses), and the
+    /// K/V rooms' pages past the ended sequence's reach given back ([`Body::settle_rooms`]). The
+    /// K and V planes need nothing else: no row at or past the live count is read, and every row
+    /// below it is written by its own step first.
     fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
         let stream = gpu.stream();
         for store in &mut self.stores {
             store.clear(stream)?;
         }
+        self.settle_rooms()?;
         if let Some(p) = self.placed.as_mut() {
             p.reset(stream)?;
         }

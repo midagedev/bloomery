@@ -1,0 +1,47 @@
+# ink2floor Phase 1 (2026-12-07): the upper bound of planning the Inkling 2 Small's cache at a floor instead of at the
+# serving context. Main 139ce4ba3's bloomery-serve, no code change, two sittings back to back under this card: the
+# floor's proxy first (DEPTH_SERVE_CTX=32768: the plan a floor makes while the session stays shallow), then the serving
+# default (no --ctx-size: ctx 262,144). The runner's ctx is one knob a call, so the two arms are two calls, unpaired.
+# Paper:
+#   card bytes an expert 10.786 MB; K/V 32,768 B a position over the 8 windowless visits (round plan1531; the window
+#   rings, the conv rings and the pass reserve do not scale with ctx past 512); ctx 262,144 -> 1,531 card experts
+#   (n_l 31..32), ctx 32,768 -> 2,228 (n_l 46..47): 229,376 positions x 32,768 B = 7.516 GB = 697 experts [derived,
+#   matches]; floor 8,192 -> 24,576 more positions' bytes = 805 MB = +74.7 -> ~2,302 card experts (n_l ~48) [derived;
+#   this round's --plan print at --ctx 8192 checks it]
+#   decode step = F + H (1 - h): F the card's serial part and the boundaries (9.8 ms at the 11-29 dev print), H the host
+#   leg were every pick on the host (4.146 GB a step at 91..140 GB/s = 30..45 ms), h the card's share of the picks
+#   (the residency pool's hit). Main @512: 27.96 ms (35.76 tok/s, ink2pp). The card's added expert slots run under the
+#   host leg's shadow (+0.33 GB at 1.3..1.8 TB/s = 0.2 ms against a ~17..20 ms host leg), so the gain is dh x H.
+#   dh from the Small's held-out hot-n shares (ink2s1, 4,096-token prose and code sets): n 32 -> 46.4 adds 8.6 (prose)
+#   / 9.0 (code) points; the adaptive machine's slope taken at 0.6..1.0 of that (12-06's n_l 46 arm read h ~0.35
+#   [derived], under the 46 % hot-n share): dh 0.05..0.09
+#   gain at D=512: 0.05 x 30 = 1.5 ms .. 0.09 x 45 = 4.05 ms off 27.96 -> +5.7 .. +16.9 % (center +10 %) [derived];
+#   D=4096 the same ms off 30.95 -> +5.1 .. +15.1 %; pp4096 a side read: the admit replay's card share 0.531 -> 0.601
+#   (n_l 31 -> 46) takes ~15 % off the host union -> +8..+17 % [derived]
+# Kill (the spec): the D=512 decode gain under +5 % stops the round before any code.
+kind: ab
+question: does the plan the floor would make at shallow depth (ctx 32,768, 2,228 card experts) decode the Inkling 2
+  Small faster than the serving default's plan (ctx 262,144, 1,531 card experts) by the host bytes the extra card
+  experts take off the host leg?
+term: tg tok/s @ N=128, depth 512, Inkling-2-Small-UD-Q2_K_XL, one RTX 5090 600 W, main 139ce4ba3's bloomery-serve at
+  the serving defaults but --ctx-size - (ctx 32,768 - default) / default, the two arms' means over two back-to-back
+  calls of depth-serve (unpaired)
+unit: %
+predict: +5..+17
+rounds: 4
+sd: 2.5 % docs/cards/inksmall-1206.card, the Small's decode row scatter on one arm under this runner (2.90 % and
+  2.12 % over six rows); unpaired two-sample interval at four rounds a call, +-4.3 %
+condition: two calls of just depth-serve on bloomery-ink2floor (main 139ce4ba3 unmodified, built on the box), arms
+  bloomery-ink2floor:512 bloomery-ink2floor:4096, BLOOMERY_AB_ROUNDS=4, DEPTH_SERVE_CTX=32768 in the first call and
+  unset in the second, one lease each, back to back; the 5090 alone (no ComfyUI, no /root/bloomery-comfy-hold, no
+  other compute process, checked at each start and end); no [cold], [cpu-busy] or [other-busy] row among the counted
+  rows; every first-call row's plan record ctx=32768 card_experts=2228 n_l 46..47, every second-call row's
+  ctx=262144 card_experts=1531 n_l 31..32, every row's residency mid-p0-s1 and xstream admit (the unset words)
+decide-in: go to Phase 2 (the floor attach through place_hybrid's rooms, unset = KvDefault::SERVER's 8,192), and
+  carry the measured gain into the Phase 2 A/B's band scaled by the floor's ~2,302 experts
+decide-below: under +5 %: stop before any code and report (the spec's kill); read both calls' residency host records
+  and the pool's hit windows first, which say whether the bigger pool missed (h flat in n) or the host leg is not the
+  bound at this depth
+decide-above: over +17 %: read the default call's rows for a slow first row or a [cold] tail before crediting the
+  plan, then re-derive H (a host leg slower than 45 ms all-host) from the two calls' rows; go to Phase 2 with the band
+  re-centred on the measured gain

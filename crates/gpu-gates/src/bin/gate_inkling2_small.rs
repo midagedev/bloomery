@@ -60,6 +60,13 @@
 //!   share printed), then the reset's `small_residency_static`. FAIL-first mutants (box): the
 //!   pass's pick skipped (the host serves every forced slot); the slots' places read before the
 //!   pick (the admitted experts' rows summed by neither side: the logits row leaves its band).
+//! - `small_floor_grows_by_demotion` (on the mid arm, last, the gate's load dropped): the common
+//!   K/V floor's growth ([`floor_grows_by_demotion`]): a load planned at a floor holds its
+//!   windowless visits' K/V planes in rooms, and a session past the floor on a full card makes
+//!   room by giving card experts back (whole: the split halves with the down), its logits row
+//!   within the mixed load's band of the load planned at the context. The fixture's NVFP4 gate·up
+//!   halves have no residency machine (`swap_source`'s NVFP4 arm reads no halves), so the clause
+//!   runs on the real file.
 //! - `small_residency_lever` and `small_residency_holds` (the default arm: `BLOOMERY_RESIDENCY`
 //!   unset, as `just gate-inkling2-small-host` runs it beside the `off` arm; the arm's load is the
 //!   `mid` load of the word the record names, and every clause above and below runs on it): the
@@ -137,6 +144,260 @@ mod gate {
 
     /// Positions of every store: set `d`'s prompt and its greedy ids fit.
     const CTX: usize = 2048;
+
+    /// The positions [`floor_grows_by_demotion`]'s floored plan spreads its experts at.
+    const FLOOR: u64 = 64;
+    /// The context both of [`floor_grows_by_demotion`]'s loads are planned and opened at.
+    const FLOOR_CTX: usize = 32_768;
+    /// The ids [`floor_grows_by_demotion`]'s prompt runs before the card is filled.
+    const FLOOR_HEAD: usize = 256;
+    /// The card bytes [`floor_grows_by_demotion`]'s buffer leaves free: under the rest's first
+    /// page set (128 runs of 2 MiB on the Small: 8 windowless visits, K and V, 8 key heads), so
+    /// the fit runs short.
+    const FLOOR_LEAVE: usize = 64 << 20;
+    /// The least share of the given-back slots' card bytes the machine frees: a slot gives its
+    /// whole expert back, the split gate and up halves with the down, less each stack's page
+    /// rounding [derived: on the Small one slot a layer frees whole 2 MiB pages of the halves'
+    /// and the down's tails, about 0.78 of a slot's 10.79 MB at the least; a down alone frees
+    /// about 0.45 of it].
+    const FLOOR_FREED_SHARE: f64 = 0.6;
+    /// The card experts both of [`floor_grows_by_demotion`]'s plans hold, as tenths of what the
+    /// plan at [`FLOOR_CTX`] holds uncapped (`PlanLevers::card_experts_cap`, all layers
+    /// together): under what either plan holds, so the two loads begin on one placement.
+    const FLOOR_CAP_TENTHS: u64 = 9;
+    /// The whole prompt [`floor_grows_by_demotion`] runs: two 2 MiB pages of every key head's run
+    /// (8,192 positions a page at 128 f16 values a row), so the rest's fit asks one new page a run
+    /// after the head, and the first of the [`FLOOR_STEPS`] steps (position 16,384) crosses into a
+    /// third: the step's own fit (`Body::step`) backs it, or the row lands on the spare page.
+    const FLOOR_PROMPT: usize = 16_384;
+    /// The steps [`floor_grows_by_demotion`] reads past the prompt.
+    const FLOOR_STEPS: usize = 8;
+    /// PIN(2026-12-07) [provisional — the clause's first run]: the relative L2 difference
+    /// between the demoted load's and the reference's logits rows after the prompt
+    /// ([`rel`]) [`floor_grows_by_demotion`] holds: [`XS_REL`]'s band, the host's dots against the
+    /// card's for the same experts, since the demoted experts' sums move from the card to the
+    /// host.
+    const FLOOR_REL: f64 = XS_REL;
+    /// PIN(2026-12-07) [provisional — one run]: the band of the logits row after the last of
+    /// [`FLOOR_STEPS`] steps, 1.5 times the first run's 1.780e-2 (the prompt row's 4.721e-3 the
+    /// same run): each step's picks of the demoted experts and the two machines' flips, which
+    /// differ by the slots given back, add their host-against-card share to the row.
+    const FLOOR_STEP_REL: f64 = 2.7e-2;
+
+    /// `small_floor_grows_by_demotion` (the `mid` arm, after the other clauses, the gate's own load
+    /// dropped): the Small's mixed load (its card experts capped at [`FLOOR_CAP_TENTHS`] tenths
+    /// of the uncapped plan's, the rest on the host, the arm's residency machine) opened twice at
+    /// [`FLOOR_CTX`] positions: the reference planned at the context, the other at a K/V floor of
+    /// [`FLOOR`] positions (`PlanLevers::kv_floor`; the seat's unset rule plans a mixed load
+    /// under the machine at the server's 8,192). The floored load holds its windowless visits'
+    /// K/V planes in rooms (`Body::kv_roomed`); the reference holds them flat. The floored load
+    /// runs [`FLOOR_HEAD`] ids, then a buffer takes the card's free bytes less [`FLOOR_LEAVE`],
+    /// under what the rest of the prompt's pages ask (`Body::kv_asks`), and it runs the rest of
+    /// [`FLOOR_PROMPT`]: the rooms' fit runs out of card bytes and the residency machine gives
+    /// expert slots back (`Body::kv_gave`): at least once, freeing at least the shortfall, and
+    /// every slot given back frees its whole expert, the split gate and up halves with the
+    /// down (the freed bytes at least [`FLOOR_FREED_SHARE`] of the slots' card bytes). The
+    /// session never fails; every live expert reads back its source bytes after the give-back's
+    /// pack ([`static_after`]); and its logits rows after the prompt and after the last of
+    /// [`FLOOR_STEPS`] steps are within [`FLOOR_REL`] and [`FLOOR_STEP_REL`] of the reference's,
+    /// over the vocabulary's tokens, with the same argmax (or
+    /// a reference whose top two lie within twice the rows' largest difference, printed); both
+    /// loads' next ids are printed. A give-back takes the coldest live experts
+    /// (`SwapMachine::free_bytes`), so the rows may agree to the bit.
+    /// FAIL-first (`.mutants/ink2floor-*.patch`): the pass fitting no row (its rows write the
+    /// spare page and the machine is never asked), the split halves left plain buffers (a slot
+    /// frees its down alone, about 0.4 of its bytes), and a body that frees no expert bytes (the
+    /// fit's named `NoRoom`).
+    fn floor_grows_by_demotion(
+        (inputs, machine): (&Inputs, &model::placement::Machine),
+        host: HostCfg,
+        residency: Residency,
+    ) -> Result<bool, GateError> {
+        use app::Prompt;
+        use bloomery_gpu::arch::inkling2::KvGave;
+        const WHAT: &str = "small_floor_grows_by_demotion";
+        let whole = inputs
+            .plan(
+                machine,
+                FLOOR_CTX as u64,
+                &PlanLevers::default(),
+                bloomery_gpu::NATIVE_FP4,
+            )
+            .map_err(|e| format!("{WHAT}: the plan: {e}"))?
+            .n_l
+            .iter()
+            .sum::<u64>();
+        let cap = whole * FLOOR_CAP_TENTHS / 10;
+        println!(
+            "{WHAT}: the plan at {FLOOR_CTX} holds {whole} card experts; both loads hold {cap}"
+        );
+        let at_ctx = PlanLevers {
+            card_experts_cap: Some(cap),
+            ..PlanLevers::default()
+        };
+        let floored = PlanLevers {
+            kv_floor: Some(FLOOR),
+            ..at_ctx.clone()
+        };
+        let vocab = inputs.hp.n_vocab_unpadded as u64;
+        let ids: Vec<u32> = (0..FLOOR_PROMPT as u64)
+            .map(|i| ((i * 7_919 + 13) % vocab) as u32)
+            .collect();
+        let mut ok = true;
+        // A logits row as the vocabulary reads it: the padded tail past the file's tokens holds
+        // no token and is left out of every judgement.
+        let n_vocab = inputs.hp.n_vocab_unpadded;
+        let row = |mut v: Vec<f32>| -> Result<Vec<f32>, GateError> {
+            if v.len() < n_vocab {
+                return Err(format!(
+                    "{WHAT}: a logits row of {} values for {n_vocab} tokens",
+                    v.len()
+                )
+                .into());
+            }
+            v.truncate(n_vocab);
+            Ok(v)
+        };
+        // Each load: its plan, the load, and what it read: the logits rows after the prompt and
+        // after the last step, the next ids, the give-backs, whether it held rooms, the bytes the
+        // rest's fit asked and, filled, whether every live expert read back after the give-back.
+        type Ran = (
+            [Vec<f32>; 2],
+            Vec<u32>,
+            Option<KvGave>,
+            bool,
+            usize,
+            Option<bool>,
+        );
+        let run = |levers_at: &PlanLevers, fill: bool| -> Result<Ran, GateError> {
+            let split =
+                Split::open(small::MODEL).map_err(|e| format!("open {}: {e}", small::MODEL))?;
+            let plan = inputs
+                .plan(
+                    machine,
+                    FLOOR_CTX as u64,
+                    levers_at,
+                    bloomery_gpu::NATIVE_FP4,
+                )
+                .map_err(|e| format!("{WHAT}: the plan: {e}"))?;
+            let mut m =
+                GpuModel::<Body>::open_placed_with(split, &plan, inputs, 0, host, residency)?;
+            let roomed = m.body(WHAT)?.kv_roomed();
+            m.reset()?;
+            <Body as Prompt>::prompt(&mut m, &ids[..FLOOR_HEAD])?;
+            let mut ballast = None;
+            let mut asked = 0;
+            if fill {
+                asked = m.body(WHAT)?.kv_asks(FLOOR_PROMPT);
+                m.gpu().settle_frees()?;
+                let (free, _) = m.gpu().mem_info()?;
+                let take = free.saturating_sub(FLOOR_LEAVE);
+                ballast = Some(cuda_core::DeviceBuffer::<u8>::zeroed(
+                    m.gpu().stream(),
+                    take,
+                )?);
+                println!(
+                    "{WHAT}: a buffer of {take} B leaves {FLOOR_LEAVE} B of the card's {free} B \
+                     free under the rest's {asked} B of pages"
+                );
+            }
+            // The session never fails: a fit the machine cannot make room for is the gate's
+            // error, named.
+            let first = <Body as Prompt>::prompt(&mut m, &ids[FLOOR_HEAD..])
+                .map_err(|e| format!("{WHAT}: the prompt past the floor: {e}"))?;
+            let logits = row(m.logits()?)?;
+            let mut next = vec![first];
+            while next.len() < FLOOR_STEPS {
+                let last = *next.last().ok_or("an empty answer")?;
+                next.push(m.step(&[last])?);
+            }
+            let stepped = row(m.logits()?)?;
+            let gave = m.body(WHAT)?.kv_gave();
+            // The give-back packed the live experts into the lower slots: each reads back.
+            let packed = if fill {
+                Some(static_after(&m, "the floor's give-back")?)
+            } else {
+                None
+            };
+            drop(ballast);
+            Ok(([logits, stepped], next, gave, roomed, asked, packed))
+        };
+        let (want, want_ids, _, flat_roomed, _, _) = run(&at_ctx, false)?;
+        let (got, got_ids, gave, roomed, asked, packed) = run(&floored, true)?;
+        ok &= packed == Some(true);
+        let held = roomed && !flat_roomed;
+        println!(
+            "{WHAT} rooms: the floored load holds its windowless planes in rooms {roomed}, the \
+             reference {flat_roomed} {}",
+            verdict(held)
+        );
+        ok &= held;
+        let plan = inputs
+            .plan(
+                machine,
+                FLOOR_CTX as u64,
+                &floored,
+                bloomery_gpu::NATIVE_FP4,
+            )
+            .map_err(|e| format!("{WHAT}: the plan: {e}"))?;
+        let card = &plan.cards[0];
+        let per = card.expert_bytes.checked_div(card.experts).unwrap_or(0);
+        let demoted = gave.is_some_and(|g| {
+            let slots = g.slot_layers as u64;
+            g.times > 0
+                && g.freed >= g.asked
+                && slots > 0
+                && g.freed as f64 >= FLOOR_FREED_SHARE * (slots * per) as f64
+        });
+        println!(
+            "{WHAT} demoted: the rest's fit asked {asked} B; the machine gave back {gave:?} at \
+             {per} card bytes an expert {}",
+            verdict(demoted)
+        );
+        ok &= demoted;
+        let argmax = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .fold(
+                    (0, f32::NEG_INFINITY),
+                    |b, (i, &x)| if x > b.1 { (i, x) } else { b },
+                )
+                .0
+        };
+        // Each row within the band with the reference's argmax; a reference whose top two
+        // logits lie within twice the rows' largest difference is a tie the band allows either
+        // way, its margin printed.
+        for ((row, band), (want, got)) in
+            [("the prompt", FLOOR_REL), ("the last step", FLOOR_STEP_REL)]
+                .into_iter()
+                .zip(want.iter().zip(&got))
+        {
+            let diff = want
+                .iter()
+                .zip(got)
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            let rel = rel(got, want);
+            let top = argmax(want);
+            let margin = want.get(top).map_or(0.0, |&t| {
+                t - want
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != top)
+                    .fold(f32::NEG_INFINITY, |m, (_, &x)| m.max(x))
+            });
+            let tie = margin <= 2.0 * diff;
+            let same = rel <= band && (top == argmax(got) || tie);
+            println!(
+                "{WHAT} logits after {row}: rel {rel:.3e} (band {band:.1e}), argmax {top} \
+                 and {} (the reference's top-two margin {margin:.3e}, a tie {tie}) {}",
+                argmax(got),
+                verdict(same)
+            );
+            ok &= same;
+        }
+        println!("{WHAT}: next ids {want_ids:?} and {got_ids:?}");
+        Ok(ok)
+    }
 
     /// Positions a context of the route trace holds ([`trace`]): a context of the corpus's ids.
     const TRACE_CHUNK: usize = 2048;
@@ -1084,6 +1345,13 @@ mod gate {
         {
             ok &= xstream_arm(&mut m, &inputs.hp)?;
         }
+        if matches!(residency, Residency::Mid { .. })
+            && tier::run_clause("small_floor_grows_by_demotion", Tag::FileBound)?
+        {
+            // The gate's load leaves the card before the clause's two loads take it.
+            drop(m);
+            ok &= floor_grows_by_demotion((&inputs, &machine), levers.host(), residency)?;
+        }
         println!("{}", tier::tally_line());
         if !ok {
             return Err(checks_failed());
@@ -1100,7 +1368,7 @@ mod gate {
             if matches!(residency, Residency::Mid { .. }) {
                 "; the residency machine's slots hold the source's bytes after the load, the \
                  history and the reset; the prompt stream's admits take the host's slots to the \
-                 card"
+                 card; a session past the K/V floor gives card experts back for its pages"
             } else {
                 ""
             },

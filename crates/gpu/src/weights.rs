@@ -413,6 +413,10 @@ pub struct Weights {
     /// resident weight of that name is a view over its room's range, so it never leaves the
     /// map but through this type's drop.
     rooms: BTreeMap<String, Arc<StackRoom>>,
+    /// The stream a load that holds its stacks as rooms reserved them on ([`StackRooms`]):
+    /// a fused stack such a load splits ([`Weights::split_fused_w13`]) holds its halves as
+    /// rooms on it too. `None` for a load of plain buffers.
+    room_stream: Option<Arc<CudaStream>>,
 }
 
 impl Drop for Weights {
@@ -660,6 +664,7 @@ impl Weights {
             by_name,
             tied: false,
             rooms: BTreeMap::new(),
+            room_stream: None,
         }
     }
 
@@ -668,7 +673,10 @@ impl Weights {
     /// and up stacks [`crate::w13_split::split_w13`] writes, filed under the
     /// derived names [`crate::w13_split::gate_of`] and
     /// [`crate::w13_split::up_of`] build and returned, in the stack's own
-    /// resident form. The fused stack leaves the map and its buffers are
+    /// resident form, each a room ([`StackRoom`]) on a load that holds its
+    /// stacks as rooms and splits a word stack ([`roomed_half`]), so a
+    /// residency machine gives back a released slot's halves with its down.
+    /// The fused stack leaves the map and its buffers are
     /// freed, so nothing is resident twice; the halves' device copies are
     /// synchronized before they are. A stack of another form, not whole
     /// experts of that many rows, a name that is not resident, a stack held
@@ -699,8 +707,16 @@ impl Weights {
         // before it leaves the map and drops.
         stream.synchronize()?;
         self.by_name.remove(name);
-        self.by_name.insert(gate.clone(), halves.0);
-        self.by_name.insert(up.clone(), halves.1);
+        for (half, w) in [(&gate, halves.0), (&up, halves.1)] {
+            let (w, room) = match &self.room_stream {
+                Some(on) => roomed_half(on, w)?,
+                None => (w, None),
+            };
+            self.by_name.insert(half.clone(), w);
+            if let Some(room) = room {
+                self.rooms.insert(half.clone(), Arc::new(room));
+            }
+        }
         Ok((gate, up))
     }
 
@@ -748,6 +764,7 @@ impl Weights {
             by_name,
             tied,
             rooms: BTreeMap::new(),
+            room_stream: None,
         })
     }
 
@@ -1761,6 +1778,40 @@ fn placed_refusal(t: &ModelTensor, detail: String) -> GpuError {
     GpuError::shape(PLACED, format!("tensor {}: {detail}", t.name))
 }
 
+/// The half `w` of a split fused stack ([`Weights::split_fused_w13`]) held as a room on `on`, the
+/// stream a roomed load reserves its stacks on: a word stack ([`DevWeight::KQuant`], the form
+/// the residency machine moves as file blocks) copied into a room of its rows and words with
+/// every page backed, the plain buffer freed once the copy has drained; a half of another form
+/// stays the plain weight it is, with no room. Load-time only.
+fn roomed_half(
+    on: &Arc<CudaStream>,
+    w: DevWeight,
+) -> Result<(DevWeight, Option<StackRoom>), GpuError> {
+    let DevWeight::KQuant { ty, w, k } = w else {
+        return Ok((w, None));
+    };
+    let (mut held, room) = StackRoom::tensor_backed(
+        Arc::clone(on),
+        w.rows(),
+        w.cols(),
+        w.rows(),
+        crate::w13_split::WHAT,
+    )?;
+    // The room's pages are zeroed on `on`; the copy follows them there, and the plain half's
+    // own copies were drained by the caller.
+    let copied = held.buf_mut().copy_from_device_raw(w.buf(), on);
+    let drained = on.synchronize();
+    if let Err(e) = copied
+        .map_err(GpuError::from)
+        .and(drained.map_err(GpuError::from))
+    {
+        drop(held.into_buf());
+        return Err(e);
+    }
+    drop(w);
+    Ok((DevWeight::KQuant { ty, w: held, k }, Some(room)))
+}
+
 /// [`Weights::load_rows`] of `at` (the model's tensors, the placement rows
 /// and the card), releasing each uploaded segment's file pages
 /// through `release` when there is one, each as soon as its bytes are
@@ -1779,6 +1830,7 @@ fn load_segments(
     let (model, rows, card) = at;
     stream.context().bind_to_thread()?;
     let mut weights = Weights::default();
+    weights.room_stream = rooms.map(|r| Arc::clone(&r.stream));
     // The ring is made after `weights` and drops before it: its drop drains
     // the copies, so no buffer of a refused load is freed while a copy still
     // writes it.

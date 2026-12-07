@@ -1460,8 +1460,10 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         },
         default: Unset::Means(
             "the load's own default: the Qwen3.8 server 8,192 positions, or none where the \
-             context is no more; `generate_qwen3moe` the whole context, the spread and every \
-             other plan term at `ctx_max`",
+             context is no more, and the same on an Inkling 2 server's mixed load under the \
+             residency machine (any other Inkling 2 load the whole context); \
+             `generate_qwen3moe` the whole context, the spread and every other plan term at \
+             `ctx_max`",
         ),
         doc: "Placement (Qwen3.8, `generate_qwen3moe`, `bloomery-serve-qwen38` and \
               `bloomery-serve --model qwen38`): the positions a plan spreads its routed experts \
@@ -1471,11 +1473,15 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               scratch. Unset, the Qwen3.8 server spreads at 8,192 positions (a plan whose \
               context is no more has no floor, and a set `BLOOMERY_KV_HOST=all` takes none, \
               which plans at a zero floor itself); unset in `generate_qwen3moe`, and `off` in \
-              both, the spread runs at `ctx_max` itself. Only a load whose stores hold their \
-              rows in rooms reads it, a family that declares its rooms (`KvBytes::rooms`; today \
-              Qwen3.8): the plan of any other load refuses a set count by name (`KvUnroomed`), \
-              as every other family's binary and file refuses the lever, `off` too. A floor above the context of a plan made under it is refused by \
-              name, and nothing clamps it. A sequence that grows past the floor's bytes with a \
+              both, the spread runs at `ctx_max` itself. The Inkling 2 server (`bloomery-serve \
+              --model inkling2`) reads it on a mixed load whose residency machine runs, its \
+              windowless visits' K and V planes the rooms, and refuses a set count by name on \
+              any other of its loads. Only a load whose stores hold their rows in rooms reads \
+              it, a family that declares its rooms (`KvBytes::rooms`; today Qwen3.8 and \
+              Inkling 2): the plan of any other load refuses a set count by name \
+              (`KvUnroomed`), as every other family's binary and file refuses the lever, `off` \
+              too. A floor above the context of a plan made under it is refused by name, and \
+              nothing clamps it. A sequence that grows past the floor's bytes with a \
               residency machine running (`BLOOMERY_RESIDENCY`) frees card bytes: the machine \
               releases the same top slots of every layer's expert stacks, the fewest that cover \
               the shortfall and one page within the floor of pinned + 1 live a layer, and the \

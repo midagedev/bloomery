@@ -1,0 +1,12 @@
+diff --git a/crates/gpu/src/arch/inkling2/body.rs b/crates/gpu/src/arch/inkling2/body.rs
+index 9d7d5b8e9..fa2a34369 100644
+--- a/crates/gpu/src/arch/inkling2/body.rs
++++ b/crates/gpu/src/arch/inkling2/body.rs
+@@ -3150,7 +3150,6 @@ impl ChainBody for Body {
+             ));
+         }
+         self.apply_cut(stream)?;
+-        self.fit(input.pos as usize, 1)?;
+         self.fence(input.pos + 1)?;
+         let tau = state::tau_of(input.pos, self.hp.log_floor, self.hp.log_alpha);
+         self.step_in

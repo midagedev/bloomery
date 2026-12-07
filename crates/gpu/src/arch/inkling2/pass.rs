@@ -563,8 +563,26 @@ impl GpuModel<Body> {
         let n = u32::try_from(ids.len()).map_err(|_| GpuError::shape(CALL, "ids past u32"))?;
         let mut kept = Vec::with_capacity(scored.len());
         let start = self.pos();
+        // The call's own refusals come before the rooms' fit: a fit demotes card experts for good
+        // (the machine does not give withdrawn slots back), so a call refused afterwards would
+        // leave the load poorer for nothing.
+        self.refuse_if_poisoned(CALL)?;
+        if n > 0 {
+            self.check_pos(start + n - 1, CALL)?;
+        }
         let history = {
             let (gpu, _, body) = self.body_parts(CALL)?;
+            if start != body.held {
+                return Err(GpuError::shape(
+                    CALL,
+                    format!(
+                        "a call at position {start}; the stores stand at {} (reset after a call \
+                         that failed part-way)",
+                        body.held
+                    ),
+                ));
+            }
+            body.fit(start as usize, ids.len())?;
             body.stream_begin(gpu.stream(), ids.len(), start)?
         };
         let token = self.run_rows(ids.len(), CALL, |gpu, w, body, head, pos| {

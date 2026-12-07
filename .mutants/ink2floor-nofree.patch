@@ -1,0 +1,11 @@
+--- a/crates/gpu/src/arch/inkling2/rooms.rs
++++ b/crates/gpu/src/arch/inkling2/rooms.rs
+@@ -205,7 +205,7 @@
+ 
+     fn free_expert_bytes(&mut self, want: u64) -> Result<FreedBytes, GpuError> {
+         match self.placed.as_mut() {
+-            Some(p) => p.host.free_expert_bytes(want),
++            Some(_) => Err(GpuError::state(WHAT, "a mutant that frees nothing")),
+             None => Err(GpuError::state(
+                 WHAT,
+                 "a residency machine to free expert bytes for the stores",

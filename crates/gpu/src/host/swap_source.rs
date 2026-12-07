@@ -517,10 +517,12 @@ struct LayerParts {
     /// expert: the [`Plane::Scale`] part's source; empty for a stack read
     /// whole.
     scales: Vec<Vec<u8>>,
-    /// Per stack, its room when the load held it as one
-    /// ([`Weights::stack_room`]): the pages the machine gives back and backs
-    /// again. `None` for a plain buffer and for a planes stack; empty when
-    /// no stack of the layer is a room.
+    /// Per part (as [`LayerParts::of`]), its room when the load held it as one
+    /// ([`Weights::stack_room`]): a whole stack's room, or a split fused
+    /// stack's half's ([`Plane::Half`], the gate half's and the up half's,
+    /// [`Weights::split_fused_w13`]) — the pages the machine gives back and
+    /// backs again. `None` for a plain buffer and for a planes stack's parts;
+    /// empty when no stack of the layer is a room.
     rooms: Vec<Option<Arc<StackRoom>>>,
 }
 
@@ -1041,13 +1043,16 @@ impl FileSwap {
                     false => Ok(Vec::new()),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let rooms = names
+            let rooms = of
                 .iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    of.contains(&(i, Plane::Whole))
-                        .then(|| w.stack_room(n).cloned())
-                        .flatten()
+                .map(|&(i, plane)| {
+                    let n = &names[i];
+                    match plane {
+                        Plane::Whole => w.stack_room(n).cloned(),
+                        Plane::Half(0) => w.stack_room(&crate::w13_split::gate_of(n)).cloned(),
+                        Plane::Half(_) => w.stack_room(&crate::w13_split::up_of(n)).cloned(),
+                        _ => None,
+                    }
                 })
                 .collect();
             out.push(Some(LayerParts {
@@ -1311,7 +1316,8 @@ impl FileSwap {
     }
 
     /// The room stacks of layer `layer` with the bytes one slot takes in
-    /// each, `slot` a slot of the layer or its end; the layer's stacks that
+    /// each, `slot` a slot of the layer or its end: a whole stack's room and
+    /// each held half of a split fused stack's; the layer's stacks that
     /// are plain buffers are not among them. Refused by name for a layer the
     /// stage card holds no stack of and a slot past the layer's.
     fn rooms_of(
@@ -1327,12 +1333,9 @@ impl FileSwap {
                 format!("layer {layer} slot {slot}: {} slots", p.slots),
             ));
         }
-        Ok(p.of
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, plane))| *plane == Plane::Whole)
-            .filter_map(|(part, &(stack, _))| {
-                let room = p.rooms.get(stack)?.as_deref()?;
+        Ok((0..p.of.len())
+            .filter_map(|part| {
+                let room = p.rooms.get(part)?.as_deref()?;
                 Some((room, p.parts[part]))
             })
             .collect())

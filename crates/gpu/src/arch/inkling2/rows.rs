@@ -163,6 +163,7 @@ impl Rows for Body {
             ));
         }
         self.apply_cut(stream)?;
+        self.fit(pos as usize, tokens.len())?;
         self.fence(pos + launch_u32(WHAT, "rows", tokens.len())?)?;
         if let Some(t) = self.draft.as_mut() {
             t.plan(tokens.len());
@@ -302,6 +303,7 @@ impl WideRows for Body {
             .checked_add(launch_u32(WIDE, "rows", m)?)
             .ok_or_else(|| GpuError::shape(WIDE, "the window's positions pass u32"))?;
         self.apply_cut(gpu.stream())?;
+        self.fit(pos as usize, m)?;
         self.fence(end)?;
         let pass = self
             .pass

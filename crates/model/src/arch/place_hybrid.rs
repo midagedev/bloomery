@@ -45,6 +45,11 @@ use crate::placement::{
 // The prompt batch a window ring keeps room for is the batch the card walks the prompt in.
 const _: () = assert!(stores::PROMPT_BATCH == crate::moe::UNION_MAX_COLS as u64);
 
+/// The names of a relative-position bias visit's two room planes, in the order
+/// [`KvLayout::rel_bias_rooms`] declares them a visit and a body builds them: the K plane, then
+/// the V plane.
+pub const REL_BIAS_ROOMS: [&str; 2] = ["rel_k", "rel_v"];
+
 /// The columns a GEMM tile holds (the route's tile table) and the values a 32-value form's step
 /// covers, as the prompt batches' wide forms and routes are sized by them; a body holds each equal
 /// to the kernels' by assertion.
@@ -1370,6 +1375,41 @@ impl KvLayout {
             rooms: Some(rooms),
             ..self
         }
+    }
+
+    /// The by-position buffers of `spec`'s relative-position bias layers that attend every
+    /// position (no window): each visit's K and V plane ([`REL_BIAS_ROOMS`]), head-major — one run
+    /// of `head_dim` f16 values a position for each of the layer's key heads — and read whole
+    /// every step ([`stores::Access::Scan`], so card-only whatever `BLOOMERY_KV_HOST` says). A
+    /// layer's visits are its loop passes ([`KvLayout::of_visits`]), each its own two planes. The
+    /// declaration a body that holds those planes in rooms gives [`KvLayout::with_rooms`]: its
+    /// bytes are the part of [`KvLayout::layer_bytes`] that grows with the context, at every
+    /// context; a window layer's ring and every conv state are fixed stores and are not in it,
+    /// and every other mixer declares nothing here.
+    #[must_use]
+    pub fn rel_bias_rooms(spec: &ModelSpec) -> PosLayout {
+        let layers = spec
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(layer, l)| match &l.mixer {
+                Mixer::RelBias(a) if a.window.is_none() => {
+                    let visits = visit_count(layer, spec.loop_);
+                    let plane = |what| stores::PosBuf {
+                        what,
+                        row: u64::from(a.head_dim) * stores::F16_BYTES,
+                        per: 1,
+                        runs: u64::from(a.kv_heads),
+                        access: stores::Access::Scan,
+                    };
+                    (0..visits)
+                        .flat_map(|_| REL_BIAS_ROOMS.map(plane))
+                        .collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        PosLayout::new(layers)
     }
 
     /// The same layout for a family whose body yields host experts to the growth of its

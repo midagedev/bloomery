@@ -12,5 +12,6 @@ mod seat;
 mod state;
 
 pub use body::placed::Placed;
+pub use body::rooms::KvGave;
 pub use body::{Body, PAD_LOGIT, TAP_STAGES, checkpoint_price};
 pub use state::StoreHost;

@@ -1,0 +1,11 @@
+--- a/crates/gpu/src/weights.rs
++++ b/crates/gpu/src/weights.rs
+@@ -709,7 +709,7 @@
+         self.by_name.remove(name);
+         for (half, w) in [(&gate, halves.0), (&up, halves.1)] {
+             let (w, room) = match &self.room_stream {
+-                Some(on) => roomed_half(on, w)?,
++                Some(_) => (w, None),
+                 None => (w, None),
+             };
+             self.by_name.insert(half.clone(), w);

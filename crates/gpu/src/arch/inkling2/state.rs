@@ -149,6 +149,33 @@ impl VisitStore {
         })
     }
 
+    /// A visit's stores of `shape` over the K and V planes `planes` (a room's views,
+    /// [`super::body::rooms`]), the conv ring zeroed. Refused by name for a plane of another
+    /// length than `shape`'s. Load-time only.
+    pub(super) fn with_planes(
+        stream: &CudaStream,
+        shape: StoreShape,
+        (kc, vc): (DeviceBuffer<u16>, DeviceBuffer<u16>),
+    ) -> Result<VisitStore, GpuError> {
+        let plane = shape.n_kv * shape.rows * shape.head;
+        if kc.len() != plane || vc.len() != plane {
+            return Err(GpuError::shape(
+                "inkling2 VisitStore::with_planes",
+                format!(
+                    "planes of {} and {} values for a shape of {plane}",
+                    kc.len(),
+                    vc.len()
+                ),
+            ));
+        }
+        Ok(VisitStore {
+            kc,
+            vc,
+            shape,
+            conv: DeviceBuffer::zeroed(stream, shape.conv)?,
+        })
+    }
+
     /// The conv ring back to zero, ordered on `stream`. Never inside a capture.
     pub(super) fn clear(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
         self.conv.zero_raw(stream)?;

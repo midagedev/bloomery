@@ -1,0 +1,43 @@
+# ink2floor Phase 2 (2026-12-07): the Inkling 2 Small's mixed load planned at the common K/V floor (KvDefault::SERVER,
+# 8,192 positions; the windowless visits' K and V planes are rooms, a session past the floor demotes card experts
+# through the residency machine, the split gate·up halves rooms too) against the same binary under BLOOMERY_KV_FLOOR=off
+# (the plan at the context, as main). One call of depth-serve, paired arms, this round's tree.
+# Paper:
+#   Phase 1 (docs/cards/ink2floor-probe.card, measured 2026-12-07 on this box): main's binary at --ctx-size 32768
+#   (2,228 card experts) against the default (ctx 262,144, 1,531): decode @512 39.03 vs 36.05 tok/s (+8.27 %), @4096
+#   36.66 vs 32.41 (+13.1 %), pp512 185.03 vs 172.82 (+7.1 %), pp4096 179.38 vs 155.87 (+15.1 %).
+#   The floor's plan: --plan at --ctx 8192 printed 2,300 card experts (n_l 47..48) [measured]; the unset floor plans the
+#   same spread at ctx 262,144 (every other term at the context). 769 experts over the default against Phase 1's 697:
+#   the gain scales by ~1.10 [derived] -> decode @512 +9.1 % (band +6..+12 %), @4096 ~+14 %.
+#   At D=512 and 4096 the session never passes the floor (one 2 MiB page a key-head run holds 8,192 positions), so no
+#   expert is demoted and the rooms add no work to the step (the fit backs pages at the call's start, outside the
+#   capture). At D=32,768 the prompt's fit takes (32,768+128-8,192) x 32,768 B = 0.81 GB of experts back (~75 experts,
+#   whole: the halves are rooms), leaving ~2,225 against the off arm's 1,531 -> decode @32768 about +8 % [derived].
+# Resource timeline per decode step (@512, off arm 27.7 ms): host CPU/DRAM (1-h) x 4.146 GB at ~100-140 GB/s = the bound
+#   (~15-25 ms); card dense ~3 ms + card expert slots ~1.5 ms + boundaries (F ~9.8 ms); PCIe ~0.4 ms a flip under the
+#   host's shadow; NVMe 0. The extra card experts' slots (+0.36 GB a step at most, ~0.2 ms) run under the host leg's
+#   shadow; the lever is the host bytes they take off: dh x H.
+kind: ab
+question: does the Inkling 2 Small's mixed load planned at the common K/V floor (8,192, growth by demotion) decode
+  faster than the same binary planned at the context (BLOOMERY_KV_FLOOR=off), at a session depth below the floor?
+term: tg tok/s @ N=128, depth 512, Inkling-2-Small-UD-Q2_K_XL, one RTX 5090 600 W, this round's bloomery-serve at the
+  serving defaults (place a, ctx 262,144, residency mid-p0-s1, xstream admit) - unset / off, paired by round
+unit: %
+predict: +6..+12
+rounds: 4
+sd: 1.4 % docs/cards/ink2floor-probe.card, the default call's decode rows @512 (sd 1.39 %, 4 rows) on this binary's
+  parent; the paired interval at four rounds
+condition: one call of just depth-serve on bloomery-ink2floor, arms env=BLOOMERY_KV_FLOOR=off:bloomery-ink2floor:<D>
+  and bloomery-ink2floor:<D> for D in 512, 4096, 32768, BLOOMERY_AB_ROUNDS=4, the prompt the first D ids of
+  DEPTH_SERVE_IDS=/root/agents/specs/ink2floor/ids/prose8x.ids (the profile's 4,096-id prose corpus eight times over:
+  its first 4,096 ids are the corpus, so the 512 and 4096 rows read what the corpus would); the 5090 alone (no ComfyUI, no
+  /root/bloomery-comfy-hold, no other compute process, checked at each start and end); no [cold], [cpu-busy] or
+  [other-busy] row among the counted rows; every off row's mixed line kv_floor=off and plan card_experts=1531, every
+  unset row's kv_floor=8192 and card_experts 2,290..2,310
+decide-in: land the floor as the mixed load's unset word (the seat's ctx_floor) and report the D=4096 and D=32768 rows
+  beside it as side reads
+decide-below: under +6 %: read the unset rows' plan lines (kv_floor, card_experts) and the residency host records
+  first; if the plan holds 2,300 card experts and the gain is under Phase 1's +8.3 %, the rooms or the roomed halves
+  cost the step: price them with the gate's room_mapped and a --plan diff before any landing
+decide-above: over +12 %: read the off arm's rows against Phase 1's default call (36.05 tok/s) for a slow off arm
+  before crediting the floor; land with the band re-centred on the measured gain
