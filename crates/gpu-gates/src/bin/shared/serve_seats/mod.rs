@@ -206,8 +206,10 @@ use serve::ServeError;
 pub type Run = fn(&[String], &side_seat::Flags) -> Result<ServeError, GateError>;
 
 /// A generative seat's `check` before the fetch: the arguments, whether the levers are read, and whether the
-/// model comes from a `--hf` repo.
-pub type Check = fn(&[String], bool, bool) -> Result<(), GateError>;
+/// model comes from a `--hf` repo. `Ok` carries the cache time to live (`--cache-ttl`) the seat's slots
+/// would start with ([`bloomery_gpu_gates::bind::HoldsCache::cache_ttl`]), the one fact of the parse a
+/// test of the seats reads.
+pub type Check = fn(&[String], bool, bool) -> Result<Option<std::time::Duration>, GateError>;
 
 /// How a seat picks its files.
 pub enum Serves {
@@ -255,7 +257,7 @@ macro_rules! seat {
             serves: $serves,
             models: &$models,
             run: $m::run,
-            check: |args, read, _| $m::check(args, read).map(drop),
+            check: |args, read, _| $m::check(args, read).map(|c| c.cache_ttl()),
         }
     };
     ($m:ident, source, $word:literal, $serves:expr, $models:expr) => {
@@ -264,7 +266,7 @@ macro_rules! seat {
             serves: $serves,
             models: &$models,
             run: $m::run,
-            check: |args, read, from_repo| $m::check(args, read, from_repo).map(drop),
+            check: |args, read, from_repo| $m::check(args, read, from_repo).map(|c| c.cache_ttl()),
         }
     };
 }
@@ -526,7 +528,7 @@ mod tests {
     fn usage(check: super::Check) -> String {
         match check(&["--help".to_owned()], false, false) {
             Err(e) => e.to_string(),
-            Ok(()) => panic!("--help ended a start"),
+            Ok(_) => panic!("--help ended a start"),
         }
     }
 
@@ -537,14 +539,20 @@ mod tests {
     /// the seats of [`KEEPS_PROMPT_CACHE`]; `--checkpoint-budget` where the support row attaches
     /// checkpoints; `--kv-floor` never reaches a seat's parser (the launcher takes it), so the
     /// parser's answer is the refusal that names the lever (a K/V floor row) or the owner it
-    /// lacks; `--cache-ttl` above 0 and `--kv-giveback reset` are refused while their consts say
-    /// so. The budget is the default's figure, `4G` (`seqstate::HOST_BUDGET`): the start fixes it for
+    /// lacks; `--kv-giveback reset` is refused while its const says so; `--cache-ttl` is taken on every
+    /// seat and reaches the seat's slots as given: `--cache-ttl 60` is the 60 s of
+    /// [`serve::SlotConfig::cache_ttl`] (the seat's `check` hands back what its `Listen` is given,
+    /// [`bloomery_gpu_gates::bind::HoldsCache::cache_ttl`]), 0 and none are never, the later flag
+    /// wins. The budget is the default's figure, `4G` (`seqstate::HOST_BUDGET`): the start fixes it for
     /// the process, and the seat tests of this binary read the default. Mutants: a seat's own loop
     /// without the cache arm (an "unknown argument"), a seat's `--cache-ram` taken by one that
-    /// keeps no cache or left by one that does, a usage line left out or left in.
+    /// keeps no cache or left by one that does, a usage line left out or left in, a seat whose
+    /// `--cache-ttl` is parsed and not handed on (a `check` that reads none, an `Args` that holds
+    /// no policy), the TTL's old refusal.
     #[test]
     fn every_seat_takes_or_refuses_each_cache_flag_by_name() {
-        use serve::cachepolicy::{GIVEBACK_WIRED, Has, TTL_WIRED};
+        use serve::cachepolicy::{GIVEBACK_WIRED, Has};
+        use std::time::Duration;
         let mut bad: Vec<String> = Vec::new();
         let mut ram_seats: Vec<&str> = Vec::new();
         for seat in super::SEATS {
@@ -563,7 +571,7 @@ mod tests {
             // holds `must`, the words that say why.
             let refusal = |flag: &str, value: &str, must: &str| -> Option<String> {
                 match run(&[flag, value]) {
-                    Ok(()) => Some(format!("{word}: {flag} {value} is taken, want a refusal")),
+                    Ok(_) => Some(format!("{word}: {flag} {value} is taken, want a refusal")),
                     Err(e) if e.contains("unknown argument") => Some(format!(
                         "{word}: {flag} {value} is an unknown argument: {e}"
                     )),
@@ -590,10 +598,29 @@ mod tests {
                     bad.push(format!("{word}: {flag} {value} is the default: {e}"));
                 }
             }
-            // --cache-ttl and --kv-giveback reset: refused behind their consts.
-            if !TTL_WIRED {
-                bad.extend(refusal("--cache-ttl", "60", "arrives in a later round"));
+            // --cache-ttl: taken on every seat, and the seat's slots start with what it says.
+            let ttl = |args: &[&str]| {
+                let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+                (seat.check)(&args, false, false).map_err(|e| e.to_string())
+            };
+            for (args, want) in [
+                (&["--cache-ttl", "60"][..], Some(Duration::from_secs(60))),
+                (&["--cache-ttl", "5"][..], Some(Duration::from_secs(5))),
+                (&["--cache-ttl", "0"][..], None),
+                (&[][..], None),
+                (
+                    &["--cache-ttl", "60", "--cache-ttl", "7"][..],
+                    Some(Duration::from_secs(7)),
+                ),
+            ] {
+                match ttl(args) {
+                    Ok(got) if got == want => {}
+                    other => bad.push(format!(
+                        "{word}: {args:?} reaches the seat's slots as {other:?}, want {want:?}"
+                    )),
+                }
             }
+            // --kv-giveback reset: refused behind its const.
             if !GIVEBACK_WIRED {
                 bad.extend(refusal(
                     "--kv-giveback",
@@ -629,7 +656,7 @@ mod tests {
             // The usage names what the seat honours, and only that.
             for (flag, honoured) in [
                 ("--cache-ram", ram.is_ok()),
-                ("--cache-ttl", TTL_WIRED),
+                ("--cache-ttl", true),
                 ("--kv-floor", owns.ctx_floor == Has::Yes),
                 ("--kv-giveback", GIVEBACK_WIRED),
                 ("--checkpoint-budget", ckpt.is_ok()),
@@ -667,6 +694,53 @@ mod tests {
             "the cache flags on the seats:\n{}",
             bad.join("\n")
         );
+    }
+
+    /// A seat that binds its own server (`Listen { .. }`: ds41, glm, qwen38, qwen3 and the host seat;
+    /// every other seat binds through `SeatFlags::bind`, which gives it from the same policy) gives
+    /// the cache time to live from the flags it was checked with (`a.cache_ttl()`), as the walk above
+    /// read it, and never a literal. Mutants: a seat's `cache_ttl` set to `None`, the line dropped
+    /// (the field is required, so a drop is the compiler's).
+    #[test]
+    fn a_seat_that_binds_its_own_server_gives_the_ttl_its_flags_took() {
+        let seats =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/shared/serve_seats");
+        let mut own = Vec::new();
+        let mut bad: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&seats).expect("the seats' folder") {
+            let path = entry.expect("a seat file").path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).expect("a name");
+            let text = std::fs::read_to_string(&path).expect("a seat's source");
+            if !text.lines().any(|l| l.trim_start().starts_with("Listen {")) {
+                continue;
+            }
+            own.push(name.to_owned());
+            let given = text.lines().filter(|l| l.trim() == "cache_ttl,").count();
+            let took = text.matches("let cache_ttl = a.cache_ttl();").count();
+            let listens = text
+                .lines()
+                .filter(|l| l.trim_start().starts_with("Listen {"))
+                .count();
+            if given != listens || took != listens {
+                bad.push(format!(
+                    "{name}: {listens} Listen, {given} given as `cache_ttl,` and {took} read by \
+                     `let cache_ttl = a.cache_ttl();`: each Listen gives what its flags took"
+                ));
+            }
+            if text.contains("cache_ttl: None") {
+                bad.push(format!("{name}: a literal `cache_ttl: None`"));
+            }
+        }
+        own.sort_unstable();
+        assert_eq!(
+            own,
+            ["ds41.rs", "glm.rs", "host_seat.rs", "qwen3.rs", "qwen38.rs"],
+            "the seats that bind their own server: a new one is held to the same rule"
+        );
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// The seats with a flag loop of their own and the decide seat, which no `SEATS` row carries

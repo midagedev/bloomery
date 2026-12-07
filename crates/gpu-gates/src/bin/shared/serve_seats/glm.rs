@@ -256,10 +256,10 @@ use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::model::StepMode;
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
-    AutoSlots, CacheRam, Cached, ChatSurface, Landing, Listen, Pass, PutBack, Seat, SeatEngine,
-    SlotFlags, SlotPassRow, SlotStep, TemplateFile, Vocab, arm_screen, begin, bind_server,
-    eprint_noted, model_props, note_line, parallel_line, placement_of, put_back, slots_given,
-    verifies_slots,
+    AutoSlots, CacheRam, Cached, ChatSurface, HoldsCache, Landing, Listen, Pass, PutBack, Seat,
+    SeatEngine, SlotFlags, SlotPassRow, SlotStep, TemplateFile, Vocab, arm_screen, begin,
+    bind_server, eprint_noted, model_props, note_line, parallel_line, placement_of, put_back,
+    slots_given, verifies_slots,
 };
 use bloomery_gpu_gates::capture::{self, Out};
 use bloomery_gpu_gates::generate::{
@@ -326,7 +326,7 @@ const USAGE: &str = "usage: bloomery-serve [--model glm] [--host H] [--port P] \
                      [--slot-ctx S] [--queue-depth Q] [--plan] [--mmproj FILE | --no-mmproj] \
                      [--image-min-tokens N] [--image-max-tokens N] [--api-key KEY] \
                      [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
-                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--checkpoint-budget SIZE]";
+                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE]";
 
 /// `generate_glm5next`'s default context: the unset draft rule reads a
 /// slot's window bound at it before the context is chosen.
@@ -751,6 +751,15 @@ pub(crate) struct Args {
     api_keys: serve::flag::ApiKeys,
     /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`: default script filter.
     script_filter: Option<serve::script::ScriptFilter>,
+    /// The cache flags ([`serve::cachepolicy::CachePolicy`]): `--cache-ram` is the prompt cache's
+    /// budget (`Args::cache_ram`), `--cache-ttl` the slots' expiry (`bind::HoldsCache::cache_ttl`).
+    cache: serve::cachepolicy::CachePolicy,
+}
+
+impl HoldsCache for Args {
+    fn cache(&self) -> &serve::cachepolicy::CachePolicy {
+        &self.cache
+    }
 }
 
 fn parse_args(args: &[String]) -> Result<Args, GateError> {
@@ -761,6 +770,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
         ctx: None,
         alias: None,
         cache_ram: None,
+        cache: serve::cachepolicy::CachePolicy::default(),
         slot_save_path: None,
         template_file: TemplateFile::default(),
         prefill: PrefillMode::Batch,
@@ -774,7 +784,6 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
     };
     let mut slots = SlotFlags::default();
     let mut script = serve::flag::ScriptFlags::default();
-    let mut cache = serve::cachepolicy::CachePolicy::default();
     let mut it = args.iter().map(|s| s.as_str());
     while let Some(flag) = it.next() {
         if flag == "--help" || flag == "-h" {
@@ -796,7 +805,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
             "--place" => a.place = Some(glm_place::parse(v)?),
             f if serve::flag::CTX.contains(&f) => a.ctx = Some(number(flag, v)?),
             "--alias" => a.alias = Some(v.to_owned()),
-            f if serve::flag::CACHE.contains(&f) => cache.add(f, v)?,
+            f if serve::flag::CACHE.contains(&f) => a.cache.add(f, v)?,
             "--slot-save-path" => a.slot_save_path = Some(PathBuf::from(v)),
             "--queue-depth" => a.queue_depth = Some(number(flag, v)?),
             f if serve::flag::KEYS.contains(&f) => a.api_keys.add(f, v)?,
@@ -822,8 +831,8 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
     a.script_filter = script.finish()?;
     // The seat keeps a prompt cache: `--cache-ram` is its budget; the other cache flags are held
     // against the GLM support row (checkpoints, no K/V floor).
-    bloomery_gpu_gates::bind::hold_cache("glm", &cache, true)?;
-    a.cache_ram = cache.ram;
+    bloomery_gpu_gates::bind::hold_cache("glm", &a.cache, true)?;
+    a.cache_ram = a.cache.ram;
     if a.ctx == Some(0) {
         return Err("--ctx 0: the stores hold no position".into());
     }
@@ -1182,6 +1191,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // The seat's resident slots are the server's, one sequence each: the
     // server selects and steps them together (the engine declares its
     // per-slot draft), no turns and no park.
+    let cache_ttl = a.cache_ttl();
     let server = bind_server(
         engine,
         Listen {
@@ -1198,6 +1208,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             schema_jump: levers.schema_jump(),
             side,
             script_filter: a.script_filter,
+            cache_ttl,
         },
     )?;
     Record::new(&record::LISTENING_GLM)

@@ -112,7 +112,7 @@ const NAME: &str = "bloomery-serve-raon1";
 const USAGE: &str = "usage: bloomery-serve --model raon1 [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] \
-                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--checkpoint-budget SIZE] \
+                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] \
                      [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget, the start screen,

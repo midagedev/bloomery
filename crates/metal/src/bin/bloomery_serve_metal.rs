@@ -397,6 +397,7 @@ mod cli {
                 )?
             }
         };
+        let slots = a.slots();
         let config = ServerConfig {
             model_alias: a.alias.unwrap_or(name),
             model_path: path.display().to_string(),
@@ -406,11 +407,6 @@ mod cli {
             fatal_linger: FATAL_LINGER,
             slot_save_path: None,
             api_keys: a.api_keys,
-        };
-        let slots = SlotConfig {
-            parallel: 1,
-            queue_depth: a.queue_depth,
-            ..SlotConfig::default()
         };
         let server = bind(engine, config, slots, listener, a.script_filter)?;
         let addr = server.local_addr().map_err(|e| e.to_string())?;
@@ -435,7 +431,7 @@ mod cli {
         use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
-        use serve::{EngineProps, FATAL_LINGER, Server, ServerConfig, SlotConfig, TargetEngine};
+        use serve::{EngineProps, FATAL_LINGER, Server, ServerConfig, TargetEngine};
 
         use super::{Args, CTX_DEFAULT, bind, fit};
 
@@ -496,6 +492,7 @@ mod cli {
                 format!("metal {ARCH} session"),
                 EngineProps::default(),
             )?);
+            let slots = a.slots();
             let config = ServerConfig {
                 model_alias: a.alias.unwrap_or(name),
                 model_path: path.display().to_string(),
@@ -505,11 +502,6 @@ mod cli {
                 fatal_linger: FATAL_LINGER,
                 slot_save_path: None,
                 api_keys: a.api_keys,
-            };
-            let slots = SlotConfig {
-                parallel: 1,
-                queue_depth: a.queue_depth,
-                ..SlotConfig::default()
             };
             let server = bind(engine, config, slots, listener, a.script_filter)?;
             let addr = server.local_addr().map_err(|e| e.to_string())?;
@@ -537,7 +529,7 @@ mod cli {
         use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
-        use serve::{EngineProps, FATAL_LINGER, Server, ServerConfig, SlotConfig, TargetEngine};
+        use serve::{EngineProps, FATAL_LINGER, Server, ServerConfig, TargetEngine};
         use vision::arch::qwen3vl::media::{IMAGE_TOKEN_ID, VISION_END_ID};
 
         use super::{Args, CTX_DEFAULT, bind, fit};
@@ -610,6 +602,7 @@ mod cli {
                 None => Box::new(engine),
                 Some(media) => Box::new(engine.with_media(Box::new(media))),
             };
+            let slots = a.slots();
             let config = ServerConfig {
                 model_alias: a.alias.unwrap_or(name),
                 model_path: path.display().to_string(),
@@ -619,11 +612,6 @@ mod cli {
                 fatal_linger: FATAL_LINGER,
                 slot_save_path: None,
                 api_keys: a.api_keys,
-            };
-            let slots = SlotConfig {
-                parallel: 1,
-                queue_depth: a.queue_depth,
-                ..SlotConfig::default()
             };
             let server = bind(engine, config, slots, listener, a.script_filter)?;
             let addr = server.local_addr().map_err(|e| e.to_string())?;
@@ -698,6 +686,28 @@ mod cli {
             let (head, body) = raw.split_once("\r\n\r\n").expect("a head");
             let status = head.split_whitespace().nth(1).and_then(|c| c.parse().ok());
             (status.expect("a status line"), body.to_owned())
+        }
+
+        /// Each of the server's three starts takes its slots from [`Args::slots`], which carries
+        /// `--cache-ttl` with the queue depth: no start builds a `SlotConfig` of its own. Read as
+        /// text, since a start needs a model. Mutants: a start with `SlotConfig::default()` or a
+        /// literal of its own.
+        #[test]
+        fn every_start_takes_its_slots_from_the_flags() {
+            let src = include_str!("bloomery_serve_metal.rs");
+            // The test's own text must not hold the spellings it counts.
+            let call = ["a.", "slots()"].concat();
+            let literal = ["SlotConfig", " {"].concat();
+            assert_eq!(
+                src.matches(&call).count(),
+                3,
+                "the three starts read {call}"
+            );
+            assert_eq!(
+                src.matches(&literal).count(),
+                0,
+                "no start builds its own slots"
+            );
         }
 
         /// The Metal server's 501 answers name no flag its command line refuses: it takes no

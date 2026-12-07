@@ -120,7 +120,7 @@ const NAME: &str = "bloomery-serve-ergo";
 const USAGE: &str = "usage: bloomery-serve --model ergo [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] \
-                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] \
+                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] \
                      [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget; how a prompt is fed (`BLOOMERY_PREFILL`,
@@ -469,6 +469,12 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
 
 /// The seat's levers (unless `read_levers` is false) and flags, checked before the model is fetched
 /// ([`tiered::check`]).
-pub fn check(args: &[String], read_levers: bool) -> Result<(), GateError> {
-    tiered::check::<Ergo>(args, read_levers).map(drop)
+pub fn check(
+    args: &[String],
+    read_levers: bool,
+) -> Result<
+    bloomery_gpu_gates::bind::CheckedSeat<impl bloomery_gpu_gates::bind::HoldsCache>,
+    GateError,
+> {
+    tiered::check::<Ergo>(args, read_levers)
 }

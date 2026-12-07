@@ -244,9 +244,9 @@ use bloomery_gpu::weights::{DevWeight, head_tensor};
 use bloomery_gpu::{Gpu, Qwen3moeModel};
 use bloomery_gpu_gates::beside::Beside;
 use bloomery_gpu_gates::bind::{
-    self, AutoSlots, ChatSurface, Listen, Pass, Seat, SeatEngine, SlotFlags, SlotPassRow, SlotStep,
-    SlotsFrom, TemplateFile, Vocab, arm_screen, bind_server, call_token, note_line, parallel_line,
-    placement_of, slots_given,
+    self, AutoSlots, ChatSurface, HoldsCache, Listen, Pass, Seat, SeatEngine, SlotFlags,
+    SlotPassRow, SlotStep, SlotsFrom, TemplateFile, Vocab, arm_screen, bind_server, call_token,
+    note_line, parallel_line, placement_of, slots_given,
 };
 use bloomery_gpu_gates::generate::{DraftYield, Place, draft_yield};
 use bloomery_gpu_gates::qwen_seat::Family;
@@ -300,7 +300,7 @@ const USAGE: &str = "usage: bloomery-serve --model qwen3 [-m PATH | --hf <repo>[
                      [--mmproj FILE | --no-mmproj] \
                      [--image-min-tokens N] \
                      [--image-max-tokens N] [--api-key KEY] [--api-key-file FNAME] \
-                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--checkpoint-budget SIZE]";
+                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE]";
 
 /// What shapes the load beside its context and slots ([`q3place::ServeOpts`]),
 /// `--mmproj`'s part read by [`vision_seat::images_of`], `embedding` the side model's reserve on
@@ -388,6 +388,12 @@ pub(crate) struct Args {
     /// The cache flags ([`serve::cachepolicy::CachePolicy`]): `--checkpoint-budget` waits here for
     /// the file's family ([`bloomery_gpu_gates::bind::hold_family`]).
     cache: serve::cachepolicy::CachePolicy,
+}
+
+impl HoldsCache for Args {
+    fn cache(&self) -> &serve::cachepolicy::CachePolicy {
+        &self.cache
+    }
 }
 
 fn parse_args(args: &[String]) -> Result<Args, GateError> {
@@ -3192,6 +3198,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let side = side_seat::Side::start(side.zip(side_seat))?;
     // The seat's own slots are the engine's: the seat made them at its open,
     // and the server steps them together.
+    let cache_ttl = a.cache_ttl();
     let server = bind_server(
         engine,
         Listen {
@@ -3208,6 +3215,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             schema_jump,
             side,
             script_filter: a.script_filter,
+            cache_ttl,
         },
     )?
     // The seat's parser takes the side seat's flags but no `--slot-save-path`.

@@ -29,8 +29,9 @@
 //! the free slots (`serve::SlotConfig`). A value the server refuses exits 64.
 //!
 //! The cache options are `serve::cachepolicy`'s, as on every seat: the mock keeps a prompt cache
-//! over its saved states (`--cache-ram MIB`, off unset) and nothing else the other four flags
-//! stand on, so it refuses them by name (exit 64).
+//! over its saved states (`--cache-ram MIB`, off unset), its slots drop a cached state and an idle
+//! sequence after `--cache-ttl SECONDS` ([`slots_of`]), and nothing else the other flags stand on,
+//! so it refuses them by name (exit 64).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -154,6 +155,17 @@ fn parse_from(argv: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
     Ok(Some(a))
 }
 
+/// The slots of a start: `--parallel`, `--queue-depth` and the cache options' expiry
+/// (`--cache-ttl`, [`CachePolicy::ttl`]).
+fn slots_of(args: &Args) -> SlotConfig {
+    SlotConfig {
+        parallel: args.parallel,
+        queue_depth: args.queue_depth,
+        cache_ttl: args.cache.ttl(),
+        ..SlotConfig::default()
+    }
+}
+
 /// The mock engine of a start: failing at `fail_at` when asked, and with the prompt cache
 /// `cache` budgets (off unset, as the engine's own default).
 fn engine_of(ctx: usize, fail_at: Option<usize>, cache: &CachePolicy) -> MockEngine {
@@ -187,8 +199,8 @@ fn main() -> ExitCode {
         Ok(Some(a)) => a,
         Ok(None) => {
             print!(
-                "{USAGE}\n{}  this mock keeps a prompt cache only: it refuses --kv-floor and \
-                 --checkpoint-budget by name\n",
+                "{USAGE}\n{}  this mock keeps a prompt cache and its slots' sequences only: it refuses \
+                 --kv-floor and --checkpoint-budget by name\n",
                 cachepolicy::help()
             );
             return ExitCode::SUCCESS;
@@ -232,6 +244,7 @@ fn main() -> ExitCode {
         print!("{template}");
         return ExitCode::SUCCESS;
     }
+    let slots = slots_of(&args);
     let config = ServerConfig {
         model_alias: args.alias.unwrap_or(alias),
         model_path: args.model.clone().unwrap_or_else(|| "mock".to_owned()),
@@ -262,11 +275,6 @@ fn main() -> ExitCode {
         1
     };
     let engine = engine.with_slots(mock_slots);
-    let slots = SlotConfig {
-        parallel: args.parallel,
-        queue_depth: args.queue_depth,
-        ..SlotConfig::default()
-    };
     let server = match Server::bind_listener(listener, Box::new(engine), config, slots) {
         Ok(s) => {
             let s = s.with_starts(STARTS);
@@ -289,6 +297,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serve::Engine;
 
     use super::{Args, engine_of, parse_from};
@@ -340,9 +350,21 @@ mod tests {
             parsed(&["--checkpoint-budget", "1G"]).err(),
             Some("--checkpoint-budget: the mock seat runs no checkpoint (docs/support.tsv: checkpoint missing)".to_owned())
         );
+        // `--cache-ttl` reaches the slots as given, 0 and none are never. Mutants: `slots_of`
+        // dropping it, the TTL's refusal restored.
         assert_eq!(
-            parsed(&["--cache-ttl", "60"]).err(),
-            Some("--cache-ttl: arrives in a later round".to_owned())
+            super::slots_of(&parsed(&["--cache-ttl", "60"]).unwrap()).cache_ttl,
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            super::slots_of(&parsed(&["--cache-ttl", "60", "--cache-ttl", "5"]).unwrap()).cache_ttl,
+            Some(Duration::from_secs(5)),
+            "the later flag"
+        );
+        assert_eq!(super::slots_of(&parsed(&[]).unwrap()).cache_ttl, None);
+        assert_eq!(
+            super::slots_of(&parsed(&["--cache-ttl", "0"]).unwrap()).cache_ttl,
+            None
         );
         assert_eq!(
             parsed(&["--kv-giveback", "reset"]).err(),

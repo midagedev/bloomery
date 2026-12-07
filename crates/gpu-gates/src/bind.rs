@@ -130,6 +130,11 @@ pub struct Listen<'a> {
     pub side: Option<SideEngine>,
     /// Default output-language script filter (`--output-lang`), `None` when disabled.
     pub script_filter: Option<serve::script::ScriptFilter>,
+    /// `--cache-ttl`: how long a cached state may idle before the server drops it
+    /// ([`serve::SlotConfig::cache_ttl`]); `None` is never. Every seat gives it from the cache
+    /// policy its flags were held against ([`HoldsCache::cache_ttl`]), so a seat that parses the
+    /// flag cannot leave it out.
+    pub cache_ttl: Option<std::time::Duration>,
 }
 
 /// The server over a seat's `engine` (a [`SeatEngine`], or any other
@@ -174,14 +179,15 @@ pub fn bind_server<E: Engine + 'static>(engine: E, l: Listen<'_>) -> Result<Serv
     })
 }
 
-/// The server's slots over a seat's [`Listen`]: its count and queue depth, and
-/// whether a request that follows a program feeds each run of ids the program
-/// fixes as one prompt call (`BLOOMERY_SCHEMAJUMP`).
+/// The server's slots over a seat's [`Listen`]: its count and queue depth, whether a request
+/// that follows a program feeds each run of ids the program fixes as one prompt call
+/// (`BLOOMERY_SCHEMAJUMP`), and the cache time to live (`--cache-ttl`).
 fn slot_config(l: &Listen<'_>) -> SlotConfig {
     SlotConfig {
         parallel: l.parallel,
         queue_depth: l.queue_depth,
         schema_jump: l.schema_jump,
+        cache_ttl: l.cache_ttl,
         ..SlotConfig::default()
     }
 }
@@ -562,6 +568,35 @@ pub struct SeatFlags {
     pub cache: serve::cachepolicy::CachePolicy,
 }
 
+/// What a seat's checked arguments hold of the cache options: the policy its flags were parsed
+/// into and held against the seat ([`SeatFlags::parse`], [`hold_cache`]). The one way a seat's
+/// parse reaches its server's slots: [`HoldsCache::cache_ttl`] is what `--cache-ttl` asks, and a
+/// seat gives it to its [`Listen`] and to the walk of the seats' flags alike.
+pub trait HoldsCache {
+    /// The cache options the seat's flags gave.
+    fn cache(&self) -> &serve::cachepolicy::CachePolicy;
+
+    /// The expiry `--cache-ttl` gave, `None` for never (unset or 0): what the seat's slots start
+    /// with ([`Listen::cache_ttl`]).
+    fn cache_ttl(&self) -> Option<std::time::Duration> {
+        self.cache().ttl()
+    }
+}
+
+impl HoldsCache for SeatFlags {
+    fn cache(&self) -> &serve::cachepolicy::CachePolicy {
+        &self.cache
+    }
+}
+
+/// A seat that holds its common flags beside its own (`(SeatFlags, S::Flags)`, `(Args, Option<Place>)`)
+/// holds the cache policy of its first.
+impl<A: HoldsCache, B> HoldsCache for (A, B) {
+    fn cache(&self) -> &serve::cachepolicy::CachePolicy {
+        self.0.cache()
+    }
+}
+
 /// What the seat `seat` (the word after `--model` in its usage) attaches of the owners the cache
 /// flags stand on, from the support table's rows of the families the seat serves
 /// ([`crate::llama_place::support_of`]: `ds41` is `deepseek41`'s, `kimik3` is `kimi-k3`'s); a seat
@@ -764,6 +799,7 @@ impl SeatFlags {
         levers: &Levers,
         side: Option<SideEngine>,
     ) -> Result<Server, GateError> {
+        let cache_ttl = self.cache_ttl();
         let SeatFlags {
             host,
             port,
@@ -790,6 +826,7 @@ impl SeatFlags {
                 schema_jump: levers.schema_jump(),
                 side,
                 script_filter,
+                cache_ttl,
             },
         )
     }
@@ -926,6 +963,14 @@ impl<T> CheckedSeat<T> {
             eprintln!("{line}");
         }
         (self.args, self.levers.expect("the run reads its levers"))
+    }
+}
+
+impl<T: HoldsCache> CheckedSeat<T> {
+    /// The cache time to live the checked flags ask ([`HoldsCache::cache_ttl`]): what the seat's
+    /// slots start with, read before the model is fetched.
+    pub fn cache_ttl(&self) -> Option<std::time::Duration> {
+        self.args.cache_ttl()
     }
 }
 
@@ -5378,7 +5423,7 @@ mod tests {
     #[test]
     fn the_seats_hold_the_cache_flags_against_their_support_row() {
         use super::SeatFlags;
-        use serve::cachepolicy::{GIVEBACK_WIRED, TTL_WIRED};
+        use serve::cachepolicy::GIVEBACK_WIRED;
         let _note = crate::start::slot_note_tests();
         let parse = |usage: &str, ram: bool, args: &[&str]| {
             let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
@@ -5482,10 +5527,15 @@ mod tests {
             let launcher = crate::llama_place::kv_floor_value("--kv-floor", value).is_ok();
             assert_eq!(pure, launcher, "{value:?}");
         }
-        assert_eq!(
-            parse(inkling2, false, &["--cache-ttl", "60"]).is_err(),
-            !TTL_WIRED
-        );
+        // `--cache-ttl` is acted on by every seat's slots: taken wherever the seat sits.
+        for usage in [mimo2, nemotron, inkling2] {
+            let held = parse(usage, usage == mimo2, &["--cache-ttl", "60"]).expect("taken");
+            assert_eq!(
+                held.ttl(),
+                Some(std::time::Duration::from_secs(60)),
+                "{usage}"
+            );
+        }
         assert_eq!(
             parse(inkling2, false, &["--kv-giveback", "reset"]).is_err(),
             !GIVEBACK_WIRED
@@ -5578,6 +5628,7 @@ mod tests {
                 schema_jump: false,
                 side: None,
                 script_filter: None,
+                cache_ttl: None,
             },
         )
         .expect("bind")
@@ -5607,6 +5658,100 @@ mod tests {
         assert!(
             slots.contains("Start it with `--slot-save-path`"),
             "{slots}"
+        );
+    }
+
+    /// `--cache-ttl` reaches the server's slots through the one common bind: a seat's [`Listen`]
+    /// carries it ([`SeatFlags::cache_ttl`] is its source), [`bind_server`] hands it to the slots,
+    /// and `/metrics` says it as `cache_ttl_seconds`; none, or 0, says never. Mutants: `slot_config`
+    /// without the field, `Listen::cache_ttl` ignored by `bind_server`, [`HoldsCache::cache_ttl`]
+    /// reading the raw seconds (0 would be an instant expiry).
+    #[test]
+    fn the_cache_ttl_reaches_the_slots_of_the_server() {
+        use std::io::{Read, Write};
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        use super::{HoldsCache, Listen, SeatFlags, bind_server};
+
+        let _note = crate::start::slot_note_tests();
+        let seat = |ttl: &[&str]| {
+            let args: Vec<String> = ttl.iter().map(|a| (*a).to_owned()).collect();
+            SeatFlags::parse(&args, "usage: bloomery-serve --model nemotron", |_, _| {
+                Ok(false)
+            })
+            .unwrap_or_else(|e| panic!("{ttl:?}: {e}"))
+        };
+        let path = PathBuf::from("mock.gguf");
+        let metric = |flags: &[&str]| -> String {
+            let flags = seat(flags);
+            let addr = bind_server(
+                serve::MockEngine::new(64),
+                Listen {
+                    host: "127.0.0.1",
+                    port: 0,
+                    alias: "mock".to_owned(),
+                    path: &path,
+                    template: "{%- for m in messages %}{{- m.content }}{%- endfor %}".to_owned(),
+                    preparation: None,
+                    slot_save_path: None,
+                    api_keys: serve::flag::ApiKeys::default(),
+                    parallel: 1,
+                    queue_depth: None,
+                    schema_jump: false,
+                    side: None,
+                    script_filter: None,
+                    cache_ttl: flags.cache_ttl(),
+                },
+            )
+            .expect("bind")
+            .spawn()
+            .expect("spawn");
+            let mut s = std::net::TcpStream::connect(addr).expect("connect");
+            s.write_all(format!("GET /metrics HTTP/1.0\r\nHost: {addr}\r\n\r\n").as_bytes())
+                .expect("write");
+            let mut raw = String::new();
+            s.read_to_string(&mut raw).expect("read");
+            raw.lines()
+                .find(|l| l.starts_with("llamacpp:cache_ttl_seconds "))
+                .unwrap_or_else(|| panic!("no cache_ttl_seconds row:\n{raw}"))
+                .to_owned()
+        };
+        assert_eq!(
+            seat(&["--cache-ttl", "60"]).cache_ttl(),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(seat(&["--cache-ttl", "0"]).cache_ttl(), None, "0 is never");
+        assert_eq!(seat(&[]).cache_ttl(), None);
+        assert_eq!(
+            metric(&["--cache-ttl", "60"]),
+            "llamacpp:cache_ttl_seconds 60"
+        );
+        assert_eq!(
+            metric(&["--cache-ttl", "0"]),
+            "llamacpp:cache_ttl_seconds 0"
+        );
+        assert_eq!(metric(&[]), "llamacpp:cache_ttl_seconds 0");
+    }
+
+    /// [`SeatFlags::bind`] gives its server's slots the time to live its flags took, from the one
+    /// accessor ([`HoldsCache::cache_ttl`]) every seat's `check` reads for the walk of the seats
+    /// ([`CheckedSeat::cache_ttl`]); the bind itself needs an engine and a tokenizer no host test
+    /// has, so the line is read as text. Mutants: the line replaced by `None`, dropped.
+    #[test]
+    fn the_seat_flags_bind_reads_the_ttl_from_the_one_accessor() {
+        let text = include_str!("bind.rs");
+        // Spelled in two pieces so this test's own text does not hold the line it counts.
+        let read = ["let cache_ttl = ", "self.cache_ttl();"].concat();
+        assert_eq!(text.matches(&read).count(), 1, "{read} in SeatFlags::bind");
+        let bind = text
+            .split("pub fn bind(\n        self,")
+            .nth(1)
+            .expect("SeatFlags::bind");
+        let bind = bind.split("\n    }\n").next().expect("its body");
+        assert!(
+            bind.contains(&read) && bind.contains("                cache_ttl,\n"),
+            "{bind}"
         );
     }
 

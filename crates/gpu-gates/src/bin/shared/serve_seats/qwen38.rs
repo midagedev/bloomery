@@ -488,10 +488,10 @@ use bloomery_gpu::model::StepMode;
 use bloomery_gpu::{ElasticBody, Gpu, GpuError, GpuModel};
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
-    AutoSlots, CacheRam, Cached, ChatSurface, Landing, Listen, Pass, PutBack, Seat, SeatEngine,
-    SlotFlags, SlotPassRow, SlotStep, SlotsFrom, TemplateFile, Vocab, arm_screen, begin,
-    bind_server, byte_failure, eprint_noted, model_props, note_line, parallel_line, place_word,
-    placement_of, prefill_closing, put_back, seat_failure, slots_of,
+    AutoSlots, CacheRam, Cached, ChatSurface, HoldsCache, Landing, Listen, Pass, PutBack, Seat,
+    SeatEngine, SlotFlags, SlotPassRow, SlotStep, SlotsFrom, TemplateFile, Vocab, arm_screen,
+    begin, bind_server, byte_failure, eprint_noted, model_props, note_line, parallel_line,
+    place_word, placement_of, prefill_closing, put_back, seat_failure, slots_of,
 };
 use bloomery_gpu_gates::generate::{
     BreakEven, DraftYield, FloorShort, Lane, Place, draft_yield, lane_of,
@@ -580,7 +580,7 @@ const USAGE: &str = "usage: bloomery-serve-qwen38 [--host H] [--port P] \
                      [--image-max-tokens N] [-ub N | --ubatch-size N] \
                      [--cache-type-k f16|q8_0] [--autotune on|off] [--plan] [--api-key KEY] \
                      [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
-                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE]";
+                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE]";
 
 /// The context a slot asks before the context is chosen (the placement's
 /// offer, the draft's window): the plan every Qwen3.8 measurement ran at, and
@@ -1556,6 +1556,15 @@ pub(crate) struct Args {
     plan_only: bool,
     /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`: default script filter.
     script_filter: Option<serve::script::ScriptFilter>,
+    /// The cache flags ([`serve::cachepolicy::CachePolicy`]): `--cache-ram` is the prompt cache's
+    /// budget (`Args::cache_ram`), `--cache-ttl` the slots' expiry (`bind::HoldsCache::cache_ttl`).
+    cache: serve::cachepolicy::CachePolicy,
+}
+
+impl HoldsCache for Args {
+    fn cache(&self) -> &serve::cachepolicy::CachePolicy {
+        &self.cache
+    }
 }
 
 fn parse_args(args: &[String]) -> Result<Args, GateError> {
@@ -1567,6 +1576,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
         ctx: None,
         alias: None,
         cache_ram: None,
+        cache: serve::cachepolicy::CachePolicy::default(),
         template_file: TemplateFile::default(),
         slot_save_path: None,
         parallel: None,
@@ -1583,7 +1593,6 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
     };
     let mut slots = SlotFlags::default();
     let mut script = serve::flag::ScriptFlags::default();
-    let mut cache = serve::cachepolicy::CachePolicy::default();
     let mut it = args.iter().map(|s| s.as_str());
     while let Some(flag) = it.next() {
         if flag == "--help" || flag == "-h" {
@@ -1606,7 +1615,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
             "--place" => a.flag = Some(Place38::parse(v)?),
             f if serve::flag::CTX.contains(&f) => a.ctx = Some(serve::flag::number(flag, v)?),
             "--alias" => a.alias = Some(v.to_owned()),
-            f if serve::flag::CACHE.contains(&f) => cache.add(f, v)?,
+            f if serve::flag::CACHE.contains(&f) => a.cache.add(f, v)?,
             TemplateFile::FLAG => a.template_file.set(v),
             "--slot-save-path" => a.slot_save_path = Some(PathBuf::from(v)),
             "--queue-depth" => a.queue_depth = Some(serve::flag::number(flag, v)?),
@@ -1631,8 +1640,8 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
     a.script_filter = script.finish()?;
     // The seat keeps a prompt cache: `--cache-ram` is its budget; the other cache flags are held
     // against the Qwen3.8 support row (checkpoints and a K/V floor).
-    bloomery_gpu_gates::bind::hold_cache("qwen38", &cache, true)?;
-    a.cache_ram = cache.ram;
+    bloomery_gpu_gates::bind::hold_cache("qwen38", &a.cache, true)?;
+    a.cache_ram = a.cache.ram;
     if a.ctx == Some(0) {
         return Err("--ctx-size 0: the stores hold no position".into());
     }
@@ -2697,6 +2706,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // The seat's resident slots are the server's, one sequence each: the
     // server selects and steps them together (the engine declares its
     // per-slot draft), no turns and no park.
+    let cache_ttl = a.cache_ttl();
     let server = bind_server(
         engine,
         Listen {
@@ -2713,6 +2723,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             schema_jump: levers.schema_jump(),
             side,
             script_filter: a.script_filter,
+            cache_ttl,
         },
     )?;
     setup38(

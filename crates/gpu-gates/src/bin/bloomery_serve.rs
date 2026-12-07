@@ -1677,7 +1677,7 @@ models (the --model word is optional with a model file: the file's architecture 
         let check = |word| match (word, &view) {
             (Word::Decide, _) => check_decide(),
             (Word::Seat(seat), Ok((placed, read_levers))) => {
-                (entries(seat).1)(placed, *read_levers, from_repo)
+                (entries(seat).1)(placed, *read_levers, from_repo).map(drop)
             }
             (Word::Seat(_), Err(e)) => Err(e.to_string().into()),
         };

@@ -1111,8 +1111,14 @@ pub fn run<F: Family>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
 
 /// The seat's levers (unless `read_levers` is false) and flags, checked before the model is fetched
 /// ([`tiered::check`]).
-pub fn check<F: Family>(args: &[String], read_levers: bool) -> Result<(), GateError> {
-    tiered::check::<Hybrid<F>>(args, read_levers).map(drop)
+pub fn check<F: Family>(
+    args: &[String],
+    read_levers: bool,
+) -> Result<
+    bloomery_gpu_gates::bind::CheckedSeat<impl bloomery_gpu_gates::bind::HoldsCache>,
+    GateError,
+> {
+    tiered::check::<Hybrid<F>>(args, read_levers)
 }
 
 #[cfg(test)]

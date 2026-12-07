@@ -126,7 +126,7 @@ const NAME: &str = "bloomery-serve-solar2";
 const USAGE: &str = "usage: bloomery-serve --model solar2 [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] \
-                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--checkpoint-budget SIZE] \
+                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] \
                      [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget and the host set's
@@ -207,6 +207,12 @@ pub fn run(
 
 /// The seat's levers (unless `read_levers` is false) and flags, checked before the model is fetched
 /// ([`super::hybrid::check`]).
-pub fn check(args: &[String], read_levers: bool) -> Result<(), bloomery_gpu_gates::GateError> {
+pub fn check(
+    args: &[String],
+    read_levers: bool,
+) -> Result<
+    bloomery_gpu_gates::bind::CheckedSeat<impl bloomery_gpu_gates::bind::HoldsCache>,
+    bloomery_gpu_gates::GateError,
+> {
     super::hybrid::check::<Solar>(args, read_levers)
 }

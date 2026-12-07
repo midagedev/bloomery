@@ -10,7 +10,7 @@
 //! A seat that cannot honour a flag refuses it by name at the start and never ignores it:
 //! [`CachePolicy::refuse`] holds the seat's [`Owns`] (what the support table says it attaches)
 //! against the flags given. A flag nothing acts on yet is refused the same way, behind
-//! [`TTL_WIRED`] and [`GIVEBACK_WIRED`]. A server started with none of the five
+//! [`GIVEBACK_WIRED`]. A server started with none of the five
 //! behaves as it did before they existed: the default policy is today's values ([`CachePolicy::default`]).
 
 use std::fmt;
@@ -20,7 +20,9 @@ use crate::flag::number;
 
 /// `--cache-ram MIB`: the host RAM the prompt cache may hold saved states in, llama-server's flag.
 pub const CACHE_RAM: &str = "--cache-ram";
-/// `--cache-ttl SECONDS`: how long a cached state may sit idle before it is dropped.
+/// `--cache-ttl SECONDS`: how long a cached state may sit idle before it is dropped: a prompt-cache
+/// entry, and the sequence a free slot holds (`serve::SlotConfig::cache_ttl`). The next request
+/// that needed it prefills again.
 pub const CACHE_TTL: &str = "--cache-ttl";
 /// `--kv-floor POSITIONS|off`: the K/V positions a plan holds on the card before routed experts
 /// give way (the spelling of `BLOOMERY_KV_FLOOR`).
@@ -46,9 +48,6 @@ pub const FLAGS: [&str; 5] = [
 /// parser that is handed the flag is refused ([`CachePolicy::refuse`]).
 pub const KV_FLOOR_LEVER: &str = "BLOOMERY_KV_FLOOR";
 
-/// Whether a seat acts on a `--cache-ttl` above 0. No seat does yet, so every seat refuses it by
-/// name ([`CachePolicy::refuse`]).
-pub const TTL_WIRED: bool = false;
 /// Whether a seat acts on `--kv-giveback reset`. No seat does yet, so every seat refuses it by name.
 pub const GIVEBACK_WIRED: bool = false;
 
@@ -64,7 +63,7 @@ const HELP: [(&str, &str); 5] = [
     ),
     (
         "--cache-ttl SECONDS",
-        "drop a cached state idle this long; 0, the default, keeps it until room is needed",
+        "drop a prompt-cache state and an idle slot's sequence after this many idle seconds, the next request prefills again; 0, the default, keeps them until room is needed",
     ),
     (
         "--kv-floor POSITIONS|off",
@@ -84,7 +83,7 @@ const HELP: [(&str, &str); 5] = [
 /// then what it sets, and `(refused: it arrives in a later round)` on one no seat acts on yet.
 #[must_use]
 pub fn help() -> String {
-    let later = [false, !TTL_WIRED, false, !GIVEBACK_WIRED, false];
+    let later = [false, false, false, !GIVEBACK_WIRED, false];
     HELP.iter()
         .zip(later)
         .map(|((usage, what), later)| {
@@ -302,10 +301,10 @@ impl CachePolicy {
     /// (`--cache-ttl 0`, `--kv-giveback off`) is no refusal.
     ///
     /// The refusals, in the order of [`FLAGS`]: `--cache-ram` on a seat with no prompt cache,
-    /// `--cache-ttl` above 0 until [`TTL_WIRED`], `--kv-floor` on a seat with no K/V floor and, on
-    /// one with a floor, in any parser the launcher did not take it out for ([`KV_FLOOR_LEVER`]),
-    /// `--kv-giveback reset` until [`GIVEBACK_WIRED`], and `--checkpoint-budget` on a seat with no
-    /// checkpoints.
+    /// `--kv-floor` on a seat with no K/V floor and, on one with a floor, in any parser the
+    /// launcher did not take it out for ([`KV_FLOOR_LEVER`]), `--kv-giveback reset` until
+    /// [`GIVEBACK_WIRED`], and `--checkpoint-budget` on a seat with no checkpoints. `--cache-ttl`
+    /// is no refusal on any seat: every server's slots act on it ([`CachePolicy::ttl`]).
     pub fn refuse(&self, seat: &str, owns: Owns) -> Result<(), String> {
         let unowned = |flag: &str, owner: &str, has: Has| {
             format!(
@@ -316,9 +315,6 @@ impl CachePolicy {
         let later = |flag: &str| format!("{flag}: arrives in a later round");
         if self.ram.is_some() && owns.prompt_cache != Has::Yes {
             return Err(unowned(CACHE_RAM, "prompt_cache", owns.prompt_cache));
-        }
-        if self.ttl.is_some_and(|s| s > 0) && !TTL_WIRED {
-            return Err(later(CACHE_TTL));
         }
         if self.floor != Floor::Unset {
             if owns.ctx_floor != Has::Yes {
@@ -653,8 +649,10 @@ mod tests {
         );
     }
 
-    /// A flag no seat acts on yet is refused behind its const, and a request for what the seat
-    /// does without is no refusal. The test reads the consts, so landing the action flips it.
+    /// `--cache-ttl` is acted on by every server's slots, so no seat refuses it, whatever it
+    /// attaches; a flag nothing acts on yet is refused behind its const, and a request for what the
+    /// seat does without is no refusal. The test reads the const, so landing the action flips it.
+    /// Mutants: the old refusal of a TTL above 0 restored, a refusal that fires on `--cache-ttl 0`.
     #[test]
     fn a_flag_nothing_acts_on_yet_is_refused_behind_its_const() {
         let all = Owns {
@@ -663,14 +661,16 @@ mod tests {
             checkpoint: Has::Yes,
         };
         let refused = |pairs: &[(&str, &str)]| policy(pairs).unwrap().refuse("mimo2", all);
-        assert_eq!(refused(&[(CACHE_TTL, "60")]).is_err(), !TTL_WIRED);
-        assert_eq!(refused(&[(KV_GIVEBACK, "reset")]).is_err(), !GIVEBACK_WIRED);
-        if !TTL_WIRED {
-            assert_eq!(
-                refused(&[(CACHE_TTL, "60")]),
-                Err("--cache-ttl: arrives in a later round".to_owned())
-            );
+        for owns in [Owns::NONE, all] {
+            for ttl in ["1", "60", "31536000"] {
+                assert_eq!(
+                    policy(&[(CACHE_TTL, ttl)]).unwrap().refuse("any", owns),
+                    Ok(()),
+                    "--cache-ttl {ttl} is acted on by the slots, not refused"
+                );
+            }
         }
+        assert_eq!(refused(&[(KV_GIVEBACK, "reset")]).is_err(), !GIVEBACK_WIRED);
         if !GIVEBACK_WIRED {
             assert_eq!(
                 refused(&[(KV_GIVEBACK, "reset")]),
@@ -776,18 +776,23 @@ mod tests {
             assert!(line.trim_start().starts_with(flag), "{line:?} names {flag}");
         }
         assert_eq!(
-            lines[1].ends_with("(refused: it arrives in a later round)"),
-            !TTL_WIRED
-        );
-        assert_eq!(
             lines[3].ends_with("(refused: it arrives in a later round)"),
             !GIVEBACK_WIRED
         );
         // The ones a start acts on carry no mark: the floor is the launcher's lever now.
         assert!(
             !lines[0].contains("refused")
+                && !lines[1].contains("refused")
                 && !lines[2].contains("refused")
                 && !lines[4].contains("refused")
+        );
+        // The TTL's line says what expires and what the next request does.
+        assert!(
+            lines[1].contains("prompt-cache state")
+                && lines[1].contains("slot's sequence")
+                && lines[1].contains("prefills again"),
+            "{}",
+            lines[1]
         );
     }
 

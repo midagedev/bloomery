@@ -49,7 +49,7 @@ const USAGE: &str = "usage: bloomery-serve --model ernie55 [-m PATH | --hf <repo
                      [--port P] [--ctx C] [--parallel 1] [--slot-ctx S] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--queue-depth Q] \
                      [--slot-save-path DIR] [--output-lang LANG] [--output-lang-bias BIAS] \
-                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--checkpoint-budget SIZE] [--api-key KEY] [--api-key-file FNAME]";
+                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--checkpoint-budget SIZE] [--api-key KEY] [--api-key-file FNAME]";
 
 /// The placement, host load, residency, caller and start settings the seat acts on. There is no
 /// prompt group (a prompt runs as the pass's units or stepped) and no K/V lever (the stores
@@ -173,6 +173,12 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
 
 /// The seat's levers (unless `read_levers` is false) and flags, checked before the model is fetched
 /// ([`super::hybrid::check`]).
-pub fn check(args: &[String], read_levers: bool) -> Result<(), GateError> {
+pub fn check(
+    args: &[String],
+    read_levers: bool,
+) -> Result<
+    bloomery_gpu_gates::bind::CheckedSeat<impl bloomery_gpu_gates::bind::HoldsCache>,
+    GateError,
+> {
     super::hybrid::check::<Ernie55>(args, read_levers)
 }

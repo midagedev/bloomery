@@ -226,8 +226,8 @@ use bloomery_gpu_deepseek41::body::{self, Body, Deepseek41Model, PAIR_ROWS, SeqS
 use bloomery_gpu_deepseek41::swap;
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
-    AutoSlots, CacheRam, ChatSurface, Listen, Pass, Seat, SeatEngine, SlotFlags, SlotStep,
-    SlotsFrom, TemplateFile, Vocab, arm_screen, bind_server, call_token, model_props,
+    AutoSlots, CacheRam, ChatSurface, HoldsCache, Listen, Pass, Seat, SeatEngine, SlotFlags,
+    SlotStep, SlotsFrom, TemplateFile, Vocab, arm_screen, bind_server, call_token, model_props,
     parallel_line, placement_of,
 };
 use bloomery_gpu_gates::ds41_r8;
@@ -287,7 +287,7 @@ const USAGE: &str = "usage: bloomery-serve-ds41 [--host H] [--port P] \
                      [--slot-save-path DIR] [--chat-template-file PATH] \
                      [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N] [--api-key KEY] \
                      [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
-                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--kv-floor POSITIONS|off]";
+                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off]";
 
 /// What the server says when it serves the chat template (the file's, or
 /// `--chat-template-file`'s) with its DSML tags respelled ([`respell`]).
@@ -345,6 +345,15 @@ pub(crate) struct Args {
     plan_only: bool,
     /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`: default script filter.
     script_filter: Option<serve::script::ScriptFilter>,
+    /// The cache flags ([`serve::cachepolicy::CachePolicy`]): `--cache-ram` is the prompt cache's
+    /// budget (`Args::cache_ram`), `--cache-ttl` the slots' expiry (`bind::HoldsCache::cache_ttl`).
+    cache: serve::cachepolicy::CachePolicy,
+}
+
+impl HoldsCache for Args {
+    fn cache(&self) -> &serve::cachepolicy::CachePolicy {
+        &self.cache
+    }
 }
 
 /// The flags of `args`, and `--place`'s word: the placement is chosen against the devices
@@ -358,6 +367,7 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
         ctx: None,
         alias: None,
         cache_ram: None,
+        cache: serve::cachepolicy::CachePolicy::default(),
         parallel: None,
         auto: None,
         queue_depth: None,
@@ -372,7 +382,6 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
     let mut place_flag = None;
     let mut slots = SlotFlags::default();
     let mut script = serve::flag::ScriptFlags::default();
-    let mut cache = serve::cachepolicy::CachePolicy::default();
     let mut it = args.iter().map(|s| s.as_str());
     while let Some(flag) = it.next() {
         if flag == "--help" || flag == "-h" {
@@ -394,7 +403,7 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
             "--place" => place_flag = Some(place::parse(v)?),
             f if CTX.contains(&f) => a.ctx = Some(number(flag, v)?),
             "--alias" => a.alias = Some(v.to_owned()),
-            f if serve::flag::CACHE.contains(&f) => cache.add(f, v)?,
+            f if serve::flag::CACHE.contains(&f) => a.cache.add(f, v)?,
             "--queue-depth" => a.queue_depth = Some(number(flag, v)?),
             "--slot-save-path" => a.slot_save_path = Some(PathBuf::from(v)),
             TemplateFile::FLAG => a.template_file.set(v),
@@ -412,8 +421,8 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
     a.script_filter = script.finish()?;
     // The seat keeps a prompt cache: `--cache-ram` is its budget; the other cache flags are held
     // against the V4.1 support row (a K/V floor, no checkpoints).
-    bloomery_gpu_gates::bind::hold_cache("ds41", &cache, true)?;
-    a.cache_ram = cache.ram;
+    bloomery_gpu_gates::bind::hold_cache("ds41", &a.cache, true)?;
+    a.cache_ram = a.cache.ram;
     if park_ram {
         return Err(
             "--park-ram holds the states of slots that take the model in turns; this seat's \
@@ -928,6 +937,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let side = side_seat::Side::start(side.zip(side_seat))?;
     // The seat's resident slots are the server's, one sequence each: the
     // server selects and steps them together, no turns and no park.
+    let cache_ttl = a.cache_ttl();
     let server = bind_server(
         engine,
         Listen {
@@ -944,6 +954,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             schema_jump: levers.schema_jump(),
             side,
             script_filter: a.script_filter,
+            cache_ttl,
         },
     )?;
     Record::new(&record::LISTENING)

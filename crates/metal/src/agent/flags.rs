@@ -31,7 +31,7 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             [--chat-template-file PATH] [--alias NAME] [--queue-depth Q]
                             [--api-key KEY] [--api-key-file F]
                             [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE]
-                            [--output-lang-gloss on|off] [--checkpoint-budget SIZE]
+                            [--output-lang-gloss on|off] [--checkpoint-budget SIZE] [--cache-ttl SECONDS]
                             [--draft lookup | --draft mtp --mtp SIDECAR]
                             [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N]
                             | --support [--json] | --version
@@ -50,8 +50,11 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
   cut to the largest that fits the device's free bytes
   --checkpoint-budget SIZE  host bytes one sequence's checkpoints may hold, 512M, 4G or a byte count; default 4G
   --place, --parallel and -ngl are refused: the model sits in this Mac's unified memory, in one slot
-  --cache-ram, --cache-ttl, --kv-floor and --kv-giveback are refused: no prompt cache, and every weight is
-  resident, so no K/V floor; the TTL and the give-back arrive in a later round";
+  --cache-ttl SECONDS       drop the sequence the idle slot holds after SECONDS without a request; the next
+                            request prefills again. This server has no prompt cache, so that is all that
+                            expires; 0, the default, keeps it until another request replaces it
+  --cache-ram, --kv-floor and --kv-giveback are refused: no prompt cache, and every weight is resident,
+  so no K/V floor; the give-back arrives in a later round";
 
 /// The first line of a bare start and of `--help`: what an agent runs to learn what this Mac
 /// serves, and how it starts one.
@@ -276,8 +279,9 @@ pub struct Args {
     /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`, `--output-lang-gloss`: default
     /// script filter.
     pub script_filter: Option<serve::script::ScriptFilter>,
-    /// `--checkpoint-budget` and the other cache flags, which [`CachePolicy::refuse`] held against
-    /// what this server attaches: only the checkpoint budget is ever set.
+    /// `--checkpoint-budget`, `--cache-ttl` and the other cache flags, which
+    /// [`CachePolicy::refuse`] held against what this server attaches: only the checkpoint budget
+    /// and the cache time to live are ever set.
     pub cache: CachePolicy,
     /// `--draft`: which draft the server runs beside the session.
     pub draft: Option<Draft>,
@@ -290,6 +294,22 @@ pub struct Args {
     pub mx8: Option<&'static str>,
     /// `--mmproj` and its limits: the image input the server takes; `None` takes none.
     pub image: Option<ImageInput>,
+}
+
+impl Args {
+    /// The server's slots: one, since the session is one sequence; the queue depth `--queue-depth`
+    /// gave, and the cache time to live `--cache-ttl` gave ([`CachePolicy::ttl`]), which drops the
+    /// sequence the slot holds when it has idled that long (this server keeps no prompt cache). The
+    /// one place the three `bloomery-serve-metal` starts read the options from.
+    #[must_use]
+    pub fn slots(&self) -> serve::SlotConfig {
+        serve::SlotConfig {
+            parallel: 1,
+            queue_depth: self.queue_depth,
+            cache_ttl: self.cache.ttl(),
+            ..serve::SlotConfig::default()
+        }
+    }
 }
 
 fn usage(message: impl Into<String>) -> Refusal {
@@ -583,7 +603,6 @@ mod tests {
                 "--kv-floor 8192",
                 "--kv-floor: the bloomery-serve-metal seat runs no ctx_floor (docs/support.tsv: ctx_floor na)",
             ),
-            ("--cache-ttl 60", "--cache-ttl: arrives in a later round"),
             (
                 "--kv-giveback reset",
                 "--kv-giveback: arrives in a later round",
@@ -600,10 +619,38 @@ mod tests {
             "{}",
             e.message
         );
+        // `--cache-ttl` is taken and reaches the server's slot as given; 0 and none are never.
+        // Mutants: `Args::slots` without it, the TTL's old refusal restored.
+        for (flags, want) in [
+            ("--cache-ttl 60", Some(std::time::Duration::from_secs(60))),
+            (
+                "--cache-ttl 60 --cache-ttl 5",
+                Some(std::time::Duration::from_secs(5)),
+            ),
+            ("--cache-ttl 0", None),
+            ("--port 0", None),
+        ] {
+            let slots = parsed(&format!("--hf o/r {flags}")).expect(flags).slots();
+            assert_eq!(slots.cache_ttl, want, "{flags}");
+            assert_eq!(slots.parallel, 1, "{flags}");
+        }
+        assert_eq!(
+            parsed("--hf o/r --queue-depth 3")
+                .unwrap()
+                .slots()
+                .queue_depth,
+            Some(3)
+        );
         // The usage says what the flags above say, so a flag that comes alive changes it.
         assert!(
-            !serve::cachepolicy::TTL_WIRED && !serve::cachepolicy::GIVEBACK_WIRED,
-            "USAGE says the TTL and the give-back arrive in a later round: update it"
+            !serve::cachepolicy::GIVEBACK_WIRED,
+            "USAGE says the give-back arrives in a later round: update it"
+        );
+        assert!(
+            USAGE.contains("--cache-ttl SECONDS")
+                && USAGE.contains("prefills again")
+                && !USAGE.contains("--cache-ram, --cache-ttl"),
+            "the usage says what --cache-ttl expires"
         );
         for flag in serve::flag::CACHE {
             assert!(USAGE.contains(flag), "{flag} is in the usage");

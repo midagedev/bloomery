@@ -45,7 +45,7 @@ const USAGE: &str = "usage: bloomery-serve --model kimik3 [-m PATH | --hf <repo>
                      [--host H] [--port P] [--ctx C] [--parallel 1] [--slot-ctx S] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--prefill pass|steps] \
                      [--queue-depth Q] [--slot-save-path DIR] [--output-lang LANG] \
-                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE] [--api-key KEY] \
+                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE] [--api-key KEY] \
                      [--api-key-file FNAME]";
 
 /// The placement, host load, residency, caller, expert tier node and K/V (floor, host backing)
@@ -199,6 +199,12 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
 
 /// The seat's levers (unless `read_levers` is false) and flags, checked before the model is fetched
 /// ([`super::hybrid::check`]).
-pub fn check(args: &[String], read_levers: bool) -> Result<(), GateError> {
+pub fn check(
+    args: &[String],
+    read_levers: bool,
+) -> Result<
+    bloomery_gpu_gates::bind::CheckedSeat<impl bloomery_gpu_gates::bind::HoldsCache>,
+    GateError,
+> {
     super::hybrid::check::<KimiK3>(args, read_levers)
 }

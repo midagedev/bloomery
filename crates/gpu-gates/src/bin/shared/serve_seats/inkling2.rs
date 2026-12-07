@@ -224,7 +224,7 @@ const USAGE: &str = "usage: bloomery-serve --model inkling2 [-m PATH | --hf <rep
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] \
                      [--mmproj FILE] [--image-min-tokens N] [--image-max-tokens N] \
-                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE] \
+                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE] \
                      [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget, the start screen, how a
@@ -1714,6 +1714,12 @@ impl OpenDraft {
 pub struct Args {
     seat: SeatFlags,
     vision: vision_seat::Flags,
+}
+
+impl bloomery_gpu_gates::bind::HoldsCache for Args {
+    fn cache(&self) -> &serve::cachepolicy::CachePolicy {
+        &self.seat.cache
+    }
 }
 
 /// What `--no-mmproj` is told: the shared flag parser hands every flag a value, which this

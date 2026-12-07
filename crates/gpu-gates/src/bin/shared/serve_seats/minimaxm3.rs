@@ -191,7 +191,7 @@ const USAGE: &str = "usage: bloomery-serve --model minimaxm3 [-m PATH | --hf <re
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--parallel N|auto] [--slot-ctx S] [--cache-ram MIB] \
                      [--queue-depth Q] [--slot-save-path DIR] [--output-lang LANG] \
-                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--api-key KEY] \
+                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--api-key KEY] \
                      [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget and the host set's
@@ -569,6 +569,12 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
 
 /// The seat's levers (unless `read_levers` is false) and flags, checked before the model is fetched
 /// ([`tiered::check`]).
-pub fn check(args: &[String], read_levers: bool) -> Result<(), GateError> {
-    tiered::check::<MiniMax>(args, read_levers).map(drop)
+pub fn check(
+    args: &[String],
+    read_levers: bool,
+) -> Result<
+    bloomery_gpu_gates::bind::CheckedSeat<impl bloomery_gpu_gates::bind::HoldsCache>,
+    GateError,
+> {
+    tiered::check::<MiniMax>(args, read_levers)
 }
