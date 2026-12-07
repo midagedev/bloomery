@@ -125,14 +125,38 @@
 #   gpu-gate.sh --sitting-hold down <owner>               remove it, only if it is <owner>'s
 #   gpu-gate.sh --sitting-hold path                       print the path
 # The name does not match tools/ref/lease-probe.sh's LEASE_HOLDS either: it is the sitting's second hold, the GPU one.
+# The lease. The timing lease (tools/ref/lease.sh) and a card's gate lock exclude each other from both sides, with no run waiting for the one
+# while it holds the other, so no sitting starts beside a gate and no gate starts beside a sitting (2026-12-07: a peer gate's server was still
+# loading when a sitting took the lease; tools/box.sh's guard only stops a command that begins while the lease is held, and the take saw an
+# idle card because a loading server holds no CUDA context yet):
+#   - The lease's side: lease_take, holding the lease, waits for the timing card's gate lock to be free (a shared probe, let go at once; the
+#     lock is a gate's for its binary's whole life and its children's), then for the card to hold no compute process, naming its holders every
+#     30 s, 75 at its bound; it holds no gate lock, and a gate lock held by its own ancestor is not waited for. The start block of the sitting's
+#     witness says the card was empty (`card-empty`).
+#   - This script's side: a run reads the lease after each take of its lock (take_local, take_3090, take_a6000, take_both) and again as the
+#     last act before its binary starts (start_blocked, after the run-private links): a lease taken since makes it give the lock(s) back,
+#     print a `the timing lease … was taken after this run took its card lock` line and poll again, with the same waits and the same bound
+#     (75 after CARD_BOUND, `no gate lock (<card>) was free within N s … the timing lease … was held`) as a command that came after the lease.
+#     A V4.1 loader lets its load lock go with the card and queues again. The read is the takes' own (lease_free in local mode; sitting_on per
+#     card otherwise: a lease that times the other card or no card — a CPU runner's `timing_gpu=none` — is no reason to wait); a lease that
+#     cannot be tested counts as held, as everywhere here.
+# Lock order, with the lease: lease (held) → waits for a gate lock, never holding it; a gate lock → reads the lease without blocking, and lets
+# the lock go when it is held. The edges of the waits-for graph run from a lease holder to a gate holder only, and a gate holder (a binary
+# that is running) waits for nothing here, so there is no cycle; a gate that took its lock first and read the lease free is the one a take
+# waits out (bounded by the gate's own bound), a gate that reads the lease after the take yields: the two reads are ordered (lock, then
+# lease; lease, then lock), so at least one run sees the other.
+# Kept as they are: the box's guard waits for the lease and the holds before a command starts (BLOOMERY_HOLD_OWNER passes its own hold,
+# BLOOMERY_BOX_READONLY=1 passes a read, which a gate is not); a run under timing_gpu=none passes a forced or `any` gate (a CPU runner times no
+# card); the other card of a two-card sitting is only recorded (BLOOMERY_OTHER_STRICT aborts), so the take waits for the timed cards' locks
+# alone — on a one-card box, where local mode's one lock holds the card, there is no other card and that switch has nothing to guard.
 set -uo pipefail
 # shellcheck source=tools/ref/lease-probe.sh
 source "${BASH_SOURCE[0]%/*}/ref/lease-probe.sh"
-GATE_LOCK=$LOCK_DIR/bloomery-gate.lock A6000_LOCK=$LOCK_DIR/bloomery-gate-a6000.lock LOCAL_LOCK=$LOCK_DIR/bloomery-gate-local.lock
+# GATE_LOCK, A6000_LOCK and LOCAL_LOCK are named in tools/ref/lease-probe.sh: lease_take waits on the same files (the header: The lease).
 V41_LOCK=$LOCK_DIR/bloomery-v41-load.lock V41_BOUND=1800 POLL=1 CARD_BOUND=1800
 GPU_HOLD=$LOCK_DIR/bloomery-batch.gpuhold HOLD_STALE=300
 SIT_HOLD=$LOCK_DIR/bloomery-sitting.gpuhold
-V41_QDIR=$LOCK_DIR/bloomery-v41-queue.d V41_SEQ=$LOCK_DIR/bloomery-v41-queue.seq PACE=''
+V41_QDIR=$LOCK_DIR/bloomery-v41-queue.d V41_SEQ=$LOCK_DIR/bloomery-v41-queue.seq PACE='' START_PACE='' START_DELAY=''
 EXE_LINK=''
 
 # batch_hold_read: HOLD_STATE none | up | stale (its mtime is HOLD_STALE s old or more), HOLD_OWNER (`?` when the file names none or
@@ -567,6 +591,15 @@ pace() {
   else
     sleep "$POLL"
   fi
+}
+
+# start_pace: the moment between the run's locks, link and look at the lease and its binary's start, which a test holds open. A run with
+# START_PACE (the self-test's, --test-locks only) writes `at-start` to <prefix>.ack and rests until the test writes a line to <prefix>.go.
+start_pace() {
+  [ -z "$START_DELAY" ] || sleep "$START_DELAY"
+  [ -n "$START_PACE" ] || return 0
+  echo at-start > "$START_PACE.ack"
+  read -r _ < "$START_PACE.go" || true
 }
 
 # The runner's own tests: each case runs this script with --test-locks <tmp> (the three locks under <tmp>,
@@ -1866,6 +1899,314 @@ PY
   judge_all 'a private directory that cannot be made: 73, named, the gate does not run from the shared path' "$rc" 73 \
     'gate_relink: cannot make its run-private directory \./target/release/\.run\.[0-9]+ .*Operation not permitted' '!image still'
   fi
+  if gg_part 2; then
+  # The lease taken between a run's card lock and its binary's start (start_blocked; the header: The lease). The run rests at that moment
+  # (GATE_TEST_START_PACE: it writes at-start to <prefix>.ack and waits for a line on <prefix>.go); the test takes the lease there, as a
+  # sitting that began while the gate built, queued or linked its binary. The run must give its lock back and not start its binary: before this
+  # change it started the binary under the sitting (2026-12-07, a peer gate's server on the card at a sitting's start).
+  LOC2=(BLOOMERY_BOX_CARD=local "BLOOMERY_LOCK_DIR=$t")
+  ON_LOC2="ok on this machine's card\\(s\\), the local gate lock"
+  YIELD_RE='the timing lease .* was taken after this run took its card lock \(.*\): not starting the binary under a sitting'
+  rm -rf "$t/proc"
+  mkdir -p "$t/proc"
+  proc 100 1
+  proc 101 100 holder
+  rm -f "$t/lease.card"
+  # sp_open: the pace FIFO, held open read-write here so a write never blocks and is never lost; sp_wait: until the run ($yp, the pid of the
+  # case's background run) is at its start, 1 when it ended without getting there or the failsafe passed; sp_go: lets it on. The ack is
+  # removed once seen.
+  sp_open() { rm -f "$t/sp.ack" "$t/sp.go"; mkfifo "$t/sp.go"; exec 14<> "$t/sp.go"; }
+  sp_wait() {
+    local t0=$SECONDS
+    while [ ! -e "$t/sp.ack" ]; do
+      kill -0 "$yp" 2> /dev/null || return 1
+      [ $((SECONDS - t0)) -lt "$fs" ] || return 1
+      sleep 0.05
+    done
+    rm -f "$t/sp.ack"
+  }
+  sp_go() { echo go >&14; }
+  sp_close() { exec 14>&-; rm -f "$t/sp.go" "$t/sp.ack"; }
+  # saw <file> <ERE>: waits until the run ($yp)'s output holds a line that matches; 1 when the run ended first or the failsafe passed.
+  saw() {
+    local t0=$SECONDS
+    until grep -Eq -- "$2" "$1" 2> /dev/null; do
+      kill -0 "$yp" 2> /dev/null || return 1
+      [ $((SECONDS - t0)) -lt "$fs" ] || return 1
+      sleep 0.05
+    done
+  }
+  # lock_state <file>: free or held, by a try that takes the lock for a moment (the card locks only; never the lease's file).
+  lock_state() { if (flock -n 9) 9> "$1" 2> /dev/null; then echo free; else echo held; fi; }
+  # lease_up: the test takes the lease (descriptor 7); lease_down lets it go.
+  lease_up() { exec 7> "$t/lease"; flock -x 7 || { echo "FAIL: the test cannot hold its lease file"; return 1; }; }
+  lease_down() { flock -u 7; exec 7>&-; }
+  # in order: the first match of <ERE a> is on an earlier line of $t/out than the first match of <ERE b>.
+  before() { awk -v a="$1" -v b="$2" '$0 ~ a && !x { x = NR } $0 ~ b && !y { y = NR } END { exit !(x && y && x < y) }' "$t/out"; }
+
+  # Local mode, the lease released after the yield: the run waits as a new command would and then runs, once.
+  sp_open
+  rc=0
+  GB=120 gate "$t/y1" any "$t/lease" "${LOC2[@]}" GATE_TEST_START_PACE="$t/sp" GATE_TEST_CAP=60 &
+  yp=$!
+  if ! sp_wait; then echo "FAIL yield local: the run never reached its start"; bad=$((bad + 1)); n=$((n + 1)); fi
+  n=$((n + 1))
+  if [ "$(lock_state "$t/gate-local.lock")" = held ]; then echo "ok yield local: the run holds the local lock at its start"
+  else bad=$((bad + 1)); echo "FAIL yield local: the run holds the local lock at its start: the lock was free"; fi
+  lease_up || return 1
+  sp_go
+  n=$((n + 1))
+  if saw "$t/y1" "$YIELD_RE"; then echo "ok yield local: the run read the lease taken since its lock and printed the yield line"
+  else bad=$((bad + 1)); echo "FAIL yield local: no yield line within $fs s"; sed 's/^/    | /' "$t/y1"; fi
+  n=$((n + 1))
+  if [ "$(lock_state "$t/gate-local.lock")" = free ]; then echo "ok yield local: the card lock went back while the sitting runs"
+  else bad=$((bad + 1)); echo "FAIL yield local: the card lock went back while the sitting runs: it is still held"; fi
+  n=$((n + 1))
+  if ! grep -q '^ran on' "$t/y1"; then echo "ok yield local: the binary did not start under the sitting"
+  else bad=$((bad + 1)); echo "FAIL yield local: the binary started under the held lease"; sed 's/^/    | /' "$t/y1"; fi
+  lease_down
+  sp_wait || { echo "FAIL yield local: the run never came back to its start after the lease ended"; bad=$((bad + 1)); n=$((n + 1)); }
+  sp_go
+  wait "$yp" || rc=$?
+  cp "$t/y1" "$t/out"
+  judge_all 'yield local: the lease ends, the run starts its binary once, after the yield line' "$rc" 0 "$YIELD_RE" "$ON_LOC2 \\(asked any\\)\$" '^ran on '
+  n=$((n + 1))
+  if before 'was taken after this run took its card lock' '^ran on ' && [ "$(grep -c '^ran on' "$t/out")" = 1 ]; then echo "ok yield local: the binary ran once, after the yield line"
+  else bad=$((bad + 1)); echo "FAIL yield local: the binary ran once, after the yield line"; sed 's/^/    | /' "$t/out"; fi
+  sp_close
+
+  # Local mode, the lease held to the bound: 75, the lease named in the bound's line, the binary never started.
+  sp_open
+  rc=0
+  gate "$t/y2" any "$t/lease" "${LOC2[@]}" GATE_TEST_START_PACE="$t/sp" &
+  yp=$!
+  sp_wait || { echo "FAIL yield bound: the run never reached its start"; bad=$((bad + 1)); n=$((n + 1)); }
+  lease_up || return 1
+  sp_go
+  wait "$yp" || rc=$?
+  lease_down
+  cp "$t/y2" "$t/out"
+  judge_all 'yield local, the lease held past the bound: 75, the lease named, no binary' "$rc" 75 "$YIELD_RE" \
+    'no gate lock \(local\) was free within 4 s .* \(the timing lease .* was held, which times the card\)' '!^ran on'
+  sp_close
+
+  # Forced 3090 under a lease that times the 3090: the same yield, then the forced run is refused at once (75), as a command that came later.
+  sp_open
+  rc=0
+  gate "$t/y3" 3090 "$t/lease" GATE_TEST_START_PACE="$t/sp" &
+  yp=$!
+  sp_wait || { echo "FAIL yield 3090: the run never reached its start"; bad=$((bad + 1)); n=$((n + 1)); }
+  lease_up || return 1
+  record 101 "$GPU_3090"
+  sp_go
+  wait "$yp" || rc=$?
+  lease_down
+  cp "$t/y3" "$t/out"
+  judge_all 'yield 3090: forced, a sitting that times the 3090 began: the yield line, then 75 as a new command, no binary' "$rc" 75 \
+    'taken after this run took its card lock \(a sitting that times the 3090\)' 'BLOOMERY_GATE_CARD=3090 and the timing lease .* is held by a sitting that times the 3090' '!^ran on'
+  sp_close
+
+  # Forced A6000 under a lease that times the 3090: no yield, it runs.
+  sp_open
+  rc=0
+  gate "$t/y4" a6000 "$t/lease" GATE_TEST_START_PACE="$t/sp" &
+  yp=$!
+  sp_wait || { echo "FAIL yield a6000: the run never reached its start"; bad=$((bad + 1)); n=$((n + 1)); }
+  lease_up || return 1
+  record 101 "$GPU_3090"
+  sp_go
+  wait "$yp" || rc=$?
+  lease_down
+  cp "$t/y4" "$t/out"
+  judge_all 'yield a6000: a sitting that times the 3090 is no reason for an A6000 run to wait: it runs' "$rc" 0 "^ran on $GPU_A6000\$" '!taken after this run took its card lock'
+  sp_close
+
+  # A CPU runner's lease (timing_gpu=none) holds no card: a forced run goes on.
+  sp_open
+  rc=0
+  gate "$t/y5" 3090 "$t/lease" GATE_TEST_START_PACE="$t/sp" &
+  yp=$!
+  sp_wait || { echo "FAIL yield none: the run never reached its start"; bad=$((bad + 1)); n=$((n + 1)); }
+  lease_up || return 1
+  record 101 none
+  sp_go
+  wait "$yp" || rc=$?
+  lease_down
+  cp "$t/y5" "$t/out"
+  judge_all 'yield none: a lease that times no card (a CPU runner) is no reason to wait: it runs' "$rc" 0 '^ran on ' '!taken after this run took its card lock'
+  sp_close
+
+  # Both cards: the lease is read after the two locks (take_both read none before), and again at the start.
+  rc=0
+  lease_up || return 1
+  record 101 "$GPU_3090"
+  gate "$t/out" both "$t/lease" BLOOMERY_BOX_CARD=both || rc=$?
+  lease_down
+  judge_all 'both: a lease that times a card of the pair is read after the two locks: both go back, 75 at the bound, no binary' "$rc" 75 \
+    'no gate lock \(both\) was free within 4 s .* \(the timing lease .* was held, which times the card\)' '!^ran on'
+  sp_open
+  rc=0
+  gate "$t/y6" both "$t/lease" BLOOMERY_BOX_CARD=both GATE_TEST_START_PACE="$t/sp" &
+  yp=$!
+  sp_wait || { echo "FAIL yield both: the run never reached its start"; bad=$((bad + 1)); n=$((n + 1)); }
+  lease_up || return 1
+  record 101 "$GPU_A6000"
+  sp_go
+  wait "$yp" || rc=$?
+  lease_down
+  cp "$t/y6" "$t/out"
+  judge_all 'yield both: a sitting that times the A6000 began after the two locks: the yield line, 75 at the bound, no binary' "$rc" 75 \
+    'taken after this run took its card lock \(a sitting that times the a6000\)' 'no gate lock \(both\) was free within 4 s' '!^ran on'
+  sp_close
+
+  # A V4.1 loader lets its load lock go with the card and queues again; the sitting ends and it loads once.
+  sp_open
+  rc=0
+  GB=120 gate "$t/y7" any "$t/lease" "${LOC2[@]}" BLOOMERY_GATE_V41_LOAD=1 GATE_TEST_START_PACE="$t/sp" GATE_TEST_CAP=60 &
+  yp=$!
+  sp_wait || { echo "FAIL yield V4.1: the run never reached its start"; bad=$((bad + 1)); n=$((n + 1)); }
+  n=$((n + 1))
+  if [ "$(lock_state "$t/v41-load.lock")" = held ]; then echo "ok yield V4.1: the loader holds the load lock at its start"
+  else bad=$((bad + 1)); echo "FAIL yield V4.1: the loader holds the load lock at its start: it was free"; fi
+  lease_up || return 1
+  sp_go
+  saw "$t/y7" "$YIELD_RE" || { echo "FAIL yield V4.1: no yield line within $fs s"; bad=$((bad + 1)); n=$((n + 1)); }
+  # The card lock is back; the load lock is the head's again by the next poll (a head waits for its card holding it, the header's V4.1 queue), so
+  # it is not read here.
+  n=$((n + 1))
+  if [ "$(lock_state "$t/gate-local.lock")" = free ]; then echo "ok yield V4.1: the card lock went back while the sitting runs"
+  else bad=$((bad + 1)); echo "FAIL yield V4.1: the card lock went back while the sitting runs: it is still held"; fi
+  # The ticket is written a moment after the yield line: waited for (at most 10 s), and it stays while the run waits for its card.
+  for _ in $(seq 1 100); do
+    [ "$(find "$t/v41-queue.d" -type f 2> /dev/null | wc -l | tr -d ' ')" = 1 ] && break
+    sleep 0.1
+  done
+  n=$((n + 1))
+  if [ "$(find "$t/v41-queue.d" -type f 2> /dev/null | wc -l | tr -d ' ')" = 1 ]; then echo "ok yield V4.1: the loader queues again (one ticket)"
+  else bad=$((bad + 1)); echo "FAIL yield V4.1: the loader queues again (one ticket): $(find "$t/v41-queue.d" -type f 2> /dev/null | wc -l) tickets"; fi
+  lease_down
+  sp_wait || { echo "FAIL yield V4.1: the run never came back to its start"; bad=$((bad + 1)); n=$((n + 1)); }
+  sp_go
+  wait "$yp" || rc=$?
+  cp "$t/y7" "$t/out"
+  judge_all 'yield V4.1: the sitting ends: the loader takes the load lock again and runs once' "$rc" 0 "$YIELD_RE" "$ON_LOC2 \\(asked any\\), V4\\.1 load lock\$" '^ran on '
+  sp_close
+
+  # Control: nothing taken at the start, the pace only delays: the run starts at once, with no yield line.
+  sp_open
+  rc=0
+  gate "$t/y8" any "$t/lease" "${LOC2[@]}" GATE_TEST_START_PACE="$t/sp" &
+  yp=$!
+  sp_wait || { echo "FAIL yield control: the run never reached its start"; bad=$((bad + 1)); n=$((n + 1)); }
+  sp_go
+  wait "$yp" || rc=$?
+  cp "$t/y8" "$t/out"
+  judge_all 'yield control: no lease taken, the run starts its binary and says nothing of a lease' "$rc" 0 '^ran on ' '!taken after this run took its card lock'
+  sp_close
+
+  # The race: a gate and a lease take started together, 200 times (the header's lock order: no deadlock, and no gate binary under a sitting).
+  # Each pair has a lock directory of its own (the gate's --test-locks dir, the lease side's lock names pointed at it), so the pairs run
+  # 20 at a time; the starts are staggered on a fixed sweep (the gate 0..0.15 s, the lease 0..0.81 s after the wave begins) and the gate rests
+  # 0.2 s between its card lock and its binary's start (GATE_TEST_START_DELAY), its binary holds the card 0.4 s, so the lease's take lands before
+  # the gate's lock, between its lock and its start, while its binary runs, and after it. The binary reads the lease as it starts and the
+  # lease side reads the gate lock as its sitting starts and again 0.1 s later, waiting up to 0.25 s for it (a gate that polls takes its lock for
+  # a few ms to read the lease and gives it back: a try that fails on that is no gate on the card): a binary that starts with the lease held, or
+  # a sitting that starts with the card's lock held, is a violation. Every run has a failsafe bound, so a deadlock ends the pair 124 and counts.
+  # The pairs of mutants run beside them: the lease side without its wait for the gate lock (the lease_take of before this change) must
+  # show sittings that start with a gate on the card, the gate without its read at the start (start_blocked) must show binaries that start
+  # under the lease, so a green race is a race that could have been red. GATE_RACE_TOOLS=<tools dir> runs the pairs with another tree's
+  # scripts (the untouched base, to see this race red there).
+  printf '%s\n' '#!/bin/sh' \
+    'if flock -s -n -E 75 "$BLOOMERY_LEASE_LOCK" true; then echo bin-start-lease=free >> "$RACE_DIR/events"; else echo bin-start-lease=HELD >> "$RACE_DIR/events"; fi' \
+    'sleep "${RACE_HOLD:-0.4}"' 'echo "ran on $CUDA_VISIBLE_DEVICES"' > "$t/tree/target/release/race_bin"
+  chmod +x "$t/tree/target/release/race_bin"
+  mkdir -p "$t/racebin"
+  printf '%s\n' '#!/bin/sh' 'exit 3' > "$t/racebin/systemctl"
+  chmod +x "$t/racebin/systemctl"
+  rtools=${GATE_RACE_TOOLS:-$(dirname "$self")}
+  rroot=$(cd "$rtools/.." && pwd -P)
+  # The gate-side mutant: this script with start_blocked reading the lease free always, beside the rest of the tools directory.
+  rm -rf "$t/mutg"
+  mkdir -p "$t/mutg"
+  for bf in "$rtools"/*; do [ "${bf##*/}" = gpu-gate.sh ] || ln -sf "$bf" "$t/mutg/${bf##*/}"; done
+  sed 's/^start_blocked() {$/start_blocked() { return 1; }\nstart_blocked_off() {/' "$rtools/gpu-gate.sh" > "$t/mutg/gpu-gate.sh"
+  # race_pair <dir> <k> <gate script> <real|nowait>: one pair, in the background: the gate's rc in <dir>/gate.rc, the lease side's in <dir>/lease.rc.
+  race_pair() {
+    local d=$1 k=$2 gself=$3 mode=$4 gd ld
+    gd=$(printf '0.%02d' $((k % 4 * 5)))
+    ld=$(printf '0.%02d' $((k / 4 % 10 * 9)))
+    mkdir -p "$d"
+    : > "$d/events"
+    (
+      sleep "$gd"
+      rc=0
+      TL="$d" GB=60 GATE_BIN=race_bin self="$gself" gate "$d/gate.out" any "$d/lease" BLOOMERY_BOX_CARD=local "BLOOMERY_LOCK_DIR=$d" "RACE_DIR=$d" \
+        RACE_HOLD=0.4 GATE_TEST_START_DELAY=0.2 GATE_TEST_POLL=0.05 || rc=$?
+      echo "$rc" > "$d/gate.rc"
+    ) &
+    RACE_PIDS+=($!)
+    (
+      sleep "$ld"
+      cd "$rroot" || exit 70
+      rc=0
+      env -u BLOOMERY_LEASE_HELD BLOOMERY_LEASE_LOCK="$d/lease" BLOOMERY_LOCK_DIR="$d" BLOOMERY_BOX_CARD=local TIMING_GPU="$GPU_3090" \
+        BLOOMERY_LEASE_CARD=docs/cards/selftest-lease-hold.card BLOOMERY_LEASE_PROC="$t/proc" LEASE_GATE_REPORT=1 LEASE_GATE_WAIT=60 PATH="$t/racebin:$t/bin:$PATH" \
+        timeout --kill-after=5 60 bash -c '
+          source "$1/ref/lease.sh"
+          BOX_LEASE=$2/no-box GATE_LOCK=$2/gate-local.lock LOCAL_LOCK=$2/gate-local.lock
+          [ "$3" != nowait ] || lease_gate_idle() { :; }
+          probe() { if flock -s -w 0.25 -E 75 "$2/gate-local.lock" true; then echo body-card=empty >> "$2/events"; else echo body-card=HELD >> "$2/events"; fi; }
+          lease_take
+          probe "$@"
+          sleep 0.1
+          probe "$@"' _ "$rtools" "$d" "$mode" > "$d/lease.out" 2>&1 || rc=$?
+      echo "$rc" > "$d/lease.rc"
+    ) &
+    RACE_PIDS+=($!)
+  }
+  # race_group <name> <pairs> <gate script> <mode>: the pairs in waves of 20, then the counts in RACE_*.
+  race_group() {
+    local name=$1 pairs=$2 gself=$3 mode=$4 k=0 w
+    RACE_PIDS=()
+    while [ "$k" -lt "$pairs" ]; do
+      for w in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        [ "$k" -lt "$pairs" ] || break
+        race_pair "$t/race-$name/$k" "$k" "$gself" "$mode"
+        k=$((k + 1))
+      done
+      wait "${RACE_PIDS[@]}" 2> /dev/null || true
+      RACE_PIDS=()
+    done
+    local d
+    RACE_START_HELD=0 RACE_BODY_HELD=0 RACE_BAD_RC=0 RACE_RAN_NOT_ONCE=0 RACE_YIELDS=0
+    for d in "$t/race-$name"/*; do
+      RACE_START_HELD=$((RACE_START_HELD + $(grep -c 'bin-start-lease=HELD' "$d/events")))
+      RACE_BODY_HELD=$((RACE_BODY_HELD + $(grep -c 'body-card=HELD' "$d/events")))
+      [ "$(cat "$d/gate.rc" 2> /dev/null)" = 0 ] && [ "$(cat "$d/lease.rc" 2> /dev/null)" = 0 ] || RACE_BAD_RC=$((RACE_BAD_RC + 1))
+      [ "$(grep -c '^bin-start-lease=' "$d/events")" = 1 ] || RACE_RAN_NOT_ONCE=$((RACE_RAN_NOT_ONCE + 1))
+      ! grep -q 'was taken after this run took its card lock' "$d/gate.out" 2> /dev/null || RACE_YIELDS=$((RACE_YIELDS + 1))
+    done
+    echo "race $name: $pairs pairs; the gate yielded in $RACE_YIELDS; binaries that started under the lease: $RACE_START_HELD; sittings that started with the card's lock held: $RACE_BODY_HELD; pairs that did not end 0: $RACE_BAD_RC; pairs whose binary did not start once: $RACE_RAN_NOT_ONCE"
+  }
+  racecheck() { # <name> <ok if 0 rc> <message>
+    n=$((n + 1))
+    if [ "$2" = 0 ]; then echo "ok $1"; else bad=$((bad + 1)); echo "FAIL $1: $3"; fi
+  }
+  rm -rf "$t"/race-*
+  race_group real 200 "$rtools/gpu-gate.sh" real
+  racecheck 'race, 200 pairs: no pair hangs or ends red, and every binary starts once (no deadlock)' "$((RACE_BAD_RC + RACE_RAN_NOT_ONCE))" "$RACE_BAD_RC pairs did not end 0, $RACE_RAN_NOT_ONCE binaries did not start once (see $t/race-real)"
+  # A binary may read the lease held at its start only inside the milliseconds between the gate's last read and its exec (the lease side then
+  # waits for it, which the next check judges): a tenth of the pairs at most, where the gate without the read shows a third.
+  REAL_START_HELD=$RACE_START_HELD
+  racecheck 'race, 200 pairs: binaries that start under the lease are the exception (the ms between the last read and exec): a tenth at most' "$((REAL_START_HELD * 10 <= 200 ? 0 : 1))" "$REAL_START_HELD of 200 binaries read the lease held at their start"
+  racecheck 'race, 200 pairs: no sitting starts with a gate lock held' "$RACE_BODY_HELD" "$RACE_BODY_HELD sittings read the card's lock held"
+  racecheck 'race, 200 pairs: the gate yielded in some (the start read is exercised)' "$((RACE_YIELDS > 0 ? 0 : 1))" 'no pair made the gate yield'
+  race_group mutant-lease-no-wait 60 "$rtools/gpu-gate.sh" nowait
+  racecheck 'race mutant, the lease side without its wait: sittings start with the card held' "$((RACE_BODY_HELD > 0 ? 0 : 1))" 'no sitting met a gate on the card: the race cannot see the missing wait'
+  race_group mutant-gate-no-read 60 "$t/mutg/gpu-gate.sh" real
+  racecheck 'race mutant, the gate without its read at the start: a tenth of the binaries and 4x the real rate start under the lease' "$((RACE_START_HELD * 10 >= 60 && RACE_START_HELD * 200 > 4 * REAL_START_HELD * 60 ? 0 : 1))" "$RACE_START_HELD of 60 binaries started under the lease (real: $REAL_START_HELD of 200): the race cannot see the missing read"
+  rm -rf "$t"/race-*
+  fi
   if gg_part 3; then
   case_ 'BLOOMERY_V41_PRED_S not whole seconds: 64, named' 64 "BLOOMERY_V41_PRED_S is whole seconds .* got '2m'" 3090 "$t/lease" BLOOMERY_V41_PRED_S=2m
   # The tier. A fixture load takes no V4.1 load lock — only when its model is the file box.sh resolved: the lock file is not opened
@@ -2665,6 +3006,12 @@ if [ "${1:-}" = --test-locks ]; then
   fi
   # GATE_TEST_PACE=<FIFO prefix>: a loader whose polls the test paces (the pace function); only here is the variable read.
   PACE=${GATE_TEST_PACE:-}
+  # GATE_TEST_START_PACE=<FIFO prefix>: a run that rests between its last look at the card lock and its binary's start (start_pace); only here.
+  START_PACE=${GATE_TEST_START_PACE:-}
+  # GATE_TEST_START_DELAY=<s, fractional>: the same moment lasts that long (a race test widens the window it aims at); GATE_TEST_POLL=<s>: the polls rest
+  # that long (sleep is the only reader of POLL), so a race of many short runs does not spend a second on each yield. Only here.
+  START_DELAY=${GATE_TEST_START_DELAY:-}
+  [ -z "${GATE_TEST_POLL:-}" ] || POLL=$GATE_TEST_POLL
   shift 2
 # On the box (the header) every run but the self-test's takes the locks under /root.
 # PIN(2026-11-17): BLOOMERY_BOX_CARD=local no longer ends here on the box. The box holds one card now and its environment file declares the cards in
@@ -2981,6 +3328,7 @@ take_a6000() {
     refuse_forced a6000
   elif [ "$CARD" = any ]; then
     sitting_on a6000 || src=$?
+    [ "$src" = 1 ] || LEASE_WAIT=1
     if [ "$src" != 1 ] || ! a6000_idle; then
       flock -u 8
       return 1
@@ -2998,6 +3346,7 @@ take_3090() {
     sitting_on 3090 || src=$?
     if [ "$src" != 1 ]; then
       flock -u 9
+      LEASE_WAIT=1
       return 1
     fi
   fi
@@ -3009,9 +3358,36 @@ take_local() {
   flock -n 9 || return 1
   if ! lease_free; then
     flock -u 9
+    LEASE_WAIT=1
     return 1
   fi
   GOT=local
+}
+# start_blocked: the last look at the lease, right before the binary starts (the header: The lease). 0 when the timing lease is now held
+# and times a card this run holds, or its timing card is in doubt, or it cannot be tested: the run lets its card lock go and waits as a new
+# command would; 1 when it is free, times the other card, or times none. The same reads the takes make (sitting_on, lease_free), so a
+# run a take let through is stopped only by a lease taken since. SITTING_WHY names the cause for the line.
+start_blocked() {
+  local c rc
+  case "$GOT" in
+    local)
+      lease_free && return 1
+      SITTING_WHY="the timing lease is held, or cannot be tested (this machine's one card is the timing card)"
+      return 0 ;;
+    3090 | a6000 | both)
+      for c in 3090 a6000; do
+        case "$GOT:$c" in both:* | 3090:3090 | a6000:a6000) ;; *) continue ;; esac
+        rc=0
+        sitting_on "$c" || rc=$?
+        case $rc in
+          0) return 0 ;;
+          1) ;;
+          *) SITTING_WHY="the timing lease cannot be tested (above)"; return 0 ;;
+        esac
+      done
+      return 1 ;;
+  esac
+  return 1
 }
 # take_card: one try, without blocking, at the card lock(s) this run asked for; GOT names what it holds, empty when none.
 take_card() {
@@ -3033,7 +3409,16 @@ take_both() {
   GOT=
   if flock -w "$left" 9; then
     left=$((left - (SECONDS - start)))
-    if flock -w "$((left > 0 ? left : 1))" 8; then GOT=both; else flock -u 9; fi
+    if flock -w "$((left > 0 ? left : 1))" 8; then
+      GOT=both
+      # Both locks held, then the lease, as every take reads it: a two-card run took no look at it before this one.
+      if start_blocked; then
+        LEASE_WAIT=1
+        drop_card
+      fi
+    else
+      flock -u 9
+    fi
   fi
 }
 drop_card() {
@@ -3058,124 +3443,151 @@ drop_card() {
 # The batch hold (the header) is read first in every poll, before the queue and before any lock: a run under a hold holds nothing while
 # it waits (a head lets the load lock go), and a gate already polling cannot slip in between a batch's items.
 GOT=
-CARD_W=0 LOAD_W=0 HOLD_W=0 SIT_W=0 why='' said=-60 hsaid=-60 ssaid=-60 csaid=-60 qsaid=-60 last=$SECONDS HAVE7=0 qnote=''
+CARD_W=0 LOAD_W=0 HOLD_W=0 SIT_W=0 why='' said=-60 hsaid=-60 ssaid=-60 csaid=-60 qsaid=-60 last=$SECONDS HAVE7=0 qnote='' LEASE_WAIT=0
 try_cards() {
   if [ "$CARD" = both ]; then take_both; else take_card; fi
 }
-while :; do
-  why=
-  if batch_hold_blocks; then
-    why=hold
-    if [ "$HAVE7" = 1 ]; then
-      flock -u 7
-      HAVE7=0
-    fi
-  elif sit_hold_blocks; then
-    why=sitting
-    if [ "$HAVE7" = 1 ]; then
-      flock -u 7
-      HAVE7=0
-    fi
-  elif [ "$V41" = 1 ]; then
-    if [ "$HAVE7" = 0 ]; then
-      v41_standing "${TICKET##*/}" || true
-      if [ "$Q_POS" = 0 ]; then
-        echo "gpu-gate.sh: $NAME: its V4.1 queue ticket $TICKET is gone (removed by hand, or a reader read this process as dead) — not queueing again (rc 75)" >&2
-        exit 75
-      elif [ "$Q_POS" != 1 ]; then
-        why=queue
-      elif flock -n 7; then
-        HAVE7=1
-      else
-        why=load
+# poll_for_card: one pass of the polls above, ending with the card lock(s) held (GOT) and the load lock too for a V4.1 loader, or with the run
+# ended by a bound (75). Every wait it makes holds nothing but the head's load lock; the pass after a yield (start_blocked, below) enters it again.
+poll_for_card() {
+  while :; do
+    why=
+    LEASE_WAIT=0
+    if batch_hold_blocks; then
+      why=hold
+      if [ "$HAVE7" = 1 ]; then
+        flock -u 7
+        HAVE7=0
       fi
-    fi
-    if [ -z "$why" ]; then
+    elif sit_hold_blocks; then
+      why=sitting
+      if [ "$HAVE7" = 1 ]; then
+        flock -u 7
+        HAVE7=0
+      fi
+    elif [ "$V41" = 1 ]; then
+      if [ "$HAVE7" = 0 ]; then
+        v41_standing "${TICKET##*/}" || true
+        if [ "$Q_POS" = 0 ]; then
+          echo "gpu-gate.sh: $NAME: its V4.1 queue ticket $TICKET is gone (removed by hand, or a reader read this process as dead) — not queueing again (rc 75)" >&2
+          exit 75
+        elif [ "$Q_POS" != 1 ]; then
+          why=queue
+        elif flock -n 7; then
+          HAVE7=1
+        else
+          why=load
+        fi
+      fi
+      if [ -z "$why" ]; then
+        try_cards
+        [ -n "$GOT" ] || why=card
+      fi
+    else
       try_cards
       [ -n "$GOT" ] || why=card
     fi
-  else
-    try_cards
-    [ -n "$GOT" ] || why=card
+    [ -n "$why" ] || break
+    if [ "$why" = hold ] && [ "${BLOOMERY_HOLD_YIELD:-0}" = 1 ]; then
+      echo "gpu-gate.sh: $NAME: the batch hold $GPU_HOLD (owner $HOLD_OWNER) is up: yielding at the first probe (BLOOMERY_HOLD_YIELD=1), not waiting for it — contention, not a red gate (rc 75)" >&2
+      exit 75
+    fi
+    if [ "$why" = hold ] && [ $((HOLD_W - hsaid)) -ge 60 ]; then
+      up_s='?'
+      [ -z "$HOLD_SINCE" ] || up_s=$(($(date +%s) - HOLD_SINCE))
+      echo "[batch-hold] $(now) $NAME waits: a landing batch holds the GPUs ($GPU_HOLD, owner $HOLD_OWNER, up $up_s s, refreshed $HOLD_AGE s ago), holding no lock; ${HOLD_W} s so far, at most ${CARD_BOUND} s with the lock waits" >&2
+      hsaid=$HOLD_W
+    fi
+    if [ "$why" = sitting ] && [ $((SIT_W - ssaid)) -ge 60 ]; then
+      up_s='?'
+      [ -z "$SIT_SINCE" ] || up_s=$(($(date +%s) - SIT_SINCE))
+      echo "[sitting-hold] $(now) $NAME waits: a release sitting holds the cards ($SIT_HOLD, owner $SIT_OWNER, cards $SIT_CARDS, pid $SIT_PID, up $up_s s), holding no lock; ${SIT_W} s so far, at most ${CARD_BOUND} s with the lock waits" >&2
+      ssaid=$SIT_W
+    fi
+    if [ "$why" = card ] && [ $((CARD_W - csaid)) -ge 60 ]; then
+      echo "gpu-gate.sh: $NAME waits for the gate lock ($CARD), holding $([ "$HAVE7" = 1 ] && echo 'the V4.1 load lock' || echo 'no lock'); ${CARD_W} s so far, at most ${CARD_BOUND} s with the other waits$([ "$LEASE_WAIT" = 0 ] || echo "; the timing lease $LEASE_LOCK is held, which times the card")" >&2
+      csaid=$CARD_W
+    fi
+    if { [ "$why" = queue ] || [ "$why" = load ]; } && [ $((LOAD_W - qsaid)) -ge 60 ]; then
+      queued_say
+      qsaid=$LOAD_W
+    fi
+    if [ "$why" = load ] && [ $((LOAD_W - said)) -ge 60 ]; then
+      echo "gpu-gate.sh: $NAME waits for the V4.1 load lock $V41_LOCK (another run is loading V4.1), holding no gate lock; ${LOAD_W} s so far, its holders:" >&2
+      lease_holders "$V41_LOCK" >&2
+      said=$LOAD_W
+    fi
+    pace
+    spent=$((SECONDS - last)) last=$SECONDS
+    case $why in
+      card) CARD_W=$((CARD_W + spent)) ;;
+      hold) HOLD_W=$((HOLD_W + spent)) ;;
+      sitting) SIT_W=$((SIT_W + spent)) ;;
+      *) LOAD_W=$((LOAD_W + spent)) ;;
+    esac
+    # The hold's seconds and the card lock's share CARD_BOUND: a batch's hold is a wait for the cards, as the card lock is.
+    if [ $((CARD_W + HOLD_W + SIT_W)) -ge "$CARD_BOUND" ] && [ "$why" = card ]; then
+      echo "gpu-gate.sh: no gate lock ($CARD) was free within ${CARD_BOUND} s — contention, not a red gate$([ "$LEASE_WAIT" = 0 ] || echo " (the timing lease $LEASE_LOCK was held, which times the card)")" >&2
+      exit 75
+    fi
+    if [ $((CARD_W + HOLD_W + SIT_W)) -ge "$CARD_BOUND" ] && [ "$why" = hold ]; then
+      echo "gpu-gate.sh: $NAME: the batch hold $GPU_HOLD (owner $HOLD_OWNER) was still up after ${HOLD_W} s (CARD_BOUND ${CARD_BOUND} s) — contention, not a red gate (rc 75)" >&2
+      exit 75
+    fi
+    if [ $((CARD_W + HOLD_W + SIT_W)) -ge "$CARD_BOUND" ] && [ "$why" = sitting ]; then
+      echo "gpu-gate.sh: $NAME: the sitting hold $SIT_HOLD (owner $SIT_OWNER, cards $SIT_CARDS) was still up after ${SIT_W} s (CARD_BOUND ${CARD_BOUND} s) — contention, not a red gate (rc 75)" >&2
+      exit 75
+    fi
+    if [ "$LOAD_W" -ge "$V41_BOUND" ] && { [ "$why" = load ] || [ "$why" = queue ]; }; then
+      [ "$why" != queue ] || qnote="; queued at $Q_POS of $Q_N (head: $Q_HEAD_ITEM $Q_HEAD_OWNER)"
+      echo "gpu-gate.sh: $NAME: the V4.1 load lock $V41_LOCK was not free within ${V41_BOUND} s — contention, not a red gate (rc 75)$qnote" >&2
+      exit 75
+    fi
+  done
+}
+# One pass per take of the card lock(s). A pass that finds, right before the binary starts, that the timing lease was taken after its take
+# (start_blocked: a sitting began while this run built, queued or linked its binary) gives the lock(s) back and polls again, as a command
+# that came after the lease would: the sitting waits for a lock the gate lets go, not for a binary that starts under it.
+EXE_SHARED=$EXE
+while :; do
+  poll_for_card
+  # What the last poll spent (take_both's blocking) was a wait for the card lock.
+  CARD_W=$((CARD_W + SECONDS - last))
+  ticket_drop
+  if [ "$GOT" = a6000 ] || [ "$CARD" = any ]; then
+    U=$(uuid_of "$([ "$GOT" = a6000 ] && echo A6000 || echo 3090)")
+    [ -n "$U" ] || { echo "gpu-gate.sh: the $GOT lookup failed" >&2; exit 75; }
+    export CUDA_VISIBLE_DEVICES=$U
   fi
-  [ -n "$why" ] || break
-  if [ "$why" = hold ] && [ "${BLOOMERY_HOLD_YIELD:-0}" = 1 ]; then
-    echo "gpu-gate.sh: $NAME: the batch hold $GPU_HOLD (owner $HOLD_OWNER) is up: yielding at the first probe (BLOOMERY_HOLD_YIELD=1), not waiting for it — contention, not a red gate (rc 75)" >&2
-    exit 75
+  # Every lock is held: the binary's card-byte invariant refuses a reading past its plan (crates/gpu-gates/src/card_bytes.rs).
+  export BLOOMERY_CARD_HELD=1
+  exe_link
+  start_pace
+  start_blocked || break
+  echo "gpu-gate.sh: $NAME: the timing lease $LEASE_LOCK was taken after this run took its card lock ($SITTING_WHY): not starting the binary under a sitting — the card lock goes back and the run waits as a new command would (contention, not a red gate; 75 after ${CARD_BOUND} s of waiting)" >&2
+  drop_card
+  rm -rf -- "$EXE_LINK"
+  EXE_LINK=
+  EXE=$EXE_SHARED
+  unset BLOOMERY_CARD_HELD
+  if [ "$V41" = 1 ]; then
+    # The load lock goes too (a head holding it waits for nothing): the loader queues again, behind those that queued meanwhile.
+    [ "$HAVE7" = 0 ] || flock -u 7
+    HAVE7=0
+    ticket_write "$@"
   fi
-  if [ "$why" = hold ] && [ $((HOLD_W - hsaid)) -ge 60 ]; then
-    up_s='?'
-    [ -z "$HOLD_SINCE" ] || up_s=$(($(date +%s) - HOLD_SINCE))
-    echo "[batch-hold] $(now) $NAME waits: a landing batch holds the GPUs ($GPU_HOLD, owner $HOLD_OWNER, up $up_s s, refreshed $HOLD_AGE s ago), holding no lock; ${HOLD_W} s so far, at most ${CARD_BOUND} s with the lock waits" >&2
-    hsaid=$HOLD_W
-  fi
-  if [ "$why" = sitting ] && [ $((SIT_W - ssaid)) -ge 60 ]; then
-    up_s='?'
-    [ -z "$SIT_SINCE" ] || up_s=$(($(date +%s) - SIT_SINCE))
-    echo "[sitting-hold] $(now) $NAME waits: a release sitting holds the cards ($SIT_HOLD, owner $SIT_OWNER, cards $SIT_CARDS, pid $SIT_PID, up $up_s s), holding no lock; ${SIT_W} s so far, at most ${CARD_BOUND} s with the lock waits" >&2
-    ssaid=$SIT_W
-  fi
-  if [ "$why" = card ] && [ $((CARD_W - csaid)) -ge 60 ]; then
-    echo "gpu-gate.sh: $NAME waits for the gate lock ($CARD), holding $([ "$HAVE7" = 1 ] && echo 'the V4.1 load lock' || echo 'no lock'); ${CARD_W} s so far, at most ${CARD_BOUND} s with the other waits" >&2
-    csaid=$CARD_W
-  fi
-  if { [ "$why" = queue ] || [ "$why" = load ]; } && [ $((LOAD_W - qsaid)) -ge 60 ]; then
-    queued_say
-    qsaid=$LOAD_W
-  fi
-  if [ "$why" = load ] && [ $((LOAD_W - said)) -ge 60 ]; then
-    echo "gpu-gate.sh: $NAME waits for the V4.1 load lock $V41_LOCK (another run is loading V4.1), holding no gate lock; ${LOAD_W} s so far, its holders:" >&2
-    lease_holders "$V41_LOCK" >&2
-    said=$LOAD_W
-  fi
-  pace
-  spent=$((SECONDS - last)) last=$SECONDS
-  case $why in
-    card) CARD_W=$((CARD_W + spent)) ;;
-    hold) HOLD_W=$((HOLD_W + spent)) ;;
-    sitting) SIT_W=$((SIT_W + spent)) ;;
-    *) LOAD_W=$((LOAD_W + spent)) ;;
-  esac
-  # The hold's seconds and the card lock's share CARD_BOUND: a batch's hold is a wait for the cards, as the card lock is.
-  if [ $((CARD_W + HOLD_W + SIT_W)) -ge "$CARD_BOUND" ] && [ "$why" = card ]; then
-    echo "gpu-gate.sh: no gate lock ($CARD) was free within ${CARD_BOUND} s — contention, not a red gate" >&2
-    exit 75
-  fi
-  if [ $((CARD_W + HOLD_W + SIT_W)) -ge "$CARD_BOUND" ] && [ "$why" = hold ]; then
-    echo "gpu-gate.sh: $NAME: the batch hold $GPU_HOLD (owner $HOLD_OWNER) was still up after ${HOLD_W} s (CARD_BOUND ${CARD_BOUND} s) — contention, not a red gate (rc 75)" >&2
-    exit 75
-  fi
-  if [ $((CARD_W + HOLD_W + SIT_W)) -ge "$CARD_BOUND" ] && [ "$why" = sitting ]; then
-    echo "gpu-gate.sh: $NAME: the sitting hold $SIT_HOLD (owner $SIT_OWNER, cards $SIT_CARDS) was still up after ${SIT_W} s (CARD_BOUND ${CARD_BOUND} s) — contention, not a red gate (rc 75)" >&2
-    exit 75
-  fi
-  if [ "$LOAD_W" -ge "$V41_BOUND" ] && { [ "$why" = load ] || [ "$why" = queue ]; }; then
-    [ "$why" != queue ] || qnote="; queued at $Q_POS of $Q_N (head: $Q_HEAD_ITEM $Q_HEAD_OWNER)"
-    echo "gpu-gate.sh: $NAME: the V4.1 load lock $V41_LOCK was not free within ${V41_BOUND} s — contention, not a red gate (rc 75)$qnote" >&2
-    exit 75
-  fi
+  last=$SECONDS
 done
-# What the last poll spent (take_both's blocking) was a wait for the card lock.
-CARD_W=$((CARD_W + SECONDS - last))
-ticket_drop
 # The waits are not the gate's time: tools/gate-batch.sh subtracts these lines' seconds from the item's times row.
 [ "$HOLD_W" = 0 ] || echo "gpu-gate.sh: waited ${HOLD_W} s for the batch hold" >&2
 [ "$SIT_W" = 0 ] || echo "gpu-gate.sh: waited ${SIT_W} s for the sitting hold" >&2
 [ "$CARD_W" = 0 ] || echo "gpu-gate.sh: waited ${CARD_W} s for the gate lock ($CARD)" >&2
 [ "$LOAD_W" = 0 ] || echo "gpu-gate.sh: waited ${LOAD_W} s for the V4.1 load lock" >&2
-if [ "$GOT" = a6000 ] || [ "$CARD" = any ]; then
-  U=$(uuid_of "$([ "$GOT" = a6000 ] && echo A6000 || echo 3090)")
-  [ -n "$U" ] || { echo "gpu-gate.sh: the $GOT lookup failed" >&2; exit 75; }
-  export CUDA_VISIBLE_DEVICES=$U
-fi
 case $GOT in
   both) ON='both cards, both gate locks' ;;
   local) ON="this machine's card(s), the local gate lock" ;;
   *) ON="the $GOT" ;;
 esac
-# Every lock is held: the binary's card-byte invariant refuses a reading past its plan (crates/gpu-gates/src/card_bytes.rs).
-export BLOOMERY_CARD_HELD=1
-exe_link
 echo "gpu-gate.sh: $NAME on $ON (asked $([ "$CARD" = local ] && echo "$ASK" || echo "$CARD"))$([ "$V41" = 0 ] || echo ', V4.1 load lock')$TIER_NOTE" >&2
 # The run's own wall, its locks' waits outside it, is the closing line: a recipe that runs several
 # binaries, or one binary several times, is read per run.

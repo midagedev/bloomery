@@ -12,9 +12,11 @@
 #
 # What it owns, so that the runners cannot drift apart:
 #   the lease's take: its descriptor (9), the 30-minute wait, exit 75 when the wait runs out;
-#   the take's timing-card check (lease_gpu_idle): the machine lock excludes lease runners only, so
-#   a compute process that started before the lease is waited out — the lease held — or the run ends
-#   at 75, and an nvidia-smi that cannot read the card ends it at 69;
+#   the take's timing-card check (lease_gate_idle, then lease_gpu_idle): the machine lock excludes lease
+#   runners only, so a gate that started before the lease (its card lock held, its server perhaps still
+#   loading and invisible to nvidia-smi) and a compute process that started before it are waited out —
+#   the lease held — or the run ends at 75; an nvidia-smi that cannot read the card ends it at 69, a gate
+#   lock that cannot be tested at 70;
 #   the read side, from tools/ref/lease-probe.sh, which this file sources first: the lease's file
 #   (LEASE_LOCK), its probe (lease_free, a shared lock), the holds (/root/bloomery-<owner>-hold),
 #   tools/box.sh's guard (lease_guard) and naming the lease's holder to a waiter (lease_holders);
@@ -34,10 +36,11 @@
 #   64   a refused value or use (a bound, a handle, a lease taken inside lease-hold.sh, a lease file override on the box)
 #   66   the tree of this file, and so its card, is not found
 #   69   nvidia-smi cannot be read, so the timing card's emptiness is unknown
-#   70   a failure of the runner's own: a capture directory, a cleanup that failed or had no budget
+#   70   a failure of the runner's own: a capture directory, a cleanup that failed or had no budget, a gate lock
+#        that cannot be tested (lease_gate_idle)
 #   74   a FIFO that never paired: lease_reader_wait stopped a reader whose writer never opened it (lease_filter returns
 #        it unless the command failed first); gate-bound.sh's bounded returns it when it gave up opening the write end
-#   75   contention: the lease or a card did not come free within its wait
+#   75   contention: the lease, the timing card's gate lock or the card did not come free within its wait
 #   a card refusal ends the runner with tools/ref/card.py's code (it lists them; never 75)
 #
 # Witness fields. `witness <tag>` prints the runner's WITNESS list in order; the first entry is a
@@ -48,7 +51,11 @@
 #   head-epoch      --- witness <tag> <utc> epoch <seconds> ---
 #   head-load       --- witness <tag> <utc> load=<1 5 15> io=<some avg10> gpu=<utilization per card>
 #   card            the timing card's lines: timing-card.sh's witness_card; an apps line of a card
-#                   this run times ends with ` [timing-card-busy]` when it lists a process
+#                   this run times ends with ` [timing-card-busy]` when it lists a process; the `pre`
+#                   block ends with the take's `card-empty` line
+#   card-empty      the `pre` block only: what lease_take found on the timing card (the gate lock(s) free, no
+#                   compute process, read when and by whom); empty for a run that times no card. `card` prints
+#                   it too, so a runner lists one of the two
 #   loadavg pressure-cpu pressure-io pressure-io-avg10
 #   gpus            index, name, utilization and power of every card
 #   gpu-apps        the compute processes on every card
@@ -113,15 +120,38 @@ LEASE_CARDS_RECORD=1
 # A compute process on a card this run times voids the numbers: a gate that started before the
 # lease (gpu-gate.sh refuses a new gate on the timing card only while the lease is held, so a
 # pre-lease process is the hole), a hung one inside the gate runners' 900 s + 10 s bound.
-# lease_gpu_idle waits such a process out, polling every LEASE_GPU_POLL s and reprinting the holder
-# list every LEASE_GPU_REPORT s, for up to LEASE_GPU_WAIT s (inside which a hung gate ends), the
-# lease held while it waits; still busy at the end is contention (75), and an nvidia-smi that is
-# missing or fails is a card whose emptiness cannot be read, so the run ends (69). Not BLOOMERY_*
-# names — those are the binaries', refused by name when the levers registry does not know them;
-# these are the lease's own, and its self-test scales its waits with them.
+# The take closes it in two looks, both with the lease held (a gate that reads it held yields, so
+# nothing new starts while the take waits), the first before the second:
+#   lease_gate_idle waits for the timing card's gate lock (tools/gpu-gate.sh's, named in lease-probe.sh)
+#   to be free: a gate holds it for its binary's whole life and every child's, a server still loading
+#   its host set included — which holds no CUDA context yet, so nvidia-smi lists nothing (2026-12-07,
+#   the cache046 B0 sitting: the take read the card idle at 11:33:07Z, the first witness block of that
+#   second listed a peer gate's `bloomery-serve` on it, and the sitting's server loaded short, `card
+#   bytes phase=load verdict=past`). LEASE_GATE_WAIT s at most, 1800 (a gate's bound is 900 s, and a
+#   quantize gate sets its own); still held at the end is contention (75), a lock that cannot be
+#   tested ends the run (70).
+#   lease_gpu_idle waits for any other compute process on the card — a non-gate one (a service,
+#   a binary a gate did not start) or one of ours — polling every LEASE_GPU_POLL s and reprinting the
+#   holder list every LEASE_GPU_REPORT s, for up to LEASE_GPU_WAIT s (inside which a hung gate ends);
+#   still busy at the end is contention (75), and an nvidia-smi that is missing or fails is a card
+#   whose emptiness cannot be read, so the run ends (69).
+# Lock order. The lease holder waits for the gate lock holding the lease, and never holds a gate lock
+# (its probe is a shared lock let go at once). A gate holding a gate lock never waits for the lease: it
+# reads it (gpu-gate.sh, after its lock and again right before its binary starts) and lets the lock
+# go when it is held. So no wait runs in a circle, and a gate that takes its lock before the lease is
+# taken is the one the take waits out, a gate that reads the lease after it is the one that yields.
+# A gate lock held by an ancestor of this runner (tools/ref/dump-draft.sh takes the 3090's lock, then
+# the lease) is the run's own and is not waited for. Not BLOOMERY_* names — those are the binaries',
+# refused by name when the levers registry does not know them; these are the lease's own, and its
+# self-test scales its waits with them.
 LEASE_GPU_WAIT=${LEASE_GPU_WAIT:-900}
 LEASE_GPU_POLL=${LEASE_GPU_POLL:-15}
-LEASE_GPU_REPORT=${LEASE_GPU_REPORT:-60}
+LEASE_GPU_REPORT=${LEASE_GPU_REPORT:-30}
+LEASE_GATE_WAIT=${LEASE_GATE_WAIT:-1800}
+LEASE_GATE_REPORT=${LEASE_GATE_REPORT:-30}
+# What the take saw, for its `[lease] timing card empty` line and the witness's start block (`card-empty`): empty until a take
+# of a run that times a card has finished both looks.
+LEASE_CARD_EMPTY=''
 
 # lease_pid_is_ours <pid>: 0 when <pid> is this runner's own process — the one rule the card guards
 # share (lease_gpu_idle here, guard_other and guard_cards in timing-card.sh). A load group
@@ -231,8 +261,10 @@ __lease_gpu_holders() {
   done <<< "$2"
 }
 
+LEASE_GPU_SEEN=''
 lease_gpu_idle() {
   local uuid waited reported pids v
+  LEASE_GPU_SEEN=''
   [ -n "${TIMING_GPU:-}" ] || return 0
   for v in LEASE_GPU_WAIT LEASE_GPU_POLL LEASE_GPU_REPORT; do
     case ${!v} in
@@ -264,8 +296,10 @@ lease_gpu_idle() {
       if [ -z "$__witness_out" ]; then
         if [ "$waited" = 0 ]; then
           echo "[lease] timing card idle: $uuid"
+          LEASE_GPU_SEEN+="${LEASE_GPU_SEEN:+; }no compute process on $uuid"
         else
           echo "[lease] timing card idle after ${waited} s: $uuid"
+          LEASE_GPU_SEEN+="${LEASE_GPU_SEEN:+; }no compute process on $uuid after ${waited} s"
         fi
         break
       fi
@@ -287,6 +321,146 @@ lease_gpu_idle() {
       fi
     done
   done
+}
+# lease_gate_locks: the gate lock file(s) of the card(s) this run times, one per line (a path may hold a space). In local mode
+# (tools/box.sh's, BLOOMERY_BOX_CARD=local, or timing-card.sh's TIMING_LOCAL) one lock holds every card of the machine: the gate lock itself
+# on the box, LOCAL_LOCK elsewhere, as tools/gpu-gate.sh takes it. Otherwise the 3090's lock for the 3090, the A6000's for the A6000, by the
+# UUIDs tools/ref/cards.sh resolved for whoever sourced this file; a timing card neither names (or names that cannot be resolved) is a
+# doubt, read as every card: all three locks.
+lease_gate_locks() {
+  local uuid f
+  if [ "${BLOOMERY_BOX_CARD:-}" = local ] || [ -n "${TIMING_LOCAL:-}" ]; then
+    if on_box; then printf '%s\n' "$GATE_LOCK"; else printf '%s\n' "$LOCAL_LOCK"; fi
+    return 0
+  fi
+  for uuid in ${TIMING_GPU:-} ${TIMING_GPU2:-}; do
+    if [ -n "${GPU_3090:-}" ] && [ "$uuid" = "$GPU_3090" ]; then
+      printf '%s\n' "$GATE_LOCK"
+    elif [ -n "${GPU_A6000:-}" ] && [ "$uuid" = "$GPU_A6000" ]; then
+      printf '%s\n' "$A6000_LOCK"
+    else
+      printf '%s\n' "$GATE_LOCK" "$A6000_LOCK" "$LOCAL_LOCK"
+    fi
+  done | awk '!seen[$0]++'
+}
+
+# __lease_lock_ancestor <lock file>: 0, and the pid on stdout, when this shell or an ancestor of it has a descriptor on the file that
+# carries the lock (/proc/<pid>/fdinfo, as lease_holders reads it): the run was started by the gate that holds it (a gate's binary
+# inherits the descriptor), or took it itself (tools/ref/dump-draft.sh), and waiting for it would wait for itself. BLOOMERY_LEASE_PROC names
+# another /proc tree, for the stub tests.
+__lease_lock_ancestor() {
+  python3 - "$1" "${BLOOMERY_LEASE_PROC:-/proc}" "$$" << 'PY'
+import os
+import sys
+
+lock, proc, me = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    want = os.stat(lock)
+except OSError:
+    sys.exit(1)
+
+
+def ppid(pid):
+    try:
+        with open(f'{proc}/{pid}/stat') as f:
+            stat = f.read()
+        return int(stat[stat.rindex(')') + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+pid, seen = me, 0
+while pid > 1 and seen < 256:
+    try:
+        fds = os.listdir(f'{proc}/{pid}/fd')
+    except OSError:
+        fds = []
+    for fd in fds:
+        try:
+            st = os.stat(f'{proc}/{pid}/fd/{fd}')
+            with open(f'{proc}/{pid}/fdinfo/{fd}') as f:
+                info = f.read()
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino) and any(
+                ln.startswith('lock:') and '->' not in ln for ln in info.split('\n')):
+            print(pid)
+            sys.exit(0)
+    pid, seen = ppid(pid), seen + 1
+sys.exit(1)
+PY
+}
+
+# lease_gate_idle: the take's first look (the comment above LEASE_GPU_WAIT): waits, the lease held, until the gate lock of every card
+# this run times is free, naming its holders at once and every LEASE_GATE_REPORT s, for up to LEASE_GATE_WAIT s (75 after). The probe
+# is a shared lock taken and let go inside one `flock … true` — lease_free's rule, never an exclusive try, which a gate's own poll
+# would read as a holder — and a gate that polls takes its lock for a few ms before it reads the lease, so the first look waits 1 s
+# before it says anyone holds it. A lock file nobody ever opened is held by nobody. LEASE_GATE_SEEN says what it found.
+LEASE_GATE_SEEN=''
+lease_gate_idle() {
+  local v f locks rc err first wait_s t0 waited anc
+  LEASE_GATE_SEEN=''
+  [ -n "${TIMING_GPU:-}" ] || return 0
+  for v in LEASE_GATE_WAIT LEASE_GATE_REPORT; do
+    case ${!v} in
+      '' | *[!0-9]* | 0)
+        echo "[lease] $v is whole seconds above 0, got '${!v}'" >&2
+        exit 64
+        ;;
+    esac
+  done
+  locks=$(lease_gate_locks)
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ ! -e "$f" ]; then
+      LEASE_GATE_SEEN+="${LEASE_GATE_SEEN:+; }no gate lock file $f (no gate has run under this lock directory)"
+      continue
+    fi
+    t0=$(date +%s) first=1 wait_s=1
+    while :; do
+      rc=0
+      err=$(flock -s -w "$wait_s" -E 75 "$f" true 2>&1) || rc=$?
+      case $rc in
+        0) break ;;
+        75) ;;
+        *)
+          echo "[lease] gate lock $f cannot be tested (flock rc $rc${err:+: ${err%%$'\n'*}}): a gate that may hold the timing card cannot be waited for, so no timed run starts (exit 70)" >&2
+          exit 70
+          ;;
+      esac
+      if anc=$(__lease_lock_ancestor "$f"); then
+        echo "[lease] gate lock $f is held by pid $anc, this runner or an ancestor of it: that gate is the run's own, not waited for"
+        LEASE_GATE_SEEN+="${LEASE_GATE_SEEN:+; }gate lock $f held by the run's own ancestor (pid $anc)"
+        continue 2
+      fi
+      waited=$(($(date +%s) - t0))
+      if [ "$waited" -ge "$LEASE_GATE_WAIT" ]; then
+        {
+          echo "[lease] gate lock $f is still held after ${waited} s (the bound, LEASE_GATE_WAIT=$LEASE_GATE_WAIT): contention, the run ends (exit 75); its holders:"
+          lease_holders "$f"
+        } >&2
+        exit 75
+      fi
+      if [ "$first" = 1 ]; then
+        echo "[lease] gate lock $f is held: a gate, or a server it started that has no CUDA context yet, runs on the timing card; waiting up to ${LEASE_GATE_WAIT} s, the lease held while it waits (a gate that reads it held lets its lock go). Its holders:"
+        first=0 wait_s=$LEASE_GATE_REPORT
+      else
+        echo "[lease] still waiting for gate lock $f after ${waited} s; its holders:"
+      fi
+      lease_holders "$f"
+      wait_s=$((LEASE_GATE_WAIT - waited))
+      [ "$wait_s" -le "$LEASE_GATE_REPORT" ] || wait_s=$LEASE_GATE_REPORT
+      [ "$wait_s" -ge 1 ] || wait_s=1
+    done
+    waited=$(($(date +%s) - t0))
+    if [ "$first" = 1 ]; then
+      echo "[lease] gate lock $f free"
+      LEASE_GATE_SEEN+="${LEASE_GATE_SEEN:+; }gate lock $f free"
+    else
+      echo "[lease] gate lock $f free after ${waited} s"
+      LEASE_GATE_SEEN+="${LEASE_GATE_SEEN:+; }gate lock $f free after ${waited} s"
+    fi
+  done <<< "$locks"
 }
 # The lease's trace: one line per event in a file that outlives every runner, so a sitting can be
 # read back with its owner, card and pid. /var/log/netdata-lease-gate.log stays the timing source
@@ -442,7 +616,15 @@ lease_take() {
       lease_holders "$LEASE_LOCK"
     done
   fi
+  # The two looks at the timing card (the comment above LEASE_GPU_WAIT), the lease held, the gate lock first: a gate's server that is
+  # still loading is on the card and not in nvidia-smi's list. Then the sitting's start block says the card was empty.
+  lease_gate_idle
   lease_gpu_idle
+  LEASE_CARD_EMPTY=''
+  if [ -n "${TIMING_GPU:-}" ]; then
+    LEASE_CARD_EMPTY="${LEASE_GATE_SEEN}; ${LEASE_GPU_SEEN} (read $(now) by pid $$, the lease held)"
+    echo "[lease] timing card empty: $LEASE_CARD_EMPTY"
+  fi
   # The timing-card record tools/gpu-gate.sh reads while the lease is held: this runner and its card (both
   # cards in the two-card mode, the A6000 first), `none` for one that times no GPU.
   { printf 'pid=%s timing_gpu=%s\n' "$$" "${TIMING_GPU:-none}${TIMING_GPU2:+,$TIMING_GPU2}" > "$LEASE_LOCK.card.$$" && mv -f "$LEASE_LOCK.card.$$" "$LEASE_LOCK.card"; } ||
@@ -885,6 +1067,18 @@ __lease_timing_labels() {
 # measured beside one. The regex rides in a variable: in [[ =~ ]] an unquoted \[ would lose its
 # backslash to quote removal and open a bracket expression.
 __witness_card() {
+  __witness_card_lines
+  __witness_card_empty "${1:-}"
+}
+# The `card-empty` field (lease_take's `[lease] timing card empty` line): the start block of a run that times a card says what the take
+# found — the gate lock(s) free, no compute process — so a block that lists a process beside it (the `card` field's [timing-card-busy]) is a
+# co-tenant that came after the take, never one the take missed. It is the take's reading, not a new one; only the `pre` block carries it, and
+# `card` prints it too, so a runner lists one of the two.
+__witness_card_empty() {
+  [ "$1" = pre ] && [ -n "${LEASE_CARD_EMPTY:-}" ] || return 0
+  echo "${__witness_indent}card-empty: $LEASE_CARD_EMPTY"
+}
+__witness_card_lines() {
   local line label re out labels
   out=$(witness_card)
   labels=$(__lease_timing_labels)

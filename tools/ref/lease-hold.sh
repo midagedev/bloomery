@@ -50,8 +50,10 @@ fi
 # holder line reads it (lease_holders).
 export BLOOMERY_LEASE_CARD=$card
 # Machine-wide fields only: the command is not this script's to describe. head-epoch gives the
-# seconds a command's own log can be lined up against.
-WITNESS=(head-epoch indent loadavg pressure-cpu pressure-io meminfo pgmajfault gpu-apps busiest lock-holder)
+# seconds a command's own log can be lined up against. card-empty is the take's own finding on the card
+# the caller names in TIMING_GPU (the gate lock free, no compute process, lease_take): a caller that
+# exports TIMING_GPU gets the wait for the card and the line in the start block, one that does not times no card.
+WITNESS=(head-epoch indent loadavg pressure-cpu pressure-io meminfo pgmajfault gpu-apps card-empty busiest lock-holder)
 lease_take
 # The release line says whether the lease is free: a process the command left running still holds it.
 # The trace (lease.sh) gets the same answer as a `let_go` line; its `free` line is the waiter's.

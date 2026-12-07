@@ -11,11 +11,18 @@
 # What it owns: the lease's file (LEASE_LOCK); its probe (lease_free, the only `flock` on the lease
 # that is not a take); the holds (LEASE_HOLDS, lease_holds_up); the guard (lease_guard); naming the
 # lease's holder to a waiter (lease_holders); the UTC stamp every [lease] line carries (now); the box's mark (BOX_LEASE,
-# on_box, box_lock_dir).
+# on_box, box_lock_dir); the names of the card locks (GATE_LOCK, A6000_LOCK, LOCAL_LOCK), which tools/gpu-gate.sh takes and
+# lease_take (lease.sh) waits on.
 # LOCK_DIR: the directory of the machine's lock files, the lease and the holds here and tools/gpu-gate.sh's gate locks;
 # BLOOMERY_LOCK_DIR, /root when unset (tools/box.sh's local mode sets it).
 LOCK_DIR=${BLOOMERY_LOCK_DIR:-/root}
 LEASE_LOCK=${BLOOMERY_LEASE_LOCK:-$LOCK_DIR/bloomery-cpu.lock}
+# The card locks tools/gpu-gate.sh takes (its header: Locks), named once here because the lease's side waits on the same files
+# (tools/ref/lease.sh lease_gate_locks): a gate holds its card's lock for the life of its binary and every process that inherited the
+# descriptor, a server still loading its host set included, which nvidia-smi cannot list. A name changed here changes both sides.
+# GATE_LOCK is the 3090's, and on the box (on_box) also the one lock of local mode; LOCAL_LOCK is local mode's off the box.
+# shellcheck disable=SC2034 # read by tools/gpu-gate.sh and tools/ref/lease.sh, which source this file
+GATE_LOCK=$LOCK_DIR/bloomery-gate.lock A6000_LOCK=$LOCK_DIR/bloomery-gate-a6000.lock LOCAL_LOCK=$LOCK_DIR/bloomery-gate-local.lock
 
 # The box is the machine whose timing lease is BOX_LEASE (lease_take makes it there; the box runs as root, which reads
 # /root): on_box is 0 there. box_lock_dir <dir> is 0 when <dir> is /root, the box's lock directory, as spelled or as an

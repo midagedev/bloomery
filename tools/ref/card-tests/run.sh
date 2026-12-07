@@ -599,6 +599,121 @@ else
   else
     fail 'lease_take meeting a shared probe' 'the background shared lock was not taken'
   fi
+  # The take waits for the timing card's gate lock (tools/gpu-gate.sh's, the lease held), and names its holders. A gate's server that is still
+  # loading holds the lock and no CUDA context, so nvidia-smi lists nothing and lease_gpu_idle alone reads the card idle (2026-12-07, the
+  # cache046 B0 sitting). Local mode off the box: the one lock is bloomery-gate-local.lock in BLOOMERY_LOCK_DIR; $tmp/idle's nvidia-smi lists no
+  # process. The fake /proc tree names pid 4242 as the lock's holder.
+  GD=$tmp/gd
+  mkdir -p "$GD"
+  : > "$GD/bloomery-gate-local.lock"
+  fakeproc "$tmp/gproc" "$GD/bloomery-gate-local.lock"
+  GL=$GD/bloomery-gate-local.lock GCPU=$GD/bloomery-cpu.lock
+  GENV=(BLOOMERY_LOCK_DIR="$GD" BLOOMERY_BOX_CARD=local TIMING_GPU=GPU-test PATH="$tmp/idle:$PATH" BLOOMERY_LEASE_CARD=docs/cards/exclusive.card
+    LEASE_GATE_REPORT=1 LEASE_GATE_WAIT=3)
+  if bg_lock -x "$GL"; then
+    take_rel "$T" 'lease_take waits for a gate lock held with no compute process on the card, and names the holder' 0 \
+      "^\\[lease\\] gate lock $GL is held: a gate, or a server it started that has no CUDA context yet, runs on the timing card; waiting up to 3 s, the lease held while it waits" \
+      "$GCPU" '[lease]   ' "${GENV[@]}" BLOOMERY_LEASE_PROC="$tmp/gproc"
+    for pat in '^\[lease\]   pid 4242 holds it: comm=sleep exe=/bin/sleep ' "^\\[lease\\] gate lock $GL free after [0-9]+ s\$" '^\[lease\] timing card idle: GPU-test$' \
+      "^\\[lease\\] timing card empty: gate lock $GL free after [0-9]+ s; no compute process on GPU-test \\(read [0-9T:Z-]+ by pid [0-9]+, the lease held\\)\$" \
+      '^\[lease\] held by pid' '^\[test\] lease_take returned$'; do
+      has "the gate-lock wait prints /$pat/" "$pat"
+    done
+    bg_end
+  else
+    fail 'lease_take waits for a held gate lock' 'the background exclusive lock was not taken'
+  fi
+  if bg_lock -x "$GL"; then
+    take "$T" 'lease_take: a gate lock still held at LEASE_GATE_WAIT ends 75, naming the lock and its holder' 75 \
+      "\\[lease\\] gate lock $GL is still held after [0-9]+ s \\(the bound, LEASE_GATE_WAIT=3\\): contention, the run ends \\(exit 75\\); its holders:" \
+      "$GCPU" "${GENV[@]}" BLOOMERY_LEASE_PROC="$tmp/gproc"
+    has 'the gate-lock wait names its holders again at each report' '^\[lease\] still waiting for gate lock .* after [0-9]+ s; its holders:$'
+    has 'the gate-lock wait names the holder at the bound too' '^\[lease\]   pid 4242 holds it: '
+    if grep -q '^\[lease\] held by pid' "$tmp/out"; then fail 'a take that gave up does not report the lease held' 'it says the lease is held' "$tmp/out"; else
+      pass 'a take that gave up does not report the lease held'; fi
+    free 'the lease is free again once the take gave up on the gate lock' "$GCPU"
+    bg_end
+  else
+    fail 'lease_take: a gate lock held past the bound' 'the background exclusive lock was not taken'
+  fi
+  # A gate lock that cannot be tested (flock fails on it with a code that is not the probe's 75) is a card whose emptiness cannot be read: 70, named,
+  # and the lease is not taken. The stub fails only the shared probe; every other flock call goes to the real one.
+  mkdir -p "$tmp/badflock"
+  printf '%s\n' '#!/bin/sh' 'case "$*" in *"-s -w"*) echo "flock: stub: cannot open the lock" >&2; exit 2 ;; esac' 'exec "$REALFLOCK" "$@"' > "$tmp/badflock/flock"
+  chmod +x "$tmp/badflock/flock"
+  take "$T" 'lease_take: a gate lock that cannot be tested ends 70, named' 70 \
+    "\\[lease\\] gate lock $GL cannot be tested \\(flock rc 2: flock: stub: cannot open the lock\\): a gate that may hold the timing card cannot be waited for, so no timed run starts \\(exit 70\\)" \
+    "$GCPU" "${GENV[@]}" PATH="$tmp/badflock:$PATH" REALFLOCK="$(command -v flock)"
+  if grep -q '^\[lease\] held by pid' "$tmp/out"; then fail 'a take that ended 70 does not report the lease held' 'it says the lease is held' "$tmp/out"; else
+    pass 'a take that ended 70 does not report the lease held'; fi
+  # Both looks in one take: a gate holds the card's lock and, once it is gone, a compute process is on the card (a service, a binary no gate
+  # started: nvidia-smi lists it for its first two reads here). The take waits for the gate lock first, then for the process, naming each, and
+  # the start block's line says both ended.
+  mkdir -p "$tmp/busy"
+  printf '%s\n' '#!/bin/sh' 'n=$(cat "$BUSY_COUNT" 2> /dev/null || echo 0)' 'if [ "$n" -lt 2 ]; then echo $((n + 1)) > "$BUSY_COUNT"; echo "4242, 512 MiB"; fi' 'exit 0' > "$tmp/busy/nvidia-smi"
+  chmod +x "$tmp/busy/nvidia-smi"
+  rm -f "$tmp/busy.count"
+  if bg_lock -x "$GL"; then
+    take_rel "$T" 'lease_take waits for a gate lock, then for a compute process, naming both' 0 "^\\[lease\\] gate lock $GL is held: " \
+      "$GCPU" '[lease]   ' "${GENV[@]}" PATH="$tmp/busy:$PATH" BUSY_COUNT="$tmp/busy.count" LEASE_GPU_POLL=1 LEASE_GPU_REPORT=1 LEASE_GATE_WAIT=30 \
+      BLOOMERY_LEASE_PROC="$tmp/gproc"
+    has 'the gate lock is named, with its holder' '^\[lease\]   pid 4242 holds it: comm=sleep '
+    has 'the compute process is named too' '^\[lease\] compute process\(es\) on the timing card \(GPU-test\); waiting up to 900 s, the lease held while it waits:$'
+    has 'the card read idle after the wait' '^\[lease\] timing card idle after [0-9]+ s: GPU-test$'
+    has 'the start block says both ended' "^\\[lease\\] timing card empty: gate lock $GL free after [0-9]+ s; no compute process on GPU-test after [0-9]+ s \\(read [0-9T:Z-]+ by pid [0-9]+, the lease held\\)\$"
+    if awk -v g="gate lock .* free after" -v c="compute process\\(es\\) on the timing card" '$0 ~ g && !a { a = NR } $0 ~ c && !b { b = NR } END { exit !(a && b && a < b) }' "$tmp/out"; then
+      pass 'the gate lock is waited for before the compute process'
+    else
+      fail 'the gate lock is waited for before the compute process' 'the lines are missing or in the other order' "$tmp/out"
+    fi
+    bg_end
+  else
+    fail 'lease_take waits for a gate lock, then for a compute process' 'the background exclusive lock was not taken'
+  fi
+  # A gate lock held by this shell (tools/ref/dump-draft.sh takes the 3090's, then the lease) or an ancestor of it is the run's own: waiting for it
+  # would wait for itself. The stub /proc tree gives this shell the descriptor and the lock line that a real /proc shows.
+  run 'lease_take does not wait for a gate lock its own shell holds' 0 '^\[lease\] gate lock .* is held by pid [0-9]+, this runner or an ancestor of it: that gate is the run.s own, not waited for$' \
+    env -u BLOOMERY_LEASE_HELD "${GENV[@]}" BLOOMERY_LEASE_LOCK="$GCPU" BLOOMERY_LEASE_PROC="$tmp/aproc" \
+    bash -c 'lock=$1; p=$2; exec 8> "$lock"; flock 8 || exit 70
+      mkdir -p "$p/$$/fd" "$p/$$/fdinfo"; ln -s "$lock" "$p/$$/fd/8"
+      printf "pos:\t0\nflags:\t01\nlock:\t1: FLOCK  ADVISORY  WRITE %s 00:00:0 0 EOF\n" "$$" > "$p/$$/fdinfo/8"
+      printf "%s (bash) S 1 1 0 0 0 0\n" "$$" > "$p/$$/stat"
+      source "$3" && lease_take && echo "[test] lease_take returned"' _ "$GL" "$tmp/aproc" "$T/tools/ref/lease.sh"
+  has '… and the start block says so' "^\\[lease\\] timing card empty: gate lock $GL held by the run's own ancestor \\(pid [0-9]+\\); no compute process on GPU-test "
+  has '… and the take went on' '^\[test\] lease_take returned$'
+  # A run that times no card (a CPU runner: TIMING_GPU empty) waits for no gate lock and says nothing of one.
+  if bg_lock -x "$GL"; then
+    run 'lease_take of a run that times no card does not wait for the gate lock' 0 '^\[test\] lease_take returned$' \
+      env -u BLOOMERY_LEASE_HELD BLOOMERY_LOCK_DIR="$GD" BLOOMERY_BOX_CARD=local TIMING_GPU= PATH="$tmp/idle:$PATH" \
+      BLOOMERY_LEASE_CARD=docs/cards/exclusive.card BLOOMERY_LEASE_LOCK="$GCPU" \
+      bash -c 'source "$1" && lease_take && echo "[test] lease_take returned"' _ "$T/tools/ref/lease.sh"
+    if grep -q 'gate lock\|card empty' "$tmp/out"; then fail 'a run that times no card says nothing of a gate lock' 'a line names one' "$tmp/out"; else
+      pass 'a run that times no card says nothing of a gate lock'; fi
+    bg_end
+  else
+    fail 'lease_take of a run that times no card' 'the background exclusive lock was not taken'
+  fi
+  # Which lock a timing card waits on (lease_gate_locks): local mode's one lock (the gate lock itself on the box, a file of its own elsewhere);
+  # else the 3090's for the 3090, the A6000's for the A6000, both for a two-card run, and every lock for a card the names do not resolve.
+  gl() { env -u BLOOMERY_BOX_CARD -u TIMING_LOCAL -u TIMING_GPU2 -u GPU_3090 -u GPU_A6000 BLOOMERY_LOCK_DIR=/ld "$@" bash -c 'source "$1" && lease_gate_locks | tr "\n" " "' _ "$T/tools/ref/lease.sh"; }
+  run 'lease_gate_locks: local mode off the box is the local lock' 0 '^/ld/bloomery-gate-local\.lock $' gl BLOOMERY_BOX_CARD=local TIMING_GPU=GPU-x
+  run 'lease_gate_locks: local mode on the box is the gate lock' 0 '^/ld/bloomery-gate\.lock $' env -u TIMING_LOCAL BLOOMERY_LOCK_DIR=/ld BLOOMERY_BOX_CARD=local TIMING_GPU=GPU-x \
+    bash -c 'source "$1" && BOX_LEASE=$2 && lease_gate_locks | tr "\n" " "' _ "$T/tools/ref/lease.sh" "$tmp/idle/nvidia-smi"
+  run 'lease_gate_locks: timing-card.sh local mode (TIMING_LOCAL) is local mode too' 0 '^/ld/bloomery-gate-local\.lock $' gl TIMING_LOCAL=1 TIMING_GPU=GPU-x
+  run 'lease_gate_locks: the 3090 waits on the 3090 lock alone' 0 '^/ld/bloomery-gate\.lock $' gl GPU_3090=GPU-a GPU_A6000=GPU-b TIMING_GPU=GPU-a
+  run 'lease_gate_locks: the A6000 waits on the A6000 lock alone' 0 '^/ld/bloomery-gate-a6000\.lock $' gl GPU_3090=GPU-a GPU_A6000=GPU-b TIMING_GPU=GPU-b
+  run 'lease_gate_locks: the two-card mode waits on both' 0 '^/ld/bloomery-gate-a6000\.lock /ld/bloomery-gate\.lock $' gl GPU_3090=GPU-a GPU_A6000=GPU-b TIMING_GPU=GPU-b TIMING_GPU2=GPU-a
+  run 'lease_gate_locks: a timing card the names do not resolve waits on every lock' 0 '^/ld/bloomery-gate\.lock /ld/bloomery-gate-a6000\.lock /ld/bloomery-gate-local\.lock $' gl GPU_3090=GPU-a GPU_A6000=GPU-b TIMING_GPU=GPU-c
+  run 'the waits report every 30 s by default and the gate lock waits up to 30 min' 0 '^30 30 1800 900$' \
+    env -u LEASE_GPU_REPORT -u LEASE_GATE_REPORT -u LEASE_GATE_WAIT -u LEASE_GPU_WAIT bash -c 'source "$1" && echo "$LEASE_GPU_REPORT $LEASE_GATE_REPORT $LEASE_GATE_WAIT $LEASE_GPU_WAIT"' _ "$T/tools/ref/lease.sh"
+  # lease-hold.sh's start block carries the take's finding, and its end block does not.
+  run "lease-hold: the sitting's start block says the card was empty" 0 "^    card-empty: gate lock $GL free; no compute process on GPU-test \\(read [0-9T:Z-]+ by pid [0-9]+, the lease held\\)\$" \
+    env -u BLOOMERY_LEASE_HELD "${GENV[@]}" BLOOMERY_LEASE_LOCK="$GCPU" "$T/tools/ref/lease-hold.sh" --card docs/cards/exclusive.card -- true
+  if [ "$(grep -c 'card-empty:' "$tmp/out")" = 1 ] && awk '/^--- witness pre /{p=1} /^--- witness post /{p=0} p && /card-empty:/{f=1} END{exit !f}' "$tmp/out"; then
+    pass 'lease-hold: the card-empty line is in the pre block only, once'
+  else
+    fail 'lease-hold: the card-empty line is in the pre block only, once' 'it is missing, repeated or in the post block' "$tmp/out"
+  fi
   hold "$T" 'lease-hold refuses a card outside docs/cards' 66 'refused CARD_ABSENT' "$tmp/h2.lock" --card tools/ref/card-tests/valid-ab.card -- true
   absent 'lease-hold refused: no lease file opened' "$tmp/h2.lock"
   hold "$ROOT" 'this tree: lease-hold with the self-test card' 0 '^\[lease\] card: ok kind=exclusive minutes=1 ' "$tmp/h3.lock" \

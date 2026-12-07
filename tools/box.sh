@@ -19,6 +19,11 @@
 # several runs leaves the lease free for seconds between them). Still busy at the bound: exit 75,
 # contention, naming what is up. A lease that cannot be tested: 70. The guard holds nothing while
 # the command runs, so a runner in the command takes the lease after it as before.
+# The guard is one side of the two. It cannot stop a command that passed it before the lease was taken
+# (a gate in its build, or already running its binary), so the two other places close that: lease_take
+# (tools/ref/lease.sh) waits, holding the lease, for the timing card's gate lock and for the card to hold no
+# compute process, and tools/gpu-gate.sh reads the lease again right before its binary starts and lets its
+# card lock go while it is held. Nothing here changes for them: this guard needs no lock and no card.
 #   BLOOMERY_BOX_WAIT=<s>     the bound, default 1800: the wait lease_take and gpu-gate.sh give up
 #                             after. 0 does not wait: 75 at once when busy (gate-batch.sh's checks)
 #   BLOOMERY_HOLD_OWNER=<o>   this call belongs to the owner of /root/bloomery-<o>-hold and passes that
