@@ -80,6 +80,8 @@ This confirms `Scope::Answer` as the right default: reasoning models keep their 
 
 ### 3.4 Interleaved Speed A/B (3 rounds, `n=200`, `cache_prompt=false`, GB10)
 
+Conditions: NVIDIA GB10 (`driver 580.178.04`), base commit `c75347b8c` with this branch's `bloomery-serve` binary (`sm_121a` packed cubins), `ctx=8192`, `cache=f16`, prompt depth `D≈16–40`, interleaved A/B over 3 rounds (`n=200` tokens/round, `cache_prompt=false`, no competing GPU load).
+
 | Model & Draft | Mode | Baseline median (`tok/s`) | Soft filter median (`tok/s`) | Delta | Hard (`-inf`) median (`tok/s`) | Delta |
 |---|---|---:|---:|---:|---:|---:|
 | **Qwen4-35B-A3B** (`draft=off`) | Sampled `T=0.7` | 58.49 | 58.18 (`-12`) | **-0.53%** | 58.11 | **-0.65%** |

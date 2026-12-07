@@ -23,11 +23,11 @@ use crate::engine::Tokenizer;
 pub(crate) struct Bits(Vec<u64>);
 
 impl Bits {
-    pub(super) fn new(n: usize) -> Bits {
+    pub(crate) fn new(n: usize) -> Bits {
         Bits(vec![0; n.div_ceil(64)])
     }
 
-    pub(super) fn set(&mut self, id: usize) {
+    pub(crate) fn set(&mut self, id: usize) {
         self.0[id / 64] |= 1 << (id % 64);
     }
 

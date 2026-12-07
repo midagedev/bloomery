@@ -25,16 +25,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use crate::constrain::Bits;
 use crate::engine::{Decoder, Tokenizer};
 use crate::reasoning::{ThinkEntry, ThinkSplit, ThinkTags};
 
-/// Default soft-bias logit penalty applied to disallowed tokens.
-///
-/// Calibrated on Qwen4-35B-A3B (`-3..-12` sweep): `-5.0` eliminated accidental
-/// Chinese/Cyrillic/Kana leakage across general Korean prompts while still
-/// allowing explicit foreign-language requests (Chinese, Japanese, i18n code)
-/// to pass through cleanly without UTF-8 corruption.
-pub const DEFAULT_SOFT_BIAS: f32 = -5.0;
+/// Default soft-bias logit penalty applied to disallowed tokens
+/// (see `docs/research/output-lang-filter.md` for the calibration sweep).
+pub(crate) const DEFAULT_SOFT_BIAS: f32 = -5.0;
 
 /// How strongly a disallowed token is penalized.
 #[derive(Clone, Copy, Debug)]
@@ -65,8 +62,8 @@ impl PartialEq for Strength {
 
 impl Strength {
     /// Parses a CLI flag or API string (`"hard"`, `"-inf"`, or a finite
-    /// negative number such as `"-12"`).
-    pub fn parse(raw: &str) -> Result<Strength, String> {
+    /// negative number such as `"-5"`).
+    pub(crate) fn parse(raw: &str) -> Result<Strength, String> {
         let s = raw.trim();
         if s.eq_ignore_ascii_case("hard") || s.eq_ignore_ascii_case("-inf") {
             return Ok(Strength::Hard);
@@ -78,22 +75,13 @@ impl Strength {
     }
 
     /// Builds a finite negative soft bias, refusing `>= 0`, `NaN`, or `-inf`.
-    pub fn soft(bias: f32) -> Result<Strength, String> {
+    pub(crate) fn soft(bias: f32) -> Result<Strength, String> {
         if bias.is_finite() && bias < 0.0 {
             Ok(Strength::Soft(bias))
         } else {
             Err(format!(
                 "bias {bias} must be a finite negative number (or \"hard\" for -inf)"
             ))
-        }
-    }
-}
-
-impl fmt::Display for Strength {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Strength::Hard => f.write_str("hard"),
-            Strength::Soft(b) => write!(f, "{b}"),
         }
     }
 }
@@ -112,7 +100,7 @@ pub enum Scope {
 
 impl Scope {
     /// Parses `"answer"` or `"all"` (case-insensitive).
-    pub fn parse(raw: &str) -> Result<Scope, String> {
+    pub(crate) fn parse(raw: &str) -> Result<Scope, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "answer" => Ok(Scope::Answer),
             "all" => Ok(Scope::All),
@@ -124,17 +112,11 @@ impl Scope {
 
     /// The canonical wire name of this scope.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Scope::Answer => "answer",
             Scope::All => "all",
         }
-    }
-}
-
-impl fmt::Display for Scope {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -166,17 +148,16 @@ impl ScriptSet {
     /// foreign scripts while keeping ASCII and math/Greek/emoji symbols.
     pub const KOREAN: ScriptSet = ScriptSet(Self::HANGUL | Self::CORNER_BRACKETS);
     /// Japanese preset: Hiragana, Katakana, Kanji (Han), and CJK punctuation.
-    pub const JAPANESE: ScriptSet =
+    pub(crate) const JAPANESE: ScriptSet =
         ScriptSet(Self::KANA | Self::HAN | Self::CORNER_BRACKETS | Self::CJK_PUNCT);
     /// Chinese preset: Han ideographs and CJK punctuation.
-    pub const CHINESE: ScriptSet = ScriptSet(Self::HAN | Self::CORNER_BRACKETS | Self::CJK_PUNCT);
-    /// Latin / English preset: ASCII + Latin extended letters.
-    pub const LATIN_SET: ScriptSet = ScriptSet(Self::LATIN);
+    pub(crate) const CHINESE: ScriptSet =
+        ScriptSet(Self::HAN | Self::CORNER_BRACKETS | Self::CJK_PUNCT);
 
     /// Parses a comma-separated list of language codes or script names
     /// (e.g. `"ko"`, `"ja"`, `"zh"`, `"en"`, `"ko,hanja"`, `"ko,ja"`).
     /// Returns `Ok(None)` for `"off"`, `"none"`, or empty input.
-    pub fn parse_opt(raw: &str) -> Result<Option<ScriptSet>, String> {
+    pub(crate) fn parse_opt(raw: &str) -> Result<Option<ScriptSet>, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty()
             || trimmed.eq_ignore_ascii_case("off")
@@ -220,62 +201,33 @@ impl ScriptSet {
         Ok(Some(ScriptSet(bits)))
     }
 
-    /// Parses a non-empty script specification; `"off"` / `""` is refused.
-    pub fn parse(raw: &str) -> Result<ScriptSet, String> {
-        ScriptSet::parse_opt(raw)?.ok_or_else(|| {
-            format!(
-                "output language {raw:?} disables the filter; pass a language code such as \"ko\""
-            )
-        })
-    }
-
     /// Whether `ch` is permitted under this script set.
     #[must_use]
-    pub fn allows(self, ch: char) -> bool {
+    pub(crate) fn allows(self, ch: char) -> bool {
         let cp = u32::from(ch);
-        if is_always_allowed(cp) {
+        self.allows_any_in(cp, cp)
+    }
+
+    /// Whether any valid scalar value in `min..=max` is permitted under this
+    /// script set. Every range table excludes the UTF-16 surrogate gap
+    /// (`U+D800..=U+DFFF`), so interval overlap is exact and O(1).
+    #[must_use]
+    fn allows_any_in(self, min: u32, max: u32) -> bool {
+        if overlaps(ALWAYS_ALLOWED_RANGES, min, max) {
             return true;
         }
         let b = self.0;
-        if (b & Self::HANGUL) != 0 && is_hangul(cp) {
-            return true;
-        }
-        if (b & Self::HAN) != 0 && is_han(cp) {
-            return true;
-        }
-        if (b & Self::KANA) != 0 && is_kana(cp) {
-            return true;
-        }
-        if (b & Self::LATIN) != 0 && is_latin_ext(cp) {
-            return true;
-        }
-        if (b & Self::CYRILLIC) != 0 && is_cyrillic(cp) {
-            return true;
-        }
-        if (b & Self::ARABIC) != 0 && is_arabic(cp) {
-            return true;
-        }
-        if (b & Self::THAI) != 0 && is_thai(cp) {
-            return true;
-        }
-        if (b & Self::DEVANAGARI) != 0 && is_devanagari(cp) {
-            return true;
-        }
-        if (b & Self::HEBREW) != 0 && is_hebrew(cp) {
-            return true;
-        }
-        if (b & Self::CORNER_BRACKETS) != 0 && is_corner_bracket(cp) {
-            return true;
-        }
-        if (b & Self::CJK_PUNCT) != 0 && is_cjk_punct(cp) {
-            return true;
+        for &(bit, ranges) in SCRIPT_RANGE_TABLES {
+            if (b & bit) != 0 && overlaps(ranges, min, max) {
+                return true;
+            }
         }
         false
     }
 
     /// Returns a canonical comma-separated name for diagnostics and settings.
     #[must_use]
-    pub fn describe(self) -> String {
+    pub(crate) fn describe(self) -> String {
         if self == Self::KOREAN {
             return "ko".to_owned();
         }
@@ -285,12 +237,14 @@ impl ScriptSet {
         if self == Self::CHINESE {
             return "zh".to_owned();
         }
-        if self == Self::LATIN_SET {
+        if self.0 == Self::LATIN {
             return "en".to_owned();
         }
         let mut parts = Vec::new();
         let b = self.0;
-        if (b & Self::HANGUL) != 0 {
+        if (b & Self::KOREAN.0) == Self::KOREAN.0 {
+            parts.push("ko");
+        } else if (b & Self::HANGUL) != 0 {
             parts.push("hangul");
         }
         if (b & Self::HAN) != 0 {
@@ -353,121 +307,105 @@ impl ScriptFilter {
         self.strength = strength;
         self
     }
+}
 
-    /// Sets whether `<think>` spans are excluded or included.
-    #[must_use]
-    pub fn with_scope(mut self, scope: Scope) -> ScriptFilter {
-        self.scope = scope;
-        self
-    }
+fn overlaps(ranges: &[(u32, u32)], min: u32, max: u32) -> bool {
+    ranges.iter().any(|&(lo, hi)| lo <= max && hi >= min)
 }
 
 /// Language-neutral characters always allowed regardless of script policy:
 /// ASCII, Latin-1 non-letter symbols (`±`, `×`, `÷`, `°`, `·`, …), Greek
 /// letters for math/science (`α..ω`, `Α..Ω`), general punctuation, math and
 /// technical symbols, arrows, box drawing, emoji, and the Won sign (`₩`, `￦`).
-fn is_always_allowed(cp: u32) -> bool {
-    matches!(
-        cp,
-        0x0000..=0x007F          // ASCII
-        | 0x00A0..=0x00BF        // Latin-1 symbols & punctuation (NBSP, °, ±, ·, «, », …)
-        | 0x00D7 | 0x00F7        // × ÷
-        | 0x0370..=0x03FF        // Greek & Coptic (math/science symbols α, β, π, Σ, Ω, …)
-        | 0x2000..=0x2BFF        // General Punctuation, Currency (₩), Arrows, Math, Box Drawing, Dingbats
-        | 0xFE00..=0xFE0F        // Variation Selectors (emoji presentation)
-        | 0xFFE6                 // Fullwidth Won sign ￦
-        | 0x1D400..=0x1D7FF      // Mathematical Alphanumeric Symbols
-        | 0x1F000..=0x1FAFF      // Emoji & Pictographs
-    )
-}
+const ALWAYS_ALLOWED_RANGES: &[(u32, u32)] = &[
+    (0x0000, 0x007F),   // ASCII
+    (0x00A0, 0x00BF),   // Latin-1 symbols & punctuation (NBSP, °, ±, ·, «, », …)
+    (0x00D7, 0x00D7),   // ×
+    (0x00F7, 0x00F7),   // ÷
+    (0x0370, 0x03FF),   // Greek & Coptic (math/science symbols α, β, π, Σ, Ω, …)
+    (0x2000, 0x2BFF),   // General Punctuation, Currency (₩), Arrows, Math, Box Drawing, Dingbats
+    (0xFE00, 0xFE0F),   // Variation Selectors (emoji presentation)
+    (0xFFE6, 0xFFE6),   // Fullwidth Won sign ￦
+    (0x1D400, 0x1D7FF), // Mathematical Alphanumeric Symbols
+    (0x1F000, 0x1FAFF), // Emoji & Pictographs
+];
 
-fn is_hangul(cp: u32) -> bool {
-    matches!(
-        cp,
-        0x1100..=0x11FF          // Hangul Jamo
-        | 0x3130..=0x318F        // Hangul Compatibility Jamo (ㄱ..ㅎ, ㅏ..ㅣ)
-        | 0xA960..=0xA97F        // Hangul Jamo Extended-A
-        | 0xAC00..=0xD7A3        // Hangul Syllables (가..힣)
-        | 0xD7B0..=0xD7FF        // Hangul Jamo Extended-B
-    )
-}
+const HANGUL_RANGES: &[(u32, u32)] = &[
+    (0x1100, 0x11FF), // Hangul Jamo
+    (0x3130, 0x318F), // Hangul Compatibility Jamo (ㄱ..ㅎ, ㅏ..ㅣ)
+    (0xA960, 0xA97F), // Hangul Jamo Extended-A
+    (0xAC00, 0xD7A3), // Hangul Syllables (가..힣)
+    (0xD7B0, 0xD7FF), // Hangul Jamo Extended-B
+];
 
-fn is_han(cp: u32) -> bool {
-    matches!(
-        cp,
-        0x2E80..=0x2FDF          // CJK Radicals Supplement & Kangxi Radicals
-        | 0x3100..=0x312F        // Bopomofo
-        | 0x31A0..=0x31BF        // Bopomofo Extended
-        | 0x31C0..=0x31EF        // CJK Strokes
-        | 0x3400..=0x4DBF        // CJK Unified Ideographs Extension A
-        | 0x4E00..=0x9FFF        // CJK Unified Ideographs
-        | 0xF900..=0xFAFF        // CJK Compatibility Ideographs
-        | 0x20000..=0x2FA1F      // CJK Extensions B–F & Compatibility Supplement
-        | 0x30000..=0x323AF      // CJK Extensions G–I
-    )
-}
+const HAN_RANGES: &[(u32, u32)] = &[
+    (0x2E80, 0x2FDF),   // CJK Radicals Supplement & Kangxi Radicals
+    (0x3100, 0x312F),   // Bopomofo
+    (0x31A0, 0x31BF),   // Bopomofo Extended
+    (0x31C0, 0x31EF),   // CJK Strokes
+    (0x3400, 0x4DBF),   // CJK Unified Ideographs Extension A
+    (0x4E00, 0x9FFF),   // CJK Unified Ideographs
+    (0xF900, 0xFAFF),   // CJK Compatibility Ideographs
+    (0x20000, 0x2FA1F), // CJK Extensions B–F & Compatibility Supplement
+    (0x30000, 0x323AF), // CJK Extensions G–I
+];
 
-fn is_kana(cp: u32) -> bool {
-    matches!(
-        cp,
-        0x3040..=0x309F          // Hiragana
-        | 0x30A0..=0x30FF        // Katakana
-        | 0x31F0..=0x31FF        // Katakana Phonetic Extensions
-        | 0xFF65..=0xFF9F        // Halfwidth Katakana
-    )
-}
+const KANA_RANGES: &[(u32, u32)] = &[
+    (0x3040, 0x309F), // Hiragana
+    (0x30A0, 0x30FF), // Katakana
+    (0x31F0, 0x31FF), // Katakana Phonetic Extensions
+    (0xFF65, 0xFF9F), // Halfwidth Katakana
+];
 
-fn is_latin_ext(cp: u32) -> bool {
-    matches!(
-        cp,
-        0x00C0..=0x00D6
-        | 0x00D8..=0x00F6
-        | 0x00F8..=0x024F        // Latin-1 letters, Latin Extended-A/B
-        | 0x1E00..=0x1EFF        // Latin Extended Additional
-    )
-}
+const LATIN_EXT_RANGES: &[(u32, u32)] = &[
+    (0x00C0, 0x00D6),
+    (0x00D8, 0x00F6),
+    (0x00F8, 0x024F), // Latin-1 letters, Latin Extended-A/B
+    (0x1E00, 0x1EFF), // Latin Extended Additional
+];
 
-fn is_cyrillic(cp: u32) -> bool {
-    matches!(cp, 0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F)
-}
+const CYRILLIC_RANGES: &[(u32, u32)] = &[(0x0400, 0x052F), (0x2DE0, 0x2DFF), (0xA640, 0xA69F)];
 
-fn is_arabic(cp: u32) -> bool {
-    matches!(
-        cp,
-        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF
-    )
-}
+const ARABIC_RANGES: &[(u32, u32)] = &[
+    (0x0600, 0x06FF),
+    (0x0750, 0x077F),
+    (0x08A0, 0x08FF),
+    (0xFB50, 0xFDFF),
+    (0xFE70, 0xFEFF),
+];
 
-fn is_thai(cp: u32) -> bool {
-    matches!(cp, 0x0E00..=0x0E7F)
-}
-
-fn is_devanagari(cp: u32) -> bool {
-    matches!(cp, 0x0900..=0x097F)
-}
-
-fn is_hebrew(cp: u32) -> bool {
-    matches!(cp, 0x0590..=0x05FF)
-}
+const THAI_RANGES: &[(u32, u32)] = &[(0x0E00, 0x0E7F)];
+const DEVANAGARI_RANGES: &[(u32, u32)] = &[(0x0900, 0x097F)];
+const HEBREW_RANGES: &[(u32, u32)] = &[(0x0590, 0x05FF)];
 
 /// Korean / CJK corner brackets (`「」『』`), wave dash (`〜`), and middot (`・`).
-fn is_corner_bracket(cp: u32) -> bool {
-    matches!(cp, 0x300C..=0x300F | 0x301C | 0x30FB)
-}
+const CORNER_BRACKET_RANGES: &[(u32, u32)] =
+    &[(0x300C, 0x300F), (0x301C, 0x301C), (0x30FB, 0x30FB)];
 
 /// CJK fullwidth and ideographic punctuation (`　`, `、`, `。`, `《》`, `【】`,
 /// `，`, `：`, `；`, `？`, `！`, `（）`, …).
-fn is_cjk_punct(cp: u32) -> bool {
-    matches!(
-        cp,
-        0x3000..=0x300B
-        | 0x3010..=0x301B
-        | 0x301D..=0x303F
-        | 0xFE10..=0xFE1F
-        | 0xFE30..=0xFE6F
-        | 0xFF01..=0xFF64
-    )
-}
+const CJK_PUNCT_RANGES: &[(u32, u32)] = &[
+    (0x3000, 0x300B),
+    (0x3010, 0x301B),
+    (0x301D, 0x303F),
+    (0xFE10, 0xFE1F),
+    (0xFE30, 0xFE6F),
+    (0xFF01, 0xFF64),
+];
+
+const SCRIPT_RANGE_TABLES: &[(u32, &[(u32, u32)])] = &[
+    (ScriptSet::HANGUL, HANGUL_RANGES),
+    (ScriptSet::HAN, HAN_RANGES),
+    (ScriptSet::KANA, KANA_RANGES),
+    (ScriptSet::LATIN, LATIN_EXT_RANGES),
+    (ScriptSet::CYRILLIC, CYRILLIC_RANGES),
+    (ScriptSet::ARABIC, ARABIC_RANGES),
+    (ScriptSet::THAI, THAI_RANGES),
+    (ScriptSet::DEVANAGARI, DEVANAGARI_RANGES),
+    (ScriptSet::HEBREW, HEBREW_RANGES),
+    (ScriptSet::CORNER_BRACKETS, CORNER_BRACKET_RANGES),
+    (ScriptSet::CJK_PUNCT, CJK_PUNCT_RANGES),
+];
 
 /// Expected UTF-8 sequence length from a lead byte, or 0 if not a valid lead byte.
 fn utf8_lead_len(b: u8) -> usize {
@@ -558,10 +496,7 @@ fn utf8_prefix_range(prefix: &[u8]) -> Option<(u32, u32)> {
 /// Whether `prefix` (1..=3 bytes) can complete into at least one `char`
 /// allowed by `scripts`.
 fn prefix_can_allow(prefix: &[u8], scripts: ScriptSet) -> bool {
-    let Some((min, max)) = utf8_prefix_range(prefix) else {
-        return false;
-    };
-    (min..=max).any(|cp| char::from_u32(cp).is_some_and(|ch| scripts.allows(ch)))
+    utf8_prefix_range(prefix).is_some_and(|(min, max)| scripts.allows_any_in(min, max))
 }
 
 /// Inspects a byte slice starting on a UTF-8 character boundary: returns `true`
@@ -585,27 +520,6 @@ fn tail_is_bad(bytes: &[u8], scripts: ScriptSet) -> bool {
                 None => !prefix_can_allow(&bytes[valid..], scripts),
             }
         }
-    }
-}
-
-/// A compact bitset over `0..n_vocab`.
-#[derive(Debug)]
-struct Bits(Vec<u64>);
-
-impl Bits {
-    fn new(n: usize) -> Bits {
-        Bits(vec![0; n.div_ceil(64)])
-    }
-
-    fn set(&mut self, id: usize) {
-        self.0[id / 64] |= 1 << (id % 64);
-    }
-
-    fn has(&self, id: u32) -> bool {
-        let id = id as usize;
-        self.0
-            .get(id / 64)
-            .is_some_and(|w| (w >> (id % 64)) & 1 == 1)
     }
 }
 
@@ -710,7 +624,7 @@ impl CompiledFilter {
                     continuations.push(ContToken {
                         id: id32,
                         lead,
-                        lead_len: lead_cont as u8,
+                        lead_len: u8::try_from(lead_cont).expect("lead_cont <= 3"),
                         has_rest: !rest.is_empty(),
                         rest_bad: tail_is_bad(rest, scripts),
                     });
@@ -837,6 +751,8 @@ pub(crate) struct ScriptGuard {
     think: Option<ThinkTracker>,
     /// Reused scratch for mid-character continuation exemptions.
     saved: Vec<(u32, f32)>,
+    /// Reused scratch for concatenating `pending` with the next token's bytes.
+    utf8_buf: Vec<u8>,
 }
 
 struct ThinkTracker {
@@ -878,6 +794,7 @@ impl ScriptGuard {
             pending_len: 0,
             think,
             saved: Vec::new(),
+            utf8_buf: Vec::new(),
         }
     }
 
@@ -954,13 +871,14 @@ impl ScriptGuard {
         if self.pending_len == 0 && std::str::from_utf8(&bytes).is_ok() {
             return;
         }
-        let mut buf = Vec::with_capacity(self.pending_len + bytes.len());
-        buf.extend_from_slice(&self.pending[..self.pending_len]);
-        buf.extend_from_slice(&bytes);
+        self.utf8_buf.clear();
+        self.utf8_buf
+            .extend_from_slice(&self.pending[..self.pending_len]);
+        self.utf8_buf.extend_from_slice(&bytes);
         let mut i = 0;
         self.pending_len = 0;
-        while i < buf.len() {
-            match std::str::from_utf8(&buf[i..]) {
+        while i < self.utf8_buf.len() {
+            match std::str::from_utf8(&self.utf8_buf[i..]) {
                 Ok(_) => break,
                 Err(e) => {
                     let valid = e.valid_up_to();
@@ -968,7 +886,7 @@ impl ScriptGuard {
                     match e.error_len() {
                         Some(bad) => i += bad,
                         None => {
-                            let rem = &buf[i..];
+                            let rem = &self.utf8_buf[i..];
                             if rem.len() <= 3 && utf8_prefix_range(rem).is_some() {
                                 self.pending[..rem.len()].copy_from_slice(rem);
                                 self.pending_len = rem.len();
@@ -1399,10 +1317,17 @@ mod tests {
             ScriptSet::parse_opt("klingon").is_err(),
             "unknown lang fails"
         );
-        let ko_hanja = ScriptSet::parse("ko,hanja").unwrap();
+        let ko_hanja = ScriptSet::parse_opt("ko,hanja").unwrap().unwrap();
         assert!(ko_hanja.allows('한'), "ko,hanja allows Hangul");
         assert!(ko_hanja.allows('韓'), "ko,hanja allows Hanja");
+        assert!(ko_hanja.allows('「'), "ko,hanja preserves Korean brackets");
         assert!(!ko_hanja.allows('あ'), "ko,hanja still blocks Kana");
+        assert_eq!(ko_hanja.describe(), "ko,hanja");
+        assert_eq!(
+            ScriptSet::parse_opt(&ko_hanja.describe()).unwrap(),
+            Some(ko_hanja),
+            "describe round-trips composite presets"
+        );
 
         assert_eq!(Strength::parse("hard").unwrap(), Strength::Hard);
         assert_eq!(Strength::parse("-inf").unwrap(), Strength::Hard);
@@ -1414,5 +1339,67 @@ mod tests {
         assert_eq!(Scope::parse("answer").unwrap(), Scope::Answer);
         assert_eq!(Scope::parse("ALL").unwrap(), Scope::All);
         assert!(Scope::parse("think").is_err(), "unknown scope refused");
+    }
+
+    #[test]
+    fn may_open_retires_on_direct_answer_without_think() {
+        // 0: eos, 1: "안녕", 2: "问题"
+        let tok = Arc::new(ByteTok {
+            pieces: vec![
+                b"<|eos|>".to_vec(),
+                "안녕".as_bytes().to_vec(),
+                "问题".as_bytes().to_vec(),
+            ],
+            specials: vec![0],
+            eos: 0,
+        });
+        let compiled = Arc::new(CompiledFilter::build(&*tok, ScriptSet::KOREAN));
+        let active = ActiveScript {
+            compiled,
+            strength: Strength::Hard,
+            scope: Scope::Answer,
+        };
+        let mut guard = ScriptGuard::new(
+            &active,
+            Arc::clone(&tok) as Arc<dyn Tokenizer>,
+            ThinkEntry::MayOpen,
+            ThinkTags::THINK,
+            None,
+        );
+        assert!(guard.think.is_some());
+        assert!(guard.active());
+        guard.observe(1); // direct answer without opening <think>
+        assert!(
+            guard.think.is_none(),
+            "tracker retires once answer content arrives without <think>"
+        );
+        assert!(guard.active());
+        let mut row = vec![1.0, 2.0, 10.0];
+        guard.apply(&mut row);
+        assert!(row[2].is_infinite(), "CJK stays banned after retirement");
+    }
+
+    #[test]
+    fn prefix_can_allow_matches_exhaustive_scalar_scan() {
+        for scripts in [ScriptSet::KOREAN, ScriptSet::JAPANESE, ScriptSet::CHINESE] {
+            for b0 in 0u8..=255 {
+                let fast = prefix_can_allow(&[b0], scripts);
+                let slow = utf8_prefix_range(&[b0]).is_some_and(|(min, max)| {
+                    (min..=max).any(|cp| char::from_u32(cp).is_some_and(|ch| scripts.allows(ch)))
+                });
+                assert_eq!(fast, slow, "1-byte prefix 0x{b0:02X} for {scripts:?}");
+            }
+            for b0 in [0xC2u8, 0xD0, 0xE0, 0xE3, 0xE4, 0xEA, 0xED, 0xEF, 0xF0, 0xF4] {
+                for b1 in 0x80u8..=0xBF {
+                    let p = [b0, b1];
+                    let fast = prefix_can_allow(&p, scripts);
+                    let slow = utf8_prefix_range(&p).is_some_and(|(min, max)| {
+                        (min..=max)
+                            .any(|cp| char::from_u32(cp).is_some_and(|ch| scripts.allows(ch)))
+                    });
+                    assert_eq!(fast, slow, "2-byte prefix {p:02X?} for {scripts:?}");
+                }
+            }
+        }
     }
 }

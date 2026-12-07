@@ -2899,6 +2899,11 @@ impl Gen {
             return;
         }
         *walk = ahead;
+        if let Some(s) = self.pick.script.as_mut() {
+            for &id in &run {
+                s.observe(id);
+            }
+        }
         self.lead = run;
     }
 
@@ -3274,6 +3279,11 @@ impl Gen {
             return false;
         }
         *walk = ahead;
+        if let Some(s) = self.pick.script.as_mut() {
+            for &id in &run {
+                s.observe(id);
+            }
+        }
         let after = len + run.len();
         let close = after < self.budget && n + after <= self.ctx_max;
         let mut feed = Vec::with_capacity(run.len() + 1);

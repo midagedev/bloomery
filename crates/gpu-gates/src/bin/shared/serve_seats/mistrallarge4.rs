@@ -192,7 +192,8 @@ const NAME: &str = "bloomery-serve-mistrallarge4";
 const USAGE: &str = "usage: bloomery-serve --model mistrallarge4 [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--parallel N] [--slot-ctx S] [--cache-ram MIB] \
-                     [--queue-depth Q] [--slot-save-path DIR] [--api-key KEY] \
+                     [--queue-depth Q] [--slot-save-path DIR] [--output-lang LANG] \
+                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--api-key KEY] \
                      [--api-key-file FNAME] [--mmproj FILE] [--image-min-tokens N] \
                      [--image-max-tokens N]";
 
