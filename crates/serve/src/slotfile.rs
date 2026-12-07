@@ -302,9 +302,255 @@ pub(crate) fn valid_filename(name: &str) -> bool {
         || name.contains(".."))
 }
 
+/// The longest name a cache takes, in bytes.
+pub(crate) const CACHE_NAME_MAX: usize = 128;
+
+/// The characters of Unicode general category Cf (format), as inclusive
+/// ranges (Unicode 16.0): zero-width spaces and joiners, bidi controls, the
+/// byte order mark, soft hyphen, tag characters. They print as nothing or
+/// reorder what is around them, so two names that read the same may differ.
+const FORMAT_CHARS: [(u32, u32); 21] = [
+    (0x00AD, 0x00AD),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x180E, 0x180E),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+];
+
+/// Whether `c` is of category Cf ([`FORMAT_CHARS`]).
+fn is_format_char(c: char) -> bool {
+    let u = u32::from(c);
+    FORMAT_CHARS.iter().any(|&(a, b)| (a..=b).contains(&u))
+}
+
+/// Why a name is no cache's ([`valid_cache_name`]): one variant a clause, and
+/// the message says it to the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NameError {
+    /// Empty, or past [`CACHE_NAME_MAX`] bytes.
+    Length,
+    /// A space (any Unicode white space) at either end.
+    Space,
+    /// A leading dot.
+    LeadingDot,
+    /// A format character ([`FORMAT_CHARS`]).
+    Format,
+    /// Not a base file name ([`valid_filename`]), or a Windows device name.
+    Filename,
+    /// Spelled as an id, `p<digits>` or `s<digits>`.
+    IdLike,
+}
+
+impl std::fmt::Display for NameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NameError::Length => "a name is 1 to 128 bytes",
+            NameError::Space => "a name has no space at either end",
+            NameError::LeadingDot => "a name does not begin with a dot",
+            NameError::Format => {
+                "a name has no formatting character (zero-width, bidi, U+FEFF, ...)"
+            }
+            NameError::Filename => {
+                "a name is a plain file name: no path separator, none of : * ? \" < > |, no \
+                 control character, no \"..\", no trailing dot or space, not U+FFFD, no Windows \
+                 device name (NUL, CON, COM1, ...)"
+            }
+            NameError::IdLike => "a name is not spelled as an id (p<n> or s<n>)",
+        })
+    }
+}
+
+/// The one rule for the name of a cache, which the prompt cache's named states
+/// and the cache files' names both follow: 1 to [`CACHE_NAME_MAX`] bytes; no
+/// space at either end (any Unicode white space); no leading dot; no format
+/// character; a base file name ([`valid_filename`]: no separator, no `..`, no
+/// reserved character, no control character, not U+FFFD, no trailing dot) that
+/// is no Windows device name on any host, since a name made on one machine is
+/// a file name on another; and not spelled as an id (`p<digits>`,
+/// `s<digits>`), so a name and an id never name two things. The first clause
+/// that fails is the error.
+pub(crate) fn valid_cache_name(name: &str) -> Result<(), NameError> {
+    if name.is_empty() || name.len() > CACHE_NAME_MAX {
+        return Err(NameError::Length);
+    }
+    if name.trim() != name {
+        return Err(NameError::Space);
+    }
+    if name.starts_with('.') {
+        return Err(NameError::LeadingDot);
+    }
+    if name.chars().any(is_format_char) {
+        return Err(NameError::Format);
+    }
+    if !valid_filename(name) || is_windows_device_name(name) {
+        return Err(NameError::Filename);
+    }
+    let digits = name.get(1..).filter(|d| !d.is_empty());
+    if matches!(name.as_bytes()[0], b'p' | b's')
+        && digits.is_some_and(|d| d.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return Err(NameError::IdLike);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One name rule: each clause of [`valid_cache_name`] refuses what it
+    /// names, as its own error, and an ordinary name (any script, inner spaces
+    /// and dots, 128 bytes) passes. Mutants, one a clause: the length bounds
+    /// (`>` for `>=` at 128, empty allowed), ASCII-only trimming, the leading
+    /// dot, the format table (a range dropped), the file-name rule (no
+    /// separator, `..`, reserved character, control character, U+FFFD), the
+    /// device names, the id spelling.
+    #[test]
+    fn a_cache_name_follows_one_rule_a_clause_at_a_time() {
+        for ok in [
+            "base",
+            "a",
+            "p",
+            "s",
+            "p1x",
+            "sx1",
+            "P7",
+            "my cache v2",
+            "a.b",
+            "한국어 캐시",
+            "é",
+            "console",
+            "nulx",
+            "com10",
+            "x.con",
+            "-dash_",
+        ] {
+            assert_eq!(valid_cache_name(ok), Ok(()), "{ok:?} refused");
+        }
+        assert_eq!(valid_cache_name(&"x".repeat(128)), Ok(()));
+        let long_3_byte = "한".repeat(42);
+        assert_eq!(long_3_byte.len(), 126);
+        assert_eq!(valid_cache_name(&long_3_byte), Ok(()));
+        let clauses: [(NameError, &[&str]); 6] = [
+            (
+                NameError::Length,
+                &["", &"x".repeat(129), &"한".repeat(43), &"é".repeat(65)],
+            ),
+            (
+                NameError::Space,
+                &[
+                    " a",
+                    "a ",
+                    "\u{A0}a",
+                    "a\u{A0}",
+                    "\u{2003}a",
+                    "a\u{3000}",
+                    "a\u{2028}",
+                    "\u{1680}a",
+                    " ",
+                ],
+            ),
+            (NameError::LeadingDot, &[".", "..", ".hidden", ".a.b"]),
+            (
+                NameError::Format,
+                &[
+                    "a\u{200B}b",
+                    "a\u{200D}b",
+                    "a\u{200E}b",
+                    "a\u{202E}b",
+                    "a\u{2066}b",
+                    "a\u{FEFF}b",
+                    "a\u{AD}b",
+                    "a\u{61C}b",
+                    "a\u{180E}b",
+                    "a\u{1D173}b",
+                    "a\u{E0020}b",
+                    "a\u{E007F}b",
+                    "\u{200B}",
+                ],
+            ),
+            (
+                NameError::Filename,
+                &[
+                    "a/b",
+                    "a\\b",
+                    "a:b",
+                    "a*b",
+                    "a?b",
+                    "a\"b",
+                    "a<b",
+                    "a>b",
+                    "a|b",
+                    "a..b",
+                    "trail.",
+                    "a\u{0}b",
+                    "a\u{1}b",
+                    "a\nb",
+                    "a\tb",
+                    "a\u{7F}b",
+                    "a\u{80}b",
+                    "a\u{85}b",
+                    "a\u{9F}b",
+                    "a\u{FFFD}b",
+                    "a\u{2215}b",
+                    "a\u{FF0E}b",
+                    "NUL",
+                    "con",
+                    "Aux.txt",
+                    "COM1",
+                    "lpt9.x",
+                    "COM\u{B2}",
+                ],
+            ),
+            (
+                NameError::IdLike,
+                &[
+                    "p0",
+                    "p7",
+                    "p007",
+                    "s0",
+                    "s12",
+                    "p123456789012345678901234567890",
+                ],
+            ),
+        ];
+        for (error, names) in clauses {
+            for name in names {
+                assert_eq!(valid_cache_name(name), Err(error), "{name:?}");
+            }
+        }
+    }
+
+    /// Every clause's message says what it refuses, so a client reads why.
+    #[test]
+    fn a_name_error_says_its_clause() {
+        for (e, part) in [
+            (NameError::Length, "1 to 128 bytes"),
+            (NameError::Space, "space"),
+            (NameError::LeadingDot, "dot"),
+            (NameError::Format, "formatting"),
+            (NameError::Filename, "plain file name"),
+            (NameError::IdLike, "spelled as an id"),
+        ] {
+            assert!(e.to_string().contains(part), "{e:?}: {e}");
+        }
+    }
 
     #[test]
     fn filenames_are_base_names_only() {

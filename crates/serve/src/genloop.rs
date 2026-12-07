@@ -231,6 +231,10 @@ pub(crate) struct Timings {
     /// inside a character, or a generation that ended inside one. Booked once, where
     /// the generation finishes (ours; `0` without the filter).
     pub script_cut: usize,
+    /// What became of a named cache the engine would not take back for this
+    /// request, which then ran from a full prefill ([`NAMED_KEPT`],
+    /// [`NAMED_DROPPED`]; ours; `None` when no named cache was refused).
+    pub cache_refused: Option<&'static str>,
 }
 
 /// The engine calls and picks of a request that follows a program, after its
@@ -266,7 +270,9 @@ impl Timings {
     /// llama-server's are; `draft_off` is there when the request ran plain
     /// steps on a drafting engine, naming why; `script_cut` is there when the
     /// output-language filter's answer carries a broken sequence; a request
-    /// that follows a program adds `constrained`, its [`Jump`] counts.
+    /// that follows a program adds `constrained`, its [`Jump`] counts;
+    /// `cache_refused` is there when a named cache was not taken back for the
+    /// request.
     pub(crate) fn to_json(&self) -> Value {
         let (pn, dn) = (self.prompt_n as f64, self.predicted_n as f64);
         let mut v = json!({
@@ -292,6 +298,9 @@ impl Timings {
         }
         if self.script_cut > 0 {
             v["script_cut"] = json!(self.script_cut);
+        }
+        if let Some(why) = self.cache_refused {
+            v["cache_refused"] = json!(why);
         }
         if let Some(j) = &self.jump {
             v["constrained"] = json!({
@@ -889,7 +898,22 @@ pub(crate) struct Slot {
     sealed: Vec<Option<Weak<dyn Saved>>>,
     /// Whether a request that follows a program takes the jump arm.
     jump: bool,
+    /// What became of the named cache the engine would not take back for the
+    /// request [`Slot::reuse`] runs ([`NAMED_KEPT`], [`NAMED_DROPPED`]).
+    refused: Option<&'static str>,
 }
+
+/// [`Timings::cache_refused`]: the engine could not take a named cache back
+/// now (no room, an I/O error), so it stays cached and the request ran from a
+/// full prefill.
+pub(crate) const NAMED_KEPT: &str =
+    "a named cache could not be taken back now: it is kept, and this request ran without it";
+
+/// [`Timings::cache_refused`]: a named cache is lost for good (the engine
+/// refused its state for good, or the copy that was to fill it failed), so the
+/// cache is dropped and the request ran from a full prefill.
+pub(crate) const NAMED_DROPPED: &str =
+    "a named cache was lost for good: it is dropped, and this request ran without it";
 
 /// Another slot's cache a request takes its prefix from ([`Slot::share_pick`]):
 /// the slot, the ids the request shares with it and what the engine keeps
@@ -910,7 +934,31 @@ struct Loaded {
     waited_ms: f64,
 }
 
+/// Whether an engine's refusal to take a cached state back is final for that
+/// state, which no later try changes, so a named cache the refusal names is
+/// dropped; any other refusal keeps it. The kinds an engine answers a
+/// `resume`/`resume_prefix` with (`StateError`; [`StateError::Engine`] is the
+/// server's end and never reaches the caller of this):
+///
+/// | error | what it says | final |
+/// |---|---|---|
+/// | `Format` | refused by name: another model's state, a layout, a draft side or a count that does not fit, a corrupt state (the seats' `GpuError::State` and `Shape`) | yes |
+/// | `NoRoom` | the staging pool has no room now | no |
+/// | `Io` | a read failed | no |
+/// | `Unsupported` | the engine takes no state back: it has no state of its own to lose by it | no |
+fn refusal_is_final(why: &StateError) -> bool {
+    matches!(why, StateError::Format(_))
+}
+
 impl Slot {
+    /// A named cache's fate on this request's timings ([`Timings::cache_refused`]):
+    /// the loss of one is not hidden by a kept one the same request met.
+    fn name_fate(&mut self, tag: &'static str) {
+        if tag == NAMED_DROPPED || self.refused.is_none() {
+            self.refused = Some(tag);
+        }
+    }
+
     /// The engine with one slot.
     #[cfg(test)]
     pub(crate) fn new(engine: Box<dyn Engine>) -> Slot {
@@ -933,6 +981,7 @@ impl Slot {
             saving: vec![None; n],
             sealed: vec![None; n],
             jump: true,
+            refused: None,
         }
     }
 
@@ -998,9 +1047,16 @@ impl Slot {
         (self.cache.budget(), self.cache.bytes(), self.cache.list())
     }
 
-    /// Whether the prompt cache holds the state named `id`.
-    pub(crate) fn has_cached(&self, id: u64) -> bool {
-        self.cache.has(id)
+    /// The first of `ids` the prompt cache does not hold, in the order given:
+    /// one pass over its states, not one per id.
+    pub(crate) fn first_not_cached(&self, ids: &[u64]) -> Option<u64> {
+        self.cache.first_missing(ids)
+    }
+
+    /// The ids of the named caches `names`, in the order given, or the first
+    /// name no cache has: one pass over the states, not one per name.
+    pub(crate) fn cache_ids_of<'n>(&self, names: &'n [String]) -> Result<Vec<u64>, &'n str> {
+        self.cache.ids_of_names(names)
     }
 
     /// `state` of `held` into the prompt cache as a request's end would put
@@ -1011,6 +1067,7 @@ impl Slot {
     }
 
     /// The id of the named cache `name`.
+    #[cfg(test)]
     pub(crate) fn cache_id_of(&self, name: &str) -> Option<u64> {
         self.cache.id_of_name(name)
     }
@@ -1294,6 +1351,7 @@ impl Slot {
     /// it. One the request keeps none of leaves the slot holding nothing, so
     /// no prefix it shared is noted.
     fn reuse(&mut self, req: &Held, want: bool) -> Result<usize, EngineError> {
+        self.refused = None;
         let away = self.away.take();
         let sealed = self.sealed[self.cur].take();
         // The slot's own state copy lands before its rows are cut, reset or
@@ -1619,7 +1677,7 @@ impl Slot {
     fn snapshot_fits(&self) -> Result<bool, EngineError> {
         let note = match self.engine.snapshot_size() {
             Ok(Some(bytes)) => self.cache.admission(self.held.len(), bytes),
-            Ok(None) => None,
+            Ok(None) => self.cache.pinned_full(self.held.len()),
             Err(StateError::Engine(e)) => return Err(e),
             Err(e) => Some(CacheNote::Skip {
                 positions: self.held.len(),
@@ -1787,11 +1845,16 @@ impl Slot {
                 *s = None;
             }
         }
+        let pinned = self.cache.pinned_holding(p.state());
         self.cache.settle(p);
         self.cache.remove(p.state());
+        let named = pinned.map_or(String::new(), |(id, name)| {
+            self.name_fate(NAMED_DROPPED);
+            format!(" (the named cache {name:?}, p{id}, is gone with it)")
+        });
         self.engine.note(&CacheNote::Skip {
             positions: p.state().n_tokens(),
-            why: format!("the copy of the state failed: {why}"),
+            why: format!("the copy of the state failed{named}: {why}"),
         });
     }
 
@@ -1807,13 +1870,14 @@ impl Slot {
             mut held,
             state,
             pending,
+            pinned,
         } = taken;
         self.held = Held::default();
         let t = Instant::now();
         let waited_ms = match &pending {
             Some(p) => match self.land(p)? {
                 Some(ms) => ms,
-                None => return self.refuse_load(&state, held.ids.len(), "its copy failed"),
+                None => return self.refuse_load(&state, pinned, held.ids.len(), "its copy failed"),
             },
             None => 0.0,
         };
@@ -1839,26 +1903,68 @@ impl Slot {
             }
             Err(StateError::Engine(e)) => Err(e),
             Err(e) => {
-                self.cache.remove(&state);
+                let positions = held.ids.len();
+                self.refuse_state(&state, pinned, positions, &e, "the state");
                 self.rows()?.reset()?;
-                self.engine.note(&CacheNote::Skip {
-                    positions: held.ids.len(),
-                    why: format!("the engine refused to take the state back: {e}"),
-                });
                 Ok(None)
             }
         }
     }
 
-    /// A cached state that cannot be taken back, for `why`: it leaves the
-    /// cache, the engine is reset and the slot holds nothing.
+    /// A cached state `state` the engine refused to take back, for `why`:
+    /// an unnamed state leaves the cache, noted. A named cache (`pinned`: its
+    /// id and name) is the user's, so it leaves only for a refusal that is
+    /// final for it ([`refusal_is_final`]), and both ways it is named in the
+    /// note and in the request's timings ([`Timings::cache_refused`]), the
+    /// request running from a full prefill: a transient refusal never costs
+    /// the user a cache. `what` is what the note calls the state.
+    fn refuse_state(
+        &mut self,
+        state: &Arc<dyn Saved>,
+        pinned: Option<(u64, String)>,
+        positions: usize,
+        why: &StateError,
+        what: &str,
+    ) {
+        let Some((id, name)) = pinned else {
+            self.cache.remove(state);
+            self.engine.note(&CacheNote::Skip {
+                positions,
+                why: format!("the engine refused to take {what} back: {why}"),
+            });
+            return;
+        };
+        let (word, tag) = if refusal_is_final(why) {
+            self.cache.remove(state);
+            ("refused it for good: it is dropped", NAMED_DROPPED)
+        } else {
+            ("could not take it back now: it stays cached", NAMED_KEPT)
+        };
+        self.name_fate(tag);
+        self.engine.note(&CacheNote::Skip {
+            positions,
+            why: format!(
+                "the engine refused to take {what}, the named cache {name:?} (p{id}), back: \
+                 {why}; the engine {word} and this request runs without it"
+            ),
+        });
+    }
+
+    /// A cached state that cannot be taken back, for `why`: its copy failed,
+    /// so its bytes never landed and it left the cache with the copy
+    /// ([`Slot::lose`], which names a named cache); the engine is reset and the
+    /// slot holds nothing.
     fn refuse_load(
         &mut self,
         state: &Arc<dyn Saved>,
+        pinned: Option<(u64, String)>,
         positions: usize,
         why: &str,
     ) -> Result<Option<Loaded>, EngineError> {
         self.cache.remove(state);
+        if pinned.is_some() {
+            self.name_fate(NAMED_DROPPED);
+        }
         self.rows()?.reset()?;
         self.engine.note(&CacheNote::Skip {
             positions,
@@ -1880,12 +1986,9 @@ impl Slot {
             }
             Err(StateError::Engine(e)) => Err(e),
             Err(e) => {
-                self.cache.remove(state);
+                let pinned = self.cache.pinned_holding(state);
+                self.refuse_state(state, pinned, held.len(), &e, "the slot's parked state");
                 self.engine.reset()?;
-                self.engine.note(&CacheNote::Skip {
-                    positions: held.len(),
-                    why: format!("the engine refused to take the slot's parked state back: {e}"),
-                });
                 Ok(false)
             }
         }
@@ -2290,6 +2393,9 @@ fn partial_path(path: &Path) -> PathBuf {
 pub(crate) struct Kept {
     pub cache_n: usize,
     cache_ms: f64,
+    /// A named cache the engine would not take back for the request
+    /// ([`Timings::cache_refused`]).
+    refused: Option<&'static str>,
 }
 
 /// A prompt the engine thread runs a call a round, between the other busy
@@ -3018,6 +3124,7 @@ impl Gen {
         Ok(Kept {
             cache_n,
             cache_ms: ms_since(t),
+            refused: slot.refused.take(),
         })
     }
 
@@ -3127,6 +3234,7 @@ impl Gen {
             n_past: kept.cache_n,
             cache_n: kept.cache_n,
             cache_ms: kept.cache_ms,
+            cache_refused: kept.refused,
             n_prompt: self.n,
             ..Timings::default()
         };
@@ -3207,6 +3315,7 @@ impl Gen {
             n_past: slot.held.len(),
             cache_n: kept.cache_n,
             cache_ms: kept.cache_ms,
+            cache_refused: kept.refused,
             n_prompt: n,
             jump: (self.pick.walk.is_some() || self.pick.held.is_some()).then(|| Jump {
                 arm: self.jump,
@@ -3851,14 +3960,15 @@ mod cache_tests {
 
     use std::sync::atomic::Ordering::SeqCst;
 
-    use super::{GenParams, Outcome, Slot, Timings, generate};
+    use super::{GenParams, NAMED_DROPPED, NAMED_KEPT, Outcome, Slot, Timings, generate};
     use crate::api::logprobs::Ask;
     use crate::engine::{
-        CacheNote, Decoder, Engine, EngineError, SamplingParams, SaveInFlight, Saved, SharedPrefix,
-        StateError, Tokenizer,
+        CacheNote, Decoder, Engine, EngineError, Flight, Landed, Pending, SamplingParams,
+        SaveInFlight, Saved, SharedPrefix, StateError, Tokenizer,
     };
     use crate::media::{Held, MediaFeed};
     use crate::mock::{MockEngine, MockTokenizer, SaveStats};
+    use crate::promptcache::Naming;
     use crate::reasoning::{ThinkEntry, ThinkTags};
     use crate::sampling;
 
@@ -3910,6 +4020,28 @@ mod cache_tests {
         replies: Vec<Option<usize>>,
         snapshots: usize,
         resumes: usize,
+        /// The refusal every state handed back meets, set by a test when
+        /// it wants one (in place of [`Probe::refuse`], which is [`StateError::Format`]).
+        refusal: Option<fn() -> StateError>,
+        /// Whether the engine answers [`Engine::snapshot_size`] (4 bytes a position).
+        sizes: bool,
+        /// Whether the copies [`Engine::snapshot_begin`] starts fail.
+        copies_fail: bool,
+    }
+
+    /// A copy that fails: what a named state made by [`Engine::snapshot_begin`]
+    /// waits on when the engine's copy stream failed.
+    struct CopyFails;
+
+    impl Flight for CopyFails {
+        fn poll(&self) -> Result<Option<Landed>, StateError> {
+            Err(StateError::Io(std::io::Error::other(
+                "probe: the copy failed",
+            )))
+        }
+        fn wait(&self) -> Result<Landed, StateError> {
+            self.poll().map(|_| Landed::default())
+        }
     }
 
     /// The mock engine under a cut rule like V4.1's CED hole: a position
@@ -4047,6 +4179,19 @@ mod cache_tests {
             true
         }
 
+        fn snapshot_begin(&self) -> Result<Pending, StateError> {
+            let state = self.snapshot()?;
+            if self.log.lock().expect("the log").copies_fail {
+                return Ok(Pending::new(state, Arc::new(CopyFails)));
+            }
+            Ok(Pending::landed(state))
+        }
+
+        fn snapshot_size(&self) -> Result<Option<u64>, StateError> {
+            let sizes = self.log.lock().expect("the log").sizes;
+            Ok(sizes.then(|| 4 * self.ctx.len() as u64))
+        }
+
         fn snapshot(&self) -> Result<Arc<dyn Saved>, StateError> {
             std::thread::sleep(self.snapshot_takes);
             self.log.lock().expect("the log").snapshots += 1;
@@ -4063,6 +4208,9 @@ mod cache_tests {
                 .ok_or_else(|| StateError::Format("not a probe state".to_owned()))?;
             if self.refuse {
                 return Err(StateError::Format("probe: refused".to_owned()));
+            }
+            if let Some(refusal) = self.log.lock().expect("the log").refusal {
+                return Err(refusal());
             }
             self.inner.reset()?;
             self.inner.prefill(&s.ctx)?;
@@ -4430,6 +4578,330 @@ mod cache_tests {
             !slot.cache.covers(&Held::from(a1.clone())),
             "the refused state is still cached"
         );
+    }
+
+    /// The named cache `name` of `ids`, made as a client's route makes one:
+    /// the engine's state of them, pinned.
+    fn name_it(slot: &mut Slot, name: &str, ids: &[u32]) -> u64 {
+        slot.engine.reset().expect("reset");
+        slot.engine.prefill(ids).expect("prefill");
+        let state = slot.engine.snapshot().expect("snapshot");
+        let naming = Naming {
+            name: name.to_owned(),
+            parent: None,
+            overwrite: false,
+        };
+        slot.keep_named(Held::from(ids.to_vec()), state, naming, 0.0, true)
+            .unwrap_or_else(|r| panic!("{r}"))
+    }
+
+    /// What the cache holds of named caches: `(id, name)`.
+    fn named_held(slot: &Slot) -> Vec<(u64, String)> {
+        slot.cache_states()
+            .2
+            .into_iter()
+            .filter(|e| e.pinned)
+            .map(|e| (e.id, e.name.expect("a pinned state has a name")))
+            .collect()
+    }
+
+    /// A named cache is the user's: an engine that refuses to take it back
+    /// only for now (no room, a failed read) leaves it cached and says so by
+    /// name in the note and in the request's timings, the request running from
+    /// a full prefill; a refusal that is final for that state (its identity,
+    /// layout or bytes: [`StateError::Format`]) drops it, loudly, by name. An
+    /// unnamed state leaves on any refusal as before, and says nothing in the
+    /// timings. Mutants: a pinned state removed on any refusal; a final
+    /// refusal that keeps it; the timings not saying; the note not naming it.
+    #[test]
+    fn a_named_cache_leaves_only_on_a_refusal_that_is_final() {
+        type Kind = fn() -> StateError;
+        let no_room: Kind = || StateError::NoRoom {
+            need: 8,
+            held: 16,
+            lent: 16,
+        };
+        let io: Kind = || StateError::Io(std::io::Error::other("probe: read failed"));
+        let unsupported: Kind = || StateError::Unsupported("a restore");
+        let format: Kind = || StateError::Format("probe: another model's state".to_owned());
+        let named_ids = enc("<｜User｜>the cat sat on the mat and the ");
+        let mut ask = named_ids.clone();
+        ask.extend(enc("<｜User｜>and then the "));
+        let (mut fresh, _) = Probe::slot(0, false);
+        let want = run(&mut fresh, &ask).1;
+
+        for (kind, what, stays) in [
+            (no_room, "no room", true),
+            (io, "a failed read", true),
+            (unsupported, "an engine that takes none back", true),
+            (format, "a state that is not its own", false),
+        ] {
+            for pinned in [true, false] {
+                let log = Arc::new(Mutex::new(Log::default()));
+                let mut slot = Slot::new(Box::new(Probe::new(1 << 20, false, &log)));
+                if pinned {
+                    name_it(&mut slot, "keep", &named_ids);
+                } else {
+                    slot.engine.reset().expect("reset");
+                    slot.engine.prefill(&named_ids).expect("prefill");
+                    let state = slot.engine.snapshot().expect("snapshot");
+                    slot.seed_cache(Held::from(named_ids.clone()), state);
+                }
+                log.lock().expect("log").refusal = Some(kind);
+                let o = outcome(&mut slot, &ask);
+                let case = format!("{what}, pinned {pinned}");
+                assert_eq!(o.timings.cache_n, 0, "{case}");
+                assert_eq!(o.tokens, want, "{case}: a full prefill's ids");
+                let notes = log.lock().expect("log").notes.clone();
+                let refused: Vec<&String> = notes
+                    .iter()
+                    .filter_map(|n| match n {
+                        CacheNote::Skip { why, .. } if why.contains("refused to take") => Some(why),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(refused.len(), 1, "{case}: {notes:?}");
+                let held = named_held(&slot);
+                if !pinned {
+                    assert_eq!(o.timings.cache_refused, None, "{case}");
+                    assert!(held.is_empty(), "{case}");
+                    assert!(
+                        !slot.cache.covers(&Held::from(named_ids.clone())),
+                        "{case}: the unnamed state is still cached"
+                    );
+                    assert!(
+                        !refused[0].contains("named cache"),
+                        "{case}: {}",
+                        refused[0]
+                    );
+                    continue;
+                }
+                assert!(
+                    refused[0].contains("\"keep\"") && refused[0].contains("p0"),
+                    "{case}: the note names the cache: {}",
+                    refused[0]
+                );
+                if stays {
+                    assert_eq!(held, [(0, "keep".to_owned())], "{case}");
+                    assert_eq!(o.timings.cache_refused, Some(NAMED_KEPT), "{case}");
+                    assert!(
+                        refused[0].contains("stays cached"),
+                        "{case}: {}",
+                        refused[0]
+                    );
+                } else {
+                    assert!(held.is_empty(), "{case}: still cached");
+                    assert_eq!(o.timings.cache_refused, Some(NAMED_DROPPED), "{case}");
+                    assert!(refused[0].contains("dropped"), "{case}: {}", refused[0]);
+                }
+                let j = o.timings.to_json();
+                assert_eq!(
+                    j["cache_refused"],
+                    o.timings.cache_refused.expect("set"),
+                    "{case}: {j}"
+                );
+            }
+        }
+        // A request that reuses nothing refused says nothing of it.
+        let (mut slot, _) = Probe::slot(1 << 20, false);
+        let o = outcome(&mut slot, &ask);
+        assert_eq!(o.timings.cache_refused, None);
+        assert!(o.timings.to_json().get("cache_refused").is_none());
+    }
+
+    /// A named cache whose copy failed is gone, as any state is, but not
+    /// silently: the note says the named cache went with it, and the request
+    /// that reached for it says so in its timings, running from a full
+    /// prefill. An unnamed state in the same spot leaves with a note that
+    /// names no cache and says nothing in the timings. Mutants: the note not
+    /// naming the cache; the timings silent.
+    #[test]
+    fn a_named_cache_whose_copy_failed_is_gone_by_name() {
+        let named_ids = enc("<｜User｜>the cat sat on the mat and the ");
+        let mut ask = named_ids.clone();
+        ask.extend(enc("<｜User｜>and then the "));
+        for pinned in [true, false] {
+            let log = Arc::new(Mutex::new(Log::default()));
+            let mut slot = Slot::new(Box::new(Probe::new(1 << 20, false, &log)));
+            slot.engine.reset().expect("reset");
+            slot.engine.prefill(&named_ids).expect("prefill");
+            log.lock().expect("log").copies_fail = true;
+            let pending = slot.engine.snapshot_begin().expect("begin");
+            let held = Held::from(named_ids.clone());
+            if pinned {
+                let naming = Naming {
+                    name: "keep".to_owned(),
+                    parent: None,
+                    overwrite: false,
+                };
+                slot.keep_named_pending(held, pending, naming, 0.0)
+                    .unwrap_or_else(|r| panic!("{r}"));
+            } else {
+                slot.cache.insert_pending(held, pending, 0.0);
+            }
+            let o = outcome(&mut slot, &ask);
+            let case = format!("pinned {pinned}");
+            assert_eq!(o.timings.cache_n, 0, "{case}");
+            assert!(slot.cache_states().2.is_empty(), "{case}: still cached");
+            let notes = log.lock().expect("log").notes.clone();
+            let said: Vec<&String> = notes
+                .iter()
+                .filter_map(|n| match n {
+                    CacheNote::Skip { why, .. } if why.contains("the copy of the state failed") => {
+                        Some(why)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(said.len(), 1, "{case}: {notes:?}");
+            if pinned {
+                assert!(
+                    said[0].contains("\"keep\"") && said[0].contains("p0"),
+                    "{case}: {}",
+                    said[0]
+                );
+                assert_eq!(o.timings.cache_refused, Some(NAMED_DROPPED), "{case}");
+            } else {
+                assert!(!said[0].contains("named cache"), "{case}: {}", said[0]);
+                assert_eq!(o.timings.cache_refused, None, "{case}");
+            }
+        }
+    }
+
+    /// A request that meets a named cache lost for good and another kept for
+    /// now says the loss: the kept one does not hide it in the timings.
+    /// Mutant: the last fate told wins.
+    #[test]
+    fn a_lost_named_cache_is_not_hidden_by_a_kept_one() {
+        let named_ids = enc("<｜User｜>the cat sat on the mat and the ");
+        let lost_ids = enc("<｜User｜>xyz uvw xyz ");
+        let mut ask = named_ids.clone();
+        ask.extend(enc("<｜User｜>and then the "));
+        let log = Arc::new(Mutex::new(Log::default()));
+        let mut slot = Slot::new(Box::new(Probe::new(1 << 20, false, &log)));
+        name_it(&mut slot, "keep", &named_ids);
+        slot.engine.reset().expect("reset");
+        slot.engine.prefill(&lost_ids).expect("prefill");
+        log.lock().expect("log").copies_fail = true;
+        let pending = slot.engine.snapshot_begin().expect("begin");
+        let naming = Naming {
+            name: "lost".to_owned(),
+            parent: None,
+            overwrite: false,
+        };
+        slot.keep_named_pending(Held::from(lost_ids), pending, naming, 0.0)
+            .unwrap_or_else(|r| panic!("{r}"));
+        log.lock().expect("log").refusal = Some(|| StateError::NoRoom {
+            need: 8,
+            held: 16,
+            lent: 16,
+        });
+        let o = outcome(&mut slot, &ask);
+        assert_eq!(o.timings.cache_n, 0);
+        assert_eq!(named_held(&slot), [(0, "keep".to_owned())]);
+        assert_eq!(o.timings.cache_refused, Some(NAMED_DROPPED));
+    }
+
+    /// The state a slot handed back to the engine is a named cache's too
+    /// when the slot's parked state was made one: the same rule as for a
+    /// state taken from the cache (a refusal that may pass keeps the named
+    /// cache, a final one drops it, both by name), and an unnamed parked
+    /// state leaves on any refusal. Mutant: the parked state's refusal not
+    /// looking for its name.
+    #[test]
+    fn a_parked_state_refused_follows_the_rule_of_the_cache_that_holds_it() {
+        type Kind = fn() -> StateError;
+        let no_room: Kind = || StateError::NoRoom {
+            need: 8,
+            held: 16,
+            lent: 16,
+        };
+        let format: Kind = || StateError::Format("probe: another model's state".to_owned());
+        let ids = enc("<｜User｜>the cat sat on the mat and the ");
+        for (kind, stays) in [(no_room, true), (format, false)] {
+            for pinned in [true, false] {
+                let log = Arc::new(Mutex::new(Log::default()));
+                let mut slot = Slot::new(Box::new(Probe::new(1 << 20, false, &log)));
+                slot.engine.reset().expect("reset");
+                slot.engine.prefill(&ids).expect("prefill");
+                let state = slot.engine.snapshot().expect("snapshot");
+                let held = Held::from(ids.clone());
+                if pinned {
+                    let naming = Naming {
+                        name: "keep".to_owned(),
+                        parent: None,
+                        overwrite: false,
+                    };
+                    slot.keep_named(held, Arc::clone(&state), naming, 0.0, true)
+                        .unwrap_or_else(|r| panic!("{r}"));
+                } else {
+                    slot.seed_cache(held, Arc::clone(&state));
+                }
+                log.lock().expect("log").refusal = Some(kind);
+                assert!(!slot.put_back(&state).expect("a refusal is not fatal"));
+                let case = format!("pinned {pinned}, stays {stays}");
+                let kept = !slot.cache_states().2.is_empty();
+                assert_eq!(kept, pinned && stays, "{case}");
+                let notes = log.lock().expect("log").notes.clone();
+                let said: Vec<&String> = notes
+                    .iter()
+                    .filter_map(|n| match n {
+                        CacheNote::Skip { why, .. } if why.contains("parked state") => Some(why),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(said.len(), 1, "{case}: {notes:?}");
+                assert_eq!(said[0].contains("\"keep\""), pinned, "{case}: {}", said[0]);
+                let fate = match (pinned, stays) {
+                    (false, _) => None,
+                    (true, true) => Some(NAMED_KEPT),
+                    (true, false) => Some(NAMED_DROPPED),
+                };
+                assert_eq!(slot.refused, fate, "{case}");
+            }
+        }
+    }
+
+    /// The pinned states count in what a snapshot may cost before it is
+    /// taken: a request that ends beside pinned states filling the budget
+    /// makes no copy of its state, with an engine that sizes its snapshot
+    /// (the bytes beside the pinned ones pass the budget) and with one that
+    /// does not (the pinned states fill it, so no state of any size fits);
+    /// with room left it copies, which tells the two apart. Mutants:
+    /// `admission` and `pinned_full` not counting the pinned bytes.
+    #[test]
+    fn pinned_states_filling_the_budget_cost_a_request_no_copy() {
+        let named_ids = enc("<｜User｜>the cat sat on the mat and the ");
+        let one = enc("<｜User｜>xyz uvw xyz ");
+        let two = enc("<｜User｜>a different thing altogether ");
+        let full = 4 * named_ids.len() as u64;
+        for (sizes, pins_fill) in [(true, true), (false, true), (true, false), (false, false)] {
+            let budget = if pins_fill { full } else { full * 4 };
+            let log = Arc::new(Mutex::new(Log::default()));
+            log.lock().expect("log").sizes = sizes;
+            let mut slot = Slot::new(Box::new(Probe::new(budget, false, &log)));
+            name_it(&mut slot, "keep", &named_ids);
+            let before = log.lock().expect("log").snapshots;
+            assert_eq!(before, 1, "the naming's own copy");
+            run(&mut slot, &one);
+            run(&mut slot, &two);
+            let copies = log.lock().expect("log").snapshots - before;
+            let case = format!("sizes {sizes}, pins fill the budget {pins_fill}");
+            if pins_fill {
+                assert_eq!(copies, 0, "{case}: a copy that place would skip");
+                let notes = log.lock().expect("log").notes.clone();
+                assert!(
+                    notes.iter().any(|n| matches!(
+                        n,
+                        CacheNote::Skip { why, .. } if why.contains("pinned")
+                    )),
+                    "{case}: the skip names the pinned states: {notes:?}"
+                );
+                assert_eq!(slot.cache_states().2.len(), 1, "{case}");
+            } else {
+                assert_eq!(copies, 1, "{case}: the first request's state is copied");
+            }
+        }
     }
 
     /// Each request tells the engine its reply before the cache is reused:

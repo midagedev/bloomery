@@ -20,8 +20,9 @@
 //! The same code serves every seat: the slots and the prompt cache are the
 //! serve crate's, so a seat attaches nothing for either route.
 
+use std::collections::HashSet;
 use std::io;
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -33,8 +34,9 @@ use super::{
 use crate::engine::EngineError;
 use crate::genloop::{Slot, ms_since};
 use crate::http::Request;
-use crate::promptcache::{Drained, Which, valid_name};
+use crate::promptcache::{Drained, Which};
 use crate::sched::{Reserve, Use};
+use crate::slotfile::valid_cache_name;
 use crate::worker::CacheView;
 
 /// Seconds as `GET /cache` states them: to the millisecond.
@@ -228,21 +230,41 @@ fn selector(req: &Request, slots: usize) -> Result<Selector, ApiError> {
     })
 }
 
+/// The most ids, or the most names, one clear lists: a list is read, checked
+/// and looked up on the engine thread while every slot is held, so its length
+/// is bounded.
+const LIST_MAX: usize = 4096;
+
+/// `v`'s elements, when it is a non-empty list of at most [`LIST_MAX`].
+fn listed<'a>(v: &'a Value, field: &'static str, what: &str) -> Result<&'a [Value], ApiError> {
+    let list = v.as_array().filter(|a| !a.is_empty()).ok_or_else(|| {
+        invalid(format!(
+            "'{field}' must be a list naming at least one {what}, as GET /cache lists them"
+        ))
+        .at(field)
+    })?;
+    if list.len() > LIST_MAX {
+        return Err(invalid(format!(
+            "'{field}' lists {} entries, past the {LIST_MAX} one clear takes: clear in parts, \
+             or name all of them with {{\"all\":true}}",
+            list.len()
+        ))
+        .at(field));
+    }
+    Ok(list)
+}
+
 /// `names` as the caches it names, each once.
 fn names_of(v: &Value) -> Result<Vec<String>, ApiError> {
     let bad = |what: String| invalid(what).at("names");
-    let Some(list) = v.as_array().filter(|a| !a.is_empty()) else {
-        return Err(bad(
-            "'names' must be a list naming at least one cache, as GET /cache lists them".to_owned(),
-        ));
-    };
     let mut names: Vec<String> = Vec::new();
-    for n in list {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for n in listed(v, "names", "cache")? {
         let Some(name) = n.as_str() else {
             return Err(bad(format!("{n}: a name is a string")));
         };
-        valid_name(name).map_err(|why| bad(format!("{name:?}: {why}")))?;
-        if !names.iter().any(|k| k == name) {
+        valid_cache_name(name).map_err(|why| bad(format!("{name:?}: {why}")))?;
+        if seen.insert(name) {
             names.push(name.to_owned());
         }
     }
@@ -266,46 +288,70 @@ fn slot_of(b: &Map<String, Value>, slots: usize) -> Result<usize, ApiError> {
     }
 }
 
+/// How an id spells its number after its letter.
+enum Spelled {
+    /// Digits and no leading zero: the one spelling `GET /cache` lists.
+    Number(u64),
+    /// A leading zero (`p007`): the number is not spelled as it is listed.
+    Padded,
+}
+
+/// The number `id` spells after its letter, or `None` when what follows is no
+/// number a `u64` holds.
+fn number_of(id: &str) -> Option<Spelled> {
+    let digits = id.get(1..).filter(|d| !d.is_empty())?;
+    if !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.parse::<u64>().ok()?;
+    Some(if digits.len() > 1 && digits.starts_with('0') {
+        Spelled::Padded
+    } else {
+        Spelled::Number(n)
+    })
+}
+
 /// `ids` as the prompt-cache states and the slots it names, each once.
 fn ids_of(v: &Value, slots: usize) -> Result<(Vec<u64>, Vec<usize>), ApiError> {
     let bad = |what: String| invalid(what).at("ids");
-    let Some(list) = v.as_array().filter(|a| !a.is_empty()) else {
-        return Err(bad(
-            "'ids' must be a list naming at least one entry, \"p<n>\" or \"s<i>\" as \
-             GET /cache lists them"
-                .to_owned(),
-        ));
-    };
     let (mut prompts, mut held) = (Vec::new(), Vec::new());
-    for id in list {
+    let (mut seen_prompts, mut seen_held): (HashSet<u64>, HashSet<usize>) =
+        (HashSet::new(), HashSet::new());
+    for id in listed(v, "ids", "entry")? {
         let text = id.as_str().unwrap_or_default();
-        let number = text
-            .get(1..)
-            .filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-            .and_then(|n| n.parse::<u64>().ok());
-        match (text.as_bytes().first(), number) {
-            (Some(b'p'), Some(n)) if !prompts.contains(&n) => prompts.push(n),
-            (Some(b's'), Some(n)) => {
-                let i = usize::try_from(n)
-                    .ok()
-                    .filter(|&i| i < slots)
-                    .ok_or_else(|| {
-                        bad(format!(
-                            "{text}: the server runs slots s0 to s{}",
-                            slots - 1
-                        ))
-                    })?;
-                if !held.contains(&i) {
-                    held.push(i);
-                }
+        let letter = text.as_bytes().first().copied();
+        let number = match (letter, number_of(text)) {
+            (Some(b'p' | b's'), Some(Spelled::Number(n))) => n,
+            (Some(b'p' | b's'), Some(Spelled::Padded)) => {
+                return Err(bad(format!(
+                    "{text}: an id is spelled as GET /cache lists it, with no leading zero (p7, \
+                     not p007)"
+                )));
             }
-            (Some(b'p'), Some(_)) => {}
             _ => {
                 return Err(bad(format!(
                     "{id}: an id is \"p<n>\" (a prompt-cache state) or \"s<i>\" (a slot), \
                      as GET /cache lists them"
                 )));
             }
+        };
+        if letter == Some(b'p') {
+            if seen_prompts.insert(number) {
+                prompts.push(number);
+            }
+            continue;
+        }
+        let i = usize::try_from(number)
+            .ok()
+            .filter(|&i| i < slots)
+            .ok_or_else(|| {
+                bad(format!(
+                    "{text}: the server runs slots s0 to s{}",
+                    slots - 1
+                ))
+            })?;
+        if seen_held.insert(i) {
+            held.push(i);
         }
     }
     Ok((prompts, held))
@@ -318,11 +364,21 @@ fn ids_of(v: &Value, slots: usize) -> Result<(Vec<u64>, Vec<usize>), ApiError> {
 /// returns to the pool, is `null`, not 0, until a server returns it
 /// (`--kv-giveback reset`).
 pub(super) fn clear(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
-    let r = selector(req, state.parallel).and_then(|sel| reserve(state, sel));
-    match r {
+    match clear_from(state, req, w.peer_addr()) {
         Ok(v) => send_json(w, req, 200, &v),
         Err(e) => send_error(w, req, &e),
     }
+}
+
+/// [`clear`]'s answer for a request from `peer`: the gate of the routes that
+/// change the cache ([`super::cache_write_gate`]) first, then the body.
+fn clear_from(
+    state: &State,
+    req: &Request,
+    peer: io::Result<SocketAddr>,
+) -> Result<Value, ApiError> {
+    super::cache_write_gate(!state.api_keys.is_empty(), peer)?;
+    selector(req, state.parallel).and_then(|sel| reserve(state, sel))
 }
 
 /// `sel` run on the engine thread once the board reserves what it clears: one
@@ -339,12 +395,8 @@ fn reserve(state: &State, sel: Selector) -> Result<Value, ApiError> {
         } if prompts.is_empty() && names.is_empty() && slots.len() == 1 => Some(slots[0]),
         _ => None,
     };
-    let (what, who) = match lone {
-        Some(i) => (Reserve::One(i), format!("slot {i}")),
-        None if state.parallel == 1 => (Reserve::All, "slot 0".to_owned()),
-        None => (Reserve::All, "a slot".to_owned()),
-    };
-    on_engine(state, what, &who, lone.is_some(), move |slot| {
+    let what = lone.map_or(Reserve::All, Reserve::One);
+    on_engine(state, what, lone.is_some(), move |slot| {
         job(slot, sel, lone)
     })
 }
@@ -380,20 +432,20 @@ fn job(
             names,
             slots,
         } => {
-            for name in &names {
-                match slot.cache_id_of(name) {
-                    Some(id) if !prompts.contains(&id) => prompts.push(id),
-                    Some(_) => {}
-                    None => {
-                        return (
-                            Err(not_found(format!(
-                                "no cache is named {name:?}: it was never made or has been \
-                                 cleared since; nothing was cleared. GET /cache lists what is held"
-                            ))
-                            .at("names")),
-                            None,
-                        );
-                    }
+            match slot.cache_ids_of(&names) {
+                Ok(found) => {
+                    let mut seen: HashSet<u64> = prompts.iter().copied().collect();
+                    prompts.extend(found.into_iter().filter(|&id| seen.insert(id)));
+                }
+                Err(name) => {
+                    return (
+                        Err(not_found(format!(
+                            "no cache is named {name:?}: it was never made or has been \
+                             cleared since; nothing was cleared. GET /cache lists what is held"
+                        ))
+                        .at("names")),
+                        None,
+                    );
                 }
             }
             let prompts = if prompts.is_empty() {
@@ -405,7 +457,7 @@ fn job(
         }
     };
     if let Prompts::Ids(ids) = &prompts
-        && let Some(gone) = ids.iter().find(|&&id| !slot.has_cached(id))
+        && let Some(gone) = slot.first_not_cached(ids)
     {
         return (
             Err(not_found(format!(
@@ -495,15 +547,19 @@ fn job(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::net::SocketAddr;
+    use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
 
     use super::{Selector, job, render};
     use crate::MockEngine;
+    use crate::api::testserve::{mock_config, roundtrip};
+    use crate::api::{End, Server, SlotConfig, State};
     use crate::cachepolicy::GIVEBACK_WIRED;
     use crate::engine::Saved;
+    use crate::flag::ApiKeys;
     use crate::genloop::Slot;
     use crate::media::Held;
     use crate::promptcache::{Naming, Parent};
@@ -576,11 +632,17 @@ mod tests {
     /// extension `child` (`p2`), which the extension did not replace.
     fn four() -> Slot {
         let mut slot = slot();
-        unnamed(&mut slot, &[1, 2, 3, 4]);
-        named(&mut slot, "base", None, &[10, 11, 12]);
-        named(&mut slot, "child", Some("base"), &[10, 11, 12, 13]);
-        unnamed(&mut slot, &[20, 21]);
+        fill_four(&mut slot);
         slot
+    }
+
+    /// [`four`]'s states put into `slot`.
+    fn fill_four(slot: &mut Slot) {
+        unnamed(slot, &[1, 2, 3, 4]);
+        named(slot, "base", None, &[10, 11, 12]);
+        named(slot, "child", Some("base"), &[10, 11, 12, 13]);
+        unnamed(slot, &[20, 21]);
+        slot.engine.reset().expect("reset");
     }
 
     fn run(slot: &mut Slot, sel: Selector) -> Value {
@@ -917,5 +979,319 @@ mod tests {
             (&json!("base"), &json!(false)),
             "{child}"
         );
+    }
+
+    /// A mock server of `parallel` slots whose prompt cache `seed` filled
+    /// before it started: the way a test puts a named cache in a server whose
+    /// route that makes them does not exist yet.
+    fn serve(
+        parallel: usize,
+        keys: ApiKeys,
+        seed: impl FnOnce(&mut Slot),
+    ) -> (SocketAddr, Arc<State>, mpsc::Receiver<End>) {
+        let engine = MockEngine::new(64)
+            .with_slots(parallel)
+            .with_cache_ram(1 << 20);
+        let mut config = mock_config();
+        config.api_keys = keys;
+        let slots = SlotConfig {
+            parallel,
+            ..SlotConfig::default()
+        };
+        let mut server =
+            Server::bind_with("127.0.0.1:0", Box::new(engine), config, slots).expect("bind");
+        seed(&mut server.slot);
+        let addr = server.local_addr().expect("addr");
+        let (state, ended) = server.start().expect("start");
+        (addr, state, ended)
+    }
+
+    fn post_clear(addr: SocketAddr, body: &str) -> (u16, Value) {
+        let (status, text) = roundtrip(addr, "POST", "/cache/clear", &[], body);
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
+    }
+
+    /// The ids `GET /cache` lists, prompt-cache states only, with their pins.
+    fn listing(addr: SocketAddr) -> Vec<(String, bool)> {
+        let (status, text) = roundtrip(addr, "GET", "/cache", &[], "");
+        assert_eq!(status, 200, "{text}");
+        let v: Value = serde_json::from_str(&text).expect("json");
+        v["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter(|e| e["kind"] == "prompt")
+            .map(|e| {
+                (
+                    e["id"].as_str().expect("id").to_owned(),
+                    e["pinned"].as_bool().expect("pinned"),
+                )
+            })
+            .collect()
+    }
+
+    /// Over HTTP, with named caches in the server, at one slot and at two:
+    /// `{"kind":"prompt"}` and `{"all":true}` leave the pinned caches and
+    /// count them, `{"names":[…]}` drops one and names its child orphaned,
+    /// `{"all":true,"pinned":true}` drops the rest, and an unknown name is a
+    /// 404 that dropped nothing. The route reserves every slot for the
+    /// all-clears, which at two slots only `Reserve::All` does. Mutants:
+    /// `left_pinned` or `orphaned` left empty; `Reserve::All` as `One(0)`; the
+    /// name lookup passing over an unknown name.
+    #[test]
+    fn over_http_a_clear_reaches_the_pinned_caches_at_one_and_two_slots() {
+        for parallel in [1usize, 2] {
+            let (addr, _state, _end) = serve(parallel, ApiKeys::default(), fill_four);
+            let case = format!("parallel {parallel}");
+            let ids = |addr| -> Vec<String> { listing(addr).into_iter().map(|e| e.0).collect() };
+            assert_eq!(ids(addr), ["p0", "p1", "p2", "p3"], "{case}");
+            assert_eq!(
+                listing(addr).iter().map(|e| e.1).collect::<Vec<_>>(),
+                [false, true, true, false],
+                "{case}"
+            );
+
+            let (status, v) = post_clear(addr, r#"{"kind":"prompt"}"#);
+            assert_eq!(status, 200, "{case}: {v}");
+            assert_eq!(cleared(&v), ["p0", "p3"], "{case}: {v}");
+            assert_eq!((&v["left_pinned"], &v["orphaned"]), (&json!(2), &json!([])));
+            let (_, v) = post_clear(addr, r#"{"all":true}"#);
+            assert_eq!(cleared(&v), Vec::<&str>::new(), "{case}: {v}");
+            assert_eq!(v["left_pinned"], 2, "{case}: {v}");
+            assert_eq!(ids(addr), ["p1", "p2"], "{case}");
+
+            let (status, v) = post_clear(addr, r#"{"names":["base","nope"]}"#);
+            assert_eq!(status, 404, "{case}: {v}");
+            assert_eq!(v["error"]["param"], "names", "{case}: {v}");
+            assert_eq!(ids(addr), ["p1", "p2"], "{case}: nothing was cleared");
+
+            let (status, v) = post_clear(addr, r#"{"names":["base"]}"#);
+            assert_eq!(status, 200, "{case}: {v}");
+            assert_eq!(cleared(&v), ["p1"], "{case}: {v}");
+            assert_eq!(
+                (&v["left_pinned"], &v["orphaned"]),
+                (&json!(0), &json!(["child"])),
+                "{case}: {v}"
+            );
+            let (_, v) = post_clear(addr, r#"{"all":true,"pinned":true}"#);
+            assert_eq!(cleared(&v), ["p2"], "{case}: {v}");
+            assert!(ids(addr).is_empty(), "{case}");
+        }
+    }
+
+    fn metric(addr: SocketAddr, name: &str) -> f64 {
+        let (status, text) = roundtrip(addr, "GET", "/metrics", &[], "");
+        assert_eq!(status, 200, "{text}");
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("llamacpp:{name} ")))
+            .unwrap_or_else(|| panic!("no {name} in {text}"))
+            .trim()
+            .parse()
+            .expect("a number")
+    }
+
+    fn slot_positions(addr: SocketAddr) -> Vec<u64> {
+        let (status, text) = roundtrip(addr, "GET", "/slots", &[], "");
+        assert_eq!(status, 200, "{text}");
+        let v: Value = serde_json::from_str(&text).expect("json");
+        v.as_array()
+            .expect("slots")
+            .iter()
+            .map(|s| s["n_past"].as_u64().expect("n_past"))
+            .collect()
+    }
+
+    /// After `{"all":true}` every slot says it holds nothing, on `GET /slots`
+    /// and on `GET /metrics` (`kv_cache_tokens`, the usage ratio), at one
+    /// slot and at two: the slots the clear erased are published as the
+    /// erase of one slot is. Two different prompts fill both slots of the
+    /// two-slot server. Mutants: the all-slots arm not publishing; only slot 0
+    /// erased or published.
+    #[test]
+    fn a_clear_of_everything_leaves_slots_and_metrics_at_zero() {
+        for parallel in [1usize, 2] {
+            let (addr, _state, _end) = serve(parallel, ApiKeys::default(), |_| {});
+            let case = format!("parallel {parallel}");
+            for prompt in ["ab ab ab ab ab", "xyz xyz xyz xyz"] {
+                let ask = format!(r#"{{"prompt":"{prompt}","n_predict":3}}"#);
+                let (status, body) = roundtrip(addr, "POST", "/completion", &[], &ask);
+                assert_eq!(status, 200, "{case}: {body}");
+            }
+            let before = slot_positions(addr);
+            assert_eq!(before.len(), parallel, "{case}");
+            assert!(
+                before.iter().all(|&n| n > 0),
+                "{case}: every slot holds its request's positions: {before:?}"
+            );
+            let sum: u64 = before.iter().sum();
+            assert_eq!(metric(addr, "kv_cache_tokens"), sum as f64, "{case}");
+            assert!(metric(addr, "kv_cache_usage_ratio") > 0.0, "{case}");
+
+            let (status, v) = post_clear(addr, r#"{"all":true}"#);
+            assert_eq!(status, 200, "{case}: {v}");
+            assert_eq!(slot_positions(addr), vec![0; parallel], "{case}: /slots");
+            assert_eq!(metric(addr, "kv_cache_tokens"), 0.0, "{case}: /metrics");
+            assert_eq!(metric(addr, "kv_cache_usage_ratio"), 0.0, "{case}");
+        }
+    }
+
+    /// With no API key the clear answers a loopback peer alone, as
+    /// `/shutdown` does, and refuses any other with the same 403 before it
+    /// reads the body or touches the cache; with keys the peer does not
+    /// matter. Mutants: the gate not run; the gate run for a keyed server;
+    /// the body read first.
+    #[test]
+    fn a_clear_without_a_key_is_looped_back_only() {
+        let lan =
+            || -> std::io::Result<SocketAddr> { Ok(SocketAddr::from(([192, 168, 1, 5], 40000))) };
+        let near =
+            || -> std::io::Result<SocketAddr> { Ok(SocketAddr::from(([127, 0, 0, 1], 40000))) };
+        let req = |body: &str| crate::http::Request {
+            body: body.as_bytes().to_vec(),
+            ..crate::api::closing()
+        };
+        let (addr, state, _end) = serve(1, ApiKeys::default(), fill_four);
+        let e = super::clear_from(&state, &req(r#"{"all":true,"pinned":true}"#), lan())
+            .expect_err("a LAN peer");
+        assert_eq!(
+            (e.code, e.kind, e.message.as_str()),
+            (
+                403,
+                "permission_error",
+                "changing the cache is accepted only from this machine (a loopback peer) while \
+                 the server has no API key (--api-key)"
+            )
+        );
+        assert_eq!(listing(addr).len(), 4, "nothing was cleared");
+        let e = super::clear_from(
+            &state,
+            &req("not json"),
+            Ok(SocketAddr::from(([10, 0, 0, 2], 1))),
+        )
+        .expect_err("refused before the body is read");
+        assert_eq!(e.code, 403, "{}", e.message);
+        let v = super::clear_from(&state, &req(r#"{"kind":"prompt"}"#), near())
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(cleared(&v), ["p0", "p3"], "{v}");
+
+        let mut keys = ApiKeys::default();
+        keys.add("--api-key", "sk-test").expect("a key");
+        let (addr, state, _end) = serve(1, keys, fill_four);
+        let v = super::clear_from(&state, &req(r#"{"kind":"prompt"}"#), lan())
+            .unwrap_or_else(|e| panic!("a key is the gate, not the peer: {}", e.message));
+        assert_eq!(cleared(&v), ["p0", "p3"], "{v}");
+        let (status, _) = post_clear(addr, r#"{"kind":"prompt"}"#);
+        assert_eq!(status, 401, "no key: the key check refuses first");
+        let (status, text) = roundtrip(
+            addr,
+            "POST",
+            "/cache/clear",
+            &[("Authorization", "Bearer sk-test")],
+            r#"{"all":true,"pinned":true}"#,
+        );
+        assert_eq!(status, 200, "{text}");
+    }
+
+    /// A list is capped at 4,096 ids or names (a 400 naming the cap, the
+    /// list's field and its length), the cap itself passes, an id is spelled
+    /// as `GET /cache` lists it (`p7`, never `p007` or `p07`, a 400 saying
+    /// so), and a repeated entry counts once. Mutants: the cap off by one or
+    /// gone for names or for ids; a padded id read as its number.
+    #[test]
+    fn a_list_has_a_cap_and_an_id_one_spelling() {
+        let list = |field: &str, n: usize, item: fn(usize) -> String| {
+            let body = format!(
+                r#"{{"{field}":[{}]}}"#,
+                (0..n).map(item).collect::<Vec<_>>().join(",")
+            );
+            parsed(&body)
+        };
+        let id = |i: usize| format!(r#""p{i}""#);
+        let name = |i: usize| format!(r#""n{i}""#);
+        for (field, item) in [("ids", id as fn(usize) -> String), ("names", name)] {
+            let Selector::Ids { prompts, names, .. } =
+                list(field, 4096, item).unwrap_or_else(|e| panic!("{field}: {}", e.message))
+            else {
+                panic!("a selector");
+            };
+            assert_eq!(prompts.len() + names.len(), 4096, "{field}");
+            let e = list(field, 4097, item).expect_err("one past the cap");
+            assert_eq!((e.code, e.param.as_deref()), (400, Some(field)), "{field}");
+            assert!(
+                e.message.contains("4097") && e.message.contains("4096"),
+                "{field}: {}",
+                e.message
+            );
+        }
+        let Selector::Ids { prompts, .. } =
+            parsed(r#"{"ids":["p7","p7","p9"]}"#).unwrap_or_else(|e| panic!("{}", e.message))
+        else {
+            panic!("a selector");
+        };
+        assert_eq!(prompts, [7, 9]);
+        for padded in ["p007", "p00", "p01", "s01"] {
+            let e = parsed(&format!(r#"{{"ids":["{padded}"]}}"#))
+                .err()
+                .unwrap_or_else(|| panic!("{padded} was accepted"));
+            assert_eq!((e.code, e.param.as_deref()), (400, Some("ids")), "{padded}");
+            assert!(
+                e.message.contains("leading zero"),
+                "{padded}: {}",
+                e.message
+            );
+        }
+        for ok in ["p0", "p7", "s0", "s1"] {
+            assert!(parsed(&format!(r#"{{"ids":["{ok}"]}}"#)).is_ok(), "{ok}");
+        }
+        for bad in [
+            "P7",
+            "p",
+            "p-1",
+            "p1.5",
+            "q3",
+            " p3",
+            "p99999999999999999999999",
+        ] {
+            let e = parsed(&format!(r#"{{"ids":["{bad}"]}}"#))
+                .err()
+                .unwrap_or_else(|| panic!("{bad} was accepted"));
+            assert_eq!(e.code, 400, "{bad}");
+        }
+    }
+
+    /// A clear that names states that are not there says which, the first in
+    /// the order the body gave, as a 404 on `ids` or `names`, and drops
+    /// nothing, the ones that are there included. Mutants: the lookup naming
+    /// the last missing id or name, or the first of the cache's order.
+    #[test]
+    fn a_clear_names_the_first_id_and_name_that_is_not_there() {
+        let mut slot = four();
+        let ask = |slot: &mut Slot, prompts: Vec<u64>, names: Vec<&str>| {
+            let (r, f) = job(
+                slot,
+                Selector::Ids {
+                    prompts,
+                    names: names.into_iter().map(str::to_owned).collect(),
+                    slots: Vec::new(),
+                },
+                None,
+            );
+            assert!(f.is_none());
+            r.expect_err("something named is not there")
+        };
+        let e = ask(&mut slot, vec![1, 77, 3, 88], vec![]);
+        assert_eq!((e.code, e.param.as_deref()), (404, Some("ids")));
+        assert!(
+            e.message.starts_with("p77 is not in the prompt cache"),
+            "{}",
+            e.message
+        );
+        let e = ask(&mut slot, vec![], vec!["child", "nope1", "base", "nope2"]);
+        assert_eq!((e.code, e.param.as_deref()), (404, Some("names")));
+        assert!(e.message.contains("\"nope1\""), "{}", e.message);
+        assert_eq!(slot.cache_states().2.len(), 4, "nothing was cleared");
     }
 }

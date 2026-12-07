@@ -369,22 +369,30 @@ made from) and `pinned`; a named state is pinned, and there is no second store. 
 things that drop a state: the byte budget's LRU, `--cache-ttl` (its `ttl_left_s` is `null`; it never wakes the
 expiry), and a newer state of the same conversation (which replaces an unpinned state that it extends). The room the
 card's staging pool asks for is not made of a pinned state either. Its bytes count against `--cache-ram` all the same
-(`ram.pinned_bytes` is their part of `used_bytes`). A name is 1 to 128 bytes of printable text with no space at either
-end and not spelled like an id (`p3`, `s0`); it is unique. Making a pinned state that does not fit beside the pinned
+(`ram.pinned_bytes` is their part of `used_bytes`). A name is 1 to 128 bytes, one rule everywhere a name is made or read, and a plain file name: no
+space (any Unicode whitespace) at either end, no leading or trailing dot and no `..`, none of `/ \ : * ? " < > |` or
+the look-alikes of the dot and the slashes (U+FF0E, U+2215, U+2216), no control character, no formatting character
+(zero-width, bidirectional marks, the soft hyphen, U+FEFF), not U+FFFD, and not a Windows device name (`NUL`, `CON`,
+`COM1`, and the like, with or without an extension) on any platform, since a name travels between machines. It is not
+spelled like an id (`p` or `s` and digits, as in `p3`, `s0`), and it is unique. Making a pinned state that does not fit beside the pinned
 ones is refused by name, `cache_over_budget`, and no pinned state is evicted for it; the other refusals are
 `cache_name_invalid`, `cache_exists` (the name is taken) and `cache_busy`. `parent_alive` says whether the parent is
 still in the cache: it is `false` once the parent was cleared or overwritten (a child holds its own state, so it
 stays) and `null` for a state with no parent. `shared_bytes` is what a state shares with its parent and `own_bytes` the
-rest; a host state is a flat copy and no seat reports sharing yet, so both are `null`, never 0. Creating a named state
-(a fork, a request's `cache` field) is not part of this section.
+rest; a host state is a flat copy and no seat reports sharing yet, so both are `null`, never 0. A pinned state the
+engine will not take back for a request is dropped only when the refusal is final for that state (its model, layout or
+bytes are not ones this engine takes); a refusal that may pass (no room in the staging pool now, a failed read) leaves it
+cached. A pinned state whose copy failed is gone for good. Either way the request runs from a full prefill, its `timings` carry
+`cache_refused` saying which, and the log line names the cache. Creating a named state (a fork, a request's `cache` field) is not part of this section.
 
 `POST /cache/clear` drops what its body names, and a body that names nothing is a 400, so an empty body never clears
 everything. One selector: `{"all": true}` (every unpinned state and every slot's sequence), `{"kind": "prompt"}`
 (every unpinned state), `{"kind": "slot", "slot": 0}`, `{"ids": ["p1", "s0"]}` and `{"names": ["base"]}` (the last two
 may be given together). A pinned state leaves only by its name or id, or with `{"all": true, "pinned": true}`;
 `{"all": true}` and `{"kind": "prompt"}` leave it, and `left_pinned` says how many they left. `pinned` is a boolean
-beside `all` and nowhere else. Clearing a parent leaves its children, which hold their own state; `orphaned` names the
-ones left with their parent gone.
+beside `all` and nowhere else. A list holds at most 4,096 ids or names (a 400 names the cap), an id is spelled as
+`GET /cache` lists it (`p7`, never `p007`: a 400), and one named twice counts once. Clearing a parent leaves its children,
+which hold their own state; `orphaned` names the ones left with their parent gone.
 
 ```json
 {"cleared": [{"id": "p0", "kind": "prompt", "name": null, "pinned": false, "tokens": 10, "bytes": 56},
@@ -399,9 +407,13 @@ ones left with their parent gone.
 `freed.host_bytes` is the prompt-cache bytes that went. `gave_back`, the K/V room a sequence's end returns to the
 card's pool, is `null`, not 0, until a seat returns it (`--kv-giveback reset`; no seat does yet). An id or a name
 that names a state no longer in the cache is a 404 and the clear drops nothing, even of the others it named. A slot that
-runs a request is a 503 at once, as the slot actions answer: a clear of the prompt cache or of `all` needs every slot
-free, since a state's copy may still be landing. On an engine whose slots take turns, one call clears one slot (or the
-prompt cache); `all`, or ids of several slots, is a 501 that says so. It needs `admin` scope.
+runs a request is a 503 at once with `Retry-After: 1`, as the slot actions answer: a clear of the prompt cache or of
+`all` needs every slot free, since a state's copy may still be landing. The message says what holds the slots: `slot 0
+is processing a request`, `slots 0 and 1 are processing requests`, an action still running on a slot, or requests
+waiting for one, which the clear does not go ahead of. On an engine whose slots take turns, one call clears one slot (or
+the prompt cache); `all`, or ids of several slots, is a 501 that says so. It needs `admin` scope. With no API key it
+answers a loopback peer only, as `/shutdown` does, and any other peer gets the same 403 (`permission_error`) that says
+so; with keys the key's scope is the gate and the peer does not matter. `GET /cache` is open to any peer, as before.
 
 `POST /slots/N?action=erase` is llama-server's and stays so: it drops the slot's sequence and does not touch the prompt
 cache. Its answer says so: `"prompt_cache": {"touched": false, "entries": 1, "bytes": 56}` is what the cache still

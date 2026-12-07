@@ -37,11 +37,13 @@
 //! so a pinned state that does not fit beside the pinned ones is refused
 //! ([`Refused::OverBudget`]) and never makes another pinned state leave.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::engine::{CacheNote, Pending, Saved};
 use crate::media::{Held, common_prefix, keep_whole_spans};
+use crate::slotfile::{NameError, valid_cache_name};
 
 struct Entry {
     /// Names the state for `GET /cache` and `POST /cache/clear` (`p<id>`):
@@ -87,8 +89,9 @@ pub(crate) struct Naming {
 /// Why a named cache is not made, each with the name a client reads it by.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
-    /// The name is not one (`cache_name_invalid`), and why.
-    BadName(&'static str),
+    /// The name is not one (`cache_name_invalid`), and which clause of the
+    /// one name rule ([`valid_cache_name`]) says so.
+    BadName(NameError),
     /// The name is taken (`cache_exists`), by the entry `id`.
     Exists { id: u64 },
     /// The pinned states, with this one, would pass the budget
@@ -144,28 +147,6 @@ impl std::fmt::Display for Refused {
     }
 }
 
-/// The longest name a named cache takes.
-pub(crate) const NAME_MAX: usize = 128;
-
-/// Whether `name` can name a cache: 1 to [`NAME_MAX`] bytes, no control
-/// character, no space at either end, and not spelled as an id (`p<n>` or
-/// `s<n>`), so a name and an id never name two things.
-pub(crate) fn valid_name(name: &str) -> Result<(), &'static str> {
-    if name.is_empty() || name.len() > NAME_MAX {
-        return Err("a name is 1 to 128 bytes");
-    }
-    if name.chars().any(char::is_control) || name.trim() != name {
-        return Err("a name has no control character and no space at either end");
-    }
-    let id_like = matches!(name.as_bytes()[0], b'p' | b's')
-        && name.len() > 1
-        && name.bytes().skip(1).all(|c| c.is_ascii_digit());
-    if id_like {
-        return Err("a name is not spelled as an id (p<n> or s<n>)");
-    }
-    Ok(())
-}
-
 /// Why [`PromptCache::expire`] drops a state, as its [`CacheNote::Evict`]
 /// names it.
 pub(crate) const EXPIRED: &str = "idle past the cache's time to live";
@@ -181,6 +162,9 @@ pub(crate) struct Taken {
     pub held: Held,
     pub state: Arc<dyn Saved>,
     pub pending: Option<Pending>,
+    /// The id and name of the named cache the state is, when it is pinned: a
+    /// state the user named is not dropped without a word naming it.
+    pub pinned: Option<(u64, String)>,
 }
 
 /// The cached state a request is best served by ([`PromptCache::best`]).
@@ -253,9 +237,15 @@ pub(crate) enum Which<'a> {
 }
 
 impl Which<'_> {
-    fn takes(&self, e: &Entry) -> bool {
-        match self {
-            Which::Ids(ids) => ids.contains(&e.id),
+    /// Whether a state is selected, as a test built once: ids are looked up in
+    /// a set, so a clear of many ids costs one pass over the entries.
+    fn taking(&self) -> impl Fn(&Entry) -> bool + '_ {
+        let ids: HashSet<u64> = match self {
+            Which::Ids(ids) => ids.iter().copied().collect(),
+            _ => HashSet::new(),
+        };
+        move |e| match self {
+            Which::Ids(_) => ids.contains(&e.id),
             Which::Unpinned => !e.pinned,
             Which::Everything => true,
         }
@@ -328,6 +318,7 @@ impl PromptCache {
 
     /// The states, least recently used first.
     pub(crate) fn list(&self) -> Vec<Listed> {
+        let alive: HashSet<u64> = self.entries.iter().map(|e| e.id).collect();
         self.entries
             .iter()
             .map(|e| Listed {
@@ -340,7 +331,7 @@ impl PromptCache {
                 parent_alive: e
                     .parent
                     .as_ref()
-                    .map(|p| p.id.is_some_and(|id| self.has(id))),
+                    .map(|p| p.id.is_some_and(|id| alive.contains(&id))),
                 pinned: e.pinned,
                 shared_bytes: None,
             })
@@ -348,16 +339,39 @@ impl PromptCache {
     }
 
     /// Whether the cache holds the state named `id`.
+    #[cfg(test)]
     pub(crate) fn has(&self, id: u64) -> bool {
         self.entries.iter().any(|e| e.id == id)
     }
 
     /// The id of the named cache `name`.
+    #[cfg(test)]
     pub(crate) fn id_of_name(&self, name: &str) -> Option<u64> {
         self.entries
             .iter()
             .find(|e| e.name.as_deref() == Some(name))
             .map(|e| e.id)
+    }
+
+    /// The first of `ids`, in the order given, that the cache does not hold:
+    /// one pass over the entries, not one per id.
+    pub(crate) fn first_missing(&self, ids: &[u64]) -> Option<u64> {
+        let held: HashSet<u64> = self.entries.iter().map(|e| e.id).collect();
+        ids.iter().copied().find(|id| !held.contains(id))
+    }
+
+    /// The ids of the named caches `names`, in the order given, or the first
+    /// name no cache has: one pass over the entries, not one per name.
+    pub(crate) fn ids_of_names<'n>(&self, names: &'n [String]) -> Result<Vec<u64>, &'n str> {
+        let by: HashMap<&str, u64> = self
+            .entries
+            .iter()
+            .filter_map(|e| Some((e.name.as_deref()?, e.id)))
+            .collect();
+        names
+            .iter()
+            .map(|n| by.get(n.as_str()).copied().ok_or(n.as_str()))
+            .collect()
     }
 
     /// The host bytes the pinned states hold.
@@ -372,9 +386,10 @@ impl PromptCache {
     /// The copies that may still run of the states `which` selects: what a
     /// caller lands before it can drop them.
     pub(crate) fn in_flight_of(&self, which: Which<'_>) -> Vec<Pending> {
+        let takes = which.taking();
         self.entries
             .iter()
-            .filter(|e| which.takes(e))
+            .filter(|e| takes(e))
             .filter_map(|e| e.pending.clone())
             .collect()
     }
@@ -386,8 +401,9 @@ impl PromptCache {
     /// copies first ([`PromptCache::in_flight_of`]).
     pub(crate) fn drain(&mut self, which: Which<'_>) -> Drained {
         let mut out = Drained::default();
+        let takes = which.taking();
         self.entries.retain(|e| {
-            if !which.takes(e) {
+            if !takes(e) {
                 out.spared_pinned += usize::from(e.pinned && matches!(which, Which::Unpinned));
                 return true;
             }
@@ -405,6 +421,7 @@ impl PromptCache {
         });
         // `Which::Unpinned` leaves pinned states alone, so the count above
         // only sees them there; it is what the selection spared, not all it left.
+        let gone: HashSet<u64> = out.dropped.iter().map(|d| d.id).collect();
         out.orphaned = self
             .entries
             .iter()
@@ -412,7 +429,7 @@ impl PromptCache {
                 e.parent
                     .as_ref()
                     .and_then(|p| p.id)
-                    .is_some_and(|pid| out.dropped.iter().any(|d| d.id == pid))
+                    .is_some_and(|pid| gone.contains(&pid))
             })
             .filter_map(|e| e.name.clone())
             .collect();
@@ -426,11 +443,42 @@ impl PromptCache {
             .any(|e| e.held == *held && state.ptr_eq(&Arc::downgrade(&e.state)))
     }
 
+    /// The `Skip` an unpinned state of `positions` and `bytes` bytes is
+    /// refused with before any copy of it is taken, `None` when it may be
+    /// kept: its bytes beside the pinned states' pass the budget, since a
+    /// pinned state never leaves for it ([`PromptCache::place`] would skip it
+    /// after the copy was paid for). One check with the one `place` makes.
     pub(crate) fn admission(&self, positions: usize, bytes: u64) -> Option<CacheNote> {
-        (bytes > self.budget).then(|| CacheNote::Skip {
+        let pinned = self.pinned_bytes();
+        (bytes.saturating_add(pinned) > self.budget).then(|| CacheNote::Skip {
+            positions,
+            why: if pinned == 0 {
+                format!(
+                    "its {bytes} bytes pass the cache's budget of {}",
+                    self.budget
+                )
+            } else {
+                format!(
+                    "its {bytes} bytes pass the cache's budget of {} beside the {pinned} bytes \
+                     of pinned states, which leave only by name",
+                    self.budget
+                )
+            },
+        })
+    }
+
+    /// The `Skip` a state of any size is refused with when the pinned states
+    /// alone fill the budget, `None` otherwise: for an engine that cannot say
+    /// how big its snapshot is before the copy ([`PromptCache::admission`]
+    /// needs the bytes), a state of one byte or more does not fit beside them
+    /// either, so the copy is not taken.
+    pub(crate) fn pinned_full(&self, positions: usize) -> Option<CacheNote> {
+        let pinned = self.pinned_bytes();
+        (pinned >= self.budget).then(|| CacheNote::Skip {
             positions,
             why: format!(
-                "its {bytes} bytes pass the cache's budget of {}",
+                "the {pinned} bytes of pinned states fill the cache's budget of {}, and they \
+                 leave only by name",
                 self.budget
             ),
         })
@@ -492,9 +540,24 @@ impl PromptCache {
             held: e.held.clone(),
             state: Arc::clone(&e.state),
             pending: e.pending.clone(),
+            pinned: Self::named(&e),
         };
         self.entries.push(e);
         got
+    }
+
+    /// The id and name of `e` when it is a pinned, named cache.
+    fn named(e: &Entry) -> Option<(u64, String)> {
+        e.pinned.then(|| (e.id, e.name.clone().unwrap_or_default()))
+    }
+
+    /// The id and name of the pinned cache that holds `state`, if the cache
+    /// still holds it.
+    pub(crate) fn pinned_holding(&self, state: &Arc<dyn Saved>) -> Option<(u64, String)> {
+        self.entries
+            .iter()
+            .find(|e| Arc::ptr_eq(&e.state, state))
+            .and_then(Self::named)
     }
 
     /// The copies that may still run, oldest entry first.
@@ -731,7 +794,7 @@ impl PromptCache {
         // that replaces another by name needs that one's copy landed.
         let mut replaced = None;
         if let Some(n) = &naming {
-            valid_name(&n.name).map_err(Refused::BadName)?;
+            valid_cache_name(&n.name).map_err(Refused::BadName)?;
             if let Some(i) = self
                 .entries
                 .iter()
@@ -801,20 +864,13 @@ impl PromptCache {
             if naming.is_some() {
                 return Err(Refused::Busy);
             }
-            let pinned = self.pinned_bytes();
-            let why = if pinned + bytes > self.budget {
-                format!(
-                    "its {bytes} bytes fit the cache's budget of {} only past the {pinned} \
-                     bytes of pinned states, which leave only by name",
-                    self.budget
-                )
-            } else {
-                format!(
-                    "its {bytes} bytes fit the cache's budget of {} only past the states \
-                     whose copies still run",
-                    self.budget
-                )
-            };
+            // The pinned states fit beside it ([`PromptCache::admission`]),
+            // so the room it needs is held by states whose copies still run.
+            let why = format!(
+                "its {bytes} bytes fit the cache's budget of {} only past the states whose \
+                 copies still run",
+                self.budget
+            );
             return Ok(Placed {
                 id: None,
                 notes: vec![CacheNote::Skip { positions, why }],
@@ -880,7 +936,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        Dropped, EXPIRED, NAME_MAX, Naming, Parent, PromptCache, Refused, Which, valid_name,
+        Dropped, EXPIRED, NameError, Naming, Parent, PromptCache, Refused, Which, valid_cache_name,
     };
     use crate::engine::{CacheNote, Flight, Landed, Pending, Saved, StateError};
     use crate::media::{Held, ImageKey, MediaSpan};
@@ -1804,33 +1860,34 @@ mod tests {
         assert_eq!(by(&c, "loaded").parent_alive, Some(false));
     }
 
-    /// A name is 1 to 128 bytes of printable text with no space at either end
-    /// and not an id's spelling; a name that is not one is refused before
-    /// anything else, whatever else would have refused it.
+    /// A named cache's name follows the one name rule ([`valid_cache_name`],
+    /// each clause tested in `slotfile`): a name that is not one is refused
+    /// before anything else, whatever else would have refused it, with the
+    /// clause that failed; a name that is, any script included, is kept.
+    /// Mutant: the rule not called on the way in.
     #[test]
     fn a_name_that_is_not_one_is_refused_by_name() {
-        for (bad, part) in [
-            ("", "1 to 128"),
-            ("x".repeat(NAME_MAX + 1).as_str(), "1 to 128"),
-            ("p3", "spelled as an id"),
-            ("s0", "spelled as an id"),
-            (" base", "space"),
-            ("base ", "space"),
-            ("a\nb", "control"),
+        for (bad, why) in [
+            ("", NameError::Length),
+            ("x".repeat(129).as_str(), NameError::Length),
+            ("p3", NameError::IdLike),
+            ("s0", NameError::IdLike),
+            (" base", NameError::Space),
+            ("base ", NameError::Space),
+            (".base", NameError::LeadingDot),
+            ("a/b", NameError::Filename),
+            ("a..b", NameError::Filename),
+            ("a\nb", NameError::Filename),
+            ("a\u{200B}b", NameError::Format),
         ] {
-            assert!(
-                valid_name(bad).is_err_and(|why| why.contains(part)),
-                "{bad:?}"
-            );
+            assert_eq!(valid_cache_name(bad), Err(why), "{bad:?}");
             let mut c = PromptCache::new(10);
             let refused = c
                 .insert_named(ids(5, 1), state(5, 20, None), named(bad), 0.0, true)
                 .expect_err("not a name");
-            assert!(
-                matches!(refused, Refused::BadName(_)),
-                "{bad:?}: {refused:?}"
-            );
+            assert_eq!(refused, Refused::BadName(why), "{bad:?}");
             assert_eq!(refused.code(), "cache_name_invalid");
+            assert!(refused.to_string().contains(&why.to_string()), "{refused}");
         }
         for ok in [
             "base",
@@ -1839,9 +1896,11 @@ mod tests {
             "s1x",
             "base+ex 2",
             "한글",
-            &"x".repeat(NAME_MAX),
+            &"x".repeat(128),
         ] {
-            assert_eq!(valid_name(ok), Ok(()), "{ok:?}");
+            let mut c = PromptCache::new(100);
+            c.insert_named(ids(5, 1), state(5, 20, None), named(ok), 0.0, true)
+                .unwrap_or_else(|r| panic!("{ok:?}: {r}"));
         }
     }
 
@@ -1924,5 +1983,173 @@ mod tests {
         assert_eq!(d.dropped.len(), 1);
         assert_eq!(d.dropped[0].name.as_deref(), Some("a"));
         assert_eq!(c.pinned_bytes(), 0);
+    }
+
+    /// A named cache that replaces another by its name needs that one's copy
+    /// landed, and one whose room is held by copies still running waits for
+    /// them: both are `cache_busy` by that name, nothing evicted, and both go
+    /// through once the copies land. An unnamed state in the same spot is
+    /// skipped, saying why. Mutants: `Refused::Busy` at the overwrite of an
+    /// entry in flight; `Refused::Busy` at the room held by copies in flight
+    /// (the cache would evict an entry whose copy runs, or insert past the
+    /// budget).
+    #[test]
+    fn a_named_cache_is_busy_while_the_copies_it_waits_for_run() {
+        // Overwrite of a named cache whose copy still runs.
+        let mut c = PromptCache::new(1000);
+        let p = running(5, 70);
+        c.insert_named_pending(ids(5, 1), p.clone(), named("a"), 0.0)
+            .expect("fits");
+        let overwrite = Naming {
+            overwrite: true,
+            ..named("a")
+        };
+        let refused = c
+            .insert_named(ids(5, 2), state(5, 40, None), overwrite.clone(), 0.0, true)
+            .expect_err("the copy of `a` runs");
+        assert_eq!(refused, Refused::Busy);
+        assert_eq!(refused.code(), "cache_busy");
+        assert_eq!(entry_ids(&c), [0], "nothing left, nothing came");
+        assert!(c.settle(&p));
+        let placed = c
+            .insert_named(ids(5, 2), state(5, 40, None), overwrite, 0.0, true)
+            .expect("the copy landed");
+        assert_eq!(placed.id, Some(1));
+        assert_eq!(entry_ids(&c), [1], "the replaced cache left");
+
+        // Room held by an unnamed state whose copy runs.
+        let mut c = PromptCache::new(100);
+        let q = running(5, 60);
+        c.insert_pending(ids(5, 1), q.clone(), 0.0);
+        let refused = c
+            .insert_named(ids(5, 2), state(5, 60, None), named("b"), 0.0, true)
+            .expect_err("60 + 60 pass 100 while the first runs");
+        assert_eq!(refused, Refused::Busy);
+        assert_eq!(entry_ids(&c), [0], "the running copy was not evicted");
+        // The same bytes unnamed are skipped, saying why.
+        let placed = c
+            .insert_pending(ids(5, 3), running(5, 60), 0.0)
+            .into_iter()
+            .find_map(|n| match n {
+                CacheNote::Skip { why, .. } => Some(why),
+                _ => None,
+            })
+            .expect("a skip");
+        assert!(placed.contains("copies still run"), "{placed}");
+        assert!(c.settle(&q));
+        let placed = c
+            .insert_named(ids(5, 2), state(5, 60, None), named("b"), 0.0, true)
+            .expect("the copy landed: the unnamed state gives way");
+        assert_eq!(placed.id, Some(1));
+        assert_eq!(entry_ids(&c), [1]);
+    }
+
+    /// A state is admitted by what the pinned states leave of the budget:
+    /// its bytes beside theirs, since a pinned state never leaves for it, and
+    /// the pinned states filling the budget refuse a state of any size, which
+    /// an engine that cannot size its snapshot is asked as well. Mutants:
+    /// `admission` not counting the pinned bytes; `pinned_full` off by one
+    /// (the budget exactly filled).
+    #[test]
+    fn a_state_is_admitted_beside_the_pinned_bytes() {
+        let mut c = PromptCache::new(100);
+        assert!(c.admission(5, 100).is_none(), "the whole budget fits");
+        assert!(c.admission(5, 101).is_some());
+        assert!(c.pinned_full(5).is_none());
+        c.insert_named(ids(5, 1), state(5, 70, None), named("a"), 0.0, true)
+            .expect("fits");
+        assert!(c.admission(5, 30).is_none(), "70 + 30 fit");
+        let Some(CacheNote::Skip { why, .. }) = c.admission(5, 31) else {
+            panic!("70 + 31 pass the budget");
+        };
+        assert!(
+            why.contains("70 bytes") && why.contains("pinned") && why.contains("by name"),
+            "{why}"
+        );
+        assert!(c.pinned_full(5).is_none(), "30 bytes of room are left");
+        // The place agrees with the admission: nothing kept, nothing evicted.
+        let notes = c.insert(ids(5, 2), state(5, 31, None), 0.0, true);
+        assert!(matches!(&notes[..], [CacheNote::Skip { .. }]), "{notes:?}");
+        assert_eq!(entry_ids(&c), [0]);
+        c.insert_named(ids(5, 3), state(5, 30, None), named("b"), 0.0, true)
+            .expect("fills the budget exactly");
+        let Some(CacheNote::Skip { why, .. }) = c.pinned_full(5) else {
+            panic!("the pinned states fill the budget");
+        };
+        assert!(
+            why.contains("100 bytes") && why.contains("by name"),
+            "{why}"
+        );
+    }
+
+    /// A taken state says whether it is a named cache's, and whose: the
+    /// caller that cannot put it back must not drop a user's cache as it
+    /// drops a state of its own.
+    #[test]
+    fn a_taken_state_names_the_cache_it_belongs_to() {
+        let mut c = PromptCache::new(1000);
+        let a = ids(10, 1);
+        let b = ids(10, 500);
+        c.insert_named(a.clone(), state(10, 40, None), named("keep"), 0.0, true)
+            .expect("fits");
+        c.insert(b.clone(), state(10, 40, None), 0.0, true);
+        let pick = c.best(&head(&a, 10), 0).expect("a is a prefix");
+        let taken = c.take(pick);
+        assert_eq!(taken.pinned, Some((0, "keep".to_owned())));
+        assert_eq!(c.pinned_holding(&taken.state), Some((0, "keep".to_owned())));
+        let pick = c.best(&head(&b, 10), 0).expect("b is a prefix");
+        let taken = c.take(pick);
+        assert_eq!(taken.pinned, None);
+        assert_eq!(c.pinned_holding(&taken.state), None);
+    }
+
+    /// The listing says whether a child's parent is still there, by the
+    /// parent's id and not its name, for every entry in one pass: a parent
+    /// replaced under its name (a new id) is gone for the child that named
+    /// the old one.
+    #[test]
+    fn the_listing_says_which_parents_are_alive() {
+        let mut c = PromptCache::new(10_000);
+        c.insert_named(ids(5, 1), state(5, 10, None), named("base"), 0.0, true)
+            .expect("fits");
+        for (i, name) in ["c1", "c2", "c3"].into_iter().enumerate() {
+            let child = Naming {
+                name: name.to_owned(),
+                parent: Some(Parent {
+                    name: "base".to_owned(),
+                    id: Some(0),
+                }),
+                overwrite: false,
+            };
+            c.insert_named(ids(5, 10 + i as u32), state(5, 10, None), child, 0.0, true)
+                .expect("fits");
+        }
+        let alive = |c: &PromptCache| -> Vec<Option<bool>> {
+            c.list().iter().map(|e| e.parent_alive).collect()
+        };
+        assert_eq!(
+            alive(&c),
+            [None, Some(true), Some(true), Some(true)],
+            "a cache with no parent says nothing of one"
+        );
+        let overwrite = Naming {
+            overwrite: true,
+            ..named("base")
+        };
+        c.insert_named(ids(5, 99), state(5, 10, None), overwrite, 0.0, true)
+            .expect("replaces base");
+        let listed = c.list();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|e| (e.name.as_deref().unwrap_or(""), e.parent_alive))
+                .collect::<Vec<_>>(),
+            [
+                ("c1", Some(false)),
+                ("c2", Some(false)),
+                ("c3", Some(false)),
+                ("base", None)
+            ]
+        );
     }
 }

@@ -4352,11 +4352,11 @@ fn refused(state: &State, r: Refusal, what: &str) -> ApiError {
             ),
         },
         Refusal::Busy => ApiError {
-            retry_after: false,
+            retry_after: true,
             param: None,
             code: 503,
             kind: "unavailable_error",
-            message: format!("{what} is processing a request"),
+            message: format!("{what} is busy"),
         },
         // The board dies with the stop's cause too: a request that passed
         // the stop's check before the halt killed the board names the stop.
@@ -4762,12 +4762,11 @@ enum SlotAction {
 }
 
 /// Runs `run` on the engine thread once the board reserves `what` (free, no
-/// request waiting; else a 503 at once naming `who`), and answers with what it
-/// returns.
+/// request waiting; else a 503 at once with `Retry-After` that says what holds
+/// the slots, [`busy`]), and answers with what it returns.
 fn on_engine(
     state: &State,
     what: Reserve,
-    who: &str,
     drops: bool,
     run: impl FnOnce(&mut Slot) -> (Result<Value, ApiError>, Option<EngineError>) + Send + 'static,
 ) -> Result<Value, ApiError> {
@@ -4790,11 +4789,78 @@ fn on_engine(
         }),
         drops,
     };
-    relock(&state.shared.board)
-        .reserve(what, action)
-        .map_err(|r| refused(state, r, who))?;
+    let reserved = {
+        let mut b = relock(&state.shared.board);
+        match b.reserve(what, action) {
+            Ok(()) => Ok(()),
+            Err(Refusal::Busy) => Err(busy(&b, what)),
+            Err(r) => Err(refused(state, r, "the slot")),
+        }
+    };
+    reserved?;
     state.shared.work.notify_one();
     rx.recv().unwrap_or_else(|_| Err(engine_gone(state, true)))
+}
+
+/// The 503 of an action the board would not reserve `what` for, saying what
+/// holds it: a request running on a slot the action needs, an action still
+/// running on one, or requests queued for a slot (the board reserves nothing
+/// ahead of a waiter). It carries `Retry-After`: the slots free as requests
+/// end.
+fn busy<R, A>(b: &Board<R, A>, what: Reserve) -> ApiError {
+    let wanted: Vec<usize> = match what {
+        Reserve::One(i) => vec![i],
+        Reserve::All => (0..b.slots().len()).collect(),
+    };
+    let on = |u: Use| -> Vec<usize> {
+        wanted
+            .iter()
+            .copied()
+            .filter(|&i| b.slots()[i].state == u)
+            .collect()
+    };
+    let list = |slots: &[usize]| -> String {
+        match slots {
+            [one] => format!("slot {one}"),
+            [init @ .., last] => format!(
+                "slots {} and {last}",
+                init.iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            [] => String::new(),
+        }
+    };
+    let (running, held) = (on(Use::Running), on(Use::Held));
+    let message = if !running.is_empty() {
+        let (verb, noun) = if running.len() == 1 {
+            ("is", "a request")
+        } else {
+            ("are", "requests")
+        };
+        format!("{} {verb} processing {noun}", list(&running))
+    } else if !held.is_empty() {
+        let verb = if held.len() == 1 { "is" } else { "are" };
+        format!(
+            "{} {verb} held by another cache or slot action that is still running",
+            list(&held)
+        )
+    } else if b.waiting() == 1 {
+        "a request waits for a slot, and an action does not go ahead of it".to_owned()
+    } else {
+        format!(
+            "{} requests wait for a slot, and an action does not go ahead of them",
+            b.waiting()
+        )
+    };
+    ApiError {
+        retry_after: true,
+        param: None,
+        code: 503,
+        kind: "unavailable_error",
+        message,
+    }
 }
 
 /// `POST /residency/reset`: the engine's adaptive expert residency back to
@@ -4802,12 +4868,7 @@ fn on_engine(
 /// free and no request waits (else a 503 at once). An engine with no
 /// residency is a 501; an engine that fails is fatal, as any engine error.
 fn residency_reset(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
-    let who = if state.parallel == 1 {
-        "slot 0"
-    } else {
-        "a slot"
-    };
-    let r = on_engine(state, Reserve::All, who, false, |slot| {
+    let r = on_engine(state, Reserve::All, false, |slot| {
         let t0 = Instant::now();
         match slot.engine.residency_reset() {
             Ok(Some(r)) => (
@@ -4853,6 +4914,51 @@ fn shutdown_allowed(peer: IpAddr) -> bool {
     }
 }
 
+/// The 403 a route that is accepted only from this machine gives any other
+/// peer: `what` is the route's act, `tail` what else makes the rule hold.
+fn loopback_only(peer: IpAddr, what: &str, tail: &str) -> Result<(), ApiError> {
+    if shutdown_allowed(peer) {
+        return Ok(());
+    }
+    Err(ApiError {
+        retry_after: false,
+        param: None,
+        code: 403,
+        kind: "permission_error",
+        message: format!("{what} is accepted only from this machine (a loopback peer){tail}"),
+    })
+}
+
+/// The peer of a connection that cannot be read, as a 500.
+fn peer_unread(e: &io::Error) -> ApiError {
+    ApiError {
+        retry_after: false,
+        param: None,
+        code: 500,
+        kind: "server_error",
+        message: format!("cannot read the connection's peer: {e}"),
+    }
+}
+
+/// The gate of the routes that change what the server keeps of past requests
+/// (`POST /cache/clear`, and the routes that make named caches): with no API
+/// key a loopback peer alone passes, as for `POST /shutdown`, since a server
+/// bound wider than its operator meant would otherwise let any machine on the
+/// network drop a user's named caches; with keys the key's scope is the gate
+/// ([`flag::ApiKeys::check`]) and any peer may pass. `keyed`: the server has
+/// keys; `peer`: the connection's.
+fn cache_write_gate(keyed: bool, peer: io::Result<SocketAddr>) -> Result<(), ApiError> {
+    if keyed {
+        return Ok(());
+    }
+    let peer = peer.map_err(|e| peer_unread(&e))?;
+    loopback_only(
+        peer.ip(),
+        "changing the cache",
+        " while the server has no API key (--api-key)",
+    )
+}
+
 /// `POST /shutdown`, bloomery's own: the same orderly stop the first
 /// `SIGINT`/`SIGTERM` begins, asked over HTTP — accepted only from a loopback
 /// peer ([`shutdown_allowed`]), else a 403 saying so. The 200 reaches the
@@ -4862,32 +4968,10 @@ fn shutdown_allowed(peer: IpAddr) -> bool {
 fn post_shutdown(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
     let peer = match w.peer_addr() {
         Ok(a) => a,
-        Err(e) => {
-            return send_error(
-                w,
-                req,
-                &ApiError {
-                    retry_after: false,
-                    param: None,
-                    code: 500,
-                    kind: "server_error",
-                    message: format!("cannot read the connection's peer: {e}"),
-                },
-            );
-        }
+        Err(e) => return send_error(w, req, &peer_unread(&e)),
     };
-    if !shutdown_allowed(peer.ip()) {
-        return send_error(
-            w,
-            req,
-            &ApiError {
-                retry_after: false,
-                param: None,
-                code: 403,
-                kind: "permission_error",
-                message: "shutdown is accepted only from this machine (a loopback peer)".to_owned(),
-            },
-        );
+    if let Err(e) = loopback_only(peer.ip(), "shutdown", "") {
+        return send_error(w, req, &e);
     }
     let stop = Stop::Posted(peer);
     let began = state.shared.begin_stop(&stop);
@@ -4924,13 +5008,9 @@ fn slot_action(state: &State, req: &Request, w: &mut TcpStream, id: &str) -> io:
         Err(e) => return send_error(w, req, &e),
     };
     let drops = matches!(action, SlotAction::Erase);
-    let r = on_engine(
-        state,
-        Reserve::One(id),
-        &format!("slot {id}"),
-        drops,
-        move |slot| slot_job(slot, id, &dir, action),
-    );
+    let r = on_engine(state, Reserve::One(id), drops, move |slot| {
+        slot_job(slot, id, &dir, action)
+    });
     match r {
         Ok(v) => send_json(w, req, 200, &v),
         Err(e) => send_error(w, req, &e),
@@ -5910,9 +5990,10 @@ mod tests {
 
     use super::{
         ACCEPT_BACKOFF, EBADF, EFAULT, EINVAL, EMFILE, ENFILE, End, Engine, EngineProps, Park,
-        ServeError, Server, SlotConfig, SlotQueue, Stop, ThinkingOff, after_accept_error,
-        argv_redacted, carries_media, check_slots, content_text, deny_line, engine_object, id_half,
-        media_error, needs_object_arguments, probe_thinking_off, shutdown_allowed,
+        Refusal, Reserve, ServeError, Server, SlotConfig, SlotQueue, Stop, ThinkingOff, Use,
+        after_accept_error, argv_redacted, busy, cache_write_gate, carries_media, check_slots,
+        content_text, deny_line, engine_object, id_half, loopback_only, media_error,
+        needs_object_arguments, probe_thinking_off, shutdown_allowed,
     };
     use crate::caps::TemplateCaps;
     use crate::dsml::ToolFormat;
@@ -6286,6 +6367,132 @@ mod tests {
             let ip: std::net::IpAddr = no.parse().unwrap();
             assert!(!shutdown_allowed(ip), "{ip} is not a loopback peer");
         }
+    }
+
+    /// The routes that change the cache take the loopback rule `/shutdown`
+    /// has when the server has no API key, with the same refusal: a loopback
+    /// peer passes, any other is a 403 saying the route is accepted only from
+    /// this machine, an unreadable peer is a 500; with keys any peer passes
+    /// (the key's scope is the gate). Mutants: the gate passing a LAN peer, the
+    /// keyed server gated by its peer, the refusal naming another code.
+    #[test]
+    fn cache_changes_are_looped_back_without_a_key() {
+        let at =
+            |ip: &str| -> io::Result<SocketAddr> { Ok(SocketAddr::new(ip.parse().unwrap(), 5)) };
+        for ok in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(cache_write_gate(false, at(ok)).is_ok(), "{ok}");
+        }
+        for no in ["192.168.1.5", "10.0.0.2", "8.8.8.8", "::ffff:192.168.1.5"] {
+            let e = cache_write_gate(false, at(no)).expect_err(no);
+            assert_eq!((e.code, e.kind), (403, "permission_error"), "{no}");
+            assert!(
+                e.message
+                    .contains("accepted only from this machine (a loopback peer)"),
+                "{no}: {}",
+                e.message
+            );
+            assert!(
+                cache_write_gate(true, at(no)).is_ok(),
+                "{no}: a key opens it"
+            );
+        }
+        let gone = || Err(io::Error::from(io::ErrorKind::NotConnected));
+        let e = cache_write_gate(false, gone()).expect_err("no peer");
+        assert_eq!(e.code, 500);
+        assert!(cache_write_gate(true, gone()).is_ok(), "keys need no peer");
+        // /shutdown's own refusal is the same sentence for the same peer.
+        let e = loopback_only("192.168.1.5".parse().unwrap(), "shutdown", "").expect_err("LAN");
+        assert_eq!(
+            e.message,
+            "shutdown is accepted only from this machine (a loopback peer)"
+        );
+    }
+
+    /// What a refused reservation says holds the slots: a request running on
+    /// a slot it wants (a count of them when several), an action still
+    /// running on one, or requests queued for a slot, which the board
+    /// serves first; and the 503 asks the client to retry. Mutants: the one
+    /// message for every cause; `retry_after` false.
+    #[test]
+    fn a_busy_reservation_says_what_holds_the_slots() {
+        use crate::media::Held;
+        use crate::sched::{Board, FifoPicker};
+        let none = Held::default();
+        let board = || -> Board<u32, u32> { Board::new(2, 4, Box::new(FifoPicker)) };
+
+        let mut b = board();
+        b.enqueue(none.clone(), 1).expect("queues");
+        assert_eq!(b.admit(|_| &none, None).len(), 1, "slot 0 runs it");
+        let e = busy(&b, Reserve::One(0));
+        assert_eq!(
+            (e.code, e.retry_after, e.message.as_str()),
+            (503, true, "slot 0 is processing a request")
+        );
+        let e = busy(&b, Reserve::All);
+        assert_eq!(
+            e.message, "slot 0 is processing a request",
+            "slot 1 is free"
+        );
+        b.enqueue(none.clone(), 2).expect("queues");
+        assert_eq!(b.admit(|_| &none, None).len(), 1, "slot 1 runs it");
+        assert_eq!(
+            busy(&b, Reserve::All).message,
+            "slots 0 and 1 are processing requests"
+        );
+
+        // An action holds slot 1; another wants it.
+        let mut b = board();
+        b.reserve(Reserve::One(1), 9).expect("free");
+        let e = busy(&b, Reserve::One(1));
+        assert!(
+            e.message
+                .starts_with("slot 1 is held by another cache or slot action"),
+            "{}",
+            e.message
+        );
+        assert!(e.retry_after);
+
+        // Requests wait for the free slot a reservation wants: they go first.
+        let mut b = board();
+        for ticket in 0..4 {
+            b.enqueue(none.clone(), ticket).expect("queues");
+        }
+        assert_eq!(b.admit(|_| &none, None).len(), 2, "two slots, two run");
+        b.release(1);
+        assert_eq!(b.reserve(Reserve::One(1), 5), Err(Refusal::Busy));
+        let e = busy(&b, Reserve::One(1));
+        assert_eq!(b.slots()[1].state, Use::Free);
+        assert_eq!(
+            (e.code, e.retry_after, e.message.as_str()),
+            (
+                503,
+                true,
+                "2 requests wait for a slot, and an action does not go ahead of them"
+            )
+        );
+        let mut b = board();
+        b.enqueue(none.clone(), 1).expect("queues");
+        assert_eq!(b.reserve(Reserve::One(0), 5), Err(Refusal::Busy));
+        assert_eq!(
+            busy(&b, Reserve::One(0)).message,
+            "a request waits for a slot, and an action does not go ahead of it"
+        );
+    }
+
+    /// A busy refusal that reaches [`refused`] (the one with no board at
+    /// hand to say who holds it) still asks the client to retry and names the
+    /// slot it was given. Mutant: the arm without `retry_after`.
+    #[test]
+    fn a_busy_refusal_without_a_board_still_asks_for_a_retry() {
+        let (_addr, state, _ended) = super::testserve::spawn(
+            Box::new(crate::MockEngine::new(64)),
+            super::testserve::mock_config(),
+        );
+        let e = super::refused(&state, Refusal::Busy, "slot 3");
+        assert_eq!(
+            (e.code, e.retry_after, e.message.as_str()),
+            (503, true, "slot 3 is busy")
+        );
     }
 
     /// One HTTP/1.0 request over a fresh connection, the integration

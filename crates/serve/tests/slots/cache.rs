@@ -622,10 +622,10 @@ fn hw_clear_by_ids_by_slot_and_all_names_what_went() {
     let _ = (p0, s0);
 }
 
-/// A slot that runs a request is a 503 at once, as `/slots`' actions answer, for the clear that
-/// names it, for `all` and for the prompt cache (a copy of a state may be landing while a request
-/// runs); the request goes on and ends, and the clear then goes through. Mutant: the clear reserving
-/// nothing.
+/// A slot that runs a request is a 503 at once with `Retry-After`, as `/slots`' actions answer, saying
+/// which slot runs it, for the clear that names it, for `all` and for the prompt cache (a copy of a
+/// state may be landing while a request runs); the request goes on and ends, and the clear then goes
+/// through. Mutants: the clear reserving nothing; the 503 without `Retry-After`.
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_clear_while_a_request_runs_is_a_503() {
@@ -638,8 +638,13 @@ fn hw_clear_while_a_request_runs_is_a_503() {
         r#"{"kind":"prompt"}"#,
     ] {
         let r = clear(addr, body);
-        assert_error(&r, 503, "unavailable_error", "is processing a request");
-        assert_eq!(r.header("retry-after"), None, "{body}");
+        assert_error(
+            &r,
+            503,
+            "unavailable_error",
+            "slot 0 is processing a request",
+        );
+        assert_eq!(r.header("retry-after"), Some("1"), "{body}");
     }
     assert_eq!(
         ids(&listing(addr)),
@@ -650,6 +655,56 @@ fn hw_clear_while_a_request_runs_is_a_503() {
     assert_eq!(held.join().expect("the held request").status, 200);
     let r = clear(addr, r#"{"all":true}"#);
     assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// After `{"all":true}` every slot says it holds nothing on `GET /slots` and `GET /metrics`
+/// (`kv_cache_tokens`), at one slot and at two, where the second slot is erased only by a clear that
+/// reserves them all. Mutants: the clear's all-slots arm not publishing the slots it erased;
+/// `Reserve::All` as `Reserve::One(0)`.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_clear_all_leaves_slots_and_metrics_at_zero() {
+    for parallel in [1usize, 2] {
+        let engine = MockEngine::new(4096)
+            .with_slots(parallel)
+            .with_cache_ram(1 << 20);
+        let addr = start(Box::new(engine), parallel, None, ApiKeys::default());
+        two_conversations(addr);
+        let positions = |addr| -> Vec<u64> {
+            let r = get(addr, "/slots");
+            assert_eq!(r.status, 200, "{}", r.body);
+            r.json()
+                .as_array()
+                .expect("slots")
+                .iter()
+                .map(|s| s["n_past"].as_u64().expect("n_past"))
+                .collect()
+        };
+        let held = positions(addr);
+        assert!(
+            held.iter().all(|&n| n > 0),
+            "parallel {parallel}: every slot holds its conversation: {held:?}"
+        );
+        assert!(metric(&get(addr, "/metrics").body, "kv_cache_tokens") > 0.0);
+        let r = clear(addr, r#"{"all":true}"#);
+        assert_eq!(r.status, 200, "parallel {parallel}: {}", r.body);
+        assert_eq!(
+            positions(addr),
+            vec![0; parallel],
+            "parallel {parallel}: /slots"
+        );
+        let m = get(addr, "/metrics").body;
+        assert_eq!(
+            metric(&m, "kv_cache_tokens"),
+            0.0,
+            "parallel {parallel}: {m}"
+        );
+        assert_eq!(
+            metric(&m, "kv_cache_usage_ratio"),
+            0.0,
+            "parallel {parallel}"
+        );
+    }
 }
 
 /// A key of `read` scope lists the cache and cannot clear it; a key of `admin` scope can; no key is

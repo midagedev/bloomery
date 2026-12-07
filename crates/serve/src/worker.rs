@@ -594,14 +594,23 @@ impl Idle {
     /// ([`crate::sched::SlotState::last_used`]). A free slot that holds
     /// positions starts its clock at its first reading, and again at any
     /// reading that finds it released since the one before.
+    ///
+    /// A reading that moves a slot's clock (it began again, or ended) takes
+    /// the slot's stale flag with it ([`Idle::defer`]): what fell due is no
+    /// longer what the slot holds, as after a save, a restore, an erase or a
+    /// clear that ran on the slot since.
     fn observe(&mut self, now: Instant, read: impl Fn(usize) -> (bool, usize, u64)) {
         for (i, since) in self.since.iter_mut().enumerate() {
             let (free, held, used) = read(i);
-            *since = match (free && held > 0, *since) {
+            let next = match (free && held > 0, *since) {
                 (false, _) => None,
                 (true, Some((u, t))) if u == used => Some((u, t)),
                 (true, _) => Some((used, now)),
             };
+            if next != *since {
+                self.stale[i] = false;
+            }
+            *since = next;
         }
     }
 
@@ -641,9 +650,11 @@ impl Idle {
     }
 
     /// Whether `slot`'s sequence is past the time to live and its request is
-    /// to drop it first; the sequence is then gone from the clock.
+    /// to drop it first; the sequence is then gone from the clock. Only while
+    /// the sequence is the one that fell due: its clock still running
+    /// ([`Idle::observe`] takes the flag when the clock moves).
     fn take_stale(&mut self, slot: usize) -> bool {
-        let stale = std::mem::take(&mut self.stale[slot]);
+        let stale = std::mem::take(&mut self.stale[slot]) && self.since[slot].is_some();
         if stale {
             self.since[slot] = None;
         }
@@ -1295,6 +1306,7 @@ impl Worker {
                 }
                 Reserve::All => {
                     for i in 0..b.slots().len() {
+                        b.view_mut(i).n_past = self.slot.held_of(i).len();
                         b.release(i);
                     }
                 }
@@ -2911,5 +2923,149 @@ mod tests {
         assert_eq!(s.cache.limit_bytes, 4096);
         assert_eq!((s.cache.used_bytes, s.cache.entries.len()), (0, 0));
         assert_eq!(s.cache.slots.len(), 2);
+    }
+
+    /// A slot's drop that was left to the request that takes it
+    /// ([`Idle::defer`]) is forgotten once the slot is no longer the sequence
+    /// that fell due: it was released again (a save, a restore or a clear
+    /// that ran on it), erased, or is busy. The request that takes it then
+    /// keeps what the slot holds: no reset, no expiry counted, nothing said.
+    /// A slot whose reading did not move keeps the flag. Mutants: `observe`
+    /// not clearing the flag; `take_stale` honouring the flag without a clock.
+    #[test]
+    fn a_deferred_drop_is_forgotten_when_the_slot_ran_something_since() {
+        let base = Instant::now();
+        let held = |i: usize| (true, 5 * usize::from(i == 0), 1);
+        for (what, after) in [
+            ("restored, released again", (true, 5, 2)),
+            ("erased: holds nothing", (true, 0, 2)),
+            ("erased and refilled", (true, 7, 3)),
+            ("a request runs on it", (false, 5, 1)),
+        ] {
+            let mut idle = Idle::new(TTL, 2);
+            idle.observe(base, held);
+            assert_eq!(idle.due(base + TTL), [0], "{what}");
+            idle.defer(0);
+            idle.observe(base + TTL, |i| if i == 0 { after } else { held(i) });
+            assert!(
+                !idle.take_stale(0),
+                "{what}: the flag outlived the sequence"
+            );
+        }
+        let mut idle = Idle::new(TTL, 2);
+        idle.observe(base, held);
+        idle.defer(0);
+        idle.observe(base + TTL, held);
+        assert!(idle.take_stale(0), "a reading that moved nothing keeps it");
+        // A flag set with no clock behind it is nothing.
+        let mut idle = Idle::new(TTL, 2);
+        idle.defer(1);
+        assert!(!idle.take_stale(1));
+
+        // The request that takes the slot: the restored sequence is kept.
+        let resets = Arc::new(AtomicUsize::new(0));
+        let worker = |idle: Idle| Worker {
+            slot: Slot::with_slots(
+                Box::new(Resets {
+                    inner: MockEngine::new(64).with_slots(2),
+                    resets: Arc::clone(&resets),
+                }),
+                2,
+            )
+            .with_cache_ttl(Some(TTL)),
+            sh: shared(2),
+            active: Vec::new(),
+            prompting: Vec::new(),
+            quantum: None,
+            turns: None,
+            ended: Vec::new(),
+            waits_from: Waits::default(),
+            idle: Some(idle),
+            seen: Seen::new(2),
+            view_at: 0,
+        };
+        let mut idle = Idle::new(TTL, 2);
+        idle.observe(base, held);
+        idle.defer(0);
+        let mut w = worker(idle);
+        // A restore ran on slot 0 since, and released it.
+        w.idle
+            .as_mut()
+            .expect("a clock")
+            .observe(base + TTL, |i| if i == 0 { (true, 5, 2) } else { held(i) });
+        w.drop_stale(0).expect("nothing to drop");
+        assert_eq!(resets.load(Ordering::SeqCst), 0, "the sequence was reset");
+        assert_eq!(relock(&w.sh.stats).n_seq_expired_total, 0);
+        assert!(w.sh.notes().is_empty(), "{:?}", w.sh.notes());
+        // The control: the sequence that fell due is dropped, once, said.
+        let mut idle = Idle::new(TTL, 2);
+        idle.observe(base, held);
+        idle.defer(0);
+        let mut w = worker(idle);
+        w.drop_stale(0).expect("dropped");
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+        assert_eq!(relock(&w.sh.stats).n_seq_expired_total, 1);
+    }
+
+    /// A clear that erases every slot ([`Reserve::All`]) publishes what each
+    /// slot holds afterwards, as the erase of one does: `/slots` and
+    /// `/metrics` read the board's view, so a view left at the old count says
+    /// a cleared slot holds positions. The same job at one and at two slots,
+    /// where reserving only slot 0 would leave the other's. Mutants: the
+    /// `All` arm not publishing; publishing only slot 0.
+    #[test]
+    fn a_clear_of_every_slot_publishes_what_each_holds() {
+        for parallel in [1usize, 2] {
+            let mut w = Worker {
+                slot: Slot::with_slots(
+                    Box::new(
+                        MockEngine::new(64)
+                            .with_slots(parallel)
+                            .with_cache_ram(4096),
+                    ),
+                    parallel,
+                ),
+                sh: shared(parallel),
+                active: Vec::new(),
+                prompting: Vec::new(),
+                quantum: None,
+                turns: None,
+                ended: Vec::new(),
+                waits_from: Waits::default(),
+                idle: None,
+                seen: Seen::new(parallel),
+                view_at: 0,
+            };
+            for i in 0..parallel {
+                relock(&w.sh.board).view_mut(i).n_past = 4;
+            }
+            let (tx, rx) = mpsc::channel();
+            let action = Action {
+                run: Box::new(move |_: &mut Slot| Acted {
+                    failure: None,
+                    reply: Box::new(move || {
+                        let _ = tx.send(());
+                    }),
+                }),
+                drops: true,
+            };
+            relock(&w.sh.board)
+                .reserve(Reserve::All, action)
+                .expect("free");
+            let (what, action) = relock(&w.sh.board).take_actions().remove(0);
+            assert_eq!(what, Reserve::All);
+            assert!(w.act(what, action, false).is_ok(), "the action ran");
+            rx.recv().expect("the answer was sent");
+            let b = relock(&w.sh.board);
+            assert_eq!(
+                (0..parallel)
+                    .map(|i| b.slots()[i].view.n_past)
+                    .collect::<Vec<_>>(),
+                vec![0; parallel],
+                "parallel {parallel}"
+            );
+            assert_eq!(b.n_past(), 0, "parallel {parallel}: the /metrics sum");
+            assert_eq!(b.free(), parallel, "every slot is released");
+        }
     }
 }
