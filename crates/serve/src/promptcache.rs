@@ -990,6 +990,103 @@ fn keeps_prefixes(state: &dyn Saved, positions: usize, kept: impl Fn(usize) -> u
     (1..=positions).rev().all(|n| state.keepable(n) >= kept(n))
 }
 
+// ------------------------------------------------------------ cache files
+//
+// What `POST /cache/save` reads of the cache and `POST /cache/load` puts into it (`cachestore`): new
+// functions beside the cache's own, none of them changing how a state enters, ranks or leaves.
+
+/// A state of the cache (or a slot's, snapshotted) for a cache file to keep: its host copy, shared and
+/// never duplicated, with what the file's manifest records of it.
+pub(crate) struct Saveable {
+    /// The cache entry's id; `None` for a slot's snapshot.
+    pub id: Option<u64>,
+    /// The slot a snapshot is of.
+    pub slot: Option<usize>,
+    pub name: Option<String>,
+    pub held: Held,
+    pub state: Arc<dyn Saved>,
+    pub parent: Option<Parent>,
+}
+
+/// A state a cache file kept, read whole into host memory off the engine thread, to be taken by the
+/// engine and kept as a named cache ([`PromptCache::load_named`]).
+pub(crate) struct Incoming {
+    pub name: String,
+    pub held: Held,
+    /// The engine's bytes of the state (`Saved::write_state`'s), the entry's header not among them.
+    pub bytes: Vec<u8>,
+    pub parent: Option<Parent>,
+}
+
+/// A state a cache file's load put into the cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Filed {
+    pub id: u64,
+    pub name: String,
+    pub tokens: usize,
+    pub bytes: u64,
+}
+
+impl PromptCache {
+    /// The id of the cache named `name`, whether or not it is pinned (every named cache is).
+    pub(crate) fn named_id(&self, name: &str) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .map(|e| e.id)
+    }
+
+    /// The named states of `names` (or of every name, `None`), least recently used first within the
+    /// order given, shared not copied, and how many states have no name (a cache file keeps named
+    /// states alone). A name the cache does not hold is the `Err`.
+    pub(crate) fn saveables<'n>(
+        &self,
+        names: Option<&'n [String]>,
+    ) -> Result<(Vec<Saveable>, usize), &'n str> {
+        let make = |e: &Entry| Saveable {
+            id: Some(e.id),
+            slot: None,
+            name: e.name.clone(),
+            held: e.held.clone(),
+            state: Arc::clone(&e.state),
+            parent: e.parent.clone(),
+        };
+        match names {
+            Some(names) => {
+                let mut out = Vec::with_capacity(names.len());
+                for n in names {
+                    let e = self
+                        .entries
+                        .iter()
+                        .find(|e| e.name.as_deref() == Some(n.as_str()))
+                        .ok_or(n.as_str())?;
+                    out.push(make(e));
+                }
+                Ok((out, 0))
+            }
+            None => {
+                let named: Vec<Saveable> = self
+                    .entries
+                    .iter()
+                    .filter(|e| e.name.is_some())
+                    .map(make)
+                    .collect();
+                let unnamed = self.entries.len() - named.len();
+                Ok((named, unnamed))
+            }
+        }
+    }
+
+    /// The host bytes the pinned states hold but for the caches named `names`, which a load replaces.
+    pub(crate) fn pinned_bytes_but(&self, names: &HashSet<&str>) -> u64 {
+        self.entries
+            .iter()
+            .filter(|e| e.pinned && !e.name.as_deref().is_some_and(|n| names.contains(n)))
+            .map(|e| e.state.n_bytes())
+            .sum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::any::Any;

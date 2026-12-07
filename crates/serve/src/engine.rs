@@ -544,6 +544,23 @@ pub trait Engine: Send {
     fn snapshot_size(&self) -> Result<Option<u64>, StateError> {
         Ok(None)
     }
+    /// A host state from the `state` bytes a cache file kept of an entry of
+    /// `n_tokens` positions (what [`Saved::write_state`] wrote), for the
+    /// prompt cache to hold as it holds a snapshot: the engine checks its own
+    /// identity inside the bytes first (its model file, layout, context and
+    /// the form of the bytes) and refuses by name a state that is not its
+    /// own ([`StateError::Format`]), touching neither its slots nor its
+    /// cards. The bytes are the caller's, read off the engine thread; this
+    /// call only checks and wraps them. The default refuses with
+    /// [`StateError::Unsupported`]: an engine with no cache file attached.
+    fn read_saved(
+        &mut self,
+        state: Vec<u8>,
+        n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        let _ = (state, n_tokens);
+        Err(StateError::Unsupported("a cache file entry"))
+    }
     /// Returns the engine's adaptive expert residency to the placement it
     /// loaded with, the sequence left as it stands: the one explicit call a
     /// runner makes before a timed request (`POST /residency/reset`); no
@@ -882,6 +899,18 @@ pub trait Saved: Send + Sync {
     fn keepable(&self, n: usize) -> usize;
     /// The value, for the engine that took it to read back.
     fn as_any(&self) -> &dyn Any;
+    /// The state in the byte form [`Engine::save_state`] writes, which a cache
+    /// file keeps (`POST /cache/save`) and [`Engine::read_saved`] takes back:
+    /// written to `out` in pieces, never held whole beside the state itself,
+    /// from the host copy this value is (no card call). Returns the bytes
+    /// written, which equal what [`Engine::save_state`] writes for the same
+    /// sequence. The default writes nothing and refuses with
+    /// [`StateError::Unsupported`]: a state of an engine that has no cache
+    /// file attached (`docs/support.tsv`, column `cache_file`).
+    fn write_state(&self, out: &mut dyn Write) -> Result<u64, StateError> {
+        let _ = out;
+        Err(StateError::Unsupported("a cache file entry"))
+    }
 }
 
 /// What a snapshot's copy cost on the engine's copy stream ([`Flight`]).
@@ -991,6 +1020,13 @@ pub(crate) fn snapshot_bytes<E: Engine + ?Sized>(e: &E) -> Result<Arc<dyn Saved>
     }))
 }
 
+/// A host state of the default kind ([`Engine::snapshot`]'s bytes) made from the
+/// bytes a cache file kept: what an engine whose resume is the default
+/// ([`resume_bytes`]) returns from [`Engine::read_saved`].
+pub(crate) fn saved_from_bytes(n_tokens: usize, bytes: Vec<u8>) -> Arc<dyn Saved> {
+    Arc::new(SavedBytes { n_tokens, bytes })
+}
+
 /// The default [`Engine::resume`]: [`Engine::restore_state`] of the default
 /// snapshot's bytes.
 pub(crate) fn resume_bytes<E: Engine + ?Sized>(
@@ -1037,6 +1073,85 @@ impl Saved for SavedBytes {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn write_state(&self, out: &mut dyn Write) -> Result<u64, StateError> {
+        out.write_all(&self.bytes)?;
+        Ok(self.bytes.len() as u64)
+    }
+}
+
+/// How much of a state read from a cache file a restore can cut back to
+/// ([`StateBytes::keepable`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keeps {
+    /// Every position is a place to cut to (a state of plain rows).
+    Every,
+    /// Only the state's own end: its recurrent parts stand at that position
+    /// alone, and the bytes carry no point to cut to.
+    Whole,
+    /// Only the state's own end, and only for a request that goes this many
+    /// positions past it: the positions a resume leaves a draft that starts over to
+    /// feed before its first proposal.
+    Behind(usize),
+}
+
+/// A state a cache file kept, as the host holds it until a slot takes it back:
+/// the bytes [`Saved::write_state`] wrote, which [`Engine::restore_state`]
+/// reads. An engine whose [`Engine::read_saved`] checks the bytes and keeps
+/// them whole returns this, and its resume reads them as a slot file's state.
+/// It holds exactly the file's bytes, so the cache's budget counts the bytes
+/// that are in the host's memory.
+#[derive(Debug)]
+pub struct StateBytes {
+    n_tokens: usize,
+    bytes: Vec<u8>,
+    keeps: Keeps,
+}
+
+impl StateBytes {
+    /// The state `bytes` of `n_tokens` positions, cut back as `keeps` says.
+    #[must_use]
+    pub fn new(n_tokens: usize, bytes: Vec<u8>, keeps: Keeps) -> StateBytes {
+        StateBytes {
+            n_tokens,
+            bytes,
+            keeps,
+        }
+    }
+
+    /// The bytes, as [`Engine::restore_state`] reads them.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Saved for StateBytes {
+    fn n_tokens(&self) -> usize {
+        self.n_tokens
+    }
+
+    fn n_bytes(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn keepable(&self, n: usize) -> usize {
+        match self.keeps {
+            Keeps::Every => n.min(self.n_tokens),
+            Keeps::Whole if n >= self.n_tokens => self.n_tokens,
+            Keeps::Behind(w) if n >= self.n_tokens.saturating_add(w) => self.n_tokens,
+            Keeps::Whole | Keeps::Behind(_) => 0,
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn write_state(&self, out: &mut dyn Write) -> Result<u64, StateError> {
+        out.write_all(&self.bytes)?;
+        Ok(self.bytes.len() as u64)
     }
 }
 
@@ -1291,6 +1406,11 @@ pub struct EngineProps {
     pub ctx_verified: Option<u64>,
     /// The load-time kernel picks, on an engine that makes them.
     pub autotune: Option<AutotuneProps>,
+    /// What a cache file made by this engine belongs to
+    /// ([`crate::cachefile::Identity`]), which `POST /cache/save` writes and
+    /// `POST /cache/load` compares. `None`: the engine has no cache file
+    /// attached, and the routes refuse by name. Never in `/props`.
+    pub cache_identity: Option<crate::cachefile::Identity>,
 }
 
 /// The load-time kernel picks (`engine.autotune`).

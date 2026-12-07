@@ -56,10 +56,11 @@ use std::time::{Duration, Instant};
 
 use vision::{GridPlan, MediaModel, Patches, Prepared, Rgb8, VisionError};
 
+use crate::cachefile::{Encoder, Identity};
 use crate::engine::{
     Ahead, Decoder, DraftProps, Drafted, Engine, EngineError, EngineProps, Flight, Landed, Pending,
     ResidencyReset, Sampler, Saved, SavedState, SharedPrefix, SlotPass, StateError, Tokenizer,
-    resume_bytes, snapshot_bytes,
+    resume_bytes, saved_from_bytes, snapshot_bytes,
 };
 use crate::media::{MediaFeed, MediaSpan, SharedMediaModel};
 use crate::slotfile;
@@ -116,6 +117,13 @@ pub struct MockEngine {
     shares: bool,
     /// Whether it steps a greedy answer ahead ([`MockEngine::with_ahead`]).
     runs_ahead: bool,
+    /// What its cache files belong to, when a gate says so
+    /// ([`MockEngine::with_cache_identity`]); else [`MockEngine::own_identity`].
+    identity: Option<Identity>,
+    /// Whether it has no cache file attached ([`MockEngine::without_cache_file`]).
+    no_cache_file: bool,
+    /// What a gate counts and injects in the cache file calls ([`MockEngine::with_file_hooks`]).
+    hooks: Option<Arc<FileHooks>>,
     /// The answer the last call stepped ahead ([`Engine::next_ahead`]), in
     /// the context already: a `next_ahead` of it next takes it, and any
     /// other call leaves it there.
@@ -200,6 +208,8 @@ impl Drop for Extent {
 struct MockSaved {
     ctx: Vec<u32>,
     _extent: Option<Extent>,
+    /// The gate's view of the cache file calls ([`MockEngine::with_file_hooks`]).
+    hooks: Option<Arc<FileHooks>>,
 }
 
 impl Saved for MockSaved {
@@ -218,6 +228,106 @@ impl Saved for MockSaved {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn write_state(&self, out: &mut dyn Write) -> Result<u64, StateError> {
+        match &self.hooks {
+            Some(h) => h.write(out, &self.ctx),
+            None => write_mock_state(out, &self.ctx),
+        }
+    }
+}
+
+/// What a gate sees and sets in the mock's cache file calls ([`MockEngine::with_file_hooks`]): how many
+/// times the engine was asked to read a saved state, how many writes ran at once, and the delays and the
+/// failure the gate injects.
+#[derive(Default)]
+pub struct FileHooks {
+    /// [`Engine::read_saved`] calls: the engine's bytes of a file that reached it.
+    pub read_calls: AtomicUsize,
+    /// [`Saved::write_state`] calls that began.
+    pub write_calls: AtomicUsize,
+    /// The most `write_state` calls running at one moment.
+    pub max_writes_at_once: AtomicUsize,
+    /// How long each [`Engine::read_saved`] takes, in ms (it runs on the engine thread).
+    pub read_delay_ms: AtomicUsize,
+    /// How long each `write_state` takes, in ms (it runs on the request's thread).
+    pub write_delay_ms: AtomicUsize,
+    /// A `write_state` writes the state's head and then fails, as a process that stopped there.
+    pub fail_write: std::sync::atomic::AtomicBool,
+    active: AtomicUsize,
+}
+
+impl FileHooks {
+    /// A set of hooks that count and inject nothing yet.
+    #[must_use]
+    pub fn new() -> Arc<FileHooks> {
+        Arc::new(FileHooks::default())
+    }
+
+    fn write(&self, out: &mut dyn Write, ctx: &[u32]) -> Result<u64, StateError> {
+        self.write_calls.fetch_add(1, Ordering::SeqCst);
+        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_writes_at_once.fetch_max(now, Ordering::SeqCst);
+        let r = (|| {
+            let ms = self.write_delay_ms.load(Ordering::SeqCst);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms as u64));
+            }
+            if self.fail_write.load(Ordering::SeqCst) {
+                out.write_all(&MOCK_STATE)?;
+                return Err(StateError::Format(
+                    "the mock stopped in the middle of a write".to_owned(),
+                ));
+            }
+            write_mock_state(out, ctx)
+        })();
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        r
+    }
+}
+
+/// The mock's state bytes ([`MockEngine::save_state`]'s form) of `ctx`, written to `out`.
+fn write_mock_state(out: &mut dyn Write, ctx: &[u32]) -> Result<u64, StateError> {
+    let n = u64::try_from(ctx.len()).expect("a context length fits u64");
+    out.write_all(&MOCK_STATE)?;
+    slotfile::write_u32(out, MOCK_STATE_VERSION)?;
+    slotfile::write_u64(out, n)?;
+    slotfile::write_ids(out, ctx)?;
+    Ok(MOCK_STATE_HEAD + 4 * n)
+}
+
+/// The context a mock state's bytes hold: refused by name for another tag or version, a count that
+/// is not `n_tokens` or passes `ctx_max`, an id outside the vocabulary or bytes past the state.
+fn read_mock_state(
+    mut bytes: &[u8],
+    n_tokens: usize,
+    ctx_max: usize,
+    n_vocab: usize,
+) -> Result<Vec<u32>, StateError> {
+    let input: &mut dyn Read = &mut bytes;
+    let mut tag = [0u8; 4];
+    input.read_exact(&mut tag)?;
+    let version = slotfile::read_u32(input)?;
+    if tag != MOCK_STATE || version != MOCK_STATE_VERSION {
+        return Err(StateError::Format(format!(
+            "mock state {tag:02x?} version {version}; the mock reads {MOCK_STATE:02x?} version \
+             {MOCK_STATE_VERSION}"
+        )));
+    }
+    let n = slotfile::read_u64(input)?;
+    if n != n_tokens as u64 || n > ctx_max as u64 {
+        return Err(StateError::Format(format!(
+            "mock state of {n} positions; the entry holds {n_tokens} and ctx_max is {ctx_max}"
+        )));
+    }
+    let ids = slotfile::read_ids(input, n_tokens, n_vocab)?;
+    if !bytes.is_empty() {
+        return Err(StateError::Format(format!(
+            "mock state: {} bytes run on past its {n_tokens} ids",
+            bytes.len()
+        )));
+    }
+    Ok(ids)
 }
 
 /// What a mock of [`MockEngine::with_async_snapshots`] saw.
@@ -286,6 +396,9 @@ impl MockEngine {
             saves: None,
             shares: false,
             runs_ahead: false,
+            identity: None,
+            no_cache_file: false,
+            hooks: None,
             stepped: None,
             giveback: None,
             gave_back: 0,
@@ -473,6 +586,56 @@ impl MockEngine {
         MockEngine {
             runs_ahead: true,
             ..self
+        }
+    }
+
+    /// The same mock whose cache files belong to `identity` and not to its own
+    /// ([`MockEngine::own_identity`]): a gate's other model.
+    #[must_use]
+    pub fn with_cache_identity(self, identity: Identity) -> Self {
+        MockEngine {
+            identity: Some(identity),
+            ..self
+        }
+    }
+
+    /// The same mock with `hooks` watching and bending its cache file calls.
+    #[must_use]
+    pub fn with_file_hooks(self, hooks: Arc<FileHooks>) -> Self {
+        MockEngine {
+            hooks: Some(hooks),
+            ..self
+        }
+    }
+
+    /// The same mock as an engine with no cache file attached: it names no identity and writes and reads
+    /// no state bytes.
+    #[must_use]
+    pub fn without_cache_file(self) -> Self {
+        MockEngine {
+            no_cache_file: true,
+            ..self
+        }
+    }
+
+    /// What this mock's cache files belong to: the family `mock`, its vocabulary and context, a
+    /// fixed digest, and the encoder `mock-encoder` when it takes images.
+    #[must_use]
+    pub fn own_identity(&self) -> Identity {
+        Identity {
+            family: "mock".to_owned(),
+            arch: "mock".to_owned(),
+            quant: "none".to_owned(),
+            n_vocab: self.tok.n_vocab() as u64,
+            digest: format!("sha256:{}", "0".repeat(64)),
+            shards: Vec::new(),
+            ctx: self.ctx_max as u64,
+            encoder: self.media.is_some().then(|| Encoder {
+                mmproj_digest: format!("sha256:{}", "1".repeat(64)),
+                image_min_tokens: 4,
+                image_max_tokens: 64,
+            }),
+            state_format: "mock-1".to_owned(),
         }
     }
 
@@ -803,6 +966,8 @@ impl Engine for MockEngine {
     fn props_engine(&self) -> EngineProps {
         EngineProps {
             version_note: Some("mock".to_owned()),
+            cache_identity: (!self.no_cache_file)
+                .then(|| self.identity.clone().unwrap_or_else(|| self.own_identity())),
             ..EngineProps::default()
         }
     }
@@ -811,8 +976,44 @@ impl Engine for MockEngine {
         Ok(Some(MOCK_STATE_HEAD + 4 * self.ctx.len() as u64))
     }
 
+    /// The mock's state bytes, checked as [`MockEngine::restore_state`] checks them, wrapped as the
+    /// state its own resume takes; nothing of its slots is touched.
+    fn read_saved(
+        &mut self,
+        state: Vec<u8>,
+        n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        if self.no_cache_file {
+            return Err(StateError::Unsupported("a cache file entry"));
+        }
+        if let Some(h) = &self.hooks {
+            h.read_calls.fetch_add(1, Ordering::SeqCst);
+            let ms = h.read_delay_ms.load(Ordering::SeqCst);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms as u64));
+            }
+        }
+        let ctx = read_mock_state(&state, n_tokens, self.ctx_max, self.tok.n_vocab())?;
+        if self.saves.is_some() || self.hooks.is_some() {
+            Ok(Arc::new(MockSaved {
+                ctx,
+                _extent: None,
+                hooks: self.hooks.clone(),
+            }))
+        } else {
+            Ok(saved_from_bytes(n_tokens, state))
+        }
+    }
+
     fn snapshot(&self) -> Result<Arc<dyn Saved>, StateError> {
         let Some(saves) = &self.saves else {
+            if self.hooks.is_some() {
+                return Ok(Arc::new(MockSaved {
+                    ctx: self.ctx.clone(),
+                    _extent: None,
+                    hooks: self.hooks.clone(),
+                }));
+            }
             return snapshot_bytes(self);
         };
         saves.stats.sync_snapshots.fetch_add(1, Ordering::SeqCst);
@@ -821,6 +1022,7 @@ impl Engine for MockEngine {
         Ok(Arc::new(MockSaved {
             ctx: self.ctx.clone(),
             _extent: None,
+            hooks: self.hooks.clone(),
         }))
     }
 
@@ -853,12 +1055,21 @@ impl Engine for MockEngine {
         let state: Arc<dyn Saved> = Arc::new(MockSaved {
             ctx: self.ctx.clone(),
             _extent: extent,
+            hooks: self.hooks.clone(),
         });
         Ok(Pending::new(state, flight))
     }
 
     fn resume(&mut self, state: &Arc<dyn Saved>) -> Result<(), StateError> {
         let Some(saves) = &self.saves else {
+            if self.hooks.is_some()
+                && let Some(saved) = state.as_any().downcast_ref::<MockSaved>()
+            {
+                self.rewrites();
+                self.ctx.clear();
+                self.ctx.extend_from_slice(&saved.ctx);
+                return Ok(());
+            }
             return resume_bytes(self, state);
         };
         saves.stats.whole_resumes.fetch_add(1, Ordering::SeqCst);
@@ -887,14 +1098,10 @@ impl Engine for MockEngine {
     }
 
     fn save_state(&self, out: &mut dyn Write) -> Result<SavedState, StateError> {
-        let n = u64::try_from(self.ctx.len()).expect("a context length fits u64");
-        out.write_all(&MOCK_STATE)?;
-        slotfile::write_u32(out, MOCK_STATE_VERSION)?;
-        slotfile::write_u64(out, n)?;
-        slotfile::write_ids(out, &self.ctx)?;
+        let n_bytes = write_mock_state(out, &self.ctx)?;
         Ok(SavedState {
             n_tokens: self.ctx.len(),
-            n_bytes: MOCK_STATE_HEAD + 4 * n,
+            n_bytes,
         })
     }
 

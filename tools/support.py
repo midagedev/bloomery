@@ -305,7 +305,7 @@ GROUPS = (
     ("Placement and speed", ("host", "nvme", "node", "xstream", "residency", "prompt_stream",
                              "ctx", "ctx_floor", "draft_mtp", "draft_block", "draft_lookup",
                              "draft_sampled")),
-    ("Cache and state", ("prompt_cache", "checkpoint", "slot_file", "cut", "giveback")),
+    ("Cache and state", ("prompt_cache", "checkpoint", "slot_file", "cache_file", "cut", "giveback")),
     ("Requests", ("tools", "images")),
     ("Multi-slot", ("parallel", "kv_share")),
 )
@@ -315,6 +315,7 @@ HEADINGS = {
     "ctx_floor": "K/V floor", "draft_mtp": "MTP draft", "draft_block": "Block draft",
     "draft_lookup": "Lookup draft", "draft_sampled": "Draft under sampling",
     "prompt_cache": "Prompt cache", "checkpoint": "Checkpoints", "slot_file": "Slot files",
+    "cache_file": "Cache files",
     "cut": "Prefix cut", "kv_share": "K/V share between slots", "giveback": "K/V give-back",
     "tools": "Tool calls", "images": "Images", "parallel": "Parallel slots",
 }

@@ -490,8 +490,8 @@ use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
     AutoSlots, CacheRam, Cached, ChatSurface, HoldsCache, Landing, Listen, Pass, PutBack, Seat,
     SeatEngine, SlotFlags, SlotPassRow, SlotStep, SlotsFrom, TemplateFile, Vocab, arm_screen,
-    begin, bind_server, byte_failure, eprint_noted, model_props, note_line, parallel_line,
-    place_word, placement_of, prefill_closing, put_back, seat_failure, slots_of,
+    begin_with, bind_server, byte_failure, cache_identity, eprint_noted, model_props, note_line,
+    parallel_line, place_word, placement_of, prefill_closing, put_back, seat_failure, slots_of,
 };
 use bloomery_gpu_gates::generate::{
     BreakEven, DraftYield, FloorShort, Lane, Place, draft_yield, lane_of,
@@ -533,8 +533,8 @@ use runtime::width::Mode as WidthMode;
 #[cfg(feature = "vision")]
 use serve::media::{MediaFeed, SharedMediaModel};
 use serve::{
-    AutotuneProps, CacheNote, DraftProps, Drafted, EngineProps, Pending, PickProps, ResidencyReset,
-    Saved, ServeError, SharedPrefix, StateError,
+    AutotuneProps, CacheNote, DraftProps, Drafted, EngineProps, Keeps, Pending, PickProps,
+    ResidencyReset, Saved, ServeError, SharedPrefix, StateBytes, StateError,
 };
 use tokenizer::Tokenizer;
 
@@ -2132,6 +2132,9 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     // under the draft `plan_mtp_with`'s, its draft's card bytes (granules,
     // store, row map) and its program's arena the card's `draft` class.
     let model = model_props(&split, &inputs.model);
+    let shard_paths: Vec<PathBuf> = (0..split.shard_count())
+        .filter_map(|i| split.shard_path(i).map(Path::to_path_buf))
+        .collect();
     // The head is picked once, here; the load prints the pick.
     let head = match mtp {
         false => None,
@@ -2645,7 +2648,17 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             route_trace38::create(dir, &inputs, &run)
         })
         .transpose()?;
+    // What this seat's cache files belong to (`state_format`: the byte form's tag and format number,
+    // body38.rs STATE_TAG and STATE_FORMAT; the engine's head check is the authority on the bytes).
+    let identity = cache_identity(
+        "qwen38",
+        &shard_paths,
+        &model,
+        (inputs.spec.vocab as u64, ctx as u64),
+        "BLMQ38SQ-2",
+    )?;
     let props = EngineProps {
+        cache_identity: Some(identity),
         model: Some(model),
         placement: placement_of("bloomery-serve-qwen38", &machine, &plan),
         ctx_verified: Some(VERIFIED_POSITIONS),
@@ -3043,6 +3056,29 @@ struct Q38 {
 }
 
 impl Q38 {
+    /// A state read from a cache file ([`Seat::read_saved`]) put into the selected slot as a slot
+    /// file is ([`Seat::restore_state`]: the session reset, the arrays read onto the card, the
+    /// draft's side joined): the positions the seat stands at. A refusal after the reset leaves
+    /// the slot reset, which the server expects of a resume.
+    fn resume_bytes(&mut self, file: &StateBytes) -> Result<usize, GateError> {
+        let mut input: &[u8] = file.bytes();
+        let at = Seat::restore_state(self, &mut input).map_err(|e| match e {
+            StateError::Engine(e) => GateError::from(e.to_string()),
+            e => GpuError::shape("qwen38::resume_bytes", e.to_string()).into(),
+        })?;
+        if at != file.n_tokens() {
+            return Err(GpuError::shape(
+                "qwen38::resume_bytes",
+                format!(
+                    "the state stands at {at} positions; the entry holds {}",
+                    file.n_tokens()
+                ),
+            )
+            .into());
+        }
+        Ok(at)
+    }
+
     /// The session by `a.place` (the `load` and `capture` lines, as
     /// `generate_qwen3moe` prints them; under `mtp` the draft loaded
     /// beside the target, its own `load draft=mtp` line and the verify
@@ -3825,6 +3861,20 @@ fn draft_off(pos: u32, what: &str) {
 /// [`Cached`], whose draft side is this seat's.
 type Saved38 = Cached<Seq38, Option<ParkedDraft<TargetRows>>>;
 
+/// A cached state in its byte form, the one [`Seat::save_state`] writes ([`Seq38::put`], then the
+/// draft's parked side) and a cache file keeps ([`Saved::write_state`]).
+fn put38(
+    body: &Seq38,
+    side: &Option<ParkedDraft<TargetRows>>,
+    out: &mut dyn Write,
+) -> Result<u64, StateError> {
+    let mut w = bytes::Put::new(out);
+    body.put(&mut w).map_err(byte_failure)?;
+    ParkedDraft::put(side.as_ref(), &mut w, arena_code, &OFF_WHYS).map_err(byte_failure)?;
+    w.flush().map_err(byte_failure)?;
+    Ok(w.bytes())
+}
+
 /// What a refusal of another seat's state names ([`put_back`]).
 const WHOSE: &str = "a qwen4exp body's";
 
@@ -4358,7 +4408,7 @@ impl Seat for Q38 {
         let sel = self.s.selected();
         let state = self.s.model_mut().seq_save()?;
         let draft = self.drafts.park(sel)?;
-        Ok(Arc::new(Saved38::landed(state, draft)))
+        Ok(Arc::new(Saved38::landed(state, draft).with_put(put38)))
     }
 
     /// Whether the saves copy on the lane: the seat holds one.
@@ -4379,7 +4429,7 @@ impl Seat for Q38 {
             .seq_save_async(lane)?
             .map(|(state, pending)| (state, Arc::new(pending) as Arc<dyn Landing>));
         let sel = self.s.selected();
-        begin(copy, || self.drafts.park(sel))
+        begin_with(copy, || self.drafts.park(sel), Some(put38))
     }
 
     /// The state put back (`GpuModel::seq_resume`) after the session's reset,
@@ -4389,6 +4439,9 @@ impl Seat for Q38 {
     /// not take or one saved with the draft on put back with it off (or the
     /// other way); the body refuses another model's state or layout.
     fn resume(&mut self, state: &dyn Saved) -> Result<(), GateError> {
+        if let Some(file) = state.as_any().downcast_ref::<StateBytes>() {
+            return self.resume_bytes(file).map(drop);
+        }
         put_back(self, state, WHOSE, |q, body| {
             q.s.model_mut().seq_resume(body).map(|()| body.positions())
         })
@@ -4407,6 +4460,21 @@ impl Seat for Q38 {
     /// says so at the slot's next call, unless the server resets the slot
     /// first (its keep is below the break-even, [`Q38::keep_for`]).
     fn resume_prefix(&mut self, state: &dyn Saved, n: usize) -> Result<usize, GateError> {
+        if let Some(file) = state.as_any().downcast_ref::<StateBytes>() {
+            // A state read from a cache file keeps whole or not at all ([`Keeps::Whole`]).
+            if n < file.n_tokens() {
+                return Err(GpuError::shape(
+                    "qwen38::resume_prefix",
+                    format!(
+                        "a state read from a cache file of {} positions is put back whole, not \
+                         as its first {n}",
+                        file.n_tokens()
+                    ),
+                )
+                .into());
+            }
+            return self.resume_bytes(file);
+        }
         let n = u32::try_from(n).unwrap_or(u32::MAX);
         let at = put_back(self, state, WHOSE, |q, body| {
             q.s.model_mut().seq_resume_prefix(body, n)
@@ -4426,6 +4494,34 @@ impl Seat for Q38 {
             }
         }
         Ok(at)
+    }
+
+    /// A cache file entry's bytes ([`put38`]'s form, which [`Seat::restore_state`] reads) held as
+    /// the state a resume puts back: the header, the PLE histories and the layout against this
+    /// load's stores are read and checked now ([`GpuModel::seq_restore_head`]), the model, the
+    /// card and the slot's draft untouched; the arrays are read when the state is resumed. Refused
+    /// by name for bytes of another model or layout, or of other positions than the entry's.
+    fn read_saved(
+        &mut self,
+        state: Vec<u8>,
+        n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        {
+            let mut input: &[u8] = &state;
+            let mut r = bytes::Take::new(&mut input);
+            let head = self
+                .s
+                .model_mut()
+                .seq_restore_head(&mut r)
+                .map_err(byte_failure)?;
+            if head.positions() as usize != n_tokens {
+                return Err(StateError::Format(format!(
+                    "the state holds {} positions; the entry says {n_tokens}",
+                    head.positions()
+                )));
+            }
+        }
+        Ok(Arc::new(StateBytes::new(n_tokens, state, Keeps::Whole)))
     }
 
     /// The selected slot's state as [`Seat::snapshot`] takes it, in its

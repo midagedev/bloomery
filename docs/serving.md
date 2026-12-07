@@ -555,6 +555,109 @@ not been run.
 **Slot files.** `--slot-save-path DIR` lets llama-server's slot actions save a slot to a file and restore it. The
 qwen3 seat refuses it.
 
+**Cache files.** A named cache (or a slot's sequence, under a name) can be written to a file in `--slot-save-path DIR`
+and read back by another server process, so a long prompt (instructions, examples, a document) that was prefilled once
+is an asset that survives a restart. There is no new flag: the folder is `--slot-save-path`, and a server without one
+refuses the four routes with a 501 `cache_dir_not_set`. A file is `DIR/<name>.bcache`; the name is one plain file name
+(no path, no `..`, no `.bcache` of its own). `/slots` keeps its own format and routes.
+
+`POST /cache/save` takes `{"file": "work", "names": ["base"]}`, `{"file": "work", "all": true}` (every named cache) or
+`{"file": "work", "slot": 0, "name": "base"}` (the sequence slot 0 holds, saved as a cache under that name), and
+`"overwrite": true` to replace a file that exists (else a 409 `cache_exists`). An unnamed prompt-cache state is not kept
+in a file: `all` leaves them out and `unnamed_left_out` says how many.
+
+```json
+{"file": "work", "file_name": "work.bcache", "bytes": 1103, "dir_synced": true, "unnamed_left_out": 0,
+ "entries": [{"name": "base", "tokens": 61, "bytes": 536, "kind": "slot"}],
+ "timings": {"gather_ms": 0.1, "write_ms": 0.3, "fsync_ms": 1.2}}
+```
+
+`POST /cache/load` takes `{"file": "work", "names": ["base"], "overwrite": false, "verify": "full"}` (`names` and the
+last two are optional; `verify` is `full` or `frames`). The entries come back as named, pinned caches, so a request
+whose prompt begins with an entry is served from it (`cache_n` is the entry's tokens), as after a fork. `skipped`
+names the entries `names` left out.
+
+```json
+{"file": "work", "loaded": [{"name": "base", "id": "p0", "tokens": 61, "bytes": 260}],
+ "skipped": [], "messages_dropped": 0,
+ "timings": {"read_ms": 0.1, "verify_ms": 0.0, "insert_ms": 0.1}}
+```
+
+`GET /cache/files?after=NAME&limit=N` (read scope) lists the folder's `*.bcache` files by page (`limit` 1 to 4,096,
+default 100; `next` is the cursor for `after`): per file its entries' name, tokens, bytes and kind, `loadable`, and
+for a file this server cannot load the reason (`mismatch` lists the differing identity fields). It never carries ids or
+messages, and it reads only each file's trailer and manifest, so a damaged chunk shows at the load, not in the list.
+`POST /cache/files/delete` takes `{"file": "work"}` and removes that regular `*.bcache` file of the folder and nothing
+else. `save`, `load` and `delete` need `admin` scope, and with no API key they answer a loopback peer only, as
+`POST /cache/clear` does.
+
+*Restart recipe.* `POST /cache/save {"file":"work","slot":0,"name":"base"}`, stop the server, start it with the same
+model file and the same `--ctx-size` and `--slot-save-path`, `GET /cache/files` (`loadable: true`),
+`POST /cache/load {"file":"work"}`, then send a request whose prompt begins with the cached prompt: its `timings`
+carry `cache_n` of the entry's tokens and `prompt_n` of the rest.
+
+*What a file holds.* The ids of each entry (so a file is the prompt in token form), its image spans, the engine's state
+bytes (the K/V rows and recurrent state of the prompt), the entry's name, parent and kind, and the identity of the
+server that wrote it: family, architecture, quantization, vocabulary size, a digest of the model shards (the first
+MiB, sixteen 64 KiB samples and the shard sizes; paths and times are no part of it), the slot context
+(`--ctx-size`), the image encoder when an entry holds images, and the state's byte format. It does not hold the
+weights, a sampler, a template, the API key or the host's paths. A file is the conversation in token form: **it is
+written as the owner's alone (mode 0600, a link at the name is refused) because the ids are the prompt text.** A file
+made at another `--ctx-size` is refused by name (`cache_identity_mismatch`, field `ctx`): a saved state opens only in a
+context of the size it was saved in, and no file is fitted to another.
+
+*Writes are all or nothing.* A save writes a temporary name in the same folder (exclusive create, mode 0600, no
+link followed), syncs the file, renames it over the target and syncs the folder; a crash or a failed write leaves the
+old file or the new one and never a part of a `*.bcache`. A temporary name a dead process left is no file of the list.
+The state bytes go through the engine in 4 MiB chunks, so a save of a named cache holds no copy beyond the chunk, the
+writer's buffer and the manifest (under 40 MiB), and a save of a slot holds one snapshot of that slot for the length of
+the write. The engine thread is held only to gather the states (milliseconds for named caches; the card's copy for a
+slot), never for the write. A load reads and checks the whole file off the engine thread (requests keep running),
+then takes the board for one step that asks the engine to check and take each entry's bytes and inserts them all, or
+none: an entry appears whole or not at all, and bytes read and not inserted are a buffer that is dropped, so nothing
+half read ever reaches the engine or a card. One lock per file serialises a save, a load and a delete of that file; a
+clear that arrives while a load holds the board is a 503 `cache_busy` with `Retry-After`.
+
+*Refusals.* Each is checked in this order, before any state reaches the engine except where the table says so.
+
+| `error.type` | status | when | engine bytes touched |
+|---|---|---|---|
+| `cache_dir_not_set` | 501 | no `--slot-save-path` | none |
+| `cache_unsupported` | 501 | the seat writes no state bytes (`docs/support.tsv`, column `cache_file`) | none |
+| `invalid_request_error` | 400 | a missing or mistyped field, `verify` neither `full` nor `frames` | none |
+| `cache_invalid_name`, `cache_path_escape` | 400 | a name that is not one plain file name; a link or non-file at the name | none |
+| `cache_not_found` | 404 | no such file, or no entry or cache of that name | none |
+| `cache_corrupt`, `cache_version` | 422 | a file that is cut, whose checksum fails, or of another container version | none |
+| `cache_identity_mismatch` | 409 | the file's model, vocabulary, state format, context or image encoder differ: `differs` lists each field with both values, `file` and `server` carry both identities, `layer` is `container` | none |
+| `cache_over_ctx` | 409 | an entry has more tokens than the server's context | none |
+| `cache_exists` | 409 | a name is taken (and `overwrite` is not set), or the file exists on a save | none |
+| `cache_over_budget` | 422 | the pinned caches and the load pass `--cache-ram`: nothing is evicted, nothing is loaded | none when the entries' sizes show it; else the host copy of each entry was checked and dropped |
+| `cache_identity_mismatch` with `layer: "engine"` | 409 | the engine's own head check refuses the bytes (another model file, build or layout) | the host copy of the entry was checked, the card untouched |
+| `cache_busy` | 503 | the board is held by a request or an action (`Retry-After: 1`) | none |
+| `cache_empty`, `cache_slot_parked` | 409 | a save of a slot that holds nothing or whose state is parked off the engine; `all` with no named cache | none |
+| `cache_disk_full` | 507 | the folder's drive has less room than the save needs | none |
+
+*Sizes.* A file is `17 + Σ entries (8 + 32 + 4·tokens + 48·image spans + state) + manifest + 20` bytes
+(`crates/serve/src/cachefile.rs:5`: the container; `crates/serve/src/slotfile.rs:3`: the entry's 32 fixed bytes, 4 per
+id, 48 per image span; the manifest is 522 bytes for the mock's one entry and 1,680 for the one entry of a two-shard Qwen3.8 file, 300 or so
+more per entry; the mock's one entry of 61 tokens is 17 + 8 + 536 + 522 + 20 = 1,103 bytes, of which the state is 260;
+Qwen4-35B-A3B UD-Q4_K_XL after an 8,192-id prompt is 17 + 8 + 32 + 32,768 + 431,716,362 + 1,680 + 20 = 431,750,887 bytes). `state` is what
+the seat's cached state holds: for the plane bodies `seq_bytes(kv, layers, positions)`
+(`crates/gpu/src/checkpoint/planes.rs:348`); for Qwen3.8 the shared state, its recurrent stores and checkpoints, and
+the draft's side (`Seq38::bytes`, `crates/gpu/src/arch/qwen3moe/body38.rs`). A load holds each entry's state bytes in
+host memory once, off the engine thread, until the engine has taken them (the prompt cache then charges them to
+`--cache-ram`), so its peak is the largest single entry beyond the cache's own bytes (on that Qwen4-35B-A3B file the server's peak resident
+size rose by 436,297,728 bytes over a load and by 415,936,512 over a save of the slot, read from `/proc/<pid>/status`
+around each call).
+
+*Seats.* The seats whose `cache_file` cell is attached in `docs/support.tsv` write and read state bytes (DeepSeek
+V4.1, Qwen3.8, Mistral Large 4); the others refuse with `cache_unsupported` and say so in `--support`. A state that a
+load put back is kept as the file's bytes, which the seat reads onto the card when a request takes it: Qwen3.8 and
+V4.1 take it whole (a request that shares less than the whole state with it reads from the start, and under V4.1's
+DSpark draft the request must go the draft's window past it), Mistral Large 4 takes any prefix of it. Not done: a file made at
+another context, delta files between entries, images in a seat's file (the encoder identity is not attached on the
+seats yet, so an entry with images is refused by name), and startup and exit flags that save and load on their own.
+
 **The KV cache format.** `--cache-type-k f16|q8_0` (the qwen3 and qwen38 seats; also the `BLOOMERY_QWEN3_KV` lever)
 sets the format of both planes; `--cache-type-v` does not exist. Unset is f16, for a GGUF file and a checkpoint folder
 alike. q8_0 takes 17/16 bytes a value against f16's 2, which nearly doubles the default context on the same card for

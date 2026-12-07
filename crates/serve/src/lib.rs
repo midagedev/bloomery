@@ -79,12 +79,15 @@ pub use api::{
 };
 pub use engine::{
     Ahead, AutotuneProps, CacheNote, Decoder, DeviceProps, DraftProps, Drafted, Engine,
-    EngineError, EngineProps, Flight, Landed, ModelProps, Pending, PickProps, PlacementProps,
-    ResidencyReset, Sampler, SamplerFactory, SamplerRefused, SamplingParams, SaveInFlight, Saved,
-    SavedState, SharedPrefix, SlotDraw, SlotPass, SlotRow, StateError, Tokenizer, Waits,
+    EngineError, EngineProps, Flight, Keeps, Landed, ModelProps, Pending, PickProps,
+    PlacementProps, ResidencyReset, Sampler, SamplerFactory, SamplerRefused, SamplingParams,
+    SaveInFlight, Saved, SavedState, SharedPrefix, SlotDraw, SlotPass, SlotRow, StateBytes,
+    StateError, Tokenizer, Waits,
 };
 pub use jinja::{ChatTemplate, TemplateError};
-pub use mock::{DraftMock, MockEngine, MockGiveback, MockTokenizer, SaveStats, ScriptedEngine};
+pub use mock::{
+    DraftMock, FileHooks, MockEngine, MockGiveback, MockTokenizer, SaveStats, ScriptedEngine,
+};
 pub use sched::{FifoPicker, SlotConfig, SlotPicker, SlotSummary, WaitingRequest};
 pub use swap::{Park, QUANTUM, SwapEngine};
 pub use target_engine::{DraftWindow, MediaTarget, TargetEngine, Undrafted};

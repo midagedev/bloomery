@@ -1252,6 +1252,36 @@ fn layer_range(layers: &Range<usize>) -> String {
     }
 }
 
+/// What a cache file made by a seat of `family` belongs to ([`serve::cachefile::Identity`]): the model's
+/// shards by their sampled digest (a few MiB read), the quantization, vocabulary and slot context the
+/// seat serves, and `state_format`, the name of the byte form its cached states are written in. The
+/// engine's own check of the bytes ([`Seat::read_saved`]) is the authority on a state; this is what the
+/// server compares before it reads one. No image encoder is named: an entry with images is refused by
+/// name on these seats.
+///
+/// # Errors
+/// A shard that cannot be read.
+pub fn cache_identity(
+    family: &str,
+    shards: &[std::path::PathBuf],
+    model: &ModelProps,
+    (n_vocab, ctx): (u64, u64),
+    state_format: &str,
+) -> Result<serve::cachefile::Identity, GateError> {
+    let d = serve::cachefile::model_digest(shards).map_err(|e| e.to_string())?;
+    Ok(serve::cachefile::Identity {
+        family: family.to_owned(),
+        arch: model.arch.clone().unwrap_or_default(),
+        quant: model.quant.clone().unwrap_or_default(),
+        n_vocab,
+        digest: d.digest,
+        shards: d.shard_bytes,
+        ctx,
+        encoder: None,
+        state_format: state_format.to_owned(),
+    })
+}
+
 /// `/props`' `engine.model` of the file `split`, whose tensors its
 /// architecture classified as `model`: the architecture, the type that holds
 /// the most bytes of the tensors a step reads (the row-gathered tables — the
@@ -1717,6 +1747,9 @@ enum Cmd {
     /// The wait for a begun copy ([`serve::Flight::wait`]), on the engine
     /// thread.
     SaveWait(Pending),
+    /// A cache file entry's state bytes and positions, checked by the seat and held as a
+    /// state ([`Seat::read_saved`]); the card is not touched.
+    ReadSaved(Vec<u8>, usize),
     /// Replace the sequence state with a saved one.
     Resume(Arc<dyn Saved>),
     /// Replace the sequence state with the first positions of a saved one
@@ -1796,6 +1829,8 @@ enum Extra {
     /// A `Save`'s state, or its failure with its kind ([`snapshot_of`]).
     Saved(Result<Arc<dyn Saved>, StateError>),
     SaveSize(Result<Option<u64>, StateError>),
+    /// A `ReadSaved`'s state, or its failure with its kind ([`read_saved_of`]).
+    Read(Result<Arc<dyn Saved>, StateError>),
     /// A `SaveBegin`'s state with its copy in flight, or its failure with its
     /// kind ([`begin_of`]).
     Begun(Result<Pending, StateError>),
@@ -2116,6 +2151,19 @@ pub trait Seat: 'static {
         self.resume(state)?;
         Ok(state.n_tokens())
     }
+    /// The bytes of a cache file entry (`serve::Saved::write_state`'s form, `n_tokens` positions)
+    /// checked against this seat's load and kept as a state [`Seat::resume`] puts back
+    /// (`serve::Engine::read_saved`): refused by name, the card untouched, for a state of another
+    /// model, layout or format. A seat whose cached state has no byte form refuses with
+    /// `Unsupported` (the default): the server answers 501 `cache_unsupported`.
+    fn read_saved(
+        &mut self,
+        state: Vec<u8>,
+        n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        let _ = (state, n_tokens);
+        Err(StateError::Unsupported("a cache file entry"))
+    }
     /// The most of the first `n` positions slot `from` holds that the
     /// selected slot can take from it (`serve::Engine::share_keepable`). The
     /// default is 0: the seat shares nothing between its slots, and
@@ -2405,6 +2453,9 @@ impl SeatEngine {
                         }
                         Cmd::Save => (Ok(0), None, Extra::Saved(snapshot_of(&mut g))),
                         Cmd::SaveSize => (Ok(0), None, Extra::SaveSize(snapshot_size_of(&mut g))),
+                        Cmd::ReadSaved(bytes, n) => {
+                            (Ok(0), None, Extra::Read(read_saved_of(&mut g, bytes, n)))
+                        }
                         Cmd::SaveBegin => (Ok(0), None, Extra::Begun(begin_of(&mut g))),
                         Cmd::SavePoll(p) => (Ok(0), None, Extra::Polled(p.flight().poll())),
                         Cmd::SaveWait(p) => {
@@ -2657,6 +2708,19 @@ impl Link {
             (Err(e), _) => Err(StateError::Engine(EngineError(e))),
             (Ok(_), _) => Err(StateError::Engine(EngineError(
                 "the engine thread answered a resume with no outcome".to_owned(),
+            ))),
+        }
+    }
+
+    /// A cache file entry's bytes held as a state ([`Seat::read_saved`]): the seat thread checks
+    /// them against its load, the card untouched.
+    fn read_saved(&self, state: Vec<u8>, n_tokens: usize) -> Result<Arc<dyn Saved>, StateError> {
+        let reply = self.ask(Cmd::ReadSaved(state, n_tokens))?;
+        match (reply.result, reply.extra) {
+            (Ok(_), Extra::Read(r)) => r,
+            (Err(e), _) => Err(StateError::Engine(EngineError(e))),
+            (Ok(_), _) => Err(StateError::Engine(EngineError(
+                "the engine thread answered a cache file read with no state".to_owned(),
             ))),
         }
     }
@@ -3190,6 +3254,7 @@ fn serve_cmd<S: Seat>(
         | Cmd::Splits { .. }
         | Cmd::Save
         | Cmd::SaveSize
+        | Cmd::ReadSaved(..)
         | Cmd::SaveBegin
         | Cmd::SavePoll(_)
         | Cmd::SaveWait(_)
@@ -3465,6 +3530,16 @@ fn snapshot_of<S: Seat + ?Sized>(g: &mut S) -> Result<Arc<dyn Saved>, StateError
         .map_err(|e| seat_failure(&*e, format!("snapshot at position {at}")))
 }
 
+/// A cache file entry's bytes ([`Seat::read_saved`]), on the engine thread; a failure with its kind
+/// ([`seat_failure`]).
+fn read_saved_of<S: Seat + ?Sized>(
+    g: &mut S,
+    bytes: Vec<u8>,
+    n_tokens: usize,
+) -> Result<Arc<dyn Saved>, StateError> {
+    g.read_saved(bytes, n_tokens)
+}
+
 fn snapshot_size_of<S: Seat + ?Sized>(g: &mut S) -> Result<Option<u64>, StateError> {
     let at = g.pos();
     g.snapshot_size()
@@ -3638,7 +3713,14 @@ pub struct Cached<S, D> {
     /// The seat's side of the state, taken on the engine thread at the save.
     pub draft: D,
     landing: Option<Arc<dyn Landing>>,
+    /// The state's byte form for a cache file ([`Saved::write_state`]), when the seat has one.
+    put: Option<PutBytes<S, D>>,
 }
+
+/// A seat's byte form of its cached state (`serve::Saved::write_state`): the body's state and the
+/// seat's side of it written to `out`; the bytes written. The form is the one the seat's
+/// [`Seat::read_saved`] reads.
+pub type PutBytes<S, D> = fn(&S, &D, &mut dyn Write) -> Result<u64, StateError>;
 
 impl<S: SeqView, D: Send + Sync + 'static> Cached<S, D> {
     /// A state taken on the request path: landed already.
@@ -3647,7 +3729,15 @@ impl<S: SeqView, D: Send + Sync + 'static> Cached<S, D> {
             body,
             draft,
             landing: None,
+            put: None,
         }
+    }
+
+    /// This state with its byte form, so a cache file can keep it ([`Saved::write_state`]).
+    #[must_use]
+    pub fn with_put(mut self, put: PutBytes<S, D>) -> Cached<S, D> {
+        self.put = Some(put);
+        self
     }
 
     /// `state` as this seat's, refused by name for a state another seat took
@@ -3685,6 +3775,18 @@ impl<S: SeqView, D: Send + Sync + 'static> Saved for Cached<S, D> {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    /// The seat's byte form of the state, the copy waited for first; a seat with none refuses with
+    /// `Unsupported`.
+    fn write_state(&self, out: &mut dyn Write) -> Result<u64, StateError> {
+        let Some(put) = self.put else {
+            return Err(StateError::Unsupported("a cache file entry"));
+        };
+        let body = self.body().map_err(|e| {
+            StateError::Engine(EngineError(format!("the state's copy failed: {e}")))
+        })?;
+        put(body, &self.draft, out)
+    }
 }
 
 /// [`Seat::snapshot_begin`] over a body's save on its lane: `copy` is what the
@@ -3696,11 +3798,21 @@ pub fn begin<S: SeqView, D: Send + Sync + 'static>(
     copy: Result<(S, Arc<dyn Landing>), NoRoom>,
     side: impl FnOnce() -> Result<D, GateError>,
 ) -> Result<Pending, GateError> {
+    begin_with(copy, side, None)
+}
+
+/// [`begin`] whose state carries its byte form `put` ([`Cached::with_put`]).
+pub fn begin_with<S: SeqView, D: Send + Sync + 'static>(
+    copy: Result<(S, Arc<dyn Landing>), NoRoom>,
+    side: impl FnOnce() -> Result<D, GateError>,
+    put: Option<PutBytes<S, D>>,
+) -> Result<Pending, GateError> {
     let (body, landing) = copy.map_err(GateError::from)?;
     let cached = Cached {
         body,
         draft: side()?,
         landing: Some(Arc::clone(&landing)),
+        put,
     };
     Ok(Pending::new(Arc::new(cached), Arc::new(Flying(landing))))
 }
@@ -4172,6 +4284,16 @@ impl Engine for SeatEngine {
     /// any other failure fatal.
     fn resume(&mut self, state: &Arc<dyn Saved>) -> Result<(), StateError> {
         self.link.resume(state)
+    }
+
+    /// A cache file entry's bytes held as a state ([`Link::read_saved`]): refused by name for a
+    /// state of another model, layout or format, or `Unsupported` for a seat with no byte form.
+    fn read_saved(
+        &mut self,
+        state: Vec<u8>,
+        n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        self.link.read_saved(state, n_tokens)
     }
 
     /// The seat's state with its copy in flight ([`Link::snapshot_begin`]).
@@ -6321,8 +6443,8 @@ mod tests {
 
         use super::super::{
             Cached, Cmd, Extra, Landing, Link, PIPE_CHUNK, PutBack, Reply, Seat, begin, begin_of,
-            put_back, restore_from, resume_of, resume_prefix_of, save_into, settle, snapshot_of,
-            snapshot_size_of,
+            put_back, read_saved_of, restore_from, resume_of, resume_prefix_of, save_into, settle,
+            snapshot_of, snapshot_size_of,
         };
         use crate::GateError;
 
@@ -6581,6 +6703,7 @@ mod tests {
                         Cmd::RestoreState(chunks) => Extra::State(restore_from(&mut seat, chunks)),
                         Cmd::Save => Extra::Saved(snapshot_of(&mut seat)),
                         Cmd::SaveSize => Extra::SaveSize(snapshot_size_of(&mut seat)),
+                        Cmd::ReadSaved(bytes, n) => Extra::Read(read_saved_of(&mut seat, bytes, n)),
                         Cmd::Resume(state) => Extra::Resumed(resume_of(&mut seat, &*state)),
                         Cmd::SaveBegin => Extra::Begun(begin_of(&mut seat)),
                         Cmd::SavePoll(p) => Extra::Polled(p.flight().poll()),

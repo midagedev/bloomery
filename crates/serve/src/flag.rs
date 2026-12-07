@@ -270,7 +270,14 @@ impl Scope {
         };
         match method {
             _ if model_info => Scope(Scope::INFERENCE.0 | Scope::READ.0),
-            "GET" if matches!(path, "/props" | "/slots" | "/metrics" | "/cache") => Scope::READ,
+            "GET"
+                if matches!(
+                    path,
+                    "/props" | "/slots" | "/metrics" | "/cache" | "/cache/files"
+                ) =>
+            {
+                Scope::READ
+            }
             "POST" if MODEL_ROUTES.contains(&path) || decision::request::ROUTES.contains(&path) => {
                 Scope::INFERENCE
             }
@@ -536,10 +543,14 @@ mod tests {
             ("GET", "/slots"),
             ("GET", "/metrics"),
             ("GET", "/cache"),
+            ("GET", "/cache/files"),
         ];
         let admin = [
             ("POST", "/slots/0"),
             ("POST", "/cache/clear"),
+            ("POST", "/cache/save"),
+            ("POST", "/cache/load"),
+            ("POST", "/cache/files/delete"),
             ("POST", "/residency/reset"),
             ("POST", "/shutdown"),
             ("GET", "/no-such-route"),

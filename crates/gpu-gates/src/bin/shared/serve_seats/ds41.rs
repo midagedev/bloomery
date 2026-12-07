@@ -219,6 +219,7 @@ use std::time::{Duration, Instant};
 
 use app::arch::deepseek41::Ds41Cfg;
 use app::{Loaded, OpenLog, RowsLog, Session, SessionError};
+use bloomery_gpu::GpuError;
 use bloomery_gpu::host::route_trace::{RouteTrace, TraceHeader};
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::model::{Slots, StepMode};
@@ -227,8 +228,8 @@ use bloomery_gpu_deepseek41::swap;
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
     AutoSlots, CacheRam, ChatSurface, HoldsCache, Listen, Pass, Seat, SeatEngine, SlotFlags,
-    SlotStep, SlotsFrom, TemplateFile, Vocab, arm_screen, bind_server, call_token, model_props,
-    parallel_line, placement_of,
+    SlotStep, SlotsFrom, TemplateFile, Vocab, arm_screen, bind_server, cache_identity, call_token,
+    model_props, parallel_line, placement_of,
 };
 use bloomery_gpu_gates::ds41_r8;
 use bloomery_gpu_gates::generate::{DraftSeat, Lane, Place, lane_at, mode_name, stage_host_page};
@@ -253,8 +254,8 @@ use runtime::{Target, Want};
 use serve::dsml::{Spelling, respell};
 use serve::flag::{CTX, number};
 use serve::{
-    CacheNote, Drafted, EngineError, EngineProps, PlacementProps, ResidencyReset, Saved,
-    ServeError, StateError,
+    CacheNote, Drafted, EngineError, EngineProps, Keeps, PlacementProps, ResidencyReset, Saved,
+    ServeError, StateBytes, StateError,
 };
 use tokenizer::Tokenizer;
 
@@ -728,6 +729,9 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         };
     let ChatSurface { template, name, .. } = surface;
     let model = model_props(&split, &inputs.model);
+    let shard_paths: Vec<PathBuf> = (0..split.shard_count())
+        .filter_map(|i| split.shard_path(i).map(Path::to_path_buf))
+        .collect();
     let tier_batch = place::tier_batch(a.place, &inputs.hp);
     // The context the load takes with the encoder's reserve `vision` and the side model's
     // (`place::ctx_choice`) at the `asked` context and slots: asked once for a projector's cost,
@@ -904,7 +908,18 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         .w("user_start", USER_START)
         .w("in_template", template.contains(USER_START))
         .eprint();
+    // What this seat's cache files belong to (`state_format`: the byte form's tag and format number,
+    // `STATE_TAG` and `STATE_FORMAT` of crates/gpu-deepseek41/src/body/snap.rs; the body's own check
+    // of a state's header, `body::check_state_head`, is the authority on the bytes).
+    let identity = cache_identity(
+        "deepseek41",
+        &shard_paths,
+        &model,
+        (inputs.hp.n_vocab as u64, ctx as u64),
+        "BLMV41SQ-2",
+    )?;
     let props = EngineProps {
+        cache_identity: Some(identity),
         model: Some(model),
         placement,
         ctx_verified: Some(VERIFIED_POSITIONS),
@@ -1285,6 +1300,12 @@ impl Saved for Ds41Saved {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    /// The snapshot's byte form: the bytes [`body::save_state`] streams for the same state, which
+    /// [`body::restore_state`] reads back ([`body::SeqSnapshot::write_state`]).
+    fn write_state(&self, out: &mut dyn Write) -> Result<u64, StateError> {
+        self.state.write_state(out).map_err(state_error)
+    }
 }
 
 /// The resident image encoder of `--mmproj` ([`Vision`]), opened on the seat
@@ -1312,6 +1333,29 @@ fn open_encoder(s: &mut Session<Body>, a: &SeatArgs) -> Result<Option<Vision>, G
 }
 
 impl V41 {
+    /// A state read from a cache file ([`Seat::read_saved`]) put into the selected slot as a slot
+    /// file is ([`Seat::restore_state`]: the draft starts over, the arrays are read onto the card):
+    /// the positions the seat stands at. A refusal after the reset leaves the slot reset, which the
+    /// server expects of a resume.
+    fn resume_bytes(&mut self, file: &StateBytes) -> Result<usize, GateError> {
+        let mut input: &[u8] = file.bytes();
+        let at = Seat::restore_state(self, &mut input).map_err(|e| match e {
+            StateError::Engine(e) => GateError::from(e.to_string()),
+            e => GpuError::shape("deepseek41::resume_bytes", e.to_string()).into(),
+        })?;
+        if at != file.n_tokens() {
+            return Err(GpuError::shape(
+                "deepseek41::resume_bytes",
+                format!(
+                    "the state stands at {at} positions; the entry holds {}",
+                    file.n_tokens()
+                ),
+            )
+            .into());
+        }
+        Ok(at)
+    }
+
     /// The session by `a.place` (the `load`, host set and `capture`
     /// lines), the draft `a.draft` names on it (its `load draft=dspark`
     /// line before the capture, the pair pass's capture after it), on
@@ -1659,12 +1703,39 @@ impl Seat for V41 {
     }
 
     fn resume(&mut self, state: &dyn Saved) -> Result<(), GateError> {
+        if let Some(file) = state.as_any().downcast_ref::<StateBytes>() {
+            return self.resume_bytes(file).map(drop);
+        }
         let saved = state
             .as_any()
             .downcast_ref::<Ds41Saved>()
             .ok_or("a saved state that is not a V4.1 body's")?;
         self.replaced()?;
         Ok(body::resume(self.s.model_mut(), &saved.state)?)
+    }
+
+    /// A cache file entry's bytes ([`serve::Engine::read_saved`]): the header read and checked
+    /// against this load now ([`body::check_state_head`]: the model file, the card, the slot count,
+    /// the context and the layout), the model, the card and the slots untouched; the arrays are
+    /// read when the state is resumed. Refused by name for bytes of another load or layout, or of
+    /// other positions than the entry's. The state is kept whole: a request that goes the DSpark
+    /// draft's window past it takes it, any other reads from the start.
+    fn read_saved(
+        &mut self,
+        state: Vec<u8>,
+        n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        let held = body::check_state_head(self.s.model_mut(), &state).map_err(state_error)?;
+        if held != n_tokens {
+            return Err(StateError::Format(format!(
+                "the state holds {held} positions; the entry says {n_tokens}"
+            )));
+        }
+        Ok(Arc::new(StateBytes::new(
+            n_tokens,
+            state,
+            Keeps::Behind(self.window()),
+        )))
     }
 
     /// The selected slot's state in the body's byte form

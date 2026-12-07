@@ -284,6 +284,10 @@ pub trait Tiered: Seat + Sized + 'static {
 
     /// The binary's name, its records' owner and the `note` line's.
     const NAME: &'static str;
+    /// The name of the byte form this seat's cached states are written in ([`Seat::read_saved`]), which
+    /// a cache file's identity carries beside [`Self::FAMILY`]; `None` for a seat whose cached state
+    /// has no byte form.
+    const CACHE_FORMAT: Option<&'static str> = None;
     const USAGE: &'static str;
 
     /// The levers this seat acts on, parsed once at `main`.
@@ -1199,8 +1203,26 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         bloomery_gpu_gates::start::plan_exit();
     }
     bloomery_gpu_gates::start::plan_made()?;
+    let model = model_props(&split, &inputs.model);
+    // What a cache file of this seat belongs to, when the seat writes its cached state as bytes.
+    let cache_identity = match S::CACHE_FORMAT {
+        Some(format) => {
+            let shards: Vec<PathBuf> = (0..split.shard_count())
+                .filter_map(|i| split.shard_path(i).map(Path::to_path_buf))
+                .collect();
+            Some(bloomery_gpu_gates::bind::cache_identity(
+                S::FAMILY,
+                &shards,
+                &model,
+                (inputs.spec.vocab as u64, slot_ctx as u64),
+                format,
+            )?)
+        }
+        None => None,
+    };
     let props = EngineProps {
-        model: Some(model_props(&split, &inputs.model)),
+        cache_identity,
+        model: Some(model),
         placement: placement_of(S::NAME, plan.machine, &plan),
         ..EngineProps::default()
     };

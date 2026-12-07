@@ -21,6 +21,7 @@ owner	tools	0	\bToolFormat::|\bchat_of\(|\bchat_from_template\(|ChatSurface::rea
 owner	images	1	\bvision_seat::|const PROJECTORS: &'static \[&'static str\] = &\[[a-z]|\bTowerMedia\b|image: true	image input where the family has a vision tower (vision_seat, --mmproj)
 owner	prompt_cache	1	&a\.cache, true\)|\btakes_cache_ram\(	the prompt cache: the seat saves a finished sequence's state in host RAM (Seat::snapshot, --cache-ram) and a later request with the same prefix resumes from it
 owner	slot_file	1	\bfn save_state\(&mut self, out: &mut dyn Write\)	slot files: the seat writes a slot's sequence state to a file and reads it back (Seat::save_state and restore_state, --slot-save-path)
+owner	cache_file	1	\bfn read_saved\(	cache files: the seat writes a cached state's bytes (Saved::write_state) and reads them back as a state a resume puts back (Seat::read_saved), so POST /cache/save and /cache/load keep a named cache across a restart (--slot-save-path)
 owner	kv_share	1	\bfn share_prefix\(&mut self, from: usize, n: usize\)	K/V sharing between slots: a second slot takes a common prefix from the first slot's rows instead of prefilling it (Seat::share_keep and share_prefix)
 owner	draft_sampled	1	\bfn drafts_sampled\(&self\) -> bool	drafting under sampling: a request with temperature above 0 runs the draft too (Seat::drafts_sampled), not the plain step
 owner	giveback	1	\bset_kv_giveback\(	K/V give-back: --kv-giveback reset restores the card experts a long sequence demoted for its K/V pages when a reset ends the sequence (set_kv_giveback); applies where the plan fits K/V rooms (ctx_floor)
@@ -44,6 +45,7 @@ cell	deepseek41	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/
 cell	deepseek41	cuda	images	attached	crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs	vision_seat::
 cell	deepseek41	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs	&a.cache, true)
 cell	deepseek41	cuda	slot_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs	fn save_state(&mut self, out: &mut dyn Write)
+cell	deepseek41	cuda	cache_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs	fn read_saved(
 cell	deepseek41	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	deepseek41	cuda	draft_sampled	missing	the draft verifies greedy requests only: the seat has no drafts_sampled, so a request that samples takes the plain step	
 cell	deepseek41	cuda	giveback	missing	--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it	
@@ -67,6 +69,7 @@ cell	qwen3moe	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/qw
 cell	qwen3moe	cuda	images	na	Qwen3-30B-A3B has no image input: the qwen3 seat refuses --mmproj for its files by name	
 cell	qwen3moe	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache	
 cell	qwen3moe	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	qwen3moe	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	qwen3moe	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	qwen3moe	cuda	draft_sampled	missing	the draft verifies greedy requests only: the seat has no drafts_sampled, so a request that samples takes the plain step	
 cell	qwen3moe	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -90,6 +93,7 @@ cell	qwen35moe	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/q
 cell	qwen35moe	cuda	images	attached	crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs	vision_seat::
 cell	qwen35moe	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache	
 cell	qwen35moe	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	qwen35moe	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	qwen35moe	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	qwen35moe	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs	fn drafts_sampled(&self) -> bool
 cell	qwen35moe	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -113,6 +117,7 @@ cell	qwen38	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/qwen
 cell	qwen38	cuda	images	attached	crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs	vision_seat::
 cell	qwen38	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs	&a.cache, true)
 cell	qwen38	cuda	slot_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs	fn save_state(&mut self, out: &mut dyn Write)
+cell	qwen38	cuda	cache_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs	fn read_saved(
 cell	qwen38	cuda	kv_share	attached	crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs	fn share_prefix(&mut self, from: usize, n: usize)
 cell	qwen38	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs	fn drafts_sampled(&self) -> bool
 cell	qwen38	cuda	giveback	missing	--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it	
@@ -136,6 +141,7 @@ cell	glm5next	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/gl
 cell	glm5next	cuda	images	attached	crates/gpu-gates/src/bin/shared/serve_seats/glm.rs	vision_seat::
 cell	glm5next	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_seats/glm.rs	&a.cache, true)
 cell	glm5next	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	glm5next	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	glm5next	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	glm5next	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/glm.rs	fn drafts_sampled(&self) -> bool
 cell	glm5next	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -159,6 +165,7 @@ cell	mimo2	cuda	tools	attached	crates/model/src/arch/mimo2/place.rs	chat_of(
 cell	mimo2	cuda	images	na	no vision tower in crates/vision/src/arch reads this family's checkpoint	
 cell	mimo2	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_seats/mimo2.rs	takes_cache_ram(
 cell	mimo2	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	mimo2	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	mimo2	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	mimo2	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	mimo2	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -182,6 +189,7 @@ cell	solar2	cuda	tools	attached	crates/model/src/arch/solar2/place.rs	chat_of(
 cell	solar2	cuda	images	na	no vision tower in crates/vision/src/arch reads this family's checkpoint	
 cell	solar2	cuda	prompt_cache	missing	the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache	
 cell	solar2	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	solar2	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	solar2	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	solar2	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	solar2	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -205,6 +213,7 @@ cell	minimaxm3	cuda	tools	attached	crates/model/src/arch/minimaxm3/place.rs	chat
 cell	minimaxm3	cuda	images	na	no vision tower in crates/vision/src/arch reads this family's checkpoint	
 cell	minimaxm3	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_seats/minimaxm3.rs	takes_cache_ram(
 cell	minimaxm3	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	minimaxm3	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	minimaxm3	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	minimaxm3	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	minimaxm3	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -228,6 +237,7 @@ cell	nemotron_h	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/
 cell	nemotron_h	cuda	images	na	no vision tower in crates/vision/src/arch reads this family's checkpoint	
 cell	nemotron_h	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache	
 cell	nemotron_h	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	nemotron_h	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	nemotron_h	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	nemotron_h	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	nemotron_h	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -251,6 +261,7 @@ cell	nemotron_h_moe	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_se
 cell	nemotron_h_moe	cuda	images	missing	crates/vision reads the RADIO tower (nemotron_omni projector); the nemotron seat takes no --mmproj	
 cell	nemotron_h_moe	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache	
 cell	nemotron_h_moe	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	nemotron_h_moe	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	nemotron_h_moe	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	nemotron_h_moe	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	nemotron_h_moe	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -274,6 +285,7 @@ cell	gemma-embedding2	cuda	tools	na	an encoder: one pass a request, no token gen
 cell	gemma-embedding2	cuda	images	attached	crates/gpu-gates/src/side_seat.rs	vision_seat::
 cell	gemma-embedding2	cuda	prompt_cache	na	an encoder: one pass a request, no token generated	
 cell	gemma-embedding2	cuda	slot_file	na	an encoder: one pass a request, no token generated	
+cell	gemma-embedding2	cuda	cache_file	na	an encoder: one pass a request, no token generated	
 cell	gemma-embedding2	cuda	kv_share	na	an encoder: one pass a request, no token generated	
 cell	gemma-embedding2	cuda	draft_sampled	na	an encoder: one pass a request, no token generated	
 cell	gemma-embedding2	cuda	giveback	na	an encoder: one pass a request, no token generated	
@@ -297,6 +309,7 @@ cell	raon1	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/raon1
 cell	raon1	cuda	images	na	no vision tower in crates/vision/src/arch reads this family's checkpoint	
 cell	raon1	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache	
 cell	raon1	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	raon1	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	raon1	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	raon1	cuda	draft_sampled	missing	the draft verifies greedy requests only: the seat has no drafts_sampled, so a request that samples takes the plain step	
 cell	raon1	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -320,6 +333,7 @@ cell	kimi-k3	cuda	tools	attached	crates/model/src/arch/kimi_k3/spec.rs	chat_of(
 cell	kimi-k3	cuda	images	na	no vision tower in crates/vision/src/arch reads this family's checkpoint	
 cell	kimi-k3	cuda	prompt_cache	missing	the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache	
 cell	kimi-k3	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	kimi-k3	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	kimi-k3	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	kimi-k3	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	kimi-k3	cuda	giveback	missing	--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it	
@@ -343,6 +357,7 @@ cell	musespark	cuda	tools	attached	crates/model/src/arch/musespark/spec.rs	ToolF
 cell	musespark	cuda	images	na	no vision tower in crates/vision/src/arch reads this family's checkpoint	
 cell	musespark	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_seats/musespark.rs	takes_cache_ram(
 cell	musespark	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	musespark	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	musespark	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	musespark	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	musespark	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -366,6 +381,7 @@ cell	flint	cuda	tools	attached	crates/model/src/arch/flint/spec.rs	chat_of(
 cell	flint	cuda	images	na	no vision tower in crates/vision/src/arch reads this family's checkpoint	
 cell	flint	cuda	prompt_cache	missing	the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache	
 cell	flint	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	flint	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	flint	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	flint	cuda	draft_sampled	attached	crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs	fn drafts_sampled(&self) -> bool
 cell	flint	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -389,6 +405,7 @@ cell	mistrallarge4	cuda	tools	attached	crates/model/src/arch/mistrallarge4/spec.
 cell	mistrallarge4	cuda	images	attached	crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs	const PROJECTORS: &'static [&'static str] = &[pixtral
 cell	mistrallarge4	cuda	prompt_cache	attached	crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs	takes_cache_ram(
 cell	mistrallarge4	cuda	slot_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs	fn save_state(&mut self, out: &mut dyn Write)
+cell	mistrallarge4	cuda	cache_file	attached	crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs	fn read_saved(
 cell	mistrallarge4	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	mistrallarge4	cuda	draft_sampled	missing	the draft verifies greedy requests only: the seat has no drafts_sampled, so a request that samples takes the plain step	
 cell	mistrallarge4	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -412,6 +429,7 @@ cell	hy4	cuda	tools	attached	crates/model/src/arch/hy4/spec.rs	ToolFormat::
 cell	hy4	cuda	images	attached	crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs	const PROJECTORS: &'static [&'static str] = &[vision
 cell	hy4	cuda	prompt_cache	missing	the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache	
 cell	hy4	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	hy4	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	hy4	cuda	kv_share	missing	no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)	
 cell	hy4	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	hy4	cuda	giveback	missing	--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it	
@@ -435,6 +453,7 @@ cell	ernie55	cuda	tools	attached	crates/model/src/arch/ernie55/spec.rs	chat_of(
 cell	ernie55	cuda	images	na	no vision tower in crates/vision/src/arch reads this family's checkpoint	
 cell	ernie55	cuda	prompt_cache	missing	the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache	
 cell	ernie55	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	ernie55	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	ernie55	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	ernie55	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	ernie55	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -458,6 +477,7 @@ cell	inkling2	cuda	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/in
 cell	inkling2	cuda	images	attached	crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs	vision_seat::
 cell	inkling2	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache	
 cell	inkling2	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	inkling2	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	inkling2	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	inkling2	cuda	draft_sampled	missing	the draft verifies greedy requests only: the seat has no drafts_sampled, so a request that samples takes the plain step	
 cell	inkling2	cuda	giveback	attached	crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs	set_kv_giveback(KvGiveback::Reset)
@@ -481,6 +501,7 @@ cell	ergo	cuda	tools	attached	crates/model/src/arch/ergo/spec.rs	chat_of(
 cell	ergo	cuda	images	na	no vision tower in crates/vision/src/arch reads this family's checkpoint	
 cell	ergo	cuda	prompt_cache	missing	the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache	
 cell	ergo	cuda	slot_file	missing	no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)	
+cell	ergo	cuda	cache_file	missing	no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)	
 cell	ergo	cuda	kv_share	na	one sequence: there is no second slot to share with	
 cell	ergo	cuda	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	ergo	cuda	giveback	na	no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back	
@@ -504,6 +525,7 @@ cell	host	cpu	tools	attached	crates/gpu-gates/src/bin/shared/serve_seats/host_se
 cell	host	cpu	images	na	no vision tower in crates/vision/src/arch reads this family's checkpoint	
 cell	host	cpu	prompt_cache	missing	the host seat runs no prompt cache: its snapshot is a refusal stub (NO_CACHE) and --cache-ram is refused by name	
 cell	host	cpu	slot_file	missing	the host seat takes no --slot-save-path: the start refuses it by name (it runs no prompt cache)	
+cell	host	cpu	cache_file	missing	the host seat takes no --slot-save-path: the start refuses it by name (it runs no prompt cache)	
 cell	host	cpu	kv_share	na	one sequence: there is no second slot to share with	
 cell	host	cpu	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	host	cpu	giveback	na	no card: the host engine holds no K/V room to give back	
@@ -527,6 +549,7 @@ cell	qwen35moe	metal	tools	attached	crates/metal/src/bin/bloomery_serve_metal.rs
 cell	qwen35moe	metal	images	missing	--mmproj takes qwen4exp files only (metal/src/arch/mod.rs DEFAULT image: false)	
 cell	qwen35moe	metal	prompt_cache	missing	the Metal server keeps no prompt cache (bloomery_serve_metal.rs: no prompt cache); --cache-ram is refused by name	
 cell	qwen35moe	metal	slot_file	missing	the Metal server takes no --slot-save-path: the start refuses it by name	
+cell	qwen35moe	metal	cache_file	missing	the Metal server takes no --slot-save-path: the start refuses it by name	
 cell	qwen35moe	metal	kv_share	na	the Mac server runs one slot over one pool of memory: there is no second slot to share with	
 cell	qwen35moe	metal	draft_sampled	missing	a request that samples reads the logits row, which leaves the draft off until the next reset (bloomery_serve_metal.rs)	
 cell	qwen35moe	metal	giveback	na	one pool of unified memory: no K/V room past a floor, so no room is given back	
@@ -550,6 +573,7 @@ cell	qwen38	metal	tools	attached	crates/metal/src/bin/bloomery_serve_metal.rs	Ch
 cell	qwen38	metal	images	attached	crates/metal/src/arch/mod.rs	image: true
 cell	qwen38	metal	prompt_cache	missing	the Metal server keeps no prompt cache (bloomery_serve_metal.rs: no prompt cache); --cache-ram is refused by name	
 cell	qwen38	metal	slot_file	missing	the Metal server takes no --slot-save-path: the start refuses it by name	
+cell	qwen38	metal	cache_file	missing	the Metal server takes no --slot-save-path: the start refuses it by name	
 cell	qwen38	metal	kv_share	na	the Mac server runs one slot over one pool of memory: there is no second slot to share with	
 cell	qwen38	metal	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	qwen38	metal	giveback	na	one pool of unified memory: no K/V room past a floor, so no room is given back	
@@ -573,6 +597,7 @@ cell	inkling2	metal	tools	attached	crates/metal/src/bin/bloomery_serve_metal.rs	
 cell	inkling2	metal	images	missing	the Metal inkling2 session takes no --mmproj (metal/src/arch/mod.rs image: false)	
 cell	inkling2	metal	prompt_cache	missing	the Metal server keeps no prompt cache (bloomery_serve_metal.rs: no prompt cache); --cache-ram is refused by name	
 cell	inkling2	metal	slot_file	missing	the Metal server takes no --slot-save-path: the start refuses it by name	
+cell	inkling2	metal	cache_file	missing	the Metal server takes no --slot-save-path: the start refuses it by name	
 cell	inkling2	metal	kv_share	na	the Mac server runs one slot over one pool of memory: there is no second slot to share with	
 cell	inkling2	metal	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
 cell	inkling2	metal	giveback	na	one pool of unified memory: no K/V room past a floor, so no room is given back	

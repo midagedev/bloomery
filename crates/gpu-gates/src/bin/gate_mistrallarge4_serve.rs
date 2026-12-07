@@ -169,6 +169,16 @@
 //!   (`kinds.len() != span_len`) and the clause is red; a walk that stages one row fewer than the
 //!   span holds ends the call with a named error (`a call that staged … media rows`) and the
 //!   clause is red.
+//! - `cache_file_round_trip`, `cache_file_load_is_the_straight_run` and
+//!   `cache_file_cut_short_is_refused_before_the_engine` (`Tag::SelfConsistency`: both tiers; the clause
+//!   [`cache_file_clauses`] on two servers of its own in `<dir>/cache-file`, one after the
+//!   other): a slot's cache saved by `POST /cache/save` into `--slot-save-path` as the cache
+//!   `base` (`ml4.bcache`, mode 0600, the listing names no ids), the first process killed, a
+//!   fresh one on the same folder lists the file loadable, loads it, and answers P plus its
+//!   answer with the straight run's ids and a `cache_n` of the saved positions; a copy cut by
+//!   its last byte is refused `cache_corrupt` (422) with the server healthy and a fresh run of P
+//!   giving P's first answer. FAIL-first (to run on the box): a load that hands the engine the
+//!   bytes before the file's checksum is read takes the cut copy, and the third clause is red.
 //!
 //! PIN(2026-12-06): `dspark_plan_holds_the_draft` read the draft's cost off the two defaults —
 //! the drafted default under the plain one, the plain default asked of the drafted plan refused
@@ -1301,6 +1311,150 @@ mod gate {
         Ok(ok)
     }
 
+    /// The cache-file clause (the module header): a slot's cache saved to a file by one server
+    /// process and loaded by a fresh one, on two servers of its own in `<dir>/cache-file` (one
+    /// slot of [`CTX`] positions, the residency off, a `--slot-save-path` folder of the clause's
+    /// own). The first server answers P, `POST /cache/save` writes slot 0 as the cache `base`
+    /// into `ml4.bcache`, P plus its answer runs straight on that slot (the truth), and the
+    /// process is killed. The second server, started on the same folder, lists the file
+    /// (`GET /cache/files`: loadable), loads it, and answers the same continuation: its ids are
+    /// the truth's and its `cache_n` is the saved positions
+    /// (`cache_file_load_is_the_straight_run`); the file is the owner's alone and the listing
+    /// names no ids (`cache_file_round_trip`). A copy with its last byte cut is refused
+    /// `cache_corrupt` before the engine is asked for a byte, and a fresh run after it gives P's
+    /// first answer (`cache_file_cut_short_is_refused_before_the_engine`).
+    fn cache_file_clauses(c: &serve_gate::Clauses, dir: &Path) -> Result<bool, GateError> {
+        // Two arms of the engine under one plan agree (a saved state's continuation, a live
+        // slot's): the weights do not matter, so a fixture answers it.
+        if !tier::run_clause("cache_file", Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        const FILE: &str = "ml4";
+        const CUT: &str = "ml4-cut";
+        let own = dir.join("cache-file");
+        let save = own.join("save");
+        std::fs::create_dir_all(&save)?;
+        let save_dir = save
+            .to_str()
+            .ok_or("the gate's directory is not UTF-8")?
+            .to_owned();
+        let file = ref_model_path()?;
+        let start = |name: &str| -> Result<(Served, String, PathBuf), GateError> {
+            let d = own.join(name);
+            std::fs::create_dir_all(&d)?;
+            let (mut cmd, mut all) = seat(c).command(&file)?;
+            cmd.env(bloomery_levers::RESIDENCY, "off");
+            let ctx = CTX.to_string();
+            for a in [
+                "--port",
+                "0",
+                "--ctx",
+                &ctx,
+                "--parallel",
+                "1",
+                "--slot-save-path",
+                &save_dir,
+            ] {
+                all.push(a.to_owned());
+            }
+            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+            let mut s = Served::spawn_cmd(cmd, &all, &d)?;
+            let err_log = d.join("server.err");
+            let addr = s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1))?;
+            Ok((s, addr, d))
+        };
+        let mut ok = true;
+
+        // The first process: P, the save, the truth, the kill.
+        let (mut one, addr, d1) = start("one")?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let p = tokenized(&url, P_TEXT)?;
+        let (a1, v1) = greedy(&url, p.clone(), N, &d1, "cache_p", true)?;
+        let slot = serve_gate::slot_of(&v1)?;
+        let cont: Vec<u32> = p.iter().chain(&a1.tokens).copied().collect();
+        let positions = (cont.len() - 1) as u64;
+        let (st_save, saved) = curl(
+            &url("/cache/save"),
+            Some(&json!({ "file": FILE, "slot": slot, "name": "base" })),
+            false,
+        )?;
+        println!("cache save: HTTP {st_save}: {saved}");
+        let saved: Value = serde_json::from_str(&saved).unwrap_or(Value::Null);
+        let (alone, _) = greedy(&url, cont.clone(), N, &d1, "cache_p_alone", true)?;
+        println!("cache-file one server stopped: {}", one.stop()?);
+        let path = save.join(format!("{FILE}.bcache"));
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .ok()
+        };
+
+        // The second process: a fresh one on the same folder.
+        let (mut two, addr, d2) = start("two")?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let (st_list, listed) = curl(&url("/cache/files"), None, false)?;
+        println!("cache files: HTTP {st_list}: {listed}");
+        let listed: Value = serde_json::from_str(&listed).unwrap_or(Value::Null);
+        let listed_file = listed["files"]
+            .as_array()
+            .and_then(|f| f.iter().find(|f| f["file"] == FILE));
+        let (st_load, loaded) = curl(&url("/cache/load"), Some(&json!({ "file": FILE })), false)?;
+        println!("cache load: HTTP {st_load}: {loaded}");
+        let loaded: Value = serde_json::from_str(&loaded).unwrap_or(Value::Null);
+        let (back, _) = greedy(&url, cont, N, &d2, "cache_p_back", true)?;
+        check(
+            &mut ok,
+            "cache_file_round_trip",
+            st_save == 200
+                && saved["entries"][0]["tokens"].as_u64() == Some(positions)
+                && mode == Some(0o600)
+                && st_list == 200
+                && listed_file.is_some_and(|f| f["loadable"] == true)
+                && !listed.to_string().contains("\"ids\"")
+                && st_load == 200
+                && loaded["loaded"][0]["name"] == "base"
+                && loaded["loaded"][0]["tokens"].as_u64() == Some(positions),
+        );
+        println!(
+            "cache file: {positions} positions saved from slot {slot}; the continuation after the \
+             load, in a fresh process, kept {} ids with {:?} against the truth's {:?} (kept {})",
+            back.cache_n, back.tokens, alone.tokens, alone.cache_n
+        );
+        check(
+            &mut ok,
+            "cache_file_load_is_the_straight_run",
+            back.tokens == alone.tokens && back.cache_n == positions && alone.cache_n == positions,
+        );
+
+        // A cut copy is refused by name and the second process's engine is unharmed.
+        let bytes = std::fs::read(&path)?;
+        std::fs::write(
+            save.join(format!("{CUT}.bcache")),
+            &bytes[..bytes.len().saturating_sub(1)],
+        )?;
+        let (st_cut, cut) = curl(
+            &url("/cache/load"),
+            Some(&json!({ "file": CUT, "overwrite": true })),
+            false,
+        )?;
+        println!("cache load of the cut copy: HTTP {st_cut}: {cut}");
+        let cut: Value = serde_json::from_str(&cut).unwrap_or(Value::Null);
+        let (hst, health) = curl(&url("/health"), None, false)?;
+        let (after, _) = greedy(&url, p, N, &d2, "cache_p_after", false)?;
+        check(
+            &mut ok,
+            "cache_file_cut_short_is_refused_before_the_engine",
+            st_cut == 422
+                && cut["error"]["type"] == "cache_corrupt"
+                && hst == 200
+                && health.contains("\"ok\"")
+                && after.tokens == a1.tokens,
+        );
+        println!("cache-file two server stopped: {}", two.stop()?);
+        Ok(ok)
+    }
+
     /// The gate's end. The `PASSED` line names the clauses.
     fn finish(ok: bool) -> Result<(), GateError> {
         if !ok {
@@ -1314,7 +1468,7 @@ mod gate {
              budget, the word resolved by the common rule at the open), holds --mmproj to its \
              file before the plan, loads at the context it was asked for and, with none asked, \
              at the context the plan fitted, and at the prompt group the lever names, answers a chat turn with its reasoning split at the file's tags, \
-             keeps each slot's rows apart, restores a slot file bit for bit, parses a tool call \
+             keeps each slot's rows apart, restores a slot file bit for bit, carries a slot's cache across a restart in a cache file (and refuses a cut copy by name), parses a tool call \
              by the file's template, serves an image request and, with --draft, plans the DSpark \
              draft's bytes before the context's fit and serves a completion beside it"
         );
@@ -1340,6 +1494,7 @@ mod gate {
         ok &= default_ctx_loads(&c, &dir)?;
         ok &= dspark_clauses(&c, &dir, draft.as_deref())?;
         ok &= two_slot_clauses(&c, &dir, mmproj.as_deref())?;
+        ok &= cache_file_clauses(&c, &dir)?;
         finish(ok)
     }
 }

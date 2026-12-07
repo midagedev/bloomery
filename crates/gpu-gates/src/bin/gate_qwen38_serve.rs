@@ -291,6 +291,13 @@
 //!   bytes gives expert slots back through a K/V fit, small requests follow
 //!   (each a quiet boundary on the clock `stat elastic` prints), and the
 //!   fill runs at a quiet boundary once the hold after the give-back is over;
+//! - the cache-file clause ([`cache_file`], on the plain arm, two servers of its own one
+//!   after the other, the draft and the residency off): a slot's cache saved by
+//!   `POST /cache/save` into a folder, the first process killed, a fresh one started on the
+//!   folder lists the file, loads it, and answers the continuation with the straight run's
+//!   ids and `cache_n`; a copy cut short is refused `cache_corrupt` before the engine is
+//!   asked for a byte (`cache_file_round_trip`, `cache_file_load_is_the_straight_run`,
+//!   `cache_file_cut_short_is_refused_before_the_engine`; the fixture tier runs them);
 //! - the width chooser's clause ([`width_cost`], a server of its own under
 //!   `BLOOMERY_DRAFT=mtp`, `BLOOMERY_RESIDENCY=off` and
 //!   `BLOOMERY_MTP_WIDTH=cost`): the prompt's steps (one token a request),
@@ -4132,6 +4139,164 @@ mod gate {
         Ok(ok)
     }
 
+    /// The cache-file clause (the module header): a cache saved to a file by one server process and
+    /// loaded by a fresh one, on its own two servers (the draft and the residency off, one slot,
+    /// [`CTX`] positions, a `--slot-save-path` folder of the clause's own). The first server runs
+    /// the prompt's ids fresh, then the ids plus that reply straight (the uninterrupted run), then
+    /// the ids fresh again, so the slot holds the first run's positions; `POST /cache/save` writes
+    /// that slot as the cache `base` into `q38.bcache` and the process is killed. The second server,
+    /// started on the same folder, lists the file (`GET /cache/files`: loadable, one entry), loads
+    /// it, and answers the continuation: its ids are the straight run's and its `cache_n` is the
+    /// straight run's too, the whole saved prefix served from the file's bytes
+    /// (`cache_file_load_is_the_straight_run`), the file is the owner's alone and the listing names
+    /// no ids (`cache_file_round_trip`). A copy of the file with its last byte cut is refused with
+    /// `cache_corrupt` before the engine is asked for a byte, and the next fresh run gives the
+    /// first run's ids (`cache_file_cut_short_is_refused_before_the_engine`).
+    ///
+    /// Mutants: a load that hands the engine the bytes before the checksum (the cut file is taken
+    /// or the engine's refusal replaces the named one); a save that writes the slot's state
+    /// without its ids (the continuation's `cache_n` is 0); a `StateBytes` whose resume keeps
+    /// nothing (`cache_n` 0).
+    fn cache_file(dir: &Path, prompt: &str) -> Result<bool, GateError> {
+        // Two arms of the engine under one plan agree (a saved state's continuation, a live
+        // slot's): the weights do not matter, so a fixture answers it.
+        if !tier::run_clause("cache_file", Tag::SelfConsistency)? {
+            return Ok(true);
+        }
+        const FILE: &str = "q38";
+        const CUT: &str = "q38-cut";
+        let own = dir.join("cache-file");
+        let save = own.join("save");
+        std::fs::create_dir_all(&save)?;
+        let save_dir = save
+            .to_str()
+            .ok_or_else(|| format!("{}: not UTF-8", save.display()))?;
+        let ctx = CTX.to_string();
+        let args = [
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--place",
+            "gate",
+            "--ctx-size",
+            &ctx,
+            "--parallel",
+            "1",
+            "--slot-save-path",
+            save_dir,
+        ];
+        let server = |name: &str| -> Result<(Served38, PathBuf), GateError> {
+            let own = own.join(name);
+            std::fs::create_dir_all(&own)?;
+            let mut cmd = Command::new(Served38::exe()?);
+            cmd.env(bloomery_levers::DRAFT, "off")
+                .env(bloomery_levers::RESIDENCY, "off")
+                .env_remove(bloomery_levers::MTP_WIDTH);
+            let served = Served38::spawn_with(&args, &own, &mut cmd)?;
+            println!("cache-file {name} server pid {}", served.child.id());
+            Ok((served, own.join("server.err")))
+        };
+        let mut ok = true;
+
+        // The first process: the three runs, the save, the kill.
+        let (mut one, one_log) = server("one")?;
+        let addr = one.address(&one_log, POLLS, POLL)?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let ids = tokenized(&url, prompt)?;
+        let first = greedy(&url, &one_log, &ids, N_PREDICT, false)?;
+        first.show("cache file: --ids fresh");
+        let cont: Vec<u32> = ids.iter().chain(&first.tokens).copied().collect();
+        let straight = greedy(&url, &one_log, &cont, N_PREDICT, true)?;
+        straight.show("cache file: the continuation straight");
+        let again = greedy(&url, &one_log, &ids, N_PREDICT, false)?;
+        again.show("cache file: --ids fresh again");
+        let (st_save, saved) = curl(
+            &url("/cache/save"),
+            Some(&json!({ "file": FILE, "slot": 0, "name": "base" })),
+            false,
+        )?;
+        println!("cache save: HTTP {st_save}: {saved}");
+        let saved = json_of("/cache/save", st_save, &saved).unwrap_or(Value::Null);
+        println!("cache-file one server stopped: {}", one.stop()?);
+
+        let path = save.join(format!("{FILE}.bcache"));
+        let meta = std::fs::metadata(&path);
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.as_ref().map(|m| m.permissions().mode() & 0o777).ok()
+        };
+        let held = (ids.len() + first.tokens.len()).saturating_sub(1) as u64;
+
+        // The second process: a fresh one on the same folder.
+        let (mut two, two_log) = server("two")?;
+        let addr = two.address(&two_log, POLLS, POLL)?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let (st_list, listed) = curl(&url("/cache/files"), None, false)?;
+        println!("cache files: HTTP {st_list}: {listed}");
+        let listed: Value = serde_json::from_str(&listed).unwrap_or(Value::Null);
+        let file = listed["files"]
+            .as_array()
+            .and_then(|f| f.iter().find(|f| f["file"] == FILE));
+        let (st_load, loaded) = curl(&url("/cache/load"), Some(&json!({ "file": FILE })), false)?;
+        println!("cache load: HTTP {st_load}: {loaded}");
+        let loaded: Value = serde_json::from_str(&loaded).unwrap_or(Value::Null);
+        let back = greedy(&url, &two_log, &cont, N_PREDICT, true)?;
+        back.show("cache file: the continuation after the load, a fresh process");
+        check(
+            &mut ok,
+            "cache_file_round_trip",
+            first.ok
+                && again.tokens == first.tokens
+                && st_save == 200
+                && saved["entries"][0]["tokens"].as_u64() == Some(held)
+                && mode == Some(0o600)
+                && st_list == 200
+                && file.is_some_and(|f| f["loadable"] == true)
+                && !listed.to_string().contains("\"ids\"")
+                && st_load == 200
+                && loaded["loaded"][0]["name"] == "base"
+                && loaded["loaded"][0]["tokens"].as_u64() == Some(held),
+        );
+        check(
+            &mut ok,
+            "cache_file_load_is_the_straight_run",
+            straight.ok
+                && back.ok
+                && back.tokens == straight.tokens
+                && back.cache_n == straight.cache_n
+                && back.cache_n == held,
+        );
+
+        // A cut copy is refused by name, and the engine of the second process is unharmed.
+        let bytes = std::fs::read(&path)?;
+        std::fs::write(
+            save.join(format!("{CUT}.bcache")),
+            &bytes[..bytes.len().saturating_sub(1)],
+        )?;
+        let (st_cut, cut) = curl(
+            &url("/cache/load"),
+            Some(&json!({ "file": CUT, "overwrite": true })),
+            false,
+        )?;
+        println!("cache load of the cut copy: HTTP {st_cut}: {cut}");
+        let cut: Value = serde_json::from_str(&cut).unwrap_or(Value::Null);
+        let (hst, health) = curl(&url("/health"), None, false)?;
+        let after = greedy(&url, &two_log, &ids, N_PREDICT, false)?;
+        after.show("cache file: --ids fresh after the refusal");
+        check(
+            &mut ok,
+            "cache_file_cut_short_is_refused_before_the_engine",
+            st_cut == 422
+                && cut["error"]["type"] == "cache_corrupt"
+                && hst == 200
+                && health.contains("\"ok\"")
+                && after.tokens == first.tokens,
+        );
+        println!("cache-file two server stopped: {}", two.stop()?);
+        Ok(ok)
+    }
+
     /// The width chooser's own server (the module header): the draft on,
     /// the residency off and `BLOOMERY_MTP_WIDTH=cost`, one greedy request
     /// of the gate's prompt then the server's orderly stop — the chooser's
@@ -6155,6 +6320,9 @@ mod gate {
         // The width chooser's server (the module header): the draft on, the
         // residency off, `BLOOMERY_MTP_WIDTH=cost`.
         ok &= width_cost(dir, prompt)?;
+        // A cache saved to a file by one process and loaded by a fresh one (the module header):
+        // its own two servers, the draft and the residency off.
+        ok &= cache_file(dir, prompt)?;
         // The plain rounds of a load that drafts nothing run as one pass
         // (the module header): its own server, sampled requests that step,
         // the round records on.

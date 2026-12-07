@@ -1,0 +1,1070 @@
+//! `POST /cache/save`, `POST /cache/load`, `GET /cache/files` and `POST /cache/files/delete`, bloomery's own: named
+//! caches to a file under `--slot-save-path` and back, so a long prefilled prompt (instructions, examples, images)
+//! is an asset that survives a restart. The file is the container of [`crate::cachefile`]; this module is what the
+//! server does with it. No seat attaches anything for the routes but the state's bytes
+//! ([`crate::Saved::write_state`], [`crate::Engine::read_saved`]); `docs/support.tsv` column `cache_file` says
+//! which do.
+//!
+//! **Save.** The states are gathered on the engine thread (a named cache's host state is shared, not copied; a
+//! slot's is the engine's snapshot of it, the wall of the card's copy), then written on the connection's own
+//! thread: the engine is free again before the first byte goes to the drive. The bytes go through
+//! [`crate::Saved::write_state`] into the container's writer, which holds one 4 MiB chunk. So a save of cache
+//! entries holds no copy of any state (peak: the chunk, the writer's buffer and the manifest, under 40 MiB beyond
+//! the cache's own bytes), and a save of a slot holds one snapshot (the entry's bytes) for the length of the write.
+//! The file is made under a partial name, synced, renamed and the folder synced
+//! ([`crate::cachefile::CacheWriter::finish`]): a crash leaves the old file or the new one, never part of a
+//! `*.bcache`.
+//!
+//! **Load.** The file is opened and its identity compared with the server's before a byte of any entry is read; the
+//! entries are verified and read whole into host memory on the connection's thread (so requests keep running: the
+//! engine thread is held only for the last step); then one step on the engine thread asks the engine to check
+//! and take each entry's bytes ([`crate::Engine::read_saved`]) and puts every entry into the prompt cache, all or
+//! none. An entry appears whole or not at all. What was read and not inserted is a buffer that is dropped: a
+//! half-read entry never reached the cache, the engine or a card, so there is nothing to undo.
+//!
+//! **Locks.** One lock per file path, held for the whole of a save, a load or a delete of that file: two saves of one
+//! name run one after the other (the second finds the first's file, and `overwrite` decides), a load never reads a
+//! file a save is replacing, and a delete never removes one that is being read. A clear and a load meet on the
+//! board: both are engine-thread actions that reserve slots, so a load that arrives while a clear holds them is a
+//! 503 `cache_busy` with `Retry-After`, and a clear that arrives during the load's last step is the same: neither
+//! sees the other half done. The locks are taken in one order only: the file's, then the board's (through
+//! [`on_engine`]); the engine thread never takes a file's lock.
+
+use std::collections::HashMap;
+use std::io::{self, Read};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
+
+use serde_json::{Map, Value, json};
+
+use super::{ApiError, State, body, on_engine, relock, send_json};
+use crate::cachefile::{
+    self, Build, CacheError, CacheRoot, Contents, EntryKind, EntrySpec, Identity, Listing, Parent,
+    SaveOptions,
+};
+use crate::engine::{EngineError, StateError};
+use crate::genloop::{LoadRefused, SaveRefused, Slot, ms_since};
+use crate::http::Request;
+use crate::media::Held;
+use crate::promptcache::{Incoming, Saveable};
+use crate::sched::Reserve;
+
+/// The files one `GET /cache/files` answer may carry at the most; a request for more is held to it.
+const FILES_LIMIT_MAX: usize = 4096;
+/// The files a listing carries when it says no limit.
+const FILES_LIMIT_DEFAULT: usize = 100;
+
+// ------------------------------------------------------------------ refusals
+
+/// A refusal of a cache file route: the HTTP status, the name a client reads it by (`error.code`), what
+/// it is about, and the fields that name its cause. `error.code` is the status, as everywhere in this server,
+/// and `error.type` the name a client reads the refusal by (`cache_not_found`, `cache_corrupt`, ...).
+struct Refusal {
+    status: u16,
+    name: &'static str,
+    message: String,
+    /// More of `error`'s keys: the two identities of a mismatch, the bytes of a budget.
+    fields: Map<String, Value>,
+    retry_after: bool,
+}
+
+impl Refusal {
+    fn new(status: u16, name: &'static str, message: impl Into<String>) -> Self {
+        Refusal {
+            status,
+            name,
+            message: message.into(),
+            fields: Map::new(),
+            retry_after: false,
+        }
+    }
+
+    fn with(mut self, key: &str, v: Value) -> Self {
+        self.fields.insert(key.to_owned(), v);
+        self
+    }
+
+    fn body(&self) -> Value {
+        let mut e = Map::new();
+        e.insert("code".to_owned(), json!(self.status));
+        e.insert("type".to_owned(), json!(self.name));
+        e.insert("message".to_owned(), json!(self.message));
+        for (k, v) in &self.fields {
+            e.insert(k.clone(), v.clone());
+        }
+        json!({ "error": Value::Object(e) })
+    }
+
+    /// An error of the shared request steps (a body that is no JSON, a server that is stopping, a board that
+    /// would not reserve) as this route's: a 503 is `cache_busy`, the rest keep their words.
+    fn from_api(e: ApiError) -> Self {
+        let name = if e.code == 503 { "cache_busy" } else { e.kind };
+        let mut r = Refusal::new(e.code, name, e.message);
+        r.retry_after = e.retry_after;
+        if let Some(p) = e.param {
+            r.fields.insert("param".to_owned(), json!(p));
+        }
+        r
+    }
+
+    fn invalid(message: impl Into<String>, param: &str) -> Self {
+        Refusal::new(400, "invalid_request_error", message).with("param", json!(param))
+    }
+
+    /// A container's refusal as the route's: the code is the container's own ([`CacheError::code`]).
+    fn cache(e: &CacheError) -> Self {
+        let status = match e {
+            CacheError::InvalidName { .. }
+            | CacheError::EntryNameInvalid { .. }
+            | CacheError::EntryNameDuplicate { .. }
+            | CacheError::MessagesInvalid { .. }
+            | CacheError::PathEscape { .. } => 400,
+            CacheError::NotFound { .. } => 404,
+            CacheError::Exists { .. }
+            | CacheError::OverCtx { .. }
+            | CacheError::IdentityMismatch { .. } => 409,
+            CacheError::Version { .. }
+            | CacheError::Corrupt { .. }
+            | CacheError::MessagesTooLarge { .. }
+            | CacheError::ManifestTooLarge { .. }
+            | CacheError::ManifestTooMany { .. } => 422,
+            CacheError::DiskFull { .. } => 507,
+            CacheError::Io { .. } => 500,
+        };
+        let mut r = Refusal::new(status, e.code(), e.to_string());
+        if let CacheError::IdentityMismatch { differs } = e {
+            r.fields.insert(
+                "differs".to_owned(),
+                json!(
+                    differs
+                        .iter()
+                        .map(|d| json!({"field": d.field, "file": d.file, "server": d.server}))
+                        .collect::<Vec<_>>()
+                ),
+            );
+            r.fields.insert("layer".to_owned(), json!("container"));
+        }
+        r
+    }
+
+    fn busy(message: impl Into<String>) -> Self {
+        let mut r = Refusal::new(503, "cache_busy", message);
+        r.retry_after = true;
+        r
+    }
+}
+
+fn answer(
+    w: &mut TcpStream,
+    req: &Request,
+    r: Result<Value, Refusal>,
+    ok: u16,
+) -> io::Result<bool> {
+    match r {
+        Ok(v) => send_json(w, req, ok, &v),
+        Err(e) => {
+            let retry = [("Retry-After", super::RETRY_AFTER_SECS.to_owned())];
+            let headers: &[(&str, String)] = if e.retry_after { &retry } else { &[] };
+            crate::http::respond(
+                w,
+                req,
+                e.status,
+                super::JSON,
+                headers,
+                e.body().to_string().as_bytes(),
+            )?;
+            Ok(true)
+        }
+    }
+}
+
+// --------------------------------------------------------------------- locks
+
+/// One file's lock: a flag and the threads waiting on it.
+struct FileLock {
+    held: Mutex<bool>,
+    freed: Condvar,
+}
+
+/// A file's lock held; released when dropped.
+struct Held_(Arc<FileLock>);
+
+impl Drop for Held_ {
+    fn drop(&mut self) {
+        *relock(&self.0.held) = false;
+        self.0.freed.notify_one();
+    }
+}
+
+fn locks() -> &'static Mutex<HashMap<PathBuf, Arc<FileLock>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<FileLock>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The lock of the file at `path` (its resolved path: two servers of one process in one folder share it),
+/// taken: waits for the holder. Locks nobody holds or waits for are dropped from the table as new ones are
+/// asked for.
+fn lock_file(path: PathBuf) -> Held_ {
+    let lock = {
+        let mut table = relock(locks());
+        table.retain(|_, l| Arc::strong_count(l) > 1);
+        Arc::clone(table.entry(path).or_insert_with(|| {
+            Arc::new(FileLock {
+                held: Mutex::new(false),
+                freed: Condvar::new(),
+            })
+        }))
+    };
+    let mut held = relock(&lock.held);
+    while *held {
+        held = lock
+            .freed
+            .wait(held)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    *held = true;
+    drop(held);
+    Held_(lock)
+}
+
+// ------------------------------------------------------------------- shared
+
+/// The gate of the routes that change the cache ([`super::cache_write_gate`]).
+fn write_gate(state: &State, peer: io::Result<SocketAddr>) -> Result<(), Refusal> {
+    super::cache_write_gate(!state.api_keys.is_empty(), peer).map_err(Refusal::from_api)
+}
+
+/// The cache folder (`--slot-save-path`), resolved; a server with none refuses by name.
+fn root(state: &State) -> Result<CacheRoot, Refusal> {
+    let Some(dir) = &state.slot_save_path else {
+        return Err(Refusal::new(
+            501,
+            "cache_dir_not_set",
+            crate::flag::Starts::not_served(
+                "cache files",
+                "slot save directory (the cache folder)",
+                state.starts.slot_save.as_slice(),
+            ),
+        ));
+    };
+    CacheRoot::new(dir).map_err(|e| Refusal::cache(&e))
+}
+
+/// What this server's cache files belong to; an engine with no cache file attached refuses by name.
+fn identity(state: &State) -> Result<Identity, Refusal> {
+    state.cache_identity.clone().ok_or_else(|| {
+        Refusal::new(
+            501,
+            "cache_unsupported",
+            format!(
+                "this engine ({}) has no cache file attached: it writes no state bytes a file can \
+                 hold. docs/support.tsv, column cache_file, says which seats do",
+                state.alias
+            ),
+        )
+    })
+}
+
+fn identity_json(i: &Identity) -> Value {
+    json!({
+        "family": i.family,
+        "arch": i.arch,
+        "quant": i.quant,
+        "n_vocab": i.n_vocab,
+        "digest": i.digest,
+        "ctx": i.ctx,
+        "state_format": i.state_format,
+        "encoder": i.encoder.as_ref().map(|e| json!({
+            "mmproj": e.mmproj_digest,
+            "image_min_tokens": e.image_min_tokens,
+            "image_max_tokens": e.image_max_tokens,
+        })),
+    })
+}
+
+fn text<'a>(b: &'a Map<String, Value>, key: &str) -> Result<&'a str, Refusal> {
+    match b.get(key) {
+        Some(Value::String(s)) => Ok(s),
+        Some(_) => Err(Refusal::invalid(format!("'{key}' must be a string"), key)),
+        None => Err(Refusal::invalid(format!("'{key}' is required"), key)),
+    }
+}
+
+fn flag(b: &Map<String, Value>, key: &str) -> Result<bool, Refusal> {
+    match b.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(v)) => Ok(*v),
+        Some(_) => Err(Refusal::invalid(
+            format!("'{key}' must be true or false"),
+            key,
+        )),
+    }
+}
+
+/// `job` on the engine thread once the board reserves `what`: one slot for a slot's own state, every slot for
+/// the prompt cache, which pairs with no slot and whose running copies land while no request does (as a clear
+/// reserves). A board that is busy is a 503 `cache_busy` that says what holds it.
+fn on_board<T: Send + 'static>(
+    state: &State,
+    what: Reserve,
+    job: impl FnOnce(&mut Slot) -> (Result<T, Refusal>, Option<EngineError>) + Send + 'static,
+) -> Result<T, Refusal> {
+    let stash: Arc<Mutex<Option<Result<T, Refusal>>>> = Arc::new(Mutex::new(None));
+    let out = Arc::clone(&stash);
+    on_engine(state, what, false, move |slot| {
+        let (answer, failure) = job(slot);
+        *relock(&out) = Some(answer);
+        (Ok(Value::Null), failure)
+    })
+    .map_err(Refusal::from_api)?;
+    relock(&stash).take().unwrap_or_else(|| {
+        Err(Refusal::new(
+            500,
+            "cache_failed",
+            "the engine thread ran the step and left no answer",
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------- save
+
+/// What `POST /cache/save` writes: named caches, or one slot's held sequence under a name.
+enum Pick {
+    Names(Vec<String>),
+    Slot { slot: usize, name: String },
+    All,
+}
+
+fn pick_of(b: &Map<String, Value>, slots: usize) -> Result<Pick, Refusal> {
+    let given = ["names", "slot", "all"]
+        .iter()
+        .filter(|k| b.get(**k).is_some_and(|v| !v.is_null()))
+        .count();
+    if given != 1 || (b.get("all").is_some() && !flag(b, "all")?) {
+        return Err(Refusal::invalid(
+            "name what to save: exactly one of {\"names\":[..]}, {\"slot\":N,\"name\":\"..\"} or \
+             {\"all\":true}",
+            "names",
+        ));
+    }
+    if flag(b, "all")? {
+        return Ok(Pick::All);
+    }
+    if let Some(v) = b.get("slot").filter(|v| !v.is_null()) {
+        let i = v
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .filter(|&i| i < slots)
+            .ok_or_else(|| {
+                Refusal::invalid(
+                    format!("'slot' must be a slot of this server: 0 to {}", slots - 1),
+                    "slot",
+                )
+            })?;
+        return Ok(Pick::Slot {
+            slot: i,
+            name: text(b, "name")?.to_owned(),
+        });
+    }
+    let names = b
+        .get("names")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Refusal::invalid("'names' must be an array of cache names", "names"))?;
+    if names.is_empty() || names.len() > 4096 {
+        return Err(Refusal::invalid(
+            "'names' holds 1 to 4096 cache names",
+            "names",
+        ));
+    }
+    names
+        .iter()
+        .map(|n| {
+            n.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| Refusal::invalid("'names' holds strings", "names"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Pick::Names)
+}
+
+/// What the engine thread hands the writer.
+struct Gathered {
+    items: Vec<Saveable>,
+    /// States with no name, which a file does not keep.
+    unnamed: usize,
+}
+
+fn save_refusal(r: SaveRefused) -> (Refusal, Option<EngineError>) {
+    match r {
+        SaveRefused::NoName(n) => (
+            Refusal::new(
+                404,
+                "cache_not_found",
+                format!(
+                    "no cache is named {n:?}: it was never made or has been cleared since; nothing \
+                     was saved. GET /cache lists what is held"
+                ),
+            )
+            .with("param", json!("names")),
+            None,
+        ),
+        SaveRefused::Empty(i) => (
+            Refusal::new(
+                409,
+                "cache_empty",
+                format!("slot {i} holds nothing: there is no prompt to save"),
+            )
+            .with("param", json!("slot")),
+            None,
+        ),
+        SaveRefused::Parked(i) => (
+            Refusal::new(
+                409,
+                "cache_slot_parked",
+                format!(
+                    "slot {i}'s state is parked off the engine right now: save it after a request \
+                     has used the slot, or save a cache by name"
+                ),
+            ),
+            None,
+        ),
+        SaveRefused::Unsupported(what) => (
+            Refusal::new(
+                501,
+                "cache_unsupported",
+                format!("this engine does not support {what}"),
+            ),
+            None,
+        ),
+        SaveRefused::State(e) => (Refusal::new(500, "cache_failed", e.to_string()), None),
+        SaveRefused::Fatal(e) => (Refusal::new(500, "cache_failed", e.to_string()), Some(e)),
+    }
+}
+
+/// `POST /cache/save` `{"file":"work","names":[..]|"slot":N,"name":".."|"all":true,"overwrite":false}`.
+pub(super) fn save(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
+    let r = save_from(state, req, w.peer_addr());
+    answer(w, req, r, 200)
+}
+
+fn save_from(state: &State, req: &Request, peer: io::Result<SocketAddr>) -> Result<Value, Refusal> {
+    write_gate(state, peer)?;
+    let b = body(req).map_err(Refusal::from_api)?;
+    let file = text(&b, "file")?.to_owned();
+    let overwrite = flag(&b, "overwrite")?;
+    let pick = pick_of(&b, state.parallel)?;
+    let root = root(state)?;
+    let identity = identity(state)?;
+    let file_name = cachefile::file_name_of(&file).map_err(|e| Refusal::cache(&e))?;
+    let _lock = lock_file(root.dir().join(&file_name));
+
+    let t0 = Instant::now();
+    let (names, slot) = match &pick {
+        Pick::Names(n) => (Some(n.clone()), None),
+        Pick::All => (None, None),
+        Pick::Slot { slot, name } => (Some(vec![name.clone()]), Some(*slot)),
+    };
+    let gathered: Gathered = match &pick {
+        Pick::Slot { slot, name } => {
+            let name = name.clone();
+            cachefile::file_name_of(&name).map_err(|e| Refusal::cache(&e))?;
+            let one = *slot;
+            on_board(state, Reserve::One(one), move |s| {
+                match s.snapshot_for_save(one) {
+                    Ok(mut it) => {
+                        it.name = Some(name);
+                        (
+                            Ok(Gathered {
+                                items: vec![it],
+                                unnamed: 0,
+                            }),
+                            None,
+                        )
+                    }
+                    Err(r) => {
+                        let (r, fatal) = save_refusal(r);
+                        (Err(r), fatal)
+                    }
+                }
+            })?
+        }
+        _ => on_board(state, Reserve::All, move |s| {
+            match s.cache_for_save(names.as_deref()) {
+                Ok((items, unnamed)) => (Ok(Gathered { items, unnamed }), None),
+                Err(r) => {
+                    let (r, fatal) = save_refusal(r);
+                    (Err(r), fatal)
+                }
+            }
+        })?,
+    };
+    let _ = slot;
+    let gather_ms = ms_since(t0);
+    if gathered.items.is_empty() {
+        return Err(Refusal::new(
+            409,
+            "cache_empty",
+            format!(
+                "there is no named cache to save ({} unnamed state(s) are not kept in a file: \
+                 name them first)",
+                gathered.unnamed
+            ),
+        ));
+    }
+    write_file(&root, &file, identity, gathered, overwrite, gather_ms)
+}
+
+/// The file, written on this thread from the shared host states.
+fn write_file(
+    root: &CacheRoot,
+    file: &str,
+    identity: Identity,
+    gathered: Gathered,
+    overwrite: bool,
+    gather_ms: f64,
+) -> Result<Value, Refusal> {
+    let estimate: u64 = gathered
+        .items
+        .iter()
+        .map(|i| i.state.n_bytes() + 4 * i.held.ids.len() as u64 + 4096)
+        .sum::<u64>()
+        + 65_536;
+    let mut opts = SaveOptions::new(estimate);
+    opts.overwrite = overwrite;
+    let t1 = Instant::now();
+    let build = Build {
+        version: crate::VERSION.to_owned(),
+        git: crate::COMMIT.to_owned(),
+    };
+    let mut writer = root
+        .create(file, &opts, identity, build)
+        .map_err(|e| Refusal::cache(&e))?;
+    for it in &gathered.items {
+        let mut spec = EntrySpec::new(match it.slot {
+            Some(i) => EntryKind::Slot(i as u64),
+            None => EntryKind::Prompt,
+        });
+        spec.name = it.name.clone();
+        spec.pinned = true;
+        spec.parent = it.parent.as_ref().map(|p| Parent {
+            name: p.name.clone(),
+            digest: String::new(),
+        });
+        let mut ew = writer
+            .begin_entry(spec, &it.held)
+            .map_err(|e| Refusal::cache(&e))?;
+        let head = ew.written();
+        let wrote = it
+            .state
+            .write_state(&mut ew)
+            .map_err(|e| state_refusal(&e, "write the state"))?;
+        if ew.written() - head != wrote {
+            return Err(Refusal::new(
+                500,
+                "cache_failed",
+                format!(
+                    "the engine reported {wrote} bytes of state and {} reached the file; nothing \
+                     was saved",
+                    ew.written() - head
+                ),
+            ));
+        }
+        writer = ew.finish().map_err(|e| Refusal::cache(&e))?;
+    }
+    let write_ms = ms_since(t1);
+    let t2 = Instant::now();
+    let saved = writer.finish().map_err(|e| Refusal::cache(&e))?;
+    let fsync_ms = ms_since(t2);
+    let entries: Vec<Value> = saved
+        .manifest
+        .entries
+        .iter()
+        .map(|e| {
+            json!({
+                "name": e.name,
+                "tokens": e.tokens,
+                "bytes": e.len,
+                "kind": match e.kind { EntryKind::Slot(_) => "slot", EntryKind::Prompt => "prompt" },
+            })
+        })
+        .collect();
+    Ok(json!({
+        "file": file,
+        "file_name": saved.file_name,
+        "entries": entries,
+        "bytes": saved.bytes,
+        "dir_synced": saved.dir_synced,
+        "unnamed_left_out": gathered.unnamed,
+        "timings": { "gather_ms": gather_ms, "write_ms": write_ms, "fsync_ms": fsync_ms },
+    }))
+}
+
+/// An engine's refusal of a state call as the route's.
+fn state_refusal(e: &StateError, what: &str) -> Refusal {
+    match e {
+        StateError::Unsupported(w) => Refusal::new(
+            501,
+            "cache_unsupported",
+            format!("this engine does not support {w}: cannot {what}"),
+        ),
+        other => Refusal::new(500, "cache_failed", format!("cannot {what}: {other}")),
+    }
+}
+
+// ---------------------------------------------------------------------- load
+
+/// `POST /cache/load` `{"file":"work","names":[..]?,"overwrite":false,"verify":"full"|"frames"}`.
+pub(super) fn load(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
+    let r = load_from(state, req, w.peer_addr());
+    answer(w, req, r, 200)
+}
+
+/// How much of the file a load checks before it reads (`verify`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verify {
+    /// Every entry's every chunk is read and checked in a pass of its own first, then read again.
+    Full,
+    /// The frames and headers, and each chunk as the one read pass takes it. No byte reaches the engine either
+    /// way: every entry is whole in host memory before the engine is asked for any.
+    Frames,
+}
+
+#[allow(clippy::too_many_lines)]
+fn load_from(state: &State, req: &Request, peer: io::Result<SocketAddr>) -> Result<Value, Refusal> {
+    write_gate(state, peer)?;
+    let b = body(req).map_err(Refusal::from_api)?;
+    let file = text(&b, "file")?.to_owned();
+    let overwrite = flag(&b, "overwrite")?;
+    let verify = match b.get("verify").and_then(Value::as_str) {
+        None | Some("full") => Verify::Full,
+        Some("frames") => Verify::Frames,
+        Some(other) => {
+            return Err(Refusal::invalid(
+                format!("'verify' is \"full\" or \"frames\"; {other:?} is neither"),
+                "verify",
+            ));
+        }
+    };
+    let picked: Option<Vec<String>> = match b.get("names") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) if !a.is_empty() => Some(
+            a.iter()
+                .map(|n| {
+                    n.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| Refusal::invalid("'names' holds strings", "names"))
+                })
+                .collect::<Result<_, _>>()?,
+        ),
+        Some(_) => {
+            return Err(Refusal::invalid(
+                "'names' is a non-empty array of cache names",
+                "names",
+            ));
+        }
+    };
+    let root = root(state)?;
+    let server = identity(state)?;
+    let file_name = cachefile::file_name_of(&file).map_err(|e| Refusal::cache(&e))?;
+    let _lock = lock_file(root.dir().join(&file_name));
+
+    // 1. The file, its identity, its entries: the manifest only, no byte of any entry yet.
+    let mut cf = root.open(&file_name).map_err(|e| Refusal::cache(&e))?;
+    let listing = cf.listing().clone();
+    let Contents::Container(manifest) = &listing.contents else {
+        return Err(Refusal::new(
+            422,
+            "cache_not_a_container",
+            format!(
+                "{file_name} is an old slot file (what /slots saved), not a cache file: restore it \
+                 with POST /slots/N?action=restore"
+            ),
+        ));
+    };
+    if let Err(e) = listing.check_identity(&server) {
+        let mut r = Refusal::cache(&e);
+        let ctx_differs = matches!(&e, CacheError::IdentityMismatch { differs } if differs.iter().any(|d| d.field == "ctx"));
+        if ctx_differs {
+            r.message.push_str(
+                ". A saved state opens only in a context of the size it was saved in (the engine \
+                 checks it inside the state): start the server with the file's --ctx-size, or save \
+                 again",
+            );
+        }
+        return Err(r
+            .with("file", identity_json(&manifest.identity))
+            .with("server", identity_json(&server)));
+    }
+    let picks: Vec<usize> = match &picked {
+        None => (0..manifest.entries.len()).collect(),
+        Some(names) => names
+            .iter()
+            .map(|n| {
+                manifest
+                    .entries
+                    .iter()
+                    .position(|e| e.name.as_deref() == Some(n.as_str()))
+                    .ok_or_else(|| {
+                        Refusal::new(
+                            404,
+                            "cache_not_found",
+                            format!("the file {file_name:?} has no entry named {n:?}"),
+                        )
+                        .with("param", json!("names"))
+                    })
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    let skipped: Vec<Value> = manifest
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !picks.contains(i))
+        .map(|(_, e)| json!({"name": e.name, "reason": "not picked by names"}))
+        .collect();
+    if let Some(i) = picks.iter().find(|&&i| manifest.entries[i].name.is_none()) {
+        return Err(Refusal::new(
+            422,
+            "cache_entry_unnamed",
+            format!("entry {i} of {file_name:?} has no name: a loaded cache is named"),
+        ));
+    }
+    for &i in &picks {
+        manifest.entries[i]
+            .check_ctx(server.ctx)
+            .map_err(|e| Refusal::cache(&e))?;
+    }
+    // 2. The cache's room and names, from what the engine thread published: an early refusal before a
+    // gigabyte is read. The state's bytes are what each entry's header leaves after its ids (the cache
+    // charges a state its own bytes, and a file's entry holds its ids and spans as well). The engine
+    // thread decides again, with the cache in hand.
+    let ctx_max = usize::try_from(server.ctx).unwrap_or(usize::MAX);
+    let mut need = 0u64;
+    for &i in &picks {
+        let mut r = cf.entry(i).map_err(|e| Refusal::cache(&e))?;
+        r.read_held(ctx_max).map_err(|e| Refusal::cache(&e))?;
+        need += r.remaining();
+    }
+    {
+        let view = relock(&state.shared.stats).cache.clone();
+        if view.limit_bytes == 0 {
+            return Err(Refusal::new(
+                409,
+                "cache_off",
+                "the prompt cache is off (--cache-ram 0), so a loaded cache has nowhere to live",
+            ));
+        }
+        let loading: Vec<&str> = picks
+            .iter()
+            .filter_map(|&i| manifest.entries[i].name.as_deref())
+            .collect();
+        if !overwrite
+            && let Some(e) = view
+                .entries
+                .iter()
+                .find(|e| e.name.as_deref().is_some_and(|n| loading.contains(&n)))
+        {
+            return Err(taken(e.name.as_deref().unwrap_or_default(), e.id));
+        }
+        let pinned: u64 = view
+            .entries
+            .iter()
+            .filter(|e| e.pinned && !e.name.as_deref().is_some_and(|n| loading.contains(&n)))
+            .map(|e| e.bytes)
+            .sum();
+        if pinned + need > view.limit_bytes {
+            return Err(over_budget(pinned, need, view.limit_bytes));
+        }
+    }
+    // 3. Every picked entry verified (`full`), then read whole into host memory. Nothing of the engine
+    // is touched, and a failure anywhere drops the buffers read so far.
+    let t_verify = Instant::now();
+    if verify == Verify::Full {
+        for &i in &picks {
+            cf.entry(i)
+                .and_then(|mut r| r.verify_all())
+                .map_err(|e| Refusal::cache(&e))?;
+        }
+    }
+    let verify_ms = if verify == Verify::Full {
+        ms_since(t_verify)
+    } else {
+        0.0
+    };
+    let t_read = Instant::now();
+    let mut incoming = Vec::with_capacity(picks.len());
+    let mut has_messages = 0usize;
+    for &i in &picks {
+        let e = &manifest.entries[i];
+        has_messages += usize::from(e.messages.is_some());
+        let parent = e.parent.as_ref().map(|p| crate::promptcache::Parent {
+            name: p.name.clone(),
+            id: None,
+        });
+        let name = e.name.clone().unwrap_or_default();
+        let mut r = cf.entry(i).map_err(|e| Refusal::cache(&e))?;
+        let held: Held = r.read_held(ctx_max).map_err(|e| Refusal::cache(&e))?;
+        let n = r.remaining();
+        let mut bytes = Vec::with_capacity(usize::try_from(n).unwrap_or(0));
+        (&mut r).take(n).read_to_end(&mut bytes).map_err(|e| {
+            Refusal::cache(&CacheError::from_io(
+                "read",
+                std::path::Path::new(&file_name),
+                e,
+            ))
+        })?;
+        if bytes.len() as u64 != n {
+            return Err(Refusal::new(
+                422,
+                "cache_corrupt",
+                format!(
+                    "entry {i} of {file_name:?} ended after {} of {n} bytes",
+                    bytes.len()
+                ),
+            ));
+        }
+        incoming.push(Incoming {
+            name,
+            held,
+            bytes,
+            parent,
+        });
+    }
+    let read_ms = ms_since(t_read);
+    // 4. The engine thread: take each entry's bytes, check the room, insert all.
+    let t_insert = Instant::now();
+    let slot = Arc::new(Mutex::new(Some(incoming)));
+    let placed = on_board(state, Reserve::All, move |s| {
+        let Some(incoming) = relock(&slot).take() else {
+            return (
+                Err(Refusal::busy("the load's step was already taken")),
+                None,
+            );
+        };
+        match s.cache_load(incoming, overwrite) {
+            Ok(p) => (Ok(p), None),
+            Err(r) => {
+                let (r, fatal) = load_refusal(r);
+                (Err(r), fatal)
+            }
+        }
+    });
+    let placed = placed.map_err(|r| {
+        if r.name == "cache_identity_mismatch" {
+            r.with("file", identity_json(&manifest.identity))
+                .with("server", identity_json(&server))
+        } else {
+            r
+        }
+    })?;
+    let insert_ms = ms_since(t_insert);
+    Ok(json!({
+        "file": file,
+        "loaded": placed.iter().map(|p| json!({
+            "name": p.name, "id": format!("p{}", p.id), "tokens": p.tokens, "bytes": p.bytes,
+        })).collect::<Vec<_>>(),
+        "skipped": skipped,
+        "messages_dropped": has_messages,
+        "timings": { "read_ms": read_ms, "verify_ms": verify_ms, "insert_ms": insert_ms },
+    }))
+}
+
+fn taken(name: &str, id: u64) -> Refusal {
+    Refusal::new(
+        409,
+        "cache_exists",
+        format!(
+            "a cache named {name:?} is in the cache already (p{id}); to replace it, say so \
+             (overwrite) or clear it first. Nothing was loaded"
+        ),
+    )
+    .with("name", json!(name))
+}
+
+fn over_budget(pinned: u64, bytes: u64, budget: u64) -> Refusal {
+    Refusal::new(
+        422,
+        "cache_over_budget",
+        format!(
+            "{bytes} bytes beside the {pinned} bytes already pinned pass the cache's budget of \
+             {budget}; nothing was evicted and nothing was loaded, and a pinned cache never leaves \
+             for another: clear one by name, load fewer entries (names) or raise --cache-ram"
+        ),
+    )
+    .with("needed_bytes", json!(bytes))
+    .with("pinned_bytes", json!(pinned))
+    .with("limit_bytes", json!(budget))
+}
+
+fn load_refusal(r: LoadRefused) -> (Refusal, Option<EngineError>) {
+    match r {
+        LoadRefused::Off => (
+            Refusal::new(
+                409,
+                "cache_off",
+                "the prompt cache is off (--cache-ram 0), so a loaded cache has nowhere to live",
+            ),
+            None,
+        ),
+        LoadRefused::Exists { name, id } => (taken(&name, id), None),
+        LoadRefused::OverBudget {
+            pinned,
+            bytes,
+            budget,
+        } => (over_budget(pinned, bytes, budget), None),
+        LoadRefused::Busy => (
+            Refusal::busy(
+                "the room the load needs is held by states whose copies still run; try again",
+            ),
+            None,
+        ),
+        LoadRefused::Engine { name, why } => match &why {
+            StateError::Unsupported(_) => (state_refusal(&why, "read the state"), None),
+            _ => (
+                Refusal::new(
+                    409,
+                    "cache_identity_mismatch",
+                    format!(
+                        "the engine does not take entry {name:?}: {why}. The file was made by \
+                         another model file, build, layout or context than this engine's"
+                    ),
+                )
+                .with("layer", json!("engine"))
+                .with("differs", json!([]))
+                .with("entry", json!(name)),
+                None,
+            ),
+        },
+        LoadRefused::Fatal(e) => (Refusal::new(500, "cache_failed", e.to_string()), Some(e)),
+    }
+}
+
+// --------------------------------------------------------------------- files
+
+/// `GET /cache/files?after=NAME&limit=N`: the folder's cache files by page, each with its entries' names, tokens and
+/// bytes and whether this server can load it (`loadable`, and the fields that say no); never ids or messages.
+pub(super) fn files(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
+    let r = files_of(state, req);
+    answer(w, req, r, 200)
+}
+
+fn files_of(state: &State, req: &Request) -> Result<Value, Refusal> {
+    let limit = match req.query_value("limit") {
+        None | Some("") => FILES_LIMIT_DEFAULT,
+        Some(l) => l
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| (1..=FILES_LIMIT_MAX).contains(&n))
+            .ok_or_else(|| {
+                Refusal::invalid(
+                    format!("'limit' is a number from 1 to {FILES_LIMIT_MAX}"),
+                    "limit",
+                )
+            })?,
+    };
+    let after = req.query_value("after").filter(|a| !a.is_empty());
+    let root = root(state)?;
+    let server = state.cache_identity.clone();
+    let page = root.list_after(after).map_err(|e| Refusal::cache(&e))?;
+    let cut = page.files.len() > limit;
+    let shown: Vec<Value> = page
+        .files
+        .iter()
+        .take(limit)
+        .map(|f| file_json(f, server.as_ref()))
+        .collect();
+    let next = if cut {
+        page.files.get(limit - 1).map(|f| f.file_name.clone())
+    } else {
+        page.next.clone()
+    };
+    Ok(json!({
+        "object": "cache_files",
+        "files": shown,
+        "next": next,
+        "unread": page.unread,
+    }))
+}
+
+fn file_json(f: &cachefile::Listed, server: Option<&Identity>) -> Value {
+    let name = f
+        .file_name
+        .strip_suffix(cachefile::SUFFIX)
+        .unwrap_or(&f.file_name);
+    let mut v = json!({ "file": name, "file_name": f.file_name, "modified_unix": f.modified_unix });
+    let l: &Listing = match &f.listing {
+        Ok(l) => l,
+        Err(e) => {
+            v["loadable"] = json!(false);
+            v["error"] = json!({"code": e.code(), "message": e.to_string()});
+            return v;
+        }
+    };
+    v["bytes"] = json!(l.file_len);
+    v["checksummed"] = json!(l.verified());
+    v["entries"] = match &l.contents {
+        Contents::Container(m) => json!(
+            m.entries
+                .iter()
+                .map(|e| json!({
+                    "name": e.name, "tokens": e.tokens, "bytes": e.len,
+                    "kind": match e.kind { EntryKind::Slot(_) => "slot", EntryKind::Prompt => "prompt" },
+                    "pinned": e.pinned,
+                }))
+                .collect::<Vec<_>>()
+        ),
+        Contents::Bare(b) => json!([{"name": Value::Null, "tokens": b.tokens, "bytes": l.file_len}]),
+    };
+    match (&l.contents, server) {
+        (Contents::Bare(_), _) => {
+            v["loadable"] = json!(false);
+            v["reason"] = json!("an old slot file: restore it with POST /slots/N?action=restore");
+        }
+        (_, None) => {
+            v["loadable"] = json!(false);
+            v["reason"] = json!("this engine has no cache file attached");
+        }
+        (_, Some(server)) => match l.check_identity(server) {
+            Ok(()) => v["loadable"] = json!(true),
+            Err(CacheError::IdentityMismatch { differs }) => {
+                v["loadable"] = json!(false);
+                v["reason"] =
+                    json!("another model, vocabulary, state format, context or image encoder");
+                v["mismatch"] = json!(
+                    differs
+                        .iter()
+                        .map(|d| json!({"field": d.field, "file": d.file, "server": d.server}))
+                        .collect::<Vec<_>>()
+                );
+            }
+            Err(e) => {
+                v["loadable"] = json!(false);
+                v["reason"] = json!(e.to_string());
+            }
+        },
+    }
+    v
+}
+
+/// `POST /cache/files/delete` `{"file":"work"}`: the file `work.bcache` of the folder, no other file.
+pub(super) fn delete(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
+    let r = delete_from(state, req, w.peer_addr());
+    answer(w, req, r, 200)
+}
+
+fn delete_from(
+    state: &State,
+    req: &Request,
+    peer: io::Result<SocketAddr>,
+) -> Result<Value, Refusal> {
+    write_gate(state, peer)?;
+    let b = body(req).map_err(Refusal::from_api)?;
+    let file = text(&b, "file")?.to_owned();
+    let root = root(state)?;
+    let file_name = cachefile::file_name_of(&file).map_err(|e| Refusal::cache(&e))?;
+    let _lock = lock_file(root.dir().join(&file_name));
+    root.remove(&file_name).map_err(|e| Refusal::cache(&e))?;
+    Ok(json!({ "file": file, "file_name": file_name, "deleted": true }))
+}

@@ -103,6 +103,7 @@ pub enum Owner {
     Images,
     PromptCache,
     SlotFile,
+    CacheFile,
     KvShare,
     DraftSampled,
     Giveback,
@@ -110,7 +111,7 @@ pub enum Owner {
 }
 
 /// How many owners a row has cells for.
-pub const OWNERS: usize = 21;
+pub const OWNERS: usize = 22;
 
 impl Owner {
     /// Every owner, in the table's column order.
@@ -132,6 +133,7 @@ impl Owner {
         Owner::Images,
         Owner::PromptCache,
         Owner::SlotFile,
+        Owner::CacheFile,
         Owner::KvShare,
         Owner::DraftSampled,
         Owner::Giveback,
@@ -159,6 +161,7 @@ impl Owner {
             Owner::Images => "images",
             Owner::PromptCache => "prompt_cache",
             Owner::SlotFile => "slot_file",
+            Owner::CacheFile => "cache_file",
             Owner::KvShare => "kv_share",
             Owner::DraftSampled => "draft_sampled",
             Owner::Giveback => "giveback",
@@ -213,6 +216,9 @@ impl Owner {
             Owner::SlotFile => {
                 "slot files: the seat writes a slot's sequence state to a file and reads it back (Seat::save_state and restore_state, --slot-save-path)"
             }
+            Owner::CacheFile => {
+                "cache files: the seat writes a cached state's bytes (Saved::write_state) and reads them back as a state a resume puts back (Seat::read_saved), so POST /cache/save and /cache/load keep a named cache across a restart (--slot-save-path)"
+            }
             Owner::KvShare => {
                 "K/V sharing between slots: a second slot takes a common prefix from the first slot's rows instead of prefilling it (Seat::share_keep and share_prefix)"
             }
@@ -265,6 +271,7 @@ impl Owner {
             }
             Owner::PromptCache => r"&a\.cache, true\)|\btakes_cache_ram\(",
             Owner::SlotFile => r"\bfn save_state\(&mut self, out: &mut dyn Write\)",
+            Owner::CacheFile => r"\bfn read_saved\(",
             Owner::KvShare => r"\bfn share_prefix\(&mut self, from: usize, n: usize\)",
             Owner::DraftSampled => r"\bfn drafts_sampled\(&self\) -> bool",
             Owner::Giveback => r"\bset_kv_giveback\(",
@@ -472,6 +479,7 @@ macro_rules! row {
         images: $images:expr,
         prompt_cache: $prompt_cache:expr,
         slot_file: $slot_file:expr,
+        cache_file: $cache_file:expr,
         kv_share: $kv_share:expr,
         draft_sampled: $draft_sampled:expr,
         giveback: $giveback:expr,
@@ -486,7 +494,8 @@ macro_rules! row {
             cells: [
                 $host, $nvme, $node, $xstream, $residency, $prompt_stream, $checkpoint,
                 $draft_mtp, $draft_block, $draft_lookup, $parallel, $ctx, $ctx_floor, $tools,
-                $images, $prompt_cache, $slot_file, $kv_share, $draft_sampled, $giveback, $cut,
+                $images, $prompt_cache, $slot_file, $cache_file, $kv_share, $draft_sampled, $giveback,
+                $cut,
             ],
         }
     };
@@ -495,6 +504,7 @@ macro_rules! row {
 /// Notes the cache and slot cells share.
 const STUB_NO_CACHE: &str = "the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache";
 const HYBRID_NO_CACHE: &str = "the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache";
+const NO_CACHE_FILE: &str = "no read_saved: a cache file save or load answers 501 cache_unsupported (the Seat default refuses with Unsupported, and the seat names no cache identity)";
 const NO_SLOT_FILE: &str = "no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)";
 const NO_SHARE: &str = "no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)";
 const ONE_SLOT_NO_SHARE: &str = "one sequence: there is no second slot to share with";
@@ -538,6 +548,7 @@ pub const ROWS: &[Row] = &[
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "vision_seat::"),
         prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "&a.cache, true)"),
         slot_file: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "fn save_state(&mut self, out: &mut dyn Write)"),
+        cache_file: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "fn read_saved("),
         kv_share: missing(NO_SHARE),
         draft_sampled: missing(GREEDY_DRAFT),
         giveback: missing(GIVEBACK_OFF),
@@ -573,6 +584,7 @@ pub const ROWS: &[Row] = &[
         images: na("Qwen3-30B-A3B has no image input: the qwen3 seat refuses --mmproj for its files by name"),
         prompt_cache: missing(STUB_NO_CACHE),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: missing(NO_SHARE),
         draft_sampled: missing(GREEDY_DRAFT),
         giveback: na(NO_ROOMS),
@@ -610,6 +622,7 @@ pub const ROWS: &[Row] = &[
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs", "vision_seat::"),
         prompt_cache: missing(STUB_NO_CACHE),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: missing(NO_SHARE),
         draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs", "fn drafts_sampled(&self) -> bool"),
         giveback: na(NO_ROOMS),
@@ -648,6 +661,7 @@ pub const ROWS: &[Row] = &[
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "vision_seat::"),
         prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "&a.cache, true)"),
         slot_file: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "fn save_state(&mut self, out: &mut dyn Write)"),
+        cache_file: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "fn read_saved("),
         kv_share: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "fn share_prefix(&mut self, from: usize, n: usize)"),
         draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "fn drafts_sampled(&self) -> bool"),
         giveback: missing(GIVEBACK_OFF),
@@ -677,6 +691,7 @@ pub const ROWS: &[Row] = &[
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/glm.rs", "vision_seat::"),
         prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/glm.rs", "&a.cache, true)"),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: missing(NO_SHARE),
         draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/glm.rs", "fn drafts_sampled(&self) -> bool"),
         giveback: na(NO_ROOMS),
@@ -707,6 +722,7 @@ pub const ROWS: &[Row] = &[
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
         prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/mimo2.rs", "takes_cache_ram("),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: missing(NO_SHARE),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS),
@@ -737,6 +753,7 @@ pub const ROWS: &[Row] = &[
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
         prompt_cache: missing(HYBRID_NO_CACHE),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: na(ONE_SLOT_NO_SHARE),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS),
@@ -768,6 +785,7 @@ pub const ROWS: &[Row] = &[
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
         prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/minimaxm3.rs", "takes_cache_ram("),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: missing(NO_SHARE),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS),
@@ -795,6 +813,7 @@ pub const ROWS: &[Row] = &[
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
         prompt_cache: missing(STUB_NO_CACHE),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: na(ONE_SLOT_NO_SHARE),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS),
@@ -822,6 +841,7 @@ pub const ROWS: &[Row] = &[
         images: missing("crates/vision reads the RADIO tower (nemotron_omni projector); the nemotron seat takes no --mmproj"),
         prompt_cache: missing(STUB_NO_CACHE),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: na(ONE_SLOT_NO_SHARE),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS),
@@ -850,6 +870,7 @@ pub const ROWS: &[Row] = &[
         images: at("crates/gpu-gates/src/side_seat.rs", "vision_seat::"),
         prompt_cache: na(ENCODER),
         slot_file: na(ENCODER),
+        cache_file: na(ENCODER),
         kv_share: na(ENCODER),
         draft_sampled: na(ENCODER),
         giveback: na(ENCODER),
@@ -878,6 +899,7 @@ pub const ROWS: &[Row] = &[
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
         prompt_cache: missing(STUB_NO_CACHE),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: na(ONE_SLOT_NO_SHARE),
         draft_sampled: missing(GREEDY_DRAFT),
         giveback: na(NO_ROOMS),
@@ -908,6 +930,7 @@ pub const ROWS: &[Row] = &[
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
         prompt_cache: missing(HYBRID_NO_CACHE),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: na(ONE_SLOT_NO_SHARE),
         draft_sampled: na(NO_DRAFT),
         giveback: missing(GIVEBACK_OFF),
@@ -937,6 +960,7 @@ pub const ROWS: &[Row] = &[
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
         prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/musespark.rs", "takes_cache_ram("),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: na(ONE_SLOT_NO_SHARE),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS),
@@ -969,6 +993,7 @@ pub const ROWS: &[Row] = &[
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
         prompt_cache: missing(HYBRID_NO_CACHE),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: missing(NO_SHARE),
         draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "fn drafts_sampled(&self) -> bool"),
         giveback: na(NO_ROOMS),
@@ -999,6 +1024,7 @@ pub const ROWS: &[Row] = &[
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs", "const PROJECTORS: &'static [&'static str] = &[pixtral"),
         prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs", "takes_cache_ram("),
         slot_file: at("crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs", "fn save_state(&mut self, out: &mut dyn Write)"),
+        cache_file: at("crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs", "fn read_saved("),
         kv_share: missing(NO_SHARE),
         draft_sampled: missing(GREEDY_DRAFT),
         giveback: na(NO_ROOMS),
@@ -1029,6 +1055,7 @@ pub const ROWS: &[Row] = &[
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs", "const PROJECTORS: &'static [&'static str] = &[vision"),
         prompt_cache: missing(HYBRID_NO_CACHE),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: missing(NO_SHARE),
         draft_sampled: na(NO_DRAFT),
         giveback: missing(GIVEBACK_OFF),
@@ -1059,6 +1086,7 @@ pub const ROWS: &[Row] = &[
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
         prompt_cache: missing(HYBRID_NO_CACHE),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: na(ONE_SLOT_NO_SHARE),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS),
@@ -1087,6 +1115,7 @@ pub const ROWS: &[Row] = &[
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs", "vision_seat::"),
         prompt_cache: missing(STUB_NO_CACHE),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: na(ONE_SLOT_NO_SHARE),
         draft_sampled: missing(GREEDY_DRAFT),
         giveback: at("crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs", "set_kv_giveback(KvGiveback::Reset)"),
@@ -1115,6 +1144,7 @@ pub const ROWS: &[Row] = &[
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
         prompt_cache: missing(STUB_NO_CACHE),
         slot_file: missing(NO_SLOT_FILE),
+        cache_file: missing(NO_CACHE_FILE),
         kv_share: na(ONE_SLOT_NO_SHARE),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS),
@@ -1141,6 +1171,7 @@ pub const ROWS: &[Row] = &[
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
         prompt_cache: missing("the host seat runs no prompt cache: its snapshot is a refusal stub (NO_CACHE) and --cache-ram is refused by name"),
         slot_file: missing("the host seat takes no --slot-save-path: the start refuses it by name (it runs no prompt cache)"),
+        cache_file: missing("the host seat takes no --slot-save-path: the start refuses it by name (it runs no prompt cache)"),
         kv_share: na(ONE_SLOT_NO_SHARE),
         draft_sampled: na(NO_DRAFT),
         giveback: na("no card: the host engine holds no K/V room to give back"),
@@ -1170,6 +1201,7 @@ pub const ROWS: &[Row] = &[
         images: missing("--mmproj takes qwen4exp files only (metal/src/arch/mod.rs DEFAULT image: false)"),
         prompt_cache: missing(NO_PROMPT_CACHE_METAL),
         slot_file: missing(NO_SLOT_FILE_METAL),
+        cache_file: missing(NO_SLOT_FILE_METAL),
         kv_share: na(NO_SLOT_METAL),
         draft_sampled: missing("a request that samples reads the logits row, which leaves the draft off until the next reset (bloomery_serve_metal.rs)"),
         giveback: na(NO_ROOMS_UNIFIED),
@@ -1199,6 +1231,7 @@ pub const ROWS: &[Row] = &[
         images: at("crates/metal/src/arch/mod.rs", "image: true"),
         prompt_cache: missing(NO_PROMPT_CACHE_METAL),
         slot_file: missing(NO_SLOT_FILE_METAL),
+        cache_file: missing(NO_SLOT_FILE_METAL),
         kv_share: na(NO_SLOT_METAL),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS_UNIFIED),
@@ -1228,6 +1261,7 @@ pub const ROWS: &[Row] = &[
         images: missing("the Metal inkling2 session takes no --mmproj (metal/src/arch/mod.rs image: false)"),
         prompt_cache: missing(NO_PROMPT_CACHE_METAL),
         slot_file: missing(NO_SLOT_FILE_METAL),
+        cache_file: missing(NO_SLOT_FILE_METAL),
         kv_share: na(NO_SLOT_METAL),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS_UNIFIED),
@@ -1310,7 +1344,8 @@ const fn mark(cell: &Cell) -> &'static str {
 /// The short column heads of [`table`], in [`Owner::ALL`]'s order.
 const HEADS: [&str; OWNERS] = [
     "host", "nvme", "node", "xstrm", "resid", "pstrm", "ckpt", "mtp", "block", "lookup", "par",
-    "ctx", "floor", "tools", "image", "pcache", "slotf", "share", "dsamp", "givbk", "cut",
+    "ctx", "floor", "tools", "image", "pcache", "slotf", "cachef", "share", "dsamp", "givbk",
+    "cut",
 ];
 
 /// The table for a reader: a line a row (`yes` attached, `-` not applicable, `MISSING`, `waived`),

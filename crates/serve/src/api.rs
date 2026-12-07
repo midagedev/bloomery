@@ -71,6 +71,7 @@ use serde::de::{Deserialize, Deserializer, Error, IgnoredAny, MapAccess, Visitor
 use serde_json::{Map, Value, json};
 
 use crate::admit;
+use crate::cachefile;
 use crate::callstream::CallPiece;
 use crate::caps::TemplateCaps;
 use crate::constrain;
@@ -112,6 +113,10 @@ mod anthropic;
 /// the slot actions' own steps.
 #[path = "cacheapi.rs"]
 mod cacheapi;
+/// `POST /cache/save`, `POST /cache/load`, `GET /cache/files` and `POST /cache/files/delete`, a child of
+/// this module so they run the cache routes' own steps.
+#[path = "cachestore.rs"]
+mod cachestore;
 /// The embeddings endpoints over the side model, a child of this module so
 /// they read a prompt as the completion path does.
 #[path = "embeddings.rs"]
@@ -441,7 +446,9 @@ impl Server {
         if tok.stops().is_empty() {
             return Err(ServeError::NoStops);
         }
-        let engine_props = engine_object(&engine.props_engine());
+        let props = engine.props_engine();
+        let cache_identity = props.cache_identity.clone();
+        let engine_props = engine_object(&props);
         let media = engine.media_model();
         let (video, video_line) = VideoSupport::detect();
         if media.as_ref().is_some_and(|m| m.video_rule().is_some()) {
@@ -507,6 +514,7 @@ impl Server {
             alias: config.model_alias,
             model_path: config.model_path,
             engine_props,
+            cache_identity,
             media,
             images: media::PreparedImages::new(media::PREPARED_IMAGE_BYTES),
             video,
@@ -844,6 +852,9 @@ struct State {
     model_path: String,
     /// `/props`' `engine` object, built when the server binds.
     engine_props: Value,
+    /// What this server's cache files belong to ([`crate::cachefile::Identity`]); `None` for an engine that
+    /// writes no state bytes a file can hold.
+    cache_identity: Option<cachefile::Identity>,
     /// The model's image input, `None` for an engine that takes none: an
     /// image part is rendered as the model's placeholder only when it exists,
     /// and refused by name otherwise. Read without the engine.
@@ -1860,11 +1871,15 @@ fn route(state: &Arc<State>, req: &Request, w: &mut TcpStream) -> io::Result<boo
         ("GET", path::PROPS) => Ok(props(state)),
         ("GET", path::SLOTS) => Ok(slots(state)),
         ("GET", "/cache") => Ok(cacheapi::get(state)),
+        ("GET", "/cache/files") => return cachestore::files(state, req, w),
         ("GET", path::METRICS) => return metrics(state, req, w),
         ("POST", p) if p.starts_with("/slots/") => {
             return slot_action(state, req, w, &p["/slots/".len()..]);
         }
         ("POST", "/cache/clear") => return cacheapi::clear(state, req, w),
+        ("POST", "/cache/save") => return cachestore::save(state, req, w),
+        ("POST", "/cache/load") => return cachestore::load(state, req, w),
+        ("POST", "/cache/files/delete") => return cachestore::delete(state, req, w),
         ("POST", "/residency/reset") => return residency_reset(state, req, w),
         ("POST", "/shutdown") => return post_shutdown(state, req, w),
         ("POST", p) if let Err(e) = scores::route_refusal(p, req) => Err(e),

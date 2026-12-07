@@ -116,6 +116,21 @@ pub fn save_state_chunked(
     Ok(w.bytes())
 }
 
+/// The header of the state `bytes` carry, read and checked against the model as
+/// [`restore_state`] checks it before it touches anything: the positions the state holds. The
+/// model, the card and the sequence are untouched. Refused by name for bytes that are no state
+/// (a stream that ends in the header, another tag, format or architecture) and for a state of
+/// another model file, card, layout, slot count or context. A cache file entry's read
+/// (`Engine::read_saved`) asks this, so the engine's own identity is checked when the file is
+/// loaded and not at the first request that resumes it.
+pub fn check_state_head(m: &mut Deepseek41Model, bytes: &[u8]) -> Result<usize, StateFail> {
+    let mut input = bytes;
+    let h = Header::read(&mut Take::new(&mut input))?;
+    let (gpu, _, body) = m.body_parts(WHAT).map_err(StateFail::card)?;
+    body.check_state(gpu, &h).map_err(StateFail::card)?;
+    Ok(h.positions)
+}
+
 /// The state `input` carries, which [`save_state`] wrote, put into the
 /// selected sequence; the positions it holds. `input` runs to the state's
 /// end. The header is read and checked first ([`check`]), then the host parts

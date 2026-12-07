@@ -21,6 +21,7 @@
 //! state keeps a conversation only at its marks is [`recurrent`]'s.
 
 mod cache;
+mod cachefiles;
 mod cachetail;
 mod kvsave;
 mod recurrent;

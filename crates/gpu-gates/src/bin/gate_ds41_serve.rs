@@ -180,7 +180,16 @@
 //!
 //! With `--slots` (no draft), the gate runs the slots clauses above alone —
 //! too many slots refused, the two-slot server and the slot-file servers
-//! after it, the DSpark refusal — and nothing else.
+//! after it, the DSpark refusal — and nothing else. The cache-file clause
+//! ([`slots_cache_save`], [`slots_cache_load`]) rides the same servers: on the
+//! slots server a prompt's slot is saved by `POST /cache/save` into the save
+//! folder as the cache `base`; after that server is gone a fresh process on
+//! the folder lists the file, loads it and answers the continuation with the
+//! first process's ids and a `cache_n` of the saved positions
+//! (`cache_file_round_trip`, `cache_file_load_is_the_straight_run`), and a
+//! copy of the file cut by its last byte is refused `cache_corrupt` before
+//! the engine is asked for a byte, the next fresh run giving the same ids
+//! (`cache_file_cut_short_is_refused_before_the_engine`).
 //!
 //! With `--need-path` (no draft), the gate starts the first server above and
 //! checks (p4)'s save without `--slot-save-path` on it, nothing else: a run
@@ -447,6 +456,13 @@ mod gate {
     /// starts no earlier request ([`fresh_ids`]).
     const FILES_TEXT: &str =
         "Slot files keep a conversation across server processes. Name two reasons to save one.";
+    /// The cache-file clause's file (`<save>/ds41.bcache`) and the copy of it cut short.
+    const CACHE_FILE: &str = "ds41";
+    const CACHE_CUT: &str = "ds41-cut";
+    /// The cache-file clause's prompt, sent as ids with no BOS: its first word starts no earlier
+    /// request ([`fresh_ids`]).
+    const CACHE_TEXT: &str =
+        "Cache files keep a prompt's state across restarts. Name two reasons to keep one.";
     /// (p2) The park/resume clause's three conversations, sent as ids with
     /// no BOS: each first word starts no other request ([`fresh_ids`]).
     const PARK_TEXTS: [&str; 3] = [
@@ -1814,11 +1830,13 @@ mod gate {
         ok &= slots_actions(&url, a)?;
         let mut taken = taken_firsts(&url, a)?;
         let file = slots_files_save(&url, &mut taken)?;
+        let cache = slots_cache_save(&url, &mut taken)?;
         ok &= slots_park_resume(&url, &err_log, &mut taken)?;
         println!("slots server stopped: {}", served.stop()?);
         // One V4.1 load on the gate card at a time: the processes below start
         // after the slots server is gone.
         ok &= slots_files_round_trip(a, &save, &file)?;
+        ok &= slots_cache_load(a, &save, &cache)?;
         ok &= slots_files_refused(a, &save)?;
         Ok(ok)
     }
@@ -1966,6 +1984,154 @@ mod gate {
                 && cc == json!(file.cont.len() - 1)
                 && gc == file.warm,
         );
+        Ok(ok)
+    }
+
+    /// The cache-file clause's first half: what the slots server leaves for the second process.
+    struct CacheSaved {
+        /// The slot the cache was saved from.
+        slot: u64,
+        /// The prompt plus its greedy ids.
+        cont: Vec<u32>,
+        /// The continuation's ids with `cache_prompt: false`.
+        fresh: Vec<u32>,
+        /// The continuation's ids served from the slot the cache was saved from: the uninterrupted
+        /// run the load must reproduce. It is not asserted equal to `fresh`: a fixture's weights
+        /// part a warm run from a fresh one at a near tie (`slots_files_round_trip`'s clause reads
+        /// that, and fails on the fixture for it), and what a load owes is the saved state's run.
+        warm: Vec<u32>,
+        /// The positions the saved cache holds.
+        positions: u64,
+        /// Whether this half held.
+        held: bool,
+    }
+
+    /// The cache-file clause's first half (module header): the prompt on a slot, `POST
+    /// /cache/save` of that slot as the cache `base` into `ds41.bcache`, then the prompt plus its
+    /// greedy ids on that slot (the truth, served from the slot) and with `cache_prompt: false`.
+    /// The server is stopped after it; [`slots_cache_load`] is the second process.
+    fn slots_cache_save(
+        url: &dyn Fn(&str) -> String,
+        taken: &mut Vec<u32>,
+    ) -> Result<CacheSaved, GateError> {
+        let p = fresh_ids(url, CACHE_TEXT, taken)?;
+        let (slot, g, c0) = on_slot(url, &p, true)?;
+        if c0 != json!(0) {
+            return Err(
+                format!("the cache-file prompt kept {c0} positions: it is not fresh").into(),
+            );
+        }
+        let (st_save, saved) = curl(
+            &url("/cache/save"),
+            Some(&json!({ "file": CACHE_FILE, "slot": slot, "name": "base" })),
+            false,
+        )?;
+        println!("cache save: HTTP {st_save}: {saved}");
+        let saved: Value = serde_json::from_str(&saved).unwrap_or(Value::Null);
+        let cont: Vec<u32> = p.iter().chain(&g).copied().collect();
+        let (sc, gc, cc) = on_slot(url, &cont, true)?;
+        let (_, gf, cf) = on_slot(url, &cont, false)?;
+        let positions = (p.len() + REUSE_PREDICT - 1) as u64;
+        let held = g.len() == REUSE_PREDICT
+            && st_save == 200
+            && saved["entries"][0]["tokens"].as_u64() == Some(positions)
+            && sc == slot
+            && cc == json!(cont.len() - 1)
+            && cf == json!(0);
+        Ok(CacheSaved {
+            slot,
+            cont,
+            fresh: gf,
+            warm: gc,
+            positions,
+            held,
+        })
+    }
+
+    /// The cache-file clause's second process (module header), into `<dir>/slots-cache-file`: a
+    /// fresh server on the same folder lists the file (loadable, the owner's alone, no ids in the
+    /// listing), loads it, and answers the continuation with the first process's ids and a
+    /// `cache_n` of the saved positions; a copy cut short is refused `cache_corrupt` before the
+    /// engine is asked for a byte, and the next fresh run gives the same ids. Three verdicts.
+    fn slots_cache_load(a: &Args, save: &str, c: &CacheSaved) -> Result<bool, GateError> {
+        let dir = a.dir.join("slots-cache-file");
+        std::fs::create_dir_all(&dir)?;
+        let mut args = SLOTS_SERVER_ARGS.to_vec();
+        args.extend(SLOTS_CTX);
+        args.extend(["--slot-save-path", save]);
+        let mut served = Served::spawn(&args, &dir)?;
+        println!("cache-file server pid {}", served.child.id());
+        let addr = served.address(&dir.join("server.err"), POLLS, POLL)?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let path = Path::new(save).join(format!("{CACHE_FILE}.bcache"));
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .ok()
+        };
+        let (st_list, listed) = curl(&url("/cache/files"), None, false)?;
+        println!("cache files: HTTP {st_list}: {listed}");
+        let listed: Value = serde_json::from_str(&listed).unwrap_or(Value::Null);
+        let listed_file = listed["files"]
+            .as_array()
+            .and_then(|f| f.iter().find(|f| f["file"] == CACHE_FILE));
+        let (st_load, loaded) = curl(
+            &url("/cache/load"),
+            Some(&json!({ "file": CACHE_FILE })),
+            false,
+        )?;
+        println!("cache load: HTTP {st_load}: {loaded}");
+        let loaded: Value = serde_json::from_str(&loaded).unwrap_or(Value::Null);
+        let (_, g, cn) = on_slot(&url, &c.cont, true)?;
+        let mut ok = true;
+        check(
+            &mut ok,
+            "cache_file_round_trip",
+            c.held
+                && mode == Some(0o600)
+                && st_list == 200
+                && listed_file.is_some_and(|f| f["loadable"] == true)
+                && !listed.to_string().contains("\"ids\"")
+                && st_load == 200
+                && loaded["loaded"][0]["name"] == "base"
+                && loaded["loaded"][0]["tokens"].as_u64() == Some(c.positions),
+        );
+        println!(
+            "cache file: {} positions saved from slot {}; the continuation after the load in a \
+             fresh process: cache_n={cn}",
+            c.positions, c.slot
+        );
+        check(
+            &mut ok,
+            "cache_file_load_is_the_straight_run",
+            g == c.warm && cn == json!(c.cont.len() - 1),
+        );
+
+        let bytes = std::fs::read(&path)?;
+        std::fs::write(
+            Path::new(save).join(format!("{CACHE_CUT}.bcache")),
+            &bytes[..bytes.len().saturating_sub(1)],
+        )?;
+        let (st_cut, cut) = curl(
+            &url("/cache/load"),
+            Some(&json!({ "file": CACHE_CUT, "overwrite": true })),
+            false,
+        )?;
+        println!("cache load of the cut copy: HTTP {st_cut}: {cut}");
+        let cut: Value = serde_json::from_str(&cut).unwrap_or(Value::Null);
+        let (hst, health) = curl(&url("/health"), None, false)?;
+        let (_, after, _) = on_slot(&url, &c.cont, false)?;
+        check(
+            &mut ok,
+            "cache_file_cut_short_is_refused_before_the_engine",
+            st_cut == 422
+                && cut["error"]["type"] == "cache_corrupt"
+                && hst == 200
+                && health.contains("\"ok\"")
+                && after == c.fresh,
+        );
+        println!("cache-file server stopped: {}", served.stop()?);
         Ok(ok)
     }
 

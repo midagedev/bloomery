@@ -20,11 +20,11 @@ use bloomery_gpu::GpuModel;
 use bloomery_gpu::checkpoint::bytes::{Put, Take};
 use bloomery_gpu::checkpoint::planes::{
     PlaneBody, PlaneSeq, seq_put, seq_restore, seq_resume, seq_resume_prefix, seq_save,
-    seq_save_async, seq_save_bytes,
+    seq_save_async, seq_save_bytes, seq_take,
 };
 use bloomery_gpu::checkpoint::saved::SaveLane;
 use bloomery_gpu_gates::GateError;
-use bloomery_gpu_gates::bind::{Cached, Landing, PutBack, begin, byte_failure, put_back};
+use bloomery_gpu_gates::bind::{Cached, Landing, PutBack, begin_with, byte_failure, put_back};
 use serve::{Pending, Saved, StateError};
 
 /// The model a state is put back on: the selected sequence is the model's
@@ -57,10 +57,45 @@ pub fn snapshot_size<B: PlaneBody>(m: &mut GpuModel<B>) -> Result<Option<u64>, G
 /// The sequence state ([`seq_save`]) as the prompt cache holds it, taken on
 /// the request path.
 pub fn snapshot<B: PlaneBody>(m: &mut GpuModel<B>) -> Result<Arc<dyn Saved>, GateError> {
-    Ok(Arc::new(Cached::<PlaneSeq<B>, ()>::landed(
-        seq_save(m)?,
-        (),
-    )))
+    Ok(Arc::new(
+        Cached::<PlaneSeq<B>, ()>::landed(seq_save(m)?, ()).with_put(put_plane::<B>),
+    ))
+}
+
+/// A cached plane state in its byte form, which [`read_saved`] reads back: [`PlaneSeq::put`].
+fn put_plane<B: PlaneBody>(
+    body: &PlaneSeq<B>,
+    _side: &(),
+    out: &mut dyn Write,
+) -> Result<u64, StateError> {
+    let mut w = Put::new(out);
+    body.put(&mut w).map_err(byte_failure)?;
+    w.flush().map_err(byte_failure)?;
+    Ok(w.bytes())
+}
+
+/// The bytes of a cache file entry ([`put_plane`]'s form) read for `m`'s load as a cached state, the
+/// model and the card untouched: refused by name for a state of another model, card or context
+/// ([`seq_take`]'s identity check), for bytes that run on past the state or end short, and for a
+/// state of other positions than the entry's.
+pub fn read_saved<B: PlaneBody>(
+    m: &GpuModel<B>,
+    bytes: Vec<u8>,
+    n_tokens: usize,
+) -> Result<Arc<dyn Saved>, StateError> {
+    let mut input: &[u8] = &bytes;
+    let mut r = Take::new(&mut input);
+    let seq = seq_take(m, &mut r).map_err(byte_failure)?;
+    r.end().map_err(byte_failure)?;
+    if seq.positions() as usize != n_tokens {
+        return Err(StateError::Format(format!(
+            "the state holds {} positions; the entry says {n_tokens}",
+            seq.positions()
+        )));
+    }
+    Ok(Arc::new(
+        Cached::<PlaneSeq<B>, ()>::landed(seq, ()).with_put(put_plane::<B>),
+    ))
 }
 
 /// The state's copy begun on `lane` ([`seq_save_async`]); a staging pool with
@@ -71,7 +106,7 @@ pub fn snapshot_begin<B: PlaneBody>(
 ) -> Result<Pending, GateError> {
     let copy = seq_save_async(m, lane)?
         .map(|(state, pending)| (state, Arc::new(pending) as Arc<dyn Landing>));
-    begin(copy, || Ok(()))
+    begin_with(copy, || Ok(()), Some(put_plane::<B>))
 }
 
 /// `state` put back ([`seq_resume`]) after the model's reset; `whose` names

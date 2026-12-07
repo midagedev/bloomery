@@ -661,6 +661,15 @@ impl Seat for MistralLarge4 {
         planes::resume_prefix(self.s.model_mut(), state, n, WHOSE)
     }
 
+    /// A cache file entry's bytes held as a cached state ([`planes::read_saved`]), the card untouched.
+    fn read_saved(
+        &mut self,
+        state: Vec<u8>,
+        n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        planes::read_saved(self.s.model_mut(), state, n_tokens)
+    }
+
     /// The selected slot's state in the byte form of a slot file ([`planes::save_state`]).
     fn save_state(&mut self, out: &mut dyn Write) -> Result<u64, StateError> {
         planes::save_state(self.s.model_mut(), out)
@@ -697,6 +706,8 @@ impl Tiered for MistralLarge4 {
     type Flags = Flags;
 
     const NAME: &'static str = NAME;
+    // The plane bodies' byte form (`PlaneSeq::put`), version 1 of the module's rows.
+    const CACHE_FORMAT: Option<&'static str> = Some("planes-1");
     const USAGE: &'static str = USAGE;
     const ACTS_ON: &'static [&'static str] = ACTS_ON;
     const ALIAS: &'static str = "mistral-large4";
