@@ -11,17 +11,20 @@
 
 use std::any::Any;
 use std::cell::Cell;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::cachetail::{self, Wait};
-use super::{GenParams, Outcome, Slot, Timings, generate};
+use vision::{GridPlan, Patches};
+
+use super::cachetail::{self, Ask, Wait};
+use super::{Gen, GenParams, Outcome, Slot, Timings, generate, sampler_of};
 use crate::engine::{
     CacheNote, Engine, EngineError, Pending, SamplingParams, Saved, StateError, Tokenizer,
 };
-use crate::media::Held;
-use crate::mock::{MockEngine, SaveStats};
+use crate::media::{Held, ImageKey, MediaFeed, Prepared};
+use crate::mock::{IMAGE_ID, MockEngine, SaveStats};
 use crate::promptcache::Naming;
 use crate::reasoning::{ThinkEntry, ThinkTags};
 use crate::sampling;
@@ -40,6 +43,11 @@ const COPY: Duration = Duration::from_millis(20);
 
 /// The bound the rule has when its lever is unset.
 const TAIL: usize = cachetail::DEFAULT_TAIL;
+
+/// What a row of prompt costs in the tests that pin it, ms: about the marginal
+/// cost of a row at 9k positions on the item ladder (55 to 65 us a row,
+/// `cache046/bulkdesign` section 1, derived), not the mock's own time.
+const PER_ROW: f64 = 0.05;
 
 thread_local! {
     static BASE: Instant = Instant::now();
@@ -114,6 +122,8 @@ struct Hybrid {
     inner: MockEngine,
     notes: Arc<Mutex<Vec<CacheNote>>>,
     sync: bool,
+    /// A test sets it: the engine cannot size a snapshot before it takes it.
+    unsized_snapshots: Arc<AtomicBool>,
 }
 
 impl Hybrid {
@@ -138,6 +148,9 @@ impl Engine for Hybrid {
     }
     fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
         self.inner.prefill(ids)
+    }
+    fn prefill_media(&mut self, ids: &[u32], media: &[MediaFeed]) -> Result<(), EngineError> {
+        self.inner.prefill_media(ids, media)
     }
     fn next(&mut self, last: u32, out: Option<&mut [f32]>) -> Result<u32, EngineError> {
         self.inner.next(last, out)
@@ -167,6 +180,9 @@ impl Engine for Hybrid {
         self.inner.select_slot(slot)
     }
     fn snapshot_size(&self) -> Result<Option<u64>, StateError> {
+        if self.unsized_snapshots.load(SeqCst) {
+            return Ok(None);
+        }
         self.inner.snapshot_size()
     }
     fn snapshot(&self) -> Result<Arc<dyn Saved>, StateError> {
@@ -199,27 +215,41 @@ struct Rig {
     slot: Slot,
     stats: Arc<SaveStats>,
     notes: Arc<Mutex<Vec<CacheNote>>>,
+    unsized_snapshots: Arc<AtomicBool>,
 }
 
 impl Rig {
-    /// `slots` slots, the tail rule's bound `tail`, copies of [`COPY`], and a
-    /// cache of `cache_ram` bytes.
+    /// `slots` slots, the tail rule's bound `tail`, copies of [`COPY`], a cache
+    /// of `cache_ram` bytes and a prompt that costs [`PER_ROW`] a row.
     fn with(slots: usize, tail: usize, sync: bool, cache_ram: u64) -> Rig {
+        Rig::build(slots, tail, sync, cache_ram, false).prompt(Some(PER_ROW))
+    }
+
+    /// [`Rig::with`], the mock taking images.
+    fn build(slots: usize, tail: usize, sync: bool, cache_ram: u64, media: bool) -> Rig {
         MOVED.set(Duration::ZERO);
-        let (mock, stats) = MockEngine::new(32768)
+        let mock = MockEngine::new(32768)
             .with_slots(slots)
-            .with_cache_ram(cache_ram)
-            .with_async_snapshots(COPY);
+            .with_cache_ram(cache_ram);
+        let mock = if media { mock.with_media().0 } else { mock };
+        let (mock, stats) = mock.with_async_snapshots(COPY);
         let notes = Arc::new(Mutex::new(Vec::new()));
+        let unsized_snapshots = Arc::new(AtomicBool::new(false));
         let engine = Hybrid {
             inner: mock,
             notes: Arc::clone(&notes),
             sync,
+            unsized_snapshots: Arc::clone(&unsized_snapshots),
         };
         let slot = Slot::with_slots(Box::new(engine), slots)
             .with_cache_tail(tail)
             .with_gap_clock(clock);
-        Rig { slot, stats, notes }
+        Rig {
+            slot,
+            stats,
+            notes,
+            unsized_snapshots,
+        }
     }
 
     /// One slot, async snapshots, a cache that holds many states.
@@ -227,10 +257,30 @@ impl Rig {
         Rig::with(1, tail, false, 1 << 26)
     }
 
+    /// The rig whose prompt costs `ms_per_row` a row, `None`: not measured.
+    fn prompt(mut self, ms_per_row: Option<f64>) -> Rig {
+        self.slot = self.slot.with_prompt_rate(ms_per_row);
+        self
+    }
+
+    /// The rig whose cache drops a state idle for `ttl`.
+    fn ttl(mut self, ttl: Duration) -> Rig {
+        self.slot = self.slot.with_cache_ttl(Some(ttl));
+        self
+    }
+
     /// One request on `slot` and its end as the worker books it.
     fn serve(&mut self, slot: usize, ids: &[u32]) -> Outcome {
         self.slot.select(slot).expect("a select");
         let o = outcome(&mut self.slot, ids);
+        self.slot.seal(slot).expect("a seal");
+        o
+    }
+
+    /// [`Rig::serve`] of a request with an image.
+    fn serve_media(&mut self, slot: usize, req: &(Held, Vec<MediaFeed>)) -> Outcome {
+        self.slot.select(slot).expect("a select");
+        let o = outcome_held(&mut self.slot, &req.0, &req.1);
         self.slot.seal(slot).expect("a seal");
         o
     }
@@ -274,9 +324,9 @@ impl Rig {
     }
 }
 
-/// One greedy request of at most 8 tokens.
-fn outcome(slot: &mut Slot, ids: &[u32]) -> Outcome {
-    let p = GenParams {
+/// The greedy request of at most 8 tokens the tests send.
+fn params() -> GenParams {
+    GenParams {
         n_predict: 8,
         sampling: SamplingParams {
             temperature: 0.0,
@@ -298,19 +348,33 @@ fn outcome(slot: &mut Slot, ids: &[u32]) -> Outcome {
         constraint: None,
         logit_bias: Vec::new(),
         script: None,
-    };
+    }
+}
+
+/// One greedy request of at most 8 tokens.
+fn outcome(slot: &mut Slot, ids: &[u32]) -> Outcome {
     let factory = sampling::reference_factory();
     let mut tim = Timings::default();
     generate(
         slot,
         &factory,
         ids,
-        &p,
+        &params(),
         &mut |_| Ok(()),
         &mut |_| {},
         &mut tim,
     )
     .expect("a generation")
+}
+
+/// [`outcome`] of a prompt that carries images.
+fn outcome_held(slot: &mut Slot, held: &Held, feeds: &[MediaFeed]) -> Outcome {
+    let p = params();
+    let factory = sampling::reference_factory();
+    let sampler = sampler_of(&factory, &p).expect("the reference refuses none");
+    let mut g = Gen::new(slot, sampler, held.len(), &p);
+    g.run(slot, held, feeds, &p, None, &mut |_| Ok(()), &mut |_| {})
+        .expect("a generation")
 }
 
 /// Waits for the copies to land, as a request that comes much later would
@@ -323,49 +387,125 @@ const MS: Duration = Duration::from_millis(1);
 
 // ---- the decision, on numbers --------------------------------------------
 
+/// The state of `held` positions, `rows` of them lost, asked about with `wait`.
+fn ask(tail: usize, held: usize, rows: usize, wait: Option<Wait>) -> Ask {
+    Ask {
+        tail,
+        held,
+        rows,
+        media: false,
+        wait,
+    }
+}
+
+/// A copy of `copy_est_ms` that runs off the request path, the next request
+/// predicted `gap_ms` after the end, against a read of `reread_ms`.
+fn off_path(gap_ms: f64, copy_est_ms: f64, reread_ms: f64) -> Option<Wait> {
+    Some(Wait {
+        gap_ms: Some(gap_ms),
+        copy_est_ms,
+        reread_ms,
+    })
+}
+
+/// A copy of `copy_est_ms` the request waits for whole.
+fn on_path(copy_est_ms: f64, reread_ms: f64) -> Option<Wait> {
+    Some(Wait {
+        gap_ms: None,
+        copy_est_ms,
+        reread_ms,
+    })
+}
+
 /// The rows at the bound are skipped and one more is copied; the floor is
 /// the state's length, and a bound of 0 is today's behaviour.
 #[test]
 fn a_tail_over_the_bound_is_copied_and_at_the_bound_is_not() {
     let held = cachetail::FLOOR + 1000;
-    assert!(cachetail::skips(TAIL, held, TAIL, None), "at the bound");
-    assert!(!cachetail::skips(TAIL, held, TAIL + 1, None), "one over");
+    let w = on_path(60.0, 10.0);
+    assert!(cachetail::skips(&ask(TAIL, held, TAIL, w)), "at the bound");
+    assert!(!cachetail::skips(&ask(TAIL, held, TAIL + 1, w)), "one over");
     assert!(
-        cachetail::skips(cachetail::FLOOR, held, cachetail::FLOOR, None),
+        cachetail::skips(&ask(cachetail::FLOOR, held, cachetail::FLOOR, w)),
         "the bound is a lever, not 512"
     );
-    assert!(!cachetail::skips(0, held, 0, None), "0 is off");
+    assert!(!cachetail::skips(&ask(0, held, 0, w)), "0 is off");
     assert!(
-        !cachetail::skips(TAIL, cachetail::FLOOR - 1, 1, None),
+        !cachetail::skips(&ask(TAIL, cachetail::FLOOR - 1, 1, w)),
         "a state under the floor is copied"
     );
     assert!(
-        cachetail::skips(TAIL, cachetail::FLOOR, 1, None),
+        cachetail::skips(&ask(TAIL, cachetail::FLOOR, 1, w)),
         "a state at the floor is not"
     );
 }
 
-/// With a copy that runs off the request path the next request must be
-/// predicted before it lands: a gap at the copy's length is not.
+/// The wait a skip avoids must be more than the margin times the read it
+/// risks, for a copy off the request path (`copy - gap`) and for one the
+/// request waits for whole (`copy`); a gap at or past the copy avoids nothing,
+/// and a term unknown copies.
 #[test]
-fn a_copy_off_the_path_is_skipped_only_before_it_would_land() {
+fn a_skip_must_avoid_more_wait_than_the_read_it_risks() {
     let held = cachetail::FLOOR + 1000;
-    let w = |gap_ms, copy_est_ms| {
-        Some(Wait {
-            gap_ms,
-            copy_est_ms,
-        })
-    };
-    assert!(cachetail::skips(TAIL, held, 100, w(1.0, 60.0)));
-    assert!(cachetail::skips(TAIL, held, 100, w(0.0, 60.0)), "queued");
+    let skips = |w| cachetail::skips(&ask(TAIL, held, 100, w));
+    // The review's alternating chats: a copy of 20 ms, the next request 18 ms
+    // after, 100 rows to read at 0.05 ms a row: 2 ms avoided for 5 ms risked.
+    assert!(!skips(off_path(18.0, 20.0, 5.0)), "2 ms for 5 ms");
+    assert!(skips(off_path(1.0, 60.0, 5.0)), "59 ms for 5 ms");
+    assert!(skips(off_path(0.0, 60.0, 5.0)), "queued");
+    assert!(!skips(off_path(60.0, 60.0, 0.0)), "at the copy: nothing");
+    assert!(!skips(off_path(500.0, 60.0, 0.0)), "long gap");
+    // The line is the margin: 60 ms against 60 / 1.1 of read.
+    let line = 60.0 / cachetail::MARGIN;
+    assert!(!skips(on_path(60.0, line)), "on the line is not past it");
+    assert!(skips(on_path(60.0, line - 0.01)), "just under it");
     assert!(
-        !cachetail::skips(TAIL, held, 100, w(60.0, 60.0)),
-        "at the copy"
+        !skips(on_path(60.0, 61.0)),
+        "the read costs more than the copy"
     );
+    assert!(!skips(None), "no copy rate, gap or prompt rate: copied");
+}
+
+/// The bulk shape the item ladder measured (`cache046/bulkdesign` F3A, one RTX
+/// 5090, Qwen4-35B-A3B UD-Q4_K_XL): a 256-row item whose state loses 260 rows
+/// over a cached prefix. At 9,221 positions a copy took 61.0 ms, the next
+/// request came 1.6 ms after the end and the item's prompt took 49.36 ms; at
+/// 132,101 the copy took 206.4 ms, the request 13.4 ms after, the prompt 58.28
+/// ms. Both skip, at 9k by 1.18 against the 1.1 margin, at 132k by 3.3 (the
+/// ratios are derived).
+#[test]
+fn the_measured_bulk_items_are_skipped() {
+    let held = 9_221 + 256;
+    let rows = 260;
+    let reread = |prompt_ms: f64| rows as f64 * prompt_ms / 256.0;
+    let skips = |w| cachetail::skips(&ask(TAIL, held, rows, w));
     assert!(
-        !cachetail::skips(TAIL, held, 100, w(500.0, 60.0)),
-        "long gap"
+        skips(off_path(1.6, 61.0, reread(49.36))),
+        "9k, off the path"
     );
+    assert!(skips(on_path(61.0, reread(49.36))), "9k, on the path");
+    assert!(
+        skips(off_path(13.4, 206.4, reread(58.28))),
+        "132k, off the path"
+    );
+    assert!(skips(on_path(206.4, reread(58.28))), "132k, on the path");
+    // And the margin is what the 9k cell has to spare: a prompt a tenth
+    // dearer than measured is copied, which is the rule erring toward the copy.
+    assert!(
+        !skips(off_path(1.6, 61.0, reread(49.36 * 1.1))),
+        "9k with a read 10 % dearer"
+    );
+}
+
+/// A tail that holds an image span is never skipped: its read runs the image
+/// encoder, which a count of rows does not show.
+#[test]
+fn a_tail_with_an_image_is_never_skipped() {
+    let held = cachetail::FLOOR + 1000;
+    let mut a = ask(TAIL, held, 100, on_path(60.0, 1.0));
+    assert!(cachetail::skips(&a));
+    a.media = true;
+    assert!(!cachetail::skips(&a));
 }
 
 /// The lever's grammar is the registry's: whole base-10 numbers, refused by
@@ -384,34 +524,49 @@ fn the_lever_takes_whole_numbers_and_names_the_rest() {
     }
 }
 
-/// The gaps are an exponential mean with weight 1/2 on the newest, 0 with a
-/// request queued, and unknown before an arrival.
+/// The predicted gap is the median of the last three, so one long pause among
+/// short gaps cannot move it and two can; with two known the longer, with none
+/// unknown, and 0 with a request queued.
 #[test]
-fn the_predicted_gap_is_the_mean_of_the_last_few_and_zero_when_queued() {
+fn the_predicted_gap_is_the_median_of_the_last_three_and_zero_when_queued() {
+    let ms = Duration::from_millis;
     let mut g = cachetail::Gap::default();
     assert_eq!(g.predicted_ms(0), None, "no history");
     assert_eq!(g.predicted_ms(1), Some(0.0), "a queued request needs none");
-    g.add(Duration::from_millis(8));
-    assert_eq!(g.predicted_ms(0), Some(8.0));
-    g.add(Duration::from_millis(4));
-    g.add(Duration::from_millis(2));
-    assert_eq!(g.predicted_ms(0), Some(4.0), "(((8 + 4) / 2) + 2) / 2");
+    g.add(ms(8));
+    assert_eq!(g.predicted_ms(0), Some(8.0), "one known");
+    g.add(ms(4));
+    assert_eq!(g.predicted_ms(0), Some(8.0), "two known: the longer");
+    g.add(ms(2));
+    assert_eq!(g.predicted_ms(0), Some(4.0), "the median of 8, 4, 2");
+    g.add(ms(1));
+    g.add(ms(1));
+    assert_eq!(g.predicted_ms(0), Some(1.0), "the last three: 2, 1, 1");
+    g.add(ms(5000));
+    assert_eq!(g.predicted_ms(0), Some(1.0), "one long pause: not a trend");
+    g.add(ms(5000));
+    assert_eq!(g.predicted_ms(0), Some(5000.0), "two are");
     let t = Instant::now();
     g.ended(t);
-    g.arrived(t + Duration::from_millis(1000));
-    assert_eq!(g.predicted_ms(0), Some(502.0), "one long gap pulls it up");
-    g.arrived(t + Duration::from_millis(9000));
+    g.arrived(t + ms(3));
     assert_eq!(
         g.predicted_ms(0),
-        Some(502.0),
+        Some(5000.0),
+        "the last three: 5000, 5000, 3"
+    );
+    g.arrived(t + ms(9000));
+    assert_eq!(
+        g.predicted_ms(0),
+        Some(5000.0),
         "an arrival with no end adds nothing"
     );
 }
 
-/// A copy's rate is the last that landed, and one the engine did not time says
-/// nothing.
+/// A copy's rate is the last copy timed, one the engine did not time says
+/// nothing, and a rate [`cachetail::STALE`] skips old is not trusted: the
+/// state is copied once and the rate read again.
 #[test]
-fn the_copy_rate_is_the_last_timed_copy() {
+fn the_copy_rate_is_the_last_timed_copy_and_goes_stale() {
     let mut r = cachetail::Rate::default();
     assert_eq!(r.estimate_ms(100), None);
     r.landed(1000, 0.0);
@@ -424,6 +579,43 @@ fn the_copy_rate_is_the_last_timed_copy() {
         Some(5.0),
         "an untimed copy keeps the last"
     );
+    for _ in 0..cachetail::STALE - 1 {
+        r.skipped();
+    }
+    assert_eq!(r.estimate_ms(500), Some(5.0), "one skip short of stale");
+    r.skipped();
+    assert_eq!(r.estimate_ms(500), None, "stale");
+    r.landed(1000, 20.0);
+    assert_eq!(
+        r.estimate_ms(500),
+        Some(10.0),
+        "a copy that landed renews it"
+    );
+}
+
+/// The prompt rate is the time over the rows of the last calls of at least
+/// [`cachetail::MIN_ROWS`] rows; a short call says nothing, and none measured
+/// is none.
+#[test]
+fn the_prompt_rate_is_the_last_calls_time_over_their_rows() {
+    let near = |p: &cachetail::PromptRate, want: f64| {
+        let got = p.ms_per_row().expect("a rate");
+        assert!((got - want).abs() < 1e-9, "{got} against {want}");
+    };
+    let mut p = cachetail::PromptRate::default();
+    assert_eq!(p.ms_per_row(), None, "none measured");
+    p.observe(cachetail::MIN_ROWS - 1, 100.0);
+    assert_eq!(p.ms_per_row(), None, "a short call says nothing");
+    p.observe(100, 10.0);
+    p.observe(300, 50.0);
+    near(&p, 0.15); // 60 ms over 400 rows
+    for _ in 0..8 {
+        p.observe(256, 51.2);
+    }
+    near(&p, 0.2); // only the last eight are read
+    p.observe(256, 0.0);
+    p.observe(256, f64::NAN);
+    near(&p, 0.2); // a call with no time says nothing
 }
 
 // ---- the seal -------------------------------------------------------------
@@ -475,7 +667,9 @@ fn a_skip_prints_one_line_and_counts() {
     assert_eq!(skips.len(), 1, "{skips:?}");
     let why = &skips[0];
     assert!(
-        why.starts_with("tail=") && why.contains("limit=512 at=seal gap_ms=1.0 copy_est_ms="),
+        why.starts_with("tail=")
+            && why.contains("limit=512 at=seal avoided_ms=19.0 reread_ms=")
+            && why.contains(" copy_est_ms=20.0 gap_ms=1.0:"),
         "{why}"
     );
     assert!(!why.contains('\n'));
@@ -775,11 +969,57 @@ fn the_request_path_save_asks_the_same_question() {
     assert_eq!(on.stats.begun.load(SeqCst), 0, "a seat with no copy stream");
 }
 
-/// A state a swap lets go of goes to the cache as a state is saved, and the
-/// rule asks there too.
+/// A copy the request waits for whole is taken when the rows it would save
+/// cost more to read than the copy does to wait for: the rows alone do not
+/// decide.
 #[test]
-fn an_offered_state_is_asked_the_same_question() {
-    for (tail, kept) in [(TAIL, 1), (0, 2)] {
+fn a_copy_the_request_waits_for_is_taken_when_the_read_costs_more() {
+    // A row costs 1 ms: some 200 rows are 200 ms against a copy of 20.
+    let mut r = Rig::with(2, TAIL, true, 1 << 26).prompt(Some(1.0));
+    for i in 0..6 {
+        tick(MS);
+        r.serve(0, &item(14, i, ITEM));
+    }
+    assert_eq!(r.slot.snapshots_skipped(), 0, "{:?}", r.skips());
+    assert_eq!(
+        r.stats.sync_snapshots.load(SeqCst),
+        5,
+        "each state the next cuts"
+    );
+    r.sound();
+}
+
+/// With no prompt call measured the state is copied, whatever its rows.
+#[test]
+fn a_state_is_copied_before_any_prompt_call_is_measured() {
+    let mut r = Rig::with(2, TAIL, true, 1 << 26).prompt(None);
+    for i in 0..4 {
+        tick(MS);
+        r.serve(0, &item(15, i, ITEM));
+    }
+    assert_eq!(r.slot.snapshots_skipped(), 0);
+    assert_eq!(r.stats.sync_snapshots.load(SeqCst), 3);
+}
+
+/// A state the engine cannot size before it takes it is sized by the state
+/// that covers the rest, near enough.
+#[test]
+fn a_snapshot_the_engine_cannot_size_is_sized_by_its_cover() {
+    let mut r = Rig::new(TAIL);
+    r.unsized_snapshots.store(true, SeqCst);
+    r.serve(0, &item(16, 0, ITEM));
+    tick(MS);
+    r.serve(0, &item(16, 1, ITEM));
+    assert_eq!(r.slot.snapshots_skipped(), 1, "{:?}", r.skips());
+    assert_eq!(r.copies(), 1);
+}
+
+/// A state a swap lets go of goes to the cache as it is, copied already: a
+/// skip would avoid no copy, so the rule is not asked and the state is kept,
+/// whatever its tail. The seal's verdict that did not stand is uncounted.
+#[test]
+fn an_offered_state_is_kept_whole() {
+    for tail in [TAIL, 0] {
         let mut r = Rig::new(tail);
         r.serve(0, &item(12, 0, ITEM));
         idle();
@@ -791,10 +1031,46 @@ fn an_offered_state_is_asked_the_same_question() {
         let state = r.slot.engine.snapshot().expect("a snapshot");
         r.slot.offer(0, state, true);
         let entries = r.slot.cache_states().2.len();
-        // Without the rule every item's state is one the cache keeps all of
-        // only once it is newer: the one the first item left, and the offer.
-        assert_eq!(entries, kept, "tail {tail}: {:?}", r.slot.cache_states().2);
+        assert_eq!(entries, 2, "tail {tail}: {:?}", r.slot.cache_states().2);
+        assert_eq!(
+            r.slot.snapshots_skipped(),
+            0,
+            "tail {tail}: kept, not skipped"
+        );
     }
+}
+
+/// A slot handed its parked state back for a request that cuts it puts the
+/// state into the cache as it is, no copy: a skip would avoid nothing, so the
+/// rule is not asked.
+#[test]
+fn a_state_handed_over_without_a_copy_is_kept_whole() {
+    let mut r = Rig::with(2, TAIL, false, 1 << 26);
+    r.serve(0, &item(17, 0, ITEM));
+    idle();
+    tick(MS);
+    r.serve(0, &item(17, 1, ITEM));
+    assert_eq!(r.slot.snapshots_skipped(), 1, "the seal skipped item 1");
+    assert_eq!(r.slot.cache_states().2.len(), 1);
+    idle();
+    r.slot.select(0).expect("a select");
+    r.slot.refresh().expect("the landed copies settled");
+    let parked = r.slot.engine.snapshot().expect("the slot's state, parked");
+    r.slot.hand_back(parked);
+    tick(MS);
+    outcome(&mut r.slot, &item(17, 2, ITEM));
+    assert_eq!(
+        r.slot.cache_states().2.len(),
+        2,
+        "the handed-over state is kept: {:?}",
+        r.slot.cache_states().2
+    );
+    assert_eq!(
+        r.slot.snapshots_skipped(),
+        0,
+        "the seal's verdict did not stand"
+    );
+    r.sound();
 }
 
 // ---- what a request reuses --------------------------------------------------
@@ -886,6 +1162,246 @@ fn a_skip_never_changes_what_a_request_reuses() {
     assert!(r_on.slot.snapshots_skipped() >= 5);
 }
 
+// ---- what the slot remembers --------------------------------------------------
+
+/// One long pause among a bulk job's requests does not force a run of copies:
+/// the gaps' median does not move for it.
+#[test]
+fn one_long_pause_forces_no_run_of_copies() {
+    let mut r = Rig::new(TAIL);
+    r.serve(0, &item(21, 0, ITEM));
+    idle();
+    let mut after = Vec::new();
+    for i in 1..=100 {
+        tick(MS);
+        if i == 51 {
+            tick(Duration::from_secs(5));
+        }
+        let before = r.copies();
+        r.serve(0, &item(21, i, ITEM));
+        if i > 50 && r.copies() > before {
+            after.push(i);
+        }
+    }
+    assert!(
+        after.is_empty(),
+        "copies after the pause, at items {after:?}"
+    );
+    assert_eq!(r.copies(), 1, "the first item's only");
+    assert_eq!(r.slot.snapshots_skipped(), 100);
+    r.sound();
+}
+
+/// The gaps keep moving through a run of skips: a bulk job that slows to a
+/// request every 500 ms is copied again within two of them.
+#[test]
+fn the_gaps_keep_moving_through_a_run_of_skips() {
+    let mut r = Rig::new(TAIL);
+    r.serve(0, &item(22, 0, ITEM));
+    idle();
+    for i in 1..=10 {
+        tick(MS);
+        r.serve(0, &item(22, i, ITEM));
+    }
+    assert_eq!(r.copies(), 1, "a run of skips");
+    for i in 11..=14 {
+        tick(Duration::from_millis(500));
+        r.serve(0, &item(22, i, ITEM));
+    }
+    assert!(
+        r.copies() >= 2,
+        "{} copies: the slot still predicts the gaps of the run",
+        r.copies()
+    );
+    r.sound();
+}
+
+/// A copy rate that is [`cachetail::STALE`] skips old is not trusted: one copy
+/// reads it again, then the skips go on. (A skip ends the copies that would
+/// renew the rate, so one slow copy would otherwise decide for good.)
+#[test]
+fn a_stale_copy_rate_is_read_again_by_one_copy() {
+    let mut r = Rig::new(TAIL);
+    r.serve(0, &item(26, 0, ITEM));
+    idle();
+    let n = 2 * cachetail::STALE as usize + 10;
+    for i in 1..=n {
+        tick(MS);
+        let before = r.stats.begun.load(SeqCst);
+        r.serve(0, &item(26, i, ITEM));
+        if r.stats.begun.load(SeqCst) > before {
+            idle();
+        }
+    }
+    assert_eq!(
+        r.stats.begun.load(SeqCst),
+        3,
+        "the first item's, and one after each {} skips",
+        cachetail::STALE
+    );
+    assert_eq!(r.slot.snapshots_skipped() as usize, n - 2);
+    r.sound();
+}
+
+/// A request's prompt calls give the slot the rate the rule reads: none is
+/// known before the first.
+#[test]
+fn a_request_measures_the_prompt_rate() {
+    let mut r = Rig::build(1, TAIL, false, 1 << 26, false);
+    assert_eq!(r.slot.prompt.ms_per_row(), None);
+    r.serve(0, &item(27, 0, ITEM));
+    let rate = r.slot.prompt.ms_per_row().expect("a measured rate");
+    assert!(rate > 0.0 && rate < 1.0, "{rate} ms a row");
+}
+
+/// A state judged a skip at its seal and asked again when another conversation
+/// takes the slot counts and logs once.
+#[test]
+fn a_state_judged_twice_counts_once() {
+    let mut r = Rig::with(2, TAIL, false, 1 << 26);
+    r.serve(0, &item(31, 0, ITEM));
+    idle();
+    tick(MS);
+    r.serve(0, &item(31, 1, ITEM));
+    assert_eq!(r.slot.snapshots_skipped(), 1, "the seal's skip");
+    tick(MS);
+    // Another conversation takes the slot: the state is asked about again.
+    r.serve(0, &ids(32, PREFIX + ITEM));
+    assert_eq!(r.slot.snapshots_skipped(), 1, "{:?}", r.skips());
+    assert_eq!(r.skips().len(), 1, "one line");
+    assert_eq!(
+        r.stats.sync_snapshots.load(SeqCst),
+        0,
+        "no copy on the path"
+    );
+    r.sound();
+}
+
+/// A skip at the seal that does not stand (the cover left the cache before the
+/// slot was taken) is copied on the path and uncounted.
+#[test]
+fn a_skip_that_does_not_stand_is_not_counted() {
+    let mut r = Rig::with(2, TAIL, false, 1 << 26);
+    r.serve(0, &item(33, 0, ITEM));
+    idle();
+    tick(MS);
+    r.serve(0, &item(33, 1, ITEM));
+    assert_eq!(r.slot.snapshots_skipped(), 1);
+    idle();
+    r.slot
+        .clear_cache(crate::promptcache::Which::Everything)
+        .expect("a clear");
+    tick(MS);
+    r.serve(0, &ids(34, PREFIX + ITEM));
+    assert_eq!(
+        r.slot.snapshots_skipped(),
+        0,
+        "the state was copied after all"
+    );
+    assert_eq!(r.stats.sync_snapshots.load(SeqCst), 1, "on the path");
+    r.sound();
+}
+
+/// A skip begins the covering state's idle time again, so `--cache-ttl` does
+/// not drop a prefix a bulk job keeps in use.
+#[test]
+fn a_skip_restarts_the_ttl_clock_of_the_covering_state() {
+    let ttl = Duration::from_secs(3600);
+    let mut r = Rig::new(TAIL).ttl(ttl);
+    r.serve(0, &item(23, 0, ITEM));
+    idle();
+    let base = Instant::now();
+    r.slot.cache.restamp(0, base);
+    tick(MS);
+    r.serve(0, &item(23, 1, ITEM));
+    assert_eq!(r.slot.snapshots_skipped(), 1);
+    assert!(
+        r.slot.cache.stamp(0) > base,
+        "the covering state's idle time did not begin again"
+    );
+    assert!(
+        r.slot.cache.expire(base + ttl).is_empty(),
+        "a state in use expired"
+    );
+    // And the cache's own call, with a time the test names.
+    let held = r.slot.held_of(0).clone();
+    let lost = r.slot.cache.lost_tail(&held);
+    let at = base + Duration::from_secs(7);
+    r.slot.cache.touch(&lost, at);
+    assert_eq!(r.slot.cache.stamp(0), at);
+}
+
+// ---- images -----------------------------------------------------------------
+
+/// The positions of the image the media items carry.
+const IMG: usize = 16;
+
+/// A media item over the shared prefix: an image of [`IMG`] positions of its
+/// own at the item's start (`in_tail`), or one shared by every item inside the
+/// prefix, then text.
+fn media_item(job: u64, i: usize, in_tail: bool) -> (Held, Vec<MediaFeed>) {
+    let mut v = ids(job, PREFIX);
+    let (at, key) = if in_tail {
+        v.push(206 + (i % 50) as u32);
+        let at = v.len();
+        v.extend(std::iter::repeat_n(IMAGE_ID, IMG));
+        (at, ImageKey([i as u8 + 1; 32]))
+    } else {
+        v[100..100 + IMG].fill(IMAGE_ID);
+        v.push(206 + (i % 50) as u32);
+        (100, ImageKey([200; 32]))
+    };
+    v.extend(ids(job * 1000 + i as u64 + 1, ITEM - IMG - 1));
+    let feed = MediaFeed {
+        at,
+        key,
+        prepared: Arc::new(Prepared::of_grid(
+            IMG,
+            Patches {
+                plan: GridPlan {
+                    n_llm_h: 1,
+                    n_llm_w: IMG,
+                    best_h: 1,
+                    best_w: IMG,
+                },
+                n_vit_h: 0,
+                n_vit_w: 0,
+                patch_len: 0,
+                bf16: Vec::new(),
+            },
+        )),
+    };
+    (
+        Held {
+            ids: v,
+            media: vec![feed.span()],
+        },
+        vec![feed],
+    )
+}
+
+/// A tail that holds an image is copied, however few its rows; the same items
+/// with the image in the shared prefix are skipped as text is.
+#[test]
+fn an_image_in_the_tail_is_copied_and_one_in_the_prefix_is_not() {
+    let mut tail = Rig::build(1, TAIL, false, 1 << 26, true).prompt(Some(PER_ROW));
+    let mut prefix = Rig::build(1, TAIL, false, 1 << 26, true).prompt(Some(PER_ROW));
+    for i in 0..4 {
+        tick(MS);
+        tail.serve_media(0, &media_item(24, i, true));
+        prefix.serve_media(0, &media_item(25, i, false));
+        if i == 0 {
+            idle();
+        }
+    }
+    assert_eq!(tail.slot.snapshots_skipped(), 0, "{:?}", tail.skips());
+    assert_eq!(tail.copies(), 4, "each end copied");
+    assert_eq!(prefix.slot.snapshots_skipped(), 3, "{:?}", prefix.skips());
+    assert_eq!(prefix.copies(), 1);
+    tail.sound();
+    prefix.sound();
+}
+
 // ---- traffic ---------------------------------------------------------------
 
 /// What a tape cost: copies, rows prefilled and the ids it answered.
@@ -958,17 +1474,65 @@ fn tape(
     t
 }
 
-/// What the rule does to chat-shaped traffic, in a table; and the cases the
-/// design says cannot get worse do not: a human's gaps, and tails past the
-/// bound, copy and re-read what they always did.
+/// A bulk job: `items` items over one prefix on one slot, a request every
+/// millisecond after the first item's copy landed.
+fn bulk(tail: usize, items: usize) -> Tape {
+    let mut r = Rig::new(tail);
+    let mut t = Tape {
+        copies: 0,
+        skipped: 0,
+        prefilled: 0,
+        tokens: Vec::new(),
+    };
+    for i in 0..items {
+        tick(MS);
+        let prompt = item(40, i, ITEM);
+        let o = r.serve(0, &prompt);
+        t.prefilled += prompt.len() - o.timings.cache_n;
+        t.tokens.push(o.tokens);
+        if i == 0 {
+            idle();
+        }
+    }
+    r.sound();
+    t.copies = r.copies();
+    t.skipped = r.slot.snapshots_skipped();
+    t
+}
+
+/// What the rule does to traffic, in a table (copies and the rows prefilled
+/// with the lever at 512 and at 0, and the answers); and the rule must not
+/// read more rows than it saves wait for in any row of it: the rows read again
+/// at [`PER_ROW`] a row against the wait the avoided copies would have cost
+/// the next request, a copy of [`COPY`] less the slot's gap to its next
+/// arrival (a lower bound where a copy on the request path was avoided).
 #[test]
-fn the_rule_leaves_chat_shaped_traffic_where_it_was() {
+fn the_rule_reads_no_more_than_it_saves_wait_for_in_any_row() {
     let human = Duration::from_secs(3);
     let tight = MS;
     let rows = PREFIX + 52;
-    let cases: [(&str, usize, usize, usize, Duration, usize); 6] = [
-        ("one chat, human gaps, 300-row turns", 1, 1, 8, human, 300),
-        ("one chat, tight gaps, 300-row turns", 1, 1, 8, tight, 300),
+    let copy_ms = COPY.as_secs_f64() * 1e3;
+    // name, chats, slots, turns, gap between requests, user rows a turn, and
+    // the gap from a slot's end to its next arrival, ms.
+    let cases: [(&str, usize, usize, usize, Duration, usize, f64); 8] = [
+        (
+            "one chat, human gaps, 300-row turns",
+            1,
+            1,
+            8,
+            human,
+            300,
+            3000.0,
+        ),
+        (
+            "one chat, tight gaps, 300-row turns",
+            1,
+            1,
+            8,
+            tight,
+            300,
+            1.0,
+        ),
         (
             "two chats alternating, tight, 300-row turns",
             2,
@@ -976,6 +1540,25 @@ fn the_rule_leaves_chat_shaped_traffic_where_it_was() {
             4,
             tight,
             300,
+            1.0,
+        ),
+        (
+            "two chats alternating, tight, 100-row turns",
+            2,
+            1,
+            10,
+            tight,
+            100,
+            1.0,
+        ),
+        (
+            "two chats alternating, gap 18 ms, 100-row turns",
+            2,
+            1,
+            10,
+            Duration::from_millis(18),
+            100,
+            18.0,
         ),
         (
             "two chats alternating, long gaps, 300-row turns",
@@ -984,8 +1567,17 @@ fn the_rule_leaves_chat_shaped_traffic_where_it_was() {
             4,
             human,
             300,
+            3000.0,
         ),
-        ("agent, 2000-row tool turns, tight", 1, 1, 6, tight, 2000),
+        (
+            "agent, 2000-row tool turns, tight",
+            1,
+            1,
+            6,
+            tight,
+            2000,
+            1.0,
+        ),
         (
             "two slots, two chats, tight, 300-row turns",
             2,
@@ -993,14 +1585,22 @@ fn the_rule_leaves_chat_shaped_traffic_where_it_was() {
             4,
             tight,
             300,
+            2.0,
         ),
     ];
     eprintln!(
-        "{:<48} {:>8} {:>8} {:>10} {:>10} {:>8}",
-        "traffic (lever 512 against 0)", "copies", "(off)", "prefilled", "(off)", "skipped"
+        "{:<50} {:>7} {:>6} {:>10} {:>9} {:>7} {:>9} {:>9}",
+        "traffic (lever 512 against 0)",
+        "copies",
+        "(off)",
+        "prefilled",
+        "(off)",
+        "skipped",
+        "read ms",
+        "saved ms"
     );
     let mut got = Vec::new();
-    for (name, chats, slots, turns, gap, user) in cases {
+    for (name, chats, slots, turns, gap, user, arrival_ms) in cases {
         let mk = || -> Vec<Chat> {
             (0..chats)
                 .map(|c| Chat::new(500 + c as u64, rows))
@@ -1008,21 +1608,46 @@ fn the_rule_leaves_chat_shaped_traffic_where_it_was() {
         };
         let on = tape(TAIL, slots, &mut mk(), turns, gap, user);
         let off = tape(0, slots, &mut mk(), turns, gap, user);
+        got.push((name.to_owned(), on, off, chats * turns, arrival_ms));
+    }
+    let on = bulk(TAIL, 40);
+    let off = bulk(0, 40);
+    got.push((
+        "bulk, 256-row items over one prefix".to_owned(),
+        on,
+        off,
+        40,
+        1.0,
+    ));
+    for (name, on, off, requests, arrival_ms) in &got {
+        let read_ms = on.prefilled.saturating_sub(off.prefilled) as f64 * PER_ROW;
+        let saved_ms =
+            off.copies.saturating_sub(on.copies) as f64 * (copy_ms - arrival_ms).max(0.0);
         eprintln!(
-            "{name:<48} {:>8} {:>8} {:>10} {:>10} {:>8}",
+            "{name:<50} {:>7} {:>6} {:>10} {:>9} {:>7} {read_ms:>9.1} {saved_ms:>9.1}",
             on.copies, off.copies, on.prefilled, off.prefilled, on.skipped
         );
         assert_eq!(on.tokens, off.tokens, "{name}: the ids differ");
-        got.push((name, on, off, chats * turns));
+        assert!(
+            read_ms <= saved_ms,
+            "{name}: {read_ms:.1} ms of rows read again for {saved_ms:.1} ms of wait saved"
+        );
+        assert!(
+            on.prefilled.saturating_sub(off.prefilled) <= TAIL * requests,
+            "{name}: more than the bound a request"
+        );
     }
     let by = |name: &str| got.iter().find(|g| g.0 == name).expect("a case");
-    // Cannot get worse: copies and rows read are what they were.
+    // Cannot get worse: copies and rows read are what they were, where the
+    // gap is a human's, a copy lands before the next request, or the tails
+    // are past the bound.
     for name in [
         "one chat, human gaps, 300-row turns",
         "two chats alternating, long gaps, 300-row turns",
         "agent, 2000-row tool turns, tight",
+        "two chats alternating, gap 18 ms, 100-row turns",
     ] {
-        let (_, on, off, _) = by(name);
+        let (_, on, off, _, _) = by(name);
         assert_eq!(
             (on.copies, on.prefilled, on.skipped),
             (off.copies, off.prefilled, 0),
@@ -1030,22 +1655,23 @@ fn the_rule_leaves_chat_shaped_traffic_where_it_was() {
         );
     }
     // A chat that keeps its slot reads nothing the cache would have saved it.
-    let (_, on, off, _) = by("one chat, tight gaps, 300-row turns");
+    let (_, on, off, _, _) = by("one chat, tight gaps, 300-row turns");
     assert_eq!(on.prefilled, off.prefilled);
     assert!(on.copies < off.copies, "{on:?} {off:?}");
-    // Alternating tails of 300 rows: fewer copies, and every return re-reads
-    // at most the bound more than it did.
+    // Alternating tails the wait pays for: fewer copies, and every return
+    // re-reads at most the bound more than it did.
     for name in [
         "two chats alternating, tight, 300-row turns",
+        "two chats alternating, tight, 100-row turns",
         "two slots, two chats, tight, 300-row turns",
     ] {
-        let (_, on, off, requests) = by(name);
+        let (_, on, off, _, _) = by(name);
         assert!(on.copies < off.copies, "{name}: {on:?} {off:?}");
         assert!(on.prefilled >= off.prefilled, "{name}");
-        assert!(
-            on.prefilled - off.prefilled <= TAIL * requests,
-            "{name}: {} rows more over {requests} returns",
-            on.prefilled - off.prefilled
-        );
     }
+    // A bulk job: every item after the first is skipped and none is read again.
+    let (_, on, off, _, _) = by("bulk, 256-row items over one prefix");
+    assert_eq!((on.copies, on.skipped), (1, 39));
+    assert_eq!(off.copies, 40);
+    assert_eq!(on.prefilled, off.prefilled);
 }

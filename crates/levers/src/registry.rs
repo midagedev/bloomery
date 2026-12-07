@@ -151,7 +151,7 @@ const DECODE: &str = "crates/model/src/bin/bloomery-decode.rs";
 const QDOT: &str = "crates/qdot/src/lib.rs";
 const PAGE_HINT: &str = "crates/gpu/src/host/page_hint.rs";
 const SEQSTATE: &str = "crates/runtime/src/seqstate.rs";
-const GENLOOP: &str = "crates/serve/src/genloop.rs";
+const CACHETAIL: &str = "crates/serve/src/cachetail.rs";
 
 /// What an unset name that is no lever means.
 const OWNERS: Unset = Unset::Means("its owner's default");
@@ -2285,23 +2285,27 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         default: Unset::Is("512"),
         doc: "`bloomery-serve`, a seat with a prompt cache (`--cache-ram`): the most rows of a \
               finished request's state the cache may fail to restore for the state not to be \
-              copied. A request ends with its state worth a copy only for what the cache does \
-              not hold already, and a bulk job (one long prefix, many short items over it) \
-              leaves a state the cache restores all but the item's rows of, which the next \
-              item waits for the copy of. The state is not copied when it holds at least \
-              8,192 positions, the cache restores all but at most this many rows of it, and, \
-              where the copy would run off the request path, the next request is predicted \
-              before it would land (the slot's last arrival gaps, 0 with a request queued, \
-              against the bytes of the snapshot at the rate the last copy landed at); where \
-              the copy is taken on the request path, the rows alone decide. The state that \
-              covers the rest is made the most recent, its idle time begun again, as a take \
-              does. A request that wants the rows reads them again. The tokens do not change; \
-              `0` copies as before, the same-binary arm. Each skip is a `cache skip` record \
-              (`why=tail=<rows> limit=<bound> at=<where>`, where being `seal`, `save_held` or \
-              `offer`) and counts in `/metrics`' `prompt_cache_snapshots_skipped_total`.",
+              copied. A bulk job (one long prefix, many short items over it) leaves a state \
+              the cache restores all but the item's rows of, and the next item waits for the \
+              copy of it. The state is not copied when it holds at least 8,192 positions, the \
+              cache restores all but at most this many rows of it, no image lies in those \
+              rows, and the wait the skip avoids is more than 1.1 times what reading the rows \
+              again costs: the wait is the copy's time (the snapshot's bytes at the rate the \
+              last copy ran at) less the slot's predicted gap to its next request (the median \
+              of its last three, 0 with a request queued) where the copy would run off the \
+              request path, the whole copy's time where the request would wait for it; the \
+              read is the rows at the prompt rate of the last prompt calls. With a term \
+              unknown (no gap, no copy, no prompt call yet) or a copy rate 128 skips old the \
+              state is copied. A state handed over or offered without a copy is kept as it is. \
+              The state that covers the rest is made the most recent, its idle time begun \
+              again, as a take does. A request that wants the rows reads them again. The \
+              tokens do not change; `0` copies as before, the same-binary arm. Each skip is a \
+              `cache skip` record (`why=tail=<rows> limit=<bound> at=<where> avoided_ms=<ms> \
+              reread_ms=<ms> copy_est_ms=<ms>`, where being `seal` or `save_held`) and counts \
+              in `/metrics`' `prompt_cache_snapshots_skipped_total`.",
         site: Site::Direct {
             at: &[InPlace {
-                file: GENLOOP,
+                file: CACHETAIL,
                 round: CACHE046,
             }],
             phase: Phase::Load,

@@ -373,17 +373,35 @@ refused: the cache is host memory beside the load, so it always has a budget.
   a shared system prompt stays in the live slot for another question.
 - Saving runs off the request path. `timings.cache_ms` and `/metrics`' `prompt_cache_seconds_total` count the cache's
   work.
-- A finished request's state is not saved when the save would only be in the way. The cache already holds a state
-  that restores all of it but its last `BLOOMERY_CACHE_TAIL` rows (default 512; `0` saves every state, as before), the
-  state is at least 8,192 positions long, and the next request on the slot is expected before the copy would land
-  (from the slot's last three gaps between an end and the next arrival, and the rate of the last copy; a request
-  already queued arrives at once; with no history the state is saved). This is a bulk job's shape: one long prefix
-  and many short items, where a copy of every item's state (61 ms at 9,221 positions) is read by nobody and the next
-  item waits for it. A request that comes back to a state not saved reads those last rows again, at most
-  `BLOOMERY_CACHE_TAIL` of them; what a request restores is otherwise the same. Each skip is one log line
-  (`cache skip positions=N why=tail=ROWS limit=T at=seal|save_held|offer …`), counted in `/metrics`'
-  `prompt_cache_snapshots_skipped_total`, and makes the state that covers the rest the most recent one, so a prefix
-  in use does not age out for want of a copy (a pinned state is left as it is).
+- A finished request's state is not saved when the wait the save would cost the next request is worth more than reading
+  the state's last rows again. This is a bulk job's shape, one long prefix and many short items, where the cache already
+  restores all of each item's state but its few last rows and the next item waits for a copy nobody will read (measured
+  on one RTX 5090 with Qwen4-35B-A3B UD-Q4_K_XL, `docs/cards/cache046-itemladder.card`: a 256-row item over a cached
+  prefix was a 49 ms prompt call at 9,221 positions, the next request then waited 60 ms for the copy, 193 ms at 132,101,
+  and the bulk run made 8.98 and 3.77 items/s with the cache on where `--cache-ram 0` made 19.49 and 13.76). The state
+  is skipped when all of these hold: the cache restores all of it but at most `BLOOMERY_CACHE_TAIL` rows (default 512;
+  `0` saves every state, as before), the state is at least 8,192 positions long, no image lies among the rows the cache
+  does not restore, and
+  `avoided > 1.1 × reread`, where `reread` is those rows times the cost of a prompt row (the time over the rows of the
+  slot's last eight prompts of 32 rows or more) and `avoided` is the wait the skipped copy would have cost the next
+  request: the copy's time (the snapshot's bytes at the rate of the last copy) less the gap to that request where the
+  copy runs on the card's copy stream, the whole copy's time where the request would wait for it on its own path. The
+  gap is the median of the slot's last three gaps from a request's end to the next arrival, 0 with a request already
+  queued. The read is priced as certain, as if the state were asked for again, and the cost of a row carries a call's
+  fixed cost, so the rule errs toward saving. A term not known yet (no gap, no copy timed, no prompt timed) saves
+  the state as before, and so does a copy rate more than 128 skips old: one copy then reads it again.
+  Which seats ask which question: the seats that copy on a stream of their own (Qwen3.8, GLM-5.3, MiniMax-M3, Muse Spark,
+  Mistral Large 4) ask at the end of each request, with the gap, and again on the request path where a request that
+  cuts the slot would take the snapshot itself (with `--parallel` above 1 for any request that cuts the slot's state, with
+  one slot for one that keeps under half of it, and for one served from a cached state), there without a gap; V4.1 and MiMo copy on the
+  request path only, so they ask only there and judge by the rows and their price, with no arrival to predict. A state
+  that is handed over to the cache as it is, with no copy (a slot's parked state given back for a request that cuts it,
+  a slot given up by the turn-taking table), is kept whatever its tail: a skip would avoid nothing and only lose rows.
+  A request that comes back to a state not saved reads those last rows again, at most `BLOOMERY_CACHE_TAIL` of them;
+  what a request restores is otherwise the same. Each skip is one log line (`cache skip positions=N
+  why=tail=ROWS limit=T at=seal|save_held avoided_ms=… reread_ms=… copy_est_ms=… [gap_ms=…] …`), counted once in
+  `/metrics`' `prompt_cache_snapshots_skipped_total`, and makes the state that covers the rest the most recent one with
+  its idle time begun again, so a prefix in use does not age out for want of a copy (a pinned state is left as it is).
 
 **Looking at the cache, and emptying it.** What the server keeps of past requests is of two kinds, each with an id:
 a slot's held sequence on the card (`s0`, `s1`, …) and a saved state in the prompt cache (`p0`, `p1`, …; an id is

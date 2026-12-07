@@ -1273,7 +1273,9 @@ impl Worker {
             if self.sh.stopped() {
                 break;
             }
-            self.slot.set_queued(relock(&self.sh.board).waiting());
+            if self.slot.tail_on() {
+                self.slot.set_queued(relock(&self.sh.board).waiting());
+            }
             if let Err(e) = self.slot.seal(slot) {
                 let f = self.fail(&e);
                 return Err(self.end(f));

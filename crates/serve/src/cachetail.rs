@@ -1,21 +1,62 @@
-//! The tail rule: a finished request's state is not copied when the copy
-//! would only be in the way.
+//! The tail rule: a finished request's state is not copied when the copy would
+//! only be in the way and the rows it saves cost less to read again.
 //!
 //! A bulk job sends one long prefix and many short items over it. The slot
 //! restores the prefix from its own checkpoint, so the state the cache would
 //! save at each item's end (hundreds of MB to GB, copied on the engine's copy
 //! stream) is read by nobody, yet the next item waits for the copy before it
 //! may cut the slot. The cache already holds a state that restores all but the
-//! item's rows, so the copy buys at most those rows, and the rule does not
-//! take it: the rows lost ([`crate::promptcache::PromptCache::lost_tail`]) are
-//! at most `tail`, the state is long enough for a copy to cost (at least
-//! [`FLOOR`] positions), and where a copy runs off the request path the next
-//! request is predicted to arrive before it would land.
+//! item's rows, so the copy buys at most those rows.
 //!
-//! What this file owns is the pure part: the bound's lever, the arrival gaps,
-//! and the decision on numbers ([`skips`]). The slot asks it where it copies
-//! (`Slot::seal`, `Slot::save_held`, `Slot::offer`), and a clause the slot's
-//! history adds goes into [`skips`]'s arguments, not around it.
+//! # The trade
+//!
+//! A skip avoids a wait and risks a re-read, and is taken only when the wait
+//! is the larger by a margin:
+//!
+//! ```text
+//! avoided  >  MARGIN × reread
+//!
+//! avoided  = copy_est − gap      a copy that runs on the engine's copy stream
+//!                                (`Slot::seal`): the next request arrives `gap`
+//!                                after the end and waits for what is left
+//!          = copy_est            a copy taken on the request path
+//!                                (`Slot::save_held`): the request is here and
+//!                                waits for all of it
+//! copy_est = bytes ÷ rate        the bytes the snapshot would hold, at the rate
+//!                                of the last copy that landed or was taken
+//! reread   = rows × per_row      `rows` the cache cannot restore of the state;
+//!                                `per_row` the slot's own prompt rate, ms a row
+//!                                over its last prompts
+//! ```
+//!
+//! `gap` is the median of the slot's last three gaps from an end to the next
+//! arrival (one long pause among short gaps is not a trend, two are), 0 with a
+//! request queued. `reread` is priced as certain, as if the state were wanted
+//! again: any chance below 1 only favours the skip. The prompt rate carries a
+//! call's fixed cost, so it is an upper bound of what a few more rows in a call
+//! that runs anyway cost, and it errs toward the copy. `MARGIN` covers the two
+//! rates' own error.
+//!
+//! The state is copied as it always was when any term is unknown (no gap yet,
+//! no copy landed, no prompt measured, no size for the snapshot), when the
+//! copy rate is older than [`STALE`] skips (a skip ends the copies that would
+//! renew it, so a rate read once by a slow copy would otherwise decide for
+//! good), when the state is under [`FLOOR`] positions, when the rows lost pass
+//! the lever's bound, and when they hold an image span (the read runs the image
+//! encoder again, which rows do not show).
+//!
+//! # Where it is asked
+//!
+//! Where a skip avoids a copy: `Slot::seal` (a copy begun on the copy stream;
+//! the gap is predicted) and `Slot::save_held` for a state the engine would
+//! snapshot on the request path (the copy is all wait, no gap). Never for a
+//! state handed over without a copy (`Slot::save_held` with `away`) or already
+//! snapshotted (`Slot::offer`): there a skip saves nothing and only loses rows.
+//! A state judged at its seal and again at `save_held` counts and logs once.
+//!
+//! What this file owns is the pure part: the lever, the gaps, the rates and the
+//! decision on numbers ([`skips`]). A clause the slot's history adds goes into
+//! [`Ask`], not around [`skips`].
 
 use std::time::{Duration, Instant};
 
@@ -23,15 +64,32 @@ use std::time::{Duration, Instant};
 /// the cache does not keep all of it). Registered in `bloomery-levers`.
 pub(crate) const LEVER: &str = "BLOOMERY_CACHE_TAIL";
 
-/// The bound when the lever is unset: the rows a later request may have to
-/// read again for a state that was not copied. Reading 512 rows is one
-/// prompt call, about as long as the copy it saves a request of 9k positions
-/// waits for, and less at any depth where that wait is longer.
+/// The bound when the lever is unset: the most rows a later request may have to
+/// read again for a state that was not copied.
 pub(crate) const DEFAULT_TAIL: usize = 512;
 
 /// The positions below which a state is always copied: a copy of fewer costs
 /// less than the rows it would save reading again.
 pub(crate) const FLOOR: usize = 8192;
+
+/// How much larger than the re-read the wait a skip avoids must be: 1.1, a
+/// choice (not a fit). The copy time's residual against its linear model was
+/// -1.8 to +2.5 ms (p5 to p95) on copies of about 61 ms, over 3,133 saves
+/// (one RTX 5090, Qwen4-35B-A3B UD-Q4_K_XL; `cache046/bulkdesign` section 1,
+/// derived), and the prompt rate is read off a few prompts: a ratio inside both
+/// errors can be on the other side of 1.
+pub(crate) const MARGIN: f64 = 1.1;
+
+/// The skips a copy rate stays good for: after this many the state is copied
+/// once and the rate read again (0.8 copies in 100 skips).
+pub(crate) const STALE: u32 = 128;
+
+/// The rows below which a prompt says nothing about the rate a row costs: a
+/// call's fixed cost is most of it.
+pub(crate) const MIN_ROWS: usize = 32;
+
+/// The prompts the rate reads.
+const PROMPT_PHASES: usize = 8;
 
 /// The bound as the process's environment holds it: [`DEFAULT_TAIL`] unset.
 ///
@@ -65,11 +123,10 @@ pub(crate) fn parse(v: &str) -> Result<usize, String> {
 pub(crate) struct Gap {
     /// When the slot's last request ended, until the next arrives.
     ended: Option<Instant>,
-    /// The exponential mean of the gaps from an end to the next arrival, in
-    /// ms, with weight 1/2 on the newest: a span of the last three, which a
-    /// run of short gaps pulls down in three arrivals and one long one pushes
-    /// up at once. `None` before any arrival.
-    mean_ms: Option<f64>,
+    /// The last three gaps from an end to the next arrival, in ms, oldest
+    /// first; `seen` of them are set.
+    recent: [f64; 3],
+    seen: usize,
 }
 
 impl Gap {
@@ -79,55 +136,157 @@ impl Gap {
     }
 
     /// A request arrived on the slot at `now`: the time since the last end,
-    /// if one is waiting, joins the mean.
+    /// if one is waiting, joins the gaps.
     pub(crate) fn arrived(&mut self, now: Instant) {
         if let Some(end) = self.ended.take() {
             self.add(now.saturating_duration_since(end));
         }
     }
 
-    /// A gap of `gap` joins the mean.
+    /// A gap of `gap` joins the last three.
     pub(crate) fn add(&mut self, gap: Duration) {
         let ms = gap.as_secs_f64() * 1e3;
-        self.mean_ms = Some(self.mean_ms.map_or(ms, |m| (m + ms) / 2.0));
+        if self.seen < self.recent.len() {
+            self.recent[self.seen] = ms;
+            self.seen += 1;
+        } else {
+            self.recent.rotate_left(1);
+            self.recent[self.recent.len() - 1] = ms;
+        }
     }
 
     /// The gap the next arrival is predicted after, in ms: 0 when requests
     /// are queued (`queued`, one that waits for the slot arrives the moment
-    /// this one ends), else the mean, `None` with no history.
+    /// this one ends), else the median of the last three, so that one gap
+    /// cannot move it alone; with two known the longer, `None` with none.
     pub(crate) fn predicted_ms(&self, queued: usize) -> Option<f64> {
         if queued > 0 {
             return Some(0.0);
         }
-        self.mean_ms
+        match self.seen {
+            0 => None,
+            1 => Some(self.recent[0]),
+            2 => Some(self.recent[0].max(self.recent[1])),
+            _ => {
+                let mut s = self.recent;
+                s.sort_by(f64::total_cmp);
+                Some(s[1])
+            }
+        }
     }
 }
 
-/// The copy stream's rate, the last copy that landed: bytes a ms.
+/// The copy rate, the last copy that landed or was taken: bytes a ms, and the
+/// skips since it was read.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Rate(Option<f64>);
+pub(crate) struct Rate {
+    bytes_per_ms: Option<f64>,
+    skips: u32,
+}
 
 impl Rate {
-    /// A copy of `bytes` landed in `copy_ms` on the copy stream. A copy the
-    /// engine did not time (0 ms) says nothing.
+    /// A copy of `bytes` took `copy_ms`. A copy the engine did not time (0 ms)
+    /// says nothing.
     pub(crate) fn landed(&mut self, bytes: u64, copy_ms: f64) {
         if copy_ms > 0.0 && bytes > 0 {
-            self.0 = Some(bytes as f64 / copy_ms);
+            self.bytes_per_ms = Some(bytes as f64 / copy_ms);
+            self.skips = 0;
         }
     }
 
+    /// A state was not copied: the rate is a skip older.
+    pub(crate) fn skipped(&mut self) {
+        self.skips = self.skips.saturating_add(1);
+    }
+
     /// How long a copy of `bytes` takes at the last rate, in ms; `None` before
-    /// any copy landed.
+    /// any copy was timed, and once the rate is [`STALE`] skips old.
     pub(crate) fn estimate_ms(&self, bytes: u64) -> Option<f64> {
-        self.0.map(|r| bytes as f64 / r)
+        if self.skips >= STALE {
+            return None;
+        }
+        self.bytes_per_ms.map(|r| bytes as f64 / r)
     }
 }
 
-/// The next request's arrival and the copy it would wait for, in ms.
+/// What a row of prompt costs on this engine, read off the last prompts: their
+/// engine time over their rows.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PromptRate {
+    /// `(rows, ms)` of the last [`PROMPT_PHASES`] prompts of at least
+    /// [`MIN_ROWS`] rows, oldest first.
+    phases: Vec<(f64, f64)>,
+    /// A test's own rate, `Some(None)` for none: calls are not read.
+    pinned: Option<Option<f64>>,
+}
+
+impl PromptRate {
+    /// A prompt of `rows` rows took `ms` of engine time, all its calls.
+    pub(crate) fn observe(&mut self, rows: usize, ms: f64) {
+        if self.pinned.is_some() || rows < MIN_ROWS || !(ms.is_finite() && ms > 0.0) {
+            return;
+        }
+        if self.phases.len() == PROMPT_PHASES {
+            self.phases.remove(0);
+        }
+        self.phases.push((rows as f64, ms));
+    }
+
+    /// The ms a prompt row costs, the last prompts' time over their rows;
+    /// `None` before one was measured.
+    pub(crate) fn ms_per_row(&self) -> Option<f64> {
+        if let Some(pinned) = self.pinned {
+            return pinned;
+        }
+        let (rows, ms) = self
+            .phases
+            .iter()
+            .fold((0.0, 0.0), |(r, m), (pr, pm)| (r + pr, m + pm));
+        (rows > 0.0).then(|| ms / rows)
+    }
+
+    /// The rate a test names, or none, whatever the calls take.
+    #[cfg(test)]
+    pub(crate) fn pinned(ms_per_row: Option<f64>) -> PromptRate {
+        PromptRate {
+            phases: Vec::new(),
+            pinned: Some(ms_per_row),
+        }
+    }
+}
+
+/// The wait a skip avoids and the read it risks, in ms.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Wait {
-    pub gap_ms: f64,
+    /// The gap the next arrival is predicted after, for a copy that would run
+    /// off the request path; `None` where the copy is taken on it.
+    pub gap_ms: Option<f64>,
+    /// How long the copy would take.
     pub copy_est_ms: f64,
+    /// What the rows lost cost to read again.
+    pub reread_ms: f64,
+}
+
+impl Wait {
+    /// What the next request no longer waits for.
+    pub(crate) fn avoided_ms(&self) -> f64 {
+        (self.copy_est_ms - self.gap_ms.unwrap_or(0.0)).max(0.0)
+    }
+}
+
+/// What the rule is asked about one state: what the slot knows of it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ask {
+    /// The lever's bound, rows; 0 is off.
+    pub tail: usize,
+    /// The state's positions.
+    pub held: usize,
+    /// The rows of it the cache cannot restore.
+    pub rows: usize,
+    /// Whether an image span lies among those rows.
+    pub media: bool,
+    /// The trade, `None` when a term of it is unknown.
+    pub wait: Option<Wait>,
 }
 
 /// Whether the rule looks at a state of `held` positions at all: the bound is
@@ -136,14 +295,17 @@ pub(crate) fn applies(tail: usize, held: usize) -> bool {
     tail > 0 && held >= FLOOR
 }
 
-/// Whether a state of `held` positions, of which the cache cannot restore
-/// `rows`, is not copied under the bound `tail`.
+/// Whether the state `ask` describes is not copied.
 ///
-/// All of these hold: the rule applies ([`applies`]), the cache restores all
-/// but `rows <= tail`, and, where a copy would run off the request path
-/// (`wait` given), the next request is predicted to arrive before it lands
-/// (`gap_ms < copy_est_ms`). Where the copy is taken on the request path, or
-/// already taken, `wait` is `None` and the rows decide.
-pub(crate) fn skips(tail: usize, held: usize, rows: usize, wait: Option<Wait>) -> bool {
-    applies(tail, held) && rows <= tail && wait.is_none_or(|w| w.gap_ms < w.copy_est_ms)
+/// All of these hold: the rule applies ([`applies`]), the rows lost are at most
+/// the bound and hold no image span, and the wait the skip avoids is more than
+/// [`MARGIN`] times what reading the rows again costs (`wait` known, see the
+/// module's trade).
+pub(crate) fn skips(ask: &Ask) -> bool {
+    applies(ask.tail, ask.held)
+        && ask.rows <= ask.tail
+        && !ask.media
+        && ask
+            .wait
+            .is_some_and(|w| w.avoided_ms() > MARGIN * w.reread_ms)
 }

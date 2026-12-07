@@ -183,6 +183,9 @@ pub(crate) struct Pick {
 pub(crate) struct Lost {
     /// The rows of the state the cache cannot restore.
     pub rows: usize,
+    /// Whether an image span lies among those rows: reading them again runs
+    /// the image encoder, which a count of rows does not show.
+    pub media: bool,
     /// The id and host bytes of the state that restores the rest, `None` when
     /// none restores any.
     cover: Option<(u64, u64)>,
@@ -623,8 +626,10 @@ impl PromptCache {
     /// checkpoint. With no state that keeps any of it, all of `held`.
     pub(crate) fn lost_tail(&self, held: &Held) -> Lost {
         let pick = self.best(held, 0);
+        let kept = pick.map_or(0, |p| p.kept);
         Lost {
-            rows: held.ids.len() - pick.map_or(0, |p| p.kept),
+            rows: held.ids.len() - kept,
+            media: held.media.iter().any(|s| s.end() > kept),
             cover: pick.map(|p| {
                 let e = &self.entries[p.index];
                 (e.id, e.state.n_bytes())
@@ -633,19 +638,19 @@ impl PromptCache {
     }
 
     /// The state `lost` names as the one that covers the rest is made the
-    /// most recent and its idle time begun again, as [`PromptCache::take`]
-    /// does for a state taken back: a state the cache did not copy again
-    /// stands for the one the slot holds, so it must not age, or leave the
-    /// byte budget before, or expire under `--cache-ttl` while it is in use.
-    /// A pinned state is left as it is: it never ages or leaves, and a listing
-    /// shows it where it was.
-    pub(crate) fn touch(&mut self, lost: &Lost) {
+    /// most recent and its idle time begun again at `now`, as
+    /// [`PromptCache::take`] does for a state taken back: a state the cache
+    /// did not copy again stands for the one the slot holds, so it must not
+    /// age, or leave the byte budget before, or expire under `--cache-ttl`
+    /// while it is in use. A pinned state is left as it is: it never ages or
+    /// leaves, and a listing shows it where it was.
+    pub(crate) fn touch(&mut self, lost: &Lost, now: Instant) {
         let Some((id, _)) = lost.cover else { return };
         let Some(i) = self.entries.iter().position(|e| e.id == id && !e.pinned) else {
             return;
         };
         let mut e = self.entries.remove(i);
-        e.used = Instant::now();
+        e.used = now;
         self.changes += 1;
         self.entries.push(e);
     }

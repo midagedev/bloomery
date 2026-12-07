@@ -4,11 +4,16 @@
 # items a cell): the default cache 8.98 items/s at cache_n 9,221 and 3.77 at 132,101; the same lives with
 # --cache-ram 0 (arm S5, no snapshot of a finished item) 19.49 and 13.76 = x2.17 and x3.65.
 # The rule takes the S5 rows without turning the cache off: after the first copy (before the counted items)
-# each item's state is skipped (tail <= 512 rows, state >= 8,192, next arrival predicted before the copy
-# lands).
+# each item's state is skipped (tail <= 512 rows, state >= 8,192, and the wait the skip avoids more than 1.1
+# times the read it risks: avoided = copy - gap, read = lost rows x the prompt's ms a row).
+# The inequality at the ladder's measured terms [derived from the f3a run 1 rows, same card and file; the
+# 260 rows are the d8k item's tail past its checkpoint]: d8k copy 61.0 ms - gap 1.6 = 59.4 ms avoided against
+# 260 rows x 49.36 / 256 = 50.1 ms read (x 1.1 = 55.1): a ratio of 1.19, inside the rule's error; d128k copy
+# 206.4 - gap 13.4 = 193.1 ms against 260 x 58.28 / 256 = 59.2 (a ratio of 3.3). So the d128k cell skips on every item
+# and the d8k cell may copy some: its counter is read, not required.
 # Derived: rule on 9k 19.3..19.5 items/s (+115..+118 % over 8.98); 132k 13.4..13.76 (+255..+265 % over 3.77);
-# a copy every 100 items (61 ms at 9k, 206 ms at 132k) would cost 0.6 ms and 2.1 ms an item. The band is wider
-# than that for a missed first prediction.
+# the copy that reads a stale rate again, one in 128 skips (61 ms at 9k, 206 ms at 132k), costs 0.5 ms and 1.6 ms
+# an item. The band is wider than that for a missed first prediction.
 # The pair is read in one sitting: the card's term is the 132k cell, where the base is slowest; the 9k cell of
 # the same lives is judged against +105..+120 in the decisions.
 kind: ab
@@ -28,14 +33,15 @@ condition: one lease: tools/ref/lease-hold.sh --card docs/cards/cache046-sealski
   5090 alone (no ComfyUI, no /root/bloomery-comfy-hold, no other compute process, checked by the runner at
   each life's start and at the end), no [cold], [cpu-busy] or [other-busy] row among the counted rows, every
   counted row's cache_n constant (the runner's invariant), the rule's lives show the skip counter
-  prompt_cache_snapshots_skipped_total at least 98 of 100 over each depth cell and one 'cache skip' line per
-  skip in the server log, the lever-0 lives show 0, and every cell's 100 answers are equal between the two
+  prompt_cache_snapshots_skipped_total at least 98 of 100 over the d128k cell (the d8k cell's counter is
+  read, not required) and one 'cache skip' line per skip in the server log, the lever-0 lives show 0, and every cell's 100 answers are equal between the two
   lives (the A/A the ladder prints)
 decide-in: land A1 with the lever on by default (the lead's review round, then the PR), and open the bulk-pass
   round B1 on the same sitting's rows: the copy no longer bounds items/s, the 28 ms prompt-call intercept does
-decide-below: read the rule lives' skip lines first: a counter far under 98 per cell, or gap_ms at or above
-  copy_est_ms on the lines, puts the loss in the predictor (the rate before the first landed copy, the gap
-  mean) and the fix in cachetail.rs; a counter at 98 or more with the ratio still under +240 % at 132k puts
+decide-below: read the rule lives' skip lines first: a counter far under 98 at d128k, or avoided_ms not above
+  1.1 x reread_ms on the lines at d8k (the line is the margin), puts the loss in the predictor (the rate
+  before the first landed copy, the gap median, the prompt rate that carries a call's fixed cost) and the fix
+  in cachetail.rs; a counter at 98 or more with the ratio still under +240 % at 132k puts
   the loss in the item's own walk (an nsys of one m = 256 call, the restore term), not the copy, and the card
   is re-derived before another run
 decide-above: credit it only once the lever-0 rows read near the ladder's 3.77 and 8.98 items/s (a slow base
