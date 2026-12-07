@@ -8,47 +8,78 @@
 //! `scores` (the Messages route: the message's own, and a streamed one's `message_delta`):
 //!
 //! ```json
-//! {"field": "label", "basis": "engine_row", "picked": "billing", "mass": 0.9831,
-//!  "options": [{"label": "billing", "logit": 3.1, "p": 0.8808}, {"label": "other", "logit": 1.0, "p": 0.1192}]}
+//! {"field": "/label", "kind": "enum", "basis": "engine_row", "exact": true, "picked": "A",
+//!  "mass": 0.9831, "options": [{"label": "A", "logit": 3.1, "p": 0.8808},
+//!                              {"label": "B", "logit": 1.0, "p": 0.1192}]}
 //! ```
 //!
-//! - `logit` is the engine's own value for the token the option starts with.
+//! What the numbers are, in plain words. They are quantities of one token, the first token of
+//! each option after the run of tokens every option begins with (the reply forces that run, and
+//! the row is the one after it):
+//!
+//! - `logit` is the engine's own value for that token.
 //! - `p` is the softmax of those logits over the options alone ([`decision::answer::probabilities`],
 //!   the formula `/v1/systemone` writes its `probabilities` with).
 //! - `mass` is the options' share of the softmax over the whole vocabulary at that row: how much
-//!   the model wanted to say something outside the options. It is one log-sum-exp over the row
-//!   ([`crate::constrain::Decision::lse`]), taken at the decision and nowhere else.
+//!   of the model's wish lay on the options' first tokens and how much on anything else. It is one
+//!   log-sum-exp over the row ([`crate::constrain::Decision::lse`]), taken at the decision and
+//!   nowhere else.
+//! - `exact` says whether the first token is the whole option. It is `true` when, after the shared
+//!   lead, every option is one token: then `p` is the probability of the label and `mass` the share
+//!   of the whole row the labels hold. It is `false` when any option has later tokens: then `p`
+//!   ranks first tokens, and a different word that starts with the same token counts toward an
+//!   option (a model that wants `technology` puts its weight on the `tech` that starts `technical`),
+//!   so `mass` over-states what the labels hold. For a calibrated abstain use single-token labels
+//!   (letters, digits) and map them to names in the client.
 //! - `picked` is the option the reply took, the walk's pick: it follows the request's sampler, so
 //!   it need not be the largest `p`.
-//! - `field` is the property the options are the value of, where the program's text names it
-//!   (`null` for an array's item and for a markup this does not read).
+//! - `field` is the JSON pointer (RFC 6901) of the property the options are the value of, inside
+//!   the reply's JSON or the forced tool's arguments (`/label`, `/ticket/kind`), where the
+//!   program's text names it; `null` for the choice of a forced call's tool.
+//! - `kind` is `enum` for the options of a property and `tool` for the choice among a forced
+//!   call's tools, which is the first entry of such a reply.
 //!
 //! `basis` says what the numbers are: `engine_row`, the row the engine returned at the decision,
 //! read before `logit_bias`, the output-language filter and every penalty changed the copy the pick
 //! is drawn from, and before the sampling temperature scaled it, so the scores of a request are the
 //! same at any `temperature`, `seed` or `top_p`; only `picked` follows them. The grammar's mask
 //! is the options themselves: `p` and `mass` count the children of the decision's node and no other
-//! token. When the options share a leading run of ids (`refund_part`, `refund_full`), the run is
-//! forced text and the row is the one after it.
+//! token.
 //!
 //! Exact only where one pick tells the options apart: a choice whose options begin with the same
 //! token and part after it is a chain of picks, and a product over a chain is not a distribution.
 //! That request is refused by name (`scores_not_one_pick`), naming two options, before it runs.
-//! A choice made among the branches of an `anyOf` (several programs alive at once) is refused the
-//! same way once the reply has it; a schema with no choice, or no schema, is `scores_need_schema`.
+//! So is a schema that holds an array, an `anyOf`, a nullable value or an optional property beside
+//! an enum or around it, which the reply decides among branches or item by item: the refusal names
+//! the construct found and comes before the engine runs. A schema with no choice, or no schema, is
+//! `scores_need_schema`. A route that cannot return scores answers `scores_unsupported_route`.
 //!
 //! The request keeps the schema jump: the row is read where the jump arm already reads it, so the
 //! request makes the engine calls the same request without `scores` makes, and a request without
-//! `scores` pays nothing.
+//! `scores` pays nothing. A reply that ends before it makes a decision (`max_tokens` spent in the
+//! text that comes first) carries `scores: []`: nothing was decided. A decision made and the reply
+//! cut after it keeps its entry.
 
 use serde_json::{Map, Number, Value, json};
 
 use super::{ApiError, engine_error, invalid, json_type};
-use crate::constrain::{Constraint, Decision as Picked, Watch};
-use crate::genloop::{GenParams, Outcome};
+use crate::constrain::{Constraint, Decision as Picked, PickError, Watch};
+use crate::genloop::{GenParams, Jump, Outcome};
+use crate::http::Request;
 
 /// What the numbers of an entry are, the entry's `basis`.
 pub(crate) const BASIS: &str = "engine_row";
+
+/// The routes that generate and return no `scores`: they refuse the field by name rather than
+/// answer without what the request asked for. The routes that return it are the chat route and
+/// the Anthropic messages route; a route that only counts or tokenizes reads no `scores`.
+const UNSUPPORTED: [&str; 5] = [
+    "/completion",
+    "/completions",
+    "/v1/completions",
+    "/v1/responses",
+    "/responses",
+];
 
 /// A pick that does not make a distribution of the options.
 #[derive(Debug, PartialEq)]
@@ -154,7 +185,9 @@ impl<'a> ChoiceScores<'a> {
             .collect();
         Ok(json!({
             "field": self.pick.field.as_deref(),
+            "kind": if self.pick.tool { "tool" } else { "enum" },
             "basis": BASIS,
+            "exact": self.pick.exact,
             "options": options,
             "picked": label(self.picked),
             "mass": number(mass),
@@ -218,12 +251,24 @@ pub(super) fn attach(b: &Map<String, Value>, ps: &mut [GenParams]) -> Result<(),
         ));
     };
     match c.checked_picks() {
-        Err(why) => {
+        Err(PickError::Chain(why)) => {
             return Err(refusal(
                 "scores_not_one_pick",
                 format!(
                     "scores needs options told apart by one token: {why}; use short distinct \
                      labels (A, B, C) as the options"
+                ),
+            ));
+        }
+        Err(PickError::Branches(found)) => {
+            return Err(refusal(
+                "scores_not_one_pick",
+                format!(
+                    "scores reads one decision from one row for each enum, and the schema holds \
+                     {found}: the reply decides among branches or item by item there, which no \
+                     one row scores; keep the enums in required properties of plain objects and \
+                     leave arrays, anyOf, nullable values and optional properties out of a \
+                     request that asks for scores"
                 ),
             ));
         }
@@ -244,13 +289,21 @@ pub(super) fn attach(b: &Map<String, Value>, ps: &mut [GenParams]) -> Result<(),
     Ok(())
 }
 
+/// How many decisions the walk made: the count the constrained request keeps in its timings, on the
+/// jump arm and on the step arm alike (a request that reads every row, `logprobs`, takes the
+/// step arm and makes the same decisions), else the picks the watch recorded.
+fn decisions_made(jump: Option<&Jump>, recorded: usize) -> usize {
+    jump.map_or(recorded, |j| j.decisions)
+}
+
 /// Writes the finished generation `o` of `p`'s `scores` into `target`, the choice's object (the
 /// Messages route's message), when `p` asked for them: one entry per decision, in the reply's
 /// order. A request that did not ask leaves `target` as it is.
 ///
 /// A decision the walk made among several programs at once (an `anyOf`'s branches, a nullable
 /// value) was recorded by none, so a reply that made one is refused by name, never given with
-/// fewer entries than it decided.
+/// fewer entries than it decided. [`attach`] refuses the schemas that can make one before the
+/// engine runs; this count stands behind it for a program that check does not see.
 pub(super) fn add(p: &GenParams, o: &Outcome, target: &mut Value) -> Result<(), ApiError> {
     let Some(watch) = p
         .constraint
@@ -261,7 +314,7 @@ pub(super) fn add(p: &GenParams, o: &Outcome, target: &mut Value) -> Result<(), 
         return Ok(());
     };
     let picks = watch.take();
-    let made = o.timings.jump.map_or(picks.len(), |j| j.decisions);
+    let made = decisions_made(o.timings.jump.as_ref(), picks.len());
     if made != picks.len() {
         return Err(refusal(
             "scores_not_one_pick",
@@ -284,6 +337,32 @@ pub(super) fn add(p: &GenParams, o: &Outcome, target: &mut Value) -> Result<(), 
     Ok(())
 }
 
+/// The refusal of a `scores: true` request to a route that returns none ([`UNSUPPORTED`]), a 400
+/// `scores_unsupported_route` naming the route; every other request passes. A body that does not
+/// spell `"scores"` is not parsed here.
+pub(super) fn route_refusal(route: &str, req: &Request) -> Result<(), ApiError> {
+    if !UNSUPPORTED.contains(&route)
+        || !std::str::from_utf8(&req.body).is_ok_and(|text| text.contains("\"scores\""))
+    {
+        return Ok(());
+    }
+    // A body that is no JSON object is the route's own error to name.
+    let Ok(Value::Object(b)) = serde_json::from_slice::<Value>(&req.body) else {
+        return Ok(());
+    };
+    if !requested(&b)? {
+        return Ok(());
+    }
+    Err(refusal(
+        "scores_unsupported_route",
+        format!(
+            "POST {route} does not return scores: send the request to POST /v1/chat/completions \
+             or POST /v1/messages with a response_format of type json_schema, or a tool_choice \
+             that forces a call"
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -299,15 +378,15 @@ mod tests {
     use crate::script::{ScriptFilter, ScriptSet};
 
     /// The vocabulary of the byte-level mock: its six specials and a token a byte.
-    fn n_vocab() -> usize {
+    pub(super) fn n_vocab() -> usize {
         MockTokenizer.n_vocab()
     }
 
     /// An engine that counts the calls the server makes of it.
-    struct Counting {
-        rows: Rows,
-        nexts: Arc<AtomicUsize>,
-        prefills: Arc<AtomicUsize>,
+    pub(super) struct Counting {
+        pub(super) rows: Rows,
+        pub(super) nexts: Arc<AtomicUsize>,
+        pub(super) prefills: Arc<AtomicUsize>,
     }
 
     impl Engine for Counting {
@@ -339,16 +418,16 @@ mod tests {
     }
 
     /// The enum of the tests: three options that begin with three different bytes.
-    const LABELS: [&str; 3] = ["billing", "technical", "other"];
+    pub(super) const LABELS: [&str; 3] = ["billing", "technical", "other"];
 
     /// A schema of one string enum property `key` over `options`.
-    fn schema_of(key: &str, options: &[&str]) -> Value {
+    pub(super) fn schema_of(key: &str, options: &[&str]) -> Value {
         json!({"type": "object", "properties": {key: {"type": "string", "enum": options}},
                "required": [key]})
     }
 
     /// The chat body for `schema`, with `extra`'s fields beside the request's own.
-    fn chat(schema: &Value, extra: Value) -> Value {
+    pub(super) fn chat(schema: &Value, extra: Value) -> Value {
         let mut body = json!({
             "messages": [{"role": "user", "content": "hi"}],
             "response_format": {"type": "json_schema",
@@ -362,7 +441,7 @@ mod tests {
 
     /// The row after `"label": "`: the three options' tokens at `logits` and the token of `zzz`,
     /// which the schema does not allow, at 2.0.
-    fn label_rows(logits: [f32; 3]) -> Vec<Rule> {
+    pub(super) fn label_rows(logits: [f32; 3]) -> Vec<Rule> {
         vec![(
             "\"label\": \"".into(),
             vec![
@@ -374,18 +453,26 @@ mod tests {
         )]
     }
 
-    fn server(engine: Box<dyn Engine>, filter: Option<ScriptFilter>) -> std::net::SocketAddr {
+    pub(super) fn server(
+        engine: Box<dyn Engine>,
+        filter: Option<ScriptFilter>,
+    ) -> std::net::SocketAddr {
         let (addr, _state, _end) = spawn_with(engine, mock_config(), filter);
         addr
     }
 
     /// One POST to a fresh server over [`Rows`] of `rules`: the status and the JSON body.
-    fn post(rules: &[Rule], path: &str, body: &Value) -> (u16, Value) {
+    pub(super) fn post(rules: &[Rule], path: &str, body: &Value) -> (u16, Value) {
         post_on(mock_config(), rules, path, body)
     }
 
     /// [`post`] on a server of `config`.
-    fn post_on(config: ServerConfig, rules: &[Rule], path: &str, body: &Value) -> (u16, Value) {
+    pub(super) fn post_on(
+        config: ServerConfig,
+        rules: &[Rule],
+        path: &str,
+        body: &Value,
+    ) -> (u16, Value) {
         let (addr, _state, _end) = spawn_with(Box::new(Rows::new(rules)), config, None);
         let (status, text) = roundtrip(addr, "POST", path, &[], &body.to_string());
         let v = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
@@ -393,14 +480,14 @@ mod tests {
     }
 
     /// The configuration that serves Qwen3.8's template, whose tool-call markup the server parses.
-    fn qwen_config() -> ServerConfig {
+    pub(super) fn qwen_config() -> ServerConfig {
         ServerConfig {
             chat_template: include_str!("../tests/fixtures/qwen38-chat-template.jinja").to_owned(),
             ..mock_config()
         }
     }
 
-    fn softmax(l: &[f64]) -> Vec<f64> {
+    pub(super) fn softmax(l: &[f64]) -> Vec<f64> {
         let max = l.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let sum: f64 = l.iter().map(|x| (x - max).exp()).sum();
         l.iter().map(|x| (x - max).exp() / sum).collect()
@@ -408,20 +495,20 @@ mod tests {
 
     /// The options' share of a row that holds `options` and `outside` raised and every other id
     /// at -8, of `n_vocab` ids: by hand, in f64.
-    fn share(options: &[f64], outside: &[f64], n_vocab: usize) -> f64 {
+    pub(super) fn share(options: &[f64], outside: &[f64], n_vocab: usize) -> f64 {
         let raised: Vec<f64> = options.iter().chain(outside).copied().collect();
         let rest = (n_vocab - raised.len()) as f64 * (-8.0f64).exp();
         let z: f64 = raised.iter().map(|x| x.exp()).sum::<f64>() + rest;
         options.iter().map(|x| x.exp()).sum::<f64>() / z
     }
 
-    fn close(got: &Value, want: f64, what: &str) {
+    pub(super) fn close(got: &Value, want: f64, what: &str) {
         let got = got.as_f64().unwrap_or_else(|| panic!("{what}: {got}"));
         assert!((got - want).abs() < 1e-6, "{what}: {got} against {want}");
     }
 
     /// The options of an entry: labels, logits and `p`.
-    fn options(entry: &Value) -> Vec<(String, f64, f64)> {
+    pub(super) fn options(entry: &Value) -> Vec<(String, f64, f64)> {
         entry["options"]
             .as_array()
             .unwrap_or_else(|| panic!("{entry}"))
@@ -458,7 +545,12 @@ mod tests {
             .unwrap_or_else(|| panic!("{got}"));
         assert_eq!(scores.len(), 1, "{got}");
         let e = &scores[0];
-        assert_eq!(e["field"], "label");
+        assert_eq!(e["field"], "/label");
+        assert_eq!(e["kind"], "enum");
+        assert_eq!(
+            e["exact"], false,
+            "billing, technical and other are several tokens each"
+        );
         assert_eq!(e["basis"], "engine_row");
         assert_eq!(e["picked"], "billing");
         let want_p = softmax(&logits.map(f64::from));
@@ -693,7 +785,7 @@ mod tests {
             .iter()
             .map(|e| e["field"].as_str().unwrap())
             .collect();
-        assert_eq!(fields, ["department", "urgency", "outage"]);
+        assert_eq!(fields, ["/department", "/urgency", "/outage"]);
         let picked: Vec<&str> = scores
             .iter()
             .map(|e| e["picked"].as_str().unwrap())
@@ -717,7 +809,7 @@ mod tests {
     }
 
     /// The `data:` objects of a chat stream, in order, `[DONE]` left out.
-    fn chunks(text: &str) -> Vec<Value> {
+    pub(super) fn chunks(text: &str) -> Vec<Value> {
         text.split("\n\n")
             .filter_map(|f| f.strip_prefix("data: "))
             .filter(|d| *d != "[DONE]")
@@ -964,7 +1056,7 @@ mod tests {
         let e = &whole["scores"][0];
         assert_eq!(
             (&e["field"], &e["picked"], &e["basis"]),
-            (&json!("label"), &json!("billing"), &json!("engine_row")),
+            (&json!("/label"), &json!("billing"), &json!("engine_row")),
             "{whole}"
         );
         let want_p = softmax(&[3.0, 1.0, 0.0]);
@@ -1009,3 +1101,7 @@ mod tests {
         assert_eq!(refused["error"]["type"], "scores_need_schema", "{text}");
     }
 }
+
+#[cfg(test)]
+#[path = "scores/follow_ups.rs"]
+mod follow_ups;

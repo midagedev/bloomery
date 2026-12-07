@@ -462,9 +462,8 @@ impl Collector {
             self.fault = Some(RowError::NoFinite);
             return;
         }
-        let sum: f64 = row.iter().map(|&l| f64::from((l - max).exp())).sum();
         self.max = max;
-        self.ln_sum = sum.ln();
+        self.ln_sum = crate::constrain::exp_sum(row, max).ln();
     }
 
     /// Holds the value of `id`, the id taken from the row last read (`row`,

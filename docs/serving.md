@@ -1197,6 +1197,69 @@ Structured output is served for `response_format` of type `json_schema` or `json
   property name is written as `\u003c`. A raw string in a tool call's XML markup is one line (Qwen) or holds no `<`
   (GLM, DSML); a raw constant or option with a `<` is a 400.
 
+### 11.5 Choice scores
+
+`"scores": true` on `POST /v1/chat/completions` and `POST /v1/messages` returns what the model's row said at each enum
+decision of a structured reply (section 11.4): a `response_format` of type `json_schema`, or a `tool_choice` that forces
+a call. `false` or `null` asks for nothing, a value that is not a boolean is a 400, and a request without the field is
+answered as before and pays nothing. A request with scores keeps the schema jump: the row is the one the jump arm
+already reads, so the engine makes the calls the same request without `scores` makes. A request that also asks for
+`logprobs` or sets a penalty takes the step arm, and its scores are the same numbers.
+
+- **Where it is.** Chat: `choices[i].scores`, and on a stream the chunk of that choice that carries `finish_reason`
+  (`n` above 1 scores each choice by its own decisions). Messages: the message's own top-level `scores`, and on a stream
+  the `message_delta` event. One entry per enum decision, in the reply's order. A boolean and an integer enum count; a
+  forced call of several tools starts with the entry of the tool choice.
+- **An entry.** `field` is the JSON pointer (RFC 6901) of the property the options are the value of, inside the reply's
+  JSON or the forced tool's arguments (`/label`, `/ticket/kind`; `~` and `/` in a name are `~0` and `~1`), and `null`
+  for the choice of a tool. `kind` is `enum` or `tool`. `basis` is `engine_row`: the numbers are the engine's row at the
+  decision, read before `logit_bias`, the output-language filter and the penalties changed the copy the pick is drawn
+  from, and before the temperature scaled it, so they are the same at any `temperature`, `seed` or `top_p`. `picked` is
+  the option the reply took; it follows the request's sampler, so it need not be the option with the largest `p`.
+  `options` lists each option in the schema's order with its `label`, its `logit` and its `p`. `exact` and `mass` are
+  explained next.
+- **What `p` and `mass` are.** They are quantities of one token: the first token of each option, after the run of
+  tokens every option begins with (the reply forces that run, and the row is the one after it). `logit` is the engine's
+  value for that token, `p` is the softmax of those logits over the options alone, and `mass` is the share of the
+  softmax over the whole vocabulary that those tokens hold, so it says how much of the model's weight lay on the options
+  and how much on anything else. `exact` is `true` when, after the shared run, every option is one token. Then `p` is
+  the probability of the label and `mass` the share of the whole row the labels hold. It is `false` when any option has
+  later tokens. Then `p` ranks first tokens: a different word that starts with the same token counts toward an option
+  (a model that wants `technology` puts its weight on the `tech` that starts `technical`), and `mass` over-states what
+  the labels hold. The later tokens of a label are forced and are not scored.
+- **Calibrated abstain.** Use single-token labels, letters or digits, and map them to names in the client: `A` for
+  billing, `B` for technical, `X` for none of these. Then `p` of `X` is the model's own abstain probability among the
+  options, and a low `mass` says the model wanted a token outside all of them. Read the thresholds off your own labelled
+  data. A bulk client sends one request a row, the same way, and reads `scores[0]` of each.
+- **Refused before the engine runs** (400, `param: "scores"`, each by its `type`):
+  - `scores_need_schema`: no JSON schema or forced call, `json_object`, a `tool_choice` that waits for the model's call
+    (`auto`), or a schema with no enum of two options or more (a boolean counts as two).
+  - `scores_not_one_pick`: two options that begin with the same token and part after it, which the message names (use
+    short distinct labels); or a schema with an array, an `anyOf`, a nullable value or an optional property, which the
+    reply decides among branches or item by item. The message names the construct found. Keep the enums in required
+    properties of plain objects. A reason, a label and a confidence in required properties is one entry.
+  - `scores_unsupported_route`: the field sent to `POST /completion`, `/v1/completions` or `/v1/responses`, which return
+    no scores. A route that only counts or tokenizes is not refused for it.
+- **Where the entries stop.** A reply that ends before it makes a decision (`max_tokens` spent in the text that comes
+  first, `finish_reason` `length`) carries `scores: []`: nothing was decided. A decision made and the reply cut after it
+  keeps its entry. A row the model could not evaluate (a NaN or an infinity at the options or in the row) is a 500
+  that names the decision; no entry carries a `null`.
+
+An example, with single-letter labels and scripted rows of the server's test engine (not a model's numbers), the request
+`{"messages": [...], "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema":
+{"type": "object", "properties": {"label": {"type": "string", "enum": ["A", "B", "C"]}}, "required": ["label"]}}},
+"scores": true}` and the choice it answers with:
+
+```json
+{"finish_reason": "stop", "index": 0,
+ "message": {"role": "assistant", "content": "{\"label\": \"A\"}"},
+ "scores": [{"field": "/label", "kind": "enum", "basis": "engine_row", "exact": true,
+             "options": [{"label": "A", "logit": 3.0, "p": 0.8437947},
+                         {"label": "B", "logit": 1.0, "p": 0.1141952},
+                         {"label": "C", "logit": 0.0, "p": 0.042010065}],
+             "picked": "A", "mass": 0.76100564}]}
+```
+
 ## 12. Limits
 
 - **Hardware.** sm_86 or newer NVIDIA GPUs and driver R580 or newer (CUDA 13). The x86-64 archive carries sm_86 PTX,

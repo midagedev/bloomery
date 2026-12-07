@@ -1841,6 +1841,7 @@ fn route(state: &Arc<State>, req: &Request, w: &mut TcpStream) -> io::Result<boo
         ("POST", "/cache/clear") => return cacheapi::clear(state, req, w),
         ("POST", "/residency/reset") => return residency_reset(state, req, w),
         ("POST", "/shutdown") => return post_shutdown(state, req, w),
+        ("POST", p) if let Err(e) = scores::route_refusal(p, req) => Err(e),
         ("POST", path::COMPLETION | "/completions") => return completion(state, req, w),
         ("POST", path::COMPLETIONS) => return oaicompl::completions(state, req, w),
         ("POST", path::CHAT | "/chat/completions") => return chat(state, req, w),

@@ -155,8 +155,13 @@ enum Step {
     Num {
         integer: bool,
     },
-    /// The walk goes on in each program, then after this step.
-    Fork(Vec<Arc<Program>>),
+    /// The walk goes on in each program, then after this step. `array` is
+    /// set where the fork is a JSON array's (no item or one more), not an
+    /// anyOf's or an optional property's.
+    Fork {
+        progs: Vec<Arc<Program>>,
+        array: bool,
+    },
     /// After an item: `close` and on past this step, or `more` (the next
     /// item) and back to this step.
     Rep {
@@ -194,12 +199,15 @@ struct Trie {
     nodes: Vec<Node>,
     /// The continuation of each option, by option.
     subs: Vec<Option<Arc<Program>>>,
-    /// Each option's text as the reply spells it, by option ([`option_text`]
-    /// reads it as a person does).
+    /// Each option's text as a reader of the reply sees it, by option
+    /// ([`read_label`]).
     labels: Arc<[String]>,
-    /// The property the options are the value of, read off the text before
-    /// the choice ([`field_before`]); `None` where that text names none.
+    /// The JSON pointer of the value the options are ([`pointers`]); `None`
+    /// where no key leads to the choice.
     field: Option<Arc<str>>,
+    /// Whether the options are a forced call's tools, each with its own
+    /// continuation, and not the values of one property.
+    tool: bool,
 }
 
 impl Trie {
@@ -366,6 +374,9 @@ pub(crate) fn compile(parts: &[Part], env: &Env<'_>) -> Result<Program, Refusal>
 /// first step (an option of a fork, what follows a string or a number, or a
 /// watched call's program, which the text after its opener enters).
 pub(super) fn compile_in(parts: &[Part], env: &Env<'_>, reached: bool) -> Result<Program, Refusal> {
+    // Each choice's pointer, by the choice's place among the choices (merging
+    // texts moves no choice).
+    let mut pointers = pointers(parts).into_iter();
     let parts = merged(parts);
     let mut steps = Vec::new();
     let mut reach = reached;
@@ -400,14 +411,15 @@ pub(super) fn compile_in(parts: &[Part], env: &Env<'_>, reached: bool) -> Result
                         "internal: a choice with continuations is not last in its list".to_owned(),
                     ));
                 }
-                let mut t = trie(alts, env)?;
-                t.field = i
-                    .checked_sub(2)
-                    .and_then(|before| match &parts[before] {
-                        Part::Text(text) => field_before(text),
-                        _ => None,
-                    })
-                    .map(Arc::from);
+                // The options are a JSON string's body where the program writes
+                // a quote on each side of the choice.
+                let quoted = matches!(
+                    i.checked_sub(2).map(|before| &parts[before]),
+                    Some(Part::Text(before)) if before.ends_with('"')
+                ) && matches!(parts.get(i), Some(Part::Text(after)) if after.starts_with('"'));
+                let mut t = trie(alts, env, quoted)?;
+                // A forced call's tool is no property's value.
+                t.field = pointers.next().flatten().filter(|_| !t.tool).map(Arc::from);
                 steps.push(Step::Pick(t));
                 reach = false;
             }
@@ -541,7 +553,10 @@ fn fork(part: &Part, pre: &str, post: &str, env: &Env<'_>) -> Result<Step, Refus
                     compile_in(&parts, env, true).map(Arc::new)
                 })
                 .collect::<Result<_, Refusal>>()?;
-            Ok(Step::Fork(progs))
+            Ok(Step::Fork {
+                progs,
+                array: false,
+            })
         }
         Part::List { item } => {
             let mut body = merged(item);
@@ -579,16 +594,21 @@ fn fork(part: &Part, pre: &str, post: &str, env: &Env<'_>) -> Result<Step, Refus
             };
             let mut first = item_after(format!("{pre}[{lead}"))?;
             first.push(rep);
-            Ok(Step::Fork(vec![
-                text_program(&format!("{pre}[]{post}"), env)?,
-                Arc::new(Program { steps: first }),
-            ]))
+            Ok(Step::Fork {
+                progs: vec![
+                    text_program(&format!("{pre}[]{post}"), env)?,
+                    Arc::new(Program { steps: first }),
+                ],
+                array: true,
+            })
         }
         _ => Err(refuse("internal: a fork of no options".to_owned())),
     }
 }
 
-fn trie(alts: &[Alt], env: &Env<'_>) -> Result<Trie, Refusal> {
+/// `alts` as a choice's trie; `quoted` says the program writes the options
+/// between a JSON string's quotes.
+fn trie(alts: &[Alt], env: &Env<'_>, quoted: bool) -> Result<Trie, Refusal> {
     if alts.is_empty() {
         return Err(refuse("a choice with no option".to_owned()));
     }
@@ -645,55 +665,98 @@ fn trie(alts: &[Alt], env: &Env<'_>) -> Result<Trie, Refusal> {
     Ok(Trie {
         nodes,
         subs,
-        labels: alts.iter().map(|a| a.text.clone()).collect(),
+        labels: alts.iter().map(|a| read_label(&a.text, quoted)).collect(),
         field: None,
+        tool: alts.iter().any(|a| !a.then.is_empty()),
     })
 }
 
 /// An option's text as a reader of the reply sees it: the JSON string the
-/// escaped body spells, or the body itself when it is not a string's (a
-/// number, `true`).
-fn option_text(body: &str) -> String {
+/// escaped body spells where the program writes it between a string's quotes
+/// (`quoted`), else the body itself — a number, `true`, or a raw value's text,
+/// which no escape touched (`C:\temp` is those characters).
+fn read_label(body: &str, quoted: bool) -> String {
+    if !quoted {
+        return body.to_owned();
+    }
     serde_json::from_str::<String>(&format!("\"{body}\"")).unwrap_or_else(|_| body.to_owned())
 }
 
-/// The property a choice is the value of, from the forced text just before
-/// it: the key of a JSON property (`"label": "`), of Qwen's `<parameter=KEY>`,
-/// GLM's `<arg_key>KEY</arg_key><arg_value>` and the `name="KEY"` of a DSML or
-/// ATEM parameter. `None` where the text ends in none of them (an array's
-/// item, a format this does not spell).
-fn field_before(text: &str) -> Option<String> {
+/// The JSON pointer (RFC 6901) of each choice of `parts`, in order: the keys
+/// down from the root of the value the list writes, read off the texts the
+/// schema spells an object in — `{`, a member's `"key": ` and `}` — and the tag
+/// of a chat format's parameter before its value. `None` where no key leads to
+/// the choice (a forced call's tool, an array's item). A choice inside an
+/// anyOf, an optional property or an array is compiled from a list of its own,
+/// so its pointer starts there.
+fn pointers(parts: &[Part]) -> Vec<Option<String>> {
+    // The parameter a chat format's markup opened, outside any object, and
+    // the key of the member each open object stands at.
+    let mut root: Option<String> = None;
+    let mut keys: Vec<Option<String>> = Vec::new();
+    let mut out = Vec::new();
+    for part in parts {
+        match part {
+            Part::Text(t) if t == "{" => keys.push(None),
+            Part::Text(t) if t == "}" => {
+                keys.pop();
+            }
+            Part::Text(t) => match keys.last_mut() {
+                Some(at) => {
+                    if let Some(key) = member_key(t) {
+                        *at = Some(key);
+                    }
+                }
+                None => {
+                    if let Some(key) = markup_key(t) {
+                        root = Some(key);
+                    }
+                }
+            },
+            Part::Pick(_) => out.push(pointer(root.as_deref(), &keys)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `root` and `keys` as a JSON pointer, `None` where an open object stands at
+/// no member or no key leads anywhere.
+fn pointer(root: Option<&str>, keys: &[Option<String>]) -> Option<String> {
+    let keys = keys.iter().map(|k| k.as_deref());
+    let mut out = String::new();
+    for key in root.map(Some).into_iter().chain(keys) {
+        out.push('/');
+        out.push_str(&key?.replace('~', "~0").replace('/', "~1"));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The key of the member a text writes: `"key": `, after `, ` where it is not
+/// the object's first.
+fn member_key(text: &str) -> Option<String> {
+    let t = text.strip_prefix(", ").unwrap_or(text);
+    let inner = t.strip_prefix('"')?.strip_suffix("\": ")?;
+    serde_json::from_str::<String>(&format!("\"{inner}\""))
+        .ok()
+        .filter(|key| !key.is_empty())
+}
+
+/// The parameter a chat format's tag names where a text ends in one: Qwen's
+/// `<parameter=KEY>`, GLM's `<arg_key>KEY</arg_key><arg_value>`, and the
+/// `name="KEY"` of a DSML or ATEM parameter. `None` for any other text.
+fn markup_key(text: &str) -> Option<String> {
     let t = text.trim_end_matches([' ', '\n']);
     let key = if let Some(head) = t.strip_suffix("<arg_value>") {
-        let head = head.strip_suffix("</arg_key>")?;
-        head.rsplit_once("<arg_key>")?.1.to_owned()
-    } else if let Some(head) = t.strip_suffix('>') {
-        match head.rsplit_once("<parameter=") {
-            Some((_, key)) if !key.contains(['<', '>']) => key.to_owned(),
-            _ => {
-                let (_, rest) = head.rsplit_once(" name=\"")?;
-                rest.split_once('"')?.0.to_owned()
-            }
-        }
+        head.strip_suffix("</arg_key>")?.rsplit_once("<arg_key>")?.1
     } else {
-        // `"key": ` or, with a string's opening quote, `"key": "`.
-        let t = t.strip_suffix('"').unwrap_or(t);
-        let t = t
-            .trim_end()
-            .strip_suffix(':')?
-            .trim_end()
-            .strip_suffix('"')?;
-        let mut open = None;
-        for (at, c) in t.char_indices().rev() {
-            let slashes = t[..at].bytes().rev().take_while(|&b| b == b'\\').count();
-            if c == '"' && slashes % 2 == 0 {
-                open = Some(at);
-                break;
-            }
+        let head = t.strip_suffix('>')?;
+        match head.rsplit_once("<parameter=") {
+            Some((_, key)) if !key.contains(['<', '>']) => key,
+            _ => head.rsplit_once(" name=\"")?.1.split_once('"')?.0,
         }
-        option_text(&t[open? + 1..])
     };
-    (!key.is_empty()).then_some(key)
+    (!key.is_empty()).then(|| key.to_owned())
 }
 
 /// A free string's step, and the bytes of the text after it the step holds.
@@ -837,26 +900,31 @@ pub(crate) struct Decision {
     pub kids: Vec<Kid>,
     /// The child taken.
     pub picked: u32,
-    /// The text of each option of the choice as the reply spells it, by option
-    /// ([`Kid::option`]; [`option_text`] reads it as a person does).
+    /// The text of each option of the choice as a reader of the reply sees it,
+    /// by option ([`Kid::option`]; [`read_label`]).
     pub labels: Arc<[String]>,
-    /// The property the options are the value of, where the program's text
-    /// names it ([`field_before`]).
+    /// The JSON pointer of the value the options are, where the program's text
+    /// names it ([`pointers`]); `None` for a forced call's tool.
     pub field: Option<Arc<str>>,
     /// The log-sum-exp of the engine's whole row at the decision
     /// ([`log_sum_exp`]), `Some` only where the watch asked for it
     /// ([`Watch::with_mass`]).
     pub lse: Option<f32>,
+    /// Whether every option is one token after the leading run the options
+    /// share: then a child's logit is its option's and the row's mass at the
+    /// children is the labels' own. With a longer option the children are first
+    /// tokens only.
+    pub exact: bool,
+    /// Whether the options are a forced call's tools and not the values of one
+    /// property.
+    pub tool: bool,
 }
 
 impl Decision {
-    /// Option `option`'s text as a person reads it: the JSON string its body
-    /// spells, or the body itself for a number or a boolean. Empty for an
-    /// index past the options.
+    /// Option `option`'s text as a person reads it ([`read_label`]). Empty for
+    /// an index past the options.
     pub(crate) fn label(&self, option: usize) -> String {
-        self.labels
-            .get(option)
-            .map_or_else(String::new, |body| option_text(body))
+        self.labels.get(option).cloned().unwrap_or_default()
     }
 }
 
@@ -892,14 +960,18 @@ impl Watch {
     }
 }
 
+/// The sum of `exp(x - max)` over `row`, in `f64`: the one pass over a row's
+/// vocabulary that its log-sum-exp costs, the owner of both readers of it
+/// ([`log_sum_exp`] and the logprobs collector, which has `max` from the loop
+/// that checks the row). `max` is the row's largest finite value.
+pub(crate) fn exp_sum(row: &[f32], max: f32) -> f64 {
+    row.iter().map(|&l| f64::from((l - max).exp())).sum()
+}
+
 /// The natural log of the sum of `exp` over `row`: `max + ln Σ exp(x - max)`.
 /// NaN when the row holds a NaN, or no finite value, never a number made up
-/// of the rest.
-///
-/// The sum is the one host pass a decision's `mass` costs, over the whole
-/// vocabulary: eight `f32` lanes, each block of 1,024 added to an `f64`, so
-/// the rounding of a 250,000-term sum stays far under the `f32` result's own
-/// (0.40 ms on an M-series Mac over 248,320 floats, release).
+/// of the rest. A decision's `mass` pays this one pass over the whole
+/// vocabulary ([`exp_sum`]).
 pub(crate) fn log_sum_exp(row: &[f32]) -> f32 {
     let mut max = f32::NEG_INFINITY;
     let mut nan = false;
@@ -910,19 +982,7 @@ pub(crate) fn log_sum_exp(row: &[f32]) -> f32 {
     if nan || !max.is_finite() {
         return f32::NAN;
     }
-    let mut total = 0.0f64;
-    for block in row.chunks(1024) {
-        let mut lanes = [0.0f32; 8];
-        let (eights, rest) = block.as_chunks::<8>();
-        for c in eights {
-            for (lane, &x) in lanes.iter_mut().zip(c) {
-                *lane += (x - max).exp();
-            }
-        }
-        let tail: f32 = rest.iter().map(|&x| (x - max).exp()).sum();
-        total += f64::from(lanes.iter().sum::<f32>() + tail);
-    }
-    max + (total.ln() as f32)
+    max + (exp_sum(row, max).ln() as f32)
 }
 
 /// The text that opens a call in a chat format's markup, and the program a
@@ -1049,22 +1109,37 @@ impl Constraint {
     /// How many choices of two or more options the program holds, each told
     /// apart by one pick: the options share a leading run of ids, and the id
     /// after it differs between every pair, so the row at that id is the
-    /// choice's distribution. The `Err` names two options a pick cannot tell
-    /// apart (and the property they are the value of), so a caller refuses a
-    /// request that reads the row as one rather than read a chain's product
-    /// as a distribution.
-    pub(crate) fn checked_picks(&self) -> Result<usize, String> {
+    /// choice's distribution. The `Err` is a program no one row scores: it
+    /// names two options a pick cannot tell apart (and the property they are
+    /// the value of), or the construct that decides among branches or item by
+    /// item (an array, an anyOf, a nullable value, an optional property), so a
+    /// caller refuses a request that reads the rows as one before it runs
+    /// rather than read a chain's product as a distribution or score some of
+    /// the decisions. A program with no choice is `Ok(0)`, whatever else it
+    /// holds.
+    pub(crate) fn checked_picks(&self) -> Result<usize, PickError> {
         let mut seen = std::collections::HashSet::new();
-        let mut picks = 0;
-        self.check_picks(&self.prog, &mut seen, &mut picks)?;
-        Ok(picks)
+        let mut tally = Tally::default();
+        self.check_picks(&self.prog, &mut seen, &mut tally, None)
+            .map_err(PickError::Chain)?;
+        match (tally.picks, tally.branch) {
+            (picks, None) => Ok(picks),
+            (0, Some(_)) => Ok(0),
+            (_, Some(construct)) => Err(PickError::Branches(match tally.inside {
+                Some(inside) => format!("an enum inside {inside}"),
+                None => format!("{construct} beside the enum"),
+            })),
+        }
     }
 
+    /// `prog`'s choices into `tally`; `within` is the construct of the
+    /// branches or items `prog` stands in, if any.
     fn check_picks(
         &self,
         prog: &Arc<Program>,
         seen: &mut std::collections::HashSet<*const Program>,
-        picks: &mut usize,
+        tally: &mut Tally,
+        within: Option<&'static str>,
     ) -> Result<(), String> {
         if !seen.insert(Arc::as_ptr(prog)) {
             return Ok(());
@@ -1073,40 +1148,80 @@ impl Constraint {
             match step {
                 Step::Pick(t) => {
                     if t.subs.len() > 1 {
-                        *picks += 1;
+                        tally.picks += 1;
+                        if let Some(construct) = within {
+                            tally.inside.get_or_insert(construct);
+                        }
                         t.told_apart().map_err(|(a, b)| {
                             let of = t
                                 .field
                                 .as_deref()
-                                .map_or_else(String::new, |f| format!(" of {f:?}"));
+                                .and_then(|pointer| pointer.rsplit('/').next())
+                                .map_or_else(String::new, |key| {
+                                    format!(" of {:?}", key.replace("~1", "/").replace("~0", "~"))
+                                });
                             format!(
                                 "the options {:?} and {:?}{of} start with the same token and \
                                  part after it, so no one pick tells them apart",
-                                option_text(&t.labels[a]),
-                                option_text(&t.labels[b])
+                                t.labels[a], t.labels[b]
                             )
                         })?;
                     }
                     for sub in t.subs.iter().flatten() {
-                        self.check_picks(sub, seen, picks)?;
+                        self.check_picks(sub, seen, tally, within)?;
                     }
                 }
-                Step::Fork(options) => {
-                    for o in options {
-                        self.check_picks(o, seen, picks)?;
+                Step::Fork { progs, array } => {
+                    let construct = if *array { ARRAY } else { BRANCHES };
+                    tally.branch.get_or_insert(construct);
+                    for o in progs {
+                        self.check_picks(o, seen, tally, within.or(Some(construct)))?;
                     }
                 }
                 Step::Rep { close, more } => {
-                    self.check_picks(close, seen, picks)?;
-                    self.check_picks(more, seen, picks)?;
+                    self.check_picks(close, seen, tally, within)?;
+                    self.check_picks(more, seen, tally, within)?;
                 }
-                Step::Sub(p) => self.check_picks(p, seen, picks)?,
-                Step::Rule(r) => self.check_picks(&self.rules[*r], seen, picks)?,
+                Step::Sub(p) => self.check_picks(p, seen, tally, within)?,
+                Step::Rule(r) => {
+                    tally.branch.get_or_insert(FREE_FORM);
+                    self.check_picks(&self.rules[*r], seen, tally, within.or(Some(FREE_FORM)))?;
+                }
                 Step::Forced(_) | Step::Free(_) | Step::Num { .. } => {}
             }
         }
         Ok(())
     }
+}
+
+/// An array, the construct [`PickError::Branches`] names where items are
+/// decided one by one.
+const ARRAY: &str = "an array";
+/// An anyOf, a nullable value or an optional property: a decision among
+/// branches.
+const BRANCHES: &str = "an anyOf, a nullable value or an optional property";
+/// A JSON value of any content (`json_object`, an object with no properties).
+const FREE_FORM: &str = "a free-form JSON value";
+
+/// What [`Constraint::checked_picks`] counted: the choices, the first
+/// construct that decides among branches, and the first one a choice stands
+/// inside.
+#[derive(Default)]
+struct Tally {
+    picks: usize,
+    branch: Option<&'static str>,
+    inside: Option<&'static str>,
+}
+
+/// Why no one row scores a program's choices.
+#[derive(Debug, PartialEq)]
+pub(crate) enum PickError {
+    /// Two options begin with the same token and part after it: the sentence
+    /// that names them.
+    Chain(String),
+    /// A choice is made among branches or item by item: what the program holds
+    /// that makes it (`an array beside the enum`, `an enum inside an array`).
+    Branches(String),
 }
 
 /// A walk that cannot take a step.
@@ -1517,7 +1632,7 @@ impl Walk {
         Some(match frame.prog.steps.get(frame.at)? {
             Step::Sub(p) => vec![into(p, false)],
             Step::Rule(r) => vec![into(&self.rules[*r], false)],
-            Step::Fork(alts) => alts.iter().map(|a| into(a, false)).collect(),
+            Step::Fork { progs, .. } => progs.iter().map(|a| into(a, false)).collect(),
             Step::Rep { close, more } => vec![into(close, false), into(more, true)],
             Step::Forced(_) | Step::Pick(_) | Step::Free(_) | Step::Num { .. } => return None,
         })
@@ -2261,6 +2376,8 @@ impl Walk {
                         labels: Arc::clone(&t.labels),
                         field: t.field.clone(),
                         lse: w.mass.then(|| log_sum_exp(evidence)),
+                        exact: kids.iter().all(|&(_, below)| t.nodes[below].leaf.is_some()),
+                        tool: t.tool,
                     });
                 }
                 self.picks.decisions += 1;
@@ -2404,7 +2521,11 @@ mod tests {
             let seen = watch.take();
             assert_eq!(seen.len(), 1);
             assert_eq!(&*seen[0].labels, ["ab", "cd"]);
-            assert_eq!(seen[0].field.as_deref(), Some("label"));
+            assert_eq!(seen[0].field.as_deref(), Some("/label"));
+            assert!(
+                !seen[0].exact && !seen[0].tool,
+                "ab and cd are two tokens each, and no tool"
+            );
             assert_eq!(seen[0].lse.is_some(), mass);
             if let Some(lse) = seen[0].lse {
                 let z: f64 = evidence.iter().map(|&x| f64::from(x).exp()).sum();
@@ -2435,13 +2556,13 @@ mod tests {
         };
         assert_eq!(checked(&["billing", "technical", "other"], "q"), Ok(1));
         // An option is named as a person reads it: its JSON escapes undone.
-        let Err(why) = checked(&["a\"x", "a\"y", "b"], "q") else {
+        let Err(PickError::Chain(why)) = checked(&["a\"x", "a\"y", "b"], "q") else {
             panic!("a\"x and a\"y begin alike and part after the first token");
         };
         assert!(why.contains(r#""a\"x" and "a\"y""#), "{why}");
         assert_eq!(checked(&["refund_part", "refund_full"], "q"), Ok(1));
         assert_eq!(checked(&["only"], "q"), Ok(0), "one option is no decision");
-        let Err(why) = checked(&["d", "ab", "ac"], "dept") else {
+        let Err(PickError::Chain(why)) = checked(&["d", "ab", "ac"], "dept") else {
             panic!("ab and ac start alike");
         };
         assert!(
@@ -2450,15 +2571,23 @@ mod tests {
         );
     }
 
-    /// The property a choice is the value of, read off the forced text before it, in each
-    /// spelling the program writes: JSON, Qwen's parameter, GLM's argument key, a DSML and an
-    /// ATEM parameter; not an array item or text that names none.
+    /// The key a text names, in each spelling the program writes: a JSON member (`"key": `, led
+    /// by `, ` where it is not the first), Qwen's parameter, GLM's argument key, a DSML and an
+    /// ATEM parameter; not text that names none.
     #[test]
-    fn the_field_is_read_off_the_text_before_the_choice() {
+    fn a_key_is_read_off_the_text_that_names_it() {
         for (text, want) in [
-            ("{\"label\": \"", Some("label")),
-            ("{\"a\": 1, \"urgency\": ", Some("urgency")),
-            ("{\"na\\\"me\": \"", Some("na\"me")),
+            ("\"label\": ", Some("label")),
+            (", \"urgency\": ", Some("urgency")),
+            ("\"na\\\"me\": ", Some("na\"me")),
+            ("\"\": ", None),
+            ("{", None),
+            ("\"", None),
+            ("\", \"arguments\": ", None),
+        ] {
+            assert_eq!(member_key(text).as_deref(), want, "{text:?}");
+        }
+        for (text, want) in [
             (
                 "<tool_call>\n<function=f>\n<parameter=unit>\n",
                 Some("unit"),
@@ -2475,9 +2604,10 @@ mod tests {
             ("[", None),
             ("[\"", None),
             ("{\"\": \"", None),
+            ("\", \"arguments\": ", None),
             ("", None),
         ] {
-            assert_eq!(field_before(text).as_deref(), want, "{text:?}");
+            assert_eq!(markup_key(text).as_deref(), want, "{text:?}");
         }
     }
 
@@ -2526,3 +2656,6 @@ mod tests {
         assert_eq!(walk.heads[0].frames.as_ptr(), frames, "move the frames");
     }
 }
+
+#[cfg(test)]
+mod follow_ups;

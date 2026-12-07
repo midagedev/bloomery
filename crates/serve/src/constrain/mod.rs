@@ -55,7 +55,9 @@ mod vocab;
 
 #[cfg(test)]
 pub(crate) use program::Kid;
-pub(crate) use program::{Constraint, Decision, Draw, Part, StepError, Style, Walk, Watch};
+pub(crate) use program::{
+    Constraint, Decision, Draw, Part, PickError, StepError, Style, Walk, Watch, exp_sum,
+};
 pub(crate) use raw::Ends;
 pub(crate) use schema::{
     Arg, Ask, Call, CallMode, Fun, Order, any_start, call, is_text, object_parameters, outside,
