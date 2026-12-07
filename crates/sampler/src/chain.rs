@@ -89,10 +89,10 @@ impl Sampler {
                     if shape == Shape::Full {
                         self.penalize_row(window);
                     } else {
-                        self.penalize_list(window);
+                        self.penalize_list(window, &mut shape);
                     }
                 }
-                Stage::Dry => self.dry_stage(recent, shape),
+                Stage::Dry => self.dry_stage(recent, &mut shape),
                 Stage::TopNSigma => self.top_n_sigma(&mut shape),
                 Stage::TopK => self.top_k_stage(&mut shape),
                 Stage::TypicalP => self.typical(&mut shape),
@@ -154,8 +154,10 @@ impl Sampler {
     }
 
     /// The penalties of the plain path on candidates that are a list (a custom order put them
-    /// after a stage that cut the row): once per distinct window token present.
-    fn penalize_list(&mut self, window: &[u32]) {
+    /// after a stage that cut the row): once per distinct window token present. A candidate whose
+    /// logit moved may no longer be where the order of a sorted list puts it, so the list is
+    /// unsorted from then on, as in llama.cpp (`penalties_apply` ends in `sorted = false`).
+    fn penalize_list(&mut self, window: &[u32], shape: &mut Shape) {
         let n = self.row.len();
         if self.count.len() < n {
             self.count.resize(n, 0);
@@ -166,10 +168,12 @@ impl Sampler {
             }
         }
         let exempt = self.extras.penalty_exempt;
+        let mut moved = false;
         for c in &mut self.cand {
             let k = self.count.get(c.id as usize).copied().unwrap_or(0);
             if k > 0 && Some(c.id) != exempt {
                 c.logit = self.params.penalized(c.logit, k);
+                moved = true;
             }
         }
         for &t in window {
@@ -177,26 +181,36 @@ impl Sampler {
                 *c = 0;
             }
         }
+        if moved && *shape == Shape::Sorted {
+            *shape = Shape::Unsorted;
+        }
     }
 
-    /// DRY ([`dry`]): lowers the logit of every token that would extend a repeat.
-    fn dry_stage(&mut self, recent: &[u32], shape: Shape) {
+    /// DRY ([`dry`]): lowers the logit of every token that would extend a repeat. On a list, a
+    /// candidate it lowered may no longer be where a sorted list puts it: the list is unsorted
+    /// from then on, as in llama.cpp (`dry_apply` ends in `sorted = false`).
+    fn dry_stage(&mut self, recent: &[u32], shape: &mut Shape) {
         let Some(d) = &self.extras.dry else { return };
         let pens = dry::penalties(d, recent, &mut self.dry);
         if pens.is_empty() {
             return;
         }
-        if shape == Shape::Full {
+        if *shape == Shape::Full {
             for &(t, pen) in pens {
                 if let Some(l) = self.row.get_mut(t as usize) {
                     *l = sanitize(*l - pen);
                 }
             }
         } else {
+            let mut moved = false;
             for c in &mut self.cand {
                 if let Ok(i) = pens.binary_search_by_key(&c.id, |&(t, _)| t) {
                     c.logit = sanitize(c.logit - pens[i].1);
+                    moved = true;
                 }
+            }
+            if moved && *shape == Shape::Sorted {
+                *shape = Shape::Unsorted;
             }
         }
     }

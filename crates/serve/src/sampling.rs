@@ -11,7 +11,7 @@
 //! `penalize_nl: false`, and DRY's sequence breakers resolved against the vocabulary.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use sampler::{Breakers, Dry, Extras, Mirostat, Sampler as Chain, SamplerParams, Stage};
 
@@ -267,6 +267,112 @@ const MAX_BREAKERS: usize = 64;
 const MAX_BREAKER_BYTES: usize = 40;
 const MAX_TAIL_TOKENS: usize = 20;
 
+/// The most entries one request's `samplers` may name. llama.cpp adds one sampler per entry,
+/// repeats included, and the chain then runs every one of them on every token; each stage once is
+/// 9 names (11 with `infill` and `adaptive_p`), so 16 leaves room for a repeat of the common ones.
+/// A list at the bound costs at most 16 stage runs per token on the engine thread (`serve-engine`,
+/// where every slot's draw runs): measured for 1e5 entries at V = 150k, a `xtc` entry cost 150 us
+/// and a `temperature` entry 37 us per token (the g5 review's probe `p6_cost`), so 16 entries are
+/// at most about 2.4 ms `[derived]`; 1e5 were seconds per token.
+pub(crate) const MAX_SAMPLERS: usize = 16;
+
+/// What a resolved breaker list may hold, and the work it may cost on every token after it.
+/// `pairs` bounds the (head, tail) pairs one list resolves to: counted by script over the pieces of a
+/// 151 665-token vocabulary (Qwen2.5), the default list is 3 769 of them and 26 common English words
+/// 79 956; an
+/// adversarial 64 that share a first byte were 2.9 million (45 000 heads of 64 tails, 267 MB, 200
+/// ms) in the g5 review. `tails` bounds the tails of one head: DRY's first scan tries every tail of
+/// every window token's head, so it is the factor between the 0.22 ms a token costs at the default
+/// list (131k window) and the 15.4 ms the review measured for 64 tails on a head; 8 tails cost
+/// about an eighth of that, 1.9 ms `[derived]`, and a real list (`<|im_start|>`, `<|im_end|>`, ...
+/// share a head) holds a handful.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) pairs: usize,
+    pub(crate) tails: usize,
+}
+
+pub(crate) const LIMITS: Limits = Limits {
+    pairs: 131_072,
+    tails: 8,
+};
+
+/// How many lists besides the default one the server keeps resolved: a client sends one list
+/// (SillyTavern's) every request, so a few cover a handful of clients, and each is up to
+/// `LIMITS.pairs` pairs (about 92 bytes each `[derived]`: the review's 267 MB over 2.9 million pairs) in memory.
+const CACHED_LISTS: usize = 4;
+
+/// Resolved breaker lists by the list, kept in the server's state so a request that sends a list
+/// the server has seen (or none, which is llama.cpp's default list) pays for it once: the
+/// resolution reads the whole vocabulary (4.7 ms for the default list, 53 ms for 64 distinct
+/// entries at V = 150k, measured in the review). The default list is held for good; the others
+/// are the last [`CACHED_LISTS`] used.
+#[derive(Debug, Default)]
+pub(crate) struct BreakerCache {
+    held: Mutex<Held>,
+}
+
+#[derive(Debug, Default)]
+struct Held {
+    default: Option<Arc<Breakers>>,
+    /// Most recently used first.
+    lists: Vec<(Vec<Vec<u8>>, Arc<Breakers>)>,
+}
+
+impl BreakerCache {
+    /// The breakers of `strings` (the default list when none were sent), resolved against `tok`
+    /// the first time and shared after. A refused list is refused again each time it comes, and
+    /// costs only the scan up to the bound it broke.
+    pub(crate) fn get(
+        &self,
+        tok: &dyn Tokenizer,
+        strings: Option<&[String]>,
+    ) -> Result<Arc<Breakers>, Refused> {
+        self.get_within(tok, strings, LIMITS)
+    }
+
+    fn get_within(
+        &self,
+        tok: &dyn Tokenizer,
+        strings: Option<&[String]>,
+        limits: Limits,
+    ) -> Result<Arc<Breakers>, Refused> {
+        let defaults: Vec<String>;
+        let (list, is_default) = match strings {
+            Some(b) => (breaker_list(b)?, false),
+            None => {
+                defaults = DEFAULT_BREAKERS.iter().map(|s| (*s).to_owned()).collect();
+                (breaker_list(&defaults)?, true)
+            }
+        };
+        {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            if is_default {
+                if let Some(b) = &held.default {
+                    return Ok(Arc::clone(b));
+                }
+            } else if let Some(at) = held.lists.iter().position(|(k, _)| *k == list) {
+                let hit = held.lists.remove(at);
+                let b = Arc::clone(&hit.1);
+                held.lists.insert(0, hit);
+                return Ok(b);
+            }
+        }
+        // Resolved outside the lock: a vocabulary scan must not hold up the other requests, and
+        // two requests that miss together resolve the same list twice, once.
+        let resolved = Arc::new(resolve_list(tok, &list, limits)?);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if is_default {
+            held.default = Some(Arc::clone(&resolved));
+        } else {
+            held.lists.retain(|(k, _)| *k != list);
+            held.lists.insert(0, (list, Arc::clone(&resolved)));
+            held.lists.truncate(CACHED_LISTS);
+        }
+        Ok(resolved)
+    }
+}
+
 /// The request's [`Extras`]: llama-server's defaults and clamps over `f`, DRY's breakers
 /// resolved against `tok` only while DRY is on, and the newline's id only for `penalize_nl:
 /// false` beside a penalty that changes a logit (`penalizes`).
@@ -274,7 +380,12 @@ const MAX_TAIL_TOKENS: usize = 20;
 /// Clamps as llama-server's schema (`server-schema.cpp`, commit 610149b69): `mirostat` to 0..=2,
 /// `xtc_probability` and `xtc_threshold` to 0..=1; `dry_base` below 1 is its default 1.75. The
 /// others keep their value, whatever it is (typical-p, top-n-sigma, dynamic temperature, tau, eta).
-pub(crate) fn extras(f: Fields, tok: &dyn Tokenizer, penalizes: bool) -> Result<Extras, Refused> {
+pub(crate) fn extras(
+    f: Fields,
+    tok: &dyn Tokenizer,
+    cache: &BreakerCache,
+    penalizes: bool,
+) -> Result<Extras, Refused> {
     let d = Extras::default();
     let mirostat = match f.mirostat.map_or(0, |m| m.clamp(0, 2)) {
         0 => Mirostat::Off,
@@ -290,10 +401,6 @@ pub(crate) fn extras(f: Fields, tok: &dyn Tokenizer, penalizes: bool) -> Result<
         .dry_penalty_last_n
         .map_or(64, |n| usize::try_from(n).unwrap_or(0));
     let dry = if multiplier != 0.0 && last_n > 0 && mirostat == Mirostat::Off {
-        let strings = match &f.dry_sequence_breakers {
-            Some(b) => b.clone(),
-            None => DEFAULT_BREAKERS.iter().map(|s| (*s).to_owned()).collect(),
-        };
         Some(Dry {
             multiplier,
             base,
@@ -301,7 +408,7 @@ pub(crate) fn extras(f: Fields, tok: &dyn Tokenizer, penalizes: bool) -> Result<
                 .dry_allowed_length
                 .map_or(2, |n| usize::try_from(n).unwrap_or(0)),
             penalty_last_n: last_n,
-            breakers: Arc::new(resolve_breakers(tok, &strings)?),
+            breakers: cache.get(tok, f.dry_sequence_breakers.as_deref())?,
         })
     } else {
         None
@@ -352,21 +459,11 @@ pub(crate) fn newline_id(tok: &dyn Tokenizer) -> Option<u32> {
     (0..u32::try_from(tok.n_vocab()).ok()?).find(|&id| is_newline(id))
 }
 
-/// DRY's breakers as token sequences (`get_overlapping_token_sequences` of llama.cpp): for each
-/// distinct non-empty breaker string (cut to 40 bytes, backing off to the start of a UTF-8
-/// character it would cut), every token whose piece holds it is a
-/// one-token breaker, and every token whose piece ends in the start of it is the head of a
-/// breaker whose tail is the tokenization of the rest (at most 20 tokens). One pass over the
-/// vocabulary, once per request that turns DRY on: `V` pieces, each searched for each breaker
-/// (`[derived]` about `V * breakers * piece length` byte compares, a few ms at `V` = 150 000).
-/// A tail that would start inside a UTF-8 character cannot be tokenized through
-/// [`Tokenizer::encode`], which takes text: that head is left out.
-pub(crate) fn resolve_breakers(
-    tok: &dyn Tokenizer,
-    strings: &[String],
-) -> Result<Breakers, Refused> {
-    // The server schema dedupes the strings as sent (an empty one is an entry) and refuses more
-    // than 64; the sampler then skips an empty one, cuts the rest to 40 bytes and dedupes again.
+/// The breaker strings of a request as the sampler keeps them: the schema dedupes the strings as
+/// sent (an empty one is an entry) and refuses more than 64; the sampler then skips an empty one,
+/// cuts the rest to 40 bytes (backing off to the start of a UTF-8 character it would cut) and
+/// dedupes again. The list is also the key of [`BreakerCache`].
+fn breaker_list(strings: &[String]) -> Result<Vec<Vec<u8>>, Refused> {
     let mut distinct = BTreeSet::new();
     for s in strings {
         distinct.insert(s.as_str());
@@ -395,7 +492,43 @@ pub(crate) fn resolve_breakers(
             breakers.push(b.to_vec());
         }
     }
+    Ok(breakers)
+}
+
+/// DRY's breakers as token sequences (`get_overlapping_token_sequences` of llama.cpp): for each
+/// distinct non-empty breaker string (cut to 40 bytes, backing off to the start of a UTF-8
+/// character it would cut), every token whose piece holds it is a
+/// one-token breaker, and every token whose piece ends in the start of it is the head of a
+/// breaker whose tail is the tokenization of the rest (at most 20 tokens). One pass over the
+/// vocabulary, once per list ([`BreakerCache`]): `V` pieces, each searched for each breaker
+/// (4.7 ms for the default list and 53 ms for 64 distinct entries at `V` = 150 000, measured in
+/// the g5 review). A tail that would start inside a UTF-8 character cannot be tokenized through
+/// [`Tokenizer::encode`], which takes text: that head is left out. A list that resolves past
+/// [`LIMITS`] is a named refusal, and the scan stops where it passes them.
+#[cfg(test)]
+pub(crate) fn resolve_breakers(
+    tok: &dyn Tokenizer,
+    strings: &[String],
+) -> Result<Breakers, Refused> {
+    resolve_list(tok, &breaker_list(strings)?, LIMITS)
+}
+
+fn resolve_list(
+    tok: &dyn Tokenizer,
+    breakers: &[Vec<u8>],
+    limits: Limits,
+) -> Result<Breakers, Refused> {
+    let too_big = |what: String| Refused {
+        param: "dry_sequence_breakers",
+        message: format!(
+            "dry_sequence_breakers resolve to {what} in this vocabulary: DRY would scan them on \
+             every token, so this server takes lists of at most {} (head, tail) pairs and {} \
+             tails to a head; send fewer or longer breakers",
+            limits.pairs, limits.tails
+        ),
+    };
     let mut out = Breakers::none();
+    let mut pairs = 0usize;
     // `tails[b][i]`: the tokens of what is left of breaker `b` after its first `i` bytes.
     let mut tails: Vec<BTreeMap<usize, Option<Vec<u32>>>> = vec![BTreeMap::new(); breakers.len()];
     for id in 0..u32::try_from(tok.n_vocab()).unwrap_or(u32::MAX) {
@@ -403,6 +536,7 @@ pub(crate) fn resolve_breakers(
         for (b, bytes) in breakers.iter().enumerate() {
             if word.windows(bytes.len()).any(|w| w == bytes.as_slice()) {
                 out.add(id, Vec::new());
+                pairs += 1;
                 continue;
             }
             for (pos, _) in word.iter().enumerate().filter(|&(_, &c)| c == bytes[0]) {
@@ -421,9 +555,19 @@ pub(crate) fn resolve_breakers(
                     });
                     if let Some(t) = tail {
                         out.add(id, t.clone());
+                        pairs += 1;
+                        if out.tails(id).len() > limits.tails {
+                            return Err(too_big(format!(
+                                "more than {} tails on the token {id}",
+                                limits.tails
+                            )));
+                        }
                     }
                 }
             }
+        }
+        if pairs > limits.pairs {
+            return Err(too_big(format!("more than {} pairs", limits.pairs)));
         }
     }
     Ok(out)
@@ -440,6 +584,11 @@ mod tests {
 
     fn fields() -> Fields {
         Fields::default()
+    }
+
+    /// [`super::extras`] over a cache of its own, which every test but the cache's takes as new.
+    fn extras(f: Fields, tok: &dyn Tokenizer, penalizes: bool) -> Result<Extras, Refused> {
+        super::extras(f, tok, &BreakerCache::default(), penalizes)
     }
 
     /// A vocabulary whose pieces are the mock's but for the newline, which it lacks.
@@ -479,6 +628,174 @@ mod tests {
         fn n_vocab(&self) -> usize {
             self.0.n_vocab()
         }
+    }
+
+    /// A vocabulary that counts how many pieces its resolutions read.
+    struct Reads(MockTokenizer, std::sync::atomic::AtomicUsize);
+
+    impl Reads {
+        fn new() -> Self {
+            Self(MockTokenizer, std::sync::atomic::AtomicUsize::new(0))
+        }
+        fn reads(&self) -> usize {
+            self.1.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl Tokenizer for Reads {
+        fn encode(&self, text: &str) -> Vec<u32> {
+            self.0.encode(text)
+        }
+        fn guard<'a>(&self, text: &'a str, mark: &str) -> std::borrow::Cow<'a, str> {
+            self.0.guard(text, mark)
+        }
+        fn encode_marked(&self, text: &str, mark: &str) -> Vec<u32> {
+            self.0.encode_marked(text, mark)
+        }
+        fn decode(&self, ids: &[u32]) -> String {
+            self.0.decode(ids)
+        }
+        fn piece_bytes(&self, id: u32) -> std::borrow::Cow<'_, [u8]> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.piece_bytes(id)
+        }
+        fn decoder(&self) -> Box<dyn crate::engine::Decoder> {
+            self.0.decoder()
+        }
+        fn bos(&self) -> Option<u32> {
+            self.0.bos()
+        }
+        fn eos(&self) -> u32 {
+            self.0.eos()
+        }
+        fn add_bos(&self) -> bool {
+            self.0.add_bos()
+        }
+        fn n_vocab(&self) -> usize {
+            self.0.n_vocab()
+        }
+    }
+
+    fn list(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// A list the server has seen resolves once: the second request that sends it, or none (the
+    /// default list), reads no piece of the vocabulary and shares the first one's `Arc`; a list
+    /// that is the same strings in the same order is the same list, a different one is another
+    /// resolution, and the cache keeps the last few besides the default.
+    #[test]
+    fn a_breaker_list_is_resolved_once_and_shared() {
+        let tok = Reads::new();
+        let cache = BreakerCache::default();
+        let n = tok.n_vocab();
+        let a = cache
+            .get(&tok, None)
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(tok.reads(), n, "the default list read the vocabulary once");
+        for _ in 0..3 {
+            let again = cache
+                .get(&tok, None)
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            assert!(Arc::ptr_eq(&a, &again));
+        }
+        assert_eq!(tok.reads(), n, "the default list is resolved once");
+        // The default list sent as strings is the default list.
+        let sent = list(&DEFAULT_BREAKERS);
+        let b = cache
+            .get(&tok, Some(&sent))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(Arc::ptr_eq(&a, &b) || *a == *b);
+        let custom = list(&["ab", "</think>"]);
+        let c = cache
+            .get(&tok, Some(&custom))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let before = tok.reads();
+        let c2 = cache
+            .get(&tok, Some(&custom))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(tok.reads(), before, "a list seen before reads nothing");
+        assert!(Arc::ptr_eq(&c, &c2));
+        // Strings that normalize to the same list (an empty entry, a repeat) are the same list.
+        let same = list(&["ab", "", "</think>", "ab"]);
+        let c3 = cache
+            .get(&tok, Some(&same))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(Arc::ptr_eq(&c, &c3));
+        assert_eq!(tok.reads(), before);
+        // Past the cache's size the oldest list goes and is resolved again; the default stays.
+        for i in 0..CACHED_LISTS {
+            let other = list(&[&format!("w{i}")]);
+            let _ = cache
+                .get(&tok, Some(&other))
+                .unwrap_or_else(|e| panic!("{}", e.message));
+        }
+        let before = tok.reads();
+        let _ = cache
+            .get(&tok, Some(&custom))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(tok.reads(), before + n, "the oldest list was dropped");
+        let d = cache
+            .get(&tok, None)
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(Arc::ptr_eq(&a, &d), "the default list stays");
+        assert_eq!(tok.reads(), before + n);
+    }
+
+    /// A list that resolves to more than the bound is a named refusal, the scan stops where it
+    /// passes it, and the refusal is not remembered as a list.
+    #[test]
+    fn a_list_that_resolves_too_big_is_refused_by_name_and_stops_early() {
+        let tok = Reads::new();
+        let n = tok.n_vocab();
+        // Every mock byte token holds one of these single bytes: 2 pairs a token at least.
+        let wide = list(&["a", "b", "c", "d", "e", "f", "g", "h"]);
+        let list_of = breaker_list(&wide).expect("distinct");
+        let limits = Limits { pairs: 5, tails: 8 };
+        let Err(e) = resolve_list(&tok, &list_of, limits) else {
+            panic!("a list of 8 single bytes was taken at 5 pairs");
+        };
+        assert_eq!(e.param, "dry_sequence_breakers");
+        assert!(e.message.contains("more than 5 pairs"), "{}", e.message);
+        assert!(
+            tok.reads() < n,
+            "the scan stopped at {} of {n} pieces",
+            tok.reads()
+        );
+        // A head with more tails than the bound: nine breakers `q0`..`q8` give the token `q` nine.
+        let heads: Vec<String> = (0..9).map(|i| format!("q{i}")).collect();
+        let tok = Reads::new();
+        let cache = BreakerCache::default();
+        let Err(e) = cache.get_within(&tok, Some(&heads), LIMITS) else {
+            panic!("nine tails on one head were taken");
+        };
+        assert!(
+            e.message.contains("more than 8 tails on the token"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("(head, tail) pairs"), "{}", e.message);
+        // Eight are taken, and a refused list is not cached: the same list is read again.
+        let eight = &heads[..8];
+        assert!(cache.get_within(&tok, Some(eight), LIMITS).is_ok());
+        let before = tok.reads();
+        assert!(cache.get_within(&tok, Some(&heads), LIMITS).is_err());
+        assert!(tok.reads() > before, "a refused list was read again");
+    }
+
+    /// The bounds are chosen above what the default list and a real list resolve to: counted by
+    /// script over a 151 665-token vocabulary the default list is 3 769 pairs and 26 common words
+    /// 79 956, and a head holds a handful of tails.
+    #[test]
+    fn the_limits_hold_what_a_real_list_resolves_to() {
+        const {
+            assert!(LIMITS.pairs > 79_956 && LIMITS.pairs <= 2 * 79_956);
+            assert!(LIMITS.tails >= 4 && LIMITS.tails <= 16);
+        }
+        let tok = MockTokenizer;
+        let b = resolve_breakers(&tok, &list(&DEFAULT_BREAKERS))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(b.is_single(BYTE0 + 10));
     }
 
     /// Every field absent is every sampler off, as a request that sets none: the one value the
@@ -604,7 +921,10 @@ mod tests {
         };
         assert_eq!(e.param, "dry_sequence_breakers");
         assert!(e.message.contains("at most 64"), "{}", e.message);
-        let sixty_four = many[..64].to_vec();
+        // 64 distinct entries are the schema's most; these share no head (a head takes 8 tails).
+        let sixty_four: Vec<String> = (0..64u8)
+            .map(|i| char::from(b'!' + i).to_string())
+            .collect();
         assert!(resolve_breakers(&tok, &sixty_four).is_ok());
     }
 

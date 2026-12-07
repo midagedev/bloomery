@@ -15,10 +15,16 @@
 //! The check runs in `api::gen_params`, so every route that builds its generation there takes it:
 //! `/completion`, `/v1/completions`, `/v1/chat/completions` and `/v1/responses` (which passes the
 //! rest of its body to the chat path). `/v1/messages` does not: its conversion to a chat body
-//! carries a fixed list of keys, so none of these fields can arrive there. A field no list names is
-//! still ignored, a misspelled one included (`docs/serving.md` section 2).
+//! carries a fixed list of keys, so none of these fields can arrive there.
+//!
+//! A field no list names is ignored, as in llama-server, but not in silence: [`KNOWN`] lists the
+//! keys the request parse reads or accepts, [`TABLE`] the ones it refuses, and [`Unknown::note`]
+//! logs each other top-level key once per process, so a misspelling (`temprature`) shows in the
+//! server's log (`docs/serving.md` section 2). The response carries nothing of it.
 
+use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Map, Value};
 
@@ -223,11 +229,183 @@ pub(crate) fn refuse(o: &Map<String, Value>, slots: usize) -> Result<(), Refusal
     Ok(())
 }
 
+/// The top-level request keys the generation routes read, or accept on purpose and do nothing
+/// with (the standard OpenAI and llama-server request fields), sorted. A key in neither this list
+/// nor [`TABLE`] is a misspelling or a client's own field, and [`Unknown::note`] logs it. A test
+/// holds that every key `api.rs` reads from a request body is here, so a reader added without its
+/// key turns it red.
+const KNOWN: &[&str] = &[
+    "adaptive_decay",
+    "add_generation_prompt",
+    "add_special",
+    "audio",
+    "background",
+    "best_of",
+    "cache_prompt",
+    "chat_template_kwargs",
+    "dry_allowed_length",
+    "dry_base",
+    "dry_multiplier",
+    "dry_penalty_last_n",
+    "dry_sequence_breakers",
+    "dynatemp_exponent",
+    "dynatemp_range",
+    "echo",
+    "enable_thinking",
+    "frequency_penalty",
+    "function_call",
+    "functions",
+    "grammar",
+    "ignore_eos",
+    "include",
+    "input",
+    "instructions",
+    "json_schema",
+    "logit_bias",
+    "logprobs",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "max_tokens",
+    "messages",
+    "metadata",
+    "min_p",
+    "mirostat",
+    "mirostat_eta",
+    "mirostat_tau",
+    "modalities",
+    "model",
+    "n",
+    "n_predict",
+    "n_probs",
+    "output_lang",
+    "output_lang_bias",
+    "output_lang_gloss",
+    "output_lang_scope",
+    "parallel_tool_calls",
+    "penalize_nl",
+    "post_sampling_probs",
+    "prediction",
+    "presence_penalty",
+    "previous_response_id",
+    "prompt",
+    "prompt_cache_key",
+    "reasoning",
+    "reasoning_budget",
+    "reasoning_effort",
+    "reasoning_format",
+    "reasoning_loop",
+    "repeat_last_n",
+    "repeat_penalty",
+    "response_format",
+    "return_progress",
+    "return_prompt_ids",
+    "return_tokens",
+    "safety_identifier",
+    "samplers",
+    "seed",
+    "service_tier",
+    "stop",
+    "store",
+    "stream",
+    "stream_options",
+    "suffix",
+    "temperature",
+    "text",
+    "timings_per_token",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_n_sigma",
+    "top_p",
+    "truncation",
+    "typical_p",
+    "user",
+    "verbosity",
+    "web_search_options",
+    "with_pieces",
+    "xtc_probability",
+    "xtc_threshold",
+];
+
+/// Whether `key` is one a request may carry: read or accepted ([`KNOWN`]) or refused by value
+/// ([`TABLE`]).
+fn is_known(key: &str) -> bool {
+    KNOWN.binary_search(&key).is_ok() || TABLE.iter().any(|f| f.name == key)
+}
+
+/// Distinct unknown keys logged before the log stops naming them.
+const MAX_LOGGED: usize = 64;
+
+/// Characters of a key the log line shows: a client controls the key, so it is cut here and its
+/// escapes are written out (`{:?}`), and no line is longer than the cut makes it.
+const MAX_KEY_CHARS: usize = 48;
+
+/// The unknown top-level keys of generation requests, each logged once per process. The set of
+/// keys already logged is bounded by [`MAX_LOGGED`]: past it one line says so and the log stays
+/// quiet, so a client that sends a fresh key every request cannot grow it or the log.
+#[derive(Debug, Default)]
+pub(crate) struct Unknown {
+    seen: Mutex<Seen>,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    keys: BTreeSet<String>,
+    /// The line that says the set is full has been written.
+    full: bool,
+}
+
+impl Unknown {
+    /// Logs, on stderr, each key of `o` that is neither known nor refused and that this process has
+    /// not logged before.
+    pub(crate) fn note(&self, o: &Map<String, Value>) {
+        self.note_with(o, |line| eprintln!("bloomery-serve: {line}"));
+    }
+
+    /// The keys logged so far, as shown.
+    #[cfg(test)]
+    pub(crate) fn logged_keys(&self) -> Vec<String> {
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.keys.iter().cloned().collect()
+    }
+
+    fn note_with(&self, o: &Map<String, Value>, mut log: impl FnMut(&str)) {
+        for key in o.keys().filter(|k| !is_known(k)) {
+            let shown = match key.char_indices().nth(MAX_KEY_CHARS) {
+                Some((at, _)) => format!("{}...", &key[..at]),
+                None => key.clone(),
+            };
+            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            if seen.keys.contains(&shown) {
+                continue;
+            }
+            if seen.keys.len() >= MAX_LOGGED {
+                if !std::mem::replace(&mut seen.full, true) {
+                    log(&format!(
+                        "warn: {MAX_LOGGED} distinct unknown request fields are logged; \
+                         later ones are ignored without a line"
+                    ));
+                }
+                continue;
+            }
+            seen.keys.insert(shown.clone());
+            drop(seen);
+            log(&format!(
+                "warn: request field {shown:?} is not one this server reads or refuses, so it is \
+                 ignored (a misspelled name? the known ones are in crates/serve/src/fields.rs)"
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use serde_json::{Value, json};
 
-    use super::{Neutral, TABLE, refuse};
+    use super::{KNOWN, MAX_KEY_CHARS, MAX_LOGGED, Neutral, TABLE, Unknown, is_known, refuse};
 
     /// Every field the table must hold, with a value that asks for something: the table's names
     /// are checked against this list, so a row that is dropped (or added) turns a test red, and
@@ -439,5 +617,131 @@ mod tests {
         assert_eq!(Neutral::AtLeast(1.0).to_string(), "1 or more");
         assert_eq!(Neutral::Below(0.0).to_string(), "below 0");
         assert_eq!(Neutral::Empty.to_string(), "[]");
+    }
+
+    /// What `note` logs for a body of `keys`, in a fresh log, and then again for the same body.
+    fn logged(u: &Unknown, keys: &[&str]) -> Vec<String> {
+        let mut o = serde_json::Map::new();
+        for k in keys {
+            o.insert((*k).to_owned(), json!(1));
+        }
+        let mut lines = Vec::new();
+        u.note_with(&o, |l| lines.push(l.to_owned()));
+        lines
+    }
+
+    #[test]
+    fn the_known_list_is_sorted_and_holds_no_key_twice() {
+        assert!(
+            KNOWN.windows(2).all(|w| w[0] < w[1]),
+            "KNOWN is searched by bisection: sorted, no repeat"
+        );
+        for f in TABLE {
+            assert!(
+                !KNOWN.contains(&f.name),
+                "{} is in the table and in KNOWN",
+                f.name
+            );
+        }
+    }
+
+    /// The typo logs once: the first request that carries it, not the ones after.
+    #[test]
+    fn a_typo_is_logged_once_and_a_known_field_never() {
+        let u = Unknown::default();
+        let first = logged(
+            &u,
+            &["prompt", "temprature", "temperature", "n_keep", "top_p"],
+        );
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].contains("\"temprature\""), "{}", first[0]);
+        assert!(first[0].starts_with("warn: "), "{}", first[0]);
+        assert!(logged(&u, &["temprature", "prompt"]).is_empty());
+        // A second typo is a second line, once.
+        assert_eq!(logged(&u, &["temprature", "top_pp"]).len(), 1);
+        assert!(logged(&u, &["top_pp"]).is_empty());
+        // Every known and every refused key is quiet, on a process that has logged nothing.
+        let quiet = Unknown::default();
+        let all: Vec<&str> = KNOWN
+            .iter()
+            .copied()
+            .chain(TABLE.iter().map(|f| f.name))
+            .collect();
+        assert!(logged(&quiet, &all).is_empty());
+        assert!(is_known("n_keep") && is_known("samplers") && !is_known("samplerz"));
+    }
+
+    /// The key is a client's: cut, escaped, and the set of them bounded.
+    #[test]
+    fn the_logged_key_is_cut_escaped_and_the_set_is_bounded() {
+        let u = Unknown::default();
+        let long = "k".repeat(500);
+        let lines = logged(&u, &[long.as_str(), "line\nbreak\u{1b}[2J"]);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].len() < 300, "{}", lines[0].len());
+        assert!(lines[0].contains(&format!("{}...", "k".repeat(MAX_KEY_CHARS))));
+        for l in &lines {
+            assert!(!l.contains('\n') && !l.contains('\u{1b}'), "{l:?}");
+        }
+        assert!(lines[1].contains("line\\nbreak\\u{1b}[2J"), "{}", lines[1]);
+        // Past the bound one line says so, and then nothing.
+        let u = Unknown::default();
+        let keys: Vec<String> = (0..MAX_LOGGED + 20).map(|i| format!("x{i}")).collect();
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let lines = logged(&u, &refs);
+        assert_eq!(lines.len(), MAX_LOGGED + 1, "the bound, then one notice");
+        assert!(lines[MAX_LOGGED].contains("later ones are ignored"));
+        assert!(logged(&u, &refs).is_empty(), "a full set logs nothing more");
+    }
+
+    /// Every key `api.rs` reads off a request body is a known one: the readers are
+    /// `get_*(o, "key")`, `o.get("key")`, `o.remove("key")` and the same on `b`. A reader added
+    /// without its key in [`KNOWN`] (or [`TABLE`]) turns this red, so the log cannot call a field
+    /// the server reads a typo. Keys of nested objects are read under other names.
+    #[test]
+    fn every_key_the_request_parse_reads_is_known() {
+        let src = include_str!("api.rs");
+        // The code above the test module; and not `/tokenize`'s `content` and `/detokenize`'s
+        // `tokens`, which are bodies of routes that generate nothing.
+        let src = &src[..src
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("the test module")];
+        let mut read = BTreeSet::new();
+        for pat in [
+            "(o, \"",
+            "(b, \"",
+            "o.get(\"",
+            "b.get(\"",
+            "o.remove(\"",
+            "b.remove(\"",
+            "o.contains_key(\"",
+            "b.contains_key(\"",
+        ] {
+            for (at, _) in src.match_indices(pat) {
+                let rest = &src[at + pat.len()..];
+                let Some(end) = rest.find('"') else { continue };
+                let key = &rest[..end];
+                if !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c == b'_' || c.is_ascii_digit())
+                {
+                    read.insert(key.to_owned());
+                }
+            }
+        }
+        assert!(
+            read.len() >= 30,
+            "the scan found {} keys: {read:?}",
+            read.len()
+        );
+        let missing: Vec<&String> = read
+            .iter()
+            .filter(|k| !is_known(k) && !["content", "tokens"].contains(&k.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "read by api.rs, not in KNOWN: {missing:?}"
+        );
     }
 }

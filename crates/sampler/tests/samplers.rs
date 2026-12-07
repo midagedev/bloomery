@@ -1101,3 +1101,795 @@ fn non_finite_knobs_are_named_errors() {
         assert_eq!(err.param, name);
     }
 }
+
+// ---------------------------------------------------------------- chain order (gap046 g5fix)
+
+/// What a stage leaves in the list matters to the next one: llama.cpp's `penalties` and `dry` set
+/// `sorted = false` (`llama-sampler.cpp:2952` and `:3571`), so a `top_p` after them sorts again.
+/// Review case (`samplers: ["top_k", "penalties", "top_p"]`): row `[5, 4, 3, 0]`, top-k 3, top-p
+/// 0.5, repeat penalty 4, history `[0]`. Token 0 falls from 5 to 5 / 4 = 1.25, below tokens 1 and
+/// 2; the softmax over `[1.25, 4, 3]` gives token 1 a share of 0.698, which reaches 0.5 alone. A
+/// chain that still reads the list as sorted adds token 0's share first and keeps `{0, 1}`.
+#[test]
+fn penalties_on_a_sorted_list_leave_it_unsorted() {
+    let params = SamplerParams {
+        top_k: 3,
+        top_p: 0.5,
+        repeat_penalty: 4.0,
+        repeat_last_n: 64,
+        ..open(1)
+    };
+    let e = Extras {
+        order: Some(vec![Stage::TopK, Stage::Penalties, Stage::TopP]),
+        ..Extras::default()
+    };
+    let mut s = build(params, e);
+    let id = s.sample(&[5.0, 4.0, 3.0, 0.0], &[0]);
+    assert_eq!(
+        kept(&s),
+        vec![1],
+        "top-p reads the penalized logits best first"
+    );
+    assert_eq!(id, 1);
+}
+
+/// The same for DRY: history `7 8 9 7 8` repeats `7 8`, so token 9 would extend a repeat of 2 and
+/// loses `3 * 1.75^(2 - 1) = 5.25` (allowed length 1): 5 becomes -0.25, below tokens 1 (4) and 2 (3).
+/// Top-p 0.5 over `[-0.25, 4, 3]` keeps token 1 (share 0.724) alone; a list still read as sorted
+/// keeps `{9, 1}`.
+#[test]
+fn dry_on_a_sorted_list_leaves_it_unsorted() {
+    let params = SamplerParams {
+        top_k: 3,
+        top_p: 0.5,
+        ..open(1)
+    };
+    let mut e = dry(3.0, 1.75, 1, 64, Breakers::none());
+    e.order = Some(vec![Stage::TopK, Stage::Dry, Stage::TopP]);
+    let mut row = vec![0.0f32; 10];
+    row[9] = 5.0;
+    row[1] = 4.0;
+    row[2] = 3.0;
+    let mut s = build(params, e);
+    let id = s.sample(&row, &[7, 8, 9, 7, 8]);
+    assert_eq!(logit_of(&s, 1), 4.0);
+    assert_eq!(
+        kept(&s),
+        vec![1],
+        "top-p reads the DRY-lowered logits best first"
+    );
+    assert_eq!(id, 1);
+}
+
+/// A stage that changes nothing leaves the order alone: penalties whose window holds no
+/// candidate, DRY with no repeat. (The chain still answers what llama.cpp's would; this pins that
+/// the shape reset costs a re-sort only where a logit moved.)
+#[test]
+fn a_penalty_that_touches_no_candidate_changes_nothing() {
+    let params = SamplerParams {
+        top_k: 3,
+        top_p: 0.5,
+        repeat_penalty: 4.0,
+        repeat_last_n: 64,
+        ..open(1)
+    };
+    let e = Extras {
+        order: Some(vec![Stage::TopK, Stage::Penalties, Stage::TopP]),
+        ..Extras::default()
+    };
+    let mut s = build(params, e);
+    // Token 3 is in the window and not a candidate: top-p's share of token 0 over `[5, 4, 3]` is
+    // 1 / (1 + e^-1 + e^-2) = 0.665, which reaches 0.5 alone.
+    let _ = s.sample(&[5.0, 4.0, 3.0, 0.0], &[3]);
+    assert_eq!(kept(&s), vec![0]);
+}
+
+/// A literal `f32` port of llama.cpp's stages at 610149b69 (`src/llama-sampler.cpp`), each over a
+/// list that carries llama.cpp's `sorted` flag, which is what a stage's reading of its input
+/// depends on. It is the oracle of [`random_stage_orders_leave_what_llama_cpp_leaves`]: the
+/// chain's survivors must be the ones this leaves, for any order of stages.
+mod oracle {
+    use std::cmp::Ordering;
+    use std::collections::HashMap;
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct C {
+        pub id: u32,
+        pub logit: f32,
+        pub p: f32,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct Arr {
+        pub d: Vec<C>,
+        pub sorted: bool,
+    }
+
+    /// Set when a typical-p stage met a `-inf` candidate: `0 * ln 0` is NaN in llama.cpp's
+    /// entropy and its sort of the scores is then undefined, so the case has no reference.
+    #[derive(Default)]
+    pub struct Undefined(pub bool);
+
+    impl Arr {
+        pub fn new(row: &[f32]) -> Self {
+            Arr {
+                d: row
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &logit)| C {
+                        id: i as u32,
+                        logit,
+                        p: 0.0,
+                    })
+                    .collect(),
+                sorted: false,
+            }
+        }
+
+        fn sort_desc(&mut self) {
+            self.d.sort_by(|a, b| {
+                b.logit
+                    .partial_cmp(&a.logit)
+                    .unwrap_or(Ordering::Equal)
+                    .then(a.id.cmp(&b.id))
+            });
+            self.sorted = true;
+        }
+    }
+
+    fn softmax(a: &mut Arr, sort: bool) {
+        if sort && !a.sorted {
+            a.sort_desc();
+        }
+        let mut max = a.d[0].logit;
+        if !a.sorted {
+            for c in &a.d[1..] {
+                max = max.max(c.logit);
+            }
+        }
+        let mut sum = 0.0f32;
+        for c in &mut a.d {
+            c.p = (c.logit - max).exp();
+            sum += c.p;
+        }
+        for c in &mut a.d {
+            c.p /= sum;
+        }
+    }
+
+    pub fn temperature(a: &mut Arr, temp: f32, range: f32, exponent: f32) {
+        let t = if range > 0.0 {
+            if a.d.len() <= 1 {
+                return;
+            }
+            let (lo, hi) = ((temp - range).max(0.0), temp + range);
+            let max_entropy = -(1.0f32 / a.d.len() as f32).ln();
+            softmax(a, true);
+            let mut entropy = 0.0f32;
+            for c in a.d.iter().filter(|c| c.p > 0.0) {
+                entropy -= c.p * c.p.ln();
+            }
+            lo + (hi - lo) * (entropy / max_entropy).powf(exponent)
+        } else {
+            temp
+        };
+        if t <= 0.0 {
+            // The best keeps its logit, every other candidate goes to -inf and stays a candidate.
+            let mut best = 0;
+            for i in 1..a.d.len() {
+                if a.d[i].logit > a.d[best].logit {
+                    a.d[best].logit = f32::NEG_INFINITY;
+                    best = i;
+                } else {
+                    a.d[i].logit = f32::NEG_INFINITY;
+                }
+            }
+            return;
+        }
+        for c in &mut a.d {
+            c.logit /= t;
+        }
+    }
+
+    pub fn top_k(a: &mut Arr, k: usize) {
+        if k == 0 {
+            return;
+        }
+        let k = k.min(a.d.len());
+        if !a.sorted {
+            a.sort_desc();
+        }
+        a.d.truncate(k);
+    }
+
+    pub fn top_p(a: &mut Arr, p: f32) {
+        if p >= 1.0 {
+            return;
+        }
+        softmax(a, false);
+        if !a.sorted {
+            a.sort_desc();
+        }
+        let mut sum = 0.0f32;
+        let mut last = a.d.len();
+        for (i, c) in a.d.iter().enumerate() {
+            sum += c.p;
+            if sum >= p {
+                last = i + 1;
+                break;
+            }
+        }
+        a.d.truncate(last);
+    }
+
+    pub fn min_p(a: &mut Arr, p: f32) {
+        if p <= 0.0 || a.d.is_empty() {
+            return;
+        }
+        if !a.sorted {
+            let max = a.d.iter().fold(-f32::MAX, |m, c| m.max(c.logit));
+            let floor = max + p.ln();
+            let kept: Vec<C> = a.d.iter().copied().filter(|c| c.logit >= floor).collect();
+            if !kept.is_empty() {
+                a.d = kept;
+                return;
+            }
+            a.sort_desc();
+        }
+        let floor = a.d[0].logit + p.ln();
+        let mut i = 1;
+        while i < a.d.len() && a.d[i].logit >= floor {
+            i += 1;
+        }
+        a.d.truncate(i);
+    }
+
+    pub fn typical(a: &mut Arr, p: f32, undefined: &mut Undefined) {
+        if p >= 1.0 {
+            return;
+        }
+        softmax(a, true);
+        let mut entropy = 0.0f32;
+        for c in &a.d {
+            entropy += -c.p * c.p.ln();
+        }
+        if entropy.is_nan() {
+            undefined.0 = true;
+        }
+        let score: Vec<f32> = a.d.iter().map(|c| (-c.p.ln() - entropy).abs()).collect();
+        let mut at: Vec<usize> = (0..a.d.len()).collect();
+        at.sort_by(|&x, &y| {
+            score[x]
+                .partial_cmp(&score[y])
+                .unwrap_or(Ordering::Equal)
+                .then(x.cmp(&y))
+        });
+        let mut sum = 0.0f32;
+        let mut last = at.len();
+        for (i, &x) in at.iter().enumerate() {
+            sum += a.d[x].p;
+            if sum > p {
+                last = i + 1;
+                break;
+            }
+        }
+        a.d = at[..last].iter().map(|&x| a.d[x]).collect();
+        a.sorted = false;
+    }
+
+    /// XTC at probability 1 (the coin is always won).
+    pub fn xtc(a: &mut Arr, threshold: f32) {
+        if threshold > 0.5 || a.d.len() < 2 {
+            return;
+        }
+        softmax(a, true);
+        let mut last = 0;
+        for (i, c) in a.d.iter().enumerate() {
+            if c.p >= threshold {
+                last = i;
+            } else {
+                break;
+            }
+        }
+        a.d.drain(..last);
+    }
+
+    pub fn top_n_sigma(a: &mut Arr, n: f32) {
+        if n <= 0.0 || a.d.len() <= 1 {
+            return;
+        }
+        let mut max = a.d[0].logit;
+        let (mut sum, mut valid) = (0.0f32, 0usize);
+        for c in a.d.iter().filter(|c| c.logit != f32::NEG_INFINITY) {
+            max = max.max(c.logit);
+            sum += c.logit;
+            valid += 1;
+        }
+        let mean = if valid > 0 { sum / valid as f32 } else { 0.0 };
+        let mut acc = 0.0f32;
+        for c in a.d.iter().filter(|c| c.logit != f32::NEG_INFINITY) {
+            acc += f64::from(c.logit - mean).powi(2) as f32;
+        }
+        let std = if valid > 0 {
+            f64::from(acc / valid as f32).sqrt() as f32
+        } else {
+            0.0
+        };
+        for c in &mut a.d {
+            if c.logit < max - n * std {
+                c.logit = f32::NEG_INFINITY;
+            }
+        }
+    }
+
+    pub fn penalties(a: &mut Arr, window: &[u32], repeat: f32, freq: f32, present: f32) {
+        if window.is_empty() || (repeat == 1.0 && freq == 0.0 && present == 0.0) {
+            return;
+        }
+        let mut count = HashMap::<u32, i32>::new();
+        for &t in window {
+            *count.entry(t).or_default() += 1;
+        }
+        for c in &mut a.d {
+            if let Some(&k) = count.get(&c.id) {
+                if c.logit <= 0.0 {
+                    c.logit *= repeat;
+                } else {
+                    c.logit /= repeat;
+                }
+                c.logit -= k as f32 * freq + present;
+            }
+        }
+        a.sorted = false;
+    }
+
+    /// `llama_sampler_dry_apply` over the last `last_n` of `history`, breakers as `(head, tail)`.
+    pub fn dry(
+        a: &mut Arr,
+        history: &[u32],
+        (mult, base, allowed, last_n): (f32, f32, i32, i32),
+        breakers: &[(u32, Vec<u32>)],
+    ) {
+        if mult == 0.0 || base < 1.0 || last_n == 0 {
+            return;
+        }
+        let cap = last_n.max(0) as usize;
+        let toks = &history[history.len().saturating_sub(cap)..];
+        let n = toks.len().min(cap) as i32;
+        if n <= allowed {
+            return;
+        }
+        let rat = |i: i32| toks[(toks.len() as i32 - i - 1) as usize];
+        let mut repeat_count = vec![0i32; n as usize];
+        let mut limit = n;
+        for i in 0..n {
+            let token = rat(i);
+            let mut longest = -1i32;
+            for (_, t) in breakers.iter().filter(|(h, _)| *h == token) {
+                let len = t.len() as i32;
+                if len > longest
+                    && len <= i
+                    && (0..len).all(|off| t[off as usize] == rat(i - off - 1))
+                {
+                    longest = len;
+                }
+            }
+            if longest >= 0 {
+                limit = i - longest;
+                break;
+            }
+        }
+        if limit < allowed {
+            return;
+        }
+        let last = n - 1;
+        let (mut rt, mut lt) = (0i32, 0i32);
+        for k in 1..n {
+            if k > rt {
+                let mut m = 0;
+                while m + k < n && rat(m) == rat(m + k) {
+                    m += 1;
+                }
+                repeat_count[(last - k) as usize] = m.min(limit);
+                if m > 0 {
+                    lt = k;
+                    rt = k + m - 1;
+                }
+            } else {
+                let p = k - lt;
+                let right = rt - k + 1;
+                if repeat_count[(last - p) as usize] < right {
+                    repeat_count[(last - k) as usize] =
+                        repeat_count[(last - p) as usize].min(limit);
+                } else {
+                    let mut i = rt + 1;
+                    while i < n && rat(i) == rat(i - k) {
+                        i += 1;
+                    }
+                    repeat_count[(last - k) as usize] = (i - k).min(limit);
+                    lt = k;
+                    rt = i - 1;
+                }
+            }
+        }
+        let mut longest_of = HashMap::<u32, i32>::new();
+        for i in 0..(n - 1) {
+            let rl = repeat_count[i as usize];
+            if rl >= allowed {
+                let e = longest_of.entry(rat(n - 2 - i)).or_insert(rl);
+                *e = (*e).max(rl);
+            }
+        }
+        let max_exp = if base > 1.000_001 {
+            (88.722_84_f32 / base.ln()) as i32
+        } else {
+            0
+        };
+        for c in &mut a.d {
+            let Some(&r) = longest_of.get(&c.id) else {
+                continue;
+            };
+            if breakers.iter().any(|(h, t)| *h == c.id && t.is_empty()) {
+                continue;
+            }
+            let mut e = r - allowed;
+            if max_exp > 0 && e > max_exp {
+                e = max_exp;
+            }
+            c.logit = (f64::from(c.logit) - f64::from(mult) * f64::from(base).powi(e)) as f32;
+        }
+        a.sorted = false;
+    }
+}
+
+/// Random orders of the chain's stages (the default order, a random subset in a random order, and
+/// a random list that repeats stages) over random rows, histories and knobs, with the survivors
+/// and their logits compared with [`oracle`], which carries llama.cpp's `sorted` flag. This is the
+/// order-dependent class `penalties_on_a_sorted_list_leave_it_unsorted` is one member of: a stage
+/// that leaves the candidates in a state the next one reads wrongly shows here as a different
+/// survivor set. Fixed seed; a case the oracle itself leaves undefined (typical-p over a `-inf`
+/// candidate) is not compared.
+#[test]
+fn random_stage_orders_leave_what_llama_cpp_leaves() {
+    const CASES: u64 = 6000;
+    let mut g = Gen(0x00F1_5EED);
+    let all = Stage::DEFAULT_ORDER;
+    let (mut compared, mut undefined, mut class) = (0u64, 0u64, 0u64);
+    let mut bad = Vec::new();
+    for case in 0..CASES {
+        let pick = |g: &mut Gen, xs: &[f32]| xs[g.below(xs.len() as u64) as usize];
+        let v = [5usize, 30, 200, 1000][g.below(4) as usize];
+        let sd = [0.7f64, 2.0, 3.0][g.below(3) as usize];
+        let row: Vec<f32> = (0..v).map(|_| g.normal(sd)).collect();
+        let alphabet = v.min(4 + g.below(8) as usize) as u64;
+        let history: Vec<u32> = (0..g.below(100))
+            .map(|_| g.below(alphabet) as u32)
+            .collect();
+        let top_k = [0u32, 3, 10, 40][g.below(4) as usize];
+        let top_p = pick(&mut g, &[1.0, 0.9, 0.5]);
+        let min_p = pick(&mut g, &[0.0, 0.05, 0.2]);
+        let typical_p = pick(&mut g, &[1.0, 0.9, 0.5, 0.2]);
+        // Not 2: over two candidates `max - 2 sigma` is exactly the lower one, where `f32` and
+        // `f64` sums decide the cut.
+        let sigma = pick(&mut g, &[-1.0, 0.5, 1.0, 2.5]);
+        let xtc = pick(&mut g, &[0.0, 1.0]);
+        let xtc_threshold = pick(&mut g, &[0.05, 0.1, 0.3, 0.7]);
+        let temperature = pick(&mut g, &[0.0, 0.3, 0.8, 1.0, 1.5]);
+        let range = pick(&mut g, &[0.0, 0.5, 1.0]);
+        let exponent = pick(&mut g, &[1.0, 2.0]);
+        let repeat = pick(&mut g, &[1.0, 1.3]);
+        let freq = pick(&mut g, &[0.0, 0.2]);
+        let present = pick(&mut g, &[0.0, 0.3]);
+        let last_n = [0usize, 8, 64][g.below(3) as usize];
+        let dry_on = g.below(3) == 0;
+        let allowed = [0usize, 2, 3][g.below(3) as usize];
+        let dry_last = [16usize, 64][g.below(2) as usize];
+        let mut pairs: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut breakers = Breakers::none();
+        if dry_on {
+            for _ in 0..g.below(3) {
+                let head = g.below(alphabet) as u32;
+                let tail: Vec<u32> = (0..g.below(3)).map(|_| g.below(alphabet) as u32).collect();
+                if !pairs.iter().any(|(h, t)| *h == head && *t == tail) {
+                    pairs.push((head, tail.clone()));
+                }
+                breakers.add(head, tail);
+            }
+        }
+        let order: Vec<Stage> = match case % 3 {
+            0 => all.to_vec(),
+            1 => {
+                let mut o = all.to_vec();
+                for i in (1..o.len()).rev() {
+                    o.swap(i, g.below(i as u64 + 1) as usize);
+                }
+                o.truncate(1 + g.below(9) as usize);
+                o
+            }
+            _ => (0..1 + g.below(12))
+                .map(|_| all[g.below(9) as usize])
+                .collect(),
+        };
+        let params = SamplerParams {
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            repeat_penalty: repeat,
+            frequency_penalty: freq,
+            presence_penalty: present,
+            repeat_last_n: last_n,
+            seed: case,
+        };
+        let extras = Extras {
+            typical_p,
+            top_n_sigma: sigma,
+            xtc_probability: xtc,
+            xtc_threshold,
+            dynatemp_range: range,
+            dynatemp_exponent: exponent,
+            dry: dry_on.then(|| Dry {
+                multiplier: 0.8,
+                base: 1.75,
+                allowed_length: allowed,
+                penalty_last_n: dry_last,
+                breakers: Arc::new(breakers),
+            }),
+            order: Some(order.clone()),
+            ..Extras::default()
+        };
+        let mut ours = build(params, extras);
+        let _ = ours.sample(&row, &history);
+        // llama.cpp's chain over the same row.
+        let mut a = oracle::Arr::new(&row);
+        let mut undef = oracle::Undefined::default();
+        let window = &history[history.len().saturating_sub(last_n)..];
+        let mut sorting_seen = false;
+        for &stage in &order {
+            match stage {
+                Stage::Penalties => {
+                    class += u64::from(sorting_seen);
+                    oracle::penalties(&mut a, window, repeat, freq, present);
+                }
+                Stage::Dry => {
+                    class += u64::from(sorting_seen && dry_on);
+                    let d = (
+                        if dry_on { 0.8 } else { 0.0 },
+                        1.75,
+                        allowed as i32,
+                        dry_last as i32,
+                    );
+                    oracle::dry(&mut a, &history, d, &pairs);
+                }
+                Stage::TopNSigma => oracle::top_n_sigma(&mut a, sigma),
+                Stage::TopK => {
+                    sorting_seen |= top_k > 0;
+                    oracle::top_k(&mut a, top_k as usize);
+                }
+                Stage::TypicalP => oracle::typical(&mut a, typical_p, &mut undef),
+                Stage::TopP => {
+                    sorting_seen |= top_p < 1.0;
+                    oracle::top_p(&mut a, top_p);
+                }
+                Stage::MinP => oracle::min_p(&mut a, min_p),
+                Stage::Xtc => {
+                    if xtc > 0.0 {
+                        oracle::xtc(&mut a, xtc_threshold);
+                    }
+                }
+                Stage::Temperature => {
+                    if !(temperature == 1.0 && range <= 0.0) {
+                        oracle::temperature(&mut a, temperature, range, exponent);
+                    }
+                }
+            }
+        }
+        if undef.0 {
+            undefined += 1;
+            continue;
+        }
+        compared += 1;
+        let mut theirs: Vec<(u32, f32)> =
+            a.d.iter()
+                .filter(|c| c.logit > f32::NEG_INFINITY)
+                .map(|c| (c.id, c.logit))
+                .collect();
+        theirs.sort_by_key(|c| c.0);
+        let mut mine: Vec<(u32, f32)> = ours
+            .candidates()
+            .iter()
+            .filter(|c| c.logit > f32::NEG_INFINITY)
+            .map(|c| (c.id, c.logit))
+            .collect();
+        mine.sort_by_key(|c| c.0);
+        let ids = |xs: &[(u32, f32)]| xs.iter().map(|c| c.0).collect::<Vec<_>>();
+        let only = |a: &[u32], b: &[u32]| {
+            a.iter()
+                .copied()
+                .filter(|x| !b.contains(x))
+                .take(4)
+                .collect::<Vec<_>>()
+        };
+        if ids(&mine) != ids(&theirs) {
+            bad.push(format!(
+                "case {case}: v {v} order {order:?} k {top_k} p {top_p} min_p {min_p} typ {typical_p} \
+                 sigma {sigma} xtc {xtc}/{xtc_threshold} T {temperature} dyn {range}/{exponent} \
+                 pen {repeat}/{freq}/{present}/{last_n} dry {dry_on}: only ours {:?}, only llama.cpp {:?}",
+                only(&ids(&mine), &ids(&theirs)),
+                only(&ids(&theirs), &ids(&mine))
+            ));
+        } else if range <= 0.0
+            && ours
+                .stages()
+                .is_some_and(|st| st.last() != Some(&Stage::Temperature))
+        {
+            // The last temperature stage's division is left to the draw (stages that change
+            // nothing at these values are not run, so it is the last of those), so compare logits
+            // only where the chain has divided them itself. A dynamic temperature comes from an
+            // entropy summed in `f64` here and `f32` there, and a few of them in a row amplify
+            // that (the survivors above are compared there all the same).
+            for (m, t) in mine.iter().zip(&theirs) {
+                let tol = 2e-3 * t.1.abs().max(1.0);
+                if (m.1 - t.1).abs() > tol {
+                    bad.push(format!(
+                        "case {case}: order {order:?}: id {} logit ours {} llama.cpp {}",
+                        m.0, m.1, t.1
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} of {compared} cases differ from llama.cpp (first: {:#?})",
+        bad.len(),
+        &bad[..bad.len().min(5)]
+    );
+    assert!(compared * 10 >= CASES * 7, "{undefined} cases undefined");
+    assert!(
+        class >= 300,
+        "only {class} cases put penalties or DRY after a sorting stage"
+    );
+}
+
+// ---------------------------------------------------------------- surviving mutants (gap046 g5fix)
+
+/// How many candidates survive each of `calls` draws of `sampler` over `row`.
+fn survivors(s: &mut Sampler, row: &[f32], calls: usize) -> Vec<usize> {
+    (0..calls)
+        .map(|_| {
+            let _ = s.sample(row, &[]);
+            s.candidates().len()
+        })
+        .collect()
+}
+
+/// XTC draws its coin only when it can act (two candidates or more, `llama_sample_xtc_apply`:
+/// `cur_p->size < 2` returns before the generator). A call over one candidate must leave the
+/// coin stream where it was: the 64 calls that follow it fire exactly where the same 64 calls
+/// fire on a sampler that never made the one-candidate call. Probability 0.5 over two equal
+/// candidates: a coin at or under it removes the first.
+#[test]
+fn xtc_does_not_draw_its_coin_for_one_candidate() {
+    let e = || Extras {
+        xtc_probability: 0.5,
+        xtc_threshold: 0.1,
+        order: Some(vec![Stage::Xtc, Stage::Temperature]),
+        ..Extras::default()
+    };
+    let p = SamplerParams {
+        temperature: 0.8,
+        ..open(9)
+    };
+    let two = [1.0f32, 1.0];
+    let mut fresh = build(p, e());
+    let expected = survivors(&mut fresh, &two, 64);
+    assert!(
+        expected.contains(&1) && expected.contains(&2),
+        "the coin fires and does not: {expected:?}"
+    );
+    let mut after_one = build(p, e());
+    let _ = after_one.sample(&[3.0], &[]);
+    assert_eq!(after_one.candidates().len(), 1);
+    assert_eq!(
+        survivors(&mut after_one, &two, 64),
+        expected,
+        "a one-candidate call moved XTC's stream"
+    );
+}
+
+/// Top-p keeps the shortest best-first prefix whose mass is *at least* `top_p`
+/// (`cum_sum >= ctx->p`): four equal candidates are 0.25 each, so 0.5 is reached exactly by two.
+/// A `>` would keep three.
+#[test]
+fn top_p_stops_where_the_mass_equals_p() {
+    // `typical_p` below 1 puts the request on the chain, not the plain path (which has its own
+    // top-p); its stage is not in the order, so it does not run.
+    let e = Extras {
+        typical_p: 0.99,
+        order: Some(vec![Stage::TopP]),
+        ..Extras::default()
+    };
+    let mut s = build(
+        SamplerParams {
+            top_p: 0.5,
+            ..open(1)
+        },
+        e,
+    );
+    assert!(s.stages().is_some(), "the chain runs this request");
+    let _ = s.sample(&[2.0; 4], &[]);
+    assert_eq!(s.candidates().len(), 2);
+}
+
+/// Min-p keeps a candidate whose logit is *at least* `max + ln(min_p)` (`logit < min_logit`
+/// breaks, `>=` is kept): the second candidate sits exactly on the floor, computed as the chain
+/// computes it, and stays. A `>` would drop it.
+#[test]
+fn min_p_keeps_the_candidate_on_the_floor() {
+    let max = 2.0f32;
+    let floor = max + 0.5f32.ln();
+    // On the chain, as for top-p above.
+    let e = Extras {
+        typical_p: 0.99,
+        order: Some(vec![Stage::MinP]),
+        ..Extras::default()
+    };
+    let mut s = build(
+        SamplerParams {
+            min_p: 0.5,
+            ..open(1)
+        },
+        e,
+    );
+    assert!(s.stages().is_some(), "the chain runs this request");
+    let _ = s.sample(&[max, floor, floor - 1e-3], &[]);
+    assert_eq!(
+        kept(&s),
+        vec![0, 1],
+        "the one on the floor stays, the one below goes"
+    );
+}
+
+/// XTC takes every candidate whose probability is *at least* the threshold
+/// (`cur_p->data[i].p >= ctx->threshold`): two equal candidates are 0.5 each against a threshold
+/// of 0.5, so both are above it and the first goes. A `>` would take neither and remove nothing.
+#[test]
+fn xtc_takes_the_candidates_whose_probability_equals_the_threshold() {
+    let e = Extras {
+        xtc_probability: 1.0,
+        xtc_threshold: 0.5,
+        order: Some(vec![Stage::Xtc]),
+        ..Extras::default()
+    };
+    let mut s = build(open(1), e);
+    let _ = s.sample(&[1.5, 1.5], &[]);
+    assert_eq!(
+        kept(&s),
+        vec![1],
+        "the least likely of the two above the threshold stays"
+    );
+}
+
+/// Mirostat 2 keeps a candidate whose surprise is *at most* `mu` (`-log2 p > mu` cuts): two equal
+/// candidates are 1 bit each, and `mu` starts at `2 tau` = 1. A `>=` would keep one.
+#[test]
+fn mirostat_two_keeps_the_candidate_whose_surprise_equals_mu() {
+    let mut s = build(open(1), miro(Mirostat::V2, 0.5, 0.1));
+    assert_eq!(s.mirostat_mu(), Some(1.0));
+    let _ = s.sample(&[0.0, 0.0], &[]);
+    assert_eq!(s.candidates().len(), 2);
+}
+
+/// DRY's exponent is cut where `base^exponent` would overflow an `f32`
+/// (`FLOAT_MAX_LOG / ln(base)`, 38 for base 10): a repeat of 198 tokens costs `10^38`, a number,
+/// where `10^196` is `-inf` and would take the token out of the draw for good.
+#[test]
+fn dry_cuts_the_exponent_where_the_power_would_overflow() {
+    let history: Vec<u32> = (0..200).map(|i| 1 + (i % 2)).collect();
+    let mut s = build(open(1), dry(1.0, 10.0, 2, 200, Breakers::none()));
+    let _ = s.sample(&[0.0, 5.0, 1.0], &history);
+    let l = logit_of(&s, 1);
+    assert!(l.is_finite() && l < -9e37, "token 1 after the clamp: {l}");
+}

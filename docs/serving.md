@@ -63,17 +63,34 @@ lists every route.
 1 or 2 (with `mirostat_tau` and `mirostat_eta`), DRY (`dry_multiplier`, `dry_base`, `dry_allowed_length`,
 `dry_penalty_last_n`, `dry_sequence_breakers`), XTC (`xtc_probability`, `xtc_threshold`), `top_n_sigma`, and dynamic
 temperature (`dynatemp_range`, `dynatemp_exponent`). Each follows llama.cpp's formula and llama-server's clamps
-(`mirostat` 0 to 2, `xtc_*` 0 to 1, a `dry_base` below 1 is 1.75). `penalize_nl` false leaves the newline token (the
-vocabulary's one token of the byte 0x0A) out of the penalties. `samplers` is the order the chain runs in, as names, as
-aliases (`top-k`, `nucleus`, `temp`) or as the character string (`"edskypmxt"`); unset it is llama-server's default
-order (`penalties`, `dry`, `top_n_sigma`, `top_k`, `typ_p`, `top_p`, `min_p`, `xtc`, `temperature`), and a sampler the
-list leaves out does not run. Mirostat replaces the chain and ignores the others, as in llama.cpp. A request that sets
-none of these draws the ids it drew before they existed; with one on, the draw reads the whole logits row (one row
-copy per token). A drafted request draws the same ids as an undrafted one of the same seed. `infill` and `adaptive_p`
-in `samplers`, and `tfs_z` below 1 (llama.cpp removed tail-free sampling), are a 400.
+(`mirostat` 0 to 2, `xtc_*` 0 to 1, a `dry_base` below 1 is 1.75). `penalize_nl` is not a field of current llama.cpp
+(`server-task.cpp`, `common_params_sampling` and the server README at commit 610149b69 have no trace of it); it is
+accepted for older clients. `false` exempts exactly one token id from the penalties, the vocabulary's newline: the id
+the tokenizer gives the text `\n` when that is one token whose piece is the byte 0x0A, else the lowest id whose piece
+is exactly that byte. A token that holds a newline among other characters (`\n\n`, `.\n`) is still penalised.
+`samplers` is the order the chain runs in, as names, as aliases (`top-k`, `nucleus`, `temp`) or as the character string
+(`"edskypmxt"`); unset it is llama-server's default order (`penalties`, `dry`, `top_n_sigma`, `top_k`, `typ_p`,
+`top_p`, `min_p`, `xtc`, `temperature`), and a sampler the list leaves out does not run. llama-server runs every entry,
+a repeated one again, so this server does too, up to 16 entries (the array's length, or the string's characters): more
+is a 400, since the chain runs for every token on the engine thread and a list of 100 000 entries costs seconds per
+token. `adaptive_p`, which SillyTavern's llama.cpp order ends with on every request, is accepted while
+`adaptive_target` is negative or absent (llama.cpp's default is -1, SillyTavern sends -0.01): llama.cpp moves it to
+the end of the chain, where it replaces the plain draw and samples the softmax unchanged, so it is dropped here and the
+draw is the plain one; the `samplers` echoed in `generation_settings` then lacks it. An `adaptive_target` of 0 or more
+with `adaptive_p` is a 400 (the sampler is not implemented). Mirostat replaces the chain and ignores the others, as in
+llama.cpp. A request that sets none of these draws the ids it drew before they existed; with one on, the draw reads the
+whole logits row (one row copy per token). A drafted request draws the same ids as an undrafted one of the same seed.
+`infill` in `samplers`, and `tfs_z` below 1 (llama.cpp removed tail-free sampling), are a 400.
+DRY's `dry_sequence_breakers` are resolved against the vocabulary once per distinct list (the default list once per
+server, the last four others kept), at most 131 072 (head, tail) pairs and 8 tails to one head; a list past either is
+a 400 naming `dry_sequence_breakers`, since DRY tries every tail of a token's head at every position of its window on
+every token.
 
-**Unknown fields are ignored**, as in llama-server. A misspelled field is therefore no error: `"temprature": 0`
-answers 200 and samples at the default temperature. A field the server knows but cannot honor is a 400 that names it
+**Unknown fields are ignored**, as in llama-server, but not in silence. A misspelled field is no error: `"temprature":
+0` answers 200 and samples at the default temperature; the server's log gets one `warn` line the first time a process
+sees each such top-level key (the key cut at 48 characters and escaped, at most 64 distinct keys, then one line saying
+so), and the response carries nothing of it. The keys that are known (read, accepted, or refused below) are in
+`crates/serve/src/fields.rs`. A field the server knows but cannot honor is a 400 that names it
 (section 11.2). That includes the llama-server fields it has no code for, when they ask for something: `n_cmpl` other
 than 1, `response_fields`, `lora`, `n_cache_reuse`, `t_max_predict_ms`, `grammar_lazy`, `grammar_triggers`, `n_indent`,
 `thinking_forced_open`, `parse_tool_calls`, `image_data`, `n_keep`, `n_discard`, `min_keep` other than 0 or 1, `tfs_z`
@@ -1039,9 +1056,10 @@ A request field is read, refused or ignored.
 
 - **Read.** Sampling fields such as `temperature` reject wrong types and non-finite values; `n_predict` and
   `repeat_last_n` keep llama-server's count limits. `null` is unset.
-- **Refused by name** (a 400 naming the field): `samplers` naming a sampler this server lacks (`infill`, `adaptive_p`)
-  or one llama-server has no name for; `dry_allowed_length` or `dry_penalty_last_n` below 0 and a
-  `dry_sequence_breakers` that is not a non-empty array of at most 64 distinct strings; `n_predict` or `max_tokens`
+- **Refused by name** (a 400 naming the field): `samplers` naming a sampler this server lacks (`infill`, `adaptive_p`
+  beside an `adaptive_target` of 0 or more), one llama-server has no name for, or more than 16 entries;
+  `dry_allowed_length` or `dry_penalty_last_n` below 0 and a `dry_sequence_breakers` that is not a non-empty array of
+  at most 64 distinct strings, or that resolves past the bounds of section 2; `n_predict` or `max_tokens`
   outside -1 to i32::MAX; a non-empty `grammar`;
   probabilities on a route that renders none (`/completion` takes `n_probs`, `/v1/chat/completions` takes `logprobs`
   and `top_logprobs`); `n` above 1 outside the routes of section 11.1. `/tokenize` refuses a missing or non-string

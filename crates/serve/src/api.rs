@@ -492,6 +492,8 @@ impl Server {
             vocab,
             script_filter: None,
             script_cache: script::FilterCache::default(),
+            breakers: sampling::BreakerCache::default(),
+            unknown: crate::fields::Unknown::default(),
             fatal_linger: config.fatal_linger,
             tool_format,
             caps,
@@ -806,6 +808,10 @@ struct State {
     script_filter: Option<script::ScriptFilter>,
     /// Lazily compiled per-vocabulary script tables, keyed by script set.
     script_cache: script::FilterCache,
+    /// DRY's sequence breakers resolved against the vocabulary, by the list a request sends.
+    breakers: sampling::BreakerCache,
+    /// The request fields no list names, logged once each ([`fields::Unknown`]).
+    unknown: crate::fields::Unknown,
     fatal_linger: Duration,
     template: ChatTemplate,
     /// The tool-call markup the template teaches, read from its source once.
@@ -2108,9 +2114,16 @@ const SAMPLERS: [&str; 9] = [
 /// array of names (any ASCII case; its aliases `top-k`, `topk`, `nucleus`, `temp`, `typ` and the
 /// like) or a string of one character a sampler. The chain runs exactly the samplers it names, in
 /// that order (a sampler it leaves out does not run, whatever its field says; an empty list draws
-/// from the plain softmax). A name or character no sampler has (llama-server skips those with
-/// a warning), and `infill` and `adaptive_p`, which this server lacks, are a 400 naming
-/// `samplers`. `null` is unset: the default order ([`SAMPLERS`]).
+/// from the plain softmax). llama-server adds one sampler per entry, repeats included, and so does
+/// this chain; a list of more than [`sampling::MAX_SAMPLERS`] entries is a 400, since the chain
+/// runs on the engine thread for every token. A name or character no sampler has (llama-server
+/// skips those with a warning) and `infill`, which this server lacks, are a 400 naming
+/// `samplers`. `adaptive_p` is accepted while `adaptive_target` is negative or absent (llama.cpp's
+/// default, -1, and SillyTavern's -0.01): there llama.cpp moves it to the chain's end in place of
+/// its plain draw (`common_sampler_init`) and it samples from the softmax unchanged
+/// (`llama_sampler_adaptive_p_apply`), so it is dropped here; with an `adaptive_target` of 0 or
+/// more it is a 400, the sampler not being implemented. `null` is unset: the default order
+/// ([`SAMPLERS`]).
 fn sampler_order(o: &Map<String, Value>) -> Result<Option<Vec<sampler::Stage>>, ApiError> {
     const NAMES: [(&str, char); 11] = [
         ("dry", 'd'),
@@ -2143,9 +2156,29 @@ fn sampler_order(o: &Map<String, Value>) -> Result<Option<Vec<sampler::Stage>>, 
             })
     };
     let by_char = |c: char| NAMES.iter().find(|(_, x)| *x == c).map(|(name, _)| *name);
+    let too_many = |n: usize| {
+        invalid(format!(
+            "samplers names {n} samplers, more than the {} this server runs: llama-server adds one \
+             sampler for every entry, repeats included, and the chain runs on every token",
+            sampling::MAX_SAMPLERS
+        ))
+        .at("samplers")
+    };
+    // What a 400 shows of the list: the client's own text, cut.
+    let shown = || {
+        let text = o["samplers"].to_string();
+        match text.char_indices().nth(120) {
+            Some((at, _)) => format!("{}...", &text[..at]),
+            None => text,
+        }
+    };
     let names: Vec<Option<&str>> = match o.get("samplers") {
         None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(a)) if a.len() > sampling::MAX_SAMPLERS => return Err(too_many(a.len())),
         Some(Value::Array(a)) => a.iter().map(|x| x.as_str().and_then(by_name)).collect(),
+        Some(Value::String(s)) if s.chars().nth(sampling::MAX_SAMPLERS).is_some() => {
+            return Err(too_many(s.chars().count()));
+        }
         Some(Value::String(s)) => s.chars().map(by_char).collect(),
         Some(v) => {
             return Err(wrong_type(
@@ -2155,38 +2188,48 @@ fn sampler_order(o: &Map<String, Value>) -> Result<Option<Vec<sampler::Stage>>, 
             ));
         }
     };
-    names
-        .into_iter()
-        .map(|name| {
-            Ok(match name {
-                Some("dry") => sampler::Stage::Dry,
-                Some("top_k") => sampler::Stage::TopK,
-                Some("typ_p") => sampler::Stage::TypicalP,
-                Some("top_p") => sampler::Stage::TopP,
-                Some("top_n_sigma") => sampler::Stage::TopNSigma,
-                Some("min_p") => sampler::Stage::MinP,
-                Some("temperature") => sampler::Stage::Temperature,
-                Some("xtc") => sampler::Stage::Xtc,
-                Some("penalties") => sampler::Stage::Penalties,
-                Some(lacking) => {
-                    return Err(invalid(format!(
-                        "samplers names {lacking}, a sampler this server does not have: {}",
-                        o["samplers"]
-                    ))
-                    .at("samplers"));
-                }
-                None => {
-                    return Err(invalid(format!(
-                        "samplers names a sampler that does not exist (llama-server skips it; \
-                         this server refuses it): {}",
-                        o["samplers"]
-                    ))
-                    .at("samplers"));
-                }
-            })
-        })
-        .collect::<Result<Vec<_>, ApiError>>()
-        .map(Some)
+    let target = o.get("adaptive_target").filter(|v| !v.is_null());
+    let adaptive_is_the_draw = target.is_none_or(|v| v.as_f64().is_some_and(|t| t < 0.0));
+    let mut stages = Vec::with_capacity(names.len());
+    for name in names {
+        stages.push(match name {
+            Some("adaptive_p") if adaptive_is_the_draw => continue,
+            Some("dry") => sampler::Stage::Dry,
+            Some("top_k") => sampler::Stage::TopK,
+            Some("typ_p") => sampler::Stage::TypicalP,
+            Some("top_p") => sampler::Stage::TopP,
+            Some("top_n_sigma") => sampler::Stage::TopNSigma,
+            Some("min_p") => sampler::Stage::MinP,
+            Some("temperature") => sampler::Stage::Temperature,
+            Some("xtc") => sampler::Stage::Xtc,
+            Some("penalties") => sampler::Stage::Penalties,
+            Some("adaptive_p") => {
+                return Err(invalid(format!(
+                    "samplers names adaptive_p with an adaptive_target of 0 or more, a sampler \
+                     this server does not have: {} (adaptive_p with a negative adaptive_target, \
+                     llama.cpp's default, is the plain draw and is accepted)",
+                    shown()
+                ))
+                .at("samplers"));
+            }
+            Some(lacking) => {
+                return Err(invalid(format!(
+                    "samplers names {lacking}, a sampler this server does not have: {}",
+                    shown()
+                ))
+                .at("samplers"));
+            }
+            None => {
+                return Err(invalid(format!(
+                    "samplers names a sampler that does not exist (llama-server skips it; \
+                     this server refuses it): {}",
+                    shown()
+                ))
+                .at("samplers"));
+            }
+        });
+    }
+    Ok(Some(stages))
 }
 
 /// Knobs shared by both generation endpoints. The token limit is the first set
@@ -2204,7 +2247,8 @@ fn sampler_order(o: &Map<String, Value>) -> Result<Option<Vec<sampler::Stage>>, 
 /// chat and text completion routes take it out first, [`take_choices`]). The samplers beyond
 /// top-k, top-p, min-p, temperature and the penalties are read by [`sampler_fields`], and a
 /// `samplers` order by [`sampler_order`]. `null` counts as absent. Other
-/// unknown fields are ignored. `logit_bias` is read by [`logit_bias`].
+/// unknown fields are ignored, and logged once each per process
+/// ([`crate::fields::Unknown`]). `logit_bias` is read by [`logit_bias`].
 ///
 /// Structured output ([`constrain::request`]) is served for a `response_format`
 /// of type `json_object`, or `json_schema` in the subset it reads, and for
@@ -2342,9 +2386,15 @@ fn gen_params(state: &State, o: &Map<String, Value>) -> Result<GenParams, ApiErr
         extras: sampler::Extras::default(),
         dry_breakers: sampler_fields.dry_sequence_breakers.clone(),
     };
-    sampling.extras = sampling::extras(sampler_fields, &*state.tok, sampling.penalizes())
-        .map_err(|r| invalid(r.message).at(r.param))?;
+    sampling.extras = sampling::extras(
+        sampler_fields,
+        &*state.tok,
+        &state.breakers,
+        sampling.penalizes(),
+    )
+    .map_err(|r| invalid(r.message).at(r.param))?;
     crate::fields::refuse(o, state.parallel).map_err(|r| invalid(r.message).at(r.param))?;
+    state.unknown.note(o);
     let ignore_eos = get_b(o, "ignore_eos")?.unwrap_or(false);
     let reasoning_budget = reasoning_budget(o)?;
     let logit_bias = logit_bias(o, state.info.n_vocab)?;
@@ -7745,11 +7795,75 @@ mod tests {
         }
     }
 
+    /// A request field no list names is ignored but logged once per process, over the real parse
+    /// of every generation route: a typo is the one line, a known field (and every field of
+    /// SillyTavern's llama.cpp payload that the server reads) is none, and a second request that
+    /// carries the typo adds none. The response carries nothing of it.
+    #[test]
+    fn an_unknown_request_field_is_logged_once() {
+        let (addr, state, _ended) = super::testserve::spawn(
+            Box::new(crate::MockEngine::new(64)),
+            super::testserve::mock_config(),
+        );
+        let post = |path: &str, body: Value| roundtrip(addr, "POST", path, &body.to_string());
+        let (status, plain) = post(
+            "/completion",
+            json!({"prompt": "ab", "n_predict": 1, "seed": 3}),
+        );
+        assert_eq!(status, 200, "{plain}");
+        assert!(state.unknown.logged_keys().is_empty(), "no typo, no line");
+        let typo = json!({"prompt": "ab", "n_predict": 1, "seed": 3, "temprature": 0});
+        let (status, with_typo) = post("/completion", typo);
+        assert_eq!(status, 200, "{with_typo}");
+        assert_eq!(state.unknown.logged_keys(), vec!["temprature".to_owned()]);
+        // The answer is the one the request without the typo gets, bar the clock leaves.
+        let keys = |t: &str| -> Vec<String> {
+            let v: Value = serde_json::from_str(t).expect("JSON");
+            v.as_object().expect("an object").keys().cloned().collect()
+        };
+        assert_eq!(
+            keys(&plain),
+            keys(&with_typo),
+            "the response carries nothing new"
+        );
+        // The same typo again, on the other routes, is not a second line; another typo is.
+        for (path, body) in [
+            (
+                "/v1/completions",
+                json!({"prompt": "ab", "max_tokens": 1, "temprature": 0}),
+            ),
+            (
+                "/v1/chat/completions",
+                json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1,
+                       "temprature": 0}),
+            ),
+        ] {
+            let (status, text) = post(path, body);
+            assert_eq!(status, 200, "{path}: {text}");
+            assert_eq!(
+                state.unknown.logged_keys(),
+                vec!["temprature".to_owned()],
+                "{path}"
+            );
+        }
+        let (status, text) = post(
+            "/completion",
+            json!({"prompt": "ab", "n_predict": 1, "top_pp": 0.5, "n_keep": 0, "top_p": 0.9}),
+        );
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(
+            state.unknown.logged_keys(),
+            vec!["temprature".to_owned(), "top_pp".to_owned()]
+        );
+    }
+
     /// `samplers` is the order the chain runs in: llama-server's names, their aliases or its
     /// characters, in any order (a sampler left out does not run, an empty list is the plain
     /// softmax), echoed in `generation_settings`; a name or character no sampler has, a name of
-    /// a sampler this server lacks (`infill`, `adaptive_p`) and a value of another type are a 400,
-    /// on every generation route.
+    /// a sampler this server lacks (`infill`, `adaptive_p` beside an `adaptive_target` of 0 or
+    /// more), more than [`sampling::MAX_SAMPLERS`] entries and a value of another type are a 400,
+    /// on every generation route. `adaptive_p` beside a negative or absent `adaptive_target` is
+    /// llama.cpp's plain draw and is accepted.
     #[test]
     fn samplers_are_the_order_the_chain_runs_in() {
         let (addr, _state, _ended) = super::testserve::spawn(
@@ -7797,6 +7911,18 @@ mod tests {
                 json!([]),
                 json!(""),
                 json!(["penalties", "penalties", "top_k", "temperature"]),
+                // `adaptive_p` with no `adaptive_target` is the plain draw (llama.cpp's -1).
+                json!([
+                    "penalties",
+                    "top_k",
+                    "top_p",
+                    "min_p",
+                    "temperature",
+                    "adaptive_p"
+                ]),
+                json!("ekpmta"),
+                json!(["adaptive-p"]),
+                json!(vec!["top_k"; crate::sampling::MAX_SAMPLERS]),
                 Value::Null,
             ] {
                 let (status, text) = ask(path, &ok);
@@ -7824,23 +7950,20 @@ mod tests {
                     "samplers names a sampler that does not exist",
                 ),
                 (
-                    json!([
-                        "penalties",
-                        "top_k",
-                        "top_p",
-                        "min_p",
-                        "temperature",
-                        "adaptive_p"
-                    ]),
-                    "samplers names adaptive_p, a sampler this server does not have",
-                ),
-                (
                     json!(["infill", "temperature"]),
                     "samplers names infill, a sampler this server does not have",
                 ),
                 (
-                    json!("ekpmta"),
-                    "samplers names adaptive_p, a sampler this server",
+                    json!(vec!["top_k"; crate::sampling::MAX_SAMPLERS + 1]),
+                    "samplers names 17 samplers, more than the 16 this server runs",
+                ),
+                (
+                    json!("k".repeat(100_000)),
+                    "samplers names 100000 samplers, more than the 16 this server runs",
+                ),
+                (
+                    json!(vec!["top_k"; 100_000]),
+                    "samplers names 100000 samplers, more than the 16 this server runs",
                 ),
             ] {
                 let (status, text) = ask(path, &bad);
@@ -7855,6 +7978,30 @@ mod tests {
                  not a number"
             );
         }
+        // `adaptive_p` beside an `adaptive_target` of 0 or more is the sampler this server lacks;
+        // beside a negative one it is accepted; the client's text is cut in the message.
+        for (target, status_want) in [(json!(0.0), 400), (json!(0.6), 400), (json!(-0.01), 200)] {
+            let body = json!({"prompt": "ab", "max_tokens": 1, "adaptive_target": target,
+                              "samplers": ["top_k", "adaptive_p"]});
+            let (status, text) = roundtrip(addr, "POST", "/completion", &body.to_string());
+            assert_eq!(status, status_want, "adaptive_target {target}: {text}");
+            if status == 400 {
+                assert!(
+                    message_of(&text).starts_with(
+                        "samplers names adaptive_p with an adaptive_target of 0 or more"
+                    ),
+                    "{text}"
+                );
+            }
+        }
+        let long = "x".repeat(100_000);
+        let (status, text) = ask("/completion", &json!(["top_k", long]));
+        assert_eq!(status, 400, "{}", &text[..text.len().min(200)]);
+        assert!(
+            text.len() < 600,
+            "a 400 echoes a cut of the list: {} bytes",
+            text.len()
+        );
         // The order is reported back: the request's, or llama-server's default.
         let (status, text) = ask("/completion", &json!("ptk"));
         assert_eq!(status, 200, "{text}");

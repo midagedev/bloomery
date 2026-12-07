@@ -161,8 +161,12 @@ fn tfs_z_and_the_samplers_this_server_lacks_stay_named_400s() {
             "{path}: the message says why: {message}"
         );
     }
-    for name in ["adaptive_p", "infill"] {
-        for (path, r) in every_route(addr, &json!({"samplers": [name, "temperature"]})) {
+    for (name, extra) in [
+        ("infill", json!({})),
+        ("adaptive_p", json!({"adaptive_target": 0.5})),
+    ] {
+        let extra = with(json!({"samplers": [name, "temperature"]}), &extra);
+        for (path, r) in every_route(addr, &extra) {
             assert_eq!(r.status, 400, "{path} {name}: {}", r.body);
             assert_eq!(r.json()["error"]["param"], "samplers", "{path} {name}");
         }
@@ -170,6 +174,62 @@ fn tfs_z_and_the_samplers_this_server_lacks_stay_named_400s() {
     for (path, r) in every_route(addr, &json!({"samplers": ["top_k", "warmth"]})) {
         assert_eq!(r.status, 400, "{path}: {}", r.body);
         assert_eq!(r.json()["error"]["param"], "samplers", "{path}");
+    }
+}
+
+/// A `samplers` list past the bound, as an array and as a string, is a 400 naming `samplers` on
+/// every route, not a request whose every token runs the list; the list at the bound is served.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn a_samplers_list_past_the_bound_is_a_named_400_on_every_route() {
+    let addr = start(N_CTX);
+    let max = 16;
+    for samplers in [
+        json!(vec!["temperature"; max + 1]),
+        json!(vec!["xtc"; 100_000]),
+        json!("t".repeat(max + 1)),
+        json!("k".repeat(100_000)),
+    ] {
+        for (path, r) in every_route(addr, &json!({"samplers": samplers})) {
+            assert_eq!(
+                r.status,
+                400,
+                "{path}: {}",
+                &r.body[..r.body.len().min(200)]
+            );
+            assert_eq!(r.json()["error"]["param"], "samplers", "{path}");
+            assert!(
+                r.body.len() < 600,
+                "{path}: the 400 is short ({} bytes)",
+                r.body.len()
+            );
+        }
+    }
+    for samplers in [json!(vec!["temperature"; max]), json!("t".repeat(max))] {
+        for (path, r) in every_route(addr, &json!({"samplers": samplers})) {
+            assert_eq!(r.status, 200, "{path}: {}", r.body);
+        }
+    }
+}
+
+/// DRY breakers that resolve past the bound are a 400 naming `dry_sequence_breakers`, on every
+/// route (nine breakers that all start with `q` give the byte token `q` nine tails; a head takes
+/// eight), and the same eight are served.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn dry_breakers_past_the_bound_are_a_named_400_on_every_route() {
+    let addr = start(N_CTX);
+    let breakers = |n: usize| -> Vec<String> { (0..n).map(|i| format!("q{i}")).collect() };
+    let dry = |n: usize| json!({"dry_multiplier": 0.8, "dry_sequence_breakers": breakers(n)});
+    for (path, r) in every_route(addr, &dry(9)) {
+        assert_eq!(r.status, 400, "{path}: {}", r.body);
+        let e = &r.json()["error"];
+        assert_eq!(e["param"], "dry_sequence_breakers", "{path}");
+        let message = e["message"].as_str().expect("a message");
+        assert!(message.contains("more than 8 tails"), "{path}: {message}");
+    }
+    for (path, r) in every_route(addr, &dry(8)) {
+        assert_eq!(r.status, 200, "{path}: {}", r.body);
     }
 }
 
@@ -496,4 +556,130 @@ fn a_stateful_sampler_takes_the_same_ids_drafted_as_plain() {
         assert_eq!(passes(&plog), 0, "{extra}: the plain twin ran a pass");
         assert!(moved, "{extra}: the sampler moved no id off the plain draw");
     }
+}
+
+/// SillyTavern's llama.cpp request, as its current code builds it with the default settings, is
+/// served, and its `adaptive_p` (the last of the `samplers` it sends on every request, beside an
+/// `adaptive_target` of -0.01) is llama.cpp's plain draw: the same ids as the request without it.
+///
+/// Source: SillyTavern/SillyTavern `public/scripts/textgen-settings.js`, commit
+/// ff31ca669237172c37e31df699f4ebce8079bbd0 (2026-04-22; the `staging` branch read on 2026-12-07
+/// is the same file in these lines):
+/// https://github.com/SillyTavern/SillyTavern/blob/ff31ca669237172c37e31df699f4ebce8079bbd0/public/scripts/textgen-settings.js
+///
+/// ```text
+/// 67 const LLAMACPP_DEFAULT_ORDER = [
+/// 68     'penalties', 69 'dry', 70 'top_n_sigma', 71 'top_k', 72 'typ_p', 73 'top_p', 74 'min_p',
+/// 75     'xtc', 76 'temperature', 77 'adaptive_p',
+/// 78 ];
+/// 145 temp: 0.7,  147 top_p: 0.5,  148 top_k: 40,  151 tfs: 1,  153 typical_p: 1,  154 min_p: 0,
+/// 155 rep_pen: 1.2,  156 rep_pen_range: 0,  165 freq_pen: 0,  166 presence_pen: 0,  168 skew: 0,
+/// 175 smoothing_factor: 0.0,  176 smoothing_curve: 1.0,  177 dry_allowed_length: 2,
+/// 178 dry_multiplier: 0.0,  179 dry_base: 1.75,
+/// 180 dry_sequence_breakers: '["\\n", ":", "\\"", "*"]',  181 dry_penalty_last_n: 0,
+/// 182 max_tokens_second: 0,  186 add_bos_token: true,  188 ban_eos_token: false,
+/// 189 skip_special_tokens: true,  192 mirostat_mode: 0,  193 mirostat_tau: 5,  194 mirostat_eta: 0.1,
+/// 195 guidance_scale: 1,  196 negative_prompt: '',  197 grammar_string: '',
+/// 203 samplers: LLAMACPP_DEFAULT_ORDER,  205 logit_bias: [],  206 n: 1,
+/// 228 xtc_threshold: 0.1,  229 xtc_probability: 0,  230 nsigma: 0.0,  231 min_keep: 0,
+/// 235 adaptive_target: -0.01,  236 adaptive_decay: 0.9,
+/// ```
+///
+/// The request is `createTextGenGenerationData` (lines 1600 to 1700 and 1783 to 1830): the keys
+/// below are the ones it puts in a llama.cpp request, `undefined` ones left out as `JSON.stringify`
+/// leaves them, with `n_predict` and the prompt filled in and a `seed` added (ST sends `seed` only
+/// when it is set, and the comparison needs one).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn sillytaverns_default_llamacpp_request_is_served_and_its_adaptive_p_is_the_plain_draw() {
+    let (factory, seen) = recording();
+    let addr = start_sampling(Box::new(MockEngine::new(N_CTX)), 1, factory);
+    let order = [
+        "penalties",
+        "dry",
+        "top_n_sigma",
+        "top_k",
+        "typ_p",
+        "top_p",
+        "min_p",
+        "xtc",
+        "temperature",
+        "adaptive_p",
+    ];
+    // `json!` stops at its recursion limit on one literal this long: three, merged.
+    let st = |seed: u64, n_predict: u64| {
+        let sampling = json!({
+            "temperature": 0.7, "top_p": 0.5, "typical_p": 1, "typical": 1, "min_p": 0,
+            "repetition_penalty": 1.2, "frequency_penalty": 0, "presence_penalty": 0, "top_k": 40,
+            "skew": 0, "smoothing_factor": 0, "smoothing_curve": 1, "dry_allowed_length": 2,
+            "dry_multiplier": 0, "dry_base": 1.75, "dry_sequence_breakers": ["\n", ":", "\"", "*"],
+            "dry_penalty_last_n": 0, "samplers": order, "top_a": 0, "tfs": 1, "mirostat_mode": 0,
+            "mirostat_tau": 5, "mirostat_eta": 0.1, "xtc_threshold": 0.1, "xtc_probability": 0,
+            "nsigma": 0, "top_n_sigma": 0, "min_keep": 0, "adaptive_target": -0.01,
+            "adaptive_decay": 0.9
+        });
+        let aliases = json!({
+            "rep_pen": 1.2, "rep_pen_range": 0, "repetition_penalty_range": 0,
+            "repeat_penalty": 1.2, "repeat_last_n": 0, "mirostat": 0, "ignore_eos": false,
+            "guidance_scale": 1, "negative_prompt": "", "seed": seed, "n": 1, "logit_bias": [],
+            "grammar": "", "cache_prompt": true
+        });
+        let request = json!({
+            "prompt": BRANCHY, "model": "default", "max_new_tokens": n_predict,
+            "max_tokens": n_predict, "n_predict": n_predict, "num_predict": n_predict,
+            "num_ctx": 8192, "add_bos_token": true, "max_tokens_second": 0, "stopping_strings": [],
+            "stop": [], "truncation_length": 8192, "ban_eos_token": false,
+            "skip_special_tokens": true, "include_reasoning": true, "custom_token_bans": "",
+            "banned_strings": [], "api_type": "llamacpp", "api_server": "http://127.0.0.1:8080"
+        });
+        with(with(request, &sampling), &aliases)
+    };
+    // The request as ST sends it, and the same with a temperature and a nucleus that leave the
+    // mock's rows several candidates wide, so that the seed moves the draws and the equality
+    // below is one of draws.
+    let hot = json!({"temperature": 1.3, "top_p": 1.0, "top_k": 0});
+    let mut moved = 0;
+    for (name, extra) in [("verbatim", json!({})), ("hot", hot)] {
+        for seed in 1..=8u64 {
+            let body = with(st(seed, 24), &extra);
+            let with_it = ids_of(addr, &body);
+            // The request without `adaptive_p`, and the one with no order at all (the default).
+            let mut without = body.clone();
+            without["samplers"] = json!(&order[..9]);
+            let mut unordered = body.clone();
+            unordered
+                .as_object_mut()
+                .expect("an object")
+                .remove("samplers");
+            assert_eq!(
+                ids_of(addr, &without),
+                with_it,
+                "{name} seed {seed}: no adaptive_p"
+            );
+            assert_eq!(
+                ids_of(addr, &unordered),
+                with_it,
+                "{name} seed {seed}: default order"
+            );
+            assert!(!with_it.is_empty());
+            if name == "hot" {
+                moved += usize::from(with_it != ids_of(addr, &with(st(seed + 100, 24), &extra)));
+            }
+        }
+    }
+    assert!(
+        moved > 0,
+        "the seed moves the draws, so the comparison compares draws"
+    );
+    // What the sampler was built from: the nine stages, no `adaptive_p`.
+    let got = sampling_of(
+        addr,
+        &seen,
+        &st(1, 4).as_object().map(|o| json!(o)).expect("an object"),
+    );
+    assert_eq!(
+        got.extras.order.map(|o| o.len()),
+        Some(9),
+        "adaptive_p is not a stage of this chain"
+    );
 }
