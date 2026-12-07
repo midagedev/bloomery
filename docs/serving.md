@@ -1349,6 +1349,9 @@ An example, with single-letter labels and scripted rows of the server's test eng
 - **Repeatable tokens.** With adaptive residency on, a request's tokens follow the placement its passes ran on, and
   that placement follows the history of passes. The same history gives the same tokens bit for bit; another history
   can reword an answer at a near tie, since an expert on the card and on the host round their activations differently.
+  Repeating a request on a running server is another history (the placement has moved since). A load whose plan holds
+  every routed expert on the card runs no residency when the lever is unset, on every family, so there a repeated
+  greedy request repeats bit for bit.
   A placed load's slot count changes how many experts sit on the card: Qwen3.8-Flash-Next `UD-Q4_K_XL` on one RTX 5090
   at a slot context of 4,096 with residency on plans 6,131 experts on the card at `--parallel 1` and 5,867 at
   `--parallel 2` (the plan line). So on a placed load a `--parallel 2` server and a `--parallel 1` server can answer one
