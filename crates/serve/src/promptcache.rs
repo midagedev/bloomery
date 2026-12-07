@@ -15,11 +15,19 @@
 //! A state may be held while its copy still runs ([`Pending`]): it counts
 //! against the budget and ranks like any other, but it never leaves before
 //! its copy has landed ([`PromptCache::settle`]) — not for the budget, not
-//! because a newer state keeps all of it — since its staging may not be freed
-//! or lent again while the copy writes it. A state that fits only by one
-//! leaving is not kept, and the cache is then as it was.
+//! because a newer state keeps all of it, not for the time below — since its
+//! staging may not be freed or lent again while the copy writes it. A state
+//! that fits only by one leaving is not kept, and the cache is then as it was.
+//!
+//! With a time to live ([`PromptCache::with_ttl`]) a state also leaves once it
+//! has idled that long ([`PromptCache::expire`]): idle is the time since it
+//! was saved or last taken back. The clock is the caller's, passed to
+//! `expire` and read by [`PromptCache::next_expiry`], so a test never sleeps.
+//! With none (the default) nothing leaves for its age and the cache is the
+//! byte LRU alone.
 
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use crate::engine::{CacheNote, Pending, Saved};
 use crate::media::{Held, common_prefix, keep_whole_spans};
@@ -29,7 +37,19 @@ struct Entry {
     state: Arc<dyn Saved>,
     /// The copy of `state` while it may still run.
     pending: Option<Pending>,
+    /// When the state was saved or last taken back: its idle time counts from
+    /// here ([`PromptCache::expire`]).
+    used: Instant,
 }
+
+/// Why [`PromptCache::expire`] drops a state, as its [`CacheNote::Evict`]
+/// names it.
+pub(crate) const EXPIRED: &str = "idle past the cache's time to live";
+
+/// How soon [`PromptCache::next_expiry`] asks again about a state whose copy
+/// still runs past its time to live: it cannot leave before its copy lands,
+/// and nothing wakes the engine thread when it does.
+const PENDING_RECHECK: Duration = Duration::from_secs(1);
 
 /// What [`PromptCache::take`] hands back: a state, the ids it holds, and its
 /// copy while it may still run — to wait for before the state is read.
@@ -51,16 +71,39 @@ pub(crate) struct Pick {
 
 pub(crate) struct PromptCache {
     budget: u64,
+    /// How long a state may idle; `None` never drops one for its age.
+    ttl: Option<Duration>,
     /// Least recently used first.
     entries: Vec<Entry>,
+    /// The states [`PromptCache::expire`] dropped, over the cache's life.
+    expired: u64,
 }
 
 impl PromptCache {
     pub(crate) fn new(budget: u64) -> PromptCache {
         PromptCache {
             budget,
+            ttl: None,
             entries: Vec::new(),
+            expired: 0,
         }
+    }
+
+    /// The cache that drops a state idle for `ttl`; `None` and a zero
+    /// duration (`--cache-ttl 0`) both mean never.
+    pub(crate) fn with_ttl(mut self, ttl: Option<Duration>) -> PromptCache {
+        self.ttl = ttl.filter(|t| !t.is_zero());
+        self
+    }
+
+    /// How long a state may idle, `None` for ever.
+    pub(crate) fn ttl(&self) -> Option<Duration> {
+        self.ttl
+    }
+
+    /// The states [`PromptCache::expire`] dropped so far.
+    pub(crate) fn expired(&self) -> u64 {
+        self.expired
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -93,6 +136,18 @@ impl PromptCache {
         self.entries.len()
     }
 
+    /// The `i`-th entry's stamp, least recently used first.
+    #[cfg(test)]
+    pub(crate) fn stamp(&self, i: usize) -> Instant {
+        self.entries[i].used
+    }
+
+    /// The `i`-th entry stamped `at`: a test sets the idle time it wants.
+    #[cfg(test)]
+    pub(crate) fn restamp(&mut self, i: usize, at: Instant) {
+        self.entries[i].used = at;
+    }
+
     /// The state that keeps the most of `req` (a request of at least one id),
     /// if it keeps more than `floor`; of equals, a landed state, then the
     /// most recent.
@@ -117,9 +172,11 @@ impl PromptCache {
         best
     }
 
-    /// `pick`'s held sequence and state, the entry made the most recent.
+    /// `pick`'s held sequence and state, the entry made the most recent and
+    /// its idle time begun again.
     pub(crate) fn take(&mut self, pick: Pick) -> Taken {
-        let e = self.entries.remove(pick.index);
+        let mut e = self.entries.remove(pick.index);
+        e.used = Instant::now();
         let got = Taken {
             held: e.held.clone(),
             state: Arc::clone(&e.state),
@@ -191,6 +248,62 @@ impl PromptCache {
         fallback: &'static str,
     ) -> Vec<CacheNote> {
         self.place(held, state, None, ms, true, Some(fallback))
+    }
+
+    /// Every state idle for the time to live by `now` leaves, one
+    /// [`CacheNote::Evict`] each, oldest first. A state whose copy still runs
+    /// stays, as it does for the budget; it is dropped by the first `expire`
+    /// after it has landed. Nothing happens with no time to live. Idle is
+    /// `now` less the state's stamp, a `now` before the stamp being no time at
+    /// all, and a state is due once that reaches the time to live.
+    pub(crate) fn expire(&mut self, now: Instant) -> Vec<CacheNote> {
+        let Some(ttl) = self.ttl else {
+            return Vec::new();
+        };
+        let mut notes = Vec::new();
+        self.entries.retain(|e| {
+            let due = e.pending.is_none() && now.saturating_duration_since(e.used) >= ttl;
+            if due {
+                notes.push(CacheNote::Evict {
+                    positions: e.held.ids.len(),
+                    bytes: e.state.n_bytes(),
+                    why: EXPIRED,
+                });
+            }
+            !due
+        });
+        self.expired += notes.len() as u64;
+        notes
+    }
+
+    /// Whether a state is idle for the time to live by `now`, one whose copy
+    /// still runs included: the caller settles the copies that landed
+    /// before [`PromptCache::expire`] can drop it.
+    pub(crate) fn due(&self, now: Instant) -> bool {
+        self.ttl.is_some_and(|ttl| {
+            self.entries
+                .iter()
+                .any(|e| e.used.checked_add(ttl).is_some_and(|at| at <= now))
+        })
+    }
+
+    /// The first time [`PromptCache::expire`] has a state to drop, as of
+    /// `now`: `None` with no time to live or no state. A state whose copy
+    /// still runs counts at its own time while that is ahead, and a second
+    /// from `now` once it has passed ([`PENDING_RECHECK`]).
+    pub(crate) fn next_expiry(&self, now: Instant) -> Option<Instant> {
+        let ttl = self.ttl?;
+        self.entries
+            .iter()
+            .filter_map(|e| {
+                let at = e.used.checked_add(ttl)?;
+                Some(if e.pending.is_some() && at <= now {
+                    now.checked_add(PENDING_RECHECK)?
+                } else {
+                    at
+                })
+            })
+            .min()
     }
 
     /// The oldest entry whose copy has landed leaves, for the room its
@@ -288,6 +401,7 @@ impl PromptCache {
             held,
             state,
             pending,
+            used: Instant::now(),
         });
         notes.push(CacheNote::Save {
             positions,
@@ -311,8 +425,9 @@ fn keeps_prefixes(state: &dyn Saved, positions: usize, kept: impl Fn(usize) -> u
 mod tests {
     use std::any::Any;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
-    use super::PromptCache;
+    use super::{EXPIRED, PromptCache};
     use crate::engine::{CacheNote, Flight, Landed, Pending, Saved, StateError};
     use crate::media::{Held, ImageKey, MediaSpan};
 
@@ -666,5 +781,199 @@ mod tests {
             "the taken state was evicted"
         );
         assert!(c.best(&ids(10, 2), 0).is_none(), "the oldest state stayed");
+    }
+    /// A reading of the clock strictly past `t`, to stamp an entry after it.
+    fn past(t: Instant) -> Instant {
+        loop {
+            let now = Instant::now();
+            if now > t {
+                return now;
+            }
+        }
+    }
+
+    const TTL: Duration = Duration::from_secs(10);
+    const NS: Duration = Duration::from_nanos(1);
+
+    /// A cache of one state stamped `at`, with a time to live of [`TTL`].
+    fn stamped(at: Instant) -> PromptCache {
+        let mut c = PromptCache::new(100).with_ttl(Some(TTL));
+        c.insert(ids(5, 1), state(5, 20, None), 0.0, true);
+        c.restamp(0, at);
+        c
+    }
+
+    /// A state leaves exactly when it has idled the time to live: one
+    /// nanosecond before, it stays; at it and after it, it is dropped and the
+    /// note says why. Mutants: `>` for `>=`, `expire` not looking at the age.
+    #[test]
+    fn a_state_leaves_at_its_time_to_live_and_not_before() {
+        let base = Instant::now();
+        let mut c = stamped(base);
+        assert!(c.expire(base + TTL - NS).is_empty(), "a nanosecond early");
+        assert_eq!((c.len(), c.expired()), (1, 0));
+        let notes = c.expire(base + TTL);
+        assert!(
+            matches!(&notes[..], [CacheNote::Evict { positions: 5, bytes: 20, why }] if *why == EXPIRED),
+            "{notes:?}"
+        );
+        assert_eq!((c.len(), c.expired()), (0, 1), "at the time to live");
+        let mut c = stamped(base);
+        assert_eq!(c.expire(base + TTL + NS).len(), 1, "a nanosecond late");
+        assert_eq!(c.expire(base + TTL + NS).len(), 0, "a state leaves once");
+        assert_eq!(c.expired(), 1);
+    }
+
+    /// With no time to live, or a zero one, nothing leaves for its age, and
+    /// the cache says there is nothing to wake for.
+    #[test]
+    fn without_a_time_to_live_nothing_expires() {
+        let base = Instant::now();
+        for ttl in [None, Some(Duration::ZERO)] {
+            let mut c = PromptCache::new(100).with_ttl(ttl);
+            c.insert(ids(5, 1), state(5, 20, None), 0.0, true);
+            c.restamp(0, base);
+            let far = base + Duration::from_secs(86_400 * 365);
+            assert_eq!(c.ttl(), None, "{ttl:?}");
+            assert!(c.expire(far).is_empty(), "{ttl:?}");
+            assert!(!c.due(far), "{ttl:?}");
+            assert_eq!(c.next_expiry(far), None, "{ttl:?}");
+            assert_eq!((c.len(), c.expired()), (1, 0));
+        }
+    }
+
+    /// A state taken back idles from the take, not from its save: the older
+    /// one leaves at the time to live after the save, the taken one stays
+    /// until the time to live after the take.
+    #[test]
+    fn a_state_taken_back_idles_from_the_take() {
+        let base = Instant::now();
+        let mut c = PromptCache::new(100).with_ttl(Some(TTL));
+        c.insert(ids(5, 1), state(5, 20, None), 0.0, true);
+        c.insert(ids(5, 2), state(5, 20, None), 0.0, true);
+        c.restamp(0, base);
+        c.restamp(1, base);
+        past(base);
+        let pick = c.best(&ids(5, 1), 0).expect("the first state");
+        let held = c.take(pick).held;
+        assert_eq!(held, ids(5, 1));
+        let taken_at = c.stamp(1);
+        assert!(taken_at > base, "the take stamped the entry");
+        let notes = c.expire(taken_at + TTL - NS);
+        assert!(
+            matches!(&notes[..], [CacheNote::Evict { why, .. }] if *why == EXPIRED),
+            "the untouched state left: {notes:?}"
+        );
+        assert_eq!(c.len(), 1);
+        assert!(c.best(&ids(5, 1), 0).is_some(), "the taken state stayed");
+        assert_eq!(
+            c.expire(taken_at + TTL).len(),
+            1,
+            "and leaves at its own time"
+        );
+    }
+
+    /// The time to live and the byte budget act on one cache in either order,
+    /// each state leaving once and for one reason. Expiry first: the room an
+    /// expired state gives back means the new state evicts nothing for the
+    /// budget. Budget first: the evicted state is gone, and the later expiry
+    /// counts only the states still there.
+    #[test]
+    fn expiry_and_the_byte_budget_act_in_either_order() {
+        let base = Instant::now();
+        let fill = || {
+            let mut c = PromptCache::new(100).with_ttl(Some(TTL));
+            c.insert(ids(5, 1), state(5, 60, None), 0.0, true);
+            c.insert(ids(6, 2), state(6, 30, None), 0.0, true);
+            c.restamp(0, base);
+            c.restamp(1, base + Duration::from_secs(5));
+            c
+        };
+        let mut c = fill();
+        let notes = c.expire(base + TTL);
+        assert!(
+            matches!(&notes[..], [CacheNote::Evict { positions: 5, why, .. }] if *why == EXPIRED),
+            "the older state is idle, the newer is not: {notes:?}"
+        );
+        let notes = c.insert(ids(7, 3), state(7, 60, None), 0.0, true);
+        assert!(
+            matches!(&notes[..], [CacheNote::Save { entries: 2, .. }]),
+            "nothing is evicted for the budget: {notes:?}"
+        );
+        assert_eq!((c.len(), c.bytes(), c.expired()), (2, 90, 1));
+
+        let mut c = fill();
+        let notes = c.insert(ids(7, 3), state(7, 60, None), 0.0, true);
+        assert!(
+            matches!(
+                &notes[0],
+                CacheNote::Evict {
+                    positions: 5,
+                    why: "the budget",
+                    ..
+                }
+            ),
+            "{notes:?}"
+        );
+        assert_eq!((c.len(), c.bytes()), (2, 90));
+        c.restamp(1, base + Duration::from_secs(5));
+        c.restamp(0, base + Duration::from_secs(5));
+        let notes = c.expire(base + TTL);
+        assert!(
+            notes.is_empty(),
+            "the state the budget evicted is not counted: {notes:?}"
+        );
+        assert_eq!(c.expire(base + Duration::from_secs(15)).len(), 2);
+        assert_eq!((c.len(), c.expired()), (0, 2));
+    }
+
+    /// A state whose copy still runs is never dropped for its age, as for the
+    /// budget: it is due, so the caller settles what landed, and it leaves
+    /// with the first expiry after its copy has. Until then the cache asks
+    /// again a second on, not at once.
+    #[test]
+    fn a_state_in_flight_outlives_its_time_to_live_until_it_lands() {
+        let base = Instant::now();
+        let mut c = PromptCache::new(100).with_ttl(Some(TTL));
+        let p = running(5, 20);
+        c.insert_pending(ids(5, 1), p.clone(), 0.0);
+        c.restamp(0, base);
+        let late = base + TTL;
+        assert!(c.due(late), "due, so the caller settles first");
+        assert!(c.expire(late).is_empty(), "its copy still runs");
+        assert_eq!(c.len(), 1);
+        assert_eq!(
+            c.next_expiry(late),
+            Some(late + Duration::from_secs(1)),
+            "asked again a second on"
+        );
+        assert_eq!(
+            c.next_expiry(base),
+            Some(late),
+            "ahead of its time: its time"
+        );
+        assert!(c.settle(&p));
+        assert_eq!(c.expire(late).len(), 1, "landed, it leaves");
+        assert_eq!(c.next_expiry(late), None, "nothing is left to wake for");
+    }
+
+    /// The next expiry is the first idle end among the states, and it moves
+    /// on as they leave.
+    #[test]
+    fn the_next_expiry_is_the_first_idle_end() {
+        let base = Instant::now();
+        let mut c = PromptCache::new(100).with_ttl(Some(TTL));
+        assert_eq!(c.next_expiry(base), None, "an empty cache");
+        c.insert(ids(5, 1), state(5, 20, None), 0.0, true);
+        c.insert(ids(6, 2), state(6, 20, None), 0.0, true);
+        c.restamp(0, base + Duration::from_secs(3));
+        c.restamp(1, base);
+        assert!(!c.due(base + TTL - NS) && c.due(base + TTL));
+        assert_eq!(c.next_expiry(base), Some(base + TTL));
+        c.expire(base + TTL);
+        assert_eq!(
+            c.next_expiry(base),
+            Some(base + TTL + Duration::from_secs(3))
+        );
     }
 }

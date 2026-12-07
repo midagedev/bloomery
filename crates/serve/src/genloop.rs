@@ -113,7 +113,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -940,6 +940,58 @@ impl Slot {
         self
     }
 
+    /// The slot whose prompt cache drops a state idle for `ttl`
+    /// (`--cache-ttl`); `None`, or a zero duration, never drops one for its
+    /// age. Set before the slot serves: the cache is rebuilt empty.
+    pub(crate) fn with_cache_ttl(mut self, ttl: Option<Duration>) -> Slot {
+        self.cache = PromptCache::new(self.engine.cache_ram()).with_ttl(ttl);
+        self
+    }
+
+    /// How long a cached state may idle ([`Slot::with_cache_ttl`]).
+    pub(crate) fn cache_ttl(&self) -> Option<Duration> {
+        self.cache.ttl()
+    }
+
+    /// The cached states dropped for their age, over the slot's life.
+    pub(crate) fn cache_expired(&self) -> u64 {
+        self.cache.expired()
+    }
+
+    /// Whether [`Slot::expire_cache`] has a state to look at by `now`.
+    pub(crate) fn cache_due(&self, now: Instant) -> bool {
+        self.cache.due(now)
+    }
+
+    /// The first time [`Slot::expire_cache`] has a state to drop, as of
+    /// `now`; `None` with no time to live or no state cached.
+    pub(crate) fn next_cache_expiry(&self, now: Instant) -> Option<Instant> {
+        self.cache.next_expiry(now)
+    }
+
+    /// Drops every cached state idle for the time to live by `now`, each
+    /// noted; returns how many. The copies that have landed are settled first,
+    /// since a state leaves only once its copy has. Nothing happens, and no
+    /// engine call is made, without a time to live. An engine failure is the
+    /// server's.
+    pub(crate) fn expire_cache(&mut self, now: Instant) -> Result<usize, EngineError> {
+        if self.cache.ttl().is_none() {
+            return Ok(0);
+        }
+        self.refresh()?;
+        Ok(self.drop_expired(now))
+    }
+
+    /// [`PromptCache::expire`] at `now` with each drop noted, for a caller
+    /// that has settled the landed copies; returns how many.
+    fn drop_expired(&mut self, now: Instant) -> usize {
+        let notes = self.cache.expire(now);
+        for note in &notes {
+            self.engine.note(note);
+        }
+        notes.len()
+    }
+
     /// The slots the engine serves.
     pub(crate) fn slots(&self) -> usize {
         self.parked.len()
@@ -1143,6 +1195,9 @@ impl Slot {
         // the cache free to evict them.
         self.settle(self.cur)?;
         self.refresh()?;
+        // A state past its time to live is never served, whatever woke the
+        // thread: the pick below reads only states still inside it.
+        self.drop_expired(Instant::now());
         let (mut common, mut ask, mut k) = self.keep_of(req, want, away.as_ref());
         let lent = if want { self.share_pick(req, k) } else { None };
         // The pick is taken out before the slot's state is saved: making room
@@ -4015,6 +4070,39 @@ mod cache_tests {
                 if *positions == a1.len() + t1.len() - 1)),
             "{notes:?}"
         );
+    }
+
+    /// A cached state past the cache's time to live is not served, whatever
+    /// woke the thread: the request that would have been handed it finds it
+    /// dropped (noted, with the reason) and prefills the prompt again. The
+    /// same script with no time to live is the test above. Mutant: the drop
+    /// before the pick left out of `reuse`.
+    #[test]
+    fn a_state_past_its_time_to_live_is_not_served() {
+        let (slot, log) = Probe::slot(1 << 20, false);
+        let mut slot = slot.with_cache_ttl(Some(Duration::from_nanos(1)));
+        assert_eq!(slot.cache_ttl(), Some(Duration::from_nanos(1)));
+        let a1 = enc("<｜User｜>the cat sat on the mat and the ");
+        let (_, t1) = run(&mut slot, &a1);
+        run(&mut slot, &enc("<｜User｜>xyz uvw xyz "));
+        let mut a2 = a1.clone();
+        a2.extend(&t1);
+        a2.extend(enc("<｜User｜>and then the "));
+        let (kept, _) = run(&mut slot, &a2);
+        let notes = &log.lock().expect("log").notes;
+        assert_eq!(kept, 0, "the first conversation's state expired: {notes:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| matches!(n, CacheNote::Evict { why, .. }
+                if *why == crate::promptcache::EXPIRED)),
+            "{notes:?}"
+        );
+        assert!(
+            !notes.iter().any(|n| matches!(n, CacheNote::Load { .. })),
+            "{notes:?}"
+        );
+        assert!(slot.cache_expired() >= 1);
     }
 
     /// A prefix the engine keeps less of than the request shares is noted,
