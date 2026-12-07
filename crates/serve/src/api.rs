@@ -508,7 +508,9 @@ impl Server {
         Ok(Server {
             listener,
             state: Arc::new(state),
-            slot: Slot::with_slots(engine, parallel).schema_jump(slots.schema_jump),
+            slot: Slot::with_slots(engine, parallel)
+                .schema_jump(slots.schema_jump)
+                .with_cache_ttl(slots.cache_ttl),
             place: None,
         })
     }
@@ -3001,7 +3003,7 @@ fn metrics(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> 
         } else {
             0.0
         };
-        let rows: [(&str, &str, &str, String); 21] = [
+        let rows: [(&str, &str, &str, String); 24] = [
             (
                 "counter",
                 "prompt_tokens_total",
@@ -3129,6 +3131,25 @@ fn metrics(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> 
                 "requests_deferred",
                 "Number of request deferred.",
                 deferred.to_string(),
+            ),
+            (
+                "gauge",
+                "cache_ttl_seconds",
+                "How long cached state may idle before it is dropped (0: never); bloomery's own",
+                s.cache_ttl_s.to_string(),
+            ),
+            (
+                "counter",
+                "prompt_cache_expired_total",
+                "Prompt-cache states dropped for idling past the cache time to live; bloomery's own",
+                s.n_cache_expired_total.to_string(),
+            ),
+            (
+                "counter",
+                "slot_sequences_expired_total",
+                "Sequences a free slot held, dropped for idling past the cache time to live; \
+                 bloomery's own",
+                s.n_seq_expired_total.to_string(),
             ),
         ];
         let swap: [(&str, &str, &str, String); 7] = [

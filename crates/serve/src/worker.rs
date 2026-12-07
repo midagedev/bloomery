@@ -28,6 +28,13 @@
 //! others' states parked, and the slot changing hands at step and turn
 //! boundaries.
 //!
+//! With a cache time to live ([`crate::SlotConfig::cache_ttl`]) the thread's
+//! idle wait is bounded by the next expiry instead of running until work
+//! arrives: a prompt-cache state idle that long is dropped
+//! ([`Slot::expire_cache`]), and so is the sequence a free slot holds, through
+//! the reset the `erase` slot action runs ([`Idle`]). Without one the wait is
+//! the plain wait and nothing here runs.
+//!
 //! An engine error is fatal: every request in the failed call gets the error,
 //! every waiting one is refused, and the server ends ([`crate::api::End`]). A
 //! panic on this thread ends the server the same way, by name.
@@ -44,7 +51,7 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -60,7 +67,7 @@ use crate::genloop::{
 };
 use crate::live::{Ending, Finished, Ring};
 use crate::media::{Held, MediaFeed};
-use crate::sched::{Board, Reserve, SlotView};
+use crate::sched::{Board, Reserve, SlotView, Use};
 use crate::swap::{Entry, NoRoom, Park, ParkTable, QUANTUM, Turn};
 
 /// The server's counters, `/metrics`' totals.
@@ -117,6 +124,13 @@ pub(crate) struct Stats {
     /// [`Park::States`] budget; 0 under [`Park::Ids`], which parks no state).
     pub parked_bytes: u64,
     pub park_budget: u64,
+    /// The cache time to live in seconds (0: never), what the two counters
+    /// below count against.
+    pub cache_ttl_s: f64,
+    /// Prompt-cache states dropped for idling past the time to live.
+    pub n_cache_expired_total: u64,
+    /// Slot sequences dropped for idling past it.
+    pub n_seq_expired_total: u64,
 }
 
 impl Stats {
@@ -508,6 +522,105 @@ struct Worker {
     /// The engine's waits when the thread began serving: `/metrics`' wait
     /// totals count from it.
     waits_from: Waits,
+    /// The clock of the cache time to live over the slots' held sequences;
+    /// `None` without one, when nothing here ever runs.
+    idle: Option<Idle>,
+}
+
+/// When each slot's held sequence began to idle: the cache time to live's
+/// clock for what a free slot holds, read from the board at each pass of the
+/// thread's loop ([`Idle::observe`]). A slot is idle while it is free and
+/// holds positions; a request or an action that used it since the last
+/// reading starts the clock again, however short it ran.
+struct Idle {
+    ttl: Duration,
+    /// Per slot: the board's release count the clock was read at, and the
+    /// time of that reading; `None` while the slot is busy or empty.
+    since: Vec<Option<(u64, Instant)>>,
+}
+
+impl Idle {
+    fn new(ttl: Duration, slots: usize) -> Idle {
+        Idle {
+            ttl,
+            since: vec![None; slots],
+        }
+    }
+
+    /// Reads the slots at `now`: `read(i)` is whether slot `i` is free, the
+    /// positions it holds and the board's count of its releases
+    /// ([`crate::sched::SlotState::last_used`]). A free slot that holds
+    /// positions starts its clock at its first reading, and again at any
+    /// reading that finds it released since the one before.
+    fn observe(&mut self, now: Instant, read: impl Fn(usize) -> (bool, usize, u64)) {
+        for (i, since) in self.since.iter_mut().enumerate() {
+            let (free, held, used) = read(i);
+            *since = match (free && held > 0, *since) {
+                (false, _) => None,
+                (true, Some((u, t))) if u == used => Some((u, t)),
+                (true, _) => Some((used, now)),
+            };
+        }
+    }
+
+    /// The slots whose sequences have idled the time to live by `now`.
+    fn due(&self, now: Instant) -> Vec<usize> {
+        self.since
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_some_and(|(_, t)| now.saturating_duration_since(t) >= self.ttl))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// When the first sequence is due; `None` while no slot holds one idle.
+    fn next(&self) -> Option<Instant> {
+        self.since
+            .iter()
+            .flatten()
+            .filter_map(|&(_, t)| t.checked_add(self.ttl))
+            .min()
+    }
+
+    /// `slot`'s drop was refused: its clock starts again at `now`, so `next`
+    /// is not left in the past with the thread asking again at once.
+    fn restart(&mut self, slot: usize, now: Instant) {
+        if let Some((u, _)) = self.since[slot] {
+            self.since[slot] = Some((u, now));
+        }
+    }
+
+    /// `slot`'s drop was reserved: it holds nothing from here.
+    fn dropped(&mut self, slot: usize) {
+        self.since[slot] = None;
+    }
+}
+
+/// `slot`'s held sequence dropped through [`Slot::erase`], the reset the
+/// `erase` slot action runs, once the board has reserved the slot.
+fn expire_action(sh: &Arc<Shared>, slot: usize, ttl: Duration) -> Action {
+    let sh = Arc::clone(sh);
+    Action {
+        run: Box::new(move |s: &mut Slot| match s.erase() {
+            Ok(n) => {
+                relock(&sh.stats).n_seq_expired_total += 1;
+                sh.note(format!(
+                    "bloomery-serve: slot {slot}: the {n} positions it held idled {} s, the cache time to \
+                     live: dropped",
+                    ttl.as_secs_f64()
+                ));
+                Acted {
+                    failure: None,
+                    reply: Box::new(|| {}),
+                }
+            }
+            Err(e) => Acted {
+                failure: Some(e),
+                reply: Box::new(|| {}),
+            },
+        }),
+        drops: true,
+    }
 }
 
 /// Runs the engine thread until the engine fails, the thread panics or the
@@ -544,6 +657,8 @@ pub(crate) fn serve(slot: Slot, sh: Arc<Shared>) {
         slot.engine.prompt_quantum()
     };
     let waits_from = slot.engine.waits();
+    let idle = slot.cache_ttl().map(|ttl| Idle::new(ttl, n));
+    relock(&sh.stats).cache_ttl_s = slot.cache_ttl().map_or(0.0, |t| t.as_secs_f64());
     let mut w = Worker {
         slot,
         sh: Arc::clone(&sh),
@@ -553,6 +668,7 @@ pub(crate) fn serve(slot: Slot, sh: Arc<Shared>) {
         turns,
         ended: Vec::new(),
         waits_from,
+        idle,
     };
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
         if w.turns.is_some() {
@@ -733,10 +849,20 @@ impl Worker {
     /// prompt in one go unless it is planned); what the round had not run
     /// yet ends with the halt.
     fn run(&mut self) {
-        loop {
+        'rounds: loop {
+            if self.expire_idle().is_err() {
+                return;
+            }
             let (actions, admitted) = {
                 let mut b = relock(&self.sh.board);
                 loop {
+                    Worker::reserve_stale(
+                        &mut self.idle,
+                        |i| self.slot.held_of(i).len(),
+                        &self.sh,
+                        &mut b,
+                        Instant::now,
+                    );
                     let actions = b.take_actions();
                     let admitted = b.admit(|i| self.slot.held_of(i), None);
                     if !actions.is_empty()
@@ -747,7 +873,11 @@ impl Worker {
                     {
                         break (actions, admitted);
                     }
-                    b = self.sh.work.wait(b).unwrap_or_else(|e| e.into_inner());
+                    let timed_out;
+                    (b, timed_out) = self.park(b);
+                    if timed_out {
+                        continue 'rounds;
+                    }
                 }
             };
             for (what, a) in actions {
@@ -781,6 +911,100 @@ impl Worker {
                 return;
             }
             self.publish_waits();
+        }
+    }
+
+    /// The idle wait on the board: until work arrives, or, with a cache time
+    /// to live and something that can expire, until the first expiry too.
+    /// Returns the guard again and whether the timer ran out. Without a time
+    /// to live this is the plain wait, with no timer and no clock read, and
+    /// `false`.
+    fn park<'a>(
+        &self,
+        b: MutexGuard<'a, Board<Submit, Action>>,
+    ) -> (MutexGuard<'a, Board<Submit, Action>>, bool) {
+        let left = if self.idle.is_some() {
+            self.expiry_after(Instant::now())
+        } else {
+            None
+        };
+        match left {
+            None => (
+                self.sh.work.wait(b).unwrap_or_else(|e| e.into_inner()),
+                false,
+            ),
+            Some(left) => {
+                let (b, t) = self
+                    .sh
+                    .work
+                    .wait_timeout(b, left)
+                    .unwrap_or_else(|e| e.into_inner());
+                (b, t.timed_out())
+            }
+        }
+    }
+
+    /// How long from `now` until the first state or sequence the time to live
+    /// drops: the prompt cache's next expiry or the first idle slot's,
+    /// whichever is sooner, zero when it has passed. `None` with no time to
+    /// live, or when nothing is cached and no free slot holds a sequence:
+    /// there is nothing to wake for.
+    fn expiry_after(&self, now: Instant) -> Option<Duration> {
+        let idle = self.idle.as_ref()?;
+        let next = [self.slot.next_cache_expiry(now), idle.next()]
+            .into_iter()
+            .flatten()
+            .min()?;
+        Some(next.saturating_duration_since(now))
+    }
+
+    /// The prompt-cache states idle for the time to live leave, and the
+    /// `/metrics` count follows. Nothing, and no clock read, without a time
+    /// to live; with one a pass costs the clock and a look at the cache, and
+    /// the engine is called only when a state is due.
+    fn expire_idle(&mut self) -> Result<(), Dead> {
+        if self.idle.is_none() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if !self.slot.cache_due(now) {
+            return Ok(());
+        }
+        if let Err(e) = self.slot.expire_cache(now) {
+            let f = self.fail(&e);
+            return Err(self.end(f));
+        }
+        self.publish_waits();
+        Ok(())
+    }
+
+    /// Reserves each free slot whose held sequence has idled the cache time to
+    /// live as an action that drops it ([`expire_action`]): the board gives it
+    /// to the engine thread with the other actions, and the slot is held
+    /// until it runs, so no request takes it between. Without a time to live
+    /// nothing happens and `clock` is not read. A reservation the board
+    /// refuses (a request waits, the engine failed) starts the slot's clock
+    /// again.
+    fn reserve_stale<R>(
+        idle: &mut Option<Idle>,
+        held: impl Fn(usize) -> usize,
+        sh: &Arc<Shared>,
+        b: &mut Board<R, Action>,
+        clock: impl FnOnce() -> Instant,
+    ) {
+        let Some(idle) = idle else {
+            return;
+        };
+        let now = clock();
+        idle.observe(now, |i| {
+            let s = &b.slots()[i];
+            (s.state == Use::Free, held(i), s.last_used)
+        });
+        for i in idle.due(now) {
+            match b.reserve(Reserve::One(i), expire_action(sh, i, idle.ttl)) {
+                Ok(()) => idle.dropped(i),
+                Err(_) => idle.restart(i, now),
+            }
         }
     }
 
@@ -1240,10 +1464,13 @@ impl Worker {
     /// `/metrics`' wait totals brought up to the engine's after engine work
     /// that no round or request end books (a slot action, a prompt call, a
     /// prompt cache save, a change of hands), so a scrape of an idle server
-    /// reads them.
+    /// reads them, and the prompt cache's count of the states it dropped for
+    /// their age.
     fn publish_waits(&self) {
         let waits = self.slot.engine.waits().since(self.waits_from);
-        relock(&self.sh.stats).waits = waits;
+        let mut s = relock(&self.sh.stats);
+        s.waits = waits;
+        s.n_cache_expired_total = self.slot.cache_expired();
     }
 
     /// An engine failure in a call every running request waits on: each gets
@@ -1359,10 +1586,20 @@ impl Worker {
     }
 
     fn run_turns(&mut self) {
-        loop {
+        'rounds: loop {
+            if self.expire_idle().is_err() {
+                return;
+            }
             let (actions, admitted) = {
                 let mut b = relock(&self.sh.board);
                 loop {
+                    Worker::reserve_stale(
+                        &mut self.idle,
+                        |i| self.slot.held_of(i).len(),
+                        &self.sh,
+                        &mut b,
+                        Instant::now,
+                    );
                     let actions = b.take_actions();
                     let admitted = b.admit(|i| self.slot.held_of(i), Some(self.t().on));
                     let t = self.t();
@@ -1375,7 +1612,11 @@ impl Worker {
                     {
                         break (actions, admitted);
                     }
-                    b = self.sh.work.wait(b).unwrap_or_else(|e| e.into_inner());
+                    let timed_out;
+                    (b, timed_out) = self.park(b);
+                    if timed_out {
+                        continue 'rounds;
+                    }
                 }
             };
             if self.sh.stopped() {
@@ -1847,15 +2088,16 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use super::{Acted, Action, ReqName, Shared, finish_line, progress_line, serve};
+    use super::{Acted, Action, Idle, ReqName, Shared, Worker, finish_line, progress_line, serve};
     use crate::api::{End, EngineFailure, relock};
+    use crate::engine::{Engine, EngineError, Waits};
     use crate::genloop::{Jump, Slot, StopKind, Timings, cause_word};
-    use crate::sched::{Board, FifoPicker, Refusal, Reserve};
-    use crate::{MockEngine, sampling};
+    use crate::sched::{Board, FifoPicker, Refusal, Reserve, Use};
+    use crate::{MockEngine, Tokenizer, sampling};
 
     /// The first failure ends the server, once: a later one, from the
     /// engine thread or from a request's own thread, changes neither the
@@ -2074,5 +2316,217 @@ mod tests {
         assert_eq!(cause_word(Some(StopKind::Loop), false), "reasoning_loop");
         assert_eq!(cause_word(None, false), "cancel");
         assert_eq!(cause_word(None, true), "error");
+    }
+
+    const TTL: Duration = Duration::from_secs(10);
+    const NS: Duration = Duration::from_nanos(1);
+
+    /// The mock engine counting its resets: what an expired sequence's drop
+    /// must reach once.
+    struct Resets {
+        inner: MockEngine,
+        resets: Arc<AtomicUsize>,
+    }
+
+    impl Engine for Resets {
+        fn tokenizer(&self) -> Arc<dyn Tokenizer> {
+            self.inner.tokenizer()
+        }
+        fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
+            self.inner.prefill(ids)
+        }
+        fn next(&mut self, last: u32, out: Option<&mut [f32]>) -> Result<u32, EngineError> {
+            self.inner.next(last, out)
+        }
+        fn reset(&mut self) -> Result<(), EngineError> {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+            self.inner.reset()
+        }
+        fn ctx_max(&self) -> usize {
+            self.inner.ctx_max()
+        }
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+    }
+
+    fn shared(slots: usize) -> Arc<Shared> {
+        Arc::new(Shared::new(
+            Board::new(slots, 4, Box::new(FifoPicker)),
+            mpsc::channel().0,
+            sampling::reference_factory(),
+        ))
+    }
+
+    /// A slot's held sequence idles from the first reading that finds it free
+    /// and holding positions; a later reading does not move it, but one that
+    /// finds the slot released since (a request ran between the two, however
+    /// short) starts it again, and a busy or empty slot has none. It is due
+    /// exactly at the time to live. Mutants: `>` for `>=` in `due`, the
+    /// release count ignored in `observe`, a busy slot keeping its clock.
+    #[test]
+    fn a_free_slot_that_holds_a_sequence_idles_from_its_first_reading() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let mut idle = Idle::new(TTL, 3);
+        assert_eq!(idle.next(), None, "no slot holds anything");
+        // Slots 0 and 1 free with 5 positions (released once), slot 2 empty.
+        let read = |i: usize| (true, if i == 2 { 0 } else { 5 }, 1);
+        idle.observe(base, read);
+        assert_eq!(idle.next(), Some(base + TTL));
+        assert!(idle.due(base + TTL - NS).is_empty(), "a nanosecond early");
+        assert_eq!(idle.due(base + TTL), [0, 1], "at the time to live");
+        assert_eq!(idle.due(base + TTL + NS), [0, 1], "past it");
+        idle.observe(at(4), read);
+        assert_eq!(
+            idle.due(base + TTL),
+            [0, 1],
+            "a later reading changes nothing"
+        );
+        // Slot 1 is busy at the next reading; slot 0 was released since the
+        // last one and is free again.
+        idle.observe(at(6), |i| match i {
+            0 => (true, 5, 2),
+            1 => (false, 5, 1),
+            _ => (true, 0, 1),
+        });
+        assert!(
+            idle.due(base + TTL).is_empty(),
+            "slot 0's clock began again"
+        );
+        assert_eq!(idle.next(), Some(at(16)));
+        assert_eq!(idle.due(at(16)), [0]);
+        // Slot 1 comes free again, released once more: its clock starts there.
+        idle.observe(at(7), |i| (true, if i == 2 { 0 } else { 5 }, 2));
+        assert_eq!(idle.due(at(16)), [0], "slot 1 began at 7 s");
+        assert_eq!(idle.due(at(17)), [0, 1]);
+        // A refused drop begins the clock again; a taken one ends it.
+        idle.restart(0, at(12));
+        assert_eq!(idle.due(at(17)), [1]);
+        idle.dropped(1);
+        assert!(idle.due(at(17)).is_empty());
+        assert_eq!(idle.next(), Some(at(22)));
+    }
+
+    /// The idle wait carries a timer only with a time to live and something
+    /// that can expire: with none it is the plain wait (no timer, so no wake
+    /// but work), however long a slot idles; with one it is exactly the time
+    /// left, zero once passed. Mutants: the timer on without a time to live,
+    /// the whole time to live in place of the time left.
+    #[test]
+    fn the_idle_wait_has_a_timer_only_when_something_can_expire() {
+        let base = Instant::now();
+        let worker = |ttl: Option<Duration>| Worker {
+            slot: Slot::with_slots(Box::new(MockEngine::new(64)), 2).with_cache_ttl(ttl),
+            sh: shared(2),
+            active: Vec::new(),
+            prompting: Vec::new(),
+            quantum: None,
+            turns: None,
+            ended: Vec::new(),
+            waits_from: Waits::default(),
+            idle: ttl.map(|t| Idle::new(t, 2)),
+        };
+        let far = base + Duration::from_secs(86_400);
+        let w = worker(None);
+        assert!(w.idle.is_none(), "no time to live: no clock to read");
+        assert_eq!(w.expiry_after(far), None, "no timer without a time to live");
+        let mut w = worker(Some(TTL));
+        assert_eq!(w.expiry_after(base), None, "nothing cached, nothing held");
+        w.idle
+            .as_mut()
+            .expect("a clock")
+            .observe(base, |i| (true, 3 * usize::from(i == 1), 1));
+        assert_eq!(w.expiry_after(base), Some(TTL));
+        assert_eq!(w.expiry_after(base + TTL - NS), Some(NS));
+        assert_eq!(w.expiry_after(base + TTL), Some(Duration::ZERO));
+        assert_eq!(w.expiry_after(far), Some(Duration::ZERO), "passed: now");
+    }
+
+    /// A slot whose sequence idled the time to live is reserved as an action
+    /// that resets the engine once and says so: the board holds the slot until
+    /// it runs, the count and the stderr line follow, and the slot is not
+    /// reserved a second time. A board that refuses the reservation starts the
+    /// clock again instead of leaving it due. Mutants: the action not erasing,
+    /// the count not booked, a refused drop leaving `next` in the past.
+    #[test]
+    fn a_stale_slot_is_reserved_as_one_reset_and_reported() {
+        let base = Instant::now();
+        let resets = Arc::new(AtomicUsize::new(0));
+        let mut slot = Slot::with_slots(
+            Box::new(Resets {
+                inner: MockEngine::new(64).with_slots(2),
+                resets: Arc::clone(&resets),
+            }),
+            2,
+        );
+        let sh = shared(2);
+        let mut board: Board<(), Action> = Board::new(2, 4, Box::new(FifoPicker));
+        let mut idle = Some(Idle::new(TTL, 2));
+        let held = |i: usize| 4 * usize::from(i == 0);
+        let mut pass = |board: &mut Board<(), Action>, at: Instant| {
+            Worker::reserve_stale(&mut idle, held, &sh, board, move || at);
+        };
+        pass(&mut board, base);
+        assert!(board.take_actions().is_empty(), "not yet due");
+        pass(&mut board, base + TTL - NS);
+        assert!(board.take_actions().is_empty(), "a nanosecond early");
+        pass(&mut board, base + TTL);
+        assert_eq!(
+            board.slots()[0].state,
+            Use::Held,
+            "held until the action runs"
+        );
+        assert_eq!(board.slots()[1].state, Use::Free, "an empty slot is left");
+        let mut actions = board.take_actions();
+        assert_eq!(actions.len(), 1);
+        let (what, action) = actions.remove(0);
+        assert_eq!(what, Reserve::One(0));
+        assert!(action.drops, "it drops its slot's state and reads none");
+        pass(&mut board, base + TTL + TTL);
+        assert!(board.take_actions().is_empty(), "reserved once");
+        assert_eq!(resets.load(Ordering::SeqCst), 0, "nothing ran yet");
+        let acted = (action.run)(&mut slot);
+        assert!(acted.failure.is_none());
+        assert_eq!(resets.load(Ordering::SeqCst), 1, "the reset ran once");
+        assert_eq!(relock(&sh.stats).n_seq_expired_total, 1);
+        assert_eq!(
+            sh.notes(),
+            [
+                "bloomery-serve: slot 0: the 0 positions it held idled 10 s, the cache time to \
+              live: dropped"
+            ]
+        );
+        // A refused reservation (the board is dead): the clock starts again.
+        let mut idle = Some(Idle::new(TTL, 2));
+        let mut board: Board<(), Action> = Board::new(2, 4, Box::new(FifoPicker));
+        board.kill("down");
+        Worker::reserve_stale(&mut idle, held, &sh, &mut board, || base);
+        Worker::reserve_stale(&mut idle, held, &sh, &mut board, || base + TTL);
+        let idle = idle.expect("a clock");
+        assert_eq!(idle.due(base + TTL), Vec::<usize>::new());
+        assert_eq!(
+            idle.next(),
+            Some(base + TTL + TTL),
+            "asked again a period on"
+        );
+    }
+
+    /// Without a time to live nothing is reserved and the clock is not read:
+    /// the board is as it was whatever the slots hold.
+    #[test]
+    fn without_a_time_to_live_no_slot_is_reserved_and_no_clock_is_read() {
+        let sh = shared(2);
+        let mut board: Board<(), Action> = Board::new(2, 4, Box::new(FifoPicker));
+        let mut idle: Option<Idle> = None;
+        Worker::reserve_stale(
+            &mut idle,
+            |_| 9,
+            &sh,
+            &mut board,
+            || panic!("the clock was read"),
+        );
+        assert!(board.take_actions().is_empty());
+        assert_eq!(board.free(), 2);
     }
 }

@@ -35,6 +35,7 @@
 
 use std::cmp::Reverse;
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -95,6 +96,11 @@ pub struct SlotConfig {
     /// the program fixes fed as one call ([`crate::genloop`]). `false` is the
     /// step arm alone (`BLOOMERY_SCHEMAJUMP=off`).
     pub schema_jump: bool,
+    /// `--cache-ttl`: how long cached state may idle before it is dropped,
+    /// both a prompt-cache entry and the sequence a free slot holds; `None`
+    /// (and a zero duration) never drops one for its age, as before the
+    /// option.
+    pub cache_ttl: Option<Duration>,
 }
 
 impl Default for SlotConfig {
@@ -104,6 +110,7 @@ impl Default for SlotConfig {
             queue_depth: None,
             picker: Box::new(FifoPicker),
             schema_jump: true,
+            cache_ttl: None,
         }
     }
 }
