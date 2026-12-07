@@ -216,7 +216,10 @@
 //! `residency unset` record after the `plan` line: under `--place a` and
 //! `bp` `mid-p0-s1`; `off` under `--place gate`, with stores too short for one
 //! window, beside `--prefill steps`, and when the plan holds no card expert,
-//! its fewest leave no room for the word, or the churn pool does not fit the
+//! holds every routed expert on the card (no host expert: the machine's spare
+//! would only move card experts to the host, and a greedy request repeated on
+//! the server would follow their moves), its fewest leave no room for the
+//! word, or the churn pool does not fit the
 //! plan's host headroom less the NextN layer's host experts or what the
 //! host's room leaves past the load's host need — never a refusal.
 //! `--plan` prints these records and the `plan` line and exits 0 before any
@@ -698,6 +701,7 @@ fn residency_at(
                 <Body as bloomery_gpu::model::ChainBody>::UNHOSTED_POOL,
                 pick,
                 room.card_experts(),
+                room.host_experts(),
                 |pinned| room.pool_bytes(pinned),
                 room.headroom(),
                 climb.as_ref().map_or(0, |c| c.mem_left),

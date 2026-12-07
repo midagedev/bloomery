@@ -2806,6 +2806,15 @@ fn mid_word(p: usize, s: usize) -> &'static str {
     Box::leak(format!("mid-p{p}-s{s}").into_boxed_str())
 }
 
+/// Whether a plan of `card_experts` a layer and `host_experts` routed experts on no card holds every
+/// routed expert on a card: some layer holds a card expert and the host holds none. An unset residency
+/// word runs no machine there — it has nothing to move onto the card, and its spares would take card
+/// experts off the card for the host to compute, on a load the plan seated whole — in every family's
+/// resolution ([`residency_at_plan`], [`residency38_at_plan`], [`glm_residency_at_plan`]).
+fn holds_no_host_expert(card_experts: &[u64], host_experts: u64) -> bool {
+    host_experts == 0 && card_experts.iter().any(|&n| n > 0)
+}
+
 /// [`RESIDENCY`] unset on a V4.1 plan: `pick` as it is unless it runs the
 /// machine (`ResidencyWhy::Place` under a `mid-p<P>-s<S>` word); then
 /// [`room_for`] the word's P and spares against the plan — through
@@ -2835,7 +2844,7 @@ pub fn residency_at_plan<E>(
         return Ok(pick);
     };
     let layers: Vec<u64> = card_experts.into_iter().collect();
-    if host_experts == 0 && layers.iter().any(|&n| n > 0) {
+    if holds_no_host_expert(&layers, host_experts) {
         return Ok(ResidencyPick {
             word: "off",
             why: ResidencyWhy::NoHostExperts,
@@ -3119,7 +3128,7 @@ pub fn residency38_at_plan<E>(
     let Some(fewest) = fewest else {
         return Ok(Residency38Pick::off(Residency38Why::NoCardExperts));
     };
-    if host_experts == 0 {
+    if holds_no_host_expert(&layers, host_experts) {
         return Ok(Residency38Pick::off(Residency38Why::NoHostExperts));
     }
     let fewest = usize::try_from(fewest).unwrap_or(usize::MAX);
@@ -3502,6 +3511,10 @@ pub enum GlmWhy {
     PrefillSteps,
     /// The plan holds no routed expert on the card.
     NoCardExperts,
+    /// The plan holds no routed expert on the host: the machine would have
+    /// none to move onto the card, and its spares would only take card
+    /// experts off the card ([`holds_no_host_expert`]).
+    NoHostExperts,
     /// The plan's fewest card experts a layer, `fewest`, leave no room for
     /// the word's pinned experts, its spares and one that moves.
     NoRoom { fewest: u64 },
@@ -3539,6 +3552,10 @@ impl fmt::Display for GlmWhy {
             GlmWhy::NoCardExperts => {
                 f.write_str("unset: the plan holds no routed expert on the card")
             }
+            GlmWhy::NoHostExperts => f.write_str(
+                "unset: the plan holds every routed expert on the card; spares would only move \
+                 card experts to the host",
+            ),
             GlmWhy::NoRoom { fewest } => write!(
                 f,
                 "unset: the plan's fewest card experts a layer ({fewest}) leave no room for the \
@@ -3645,7 +3662,9 @@ pub fn glm_unset(at: GlmAt) -> GlmUnset {
 }
 
 /// [`glm_unset`]'s residency on the plan: `pick` as it is unless it runs the
-/// machine; then [`room_for`] the word's P and spares against the plan —
+/// machine; then `off`, with why, when the plan holds every routed expert on
+/// the card (`host_experts` none, [`holds_no_host_expert`]); then [`room_for`]
+/// the word's P and spares against the plan —
 /// `off`, with why, when it holds no card expert (`card_experts` a layer, a
 /// layer holding none left out) or when its fewest leave no room for the
 /// word's pinned experts, its spares and one that moves; when the churn pool
@@ -3660,6 +3679,7 @@ pub fn glm_residency_at_plan<E>(
     carry: UnhostedPool,
     pick: GlmPick,
     card_experts: impl IntoIterator<Item = u64>,
+    host_experts: u64,
     pool_bytes: impl Fn(usize) -> Result<u64, E>,
     headroom: i128,
     mem_left: i128,
@@ -3667,12 +3687,16 @@ pub fn glm_residency_at_plan<E>(
     let Some(ResidencyWord::Mid { pinned, spares, .. }) = residency_word(pick.word) else {
         return Ok(pick);
     };
+    let layers: Vec<u64> = card_experts.into_iter().collect();
+    if holds_no_host_expert(&layers, host_experts) {
+        return Ok(GlmPick::off(GlmWhy::NoHostExperts));
+    }
     Ok(
         match room_for(
             carry.takes(false),
             pinned,
             spares,
-            card_experts,
+            layers,
             pool_bytes,
             headroom,
             mem_left,

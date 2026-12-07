@@ -250,6 +250,7 @@ mod gate {
             GlmWhy::Ctx { .. } => "ctx",
             GlmWhy::PrefillSteps => "prefill_steps",
             GlmWhy::NoCardExperts => "no_card_experts",
+            GlmWhy::NoHostExperts => "no_host_experts",
             GlmWhy::NoRoom { .. } => "no_room",
             GlmWhy::Moved { .. } => "shrunk",
             GlmWhy::Unhosted(_) => "pool_unhosted",
@@ -336,6 +337,7 @@ mod gate {
                 <Body as bloomery_gpu::model::ChainBody>::UNHOSTED_POOL,
                 unset,
                 room.card_experts(),
+                room.host_experts(),
                 |pinned| room.pool_bytes(pinned),
                 room.headroom(),
                 room.mem_left()?,
@@ -344,9 +346,11 @@ mod gate {
             Ok((pick.word.to_string(), why_name(pick.why)))
         }
 
-        /// The rule is `glm_residency_at_plan` (`crates/levers/src/lib.rs:2134`), which runs `room_for` (`:1279`)
-        /// with no clause of its own beside the pass-through of a word that is not `mid` (`:2141`): the table of
-        /// [`Unset::serving`] holds as it is, its `place` and `shrunk` being the rule's `Serving` and `Moved`.
+        /// The rule is `glm_residency_at_plan` (`crates/levers/src/lib.rs`), which runs `room_for` with one clause
+        /// of its own beside the pass-through of a word that is not `mid`: `off`, `no_host_experts`, on a plan that
+        /// holds no routed expert on the host, which an NVMe tier's plan never is (its tier holds host experts):
+        /// the table of [`Unset::serving`] holds as it is, its `place` and `shrunk` being the rule's `Serving` and
+        /// `Moved`.
         /// On the 3090 the plan holds no routed expert on the card, so the first clause (`:1287`) answers `off`,
         /// `no_card_experts`, whatever the arena (the fixture tier's derived budget holds none either,
         /// [`Glm::place`]); on the A6000 the card experts, the pool and the headroom decide.

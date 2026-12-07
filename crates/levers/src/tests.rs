@@ -2653,12 +2653,14 @@ fn glm_residency_at_plan_takes_only_what_fits() {
         why: GlmWhy::Serving,
     };
     let off = |why| GlmPick { word: "off", why };
-    // The host has room: the pool is asked at the word's pinned count alone.
+    // The host has room: the pool is asked at the word's pinned count alone,
+    // on a plan that leaves one routed expert on the host.
     let fit = |n: &[u64], pool: u64, headroom, mem| {
         glm_residency_at_plan(
             UnhostedPool::Carried,
             mid,
             n.iter().copied(),
+            1,
             |p| {
                 assert_eq!(p, 0, "the word's pinned count");
                 Ok::<u64, &str>(pool)
@@ -2679,6 +2681,7 @@ fn glm_residency_at_plan_takes_only_what_fits() {
             UnhostedPool::Carried,
             gate,
             [66u64],
+            1,
             |_| Err("not asked"),
             0,
             0
@@ -2691,6 +2694,7 @@ fn glm_residency_at_plan_takes_only_what_fits() {
             UnhostedPool::Carried,
             mid,
             [66u64],
+            1,
             |_| Err::<u64, &str>("the pool"),
             0,
             0
@@ -2700,6 +2704,49 @@ fn glm_residency_at_plan_takes_only_what_fits() {
     );
     // PIN(2026-10-13): the keep-P block (P 0 with the pool unhosted below the budget) is gone; an unset word now climbs on
     // every body, pinned by `an_unset_word_climbs_on_a_body_that_carries_an_unhosted_pool`.
+}
+
+/// The GLM seat's unset residency on a plan that holds every routed expert
+/// on the card is `off`, `no_host_experts`, as the V4.1 and Qwen3.8 rules'
+/// are: the machine would have nothing to move onto the card, and its spares
+/// would take card experts off it for the host to compute, so a greedy
+/// request repeated on one server changed its tokens as use moved experts
+/// between the card and the host. A plan with no card expert stays
+/// `no_card_experts`; a set word passes through.
+// FAIL-first (2026-12-07, glmrepeat): the rule before this clause returned
+// `mid-p0-s1` here, and `bloomery-serve --model glm` on the glm5next fixture
+// (every expert on one RTX 5090, `host_experts=0`) served one greedy request
+// three times with ids differing at positions 54 and 13.
+#[test]
+fn glm_residency_at_plan_is_off_on_a_plan_with_no_host_expert() {
+    let mid = GlmPick {
+        word: GLM_RESIDENCY_UNSET,
+        why: GlmWhy::Serving,
+    };
+    let at = |pick: GlmPick, n: &[u64], host: u64| {
+        glm_residency_at_plan(
+            UnhostedPool::Carried,
+            pick,
+            n.iter().copied(),
+            host,
+            |_| Ok::<u64, &str>(10),
+            1 << 40,
+            1 << 40,
+        )
+    };
+    let off = |why| GlmPick { word: "off", why };
+    assert_eq!(
+        at(mid, &[288, 288, 288, 288], 0),
+        Ok(off(GlmWhy::NoHostExperts))
+    );
+    assert_eq!(at(mid, &[0, 288], 0), Ok(off(GlmWhy::NoHostExperts)));
+    assert_eq!(at(mid, &[0, 0], 0), Ok(off(GlmWhy::NoCardExperts)));
+    assert_eq!(at(mid, &[288, 288], 1), Ok(mid));
+    let set = GlmPick {
+        word: "off",
+        why: GlmWhy::Gate,
+    };
+    assert_eq!(at(set, &[288], 0), Ok(set));
 }
 
 /// An unset word climbs on a body that carries an unhosted pool, as on any
@@ -2744,7 +2791,7 @@ fn an_unset_word_climbs_on_a_body_that_carries_an_unhosted_pool() {
         word: GLM_RESIDENCY_UNSET,
         why: GlmWhy::Serving,
     };
-    let g = glm_residency_at_plan(UnhostedPool::Carried, glm, [50u64], pool, 50, big)
+    let g = glm_residency_at_plan(UnhostedPool::Carried, glm, [50u64], 1, pool, 50, big)
         .expect("no pool error");
     assert_eq!(
         (g.word, g.why, g.pool()),
@@ -3765,8 +3812,16 @@ fn a_load_that_hosts_its_pool_climbs_through_every_family_rule() {
         why: GlmWhy::Serving,
     };
     let at_glm = |headroom| {
-        glm_residency_at_plan(UnhostedPool::NotCarried, glm, [50u64], pool, headroom, big)
-            .expect("no pool error")
+        glm_residency_at_plan(
+            UnhostedPool::NotCarried,
+            glm,
+            [50u64],
+            1,
+            pool,
+            headroom,
+            big,
+        )
+        .expect("no pool error")
     };
     assert_eq!(
         at_glm(50),

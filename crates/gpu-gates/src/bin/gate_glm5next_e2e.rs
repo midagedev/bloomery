@@ -347,6 +347,30 @@
 //!   re-records the go order) and the pass replayed after the pair's
 //!   re-capture each bit for bit their solo runs, ids and logits.
 //!
+//! On a plain load of one lane at [`SLOT_CTX`], planned as the serve seat
+//! plans at its defaults (the card in view with its own room, no card budget,
+//! not the fixture header's: the fixture's every routed expert on the card),
+//! of the residency the serve
+//! seat runs with `BLOOMERY_RESIDENCY` unset (`serve_seats/glm.rs`
+//! `residency_at`: `glm_unset` on a serving placement, then
+//! `glm_residency_at_plan` on the plan):
+//! - (rr) repeat after a reset: on a plan that holds no routed expert on the
+//!   host (the fixture's, on one card) the seat's rule resolves `off`, why
+//!   `no_host_experts`, and the load runs as it resolves; on a plan with host
+//!   experts the rule runs the machine by design (`docs/serving.md`,
+//!   "Repeatable tokens": the placement follows the history of passes) and
+//!   the load runs off, the residency's own repeat from its seed being
+//!   `gate_glm5next_residency`'s. A greedy history — [`RR_PROMPT`], the
+//!   served request's ids, as one prompt call, then [`RR_STEPS`] greedy graph
+//!   steps — run
+//!   [`RR_RUNS`] times, each after the server's reset ([`Target::reset`],
+//!   which keeps a residency where use has taken it), gives the prompt's
+//!   argmax, every step's id and every step's logits row bit for bit the
+//!   first run's (mutant: the no-host-expert clause removed from
+//!   `glm_residency_at_plan` — the machine's spare then takes an expert a
+//!   layer off the card for the host and its flips move experts between
+//!   the two as the runs route, so the runs' rows differ).
+//!
 //! An error inside a clause body of (sp), (sc), (sd), (s3), (g1)-(g5) or
 //! (h1)-(h4) is that clause's FAIL, not the gate's end; one in a load, a
 //! solo run or the draft's open ends the gate, but (sd) and (s3), which run
@@ -366,7 +390,7 @@
 //! (the NextN load of two slots, H5's load of one sequence, the stagger's two
 //! plain loads), `--only stagger` (g1)-(g5) alone on their two plain loads,
 //! `--only stagger-draft` (h1)-(h4), which no other run takes, on the drafted
-//! slots' NextN load.
+//! slots' NextN load, `--only repeat` (rr) alone on its load.
 //! `--step-sets short` takes (t)'s two 4-token sets only,
 //! `--step-sets long` the 1,024- and 3,070-position sets only, `--step-sets
 //! all` (the default) all four; it names the sets of the load at [`CTX`], so
@@ -537,6 +561,8 @@ mod gate {
     /// (`--only media-seat`).
     #[cfg(feature = "vision")]
     const SM: &str = "(sm) the serve seat's media call against the body's on the same rows";
+    /// (rr)'s clause name.
+    const RR: &str = "(rr) a greedy history repeated after the server's reset";
 
     /// The prompt batch's load: every position the latent layers attend whole
     /// (`place::dense_positions`: the indexer's top-k in whole pools of 512,
@@ -3826,6 +3852,169 @@ mod gate {
             .collect())
     }
 
+    // ------------------------------------------------ (rr) repeat after a reset
+
+    /// The prompt (rr) feeds as one prompt call: the GLM tokenizer's ids of
+    /// "The three primary colours are" (no special token), the request whose
+    /// repeat on the serve seat first showed the residency's moves
+    /// (2026-12-07, `/tokenize` on the fixture's server).
+    const RR_PROMPT: [u32; 5] = [785, 2326, 6028, 26057, 525];
+    /// The greedy steps of one (rr) history.
+    const RR_STEPS: usize = 64;
+    /// The histories (rr) runs, each after the server's reset.
+    const RR_RUNS: usize = 3;
+
+    /// One (rr) history: the prompt call's argmax, then each greedy step's id
+    /// and the FNV-1a 64 of its logits row.
+    #[derive(PartialEq, Eq)]
+    struct RrHistory {
+        first: u32,
+        ids: Vec<u32>,
+        fnvs: Vec<u64>,
+    }
+
+    /// The first index at which `a` and `b` differ, `None` where they are
+    /// equal.
+    fn rr_first_diff<T: PartialEq>(a: &[T], b: &[T]) -> Option<usize> {
+        a.iter()
+            .zip(b)
+            .position(|(x, y)| x != y)
+            .or_else(|| (a.len() != b.len()).then_some(a.len().min(b.len())))
+    }
+
+    /// (rr), the module doc's: the seat's unset residency on the plan, the
+    /// load at it (or off where the plan holds host experts), and
+    /// [`RR_RUNS`] greedy histories after the server's reset, equal bit for
+    /// bit. An error inside the clause body is its FAIL.
+    fn repeat(levers: &bloomery_levers::Levers, inputs: &PlanInputs) -> Result<bool, GateError> {
+        use bloomery_gpu::model::ChainBody;
+        use bloomery_gpu_gates::residency::PlanRoom;
+        use bloomery_gpu_gates::residency38::GLM_CARD;
+        use bloomery_levers::{GlmAt, GlmWhy, glm_residency_at_plan, glm_unset};
+
+        tier::sc(RR)?;
+        // The serve seat's machine and default levers in both tiers: the card in view with its
+        // own room (`gate_card::room`, not the gate plan's 3090 bytes) and no card budget — not
+        // the fixture header's, which the fixture tier's box profile sets as
+        // `BLOOMERY_CARD_BUDGET` for the gate's other loads — so the fixture plans as the seat
+        // plans it (every routed expert on one card), and the real file as it is.
+        let mut machine =
+            model::placement::workstation::plan_on(crate::gate_card::room()?, inputs.model.layers);
+        reserve_checkpoints(
+            &mut machine,
+            Seqs::priced(1, checkpoint_price(inputs)?),
+            u64::try_from(SLOT_CTX)?,
+        )?;
+        let place = PlanLevers::default();
+        let plan =
+            inputs.plan_slots(&machine, u64::try_from(SLOT_CTX)?, &place, KdaLanes::One, 1)?;
+        // The seat's own two calls on a serving placement and a prompt fed in
+        // batches; the draft's fields decide only the draft's word.
+        let unset = glm_unset(GlmAt {
+            serving_place: true,
+            nextn_layers: 0,
+            need: 0,
+            ctx: 0,
+            prefill_steps: false,
+        })
+        .residency;
+        let room = PlanRoom::new(&plan, GLM_CARD, 0);
+        let host_experts = room.host_experts();
+        let card_experts: u64 = room.card_experts().sum();
+        let pick = glm_residency_at_plan(
+            <Body as ChainBody>::UNHOSTED_POOL,
+            unset,
+            room.card_experts(),
+            host_experts,
+            |pinned| room.pool_bytes(pinned),
+            room.headroom(),
+            room.mem_left()?,
+        )
+        .map_err(|e| format!("{RR}: the churn pool: {e}"))?;
+        let whole = host_experts == 0 && card_experts > 0;
+        let rule_ok = !whole || (pick.word == "off" && pick.why == GlmWhy::NoHostExperts);
+        println!(
+            "e2e {RR}: plan card_experts={card_experts} host_experts={host_experts}, the seat's \
+             unset residency {} ({}) {}",
+            pick.word,
+            pick.why,
+            verdict(rule_ok)
+        );
+        let residency = if whole {
+            Residency::parse(pick.word)?
+        } else {
+            Residency::Off
+        };
+        let file = glm5next_tier::open()?;
+        let t = Instant::now();
+        let m = Body::open_placed_with(file, &plan, inputs, 0, levers.host(), residency)?;
+        let cfg = GlmCfg {
+            place,
+            host: levers.host(),
+            prefill: PrefillMode::Batch,
+            group: 1,
+        };
+        let mut s =
+            Loaded::<Body>::from_model(m, cfg, u32::try_from(SLOT_CTX)?).ready(&mut Quiet)?;
+        println!(
+            "e2e {RR}: load residency={} ctx={SLOT_CTX} in {:.1} s (runtime value)",
+            if residency == Residency::Off {
+                "off"
+            } else {
+                pick.word
+            },
+            t.elapsed().as_secs_f64()
+        );
+        let runs = (0..RR_RUNS)
+            .map(|_| -> Result<RrHistory, GateError> {
+                Target::reset(&mut s)?;
+                let mut next = s.prompt(&RR_PROMPT, Want::Argmax)?.argmax();
+                let mut h = RrHistory {
+                    first: next,
+                    ids: Vec::with_capacity(RR_STEPS),
+                    fnvs: Vec::with_capacity(RR_STEPS),
+                };
+                for _ in 0..RR_STEPS {
+                    let out = s.step(next, Want::Logits)?;
+                    if let Out::Logits { row, .. } = out {
+                        h.fnvs.push(Fnv1a64::default().f32s(row).value());
+                    }
+                    next = out.argmax();
+                    h.ids.push(next);
+                }
+                Ok(h)
+            })
+            .collect::<Result<Vec<_>, _>>();
+        let runs = match runs {
+            Ok(r) => r,
+            Err(e) => {
+                println!("e2e {RR}: ended in error \"{e}\" {}", verdict(false));
+                return Ok(false);
+            }
+        };
+        let mut ok = rule_ok;
+        for (k, h) in runs.iter().enumerate().skip(1) {
+            let same = h == &runs[0];
+            ok &= same;
+            println!(
+                "e2e {RR}: run {} against run 1: prompt argmax {} {}, first differing id at step \
+                 {:?}, first differing logits row at step {:?} {}",
+                k + 1,
+                runs[0].first,
+                h.first,
+                rr_first_diff(&runs[0].ids, &h.ids),
+                rr_first_diff(&runs[0].fnvs, &h.fnvs),
+                verdict(same)
+            );
+        }
+        if runs.first().is_some_and(|h| h.fnvs.len() != RR_STEPS) {
+            println!("e2e {RR}: a step returned no logits row {}", verdict(false));
+            ok = false;
+        }
+        drop(s);
+        Ok(ok)
+    }
+
     /// The stagger's load: the plain load (no next-token layer) of `lanes`
     /// KDA lanes at [`SLOT_CTX`] positions on the gate placement, residency
     /// off, its plan counting `slots` sequences, every slot made, graph
@@ -5212,6 +5401,8 @@ mod gate {
         MediaSeat,
         /// Fully resident NVFP4 routed stacks, without host views.
         Hostless,
+        /// (rr) alone, on its load at [`SLOT_CTX`].
+        Repeat,
     }
 
     impl Only {
@@ -5278,7 +5469,7 @@ mod gate {
 
     /// `--only main`, `--only pp`, `--only pplong`, `--only verify`, `--only
     /// keep`, `--only slots`, `--only stagger`, `--only stagger-draft`,
-    /// `--only media`, `--only media-seat`, `--only hostless`, or every clause.
+    /// `--only media`, `--only media-seat`, `--only hostless`, `--only repeat`, or every clause.
     fn only() -> Result<Only, GateError> {
         match word_after("--only") {
             None => Ok(Only::All),
@@ -5294,9 +5485,10 @@ mod gate {
                 Some("stagger-draft") => Ok(Only::StaggerDraft),
                 Some("media") => Ok(Only::Media),
                 Some("media-seat") => Ok(Only::MediaSeat),
+                Some("repeat") => Ok(Only::Repeat),
                 other => Err(format!(
                     "--only is main, pp, pplong, verify, keep, slots, stagger, stagger-draft, \
-                     media, media-seat or hostless, not {other:?}"
+                     media, media-seat, hostless or repeat, not {other:?}"
                 )
                 .into()),
             },
@@ -5736,6 +5928,14 @@ mod gate {
             let t = Instant::now();
             ok &= slots(&levers)?;
             elapsed("arm slots", &t);
+        }
+        if matches!(only, Only::All | Only::Repeat) {
+            let file = glm5next_tier::open()?;
+            let inputs = PlanInputs::read(&file)?;
+            drop(file);
+            let t = Instant::now();
+            ok &= repeat(&levers, &inputs)?;
+            elapsed("arm repeat", &t);
         }
         if only == Only::Stagger {
             let prefill = slot_prefill()?;
