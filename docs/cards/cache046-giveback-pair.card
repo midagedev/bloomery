@@ -8,7 +8,7 @@
 #     (predicted -1.4..-2.4 %: MISSED, the other way). So S1 under reset reads 4.12 % below S1 under off (tg 38.534 against 40.189).
 #     One pair cannot say whether off's S1 gained from being the server's second short request or reset's restored pool costs.
 #   (iii) the reset before S1: 1,721.6 ms against the predicted 107 ms [derived]: MISSED by 16x; it restored 2,130,706,432 bytes
-#     (197 experts, 4 slots, 48 layers), less than the 2.96 GB the derivation used. S1's wall 5.9 s (off) against 7.8 s (reset).
+#     (192 expert slots: 4 slots a layer, 48 layers; about 197 experts by the seed copies' mean size [derived]), less than the 2.96 GB the derivation used. S1's wall 5.9 s (off) against 7.8 s (reset).
 #   Decision (lead): the default stays `off`. The card's letter reads decide-in, but the two misses mean the gain the default would
 #     buy is not shown (off's short request was not slower) and the reset adds 1.7 s to the request after a long one. Next: the
 #     reset's phases timed, and a pair with two short requests before and after the long one (the first-request bias taken out).

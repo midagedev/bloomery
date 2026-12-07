@@ -506,6 +506,8 @@ reset's elastic records. **The default stays `off`.** Measured once on one RTX 5
 `--ctx-size 98304`, place `a`: after a 98,000-token request, the 512-token request ran at 38.534 tok/s with `reset` against
 38.540 tok/s on the same server's first request (-0.02 %), and a second 98,000-token request took 573.65 s with `reset`
 against 575.21 s with `off` (-0.27 %, inside the pair's 2.4 % noise); one pair, n = 1, `docs/cards/cache046-giveback-pair.card`.
+In the same pair the `off` server's 512-token request after its long one ran at 40.189 tok/s, 4.22 % over its own first
+request (the card predicted 1.4 to 2.4 % under; not explained), so on this pair `reset` was 4.12 % slower than `off` there.
 That reset took 1,721.6 ms to restore 2,130,706,432 bytes, which is measured and about 16 times the 107 ms the link's
 speed predicts [derived]: the short request after the long one took 7.8 s with `reset` and 5.9 s with `off`. A second
 run on the same card and file (one run, no lease; a 98,000-token request, then `POST /cache/clear`) read the reset at
