@@ -45,7 +45,7 @@
 //!   walk is within one band of the pin); the passes' own kept sets part from
 //!   mlx-lm's only under `k_routes`' floor.
 //! - `k_pass_pin`: the same passes' logits against the pin, by `k_logits`'s
-//!   measure and band.
+//!   measure and the passes' own band (`row::INKLING2_PASS_LOGIT_ABS`).
 //! - `k_carry`: a prompt of the pin's ids repeated to 1,600 positions as five
 //!   passes ([`CARRY_ENDS`]: a pass boundary three rows past a full pass,
 //!   rows a window and more past the first key, a windowed visit's ring
@@ -613,9 +613,12 @@ fn k_pass(session: &mut Session) -> Clause {
         }
     }
     let (at, max) = worst.ok_or("the pin holds no row")?;
+    let row_band = row::current().logit_abs;
+    let pass_band = row::INKLING2_PASS_LOGIT_ABS;
     let line = format!(
         "pass = steps: max |logit| difference {max:.3e} at step {at}; per step [{}]; band {band} \
-         (twice the row's: each walk within one of the pin); {picks} of {} picks equal; {} router \
+         (twice the row's {row_band}: the steps are within {row_band} of the pin by `k_logits`, \
+         the passes within {pass_band} by `k_pass_pin`); {picks} of {} picks equal; {} router \
          calls of the passes part from mlx-lm's, each under the near-tie floor; order: the \
          pass's projections and experts sum half products in f32 over K in the GEMM tiles' steps, \
          the step's mat-vecs f32 products a row",
@@ -633,7 +636,7 @@ fn k_pass(session: &mut Session) -> Clause {
 /// `k_pass_pin`.
 fn k_pass_pin(session: &mut Session) -> Clause {
     let pin = pin(session)?;
-    let band = row::current().logit_abs;
+    let band = row::INKLING2_PASS_LOGIT_ABS;
     let mut worst: Option<(usize, f64)> = None;
     let mut per_step = Vec::new();
     let mut over = 0;
@@ -1120,12 +1123,13 @@ pub fn run(
     drop(file);
     println!(
         "session: {} ({} stored layers, {} visits, ctx {CTX}) open in {:.1} s; row inkling2, \
-         instance {}",
+         instance {}, kernels from the {}",
         path.display(),
         session.checked().layers.len(),
         session.checked().visits.len(),
         t.elapsed().as_secs_f64(),
-        instance.name
+        instance.name,
+        library.path().name()
     );
     if let Some(out) = flag(args, "--nodes") {
         return match nodes_print(&mut session, out) {

@@ -262,6 +262,25 @@ const INKLING2_LOGIT_CAP: f64 = 0.05;
 
 const _: () = assert!(INKLING2_LOGIT_ABS <= INKLING2_LOGIT_CAP);
 
+/// PIN(2026-12-08): max |pass − pin| on a logit of the same pin's six rows through the prompt pass
+/// (`k_pass_pin`). The pass's GEMMs take f16 operands where the steps' mat-vecs take f32 (`OPERAND`
+/// in `arch/inkling2/pass.rs`), so its error is a draw of the half roundings [`INKLING2_LOGIT_ABS`]
+/// is derived from, and each GPU redraws it. Three measured draws: 1.143e-2 (step 2) on an M4 Pro
+/// (Mac16,7: the same digits with the kernels in a metallib, nine runs of 11-27 and 11-28, and
+/// compiled from source at load, 229b41a83 on macOS 27.2.1), 1.32e-2 in `tools/mlx-logits.py
+/// simulate` (the band above), and 1.462e-2 (step 3) on an M1 Pro (MacBookPro18,1, macOS 27.0.1;
+/// per step 5.45e-3, 5.49e-3, 1.31e-2, 1.46e-2, 1.08e-2, 1.06e-2; 2 of 1,200,348 values over
+/// 0.014). No commit moved a draw: the M1 Pro read the same digits at 7f400c2f2 (the clause's own
+/// commit), 51ee7edc5, 13e5da15c, 94ad137f1 and 229b41a83. Its picks equal the steps' (`k_pass`,
+/// 6 of 6) and the step walk reads 7.161e-3 there (`k_logits`, step 2). The band is the mean plus
+/// three sample standard deviations of the three draws, 1.308e-2 + 3 · 1.60e-3 = 1.79e-2
+/// [derived], rounded up to the next 1e-3, so that a GPU the row has not met does not turn it red
+/// (the worst draw alone, rounded up, left 2.6 % over one machine's). The mutant
+/// `ink2_pass_pin_situ_betas_swapped` reads 2.258e0 against it, 125 times the band.
+pub const INKLING2_PASS_LOGIT_ABS: f64 = 0.018;
+
+const _: () = assert!(INKLING2_PASS_LOGIT_ABS <= INKLING2_LOGIT_CAP);
+
 /// Qwen3.6-35B-A3B's fixture: the gated delta net beside the attention layers.
 pub static QWEN35MOE: Row = Row {
     name: "qwen35moe",

@@ -555,6 +555,18 @@ pub const INKLING2: &[Mutant] = &[
         )],
     },
     Mutant {
+        name: "ink2_pass_pin_situ_betas_swapped",
+        clause: "k_pass_pin",
+        why: "the grouped pair's SITU epilogue takes the value softcap for the gate and the gate's \
+              for the value, which the passes' logits against the pin show at 2.26 on a band of \
+              0.018 (the re-pinned band keeps catching a defect of the pass's own kernels)",
+        edits: &[(
+            "iargs.gate_beta, iargs.value_beta);",
+            "iargs.value_beta, iargs.gate_beta);",
+            2,
+        )],
+    },
+    Mutant {
         name: "ink2_pass_router_bias_dropped",
         clause: "k_pass",
         why: "the router over rows selects by the sigmoid score alone, so the pass keeps other \
