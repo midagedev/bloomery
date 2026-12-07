@@ -120,6 +120,8 @@ use bloomery_metal::device::MetalDevice;
 use bloomery_metal::instance::Instance;
 use bloomery_metal::library::{Library, sources_for};
 
+#[path = "cache.rs"]
+mod cache;
 #[path = "chain.rs"]
 mod chain;
 #[path = "flip.rs"]

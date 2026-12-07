@@ -68,6 +68,7 @@ mod slotfile;
 mod stop;
 mod swap;
 pub mod target_engine;
+mod target_seq;
 pub mod v41;
 pub mod video;
 pub mod vocab;

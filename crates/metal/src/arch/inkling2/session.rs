@@ -50,6 +50,9 @@ use crate::session::pass::{PassOut, Passed};
 use crate::session::room::{Bytes, Tally};
 use crate::stream::MetalStream;
 
+#[path = "state.rs"]
+mod state;
+
 /// The family's name in an error.
 const WHAT: &str = "inkling2 session";
 

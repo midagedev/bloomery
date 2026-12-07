@@ -45,9 +45,22 @@
 //! of up to `Session::pass_rows` ids, a shorter one a host-fed step an id. The
 //! session opens the copies a marked pass leaves with its rows arena
 //! (`MarkCopies::AtOpen`), so the first request pays nothing the later ones
-//! do not. No prompt cache, no slot files, no embeddings side model: the 501
-//! of `/v1/embeddings` and of a slot action says the server has none and names
-//! no flag, since the server takes none (`STARTS`).
+//! do not. No embeddings side model: the 501 of `/v1/embeddings` says the
+//! server has none and names no flag, since the server takes none (`STARTS`).
+//!
+//! `--cache-ram MIB` gives an Inkling 2 file a prompt cache: when a request needs the slot
+//! for another sequence, the one it held is saved whole to host RAM
+//! (`runtime::seqbytes::SeqBytes`, the session's K/V rows and conv rings as bytes), and a
+//! request that shares a saved sequence restores it into the slot instead of prompting its
+//! rows again
+//! (`timings.cache_n` counts the restored positions); `GET /cache`, `POST /cache/clear`
+//! and `--cache-ttl` act on it as on the CUDA seats, and `--slot-save-path DIR` adds
+//! `POST /cache/save`, `/cache/load` and the slot actions, which keep and read the same
+//! bytes in a file. A saved sequence is restored whole: the cache holds no point to cut
+//! it back to. The other families' sessions keep no byte form of their sequence yet, so
+//! `--cache-ram` and `--slot-save-path` on their files are refused by name at the start;
+//! `--cache-ram` with a draft is refused too (a draft holds rows a restored state does not
+//! carry).
 //!
 //! `--mmproj FILE` takes images with a Qwen4 (`qwen4exp`) file: the encoder
 //! file's seat is held against the text model (`vision::seat`), its tower opens
@@ -140,11 +153,12 @@ mod cli {
         TargetEngine,
     };
 
-    /// What this server starts the optional parts with: nothing, since `parse` takes no
-    /// embedding model flag and no slot save directory, so the server's 501 answers name no flag.
+    /// What this server starts the optional parts with: no embedding model (`parse` takes no flag
+    /// for one), and the slot save directory `--slot-save-path` names, so the 501 of a slot or
+    /// cache file route says that flag.
     const STARTS: serve::flag::Starts = serve::flag::Starts {
         side_model: &[],
-        slot_save: None,
+        slot_save: Some("--slot-save-path"),
     };
 
     pub(super) fn run() -> ExitCode {
@@ -294,6 +308,9 @@ mod cli {
                 ),
             ));
         }
+        let arch = split.architecture().unwrap_or("unnamed");
+        bloomery_metal::agent::flags::hold_cache(arch, &a.cache, false)?;
+        a.refuse_slot_files(arch)?;
         let judged = fit::at_open(split, path, a.ctx, CTX_DEFAULT)?;
         if let Some(note) = judged.note() {
             eprintln!("bloomery-serve-metal: {note}");
@@ -415,12 +432,13 @@ mod cli {
     }
 
     /// The Inkling 2 family's server: its own session (`arch::inkling2`), a
-    /// prompt in passes of rows, no checkpoint and no draft.
+    /// prompt in passes of rows, a prompt cache of whole saved sequences, and no draft.
     mod ink2 {
         use std::sync::Arc;
         use std::time::Instant;
 
         use bloomery_metal::MetalDevice;
+        use bloomery_metal::agent::cacheid;
         use bloomery_metal::agent::refuse::Refusal;
         pub use bloomery_metal::arch::inkling2::ARCH;
         use bloomery_metal::arch::inkling2::Session;
@@ -434,6 +452,24 @@ mod cli {
         use serve::{EngineProps, FATAL_LINGER, Server, ServerConfig, TargetEngine};
 
         use super::{Args, CTX_DEFAULT, bind, fit};
+
+        /// What a cache file of this server belongs to ([`cacheid::identity_of`]). A
+        /// `--slot-save-path` that is no directory is refused by name here, before the load.
+        fn cache_identity(
+            dir: &std::path::Path,
+            model: &std::path::Path,
+            ctx: usize,
+            n_vocab: usize,
+            session: &Session,
+        ) -> Result<serve::cachefile::Identity, Refusal> {
+            if !dir.is_dir() {
+                return Err(Refusal::new(
+                    Code::Usage,
+                    format!("--slot-save-path {}: no such directory", dir.display()),
+                ));
+            }
+            Ok(cacheid::identity_of(model, ctx, n_vocab, session)?)
+        }
 
         /// The server over `file`, the model `model` resolved, as `a` asks, on `listener`.
         pub fn open(
@@ -450,6 +486,7 @@ mod cli {
                     ),
                 ));
             }
+            bloomery_metal::agent::flags::hold_cache(ARCH, &a.cache, true)?;
             let path = &model.path;
             let split = file.header();
             let judged = fit::at_open(split, path, a.ctx, CTX_DEFAULT)?;
@@ -485,13 +522,26 @@ mod cli {
                 session.checkpoint_capacity()
             );
             let head_rows = session.vocab_cut();
-            let engine: Box<dyn serve::Engine> = Box::new(TargetEngine::new(
+            let identity = match &a.slot_save_path {
+                None => None,
+                Some(dir) => Some(cache_identity(dir, path, ctx, head_rows, &session)?),
+            };
+            let engine = TargetEngine::new(
                 session,
                 head_rows,
                 vocab,
                 format!("metal {ARCH} session"),
-                EngineProps::default(),
-            )?);
+                EngineProps {
+                    cache_identity: identity,
+                    ..EngineProps::default()
+                },
+            )?;
+            let ram = a.cache.ram.unwrap_or(0);
+            let engine = engine.with_cache_ram(ram)?;
+            if ram > 0 {
+                eprintln!("bloomery-serve-metal: prompt cache of up to {ram} bytes (--cache-ram)");
+            }
+            let engine: Box<dyn serve::Engine> = Box::new(engine);
             let slots = a.slots();
             let config = ServerConfig {
                 model_alias: a.alias.unwrap_or(name),
@@ -500,7 +550,7 @@ mod cli {
                 chat_preparation: None,
                 sampler: Some(sampler_factory()),
                 fatal_linger: FATAL_LINGER,
-                slot_save_path: None,
+                slot_save_path: a.slot_save_path,
                 api_keys: a.api_keys,
             };
             let server = bind(engine, config, slots, listener, a.script_filter)?;
@@ -548,6 +598,8 @@ mod cli {
                     ),
                 ));
             }
+            bloomery_metal::agent::flags::hold_cache(ARCH, &a.cache, false)?;
+            a.refuse_slot_files(ARCH)?;
             let path = &model.path;
             let split = file.header();
             let beside = match &a.image {
@@ -711,12 +763,12 @@ mod cli {
         }
 
         /// The Metal server's 501 answers name no flag its command line refuses: it takes no
-        /// embedding model and no slot save directory, says it has none, and every flag a 501
-        /// does name is one `parse` takes. Mutant: [`STARTS`] naming `--embd-model`, which the
-        /// server ends 64 on.
+        /// embedding model, says it has none, and every flag a 501 does name (the slot save
+        /// directory's `--slot-save-path`) is one `parse` takes. Mutant: [`STARTS`] naming
+        /// `--embd-model`, which the server ends 64 on.
         #[test]
         fn the_501_answers_name_no_flag_the_server_refuses() {
-            for flag in ["--embd-model", "--embd-hf", "--slot-save-path"] {
+            for flag in ["--embd-model", "--embd-hf"] {
                 let e = parsed(&["-m", "x", flag, "y"]).expect_err(flag);
                 assert!(
                     e.message.starts_with(&format!("unknown flag {flag}")),
@@ -751,8 +803,9 @@ mod cli {
                 (
                     "POST",
                     "/slots/0?action=save",
-                    "it has no slot save directory",
+                    "Start it with `--slot-save-path`",
                 ),
+                ("GET", "/cache/files", "Start it with `--slot-save-path`"),
             ] {
                 let (status, body) = ask(addr, method, path);
                 assert_eq!(status, 501, "{path}: {body}");

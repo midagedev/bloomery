@@ -6,7 +6,7 @@ not edit it by hand. `python3 tools/support.py render` rewrites it, and `python3
 tools/support.py check` fails when it is stale. `bloomery-serve --support` prints the same
 table without reading a model.
 
-24 rows, 528 cells: 215 yes, 141 n/a, 172 no.
+24 rows, 528 cells: 218 yes, 141 n/a, 169 no.
 
 ## How to read it
 
@@ -78,7 +78,7 @@ table without reading a model.
 | DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [46] | n/a [47] | no [48] | no [48] | yes | n/a [49] |
 | Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`) | no [50] | yes | no [51] | no [51] | yes | n/a [52] |
 | Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | no [50] | yes | no [51] | no [51] | yes | n/a [52] |
-| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | no [50] | yes | no [51] | no [51] | yes | n/a [52] |
+| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [52] |
 
 ### Requests
 
@@ -177,7 +177,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 
 - Prompt cache (`prompt_cache`): the prompt cache: the seat saves a finished sequence's state in host RAM (Seat::snapshot, --cache-ram) and a later request with the same prefix resumes from it
 - Checkpoints (`checkpoint`): prefix checkpoints of state a K/V keep cannot restore (checkpoint.rs)
-- Slot files (`slot_file`): slot files: the seat writes a slot's sequence state to a file and reads it back (Seat::save_state and restore_state, --slot-save-path)
+- Slot files (`slot_file`): slot files: the seat writes a slot's sequence state to a file and reads it back (Seat::save_state and restore_state, --slot-save-path; a TargetEngine's are target_seq's save_slot_state and restore_state, over the target's byte form)
 - Cache files (`cache_file`): cache files: the seat writes a cached state's bytes (Saved::write_state) and reads them back as a state a resume puts back (Seat::read_saved), so POST /cache/save and /cache/load keep a named cache across a restart (--slot-save-path)
 - Prefix cut (`cut`): prefix cut: a request that diverges inside the held sequence keeps the shared prefix (Keep::keepable and cut); how deep (any position, a checkpoint, the ring's reach) is in the call site
 - K/V give-back (`giveback`): K/V give-back: --kv-giveback reset restores the card experts a long sequence demoted for its K/V pages when a reset ends the sequence (set_kv_giveback); applies where the plan fits K/V rooms (ctx_floor)
@@ -217,7 +217,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [68], Prompt cache [46], Slot files [48], Cache files [48]
 - **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`)**, 8 missing: Block draft [25], Parallel slots [69], Context fit [24], Images [56], Prompt cache [50], Slot files [51], Cache files [51], Draft under sampling [26]
 - **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**, 8 missing: MTP draft [27], Block draft [25], Lookup draft [28], Parallel slots [69], Context fit [24], Prompt cache [50], Slot files [51], Cache files [51]
-- **Inkling 2 Mini, on a Mac (`bloomery-serve-metal`)**, 8 missing: Block draft [25], Lookup draft [29], Parallel slots [69], Context fit [24], Images [57], Prompt cache [50], Slot files [51], Cache files [51]
+- **Inkling 2 Mini, on a Mac (`bloomery-serve-metal`)**, 5 missing: Block draft [25], Lookup draft [29], Parallel slots [69], Context fit [24], Images [57]
 
 ## Notes
 
@@ -270,8 +270,8 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 47. MLA latent K/V only, no window or recurrent state: a prefix is its K/V rows
 48. the host seat takes no --slot-save-path: the start refuses it by name (it runs no prompt cache)
 49. no card: the host engine holds no K/V room to give back
-50. the Metal server keeps no prompt cache (bloomery_serve_metal.rs: no prompt cache); --cache-ram is refused by name
-51. the Metal server takes no --slot-save-path: the start refuses it by name
+50. the session keeps no byte form of its sequence (runtime::seqbytes::SeqBytes; Target::seq_bytes is None), so the start refuses --cache-ram by name (bloomery_serve_metal.rs takes_cache); the Inkling 2 session has one
+51. the session keeps no byte form of its sequence (Target::seq_bytes is None), so the start refuses --slot-save-path by name (bloomery_serve_metal.rs no_slot_files)
 52. one pool of unified memory: no K/V room past a floor, so no room is given back
 53. Qwen3-30B-A3B has no image input: the qwen3 seat refuses --mmproj for its files by name
 54. no vision tower in crates/vision/src/arch reads this family's checkpoint

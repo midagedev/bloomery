@@ -403,6 +403,22 @@ refused: the cache is host memory beside the load, so it always has a budget.
   `/metrics`' `prompt_cache_snapshots_skipped_total`, and makes the state that covers the rest the most recent one with
   its idle time begun again, so a prefix in use does not age out for want of a copy (a pinned state is left as it is).
 
+**The Mac server's prompt cache** (`bloomery-serve-metal`, Inkling 2 files only). `--cache-ram MIB` keeps the sequence the
+slot held in host RAM when another request takes the slot, and a later request whose prompt starts with all of that
+sequence restores it and prompts only the rest (`timings.cache_n` is the restored positions, `timings.prompt_n` the
+tail). `--cache-ttl`, `GET /cache` and `POST /cache/clear` act on it as on the seats above; `--slot-save-path DIR` adds
+`POST /cache/save`, `POST /cache/load`, `GET /cache/files`, `POST /cache/files/delete` and the slot actions, over the same
+bytes in a file (the file names the model's sampled digest, the vocabulary, the context and the byte form
+`inkling2-seq-v1`, so a file of another model or another `--ctx-size` is refused by name). The unified memory makes
+a save one host copy of the session's buffers after the stream's sync, with no device copy and no staging. A saved
+sequence holds each position of the windowless visits' K/V rows, the last 1023 keys of each windowed visit and the
+conv rings: on the Mini checkpoint (48 visits, 8 windowless) that is 3,833,856 + 167,608,320 + 32,768 bytes a position
+[derived from the layout, not measured], so 8192 positions are 439,877,632 bytes and `--cache-ram` must hold the
+sequence it is asked to keep. A saved sequence is restored whole: the entry has no earlier point to cut back to, so a
+request that shares only the first part of it prompts every id again. The other Mac families refuse `--cache-ram` and
+`--slot-save-path` by name at the start (exit 64) until their sessions keep a byte form of their sequence, and a draft
+(`--draft`) refuses `--cache-ram` too, since a draft holds rows a restored state does not carry.
+
 **Looking at the cache, and emptying it.** What the server keeps of past requests is of two kinds, each with an id:
 a slot's held sequence on the card (`s0`, `s1`, …) and a saved state in the prompt cache (`p0`, `p1`, …; an id is
 not given again after its state leaves). `GET /cache` lists them with their tokens, host bytes (a state's; a slot's
@@ -1335,8 +1351,8 @@ only those frames. Without ffmpeg, a clip is a 400 that names the fix.
 `POST /v1/embeddings` (OpenAI's shape: `encoding_format` `float` or `base64`, `dimensions`) and `/embedding` or
 `/embeddings` (llama-server's own array) answer from an embedding model held beside the chat model: `--embd-model FILE`
 or `--embd-hf <repo>[:<quant>]`. With none they answer 501 `not_supported_error`, naming the flags the server's command line
-takes (`--embd-model` or `--embd-hf` here) and no others: `bloomery-serve-metal` takes none, so its 501 says it has no
-embeddings side model.
+takes (`--embd-model` or `--embd-hf` here) and no others: `bloomery-serve-metal` takes no embedding model, so its 501 says
+it has no embeddings side model.
 
 - **Models.** The `gemma-embedding2` feature serves EmbeddingGemma v1 (`gemma-embedding`, 300M, up to 2048 tokens) and
   EmbeddingGemma 2 (up to 8192 tokens), both Q8_0, on a separate thread and card stream. Both serve 128, 256 and 512

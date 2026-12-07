@@ -32,6 +32,7 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             [--api-key KEY] [--api-key-file F]
                             [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE]
                             [--output-lang-gloss on|off] [--checkpoint-budget SIZE] [--cache-ttl SECONDS]
+                            [--cache-ram MIB] [--slot-save-path DIR]
                             [--draft lookup | --draft mtp --mtp SIDECAR]
                             [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N]
                             | --support [--json] | --version
@@ -50,11 +51,17 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
   cut to the largest that fits the device's free bytes
   --checkpoint-budget SIZE  host bytes one sequence's checkpoints may hold, 512M, 4G or a byte count; default 4G
   --place, --parallel and -ngl are refused: the model sits in this Mac's unified memory, in one slot
-  --cache-ttl SECONDS       drop the sequence the idle slot holds after SECONDS without a request; the next
-                            request prefills again. This server has no prompt cache, so that is all that
-                            expires; 0, the default, keeps it until another request replaces it
-  --cache-ram, --kv-floor and --kv-giveback are refused: no prompt cache, and every weight is resident,
-  so no K/V floor and no expert is demoted for one to give back";
+  --cache-ram MIB           host RAM, in MiB, the prompt cache may hold saved sequences in (an Inkling 2 file
+                            only: the other families keep no byte form of their sequence yet); a request that
+                            shares a saved sequence restores it instead of prompting it again; unset or 0, no
+                            prompt cache. A saved sequence is held whole: each of its positions' K/V rows
+  --slot-save-path DIR      the directory POST /cache/save and /cache/load and the slot actions keep files in
+                            (it must exist; an Inkling 2 file only)
+  --cache-ttl SECONDS       drop a cached sequence and the one the idle slot holds after SECONDS without a
+                            request; the next request prefills again; 0, the default, keeps them until room
+                            is needed or another request replaces them
+  --kv-floor and --kv-giveback are refused: every weight is resident, so no K/V floor and no expert is
+  demoted for one to give back";
 
 /// The first line of a bare start and of `--help`: what an agent runs to learn what this Mac
 /// serves, and how it starts one.
@@ -101,6 +108,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--output-lang-scope",
     "--output-lang-gloss",
     "--cache-ram",
+    "--slot-save-path",
     "--cache-ttl",
     "--kv-floor",
     "--kv-giveback",
@@ -113,14 +121,44 @@ const VALUE_FLAGS: &[&str] = &[
 ];
 
 /// What this server attaches of the owners the cache flags stand on (docs/support.tsv, the Metal
-/// rows): the checkpoints of every family it serves, no prompt cache, and no K/V floor (so no
-/// give-back), since one pool of unified memory holds every weight.
+/// rows): the checkpoints of every family it serves, the prompt cache of the families whose
+/// session keeps a byte form of its sequence (a start of another family refuses `--cache-ram`
+/// by name), and no K/V floor (so no give-back), since one pool of unified memory holds every
+/// weight.
 const OWNS: Owns = Owns {
-    prompt_cache: Has::Missing,
+    prompt_cache: Has::Yes,
     ctx_floor: Has::Na,
     kv_giveback: Has::Na,
     checkpoint: Has::Yes,
 };
+
+/// What a family whose session keeps no byte form of its sequence attaches of the same owners:
+/// [`OWNS`] without the prompt cache, so its start refuses `--cache-ram` in the support table's
+/// words (docs/support.tsv: prompt_cache missing).
+const OWNS_NO_BYTE_FORM: Owns = Owns {
+    prompt_cache: Has::Missing,
+    ..OWNS
+};
+
+/// The cache flags `cache` held against the family a start opened (`family`): `--cache-ram` is
+/// refused by name, in the support table's words, where the family's session keeps no byte form of
+/// its sequence (`keeps_prompt_cache` false). `parse` takes the flag for the families that keep one
+/// (the Inkling 2 session's), so only the start knows the file's family.
+///
+/// # Errors
+/// The refusal, in the usage class.
+pub fn hold_cache(
+    family: &str,
+    cache: &CachePolicy,
+    keeps_prompt_cache: bool,
+) -> Result<(), Refusal> {
+    let owns = if keeps_prompt_cache {
+        OWNS
+    } else {
+        OWNS_NO_BYTE_FORM
+    };
+    cache.refuse(family, owns).map_err(usage)
+}
 
 /// The merged tokens an image takes at most when no flag says: a quarter of mtmd's 4,096, so
 /// the tower's activations (sized for the maximum) stay near 0.2 GB [derived].
@@ -284,6 +322,8 @@ pub struct Args {
     /// [`CachePolicy::refuse`] held against what this server attaches: only the checkpoint budget
     /// and the cache time to live are ever set.
     pub cache: CachePolicy,
+    /// `--slot-save-path`: the directory the cache files and slot files go to; `None` keeps none.
+    pub slot_save_path: Option<PathBuf>,
     /// `--draft`: which draft the server runs beside the session.
     pub draft: Option<Draft>,
     /// `--mtp`: the sidecar of `--draft mtp`.
@@ -298,10 +338,26 @@ pub struct Args {
 }
 
 impl Args {
+    /// `--slot-save-path` on a family whose session keeps no byte form of its sequence (`family`),
+    /// refused by name at its start: the files hold that byte form. `parse` takes the flag for the
+    /// families that keep it (the Inkling 2 session's), so only the start knows the file's family.
+    ///
+    /// # Errors
+    /// The refusal, in the usage class.
+    pub fn refuse_slot_files(&self, family: &str) -> Result<(), Refusal> {
+        if self.slot_save_path.is_some() {
+            return Err(usage(format!(
+                "--slot-save-path: the {family} seat runs no slot_file (docs/support.tsv: slot_file \
+                 missing)"
+            )));
+        }
+        Ok(())
+    }
+
     /// The server's slots: one, since the session is one sequence; the queue depth `--queue-depth`
     /// gave, and the cache time to live `--cache-ttl` gave ([`CachePolicy::ttl`]), which drops the
-    /// sequence the slot holds when it has idled that long (this server keeps no prompt cache). The
-    /// one place the three `bloomery-serve-metal` starts read the options from.
+    /// sequence the slot holds, and the prompt cache's states ([`Args::cache`]), when they have
+    /// idled that long. The one place the three `bloomery-serve-metal` starts read the options from.
     #[must_use]
     pub fn slots(&self) -> serve::SlotConfig {
         serve::SlotConfig {
@@ -337,6 +393,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
         api_keys: ApiKeys::default(),
         script_filter: None,
         cache: CachePolicy::default(),
+        slot_save_path: None,
         draft: None,
         mtp: None,
         width: WidthMode::Cost,
@@ -363,6 +420,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
             k if flag::KEYS.contains(&k) => a.api_keys.add(f, &val()?).map_err(usage)?,
             s if flag::SCRIPT.contains(&s) => script.add(f, &val()?).map_err(usage)?,
             c if flag::CACHE.contains(&c) => a.cache.add(f, &val()?).map_err(usage)?,
+            "--slot-save-path" => a.slot_save_path = Some(val()?.into()),
             "--draft" => match val()?.as_str() {
                 "mtp" => a.draft = Some(Draft::Mtp),
                 "lookup" => a.draft = Some(Draft::Lookup),
@@ -579,9 +637,9 @@ mod tests {
         assert_eq!(e.message, "unknown flag --embd-model");
     }
 
-    /// The cache flags are `serve::cachepolicy`'s: `--checkpoint-budget` is taken (the server
-    /// prices every family's checkpoints), the three others of the five the server has no owner
-    /// or no action for are refused by name in the table's words, each flag takes a value past
+    /// The cache flags are `serve::cachepolicy`'s: `--checkpoint-budget` and `--cache-ram` are taken
+    /// (the server prices every family's checkpoints; the Inkling 2 session keeps a prompt cache),
+    /// the two others the server has no owner for are refused by name in the table's words, each flag takes a value past
     /// the agent scan, and a start with none is the default policy. Mutants: a flag out of
     /// `VALUE_FLAGS` (its value read as an agent flag), the budget not carried, a refusal skipped.
     #[test]
@@ -597,10 +655,6 @@ mod tests {
         }
         for (flags, said) in [
             (
-                "--cache-ram 256",
-                "--cache-ram: the bloomery-serve-metal seat runs no prompt_cache (docs/support.tsv: prompt_cache missing)",
-            ),
-            (
                 "--kv-floor 8192",
                 "--kv-floor: the bloomery-serve-metal seat runs no ctx_floor (docs/support.tsv: ctx_floor na)",
             ),
@@ -613,6 +667,25 @@ mod tests {
             assert_eq!(e.code, Code::Usage, "{flags}");
             assert_eq!(e.message, said, "{flags}");
         }
+        // The prompt cache is the Inkling 2 session's: `parse` takes `--cache-ram` and
+        // `--slot-save-path`, and the start of a family with no byte form of its sequence refuses
+        // them in the table's words. Mutants: `OWNS` with the prompt cache missing again, a start
+        // that never asks.
+        let a = parsed("--hf o/r --cache-ram 256 --slot-save-path /d").unwrap();
+        assert_eq!(a.cache.ram, Some(256 << 20), "MiB to bytes");
+        assert_eq!(a.slot_save_path, Some(PathBuf::from("/d")));
+        assert_eq!(
+            hold_cache("qwen38", &a.cache, false).unwrap_err().message,
+            "--cache-ram: the qwen38 seat runs no prompt_cache (docs/support.tsv: prompt_cache missing)"
+        );
+        assert!(hold_cache("inkling2", &a.cache, true).is_ok());
+        assert_eq!(
+            a.refuse_slot_files("qwen38").unwrap_err().message,
+            "--slot-save-path: the qwen38 seat runs no slot_file (docs/support.tsv: slot_file missing)"
+        );
+        let none = parsed("--hf o/r").unwrap();
+        assert!(hold_cache("qwen38", &none.cache, false).is_ok());
+        assert!(none.refuse_slot_files("qwen38").is_ok());
         let e = parsed("--hf o/r --checkpoint-budget 0").unwrap_err();
         assert!(
             e.message

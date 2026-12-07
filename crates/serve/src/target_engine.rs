@@ -50,9 +50,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::media::{MediaFeed, SharedMediaModel};
-use crate::{Drafted, Engine, EngineError, EngineProps, Tokenizer};
+use crate::target_seq;
+use crate::{
+    Drafted, Engine, EngineError, EngineProps, Saved, SavedState, StateBytes, StateError, Tokenizer,
+};
 use runtime::mtp::{Host, MtpDraft, Parked, Refused};
 use runtime::prompt::CallEnd;
+use runtime::seqbytes::SeqBytes;
 use runtime::{
     Advance, Choosing, Committed, Draft, Lookup, Out, Plain, Speculative, Target, Verify, Want,
     WidthError, Widths, Window,
@@ -375,6 +379,9 @@ pub struct TargetEngine<T, W = Undrafted> {
     what: String,
     props: EngineProps,
     passes: Passes,
+    /// The host bytes the server's prompt cache may hold this engine's saved states in; 0 is
+    /// off ([`TargetEngine::with_cache_ram`]).
+    cache_ram: u64,
 }
 
 impl<T: Target> TargetEngine<T> {
@@ -415,6 +422,7 @@ impl<T: Target, W: DraftWindow<T>> TargetEngine<T, W> {
             what,
             props,
             passes: Passes::default(),
+            cache_ram: 0,
         })
     }
 
@@ -425,9 +433,43 @@ impl<T: Target, W: DraftWindow<T>> TargetEngine<T, W> {
         self
     }
 
+    /// The engine keeping a prompt cache of up to `bytes` host bytes (`--cache-ram`; 0 keeps
+    /// none). Refused by name for a target with no byte form of its sequence
+    /// ([`Target::seq_bytes`]) and for an engine with a draft, whose rows a restored state does
+    /// not carry: the flag is never taken and ignored.
+    ///
+    /// # Errors
+    ///
+    /// The engine's target keeps no byte form, or the engine drafts.
+    pub fn with_cache_ram(mut self, bytes: u64) -> Result<TargetEngine<T, W>, String> {
+        if bytes > 0 {
+            if self.target.seq_bytes().is_none() {
+                return Err(format!(
+                    "{}: this target has no byte form of its sequence, so it keeps no prompt cache",
+                    self.what
+                ));
+            }
+            if W::ROWS != 1 {
+                return Err(format!(
+                    "{}: a draft keeps rows a restored state does not carry, so a drafting engine keeps no prompt cache",
+                    self.what
+                ));
+            }
+        }
+        self.cache_ram = bytes;
+        Ok(self)
+    }
+
     /// The target the engine serves.
     pub fn target(&self) -> &T {
         &self.target
+    }
+
+    /// The target's byte form, or the refusal of an engine that has none.
+    fn seq(&self) -> Result<&dyn SeqBytes, StateError> {
+        self.target
+            .seq_bytes()
+            .ok_or(StateError::Unsupported("a prompt cache state"))
     }
 
     /// A prompt call whose ids carry images: the media target's, or a refusal by
@@ -654,6 +696,67 @@ impl<T: Target + Send, W: DraftWindow<T> + Send> Engine for TargetEngine<T, W> {
     fn props_engine(&self) -> EngineProps {
         self.props.clone()
     }
+
+    fn cache_ram(&self) -> u64 {
+        self.cache_ram
+    }
+
+    fn snapshot_size(&self) -> Result<Option<u64>, StateError> {
+        Ok(self.target.seq_bytes().map(SeqBytes::bytes_now))
+    }
+
+    /// The sequence's bytes, held on the host in a buffer made at their size: its state is
+    /// every position it holds, which a cut cannot go below.
+    fn snapshot(&self) -> Result<Arc<dyn Saved>, StateError> {
+        target_seq::snapshot(self.seq()?, self.target.pos() as usize)
+    }
+
+    fn resume(&mut self, state: &Arc<dyn Saved>) -> Result<(), StateError> {
+        let Some(saved) = state.as_any().downcast_ref::<StateBytes>() else {
+            return Err(StateError::Format(
+                "a saved state this engine did not take".to_owned(),
+            ));
+        };
+        let mut input = saved.bytes();
+        let read = self.restore_state(&mut input)?;
+        let stands = self.target.pos() as usize;
+        if !input.is_empty() || read.n_tokens != state.n_tokens() || stands != state.n_tokens() {
+            // A target that answers Ok and stands elsewhere restored nothing the server can use:
+            // the state is refused by name, and the slot starts over rather than trust it.
+            let _ = self.target.reset();
+            return Err(StateError::Format(format!(
+                "the target restored {} positions, stands at {stands} and left {} bytes of a state of {} \
+                 positions",
+                read.n_tokens,
+                input.len(),
+                state.n_tokens()
+            )));
+        }
+        Ok(())
+    }
+
+    fn save_state(&self, out: &mut dyn std::io::Write) -> Result<SavedState, StateError> {
+        target_seq::save_slot_state(self.seq()?, self.target.pos() as usize, out)
+    }
+
+    fn restore_state(&mut self, input: &mut dyn std::io::Read) -> Result<SavedState, StateError> {
+        let seq = self
+            .target
+            .seq_bytes_mut()
+            .ok_or(StateError::Unsupported("a prompt cache state"))?;
+        let restored = target_seq::restore_state(seq, input);
+        // The draft, where there is one, starts over from the restored sequence.
+        self.window.reset();
+        restored
+    }
+
+    fn read_saved(
+        &mut self,
+        state: Vec<u8>,
+        n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        target_seq::read_saved(self.seq()?, state, n_tokens)
+    }
 }
 
 #[cfg(test)]
@@ -664,10 +767,12 @@ mod tests {
     use crate::media::{ImageKey, MediaFeed, SharedMediaModel};
     use crate::mock::MockMedia;
     use crate::{Engine, EngineProps, MockTokenizer, Tokenizer};
+    use runtime::seqbytes::{SeqBytes, StateFault};
     use runtime::width::{Chosen, Mode};
     use runtime::{Committed, Lookup, Out, Speculative, Target, Verify, Want, WidthError};
 
     use super::{DraftWindow, MediaTarget, TargetEngine};
+    use crate::StateError;
 
     /// A target whose every step writes a row of `row` zeros and picks 0;
     /// a prompt of no ids is refused, as the session's is. `calls` holds
@@ -1211,5 +1316,232 @@ mod tests {
         // A reset empties the context.
         e.reset().expect("a reset");
         assert_eq!(context(&e), Vec::<u32>::new());
+    }
+
+    /// A target whose sequence is its ids and whose byte form is those ids as words, 4 bytes
+    /// each behind a one-word position. `lie`: its restore answers Ok with the saved position and
+    /// keeps nothing, the defect the engine's position check refuses.
+    struct Held {
+        ids: Vec<u32>,
+        lie: bool,
+    }
+
+    impl Target for Held {
+        type Error = io::Error;
+
+        fn pos(&self) -> u32 {
+            self.ids.len() as u32
+        }
+
+        fn ctx(&self) -> u32 {
+            64
+        }
+
+        fn prompt(&mut self, ids: &[u32], _want: Want) -> Result<Out<'_>, io::Error> {
+            self.ids.extend_from_slice(ids);
+            Ok(Out::Argmax(0))
+        }
+
+        fn step(&mut self, id: u32, _want: Want) -> Result<Out<'_>, io::Error> {
+            self.ids.push(id);
+            Ok(Out::Argmax(0))
+        }
+
+        fn keepable(&self, n: u32) -> u32 {
+            n.min(self.pos())
+        }
+
+        fn cut(&mut self, n: u32) -> Result<(), io::Error> {
+            self.ids.truncate(n as usize);
+            Ok(())
+        }
+
+        fn reset(&mut self) -> Result<(), io::Error> {
+            self.ids.clear();
+            Ok(())
+        }
+
+        fn seq_bytes(&self) -> Option<&dyn SeqBytes> {
+            Some(self)
+        }
+
+        fn seq_bytes_mut(&mut self) -> Option<&mut dyn SeqBytes> {
+            Some(self)
+        }
+    }
+
+    impl SeqBytes for Held {
+        fn format(&self) -> &'static str {
+            "held-v1"
+        }
+
+        fn bytes_now(&self) -> u64 {
+            4 + 4 * self.ids.len() as u64
+        }
+
+        fn save(&self, out: &mut dyn io::Write) -> Result<u64, StateFault> {
+            out.write_all(&(self.ids.len() as u32).to_le_bytes())?;
+            for id in &self.ids {
+                out.write_all(&id.to_le_bytes())?;
+            }
+            Ok(self.bytes_now())
+        }
+
+        fn restore(&mut self, input: &mut dyn io::Read) -> Result<u32, StateFault> {
+            let mut word = [0u8; 4];
+            input.read_exact(&mut word)?;
+            let n = u32::from_le_bytes(word);
+            let mut ids = Vec::new();
+            for _ in 0..n {
+                input.read_exact(&mut word)?;
+                ids.push(u32::from_le_bytes(word));
+            }
+            if !self.lie {
+                self.ids = ids;
+            }
+            Ok(n)
+        }
+
+        fn peek(&self, state: &[u8]) -> Result<u32, StateFault> {
+            let head: [u8; 4] = state
+                .get(..4)
+                .and_then(|h| h.try_into().ok())
+                .ok_or_else(|| StateFault::Format("a state of no position word".to_owned()))?;
+            let n = u32::from_le_bytes(head);
+            if state.len() as u64 != 4 + 4 * u64::from(n) {
+                return Err(StateFault::Format(format!(
+                    "a state of {} bytes holds {n} positions",
+                    state.len()
+                )));
+            }
+            Ok(n)
+        }
+    }
+
+    fn held(ids: &[u32], lie: bool) -> TargetEngine<Held> {
+        let n = MockTokenizer.n_vocab();
+        TargetEngine::new(
+            Held {
+                ids: ids.to_vec(),
+                lie,
+            },
+            n,
+            Arc::new(MockTokenizer),
+            "held".to_owned(),
+            EngineProps::default(),
+        )
+        .expect("a head of the vocabulary's rows")
+    }
+
+    /// The prompt cache's budget is taken only by an engine whose target keeps a byte form of its
+    /// sequence and drafts nothing: the flag is never taken and ignored.
+    #[test]
+    fn a_cache_budget_is_taken_only_by_a_target_with_a_byte_form() {
+        let n = MockTokenizer.n_vocab();
+        let rows = Rows {
+            row: vec![0.0; n],
+            pos: 0,
+            calls: Vec::new(),
+        };
+        let e = TargetEngine::new(
+            rows,
+            n,
+            Arc::new(MockTokenizer),
+            "rows".to_owned(),
+            EngineProps::default(),
+        )
+        .expect("an engine");
+        let err = e.with_cache_ram(1 << 20).err().expect("no byte form");
+        assert!(err.contains("no byte form of its sequence"), "{err}");
+        let e = held(&[], false)
+            .with_cache_ram(1 << 20)
+            .expect("a byte form");
+        assert_eq!(e.cache_ram(), 1 << 20);
+        assert_eq!(held(&[], false).cache_ram(), 0, "no flag, no cache");
+        let none = TargetEngine::new(
+            Rows {
+                row: vec![0.0; n],
+                pos: 0,
+                calls: Vec::new(),
+            },
+            n,
+            Arc::new(MockTokenizer),
+            "rows".to_owned(),
+            EngineProps::default(),
+        )
+        .expect("an engine")
+        .with_cache_ram(0)
+        .expect("a zero budget needs no byte form");
+        assert_eq!(none.cache_ram(), 0);
+    }
+
+    /// A snapshot taken, the target reset and the state resumed: the sequence is back, whole.
+    /// Mutant: a `resume` that answers Ok without restoring leaves the target empty.
+    #[test]
+    fn a_resumed_snapshot_restores_the_sequence() {
+        let mut e = held(&[5, 6, 7, 8], false);
+        assert_eq!(e.snapshot_size().expect("a size"), Some(20));
+        let state = e.snapshot().expect("a snapshot");
+        assert_eq!(state.n_tokens(), 4);
+        e.reset().expect("a reset");
+        assert_eq!(e.target().ids, Vec::<u32>::new());
+        e.resume(&state).expect("a resume");
+        assert_eq!(e.target().ids, [5, 6, 7, 8]);
+        assert_eq!(state.keepable(4), 4, "the state's own end is cuttable");
+        assert_eq!(state.keepable(3), 0, "nothing below it is");
+    }
+
+    /// A target that answers Ok and stands elsewhere restored nothing: the state is refused by
+    /// name and the target starts over. Mutant: the engine's position check removed.
+    #[test]
+    fn a_state_the_target_did_not_restore_is_refused() {
+        let state = held(&[5, 6, 7, 8], false).snapshot().expect("a snapshot");
+        let mut e = held(&[1], true);
+        let err = e.resume(&state).err().expect("a refusal");
+        assert!(
+            matches!(&err, StateError::Format(m) if m.contains("stands at 1")),
+            "{err}"
+        );
+        assert_eq!(e.target().ids, Vec::<u32>::new(), "the slot starts over");
+    }
+
+    /// A file's entry is checked against the target's own shape before it is held: its bytes and
+    /// the positions the file says.
+    #[test]
+    fn a_cache_files_entry_is_checked_before_it_is_held() {
+        let mut e = held(&[], false);
+        let mut bytes = Vec::new();
+        held(&[5, 6, 7], false)
+            .save_state(&mut bytes)
+            .expect("a save");
+        let state = e.read_saved(bytes.clone(), 3).expect("the state");
+        e.resume(&state).expect("a resume");
+        assert_eq!(e.target().ids, [5, 6, 7]);
+        let err = e
+            .read_saved(bytes.clone(), 4)
+            .err()
+            .expect("other positions");
+        assert!(
+            matches!(&err, StateError::Format(m) if m.contains("the entry says 4")),
+            "{err}"
+        );
+        bytes.pop();
+        let err = e.read_saved(bytes, 3).err().expect("a short state");
+        assert!(matches!(&err, StateError::Format(_)), "{err}");
+    }
+
+    /// A state written to a stream comes back from it: the positions and the bytes counted.
+    #[test]
+    fn a_saved_state_is_read_back_from_its_stream() {
+        let mut bytes = Vec::new();
+        let saved = held(&[9, 8, 7, 6, 5], false)
+            .save_state(&mut bytes)
+            .expect("a save");
+        assert_eq!((saved.n_tokens, saved.n_bytes), (5, 24));
+        assert_eq!(bytes.len(), 24);
+        let mut e = held(&[1, 2], false);
+        let read = e.restore_state(&mut bytes.as_slice()).expect("a restore");
+        assert_eq!((read.n_tokens, read.n_bytes), (5, 24));
+        assert_eq!(e.target().ids, [9, 8, 7, 6, 5]);
     }
 }

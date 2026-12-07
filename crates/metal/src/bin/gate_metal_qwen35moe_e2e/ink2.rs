@@ -62,7 +62,11 @@
 //!   and the tail, marked the same, then the same steps: the logits after the
 //!   tail and every pick bit for bit. The fresh call cuts its rows before the
 //!   mark into other passes than the detour's, and the same pass after it.
-//! - `k_serve`: the server's engine over the session (`serve.rs`), last, since
+//! - `k_cache`: the server's prompt cache over the session, through its HTTP surface (`cache.rs`),
+//!   after `k_serve`: a cache hit restores the entry's positions (`cache_n`) and prompts only the tail
+//!   (`prompt_n`) to the plain session's picks, a clear empties the cache, and a saved file loaded
+//!   by a restarted server restores.
+//! - `k_serve`: the server's engine over the session (`serve.rs`), last but `k_cache`, since
 //!   the engine takes the session: a prompt of the pin's ids repeated to 600
 //!   (two passes), a request extending it by the pin's first 20 ids, and one
 //!   sharing only the prompt, which starts from the first request's prompt
@@ -84,10 +88,10 @@ use model_hf::ModelFile;
 use runtime::{Target, Want};
 
 use super::mlx::{Pin, distance, parse_pin, pin_of};
-use super::{GATE, flag, mlx_split, mutants, row, serve};
+use super::{GATE, cache, flag, mlx_split, mutants, row, serve};
 
 /// The row's clauses, in the order they run.
-pub const NAMES: [&str; 11] = [
+pub const NAMES: [&str; 12] = [
     "k_routes",
     "k_logits",
     "k_greedy",
@@ -99,6 +103,7 @@ pub const NAMES: [&str; 11] = [
     "k_carry",
     "k_ckpt",
     "k_serve",
+    "k_cache",
 ];
 
 /// The experts a router call keeps.
@@ -1157,21 +1162,39 @@ pub fn run(
             "k_pass_pin" => k_pass_pin(&mut session),
             "k_carry" => k_carry(&mut session),
             "k_ckpt" => k_ckpt(&mut session),
-            "k_serve" => continue,
+            "k_serve" | "k_cache" => continue,
             other => Err(format!("no clause named {other}")),
         };
         report.clause(name, result);
     }
+    let pinned = pin(&session);
     if only.is_none_or(|o| o == "k_serve") {
         bloomery_metal::stream::breadcrumb_clause("k_serve");
-        let result = match pin(&session) {
+        let result = match &pinned {
             Ok(p) => {
                 let prompt: Vec<u32> = p.ids.iter().copied().cycle().take(600).collect();
                 serve::k_serve(session, &path, &prompt, &p.ids[..20])
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.clone()),
         };
         report.clause("k_serve", result);
+    } else {
+        drop(session);
+    }
+    if only.is_none_or(|o| o == "k_cache") {
+        bloomery_metal::stream::breadcrumb_clause("k_cache");
+        let open = || {
+            let file = ModelFile::open(&path).map_err(|e| e.to_string())?;
+            Session::open(&device, library, &file, CTX).map_err(|e| e.to_string())
+        };
+        let result = match &pinned {
+            Ok(p) => {
+                let prompt: Vec<u32> = p.ids.iter().copied().cycle().take(600).collect();
+                cache::k_cache(&open, &path, CTX, &prompt, &p.ids[..20])
+            }
+            Err(e) => Err(e.clone()),
+        };
+        report.clause("k_cache", result);
     }
     let scope = match (mutant, only) {
         (Some((m, _)), _) => format!(" (row inkling2, mutant {})", m.name),

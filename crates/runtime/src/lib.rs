@@ -43,6 +43,7 @@ pub mod routedial;
 pub mod savemap;
 pub mod sched;
 pub mod selector;
+pub mod seqbytes;
 pub mod seqstate;
 mod speculative;
 pub mod splitwalk;
@@ -294,6 +295,18 @@ pub trait Target {
 
     /// Empty caches at position 0.
     fn reset(&mut self) -> Result<(), Self::Error>;
+
+    /// The sequence as host bytes ([`seqbytes::SeqBytes`]), for the server's prompt cache and a
+    /// cache file. `None` (the default): the target has no such form, and a prompt cache on it is
+    /// refused by name.
+    fn seq_bytes(&self) -> Option<&dyn seqbytes::SeqBytes> {
+        None
+    }
+
+    /// [`Target::seq_bytes`] for a restore.
+    fn seq_bytes_mut(&mut self) -> Option<&mut dyn seqbytes::SeqBytes> {
+        None
+    }
 }
 
 /// A target that runs several consecutive positions as one pass: what a

@@ -163,6 +163,12 @@ impl<T: Elem> MetalBuffer<T> {
         &self.pages
     }
 
+    /// The pages the host writes, for a copy that fills them from a stream with no staging
+    /// beside them: [`HostPages::as_mut_slice`]'s contract holds the caller to an idle stream.
+    pub(crate) fn pages_mut(&mut self) -> &mut HostPages<T> {
+        &mut self.pages
+    }
+
     /// The window's raw: the buffer.
     fn raw(&self) -> MetalRaw {
         MetalRaw {
