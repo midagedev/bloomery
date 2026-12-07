@@ -8,7 +8,7 @@ keeps what the server reports and the client's wall, and prints tables. It times
 the server's (prompt_ms, cache_ms, predicted_ms) and the client's wall beside them, read under tools/ref/lease-hold.sh
 by tools/ref/item-ladder.sh. Standard library only.
 
-  item-ladder.py cells --port P --out DIR --arm S1|S2|S3|S4 [--scale full|smoke] [--log SERVER_LOG]
+  item-ladder.py cells --port P --out DIR --arm S1|S2|S3|S4|S5 [--scale full|smoke] [--cells default|deep-m] [--log SERVER_LOG]
   item-ladder.py report --out DIR
   item-ladder.py selftest
 
@@ -21,9 +21,15 @@ rows-of-record line in rows-<arm>-<cell>.jsonl: the server's prompt_n, cache_n, 
 the constrained counts, and the client's wall; H = wall - (prompt_ms + cache_ms + predicted_ms), what the server
 did outside its prompt call plus the client's own work.
 
+`--cells deep-m` (arm S5 only, round cache046 b0) swaps the plan for the item-rows ladder at the deep prefix: m = 256, 13 and 2,048
+(and 256 again, the drift) over P = 131,072 cached ids, the prompt cache off: does the depth term ride the rows or the call.
+The template's overhead around the system message is calibrated from three requests over a probe of the P8 cell's own size, so a cell's cache_n
+is its P (the first sitting's 1,024-token probe read a checkpoint at the template's head, cache_n 13, and every cell read 1,029 ids over).
+
 Exit: 0 it ran (the verdict is in the printed tables), 65 a bad argument, 66 the server answered something that is
-not a defect of this runner's (a named refusal, printed), 70 a cell broke its own invariant (cache_n != P in the
-first counted item after the prefix, an item whose prompt_n is more than 2 off the cell's m) — printed, the cell's rows kept.
+not a defect of this runner's (a named refusal, printed), 70 a cell broke its own invariant (cache_n more than 2 off P, a cache_n
+that is not constant over the counted items, an item whose prompt_n is more than 2 off the cell's m) or the calibration
+read a template overhead outside 1..64 — printed, the cell's rows kept.
 """
 import argparse
 import bisect
@@ -64,6 +70,14 @@ HEAD = (
 SEED_ITEMS = 20260925
 CPU_COMMS = {"cargo", "rustc", "cc1plus", "nvcc", "cicc", "ptxas", "llama-bench", "generate_ds41"}
 CPU_BUSY_PCT = 50.0
+OVH_MAX = 64  # the template's tokens before the user message are a few tens; a calibration outside 1..OVH_MAX (0 is the checkpoint grid) did not read the boundary cut
+# prompt_ms p50 at cache_n 9,221, ctx 262144, --parallel 1, 100 items a cell: the first sitting's m ladder (cache046 f3a run1-report.txt, 2026-12-07,
+# the same binary sha b58356c598fb and card) [measured elsewhere]; the deep cells' per-row depth slope is read against it.
+REF_9K = {13: 28.92, 256: 49.36, 2048: 164.12}
+# the decision rule on m2048 / 8 at the deep prefix (docs/cards/cache046-segpass.card; the proposal's section 4.6): at or under the first line build for
+# deep prefixes, between the lines for P <= 34k only, over the second drop the deep case. The two hypotheses' predicted m2048 [derived, proposal 4.6].
+DEEP_LINES = (29.4, 35.0)
+DEEP_PRED = {"per row": 235.4, "per call": 173.0}
 
 
 class Refusal(SystemExit):
@@ -321,6 +335,18 @@ class LogTail:
         return data.decode(errors="replace")
 
 
+def server_spill(path):
+    """The largest kv_host_bytes any `kv room` line of the server's whole log names (0: every row of every slot lives on the card), None without a log.
+    A card that is short of memory at the load (a foreign process still holding it) makes the plan spill K/V rows to the host: every row that selects
+    a spilled pool then waits on PCIe, a per-row cost the cells would carry as if it were the model's (round cache046 b0, 2026-12-07: 81.8 MB spilled,
+    m2048 1,971 ms against 235 ms)."""
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, "rb") as f:
+        text = f.read().decode(errors="replace")
+    return max([int(x) for x in re.findall(r"kv room slot=\d+ .*?kv_host_bytes=(\d+)", text)] or [0])
+
+
 def log_digest(text):
     """Counts and bytes from the server's own prints in a window: cache reuse reasons, kv room, card bytes."""
     reasons = {}
@@ -468,9 +494,18 @@ def run_cell(srv, words, cell, sysmem, ovh, log, rows_path, out):
         f"prompt_n {summ['prompt_n_min']}..{summ['prompt_n_max']}; snapshot {json.dumps({k: v for k, v in digest['snapshot'].items() if v})}; cpu_busy {fmt(busy, 1)}{' [cpu-busy]' if summ['cpu_busy_tag'] else ''}"
     )
     # the cell's own invariants: named, the rows kept
+    spill = server_spill(log.path)
+    summ["kv_host_bytes_max"] = spill
+    if spill:
+        print(f"[cell {cell['name']}] INVARIANT: the server's K/V spilled to the host ({spill} bytes in a `kv room` line): the card was short of memory at its load; "
+              f"the cell's per-row costs carry PCIe waits, not the model's", flush=True)
+        summ["invariant_broken"] = "kv spilled to host"
     if summ["cache_n_min"] != summ["cache_n_max"]:
         print(f"[cell {cell['name']}] INVARIANT: cache_n is not constant ({summ['cache_n_min']}..{summ['cache_n_max']}) over the counted items", flush=True)
         summ["invariant_broken"] = "cache_n varies"
+    if abs(summ["cache_n_median"] - P) > 2:
+        print(f"[cell {cell['name']}] INVARIANT: cache_n median {summ['cache_n_median']:.0f} is more than 2 off the asked P {P}", flush=True)
+        summ["invariant_broken"] = "cache_n off P"
     if abs(summ["prompt_n_median"] - m) > 2 and not (mw == 1 and summ["prompt_n_median"] > m):
         print(f"[cell {cell['name']}] INVARIANT: prompt_n median {summ['prompt_n_median']} is more than 2 off the asked m {m}", flush=True)
         summ["invariant_broken"] = "prompt_n off m"
@@ -525,7 +560,7 @@ PLANS = {
 }
 
 
-def plan_cells(arm, scale):
+def plan_cells(arm, scale, cells="default"):
     s = scale == "smoke"
     k = (lambda full, small: small if s else full)
     P8, P32, P128 = k(8192, 2048), k(32768, 4096), k(131072, 6144)
@@ -541,6 +576,19 @@ def plan_cells(arm, scale):
         nb[0] += 1
         return {"base": 1000 * nb[0], "n": n, "clients": 1, "P": P8, "m": 256, **kw}
 
+    if cells == "deep-m":
+        # round cache046 b0: the item rows at the deep prefix, the prompt cache off: m = 256 first (the tie to the first sitting's S5 d128k), then 13
+        # and 2,048, and 256 again last (drift). Every cell its own items, P = 131,072 cached ids, 100 counted items each.
+        if arm != "S5":
+            raise Refusal(65, f"--cells deep-m is defined for arm S5 (the cache off), not {arm}")
+        return [
+            cell(name="dm256", P=P128),
+            cell(name="dm13", P=P128, m=13),
+            cell(name="dm2048", P=P128, m=k(2048, 256)),
+            cell(name="dm256_again", P=P128),
+        ]
+    if cells != "default":
+        raise Refusal(65, f"--cells {cells!r}: default or deep-m")
     ladder = [cell(name=nm, m=m) for m, nm in ms]
     d8 = cell(name="d8k")
     if arm == "S1":
@@ -579,20 +627,31 @@ def cmd_cells(a):
     words = Words(srv)
     log = LogTail(a.log)
     sysmem = {}
-    # the template's overhead around the system message: calibrated once, on a small prefix, from the server's own cache_n
-    probe_sys = build_system(srv, words, 1024)
+    # the template's overhead around the system message: calibrated once, from the server's own cache_n, on a probe of the P8 cell's size. The
+    # server cuts a prompt call at the last message start only when the call continues a held sequence: the first request prefills the probe from
+    # a cold slot (checkpoints at the template's head and on the 4,096-id grid only: cache_n 8192 at the second request, an overhead of 0), the
+    # second continues it (its call is cut at the user message's start, the boundary the cells' items restore to), the third reads that cut. The
+    # first sitting's 1,024-id probe kept cache_n 13 (the head) at its second request, read as an overhead of -1,011 tokens, and labelled every
+    # cell 1,029 ids short of its measured cache_n (shakedown 2026-12-07, b0: the cells' cut is at the system message's tokens + 18).
+    probe_n = 2048 if a.scale == "smoke" else 8192
+    probe_sys = build_system(srv, words, probe_n)
     pre, post = body_split(probe_sys)
-    txt, _, _ = user_text(words, 10**7, 8)
-    one_request(srv, pre, post, txt)
-    r = one_request(srv, pre, post, user_text(words, 10**7 + 1, 8)[0])
-    if r["cache_n"] in (None, 0):
-        raise Refusal(66, f"calibration: the second request kept cache_n {r['cache_n']}: the prefix is not cached")
-    ovh = r["cache_n"] - 1024
-    print(f"[calibration] a 1024-token system message gives cache_n {r['cache_n']}: template overhead {ovh} tokens", flush=True)
-    sysmem[1024 + ovh] = probe_sys
+    reads = []
+    for k in range(3):
+        r = one_request(srv, pre, post, user_text(words, 10**7 + k, 8)[0])
+        reads.append(r["cache_n"])
+    print(f"[calibration] a {probe_n}-token system message: cache_n of its three requests {reads}", flush=True)
+    if reads[2] in (None, 0):
+        raise Refusal(66, f"calibration: the third request kept cache_n {reads[2]}: the prefix is not cached")
+    ovh = reads[2] - probe_n
+    print(f"[calibration] template overhead {ovh} tokens (cache_n {reads[2]} - {probe_n})", flush=True)
+    if not 1 <= ovh <= OVH_MAX:
+        raise Refusal(70, f"calibration: a {probe_n}-token system message kept cache_n {reads[2]} at its third request, an overhead of {ovh} tokens outside 1..{OVH_MAX}: "
+                          f"not the user message's start cut (the checkpoint grid reads 0); the cells' P would be mislabelled")
+    sysmem[probe_n + ovh] = probe_sys
     summaries = []
     code = 0
-    plan = plan_cells(a.arm, a.scale)
+    plan = plan_cells(a.arm, a.scale, a.cells)
     if a.only:
         names = a.only.split(",")
         plan = [c for c in plan if c["name"] in names]
@@ -608,8 +667,8 @@ def cmd_cells(a):
         summaries.append(s)
         if s.get("invariant_broken"):
             code = 70
-    with open(os.path.join(a.out, f"summary-{a.arm}.json"), "w") as f:
-        json.dump({"arm": a.arm, "plan": PLANS[a.arm], "ovh": ovh, "cells": [{k: v for k, v in s.items() if k not in ("answers",)} for s in summaries]}, f)
+    with open(os.path.join(a.out, f"summary-{a.arm}{'' if a.cells == 'default' else '-' + a.cells}.json"), "w") as f:
+        json.dump({"arm": a.arm, "cells_plan": a.cells, "plan": PLANS[a.arm], "ovh": ovh, "cells": [{k: v for k, v in s.items() if k not in ("answers",)} for s in summaries]}, f)
     return code
 
 
@@ -661,14 +720,56 @@ def linfit(xs, ys):
     return my - b * mx, b
 
 
+def deep_report(g):
+    """The item rows at the deep prefix (--cells deep-m, arm S5): the cells, the per-row depth slope against the first sitting's 9k cells, m2048 / 8 and the rule."""
+    names = ("dm256", "dm13", "dm2048", "dm256_again")
+    cs = {nm: g("S5", nm) for nm in names}
+    if not any(cs.values()):
+        return
+    print("== item rows at the deep prefix (S5: ctx 262144, --parallel 1, --cache-ram 0, prompt_ms p50 by m) ==")
+    print("cell          cache_n  prompt_n  prompt_ms p50/p90   cache_ms p50/p90   H p50   wall p50  items/s  cpu")
+    for nm in names:
+        c = cs[nm]
+        if c:
+            print(f"{nm:<13} {c['cache_n_median']:>7.0f}  {c['prompt_n_median']:>8.0f}  {fmt(c['prompt_ms_p50'])}/{fmt(c['prompt_ms_p90'])}  {fmt(c['cache_ms_p50'])}/{fmt(c['cache_ms_p90'])}  "
+                  f"{fmt(c['H_ms_p50'])}  {fmt(c['wall_ms_p50'])}  {c['items_per_s']:.2f}  {fmt(c['cpu_busy_pct'], 0)}{' [cpu-busy]' if c['cpu_busy_tag'] else ''}")
+    by_m = {13: cs["dm13"], 256: cs["dm256"], 2048: cs["dm2048"]}
+    print(f"per-row depth slope = (prompt_ms p50 at the deep prefix - the first sitting's 9,221-id cell, {REF_9K}) / m  [the 9k values are measured elsewhere: run1-report.txt]")
+    for m, c in by_m.items():
+        if c:
+            print(f"  m {m:>5}: ({c['prompt_ms_p50']:.2f} - {REF_9K[m]:.2f}) / {m} = {(c['prompt_ms_p50'] - REF_9K[m]) / m * 1000:.1f} us/row  (depth adds {c['prompt_ms_p50'] - REF_9K[m]:.2f} ms)")
+    c256, c2048 = cs["dm256"], cs["dm2048"]
+    if c256 and c2048:
+        in_run = (c2048["prompt_ms_p50"] - c256["prompt_ms_p50"]) / (2048 - 256) * 1000
+        at9k = (REF_9K[2048] - REF_9K[256]) / (2048 - 256) * 1000
+        print(f"  slope m 256 -> 2048 at the deep prefix {in_run:.1f} us/row, at 9k {at9k:.1f} us/row: depth adds {in_run - at9k:.1f} us/row (per row predicts 34.8, per call 0)")
+    if cs["dm256"] and cs["dm256_again"]:
+        a, b = cs["dm256"]["prompt_ms_p50"], cs["dm256_again"]["prompt_ms_p50"]
+        print(f"  drift: dm256 {a:.2f} -> dm256_again {b:.2f} ms ({(b - a) / a * 100:+.2f} %)")
+    if c2048:
+        v = c2048["prompt_ms_p50"]
+        per8 = v / 8
+        lo, hi = DEEP_LINES
+        rule = ("<= %.1f: build the N-item pass for deep prefixes" % lo if per8 <= lo
+                else "%.1f..%.1f: build it for P <= 34k only" % (lo, hi) if per8 <= hi
+                else "> %.1f: drop the deep-prefix case" % hi)
+        near = min(DEEP_PRED, key=lambda h: abs(v - DEEP_PRED[h]))
+        print(f"  m2048 p50 {v:.2f} ms; m2048 / 8 = {per8:.2f} ms ({(c256["prompt_ms_p50"] / per8 if c256 else float("nan")):.2f}x over this run's m256 {fmt(c256 and c256["prompt_ms_p50"])} ms); the rule's line {lo} and {hi}: {rule}")
+        print(f"  predicted m2048 [derived]: per-row depth {DEEP_PRED['per row']}, per-call depth {DEEP_PRED['per call']}: nearer {near}")
+    print()
+
+
 def cmd_report(a):
     cells = load_cells(a.out)
     g = lambda arm, nm: cells.get((arm, nm))  # noqa: E731
-    print("== depth ladder (S1: ctx 262144, --parallel 1, m ~ 256, 1 client) ==")
     hdr = "cell      P(cache_n)  prompt_n  prompt_ms p50/p90   cache_ms p50/p90   item=prompt+cache p50/p90  H p50/p90   wall p50   items/s  cpu"
+    printed = False
     for arm, title in (("S1", "prompt cache at its default"), ("S5", "prompt cache off, --cache-ram 0")):
         if not any(g(arm, nm) for nm in ("d8k", "d32k", "d128k", "d8k_again", "d128k_again")):
             continue
+        if not printed:
+            print("== depth ladder (S1: ctx 262144, --parallel 1, m ~ 256, 1 client) ==")
+            printed = True
         print(f"-- {arm}: {title}")
         print(hdr)
         for nm in ("d8k", "d32k", "d128k", "d8k_again", "d128k_again"):
@@ -681,6 +782,9 @@ def cmd_report(a):
                       f"  cold-prefix {c['cold_prefix']['wall_ms'] / 1000:.2f} s (prompt_n {c['cold_prefix']['prompt_n']})"
                       f"  snapshot: {format(sn['landed_bytes_p50'] / 1e6, '.0f') + ' MB' if sn.get('landed_bytes_p50') else '-'} copy {fmt(sn.get('copy_ms_p50'))} ms ({fmt(sn.get('gb_per_s_p50'))} GB/s) "
                       f"waited {fmt(sn.get('waited_ms_p50'))} ms, saves {sn.get('saves')}, fallback {json.dumps(sn.get('fallback'))}, entries max {sn.get('entries_max')}")
+    deep_report(g)
+    if all(nm.startswith("dm") for _, nm in cells):  # a deep-m directory holds no other ladder
+        return report_tags(a, cells)
     print("\n== m ladder at P = 8k (prompt_ms p50 by ctx) ==")
     print("cell    prompt_n   ctx262144 prompt_ms p50 (p90)   ctx32768 prompt_ms p50 (p90)   G = diff   cache_ms p50 (262144/32768)")
     rows = {}
@@ -747,6 +851,10 @@ def cmd_report(a):
                     clear += 1
                     ok += lab == LETTERS[r["gold"]]
             print(f"  sanity (not a result): p1c1 clear items answered with their topic's letter: {ok}/{clear}")
+    return report_tags(a, cells)
+
+
+def report_tags(a, cells):
     print("\n== invariants and tags ==")
     for fn in sorted(os.listdir(a.out)):
         if fn.startswith("notquiet-"):
@@ -823,10 +931,22 @@ def cmd_selftest(_a):
     srv = _mock(ph)
     out = tempfile.mkdtemp(prefix="item-ladder-selftest.")
     for arm in ("S1", "S5"):
-        ns = argparse.Namespace(port=ph[0], out=out, arm=arm, scale="smoke", log=None, only=None, n=None)
+        ns = argparse.Namespace(port=ph[0], out=out, arm=arm, scale="smoke", log=None, only=None, n=None, cells="default")
         # the mock has one slot: run the S1 plan
         rc = cmd_cells(ns)
         assert rc == 0, rc
+    deep = tempfile.mkdtemp(prefix="item-ladder-selftest-deep.")
+    rc = cmd_cells(argparse.Namespace(port=ph[0], out=deep, arm="S5", scale="smoke", log=None, only=None, n=None, cells="deep-m"))
+    assert rc == 0, rc
+    cmd_report(argparse.Namespace(out=deep))
+    dcells = load_cells(deep)
+    assert sorted(nm for _, nm in dcells) == ["dm13", "dm2048", "dm256", "dm256_again"], sorted(dcells)
+    assert all(c["cache_n_median"] == c["P_asked"] for c in dcells.values()), [(c["cache_n_median"], c["P_asked"]) for c in dcells.values()]
+    try:
+        plan_cells("S1", "smoke", "deep-m")
+        raise AssertionError("deep-m on S1 must be refused")
+    except Refusal as e:
+        assert e.code == 65, e.code
     cmd_report(argparse.Namespace(out=out))
     cells = load_cells(out)
     c = cells[("S1", "d8k")]
@@ -847,6 +967,7 @@ def main():
     c.add_argument("--out", required=True)
     c.add_argument("--arm", required=True)
     c.add_argument("--scale", default="full", choices=("full", "smoke"))
+    c.add_argument("--cells", default="default", choices=("default", "deep-m"), help="the plan: the default ladder, or the item rows at the deep prefix (arm S5)")
     c.add_argument("--log", default=None)
     c.add_argument("--only", default=None, help="comma list of cell names (a shakedown: no result)")
     c.add_argument("--n", type=int, default=None, help="items per cell, replacing the plan's (a shakedown: no result)")

@@ -15,6 +15,8 @@
 #                 S3 ctx 262144 --parallel 4, S4 ctx 262144 --parallel 8 (the 200 items at 4 and 8 clients), S5 ctx 262144 --parallel 1
 #                 --cache-ram 0 (the depth ladder and the A/A items with no snapshot of a finished item; cut first when the wall runs over)
 #   --only A,B    only these cells of each arm and --n N items in each (a shakedown: the banner says no number is a result)
+#   --cells deep-m  the item rows at the deep prefix, arm S5 alone (round cache046 b0): m = 256, 13, 2,048 and 256 again at cache_n 131,072, the
+#                 prompt cache off, 100 items a cell:  --arms S5 --cells deep-m
 #   --smoke       small sizes (python's smoke scale), ctx 32768 for every arm, arms default to "S1 S3"
 #   --model FILE  the model file (default the Qwen4-35B-A3B UD-Q4_K_XL first shard)
 #
@@ -31,7 +33,7 @@ ROOT=$PWD
 HERE=tools/ref
 [ -f "$HERE/item-ladder.py" ] || { echo "item-ladder.sh: run it from the tree's root: no $HERE/item-ladder.py in $ROOT" >&2; exit 65; }
 
-OUT='' PORT=18200 SMOKE=0 ARMS='' ONLY='' NITEMS='' MODEL=/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+OUT='' PORT=18200 SMOKE=0 ARMS='' ONLY='' NITEMS='' CELLS=default MODEL=/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 while [ $# -gt 0 ]; do
   case $1 in
     --out) OUT=$2; shift 2 ;;
@@ -41,10 +43,12 @@ while [ $# -gt 0 ]; do
     --smoke) SMOKE=1; shift ;;
     --only) ONLY=$2; shift 2 ;;
     --n) NITEMS=$2; shift 2 ;;
-    *) echo "usage: $0 [--smoke] [--out DIR] [--port P] [--arms \"S1 S2 S3 S4 S5\"] [--only A,B] [--n N] [--model FILE]" >&2; exit 65 ;;
+    --cells) CELLS=$2; shift 2 ;;
+    *) echo "usage: $0 [--smoke] [--out DIR] [--port P] [--arms \"S1 S2 S3 S4 S5\"] [--cells default|deep-m] [--only A,B] [--n N] [--model FILE]" >&2; exit 65 ;;
   esac
 done
 case $PORT in '' | *[!0-9]*) echo "item-ladder.sh: --port is a whole number" >&2; exit 65 ;; esac
+case $CELLS in default | deep-m) ;; *) echo "item-ladder.sh: --cells is default or deep-m, not '$CELLS'" >&2; exit 65 ;; esac
 if [ -z "$ARMS" ]; then if [ $SMOKE = 1 ]; then ARMS='S1 S3'; else ARMS='S1 S2 S3 S4 S5'; fi; fi
 [ -n "$OUT" ] || OUT=$HOME/.cache/bloomery/f3a-$(date +%s)
 mkdir -p "$OUT" || exit 65
@@ -56,7 +60,12 @@ SCALE=full
 CELLARGS=()
 [ -z "$ONLY" ] || CELLARGS+=(--only "$ONLY")
 [ -z "$NITEMS" ] || CELLARGS+=(--n "$NITEMS")
+[ "$CELLS" = default ] || CELLARGS+=(--cells "$CELLS")
+if [ "$CELLS" = deep-m ] && [ "$ARMS" != S5 ]; then echo "item-ladder.sh: --cells deep-m runs on arm S5 alone: pass --arms S5 (got '$ARMS')" >&2; exit 65; fi
 MEM_SLACK_MIB=${BLOOMERY_LADDER_MEM_SLACK_MIB:-128}
+# An absolute ceiling beside the baseline relation: the baseline is read at the lease's start, where a peer's process still exiting inflates it (the
+# b0 sitting of 2026-12-07 read 510 MiB, then a server loaded 1.3 GiB short and spilled K/V rows to the host); an idle card reads a few MiB.
+MEM_MAX_MIB=${BLOOMERY_LADDER_MEM_MAX_MIB:-256}
 BOUND=${BLOOMERY_LADDER_BOUND:-1500}
 
 # The timing card, the Xid reader and the witness block are the depth runners' (local mode: the box's one 5090).
@@ -73,6 +82,8 @@ echo "[ladder] out dir $OUT; scale $SCALE; arms: $ARMS; model $MODEL"
 echo "[ladder] binary: $BIN_PATH sha256=$BIN_SHA mtime=$BIN_MTIME; version: $("$BIN" --version 2>&1 | head -n 1)"
 if [ -n "$ONLY$NITEMS" ] || [ $SMOKE = 1 ]; then
   echo "[ladder] shakedown (smoke scale or --only/--n): no lease, nothing here is a result"
+elif [ "$CELLS" = deep-m ]; then
+  echo "[ladder] predicted wall [derived]: S5 deep-m ~3.5 min (server load 9 s, calibration probe 8k 2 s, the 131k system message built by recounts ~15 s and prefilled cold ~9 s, dm256 100 x 72 ms = 8 s, dm13 100 x 43 ms = 4 s, dm2048 100 x 250 ms = 25 s, dm256_again 8 s, each cell's prefix request and warm-ups ~2 s); with witnesses and the quiet check ~1 min: 3.5 min (2.5..5), bound ${BOUND} s"
 else
   echo "[ladder] predicted wall [derived]: S1 ~5.5 min (load 10 s, d8k 10 s, m ladder 50 s, p1c1 + p1c2 + scores 60 s, d32k 25 s, d128k 45 s, drift 10 s, d128k again 45 s), S2 ~1.3 min, S3 ~1 min, S4 ~0.6 min, S5 ~2 min, witnesses and memory waits ~1.5 min: 12 min (9..17), bound ${BOUND} s a life"
 fi
@@ -121,8 +132,8 @@ for arm in $ARMS; do
     exit 75
   fi
   t0=$SECONDS
-  until m=$(card_mem); [ -n "$m" ] && [ "$m" -le $((BASE_MEM + MEM_SLACK_MIB)) ]; do
-    [ $((SECONDS - t0)) -lt 120 ] || { echo "[ladder] the card holds $m MiB, above the baseline $BASE_MEM + $MEM_SLACK_MIB MiB, 120 s after the last server stopped" >&2; exit 69; }
+  until m=$(card_mem); [ -n "$m" ] && [ "$m" -le $((BASE_MEM + MEM_SLACK_MIB)) ] && [ "$m" -le "$MEM_MAX_MIB" ]; do
+    [ $((SECONDS - t0)) -lt 120 ] || { echo "[ladder] the card holds $m MiB, above the baseline $BASE_MEM + $MEM_SLACK_MIB MiB or the ceiling $MEM_MAX_MIB MiB, 120 s after the last server stopped" >&2; exit 69; }
     sleep 2
   done
   # the quiet-machine reading before the life's server starts (build processes, cpu and io pressure); a life that starts busy is tagged
@@ -142,6 +153,13 @@ for arm in $ARMS; do
     sleep 1
   done
   echo "[ladder] $arm: loaded in $((SECONDS - t1)) s"
+  # the load's own card-bytes verdict: `past` means the card was short of memory (a foreign process held some), and the plan spilled rows to the host
+  if ! grep -q 'card bytes phase=load .*verdict=within' "$slog"; then
+    echo "[ladder] STOP: $arm loaded on a card that was short of memory (its load line is not verdict=within): a foreign process held it; no cell was run:" >&2
+    grep 'card bytes phase=load' "$slog" | cut -c1-400 >&2
+    witness "abort at $arm load" >&2
+    exit 75
+  fi
   grep -E '^(ctx|parallel|plan|residency|load|setup|capture) ' "$slog" | cut -c1-420 > "$OUT/server-$arm.plan.txt"
   cat "$OUT/server-$arm.plan.txt"
   t2=$SECONDS

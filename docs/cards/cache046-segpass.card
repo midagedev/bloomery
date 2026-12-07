@@ -1,0 +1,120 @@
+# RESULT 2026-12-07 (lease 11:44:01Z-11:45:19Z, 78 s; one RTX 5090 600 W, driver 615.71.09; Qwen4-35B-A3B UD-Q4_K_XL;
+#   bloomery-serve 0.4.6 6e3490cb-dirty sha b58356c598fb; witness gpu-apps [] at start and end, 0 Xid, no [cpu-busy] cell;
+#   a first sitting (lease 11:33:07Z-11:37:36Z) is NOT a result: a peer gate's bloomery-serve was on the card at its start, the server loaded
+#   1.34 GB short (card bytes phase=load verdict=past), spilled up to 166 MB of K/V to the host, and read m2048 1,971 ms and m256 140.7 ms):
+#   term 235.28 ms @ cache_n 131,072, m = 2,048 (p90 235.88): inside the predicted 228..246 -> decide-in. m2048 / 8 = 29.41 ms, 0.01 ms over the
+#   rule's first line (29.4 = 235.2 ms): by the letter P <= 34k only; x1.99 over one item at a time (58.57 ms); the two sides of the line are not
+#   separable by this ruler (dm256 vs dm256_again differ by 0.05 ms, p90 - p50 of m2048 is 0.6 ms).
+#   prompt_ms p50/p90 (ms), cache_ms p50 0.13, H p50 13.1..13.4, 100 items a cell, prompt cache off, cache_n 131,072 in every item:
+#     m 13: 29.61/29.68 | m 256: 58.57/59.15 (again 58.62/59.08, +0.09 %) | m 2,048: 235.28/235.88
+#   The depth term rides the rows: against the first sitting's 9,221-id cells depth adds 0.69 ms at m 13, 9.21 at m 256, 71.16 at m 2,048;
+#     36.0 and 34.7 us/row at the two large cells, 34.6 us/row from their difference (slope 98.6 against 64.0 us/row at 9k); the fixed part of
+#     the depth term is 0.36 ms a call (4 % of the m 256 depth term, 0.5 % of m 2,048). The per-call hypothesis (173 ms) is out.
+#   Missed side prediction: m 13 depth 0.69 ms = 53 us/row against 31..40 (0.2 ms a call more than priced, inside the m 13 band 29.2..30.2).
+#   The P labels were fixed (the first sitting's 1,024-id probe read the template head's checkpoint, cache_n 13): the probe is three requests over
+#     8,192 ids, the overhead 18 ids, so cache_n = P = 131,072 exactly; the card's sentence "refuses (70) an overhead outside 0..64" became 1..64.
+# cache046 B0 (2026-12-07): the item rows at the deep prefix. One question: does a prompt call's depth term
+# (cache_n 131k against 9k) ride the item rows or the call?
+# It decides whether one prompt pass over N items is worth building for deep prefixes (design:
+# specs/cache046/bulkdesign/out/proposal.md 4.5-4.6). Qwen4-35B-A3B UD-Q4_K_XL (--model qwen38), one RTX 5090,
+# bloomery-serve of this tree, ctx 262144, --parallel 1, --cache-ram 0 (the S5 life: no snapshot of a finished
+# item, cache_ms ~0.1, so prompt_ms is the whole server term).
+# 
+# Anchors [measured elsewhere: cache046 f3a run1-report.txt, same binary sha b58356c598fb, same card;
+# prompt_ms p50, 100 items a cell, one prompt call, 0 decode steps]:
+# at cache_n 9,221 (S1): m 13 28.92, 32 31.69, 128 41.48, 256 49.36 (S5 49.17, again 48.75), 512 63.59, 2048
+# 164.12 ms; fit rows <= 128: 27.9 ms + 107 us/row, past 512: 65.5 us/row;
+# at cache_n 132,101: m 256 only: 58.28 (S1; again 58.25) and 58.78 (S5). Depth adds 8.92 ms (S1 pair) or
+# 9.6..9.8 ms (S5 pair) at m = 256 = 34.8..38.4 us/row IF it rides the rows.
+# The first sitting's P labels were 1,029 ids short of the measured cache_n: its calibration probe (1,024 ids)
+# kept cache_n 13, a checkpoint at the template's head. This run calibrates
+# on a probe of the P8 cell's size and refuses (70) an overhead outside 0..64, so cache_n here is 131,072 (the
+# prediction rescales by (131,072-9,221)/(132,101-9,221) = 0.9916).
+# 
+# Paper decomposition of the depth term (what reading the code gives; the derivation is about WHERE depth
+# enters, the box fixes its size):
+# Depth enters only the 10 selecting layers (QSA; the other 30 are delta layers with a fixed-size state;
+# attention reads the 2,048 selected tokens at any depth, geo::TOP_K).
+# Per selecting layer and row the score pass (qsa.rs qsa_score/score_block) dots 4 heads x 128 values against
+# every complete pool below the row: c/4 pools, 512 MACs each: 2,305 pools
+# at 9,221 ids, 32,768 at 131,072: +304.6k pool-scores = +156 M MAC a row over the call's 10 layers (34.8
+# us/row would be 4.5 TMAC/s = 9 TFLOP/s fp32, 9 % of the 5090's peak).
+# Its inner loop reads one key word and two query values from shared memory for two FMAs (3 LDS per 2 FMA):
+# LDS-issue bound ~19 us/row (12 at 2 LDS per 2 FMA) at full depth [derived, rough],
+# and the two block barriers a row plus occupancy bring it to the order of the measured 35 us/row. The top-k
+# (one block per row, one run of <= 80 rows at a time: scratch38::select_run,
+# SELECT_RUN_BYTES 22 MB / 272 KB a row = 80) adds ~10-20 us a run at depth, and runs scale with ceil(m/80):
+# also rows. The score grid is groups x ctx/4/32 tiles, a tile past the live pools
+# leaves before any load (block-uniform), so a row costs what its own c/4 pools cost whatever the call's m. NO
+# term of the code is a P-dependent cost per CALL beyond a run's tail
+# (<= 0.4 ms: the last partial run's wave quantisation, the top-k's single wave at m = 13). So the per-row
+# hypothesis holds on paper, ~90 %; the per-call one (+8.9 ms, m13 37.8) has no mechanism.
+# The selected flash reads a list of the same width (2,051) at any depth; what depth changes there is where
+# the lines sit (L2 at 9k, DRAM at 132k): the first touch of the rows' union of
+# selected K/V, ~0.2..1 ms a call [derived, rough: a union of 5..20k tokens x 2 KB x 10 layers at 1.5 TB/s],
+# rows then hit L2. I read qsa.rs and select_run, not flash_gqa_prefill's selected path line by line.
+# m 13: 28.92 + 13 x (34.8..38.4 us) + <= 0.3 = 29.4..29.9 (per call: 37.8). m 2,048: 164.12 + 2,048 x
+# (34.8..38.4 us) x 0.9916 = 234.8..241.9 (per call: 173.0).
+# The point sits ON the rule's first line (m2048 / 8 = 29.4 ms is 235.2 ms): any per-call part c0 lowers m2048
+# by 7 x c0, L2 reuse of the selected K/V across rows lowers it, the S5 pair's
+# larger depth (+0.9 ms at m 256) raises it by up to 7 ms; band 228..246 (28.5..30.8 ms an item), the rule
+# decides on the number, not on the band.
+# 
+# Resource timeline of one m = 2,048 item call at the deep prefix (ms busy, S5, one client; m 256 and m 13 in
+# brackets):
+# host CPU client H ~13.4 (the 131k-id message built, sent, tokenised, compared: first sitting S5 H 13.25) +
+# engine thread enqueue, eager: ~3.3k launches [assumed] hidden under the card at m 2,048
+# card SMs ~235 (rows 2,048 x 0.06 = ~123 + depth ~71 + the 28 ms fixed chain + experts' bytes under the rows)
+# [58 at m 256; 29 at m 13: launch-chain bound]
+# PCIe 2 recurrent checkpoint writes of 86.2 MB at 27.7 GB/s = ~6 ms inside the call [derived], logits 7 ids a
+# call ~0; host DRAM ~0.2 GB; NVMe 0
+# wall SUM: H + prompt_ms ~ 250 (one client waits for the answer); the card is the largest demand at m 2,048
+# (235 of 250), so a host lever predicts 0 there.
+# Flow before terms: asynchrony (client H under the card) needs a second client and a second slot: not the
+# question; bulk is the question (this card); SIMD/SIMT: the depth term is the
+# score pass's CUDA-core LDS loop; a tensor-core score pass (indexer.rs already has an mma one for DSA) would
+# take the 35 us/row to a few: it changes the answer below, a follow-up not a part of this run.
+# 
+# Side predictions [derived], checked in the report: dm13 29.2..30.2 ms (a reading over 35 is the per-call
+# signature); dm256 58.3..59.2 and dm256_again within 1 % of it; cache_ms 0.05..0.3;
+# H 13..14 ms; per-row depth slope from each cell against the 9k anchors 31..40 us/row at m 13, 256 and 2,048
+# alike (one number: that is the per-row proof); in-run slope m 256 -> 2,048
+# 98..105 us/row against 64.0 at 9k; items/s dm13 ~23, dm256 ~13.8, dm2048 ~4.0; every counted item's cache_n
+# = 131,072 (+-2).
+kind: profile
+question: does the depth term of a prompt call at a cached prefix of 131,072 ids ride the item rows
+  (34.8..38.4 us/row: m 2,048 costs 235..242 ms) or the call (+8.9 ms once: 173 ms)? That is, is a pass over N
+  = 8 items of m = 256 (R = 2,048 rows) worth building for deep prefixes (m2048 / 8 against 29.4 ms, x2.0 over
+  one item at a time)?
+term: timings.prompt_ms p50 @ m = 2,048 item rows (prompt_n within 2 of 2,048), cache_n = 131,072 cached
+  prefix ids ending at a message boundary, 100 items, one prompt call each (a constrained jump, 0 decode
+  steps), Qwen4-35B-A3B UD-Q4_K_XL plan a (whole model on the card), one RTX 5090 600 W, bloomery-serve of
+  this tree at the serving defaults beside --ctx-size 262144, --parallel 1, --cache-ram 0, schema-jump on,
+  temperature 0, cache_prompt true
+unit: ms
+predict: 228..246
+condition: one lease held by tools/ref/lease-hold.sh for the whole sitting and one binary; the 5090 alone (no
+  ComfyUI, no /root/bloomery-comfy-hold, no compute process that is not the sitting's server, read by
+  nvidia-smi before the server starts; the card's used memory back within 128 MiB of the sitting's start; Xid
+  count read from the kernel journal at the start and after the server life); each counted item shows
+  timings.cache_n == 131,072 (+-2: a cell off P is an INVARIANT line and exit 70), timings.constrained
+  next_calls 0, prefill_calls 0, lead >= 3 and prompt_n within 2 of the cell's m; every cell has its own item
+  texts (no item repeats inside the life); dm256 is run again last (dm256_again, drift under 1 % or the
+  reading is read from the pair); the 100 counted items of a cell are read at p50 and p90; a cell whose window
+  shows a cargo, rustc, nvcc or ptxas process over 50 % of one cpu is tagged [cpu-busy], kept, and the cell
+  re-read once in a second life; the 9k anchors are the first sitting's cells (REF_9K in
+  tools/ref/item-ladder.py), not re-measured here
+decide-in: per-row depth as derived (m 13 within 29.2..30.2, slope 31..40 us/row at every m): the rule's first
+  line, m2048 = 235.2 ms (m2048 / 8 = 29.4), lies inside the band, so read the number: at or under it, build
+  the N-item prompt pass (B1 contract, then B2 qwen38) with the deep-prefix case in scope (x2.0 or better at N
+  = 8 over 58.8 ms); over it (up to 246 here), build it for P <= 34k first and add the deep case only after
+  the score pass is cheaper (the next lever round: qsa_score's LDS-bound loop, 9 TFLOP/s of 105)
+decide-below: under 228 ms (m2048 / 8 under 28.5): depth is shared across rows or partly per call (m 13 over
+  30.2 says per call): the pass pays more at depth than at 9k, so build B with the 132k case as its headline
+  gain (x2.7 over one item at a time at 173 ms, x2.05 at 228) and price N = 16 (R = 4,096) at that depth in
+  the same round; read dm13 and the slope to say which
+decide-above: over 246 ms: depth is steeper than the per-row derivation (rows contend for L2 or the selected
+  K/V gather at large R): m2048 / 8 up to 35 (m2048 up to 280): build the pass for P <= 34k only and keep the
+  deep case out until the score pass and the gather are re-read (nsys-gpu.sh on one m = 2,048 call: score vs
+  top-k vs flash); over 35: drop the deep-prefix case, keep the 9k-class pass (x2.4 there is independent of
+  this run)
