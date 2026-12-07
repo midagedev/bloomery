@@ -1352,41 +1352,47 @@ FIX
   # --- local mode: the machine's one card (STUB_ONE) is the timing card, under a lock directory of the case's own. Every
   # server of every window is given that card alone, the V4.1 one too (no comma, no second card), and each window's arm check
   # reads the Xid lines. A runner that did not opt in is refused by name (timing-card.sh), so these cases are red on it.
-  LOCAL=("BLOOMERY_BOX_CARD=local" "BLOOMERY_LOCK_DIR=$T" "STUB_ONE=1")
-  ST_ENV=("${MODELS[@]}" "SJ_DS41_MODEL=$T/model.gguf" "SJ_WINDOWS=qwen:on,ds41:on" "SJ_SUITES=$FIXSUITE" "${LOCAL[@]}")
-  st_run
-  st_check local-windows 0 "[timing-card] Xid reader: journalctl -k" "[timing-card] Xid count from @" \
-    "[card] window 1 clef: the log names no card; CUDA_VISIBLE_DEVICES=GPU-STUB-ONE pins it" \
-    "[card] window 1 qwen: the log names no card; CUDA_VISIBLE_DEVICES=GPU-STUB-ONE pins it" \
-    "[card] window 2 ds41: the log names no card; the server was given CUDA_VISIBLE_DEVICES=GPU-STUB-ONE, the timing card (NVIDIA GeForce RTX 5090 (stub)) first" \
-    "[config] timing_gpu=GPU-STUB-ONE other_gpu= CUDA_VISIBLE_DEVICES=GPU-STUB-ONE rounds=" \
-    "[window 2] the ds41-jump arm: "
-  st_absent local-windows-no-second-card "GPU-STUB-ONE,G" ",GPU-STUB-ONE" "GPU-STUB-3090" "GPU-STUB-A6000" "[timing-cards]"
-  st_servers local-windows-servers-stopped 3
-  [ "$(awk '{ print $1 }' "$C/stub-cvd" | tr '\n' ' ')" = "GPU-STUB-ONE GPU-STUB-ONE GPU-STUB-ONE " ] && ok local-windows-cards || bad local-windows-cards "got [$(cat "$C/stub-cvd")]"
-  # A card that shows a compute process before the V4.1 window is waited out on that card alone, then refused as before (75).
-  ST_ENV=("SJ_DS41_MODEL=$T/model.gguf" "SJ_WINDOWS=ds41:on" "SJ_SUITES=$FIXSUITE" "${LOCAL[@]}" "STUB_BUSY_TIMING=99")
-  st_run
-  st_check local-ds41-busy 75 "[timing-busy] " "compute apps on the timing card (GPU-STUB-ONE)" "still busy after"
-  st_absent local-ds41-busy-no-other-card "the other card" "GPU-STUB-3090"
-  # An Xid line the V4.1 server's window left in the kernel journal ends the run by name, after its window.
-  ST_ENV=("SJ_DS41_MODEL=$T/model.gguf" "SJ_WINDOWS=ds41:on" "SJ_SUITES=$FIXSUITE" "${LOCAL[@]}" "STUB_XID=1")
-  st_run
-  st_check local-ds41-xid 1 "window 1: the ds41 server: 1 NVRM Xid line(s) since the last arm's check (1 since the lease was taken); last: " "NVRM: Xid (PCI:000f:01:00): 13"
-  # And one the Clef or Qwen server's window left.
-  ST_ENV=("${MODELS[@]}" "SJ_WINDOWS=qwen:on" "SJ_SUITES=$FIXSUITE" "${LOCAL[@]}" "STUB_XID=1")
-  st_run
-  st_check local-qwen-xid 1 "window 1: the clef server: 2 NVRM Xid line(s) since the last arm's check (2 since the lease was taken)"
-  # A journal that does not answer is refused before the lease.
-  ST_ENV=("${MODELS[@]}" "SJ_WINDOWS=qwen:on" "SJ_SUITES=$FIXSUITE" "${LOCAL[@]}" "STUB_JOURNAL_FAIL=1")
-  st_run
-  st_check local-journal-fail 69 "refused before the lease" "journalctl"
-  st_absent local-journal-fail-before-the-lease "[lease-stub]"
-  # The dry run's plan names the one card for the V4.1 server too.
-  ST_ENV=("SJ_DS41_MODEL=$T/model.gguf" "SJ_WINDOWS=ds41:on" "BLOOMERY_DRY=1" "${LOCAL[@]}")
-  st_run
-  st_check local-dry-plan 0 "[plan] card: timing_gpu=GPU-STUB-ONE (NVIDIA GeForce RTX 5090 (stub)) other_gpu= CUDA_VISIBLE_DEVICES=" \
-    "[plan] window 1 ds41: timeout 60 env BLOOMERY_REF_MODEL=$T/model.gguf BLOOMERY_SCHEMAJUMP=on CUDA_VISIBLE_DEVICES=GPU-STUB-ONE $T/python3 --host 127.0.0.1 --port "
+  # The box (/root/bloomery-cpu.lock exists) refuses local mode under a lock directory of any other place (timing-card.sh: its sittings time under
+  # the lease in /root, and these cases hold none of it), so there the cases are named skips, as depth-serve.sh's are.
+  if [ -e /root/bloomery-cpu.lock ]; then
+    echo "skip local-windows, local-windows-no-second-card, local-windows-servers-stopped, local-windows-cards, local-ds41-busy, local-ds41-busy-no-other-card, local-ds41-xid, local-qwen-xid, local-journal-fail, local-journal-fail-before-the-lease, local-dry-plan: /root/bloomery-cpu.lock exists (the box), where local mode under another lock directory is refused"
+  else
+    LOCAL=("BLOOMERY_BOX_CARD=local" "BLOOMERY_LOCK_DIR=$T" "STUB_ONE=1")
+    ST_ENV=("${MODELS[@]}" "SJ_DS41_MODEL=$T/model.gguf" "SJ_WINDOWS=qwen:on,ds41:on" "SJ_SUITES=$FIXSUITE" "${LOCAL[@]}")
+    st_run
+    st_check local-windows 0 "[timing-card] Xid reader: journalctl -k" "[timing-card] Xid count from @" \
+      "[card] window 1 clef: the log names no card; CUDA_VISIBLE_DEVICES=GPU-STUB-ONE pins it" \
+      "[card] window 1 qwen: the log names no card; CUDA_VISIBLE_DEVICES=GPU-STUB-ONE pins it" \
+      "[card] window 2 ds41: the log names no card; the server was given CUDA_VISIBLE_DEVICES=GPU-STUB-ONE, the timing card (NVIDIA GeForce RTX 5090 (stub)) first" \
+      "[config] timing_gpu=GPU-STUB-ONE other_gpu= CUDA_VISIBLE_DEVICES=GPU-STUB-ONE rounds=" \
+      "[window 2] the ds41-jump arm: "
+    st_absent local-windows-no-second-card "GPU-STUB-ONE,G" ",GPU-STUB-ONE" "GPU-STUB-3090" "GPU-STUB-A6000" "[timing-cards]"
+    st_servers local-windows-servers-stopped 3
+    [ "$(awk '{ print $1 }' "$C/stub-cvd" | tr '\n' ' ')" = "GPU-STUB-ONE GPU-STUB-ONE GPU-STUB-ONE " ] && ok local-windows-cards || bad local-windows-cards "got [$(cat "$C/stub-cvd")]"
+    # A card that shows a compute process before the V4.1 window is waited out on that card alone, then refused as before (75).
+    ST_ENV=("SJ_DS41_MODEL=$T/model.gguf" "SJ_WINDOWS=ds41:on" "SJ_SUITES=$FIXSUITE" "${LOCAL[@]}" "STUB_BUSY_TIMING=99")
+    st_run
+    st_check local-ds41-busy 75 "[timing-busy] " "compute apps on the timing card (GPU-STUB-ONE)" "still busy after"
+    st_absent local-ds41-busy-no-other-card "the other card" "GPU-STUB-3090"
+    # An Xid line the V4.1 server's window left in the kernel journal ends the run by name, after its window.
+    ST_ENV=("SJ_DS41_MODEL=$T/model.gguf" "SJ_WINDOWS=ds41:on" "SJ_SUITES=$FIXSUITE" "${LOCAL[@]}" "STUB_XID=1")
+    st_run
+    st_check local-ds41-xid 1 "window 1: the ds41 server: 1 NVRM Xid line(s) since the last arm's check (1 since the lease was taken); last: " "NVRM: Xid (PCI:000f:01:00): 13"
+    # And one the Clef or Qwen server's window left.
+    ST_ENV=("${MODELS[@]}" "SJ_WINDOWS=qwen:on" "SJ_SUITES=$FIXSUITE" "${LOCAL[@]}" "STUB_XID=1")
+    st_run
+    st_check local-qwen-xid 1 "window 1: the clef server: 2 NVRM Xid line(s) since the last arm's check (2 since the lease was taken)"
+    # A journal that does not answer is refused before the lease.
+    ST_ENV=("${MODELS[@]}" "SJ_WINDOWS=qwen:on" "SJ_SUITES=$FIXSUITE" "${LOCAL[@]}" "STUB_JOURNAL_FAIL=1")
+    st_run
+    st_check local-journal-fail 69 "refused before the lease" "journalctl"
+    st_absent local-journal-fail-before-the-lease "[lease-stub]"
+    # The dry run's plan names the one card for the V4.1 server too.
+    ST_ENV=("SJ_DS41_MODEL=$T/model.gguf" "SJ_WINDOWS=ds41:on" "BLOOMERY_DRY=1" "${LOCAL[@]}")
+    st_run
+    st_check local-dry-plan 0 "[plan] card: timing_gpu=GPU-STUB-ONE (NVIDIA GeForce RTX 5090 (stub)) other_gpu= CUDA_VISIBLE_DEVICES=" \
+      "[plan] window 1 ds41: timeout 60 env BLOOMERY_REF_MODEL=$T/model.gguf BLOOMERY_SCHEMAJUMP=on CUDA_VISIBLE_DEVICES=GPU-STUB-ONE $T/python3 --host 127.0.0.1 --port "
+  fi
   # It starts on neither card while another process holds one: the guard waits, then ends the run at 75 naming the card
   # and the process, with no server started. A process on the 3090 does not stop a single-card seat.
   ST_ENV=("SJ_DS41_MODEL=$T/model.gguf" "SJ_WINDOWS=ds41:on" "STUB_BUSY_OTHER=999" "ST_POLLS=3")

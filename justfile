@@ -266,7 +266,7 @@ check-recipes:
 affected BASE='origin/main' *ARGS:
     python3 tools/verify.py changed {{BASE}} {{ARGS}}
 
-# `[group('v41-load')]`: 바이너리가 V4.1 전체를 적재하는(body::open — 호스트 세트 populate) 레시피. tools/gate-batch.sh가 한 레인(A)에 차례로 세운다.
+# `[group('v41-load')]`: 바이너리가 V4.1 전체를 적재하는(body::open — 호스트 세트 populate) 레시피. 지워진 tools/gate-batch.sh(eae0d60f2)가 한 레인(A)에 차례로 세웠다.
 # GPU 게이트 바이너리는 tools/gpu-gate.sh 아래에서 카드마다 하나인 게이트 락에 줄을 선다(빌드는 병렬, 실행만 직렬).
 # 게이트 하나가 모델을 12 GB 올리므로 둘이 같은 카드에 겹치면 OOM이다. 시간 러너의 임대(/root/bloomery-cpu.lock)와는
 # 다른 락이다.
@@ -3679,8 +3679,9 @@ gate-gpu-ds41-chat:
 # arms, which the draft server's ids are held to, run at BLOOMERY_ROUTE_RESIDENT_BONUS=0, the 0 an unset bonus resolves to beside a
 # draft) and
 # checks /props (the A6000, the tier card with the plan's tier bytes and the draft's class, the host) and the draft counts
-# in timings. Both cards in view (BLOOMERY_CARD=both: gpu-gate.sh takes both cards' gate locks, and the batch runs it
-# alone). Eight loads; logs and the raw stream in target/serve-gate/, the draft run's in target/serve-gate/draft/, the
+# in timings. The main arm (plain, and the context-ladder and props clauses) runs on the one card the box has; the
+# mmproj arm is the real tier's (the projector file), and the draft and `--place bp` arms need two cards in view
+# (BLOOMERY_CARD=both: gpu-gate.sh takes both cards' gate locks) and are named `deferred(two cards)` otherwise. Eight loads; logs and the raw stream in target/serve-gate/, the draft run's in target/serve-gate/draft/, the
 # image runs' in target/serve-gate/{mmproj,mmproj-bp,no-mmproj}/ plus the unset-ctx bp --plan run
 # (target/serve-gate/mmproj-ctx, before the load), the two-card run's in target/serve-gate/bp/. Weekly:
 # `just weekly` runs it, and `just affected` names it when a file its
@@ -3688,7 +3689,7 @@ gate-gpu-ds41-chat:
 [group('solo')]
 [group('v41-load')]
 weekly-gpu-ds41-serve:
-    BLOOMERY_MODEL=deepseek41 BLOOMERY_CARD=both ./tools/box.sh 'bash tools/ref/real-only.sh weekly-gpu-ds41-serve && export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin generate_ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,vision,gemma-embedding2,hf --release --bin bloomery-serve-ds41 --bin gate_ds41_serve && D=target/serve-gate && rm -rf $D && mkdir -p $D && T=$(grep -P "^0\t" tools/ref/prompts.tsv | cut -f2) && I=$(. tools/ref/ref-paths.sh && echo $REF_TOKENS) && test -n "$T" && test -n "$I" && BLOOMERY_ROUTE_RESIDENT_BONUS=0 bash tools/gpu-gate.sh generate_ds41 --place gate --tokens "$I" -n 16 > $D/gen.log && BLOOMERY_ROUTE_RESIDENT_BONUS=0 bash tools/gpu-gate.sh gate_ds41_serve --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D && BLOOMERY_ROUTE_RESIDENT_BONUS=0 bash tools/gpu-gate.sh gate_ds41_serve --mmproj --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D && __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && BLOOMERY_DRAFT=dspark BLOOMERY_DSPARK_CARD=A6000 bash tools/gpu-gate.sh gate_ds41_serve --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/draft --plain $D && mkdir -p $D/bp && BLOOMERY_RESIDENCY=off BLOOMERY_DRAFT=dspark bash tools/gpu-gate.sh generate_ds41 --place bp --tokens "$I" -n 16 --top2 16 > $D/bp/gen.log && BLOOMERY_RESIDENCY=off BLOOMERY_DRAFT=dspark bash tools/gpu-gate.sh gate_ds41_serve --place bp --gen $D/bp/gen.log --prompt "$T" --ids "$I" --dir $D/bp'
+    BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin generate_ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41,vision,gemma-embedding2,hf --release --bin bloomery-serve-ds41 --bin gate_ds41_serve && D=target/serve-gate && rm -rf $D && mkdir -p $D && T=$(grep -P "^0\t" tools/ref/prompts.tsv | cut -f2) && I=$(. tools/ref/ref-paths.sh && echo $REF_TOKENS) && test -n "$T" && test -n "$I" && G=any && if [ "${BLOOMERY_BOX_CARD:-}" = both ]; then G=both; fi && BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh generate_ds41 --place gate --tokens "$I" -n 16 > $D/gen.log && BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh gate_ds41_serve --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D && if [ "${BLOOMERY_TIER:-real}" = fixture ]; then echo "deferred(real tier) weekly-gpu-ds41-serve mmproj, draft and bp arms: the projector, the DSpark draft file and the two-card census belong to the real tier"; else BLOOMERY_ROUTE_RESIDENT_BONUS=0 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh gate_ds41_serve --mmproj --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D && if [ "${BLOOMERY_BOX_CARD:-}" = both ]; then __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && BLOOMERY_DRAFT=dspark BLOOMERY_DSPARK_CARD=A6000 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh gate_ds41_serve --gen $D/gen.log --prompt "$T" --ids "$I" --dir $D/draft --plain $D && mkdir -p $D/bp && BLOOMERY_RESIDENCY=off BLOOMERY_DRAFT=dspark BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh generate_ds41 --place bp --tokens "$I" -n 16 --top2 16 > $D/bp/gen.log && BLOOMERY_RESIDENCY=off BLOOMERY_DRAFT=dspark BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-$G} bash tools/gpu-gate.sh gate_ds41_serve --place bp --gen $D/bp/gen.log --prompt "$T" --ids "$I" --dir $D/bp; else echo "deferred(two cards) weekly-gpu-ds41-serve draft and bp arms: the box card pick is not both (BLOOMERY_CARD=both with two cards in view runs them; one card in view cannot)"; fi; fi'
 
 # nvtier R2의 게이트: 페이지드 계획(방 27 GiB — 분할 다이얼이 아레나를 준다)의 NVMe 전문가 티어 램 아레나를
 # 상주 전 계획과 같은 파일에서 적재해, 설계 §7의 조항들을 본다 — 비트 동일성(512 프롬프트 + 96 탐욕 스텝),
@@ -3801,7 +3802,7 @@ gate-gpu-qwen38-nodes-remote:
 # The build takes the deepseek41 feature, not the qwen family's plain gpu:
 # the server surface it links (gpu-gates' bind, serve_client; the serve and sampler crates) sits behind
 # that feature today — `just affected` and the recipes.py pins scope it so.
-# Stays solo, reason: the host set (tools/gate-batch-resources.tsv) loads under the big-load lock, and the seat's unset residency pick reads MemAvailable against the churn pool, so a neighbour's load moves it.
+# Stays solo, reason: the host set loads under the big-load lock, and the seat's unset residency pick reads MemAvailable against the churn pool, so a neighbour's load moves it.
 # Never solo-real: the generate call and the two main servers pass `--place gate` (the 3090's bytes on the smallest card with the room for them: the 3090 on the box), the unset-place servers plan on the one card in view, and the gate plans on the card each server resolves (no shared/gate_card.rs); its gpu-gate.sh calls name no card (the 3090's lock on the box), and solo-real balances on `any`.
 [group('solo')]
 [group('v41-load')]
@@ -4091,8 +4092,8 @@ ptx-scan BIN FEATURES='gpu' NOJIT='' *ARGS:
 # generate_ds41. One binary covers bloomery-gpu because gate_e2e, the other binary that links it, carries the same bundle: it links
 # no device crate generate_ds41 does not, with the same features on each, and declares no kernel of its own
 # (`tools/check-ptx-names.py` holds that, from the manifests).
-# [group('canary')]: tools/gate-batch.sh runs the canary recipes first in their lanes and stops the batch at the first red one (its
-# header's «Canary»); gate-ptx-spill and the lib-test gates of the crates carry it, the gates a half-applied change turns red first.
+# [group('canary')]: the removed tools/gate-batch.sh (eae0d60f2) ran the canary recipes first in their lanes and stopped the batch at the first red one;
+# the group names the recipes that tool ran first: gate-ptx-spill and the lib-test gates of the crates carry it, the gates a half-applied change turns red first.
 [group('canary')]
 gate-ptx-spill:
     ./tools/box.sh 'cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features gpu,deepseek41 --release --bin generate_ds41 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features vision --release --bin gate_qwen3vl_tower --bin oxart_jit && cargo build --release -p bloomery-gpu-gates --bin oxart_ptx && bash tools/ptx-spill-check.sh tools/ref/ptx-shapes.tsv tools/ref/ptx-shapes/ generate_ds41 gate_qwen3vl_tower:vis_'
@@ -4545,15 +4546,19 @@ gate-gpu-glm5next-residency:
 # the first landed flip (two loads). --arm plain ends with the seat as a user starts it (no --place, --ctx or
 # --parallel, no lever set: bp on the two cards), holding the unset rules' words at the load (draft mtp, residency
 # mid-p0-s1, pinned 0) and a chat turn served. Logs in target/glm-serve-gate/{plain,plain/mtp,plain/unset,drafted}/.
-# Loads the whole host set: alone in a batch, under the big-load lock. Both cards in view: the --plan arms' a and bp
-# plan on the largest card and the next-largest; the loads stay on the gate placement's card (--place gate).
-# Real-only: the gate states its clauses against the real file's numbers (the unset rule's bp pick, BP_TIER_EXPERTS and
-# BREAK_EVEN; a draft that accepts; flips landed under the drafted arm's residency; the slots' kept-row bounds) and has no
-# fixture-tier split yet, so the fixture tier defers the recipe to the real tier by name (tools/ref/real-only.sh).
+# Loads the whole host set: alone in a batch, under the big-load lock. One card (BLOOMERY_GATE_CARD, `any` by default: the
+# box has one RTX 5090; the recipe asks no BLOOMERY_CARD=both, which tools/box.sh refuses on one card): the loads run on the
+# gate placement's card (--place gate, the 3090's bytes laid on the card in view), and the clauses that read a `--place bp`
+# plan (a stage card and an expert tier card) are named `deferred(two cards)` where the census holds one card, with the
+# `place unset` rule's census pick left to the card count.
+# The fixture tier runs `--arm plain-slots` alone (the common two-slot clause, `slots_together_as_alone`, on the glm5next
+# fixture: the clauses that state the real file's numbers are the real tier's, BP_TIER_EXPERTS and BREAK_EVEN, a draft that
+# accepts, flips landed under the drafted arm's residency, the slots' kept-row bounds); the real tier runs `plain` and
+# `drafted`.
 [group('solo')]
 [group('v41-load')]
 gate-gpu-glm5next-serve:
-    BLOOMERY_MODEL=glm5next BLOOMERY_CARD=both ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-glm5next-serve && export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,hf,glm5next-hf --release --bin generate_glm5next && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_glm5next_serve && D=target/glm-serve-gate && rm -rf $D && mkdir -p $D && bash tools/gpu-gate.sh gate_glm5next_serve --arm plain --dir $D/plain && bash tools/gpu-gate.sh gate_glm5next_serve --arm drafted --dir $D/drafted'
+    BLOOMERY_MODEL=glm5next ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_glm5next_serve && D=target/glm-serve-gate && rm -rf $D && mkdir -p $D && if [ "${BLOOMERY_TIER:-real}" = fixture ]; then BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glm5next_serve --arm plain-slots --dir $D/plain-slots; else cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,hf,glm5next-hf --release --bin generate_glm5next && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glm5next_serve --arm plain --dir $D/plain && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_glm5next_serve --arm drafted --dir $D/drafted; fi'
 
 # The GLM seat's image input beside its draft (gate_glm5next_serve --arm media): one server of --parallel 2 under
 # BLOOMERY_DRAFT=mtp BLOOMERY_RESIDENCY=off with --mmproj, the GLM-5.3 projector, then an image chat on one slot and a
@@ -4623,16 +4628,17 @@ gate-gpu-serve-start-ds41:
 # edit and extension prefix clauses (the seat keeps any held position), and then the same file opened in process at the
 # same context answering the server's ids bit for bit, the batch prompt's first id ik's or a named tie. Logs in
 # target/mimo2-serve-gate/<server>/. Loads the whole host set twice (the server, then the session): alone in a batch, and
-# under the big-load lock the V4.1 loads take. Real-only: there is no fixture file for it yet, so a fixture-tier run is
-# refused by name (66) and the recipe is a weekly, selected by its trigger rows in tools/gate-paths.tsv and its own text.
-# The bound is 28 min (the default 900 s is under two cold loads). Both cards in view (BLOOMERY_CARD=both: both gate
-# locks, alone in a batch): the process runs the plan and refusal clauses, `--place bp`'s tier-card refusal included,
-# then the rest in a child of itself that sees the A6000 alone, where the id clause's gate plan runs on one card; the
-# gate's module doc has the census rules.
+# under the big-load lock the V4.1 loads take. The recipe is a weekly, selected by its trigger rows in tools/gate-paths.tsv
+# and its own text. The bound is 28 min (the default 900 s is under two cold loads). One card (BLOOMERY_GATE_CARD, `any` by
+# default: the box has one RTX 5090): the plan, refusal and prefix clauses run on any census, the `--place bp` tier-card
+# refusal where two cards are in view. A reference set dumped from a file that has since moved (`ref_mimo2` names
+# /models/MiMo…, now under /data/moved) is a named `deferred(stale reference)` of the clauses that read it, with the
+# set's own path and the file's, never a symlink; the fixture tier runs the clauses no reference set reads. The gate's module
+# doc has the census rules.
 [group('solo')]
 [group('v41-load')]
 weekly-gpu-mimo2-serve:
-    BLOOMERY_MODEL=mimo2 BLOOMERY_CARD=both ./tools/box.sh 'bash tools/ref/real-only.sh weekly-gpu-mimo2-serve && export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,vision,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_mimo2_serve && D=target/mimo2-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=1680 bash tools/gpu-gate.sh gate_mimo2_serve --dir $D'
+    BLOOMERY_MODEL=mimo2 ./tools/box.sh 'export BLOOMERY_GATE_V41_LOAD=1 && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,vision,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_mimo2_serve && D=target/mimo2-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=1680 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_mimo2_serve --dir $D'
 
 # glm5next decode CLI, functional run (no timing): generate_glm5next feeds --tokens one step per id, then greedy -n
 # tokens. The gate placement on the 3090 unless --place a (and BLOOMERY_CARD=a6000). 3090, gate lock.
@@ -5130,9 +5136,14 @@ time-gpu-exaone-verify:
 # beside the verify pass) within a near tie, and at the default width chooser; and the seat acts on BLOOMERY_STEP_STATS=1
 # (step_stats_acts_on_the_flint_seat: a stat step for each pass with the host tier's counters, none with the lever off, the same
 # ids), after the library tests of the statistics' arithmetic (host_stats::: a step's deltas, the node trip mean, the summary and its
-# flush). Real-only, as gate-gpu-exaone-e2e. One card (any idle one).
+# flush). The real tier runs the profile's file (the exaoneh cut's GGUF twin, arch exaone-moe) and every clause. The fixture tier
+# runs the flint fixture (BLOOMERY_MODEL=flint: the exaoneh cut folder has no fixture header, so ref-paths.sh refuses it with exit 65):
+# its load record names arch flint, and it holds no MTP layer, so the five draft clauses (mtp_serves_the_plain_ids and
+# mtp_refuses_two_slots, mtp_survives_a_cut_on_the_host_tier, _with_residency, _at_the_default_width) print `deferred(no MTP
+# layer)` by name and run in the real tier only, as does tool_call_round_trips (`deferred(flint fixture)`: the clause scripts the
+# K-EXAONE template's call). One card (any idle one).
 gate-gpu-exaone-serve:
-    BLOOMERY_MODEL=exaone-moe ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-exaone-serve && bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features gpu --lib -- host_stats:: && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_exaone_serve && D=target/exaone-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=600 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_exaone_serve --dir $D'
+    M=exaone-moe; if [ "${BLOOMERY_TIER:-}" = fixture ]; then M=flint; fi; BLOOMERY_MODEL=$M ./tools/box.sh 'bash tools/gate.sh --oxide -p bloomery-gpu-gates --release --features gpu --lib -- host_stats:: && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features glm5next,clef,vision,mimo2,solar2,minimaxm3,flint,kimik3,hy4,ernie55,mistrallarge4,gemma-embedding2,hf,checkpoint --release --bin bloomery-serve --bin gate_exaone_serve && D=target/exaone-serve-gate && rm -rf $D && mkdir -p $D && BLOOMERY_GATE_BOUND=600 BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_exaone_serve --dir $D'
 
 # The exaone-moe seat's expert tier card on the two cards (gate_exaone_serve's `--tier`, both cards in view): `--place bp` plans the
 # 3090 as the tier beside the A6000's stage and, at a card budget that leaves the stage a part of the fixture GGUF's routed experts,

@@ -25,7 +25,7 @@
 # compute process, and tools/gpu-gate.sh reads the lease again right before its binary starts and lets its
 # card lock go while it is held. Nothing here changes for them: this guard needs no lock and no card.
 #   BLOOMERY_BOX_WAIT=<s>     the bound, default 1800: the wait lease_take and gpu-gate.sh give up
-#                             after. 0 does not wait: 75 at once when busy (gate-batch.sh's checks)
+#                             after. 0 does not wait: 75 at once when busy (what a probe-only caller asks)
 #   BLOOMERY_HOLD_OWNER=<o>   this call belongs to the owner of /root/bloomery-<o>-hold and passes that
 #                             hold — a sitting script puts its hold up and runs its runners through
 #                             box.sh; the lease and every other hold still stop it, and with its own
@@ -405,7 +405,7 @@ sync_refused() {
 # calls in the `any` form (BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any}), and every other script it names is one that
 # runs none, so either card's lock is the run's own; else 3090, the box's pin. A command it cannot read for certain stays
 # on 3090: the failure it blocks is the other way round, a fixture batch of `any` gates queued one after another on the
-# 3090's lane while the A6000 sits idle. A card BLOOMERY_BOX_ENV names as BLOOMERY_GATE_CARD (tools/gate-batch.sh's lane A)
+# 3090's lane while the A6000 sits idle. A card BLOOMERY_BOX_ENV names as BLOOMERY_GATE_CARD (the lane A of the removed tools/gate-batch.sh (commit eae0d60f2))
 # is the lane, and any other value of it (any, which the daemon's pick would contradict) keeps 3090, so the export after
 # the lane's own never names a card its lane did not get. The scan reads only `.sh` names and the cargo, target/ and
 # python forms above; the allowlist below is the scripts that run no device code, and a script not on it stays on 3090.
@@ -878,7 +878,7 @@ STUB
   want 0 'sharing: a directory that cannot be made'; reached 'sharing: a directory that cannot be made'
   has 'cannot be made or closed to others: this call runs without connection sharing' 'sharing: a directory that cannot be made'
   [ "$(count "$d/ssh.mux" shared)" = 0 ] && [ "$(count "$d/rsync.mux" shared)" = 0 ] || fail 'sharing: a directory that cannot be made: a call carried the options'
-  # BLOOMERY_BOX_PIDDIR (tools/gate-batch.sh's reap): a call files its own pid there while it runs and removes it on exit, TERM included;
+  # BLOOMERY_BOX_PIDDIR (the reap of the removed tools/gate-batch.sh (commit eae0d60f2)): a call files its own pid there while it runs and removes it on exit, TERM included;
   # queue mode files nothing (it execs this shell away), and unset, nothing is filed anywhere.
   local pd=$d/pids line bpid
   : > "$d/pid.log"
@@ -1019,7 +1019,7 @@ case ${1:-} in
   --self-test) shift; rc=0; self_test "$@" || rc=$?; exit "$rc" ;;
   --tree-id) shift; tree_id "${1:-$(cd "$(dirname "$0")/.." && pwd)}"; exit ;;
 esac
-# The registration tools/gate-batch.sh reaps by (its stop and dead-lane paths): BLOOMERY_BOX_PIDDIR names a directory, and a call that finds
+# The registration the removed tools/gate-batch.sh (commit eae0d60f2) reaped by (its stop and dead-lane paths): BLOOMERY_BOX_PIDDIR names a directory, and a call that finds
 # it set files its own pid there while it runs, an empty file named <pid>, removed on exit, TERM included (a KILLed call leaves its file, so the
 # reader checks the process still reads as box.sh). Unset: nothing happens. Not in local or queue mode, which exec this shell away (the pid would be
 # bash -c's or boxq.py's).
@@ -1043,7 +1043,7 @@ case $HOLD_OWNER in
 esac
 # The tier (the header), named before anything is synced: a refusal touches nothing on the box.
 TIER_MAC=${BLOOMERY_TIER:-} TIER_BOX=
-# BLOOMERY_BOX_ENV is split once, on spaces, tabs and newlines (as tools/gate-batch.sh word-splits it).
+# BLOOMERY_BOX_ENV is split once, on spaces, tabs and newlines (as the removed tools/gate-batch.sh (commit eae0d60f2) word-split it).
 read -r -d '' -a box_env < <(printf '%s\0' "${BLOOMERY_BOX_ENV:-}") ||
   { echo "box.sh: BLOOMERY_BOX_ENV could not be read" >&2; exit 70; }
 for kv in ${box_env[@]+"${box_env[@]}"}; do

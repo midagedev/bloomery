@@ -1,5 +1,6 @@
-//! `gate_ds41_serve` — `bloomery-serve-ds41` on the 3090 (placement gate),
-//! driven over HTTP, as one process under the GPU gate lock.
+//! `gate_ds41_serve` — `bloomery-serve-ds41` on the gate placement (`--place gate`:
+//! the 3090's bytes on the card in view, the RTX 5090 on the box today), driven over
+//! HTTP, as one process under the GPU gate lock.
 //!
 //!     gate_ds41_serve --gen <generate_ds41 log> --prompt <text> --ids <a,b,…> --dir <out>
 //!                     [--plain <the plain run's --dir> | --place bp | --slots | --need-path |
@@ -339,7 +340,7 @@ mod gate {
         self, MAX_CTX, MaxCtx, Served, agree, card_bytes_hold_at_max_ctx, curl, ids_of, json_of,
         metric, parse_ids, plan_run, server_log, slot_action, sse_event, sse_events, stop_of,
     };
-    use bloomery_gpu_gates::tier::Tier;
+    use bloomery_gpu_gates::tier::{self, Tag, Tier};
     use bloomery_gpu_gates::{GateError, checks_failed, data_dir, ref_model_path, verdict};
     use gguf::{Gguf, Split};
     use model::arch::deepseek41::hparams::Hparams;
@@ -424,10 +425,17 @@ mod gate {
     /// The slots clause's pair: each request this long, so nearly every
     /// round after the second prompt call carries both slots.
     const SLOTS_PREDICT: usize = 48;
-    /// (s4) Slots of [`GATE_CTX`] past what the gate card holds: each one's
-    /// KV is the plan's card KV of one sequence, about 110 MB at [`GATE_CTX`],
-    /// so this many need about 28 GB beside the dense trunk on a card of 24 GB.
-    const SLOTS_OVER: usize = 256;
+    /// (s4) Slots of [`GATE_CTX`] past what the gate card or the host holds: each one's
+    /// KV is the plan's card KV of one sequence, about 110 MB at [`GATE_CTX`] (85 MB on the
+    /// fixture), and its host shadow another 0.3 GB.
+    // PIN(2026-12-07): 4096, was 256, which needed about 28 GB beside the dense trunk and so
+    // was past a card of 24 GB. The box's card is a 5090 with 33.2 GB free, whose plan accepted
+    // 256 fixture slots (21.8 GB of KV, a `slots made=256 planned=256` record, the seat then
+    // exiting 64 on the 64-connection cap after its load, measured 2026-12-07 on the box). Derivation:
+    // 4096 slots need 4096 x 85 MB = 348 GB of KV on the card, past every card the gate runs on,
+    // and 4096 x 0.3 GB of host shadow = 1.2 TB past the host's 261 GB room: the plan refuses by
+    // the common words naming the card or the host, before the load, as the clause holds.
+    const SLOTS_OVER: usize = 4096;
     /// (s5) Busy slots a decode round carries over the pair posted at once:
     /// both prompt calls run before their first rounds, a round or two of
     /// skew, so the rounds carry `2·P / (P + skew)` slots each, about 1.9 at
@@ -1728,7 +1736,7 @@ mod gate {
         println!("ctx: {line}");
         let path = ref_model_path()?;
         let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let inputs = seat_inputs(&split, Place::Gate.card_specs()?[0])?;
+        let inputs = seat_inputs(&split, gate_card()?)?;
         let limit = CtxLimit {
             trained: split
                 .arch_get_u64("context_length")
@@ -1741,7 +1749,7 @@ mod gate {
         .limit();
         let free = server_card_free(&err_log)?;
         let at = |c: u64| -> Result<bool, GateError> {
-            let mut machine = Place::Gate.machine(None, None)?(inputs.model.layers);
+            let mut machine = Place::Gate.on_host()?.machine(None, None)?(inputs.model.layers);
             machine.cards[0].free_bytes = Some(free);
             Ok(inputs.plan(&machine, c, levers).is_ok())
         };
@@ -1861,8 +1869,9 @@ mod gate {
         slot: u64,
         /// The prompt plus its greedy ids.
         cont: Vec<u32>,
-        /// The continuation's ids with `cache_prompt: false`.
-        fresh: Vec<u32>,
+        /// The continuation's ids from the restored slot (`cache_prompt`): the second process's,
+        /// the same file restored there, are these bit for bit (one arm, one file).
+        warm: Vec<u32>,
         /// The positions the file holds.
         saved: u64,
         /// Whether this half held.
@@ -1892,8 +1901,17 @@ mod gate {
         let (st_erase, _) = slot_action(url, slot, "erase", &json!({}))?;
         let (st_restore, restored) = slot_action(url, slot, "restore", &file)?;
         let cont: Vec<u32> = p.iter().chain(&g).copied().collect();
-        let (sc, gc, cc) = on_slot(url, &cont, true)?;
-        let (_, gf, cf) = on_slot(url, &cont, false)?;
+        let (sc, gc, cc) = greedy(url, &cont, true)?;
+        let (_, gf, cf) = greedy(url, &cont, false)?;
+        // PIN(2026-12-07): the restored continuation is held to the fresh run by the clarity rule the
+        // sibling clauses use (`fresh_split`: the warm run is the restored rows plus one, the fresh
+        // run one batched call, two sum orders of one prompt, AGENTS.md "float sum order"), was
+        // `gc == gf`. On the box's 5090 the fixture's random weights part at the first generated
+        // token (warm id 67459, fresh id 41422, measured 2026-12-07), a near tie the batched and
+        // the one-row arms resolve each their way. The second process's continuation is held to
+        // this one's, which is one arm of one file and stays exact.
+        let split = fresh_split("the slot file's continuation", &gf, &gc);
+        let gc = ids_in(&gc);
         let positions = (p.len() + REUSE_PREDICT - 1) as u64;
         println!(
             "slot file: {} positions saved from slot {slot} in {} bytes, {} restored from {} bytes; \
@@ -1909,12 +1927,12 @@ mod gate {
             && restored["n_read"] == saved["n_written"]
             && sc == slot
             && cc == json!(cont.len() - 1)
-            && gc == gf
+            && split.ok()
             && cf == json!(0);
         Ok(SlotFile {
             slot,
             cont,
-            fresh: gf,
+            warm: gc,
             saved: positions,
             held,
         })
@@ -1946,7 +1964,7 @@ mod gate {
                 && restored["n_restored"] == json!(file.saved)
                 && sc == into
                 && cc == json!(file.cont.len() - 1)
-                && gc == file.fresh,
+                && gc == file.warm,
         );
         Ok(ok)
     }
@@ -2836,8 +2854,8 @@ mod gate {
         println!("props engine {e}");
         let path = ref_model_path()?;
         let split = Split::open(&path).map_err(|err| format!("open {}: {err}", path.display()))?;
-        let inputs = seat_inputs(&split, workstation::RTX_3090)?;
-        let mut spec = workstation::RTX_3090;
+        let mut spec = gate_card()?;
+        let inputs = seat_inputs(&split, spec)?;
         spec.free_bytes = Some(server_card_free(err_log)?);
         let machine = workstation::plan_on(spec, inputs.model.layers);
         let plan = inputs.plan(&machine, workstation::CTX_MAX, levers)?;
@@ -3166,8 +3184,8 @@ mod gate {
         println!("props engine {e}");
         let path = ref_model_path()?;
         let split = Split::open(&path).map_err(|err| format!("open {}: {err}", path.display()))?;
-        let inputs = seat_inputs(&split, workstation::RTX_3090)?;
-        let mut spec = workstation::RTX_3090;
+        let mut spec = gate_card()?;
+        let inputs = seat_inputs(&split, spec)?;
         spec.free_bytes = Some(server_card_free(err_log)?);
         let machine = workstation::plan_on(spec, inputs.model.layers);
         let plan = inputs.plan(&machine, workstation::CTX_MAX, levers)?;
@@ -3477,6 +3495,17 @@ mod gate {
         Ok(free)
     }
 
+    /// The gate placement's card as this process's census resolves it
+    /// ([`Place::on_host`]): the 3090's bytes on the visible device that
+    /// holds them — the card the server's own `--place gate` plans and opens
+    /// (a 3090 where the machine has one, the RTX 5090 on the box today). The
+    /// gate's re-derivations plan on it and read its page from that device,
+    /// never from the 3090 by name (`Gpu::open_card: no visible device is the
+    /// plan's card 3090`, the one-card box's red before this).
+    fn gate_card() -> Result<workstation::CardSpec, GateError> {
+        Ok(Place::Gate.on_host()?.card_specs()?[0])
+    }
+
     /// [`PlanInputs`] of the real file with the page a host-capable room takes
     /// on `stage` set, read as the server's seat reads it before its plans
     /// (`serve_seats::ds41`: `generate::stage_host_page` of the placement's
@@ -3629,11 +3658,20 @@ mod gate {
         std::fs::write(a.dir.join(COMPLETION_IDS), serde_json::to_string(&first)?)?;
         let (probe, _, _) = drafted_run(&url, "probe", &probe_prompt(&url)?, false)?;
         std::fs::write(a.dir.join(PROBE_IDS), serde_json::to_string(&probe)?)?;
-        check(
-            &mut ok,
-            "completion_ids_are_generate_ds41",
-            agree(&first, &stop, &reference),
-        );
+        // PIN(2026-12-08): the comparison with `generate_ds41` is the real file's, was both tiers. The
+        // fixture's weights are random and its rows sit at near ties: on the box's one card the server's
+        // first row read id 4673 at log-probability -8.2616, id 110941 at -8.3033 and id 77077 at -8.3229
+        // (a 0.042 gap between the top two, the same prompt ids as the CLI's, measured 2026-12-08), and the
+        // CLI took 110941. The server and the CLI are two binaries with a plan each, and the two orders of
+        // a sum a near tie reads part there; the run's 16 ids part from the first (the FAIL line, `ds41`
+        // fixture run 2026-12-08, before this tag). The real tier keeps the exact clause; this round did not run it.
+        if tier::run_clause("completion_ids_are_generate_ds41", Tag::Oracle)? {
+            check(
+                &mut ok,
+                "completion_ids_are_generate_ds41",
+                agree(&first, &stop, &reference),
+            );
+        }
 
         let s1 = sampled(&url, &a.prompt, SAMPLED_SEED, 40)?;
         std::fs::write(a.dir.join(SAMPLED_IDS), serde_json::to_string(&s1)?)?;

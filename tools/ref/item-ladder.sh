@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # item-ladder.sh: round cache046 F3a. The item ladder: four server lives, one tools/ref/item-ladder.py run each.
 #
-# The timed sitting (the numbers are the server's own `timings`, read under the machine lease):
-#   BLOOMERY_REMOTE=~/repo/<dir> BLOOMERY_BOX_ENV='BLOOMERY_LEASE_CARD=docs/cards/cache046-itemladder.card' tools/box.sh \
-#     'export TIMING_GPU=$(nvidia-smi --query-gpu=uuid --format=csv,noheader | head -n 1) && tools/ref/lease-hold.sh --card docs/cards/cache046-itemladder.card -- bash tools/ref/item-ladder.sh --out DIR'
-# (TIMING_GPU makes the lease wait for an idle card and record it, so no other round's gate starts on the card beside the sitting.)
+# The timed sitting (the numbers are the server's own `timings`, read under the machine lease, which this runner takes itself, as every
+# timing runner does: lease_take after timing_cards_before_lease, the card of the run named in BLOOMERY_LEASE_CARD):
+#   BLOOMERY_REMOTE=~/repo/<dir> BLOOMERY_BOX_ENV='BLOOMERY_LEASE_CARD=docs/cards/<slug>.card' tools/box.sh 'bash tools/ref/item-ladder.sh --out DIR'
+# (lease_take waits for the timing card's gate lock and for the card to hold no compute process, so no other round's gate starts on the card
+# beside the sitting.) It is not lease-hold.sh's child: under BLOOMERY_LEASE_HELD it refuses (64), as lease_take does, for a second lease would
+# wait on the one already held.
 # The functional smoke (no lease, no number is kept as a result; small prefixes, two server lives), under the card's gate lock:
 #   BLOOMERY_REMOTE=~/repo/<dir> tools/box.sh 'bash tools/gpu-gate.sh --executable tools/ref/item-ladder.sh --smoke --out DIR'
 #
@@ -20,17 +22,23 @@
 #   --smoke       small sizes (python's smoke scale), ctx 32768 for every arm, arms default to "S1 S3"
 #   --model FILE  the model file (default the Qwen4-35B-A3B UD-Q4_K_XL first shard)
 #
-# It is lease-hold's child (BLOOMERY_LEASE_HELD set) and takes no lease of its own. Before each server it reads the timing card's
-# compute processes: any process there stops the run (75) and names it: ComfyUI and every other round's server are not ours. The card's
-# used memory must be back within MEM_SLACK_MIB of the sitting's baseline before a server starts. The server's pid is captured at spawn
+# The lease is its own (a shakedown, --smoke or --only/--n, takes none: nothing it prints is a result). Before each server the runner reads the
+# timing card's compute processes: any process there stops the run (75) and names it: ComfyUI and every other round's server are not ours. The
+# card's used memory must be back within MEM_SLACK_MIB of the sitting's baseline (read after the lease is taken) before a server starts. The server's pid is captured at spawn
 # ($!) and stopped by it. Witness blocks (timing-card.sh's `card` field: card name, power limit, clocks, Xid count since the start,
 # driver, binary) bracket every life. Exit: 0 every life ran and every cell kept its invariants; 70 a cell broke one (the tables say
-# which); 75 a foreign compute process on the card; 69 a server never answered /health; 64/65 arguments.
+# which); 75 a foreign compute process on the card; 69 a server never answered /health; 64/65 arguments; 64 also under lease-hold.sh and for a
+# lease card lease_take refuses (tools/ref/card.py's codes).
 set -uo pipefail
 # Run from the remote directory (tools/box.sh's cwd): under tools/gpu-gate.sh this file is a link in a private directory, so the tree is
 # the working directory, never the script's own.
 ROOT=$PWD
 HERE=tools/ref
+# lease_take refuses inside lease-hold.sh, and a shakedown takes no lease, so the refusal is made here for both.
+if [ -n "${BLOOMERY_LEASE_HELD:-}" ]; then
+  echo "item-ladder.sh: refused: this run is inside tools/ref/lease-hold.sh (pid $BLOOMERY_LEASE_HELD), which holds the lease; the runner takes its own, and a second one would wait on it: run it without lease-hold.sh" >&2
+  exit 64
+fi
 [ -f "$HERE/item-ladder.py" ] || { echo "item-ladder.sh: run it from the tree's root: no $HERE/item-ladder.py in $ROOT" >&2; exit 65; }
 
 OUT='' PORT=18200 SMOKE=0 ARMS='' ONLY='' NITEMS='' CELLS=default MODEL=/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
@@ -44,7 +52,7 @@ while [ $# -gt 0 ]; do
     --only) ONLY=$2; shift 2 ;;
     --n) NITEMS=$2; shift 2 ;;
     --cells) CELLS=$2; shift 2 ;;
-    *) echo "usage: $0 [--smoke] [--out DIR] [--port P] [--arms \"S1 S2 S3 S4 S5\"] [--cells default|deep-m] [--only A,B] [--n N] [--model FILE]" >&2; exit 65 ;;
+    *) echo "usage: [BLOOMERY_LEASE_CARD=docs/cards/<slug>.card: the lease's card, a timed sitting only] $0 [--smoke] [--out DIR] [--port P] [--arms \"S1 S2 S3 S4 S5\"] [--cells default|deep-m] [--only A,B] [--n N] [--model FILE]" >&2; exit 65 ;;
   esac
 done
 case $PORT in '' | *[!0-9]*) echo "item-ladder.sh: --port is a whole number" >&2; exit 65 ;; esac
@@ -75,6 +83,9 @@ source "$HERE/timing-card.sh"
 WITNESS=(head-open indent card busiest mem pgmajfault)
 timing_cards_mode || exit $?
 timing_cards_before_lease
+# A timed sitting takes the lease: lease_take waits for the timing card's gate lock and for the card to hold no compute process, then the lease is
+# held on descriptor 9 until this process and every child it started (the servers) have exited. A shakedown is no measurement: no lease.
+if [ $SMOKE = 0 ] && [ -z "$ONLY$NITEMS" ]; then lease_take; fi
 BIN_PATH=$BIN BIN_SHA=$(sha256sum "$BIN" | cut -c1-12) BIN_MTIME=$(date -u -r "$BIN" +%FT%TZ)
 timing_cards_start
 

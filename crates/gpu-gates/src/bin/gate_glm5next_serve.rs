@@ -304,6 +304,14 @@ fn main() -> std::process::ExitCode {
 mod glm_place;
 
 #[cfg(feature = "glm5next")]
+#[allow(
+    dead_code,
+    reason = "the shared clauses serve several gates; each takes the helpers it reads"
+)]
+#[path = "shared/serve_gate.rs"]
+mod serve_gate;
+
+#[cfg(feature = "glm5next")]
 mod gate {
     use std::fs::File;
     use std::path::{Path, PathBuf};
@@ -312,6 +320,7 @@ mod gate {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
+    use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::ctx_ladder::{
         self, Fit, ctx_line, default_line_held, fit_of, step_above, walk_up,
     };
@@ -909,18 +918,41 @@ mod gate {
             "unset_place_a_drafts_and_runs_mid_p0_s1",
             a_ok && picks(&a, "mtp", RESIDENCY_WORD)?,
         );
-        let (bp_ok, bp) = plan_only(dir, Some("bp"))?;
-        check(
-            &mut ok,
-            "unset_place_bp_drafts_and_runs_mid_p0_s1",
-            bp_ok && picks(&bp, "mtp", RESIDENCY_WORD)?,
-        );
+        // `--place bp` plans a stage card and an expert tier card: the clauses that read its plan
+        // (or the no-`--place` rule's choice of it) need two cards in view. On one card each is
+        // left by name, none relaxed: the placements `a` and `gate` keep theirs.
+        let lack = tier::two_cards_lack_in(gpu_census::census()?.len());
+        let (bp_ok, bp) = match &lack {
+            None => plan_only(dir, Some("bp"))?,
+            Some(why) => {
+                println!(
+                    "deferred(two cards) unset_place_bp_drafts_and_runs_mid_p0_s1, \
+                     set_place_is_named_set (its `bp` word), unset_place_follows_the_census, \
+                     unset_plans_take_the_ctx_default (its `bp` plan), \
+                     unset_default_pool_is_p0_inside_the_headroom (its `bp` plan), \
+                     plan_names_the_cards_free_bytes (its `bp` plan): {why}"
+                );
+                (true, Vec::new())
+            }
+        };
+        if lack.is_none() {
+            check(
+                &mut ok,
+                "unset_place_bp_drafts_and_runs_mid_p0_s1",
+                bp_ok && picks(&bp, "mtp", RESIDENCY_WORD)?,
+            );
+        }
         let (g_ok, g) = plan_only(dir, Some("gate"))?;
         check(
             &mut ok,
             "unset_place_gate_runs_neither",
             g_ok && picks(&g, "off", "off")?,
         );
+        // The plans each clause below reads, `bp`'s only where two cards are in view.
+        let plans: Vec<(&str, &Vec<String>)> = [("a", &a), ("bp", &bp), ("gate", &g)]
+            .into_iter()
+            .filter(|(word, _)| *word != "bp" || lack.is_none())
+            .collect();
         // The placement every run names (`place unset`): under the flag its
         // word, `why=set` and no tier count (the rule never asked the plan);
         // with none, on this box's two cards, the plan of `bp` kept — its
@@ -962,7 +994,7 @@ mod gate {
             Ok((plan.word("place")?.to_owned(), cards))
         };
         let mut named = true;
-        for (word, lines) in [("a", &a), ("bp", &bp), ("gate", &g)] {
+        for &(word, lines) in &plans {
             let p = placed(lines)?;
             println!(
                 "--place {word}: place unset place={} why={} tier_experts={:?} \
@@ -976,35 +1008,37 @@ mod gate {
                 && p.basis == "docs/cards/glmbp-ab.card";
         }
         check(&mut ok, "set_place_is_named_set", named);
-        let (u_ok, unset) = plan_only(dir, None)?;
-        let follows = u_ok && {
-            let p = placed(&unset)?;
-            let (plan_place, cards) = devices(&unset)?;
-            let (_, bp_cards) = devices(&bp)?;
-            let ctx = seat_log(&unset).one(&record::PLAN)?.u64("ctx_max")?;
-            let (here, terms) = tier_experts_here(levers, ctx)?;
-            println!(
-                "no --place: place unset place={} why={} tier_experts={:?} \
+        if lack.is_none() {
+            let (u_ok, unset) = plan_only(dir, None)?;
+            let follows = u_ok && {
+                let p = placed(&unset)?;
+                let (plan_place, cards) = devices(&unset)?;
+                let (_, bp_cards) = devices(&bp)?;
+                let ctx = seat_log(&unset).one(&record::PLAN)?.u64("ctx_max")?;
+                let (here, terms) = tier_experts_here(levers, ctx)?;
+                println!(
+                    "no --place: place unset place={} why={} tier_experts={:?} \
                  break_even={:?} basis={}; plan place={plan_place} devices \
                  {cards:?} (--place bp: {bp_cards:?}); this gate's plan at the \
                  seat's ctx {ctx} holds {here} ±{TIER_DRIFT} on its own census, \
                  the tier card's terms {terms}",
-                p.place, p.why, p.tier_experts, p.break_even, p.basis
-            );
-            p.place == "bp"
-                && p.why == "two cards, tier at or past the break-even"
-                && p.tier_experts.is_some_and(|t| {
-                    (here.saturating_sub(TIER_DRIFT)..=here + TIER_DRIFT).contains(&t)
-                        && t >= BREAK_EVEN
-                })
-                && p.break_even == Some(BREAK_EVEN)
-                && p.basis == "docs/cards/glmbp-ab.card"
-                && picks(&unset, "mtp", RESIDENCY_WORD)?
-                && plan_place == "bp"
-                && cards.len() == 2
-                && cards == bp_cards
-        };
-        check(&mut ok, "unset_place_follows_the_census", follows);
+                    p.place, p.why, p.tier_experts, p.break_even, p.basis
+                );
+                p.place == "bp"
+                    && p.why == "two cards, tier at or past the break-even"
+                    && p.tier_experts.is_some_and(|t| {
+                        (here.saturating_sub(TIER_DRIFT)..=here + TIER_DRIFT).contains(&t)
+                            && t >= BREAK_EVEN
+                    })
+                    && p.break_even == Some(BREAK_EVEN)
+                    && p.basis == "docs/cards/glmbp-ab.card"
+                    && picks(&unset, "mtp", RESIDENCY_WORD)?
+                    && plan_place == "bp"
+                    && cards.len() == 2
+                    && cards == bp_cards
+            };
+            check(&mut ok, "unset_place_follows_the_census", follows);
+        }
         // Every placement's `ctx` line: a rule word of the default rule's,
         // its context at or past the floor while the card holds it (a card
         // that holds less plans fewer, `card`, as qwen38 does). FAIL-first:
@@ -1015,7 +1049,7 @@ mod gate {
             let split = Split::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
             glm_limit(&PlanInputs::read(&split)?)?
         };
-        for (place, lines) in [("a", &a), ("bp", &bp), ("gate", &g)] {
+        for &(place, lines) in &plans {
             let named = ctx_line(&lines.join("\n"))
                 .is_some_and(|l| default_line_held(l, 1, limit) == Some(true));
             println!("--place {place}: a default ctx line holding its word {named}");
@@ -1027,7 +1061,7 @@ mod gate {
         // lands in) and the headroom left past it. FAIL-first: a default that
         // pins seed experts, or a pool past the headroom, turns this red.
         let mut pools = Vec::new();
-        for lines in [&a, &bp] {
+        for &(_, lines) in plans.iter().filter(|(word, _)| *word != "gate") {
             let host = seat_log(lines).one(&record::RESIDENCY_HOST)?;
             pools.push((host.u64("pinned")?, host.i64("headroom_after")?));
         }
@@ -1048,7 +1082,7 @@ mod gate {
         // FAIL-first: a plan line that drops it, or names it past that bound,
         // turns this red.
         let census = bloomery_gpu::census()?;
-        for (place, lines) in [("a", &a), ("bp", &bp), ("gate", &g)] {
+        for &(place, lines) in &plans {
             let plan = seat_log(lines).one(&record::PLAN)?;
             let free = plan.opt_u64("card_free")?;
             let limit = record::stage_device_free_limit(&plan, &census)?;
@@ -2488,6 +2522,23 @@ mod gate {
             window.iter().any(|r| r.u64("rows") == Ok(4)),
         );
         println!("plain slots server stopped: {}", served.stop()?);
+        // Two slots held to each slot alone: the plain slots server's levers (draft and residency
+        // off), the seat's body one pass of two rows (`pass=one`), a slot's context half of CTX.
+        ok &= crate::serve_gate::slots_together_as_alone(
+            &crate::serve_gate::Slots {
+                gate: "gate_glm5next_serve",
+                command: Box::new(|| -> Result<(Command, Vec<String>), GateError> {
+                    let args = ["--model", "glm", "--host", "127.0.0.1", "--place", "gate"]
+                        .map(str::to_owned);
+                    Ok((server_command(PLAIN_STATS)?, args.to_vec()))
+                }),
+                slot_ctx: (CTX / 2) as u64,
+                erase: true,
+                pass: Pass::One,
+                twist: crate::serve_gate::Twist::default(),
+            },
+            &dir,
+        )?;
         Ok(ok)
     }
 

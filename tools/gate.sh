@@ -55,10 +55,10 @@
 # tools/pack-for-driver.sh is missing: the call ends there, before its first argument), 64
 # for no single test target, and 124 or 137 when the build bound ran out (tools/pack-for-driver.sh's header lists them).
 #
-# BLOOMERY_BUILD_ONLY=1 (tools/gate-batch.sh's build lane puts it in an item's box env): the call runs its build phase as
+# BLOOMERY_BUILD_ONLY=1 (the removed tools/gate-batch.sh (eae0d60f2)'s build lane puts it in an item's box env): the call runs its build phase as
 # above, under the build bound, and ends there with the build's own code; the test phase, the filter check and the GPU replay
 # never start, so the call takes no card and no lock. A --doc call has no build phase (its doctests compile inside the run):
-# it says so and ends 0, and the batch builds such a recipe inline (its rule, tools/gate-batch.sh). 0 or unset runs the test as
+# it says so and ends 0, and the batch builds such a recipe inline (its rule, the removed tools/gate-batch.sh (eae0d60f2)). 0 or unset runs the test as
 # always; any other value ends 64. tools/gpu-gate.sh reads the same variable and exits 0 before its locks.
 set -uo pipefail
 # Cargo's internal target runner: record its execution context, without running the executable.

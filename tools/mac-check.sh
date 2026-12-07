@@ -60,6 +60,10 @@
 # one target directory reuse each other's rmeta files. An inherited CARGO_TARGET_DIR is overridden,
 # with a line that names it.
 #
+# Incremental state. `check`, `lint` and `combos` run with CARGO_INCREMENTAL=0 (a caller's own value stays; the native x86_64 Linux lint and
+# `test` are as they were): a cross check type-checks each crate once and links nothing, so the incremental state it would write, 8-21 GB a tree
+# under target/x86_64-unknown-linux-gnu/debug/incremental, is read back only by a later run that edits the same crate. --self-test holds it.
+#
 # Seed record. A `lint` that exits 0 (cargo green and the warning count within the ratchet) appends one line to
 # $HOME/.cache/bloomery/seed.tsv (WT_SEED_TSV moves it): `<tree path><TAB><HEAD sha at the start of the run><TAB><unix
 # time><TAB>lint`. tools/wt.sh reads it to pick the warm tree whose target/ tools/seed-target.sh copies into a new worktree.
@@ -401,6 +405,10 @@ setup() {
   prereqs "$1" "$2" || return $?
   # No binary runs here, so serve's commit word is never shown; a fixed one keeps a HEAD move from rebuilding its dependents.
   case $1 in check | lint | combos) export BLOOMERY_GIT_COMMIT=${BLOOMERY_GIT_COMMIT:-static-check} ;; esac
+  # A cross check or lint builds each crate once and links nothing: the incremental state it writes (8–21 GB a tree under
+  # target/x86_64-unknown-linux-gnu/debug/incremental, 44 GB deleted by hand on 2026-12-07) is read back only by a run that edits the
+  # same crate again, which a check reuses little of. The caller's own CARGO_INCREMENTAL stays. The native x86_64 Linux lint (CI) is as it was.
+  case $1 in check | lint | combos) [ "${NATIVE:-0}" = 1 ] || export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0} ;; esac
   case $1 in
     check | lint | test | combos)
       local own
@@ -638,7 +646,7 @@ EOF
   }
   probe() { # MODE -> setup's rc and lines, then what each tool resolves to and the target directory
     (HOME=$fake && PATH=$fake/brew/bin:/usr/bin:/bin && unset CARGO_TARGET_DIR RUSTC && setup "$1" "$tc" /x/bloomery-foo &&
-      for t in cargo cargo-clippy rustfmt; do echo "resolved $t $(command -v "$t")"; done && echo "target ${CARGO_TARGET_DIR:-none}" && echo "commit ${BLOOMERY_GIT_COMMIT:-none}") 2>&1
+      for t in cargo cargo-clippy rustfmt; do echo "resolved $t $(command -v "$t")"; done && echo "target ${CARGO_TARGET_DIR:-none}" && echo "commit ${BLOOMERY_GIT_COMMIT:-none}" && echo "incremental ${CARGO_INCREMENTAL-unset}") 2>&1
   }
   write_env
   for m in check lint fmt fmt-check test combos; do
@@ -663,6 +671,17 @@ EOF
   for m in test fmt fmt-check; do
     out=$(probe "$m") || true
     case $out in *"commit none"*) ;; *) fail "$m sets a commit word: $out" ;; esac
+  done
+  # incremental state: off for the cross modes (a check reads little of it back), the caller's own value kept, no say in the modes that are not cross builds
+  for m in check lint combos; do
+    out=$(probe "$m") || true
+    case $out in *"incremental 0"*) ;; *) fail "$m leaves cargo's incremental state on: $out" ;; esac
+    out=$(CARGO_INCREMENTAL=1 probe "$m") || true
+    case $out in *"incremental 1"*) ;; *) fail "$m replaces the caller's CARGO_INCREMENTAL: $out" ;; esac
+  done
+  for m in test fmt fmt-check; do
+    out=$(probe "$m") || true
+    case $out in *"incremental unset"*) ;; *) fail "$m sets CARGO_INCREMENTAL: $out" ;; esac
   done
   out=$(probe test) || true
   case $out in *"target /x/bloomery-foo/target"*) ;; *) fail "test does not build in the tree's own target directory: $out" ;; esac

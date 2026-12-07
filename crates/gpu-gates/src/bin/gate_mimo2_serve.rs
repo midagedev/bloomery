@@ -54,8 +54,9 @@
 //!   no host fitted it. Under a room halfway between the host need of half
 //!   the default and of the default (two plans made here at `PLAN_ROOM`,
 //!   `HostNeed::of`) the line is `ctx rule=fitted` at a context from that
-//!   half up to under the default whose host need the room holds,
-//!   `host-short`, and the plan's `ctx_max` is that context (the host needs are
+//!   half up to under the default whose host need the room holds (the default is the coarse
+//!   cell under the largest context the room holds, so the next cell above it
+//!   needs more than the room), `host-short`, and the plan's `ctx_max` is that context (the host needs are
 //!   those of the placement the unset flag runs, [`unset_place`]): the body serves no
 //!   NVMe tier (`PlaceError::NoNvmeTier`), and a shorter context keeps more
 //!   experts on the card. Under a room a GiB under the floor's need the
@@ -324,8 +325,8 @@ mod gate {
 
     use bloomery_gpu_gates::bind::Pass;
     use bloomery_gpu_gates::ctx_ladder::{
-        Asked, STEP, above_default, ctx_line, default_line_held, field, floor_of, largest_ask,
-        largest_of, short_of, step_above,
+        Asked, STEP, above_default, coarse_cell, ctx_line, default_line_held, field, floor_of,
+        largest_ask, largest_of, short_of, step_above,
     };
     use bloomery_gpu_gates::generate::Place;
     use bloomery_gpu_gates::record::{self, Log};
@@ -335,7 +336,9 @@ mod gate {
         rendered, residency_lever_is, serve_cmd, server_log, together, tokenized, utf8,
     };
     use bloomery_gpu_gates::slots_gate;
-    use bloomery_gpu_gates::{GateError, RefManifest, checks_failed, data_dir, ref_model_path};
+    use bloomery_gpu_gates::{
+        GateError, RefError, RefManifest, checks_failed, data_dir, ref_model_path,
+    };
     use bloomery_levers::CARD_BUDGET;
     use gguf::Split;
     use model::arch::mimo2::place::PlanInputs;
@@ -1028,8 +1031,16 @@ mod gate {
         let need_fitted = fitted_to
             .map(|c| default_plan_need(file, levers, (c, cards)))
             .transpose()?;
+        // PIN(2026-12-07): since e1babd764 (2026-12-05) a fitted default is the coarse cell under the
+        // largest context the room holds (`ctx_ladder::is_cell_of`), so the context a step above it
+        // can still fit; the next one that must not fit is the next cell (`c + coarse_cell(c)`).
+        // Derivation, measured on the fixture at room 2,976,907,264 B: the default line reads
+        // `ctx=196608` (cell 16,384), and `c + STEP` needs no more than the room, which is what this
+        // clause read red as before this edit (the base run: `host_room_fits_the_default: FAIL`,
+        // `host-short false`). FAIL-first: the clause at `c + STEP` is that red; a seat that fits a
+        // cell too low (or none) reads `need_above <= between` and is red here too.
         let need_above = fitted_to
-            .map(|c| default_plan_need(file, levers, (c + STEP, cards)))
+            .map(|c| default_plan_need(file, levers, (c + coarse_cell(c), cards)))
             .transpose()?;
         let fitted = status.is_some_and(|s| s.success())
             && fitted_to.is_some()
@@ -1832,8 +1843,59 @@ mod gate {
         restored
     }
 
+    /// The clauses that read the batch set: its prompt ids feed every request of
+    /// [`served`] and the clauses after it, and `server_ids_are_the_session_ids`
+    /// holds the batch's first id to ik's logits. A set dumped from another
+    /// path of the file ([`RefError::Stale`]) leaves all of them by name
+    /// ([`batch_set`]); `prefix_cache` reads no set and runs.
+    const BATCH_CLAUSES: [&str; 10] = [
+        "load_and_listen",
+        "completion_ids",
+        "chat_is_those_ids",
+        "edit_resend_keeps_the_row_where_it_diverges",
+        "edit_resend_ids_are_a_fresh_runs",
+        "extension_keeps_every_held_position",
+        "two_slots_decode_as_one_slot_runs",
+        "load_group_follows_the_lever",
+        "server_ids_are_the_session_ids",
+        "ids_see_an_id_short",
+    ];
+
+    /// The batch set, or `None` when it is stale: the file moved after the dump
+    /// (the set's `# model` line names `/models/MiMo…`, the profile now names
+    /// `/data/moved/models/…`, so the set's path and the tree's differ). A set
+    /// is never made to match by a link at the old path: the clauses that read
+    /// it print `deferred(stale reference) …` with the stale line and what a
+    /// re-dump takes, and the gate goes on with the ones that read no set. Any
+    /// other refusal of the set (missing, foreign, unfinished, malformed) stays
+    /// the gate's error. The re-dump (`just dump-ref-mimo2`) pages the whole
+    /// 167.4 GB split set from `/data` (a spinning drive: at 150-200 MB/s
+    /// [derived] 14-18 min) under the CPU lease with ik on the CPU, and needs
+    /// ik's tree built for the profile (`just build-ref-dump-mimo2`, the
+    /// profile's `bin-mimo2`), which the box does not hold today.
+    ///
+    /// # Errors
+    /// Any refusal of the set but a stale one.
+    fn batch_set() -> Result<Option<RefManifest>, GateError> {
+        match RefManifest::open(&data_dir().join(BATCH), &IK) {
+            Ok(man) => Ok(Some(man)),
+            Err(e @ RefError::Stale { .. }) => {
+                println!(
+                    "deferred(stale reference) {}: {e}; these clauses feed the set's batch ids and \
+                     hold the batch's first id to ik's logits. Re-dump with `just dump-ref-mimo2` \
+                     (167.4 GB paged from /data under the CPU lease, after `just \
+                     build-ref-dump-mimo2`); a link at the old path is no fix",
+                    BATCH_CLAUSES.join(", ")
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The clauses after the refusals, in this process: the server's, the
     /// two-slot server's against them, then the session's on a census of one.
+    /// With a stale batch set ([`batch_set`]) only the prefix cache runs.
     fn after_refusals(
         dir: &Path,
         file: &Path,
@@ -1841,23 +1903,24 @@ mod gate {
         cards: usize,
         ok: &mut bool,
     ) -> Result<(), GateError> {
-        let man = RefManifest::open(&data_dir().join(BATCH), &IK)?;
-        let (_, toks, _) = man.step()?;
-        let batch = toks.to_vec();
-        let answers = served(dir, file, batch, ok)?;
-        if let Some(one) = &answers {
-            two_slots_decode_as_one_slot_runs(dir, file, one, ok)?;
-            load_group_follows_the_lever(dir, file, one, ok)?;
-        }
-        match answers {
-            Some(answers) if cards == 1 => {
-                server_ids_are_the_session_ids(file, levers, &answers, &man, ok)?;
+        if let Some(man) = batch_set()? {
+            let (_, toks, _) = man.step()?;
+            let batch = toks.to_vec();
+            let answers = served(dir, file, batch, ok)?;
+            if let Some(one) = &answers {
+                two_slots_decode_as_one_slot_runs(dir, file, one, ok)?;
+                load_group_follows_the_lever(dir, file, one, ok)?;
             }
-            Some(_) => println!(
-                "deferred(one card) server_ids_are_the_session_ids, ids_see_an_id_short: {cards} \
-                 cards in view; the gate plan runs on one (shared/gate_card.rs)"
-            ),
-            None => {}
+            match answers {
+                Some(answers) if cards == 1 => {
+                    server_ids_are_the_session_ids(file, levers, &answers, &man, ok)?;
+                }
+                Some(_) => println!(
+                    "deferred(one card) server_ids_are_the_session_ids, ids_see_an_id_short: {cards} \
+                     cards in view; the gate plan runs on one (shared/gate_card.rs)"
+                ),
+                None => {}
+            }
         }
         prefix_cache(dir, file, ok)?;
         Ok(())

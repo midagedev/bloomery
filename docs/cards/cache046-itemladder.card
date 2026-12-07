@@ -113,7 +113,7 @@ term: (timings.prompt_ms + timings.cache_ms) p50 per item @ m = 256 item rows (p
   seven letters), temperature 0, cache_prompt true
 unit: ms
 predict: 215..290
-condition: one lease held by tools/ref/lease-hold.sh for the whole sitting and one binary; the 5090 alone (no ComfyUI, no /root/bloomery-comfy-hold, no
+condition: one lease held for the whole sitting, taken by tools/ref/item-ladder.sh itself (lease_take; the sitting of the RESULT above ran under tools/ref/lease-hold.sh, before the runner took its own), and one binary; the 5090 alone (no ComfyUI, no /root/bloomery-comfy-hold, no
   compute process that is not the sitting's server, read by nvidia-smi before each server start; the card's used memory back within 128 MiB of the
   sitting's start before each server; Xid count read from the kernel journal at the start and after every server life); each counted item of a cell
   shows timings.cache_n == the cell's P, timings.constrained next_calls 0, prefill_calls 0, lead >= 3 and prompt_n within 2 of the cell's m; every cell

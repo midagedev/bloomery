@@ -956,9 +956,14 @@ ds_serve_apps() {
 # ds_serve_procs: the server processes still in the process table, `<pid> <comm>` a line. A server ended through its
 # wrapper's KILL keeps exiting for seconds while it frees its host set, its port closed and its card context gone: the
 # port and the card read it as gone while the CPU probe before the next server reads it as a co-tenant.
+#
+# DS_SERVE_COMMS (a plain variable, not a DEPTH_SERVE_ knob): the names it looks for, the two server names when unset. The self-test
+# sets it empty: its stub arms run no server of that name, and on a shared box a peer's real bloomery-serve is in the table, which would
+# read as the stub arm's own last server still exiting and hold every arm for PORT_WAIT_S (2026-12-07: card-tests under box.sh sat 20 min
+# in the memlinger case on a peer's server, `a server process is still exiting [1858235 bloomery-serve]`).
 ds_serve_procs() {
   local c
-  for c in bloomery-serve llama-server; do
+  for c in ${DS_SERVE_COMMS-bloomery-serve llama-server}; do
     pgrep -x "$c" 2> /dev/null | sed "s/\$/ $c/"
   done
 }
@@ -1534,6 +1539,8 @@ ds_selftest() {
   trap st_cleanup EXIT
   trap 'exit 143' TERM
   trap 'exit 130' INT
+  # The process table is the host's, not the case's: no server name to look for (ds_serve_procs).
+  DS_SERVE_COMMS=
   lever=$(lever_rows_py "$LEVER_REGISTRY" | awk '$2 == "Parsed" { print $1; exit }')
   [ -n "$lever" ] || { echo "depth-serve.sh --self-test: the lever registry has no parsed lever to set on an arm" >&2; exit 2; }
 

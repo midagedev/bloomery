@@ -6,6 +6,15 @@
 //!
 //!     gate_exaone_serve --dir <dir> [--tier | --stats]
 //!
+//! The profile's file is the exaone-moe cut's GGUF twin (real tier). The fixture tier runs the flint
+//! fixture (`BLOOMERY_MODEL=flint`): its load record names arch `flint` (`load_and_listen` holds the
+//! file's own word) and it holds no MTP layer, so `mtp_serves_the_plain_ids`, `mtp_refuses_two_slots`
+//! and the three `mtp_survives_a_cut_*` clauses print `deferred(no MTP layer)` by name and are the
+//! real tier's, as is `tool_call_round_trips` (`deferred(flint fixture)`: it scripts the K-EXAONE
+//! template's call, and the fixture's template is another model's). `step_stats_acts_on_the_flint_seat`'s
+//! card-budget server runs without the `BLOOMERY_CARD_BUDGET` the box exports for the fixture tier.
+//! A file of any other architecture is a named error.
+//!
 //! The seat serves resident sequences, a select and a step each (`pass=turns`). Every
 //! server is `bloomery-serve --model flint -m <file>` beside this binary, `BLOOMERY_REF_MODEL`
 //! removed from its environment. Logs per server in `<dir>/<name>/` (`server.err`, the answer).
@@ -280,6 +289,19 @@ mod gate {
         levers: &[(&str, &str)],
         place: Option<&str>,
     ) -> Result<(Served, String, std::path::PathBuf), GateError> {
+        mtp_server_without(dir, name, (draft, parallel, place), levers, &[])
+    }
+
+    /// [`mtp_server`] with the levers `unset` taken out of the server's environment: a server that
+    /// must read the card's own value of a lever the box exports for the tier (the fixture tier's
+    /// `BLOOMERY_CARD_BUDGET`, which `tools/box.sh` puts in every command's environment).
+    fn mtp_server_without(
+        dir: &Path,
+        name: &str,
+        (draft, parallel, place): (Option<&str>, u32, Option<&str>),
+        levers: &[(&str, &str)],
+        unset: &[&str],
+    ) -> Result<(Served, String, std::path::PathBuf), GateError> {
         let d = dir.join(name);
         std::fs::create_dir_all(&d)?;
         let file = ref_model_path()?;
@@ -290,6 +312,9 @@ mod gate {
         .command(&file)?;
         if let Some(word) = draft {
             cmd.env("BLOOMERY_DRAFT", word);
+        }
+        for lever in unset {
+            cmd.env_remove(lever);
         }
         for &(lever, value) in levers {
             cmd.env(lever, value);
@@ -1005,13 +1030,22 @@ mod gate {
         if stats {
             levers.push((bloomery_levers::STEP_STATS, "1"));
         }
-        let (mut s, addr, err_log) = match mtp_server(dir, name, None, 1, &levers, None) {
-            Ok(served) => served,
-            Err(e) => {
-                println!("{clause}: the {name} server never listened: {e}");
-                return Ok(None);
-            }
+        // No budget is the card's own: under the fixture tier `tools/box.sh` exports the fixture's
+        // budget (the one that forces the host tier) into every command, and the card's own budget is
+        // then the environment without it. The real tier exports none, so this removes nothing there.
+        let unset: &[&str] = if budget.is_none() {
+            &[bloomery_levers::CARD_BUDGET]
+        } else {
+            &[]
         };
+        let (mut s, addr, err_log) =
+            match mtp_server_without(dir, name, (None, 1, None), &levers, unset) {
+                Ok(served) => served,
+                Err(e) => {
+                    println!("{clause}: the {name} server never listened: {e}");
+                    return Ok(None);
+                }
+            };
         let mut ids = Vec::new();
         for (i, user) in USERS.iter().enumerate() {
             let file = dir.join(name).join(format!("chat{i}.json"));
@@ -1412,13 +1446,32 @@ mod gate {
         }
         let file = ref_model_path()?;
         let split = Split::open(&file).map_err(|e| format!("open {}: {e}", file.display()))?;
-        let layers = u64::try_from(
-            model::arch::spec(&split)
-                .map_err(|e| format!("the header: {e}"))?
-                .spec
-                .layers
-                .len(),
-        )?;
+        let spec = model::arch::spec(&split).map_err(|e| format!("the header: {e}"))?;
+        let layers = u64::try_from(spec.spec.layers.len())?;
+        let has_mtp = !spec.spec.mtp.is_empty();
+        // The load record names the body's own architecture word, which is the file's. The profile's
+        // file is exaone-moe's; the fixture tier runs the flint fixture (the exaoneh cut has no
+        // fixture header, tools/ref/ref-paths.sh's `fixture_budget` refuses it), whose word is
+        // `flint`. Any other file is a named error, never a run on a file this gate was not written for.
+        let arch: &'static str = match split.architecture() {
+            Some("exaone-moe") => "exaone-moe",
+            Some("flint") => {
+                println!(
+                    "fixture file: general.architecture is flint, so load_and_listen holds the load record's \
+                     arch to `flint`, the file's own word, where the exaone-moe file's is `exaone-moe`"
+                );
+                "flint"
+            }
+            other => {
+                return Err(format!(
+                    "{}: general.architecture is {other:?}, not exaone-moe (the profile's file) or flint \
+                     (the fixture tier's)",
+                    file.display()
+                )
+                .into());
+            }
+        };
+        drop(spec);
         drop(split);
         let c = serve_gate::Clauses {
             gate: "gate_exaone_serve",
@@ -1428,7 +1481,7 @@ mod gate {
             kinds: record::BLOOMERY_SERVE_HYBRID,
             load: &record::LOAD_HYBRID,
             listening: &record::LISTENING_HYBRID,
-            arch: "exaone-moe",
+            arch,
             layers,
             think: Some(THINK_TAGS),
             // The six-layer cut never writes the turn end inside the tokens a request asks
@@ -1446,15 +1499,41 @@ mod gate {
         ok &= place_bp_follows_the_cards(&dir, two)?;
         ok &= serve_gate::served_with(&c, &dir, ASK)?;
         ok &= tools_request_is_served(&dir)?;
-        ok &= mtp_serves_the_plain_ids(&dir)?;
-        let name = "mtp_survives_a_cut_on_the_host_tier";
-        ok &= mtp_survives_a_cut_on_the_host_tier(&dir, name, Some("off"), true)?;
-        let name = "mtp_survives_a_cut_with_residency";
-        ok &= mtp_survives_a_cut_on_the_host_tier(&dir, name, None, true)?;
-        let name = "mtp_survives_a_cut_at_the_default_width";
-        ok &= mtp_survives_a_cut_on_the_host_tier(&dir, name, Some("off"), false)?;
+        if has_mtp {
+            ok &= mtp_serves_the_plain_ids(&dir)?;
+            let name = "mtp_survives_a_cut_on_the_host_tier";
+            ok &= mtp_survives_a_cut_on_the_host_tier(&dir, name, Some("off"), true)?;
+            let name = "mtp_survives_a_cut_with_residency";
+            ok &= mtp_survives_a_cut_on_the_host_tier(&dir, name, None, true)?;
+            let name = "mtp_survives_a_cut_at_the_default_width";
+            ok &= mtp_survives_a_cut_on_the_host_tier(&dir, name, Some("off"), false)?;
+        } else {
+            // The flint fixture holds no MTP layer (`nextn_predict_layers` is 0): the seat refuses
+            // `BLOOMERY_DRAFT=mtp` on it by name before any load, so no draft clause can run. The
+            // exaone-moe file's own run holds them; none of them is relaxed.
+            println!(
+                "deferred(no MTP layer) mtp_serves_the_plain_ids, mtp_refuses_two_slots, \
+                 mtp_survives_a_cut_on_the_host_tier, mtp_survives_a_cut_with_residency, \
+                 mtp_survives_a_cut_at_the_default_width: the file ({}) holds no MTP layer \
+                 (nextn_predict_layers is 0), where the seat refuses BLOOMERY_DRAFT=mtp by name; \
+                 run on the exaone-moe file (the real tier) to hold them",
+                file.display()
+            );
+        }
         let split = Split::open(&file).map_err(|e| format!("open {}: {e}", file.display()))?;
-        ok &= tool_call_round_trips(&split, &dir)?;
+        if arch == "flint" {
+            // The scripted reply is the call the K-EXAONE template writes (Qwen XML, `FUNCTION_TAG_CALL`); the
+            // flint fixture's own template is another model's, which the scanner reads as a call with no
+            // arguments (measured: `finish length, 1 call, arguments None`). The clause is the exaone-moe
+            // file's own template's.
+            println!(
+                "deferred(flint fixture) tool_call_round_trips: the clause scripts the K-EXAONE template's \
+                 Qwen XML call and reads it back through the file's own template; the flint fixture's \
+                 template is another model's, so the clause is the exaone-moe file's (the real tier)"
+            );
+        } else {
+            ok &= tool_call_round_trips(&split, &dir)?;
+        }
         ok &= step_stats_acts_on_the_flint_seat(&dir)?;
         serve_gate::finish(&c, ok)
     }

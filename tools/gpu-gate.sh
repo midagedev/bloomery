@@ -31,7 +31,7 @@
 # 환경: BLOOMERY_GATE_BOUND(초, 기본 900 — tools/gate.sh와 같은 레버), BLOOMERY_GATE_CARD(아래 카드 고르기),
 # BLOOMERY_BOX_CARD(box.sh가 넘기는 카드 선택 — 아래), BLOOMERY_GATE_V41_LOAD(1이면 V4.1 적재 락도 잡는다 — 아래).
 # BLOOMERY_BATCH_OWNER(letters, digits, _: the owner of the batch hold this run's batch put up — the batch hold paragraph below).
-# BLOOMERY_BUILD_ONLY=1: the call ends 0 once the binary is found, before any lock, ticket or card (tools/gate-batch.sh's build lane: the recipe's build ran before this call); tools/gate.sh reads the same variable.
+# BLOOMERY_BUILD_ONLY=1: the call ends 0 once the binary is found, before any lock, ticket or card (the build lane of the removed tools/gate-batch.sh (commit eae0d60f2): the recipe's build ran before this call); tools/gate.sh reads the same variable.
 # The pack phase (tools/pack-for-driver.sh, which tools/gate.sh sources too): after the card pin check and before any lock, ticket or card (so
 # no card is held while it packs), the executable is packed when it carries sm_12x PTX unpacked and the local driver (libcuda's
 # cuDriverGetVersion) is older than CUDA 13.1, whose PTX compiler truncates a cc 12.x kernel's addresses and which bloomery-gpu refuses
@@ -92,14 +92,14 @@
 #   - a non-head waiter and a run under the batch hold wait holding nothing. A head that polls for its card drops 7 at the next poll when a
 #     hold goes up. A `both` head is inside take_both's blocking flock and reads the hold only after it, so the batch's own loaders can wait
 #     behind it for up to CARD_BOUND: a cost, not a cycle (the head's wait ends when the cards are released).
-# The batch hold. While the lead's landing batch (tools/gate-batch.sh --ledger) runs, the file /root/bloomery-batch.gpuhold is up on
+# The batch hold. While a landing batch runs (its runner, the removed tools/gate-batch.sh (commit eae0d60f2), put the hold up with `--gpuhold`), the file /root/bloomery-batch.gpuhold is up on
 # the box: `owner=<id> since=<epoch>`, its mtime refreshed by the batch's heartbeat. A run whose BLOOMERY_BATCH_OWNER (which the
 # batch puts in each of its items' box env) is not that owner WAITS at the top of every poll — before the V4.1 load lock, before any
 # card lock, so it holds none — printing `[batch-hold]` lines at once and once a minute, inside CARD_BOUND (75 at the bound, as
-# contention is today, with its seconds in a `waited N s for the batch hold` line that tools/gate-batch.sh subtracts). The batch's own
+# contention is today, with its seconds in a `waited N s for the batch hold` line, which the batch runner subtracted from an item's time). The batch's own
 # items pass. A hold whose mtime is 300 s old is stale (the batch or its link to the box is gone): the run ignores it, saying so once.
 # A hold that cannot be read is read as up, never as free. A run with BLOOMERY_HOLD_YIELD=1 (the items of a round batch,
-# tools/gate-batch.sh --round-ledger) does not wait: the first poll that finds a fresh hold of another owner up ends it with 75,
+# the removed batch runner's --round-ledger) does not wait: the first poll that finds a fresh hold of another owner up ends it with 75,
 # naming the owner (`is up: yielding at the first probe`), holding no lock, so its lane takes its next item at once.
 # The name does not match tools/ref/lease-probe.sh's LEASE_HOLDS
 # (/root/bloomery-*-hold): builds and every non-GPU box command ignore it. The file has one writer, this script:
@@ -3056,7 +3056,7 @@ else
   EXE=./target/release/$NAME
 fi
 [ -f "$EXE" ] && [ -x "$EXE" ] || { echo "gpu-gate.sh: no executable file $EXE — the recipe builds it before calling this" >&2; exit 2; }
-# BLOOMERY_BUILD_ONLY=1 (tools/gate-batch.sh's build lane puts it in an item's box env; tools/gate.sh reads the same variable): the
+# BLOOMERY_BUILD_ONLY=1 (the build lane of the removed tools/gate-batch.sh (commit eae0d60f2) put it in an item's box env; tools/gate.sh reads the same variable): the
 # recipe's build ran before this call, and the binary is there. The run ends here, 0, before any lock, queue ticket or card: it runs
 # nothing and holds nothing. 0 or unset runs the gate as always; any other value ends 64.
 case ${BLOOMERY_BUILD_ONLY:-0} in
@@ -3128,7 +3128,7 @@ if [ "$GDB" = 1 ] && [ -n "$STACKS" ]; then
 fi
 # 카드 고르기. 락은 카드마다 하나: 3090은 예전 경로 그대로(돌고 있는 트랙의 옛 사본이 그 경로를 잡는다),
 # A6000은 새 파일. BLOOMERY_GATE_CARD=3090(기본 — 예전과 같다) | a6000 | any. any는 A6000을 먼저 본다 —
-# V4.1 `--place gate` 게이트는 any 없이 3090에 고정해 돌리니(gate-batch.sh의 레인 A) 떠도는 게이트가 3090을 비워
+# V4.1 `--place gate` 게이트는 any 없이 3090에 고정해 돌리니(지워진 tools/gate-batch.sh의 레인 A였다) 떠도는 게이트가 3090을 비워
 # 두는 편이 낫다. any는 잡힌 타이밍 임대가 재는 카드(아래 timing_card)를 건너뛰고, A6000은 컴퓨트 프로세스가
 # 있어도 건너뛴다. 카드를 강제한 실행은 그 카드가 잡힌 임대의 타이밍 카드면 75로 끝난다. 임대 탐침은
 # lease-probe.sh의 lease_free(공유 잠금) 하나다 — 대기 중 5초마다 도는 이 탐침이 배타 잠금이면 다른 탐침과 부딪혀
@@ -3439,7 +3439,7 @@ drop_card() {
 # another loader, each 75 (contention, not a red gate) with the lock named; a queued loader says its place at once and once a minute, the
 # head names the lock's holders too (the card wait: a line, no holders).
 # Each poll's seconds go to one of the waits — the batch hold, the card lock, the load lock and the queue (both `waited ... load lock`) —
-# so the `waited` lines never overlap: tools/gate-batch.sh subtracts them all.
+# so the `waited` lines never overlap: a reader that subtracts the waits from a run's time (the removed batch runner did) subtracts them all.
 # The batch hold (the header) is read first in every poll, before the queue and before any lock: a run under a hold holds nothing while
 # it waits (a head lets the load lock go), and a gate already polling cannot slip in between a batch's items.
 GOT=
@@ -3578,7 +3578,7 @@ while :; do
   fi
   last=$SECONDS
 done
-# The waits are not the gate's time: tools/gate-batch.sh subtracts these lines' seconds from the item's times row.
+# The waits are not the gate's time: a reader of a run's time subtracts these lines' seconds (the removed batch runner did, from the item's times row).
 [ "$HOLD_W" = 0 ] || echo "gpu-gate.sh: waited ${HOLD_W} s for the batch hold" >&2
 [ "$SIT_W" = 0 ] || echo "gpu-gate.sh: waited ${SIT_W} s for the sitting hold" >&2
 [ "$CARD_W" = 0 ] || echo "gpu-gate.sh: waited ${CARD_W} s for the gate lock ($CARD)" >&2

@@ -85,7 +85,7 @@
 #   After the last binary one line counts what was read and what was not held:
 #     `ptx-spill summary bins=<n> unheld=<u> strict=<0|1>[ drivers=<version>[,<version>...]]`
 #   (bins: the binaries read against a table; unheld: those whose jit_local no pin held; drivers: the drivers that left them unheld, `unknown`
-#   for one nvidia-smi could not name). tools/gate-batch.sh reads `unheld=` off it (the item line's and the DONE line's `unheld=<n>`, and no
+#   for one nvidia-smi could not name). the removed tools/gate-batch.sh (eae0d60f2) reads `unheld=` off it (the item line's and the DONE line's `unheld=<n>`, and no
 #   ledger row for such a green), so a landing shows a green that held no JIT column.
 #   BLOOMERY_SPILL_STRICT=1 (the nightly batch and the release batch set it) makes an unheld binary a violation: its verdict ends FAIL, rc 1, and the
 #   line `<bin> jit_local not held …` names the driver and the next step (list the driver in the table's `# jit-driver:` line, run the gate on it
@@ -111,7 +111,7 @@
 # (a table whose arch or capability lines are refused above included); 64 a BLOOMERY_ARCH that is no arch or that no
 # table pins.
 #
-# BLOOMERY_BUILD_ONLY=1 (tools/gate-batch.sh's build lane puts it in an item's box env; tools/gate.sh and tools/gpu-gate.sh read the
+# BLOOMERY_BUILD_ONLY=1 (the removed tools/gate-batch.sh (eae0d60f2)'s build lane puts it in an item's box env; tools/gate.sh and tools/gpu-gate.sh read the
 # same variable). This script runs no build of its own: the recipe's cargo builds come first in its box command and are done when
 # this call starts, and the scans below read what they built. So the build-only call ends here, 0, once its tables and arch read as
 # in a run and every binary it names is built (a binary the recipe did not build is named, 2): no cache, no scan, no card. 0 or

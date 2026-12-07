@@ -1350,7 +1350,9 @@ mod tests {
         let (by_variable, notes) = seat_args(line("--port 1"), &env, SEAT).expect("the variable");
         assert_eq!(by_variable, line("--port 1 --cache-ram 256"));
         assert_eq!(notes, ["LLAMA_ARG_CACHE_RAM is read as --cache-ram 256"]);
-        #[cfg(feature = "gpu")]
+        // `serve` is linked by `deepseek41` and `clef` only (Cargo.toml: `dep:bloomery-serve`); a lib test
+        // of `--features gpu` alone has no such crate (d07a4b925 left this read on `gpu`).
+        #[cfg(any(feature = "deepseek41", feature = "clef"))]
         for (args, mib) in [(by_flag, 512_u64), (by_variable, 256)] {
             let mut policy = serve::cachepolicy::CachePolicy::default();
             for (flag, value) in serve_args(&args) {

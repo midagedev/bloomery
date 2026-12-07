@@ -11,6 +11,6 @@
 weekly-gpu-ds41-lost	both	times:weekly-gpu-ds41-lost	weekly tier: the lost-card clauses of the V4.1 engine, and its tier gate over the loopback link
 weekly-gpu-ds41-cand	any	times:weekly-gpu-ds41-cand	weekly tier: the V4.1 prefill past 16,384 and its candidate launches
 weekly-gpu-ds41-flowcounts	3090	times:weekly-gpu-ds41-flowcounts	weekly tier: the prefill flow model's queue-entry counts against the engine's records
-weekly-gpu-ds41-serve	both	times:weekly-gpu-ds41-serve	weekly tier: the V4.1 server gate, eight loads (plain, media, drafted, two-card)
+weekly-gpu-ds41-serve	any	times:weekly-gpu-ds41-serve	weekly tier: the V4.1 server gate, eight loads (plain, media, drafted, two-card)
 weekly-gpu-mimo2-e2e	any	times:weekly-gpu-mimo2-e2e	weekly tier: the MiMo end-to-end gate on the whole host set
 weekly-gpu-glm5next-e2e-long	any	times:weekly-gpu-glm5next-e2e-long	weekly tier: the GLM 1,024- and 3,070-position step sets against ik

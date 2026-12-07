@@ -5,8 +5,7 @@
 # refusals (stub ssh), tools/ref/card-precheck.sh, tools/gpu-ab.py's card check, the witness fields
 # with a failing nvidia-smi, tools/ref/cards.sh's name→UUID resolution (a fake nvidia-smi on
 # PATH: the repository is public and carries no UUID), tools/ref/timing-card.sh's local mode, the t
-# table's four readers (tdump.sh), tools/gate-batch.sh's script walker (--classes on a stub tree) and the
-# cpu guard (cpu-guard.sh).
+# table's four readers (tdump.sh) and the cpu guard (cpu-guard.sh).
 #
 #   tools/ref/card-tests/run.sh
 #
@@ -19,6 +18,16 @@
 #   tools/ref/lease-hold.sh --card docs/cards/selftest-lease-hold.card -- true
 # One line per test, `ok <name>` or `FAIL <name>: <why>` followed by the output; exit 0 iff none failed.
 set -uo pipefail
+# The tests read no caller state. tools/box.sh exports the card, model, tier and arch of its call (BLOOMERY_BOX_CARD, BLOOMERY_REF_MODEL*,
+# BLOOMERY_TIER, CUDA_VISIBLE_DEVICES, BLOOMERY_ARCH, …) into every command, and a case that runs a script under test with the
+# caller's environment then reads the box's, not its stub's (33 reds under box.sh against 15 in a clean environment, 2026-12-07). The
+# file runs itself once more under `env -i` with the few variables a shell and its tools need, so a caller's environment decides nothing.
+# A case that wants a variable sets it itself.
+if [ -z "${CARD_TESTS_CLEAN_ENV:-}" ]; then
+  keep=(PATH="$PATH" HOME="${HOME:-/}")
+  for v in TMPDIR LANG LC_ALL; do [ -z "${!v:-}" ] || keep+=("$v=${!v}"); done
+  exec env -i "${keep[@]}" CARD_TESTS_CLEAN_ENV=1 "$BASH" "$0" "$@"
+fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 command -v flock > /dev/null || PATH=$HERE/bin:$PATH
@@ -62,7 +71,7 @@ PY
 
 # The depth-serve runner's stub tests (arms, rotation, refusals, the servers' stop, the tables' math; a stub server, no lease) are one
 # long process that mostly waits on its stub servers, so it runs beside every test below and is judged at the end. The runner calls
-# lease_take, so gate-batch's walker refuses check-recipes for naming it; a *-tests directory is the harness the walker does not read.
+# lease_take, so its stub tests take a lock directory of their own and run in this harness, not in a recipe check.
 bash "$ROOT/tools/ref/depth-serve.sh" --self-test > "$tmp/depth-serve.out" 2>&1 &
 depth_pid=$!
 # The schemajump against Clef-Flash runner's stub tests (the refusals, the windows' servers and their lever, a server that does not
@@ -661,7 +670,7 @@ else
     has 'the compute process is named too' '^\[lease\] compute process\(es\) on the timing card \(GPU-test\); waiting up to 900 s, the lease held while it waits:$'
     has 'the card read idle after the wait' '^\[lease\] timing card idle after [0-9]+ s: GPU-test$'
     has 'the start block says both ended' "^\\[lease\\] timing card empty: gate lock $GL free after [0-9]+ s; no compute process on GPU-test after [0-9]+ s \\(read [0-9T:Z-]+ by pid [0-9]+, the lease held\\)\$"
-    if awk -v g="gate lock .* free after" -v c="compute process\\(es\\) on the timing card" '$0 ~ g && !a { a = NR } $0 ~ c && !b { b = NR } END { exit !(a && b && a < b) }' "$tmp/out"; then
+    if awk -v g="gate lock .* free after" -v c="compute process[(]es[)] on the timing card" '$0 ~ g && !a { a = NR } $0 ~ c && !b { b = NR } END { exit !(a && b && a < b) }' "$tmp/out"; then
       pass 'the gate lock is waited for before the compute process'
     else
       fail 'the gate lock is waited for before the compute process' 'the lines are missing or in the other order' "$tmp/out"
@@ -1023,7 +1032,7 @@ run 'box.sh: the second half of a spaced value is refused' 64 "got '16' \\(after
   box env BLOOMERY_BOX_ENV='F=-t 16' "$B/tools/box.sh" true
 run 'box.sh: a lower-case name after an entry is refused' 64 "'x' in BLOOMERY_BOX_ENV is not an upper-case variable name \(after 'F=-t'" \
   box env BLOOMERY_BOX_ENV='F=-t x=1' "$B/tools/box.sh" true
-# A newline separates entries like a space, as in tools/gate-batch.sh. "$BASH" runs box.sh, so these cases test the
+# A newline separates entries like a space. "$BASH" runs box.sh, so these cases test the
 # bash that runs this file (box.sh's shebang would take the first bash on PATH).
 rc_is 'box.sh: BLOOMERY_BOX_ENV entries on separate lines reach the command' 0 box env BLOOMERY_BOX_ENV=$'A=1\nB_2=x' "$BASH" "$B/tools/box.sh" true
 sshlog 'box.sh: an entry on a later line is exported too' 'export A=1 && export B_2=x && .*true$'
@@ -1720,14 +1729,16 @@ run 'gate.sh: a build bound that is no number is 64, by name, before cargo runs'
   gsb BLOOMERY_GATE_BUILD_BOUND=0
 if grep -q '^cargo ' "$tmp/out"; then fail '  … and cargo never runs' 'cargo ran' "$tmp/out"; else pass '  … and cargo never runs'; fi
 GS_ARGS=(--oxide -p x --release --lib -- --include-ignored)
-run 'gate.sh: --oxide builds with --no-run behind cargo oxide test, then runs' 0 '^cargo oxide test --arch sm_86 -- -p x --release --lib --no-run$' gsb
+# The arch is the machine's when none is named (tools/arch.sh: sm_120a on the box's RTX 5090), so these cases name it: the argument under test is
+# the one the call hands cargo, not the card the test runs beside.
+run 'gate.sh: --oxide builds with --no-run behind cargo oxide test, then runs' 0 '^cargo oxide test --arch sm_86 -- -p x --release --lib --no-run$' gsb BLOOMERY_ARCH=sm_86
 has '  … and its run call' '^cargo oxide test --arch sm_86 -- -p x --release --lib -- --include-ignored$'
 # A --doc call has no build call: cargo refuses --no-run with --doc, so its one call stays under the run bound.
 GS_ARGS=(-p x --release --doc)
 run 'gate.sh: a --doc call is one cargo call, with no --no-run' 0 '^cargo test -p x --release --doc$' gsb
 if grep -q -- '--no-run' "$tmp/out"; then fail '  … and no build call' 'a --no-run call ran' "$tmp/out"; else pass '  … and no build call'; fi
 GS_ARGS=(--oxide -p x --release --doc rope::K)
-run 'gate.sh: --oxide --doc is one call too' 0 '^cargo oxide test --arch sm_86 -- -p x --release --doc rope::K$' gsb
+run 'gate.sh: --oxide --doc is one call too' 0 '^cargo oxide test --arch sm_86 -- -p x --release --doc rope::K$' gsb BLOOMERY_ARCH=sm_86
 if grep -q -- '--no-run' "$tmp/out"; then fail '  … and no build call' 'a --no-run call ran' "$tmp/out"; else pass '  … and no build call'; fi
 GS_ARGS=(-p x --release --lib -- f)
 
@@ -2219,47 +2230,6 @@ if "$HERE/tdump.sh" "$ROOT" > "$tmp/tdump" 2>&1; then
   else pass 't dump: gpu-ab, card.py and both depth runners print tdist.py for df 1..40'; fi
 else
   fail 't dump runs' "tdump.sh exited $?" "$tmp/tdump"
-fi
-
-# gate-batch.sh's walker (--classes) on a tree of its own: a gpu-gate.sh call two hops down in each card
-# form, a cycle, a chain past WALK_DEPTH, a lease take two hops down, a script named only in a message,
-# and a stub-test harness. It needs just (the Mac; the box has none).
-if command -v just > /dev/null; then
-  W=$tmp/wtree
-  mkdir -p "$W/tools/sub" "$W/tools/x-tests"
-  cp "$ROOT/tools/gate-batch.sh" "$W/tools/"
-  : > "$W/tools/gate-batch-resources.tsv" # the pack's table, which every plan reads: no solo recipe here, no row
-  printf '#!/usr/bin/env bash\necho "usage: gpu-gate.sh — the runner; its own text is not followed"\n' > "$W/tools/gpu-gate.sh"
-  printf 'bash tools/sub/b-any.sh\n' > "$W/tools/a-any.sh"
-  printf '# a comment naming tools/gpu-gate.sh is no call\nBLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh x\n' > "$W/tools/sub/b-any.sh"
-  printf 'S="${BASH_SOURCE[0]%%/*}/sub/b-3090.sh"\nbash "$S"\n' > "$W/tools/a-3090.sh"
-  printf 'if ! bash tools/gpu-gate.sh x; then exit 1; fi\n' > "$W/tools/sub/b-3090.sh"
-  printf 'bash tools/cyc-2.sh\n' > "$W/tools/cyc-1.sh"
-  printf 'bash tools/cyc-1.sh\nBLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh x\n' > "$W/tools/cyc-2.sh"
-  for i in 1 2 3 4 5 6; do printf 'bash tools/deep-%d.sh\n' $((i + 1)) > "$W/tools/deep-$i.sh"; done
-  printf 'true\n' > "$W/tools/deep-7.sh"
-  printf 'bash tools/sub/l2.sh\n' > "$W/tools/l1.sh"
-  printf 'source tools/sub/nothing.sh 2> /dev/null || true\nlease_take\n' > "$W/tools/sub/l2.sh"
-  printf 'echo "this names tools/sub/b-3090.sh and runs nothing"\n' > "$W/tools/msg.sh"
-  printf 'BLOOMERY_GATE_CARD=a6000 bash tools/gpu-gate.sh x\n' > "$W/tools/unread.sh"
-  printf 'bash tools/gpu-gate.sh x\n' > "$W/tools/x-tests/harness.sh"
-  {
-    for r in any:a-any 3090:a-3090 cycle:cyc-1 deep:deep-1 lease:l1 msg:msg unread:unread; do
-      printf 'r-%s:\n    ./tools/box.sh '"'"'bash tools/%s.sh'"'"'\n\n' "${r%%:*}" "${r#*:}"
-    done
-    printf 'r-harness:\n    ./tools/x-tests/harness.sh\n'
-  } > "$W/justfile"
-  run 'walker: --classes on the stub tree' 0 '^r-any	' env BLOOMERY_GATE_TIMES="$tmp/no-times.tsv" "$W/tools/gate-batch.sh" --classes
-  has 'walker: a two-hop any call is balanced with both cards, and names its line' '^r-any	F	balanced	3090,a6000	r-any: gpu-gate\.sh any \(tools/sub/b-any\.sh:2\)$'
-  has 'walker: a two-hop call with no card (bare name via BASH_SOURCE) is the 3090' '^r-3090	A	fixed	3090	r-3090: gpu-gate\.sh 3090 \(tools/sub/b-3090\.sh:1\)$'
-  has 'walker: a cycle ends, each file read once' '^r-cycle	F	balanced	3090,a6000	r-cycle: gpu-gate\.sh any \(tools/cyc-2\.sh:2\)$'
-  has 'walker: a chain past WALK_DEPTH is a named refusal' '^r-deep	R	refused	-	r-deep: the scripts it runs go deeper than WALK_DEPTH = 6 hops \(tools/deep-7\.sh <- tools/deep-6\.sh <- '
-  has 'walker: a lease take two hops down is timed' '^r-lease	T	timed	-	r-lease runs tools/sub/l2\.sh <- tools/l1\.sh, which takes the timing lease \(tools/sub/l2\.sh:2 calls lease_take\)'
-  has 'walker: a script named in a message is not followed' '^r-msg	F	balanced	-	no device code$'
-  has 'walker: a card form the runner does not read is refused' '^r-unread	R	refused	-	r-unread: a script sets BLOOMERY_GATE_CARD in a form this runner does not read: tools/unread\.sh:1'
-  has 'walker: a stub-test harness is named, not read' '^r-harness	F	balanced	-	no device code \(r-harness: tools/x-tests/harness\.sh not read \(a stub-test harness\)\)$'
-else
-  echo "skip walker tests: no just on PATH (check-recipes runs them on the Mac)"
 fi
 
 # The cpu guard's nine stub cases. The live pair is check-recipes' prologue (CPU_GUARD_PROC_LEG=1).

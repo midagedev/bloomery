@@ -625,7 +625,7 @@ else
   BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh "$JIT" "$PTX" >"$JITTBL" 2>"$MODS/jit.err" || jit_rc=$?
   grep '^gpu-gate\.sh: waited ' "$MODS/jit.err" >&2 || true
   if [ "$jit_rc" = 75 ]; then
-    # gpu-gate.sh's 75 is lock contention, not a red gate: the scan ends 75 so a retrying caller (tools/gate-batch.sh) retries it.
+    # gpu-gate.sh's 75 is lock contention, not a red gate: the scan ends 75 so a retrying caller (the removed tools/gate-batch.sh (eae0d60f2)) retries it.
     echo "ptx-scan: the driver JIT ($JIT) hit lock contention, not a failure (rc 75): $(tail -1 "$MODS/jit.err")" >&2
     FAIL_RC=75
     fail "$SEC $TOOLS modules=$NMOD jit=contention"

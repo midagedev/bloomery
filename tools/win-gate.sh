@@ -20,7 +20,7 @@
 #      a hook: WIN_GATE_CARD_LOCK names a script that answers `take OWNER WAIT_S` (0 taken, 75 still held after WAIT_S
 #      seconds) and `release OWNER`; unset, no lock is taken and one line says so. WIN_GATE_CARD_OWNER is the holder's name
 #      (letters, digits, `_` and `-`; default win-gate-<pid>). The call waits 1800 s for the card, as tools/gpu-gate.sh does.
-# A call with BLOOMERY_BUILD_ONLY set (tools/gate-batch.sh's build lane) is gate.sh's alone after step 1: it opens no card, so no lock.
+# A call with BLOOMERY_BUILD_ONLY set (the removed tools/gate-batch.sh (eae0d60f2)'s build lane) is gate.sh's alone after step 1: it opens no card, so no lock.
 # `just lab-windows` and `just lab-windows-gpu` are its callers; tools/recipes.py reads a recipe that runs this script as
 # one whose tests run on x86_64-pc-windows-msvc (the orphan check, the selection's manifest views).
 #
@@ -174,7 +174,7 @@ EOF
   ocheck "--oxide: a lock hook that is no file is refused" 64 '' \
     "is not a file" WIN_GATE_CARD_LOCK="$dir/none.sh"
   ocheck "--oxide: an owner with a space is refused" 64 '' "WIN_GATE_CARD_OWNER" 'WIN_GATE_CARD_OWNER=a b'
-  ocheck "--oxide: a build-only call (gate-batch's build lane) is gate.sh's alone" 0 'oxide-host|build --oxide -p p --lib' '' BLOOMERY_BUILD_ONLY=1
+  ocheck "--oxide: a build-only call (the removed batch runner's build lane) is gate.sh's alone" 0 'oxide-host|build --oxide -p p --lib' '' BLOOMERY_BUILD_ONLY=1
   # A TERM to the runner while the test runs: the test is stopped, the lock given back, the code 143. The runner's pid is
   # the one captured here.
   : >"$dir/ox.log"
@@ -250,7 +250,7 @@ command -v cargo-oxide > /dev/null 2>&1 || die 70 "no cargo-oxide on PATH (docs/
 oxide_host=$(seam WIN_GATE_TEST_OXIDE_HOST)
 [ -n "$oxide_host" ] || oxide_host="$PROG_DIR/oxide-host.sh"
 bash "$oxide_host" || exit $?
-# A build-only call (tools/gate-batch.sh's build lane) opens no card, so it takes no lock.
+# A build-only call (the removed tools/gate-batch.sh (eae0d60f2)'s build lane) opens no card, so it takes no lock.
 [ "${BLOOMERY_BUILD_ONLY:-0}" = 0 ] || exec bash "$gate" "$@"
 
 take_card() {
