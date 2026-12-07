@@ -41,6 +41,9 @@ bloomery-threads = { path = "../threads" }
 # crate's; an image's cache key is the sha256 of its file bytes.
 bloomery-vision = { path = "../vision" }
 sha2.workspace = true
+# The chunk checksums of a cache file (`cachefile`): the same crate and feature set the device crate links, so
+# no second build of it.
+crc32fast = "1.5"
 # A request body sent with `Content-Encoding: gzip` or `deflate`: the decoder the vision crate's PNG reader
 # already links.
 flate2 = "1.1.10"

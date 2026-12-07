@@ -632,6 +632,7 @@ dependencies = [
  "bloomery-threads",
  "bloomery-tokenizer",
  "bloomery-vision",
+ "crc32fast",
  "flate2",
  "libc",
  "png",
