@@ -31,11 +31,13 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use super::{
-    ApiError, JSON, RETRY_AFTER_SECS, State, body, cache_write_gates, chat_input, default_params,
-    engine_error, error_body, invalid, on_engine_within, path, relock,
+    ApiError, Client, JSON, RETRY_AFTER_SECS, State, Step, body, cache_write_gates, chat_input,
+    default_params, engine_error, error_body, invalid, on_engine_steps, path, relock,
 };
-use crate::engine::{EngineError, Sampler};
-use crate::genloop::forkjob::{CacheAsk, ForkFail, ForkFrom, ForkJob, MESSAGES_MAX_BYTES, Refusal};
+use crate::engine::Sampler;
+use crate::genloop::forkjob::{
+    CacheAsk, ForkFail, ForkFrom, ForkJob, Forked, Forking, MESSAGES_MAX_BYTES, Refusal, too_long,
+};
 use crate::genloop::{self, GenParams, Slot};
 use crate::http::{self, Request};
 use crate::media::{Held, Prompt, common_prefix};
@@ -124,7 +126,11 @@ impl CacheError {
 
 impl From<Refusal> for CacheError {
     fn from(r: Refusal) -> CacheError {
-        named_refusal(r).into()
+        let extra = r.extra.clone();
+        CacheError {
+            api: named_refusal(r),
+            extra,
+        }
     }
 }
 
@@ -134,6 +140,7 @@ pub(super) fn named_refusal(r: Refusal) -> ApiError {
     // refusals of the server's state (a full cache, a busy board, a slot with no prompt).
     let param = match r.code {
         "cache_name_invalid" | "cache_exists" => Some("name"),
+        "cache_too_long" => Some("append"),
         "cache_lost" | "cache_unavailable" | "cache_not_found" | "cache_miss" => Some("cache"),
         _ => None,
     };
@@ -380,7 +387,8 @@ fn parse(state: &State, req: &Request) -> Result<ForkBody, CacheError> {
 /// `POST /cache/fork`: see the module's text and [`plan`]. The answer is the
 /// cache made.
 pub(super) fn post(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
-    match fork_from(state, req, w.peer_addr()) {
+    let client = Client::of(os::try_clone(w)?, req);
+    match fork_from(state, req, w.peer_addr(), client) {
         Ok(v) => super::send_json(w, req, 200, &v),
         Err(e) => send(w, req, &e),
     }
@@ -393,11 +401,12 @@ pub(super) fn fork_from(
     state: &State,
     req: &Request,
     peer: io::Result<SocketAddr>,
+    client: Arc<Client>,
 ) -> Result<Value, CacheError> {
     cache_write_gates(!state.api_keys.is_empty(), req, peer)?;
     let parsed = parse(state, req)?;
     cache_is_on(state)?;
-    let job = plan(state, parsed)?;
+    let job = plan(state, parsed, client)?;
     reserve(state, job)
 }
 
@@ -405,7 +414,7 @@ pub(super) fn fork_from(
 /// engine: the parent is a cache that is there, the rendered ids start with
 /// the parent's, the whole fits the context, and the conversation fits the
 /// bound the caches keep it in.
-fn plan(state: &State, b: ForkBody) -> Result<ForkJob, CacheError> {
+fn plan(state: &State, b: ForkBody, client: Arc<Client>) -> Result<ForkJob, CacheError> {
     let parent = match &b.from {
         Src::Name(n) => Some(lookup(state, n, "from")?),
         _ => None,
@@ -546,8 +555,9 @@ fn plan(state: &State, b: ForkBody) -> Result<ForkJob, CacheError> {
             ));
         }
     }
+    // A slot parent's own prompt end is read on the engine thread, which holds the whole to the context
+    // ([`Slot::fork`]): here only the tail it appends is known, and it must fit alone.
     let tokens = if let ForkFrom::Slot { tail, .. } = &from {
-        // The slot's own prompt end is read on the engine thread.
         tail.len()
     } else {
         held.len()
@@ -557,21 +567,7 @@ fn plan(state: &State, b: ForkBody) -> Result<ForkJob, CacheError> {
             ForkFrom::Named { tokens, .. } => *tokens,
             _ => 0,
         };
-        return Err(CacheError::new(
-            400,
-            "cache_too_long",
-            format!(
-                "the fork holds {tokens} positions ({parent_tokens} of its parent and {} \
-                 appended) and the context holds {ctx_max}; it must leave room for the items \
-                 that follow it",
-                tokens - parent_tokens
-            ),
-        )
-        .with("tokens", tokens)
-        .with("ctx_max", ctx_max)
-        .with("parent_tokens", parent_tokens)
-        .with("appended_tokens", tokens - parent_tokens)
-        .at("append"));
+        return Err(too_long(tokens, ctx_max, parent_tokens).into());
     }
     let messages_bytes = messages
         .as_ref()
@@ -587,6 +583,7 @@ fn plan(state: &State, b: ForkBody) -> Result<ForkJob, CacheError> {
         messages,
         messages_bytes,
         render,
+        client,
     })
 }
 
@@ -696,9 +693,9 @@ fn reserve(state: &State, job: ForkJob) -> Result<Value, CacheError> {
                 let job = Arc::clone(&job);
                 move |slot: &mut Slot| run(slot, &job, sampler)
             };
-            match on_engine_within(state, Duration::ZERO, Reserve::One(i), false, run) {
-                Err(e) if is_busy(&e) => last = Some(e),
-                other => return other.map_err(CacheError::from),
+            match on_engine_steps(state, Duration::ZERO, Reserve::One(i), false, run) {
+                Err(e) if is_busy(&e.api) => last = Some(e.api),
+                other => return other,
             }
         }
         if Instant::now() >= deadline {
@@ -723,42 +720,51 @@ fn is_busy(e: &ApiError) -> bool {
     e.code == 503 && e.kind == "unavailable_error" && e.retry_after
 }
 
-/// The fork on the engine thread, as an action's answer.
-fn run(
-    slot: &mut Slot,
-    job: &ForkJob,
-    sampler: Option<Sampler>,
-) -> (Result<Value, ApiError>, Option<EngineError>) {
-    match slot.fork(job, sampler) {
-        Ok(f) => {
-            let parent = match &job.from {
-                ForkFrom::Named { name, .. } => Some(name.as_str()),
-                _ => None,
-            };
-            let ms = |v: f64| (v * 1e3).round() / 1e3;
-            (
-                Ok(json!({
-                    "name": job.name,
-                    "id": format!("p{}", f.id),
-                    "parent": parent,
-                    "label": job.label,
-                    "tokens": f.tokens,
-                    "appended_tokens": f.appended,
-                    "bytes": f.bytes,
-                    "pinned": true,
-                    "timings": {
-                        "restore_ms": ms(f.restore_ms),
-                        "encode_ms": ms(f.encode_ms),
-                        "prefill_ms": ms(f.prefill_ms),
-                        "snapshot_ms": ms(f.snapshot_ms),
-                    },
-                })),
-                None,
-            )
+/// The fork on the engine thread, as an action's first piece: made, or going on as the calls of its prompt
+/// ([`step_of`]).
+fn run(slot: &mut Slot, job: &Arc<ForkJob>, sampler: Option<Sampler>) -> Step<CacheError> {
+    step_of(slot.fork(job, sampler), job)
+}
+
+/// A piece of the fork as the action's step: its answer when it is made or refused, its next piece when
+/// its prompt goes on a call a round ([`Slot::fork_call`]), the engine's failure beside the answer it is.
+fn step_of(piece: Result<Forking, ForkFail>, job: &Arc<ForkJob>) -> Step<CacheError> {
+    match piece {
+        Ok(Forking::Done(f)) => Step::Done(Ok(answer(job, &f)), None),
+        Ok(Forking::More(run)) => {
+            let job = Arc::clone(run.job());
+            Step::More(Box::new(move |slot: &mut Slot| {
+                step_of(slot.fork_call(run), &job)
+            }))
         }
-        Err(ForkFail::Refused(r)) => (Err(named_refusal(r)), None),
-        Err(ForkFail::Engine(e)) => (Err(engine_error(&e)), Some(e)),
+        Err(ForkFail::Refused(r)) => Step::Done(Err(r.into()), None),
+        Err(ForkFail::Engine(e)) => Step::Done(Err(engine_error(&e).into()), Some(e)),
     }
+}
+
+/// The cache a fork made, as its answer says it.
+fn answer(job: &ForkJob, f: &Forked) -> Value {
+    let parent = match &job.from {
+        ForkFrom::Named { name, .. } => Some(name.as_str()),
+        _ => None,
+    };
+    let ms = |v: f64| (v * 1e3).round() / 1e3;
+    json!({
+        "name": job.name,
+        "id": format!("p{}", f.id),
+        "parent": parent,
+        "label": job.label,
+        "tokens": f.tokens,
+        "appended_tokens": f.appended,
+        "bytes": f.bytes,
+        "pinned": true,
+        "timings": {
+            "restore_ms": ms(f.restore_ms),
+            "encode_ms": ms(f.encode_ms),
+            "prefill_ms": ms(f.prefill_ms),
+            "snapshot_ms": ms(f.snapshot_ms),
+        },
+    })
 }
 
 // ---------------------------------------------------------------- the `cache` field
@@ -786,13 +792,14 @@ pub(super) const UNSUPPORTED_ROUTES: [&str; 5] = [
 /// The refusal of a `cache` field sent to a route that does not take it, a
 /// 400 `cache_unsupported_route` naming the route: such a request would run
 /// from a full prefill and say nothing, which an explicit cache never does.
-/// Any other request passes; a body without the word is not parsed.
+/// Any other request passes. The key is read from the parsed body, never from
+/// the text: a key can be spelled with an escape (`"c\u0061che"`), which a
+/// search for the word does not see.
 pub(super) fn route_refusal(route: &str, req: &Request) -> Result<(), ApiError> {
-    if !UNSUPPORTED_ROUTES.contains(&route)
-        || !std::str::from_utf8(&req.body).is_ok_and(|text| text.contains("\"cache\""))
-    {
+    if !UNSUPPORTED_ROUTES.contains(&route) {
         return Ok(());
     }
+    // A body that is no JSON object is the route's own error to name.
     let Ok(Value::Object(b)) = serde_json::from_slice::<Value>(&req.body) else {
         return Ok(());
     };
@@ -809,6 +816,27 @@ pub(super) fn route_refusal(route: &str, req: &Request) -> Result<(), ApiError> 
              /v1/chat/completions or POST /v1/messages"
         ),
     })
+}
+
+/// The refusal of a `system` that comes with a `cache` on the Anthropic route (`cache_system_unsupported`, a
+/// 400): the route puts `system` first among the messages, and the named cache already holds the system prompt
+/// its conversation was made with, so the request's own would follow the cache's messages and never match its
+/// ids. Say it by name, not as the 409 mismatch it would end in. Neither given, or one alone, passes.
+pub(super) fn refuse_system(
+    system: Option<&Value>,
+    cache: Option<&Value>,
+) -> Result<(), CacheError> {
+    if system.is_none() || cache.is_none() {
+        return Ok(());
+    }
+    Err(CacheError::new(
+        400,
+        "cache_system_unsupported",
+        "a request that names a cache takes no 'system': the named cache already holds the system prompt \
+         its conversation was made with; fork the cache with the system message among its messages and \
+         send the request without 'system'",
+    )
+    .at("system"))
 }
 
 /// The `cache` field of a chat request, read before the request is planned:

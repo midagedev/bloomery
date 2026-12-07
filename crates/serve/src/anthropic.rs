@@ -78,6 +78,7 @@ const CCH_LEN: usize = 5;
 /// `POST /v1/messages`.
 pub(super) fn messages(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
     let parsed = body(req).map_err(CacheError::from).and_then(|b| {
+        fork::refuse_system(set(&b, "system"), set(&b, "cache"))?;
         let mut chat = to_chat(&b, true)?;
         let unkept = unkept_budget(state, &mut chat);
         // `cache`: the request is the item after a named cache's conversation,

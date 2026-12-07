@@ -147,6 +147,7 @@ impl Refusal {
             CacheError::MessagesTooLarge { .. } => 413,
             CacheError::Version { .. }
             | CacheError::Corrupt { .. }
+            | CacheError::ParentCycle { .. }
             | CacheError::ManifestTooLarge { .. }
             | CacheError::ManifestTooMany { .. } => 422,
             CacheError::DiskFull { .. } => 507,
@@ -995,22 +996,25 @@ fn load_from(state: &State, req: &Request, peer: io::Result<SocketAddr>) -> Resu
                 "the prompt cache is off (--cache-ram 0), so a loaded cache has nowhere to live",
             ));
         }
-        let loading: Vec<&str> = picks
+        // Names are compared as the cache keeps them, letter case folded ([`cache_name_key`]): a load of
+        // `base` is a load over `Base`.
+        let loading: HashSet<String> = picks
             .iter()
             .filter_map(|&i| manifest.entries[i].name.as_deref())
+            .map(cache_name_key)
             .collect();
-        if !overwrite
-            && let Some(e) = view
-                .entries
-                .iter()
-                .find(|e| e.name.as_deref().is_some_and(|n| loading.contains(&n)))
-        {
+        let replaces = |e: &&crate::promptcache::Listed| {
+            e.name
+                .as_deref()
+                .is_some_and(|n| loading.contains(&cache_name_key(n)))
+        };
+        if !overwrite && let Some(e) = view.entries.iter().find(replaces) {
             return Err(taken(e.name.as_deref().unwrap_or_default(), e.id));
         }
         let pinned: u64 = view
             .entries
             .iter()
-            .filter(|e| e.pinned && !e.name.as_deref().is_some_and(|n| loading.contains(&n)))
+            .filter(|e| e.pinned && !replaces(e))
             .map(|e| e.bytes)
             .sum();
         if pinned + need > view.limit_bytes {
@@ -1117,6 +1121,8 @@ fn load_from(state: &State, req: &Request, peer: io::Result<SocketAddr>) -> Resu
         "loaded": placed.iter().map(|p| json!({
             "name": p.name, "id": format!("p{}", p.id), "tokens": p.tokens, "bytes": p.bytes,
             "prefix_reuse": p.prefixes,
+            "parent": p.parent.as_ref().map(|(n, _)| n),
+            "parent_alive": p.parent.as_ref().map(|(_, alive)| *alive),
         })).collect::<Vec<_>>(),
         "skipped": skipped,
         "evicted": evicted.iter().map(|e| json!({
@@ -1140,8 +1146,9 @@ fn taken(name: &str, id: u64) -> Refusal {
 }
 
 fn over_budget(pinned: u64, bytes: u64, budget: u64) -> Refusal {
+    // 413 on every route: the fork's answer ([`crate::genloop::forkjob::Refusal::of`]) says the same.
     Refusal::new(
-        422,
+        413,
         "cache_over_budget",
         format!(
             "{bytes} bytes beside the {pinned} bytes already pinned pass the cache's budget of \

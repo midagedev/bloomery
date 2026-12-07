@@ -5,11 +5,17 @@ use std::net::SocketAddr;
 
 use serde_json::{Value, json};
 
+use super::Client;
 use super::fork::{self, UNSUPPORTED_ROUTES};
 use super::testserve::{mock_config, spawn_with};
 use crate::flag::ApiKeys;
 use crate::http::Request;
 use crate::mock::MockEngine;
+
+/// A fork's client that has no connection, which nothing ends.
+fn detached() -> std::sync::Arc<Client> {
+    std::sync::Arc::new(Client::detached())
+}
 
 fn lan() -> std::io::Result<SocketAddr> {
     Ok(SocketAddr::from(([192, 168, 1, 5], 40000)))
@@ -35,7 +41,8 @@ fn a_fork_without_a_key_is_looped_back_only() {
     let engine = MockEngine::new(4096).with_cache_ram(1 << 20);
     let (_addr, state, _end) = spawn_with(Box::new(engine), mock_config(), None);
     let body = r#"{"name":"base","append":{"prompt":"hello there"}}"#;
-    let e = fork::fork_from(&state, &req(body), lan()).expect_err("a LAN peer is refused");
+    let e =
+        fork::fork_from(&state, &req(body), lan(), detached()).expect_err("a LAN peer is refused");
     assert_eq!(e.api.code, 403, "{}", e.api.message);
     assert_eq!(e.api.kind, "permission_error");
     assert!(
@@ -44,10 +51,11 @@ fn a_fork_without_a_key_is_looped_back_only() {
         e.api.message
     );
     // Refused before the body is read: not even a body that is not JSON is looked at.
-    let e = fork::fork_from(&state, &req("not json"), lan()).expect_err("refused first");
+    let e =
+        fork::fork_from(&state, &req("not json"), lan(), detached()).expect_err("refused first");
     assert_eq!(e.api.code, 403, "{}", e.api.message);
-    let made =
-        fork::fork_from(&state, &req(body), near()).unwrap_or_else(|e| panic!("{}", e.api.message));
+    let made = fork::fork_from(&state, &req(body), near(), detached())
+        .unwrap_or_else(|e| panic!("{}", e.api.message));
     assert_eq!(made["name"], "base", "{made}");
 
     let mut keys = ApiKeys::default();
@@ -56,7 +64,7 @@ fn a_fork_without_a_key_is_looped_back_only() {
     config.api_keys = keys;
     let engine = MockEngine::new(4096).with_cache_ram(1 << 20);
     let (_addr, state, _end) = spawn_with(Box::new(engine), config, None);
-    let made = fork::fork_from(&state, &req(body), lan())
+    let made = fork::fork_from(&state, &req(body), lan(), detached())
         .unwrap_or_else(|e| panic!("a key is the gate, not the peer: {}", e.api.message));
     assert_eq!(made["name"], "base", "{made}");
 }

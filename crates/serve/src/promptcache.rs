@@ -1207,6 +1207,10 @@ pub(crate) struct Filed {
     /// state keeps every prefix, [`keeps_prefixes`]); `false` for a seat that takes a state whole, which a
     /// request must match to the last id.
     pub prefixes: bool,
+    /// The parent the file's entry names and whether the load linked to it ([`PromptCache::link_filed_parent`]):
+    /// `false` when the cache holds no entry of that name made from that entry's digest, so the child is
+    /// listed without a live parent. `None` for an entry that names none.
+    pub parent: Option<(String, bool)>,
 }
 
 impl PromptCache {
@@ -1253,11 +1257,18 @@ impl PromptCache {
         }
     }
 
-    /// The host bytes the pinned states hold but for the caches named `names`, which a load replaces.
-    pub(crate) fn pinned_bytes_but(&self, names: &HashSet<&str>) -> u64 {
+    /// The host bytes the pinned states hold but for the caches whose names (as [`cache_name_key`] folds them)
+    /// are in `keys`, which a load replaces.
+    pub(crate) fn pinned_bytes_but(&self, keys: &HashSet<String>) -> u64 {
         self.entries
             .iter()
-            .filter(|e| e.pinned && !e.name.as_deref().is_some_and(|n| names.contains(n)))
+            .filter(|e| {
+                e.pinned
+                    && !e
+                        .name
+                        .as_deref()
+                        .is_some_and(|n| keys.contains(&cache_name_key(n)))
+            })
             .map(|e| e.state.n_bytes())
             .sum()
     }

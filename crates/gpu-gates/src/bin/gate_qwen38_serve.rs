@@ -1729,6 +1729,13 @@ mod gate {
     /// `Prompt38::GEMM_FROM`, as the fresh run's were, so both feed them by the same path. A
     /// whole-conversation request naming the entry `require` that does not start with it is
     /// 409 `cache_miss` before any position is fed; a cleared name is 404 `cache_not_found`.
+    ///
+    /// The equalities cannot pass on empty values: the entry's tokens and the fresh run's token
+    /// strings and answer (the reply and its reasoning text, which on a thinking template is where
+    /// the fixture's tokens land) are non-empty before they are compared, and the named resume feeds none of
+    /// the entry's positions, read off `/metrics` (`prompt_tokens_total` moves by the rows past the
+    /// entry alone, `prompt_tokens_cached_total` by the entry), an instrument other than the
+    /// answer's own `timings`.
     fn fork_item(url: &dyn Fn(&str) -> String) -> Result<bool, GateError> {
         const FORK_NAME: &str = "gate-fork";
         let base = json!({ "role": "user",
@@ -1758,10 +1765,15 @@ mod gate {
             if st != 200 {
                 return Err(format!("fork clause {what}: HTTP {st}: {v}").into());
             }
-            let content = v["choices"][0]["message"]["content"]
-                .as_str()
-                .ok_or_else(|| format!("fork clause {what}: no content: {v}"))?
-                .to_owned();
+            // The reply and the reasoning text, which on a thinking template holds the fixture's tokens.
+            let message = &v["choices"][0]["message"];
+            let content = format!(
+                "{}\u{1}{}",
+                message["content"]
+                    .as_str()
+                    .ok_or_else(|| format!("fork clause {what}: no content: {v}"))?,
+                message["reasoning_content"].as_str().unwrap_or("")
+            );
             let tokens = v["choices"][0]["logprobs"]["content"]
                 .as_array()
                 .ok_or_else(|| format!("fork clause {what}: no logprobs: {v}"))?
@@ -1798,6 +1810,14 @@ mod gate {
             "fork_fresh_run_reused_nothing",
             fresh_cache_n == Some(0),
         );
+        // What the item's answer is compared with is not empty.
+        check(
+            &mut ok,
+            "fork_fresh_answer_is_not_empty",
+            !want_text.trim_matches('\u{1}').trim().is_empty()
+                && !want_tokens.is_empty()
+                && want_prompt > 0,
+        );
 
         erase(url)?;
         clear_prompt()?;
@@ -1817,9 +1837,9 @@ mod gate {
             made["name"] == FORK_NAME
                 && made["pinned"] == true
                 && made["parent"].is_null()
-                && made["appended_tokens"].as_u64() == Some(entry)
-                && entry > 0,
+                && made["appended_tokens"].as_u64() == Some(entry),
         );
+        check(&mut ok, "fork_entry_tokens_are_not_zero", entry > 0);
         // The item's rows are the rest of the conversation: past the pass width, as the
         // fresh run's rows past the entry were.
         let rows = want_prompt.saturating_sub(entry);
@@ -1845,7 +1865,11 @@ mod gate {
 
         // Nothing but the entry may be what the item restores from.
         erase(url)?;
+        let fed0 = metric(url, "prompt_tokens_total")?;
+        let cached0 = metric(url, "prompt_tokens_cached_total")?;
         let (st, got) = ask(&tail, Some(json!(FORK_NAME)))?;
+        let fed1 = metric(url, "prompt_tokens_total")?;
+        let cached1 = metric(url, "prompt_tokens_cached_total")?;
         let (text, tokens, prompt) = answer("the item", st, &got)?;
         let (cache_n, prompt_n) = (
             got["timings"]["cache_n"].as_u64(),
@@ -1853,6 +1877,20 @@ mod gate {
         );
         println!(
             "fork clause: item prompt={prompt} cache_n={cache_n:?} prompt_n={prompt_n:?} tokens={tokens:?}"
+        );
+        // The named resume fed none of the entry's positions: the rows the server counts as fed
+        // are the rest of the conversation's, and the positions it counts as reused are the entry's.
+        let moved = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(a, b)| (b - a) as i64);
+        println!(
+            "fork clause: metrics fed={:?} cached={:?}",
+            moved(fed0, fed1),
+            moved(cached0, cached1)
+        );
+        check(
+            &mut ok,
+            "fork_named_resume_fed_none_of_the_entry",
+            moved(fed0, fed1) == Some((want_prompt - entry) as i64)
+                && moved(cached0, cached1) == Some(entry as i64),
         );
         check(
             &mut ok,

@@ -64,7 +64,7 @@ use crate::engine::{
 use crate::genloop::forkjob::CacheAsk;
 use crate::genloop::{
     Depth, Event, Gen, GenError, GenParams, Need, Outcome, Prompt, Slot, StopKind, Timings,
-    cause_word, ms_since,
+    cause_word, interleaves, ms_since,
 };
 use crate::live::{Ending, Finished, Ring};
 use crate::media::{Held, MediaFeed};
@@ -301,6 +301,21 @@ pub(crate) struct Action {
 pub(crate) struct Acted {
     pub failure: Option<EngineError>,
     pub reply: Box<dyn FnOnce() + Send>,
+    /// The action is not over: its next piece, run a round later with the slot still reserved
+    /// ([`Worker::resume`]), after the round's prompt calls and before its decode round, so the busy slots
+    /// decode between the pieces. Then `reply` is never sent: the last piece's `Acted` carries the answer. Only
+    /// an action on one slot that drops no state ([`Action::drops`]) goes on in pieces; a fork's prompt is
+    /// the one that does ([`Slot::fork`]).
+    pub more: Option<Resume>,
+}
+
+/// The next piece of an action that goes on over rounds ([`Acted::more`]).
+pub(crate) type Resume = Box<dyn FnOnce(&mut Slot) -> Acted + Send>;
+
+/// An action whose pieces run a round each: the board's reservation `what` stays up until its last piece.
+struct Resuming {
+    what: Reserve,
+    next: Resume,
 }
 
 /// What the HTTP threads and the engine thread share.
@@ -555,6 +570,8 @@ struct Worker {
     /// The requests whose prompts run a call a round, in the order they took
     /// their slots; none is in a decode round until its prompt ends.
     prompting: Vec<Prompting>,
+    /// The actions that go on over rounds, a piece each, in the order they began ([`Acted::more`]).
+    resuming: Vec<Resuming>,
     /// The engine's prompt quantum; `None` when its slots take it in turns,
     /// where it holds one request's sequence at a time.
     quantum: Option<NonZeroUsize>,
@@ -777,11 +794,13 @@ fn expire_action(sh: &Arc<Shared>, slot: usize, ttl: Duration) -> Action {
                 Acted {
                     failure: None,
                     reply: Box::new(|| {}),
+                    more: None,
                 }
             }
             Err(e) => Acted {
                 failure: Some(e),
                 reply: Box::new(|| {}),
+                more: None,
             },
         }),
         drops: true,
@@ -847,6 +866,7 @@ pub(crate) fn serve(slot: Slot, sh: Arc<Shared>) {
         sh: Arc::clone(&sh),
         active: Vec::new(),
         prompting: Vec::new(),
+        resuming: Vec::new(),
         quantum,
         turns,
         ended: Vec::new(),
@@ -1056,6 +1076,7 @@ impl Worker {
                         || !admitted.is_empty()
                         || !self.active.is_empty()
                         || !self.prompting.is_empty()
+                        || !self.resuming.is_empty()
                         || self.sh.stopped()
                     {
                         break (actions, admitted);
@@ -1091,6 +1112,9 @@ impl Worker {
                 self.pump_ready();
             }
             if self.prompts().is_err() {
+                return;
+            }
+            if self.resume().is_err() {
                 return;
             }
             if self.sh.stopped() {
@@ -1347,6 +1371,7 @@ impl Worker {
     fn close(&mut self) {
         self.active.clear();
         self.prompting.clear();
+        self.resuming.clear();
         if let Some(t) = &mut self.turns {
             t.pending.clear();
             t.deferred.clear();
@@ -1366,12 +1391,35 @@ impl Worker {
             let f = self.fail(&e);
             return Err(self.end(f));
         }
+        self.slot.pace = self.pace();
         let acted = (a.run)(&mut self.slot);
-        self.publish_waits();
-        if let Some(e) = acted.failure {
-            let f = self.fail(&e);
-            (acted.reply)();
-            return Err(self.end(f));
+        self.settle(what, acted)
+    }
+
+    /// What an action's run left: its engine failure (fatal, the answer sent first), its next piece
+    /// ([`Acted::more`], kept for the next round with the slots still reserved), or its end, the slots
+    /// released and the answer sent. Slots that take turns run no round between pieces: an action there
+    /// runs on to its end.
+    fn settle(&mut self, what: Reserve, mut acted: Acted) -> Result<(), Dead> {
+        loop {
+            self.publish_waits();
+            if let Some(e) = acted.failure {
+                let f = self.fail(&e);
+                (acted.reply)();
+                return Err(self.end(f));
+            }
+            let Some(next) = acted.more.take() else {
+                break;
+            };
+            if self.turns.is_none() {
+                if let Reserve::One(i) = what {
+                    // `/slots` shows the positions the action holds as its pieces run.
+                    relock(&self.sh.board).view_mut(i).n_past = self.slot.held_of(i).len();
+                }
+                self.resuming.push(Resuming { what, next });
+                return Ok(());
+            }
+            acted = next(&mut self.slot);
         }
         {
             let mut b = relock(&self.sh.board);
@@ -1395,6 +1443,29 @@ impl Worker {
         // `GET /cache` after it finds what the action did.
         self.publish_cache();
         (acted.reply)();
+        Ok(())
+    }
+
+    /// One piece of each action that goes on over rounds ([`Acted::more`]), in the order they began: after
+    /// the round's prompt calls and before its decode round, as a prompt's call runs ([`Worker::prompts`]), so
+    /// the busy slots decode between two pieces. A piece's end releases the action's slots and sends its
+    /// answer ([`Worker::settle`]); an engine error is fatal. A stop read before a piece leaves the ones not
+    /// yet run to the halt ([`Worker::run`]).
+    fn resume(&mut self) -> Result<(), Dead> {
+        for _ in 0..self.resuming.len() {
+            if self.sh.stopped() {
+                return Ok(());
+            }
+            let Resuming { what, next } = self.resuming.remove(0);
+            if let Reserve::One(i) = what
+                && let Err(e) = self.slot.select(i)
+            {
+                let f = self.fail(&e);
+                return Err(self.end(f));
+            }
+            let acted = next(&mut self.slot);
+            self.settle(what, acted)?;
+        }
         Ok(())
     }
 
@@ -1450,7 +1521,7 @@ impl Worker {
                 match &cache {
                     Some(ask) => self
                         .slot
-                        .check_named(ask, &k)
+                        .check_named(ask, &k, p.cache_prompt)
                         .map(|()| k)
                         .map_err(GenError::Named),
                     None => Ok(k),
@@ -1519,8 +1590,13 @@ impl Worker {
     /// the engine names one, another slot is busy generating, and more than
     /// one quantum of the call (`cache_n..n-1`) is left.
     fn interleaves(&self, n: usize, cache_n: usize) -> Option<NonZeroUsize> {
-        self.quantum
-            .filter(|q| !self.active.is_empty() && n - 1 - cache_n > q.get())
+        interleaves(self.pace(), n, cache_n)
+    }
+
+    /// The quantum prompts are cut on now: the engine's while another slot is busy generating
+    /// ([`Slot::pace`]).
+    fn pace(&self) -> Option<NonZeroUsize> {
+        self.quantum.filter(|_| !self.active.is_empty())
     }
 
     /// One call of each prompt run a call a round, in the order they took
@@ -2490,6 +2566,7 @@ mod tests {
             run: Box::new(|_: &mut Slot| Acted {
                 failure: None,
                 reply: Box::new(|| {}),
+                more: None,
             }),
             drops: false,
         };
@@ -2788,6 +2865,7 @@ mod tests {
             sh: shared(2),
             active: Vec::new(),
             prompting: Vec::new(),
+            resuming: Vec::new(),
             quantum: None,
             turns: None,
             ended: Vec::new(),
@@ -3148,6 +3226,7 @@ mod tests {
                 sh: shared(parallel),
                 active: Vec::new(),
                 prompting: Vec::new(),
+                resuming: Vec::new(),
                 quantum: None,
                 turns: None,
                 ended: Vec::new(),
@@ -3166,6 +3245,7 @@ mod tests {
                     reply: Box::new(move || {
                         let _ = tx.send(());
                     }),
+                    more: None,
                 }),
                 drops: true,
             };

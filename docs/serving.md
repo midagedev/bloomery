@@ -533,24 +533,35 @@ cache: to change one, fork a new one, or make a cache of the same name with `ove
   `/completion` prompt is, with no template. It may be left out only when `from` is a slot (the fork is the slot's
   prompt as it stands). A fork from a name needs something to append that renders at least one position.
 - `tools` and `chat_template_kwargs` are read as a chat request's are and kept with the cache; a child inherits its
-  parent's and may add to them. `label` is free text of at most 256 bytes (`crates/serve/src/fork.rs:55`) that
+  parent's and may add to them. `label` is free text of at most 256 bytes (`LABEL_MAX` in `crates/serve/src/fork.rs`) that
   `GET /cache` shows. `overwrite: true` replaces a cache of that name; its children stay, with `parent_alive` false.
   Any other field is a 400.
 - A cache made from `messages` keeps them (and its `tools` and `chat_template_kwargs`), so an item can be the new
   messages alone. A cache made from a prompt or a slot keeps none, and messages cannot follow it (409,
   `cache_no_messages`): append a prompt, or send items as whole conversations (`require`, below).
-- The conversation the cache keeps is bounded: 64 MiB of JSON for one cache (`crates/serve/src/forkjob.rs:32`) and
-  256 MiB for all named caches together (`crates/serve/src/forkjob.rs:36`), a 413 `cache_messages_too_large`
-  otherwise. Send smaller images or fewer messages. `GET /cache` shows each cache's `message_count` and `messages_bytes`
+- The conversation the cache keeps is bounded: 4 MiB of JSON for one cache (`MESSAGES_MAX_BYTES` in
+  `crates/serve/src/forkjob.rs`, the bound one entry of a cache file holds, so a cache a fork made can always be saved)
+  and 256 MiB for all named caches together (`MESSAGES_TOTAL_BYTES`, same file), a 413 `cache_messages_too_large`
+  otherwise, answered when the fork is asked and before a position is fed. Send smaller images or fewer messages. `GET /cache` shows each cache's `message_count` and `messages_bytes`
   and never the messages or the ids.
 - End the conversation of a fork with a user message (examples inside one user message, or the last assistant turn left
   out). A chat template may write an assistant turn differently once a message follows it (Qwen's, for the reasoning
   block), so no item could start from such a fork; the fork says so at once, a 409 `cache_prefix_unstable` with the
   position where the two renders differ, and nothing runs.
-- It takes one slot and waits for it as a request does: it polls for a free slot every 20 ms
-  (`crates/serve/src/fork.rs:52`) up to 30 s (`crates/serve/src/sched.rs:177`), then answers 503 `cache_busy` with
-  `Retry-After: 1` (`crates/serve/src/api.rs:228`), having run nothing. A fork from a slot waits for that slot alone.
-  A fork behind a queue of requests waiting for slots may wait the whole 30 s.
+- It takes one slot and waits for it as a request does: it polls for a free slot every 20 ms (`POLL` in
+  `crates/serve/src/fork.rs`) up to 30 s (`RESERVE_WAIT` in `crates/serve/src/sched.rs`), then answers 503
+  `cache_busy` with `Retry-After: 1` (`RETRY_AFTER_SECS` in `crates/serve/src/api.rs`), having run nothing. A fork from a
+  slot waits for that slot alone. A fork behind a queue of requests waiting for slots may wait the whole 30 s.
+- Its prompt runs as a request's prompt does, through the same loop. While another slot is generating and the engine
+  names a prompt quantum, the fork's prompt is fed as calls of that quantum with a decode round of the other slots
+  between each two, so no other stream waits out the whole prompt; the client leaving between two calls ends the fork
+  (`cache_fork_cancelled`, the slot reset, nothing kept). On an engine that names no quantum (a seat with an image
+  encoder), or with every other slot idle, the prompt is fed in one go, and the other slots wait for it as they do for
+  a request's prompt.
+- The context's bound is read on the engine thread, where the prompt end of a slot parent is known: a fork that would
+  pass it (the slot's prompt and what is appended) is a 400 `cache_too_long`, whatever the tail alone holds. Every
+  other failure of the engine during a fork is fatal, as in any request: the engine's errors carry no kind, so the
+  server cannot tell a declined call from a faulted device, and it does not go on serving after a fault.
 - A fork that fails leaves nothing. What can be known before the engine moves is refused first (the name, the parent,
   the bounds, the room); a failure after that erases the slot's sequence, so no half-fed state is left in it, and no
   entry is made. With `overwrite`, the cache being replaced stays until the new one is placed, and a refusal leaves it.
@@ -584,7 +595,7 @@ lists the tree: a fork-made entry also carries `label`, `appended_tokens`, `mess
   item's own `tools`, `chat_template_kwargs` and sampling; a request whose render does not start with the cache's ids
   (a different `tools`, `chat_template_kwargs` or system prompt, which come first in the render) is a 409
   `cache_prefix_mismatch` with `first_diff_pos` and `entry_tokens`, and no position is fed. On the Messages route leave
-  out `system`: the cache carries it.
+  out `system`: the cache carries it, and a request with both is a 400 `cache_system_unsupported`.
 - `"cache": {"name": "base+ex", "require": true}` (the whole-conversation form): the client sends the whole
   conversation, as it would to a server with no cache. After reuse the request must have kept at least the cache's
   `tokens` positions, else a 409 `cache_miss` names the number it kept. A conversation that does not start with the
@@ -616,12 +627,14 @@ The errors of the two routes, with the work they cost the engine:
 | `cache_over_budget` | 413 | the new pinned state does not fit beside the others; none is evicted | 0 when the pinned states already fill the budget; else the fork's own rows, then the slot is erased |
 | `cache_busy` | 503 | no slot was free for a fork in 30 s | 0 |
 | `cache_unsupported` | 501 | the seat runs no prompt cache, or `--cache-ram` is 0 | 0 |
-| `cache_too_long` | 400 | the fork would not leave room in the context (`tokens`, `ctx_max`, `parent_tokens`, `appended_tokens`) | 0 |
+| `cache_too_long` | 400 | the fork would not leave room in the context: the whole prompt, a slot parent's prompt end included (`tokens`, `ctx_max`, `parent_tokens`, `appended_tokens`) | 0 |
 | `cache_no_messages` | 409 | messages follow, or an item-only request names, a cache that kept none | 0 |
-| `cache_messages_too_large` | 413 | the conversation is past 64 MiB for one cache or 256 MiB for all; or, on `POST /cache/save`, past 4 MiB for one cache written to a file; or, on `POST /cache/load`, a file's conversations pass the 256 MiB with those held | 0 |
+| `cache_messages_too_large` | 413 | the conversation is past 4 MiB for one cache or 256 MiB for all; or, on `POST /cache/load`, a file's conversations pass the 256 MiB with those held | 0 |
 | `cache_prefix_unstable` | 409 | the template writes the fork's end differently once a message follows | 0 |
 | `cache_prefix_mismatch` | 409 | an item's render does not start with the cache's ids (`first_diff_pos`, `entry_tokens`) | 0 |
-| `cache_miss` | 409 | a whole-conversation request kept fewer positions than the cache holds, or does not start with it | 0 |
+| `cache_miss` | 409 | a whole-conversation request kept fewer positions than the cache holds, or does not start with it; with `cache_prompt: false` the message says that is why | 0 |
+| `cache_system_unsupported` | 400 | the Messages route's `system` beside `cache`: the cache holds its system prompt, so fork it with the system message among the messages and leave `system` out | 0 |
+| `cache_fork_cancelled` | 499 | the client of a fork left while its prompt ran as calls; the slot is reset and nothing was kept (no one reads the answer) | the calls that ran |
 | `cache_lost` | 410 | the engine will never take the cache back; it is dropped | 0 |
 | `cache_unavailable` | 503 | the engine could not take the cache back now; it is kept (`Retry-After`) | 0 |
 | `cache_slot_empty` / `cache_slot_unavailable` | 409 | a fork from a slot that holds no prompt, or that the engine cannot cut back to its prompt's end | 0 |
@@ -697,13 +710,16 @@ nothing was loaded, unless `overwrite` is true, which replaces that cache with t
 is gone). `messages_dropped` counts the entries of the file that carry a conversation and no fork's record: the `cache` field
 renders from the conversation of a cache a fork made, so a conversation that came from another writer is left behind
 and counted, never kept without the record that says what it is. A file saved from named caches keeps the
-conversations of the forks among them, and `messages_dropped` is 0. `prefix_reuse` says whether a request that shares only the front of an entry is served from it: `true` where
+conversations of the forks among them, and `messages_dropped` is 0. `parent` and `parent_alive` say, for an entry a fork made, which parent the file names and whether this load linked it
+(`false` when the parent was not loaded with it or from the same file entry before, or is not the entry the child was
+made from); both are `null` for an entry that names none. `prefix_reuse` says whether a request that shares only the front of an entry is served from it: `true` where
 the seat's state keeps every prefix, `false` where a seat takes a state whole (see Seats below): then a request must
 begin with all of the entry's ids, and one that shares less runs from a full prefill with `cache_n` 0 and no
 `cache_refused`, since nothing was refused.
 
 ```json
-{"file": "work", "loaded": [{"name": "base", "id": "p0", "tokens": 61, "bytes": 260, "prefix_reuse": true}],
+{"file": "work", "loaded": [{"name": "base", "id": "p0", "tokens": 61, "bytes": 260, "prefix_reuse": true,
+                             "parent": null, "parent_alive": null}],
  "skipped": [], "evicted": [], "messages_dropped": 0,
  "timings": {"read_ms": 0.009, "insert_ms": 0.064, "engine_ms": 0.032}}
 ```
@@ -745,7 +761,7 @@ from the start; to serve a prompt alone, save a named cache made from the prompt
 *What a file holds.* The ids of each entry (so a file is the prompt in token form), its image spans, the engine's state
 bytes (the K/V rows and recurrent state of the prompt), the entry's name, parent and kind, and, for a cache a fork
 made, its record: the conversation (`messages`, at most 4 MiB for one entry: a conversation past that is saved by no
-route and answers 413 `cache_messages_too_large`, though the fork's own bound is 64 MiB), the `label`, the
+route and answers 413 `cache_messages_too_large`: a fork's bound is the same 4 MiB, refused when the fork is asked), the `label`, the
 `appended` positions and the render fields. A child names its parent by the parent's name and its digest in the file
 (a save writes the parent first), so the link is made on a load by what the child was made from, not by a name that
 another entry may have taken: the parent is linked when it is loaded in the same call or was loaded from the same file
@@ -796,14 +812,15 @@ answers name a file by its own name and never the folder's path.
 | `invalid_request_error` | 400 | a missing or mistyped field, or a field the route does not take (`verify`) | none |
 | `cache_invalid_name`, `cache_name_invalid`, `cache_name_duplicate`, `cache_path_escape` | 400 | a file name that is not one plain name; an entry name that breaks the name rule; a name listed twice; a link or non-file at the name | none |
 | `cache_not_found` | 404 | no such file, or no entry or cache of that name | none |
-| `cache_corrupt`, `cache_version` | 422 | a file that is cut, whose checksum fails, or of another container version (this server writes and reads version 2; the answer names the file's and the server's) | none |
+| `cache_corrupt`, `cache_version` | 422 | a file that is cut, whose checksum fails, that holds two entry names differing in letter case only, or of another container version (this server writes and reads version 2; the answer names the file's and the server's) | none |
+| `cache_parent_cycle` | 422 | an entry of the file is its own ancestor: its parent link (name and digest) comes back to it | none |
 | `cache_not_a_container` | 422 | the file is an old slot file (what `/slots` saved) | none |
 | `cache_entry_unnamed` | 422 | the file has an entry with no name, and a loaded cache is named | none |
 | `cache_identity_mismatch` | 409 | the file's model, vocabulary, state format, context or image encoder differ: `differs` lists each field with both values, `file` and `server` carry both identities, `layer` is `container` | none |
 | `cache_over_ctx` | 409 | an entry has more tokens than the server's context | none |
 | `cache_exists` | 409 | a file name or letter-case twin is taken (and `overwrite` is not set), or a cache name is taken | none |
 | `cache_off` | 409 | the prompt cache is off (`--cache-ram 0`), so a load has nowhere to put an entry | none |
-| `cache_over_budget` | 422 | the pinned caches and the load pass `--cache-ram`: nothing is evicted, nothing is loaded | none when the entries' sizes show it; else the host copy of each entry was checked and dropped |
+| `cache_over_budget` | 413 | the pinned caches and the load pass `--cache-ram`: nothing is evicted, nothing is loaded | none when the entries' sizes show it; else the host copy of each entry was checked and dropped |
 | `cache_identity_mismatch` with `layer: "engine"` | 409 | the engine's own head check refuses the bytes (another model file, build, card or layout); the answer carries no path, the server's log has the engine's words | the host copy of the entry was checked, the card untouched |
 | `unavailable_error` | 503 | a save of a slot whose slot is held by a request or an action (`Retry-After`) | none |
 | `cache_empty` | 409 | a save of a slot that holds nothing; `all` with no named cache | none |
@@ -812,12 +829,11 @@ answers name a file by its own name and never the folder's path.
 | `cache_io` | 500 | the folder or a file could not be opened, read or written (the answer names the file, or "the cache folder"; the cause is the operating system's) | none |
 
 `cache_slot_parked` (409) is a guard in the save of a slot against a slot whose state is parked off the engine; the
-board selects the slot before the save, so no request reaches it today. A save of a fork's cache whose conversation
-passes the container's 4 MiB, and a load that would pass the 256 MiB the named caches may keep together, answer 413
-`cache_messages_too_large` (the fork table below has the row; the mock's byte vocabulary cannot make a conversation of
-4 MiB inside its context, so no HTTP gate saves one, and the container's own tests hold the bound).
-`cache_manifest_too_large` is answered by no route: a manifest stays far under its bound. `cache_over_budget` is a 413
-from `POST /cache/fork` and a 422 from `POST /cache/load`: each route's gates assert its own status.
+board selects the slot before the save, so no request reaches it today. A load that would pass the 256 MiB of
+conversations the named caches may keep together answers 413 `cache_messages_too_large` (the fork table below has the
+row; no mock can hold 256 MiB of conversations, so the unit tests hold the bound with a claimed number of bytes). A
+fork's conversation is held to the container's 4 MiB when the fork is asked, so a save never meets one past it.
+`cache_manifest_too_large` is answered by no route: a manifest stays far under its bound.
 
 *Sizes.* A file is `17 + Σ entries (8 + 32 + 4·tokens + 48·image spans + state) + manifest + 20` bytes
 (`crates/serve/src/cachefile.rs:5`: the container; `crates/serve/src/slotfile.rs:3`: the entry's 32 fixed bytes, 4 per

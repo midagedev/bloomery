@@ -3404,6 +3404,98 @@ fn an_entry_name_is_checked_at_read() {
     assert!(!shown.chars().any(char::is_control), "{shown}");
 }
 
+/// Names that differ in letter case only are one name in a file, at write and at read: the writer refuses
+/// the second (`cache_name_duplicate`) and a manifest that holds both is `cache_corrupt` naming the entry
+/// and the case. One owner folds a name (`slotfile::cache_name_key`) for the file and for the cache. Mutants:
+/// `begin_entry` or `check_entries` comparing names exactly.
+#[test]
+fn names_that_differ_in_case_only_are_one_name_in_a_file() {
+    let s = Scratch::new("entrynames-case");
+    let root = s.root();
+    let w = root.create("twins", &opts(), identity(), build()).unwrap();
+    let w = w
+        .begin_entry(named("Base"), &held(5, Vec::new()))
+        .unwrap()
+        .finish()
+        .unwrap();
+    let e = refused(w.begin_entry(named("base"), &held(5, Vec::new())));
+    assert_eq!(e.code(), "cache_name_duplicate");
+    assert!(
+        matches!(&e, CacheError::EntryNameDuplicate { name } if name == "base"),
+        "{e}"
+    );
+    save(
+        &root,
+        "w",
+        &[
+            (named("a"), held(5, Vec::new()), body(10, 1)),
+            (named("b"), held(5, Vec::new()), body(10, 2)),
+        ],
+    );
+    let path = s.path("w.bcache");
+    rewrite_manifest(&path, |v| v["entries"][1]["name"] = json!("A"));
+    let (_, entry, _, d) = corrupt_parts(refused(CacheFile::list(&path)));
+    assert_eq!(entry, Some(1));
+    assert!(
+        matches!(&d, Defect::EntryName { name, reason } if name == "A" && reason.contains("letter case")),
+        "{d:?}"
+    );
+}
+
+/// A parent link that comes back to its own entry is `cache_parent_cycle` at read, before any entry's state
+/// is read: an entry its own parent, two entries each the other's, and a loop through the parent's name in
+/// another case. A chain that ends, and a parent the file does not hold, are not cycles. Mutant:
+/// `check_parents` out of `check_entries`.
+#[test]
+fn a_parent_link_that_comes_back_to_its_entry_is_a_cycle_at_read() {
+    let s = Scratch::new("parent-cycle");
+    let root = s.root();
+    save(
+        &root,
+        "w",
+        &[
+            (named("a"), held(5, Vec::new()), body(10, 1)),
+            (named("b"), held(6, Vec::new()), body(10, 2)),
+        ],
+    );
+    let path = s.path("w.bcache");
+    let pristine = fs::read(&path).unwrap();
+    let link = |v: &mut Value, child: usize, parent: usize, name: &str| {
+        let digest = v["entries"][parent]["digest"].clone();
+        v["entries"][child]["parent"] = json!({"name": name, "digest": digest});
+    };
+    let cycle = |e: CacheError, name: &str| {
+        assert_eq!(e.code(), "cache_parent_cycle");
+        assert!(
+            matches!(&e, CacheError::ParentCycle { name: n } if n == name),
+            "{e}"
+        );
+    };
+    rewrite_manifest(&path, |v| link(v, 0, 0, "a"));
+    cycle(refused(CacheFile::list(&path)), "a");
+    fs::write(&path, &pristine).unwrap();
+    rewrite_manifest(&path, |v| {
+        link(v, 0, 1, "b");
+        link(v, 1, 0, "a");
+    });
+    cycle(refused(CacheFile::list(&path)), "a");
+    fs::write(&path, &pristine).unwrap();
+    rewrite_manifest(&path, |v| {
+        link(v, 0, 1, "B");
+        link(v, 1, 0, "A");
+    });
+    cycle(refused(CacheFile::list(&path)), "a");
+    // A chain that ends, and a parent the file does not hold.
+    fs::write(&path, &pristine).unwrap();
+    rewrite_manifest(&path, |v| link(v, 1, 0, "a"));
+    CacheFile::list(&path).expect("a chain is not a cycle");
+    fs::write(&path, &pristine).unwrap();
+    rewrite_manifest(&path, |v| {
+        v["entries"][1]["parent"] = json!({"name": "gone", "digest": "sha256:other"})
+    });
+    CacheFile::list(&path).expect("a parent the file does not hold is no link here");
+}
+
 /// The digest an entry carries is the one its fields make, made again by the reader: a forged or stale one is
 /// `cache_corrupt` naming the entry. (An identity as strong as the chunk crc32s, not a proof against a forger:
 /// a file made to have the matching digest passes, as `rewrite_manifest_consistent` shows.)

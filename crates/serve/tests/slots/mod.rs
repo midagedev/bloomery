@@ -25,6 +25,7 @@ mod cachefiles;
 mod cachetail;
 mod fork;
 mod forkfiles;
+mod forkfixes;
 mod kvsave;
 mod recurrent;
 mod yields;

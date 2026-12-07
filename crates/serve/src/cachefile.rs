@@ -83,7 +83,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::cmp::min;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -273,9 +273,14 @@ pub enum CacheError {
     /// which `reason` says in its own words). `name` is the name cut to `SHOWN_MAX` characters.
     #[error("entry name {name:?} is refused: {reason}")]
     EntryNameInvalid { name: String, reason: String },
-    /// `cache_name_duplicate`: the file has an entry of this name already. `name` is cut as above.
+    /// `cache_name_duplicate`: the file has an entry of this name already, letter case folded
+    /// ([`slotfile::cache_name_key`]). `name` is cut as above.
     #[error("the file has an entry named {name:?} already")]
     EntryNameDuplicate { name: String },
+    /// `cache_parent_cycle`: an entry of the file is its own parent or its own ancestor (the entry a child names
+    /// by name and digest is itself, or the chain of parents comes back). `name` is cut as above.
+    #[error("the entry {name:?} is its own ancestor: the file's parent links make a loop")]
+    ParentCycle { name: String },
     /// `cache_messages_too_large`: an entry's `messages` is past [`MESSAGES_MAX`].
     #[error(
         "entry {entry}'s messages are {bytes} bytes; at most {max} fit (image data belongs in `media`, not in `messages`)"
@@ -463,6 +468,7 @@ impl CacheError {
             CacheError::InvalidName { .. } => "cache_invalid_name",
             CacheError::EntryNameInvalid { .. } => "cache_name_invalid",
             CacheError::EntryNameDuplicate { .. } => "cache_name_duplicate",
+            CacheError::ParentCycle { .. } => "cache_parent_cycle",
             CacheError::MessagesTooLarge { .. } => "cache_messages_too_large",
             CacheError::MessagesInvalid { .. } => "cache_messages_invalid",
             CacheError::ManifestTooLarge { .. } | CacheError::ManifestTooMany { .. } => {
@@ -1930,8 +1936,10 @@ fn check_entries(m: &Manifest) -> Result<(), CacheError> {
             if let Some(reason) = why_not_entry_name(name) {
                 return Err(name_defect(&reason));
             }
-            if !names.insert(name.as_str()) {
-                return Err(name_defect("is the name of another entry of the file"));
+            if !names.insert(slotfile::cache_name_key(name)) {
+                return Err(name_defect(
+                    "is the name of another entry of the file (names that differ in letter case only are one name)",
+                ));
             }
         }
         let computed = entry_digest(e.tokens, e.len, &e.chunk_crc32, &e.media);
@@ -1940,6 +1948,39 @@ fn check_entries(m: &Manifest) -> Result<(), CacheError> {
                 stored: cut(&e.digest),
                 computed,
             }));
+        }
+    }
+    check_parents(m)
+}
+
+/// The parent links of the file end: a child names its parent by name and digest, the entry of the file that has
+/// both (a parent the file does not hold is no link here), and no entry is its own ancestor. Each chain is walked
+/// at most as many steps as the file has entries, so a loop is found, never followed.
+fn check_parents(m: &Manifest) -> Result<(), CacheError> {
+    let at: HashMap<String, usize> = m
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| Some((slotfile::cache_name_key(e.name.as_deref()?), i)))
+        .collect();
+    let parent_of = |i: usize| -> Option<usize> {
+        let p = m.entries[i].parent.as_ref()?;
+        at.get(&slotfile::cache_name_key(&p.name))
+            .copied()
+            .filter(|&j| m.entries[j].digest == p.digest)
+    };
+    for start in 0..m.entries.len() {
+        let mut at_step = start;
+        for _ in 0..m.entries.len() {
+            match parent_of(at_step) {
+                None => break,
+                Some(next) if next == start => {
+                    return Err(CacheError::ParentCycle {
+                        name: cut(m.entries[start].name.as_deref().unwrap_or_default()),
+                    });
+                }
+                Some(next) => at_step = next,
+            }
         }
     }
     Ok(())
@@ -3109,7 +3150,12 @@ impl CacheWriter {
                     reason,
                 });
             }
-            if self.entries.iter().any(|e| e.name.as_ref() == Some(name)) {
+            let key = slotfile::cache_name_key(name);
+            if self.entries.iter().any(|e| {
+                e.name
+                    .as_deref()
+                    .is_some_and(|n| slotfile::cache_name_key(n) == key)
+            }) {
                 return Err(CacheError::EntryNameDuplicate { name: cut(name) });
             }
         }

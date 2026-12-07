@@ -948,6 +948,22 @@ pub(crate) struct Slot {
     media_ms: f64,
     /// The clock the arrivals' gaps read: `Instant::now`, and a test's own.
     clock: fn() -> Instant,
+    /// The quantum a prompt run for a slot action is cut on ([`interleaves`]): the engine's, while another slot
+    /// is generating, set by the engine thread before each action runs ([`crate::worker`]); `None` runs the
+    /// prompt in one go, as a request's is when no other slot is busy.
+    pub(crate) pace: Option<NonZeroUsize>,
+}
+
+/// The quantum a prompt call of `n` ids (the prompt and the answer's lead the call carries), whose cache kept
+/// `cache_n`, runs in, one call a round: the `quantum` (the engine's, and only while another slot is busy generating)
+/// when more than one quantum of the call (`cache_n..n-1`) is left. The one rule of the requests' prompts
+/// ([`crate::worker`]) and of a fork's ([`Slot::fork`]): they advance in the same units.
+pub(crate) fn interleaves(
+    quantum: Option<NonZeroUsize>,
+    n: usize,
+    cache_n: usize,
+) -> Option<NonZeroUsize> {
+    quantum.filter(|q| n.saturating_sub(1 + cache_n) > q.get())
 }
 
 /// [`Timings::cache_refused`]: the engine could not take a named cache back
@@ -1040,6 +1056,7 @@ impl Slot {
             from_named: vec![false; n],
             media_ms: 0.0,
             clock: Instant::now,
+            pace: None,
         }
     }
 
@@ -2794,9 +2811,7 @@ impl Slot {
                 Err(why) => return Err(LoadRefused::Engine { name: i.name, why }),
             }
         }
-        let names: std::collections::HashSet<&str> =
-            taken.iter().map(|t| t.name.as_str()).collect();
-        let pinned = self.cache.pinned_bytes_but(&names);
+        let pinned = self.cache.pinned_bytes_but(&keys);
         let bytes: u64 = taken.iter().map(|t| t.state.n_bytes()).sum();
         if pinned + bytes > self.cache.budget() {
             return Err(LoadRefused::OverBudget {
@@ -2853,7 +2868,7 @@ impl Slot {
                     if let Some(meta) = meta {
                         self.cache.annotate(id, meta);
                     }
-                    if let Some(parent) = parent_name
+                    if let Some(parent) = parent_name.clone()
                         && !parent_digest.is_empty()
                     {
                         links.push((id, parent, parent_digest));
@@ -2864,6 +2879,9 @@ impl Slot {
                         tokens,
                         bytes,
                         prefixes,
+                        // Not linked until the load's links are made, below; a parent the file gives no
+                        // digest for cannot be.
+                        parent: parent_name.clone().map(|n| (n, false)),
                     });
                 }
                 Err(r) => {
@@ -2887,7 +2905,10 @@ impl Slot {
             }
         }
         for (child, parent, digest) in links {
-            self.cache.link_filed_parent(child, &parent, &digest);
+            let linked = self.cache.link_filed_parent(child, &parent, &digest);
+            if let Some(f) = placed.iter_mut().find(|f| f.id == child) {
+                f.parent = Some((parent, linked));
+            }
         }
         Ok(FileLoad { placed, evicted })
     }

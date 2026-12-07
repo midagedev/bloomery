@@ -4,12 +4,24 @@
 //! A fork is one request with nothing generated on one reserved slot
 //! ([`Slot::fork`]): the parent is restored through the same reuse a request
 //! runs ([`Gen::open`]), the appended ids are fed through the same prompt
-//! calls ([`Gen::prompt_whole`]), the slot's state is snapshotted and kept as
+//! calls (the whole in one go, or, while another slot is generating and the
+//! engine names a quantum, as calls a round each on the quantum's grid, the
+//! decode rounds of the busy slots between them: [`Slot::fork_call`], the
+//! pieces [`crate::worker`] runs), the slot's state is snapshotted and kept as
 //! a pinned, named cache ([`Slot::keep_named`]) that carries what a request
 //! by name needs ([`NamedMeta`]). Every refusal that can be known before the
-//! engine moves is made before it does ([`Slot::fork`]'s first steps); one
-//! met later (the parent would not come back, the cache has no room for the
-//! state) leaves the slot holding nothing, so no half state is left behind.
+//! engine moves is made before it does ([`Slot::fork`]'s first steps, the
+//! context's bound among them, read from the slot's own prompt end), and
+//! leaves the slot as it was; one met later (the parent would not come back,
+//! the cache has no room for the state, the client left) leaves the slot
+//! holding nothing, so no half state is left behind.
+//!
+//! Which engine errors stay fatal: every one the engine gives a call the fork
+//! made. [`EngineError`] carries no kind, so the server cannot tell a device
+//! fault from a call the engine declined, and a faulted device must not go on
+//! serving. What a fork can foresee, the server refuses itself before the
+//! engine is asked (the context, the parent, the name, the budget); an engine
+//! error past that is the engine's, as in any request.
 //!
 //! A request that names its cache carries a [`CacheAsk`]: after reuse the
 //! engine thread checks that the cache's rows came back ([`Slot::check_named`])
@@ -21,15 +33,22 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use super::{Gen, GenParams, Kept, NAMED_DROPPED, NAMED_KEPT, Slot, ms_since};
+use super::{
+    Gen, GenParams, Kept, NAMED_DROPPED, NAMED_KEPT, Prompt as Calls, Slot, interleaves, ms_since,
+};
+use crate::api::Client;
 use crate::engine::{EngineError, Sampler, StateError};
 use crate::media::{Held, MediaFeed};
 use crate::promptcache::{NamedMeta, Naming, Parent, Refused};
 use crate::slotfile::valid_cache_name;
 
-/// The most bytes of JSON text one named cache's messages may hold (about
-/// four 8-megapixel photographs as data URLs).
-pub(crate) const MESSAGES_MAX_BYTES: usize = 64 << 20;
+/// The most bytes of JSON text one named cache's messages may hold: the cap a cache file's entry holds
+/// ([`crate::cachefile::MESSAGES_MAX`], 4 MiB), the one cap for a fork and for a save, so a cache a fork made
+/// can always be saved. A fork past it is refused at fork time by name. The container keeps its `messages`
+/// inside a manifest that every listing reads whole ([`crate::cachefile::MANIFEST_MAX`]), which is what the
+/// bound serves: raising it for forks alone would make caches that cannot be saved, and raising the
+/// container's would make a listing read what no listing is sized for.
+pub(crate) const MESSAGES_MAX_BYTES: usize = crate::cachefile::MESSAGES_MAX;
 
 /// The most bytes of JSON text every named cache's messages hold together, as
 /// many as `response_store.rs` keeps of the responses it holds.
@@ -55,6 +74,8 @@ pub(crate) struct Refusal {
     pub message: String,
     /// The request may succeed later as it is: the answer carries `Retry-After`.
     pub retry_after: bool,
+    /// Fields of the error object beside the message, as the numbers a client reads (`tokens`, `ctx_max`).
+    pub extra: Vec<(&'static str, Value)>,
 }
 
 impl std::fmt::Display for Refusal {
@@ -70,7 +91,14 @@ impl Refusal {
             code,
             message,
             retry_after: false,
+            extra: Vec::new(),
         }
+    }
+
+    /// The same refusal with one more field in its error object.
+    fn with(mut self, key: &'static str, v: impl Into<Value>) -> Refusal {
+        self.extra.push((key, v.into()));
+        self
     }
 
     /// A refusal that a later try may not meet.
@@ -110,7 +138,7 @@ pub(crate) enum ForkFrom {
 }
 
 /// A fork, as the HTTP thread prepared it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct ForkJob {
     pub name: String,
     pub overwrite: bool,
@@ -127,6 +155,9 @@ pub(crate) struct ForkJob {
     pub messages: Option<Arc<[Value]>>,
     pub messages_bytes: usize,
     pub render: Option<Arc<serde_json::Map<String, Value>>>,
+    /// The fork's connection: a fork whose client has left stops between its prompt's calls
+    /// ([`Slot::fork_call`]).
+    pub client: Arc<Client>,
 }
 
 /// What a fork made.
@@ -140,6 +171,36 @@ pub(crate) struct Forked {
     pub encode_ms: f64,
     pub prefill_ms: f64,
     pub snapshot_ms: f64,
+}
+
+/// Where a fork is after a piece of its work: made, or going on as calls the engine thread runs a round each.
+pub(crate) enum Forking {
+    Done(Forked),
+    /// Boxed: the run holds a generation and its plan, far larger than the answer of a made fork.
+    More(Box<ForkRun>),
+}
+
+/// A fork whose prompt goes on as calls ([`Slot::fork_call`]): what the engine thread holds between them. The
+/// slot stays reserved and holds the rows fed so far.
+pub(crate) struct ForkRun {
+    job: Arc<ForkJob>,
+    parent_name: Option<String>,
+    /// The positions of the parent: what the fork appends to.
+    parent_tokens: usize,
+    restore_ms: f64,
+    /// The engine time of the calls that fed an image, so far.
+    encode_ms: f64,
+    /// The prompt's engine time; read from the generation when its last call has run.
+    prompt_ms: f64,
+    /// The generation that runs the prompt and the calls left of it, while any are.
+    calls: Option<(Gen, Calls)>,
+}
+
+impl ForkRun {
+    /// The fork this run is of.
+    pub(crate) fn job(&self) -> &Arc<ForkJob> {
+        &self.job
+    }
 }
 
 /// Why a fork made nothing.
@@ -182,6 +243,48 @@ fn no_cache() -> Refusal {
     )
 }
 
+/// A fork that would not leave room in the context for the items that follow it: `tokens` positions, `parent_tokens`
+/// of them its parent's, in a context of `ctx_max` (`cache_too_long`). The one owner of the bound and its words:
+/// the HTTP thread asks it of what it knows (the whole prompt, or the tail a slot parent gets), the engine thread
+/// of the whole, with the slot parent's own prompt end.
+pub(crate) fn too_long(tokens: usize, ctx_max: usize, parent_tokens: usize) -> Refusal {
+    Refusal::new(
+        400,
+        "cache_too_long",
+        format!(
+            "the fork holds {tokens} positions ({parent_tokens} of its parent and {} appended) and the \
+             context holds {ctx_max}; it must leave room for the items that follow it",
+            tokens - parent_tokens
+        ),
+    )
+    .with("tokens", tokens)
+    .with("ctx_max", ctx_max)
+    .with("parent_tokens", parent_tokens)
+    .with("appended_tokens", tokens - parent_tokens)
+}
+
+/// The parent a fork was checked against is not there any more: cleared or replaced while the fork `when` (waited
+/// or ran).
+fn parent_gone(name: &str, when: &str) -> Refusal {
+    Refusal::new(
+        404,
+        "cache_not_found",
+        format!(
+            "the parent {name:?} was cleared or replaced while the fork {when}; nothing was made"
+        ),
+    )
+}
+
+/// The client of a fork left before it was made: nobody reads the answer, the slot is reset and nothing is kept.
+fn cancelled() -> Refusal {
+    Refusal::new(
+        499,
+        "cache_fork_cancelled",
+        "the client left before the fork was made; its rows were dropped and nothing was kept"
+            .to_owned(),
+    )
+}
+
 impl Slot {
     /// Notes of `slot`'s request that it started from a named cache and did not
     /// ask to keep its own end: its state is not copied at the request's end
@@ -202,7 +305,12 @@ impl Slot {
     /// refusal of the engine to take the cache back ([`NAMED_KEPT`],
     /// [`NAMED_DROPPED`]) is told apart from a cache that is gone and from
     /// one the reuse could not bring whole.
-    pub(crate) fn check_named(&self, ask: &CacheAsk, kept: &Kept) -> Result<(), Refusal> {
+    pub(crate) fn check_named(
+        &self,
+        ask: &CacheAsk,
+        kept: &Kept,
+        reuse: bool,
+    ) -> Result<(), Refusal> {
         if kept.cache_n >= ask.tokens {
             return Ok(());
         }
@@ -233,6 +341,16 @@ impl Slot {
                 "cache_not_found",
                 format!("the cache {name:?} was cleared or replaced since the request was read"),
             )),
+            _ if !reuse => Err(Refusal::new(
+                409,
+                "cache_miss",
+                format!(
+                    "the request set cache_prompt to false, which turns the reuse of cached rows off, so it \
+                     kept {} of the {} positions of the cache {name:?}: no request ran; a request that \
+                     names a cache leaves cache_prompt unset",
+                    kept.cache_n, ask.tokens
+                ),
+            )),
             _ => Err(Refusal::new(
                 409,
                 "cache_miss",
@@ -257,13 +375,17 @@ impl Slot {
     /// and reserved: see the module's text. The refusals known before the
     /// engine moves come first (the cache is off, the name is taken or not a
     /// name, the parent is gone or changed, the messages' bounds, the pinned
-    /// states leave no room at all); a fork that fails after that leaves the
-    /// slot holding nothing and the cache as it was.
+    /// states leave no room at all, the slot holds no prompt to fork from or the
+    /// whole would pass the context, the client has left): the slot is as it was. A fork
+    /// that fails after that leaves the slot holding nothing and the cache as it
+    /// was. The prompt runs in one go or, when it is to interleave
+    /// ([`Slot::pace`]), as the calls of a [`ForkRun`] that [`Slot::fork_call`]
+    /// goes on with.
     pub(crate) fn fork(
         &mut self,
-        job: &ForkJob,
+        job: &Arc<ForkJob>,
         sampler: Option<Sampler>,
-    ) -> Result<Forked, ForkFail> {
+    ) -> Result<Forking, ForkFail> {
         if !self.cache.enabled() {
             return Err(no_cache().into());
         }
@@ -278,15 +400,7 @@ impl Slot {
         let parent_name = match &job.from {
             ForkFrom::Named { name, id, tokens } => {
                 if self.cache.pinned_tokens(*id) != Some(*tokens) {
-                    return Err(Refusal::new(
-                        404,
-                        "cache_not_found",
-                        format!(
-                            "the parent {name:?} was cleared or replaced while the fork waited; \
-                             nothing was made"
-                        ),
-                    )
-                    .into());
+                    return Err(parent_gone(name, "waited").into());
                 }
                 Some(name.clone())
             }
@@ -315,17 +429,79 @@ impl Slot {
             })
             .into());
         }
+        let (parent_tokens, held) = self.fork_prompt(job)?;
+        if job.client.check().is_err() {
+            return Err(cancelled().into());
+        }
         let cur = self.cur;
         self.settle(cur)?;
         self.media_ms = 0.0;
-        let (restore_ms, prompt_ms, held, parent_tokens) = match self.feed(job, sampler) {
-            Ok(fed) => fed,
-            Err(fail) => return Err(self.forgotten(fail)),
+        let mut run = ForkRun {
+            job: Arc::clone(job),
+            parent_name,
+            parent_tokens,
+            restore_ms: 0.0,
+            encode_ms: 0.0,
+            prompt_ms: 0.0,
+            calls: None,
         };
-        let encode_ms = self.take_media_ms().min(prompt_ms);
+        if let Err(fail) = self.open_prompt(&mut run, held, sampler) {
+            return Err(self.forgotten(fail));
+        }
+        if run.calls.is_some() {
+            return Ok(Forking::More(Box::new(run)));
+        }
+        self.finish(run)
+    }
+
+    /// The next call of a fork that goes on as calls, on the selected slot: the client is asked
+    /// first (a fork whose client has left ends here, its slot reset, nothing kept), then the call runs, and
+    /// the fork is made when it was the last. The calls are the ones a request's prompt runs
+    /// ([`Gen::prompt_call`]), so the fork advances in the units the busy slots' requests do.
+    pub(crate) fn fork_call(&mut self, mut run: Box<ForkRun>) -> Result<Forking, ForkFail> {
+        if run.job.client.check().is_err() {
+            return Err(self.forgotten(cancelled().into()));
+        }
+        let (mut walk, mut plan) = run.calls.take().expect(
+            "a fork goes on only while it holds calls: Slot::fork hands on a run with calls alone",
+        );
+        // What other slots' prompts added to the image clock since the last call is not this fork's.
+        self.take_media_ms();
+        let more = match walk.prompt_call(self, &mut plan, &mut |_| Ok(())) {
+            Ok(more) => more,
+            Err(e) => return Err(self.forgotten(e.into())),
+        };
+        run.encode_ms += self.take_media_ms();
+        if more {
+            run.calls = Some((walk, plan));
+            return Ok(Forking::More(run));
+        }
+        run.prompt_ms = walk.timings().prompt_ms;
+        self.finish(*run)
+    }
+
+    /// The fork made from the slot's state: the parent still what the fork was checked against (a load or a clear
+    /// that ran while the calls did may have replaced it), the state snapshotted and kept as the named cache.
+    fn finish(&mut self, run: ForkRun) -> Result<Forking, ForkFail> {
+        let ForkRun {
+            job,
+            parent_name,
+            parent_tokens,
+            restore_ms,
+            encode_ms,
+            prompt_ms,
+            ..
+        } = run;
+        if let ForkFrom::Named { name, id, tokens } = &job.from
+            && self.cache.pinned_tokens(*id) != Some(*tokens)
+        {
+            return Err(self.forgotten(parent_gone(name, "ran").into()));
+        }
+        let encode_ms = encode_ms.min(prompt_ms);
         let t = Instant::now();
-        match self.keep_fork(job, parent_name, held) {
-            Ok((id, tokens, bytes)) => Ok(Forked {
+        let held = self.held.clone();
+        match self.keep_fork(&job, parent_name, held, parent_tokens) {
+            Ok((id, tokens, bytes)) => Ok(Forking::Done(Forked {
                 id,
                 tokens,
                 appended: tokens - parent_tokens,
@@ -334,19 +510,16 @@ impl Slot {
                 encode_ms,
                 prefill_ms: prompt_ms - encode_ms,
                 snapshot_ms: ms_since(t),
-            }),
+            })),
             Err(fail) => Err(self.forgotten(fail)),
         }
     }
 
-    /// The prompt of a fork on the selected slot: the parent restored, the rest
-    /// fed. The cache work's ms, the prompt calls' ms, the positions the slot
-    /// holds and the positions of the parent.
-    fn feed(
-        &mut self,
-        job: &ForkJob,
-        sampler: Option<Sampler>,
-    ) -> Result<(f64, f64, Held, usize), ForkFail> {
+    /// The positions of the fork's parent and the whole prompt the slot is to hold, read before the engine
+    /// moves: the refusals that leave the slot as it was. The whole is held to the context here, on
+    /// the engine thread, where a slot parent's prompt end is known: the HTTP thread can only
+    /// see the tail it appends.
+    fn fork_prompt(&self, job: &ForkJob) -> Result<(usize, Held), ForkFail> {
         let parent_tokens = match &job.from {
             ForkFrom::Named { tokens, .. } => *tokens,
             ForkFrom::Nothing => 0,
@@ -369,16 +542,33 @@ impl Slot {
             )
             .into());
         }
+        let ctx_max = self.engine.ctx_max();
+        if held.ids.len() >= ctx_max {
+            return Err(too_long(held.ids.len(), ctx_max, parent_tokens).into());
+        }
+        Ok((parent_tokens, held))
+    }
+
+    /// The prompt of a fork on the selected slot: the parent restored, the rest fed in one go, or planned as
+    /// the calls of `run` when it is to interleave ([`interleaves`] with [`Slot::pace`], the rule a request's
+    /// prompt follows). The engine moves from here.
+    fn open_prompt(
+        &mut self,
+        run: &mut ForkRun,
+        held: Held,
+        sampler: Option<Sampler>,
+    ) -> Result<(), ForkFail> {
+        let job = Arc::clone(&run.job);
         if matches!(job.from, ForkFrom::Slot { .. }) {
             // The sequence is the parent: cut to the prompt's end, then the
             // tail (if any) is fed by the request's own steps.
-            self.cut_to(parent_tokens)?;
-            if held.ids.len() == parent_tokens {
-                return Ok((0.0, 0.0, self.held.clone(), parent_tokens));
+            self.cut_to(run.parent_tokens)?;
+            if held.ids.len() == run.parent_tokens {
+                return Ok(());
             }
         }
-        let mut run = Gen::new(self, sampler, held.ids.len(), &job.p);
-        let kept = run.open(self, &held, &job.p)?;
+        let mut walk = Gen::new(self, sampler, held.ids.len(), &job.p);
+        let kept = walk.open(self, &held, &job.p)?;
         if let ForkFrom::Named { name, id, tokens } = &job.from {
             let ask = CacheAsk {
                 name: name.clone(),
@@ -386,12 +576,22 @@ impl Slot {
                 tokens: *tokens,
                 keep: true,
             };
-            self.check_named(&ask, &kept)?;
+            self.check_named(&ask, &kept, job.p.cache_prompt)?;
         }
-        let t = Instant::now();
-        run.prompt_whole(self, &held.ids, &job.feeds, kept, &job.p, &mut |_| Ok(()))?;
-        let ms = ms_since(t);
-        Ok((kept.cache_ms, ms, self.held.clone(), parent_tokens))
+        run.restore_ms = kept.cache_ms;
+        match interleaves(self.pace, held.ids.len() + walk.lead_len(), kept.cache_n) {
+            Some(q) => {
+                let plan = walk.plan(self, held.ids.clone(), job.feeds.clone(), kept, q, false)?;
+                run.calls = Some((walk, plan));
+            }
+            None => {
+                let t = Instant::now();
+                walk.prompt_whole(self, &held.ids, &job.feeds, kept, &job.p, &mut |_| Ok(()))?;
+                run.prompt_ms = ms_since(t);
+                run.encode_ms = self.take_media_ms();
+            }
+        }
+        Ok(())
     }
 
     /// The positions of the selected slot's last prompt: where a fork of the
@@ -443,6 +643,7 @@ impl Slot {
         job: &ForkJob,
         parent_name: Option<String>,
         held: Held,
+        parent_tokens: usize,
     ) -> Result<(u64, usize, u64), ForkFail> {
         let tokens = held.len();
         match self.engine.snapshot_size() {
@@ -494,11 +695,8 @@ impl Slot {
             }),
             _ => None,
         };
-        let appended = tokens
-            - match &job.from {
-                ForkFrom::Named { tokens, .. } => *tokens,
-                _ => 0,
-            };
+        // What the answer says and what `GET /cache` lists: one number.
+        let appended = tokens - parent_tokens;
         let meta = NamedMeta {
             held: held.clone(),
             messages: job.messages.clone(),
@@ -519,3 +717,7 @@ impl Slot {
         Ok((id, tokens, bytes))
     }
 }
+
+#[cfg(test)]
+#[path = "forkjob_tests.rs"]
+mod tests;

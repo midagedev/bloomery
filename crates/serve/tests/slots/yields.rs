@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use serve::{
-    CacheNote, Decoder, Engine, EngineError, MockEngine, MockTokenizer, SavedState, StateError,
-    Tokenizer,
+    CacheNote, Decoder, Engine, EngineError, MockEngine, MockTokenizer, Saved, SavedState,
+    StateError, Tokenizer,
 };
 
 use super::{BOUND, completion, post_bg, start_n};
@@ -209,6 +209,21 @@ impl Engine for Yielding {
     fn save_state(&self, out: &mut dyn Write) -> Result<SavedState, StateError> {
         self.inner.save_state(out)
     }
+    fn restore_state(&mut self, input: &mut dyn std::io::Read) -> Result<SavedState, StateError> {
+        self.inner.restore_state(input)
+    }
+    fn cache_ram(&self) -> u64 {
+        self.inner.cache_ram()
+    }
+    fn snapshot_size(&self) -> Result<Option<u64>, StateError> {
+        self.inner.snapshot_size()
+    }
+    fn snapshot(&self) -> Result<Arc<dyn Saved>, StateError> {
+        self.inner.snapshot()
+    }
+    fn resume(&mut self, state: &Arc<dyn Saved>) -> Result<(), StateError> {
+        self.inner.resume(state)
+    }
     fn prefill_splits(&self, _first: usize, _end: usize, marks: &[usize]) -> Vec<usize> {
         marks.to_vec()
     }
@@ -396,6 +411,69 @@ fn hw_a_long_prompt_runs_a_call_a_round_beside_a_decoding_stream() {
     }
     assert_eq!(a.json()["tokens"], alone(A, 40), "A");
     assert_eq!(b.json()["tokens"], alone(B5, 6), "B");
+}
+
+/// A fork's prompt is a prompt: with a stream decoding on the other slot, a fork of five quanta runs as
+/// five calls of its own, a decode round of the stream between each two, so the stream's client is
+/// served while the fork runs and not after it (the fork used to run its whole prompt in one go on the
+/// engine thread, every other slot's decode waiting out all of it). The fork's cache is the one the
+/// same fork alone makes (its tokens), and the stream gives the ids it gives alone. Mutant: the fork
+/// feeds its prompt whole ([`Slot::fork`] taking `prompt_whole` where it plans).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_forks_prompt_runs_a_call_a_round_beside_a_decoding_stream() {
+    let fork_body = json!({"name": "f", "append": {"prompt": B5}});
+    // The fork alone, on the same engine: its tokens, and one call per quantum-free run.
+    let alone_log = new_log();
+    let mut e = Yielding::new(Some(Q), &alone_log);
+    e.inner = e.inner.with_cache_ram(1 << 20);
+    let (addr, alone_log) = serve(e, None);
+    let r = post(addr, "/cache/fork", &fork_body);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let tokens = r.json()["tokens"].clone();
+    assert_eq!(
+        pieces(&calls(&alone_log), 0).iter().sum::<usize>(),
+        5 * Q,
+        "the fork alone feeds its prompt call's ids once (the last id is the decode's): {:?}",
+        calls(&alone_log)
+    );
+
+    let log = new_log();
+    let mut e = Yielding::new(Some(Q), &log);
+    e.inner = e.inner.with_cache_ram(1 << 20);
+    e.slow = Some((0, Duration::from_millis(20)));
+    let (addr, log) = serve(e, None);
+    let a = post_bg(addr, completion(A, 40));
+    // The stream is decoding before the fork is sent.
+    let t = Instant::now();
+    while !calls(&log).contains(&Call::Next { slot: 0 }) {
+        assert!(t.elapsed() < BOUND, "A never decoded");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let fork = post(addr, "/cache/fork", &fork_body);
+    assert_eq!(fork.status, 200, "{}", fork.body);
+    let a = a.join().expect("a");
+    assert_eq!(a.status, 200, "{}", a.body);
+    let calls = calls(&log);
+    assert_eq!(fork.json()["tokens"], tokens, "the fork's own tokens");
+    let at: Vec<usize> = (0..calls.len())
+        .filter(|&i| matches!(calls[i], Call::Pre { slot: 1, .. }))
+        .collect();
+    assert_eq!(
+        pieces(&calls, 1).iter().sum::<usize>(),
+        5 * Q,
+        "the fork feeds its prompt call's ids once: {calls:?}"
+    );
+    assert!(at.len() > 1, "the fork ran as calls: {calls:?}");
+    for w in at.windows(2) {
+        assert!(
+            calls[w[0]..w[1]].contains(&Call::Next { slot: 0 }),
+            "no decode round of the stream between the fork's calls at {} and {}: {calls:?}",
+            w[0],
+            w[1]
+        );
+    }
+    assert_eq!(a.json()["tokens"], alone(A, 40), "the stream");
 }
 
 /// A prompt alone, no other slot busy, makes the engine calls it makes on an

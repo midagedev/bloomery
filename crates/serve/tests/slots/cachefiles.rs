@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use serve::cachefile::{Build, CacheRoot, EntryKind, EntrySpec, Messages, SaveOptions};
+use serve::cachefile::{Build, CacheRoot, EntryKind, EntrySpec, Messages, Parent, SaveOptions};
 use serve::flag::ApiKeys;
 use serve::media::Held;
 use serve::{FileHooks, MockEngine, SlotConfig};
@@ -404,9 +404,11 @@ fn hw_cache_load_over_budget_loses_nothing_and_names_pick() {
     // Room for one of the two, not both: the state of a is 16 + 4 * tokens bytes.
     let (bytes_a, bytes_b) = (16 + 4 * t_a, 16 + 4 * t_b);
     let (addr, hooks) = start_hooked(&dir, bytes_a.max(bytes_b) + 8);
+    // PIN(2026-12-08): the lead's decision after the fork review — one status for one meaning; the route
+    // has not shipped in a release. `cache_over_budget` is 413 here as on `POST /cache/fork` (was 422).
     let e = refused(
         &load(addr, &json!({"file": "both"})),
-        422,
+        413,
         "cache_over_budget",
         "nothing was evicted",
     );
@@ -425,9 +427,10 @@ fn hw_cache_load_over_budget_loses_nothing_and_names_pick() {
     assert_eq!(v["skipped"][0]["name"], "b", "{v}");
     assert_eq!(named(addr), ["a"]);
     // A pinned cache is never evicted for another: b does not fit beside a, and a stays.
+    // PIN(2026-12-08): as above, 413 (was 422).
     let e = refused(
         &load(addr, &json!({"file": "fb"})),
-        422,
+        413,
         "cache_over_budget",
         "pinned",
     );
@@ -1448,6 +1451,55 @@ fn crafted(dir: &Path, file: &str, entries: &[(Option<&str>, Vec<u32>, &[u8])]) 
     w.finish().unwrap_or_else(|e| panic!("finish: {e}"));
 }
 
+/// A cache file made by hand whose one entry, `name`, is its own parent: the digest it names is the digest
+/// of an entry of the same ids and state, which a probe file of the same entry tells.
+fn crafted_cycle(dir: &Path, file: &str, name: &str) {
+    let root = CacheRoot::new(dir).unwrap_or_else(|e| panic!("root: {e}"));
+    let build = || Build {
+        version: "test".to_owned(),
+        git: "test".to_owned(),
+    };
+    let entry = |parent: Option<Parent>| {
+        let mut spec = EntrySpec::new(EntryKind::Prompt);
+        spec.name = Some(name.to_owned());
+        spec.pinned = true;
+        spec.parent = parent;
+        spec
+    };
+    let ids = Held::from(vec![5, 6, 7]);
+    let probe = root
+        .create(
+            file,
+            &SaveOptions::new(1 << 20),
+            MockEngine::new(4096).own_identity(),
+            build(),
+        )
+        .unwrap_or_else(|e| panic!("create: {e}"));
+    let probe = probe
+        .begin_entry(entry(None), &ids)
+        .and_then(|ew| ew.finish())
+        .unwrap_or_else(|e| panic!("entry: {e}"));
+    let digest = probe.last_digest().expect("the entry's digest").to_owned();
+    drop(probe);
+    fs::remove_file(file_path(dir, file)).ok();
+    let w = root
+        .create(
+            file,
+            &SaveOptions::new(1 << 20),
+            MockEngine::new(4096).own_identity(),
+            build(),
+        )
+        .unwrap_or_else(|e| panic!("create: {e}"));
+    let parent = Parent {
+        name: name.to_owned(),
+        digest,
+    };
+    w.begin_entry(entry(Some(parent)), &ids)
+        .and_then(|ew| ew.finish())
+        .and_then(|w| w.finish())
+        .unwrap_or_else(|e| panic!("finish: {e}"));
+}
+
 /// The refusal table of `docs/serving.md`: each `error.type` (first column, back-ticked words) with the
 /// statuses its rows give (second column).
 fn documented_codes() -> BTreeMap<String, BTreeSet<u16>> {
@@ -1523,6 +1575,7 @@ fn hw_cache_refusal_table_is_what_the_routes_answer() {
     fs::rename(dir.join("old.bin"), file_path(&dir, "oldslot")).expect("an old slot file");
     crafted(&dir, "unnamed", &[(None, vec![5, 6, 7], b"")]);
     crafted(&dir, "overctx", &[(Some("big"), vec![5; 5000], b"")]);
+    crafted_cycle(&dir, "cycle", "loop");
     crafted(
         &dir,
         "junk",
@@ -1605,6 +1658,7 @@ fn hw_cache_refusal_table_is_what_the_routes_answer() {
             "cache_entry_unnamed",
         ),
         (load(good, &json!({"file": "overctx"})), "cache_over_ctx"),
+        (load(good, &json!({"file": "cycle"})), "cache_parent_cycle"),
         (
             save(good, &json!({"slot": 0, "name": "base", "file": "work"})),
             "cache_exists",

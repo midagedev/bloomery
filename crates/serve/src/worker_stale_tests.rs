@@ -97,6 +97,7 @@ impl Rig {
             sh,
             active: Vec::new(),
             prompting: Vec::new(),
+            resuming: Vec::new(),
             quantum: None,
             turns,
             ended: Vec::new(),
@@ -391,6 +392,7 @@ fn an_action_between_the_deferral_and_the_request_keeps_what_it_left() {
                 reply: Box::new(move || {
                     let _ = tx.send(());
                 }),
+                more: None,
             }),
             drops: erases,
         };

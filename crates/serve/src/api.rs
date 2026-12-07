@@ -4798,7 +4798,7 @@ impl Client {
     }
 
     /// Ends the request at its next check, as a client that went away does.
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         *relock(&self.gone) = true;
     }
 
@@ -4942,23 +4942,59 @@ fn on_engine_within(
     drops: bool,
     run: impl FnOnce(&mut Slot) -> (Result<Value, ApiError>, Option<EngineError>) + Send + 'static,
 ) -> Result<Value, ApiError> {
+    on_engine_steps(state, wait, what, drops, move |slot| {
+        let (answer, failure) = run(slot);
+        Step::Done(answer, failure)
+    })
+}
+
+/// What an action's run on the engine thread comes to: its answer and the engine's failure, if any (the
+/// action's end), or the next piece of it ([`Acted::more`]): the engine thread runs the pieces a round each, the
+/// slots still reserved, and the answer is the last piece's.
+enum Step<E> {
+    Done(Result<Value, E>, Option<EngineError>),
+    More(NextStep<E>),
+}
+
+/// The next piece of an action that goes on over rounds ([`Step::More`]).
+type NextStep<E> = Box<dyn FnOnce(&mut Slot) -> Step<E> + Send>;
+
+/// `step` as the board's [`Acted`]: its answer sent to `tx` at the end, its next piece handed on.
+fn acted_of<E: Send + 'static>(step: Step<E>, tx: mpsc::Sender<Result<Value, E>>) -> Acted {
+    match step {
+        Step::Done(answer, failure) => Acted {
+            failure,
+            reply: Box::new(move || {
+                let _ = tx.send(answer);
+            }),
+            more: None,
+        },
+        Step::More(next) => Acted {
+            failure: None,
+            reply: Box::new(|| ()),
+            more: Some(Box::new(move |slot: &mut Slot| acted_of(next(slot), tx))),
+        },
+    }
+}
+
+/// [`on_engine_within`] for an action that may go on over rounds ([`Step::More`]); the board's refusals are
+/// `E`'s too.
+fn on_engine_steps<E: From<ApiError> + Send + 'static>(
+    state: &State,
+    wait: Duration,
+    what: Reserve,
+    drops: bool,
+    run: impl FnOnce(&mut Slot) -> Step<E> + Send + 'static,
+) -> Result<Value, E> {
     if let Some(reason) = state.fatal() {
-        return Err(dead_engine(&reason));
+        return Err(dead_engine(&reason).into());
     }
     if let Some(cause) = state.stopping() {
-        return Err(stopping_gate(&cause));
+        return Err(stopping_gate(&cause).into());
     }
     let (tx, rx) = mpsc::channel();
     let action = Action {
-        run: Box::new(move |slot: &mut Slot| {
-            let (answer, failure) = run(slot);
-            Acted {
-                failure,
-                reply: Box::new(move || {
-                    let _ = tx.send(answer);
-                }),
-            }
-        }),
+        run: Box::new(move |slot: &mut Slot| acted_of(run(slot), tx)),
         drops,
     };
     let reserved = {
@@ -4973,17 +5009,21 @@ fn on_engine_within(
     let waiting = reserved?;
     state.shared.work.notify_one();
     let Some(id) = waiting else {
-        return rx.recv().unwrap_or_else(|_| Err(engine_gone(state, true)));
+        return rx
+            .recv()
+            .unwrap_or_else(|_| Err(engine_gone(state, true).into()));
     };
     match rx.recv_timeout(wait) {
         Ok(answer) => answer,
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(engine_gone(state, true)),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(engine_gone(state, true).into()),
         Err(mpsc::RecvTimeoutError::Timeout) => {
             let mut b = relock(&state.shared.board);
             if b.withdraw(id).is_none() {
                 // The slots were taken as the bound ran out: the action runs.
                 drop(b);
-                return rx.recv().unwrap_or_else(|_| Err(engine_gone(state, true)));
+                return rx
+                    .recv()
+                    .unwrap_or_else(|_| Err(engine_gone(state, true).into()));
             }
             let mut e = busy(&b, what);
             drop(b);
@@ -4994,7 +5034,7 @@ fn on_engine_within(
                 wait.as_secs_f64(),
                 e.message
             );
-            Err(e)
+            Err(e.into())
         }
     }
 }
@@ -10772,6 +10812,7 @@ mod tests {
                             Acted {
                                 failure: Some(EngineError("the test's failure".to_owned())),
                                 reply: Box::new(|| ()),
+                                more: None,
                             }
                         }),
                         drops: false,
@@ -10829,6 +10870,7 @@ mod tests {
                     Acted {
                         failure: None,
                         reply: Box::new(|| ()),
+                        more: None,
                     }
                 }),
                 drops: false,
@@ -10875,6 +10917,7 @@ mod tests {
                     Acted {
                         failure: called.err(),
                         reply: Box::new(|| ()),
+                        more: None,
                     }
                 }),
                 drops: false,
@@ -11861,6 +11904,7 @@ mod tests {
                 run: Box::new(|_: &mut Slot| Acted {
                     failure: None,
                     reply: Box::new(|| ()),
+                    more: None,
                 }),
                 drops: false,
             };

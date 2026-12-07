@@ -338,12 +338,10 @@ pub(super) fn add(p: &GenParams, o: &Outcome, target: &mut Value) -> Result<(), 
 }
 
 /// The refusal of a `scores: true` request to a route that returns none ([`UNSUPPORTED`]), a 400
-/// `scores_unsupported_route` naming the route; every other request passes. A body that does not
-/// spell `"scores"` is not parsed here.
+/// `scores_unsupported_route` naming the route; every other request passes. The key is read from the
+/// parsed body, never from the text: a key spelled with an escape (`"sc\u006fres"`) is the key.
 pub(super) fn route_refusal(route: &str, req: &Request) -> Result<(), ApiError> {
-    if !UNSUPPORTED.contains(&route)
-        || !std::str::from_utf8(&req.body).is_ok_and(|text| text.contains("\"scores\""))
-    {
+    if !UNSUPPORTED.contains(&route) {
         return Ok(());
     }
     // A body that is no JSON object is the route's own error to name.

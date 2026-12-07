@@ -329,13 +329,15 @@ fn documented_fork_codes() -> BTreeMap<String, BTreeSet<u16>> {
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_the_fork_refusal_table_is_what_the_routes_answer() {
-    /// The rows no gate reaches over HTTP, with what each needs: `cache_busy` 30 s of held slots, a
-    /// conversation past `cache_messages_too_large` needs more than the 64 MiB body bound lets one request
-    /// carry (and a context to hold its ids), `cache_slot_unavailable` an engine that cannot cut a slot
-    /// back to its prompt's end. The unit tests of `fork.rs` and `forkjob.rs` hold their codes.
+    /// The rows no gate reaches over HTTP, with what each needs: `cache_busy` 30 s of held slots,
+    /// `cache_slot_unavailable` an engine that cannot cut a slot back to its prompt's end,
+    /// `cache_fork_cancelled` a client that leaves while the fork's prompt runs (a closed non-streaming
+    /// connection is a FIN the server does not read as gone, and no one reads the answer anyway). The unit
+    /// tests of `fork.rs` and `forkjob.rs` hold their codes. (A conversation past `cache_messages_too_large`
+    /// is reachable: the fork's bound is the 4 MiB a file holds, under the body bound.)
     const NOT_OVER_HTTP: [&str; 3] = [
         "cache_busy",
-        "cache_messages_too_large",
+        "cache_fork_cancelled",
         "cache_slot_unavailable",
     ];
     let dir = fresh_dir("forkfile-table");
@@ -364,6 +366,16 @@ fn hw_the_fork_refusal_table_is_what_the_routes_answer() {
     note(&fork(
         addr,
         &json!({"name": "big", "from": "base", "append": {"messages": [assistant("ok"), long('q', 20000)]}}),
+    ));
+    note(&fork(
+        addr,
+        &json!({"name": "huge", "append": {"messages": [long('q', 5 << 20)]}}),
+    ));
+    note(&post(
+        addr,
+        "/v1/messages",
+        &json!({"model": "m", "max_tokens": 2, "cache": "base", "system": "s",
+                "messages": [{"role": "user", "content": "go"}]}),
     ));
     ok(&fork(
         addr,
