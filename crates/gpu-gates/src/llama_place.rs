@@ -429,12 +429,9 @@ impl Flags {
                 (format!("{arg} {v}"), draft_device(arg, v)?),
             )?;
         } else if is(KV_FLOOR) {
-            once(
-                &mut self.kv_floor,
-                arg,
-                "the K/V floor",
-                kv_floor_value(arg, v)?,
-            )?;
+            // A second `--kv-floor` replaces the first, as `serve::cachepolicy::CachePolicy::add`
+            // does for the four other cache flags and llama-server does for its own.
+            self.kv_floor = Some(kv_floor_value(arg, v)?);
         }
         if is(DEVICE) || is(SPLIT) || is(TENSOR_SPLIT) || is(MAIN_GPU) {
             self.placing.push(format!("{arg} {v}"));
@@ -943,7 +940,10 @@ fn once<T>(slot: &mut Option<T>, flag: &str, what: &str, value: T) -> Result<(),
 
 /// `--kv-floor`'s value as `BLOOMERY_KV_FLOOR` takes it: `off`, or a whole number from 1 to
 /// `u32::MAX`, digits only with no leading zero. The grammar of `serve::cachepolicy::Floor`, which
-/// the pure servers read the flag with; a test of the gate that links both holds the two equal.
+/// the pure servers read the flag with. This module builds under the `gpu` feature, which has no
+/// edge to the serve crate (`bloomery-serve` is optional, behind `deepseek41`, `clef` and
+/// `gemma-embedding2`), so the grammar is written here and held equal, values and refusal text, by
+/// a test of `bind` that links both.
 pub(crate) fn kv_floor_value(flag: &str, value: &str) -> Result<String, GateError> {
     let whole = !value.is_empty()
         && value.bytes().all(|b| b.is_ascii_digit())
@@ -2315,9 +2315,28 @@ mod tests {
                 "{bad}: {e}"
             );
         }
+        // A second flag replaces the first, as the four other cache flags do.
         assert_eq!(
-            refused("--kv-floor 1 --kv-floor 2"),
-            "--kv-floor: the K/V floor is named twice"
+            take(&[
+                "--kv-floor".to_owned(),
+                "1".to_owned(),
+                "--kv-floor".to_owned(),
+                "off".to_owned()
+            ])
+            .map(|(f, _)| f.kv_floor)
+            .map_err(|e| e.to_string()),
+            Ok(Some("off".to_owned())),
+            "the later --kv-floor wins"
+        );
+        assert!(
+            take(&[
+                "--kv-floor".to_owned(),
+                "1".to_owned(),
+                "--kv-floor".to_owned(),
+                "0".to_owned()
+            ])
+            .is_err(),
+            "the later value is held to the grammar too"
         );
         assert_eq!(refused("--kv-floor"), "--kv-floor needs a value");
     }

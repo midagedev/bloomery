@@ -1,0 +1,60 @@
+# RESULT 2026-12-07 (two leased calls, one pair, n = 1; one RTX 5090 600 W, driver 615.71.09; Inkling-2-Small-UD-Q2_K_XL; ctx 98304,
+#   place a, residency mid-p0-s1, plan card_experts=2300 kv_floor=8192; bloomery-serve of d6eec79a5 + the give1 tree, sha256 9faa6c73b5f7;
+#   both calls [cpu-busy 0/1] [other-busy 0/1] [cold 0/1], 0 Xid; call walls 1,313 s (off) and 1,179 s (reset)):
+#   term: L2 wall 575.21 s (off) against 573.65 s (reset) = -0.27 %: inside the predicted -1.6..+0.3. The reset at the start of L2 cost
+#     0.2 ms (moves=0): a long request after a reset is not slower.
+#   noise pairs: S0 tg 38.560 / 38.540 tok/s (-0.05 %), pp 183.82 / 186.18 (+1.28 %); L1 wall 572.96 / 573.28 s (+0.06 %).
+#   (i) S1 against its own S0: reset tg -0.02 %, pp -0.29 % (returns to the fresh numbers, as predicted); off tg +4.22 %, pp +2.55 %
+#     (predicted -1.4..-2.4 %: MISSED, the other way). So S1 under reset reads 4.12 % below S1 under off (tg 38.534 against 40.189).
+#     One pair cannot say whether off's S1 gained from being the server's second short request or reset's restored pool costs.
+#   (iii) the reset before S1: 1,721.6 ms against the predicted 107 ms [derived]: MISSED by 16x; it restored 2,130,706,432 bytes
+#     (197 experts, 4 slots, 48 layers), less than the 2.96 GB the derivation used. S1's wall 5.9 s (off) against 7.8 s (reset).
+#   Decision (lead): the default stays `off`. The card's letter reads decide-in, but the two misses mean the gain the default would
+#     buy is not shown (off's short request was not slower) and the reset adds 1.7 s to the request after a long one. Next: the
+#     reset's phases timed, and a pair with two short requests before and after the long one (the first-request bias taken out).
+# cache046 give1: the pair that decides whether --kv-giveback's default moves to reset (proposal 5.4, spec give1 step 4).
+# One decisive term: the reviewer's worry, a reset at the start of a long request restores experts the request then
+# demotes again. Written before the run. Derived terms the table will carry beside it (none is a measurement yet):
+#  (ii) L2 wall, reset against off: the reset arm's pool falls from 2,300 to ~2,026 over the 98,000-id prompt (274 experts
+#  demoted, proposal 1.1), the off arm's stays at 2,026, so the reset arm runs ~100 more card experts on average
+#  (the time-weighted mean sits late, where the pool is low) x 0.0102 %/expert (R0: pp +2.72 % for 2,300 against 2,034,
+#  docs/cards/cache046-pool.card) = ~1.0 % faster; re-backing ~3 GB of pages past the floor (the off arm keeps them) is
+#  ~6..30 ms of ~600 s. Predicted wall effect -1.6..+0.3 %, centre -1.0 %.
+#  (i) S1 against its own fresh S0: reset 0 within noise (the restored pool is the seeded fresh one); off -1.4..-2.4 %
+#  (R0's slope over 266..274 experts: tg 2.86 %, flat-top reading 1.4 %). Off's effect is inside one pair's noise, so (i) is
+#  a check that reset returns to the fresh numbers, not a number that separates off from reset.
+#  (iii) the reset's wall at the start of S1: 107 ms (2.96 GB over 27.7 GB/s, proposal 1.2); the seat prints it
+#  (`kv_giveback reset wall_ms=`), the base reset (no restore) costs a few ms.
+#  noise: 2.4 % = 1.96 x 0.85 % x sqrt(2), one pair's interval from ink2floor-ab.card's sd 0.85 %; the two noise pairs of
+#  the sitting (S0 of both calls, L1 of both calls: the same request on the same pool, no restore in either) must sit inside it.
+#  wall: per call 40 s load + 7 s S0 + L1 + S1 + L2, each long request 98,000 ids at pp 120..180 tok/s = 540..820 s
+#  [derived: pp 149.6..187 at depth 512 (ink2pp-admit.card, cache046-pool.card), slower with context], so 1.2k..1.7k s a
+#  call, two calls 40..57 min; each call under its own lease, 20..28 min.
+kind: profile
+question: on a server that has just answered a 98,000-id request (and so demoted ~274 card experts for its K/V pages), does a
+  second 98,000-id request run slower with --kv-giveback reset (the pool restored by a reset, then demoted again)
+  than with off (the pool left demoted), and does reset return the short request to the fresh server's numbers?
+term: wall ms of the second long request L2 (98,000 prose ids tiled from the 4,096-id corpus, n_predict 8, cache_prompt
+  false), reset arm against off arm, (reset - off) / off in percent, Inkling-2-Small-UD-Q2_K_XL, one RTX 5090 600 W,
+  bloomery-serve at the serving defaults except --ctx-size 98304 and --kv-giveback, place a, residency mid-p0-s1
+unit: %
+predict: -1.6..+0.3
+condition: two calls of tools/ref/giveback-pair-run.sh (just depth-serve), one a setting, each BLOOMERY_AB_ROUNDS=1 and one arm
+  <tree>:512 of the landed tree's bloomery-serve (built after the last source edit, the freshness walk checks it),
+  DEPTH_SERVE_CTX=98304 DEPTH_SERVE_N=128, DEPTH_SERVE_SERVER_ARGS=--kv-giveback,off and --kv-giveback,reset,
+  BLOOMERY_ARM_BOUND=3000 DEPTH_SERVE_AFTER_BOUND=2800, DEPTH_SERVE_AFTER=tools/ref/giveback-pair-hook.sh with
+  GIVEBACK_PAIR_ARM=off|reset and GIVEBACK_PAIR_BOUND=1500, the corpus the profile's 4,096 ids (the runner's own); the runner's
+  timed request is S0 (512 ids, 128 tokens, the fresh server's short request), the hook then sends L1, S1 (the same 512 ids)
+  and L2; `giveback-pair-run.sh table OFF_LOG RESET_LOG` prints the two calls as one table with the rules. The 5090 alone
+  (no ComfyUI, no /root/bloomery-comfy-hold, no other compute process, checked at each start and end); no [cold],
+  [cpu-busy] or [other-busy] row; both calls' plan lines equal (card_experts 2,290..2,310, kv_floor=8192); the reset call's
+  server log holds one elastic fill record and a `kv_giveback reset wall_ms=` line at the start of S1 and moves=0 at the start
+  of L1 and L2; the off call's log holds none; every PAIR line's prompt_n and cache_n are the ids sent and 0
+decide-in: the second long request is not slower with reset beyond the card's 2.4 %: with (i) met (reset's S1 within 2.4 % of
+  its own fresh S0, tg and pp) and both noise pairs inside 2.4 %, report decide-in for default=reset with the table, the
+  reset wall and the conditions; the round changes no default
+decide-below: faster than -1.6 %: not slower, so the same report, and re-derive the pool's time weighting (later positions
+  carry more of the prompt's wall) before the gain is quoted
+decide-above: above +0.3 %: up to +2.4 % is inside one pair's noise, so one more pair at the other call order before any
+  verdict; above +2.4 % the default stays off, and the report names the rule that would fix it (give back only when the
+  next prompt is short, or on idle: the --cache-ttl clock) without building it

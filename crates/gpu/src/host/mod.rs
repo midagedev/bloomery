@@ -2097,6 +2097,23 @@ impl<H: HostExperts> HostTier<H> {
             .map_or(0, swap::SwapMachine::withdrawn_slots)
     }
 
+    /// The most slots any layer has withdrawn ([`swap::SwapMachine::withdrawn_most`]); 0
+    /// without a machine.
+    #[must_use]
+    pub fn swap_withdrawn_most(&self) -> usize {
+        self.swap
+            .as_ref()
+            .map_or(0, swap::SwapMachine::withdrawn_most)
+    }
+
+    /// Whether the tier is poisoned: a service's refusal or failure the model has not lifted
+    /// ([`HostTier::lift_refusal`]) or one only a reload clears. A reset's give-back leaves a
+    /// poisoned tier alone ([`crate::arch::inkling2::Body`]'s reset runs before the model's lift).
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.health.poisoned
+    }
+
     /// The lowest `k` withdrawn slots of layer `layer` restored
     /// ([`swap::SwapMachine::restore_tail`]): their pages backed again, the
     /// layer's capacity `k` more. Refused by name, the machine unchanged,

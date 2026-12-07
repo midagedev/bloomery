@@ -20,8 +20,8 @@ decide-below: under +1.2 %: read the floor rows' plan line first (a pool that wa
   (derived +2.5..+3.3 %) once; if that is also under +1.2 %, drop the give-back's default change and R3's attach from 0.4.6
 decide-above: over +3.0 %: the last demoted experts are worth more than the linear read (the curve is convex, the machine
   demotes hotter experts than derived): re-derive the 32k case (listed above at <= 1.1 %) before judging the default
-result (2026-12-07, lead): one call of just depth-serve, 8 rounds, the landed ink2floor tree's binary (sha256 94f2b4679526),
-  RTX 5090 600 W, [cold 0/8] [cpu-busy 0/8] [other-busy 0/8] both arms; plans every row: off card_experts=2034 kv_floor=off,
-  unset card_experts=2300 kv_floor=8192. off tg 37.86 tok/s (sd 0.57 %), unset 38.95 (sd 1.17 %): tg +1.08 tok/s
-  (+2.86 %) ± 1.01 % [clears 0]; pp 182.46 -> 187.43 (+2.72 % ± 1.34 %). Inside the band (+1.2..+3.0): decide-in, build
-  R3 with --kv-giveback off by default, then the long-then-short spot check before moving the default.
+# outcome (2026-12-07, lead): one call of just depth-serve, 8 rounds, the landed ink2floor tree's binary (sha256 94f2b4679526),
+# RTX 5090 600 W, [cold 0/8] [cpu-busy 0/8] [other-busy 0/8] both arms; plans every row: off card_experts=2034 kv_floor=off,
+# unset card_experts=2300 kv_floor=8192. off tg 37.86 tok/s (sd 0.57 %), unset 38.95 (sd 1.17 %): tg +1.08 tok/s
+# (+2.86 %) ± 1.01 % [clears 0]; pp 182.46 -> 187.43 (+2.72 % ± 1.34 %). Inside the band (+1.2..+3.0): decide-in, build
+# R3 with --kv-giveback off by default, then the long-then-short spot check before moving the default.

@@ -1824,6 +1824,14 @@ impl SwapRule {
     /// by name: a layer past the rule's, and a bound past the experts the
     /// layer's seed list ranks.
     pub fn give(&mut self, layer: usize, k: usize) -> Result<(), SwapRuleError> {
+        self.capacity[layer] = self.give_cap(layer, k)?;
+        Ok(())
+    }
+
+    /// The card set bound layer `layer` has after [`SwapRule::give`]`(layer, k)`, or the refusal
+    /// `give` makes, the rule unchanged either way: a caller that restores several layers
+    /// checks every one before it changes the first, so a refusal leaves no layer restored.
+    pub fn give_cap(&self, layer: usize, k: usize) -> Result<usize, SwapRuleError> {
         self.check_layer(layer)?;
         let e = self.shape.experts;
         let ranked = self.rank[layer * e..(layer + 1) * e]
@@ -1843,8 +1851,7 @@ impl SwapRule {
                 capacity: cap,
             });
         }
-        self.capacity[layer] = cap;
-        Ok(())
+        Ok(cap)
     }
 
     /// Whether the rule holds any decode history: a live stream's heat over 0,
@@ -2640,6 +2647,35 @@ mod tests {
             narrow.give(0, 1).is_err(),
             "a seed that ranks only the live experts has nothing to grow into"
         );
+    }
+
+    /// `give_cap` answers what `give` would set and the refusal it would make, and changes
+    /// nothing: a caller that restores several layers asks it of every layer before it gives
+    /// the first, so a layer the seed list cannot grow leaves none restored.
+    ///
+    /// FAIL-first: a `give_cap` that sets the bound (the old `give` body) fails the unchanged
+    /// rule assertion; one that skips the ranked-list check returns `Ok` on the narrow layer.
+    #[test]
+    fn give_cap_reads_the_bound_and_the_refusal_and_changes_nothing() {
+        let p = params(1, 4, 1.5, 2.0, 0.5);
+        let shape = Shape {
+            experts: 8,
+            top_k: 2,
+            max_rows: 4,
+        };
+        let mut r = SwapRule::new(p, shape, &[&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2]], &[3, 3])
+            .expect("rule");
+        let before = r.clone();
+        assert_eq!(r.give_cap(0, 5).expect("the reserve ranked"), 8);
+        assert!(
+            r.give_cap(1, 1).is_err(),
+            "layer 1's list ranks only its live"
+        );
+        assert!(r.give_cap(2, 1).is_err(), "no layer 2");
+        assert_eq!(r, before, "a read changes nothing");
+        r.give(0, 5).expect("give agrees with give_cap");
+        assert_eq!(r.seed(0).expect("a layer").len(), 8);
+        assert!(r.give(1, 1).is_err(), "and refuses what give_cap refused");
     }
 
     /// An away expert is never admitted, however hot, and never in the card

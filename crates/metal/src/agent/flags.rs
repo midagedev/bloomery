@@ -54,7 +54,7 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             request prefills again. This server has no prompt cache, so that is all that
                             expires; 0, the default, keeps it until another request replaces it
   --cache-ram, --kv-floor and --kv-giveback are refused: no prompt cache, and every weight is resident,
-  so no K/V floor; the give-back arrives in a later round";
+  so no K/V floor and no expert is demoted for one to give back";
 
 /// The first line of a bare start and of `--help`: what an agent runs to learn what this Mac
 /// serves, and how it starts one.
@@ -113,11 +113,12 @@ const VALUE_FLAGS: &[&str] = &[
 ];
 
 /// What this server attaches of the owners the cache flags stand on (docs/support.tsv, the Metal
-/// rows): the checkpoints of every family it serves, no prompt cache, and no K/V floor, since one
-/// pool of unified memory holds every weight.
+/// rows): the checkpoints of every family it serves, no prompt cache, and no K/V floor (so no
+/// give-back), since one pool of unified memory holds every weight.
 const OWNS: Owns = Owns {
     prompt_cache: Has::Missing,
     ctx_floor: Has::Na,
+    kv_giveback: Has::Na,
     checkpoint: Has::Yes,
 };
 
@@ -605,7 +606,7 @@ mod tests {
             ),
             (
                 "--kv-giveback reset",
-                "--kv-giveback: arrives in a later round",
+                "--kv-giveback: the bloomery-serve-metal seat runs no giveback (docs/support.tsv: giveback na)",
             ),
         ] {
             let e = parsed(&format!("--hf o/r {flags}")).unwrap_err();
@@ -643,8 +644,8 @@ mod tests {
         );
         // The usage says what the flags above say, so a flag that comes alive changes it.
         assert!(
-            !serve::cachepolicy::GIVEBACK_WIRED,
-            "USAGE says the give-back arrives in a later round: update it"
+            !USAGE.contains("later round"),
+            "the usage names no flag that arrives later: the give-back is refused by its support cell"
         );
         assert!(
             USAGE.contains("--cache-ttl SECONDS")

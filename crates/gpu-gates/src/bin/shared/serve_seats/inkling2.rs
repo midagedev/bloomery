@@ -133,7 +133,10 @@
 //! (`record::LOAD_INKLING2`), the load's phases, the DSpark draft's `load draft=dspark` record
 //! (`record::LOAD_DRAFT`) when one loads, the `vision` record under `--mmproj`, the width
 //! chooser's `mtp width` record at each
-//! drafted request's end (`record::MTP_WIDTH`) and, once the port is bound, the `listening`
+//! drafted request's end (`record::MTP_WIDTH`), under `--kv-giveback reset` the `elastic` records
+//! of a reset's restore and `stat elastic` after them (a reset that moved nothing prints none), and
+//! one `kv_giveback reset wall_ms=<ms> moves=<n>` line a reset, its whole wall
+//! and, once the port is bound, the `listening`
 //! record (`record::BLOOMERY_SERVE_INKLING2`). `--plan` ends the process after the `parallel`
 //! line, nothing loaded.
 
@@ -141,17 +144,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::elastic;
 use super::folder;
 use super::recalled::{RECALL_ROWS, RECALL_WIDTH};
 use super::served::ServedDraft;
 use super::tiered;
 use super::xstream_rule::{Stage, xstream_rule};
 use app::{Prompt, Session};
-use bloomery_gpu::arch::inkling2::{Body, checkpoint_price};
+use bloomery_gpu::arch::inkling2::{Body, KvGiveback, checkpoint_price};
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::model::{ChainBody, Rows, StepMode};
-use bloomery_gpu::{Gpu, GpuModel};
+use bloomery_gpu::{ElasticBody, Gpu, GpuModel};
 use bloomery_gpu_gates::beside::{self, Beside};
 use bloomery_gpu_gates::bind::{
     CardNames, ChatSurface, Helper, Pass, Seat, SeatEngine, SeatFlags, Vocab, arm_screen,
@@ -181,6 +185,7 @@ use model::placement::workstation::{DeviceId, draft_reserve};
 use model::placement::{Device, KvDefault, Machine, PlacementError, Plan, PlanLevers, Role};
 use runtime::Target as _;
 use runtime::width::Mode as WidthMode;
+use serve::cachepolicy::Giveback;
 #[cfg(feature = "vision")]
 use serve::media::{MediaFeed, SharedMediaModel};
 use serve::{CacheNote, Drafted, EngineProps, Saved, ServeError};
@@ -224,7 +229,7 @@ const USAGE: &str = "usage: bloomery-serve --model inkling2 [-m PATH | --hf <rep
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--queue-depth Q] [--slot-save-path DIR] \
                      [--mmproj FILE] [--image-min-tokens N] [--image-max-tokens N] \
-                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE] \
+                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--cache-ttl SECONDS] [--kv-floor POSITIONS|off] [--kv-giveback off|reset] [--checkpoint-budget SIZE] \
                      [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget, the start screen, how a
@@ -845,6 +850,10 @@ struct OpenSeat {
     /// `BLOOMERY_PIN_MAIN`'s ask: the engine thread this open runs on is pinned to the pool's
     /// dispatcher slot under it ([`pin::engine`]).
     pin_main: bool,
+    /// `--kv-giveback`: [`KvGiveback::Reset`] has a reset restore the card experts the K/V floor's
+    /// fits demoted ([`Body::set_kv_giveback`], set before the first capture); the default
+    /// [`KvGiveback::Off`] leaves the pool demoted until the load ends.
+    giveback: KvGiveback,
     /// The image encoder `--mmproj` seated for the plan: its presence makes the load a media
     /// load, and its tower loads after the model's captures.
     #[cfg(feature = "vision")]
@@ -872,6 +881,9 @@ struct Inkling2 {
     /// Whether a step or a pass ran since the last prompt call: the next prompt call opens a
     /// request.
     decoded: bool,
+    /// `--kv-giveback`: with [`KvGiveback::Reset`] a reset prints its own wall
+    /// ([`Inkling2::note_giveback`]).
+    giveback: KvGiveback,
     /// The resident image encoder under `--mmproj`.
     #[cfg(feature = "vision")]
     vision: Option<vision_seat::Resident>,
@@ -927,6 +939,15 @@ impl Inkling2 {
             m.set_loopcd(omega, reference)?;
         }
         m.set_pass_act(a.pass_act)?;
+        // The K/V give-back before the first capture: refused by name on a load that holds no
+        // rooms or runs no residency machine, which [`run`] has refused earlier where the plan
+        // says so.
+        if a.giveback == KvGiveback::Reset {
+            m.body_parts(NAME)?
+                .2
+                .set_kv_giveback(KvGiveback::Reset)
+                .map_err(|e| format!("--kv-giveback reset: {e}"))?;
+        }
         // An image input makes the load a media load before the first capture: its staging and
         // its record of the images are the body's, and a draft's taps are refused on it, so the
         // seat opens no DSpark draft beside an encoder ([`draft_of`]); the recall draft, which
@@ -993,9 +1014,35 @@ impl Inkling2 {
             row: std::cell::RefCell::new(vec![0.0; padded]),
             plain: false,
             decoded: false,
+            giveback: a.giveback,
             #[cfg(feature = "vision")]
             vision,
         })
+    }
+
+    /// What the reset's K/V give-back did, as `elastic` records: each move it made or held
+    /// (`site=reset`) and `stat elastic` after them, and the reset's own wall (`wall` of
+    /// [`Session::reset`], the give-back's fill and seed inside it) in one line. Nothing on a load
+    /// with the give-back off, and at a reset that moved nothing (the give-back is due only past
+    /// the floor) the wall line alone.
+    fn note_giveback(&mut self, wall: std::time::Duration) -> Result<(), GateError> {
+        if self.giveback != KvGiveback::Reset {
+            return Ok(());
+        }
+        let (_, _, body) = self.s.model_mut().body_parts(NAME)?;
+        let moves = body.take_moves();
+        for e in &moves {
+            elastic::settle(e).eprint();
+        }
+        if !moves.is_empty() {
+            elastic::stat(&body.kv_giveback_stats()).eprint();
+        }
+        eprintln!(
+            "kv_giveback reset wall_ms={:.1} moves={}",
+            wall.as_secs_f64() * 1e3,
+            moves.len()
+        );
+        Ok(())
     }
 
     /// The body's keep rule ([`Session::keep_query`]): `n` from the body's floor up to the held
@@ -1247,7 +1294,9 @@ impl Seat for Inkling2 {
     /// The model's reset: every ring and store back to empty, the position to 0; the draft
     /// starts over with it ([`ServedDraft::reset`]).
     fn reset(&mut self) -> Result<(), GateError> {
+        let t = Instant::now();
         self.s.reset()?;
+        self.note_giveback(t.elapsed())?;
         self.draft.reset(self.s.selected())
     }
 
@@ -2058,6 +2107,26 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         shape,
         pick.filter(|_| !drafted),
     )?;
+    // `--kv-giveback reset` restores the experts a K/V floor's fits demoted: a load that plans none
+    // at a floor demotes none, so the flag is refused by name before anything loads.
+    if a.cache.giveback() == Giveback::Reset && floored.is_none() {
+        return Err(format!(
+            "--kv-giveback reset: the inkling2 seat gives card experts back only on a mixed load \
+             whose residency machine runs and that plans its experts at a K/V floor; this load \
+             is {}",
+            match (shape, pick.filter(|_| !drafted)) {
+                (Shape::Whole, _) if drafted =>
+                    "whole on the card (a draft asks for it)".to_owned(),
+                (Shape::Whole, _) => "whole on the card".to_owned(),
+                (Shape::Hosted, _) => "host-only".to_owned(),
+                (Shape::Mixed, p) => format!(
+                    "mixed with BLOOMERY_RESIDENCY={}",
+                    p.map_or("off", |p| p.word)
+                ),
+            }
+        )
+        .into());
+    }
     let plan = match &floored {
         Some(at) => plan_on(&machine, (&inputs, at), (shape, drafted), asked.slot_ctx)?,
         None => plan,
@@ -2131,6 +2200,10 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         }),
         xstream: levers.xstream(),
         pin_main: levers.pin_main(),
+        giveback: match a.cache.giveback() {
+            Giveback::Reset => KvGiveback::Reset,
+            Giveback::Off => KvGiveback::Off,
+        },
         #[cfg(feature = "vision")]
         vision,
     };

@@ -4189,6 +4189,20 @@ impl SwapMachine {
             .unwrap_or(0)
     }
 
+    /// The most slots any one machine layer has withdrawn: what a caller that asks whether
+    /// anything is left to restore reads ([`SwapMachine::withdrawn_slots`] is the fewest, what
+    /// one fill restores a layer, and reads 0 while a layer still holds a withdrawn slot when
+    /// the others hold none). The layers differ only after a release that failed part way
+    /// ([`SwapMachine::free_bytes`] leaves the layers it released before the error released).
+    #[must_use]
+    pub fn withdrawn_most(&self) -> usize {
+        self.held_layers()
+            .iter()
+            .map(|&l| self.ledger.withdrawn(l))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The withdrawn slots the card's free bytes can take back: the same
     /// lowest `k` withdrawn slots restored on every layer of the machine that
     /// holds stage stacks ([`SwapMachine::restore_tail`] on each), the largest
@@ -4200,9 +4214,13 @@ impl SwapMachine {
     /// a withdrawn slot, or the first slot's pages pass `bytes`. Refused by
     /// name, the machine unchanged: a broken machine, `bytes` of 0, a machine
     /// with no layer of stacks, and every refusal the restore of a layer
-    /// makes at that `k`, all checked before the first layer restores. An
-    /// error while the layers restore leaves the layers restored before it
-    /// restored.
+    /// makes at that `k` (the ledger's and the rule's bound), all checked
+    /// before the first layer restores. All or nothing: the pages of every
+    /// layer are backed before the first layer's rule or ledger changes, and
+    /// an error backing a layer's pages gives the pages of the layers backed
+    /// before it, and its own backed so far, back, so the machine is as it
+    /// was and the error is the backing's; a rollback that fails breaks the
+    /// machine.
     pub fn fill_bytes(&mut self, bytes: u64) -> Result<Filled, GpuError> {
         const WHAT: &str = "SwapMachine::fill_bytes";
         self.refuse_if_broken(WHAT)?;
@@ -4247,12 +4265,61 @@ impl SwapMachine {
         }
         for &l in &held {
             self.restore_checked(l, found, WHAT)?;
+            let i = self.rule_layer(l, WHAT)?;
+            self.rule
+                .give_cap(i, found)
+                .map_err(|e| rule_err(WHAT, e))?;
         }
+        // The pages first, every layer's, zeroed on the copy stream ahead of any fill of the
+        // slots; the rule and the ledger change only once all are backed.
+        let mut at: Vec<(usize, usize)> = Vec::with_capacity(held.len());
         for &l in &held {
-            let backed = self.restore_tail_backed(l, found)?;
-            out.layers.push((l, backed));
+            let len = self.ledger.row(l).map_or(0, <[SlotState]>::len);
+            let from = len - self.ledger.withdrawn(l);
+            at.push((l, from));
+            match self
+                .shared
+                .source
+                .restore_stacks(l, from, from + found, &self.copy)
+            {
+                Ok(backed) => out.layers.push((l, backed)),
+                Err(e) => return Err(self.unback(&at, e)),
+            }
+        }
+        for &(l, from) in &at {
+            let i = self.rule_layer(l, WHAT)?;
+            let r = self.rule.give(i, found).map_err(|e| rule_err(WHAT, e));
+            self.after_change(r, || format!("the fill of layer {l}"))?;
+            for st in &mut self.ledger.row_mut(l)[from..from + found] {
+                *st = SlotState::Spare;
+            }
         }
         Ok(out)
+    }
+
+    /// A fill that failed backing the last layer of `layers` (each with the slot its restored
+    /// slots start at): the pages of those layers at or past that slot given back, those
+    /// of layers whose backing had completed and the failing one's backed so far, the copy
+    /// stream drained first so no zeroing is still queued on them. `cause` is returned as
+    /// it was; a rollback that cannot give the pages back breaks the machine and returns an
+    /// error naming both.
+    fn unback(&mut self, layers: &[(usize, usize)], cause: GpuError) -> GpuError {
+        const WHAT: &str = "SwapMachine::fill_bytes";
+        let source = Arc::clone(&self.shared.source);
+        let undone = self.drain_copies(WHAT).and_then(|()| {
+            layers
+                .iter()
+                .try_for_each(|&(l, from)| source.release_stacks(l, from).map(drop))
+        });
+        match undone {
+            Ok(()) => cause,
+            Err(e) => {
+                let why =
+                    format!("{cause}; the pages backed before it could not be given back: {e}");
+                self.broken = Some(why.clone());
+                GpuError::protocol(WHAT, why)
+            }
+        }
     }
 
     /// [`SwapMachine::restore_tail`]'s refusals, checked without a change.

@@ -1917,6 +1917,13 @@ impl ResidencyGlue {
         tier.swap_withdrawn_slots()
     }
 
+    /// The most slots any layer has withdrawn ([`HostTier::swap_withdrawn_most`]); 0 without a
+    /// machine.
+    #[must_use]
+    pub fn withdrawn_most<H: HostExperts>(&self, tier: &HostTier<H>) -> usize {
+        tier.swap_withdrawn_most()
+    }
+
     /// Stop the machine before anything of the model is freed
     /// ([`HostTier::stop_swap`]); nothing without one.
     pub fn stop<H>(&mut self, tier: &mut HostTier<H>) {

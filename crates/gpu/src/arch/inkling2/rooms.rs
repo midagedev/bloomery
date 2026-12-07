@@ -60,7 +60,7 @@ pub enum KvGiveback {
 
 /// The give-back's state on a load: the setting, the counters ([`ElasticStats`]: give-backs, fills,
 /// bytes, the quiet-boundary clock the hold counts in, the boundaries a restore was held) and the
-/// last [`GIVE_BACK_RING`] moves, oldest first ([`Body::take_elastic_moves`]).
+/// last [`GIVE_BACK_RING`] moves, oldest first ([`ElasticBody::take_moves`]).
 #[derive(Debug, Default)]
 pub(super) struct GiveBackState {
     mode: KvGiveback,
@@ -364,6 +364,24 @@ impl ElasticBody for Body {
 
     fn withdrawn_slots(&self) -> usize {
         self.placed.as_ref().map_or(0, |p| p.host.withdrawn_slots())
+    }
+
+    fn withdrawn_most(&self) -> usize {
+        self.placed.as_ref().map_or(0, |p| p.host.withdrawn_most())
+    }
+
+    /// A poisoned host tier: the reset runs before the model lifts a refusal's poison
+    /// ([`crate::GpuModel::reset`]), and the machine's own reset ([`ElasticBody::seed_filled`])
+    /// on a tier in that state would break the machine and leave the poison. The restore waits
+    /// for the next reset, after the lift, and the held reset says why.
+    fn blocked(&self) -> Option<String> {
+        self.placed
+            .as_ref()
+            .is_some_and(|p| p.host.tier_poisoned())
+            .then(|| {
+                "the host tier is poisoned (its refusal lifts after this reset): the restore waits                  for the next one"
+                    .to_owned()
+            })
     }
 
     fn elastic_stats(&mut self) -> &mut ElasticStats {

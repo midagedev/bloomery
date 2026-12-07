@@ -3204,7 +3204,6 @@ impl ChainBody for Body {
         if let Some(p) = self.placed.as_mut() {
             p.reset(stream)?;
         }
-        self.give_back_at_reset(gpu)?;
         self.held = 0;
         self.end = 0;
         self.conv_end = 0;
@@ -3213,7 +3212,8 @@ impl ChainBody for Body {
             media.images.clear();
             media.stage.end();
         }
-        Ok(())
+        // After the sequence's own state is empty: a restore that fails leaves a reset body.
+        self.give_back_at_reset(gpu)
     }
 
     /// `attention.layer_norm_rms_epsilon`: every norm's, the head's included.
@@ -3245,6 +3245,40 @@ mod tests {
     use model::arch::delta_mla::Situ;
     use model::arch::inkling2::hparams::{Dialect, Hparams, Loop};
     use model::placement::{ModelTensor, Role};
+
+    /// `Body::reset` runs the K/V give-back after the sequence's own state is empty: a restore
+    /// that fails (the seed, the card's free bytes) leaves a body whose position, checkpoints and
+    /// images are reset, not a half-reset one that still holds the dropped sequence. A body is
+    /// built only on a card, and the restore's error cannot be planted there, so this reads the
+    /// order from the source of `reset` (a mutant moving the call back above the clears reads
+    /// red).
+    #[test]
+    fn the_reset_gives_back_after_it_has_emptied_the_sequence() {
+        let src = include_str!("body.rs");
+        let from = src
+            .find("fn reset(&mut self, gpu: &Gpu) -> Result<(), GpuError> {")
+            .expect("ChainBody::reset");
+        let reset = &src[from..];
+        let reset = &reset[..reset.find("\n    }\n").expect("the end of reset")];
+        let at = |what: &str| {
+            reset
+                .find(what)
+                .unwrap_or_else(|| panic!("reset no longer holds `{what}`"))
+        };
+        let give = at("self.give_back_at_reset(gpu)");
+        for emptied in [
+            "self.held = 0;",
+            "self.end = 0;",
+            "self.conv_end = 0;",
+            "self.ckpt.clear();",
+            "media.images.clear();",
+        ] {
+            assert!(
+                at(emptied) < give,
+                "`{emptied}` must run before the give-back, which can fail"
+            );
+        }
+    }
 
     /// A looped file of three stored layers (windowed, windowless, windowed) whose last two run
     /// twice: five visits (layers 0, 1, 2, 1, 2), three of them windowed (0, 2, 2). Two key heads

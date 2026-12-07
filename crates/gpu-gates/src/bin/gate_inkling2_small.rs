@@ -73,7 +73,9 @@
 //!   rooms' pages past the floor go back first and the withdrawn slots are backed and seeded, the
 //!   pool per layer what the load held, every live expert reading back its source bytes, and a
 //!   short request after it runs on that pool with no new demotion and the ids and logits row of
-//!   a fresh load's. With the give-back off (the default) the same reset leaves the pool demoted,
+//!   a fresh load's. A reset that meets a poisoned host tier (a refusal planted in the tier, read by
+//!   the next step) holds the restore by name and leaves the pool demoted; the reset after it
+//!   restores. With the give-back off (the default) the same reset leaves the pool demoted,
 //!   the withdrawn slots withdrawn and the pages the sequence reached backed, as before. FAIL-first
 //!   mutants (box): no fill at the reset; the fill before the settle (the card has no room for
 //!   the slots' pages); the fill held for `FILL_HOLD` boundaries (the constant taken for the
@@ -441,10 +443,13 @@ mod gate {
     /// needs only in the pages the settle gave back.
     ///
     /// With the give-back on (`KvGiveback::Reset`, the second load): the long request demotes
-    /// (`Body::kv_gave`, a withdrawn slot, fewer card experts), the reset restores: no slot
+    /// (`Body::kv_gave`, a withdrawn slot, fewer card experts); a refusal planted in the host
+    /// tier poisons it at the next step, and the reset that follows (the model lifts the poison
+    /// after the body's reset) holds the restore by name, the pool, the machine and the seed
+    /// untouched, one held, the poison lifted after it; the next reset restores: no slot
     /// withdrawn, every layer's card experts the load's own, one fill of the bytes the demotion
     /// freed (`ElasticStats::fill_bytes`), the seed copying at least one expert into every
-    /// restored slot (`Body::kv_seeded`), none held, the pages past the floor given back
+    /// restored slot (`Body::kv_seeded`), the poisoned reset's one hold the only one, the pages past the floor given back
     /// (`Body::room_mapped` falls), and every live expert reading back its source bytes
     /// ([`static_after`]); the short request then demotes nothing and gives the fresh load's ids,
     /// its logits row within [`FLOOR_REL`] (printed: the seed returns the machine to a fresh
@@ -513,6 +518,19 @@ mod gate {
             stats: bloomery_gpu::ElasticStats,
             seeded: u64,
             moves: Vec<bloomery_gpu::Elastic>,
+            /// The give-back's load, after the long request and before its restoring reset:
+            /// a reset that meets a poisoned host tier ([`Walk`]).
+            walk: Option<Walk>,
+        }
+        /// What the reset on a poisoned tier did: the step that met the planted refusal, the
+        /// tier before and after, the pool before and after, and the move it kept.
+        struct Walk {
+            step_err: Option<String>,
+            poisoned: [bool; 2],
+            withdrawn: [usize; 2],
+            stats: bloomery_gpu::ElasticStats,
+            seeded: u64,
+            moves: Vec<bloomery_gpu::Elastic>,
         }
         let run = |mode: KvGiveback, long: bool| -> Result<Ran, GateError> {
             let split =
@@ -549,6 +567,35 @@ mod gate {
                     .map_err(|e| format!("{WHAT}: the prompt past the floor: {e}"))?;
                 let body = m.body(WHAT)?;
                 let (pool1, w1, k1) = (pools(&m)?, body.withdrawn_slots(), body.room_mapped());
+                // The give-back's load meets a poisoned tier first: a refusal planted in the
+                // host service, the step that reads it, the reset the model lifts the poison
+                // after. The give-back leaves the machine alone at that reset (held, named) and
+                // restores at the next, the one below.
+                let walk = if mode == KvGiveback::Reset {
+                    tier_of(&mut m)?.plant_refusal(
+                        "cache046 give1: the reset's give-back meets a poisoned tier",
+                    );
+                    let stepped = m.step(&[ids[0]]);
+                    let before = tier_of(&mut m)?.is_poisoned();
+                    m.reset()?;
+                    let body = m.body(WHAT)?;
+                    let (withdrawn, stats, seeded) = (
+                        body.withdrawn_slots(),
+                        body.kv_giveback_stats(),
+                        body.kv_seeded(),
+                    );
+                    let moves = m.body_parts(WHAT)?.2.take_moves();
+                    Some(Walk {
+                        step_err: stepped.err().map(|e| e.to_string()),
+                        poisoned: [before, tier_of(&mut m)?.is_poisoned()],
+                        withdrawn: [w1, withdrawn],
+                        stats,
+                        seeded,
+                        moves,
+                    })
+                } else {
+                    None
+                };
                 m.reset()?;
                 let moves = m.body_parts(WHAT)?.2.take_moves();
                 let body = m.body(WHAT)?;
@@ -560,6 +607,7 @@ mod gate {
                     stats: body.kv_giveback_stats(),
                     seeded: body.kv_seeded(),
                     moves,
+                    walk,
                 });
             }
             let packed = if long && mode == KvGiveback::Reset {
@@ -611,7 +659,7 @@ mod gate {
             && l_on.pools[2] == l_on.pools[0]
             && l_on.stats.fills == 1
             && l_on.stats.fill_bytes == l_on.gave.freed
-            && l_on.stats.held == 0
+            && l_on.stats.held == 1
             && l_on.seeded >= l_on.gave.slot_layers as u64
             && l_on.mapped[1] < l_on.mapped[0];
         println!(
@@ -629,6 +677,40 @@ mod gate {
             verdict(restored)
         );
         ok &= restored;
+        // The reset that met a poisoned tier: held with its reason, the pool, the machine and the
+        // seed as the long request left them, the poison lifted by the model after it; the
+        // restore above is the next reset's.
+        let Some(w) = l_on.walk.as_ref() else {
+            return Err(format!("{WHAT}: the give-back's load ran no poisoned reset").into());
+        };
+        let waited = w.step_err.is_some()
+            && w.poisoned == [true, false]
+            && w.withdrawn[1] == w.withdrawn[0]
+            && w.stats.fills == 0
+            && w.stats.held == 1
+            && w.seeded == 0
+            && matches!(
+                w.moves.last(),
+                Some(bloomery_gpu::Elastic::Held { why, .. }) if why.contains("poisoned")
+            )
+            && !w
+                .moves
+                .iter()
+                .any(|e| matches!(e, bloomery_gpu::Elastic::Fill { .. }));
+        println!(
+            "{WHAT} on poisoned reset: the step {:?}, tier poisoned before the reset {} and after \
+             {}, {} slots a layer withdrawn after it (before {}), stats {:?}, {} seeded, moves {:?} {}",
+            w.step_err,
+            w.poisoned[0],
+            w.poisoned[1],
+            w.withdrawn[1],
+            w.withdrawn[0],
+            w.stats,
+            w.seeded,
+            w.moves,
+            verdict(waited)
+        );
+        ok &= waited;
         ok &= on.packed == Some(true);
         // Off: the reset left everything as the long request did.
         let kept = l_off.withdrawn[1] == l_off.withdrawn[0]
@@ -968,6 +1050,11 @@ mod gate {
         }
         let path = dir.join("counts.tsv");
         Ok(std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?)
+    }
+
+    /// [`host`] for a scope where a `host` binding shadows it.
+    fn tier_of(m: &mut GpuModel<Body>) -> Result<&mut Hybrid<HostRun>, GateError> {
+        host(m)
     }
 
     /// The placed side's host tier of `m`, the tier that writes a route trace.

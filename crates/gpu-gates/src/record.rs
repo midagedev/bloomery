@@ -3937,6 +3937,7 @@ pub static BLOOMERY_SERVE_INKLING2: &[&Kind] = kinds![
     ],
     groups::bind::CACHE,
     groups::drafted::WIDTH,
+    groups::elastic::GROUP,
 ];
 
 /// What the GLM seat of `bloomery-serve` prints, all on stderr: the

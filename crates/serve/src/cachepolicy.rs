@@ -48,8 +48,11 @@ pub const FLAGS: [&str; 5] = [
 /// parser that is handed the flag is refused ([`CachePolicy::refuse`]).
 pub const KV_FLOOR_LEVER: &str = "BLOOMERY_KV_FLOOR";
 
-/// Whether a seat acts on `--kv-giveback reset`. No seat does yet, so every seat refuses it by name.
-pub const GIVEBACK_WIRED: bool = false;
+/// Whether any seat acts on `--kv-giveback reset`. One does (the inkling2 seat, whose `giveback`
+/// cell is attached): [`CachePolicy::refuse`] holds the flag against the seat's own cell, so every
+/// other seat refuses `reset` by name in the table's words. A flag nothing acts on would
+/// set this false and every seat would refuse it.
+pub const GIVEBACK_WIRED: bool = true;
 
 /// The longest `--cache-ttl`: a year, past which 0 says never. A larger figure is refused by name,
 /// so that no clock sum made from it overflows.
@@ -71,7 +74,7 @@ const HELP: [(&str, &str); 5] = [
     ),
     (
         "--kv-giveback off|reset",
-        "reset gives a sequence's K/V room back when it ends; off, the default, keeps it",
+        "reset restores the card experts a long request demoted for its K/V when its sequence ends, on a seat whose support row attaches it (docs/support.tsv giveback); off, the default, leaves them demoted until the load ends",
     ),
     (
         "--checkpoint-budget SIZE",
@@ -187,12 +190,13 @@ impl Has {
 }
 
 /// The owners the cache flags stand on, as a seat attaches them: the prompt cache behind
-/// [`CACHE_RAM`], the K/V floor behind [`KV_FLOOR`], and the prefix checkpoints behind
-/// [`CHECKPOINT_BUDGET`].
+/// [`CACHE_RAM`], the K/V floor behind [`KV_FLOOR`], the K/V floor's give-back behind
+/// [`KV_GIVEBACK`], and the prefix checkpoints behind [`CHECKPOINT_BUDGET`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owns {
     pub prompt_cache: Has,
     pub ctx_floor: Has,
+    pub kv_giveback: Has,
     pub checkpoint: Has,
 }
 
@@ -201,6 +205,7 @@ impl Owns {
     pub const NONE: Owns = Owns {
         prompt_cache: Has::Missing,
         ctx_floor: Has::Missing,
+        kv_giveback: Has::Missing,
         checkpoint: Has::Missing,
     };
 }
@@ -283,6 +288,49 @@ impl CachePolicy {
         )
     }
 
+    /// [`CachePolicy::apply_budget`] for the seat `seat`, which attaches `owns`. A seat that runs
+    /// no checkpoint (`owns.checkpoint` not attached) prices none, so with no flag it does not
+    /// read `BLOOMERY_CKPT_BUDGET` either: a value the lever's kind takes and the budget's read
+    /// does not (a 0) no longer ends its start. The variable being set is no silent ignore: the
+    /// start names it on stderr and says it is not read. A seat with checkpoints, and any seat
+    /// given `--checkpoint-budget` (refused earlier on a seat with none, [`CachePolicy::refuse`]),
+    /// is held as [`CachePolicy::apply_budget`] holds it.
+    pub fn apply_budget_for(&self, seat: &str, owns: Owns) -> Result<(), String> {
+        self.apply_budget_for_with(
+            seat,
+            owns,
+            std::env::var(runtime::seqstate::CKPT_BUDGET).ok(),
+            |line| eprintln!("{line}"),
+            runtime::seqstate::set_host_budget,
+            runtime::seqstate::check_lever,
+        )
+    }
+
+    /// [`CachePolicy::apply_budget_for`] with `set`, `lever` as in [`CachePolicy::apply_budget_with`],
+    /// `env` the variable's value and `log` where the not-read line goes.
+    fn apply_budget_for_with(
+        &self,
+        seat: &str,
+        owns: Owns,
+        env: Option<String>,
+        log: impl FnOnce(String),
+        set: impl FnOnce(u64) -> Result<(), String>,
+        lever: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.ckpt_budget.is_none() && owns.checkpoint != Has::Yes {
+            if let Some(v) = env {
+                log(format!(
+                    "{}={v:?} is set and not read: the {seat} seat runs no checkpoint \
+                     (docs/support.tsv: checkpoint {})",
+                    runtime::seqstate::CKPT_BUDGET,
+                    owns.checkpoint.state()
+                ));
+            }
+            return Ok(());
+        }
+        self.apply_budget_with(set, lever)
+    }
+
     /// [`CachePolicy::apply_budget`] with `set` the one that fixes the figure and `lever` the
     /// one that reads the variable.
     fn apply_budget_with(
@@ -302,8 +350,9 @@ impl CachePolicy {
     ///
     /// The refusals, in the order of [`FLAGS`]: `--cache-ram` on a seat with no prompt cache,
     /// `--kv-floor` on a seat with no K/V floor and, on one with a floor, in any parser the
-    /// launcher did not take it out for ([`KV_FLOOR_LEVER`]), `--kv-giveback reset` until
-    /// [`GIVEBACK_WIRED`], and `--checkpoint-budget` on a seat with no checkpoints. `--cache-ttl`
+    /// launcher did not take it out for ([`KV_FLOOR_LEVER`]), `--kv-giveback reset` on a seat that
+    /// does not attach the give-back (and on every seat while [`GIVEBACK_WIRED`] is false), and
+    /// `--checkpoint-budget` on a seat with no checkpoints. `--cache-ttl`
     /// is no refusal on any seat: every server's slots act on it ([`CachePolicy::ttl`]).
     pub fn refuse(&self, seat: &str, owns: Owns) -> Result<(), String> {
         let unowned = |flag: &str, owner: &str, has: Has| {
@@ -325,8 +374,13 @@ impl CachePolicy {
                  it as {KV_FLOOR_LEVER} before any seat reads its arguments; set {KV_FLOOR_LEVER}"
             ));
         }
-        if self.giveback() == Giveback::Reset && !GIVEBACK_WIRED {
-            return Err(later(KV_GIVEBACK));
+        if self.giveback() == Giveback::Reset {
+            if !GIVEBACK_WIRED {
+                return Err(later(KV_GIVEBACK));
+            }
+            if owns.kv_giveback != Has::Yes {
+                return Err(unowned(KV_GIVEBACK, "giveback", owns.kv_giveback));
+            }
         }
         if self.ckpt_budget.is_some() && owns.checkpoint != Has::Yes {
             return Err(unowned(CHECKPOINT_BUDGET, "checkpoint", owns.checkpoint));
@@ -404,6 +458,7 @@ mod tests {
             Owns {
                 prompt_cache: Has::Yes,
                 ctx_floor: Has::Yes,
+                kv_giveback: Has::Yes,
                 checkpoint: Has::Yes,
             },
         ] {
@@ -609,6 +664,7 @@ mod tests {
         let all = Owns {
             prompt_cache: Has::Yes,
             ctx_floor: Has::Yes,
+            kv_giveback: Has::Yes,
             checkpoint: Has::Yes,
         };
         assert_eq!(
@@ -642,6 +698,40 @@ mod tests {
             policy(&[(CHECKPOINT_BUDGET, "1G")]).unwrap().refuse("ergo", Owns { checkpoint: Has::Missing, ..all }),
             Err("--checkpoint-budget: the ergo seat runs no checkpoint (docs/support.tsv: checkpoint missing)".to_owned())
         );
+        // The give-back: a seat whose row attaches it takes `reset`; one that does not is refused in
+        // the table's words, whatever else it owns, and `off` is no refusal anywhere.
+        for (has, state) in [(Has::Missing, "missing"), (Has::Na, "na")] {
+            assert_eq!(
+                policy(&[(KV_GIVEBACK, "reset")]).unwrap().refuse(
+                    "qwen3",
+                    Owns {
+                        kv_giveback: has,
+                        ..all
+                    }
+                ),
+                Err(format!(
+                    "--kv-giveback: the qwen3 seat runs no giveback (docs/support.tsv: giveback {state})"
+                ))
+            );
+        }
+        assert_eq!(
+            policy(&[(KV_GIVEBACK, "reset")])
+                .unwrap()
+                .refuse("inkling2", all),
+            Ok(())
+        );
+        for has in [Has::Missing, Has::Na] {
+            assert_eq!(
+                policy(&[(KV_GIVEBACK, "off")]).unwrap().refuse(
+                    "qwen3",
+                    Owns {
+                        kv_giveback: has,
+                        ..all
+                    }
+                ),
+                Ok(())
+            );
+        }
         // A given flag of an owner the seat lacks is refused whatever else is given.
         assert_eq!(
             policy(&[(CHECKPOINT_BUDGET, "1G"), (CACHE_RAM, "1")]).unwrap().refuse("x", Owns::NONE),
@@ -658,6 +748,7 @@ mod tests {
         let all = Owns {
             prompt_cache: Has::Yes,
             ctx_floor: Has::Yes,
+            kv_giveback: Has::Yes,
             checkpoint: Has::Yes,
         };
         let refused = |pairs: &[(&str, &str)]| policy(pairs).unwrap().refuse("mimo2", all);
@@ -705,6 +796,7 @@ mod tests {
         let all = Owns {
             prompt_cache: Has::Yes,
             ctx_floor: Has::Yes,
+            kv_giveback: Has::Yes,
             checkpoint: Has::Yes,
         };
         for value in ["8192", "off"] {
@@ -752,6 +844,53 @@ mod tests {
         );
         // No flag: the lever is read at the start, and its refusal ends it.
         let none = CachePolicy::default();
+        let attached = Owns {
+            checkpoint: Has::Yes,
+            ..Owns::NONE
+        };
+        let held = |owns: Owns, env: Option<&str>, lever: Result<(), String>| {
+            let mut said = Vec::new();
+            let r = none.apply_budget_for_with(
+                "nemotron",
+                owns,
+                env.map(str::to_owned),
+                |l| said.push(l),
+                |_| panic!("no flag"),
+                || lever,
+            );
+            (r, said)
+        };
+        // A seat with checkpoints reads the lever and is stopped by its refusal, as before.
+        assert_eq!(
+            held(
+                attached,
+                Some("0"),
+                Err("BLOOMERY_CKPT_BUDGET=\"0\": x".to_owned())
+            ),
+            (Err("BLOOMERY_CKPT_BUDGET=\"0\": x".to_owned()), vec![])
+        );
+        // A seat with none is not stopped by a variable it never reads, and says so by name; no
+        // variable, no line. The lever's closure is not called (a mutant that calls it fails).
+        for (has, state) in [(Has::Missing, "missing"), (Has::Na, "na")] {
+            let owns = Owns {
+                checkpoint: has,
+                ..Owns::NONE
+            };
+            assert_eq!(
+                held(owns, Some("0"), Err("the lever is read".to_owned())),
+                (
+                    Ok(()),
+                    vec![format!(
+                        "BLOOMERY_CKPT_BUDGET=\"0\" is set and not read: the nemotron seat runs no \
+                         checkpoint (docs/support.tsv: checkpoint {state})"
+                    )]
+                )
+            );
+            assert_eq!(
+                held(owns, None, Err("the lever is read".to_owned())),
+                (Ok(()), vec![])
+            );
+        }
         assert_eq!(
             none.apply_budget_with(|_| panic!("no flag"), || Ok(())),
             Ok(())

@@ -46,7 +46,9 @@ pub trait ElasticBody: KvRoomBody {
     /// pages and the machine's capacity grows, and a body whose only way to put an expert in
     /// them is a bulk copy (the machine's reset to the grown seed) runs it here; a body whose
     /// rule promotes into the slots by its own flips leaves the default, which does nothing.
-    /// Called once, after a fill that restored at least one slot.
+    /// Called once, after a fill that restored at least one slot, by [`give_back`] (the K/V
+    /// rooms' reset give-back: the inkling2 body's `Body::reset` through
+    /// `give_back_at_reset`); the quiet-boundary fill ([`settle_to_margin`]) does not call it.
     ///
     /// # Errors
     ///
@@ -60,6 +62,22 @@ pub trait ElasticBody: KvRoomBody {
     /// the fewest over those layers, which is what one fill can restore a
     /// layer. 0 for a body with no machine or nothing withdrawn.
     fn withdrawn_slots(&self) -> usize;
+
+    /// The most slots any one layer has withdrawn: what is left to restore somewhere. It
+    /// differs from [`ElasticBody::withdrawn_slots`] (the fewest) only while the layers differ,
+    /// after a release that failed part way; a reset's give-back reads this one for whether it
+    /// is due and for what a restore leaves, so a layer that still holds a withdrawn slot is
+    /// never reported whole because another holds none. The default is the fewest.
+    fn withdrawn_most(&self) -> usize {
+        self.withdrawn_slots()
+    }
+
+    /// Why a reset's give-back must not run now, `None` when it may: a body whose host tier is
+    /// poisoned (a refusal the model lifts only after the body's reset) holds the machine as it
+    /// stands. [`give_back`] holds the restore with this reason and touches nothing.
+    fn blocked(&self) -> Option<String> {
+        None
+    }
 
     /// The counters this body's moves are tallied in.
     fn elastic_stats(&mut self) -> &mut ElasticStats;
@@ -252,7 +270,7 @@ pub fn settle_to_margin<B: ElasticBody>(
 /// hold after the last give-back is over. False costs nothing: the caller reads no card and
 /// syncs no stream.
 pub fn give_back_due<B: ElasticBody>(body: &mut B, rule: GiveBackRule) -> bool {
-    let withdrawn = body.withdrawn_slots();
+    let withdrawn = body.withdrawn_most();
     rule.due(body.elastic_stats(), withdrawn)
 }
 
@@ -264,7 +282,9 @@ pub fn give_back_due<B: ElasticBody>(body: &mut B, rule: GiveBackRule) -> bool {
 /// ([`Elastic::Fill`], `margin` carrying `keep`). A room that holds no slot, a machine that
 /// refuses the restore (unchanged) and a restore that leaves slots withdrawn are
 /// [`Elastic::Held`] with the numbers, counted in [`ElasticStats::held`]: the card keeps the
-/// plan it has and says why, never a pool that looks whole and is not.
+/// plan it has and says why, never a pool that looks whole and is not (what a restore leaves
+/// withdrawn is read as the most any layer holds, [`ElasticBody::withdrawn_most`]). A body that
+/// is [`ElasticBody::blocked`] is held the same way before anything is read or moved.
 ///
 /// # Errors
 ///
@@ -277,7 +297,15 @@ pub fn give_back<B: ElasticBody>(
     mut report: impl FnMut(Elastic),
 ) -> Result<(), GpuError> {
     body.elastic_stats().settled();
-    let withdrawn = body.withdrawn_slots();
+    let withdrawn = body.withdrawn_most();
+    if let Some(why) = body.blocked() {
+        body.elastic_stats().held();
+        report(Elastic::Held {
+            site,
+            why: format!("{why} ({withdrawn} slots a layer withdrawn)"),
+        });
+        return Ok(());
+    }
     let room = rule.room(free, keep);
     if room == 0 {
         body.elastic_stats().held();
@@ -305,7 +333,10 @@ pub fn give_back<B: ElasticBody>(
         body.elastic_stats().held();
         report(Elastic::Held {
             site,
-            why: format!("{room} B hold no whole slot of the {withdrawn} withdrawn"),
+            why: format!(
+                "{room} B hold no whole slot of the {withdrawn} withdrawn ({} on every layer)",
+                body.withdrawn_slots()
+            ),
         });
         return Ok(());
     }
@@ -319,7 +350,7 @@ pub fn give_back<B: ElasticBody>(
         margin: keep,
         filled,
     });
-    let left = body.withdrawn_slots();
+    let left = body.withdrawn_most();
     if left > 0 {
         body.elastic_stats().held();
         report(Elastic::Held {
@@ -349,6 +380,11 @@ mod tests {
         fills: usize,
         fill_refused: bool,
         seeded: usize,
+        /// Slots the layer that withdrew the most holds beyond the fewest (`withdrawn`): the
+        /// layers differ after a release that failed part way.
+        extra: usize,
+        /// Why a reset's give-back must wait ([`ElasticBody::blocked`]).
+        blocked: Option<String>,
     }
 
     fn oom() -> GpuError {
@@ -416,6 +452,14 @@ mod tests {
             self.withdrawn
         }
 
+        fn withdrawn_most(&self) -> usize {
+            self.withdrawn + self.extra
+        }
+
+        fn blocked(&self) -> Option<String> {
+            self.blocked.clone()
+        }
+
         fn elastic_stats(&mut self) -> &mut ElasticStats {
             &mut self.stats
         }
@@ -436,6 +480,8 @@ mod tests {
             fills: 1,
             fill_refused: false,
             seeded: 0,
+            extra: 0,
+            blocked: None,
         }
     }
 
@@ -654,6 +700,155 @@ mod tests {
         assert!(matches!(
             seen.as_slice(),
             [Elastic::Held { why, .. }] if why.contains("no whole slot")
+        ));
+    }
+
+    /// One reset of the give-back as the body runs it: the boundary ticks, a restore that is due
+    /// runs ([`give_back_due`], [`give_back`]), the moves go to the returned list.
+    fn reset_once(b: &mut Body, free: u64) -> Vec<Elastic> {
+        let mut seen = Vec::new();
+        b.stats.tick();
+        if give_back_due(b, GiveBackRule::RESET) {
+            give_back(b, "reset", (free, 800), GiveBackRule::RESET, |e| {
+                seen.push(e)
+            })
+            .expect("the give-back");
+        }
+        seen
+    }
+
+    /// A long request, a reset, a second long request and a reset: each long request demotes
+    /// (the K/V fit's give-back stamps the counters, `withdrawn` rises), each reset restores
+    /// the pool at once and seeds it, and the counters add up over the cycles; a reset right
+    /// after a reset has nothing withdrawn and reads no card, fills nothing and holds nothing.
+    ///
+    /// FAIL-first: a give-back that fills once only (a hold the first fill leaves standing)
+    /// ends the second cycle on `fills` 1; one that is due with nothing withdrawn calls `fill`
+    /// in the reset twice; a seed that is skipped on the second cycle leaves `seed` out.
+    #[test]
+    fn every_long_request_is_restored_by_its_reset_and_a_second_reset_restores_nothing() {
+        let mut b = body(0, true);
+        b.fills = 4;
+        b.withdrawn = 0;
+        for cycle in 1..=2u64 {
+            b.withdrawn = 4;
+            b.stats.gave_back(1_000);
+            let seen = reset_once(&mut b, 5_000);
+            assert_eq!(b.withdrawn, 0, "cycle {cycle}: the reset restored the pool");
+            assert_eq!(
+                (b.stats.fills, b.stats.fill_bytes, b.stats.held, b.seeded),
+                (cycle, cycle * 4_200, 0, cycle as usize),
+                "cycle {cycle}"
+            );
+            assert!(matches!(
+                seen.as_slice(),
+                [Elastic::Fill { site: "reset", .. }]
+            ));
+            let calls = b.calls.len();
+            let again = reset_once(&mut b, 5_000);
+            assert!(
+                again.is_empty(),
+                "cycle {cycle}: a second reset has nothing to restore"
+            );
+            assert_eq!(b.calls.len(), calls, "cycle {cycle}: no fill and no seed");
+            assert_eq!(
+                b.stats.held, 0,
+                "cycle {cycle}: nothing was due, nothing is held"
+            );
+        }
+        assert_eq!(b.calls, ["fill 4200", "seed", "fill 4200", "seed"]);
+    }
+
+    /// A restore the machine refuses is held with its reason and the pool stays demoted; the
+    /// next reset restores it (the refusal was the call open or a card short of bytes, not the
+    /// pool's state), and the counters say one held and one fill. A body that is blocked (its
+    /// tier poisoned until the model's lift after this reset) is held the same way with
+    /// nothing read, filled or seeded, and restores at the reset after.
+    ///
+    /// FAIL-first: a give-back that marks the pool done after a hold (no second attempt) ends
+    /// with `withdrawn` 4; one that ignores `blocked` calls `fill` in the first reset of the
+    /// second half.
+    #[test]
+    fn a_held_restore_is_tried_again_at_the_next_reset() {
+        let mut b = body(0, true);
+        b.fills = 4;
+        b.stats.gave_back(1_000);
+        b.fill_refused = true;
+        let first = reset_once(&mut b, 5_000);
+        assert!(matches!(
+            first.as_slice(),
+            [Elastic::Held { why, .. }] if why.contains("a prompt call is open")
+        ));
+        assert_eq!((b.withdrawn, b.stats.held, b.stats.fills), (4, 1, 0));
+        b.fill_refused = false;
+        let second = reset_once(&mut b, 5_000);
+        assert!(matches!(second.as_slice(), [Elastic::Fill { .. }]));
+        assert_eq!(
+            (b.withdrawn, b.stats.held, b.stats.fills, b.seeded),
+            (0, 1, 1, 1)
+        );
+        let mut c = body(0, true);
+        c.fills = 4;
+        c.stats.gave_back(1_000);
+        c.blocked = Some("the host tier is poisoned".to_owned());
+        let held = reset_once(&mut c, 5_000);
+        assert!(
+            c.calls.is_empty(),
+            "a blocked body is neither filled nor seeded"
+        );
+        assert!(matches!(
+            held.as_slice(),
+            [Elastic::Held { why, .. }] if why.contains("poisoned") && why.contains("4 slots")
+        ));
+        assert_eq!((c.withdrawn, c.stats.held, c.stats.fills), (4, 1, 0));
+        c.blocked = None;
+        let after = reset_once(&mut c, 5_000);
+        assert!(matches!(after.as_slice(), [Elastic::Fill { .. }]));
+        assert_eq!(
+            (c.withdrawn, c.stats.held, c.stats.fills, c.seeded),
+            (0, 1, 1, 1)
+        );
+    }
+
+    /// Layers that withdrew different counts (a release that failed part way): a layer that
+    /// still holds a withdrawn slot makes the give-back due though the fewest is 0, and a
+    /// restore that leaves it so says it, never reading the pool whole.
+    ///
+    /// FAIL-first: a `give_back_due` that reads the fewest is false on the first assertion;
+    /// a `give_back` that reads the fewest after the fill reports no `Held` for the slots
+    /// that stay.
+    #[test]
+    fn a_layer_that_still_holds_a_withdrawn_slot_keeps_the_give_back_due_and_is_reported() {
+        let mut b = body(0, true);
+        b.withdrawn = 0;
+        b.extra = 2;
+        b.stats.tick();
+        assert!(
+            give_back_due(&mut b, GiveBackRule::RESET),
+            "the layer that withdrew 2 more is not whole"
+        );
+        let mut seen = Vec::new();
+        give_back(&mut b, "reset", (5_000, 800), GiveBackRule::RESET, |e| {
+            seen.push(e)
+        })
+        .expect("held");
+        assert!(matches!(
+            seen.as_slice(),
+            [Elastic::Held { why, .. }] if why.contains("no whole slot") && why.contains("2 withdrawn")
+        ));
+        assert_eq!((b.seeded, b.stats.held, b.stats.fills), (0, 1, 0));
+        let mut c = body(0, true);
+        c.withdrawn = 3;
+        c.extra = 2;
+        c.fills = 3;
+        let mut seen = Vec::new();
+        give_back(&mut c, "reset", (5_000, 800), GiveBackRule::RESET, |e| {
+            seen.push(e)
+        })
+        .expect("a partial");
+        assert!(matches!(
+            seen.as_slice(),
+            [Elastic::Fill { .. }, Elastic::Held { why, .. }] if why.contains("2 stay withdrawn")
         ));
     }
 

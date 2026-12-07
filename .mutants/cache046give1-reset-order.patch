@@ -1,0 +1,8 @@
+--- a/crates/gpu/src/arch/inkling2/body.rs
++++ b/crates/gpu/src/arch/inkling2/body.rs
+@@ -3205,4 +3205,5 @@
+             p.reset(stream)?;
+         }
++        self.give_back_at_reset(gpu)?;
+         self.held = 0;
+         self.end = 0;

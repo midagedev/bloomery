@@ -614,6 +614,15 @@ pub fn cache_owns(seat: &str, took_ram: bool) -> serve::cachepolicy::Owns {
             held => held,
         },
         ctx_floor: has_of(support_of(seat, Owner::CtxFloor)),
+        // The give-back's cell is the support table's `giveback` owner, which another round adds
+        // (R-G1, 2026-12-07: missing on every seat). Until the lead flips inkling2's cell to
+        // attached, the one seat that sets `KvGiveback::Reset` (`serve_seats/inkling2.rs`) says
+        // so here; then this line reads `has_of(support_of(seat, Owner::Giveback))`.
+        kv_giveback: if seat == "inkling2" {
+            Has::Yes
+        } else {
+            Has::Missing
+        },
         // A seat that serves several families takes `--checkpoint-budget` when one attaches
         // checkpoints; its open holds the file's own ([`hold_family`]).
         checkpoint: has_of(support_any(seat, Owner::Checkpoint)),
@@ -666,8 +675,9 @@ pub fn hold_cache(
     cache: &serve::cachepolicy::CachePolicy,
     keeps_prompt_cache: bool,
 ) -> Result<(), GateError> {
-    cache.refuse(seat, cache_owns(seat, keeps_prompt_cache))?;
-    cache.apply_budget()?;
+    let owns = cache_owns(seat, keeps_prompt_cache);
+    cache.refuse(seat, owns)?;
+    cache.apply_budget_for(seat, owns)?;
     Ok(())
 }
 
@@ -5468,6 +5478,16 @@ mod tests {
                 &["--cache-ram", "x"][..],
                 "--cache-ram \"x\": invalid digit found in string",
             ),
+            (
+                nemotron,
+                &["--kv-giveback", "reset"][..],
+                "--kv-giveback: the nemotron seat runs no giveback (docs/support.tsv: giveback missing)",
+            ),
+            (
+                mimo2,
+                &["--kv-giveback", "reset"][..],
+                "--kv-giveback: the mimo2 seat runs no giveback (docs/support.tsv: giveback missing)",
+            ),
         ] {
             assert_eq!(
                 parse(usage, usage == mimo2, flags),
@@ -5510,7 +5530,8 @@ mod tests {
             let e = parse(&usage, false, &["--kv-floor", "8192"]).expect_err(seat);
             assert!(e.contains("handed it past the launcher"), "{seat}: {e}");
         }
-        // The launcher's grammar for the value is the pure servers' ([`serve::cachepolicy::Floor`]).
+        // The launcher's grammar for the value is the pure servers' ([`serve::cachepolicy::Floor`]),
+        // values and refusal text.
         for value in [
             "off",
             "1",
@@ -5528,9 +5549,17 @@ mod tests {
             "all",
         ] {
             let mut policy = serve::cachepolicy::CachePolicy::default();
-            let pure = policy.add(serve::cachepolicy::KV_FLOOR, value).is_ok();
-            let launcher = crate::llama_place::kv_floor_value("--kv-floor", value).is_ok();
-            assert_eq!(pure, launcher, "{value:?}");
+            let pure = policy.add(serve::cachepolicy::KV_FLOOR, value);
+            let launcher =
+                crate::llama_place::kv_floor_value("--kv-floor", value).map_err(|e| e.to_string());
+            // The value taken and, where refused, the text: the two grammars are written apart
+            // (the launcher's module has no edge to the serve crate) and read as one.
+            assert_eq!(pure.is_ok(), launcher.is_ok(), "{value:?}");
+            assert_eq!(
+                pure.err(),
+                launcher.err(),
+                "{value:?}: the refusal's text is one text"
+            );
         }
         // `--cache-ttl` is acted on by every seat's slots: taken wherever the seat sits.
         for usage in [mimo2, nemotron, inkling2] {
@@ -5541,10 +5570,29 @@ mod tests {
                 "{usage}"
             );
         }
+        // The one seat whose row attaches the give-back takes it; the others are refused above.
         assert_eq!(
-            parse(inkling2, false, &["--kv-giveback", "reset"]).is_err(),
-            !GIVEBACK_WIRED
+            parse(inkling2, false, &["--kv-giveback", "reset"])
+                .map(|p| p.giveback())
+                .map_err(|e| e.contains("arrives in a later round")),
+            if GIVEBACK_WIRED {
+                Ok(serve::cachepolicy::Giveback::Reset)
+            } else {
+                Err(true)
+            }
         );
+        for seat in ["ds41", "kimik3", "qwen38", "hy4"] {
+            let usage = format!("usage: bloomery-serve --model {seat} [--place W]");
+            let e = parse(&usage, false, &["--kv-giveback", "reset"]).expect_err(seat);
+            assert_eq!(
+                e,
+                format!(
+                    "--kv-giveback: the {seat} seat runs no giveback (docs/support.tsv: \
+                     giveback missing)"
+                ),
+                "a seat that has a K/V floor and no give-back says missing"
+            );
+        }
         assert!(
             parse(
                 inkling2,

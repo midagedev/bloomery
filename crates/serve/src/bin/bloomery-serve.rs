@@ -58,10 +58,12 @@ const USAGE: &str = "usage: bloomery-serve [--host H] [--port P] [--model GGUF] 
                      [--checkpoint-budget SIZE]";
 
 /// What the mock seat attaches of the owners the cache flags stand on: a prompt cache over its
-/// saved states ([`MockEngine::with_cache_ram`]), no K/V and no checkpoints.
+/// saved states ([`MockEngine::with_cache_ram`]), no K/V, no experts to demote (so nothing to give
+/// back) and no checkpoints.
 const OWNS: Owns = Owns {
     prompt_cache: Has::Yes,
     ctx_floor: Has::Missing,
+    kv_giveback: Has::Na,
     checkpoint: Has::Missing,
 };
 
@@ -368,7 +370,10 @@ mod tests {
         );
         assert_eq!(
             parsed(&["--kv-giveback", "reset"]).err(),
-            Some("--kv-giveback: arrives in a later round".to_owned())
+            Some(
+                "--kv-giveback: the mock seat runs no giveback (docs/support.tsv: giveback na)"
+                    .to_owned()
+            )
         );
         assert_eq!(
             parsed(&["--cache-ram"]).err(),

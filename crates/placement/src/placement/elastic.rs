@@ -205,6 +205,15 @@ pub struct GiveBackRule {
 
 impl GiveBackRule {
     /// The reset's rule: a sequence's end restores at once.
+    ///
+    /// PIN(2026-12-07): a hold of 0 boundaries. Derivation: the demotion a reset restores was
+    /// made by the sequence that just ended, so there is no oscillation for a hold to damp
+    /// (the quiet-boundary fill's [`FILL_HOLD`] of 16 exists for a card that gives and fills
+    /// every few requests); a hold of `h` leaves the next `h` resets restoring nothing, and the
+    /// short requests after a long one run on the demoted pool for `h` requests. Evidence: the
+    /// R3 gate's mutant that put [`FILL_HOLD`] in the rule's place restored nothing at the first
+    /// reset, and the short request after it read rel 4.971e-1 from a fresh load's row (commit
+    /// d6eec79a5's message).
     pub const RESET: GiveBackRule = GiveBackRule { hold: 0 };
 
     /// Whether the boundary `stats` stands at restores: a layer has a `withdrawn` slot and the

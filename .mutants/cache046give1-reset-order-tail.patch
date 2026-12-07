@@ -1,0 +1,10 @@
+--- a/crates/gpu/src/arch/inkling2/body.rs
++++ b/crates/gpu/src/arch/inkling2/body.rs
+@@ -3213,6 +3213,5 @@
+             media.stage.end();
+         }
+-        // After the sequence's own state is empty: a restore that fails leaves a reset body.
+-        self.give_back_at_reset(gpu)
++        Ok(())
+     }
+ 

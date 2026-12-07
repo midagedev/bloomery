@@ -108,6 +108,10 @@
 #   DEPTH_SERVE_CTX          the server's --ctx-size C, default unset (the serving default: the plan picks the context)
 #   DEPTH_SERVE_PLACE        the server's --place, `a` or `bp`, default unset (the placement rule's own pick); the plan
 #                            record's place is in the row's label whichever way it was chosen
+#   DEPTH_SERVE_SERVER_ARGS  flags added to every server's command line after the placement and the context, split on
+#                            commas (`--kv-giveback,reset`: BLOOMERY_BOX_ENV splits on blanks, so a value carries none): a
+#                            flag of the seat the arms share, so a call is one setting of it and a pair of settings is two
+#                            calls. Default none: the serving defaults. Shown in the dry plan's server commands
 #   DEPTH_SERVE_N            n_predict N, at least 2 (tg needs a step), default 128
 #   DEPTH_SERVE_PORT         the loopback port, default 18180; the server's own listening line must name it, so a
 #                            foreign process on it makes the server fail to bind and the arm fail by name; 0 is the
@@ -652,6 +656,11 @@ ds_server_cmd() {
   [ -n "$place" ] || [ -z "$(arm_tier_nodes "${A_ENV[$1]}")" ] || place=bp
   [ -z "$place" ] || SRV_CMD+=(--place "$place")
   [ -z "$CTX" ] || SRV_CMD+=(--ctx-size "$CTX")
+  if [ -n "${SERVER_ARGS:-}" ]; then
+    local -a extra
+    IFS=, read -r -a extra <<< "$SERVER_ARGS"
+    SRV_CMD+=("${extra[@]}")
+  fi
 }
 
 # ds_log_name <round> <label> <D> <kind>: the arm's server log under LOGDIR, its label made a file name.
@@ -1377,13 +1386,14 @@ ds_main() {
   # Local mode refused (timing-card.sh printed why as this file sourced it) ends the run here, dry or not.
   [ -z "$TIMING_LOCAL" ] || [ -z "$TIMING_CARDS_WHY" ] || exit 64
   for v in $(compgen -v BLOOMERY_SERVE_); do
-    ds_refuse 64 "$v is set, and nothing reads it: this runner's knobs are DEPTH_SERVE_CTX, DEPTH_SERVE_PLACE, DEPTH_SERVE_N, DEPTH_SERVE_PORT, DEPTH_SERVE_REQ_BOUND, DEPTH_SERVE_IDS, DEPTH_SERVE_LOAD_EST, DEPTH_SERVE_TARBALL, DEPTH_SERVE_AFTER, DEPTH_SERVE_AFTER_BOUND, DEPTH_SERVE_TAPE, DEPTH_SERVE_TAPE_BOUND, DEPTH_SERVE_FOLD, DEPTH_SERVE_USER_PLAN, DEPTH_SERVE_PORT_WAIT_S, DEPTH_SERVE_MEM_WAIT_S, DEPTH_SERVE_MEM_SLACK_MIB, DEPTH_SERVE_MEM_BASELINE, DEPTH_SERVE_MEMMAX and DEPTH_SERVE_IO (a BLOOMERY_ name would have to be a row of the lever registry)"
+    ds_refuse 64 "$v is set, and nothing reads it: this runner's knobs are DEPTH_SERVE_CTX, DEPTH_SERVE_PLACE, DEPTH_SERVE_SERVER_ARGS, DEPTH_SERVE_N, DEPTH_SERVE_PORT, DEPTH_SERVE_REQ_BOUND, DEPTH_SERVE_IDS, DEPTH_SERVE_LOAD_EST, DEPTH_SERVE_TARBALL, DEPTH_SERVE_AFTER, DEPTH_SERVE_AFTER_BOUND, DEPTH_SERVE_TAPE, DEPTH_SERVE_TAPE_BOUND, DEPTH_SERVE_FOLD, DEPTH_SERVE_USER_PLAN, DEPTH_SERVE_PORT_WAIT_S, DEPTH_SERVE_MEM_WAIT_S, DEPTH_SERVE_MEM_SLACK_MIB, DEPTH_SERVE_MEM_BASELINE, DEPTH_SERVE_MEMMAX and DEPTH_SERVE_IO (a BLOOMERY_ name would have to be a row of the lever registry)"
   done
   DRY=${BLOOMERY_DRY:-}
   ROUNDS=${BLOOMERY_AB_ROUNDS:-4}
   N=${DEPTH_SERVE_N:-128}
   CTX=${DEPTH_SERVE_CTX:-}
   PLACE=${DEPTH_SERVE_PLACE:-}
+  SERVER_ARGS=${DEPTH_SERVE_SERVER_ARGS:-}
   PORT=${DEPTH_SERVE_PORT:-18180}
   REQ_BOUND=${DEPTH_SERVE_REQ_BOUND:-300}
   FOLD=${DEPTH_SERVE_FOLD:-off}
@@ -1809,6 +1819,14 @@ WRAP
   ST_ENV=(BLOOMERY_DRY=1 BLOOMERY_AB_ROUNDS=1 DEPTH_SERVE_PLACE=bp)
   st_run alpha:6
   st_check dry-plan-place 0 "place=bp" "-m $C/model.gguf --host 127.0.0.1 --port " " --place bp"
+  # A seat flag the call names reaches every server's command line, after the placement and the context, split on commas;
+  # unset, the serving defaults carry none.
+  ST_ENV=(BLOOMERY_DRY=1 BLOOMERY_AB_ROUNDS=1 DEPTH_SERVE_CTX=4160 "DEPTH_SERVE_SERVER_ARGS=--kv-giveback,reset")
+  st_run alpha:6
+  st_check dry-plan-server-args 0 "--ctx-size 4160 --kv-giveback reset"
+  ST_ENV=(BLOOMERY_DRY=1 BLOOMERY_AB_ROUNDS=1 DEPTH_SERVE_CTX=4160)
+  st_run alpha:6
+  st_absent dry-plan-no-server-args "--kv-giveback"
   ST_ENV=(BLOOMERY_DRY=1 BLOOMERY_AB_ROUNDS=2)
   rm -rf "$C/home/repo/alpha/target"
   st_run alpha:6

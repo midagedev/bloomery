@@ -1,0 +1,9 @@
+--- a/crates/gpu/src/room/elastic.rs
++++ b/crates/gpu/src/room/elastic.rs
+@@ -271,5 +271,5 @@
+ /// syncs no stream.
+ pub fn give_back_due<B: ElasticBody>(body: &mut B, rule: GiveBackRule) -> bool {
+-    let withdrawn = body.withdrawn_most();
++    let withdrawn = body.withdrawn_slots();
+     rule.due(body.elastic_stats(), withdrawn)
+ }

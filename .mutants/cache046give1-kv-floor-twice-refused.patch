@@ -1,0 +1,9 @@
+--- a/crates/gpu-gates/src/llama_place.rs
++++ b/crates/gpu-gates/src/llama_place.rs
+@@ -432,5 +432,5 @@
+             // A second `--kv-floor` replaces the first, as `serve::cachepolicy::CachePolicy::add`
+             // does for the four other cache flags and llama-server does for its own.
+-            self.kv_floor = Some(kv_floor_value(arg, v)?);
++            once(&mut self.kv_floor, arg, "the K/V floor", kv_floor_value(arg, v)?)?;
+         }
+         if is(DEVICE) || is(SPLIT) || is(TENSOR_SPLIT) || is(MAIN_GPU) {

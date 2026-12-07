@@ -1,0 +1,9 @@
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs
+@@ -942,5 +942,5 @@
+             m.body_parts(NAME)?
+                 .2
+-                .set_kv_giveback(KvGiveback::Reset)
++                .set_kv_giveback(KvGiveback::Off)
+                 .map_err(|e| format!("--kv-giveback reset: {e}"))?;
+         }

@@ -1049,8 +1049,10 @@ pub(crate) fn settled_handles(ctx: &Arc<CudaContext>, want: usize) -> usize {
 /// The thread runs the cleanups it finds ready in one pass in an order of its
 /// own, so one marker can run before a cleanup queued ahead of it in the same
 /// pass; the second marker is queued after the first ran, which puts it in a
-/// later pass than everything queued before the first. Refused by name on a
-/// thread with a frees hold up ([`crate::capsync::Frees`]): the thread it
+/// later pass than everything queued before the first. [`crate::Gpu::settle_frees`] calls it:
+/// the inkling2 body's reset give-back reads the card's free bytes through that call after the
+/// K/V rooms gave their pages back, so the restore sees the bytes the settle freed. Refused by
+/// name on a thread with a frees hold up ([`crate::capsync::Frees`]): the thread it
 /// would wait for runs nothing until that hold drops.
 pub(crate) fn try_settle_retirements(stream: &CudaStream) -> Result<(), crate::GpuError> {
     if crate::capsync::holding_frees() {

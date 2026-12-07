@@ -352,6 +352,13 @@
 //!   the pages of slot 6 and then of slot 7 and no others, and after the reset
 //!   slot 7 reads zero (its mutants: the machine's call to give the pages back
 //!   skipped; the restore's call to back them skipped).
+//! - tail fill: `fill_bytes` is all or nothing. Layers 2, 3 and 4 each release 2
+//!   slots; a fill whose backing of layer 4's pages fails leaves every layer's
+//!   ledger, the rule, layer 2's page room and the machine as the release left
+//!   them (the pages layer 2 had backed given back; `withdrawn_slots` and
+//!   `withdrawn_most` both 2), and the same call with the failure lifted
+//!   restores 2 slots on each layer (its mutants: a fill that restores layer by
+//!   layer with no rollback; the rollback skipped).
 
 #[cfg(feature = "gpu")]
 fn main() -> std::process::ExitCode {
@@ -573,7 +580,8 @@ mod gate {
     /// ones' last part is block scales that are no UE4M3 scales (the lane's
     /// transform refuses it after the parts before it staged), every stack
     /// destination of layer `fail_dest` is an error, and each part a copy
-    /// moves carries `inflate` more copy stream commands. `dropped_on` gets
+    /// moves carries `inflate` more copy stream commands, and the backing of layer
+    /// `fail_restore`'s stack pages is an error while its flag is up. `dropped_on` gets
     /// the name of the thread that drops the source.
     #[derive(Clone, Debug, Default)]
     struct Faults {
@@ -596,6 +604,9 @@ mod gate {
         /// A page room standing for layer 2's stacks: the source gives its pages back
         /// and backs them again at the machine's call.
         rooms: Option<Arc<PageRooms>>,
+        /// The layer whose `restore_stacks` fails while the flag is up
+        /// ([`SwapMachine::fill_bytes`]'s rollback).
+        fail_restore: Option<(usize, Arc<AtomicBool>)>,
     }
 
     /// A gate-side hold on the lane: once armed, the source blocks reading
@@ -1097,6 +1108,15 @@ mod gate {
             to: usize,
             stream: &CudaStream,
         ) -> Result<u64, GpuError> {
+            if let Some((l, armed)) = &self.faults.fail_restore
+                && *l == layer
+                && armed.load(Ordering::Acquire)
+            {
+                return Err(GpuError::Shape {
+                    what: "Synth::restore_stacks",
+                    detail: format!("layer {layer}: the source cannot back the pages"),
+                });
+            }
             match self.page_room(layer) {
                 Some(r) => r.room.restore(from * ROOM_SLOT, to * ROOM_SLOT, stream),
                 None => Ok(0),
@@ -5749,6 +5769,83 @@ mod gate {
         Ok(ok)
     }
 
+    /// tail fill, all or nothing: layers 2, 3 and 4 each release 2 slots (layer 2's stacks a
+    /// page room, the others plain), then `fill_bytes` runs with the source failing to back layer
+    /// 4's pages. Layer 2's pages are backed by then (the fill backs every layer's pages before
+    /// it changes any layer's rule or ledger), and the failure gives them back: the error names
+    /// the source, every layer's ledger and the rule are as the release left them, layer 2's room
+    /// holds the pages it held before the fill and `released` the bytes it had given back, the
+    /// machine is not broken, and the fewest and the most slots withdrawn are both 2. With the
+    /// failure lifted the same call restores 2 slots on each layer: no slot withdrawn, the room
+    /// whole, the machine unbroken, and a reset copies the seed. Its mutants: the fill that
+    /// restores layer by layer with no rollback (the pre-cache046 `fill_bytes`: layers 2 and 3
+    /// restored, layer 4 withdrawn, `withdrawn_slots` reads 0 though a layer still holds 2); the
+    /// rollback skipped (the room stays backed).
+    fn tail_fill_rolls_back(
+        gpu: &Gpu,
+        pm: &probe_kernels::LoadedModule,
+    ) -> Result<bool, GateError> {
+        let page = gpu.allocation_granularity()?;
+        let pages = (ROOM_SLOTS * ROOM_SLOT).div_ceil(page);
+        let below = |slot: usize| (slot * ROOM_SLOT).div_ceil(page);
+        let gone = (pages - below(6)) * page;
+        let rooms = Arc::new(PageRooms::new(gpu)?);
+        let armed = Arc::new(AtomicBool::new(false));
+        let last = LAYERS.start + 2;
+        let warm = [0u32, 1, 2, 3];
+        let rows: Vec<&[u32]> = (0..12).map(|_| &warm[..]).collect();
+        let trace = tail_trace(&rows);
+        let faults = Faults {
+            rooms: Some(Arc::clone(&rooms)),
+            fail_restore: Some((last, Arc::clone(&armed))),
+            ..Faults::default()
+        };
+        let mut r = start(gpu, pm, map_with(8)?, faults, cfg_pin(DELAY, 1))?;
+        drive(gpu, &mut r, &trace, 0..9, Copies::Prompt, Hold::None)?;
+        let stream = gpu.stream();
+        let m = r.machine.as_mut().ok_or("gate_swap: no machine")?;
+        for l in LAYERS.start..=last {
+            m.release_tail(stream, &mut r.slots, l, 2)?;
+        }
+        let ledger_was = m.ledger().clone();
+        let rule_was = m.rule().clone();
+        let counts = (m.withdrawn_slots(), m.withdrawn_most());
+        let held_room =
+            rooms.room.backed()? == pages * page - gone && rooms.room.released() == gone as u64;
+        armed.store(true, Ordering::Release);
+        let failed = m.fill_bytes(1 << 40).err().map(|e| e.to_string());
+        let named = failed.as_deref().is_some_and(|e| {
+            e.contains("Synth::restore_stacks") && e.contains(&format!("layer {last}"))
+        });
+        let unchanged = m.ledger() == &ledger_was
+            && m.rule() == &rule_was
+            && m.broken().is_none()
+            && (m.withdrawn_slots(), m.withdrawn_most()) == counts;
+        let given = rooms.room.backed()? == pages * page - gone
+            && rooms.room.released() == gone as u64
+            && rooms.intact(gpu, 6)?;
+        armed.store(false, Ordering::Release);
+        let filled = m.fill_bytes(1 << 40)?;
+        let whole = filled.k == 2
+            && filled.layers.len() == last - LAYERS.start + 1
+            && (LAYERS.start..=last).all(|l| m.ledger().withdrawn(l) == 0)
+            && rooms.room.backed()? == pages * page
+            && rooms.room.released() == 0
+            && (m.withdrawn_slots(), m.withdrawn_most()) == (0, 0);
+        m.reset(stream, &mut r.slots)?;
+        let unbroken = r.err.is_none() && r.machine.as_ref().is_some_and(|m| m.broken().is_none());
+        let ok = held_room && counts == (2, 2) && named && unchanged && given && whole && unbroken;
+        println!(
+            "tail fill: layers {}..={last} released 2 slots each, the room holding {} B ({gone} B              given back, {held_room}); a fill whose backing of layer {last} fails: {failed:?} names              the source {named}; the ledger, the rule, the broken flag and the withdrawn counts              {counts:?} as the release left them {unchanged}; layer 2's room as before {given}; the              same call with the failure lifted restored {} slots on {} layers, none withdrawn, the              room whole {whole}; machine unbroken after a reset {unbroken} {}",
+            LAYERS.start,
+            pages * page - gone,
+            filled.k,
+            filled.layers.len(),
+            verdict(ok)
+        );
+        Ok(ok)
+    }
+
     fn lane_stats(run: &Run) -> Result<LaneStats, GateError> {
         Ok(run
             .machine
@@ -6055,6 +6152,7 @@ mod gate {
         ok &= tail_floors(&gpu, &pm)?;
         ok &= tail_restore(&gpu, &pm)?;
         ok &= tail_pages(&gpu, &pm)?;
+        ok &= tail_fill_rolls_back(&gpu, &pm)?;
         drop((a, b, h));
         let all: Vec<LeakReason> = leaks()?.iter().map(|l| l.reason).collect();
         let only_stall = all == [LeakReason::Join];

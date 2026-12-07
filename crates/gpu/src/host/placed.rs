@@ -482,6 +482,22 @@ impl PlacedHost {
         self.shell.glue.withdrawn_slots(&self.shell.hybrid)
     }
 
+    /// The most slots any layer has withdrawn ([`ResidencyGlue::withdrawn_most`]); 0 on a load
+    /// that runs no machine. What a caller that asks whether anything is left to restore reads:
+    /// [`PlacedHost::withdrawn_slots`] is the fewest.
+    ///
+    /// [`ResidencyGlue::withdrawn_most`]: super::swap_source::ResidencyGlue::withdrawn_most
+    #[must_use]
+    pub fn withdrawn_most(&self) -> usize {
+        self.shell.glue.withdrawn_most(&self.shell.hybrid)
+    }
+
+    /// Whether the host tier is poisoned ([`crate::host::HostTier::is_poisoned`]).
+    #[must_use]
+    pub fn tier_poisoned(&self) -> bool {
+        self.shell.hybrid.is_poisoned()
+    }
+
     /// The machine back to its seed at a quiet boundary ([`HostServed::residency_reset`]), the
     /// seed a fill grew: every restored slot gets the expert the seed names for it, copied
     /// from the host in one pass, and the experts the history moved off the seed return to it.

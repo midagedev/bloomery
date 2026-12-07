@@ -28,6 +28,10 @@
 //!   contexts are the plans' own (`window_maxima`; the PIN of 2026-12-06).
 //! - `parallel_above_one_is_refused`: `--parallel 2 --plan` exits non-zero, its stderr names the
 //!   body's one sequence and no `plan` record is printed (the refusal comes before any plan).
+//! - `kv_giveback_reset_is_refused_off_a_floor`: `--kv-giveback reset --plan` on the fixture (whole on
+//!   the card, no K/V floor, so nothing to give back) exits non-zero, its stderr names the flag and the
+//!   load's shape, and no `plan` record is printed (the seat's early refusal, before the plan). A seat
+//!   that took the flag and gave nothing back would print the plan and exit 0.
 //! - `recall_window_yields_to_the_context` (plans, then two servers): the recall draft's default
 //!   window (32 rows) is held at the floor context when the seat decides it, so a `--ctx` the 8-row
 //!   plan holds and the 32-row plan does not is a start, not a refusal. The gate reads the two
@@ -629,6 +633,33 @@ mod gate {
         check(
             &mut ok,
             "parallel_above_one_is_refused",
+            !status.success() && named && no_plan,
+        );
+        Ok(ok)
+    }
+
+    /// `kv_giveback_reset_is_refused_off_a_floor` (the module header).
+    fn kv_giveback_reset_is_refused_off_a_floor(
+        dir: &Path,
+        file: &Path,
+    ) -> Result<bool, GateError> {
+        let mut ok = true;
+        let (status, log, text) =
+            SEAT.plan(dir, "refuse-giveback", file, &["--kv-giveback", "reset"])?;
+        let ask = "--kv-giveback reset: the inkling2 seat gives card experts back only";
+        let named = text.contains(ask) && text.contains("whole on the card");
+        let no_plan = log.first(&record::PLAN)?.is_none();
+        println!(
+            "refuse-giveback: exit non-zero {}; names the flag and the load's shape {named}; no plan \
+             record {no_plan}",
+            !status.success()
+        );
+        if !named {
+            println!("refuse-giveback stderr:\n{text}");
+        }
+        check(
+            &mut ok,
+            "kv_giveback_reset_is_refused_off_a_floor",
             !status.success() && named && no_plan,
         );
         Ok(ok)
@@ -2025,6 +2056,7 @@ mod gate {
         let (default_ctx, pass) = plan_only_names_its_default(&dir, &file, limit, maxima)?;
         ok &= pass;
         ok &= parallel_above_one_is_refused(&dir, &file)?;
+        ok &= kv_giveback_reset_is_refused_off_a_floor(&dir, &file)?;
         ok &= recall_window_yields_to_the_context(&dir, &file, maxima)?;
         let (answers, pass) = served(&dir, &file, default_ctx)?;
         ok &= pass;

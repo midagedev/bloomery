@@ -1,0 +1,11 @@
+--- a/crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs
++++ b/crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs
+@@ -2109,7 +2109,7 @@
+     )?;
+     // `--kv-giveback reset` restores the experts a K/V floor's fits demoted: a load that plans none
+     // at a floor demotes none, so the flag is refused by name before anything loads.
+-    if a.cache.giveback() == Giveback::Reset && floored.is_none() {
++    if false && a.cache.giveback() == Giveback::Reset && floored.is_none() {
+         return Err(format!(
+             "--kv-giveback reset: the inkling2 seat gives card experts back only on a mixed load \
+              whose residency machine runs and that plans its experts at a K/V floor; this load \

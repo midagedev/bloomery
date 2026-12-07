@@ -1,0 +1,9 @@
+--- a/crates/gpu/src/host/swap.rs
++++ b/crates/gpu/src/host/swap.rs
+@@ -4284,5 +4284,5 @@
+             {
+                 Ok(backed) => out.layers.push((l, backed)),
+-                Err(e) => return Err(self.unback(&at, e)),
++                Err(e) => return Err(e),
+             }
+         }

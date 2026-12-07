@@ -1,0 +1,9 @@
+--- a/crates/gpu/src/room/elastic.rs
++++ b/crates/gpu/src/room/elastic.rs
+@@ -299,5 +299,5 @@
+     body.elastic_stats().settled();
+     let withdrawn = body.withdrawn_most();
+-    if let Some(why) = body.blocked() {
++    if let Some(why) = body.blocked().filter(|_| false) {
+         body.elastic_stats().held();
+         report(Elastic::Held {

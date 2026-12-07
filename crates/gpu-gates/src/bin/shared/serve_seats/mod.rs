@@ -529,7 +529,8 @@ mod tests {
     /// `--checkpoint-budget` where the support row attaches
     /// checkpoints; `--kv-floor` never reaches a seat's parser (the launcher takes it), so the
     /// parser's answer is the refusal that names the lever (a K/V floor row) or the owner it
-    /// lacks; `--kv-giveback reset` is refused while its const says so; `--cache-ttl` is taken on every
+    /// lacks; `--kv-giveback reset` is taken where the support row attaches the give-back and
+    /// refused by the owner it lacks elsewhere; `--cache-ttl` is taken on every
     /// seat and reaches the seat's slots as given: `--cache-ttl 60` is the 60 s of
     /// [`serve::SlotConfig::cache_ttl`] (the seat's `check` hands back what its `Listen` is given,
     /// [`bloomery_gpu_gates::bind::HoldsCache::cache_ttl`]), 0 and none are never, the later flag
@@ -543,7 +544,7 @@ mod tests {
     /// whose parser does not take it.
     #[test]
     fn every_seat_takes_or_refuses_each_cache_flag_by_name() {
-        use serve::cachepolicy::{GIVEBACK_WIRED, Has};
+        use serve::cachepolicy::Has;
         use std::time::Duration;
         let mut bad: Vec<String> = Vec::new();
         let mut ram_seats: Vec<&str> = Vec::new();
@@ -621,12 +622,19 @@ mod tests {
                     )),
                 }
             }
-            // --kv-giveback reset: refused behind its const.
-            if !GIVEBACK_WIRED {
+            // --kv-giveback reset: honoured where the support row attaches the give-back.
+            let giveback = run(&["--kv-giveback", "reset"]);
+            if owns.kv_giveback == Has::Yes {
+                if let Err(e) = &giveback {
+                    bad.push(format!(
+                        "{word}: --kv-giveback reset: the row attaches: {e}"
+                    ));
+                }
+            } else {
                 bad.extend(refusal(
                     "--kv-giveback",
                     "reset",
-                    "arrives in a later round",
+                    &format!("the {word} seat runs no giveback"),
                 ));
             }
             // --kv-floor: the launcher's; past it the parser names why.
@@ -659,7 +667,7 @@ mod tests {
                 ("--cache-ram", ram.is_ok()),
                 ("--cache-ttl", true),
                 ("--kv-floor", owns.ctx_floor == Has::Yes),
-                ("--kv-giveback", GIVEBACK_WIRED),
+                ("--kv-giveback", giveback.is_ok()),
                 ("--checkpoint-budget", ckpt.is_ok()),
             ] {
                 if help.contains(flag) != honoured {
