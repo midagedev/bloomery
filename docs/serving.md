@@ -371,8 +371,8 @@ This starts as `bloomery-serve -m /models/Qwen3.8-Flash-Next-FP4-Local --ctx-siz
 - **The file is read before `--help`**, because it can name the seat whose usage `--help` prints.
 - **Refused by name**, before the model is read: a file that is not one JSON object, a key named twice, a key with its
   dashes, a key that asks the start to do something rather than set it (`plan`, `levers`, `help`, `version`,
-  `list-devices`, `records-schema`, `recommend`, `dry-run`, `json`, `config`), `false`, `null`, an object or an empty
-  list as a value, a value for a switch, `true` for a flag that takes a value, and `--config` given twice.
+  `list-devices`, `records-schema`, `support`, `recommend`, `dry-run`, `json`, `config`), `false`, `null`, an object or
+  an empty list as a value, a value for a switch, `true` for a flag that takes a value, and `--config` given twice.
 
 ### 7.2 Which setting wins
 
@@ -435,6 +435,12 @@ Every launcher reads llama-server's variable for each flag it takes, as that fla
 A lever is a `BLOOMERY_*` variable that changes one behavior, such as `BLOOMERY_DRAFT` or `BLOOMERY_RESIDENCY`.
 `bloomery-serve --levers` prints each lever, whether this binary and seat apply it, and its value. The list is the rows
 of [`crates/levers/src/registry.rs`](../crates/levers/src/registry.rs) ([`BUILD.md`](BUILD.md#levers)).
+
+`bloomery-serve --support` (and `bloomery-serve-metal --support`) prints what each model family attaches on each backend,
+read from the source without loading a model: the host, NVMe and node tiers, the expert stream, residency, the prompt
+stream, checkpoints, the three drafts, parallel slots, the context fit, tool calls and images, each `yes`, `-` (does not
+apply) or `MISSING` with its note. `--support --json` gives every cell's call site, fact or note. The table is
+[`docs/support.tsv`](support.tsv), and a release lists its missing cells under "Off in this release".
 
 One CUDA driver variable is set for you: unset, `CUDA_SCALE_LAUNCH_QUEUES` becomes `2x` (a deeper launch queue per
 stream, so a prompt batch's host thread does not wait on it); NVIDIA's other values (`0.25x`, `0.5x`, `4x`) are kept,
@@ -550,7 +556,7 @@ A seat is the engine of one model family. Sections 1 to 8 hold for every seat; t
 
 `bloomery-serve` reads its own flags first: `--model <seat>`, the model (`-m` or `--hf`), `--head` and `--head-config`
 (the decide seat), the embedding side model (`--embd-*`), the placement flags (not on the decide seat), `--config`,
-`--levers`, `--list-devices` and `--version`. The seat parses every other flag. Every generative seat takes `--host`,
+`--levers`, `--list-devices`, `--support` and `--version`. The seat parses every other flag. Every generative seat takes `--host`,
 `--port`, `--ctx-size` (`-c`, `--ctx`), `--parallel` (`-np`), `--slot-ctx`, `--place`, `--plan`, `--queue-depth`,
 `--chat-template-file`, `--api-key`, `--api-key-file`, `--alias` and `--slot-save-path`; the qwen3 seat refuses the
 last two. A flag the seat does not take is refused by name with the seat's usage, before `--hf` downloads anything.

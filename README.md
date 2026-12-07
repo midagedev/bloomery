@@ -576,6 +576,10 @@ every gate is shown to fail on its defect before the fix lands ([how](docs/perfo
 
 ## Known limits (0.4.4)
 
+Which common features each model family attaches on each backend, and which it does not yet, is printed by
+`bloomery-serve --support` (`bloomery-serve-metal --support` on a Mac) from the source, with no model read
+([`docs/support.tsv`](docs/support.tsv)); binaries built after 0.4.4 carry the flag.
+
 - **Amazon Ergo's GGUF is ours, not Amazon's.** It is an unofficial quantization, and it has run on bloomery only.
 - **Amazon Ergo drifts more in Korean than in English and code.** Against ggml-org's MXFP4 file, the same tensor recipe
   reads KL 0.85 on one Korean prompt against 0.30 (English) and 0.10 (code), teacher-forced on the original's answer to

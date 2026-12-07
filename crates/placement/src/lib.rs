@@ -32,3 +32,4 @@ pub mod kernels;
 pub mod placement;
 pub mod r8;
 pub mod slots;
+pub mod support;

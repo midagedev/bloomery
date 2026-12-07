@@ -36,6 +36,7 @@ pub(crate) const SERVE_ACTIONS: &[&str] = &[
     "--help",
     "-h",
     "--version",
+    "--support",
     "--plan",
     llama_place::LIST_DEVICES,
     "--records-schema",
@@ -722,6 +723,7 @@ mod tests {
             "--list-devices",
             "--records-schema",
             "--version",
+            "--support",
             "--help",
         ] {
             let args = ["--alias", flag, "-ngl", "all", "--ctx-size", "abc"].map(str::to_owned);
@@ -735,6 +737,7 @@ mod tests {
             "--cpu-moe",
             "--cpu_moe",
             "-cmoe",
+            "--support",
         ] {
             let args = [flag, "--levers"].map(str::to_owned);
             assert!(serve_option(&args, "--levers"), "{flag} has no value");

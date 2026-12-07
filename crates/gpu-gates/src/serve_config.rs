@@ -310,6 +310,7 @@ mod tests {
             "list-devices",
             "levers",
             "records-schema",
+            "support",
             "recommend",
             "dry-run",
             "json",

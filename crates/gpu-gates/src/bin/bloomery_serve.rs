@@ -232,7 +232,7 @@ mod drive {
              --embd-no-mmproj] [--embd-image-min-tokens N] [--embd-image-max-tokens N] \
              <the chosen seat's own flags, as that seat takes them> \
              [llama-server's placement flags: -dev, -sm, -mg, -ts, -ngl, \
-             --cpu-moe, -fit, -fitt, -devd] | --list-devices | --version",
+             --cpu-moe, -fit, -fitt, -devd] | --list-devices | --support [--json] | --version",
             words.join("|"),
             serve::decide::WORD
         )
@@ -773,6 +773,17 @@ models (the --model word is optional with a model file: the file's architecture 
                 env!("CARGO_PKG_VERSION"),
                 serve::COMMIT
             );
+            return ExitCode::SUCCESS;
+        }
+        // The support table (`bloomery_placement::support`, docs/support.tsv): what each served
+        // family attaches of the common owners, from the source, with no model read; `--json`
+        // carries every cell's call site, fact or note.
+        if llama_launch::serve_option(&args, "--support") {
+            if llama_launch::serve_option(&args, "--json") {
+                println!("{}", model::placement::support::json());
+            } else {
+                print!("{}", model::placement::support::table());
+            }
             return ExitCode::SUCCESS;
         }
         // The `--config` file's settings join the command line, which replaces them.

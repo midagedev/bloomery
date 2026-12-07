@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Fast off-box verification: fmt, <0.2s justfile sanity check, and pure-crate tests
+# Fast off-box verification: fmt, <0.2s justfile sanity check, the support table against the code
+# (tools/support.py, <0.3s), and pure-crate tests
 # in ONE cargo invocation (or diff-scoped with --base REF).
 #
 #   tools/contrib-check.sh [--tier t0|t1] [--base REF] [--only REGEX]
@@ -78,6 +79,7 @@ run_step() {
 
 run_step fmt "cargo fmt --all -- --check"
 run_step check-recipes "bash tools/check-recipes.sh"
+run_step support "python3 tools/support.py check && python3 tools/support.py --self-test > /dev/null"
 
 if [ -n "$BASE" ]; then
   CRATES=$(python3 tools/verify.py changed "$BASE" --pure)

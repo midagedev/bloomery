@@ -31,11 +31,12 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             [--api-key KEY] [--api-key-file F]
                             [--draft lookup | --draft mtp --mtp SIDECAR]
                             [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N]
-                            | --version
+                            | --support [--json] | --version
   --model NAME[:VARIANT]    a model this server starts by name (the rows of docs/mac.md); the best row that
                             fits this Mac's memory, or the named one
   --recommend [--json]      what this Mac serves, with the reason a row is rejected, then stop
   --dry-run [--json]        the pick of --model NAME and what a start would run, downloads nothing, then stop
+  --support [--json]        what each model family attaches on each backend (docs/support.tsv), no model read
   -m PATH                   a GGUF file (its first shard) or a checkpoint folder; --hf REPO is fetched into the cache
   --draft lookup            serves the n-gram lookup draft (no sidecar), two rows a pass
   --draft mtp --mtp SIDECAR serves the MTP draft layer of the sidecar's folder, two rows a pass
@@ -172,6 +173,8 @@ pub struct Agent {
     pub help: bool,
     /// `--version`.
     pub version: bool,
+    /// `--support`: the support table (`bloomery_placement::support`), then stop.
+    pub support: bool,
     /// `--model V`: a catalog model's name, as given.
     pub model: Option<String>,
 }
@@ -189,6 +192,7 @@ pub fn take_agent(args: &[String]) -> Result<(Agent, Vec<String>), Refusal> {
             "--recommend" => agent.recommend = true,
             "--help" | "-h" => agent.help = true,
             "--version" => agent.version = true,
+            "--support" => agent.support = true,
             "--model" => {
                 let value = it.next().ok_or_else(|| {
                     Refusal::new(
@@ -452,12 +456,13 @@ mod tests {
                 recommend: false,
                 help: false,
                 version: false,
+                support: false,
                 model: Some("qwen3:Q4_K_M".to_owned()),
             }
         );
         assert_eq!(rest, line("--port 0 --alias --recommend --ctx 4096"));
-        let (agent, rest) = take_agent(&line("-h --version")).expect("taken");
-        assert!(agent.help && agent.version && rest.is_empty());
+        let (agent, rest) = take_agent(&line("-h --version --support")).expect("taken");
+        assert!(agent.help && agent.version && agent.support && rest.is_empty());
     }
 
     /// `--model` with no value, or twice, is a usage refusal naming it.

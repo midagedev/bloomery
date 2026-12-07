@@ -53,6 +53,11 @@ METAL_ONLY_CRATES = {
     "bloomery-metal",
 }
 
+# Files outside a crate directory that a crate's tests read: a change to one runs that crate's tests.
+FILE_TO_PKG = {
+    "docs/support.tsv": "bloomery-placement",  # support::tests::the_committed_table_is_the_registry
+}
+
 GLOBAL_CARGO_FILES = {
     "Cargo.toml",
     "Cargo.lock",
@@ -191,6 +196,8 @@ def cmd_changed(args):
             if f == d or f.startswith(d + "/"):
                 touched_pkgs.add(pkg)
                 break
+        if f in FILE_TO_PKG:
+            touched_pkgs.add(FILE_TO_PKG[f])
 
     if args.pure:
         if global_cargo:

@@ -115,6 +115,17 @@ fn begin(
         ));
         return Ok(Prepared::Done(0));
     }
+    // The support table from the source, every backend's rows, with no model read; `--json`
+    // carries every cell's call site, fact or note.
+    if agent.support {
+        let text = if agent.json {
+            bloomery_placement::support::json()
+        } else {
+            bloomery_placement::support::table()
+        };
+        out.stdout(text.trim_end());
+        return Ok(Prepared::Done(0));
+    }
     if agent.help || argv.is_empty() {
         out.stdout(flags::LEAD);
         out.stdout(USAGE);
@@ -1238,6 +1249,33 @@ mod tests {
             "{:?}",
             out.stdout
         );
+    }
+
+    /// `--support` prints the support table and `--support --json` its JSON, before any flag of the
+    /// server's is read and with no call on the world: no census, no model, no download.
+    #[test]
+    fn support_prints_the_table_and_reads_no_model() {
+        let mut fake = Fake::new(GB);
+        let (done, out) = start(&mut fake, "--support -m /nowhere.gguf --ctx abc");
+        assert_eq!(done, Some(0));
+        assert!(
+            out.stdout[0].starts_with("bloomery support table"),
+            "{:?}",
+            out.stdout
+        );
+        assert!(
+            out.stdout[0].contains("\ninkling2           metal "),
+            "{:?}",
+            out.stdout
+        );
+        let (done, out) = start(&mut fake, "--support --json");
+        assert_eq!(done, Some(0));
+        assert!(
+            out.stdout[0].starts_with("{\"owners\":[") && out.stdout[0].ends_with("]}"),
+            "{:?}",
+            out.stdout
+        );
+        assert!(fake.calls.is_empty(), "{:?}", fake.calls);
     }
 
     /// A taken port is found before anything is read or picked: status 83, one `error` event

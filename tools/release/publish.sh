@@ -16,6 +16,7 @@
 #                                      precedes the builds and the tag never moves after them. --crates-only holds step 2 alone
 #                                      (the crates' versions): the check of a build at the follower's watermark (build.sh --stage w),
 #                                      whose README names the last release until the docs commit that the tag names
+#   tools/release/publish.sh --support-check <version> [<notes file>]   step 2c alone (`just release-build` runs it before the box)
 #   tools/release/publish.sh --docs-delta <built> <tag>   whether an archive built at commit <built> may publish under the tag's
 #                                      commit <built> is, or is an ancestor of, <tag> with only docs paths between (docs_delta below);
 #                                      reads the repository of the working directory; build-mac.sh and pick.sh call it
@@ -39,6 +40,9 @@
 #      reads gpu-gates, /props reads serve — v0.2.0 shipped with 0.1.0 in --version), and
 #   2b. the README names this release: its status heading, the tarball it unpacks and the release link; both are
 #      tree_check below, the one owner of the two steps, which the builds call first (--tree-check);
+#   2c. the support table (support_check below): docs/support.tsv agrees with the code, no owner attached at the last tag is lost,
+#      a family's first release ships a missing cell only with a waiver, and the notes file (PUBLISH_NOTES, default
+#      target/release-notes/v<version>.md) gets the "Off in this release" section: every missing and waived cell;
 #   3. the artifacts: on the box, where readelf and the ELF binary run — the release's
 #      own .sha256, build.sh's checks on the unpacked binary (for the archive's arch), and its --version, which names the
 #      commit the archive was built at: the tag's commit, or an ancestor of it with only docs paths between (docs_delta);
@@ -193,6 +197,17 @@ tree_check() {
     for want in "## Status ($version)" "bloomery-$version-linux-x86_64-cuda-sm86.tar.gz" "releases/tag/v$version)"; do
         grep -qF -- "$want" <<< "$text" || { echo "publish.sh: README.md$at does not name '$want' — update its status heading and install lines and commit before the builds" >&2; return 1; }
     done
+}
+
+# support_check <version> [<notes file>]: step 2c. tools/support.py holds docs/support.tsv to the code (check), then to the table
+# at the last v* tag before <version> (release): an owner attached there and not here is refused, and so is a missing cell with no
+# waiver in a row that tag did not have. Every missing cell, waived or not, goes into the notes' "Off in this release" section in
+# <notes file> (default target/release-notes/v<version>.md; a section the file holds is replaced), whatever the verdict.
+support_check() {
+    local notes=${2:-$ROOT/target/release-notes/v$1.md}
+    mkdir -p "$(dirname "$notes")"
+    python3 "$ROOT/tools/support.py" check --root "$ROOT" || return 1
+    python3 "$ROOT/tools/support.py" release --root "$ROOT" --version "$1" --notes "$notes" || return 1
 }
 
 # docs_only_path <path>: whether a commit that changes only paths like this one moves no archive byte. The one list: the
@@ -821,6 +836,92 @@ PY
     # mutant_publish <name> <group> <old text> <new text>: this script with the first <old text> replaced; the cases of its group (tc,
     # crates, dd, linux or mac) must go red. Each <old text> is the code's own: the first occurrence in the file, or one with a newline
     # round it, which this self-test spells \n.
+    # sc_cases <script copy> <loud 0|1>: step 2c on a repository of its own, tools/support.py beside the copy. A table at v0.0.1, then
+    # HEAD's: an attach lost since the tag is refused, by --support-check and by the flow before it reaches the box (ssh, scp and gh
+    # are stubs that only say they were reached); a new family's unwaived gap is refused; its waiver passes and the notes file gets
+    # the "Off in this release" section, in place of the one it held; a table the code does not back is refused.
+    sc_cases() {
+        local script=$1 sc="$t/support" stub="$t/support-stubs" out rc
+        sc_loud=$2 sc_fails=0
+        rm -rf "$sc" "$stub"
+        mkdir -p "$sc/tools/release" "$sc/crates/serve" "$sc/crates/gpu-gates" "$sc/crates/a/src" "$sc/crates/b/src" "$sc/docs" "$stub"
+        cp "$script" "$sc/tools/release/publish.sh"
+        cp "$ROOT/tools/support.py" "$sc/tools/support.py"
+        for c in ssh scp gh; do printf '#!/bin/sh\necho "stub: %s reached"\nexit 97\n' "$c" > "$stub/$c"; chmod +x "$stub/$c"; done
+        sc_tree() { # sc_tree <version>: the crates and README tree_check reads
+            printf '[package]\nname = "bloomery-serve"\nversion = "%s"\nedition = "2024"\n' "$1" > "$sc/crates/serve/Cargo.toml"
+            printf '[package]\nname = "bloomery-gpu-gates"\nversion = "%s"\nedition = "2024"\n' "$1" > "$sc/crates/gpu-gates/Cargo.toml"
+            printf '# bloomery\n\n## Status (%s)\n\ntar xz bloomery-%s-linux-x86_64-cuda-sm86.tar.gz\n[release](https://example.invalid/releases/tag/v%s)\n' "$1" "$1" "$1" > "$sc/README.md"
+        }
+        sc_table() { # sc_table <a's prompt stream: attached|missing> [<b's prompt stream: missing|waived|lie>]: docs/support.tsv and its code
+            {
+                printf 'owner\thost\t1\t%s\thost tier\nowner\tprompt_stream\t1\t%s\tprompt stream\n' '\bHostResidency\b' '\bPromptStream\b'
+                printf 'row\ta\tcuda\tcrates/a/\ncell\ta\tcuda\thost\tattached\tcrates/a/src/a.rs\tHostResidency\n'
+                case $1 in
+                    attached) printf 'cell\ta\tcuda\tprompt_stream\tattached\tcrates/a/src/a.rs\tPromptStream::start_split(\n' ;;
+                    missing) printf 'cell\ta\tcuda\tprompt_stream\tmissing\tlost in a refactor\t\n' ;;
+                esac
+                if [ -n "${2:-}" ]; then
+                    printf 'row\tb\tcuda\tcrates/b/\ncell\tb\tcuda\thost\tattached\tcrates/b/src/b.rs\tHostResidency\n'
+                    case $2 in
+                        missing) printf 'cell\tb\tcuda\tprompt_stream\tmissing\tb2 in flight\t\n' ;;
+                        waived) printf 'cell\tb\tcuda\tprompt_stream\twaived\tb2 in flight\tlead|2026-12-07|the stream lands next\n' ;;
+                        lie) printf 'cell\tb\tcuda\tprompt_stream\tattached\tcrates/b/src/b.rs\tPromptStream::start_split(\n' ;;
+                    esac
+                fi
+            } > "$sc/docs/support.tsv"
+            if [ "$1" = attached ]; then
+                printf 'struct A { set: HostResidency }\nfn f() { PromptStream::start_split(); }\n' > "$sc/crates/a/src/a.rs"
+            else
+                printf 'struct A { set: HostResidency }\n' > "$sc/crates/a/src/a.rs"
+            fi
+            printf 'struct B { set: HostResidency }\n' > "$sc/crates/b/src/b.rs"
+        }
+        sc_commit() { # sc_commit <message> [<tag>]
+            git -C "$sc" add -A
+            git -C "$sc" -c user.name=selftest -c user.email=selftest@invalid commit -q -m "$1"
+            [ -z "${2:-}" ] || git -C "$sc" tag "$2"
+        }
+        sc_want() { # sc_want <case> <want rc> <want text> <text it must not hold or ''> <publish.sh args…>
+            local name=$1 want_rc=$2 want=$3 unwanted=$4
+            shift 4
+            rc=0
+            out=$(cd "$sc" && PATH="$stub:$PATH" BLOOMERY_BOX=selftest.invalid bash tools/release/publish.sh "$@" 2>&1) || rc=$?
+            sc_judge "$name" "$want_rc" "$want" "$unwanted"
+        }
+        sc_judge() { # sc_judge <case> <want rc> <want text> <text it must not hold or ''>: on $rc and $out
+            if [ "$rc" != "$2" ] || [[ "$out" != *"$3"* ]] || { [ -n "$4" ] && [[ "$out" == *"$4"* ]]; }; then
+                sc_fails=$((sc_fails + 1))
+                [ "$sc_loud" = 0 ] || echo "publish.sh self-test: $1: rc $rc (want $2), want '$3'${4:+ without '$4'}; got: $out" >&2
+            fi
+            [ "$sc_loud" = 0 ] || cases=$((cases + 1))
+        }
+        git -C "$sc" init -q
+        printf 'target/\nnotes.md\n' > "$sc/.gitignore"
+        sc_tree 0.0.1
+        sc_table attached
+        sc_commit one v0.0.1
+        sc_want "support: the table at the last tag, unchanged" 0 "support: release v0.0.2 against v0.0.1: green" "RED" --support-check 0.0.2
+        sc_tree 0.0.2
+        sc_table missing
+        sc_commit two v0.0.2
+        sc_want "support: an attach lost since the last tag is refused" 1 "RED regression: a cuda prompt_stream was attached at v0.0.1 (crates/a/src/a.rs) and is missing now: lost in a refactor" "" --support-check 0.0.2
+        sc_want "flow: the support check comes before the archives" 1 "RED regression: a cuda prompt_stream was attached at v0.0.1" "stub:" 0.0.2 --dry-run
+        sc_table attached missing
+        sc_commit three
+        sc_want "support: a new family's missing cell without a waiver is refused" 1 "RED first release: b cuda prompt_stream is missing with no waiver (b2 in flight)" "regression" --support-check 0.0.3
+        sc_table attached waived
+        printf '# v0.0.3\n\nintro\n\n## Off in this release\n\n- a stale line\n' > "$sc/notes.md"
+        sc_want "support: a waiver lets a new family's gap ship" 0 "support: release v0.0.3 against v0.0.2: green" "RED" --support-check 0.0.3 "$sc/notes.md"
+        out=$(cat "$sc/notes.md" 2>&1 || true) rc=0
+        sc_judge "support: the notes file gets the section in place of the one it held" 0 "- **b** (cuda): prompt_stream (b2 in flight) [waived by lead 2026-12-07: the stream lands next]" "a stale line"
+        sc_want "support: the default notes file" 0 "the notes' section is in $sc/target/release-notes/v0.0.3.md" "" --support-check 0.0.3
+        out=$(cat "$sc/target/release-notes/v0.0.3.md" 2>&1 || true) rc=0
+        sc_judge "support: the default notes file holds the section" 0 "## Off in this release" ""
+        sc_table attached lie
+        sc_want "support: a table the code does not back is refused" 1 "RED b cuda prompt_stream: no code line of crates/b/src/b.rs holds 'PromptStream::start_split('" "" --support-check 0.0.3
+        sc_want "support: a fourth word is refused" 64 "usage: tools/release/publish.sh --support-check <version> [<notes file>]" "" --support-check 0.0.3 a b
+    }
     mutant_publish() {
         cp "$0" "$t/mutant.sh"
         python3 -I - "$t/mutant.sh" "$3" "$4" << 'PY' || { echo "publish.sh self-test: mutant $1: the text to replace is not in the code" >&2; fails=$((fails + 1)); return 0; }
@@ -840,6 +941,7 @@ PY
             crates) tc_cases "$t/mutant.sh" 0 crates; red=$tc_fails ;;
             dd) dd_cases "$t/mutant.sh" 0; red=$dd_fails ;;
             linux | mac) flow_cases "$t/mutant.sh" 0 "$2"; red=$flow_fails ;;
+            support) sc_cases "$t/mutant.sh" 0; red=$sc_fails ;;
         esac
         if [ "$red" = 0 ]; then
             echo "publish.sh self-test: mutant $1 left every $2 case green: the cases do not hold it" >&2
@@ -852,6 +954,8 @@ PY
     if [ "$dd_fails" != 0 ]; then fails=$((fails + dd_fails)); fi
     flow_cases "$0" 1
     if [ "$flow_fails" != 0 ]; then fails=$((fails + flow_fails)); fi
+    sc_cases "$0" 1
+    if [ "$sc_fails" != 0 ]; then fails=$((fails + sc_fails)); fi
     mutant_publish "no README look" tc 'grep -qF -- "$want" <<< "$text" ||' ': ||'
     mutant_publish "no version look" tc '[ "$v" = "$version" ] ||' '[ -n "$v" ] ||'
     mutant_publish "flow without the tree check" tc $'\ntree_check "$VERSION" || exit 1\n' $'\n:\n'
@@ -870,6 +974,9 @@ PY
     mutant_publish "the GB10's directory is not used" linux 'remote=${4:-$REMOTE} sha' 'remote=$REMOTE sha'
     mutant_publish "the flow verifies the GB10 archive in the box's directory" linux $'\n    GB10_SHA=$(linux_archive "$GB10_BOX" "$GB10_NAME" sm_121a "$GB10_REMOTE") || exit 1\n' $'\n    GB10_SHA=$(linux_archive "$GB10_BOX" "$GB10_NAME" sm_121a) || exit 1\n'
     mutant_publish "the flow never looks at the Mac archive" mac $'\nMAC_NOTE=$(mac_built_check "$TMP/mac/README.md") || exit 1\n' $'\nMAC_NOTE=ok\n'
+    mutant_publish "the release rules are not run" support 'python3 "$ROOT/tools/support.py" release --root "$ROOT" --version "$1" --notes "$notes" || return 1' ':'
+    mutant_publish "the code check is not run" support 'python3 "$ROOT/tools/support.py" check --root "$ROOT" || return 1' ':'
+    mutant_publish "the flow without the support check" support $'\nsupport_check "$VERSION" "$NOTES" || exit 1\n' $'\n:\n'
     mutant_publish "the Mac archive is not judged" mac 'delta=$(docs_delta "$ROOT" "$built" HEAD) || fail "$MAC_NAME' 'delta=$(echo "same commit") || fail "$MAC_NAME'
     if [ "$fails" = 0 ]; then
         echo "publish.sh: self-test ok ($cases cases)"
@@ -911,6 +1018,12 @@ if [ "${1:-}" = --tree-check ]; then
     exit 0
 fi
 
+if [ "${1:-}" = --support-check ]; then
+    [ $# -ge 2 ] && [ $# -le 3 ] || { echo "usage: tools/release/publish.sh --support-check <version> [<notes file>]" >&2; exit 64; }
+    support_check "$2" "${3:-}" || exit 1
+    exit 0
+fi
+
 if [ "${1:-}" = --docs-delta ]; then
     [ $# = 3 ] || { echo "usage: tools/release/publish.sh --docs-delta <built commit> <tag commit>" >&2; exit 64; }
     docs_delta "$CALLER" "$2" "$3" || exit 1
@@ -923,7 +1036,7 @@ if [ "${1:-}" = --bump-next ]; then
     exit $?
 fi
 
-VERSION=${1:?usage: tools/release/publish.sh <version> [--dry-run] [--no-tap] [--no-sm120a] [--skip-gates=<reason>] | <version> --tap-only | --self-test | --sitting-check <tarball> <name> <dir>... | --tree-check <version> [<rev>] [--crates-only] | --docs-delta <built> <tag> | --bump-next <version> [<next>]}
+VERSION=${1:?usage: tools/release/publish.sh <version> [--dry-run] [--no-tap] [--no-sm120a] [--skip-gates=<reason>] | <version> --tap-only | --self-test | --sitting-check <tarball> <name> <dir>... | --tree-check <version> [<rev>] [--crates-only] | --support-check <version> [<notes file>] | --docs-delta <built> <tag> | --bump-next <version> [<next>]}
 DRY=0; TAP=1; BW=1; TAP_ONLY=0; SKIP_GATES=''
 for a in "${@:2}"; do
     case "$a" in
@@ -1007,6 +1120,10 @@ git tag -l --points-at HEAD | grep -qx "$TAG" || fail "HEAD does not carry $TAG 
 # builds ran the same check first, so a refusal here means the tree moved after them
 tree_check "$VERSION" || exit 1
 
+# 2c. the support table: no attach lost since the last tag, a new family's gaps waived, the notes' "Off in this release" section
+NOTES=${PUBLISH_NOTES:-$ROOT/target/release-notes/v$VERSION.md}
+support_check "$VERSION" "$NOTES" || exit 1
+
 # 3. the Linux artifacts, each verified on the machine that built it (readelf/objdump and the ELF binary are Linux's)
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 SHA=$(linux_archive "$BOX" "$NAME" sm_86) || exit 1
@@ -1068,6 +1185,6 @@ echo "publish.sh: left to the lead:"
 [ -n "$BW_SHA" ] || echo "  - no sm_120a archive in this release (--no-sm120a): the installer takes the sm_86 archive on an RTX 50 series card"
 [ -z "$BW_SHA" ] || echo "  - the sm_120a archive is install.sh's pick on a machine whose every GPU is compute capability 12.0 (sha256 $BW_SHA); Homebrew and the ghcr image stay on the sm_86 archive"
 echo "  - the next version on main (the tarballs built there before the next ask are that release's): tools/release/publish.sh --bump-next $VERSION, then the commit it prints"
-echo "  - release notes: gh release edit $TAG --repo $REPO --notes-file <file>"
+echo "  - release notes: gh release edit $TAG --repo $REPO --notes-file $NOTES (step 2c wrote its \"Off in this release\" section; add the rest)"
 echo "  - the ghcr image builds itself from the tag push (.github/workflows/container.yml); watch:"
 echo "      gh run watch \$(gh run list --repo $REPO --workflow 'Docker image' --limit 1 --json databaseId -q '.[0].databaseId')"
