@@ -21,6 +21,16 @@
 //!   the front and the back ([`PlacedProgram`]: the rows' download, one union serve, the routed sum
 //!   the card's and the host's added as the step adds them).
 //!
+//! A placed pass streams by the common owner ([`crate::host::prompt_stream::PromptStream`], the
+//! `BLOOMERY_XSTREAM` lever, [`Placed::set_xstream`]): under `admit` a call of enough ids opens on
+//! the residency machine (`Body::stream_begin`), and each pass's walk picks at every hosted
+//! layer's shadow, before the card route: the host waits for the rows' download, counts the pass's
+//! routed ids, and the machine's pick copies the hottest host experts over the pool's coldest
+//! residents (`PromptStream::unit_pick`); the slots' places are read after it, the card route
+//! waits for the pick's landings, and the host's union leaves the admitted experts out. A call at
+//! position 0 keeps its placement for the decode after it; a call after a decode history returns
+//! each layer to the set it started with (`Body::stream_end`).
+//!
 //! After the last visit the head's mix runs over the rows and the head over the last row, so the
 //! call's argmax and logits are the last position's, the first decode step's input.
 //!
@@ -78,8 +88,12 @@ use crate::graph::Branch;
 use crate::head::Head;
 use crate::host::BatchLeg;
 use crate::host::placed::{PlacedHost, PlacedSide};
+use crate::host::prompt_stream::ADMIT_FLOOR;
 use crate::host::run::HostRun;
 use crate::host::served::prompt_pass;
+use crate::host::stream_side::StreamSide;
+use crate::host::swap::{CallPick, CallReport};
+use crate::host::xstream::{LandBatch, XMode, XStreamBody};
 use crate::kquant::Act;
 use crate::linear::conv_res::ConvResArgs;
 use crate::linear::out_gate::OutGateArgs;
@@ -548,6 +562,11 @@ impl GpuModel<Body> {
         }
         let n = u32::try_from(ids.len()).map_err(|_| GpuError::shape(CALL, "ids past u32"))?;
         let mut kept = Vec::with_capacity(scored.len());
+        let start = self.pos();
+        let history = {
+            let (gpu, _, body) = self.body_parts(CALL)?;
+            body.stream_begin(gpu.stream(), ids.len(), start)?
+        };
         let token = self.run_rows(ids.len(), CALL, |gpu, w, body, head, pos| {
             if pos != body.held {
                 return Err(GpuError::shape(
@@ -610,7 +629,12 @@ impl GpuModel<Body> {
             body.held = pos + n;
             body.wrote_to(body.held);
             Ok(true)
-        })?;
+        });
+        // The call's own error first: a stream end refused after a failed call is its echo.
+        let (gpu, _, body) = self.body_parts(CALL)?;
+        let ended = body.stream_end(gpu.stream(), token.is_ok() && !history);
+        let token = token?;
+        ended?;
         let token =
             token.ok_or_else(|| GpuError::shape(CALL, "a prompt pass that read no token"))?;
         Ok((token, kept))
@@ -629,6 +653,56 @@ impl Body {
     #[must_use]
     pub fn pass_made_bytes(&self) -> usize {
         self.pass.as_ref().map_or(0, Pass::bytes)
+    }
+
+    /// Open the prompt call's host streaming over `n` ids from `start` (the common owner's
+    /// `PromptStream::begin`: every pass of the call a walk, the common admit floor): a call
+    /// whose start holds decode history returns to it. Whether it does; `false` and nothing more
+    /// on a whole-card load, and nothing streams on a load that steps its prompt or while the
+    /// lever is off.
+    fn stream_begin(
+        &mut self,
+        stream: &CudaStream,
+        n: usize,
+        start: u32,
+    ) -> Result<bool, GpuError> {
+        let (layers, walk) = (self.hp.n_layer, self.pass.is_some());
+        let Some(p) = self.placed.as_mut() else {
+            return Ok(false);
+        };
+        // Read once: the call keeps no row, so the history does not move until its end.
+        let tier = &mut p.host.shell.hybrid;
+        let history = tier.call_history(start);
+        p.xs.stream.begin(
+            tier,
+            stream,
+            walk,
+            n,
+            start as usize + n,
+            history,
+            ADMIT_FLOOR,
+            0.0,
+            layers,
+        )?;
+        Ok(history)
+    }
+
+    /// End the prompt call's host streaming (`PromptStream::end`), its placement `kept` for the
+    /// decode after it; nothing on a whole-card load.
+    fn stream_end(&mut self, stream: &CudaStream, kept: bool) -> Result<(), GpuError> {
+        match self.placed.as_mut() {
+            Some(p) => p.xs.stream.end(&mut p.host.shell.hybrid, stream, kept),
+            None => Ok(()),
+        }
+    }
+
+    /// The last streaming prompt call's picks, each with its walk (a pass), and its end; empty
+    /// and `None` after a call that did not stream and on a whole-card load. Taken
+    /// (`PromptStream::take_pick_records`).
+    pub fn take_pick_records(&mut self) -> (Vec<(usize, CallPick)>, Option<CallReport>) {
+        self.placed
+            .as_mut()
+            .map_or((Vec::new(), None), |p| p.xs.stream.take_pick_records())
     }
 
     /// Rows `from .. from + rows` of the last walk's draft taps, one [`DraftTaps::width`] row
@@ -865,6 +939,7 @@ impl Body {
                 let Placed {
                     host: PlacedHost { shell, side, .. },
                     pass: Some(held),
+                    xs,
                     ..
                 } = p
                 else {
@@ -896,6 +971,8 @@ impl Body {
                         routes,
                     },
                     taps: taps.as_mut(),
+                    xs,
+                    walk_end: at.pos0 as usize + m,
                 };
                 let o = Overlap {
                     units: 1,
@@ -903,6 +980,8 @@ impl Body {
                     port: PortKind::Batch,
                 };
                 sched::walk(o, visits.len(), &mut leg, &mut prog)?;
+                prog.xs.stream.end_walk(leg.leg.hybrid(), gpu.stream())?;
+                prog.xs.stream.walk_done();
                 r = prog.r;
             }
         }
@@ -959,6 +1038,29 @@ enum Tail<'t, 'c> {
     Wide(&'t mut Vec<u32>),
 }
 
+/// The pass's host streaming on the common rule's terms (`BLOOMERY_XSTREAM`): `off` on any load,
+/// `admit` on a placed load that walks its prompt as the pass under a residency machine
+/// ([`Placed::set_xstream`]); anything else refused by name.
+impl XStreamBody for Body {
+    fn set_xstream(&mut self, gpu: &Gpu, mode: XMode) -> Result<(), GpuError> {
+        let pass = self.pass.is_some();
+        match self.placed.as_mut() {
+            Some(p) => p.set_xstream(gpu, mode, pass),
+            None if mode == XMode::Off => Ok(()),
+            None => Err(GpuError::state(
+                "inkling2::Body::set_xstream",
+                "a placed load (the host tier the stream serves)",
+            )),
+        }
+    }
+
+    fn xstream_word(&self) -> String {
+        self.placed
+            .as_ref()
+            .map_or_else(|| XMode::Off.word().to_string(), Placed::xstream_word)
+    }
+}
+
 /// The step's mix scratch a pass of `m` rows runs its mixes on (the step's launch pair), which a
 /// small pass ([`SMALL_ROWS`]) does and a larger one does not.
 fn small_pass_mix(verify: &mut Option<rows::VerifyBufs>, m: usize) -> Option<&mut MixStepScratch> {
@@ -977,10 +1079,11 @@ struct HostedIo<'a> {
 
 /// A placed body's pass walk over the host tier's batch port ([`runtime::sched::walk`], one unit of
 /// the pass's rows, in the order front, shadow, serve, back): each visit's mixer half, the
-/// feed-forward block's router and the rows' download to the host (the front), the card's share of
-/// the experts under the host's union serve (the shadow), then the routed sum, the post conv and the
-/// stream's sum (the back). A walk's layer is the visit's index; the visit's stored layer names the
-/// weights, the slot map's row and the host service.
+/// feed-forward block's router and the rows' download to the host (the front), the layer's pick
+/// under host streaming and the card's share of the experts under the host's union serve (the
+/// shadow), then the routed sum, the post conv and the stream's sum (the back). A walk's layer is
+/// the visit's index; the visit's stored layer names the weights, the slot map's row, the host
+/// service and the pick.
 struct PlacedProgram<'a> {
     r: RowWalk<'a>,
     visits: &'a [Visit],
@@ -994,6 +1097,17 @@ struct PlacedProgram<'a> {
     side: &'a PlacedSide,
     io: HostedIo<'a>,
     taps: Option<&'a mut DeviceBuffer<f32>>,
+    /// The call's host streaming (the common owner's), which picks at each hosted layer's shadow.
+    xs: &'a mut StreamSide,
+    /// The walk's last position: the pass's first position and its rows.
+    walk_end: usize,
+}
+
+impl PlacedProgram<'_> {
+    /// Whether layer `l` holds experts on the card, which the stream picks for.
+    fn card(side: &PlacedSide, l: usize) -> bool {
+        side.hosted(l) && side.n_card(l) > 0
+    }
 }
 
 impl<'a> LayerProgram for PlacedProgram<'a> {
@@ -1014,7 +1128,6 @@ impl<'a> LayerProgram for PlacedProgram<'a> {
             layers,
             stores,
             side,
-            io,
             core,
             messages,
             ..
@@ -1030,32 +1143,54 @@ impl<'a> LayerProgram for PlacedProgram<'a> {
         r.attn_half(k, (l, layer), &mut stores[k], msg)?;
         r.ffn_front(k, layer, msg)?;
         let stored = leg.stored(at);
-        r.hosted_front(k, stored, (*side, &mut *io.places), &mut leg.leg)
+        r.hosted_front(k, stored, side, &mut leg.leg)
     }
 
-    /// The card's share of the layer's experts over the rows, under the host's serve; none on a
-    /// layer with no experts on the card.
-    fn shadow(&mut self, _leg: &mut VisitLeg<'a>, at: At) -> Result<(), GpuError> {
+    /// Under host streaming the layer's pick for the walk's one unit (`PromptStream::unit_pick`),
+    /// then the card's share of the layer's experts over the rows behind the pick's landings,
+    /// under the host's serve (none on a layer with no experts on the card), then the unit's read
+    /// of the layer (`PromptStream::unit_read`). The pass runs no ring: a ring view is refused
+    /// by name.
+    fn shadow(&mut self, leg: &mut VisitLeg<'a>, at: At) -> Result<(), GpuError> {
         let k = at.layer;
-        let l = self.visits[k].layer as usize;
-        if self.side.n_card(l) == 0 {
-            return Ok(());
+        let stored = leg.stored(at);
+        let l = stored.layer;
+        let side = self.side;
+        let card = |l: usize| Self::card(side, l);
+        let m = self.r.m;
+        let (ring, land) =
+            self.xs
+                .stream
+                .unit_pick(&mut leg.leg, stored, (m, 1), self.walk_end, card)?;
+        if ring.is_some() {
+            return Err(GpuError::protocol(
+                CALL,
+                format!("layer {l}: a stream ring view on a pass that runs no ring"),
+            ));
         }
-        let PlacedProgram {
-            r,
-            layers,
-            side,
-            io,
-            ..
-        } = self;
-        r.hosted_shadow(k, (l, &layers[l]), side, io)
+        if side.n_card(l) > 0 {
+            let PlacedProgram { r, layers, io, .. } = self;
+            r.hosted_shadow(k, (l, &layers[l]), side, io, &land)?;
+        }
+        self.xs
+            .stream
+            .unit_read(&mut leg.leg, (stored, 1), (land, None), card)
     }
 
     /// From the join on: the routed sum of the card's slots and the host's, the post conv and the
-    /// stream's sum.
+    /// stream's sum; then the layer's return, owed in a returning call's last walk
+    /// (`PromptStream::unit_back`).
     fn back(&mut self, leg: &mut VisitLeg<'a>, at: At) -> Result<(), GpuError> {
         let k = at.layer;
-        let l = self.visits[k].layer as usize;
+        let stored = leg.stored(at);
+        let l = stored.layer;
+        if self.xs.stream.unit_join(stored)?.is_some() {
+            return Err(GpuError::protocol(
+                CALL,
+                format!("layer {l}: a stream join on a pass that runs no ring"),
+            ));
+        }
+        let card = Self::card(self.side, l);
         let PlacedProgram {
             r,
             layers,
@@ -1066,10 +1201,11 @@ impl<'a> LayerProgram for PlacedProgram<'a> {
         } = self;
         r.hosted_sum(side.n_card(l) > 0, leg.leg.hsum())?;
         r.ffn_back(k, &layers[l], &mut stores[k])?;
-        match taps.as_deref_mut() {
-            Some(t) => r.tap(t, k),
-            None => Ok(()),
+        if let Some(t) = taps.as_deref_mut() {
+            r.tap(t, k)?;
         }
+        self.xs.stream.unit_back((stored, 1), self.walk_end, card);
+        Ok(())
     }
 }
 
@@ -2015,14 +2151,13 @@ impl<'a> RowWalk<'a> {
     }
 
     /// A hosted layer's front from the router: the picks a forced call names staged where the
-    /// router leaves its own, the places of the slots in the card's stacks (`HOST` for an expert
-    /// the card does not hold) and the download of the normed rows, weights and ids to the host
+    /// router leaves its own and the download of the normed rows, weights and ids to the host
     /// tier's next batch set. `at` is the stored layer of visit `slot`.
     fn hosted_front(
         &mut self,
         slot: usize,
         at: At,
-        (side, places): (&PlacedSide, &mut DeviceBuffer<u32>),
+        side: &PlacedSide,
         leg: &mut BatchLeg<'_, HostRun>,
     ) -> Result<(), GpuError> {
         let (gpu, m) = (self.gpu, self.m);
@@ -2043,21 +2178,23 @@ impl<'a> RowWalk<'a> {
             let mut to_wts = WindowMut::<f32>::of_mut(weights, 0, slots)?;
             to_wts.copy_from_device_raw(&from_wts, stream)?;
         }
-        side.places_rows(gpu, at.layer, (&*picks, m), places)?;
         side.download_rows(leg, at, (&*fxn, &*weights, &*picks), &[])
     }
 
-    /// A hosted layer's card share over the rows, under the host's serve: the route table built
-    /// through the stored layer `l`'s slot-map row (the host's slots get no tile), the rows in q8
-    /// blocks of 32 (the native FP4 planes beside them for an NVFP4 stack), gate·up, SiTU, down,
-    /// and the card sum of the slots the places put on the card, in slot order, into `ffn_out`.
-    /// The layer holds experts on the card.
+    /// A hosted layer's card share over the rows, under the host's serve: the places of the slots
+    /// in the card's stacks (`HOST` for an expert the card does not hold) read over the slot map
+    /// the layer's pick left, the route table built through the stored layer `l`'s slot-map row
+    /// (the host's slots get no tile), then behind each of the pick's landing batches (`land`) the
+    /// rows in q8 blocks of 32 (the native FP4 planes beside them for an NVFP4 stack), gate·up,
+    /// SiTU, down, and the card sum of the slots the places put on the card, in slot order, into
+    /// `ffn_out`. The layer holds experts on the card.
     fn hosted_shadow(
         &mut self,
         slot: usize,
         (l, layer): (usize, &Layer),
         side: &PlacedSide,
         io: &mut HostedIo<'_>,
+        land: &[LandBatch],
     ) -> Result<(), GpuError> {
         let (gpu, w, k, pk) = (self.gpu, self.w, self.k, self.pk);
         let stream = gpu.stream();
@@ -2079,8 +2216,14 @@ impl<'a> RowWalk<'a> {
             ffn_out,
             ..
         } = &mut *self.b;
+        side.places_rows(gpu, l, (&*picks, m), &mut *io.places)?;
         let table = io.routes.of_mut(CALL, l, n_card)?;
         side.remap_row(stream, l, &mut *io.map)?;
+        // The pick's admits copy into the stage slots the map already names: the GEMMs over the
+        // layer's map read them behind every landing batch's event.
+        for event in land.iter().filter_map(|b| b.event.as_deref()) {
+            stream.wait(event)?;
+        }
         k.g32
             .enqueue_route_remap(stream, &*picks, &*io.map, slots, table, fault)?;
         x_rows.enqueue_quantize(gpu, &k.g32, fxn, m, fault)?;

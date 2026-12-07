@@ -1,0 +1,47 @@
+# ink2pp (2026-12-07): the Inkling 2 Small's prompt pass attached to the common PromptStream
+# (BLOOMERY_XSTREAM=admit, the seat's
+# unset word on a mixed load with a residency). Paper (the round's report): the 0.4.4 pass is ~94 % host union
+# [derived: ink2s1
+# n_l=0 vs static], ~36.3 us a host slot. Today's serving plan (main c75347b8c, ctx 262,144, read by the
+# round's user-facing run)
+# keeps card_experts=1531, n_l=31..32 (0.4.4 kept 2,228). A replay of SwapRule::call_pick over the Small's
+# prose route trace
+# (4,096 positions, 48 layers) at n_l=31: the card's share of the picks 0.083 static -> 0.531 admit at U=512,
+# floor 32, 13.2 admits a
+# layer-walk (~143 MB, ~5.5 ms on the lane, under a ~50 ms host union). pp4096 [derived] 76.6 -> 146.6 tok/s
+# (+91 %) before the
+# cold tail's per-slot cost (+12..17 % on the r8 tiles' fixed term, a run model): +65..+71 % after it. The
+# gate on the 2048-ctx plan
+# (n_l 32..33, 1,024 prose ids) measured the shares 0.079 -> 0.553; one untimed admit request at 8,663 ids
+# read pp 149.6 tok/s.
+# pp512 is one walk from the seed at the same per-walk share: the same band. Decode is a side read (both arms'
+# tg rows).
+# The Mini (whole card) is untouched by construction: a whole-card load builds no placed side, stream_begin
+# returns at once.
+kind: ab
+question: does the admit stream on the Small's prompt pass (each walk's pick moves the residency pool toward
+  the walk's hottest host experts before the card route) lift pp4096 on one RTX 5090 by the replayed card
+  share?
+term: pp tok/s @ D=4096, prose corpus, Inkling-2-Small-UD-Q2_K_XL, one RTX 5090 600 W, bloomery-serve at the
+  serving defaults (place a, ctx 262,144) - (admit - off) / off, paired by round
+unit: %
+predict: +65..+100
+rounds: 4
+sd: 1.1 % rig-log 09-25#v41-prefill-s14, two binaries' per-round pp ratios; the effect is two orders above it
+condition: one lease: BLOOMERY_MODEL=inkling2
+  BLOOMERY_REF_MODEL=/models/Inkling-2-Small-GGUF/UD-Q2_K_XL/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf
+  just depth-serve env=BLOOMERY_XSTREAM=off:bloomery-ink2pp:512 env=BLOOMERY_XSTREAM=off:bloomery-ink2pp:4096
+  bloomery-ink2pp:512 bloomery-ink2pp:4096, BLOOMERY_AB_ROUNDS=4, one binary (the off arm sets the lever, the
+  changed arm leaves it unset), the arms rotated, the file warm in the page cache, the 5090 alone (no ComfyUI,
+  no /root/bloomery-comfy-hold, no other compute process, checked at the start and the end), no [cold],
+  [cpu-busy] or [other-busy] row among the counted rows, every changed row's stderr xstream=admit (unset ...)
+  and every off row's xstream=off (set), every row's plan record card_experts=1531 n_l=31..32
+decide-in: land the attach with admit as the Inkling 2 seat's unset word, re-table the Small's README row in
+  the next release sitting, and open the group-walk + split round (+~30 % on top [derived])
+decide-below: read the changed rows' stream picks (admits a layer-walk against the replay's ~13, pick_us and
+  backlog_us): admits as replayed put the gap in the cold tail's host cost (price wide r32 tiles for
+  IQ2_XS/IQ3_XXS next); fewer admits put it in the floor or the lane (an Inkling floor of 12, the lane's
+  backlog)
+decide-above: credit it only once the off rows read near the replay's 76.6 tok/s (a slow base inflates the
+  ratio), then re-derive the host's per-slot cost from both arms' rows (the cold-tail penalty did not show)
+  and re-price the group walk

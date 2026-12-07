@@ -50,6 +50,16 @@
 //!   values are the `[provisional]` pins. FAIL-first mutants (box): both halves read from the first
 //!   half; the staging copy always the gate half; the up half's destination one slot over; the
 //!   fused stack read as one part; the halves' addresses swapped; the prompt call not a pass.
+//! - `small_xstream` (on the mid load, after the residency clauses): the pass's host streaming
+//!   (`BLOOMERY_XSTREAM=admit`, set as the seat sets it) against `off`, [`XS_PROMPT`] prose ids as
+//!   one prompt call from the machine's seed ([`xstream_arm`]): `small_xstream_forced` (every
+//!   visit's picks forced to eight host experts: `off` serves every slot on the host, `admit`
+//!   none, its call kept, each walk's last logits row within [`XS_REL`] of `off`'s, the same id),
+//!   `small_xstream_transform` (the admitted experts' slots hold the source's bytes) and
+//!   `small_xstream_admit` (the router's own picks: fewer host slots under `admit`, the card's
+//!   share printed), then the reset's `small_residency_static`. FAIL-first mutants (box): the
+//!   pass's pick skipped (the host serves every forced slot); the slots' places read before the
+//!   pick (the admitted experts' rows summed by neither side: the logits row leaves its band).
 //! - `small_residency_lever` and `small_residency_holds` (the default arm: `BLOOMERY_RESIDENCY`
 //!   unset, as `just gate-inkling2-small-host` runs it beside the `off` arm; the arm's load is the
 //!   `mid` load of the word the record names, and every clause above and below runs on it): the
@@ -92,7 +102,8 @@ mod gate {
     use bloomery_gpu::host::PassKind;
     use bloomery_gpu::host::route_trace::{RouteTrace, TraceHeader};
     use bloomery_gpu::host::run::HostRun;
-    use bloomery_gpu::host::swap::{Residency, SwapSource};
+    use bloomery_gpu::host::swap::{CallPick, CallReport, Residency, SwapSource};
+    use bloomery_gpu::host::xstream::{XMode, XStreamBody};
     use bloomery_gpu::hybrid::Hybrid;
     use bloomery_gpu::model::StepMode;
     use bloomery_gpu_gates::data_dir;
@@ -160,6 +171,20 @@ mod gate {
     const RES_PROMPT: usize = 128;
     const RES_STEPS: usize = 96;
     const RES_WINDOW: usize = 16;
+
+    /// The stream clauses' prompt ([`xstream_arm`]): two of the pass's 512-row walks, so the
+    /// second walk meets the pool the first one's pick left.
+    const XS_PROMPT: usize = 1024;
+    /// The routed experts a visit picks.
+    const XS_USED: usize = 8;
+    /// The band of the admit call's last logits row against the off call's under the forced host
+    /// table, by relative L2: the off call's slots all run on the host's dots and the admit
+    /// call's all on the card's route GEMMs, so the rows differ by the host dots' own grid, the
+    /// difference `gate_inkling2_mix`'s `PASS_HOST_REL` holds on the Mini's pass (every slot on
+    /// the host against every slot on the card, 8.9e-3 to 1.24e-2, pinned at 1.9e-2).
+    /// PIN(2026-12-07) [provisional — the Small's first run]: that band, the Small's i-quant mix
+    /// not yet measured under it.
+    const XS_REL: f64 = 1.9e-2;
 
     /// One implementation's logit deviation from the other's, in logit units: the σ of the
     /// teacher-forced argmax pin.
@@ -701,6 +726,191 @@ mod gate {
         Ok(ok)
     }
 
+    /// One prompt call of the stream clauses: the logits rows at each walk's last row, the id it
+    /// returned, the host tier's batch slots it served, and the stream's picks and end.
+    struct XsCall {
+        rows: Vec<Vec<f32>>,
+        id: u32,
+        host_slots: u64,
+        picks: Vec<(usize, CallPick)>,
+        end: Option<CallReport>,
+    }
+
+    /// One visit's picks of `per_visit` (a visit's [`XS_USED`] after another) at each of `rows`
+    /// positions, the layout `Body::force_pass_picks` reads.
+    fn repeated<T: Copy>(per_visit: &[T], rows: usize) -> Vec<T> {
+        per_visit
+            .chunks(XS_USED)
+            .flat_map(|c| (0..rows).flat_map(move |_| c.iter().copied()))
+            .collect()
+    }
+
+    /// `ids` as one prompt call from position 0 under the stream word `mode`, the machine back at
+    /// its seed first ([`GpuModel::residency_reset`]), every visit's picks forced to `forced` (one
+    /// visit's picks, repeated at every position) when given.
+    fn xs_call(
+        m: &mut GpuModel<Body>,
+        ids: &[u32],
+        mode: XMode,
+        forced: Option<&(Vec<u32>, Vec<f32>)>,
+        vocab: usize,
+    ) -> Result<XsCall, GateError> {
+        m.residency_reset()?
+            .ok_or("the mid load has no machine to reset")?;
+        m.reset()?;
+        {
+            let (gpu, _, body) = m.body_parts(NAME)?;
+            body.set_xstream(gpu, mode)?;
+            if let Some((fids, fw)) = forced {
+                let (fids, fw) = (repeated(fids, ids.len()), repeated(fw, ids.len()));
+                body.force_pass_picks(gpu, (&fids, &fw), ids.len())?;
+            }
+        }
+        let slots = |m: &GpuModel<Body>| -> Result<u64, GateError> {
+            Ok(m.body(NAME)?
+                .placed()
+                .ok_or("the load has no placed side")?
+                .hybrid()
+                .stats()
+                .batch_host_slots)
+        };
+        let before = slots(m)?;
+        let walk = m.body(NAME)?.pass_rows().max(1);
+        let kept: Vec<usize> = (walk - 1..ids.len()).step_by(walk).collect();
+        let called = m.prompt_pass_scored(ids, &kept);
+        let body = m.body_parts(NAME)?.2;
+        body.unforce_pass_picks();
+        let (picks, end) = body.take_pick_records();
+        let (id, rows) = called?;
+        let rows = rows
+            .into_iter()
+            .map(|r| Ok(r.get(..vocab).ok_or("a short logits row")?.to_vec()))
+            .collect::<Result<_, GateError>>()?;
+        Ok(XsCall {
+            rows,
+            id,
+            host_slots: slots(m)? - before,
+            picks,
+            end,
+        })
+    }
+
+    /// The stream clauses on the mid load (`BLOOMERY_XSTREAM=admit` through
+    /// [`XStreamBody::set_xstream`], as the seat sets it): [`XS_PROMPT`] ids of the prose corpus
+    /// as one prompt call under `off`, then under `admit`, each from the machine's seed.
+    /// - `small_xstream_forced`: every visit's picks forced to the same eight host experts (the
+    ///   top ids, which no seed holds): under `off` the host serves every slot of every visit;
+    ///   under `admit` the first walk's pick admits them at every layer before its card route, so
+    ///   the host serves none, the call keeps its placement (a call from position 0 returns
+    ///   nothing), and the logits row at each walk's last row is within [`XS_REL`] of the off
+    ///   call's, the call's id the same. The first walk's row is the one a pick that lands after
+    ///   its card route would leave wrong (the second walk meets the experts already resident).
+    /// - `small_xstream_transform`: after that call every expert its admits left live holds in
+    ///   its slot the bytes the source holds for it.
+    /// - `small_xstream_admit`: the router's own picks: the admit call serves fewer host slots
+    ///   than the off call and admits experts; the card's share of the picks for each, the admits
+    ///   and their bytes are printed, judged by no band.
+    ///
+    /// The machine is reset to its seed after, and the stream set back to `off`.
+    fn xstream_arm(m: &mut GpuModel<Body>, hp: &Hparams) -> Result<bool, GateError> {
+        let vocab = hp.n_vocab_unpadded;
+        let corpus = data_dir().join("inkling2").join("corpus-prose.ids");
+        let ids = read_ids(&corpus, XS_PROMPT, vocab)?;
+        let visits = m.body(NAME)?.visit_table().len();
+        let rows = m.body(NAME)?.pass_rows();
+        let all = (ids.len() * visits * XS_USED) as u64;
+        let mut ok = true;
+        // The forced host table: ids n_expert - 8 .. n_expert at every visit, weights (k + 1) / 36.
+        let top = hp.n_expert as u32;
+        let table: (Vec<u32>, Vec<f32>) = (
+            (0..visits)
+                .flat_map(|_| top - XS_USED as u32..top)
+                .collect(),
+            (0..visits)
+                .flat_map(|_| (1..=XS_USED).map(|k| k as f32 / 36.0))
+                .collect(),
+        );
+        let off = xs_call(m, &ids, XMode::Off, Some(&table), vocab)?;
+        let on = xs_call(m, &ids, XMode::Admit, Some(&table), vocab)?;
+        let admitted: usize = on.picks.iter().map(|(_, p)| p.admitted).sum();
+        let kept = on.end.as_ref().is_some_and(|r| r.kept);
+        // The largest over the walks' last rows of the two calls' relative L2.
+        let worst = |a: &XsCall, b: &XsCall| {
+            if a.rows.len() != b.rows.len() || a.rows.is_empty() {
+                return f64::INFINITY;
+            }
+            a.rows
+                .iter()
+                .zip(&b.rows)
+                .map(|(x, y)| rel(x, y))
+                .fold(0.0, f64::max)
+        };
+        let lr = worst(&on, &off);
+        let forced = off.host_slots == all
+            && on.host_slots == 0
+            && admitted > 0
+            && kept
+            && lr <= XS_REL
+            && on.id == off.id;
+        println!(
+            "small_xstream_forced rows={} pass_rows={rows} host_slots off={} admit={} of {all} \
+             admitted={admitted} kept={kept} walk_rows={} max_logits_rel={lr:.3e} \
+             band={XS_REL:.1e} id off={} admit={} {}",
+            ids.len(),
+            off.host_slots,
+            on.host_slots,
+            on.rows.len(),
+            off.id,
+            on.id,
+            verdict(forced)
+        );
+        ok &= forced;
+        {
+            let p = m
+                .body(NAME)?
+                .placed()
+                .ok_or("the load has no placed side")?;
+            let machine = p.hybrid().swap().ok_or("the mid load runs no machine")?;
+            let source = p.residency_source().ok_or("the mid load holds no source")?;
+            let layers = layer_seeds(machine, p.hybrid().slots().layers())?;
+            let (checked, bad) = transform_check(m.gpu(), machine, source, &layers)?;
+            let t = transform_verdict_after("the forced admit call", checked, &bad, true);
+            println!(
+                "small_xstream_transform {checked} admitted experts read back {}",
+                verdict(t)
+            );
+            ok &= t;
+        }
+        let off = xs_call(m, &ids, XMode::Off, None, vocab)?;
+        let on = xs_call(m, &ids, XMode::Admit, None, vocab)?;
+        let admitted: usize = on.picks.iter().map(|(_, p)| p.admitted).sum();
+        let bytes: u64 = on.picks.iter().map(|(_, p)| p.bytes).sum();
+        let share = |h: u64| 1.0 - h as f64 / all as f64;
+        let natural = on.host_slots < off.host_slots && admitted > 0;
+        println!(
+            "small_xstream_admit rows={} card_share off={:.3} admit={:.3} host_slots off={} \
+             admit={} admitted={admitted} admit_bytes={bytes} picks={} max_logits_rel={:.3e} \
+             id off={} admit={} {}",
+            ids.len(),
+            share(off.host_slots),
+            share(on.host_slots),
+            off.host_slots,
+            on.host_slots,
+            on.picks.len(),
+            worst(&on, &off),
+            off.id,
+            on.id,
+            verdict(natural)
+        );
+        ok &= natural;
+        let (gpu, _, body) = m.body_parts(NAME)?;
+        body.set_xstream(gpu, XMode::Off)?;
+        m.residency_reset()?
+            .ok_or("the mid load has no machine to reset")?;
+        ok &= static_after(m, "the stream clauses' reset")?;
+        Ok(ok)
+    }
+
     /// Clause `small_residency_holds`: [`GpuModel::<Body>::residency_hold`] over this gate's plan
     /// answers no hold (so the default word is the pair rule's), and over the same plan carrying
     /// each fact answers that fact's: `inputs` with a loop of two passes over the file's layers
@@ -869,6 +1079,11 @@ mod gate {
         {
             ok &= residency_arm(&mut m, (&inputs, &plan), residency)?;
         }
+        if matches!(residency, Residency::Mid { .. })
+            && tier::run_clause("small_xstream", Tag::FileBound)?
+        {
+            ok &= xstream_arm(&mut m, &inputs.hp)?;
+        }
         println!("{}", tier::tally_line());
         if !ok {
             return Err(checks_failed());
@@ -884,7 +1099,8 @@ mod gate {
             },
             if matches!(residency, Residency::Mid { .. }) {
                 "; the residency machine's slots hold the source's bytes after the load, the \
-                 history and the reset"
+                 history and the reset; the prompt stream's admits take the host's slots to the \
+                 card"
             } else {
                 ""
             },

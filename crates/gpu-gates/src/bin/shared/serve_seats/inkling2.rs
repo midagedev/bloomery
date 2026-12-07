@@ -71,6 +71,11 @@
 //!   trunk, a host set not read in (`BLOOMERY_HOST_POPULATE=0`), no room for the prompt pass's
 //!   buffers. A set `mid` word on the whole-card or host-only load, or on a held one, is refused
 //!   by name; `BLOOMERY_RESIDENCY=off` keeps every expert where the plan placed it.
+//! - `BLOOMERY_XSTREAM` by the common rule's set path ([`xstream_word`]): unset, `admit` on a
+//!   mixed load that walks its prompt as the pass under a residency machine (each pass's pick moves
+//!   the machine's pool toward the pass's hottest host experts before the card route), `off`
+//!   otherwise; the `xstream=` line names the word and why. `split` is refused by name (the pass
+//!   runs no ring), as `admit` is on a load with no machine or no pass.
 //!
 //! `--place W` is the shared placement word (`generate::Place`); unset, the common untiered
 //! rule decides on one census reading. A placement the plan refuses (more than one card, a tier
@@ -140,6 +145,7 @@ use super::folder;
 use super::recalled::{RECALL_ROWS, RECALL_WIDTH};
 use super::served::ServedDraft;
 use super::tiered;
+use super::xstream_rule::{Stage, xstream_rule};
 use app::{Prompt, Session};
 use bloomery_gpu::arch::inkling2::Body;
 use bloomery_gpu::folder::Model;
@@ -242,6 +248,7 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::CARD_DONTNEED,
     bloomery_levers::R8,
     bloomery_levers::RESIDENCY,
+    bloomery_levers::XSTREAM,
 ];
 
 /// Why the seat takes no sequence state: it runs no prompt cache.
@@ -486,6 +493,18 @@ struct PlacedOpen {
     host: HostCfg,
     /// The residency machine's word the load runs ([`placed_residency`], settled over the plan).
     residency: Residency,
+}
+
+/// The pass's stream word a mixed load runs: `BLOOMERY_XSTREAM` as set; unset, `admit` on a load
+/// that walks its prompt as the pass under a residency machine, `off` otherwise (the pick moves the
+/// machine's pool). Inkling 2's pass walks one unit and streams no ring, so the unset word is
+/// `admit`, not the common rule's `split` (`docs/cards/ink2pp-admit.card`).
+fn xstream_word(set: Option<&'static str>, residency: Residency, pass: bool) -> &'static str {
+    set.unwrap_or(if residency == Residency::Off || !pass {
+        "off"
+    } else {
+        "admit"
+    })
 }
 
 /// The residency word the placed load runs, resolved over `plan`: `None` where the load keeps the
@@ -776,6 +795,8 @@ struct OpenSeat {
     window: Option<place::WideVerify>,
     /// The placed load's inputs, for a file whose experts the card leg does not run.
     placed: Option<PlacedOpen>,
+    /// `BLOOMERY_XSTREAM` as set; unset, [`xstream_word`]'s.
+    xstream: Option<&'static str>,
     /// `BLOOMERY_PIN_MAIN`'s ask: the engine thread this open runs on is pinned to the pool's
     /// dispatcher slot under it ([`pin::engine`]).
     pin_main: bool,
@@ -823,6 +844,10 @@ impl Inkling2 {
         let t = Instant::now();
         let file = (a.model)()?;
         let opened = t.elapsed();
+        let (placed, residency) = a
+            .placed
+            .as_ref()
+            .map_or((false, Residency::Off), |p| (true, p.residency));
         let mut m = match a.placed {
             None => {
                 let gpu = Gpu::open_card_after_hook(&a.card, a.device)?;
@@ -839,6 +864,20 @@ impl Inkling2 {
                 GpuModel::<Body>::open_placed_with(split, &plan, &p.inputs, 0, p.host, p.residency)?
             }
         };
+        // The pass's stream by the common rule's set path, the word then why: a mixed load's
+        // unset word is [`xstream_word`]'s; a whole-card load streams nothing, and a set `admit`
+        // or `split` is refused on it by name.
+        if placed || a.xstream.is_some() {
+            let (gpu, _, body) = m.body_parts(NAME)?;
+            let word = xstream_word(a.xstream, residency, body.pass_rows() > 0);
+            let line = xstream_rule(gpu, body, Some(word), Stage::A, residency)?;
+            let why = match (a.xstream, word) {
+                (Some(_), _) => "(set)",
+                (None, "admit") => "(unset: the pass's pick under a residency)",
+                (None, _) => "(unset: no residency machine or no prompt pass)",
+            };
+            eprintln!("{}", line.replace("(set)", why));
+        }
         if let Some((omega, reference)) = a.loopcd {
             m.set_loopcd(omega, reference)?;
         }
@@ -1964,6 +2003,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             host: levers.host(),
             residency,
         }),
+        xstream: levers.xstream(),
         pin_main: levers.pin_main(),
         #[cfg(feature = "vision")]
         vision,

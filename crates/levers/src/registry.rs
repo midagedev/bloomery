@@ -1332,9 +1332,12 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
              MiniMax-M3.1, Mistral Large 4, Hy4-flash and ERNIE 5.5 seats (`bloomery-serve`, \
              MiniMax-M3.1's and Mistral Large 4's gates): `split` under `--place a` with a \
              residency (`admit` when the ring has no room or cannot hold the stack layout, which \
-             is ERNIE 5.5's every time), `admit` under `--place bp` with one, `off` everywhere else",
+             is ERNIE 5.5's every time), `admit` under `--place bp` with one, `off` everywhere \
+             else; the Inkling 2 seat's mixed load: `admit` with a residency and the prompt pass \
+             (its pass streams no ring, `split` refused by name), `off` otherwise",
         ),
-        doc: "Qwen3.8, Muse Spark, MiniMax-M3.1, Mistral Large 4, Hy4-flash and ERNIE 5.5 prompt calls fed by ubatches or passes under adaptive residency \
+        doc: "Qwen3.8, Muse Spark, MiniMax-M3.1, Mistral Large 4, Hy4-flash, ERNIE 5.5 and \
+              Inkling 2 prompt calls fed by ubatches or passes under adaptive residency \
               (`BLOOMERY_RESIDENCY=mid-…`): what each card layer's walk moves before its card \
               route. `admit` moves the residency's pool toward the ubatch's hottest host experts \
               (`host::swap` call mode, a count of at least the walk's floor), and the call's picks \

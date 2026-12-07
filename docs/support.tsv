@@ -291,9 +291,9 @@ row	inkling2	cuda	crates/gpu/src/arch/inkling2/ crates/gpu-gates/src/bin/shared/
 cell	inkling2	cuda	host	attached	crates/gpu/src/arch/inkling2/placed.rs	HostResidency
 cell	inkling2	cuda	nvme	attached	crates/gpu/src/arch/inkling2/placed.rs	hosted_hybrid_at(
 cell	inkling2	cuda	node	missing	no LegFamily: the tier card and the Spark node do not serve its experts	
-cell	inkling2	cuda	xstream	missing	no XStreamBody: BLOOMERY_XSTREAM split does not reach this body	
+cell	inkling2	cuda	xstream	attached	crates/gpu/src/arch/inkling2/pass.rs	impl XStreamBody for Body {
 cell	inkling2	cuda	residency	attached	crates/gpu/src/arch/inkling2/body.rs	residency: Residency
-cell	inkling2	cuda	prompt_stream	missing	ink2pp in flight	
+cell	inkling2	cuda	prompt_stream	attached	crates/gpu/src/arch/inkling2/pass.rs	xs: &'a mut StreamSide,
 cell	inkling2	cuda	checkpoint	attached	crates/gpu/src/arch/inkling2/body.rs	Checkpoints
 cell	inkling2	cuda	draft_mtp	na	the file carries no next-token layer (the reader's mtp is empty)	
 cell	inkling2	cuda	draft_block	attached	crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs	DraftWord::Dspark

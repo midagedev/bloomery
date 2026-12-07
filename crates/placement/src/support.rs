@@ -806,9 +806,9 @@ pub const ROWS: &[Row] = &[
         host: at("crates/gpu/src/arch/inkling2/placed.rs", "HostResidency"),
         nvme: at("crates/gpu/src/arch/inkling2/placed.rs", "hosted_hybrid_at("),
         node: missing("no LegFamily: the tier card and the Spark node do not serve its experts"),
-        xstream: missing("no XStreamBody: BLOOMERY_XSTREAM split does not reach this body"),
+        xstream: at("crates/gpu/src/arch/inkling2/pass.rs", "impl XStreamBody for Body {"),
         residency: at("crates/gpu/src/arch/inkling2/body.rs", "residency: Residency"),
-        prompt_stream: missing("ink2pp in flight"),
+        prompt_stream: at("crates/gpu/src/arch/inkling2/pass.rs", "xs: &'a mut StreamSide,"),
         checkpoint: at("crates/gpu/src/arch/inkling2/body.rs", "Checkpoints"),
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: at("crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs", "DraftWord::Dspark"),
@@ -1265,10 +1265,7 @@ mod tests {
                 r.backend.word()
             )));
         }
-        assert!(
-            t.contains("inkling2 cuda prompt_stream: ink2pp in flight"),
-            "{t}"
-        );
+        assert!(t.contains("inkling2 cuda node: no LegFamily"), "{t}");
         let w = waived("n", "lead", "2026-12-07", "r");
         assert_eq!(w.state(), "waived");
     }

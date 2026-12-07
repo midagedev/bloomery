@@ -23,6 +23,13 @@
 //! exchange by the walk's layer, so [`VisitLeg`] hands it the visit's stored layer. A load with no
 //! room for the pass's buffers steps its prompt one id at a time; the verify is the whole-card
 //! load's.
+//!
+//! The pass's host streaming is the common owner's ([`StreamSide`], the `BLOOMERY_XSTREAM` lever,
+//! [`Placed::set_xstream`]): under `admit` each walk's pick moves the residency machine's pool
+//! toward the pass's hottest host experts at every layer before its card route, so the card takes
+//! the columns the host union would have served. `split` is refused by name: the pass walks one
+//! unit, where the host experts the pick leaves are colder than one expert's copy pays for, and its
+//! card route runs no ring.
 
 use super::{Layer, STEP, VisitStore, Walk, layer_card_stacks};
 use crate::card_leg::LegSum;
@@ -32,9 +39,11 @@ use crate::host::refuse_tier_count;
 use crate::host::run::{HostRun, HostWidths};
 use crate::host::served::{ResidencyParts, TierBody};
 use crate::host::shell::TierShell;
+use crate::host::stream_side::StreamSide;
 use crate::host::swap::PassReport;
 use crate::host::swap_source::{FileSwap, ResidencyGlue};
 use crate::host::tier::TierOpen;
+use crate::host::xstream::XMode;
 use crate::host::{BatchLeg, PassKind, StepLeg};
 use crate::hybrid::{Chain, HostResidency, Hybrid, SlotMap};
 use crate::model::{hosted_hybrid_at, stage_run};
@@ -91,6 +100,8 @@ pub struct Placed {
     /// What the prompt pass holds beside the pass's own buffers; `None` on a load that steps its
     /// prompt.
     pub(super) pass: Option<PlacedPass>,
+    /// The pass's host streaming (the common owner's): off until [`Placed::set_xstream`] sets it.
+    pub(super) xs: StreamSide,
 }
 
 /// What a placed load's prompt pass holds beside the pass's own buffers ([`super::pass::Pass`],
@@ -290,6 +301,7 @@ impl Placed {
                 row: vec![0.0; hp.n_embd],
             },
             pass: None,
+            xs: StreamSide::default(),
         })
     }
 
@@ -325,6 +337,39 @@ impl Placed {
     #[must_use]
     pub fn n_card(&self, l: usize) -> usize {
         self.host.side.n_card(l)
+    }
+
+    /// What the next prompt calls move ([`StreamSide::set_xstream`], `BLOOMERY_XSTREAM`): `Off`
+    /// anywhere; `Admit` on a load that walks its prompt as the pass (`pass`) under a residency
+    /// machine. Refused by name: `Admit` on a load that steps its prompt, `Split` (the pass runs no
+    /// ring), and the common owner's refusals (no machine, a call streaming).
+    pub(super) fn set_xstream(
+        &mut self,
+        gpu: &Gpu,
+        mode: XMode,
+        pass: bool,
+    ) -> Result<(), GpuError> {
+        const XS: &str = "inkling2::Body::set_xstream";
+        if mode == XMode::Admit && !pass {
+            return Err(GpuError::state(
+                XS,
+                "a load that walks its prompt as the pass (this one steps it)",
+            ));
+        }
+        self.xs
+            .set_xstream(Some(&mut self.host.shell.hybrid), (gpu, XS), mode, |_| {
+                Err(GpuError::shape(
+                    XS,
+                    "BLOOMERY_XSTREAM=split: the Inkling 2 pass walks one unit and its card route \
+                     runs no ring; admit moves the residency pool instead",
+                ))
+            })
+    }
+
+    /// The load line's `xstream=` word (`PromptStream::word`).
+    #[must_use]
+    pub(super) fn xstream_word(&self) -> String {
+        self.xs.stream.word(&self.host.shell.hybrid)
     }
 
     /// The host tier, for a gate's instrument.
