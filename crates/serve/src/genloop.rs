@@ -734,7 +734,7 @@ impl Pick {
             && !walk.in_free_text()
         {
             let script_active = self.script.as_ref().is_some_and(ScriptGuard::active);
-            let row = if (self.bias.add.is_empty() && !script_active) || walk.fixed_next() {
+            let steer = if (self.bias.add.is_empty() && !script_active) || walk.fixed_next() {
                 row
             } else {
                 self.bias.apply(row, false, &mut self.biased_row);
@@ -743,8 +743,11 @@ impl Pick {
                 }
                 &self.biased_row
             };
+            // The pick is drawn from the steered row; a choice's evidence is read
+            // from the engine's own `row`, which neither the bias nor the filter changed.
             let picked = match self.sampler.as_mut() {
                 Some(sampler) => walk.choose_by(
+                    steer,
                     row,
                     &mut Draw::Sampled {
                         sampler,
@@ -752,11 +755,11 @@ impl Pick {
                         masked: &mut self.masked,
                     },
                 ),
-                None => walk.choose(row),
+                None => walk.choose_by(steer, row, &mut Draw::Greedy),
             };
             return picked.unwrap_or_else(|e| {
                 self.refused = Some((self.answered, e, Refuses::Row));
-                argmax(row)
+                argmax(steer)
             });
         }
         // Free text is one path: an unwatched request's, a held program's

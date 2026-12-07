@@ -1,6 +1,8 @@
 //! Output-language script filter: suppresses or bans tokens whose text carries
 //! characters outside the chosen writing systems, at inference time and across
-//! every backend.
+//! every backend. It acts on the tokens the model draws; text a constrained
+//! program fixes (forced runs, or a pick whose every allowed id is blocked) is
+//! the program's, not the filter's ([`Strength::Hard`]).
 //!
 //! Each vocabulary is classified once per requested [`ScriptSet`] (never per
 //! step):
@@ -21,7 +23,6 @@
 //!   already paid a soft penalty on its lead byte — is exempted so multi-byte
 //!   BPE sequences neither bypass the filter nor break into U+FFFD.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -40,7 +41,12 @@ pub enum Strength {
     /// suppresses accidental script mixing while letting explicit foreign-text
     /// requests break through when the model is overwhelmingly confident.
     Soft(f32),
-    /// Sets disallowed tokens' logits to `-inf`: guarantees zero leakage.
+    /// Sets disallowed tokens' logits to `-inf`: a token the model draws from its own
+    /// row never carries a character outside the set. It is a ban on the draw, not on
+    /// the output. Text a constrained program fixes is written as the program says:
+    /// forced runs (a schema's keys and literals, a forced call) take their ids without
+    /// a row (`Gen::take_lead`, `Gen::plan_span`), and where every id the program allows
+    /// here is blocked the program wins and takes one (`Walk::pick`).
     Hard,
 }
 
@@ -123,7 +129,8 @@ impl Scope {
 /// A set of allowed writing systems beyond ASCII and common symbols.
 ///
 /// ASCII (`U+0000..=U+007F`), common typography, mathematical operators,
-/// Greek letters (`α..ω`, `Α..Ω`), arrows, box-drawing characters, and emoji
+/// Greek letters (`α..ω`, `Α..Ω`), arrows, box-drawing characters, emoji, and
+/// the letterless unit and number symbols of the CJK blocks (`㎡`, `㎏`, `㉑`)
 /// are always allowed regardless of the chosen set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScriptSet(u32);
@@ -138,14 +145,18 @@ impl ScriptSet {
     const THAI: u32 = 1 << 6;
     const DEVANAGARI: u32 = 1 << 7;
     const HEBREW: u32 = 1 << 8;
-    /// Corner brackets (`「」『』`), wave dash (`〜`), and Katakana middot (`・`).
+    /// Corner brackets (`「」『』`), angle and double-angle brackets (`〈〉《》`), wave dash
+    /// (`〜`), fullwidth tilde (`～`), and Katakana middot (`・`): the marks Korean, Japanese
+    /// and Chinese text share.
     const CORNER_BRACKETS: u32 = 1 << 9;
     /// Chinese/Japanese fullwidth and ideographic punctuation (`，`, `。`, `、`, `：`, `（）`, …).
     const CJK_PUNCT: u32 = 1 << 10;
 
-    /// Korean preset: Hangul + Korean corner brackets (`「」『』`), blocking
-    /// CJK ideographs, Japanese kana, Chinese fullwidth punctuation, and other
-    /// foreign scripts while keeping ASCII and math/Greek/emoji symbols.
+    /// Korean preset: Hangul (with its parenthesized and circled forms) + the marks
+    /// Korean text shares with Japanese and Chinese (`「」『』〈〉《》`, `～`), blocking CJK
+    /// ideographs (the parenthesized and circled ones included), Japanese kana, Chinese
+    /// fullwidth punctuation, and other foreign scripts while keeping ASCII and
+    /// math/Greek/emoji/unit symbols.
     pub const KOREAN: ScriptSet = ScriptSet(Self::HANGUL | Self::CORNER_BRACKETS);
     /// Japanese preset: Hiragana, Katakana, Kanji (Han), and CJK punctuation.
     pub(crate) const JAPANESE: ScriptSet =
@@ -316,7 +327,11 @@ fn overlaps(ranges: &[(u32, u32)], min: u32, max: u32) -> bool {
 /// Language-neutral characters always allowed regardless of script policy:
 /// ASCII, Latin-1 non-letter symbols (`±`, `×`, `÷`, `°`, `·`, …), Greek
 /// letters for math/science (`α..ω`, `Α..Ω`), general punctuation, math and
-/// technical symbols, arrows, box drawing, emoji, and the Won sign (`₩`, `￦`).
+/// technical symbols, arrows, box drawing, emoji, the Won sign (`₩`, `￦`), and
+/// the letterless symbols of the CJK blocks: circled numbers past twenty,
+/// squared unit abbreviations (`㎡`, `㎏`, `㎞`, `㏄`, …) and the partnership,
+/// limited-liability and gal signs. These carry no letter of a writing system, and
+/// text in every language writes them (`84㎡`).
 const ALWAYS_ALLOWED_RANGES: &[(u32, u32)] = &[
     (0x0000, 0x007F),   // ASCII
     (0x00A0, 0x00BF),   // Latin-1 symbols & punctuation (NBSP, °, ±, ·, «, », …)
@@ -324,8 +339,14 @@ const ALWAYS_ALLOWED_RANGES: &[(u32, u32)] = &[
     (0x00F7, 0x00F7),   // ÷
     (0x0370, 0x03FF),   // Greek & Coptic (math/science symbols α, β, π, Σ, Ω, …)
     (0x2000, 0x2BFF),   // General Punctuation, Currency (₩), Arrows, Math, Box Drawing, Dingbats
-    (0xFE00, 0xFE0F),   // Variation Selectors (emoji presentation)
-    (0xFFE6, 0xFFE6),   // Fullwidth Won sign ￦
+    (0x3248, 0x325F), // Circled numbers on black square (10..80), partnership sign, circled 21..35
+    (0x32B1, 0x32BF), // Circled numbers 36..50
+    (0x32CC, 0x32CF), // Squared Hg, erg, eV; limited liability sign
+    (0x3371, 0x337A), // Squared hPa, da, AU, bar, oV, pc, dm, dm², dm³, IU
+    (0x3380, 0x33DF), // Squared SI and CGS unit abbreviations (㎏, ㎡, ㎞, ㏄, …)
+    (0x33FF, 0x33FF), // Square gal
+    (0xFE00, 0xFE0F), // Variation Selectors (emoji presentation)
+    (0xFFE6, 0xFFE6), // Fullwidth Won sign ￦
     (0x1D400, 0x1D7FF), // Mathematical Alphanumeric Symbols
     (0x1F000, 0x1FAFF), // Emoji & Pictographs
 ];
@@ -333,6 +354,8 @@ const ALWAYS_ALLOWED_RANGES: &[(u32, u32)] = &[
 const HANGUL_RANGES: &[(u32, u32)] = &[
     (0x1100, 0x11FF), // Hangul Jamo
     (0x3130, 0x318F), // Hangul Compatibility Jamo (ㄱ..ㅎ, ㅏ..ㅣ)
+    (0x3200, 0x321E), // Parenthesized Hangul and Korean characters (㈀..㈞, ㈜)
+    (0x3260, 0x327F), // Circled Hangul and Korean characters (㉠..㉾), Korean standard symbol ㉿
     (0xA960, 0xA97F), // Hangul Jamo Extended-A
     (0xAC00, 0xD7A3), // Hangul Syllables (가..힣)
     (0xD7B0, 0xD7FF), // Hangul Jamo Extended-B
@@ -343,6 +366,13 @@ const HAN_RANGES: &[(u32, u32)] = &[
     (0x3100, 0x312F),   // Bopomofo
     (0x31A0, 0x31BF),   // Bopomofo Extended
     (0x31C0, 0x31EF),   // CJK Strokes
+    (0x3220, 0x3247),   // Parenthesized ideographs (㈠..㉃, ㈱), circled ideographs question..koto
+    (0x3280, 0x32B0),   // Circled ideographs (㊀..㊰)
+    (0x32C0, 0x32CB),   // Telegraph symbols for the months (㋀..㋋)
+    (0x32FF, 0x32FF),   // Square era name Reiwa (㋿)
+    (0x3358, 0x3370),   // Telegraph symbols for the hours (㍘..㍰)
+    (0x337B, 0x337F),   // Square era names Heisei..Meiji (㍻..㍾) and corporation (㍿)
+    (0x33E0, 0x33FE),   // Telegraph symbols for the days (㏠..㏾)
     (0x3400, 0x4DBF),   // CJK Unified Ideographs Extension A
     (0x4E00, 0x9FFF),   // CJK Unified Ideographs
     (0xF900, 0xFAFF),   // CJK Compatibility Ideographs
@@ -354,6 +384,8 @@ const KANA_RANGES: &[(u32, u32)] = &[
     (0x3040, 0x309F), // Hiragana
     (0x30A0, 0x30FF), // Katakana
     (0x31F0, 0x31FF), // Katakana Phonetic Extensions
+    (0x32D0, 0x32FE), // Circled Katakana (㋐..㋾)
+    (0x3300, 0x3357), // Square Katakana words (㌀..㍗)
     (0xFF65, 0xFF9F), // Halfwidth Katakana
 ];
 
@@ -378,19 +410,27 @@ const THAI_RANGES: &[(u32, u32)] = &[(0x0E00, 0x0E7F)];
 const DEVANAGARI_RANGES: &[(u32, u32)] = &[(0x0900, 0x097F)];
 const HEBREW_RANGES: &[(u32, u32)] = &[(0x0590, 0x05FF)];
 
-/// Korean / CJK corner brackets (`「」『』`), wave dash (`〜`), and middot (`・`).
-const CORNER_BRACKET_RANGES: &[(u32, u32)] =
-    &[(0x300C, 0x300F), (0x301C, 0x301C), (0x30FB, 0x30FB)];
+/// Marks Korean, Japanese and Chinese text share: angle and double-angle brackets
+/// (`〈〉《》`, Korean titles), corner brackets (`「」『』`), wave dash (`〜`), middot
+/// (`・`), and the fullwidth tilde (`～`, Korean ranges: `1～3`).
+const CORNER_BRACKET_RANGES: &[(u32, u32)] = &[
+    (0x3008, 0x300F),
+    (0x301C, 0x301C),
+    (0x30FB, 0x30FB),
+    (0xFF5E, 0xFF5E),
+];
 
-/// CJK fullwidth and ideographic punctuation (`　`, `、`, `。`, `《》`, `【】`,
-/// `，`, `：`, `；`, `？`, `！`, `（）`, …).
+/// CJK fullwidth and ideographic punctuation (`　`, `、`, `。`, `【】`,
+/// `，`, `：`, `；`, `？`, `！`, `（）`, …). The shared marks of
+/// [`CORNER_BRACKET_RANGES`] are not repeated here: every range has one owner.
 const CJK_PUNCT_RANGES: &[(u32, u32)] = &[
-    (0x3000, 0x300B),
+    (0x3000, 0x3007),
     (0x3010, 0x301B),
     (0x301D, 0x303F),
     (0xFE10, 0xFE1F),
     (0xFE30, 0xFE6F),
-    (0xFF01, 0xFF64),
+    (0xFF01, 0xFF5D),
+    (0xFF5F, 0xFF64),
 ];
 
 const SCRIPT_RANGE_TABLES: &[(u32, &[(u32, u32)])] = &[
@@ -701,21 +741,41 @@ impl CompiledFilter {
     }
 }
 
-/// Server-wide cache of [`CompiledFilter`]s, keyed by [`ScriptSet`], built
-/// lazily on first use.
+/// How many compiled filters a server keeps. A request may name any of the 2,047
+/// non-empty combinations of the script bits, and a table costs up to 4 bytes a blocked
+/// token (`bad_ids`) plus one bit a token (`bad_bits`): about 0.6 MB on a 150,000-token
+/// vocabulary when every token is blocked (derived, not measured). Unbounded, a client
+/// could pin about 1.3 GB in the cache; at 16 the worst case is about 10 MB. Sixteen
+/// holds the nine single-language presets and seven combinations of them, the sets a
+/// deployment actually serves; a set past it compiles again on its next request (one
+/// scan of the vocabulary) and costs nothing else.
+pub(crate) const FILTER_CACHE_CAP: usize = 16;
+
+/// Server-wide cache of [`CompiledFilter`]s, keyed by [`ScriptSet`], built lazily on
+/// first use and bounded to [`FILTER_CACHE_CAP`] tables, the least recently used
+/// dropped first. A request holds its table by `Arc`, so a dropped table lives on
+/// until its last request ends.
 #[derive(Default)]
 pub(crate) struct FilterCache {
-    map: Mutex<HashMap<ScriptSet, Arc<CompiledFilter>>>,
+    /// Most recently used first.
+    entries: Mutex<Vec<(ScriptSet, Arc<CompiledFilter>)>>,
 }
 
 impl FilterCache {
-    /// Returns the compiled filter for `scripts`, compiling and caching it once.
+    /// Returns the compiled filter for `scripts`, compiling it when it is not held
+    /// and making it the most recently used.
     pub(crate) fn get(&self, tok: &dyn Tokenizer, scripts: ScriptSet) -> Arc<CompiledFilter> {
-        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            map.entry(scripts)
-                .or_insert_with(|| Arc::new(CompiledFilter::build(tok, scripts))),
-        )
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = entries.iter().position(|(held, _)| *held == scripts) {
+            let hit = entries.remove(at);
+            let compiled = Arc::clone(&hit.1);
+            entries.insert(0, hit);
+            return compiled;
+        }
+        let compiled = Arc::new(CompiledFilter::build(tok, scripts));
+        entries.insert(0, (scripts, Arc::clone(&compiled)));
+        entries.truncate(FILTER_CACHE_CAP);
+        compiled
     }
 }
 
@@ -1017,6 +1077,182 @@ mod tests {
         ] {
             assert!(!ko.allows(ch), "Korean preset should disallow {ch:?}");
         }
+    }
+
+    /// U+3200..=U+33FF holds four kinds of symbol, and each kind has one owner: Hangul
+    /// forms are Korean's, ideograph and kana forms are Han's and Kana's (never Korean's),
+    /// and letterless symbols (units, circled numbers) are language-neutral.
+    #[test]
+    fn enclosed_and_compatibility_symbols_follow_what_they_hold() {
+        // (character, what it is, allowed under ko, ja, zh)
+        let table: [(char, &str, bool, bool, bool); 36] = [
+            (
+                '\u{3200}',
+                "parenthesized hangul kiyeok",
+                true,
+                false,
+                false,
+            ),
+            ('㈜', "parenthesized hangul cieuc u", true, false, false),
+            (
+                '\u{321E}',
+                "parenthesized korean character o hu",
+                true,
+                false,
+                false,
+            ),
+            ('\u{3260}', "circled hangul kiyeok", true, false, false),
+            ('\u{327F}', "korean standard symbol", true, false, false),
+            (
+                '\u{3248}',
+                "circled number ten on black square",
+                true,
+                true,
+                true,
+            ),
+            ('\u{3250}', "partnership sign", true, true, true),
+            ('\u{3251}', "circled number twenty one", true, true, true),
+            ('\u{32B1}', "circled number thirty six", true, true, true),
+            ('\u{32BF}', "circled number fifty", true, true, true),
+            ('\u{32CC}', "square hg", true, true, true),
+            ('\u{32CF}', "limited liability sign", true, true, true),
+            ('\u{3371}', "square hpa", true, true, true),
+            ('\u{337A}', "square iu", true, true, true),
+            ('㎏', "square kg", true, true, true),
+            ('㎡', "square m squared", true, true, true),
+            ('\u{33DF}', "square a over m", true, true, true),
+            ('\u{33FF}', "square gal", true, true, true),
+            ('\u{3220}', "parenthesized ideograph one", false, true, true),
+            ('㈱', "parenthesized ideograph stock", false, true, true),
+            ('\u{3247}', "circled ideograph koto", false, true, true),
+            ('\u{3280}', "circled ideograph one", false, true, true),
+            ('\u{32B0}', "circled ideograph night", false, true, true),
+            (
+                '\u{32C0}',
+                "telegraph symbol for january",
+                false,
+                true,
+                true,
+            ),
+            ('\u{32FF}', "square era name reiwa", false, true, true),
+            (
+                '\u{3358}',
+                "telegraph symbol for hour zero",
+                false,
+                true,
+                true,
+            ),
+            ('\u{337B}', "square era name heisei", false, true, true),
+            ('\u{337F}', "square corporation", false, true, true),
+            (
+                '\u{33E0}',
+                "telegraph symbol for day one",
+                false,
+                true,
+                true,
+            ),
+            (
+                '\u{33FE}',
+                "telegraph symbol for day thirty one",
+                false,
+                true,
+                true,
+            ),
+            ('\u{32D0}', "circled katakana a", false, true, false),
+            ('\u{32FE}', "circled katakana wo", false, true, false),
+            ('\u{3300}', "square apaato", false, true, false),
+            ('\u{3357}', "square watto", false, true, false),
+            ('〈', "left angle bracket", true, true, true),
+            ('》', "right double angle bracket", true, true, true),
+        ];
+        for (ch, what, ko, ja, zh) in table {
+            for (name, set, want) in [
+                ("ko", ScriptSet::KOREAN, ko),
+                ("ja", ScriptSet::JAPANESE, ja),
+                ("zh", ScriptSet::CHINESE, zh),
+            ] {
+                assert_eq!(
+                    set.allows(ch),
+                    want,
+                    "{what} U+{:04X} under {name}",
+                    u32::from(ch)
+                );
+            }
+        }
+        // Han and Kana as composable scripts: the ideograph forms follow `hanja`, the kana
+        // forms `kana`, and neither opens the other.
+        let ko_hanja = ScriptSet::parse_opt("ko,hanja").unwrap().unwrap();
+        assert!(ko_hanja.allows('㈱') && !ko_hanja.allows('㋐'));
+        let ko_kana = ScriptSet::parse_opt("ko,kana").unwrap().unwrap();
+        assert!(ko_kana.allows('㋐') && !ko_kana.allows('㈱'));
+        let hangul_only = ScriptSet::parse_opt("hangul").unwrap().unwrap();
+        assert!(hangul_only.allows('㈜') && hangul_only.allows('㎡'));
+    }
+
+    /// The symbols a Korean text carries (`84㎡`, `㈜`, `《책》`, `～`) pass `ko` hard as whole
+    /// tokens and as split bytes, and a Han character still does not.
+    #[test]
+    fn korean_symbols_pass_the_hard_korean_filter_and_han_does_not() {
+        // 0: EOS; 1..=4 whole tokens that must pass; 5..=7 whole tokens that must not.
+        // 8: [E3] (shared lead of ㎡ E3 8E A1 and 《 E3 80 8A), 9: [8E A1] (㎡), 10: [80 8A] (《),
+        // 11: [81 82] (あ), 12: [EF] (lead of ～ EF BD 9E and ， EF BC 8C), 13: [BD 9E] (～),
+        // 14: [BC 8C] (，).
+        let tok = Arc::new(ByteTok {
+            pieces: vec![
+                b"<|eos|>".to_vec(),
+                "84㎡".as_bytes().to_vec(),
+                "㈜".as_bytes().to_vec(),
+                "《책》".as_bytes().to_vec(),
+                "～".as_bytes().to_vec(),
+                "中".as_bytes().to_vec(),
+                "㈱".as_bytes().to_vec(),
+                "㌀".as_bytes().to_vec(),
+                vec![0xE3],
+                vec![0x8E, 0xA1],
+                vec![0x80, 0x8A],
+                vec![0x81, 0x82],
+                vec![0xEF],
+                vec![0xBD, 0x9E],
+                vec![0xBC, 0x8C],
+            ],
+            specials: vec![0],
+            eos: 0,
+        });
+        let compiled = Arc::new(CompiledFilter::build(&*tok, ScriptSet::KOREAN));
+        for id in 1..=4 {
+            assert!(!compiled.bad_bits.has(id), "token {id} passes ko");
+        }
+        for id in 5..=7 {
+            assert!(compiled.bad_bits.has(id), "token {id} is blocked under ko");
+        }
+        let active = ActiveScript {
+            compiled,
+            strength: Strength::Hard,
+            scope: Scope::All,
+        };
+        let mut guard = ScriptGuard::new(
+            &active,
+            Arc::clone(&tok) as Arc<dyn Tokenizer>,
+            ThinkEntry::Closed,
+            ThinkTags::THINK,
+            None,
+        );
+        let mut row = vec![1.0f32; 15];
+        guard.apply(&mut row);
+        assert_eq!(row[8], 1.0, "[E3] stays open: it leads ㎡ and 《");
+        assert_eq!(row[12], 1.0, "[EF] stays open: it leads ～");
+        guard.observe(8);
+        let mut row = vec![1.0f32; 15];
+        guard.apply(&mut row);
+        assert_eq!(row[9], 1.0, "[8E A1] completes ㎡");
+        assert_eq!(row[10], 1.0, "[80 8A] completes 《");
+        assert!(row[11].is_infinite(), "[81 82] would complete あ");
+        guard.observe(9);
+        guard.observe(12);
+        let mut row = vec![1.0f32; 15];
+        guard.apply(&mut row);
+        assert_eq!(row[13], 1.0, "[BD 9E] completes ～");
+        assert!(row[14].is_infinite(), "[BC 8C] would complete ，");
     }
 
     #[test]
@@ -1377,6 +1613,60 @@ mod tests {
         let mut row = vec![1.0, 2.0, 10.0];
         guard.apply(&mut row);
         assert!(row[2].is_infinite(), "CJK stays banned after retirement");
+    }
+
+    /// A client that picks `output_lang` per request can name any of the 2,047 non-empty
+    /// combinations of the script bits (2,048 with the empty set): the cache holds
+    /// at most its bound of tables whatever it is asked, and drops the least recently
+    /// used first.
+    #[test]
+    fn filter_cache_holds_its_bound_and_drops_the_least_recently_used() {
+        let tok = ByteTok {
+            pieces: vec![
+                b"<|eos|>".to_vec(),
+                "안녕".as_bytes().to_vec(),
+                "问题".as_bytes().to_vec(),
+            ],
+            specials: vec![0],
+            eos: 0,
+        };
+        let held = |c: &FilterCache| c.entries.lock().unwrap().len();
+        let cache = FilterCache::default();
+        for bits in 0..(1u32 << 11) {
+            cache.get(&tok, ScriptSet(bits));
+            assert!(
+                held(&cache) <= FILTER_CACHE_CAP,
+                "{} tables after set {bits}",
+                held(&cache)
+            );
+        }
+        assert_eq!(
+            held(&cache),
+            FILTER_CACHE_CAP,
+            "2,048 distinct sets leave the bound's worth"
+        );
+
+        let cache = FilterCache::default();
+        let cap = u32::try_from(FILTER_CACHE_CAP).unwrap();
+        let first: Vec<_> = (1..=cap)
+            .map(|bits| cache.get(&tok, ScriptSet(bits)))
+            .collect();
+        let again = cache.get(&tok, ScriptSet(1));
+        assert!(Arc::ptr_eq(&again, &first[0]), "a hit is the cached table");
+        cache.get(&tok, ScriptSet(cap + 1));
+        assert!(
+            Arc::ptr_eq(&cache.get(&tok, ScriptSet(1)), &first[0]),
+            "the set used last survives one past the bound"
+        );
+        assert!(
+            !Arc::ptr_eq(&cache.get(&tok, ScriptSet(2)), &first[1]),
+            "the least recently used set was dropped and compiles again"
+        );
+        assert_eq!(
+            first[1].scripts,
+            ScriptSet(2),
+            "a table held elsewhere stays valid"
+        );
     }
 
     #[test]

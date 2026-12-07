@@ -10,6 +10,7 @@ use std::sync::{Arc, mpsc};
 
 use super::{End, Engine, FATAL_LINGER, Server, ServerConfig, State};
 use crate::flag::ApiKeys;
+use crate::script::ScriptFilter;
 
 thread_local! {
     pub(super) static CLIENT_PROBE: RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = const {
@@ -54,7 +55,21 @@ pub(super) fn spawn(
     engine: Box<dyn Engine>,
     config: ServerConfig,
 ) -> (SocketAddr, Arc<State>, mpsc::Receiver<End>) {
+    spawn_with(engine, config, None)
+}
+
+/// [`spawn`] over a server whose default output-language script filter is
+/// `filter` (`--output-lang`), `None` for none.
+pub(super) fn spawn_with(
+    engine: Box<dyn Engine>,
+    config: ServerConfig,
+    filter: Option<ScriptFilter>,
+) -> (SocketAddr, Arc<State>, mpsc::Receiver<End>) {
     let server = Server::bind("127.0.0.1:0", engine, config).expect("bind");
+    let server = match filter {
+        Some(f) => server.with_script_filter(f),
+        None => server,
+    };
     let addr = server.local_addr().expect("addr");
     let (state, ended) = server.start().expect("start");
     (addr, state, ended)

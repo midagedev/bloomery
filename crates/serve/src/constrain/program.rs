@@ -729,9 +729,10 @@ pub(crate) fn json_object(
     Ok((compile(&first, env)?, rules))
 }
 
-/// One child of a choice's node at a decision: its id, the logit the decision's
-/// row holds for it, and the option it leads to alone (`None` when more than
-/// one option lies below it).
+/// One child of a choice's node at a decision: its id, the logit the engine's own
+/// row holds for it (before any bias or script filter changed the row the pick
+/// was drawn from), and the option it leads to alone (`None` when more than one
+/// option lies below it).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Kid {
     pub id: u32,
@@ -739,8 +740,8 @@ pub(crate) struct Kid {
     pub option: Option<usize>,
 }
 
-/// A pick among the children of a choice's node (more than one), as the row
-/// held them.
+/// A pick among the children of a choice's node (more than one), as the engine's
+/// own row held them.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Decision {
     /// In ascending id order.
@@ -1822,15 +1823,23 @@ impl Walk {
     /// ids the program allows here; the walk then stands past it. A stop id
     /// before the program is spent is an error.
     pub(crate) fn choose(&mut self, row: &[f32]) -> Result<u32, StepError> {
-        self.choose_by(row, &mut Draw::Greedy)
+        self.choose_by(row, row, &mut Draw::Greedy)
     }
 
     /// The next id: the fixed one, or `draw`'s pick from `row` among the ids
-    /// the program allows here; the walk then stands past it. A stop id
+    /// the program allows here; the walk then stands past it. `evidence` is the
+    /// engine's own row, the one a decision's logits are read from ([`Kid`]): `row` is
+    /// a copy a bias or the script filter changed to steer the pick, and the
+    /// evidence of a choice is what the model scored, not what steered it. A stop id
     /// before the program is spent, or a drawn id the program does not allow,
     /// is an error, and so is a pick of a waiting walk: its free text is the
     /// request's own draw, which the walk only watches ([`Walk::saw`]).
-    pub(crate) fn choose_by(&mut self, row: &[f32], draw: &mut Draw<'_>) -> Result<u32, StepError> {
+    pub(crate) fn choose_by(
+        &mut self,
+        row: &[f32],
+        evidence: &[f32],
+        draw: &mut Draw<'_>,
+    ) -> Result<u32, StepError> {
         if self.waiting() {
             return Err(self.stuck("a waiting walk picks nothing: free text is the request's own"));
         }
@@ -1839,7 +1848,7 @@ impl Walk {
             Some(id) => id,
             None => {
                 self.prime();
-                self.pick(row, draw)?
+                self.pick(row, evidence, draw)?
             }
         };
         if self.stops().contains(&id) && !self.heads.iter().any(Head::done) {
@@ -1976,8 +1985,13 @@ impl Walk {
     }
 
     /// `draw`'s pick among the ids the heads allow, counted by kind; a lone
-    /// choice's decision goes to the watch.
-    fn pick(&mut self, row: &[f32], draw: &mut Draw<'_>) -> Result<u32, StepError> {
+    /// choice's decision goes to the watch, its logits read from `evidence`.
+    fn pick(
+        &mut self,
+        row: &[f32],
+        evidence: &[f32],
+        draw: &mut Draw<'_>,
+    ) -> Result<u32, StepError> {
         let n = row.len();
         let [h] = self.heads.as_slice() else {
             let id = draw.pick(row, self.heads.iter().flat_map(|h| self.allowed(h, n)));
@@ -2010,7 +2024,7 @@ impl Walk {
                             .iter()
                             .map(|&(kid, below)| Kid {
                                 id: kid,
-                                logit: row.get(kid as usize).copied().unwrap_or(f32::NAN),
+                                logit: evidence.get(kid as usize).copied().unwrap_or(f32::NAN),
                                 option: t.sole_option(below),
                             })
                             .collect(),
@@ -2085,6 +2099,44 @@ mod tests {
                 "suffix ids must grow linearly with literal length"
             );
         }
+    }
+
+    /// A watched choice's decision reads its logits from the evidence row while the pick
+    /// follows the steered one: a row a script filter changed (-inf at the first option's
+    /// first id) moves the pick to the other option and leaves both scores the model's own.
+    #[test]
+    fn a_decision_reads_the_evidence_row_and_the_pick_follows_the_steered_one() {
+        let tok = MockTokenizer;
+        let vocab = Arc::new(Vocab::read(&tok));
+        let parts =
+            super::super::schema::value(&json!({"enum": ["ab", "cd"]}), Style::Json, "schema")
+                .unwrap();
+        let prog = compile(&parts, &Env::new(&tok, &vocab)).unwrap();
+        let watch = Watch::default();
+        let c = Constraint::new(prog, Vec::new(), Vec::new(), Arc::clone(&vocab)).watched(&watch);
+        let mut walk = Walk::new(&c, false);
+        let id = |b: u8| u32::try_from(SPECIALS.len()).unwrap() + u32::from(b);
+        walk.choose(&[]).expect("the opening quote is forced");
+
+        let mut evidence = vec![-8.0f32; SPECIALS.len() + 256];
+        evidence[id(b'a') as usize] = 2.0;
+        evidence[id(b'c') as usize] = 0.5;
+        let mut steered = evidence.clone();
+        steered[id(b'a') as usize] = f32::NEG_INFINITY;
+        let picked = walk
+            .choose_by(&steered, &evidence, &mut Draw::Greedy)
+            .unwrap();
+        assert_eq!(picked, id(b'c'), "the pick follows the steered row");
+
+        let seen = watch.take();
+        assert_eq!(seen.len(), 1, "one decision");
+        assert_eq!(seen[0].picked, id(b'c'));
+        let logits: Vec<(u32, f32)> = seen[0].kids.iter().map(|k| (k.id, k.logit)).collect();
+        assert_eq!(
+            logits,
+            [(id(b'a'), 2.0), (id(b'c'), 0.5)],
+            "the scores are the evidence row's"
+        );
     }
 
     #[test]

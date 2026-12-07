@@ -888,10 +888,16 @@ A request field is read, refused or ignored.
   - `output_lang`: comma-separated language or script preset (`ko`, `ja`, `zh`, `en`/`latin`, `ru`, `ar`, `th`, `hi`,
     `he`, or composable scripts `hangul`, `hanja`/`han`/`cjk`, `kana`, `cjk_punct`), or `false` / `null` / `"off"` /
     `"none"` / `""` to disable a server default for one request. Under `ko`, Hangul, ASCII (English terms, code,
-    markdown), common math/Greek symbols (`α..ω`, `Α..Ω`), emoji, Korean corner brackets (`「」『』`), and special/stop
-    tokens stay allowed while CJK ideographs, kana, Chinese fullwidth punctuation (`，`, `。`, `：`, `（）`, `【】`), and
-    other foreign scripts are penalized. Multi-byte UTF-8 byte-level BPE fragments are tracked with exact prefix
-    reachability so split-byte tokens cannot bypass the filter or corrupt UTF-8.
+    markdown), common math/Greek symbols (`α..ω`, `Α..Ω`), emoji, unit and number symbols (`㎡`, `㎏`, `㉑`),
+    parenthesized and circled Hangul (`㈜`, `㉠`), Korean brackets and tilde (`「」『』`, `〈〉《》`, `～`), and
+    special/stop tokens stay allowed while CJK ideographs (the parenthesized and circled ones, `㈱`, included), kana,
+    Chinese fullwidth punctuation (`，`, `。`, `：`, `（）`, `【】`), and other foreign scripts are penalized. Multi-byte
+    UTF-8 byte-level BPE fragments are tracked with exact prefix reachability so split-byte tokens cannot bypass the
+    filter or corrupt UTF-8. The filter bans tokens the model draws, not text a program fixes: under a JSON schema or a
+    forced call, forced runs (keys, literals, a call's name) are written as the program says, and where every id the
+    schema allows at a pick is blocked the schema wins and takes one, so `hard` is no zero-leakage guarantee on
+    structured output. `/v1/systemone`'s `probabilities` and `confidence` are read from the model's own row, not the
+    filtered one. The server keeps the compiled tables of the 16 most recently used `output_lang` sets.
   - `output_lang_bias`: `"hard"` (`-inf` ban) or a finite negative number (default `-5.0` soft bias, calibrated to stop
     accidental leakage while still allowing explicit translation/i18n requests to break through).
   - `output_lang_scope`: `"answer"` (default — pauses inside `<think>...</think>` or the model's configured `ThinkTags`

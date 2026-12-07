@@ -211,11 +211,12 @@ mod tests {
     use decision::request::Request as Asked;
     use serde_json::{Value, json};
 
-    use super::super::testserve::{mock_config, roundtrip, spawn};
+    use super::super::testserve::{mock_config, roundtrip, spawn, spawn_with};
     use super::*;
     use crate::engine::{Engine, EngineError, Tokenizer};
     use crate::mock::{MockTokenizer, SPECIALS};
     use crate::sampling;
+    use crate::script::{ScriptFilter, ScriptSet, Strength};
 
     /// The mock's id of a byte: its specials come first.
     fn byte(b: u8) -> u32 {
@@ -319,7 +320,17 @@ mod tests {
 
     /// A server over [`Rows`] and one POST to it: the status and the body.
     fn post_to(rules: &[Rule], path: &str, body: &str) -> (u16, Value) {
-        let (addr, _state, _end) = spawn(Box::new(Rows::new(rules)), mock_config());
+        post_filtered(rules, path, body, None)
+    }
+
+    /// [`post_to`] on a server whose default output-language filter is `filter`.
+    fn post_filtered(
+        rules: &[Rule],
+        path: &str,
+        body: &str,
+        filter: Option<ScriptFilter>,
+    ) -> (u16, Value) {
+        let (addr, _state, _end) = spawn_with(Box::new(Rows::new(rules)), mock_config(), filter);
         let (status, text) = roundtrip(addr, "POST", path, &[], body);
         let v = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
         (status, v)
@@ -762,6 +773,44 @@ mod tests {
                 .contains("outage/true: the logit is not finite"),
             "{got}"
         );
+    }
+
+    /// A server's `--output-lang` steers what the walk picks and leaves the evidence alone: an
+    /// option whose first token the filter blocks (a Han character under `ko`) is never the
+    /// pick, and its score is still the model's own, so `probabilities` and `confidence` are
+    /// the filter-off run's, finite under `hard` (a -inf score would be a 500) and unskewed
+    /// under the default soft bias.
+    #[test]
+    fn a_script_filter_steers_the_pick_and_leaves_the_evidence() {
+        let body = r#"{"state":"s","cache_prompt":false,"questions":{
+            "q":{"type":"choice","criteria":{"问题":"Problem","billing":"Pay"}}}}"#;
+        let rows: Vec<Rule> = vec![(
+            "\"q\": \"".into(),
+            vec![(first("问题"), 2.0), (first("billing"), 0.0)],
+        )];
+        let (status, off) = post_to(&rows, "/v1/systemone", body);
+        assert_eq!(status, 200, "{off}");
+        assert_eq!(off["answers"]["q"]["choice"], "问题", "{off}");
+        let p = &off["answers"]["q"]["probabilities"];
+        assert!(p["问题"].as_f64().unwrap() > 0.88, "{off}");
+
+        for strength in [Strength::Hard, Strength::default()] {
+            let filter = ScriptFilter::new(ScriptSet::KOREAN).with_strength(strength);
+            let (status, on) = post_filtered(&rows, "/v1/systemone", body, Some(filter));
+            assert_eq!(status, 200, "{strength:?}: {on}");
+            assert_eq!(
+                on["answers"]["q"]["choice"], "billing",
+                "{strength:?}: the filter still steers the pick: {on}"
+            );
+            assert_eq!(
+                on["answers"]["q"]["probabilities"], off["answers"]["q"]["probabilities"],
+                "{strength:?}: the evidence is the unfiltered row's"
+            );
+            assert_eq!(
+                on["answers"]["q"]["confidence"], off["answers"]["q"]["confidence"],
+                "{strength:?}"
+            );
+        }
     }
 
     /// `/props` and the not-found text name the route.
