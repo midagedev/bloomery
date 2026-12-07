@@ -101,6 +101,15 @@ pub fn prepare(
     }
 }
 
+/// The release this build is: `bloomery-serve`'s version, the first word of the `/props`
+/// `engine.version` the server answers ([`serve::VERSION`]). This crate's own package version is
+/// not a release number, so `--version` never reads it.
+fn release() -> &'static str {
+    serve::VERSION
+        .split_once(' ')
+        .map_or(serve::VERSION, |(release, _)| release)
+}
+
 fn begin(
     world: &mut dyn World,
     out: &mut dyn Out,
@@ -109,10 +118,7 @@ fn begin(
 ) -> Result<Prepared, Refusal> {
     let (agent, rest) = flags::take_agent(argv)?;
     if agent.version {
-        out.stdout(&format!(
-            "{NAME} {} (commit {COMMIT})",
-            env!("CARGO_PKG_VERSION")
-        ));
+        out.stdout(&format!("{NAME} {} (commit {COMMIT})", release()));
         return Ok(Prepared::Done(0));
     }
     // The support table from the source, every backend's rows, with no model read; `--json`
@@ -1244,11 +1250,13 @@ mod tests {
         }
         let (done, out) = start(&mut Fake::new(GB), "--version");
         assert_eq!(done, Some(0));
-        assert!(
-            out.stdout[0].starts_with("bloomery-serve-metal "),
-            "{:?}",
-            out.stdout
+        // The release `/props` states, never this crate's package version (0.4.5 printed 0.1.0).
+        assert_eq!(
+            out.stdout[0],
+            format!("bloomery-serve-metal {} (commit {COMMIT})", release()),
         );
+        assert!(serve::VERSION.starts_with(&format!("{} (", release())));
+        assert_ne!(release(), env!("CARGO_PKG_VERSION"));
     }
 
     /// `--support` prints the support table and `--support --json` its JSON, before any flag of the
