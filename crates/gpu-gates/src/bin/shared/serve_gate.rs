@@ -932,6 +932,9 @@ const TWIST_ASK: &str = "Classify this support message. Message: \"I was charged
 const TWIST_LANG_N: u64 = 192;
 const TWIST_INTENTS: [&str; 4] = ["cancel", "other", "refund", "tracking"];
 
+/// A seat's server for the clause: its binary with the seat's environment, and its arguments.
+pub type SeatCommand<'a> = Box<dyn Fn() -> Result<(Command, Vec<String>), GateError> + 'a>;
+
 /// What a seat gives [`slots_together_as_alone`]: its server, the context of one slot, and the
 /// shape its body declares for a round of several slots.
 pub struct Slots<'a> {
@@ -941,7 +944,7 @@ pub struct Slots<'a> {
     /// arguments that name the file and the placement. The clause adds `--port 0`, `--ctx`,
     /// `--parallel` and, where [`Slots::erase`], `--slot-save-path` (the slot actions' directory), and
     /// `BLOOMERY_RESIDENCY=off` where the load is placed.
-    pub command: Box<dyn Fn() -> Result<(Command, Vec<String>), GateError> + 'a>,
+    pub command: SeatCommand<'a>,
     /// The context of one slot.
     pub slot_ctx: u64,
     /// Whether the seat's server takes `--slot-save-path`, so that the slot action `erase` is the
@@ -1402,7 +1405,7 @@ pub fn slots_together_as_alone(s: &Slots, dir: &Path) -> Result<bool, GateError>
         dir: &d,
         residency_off,
         served,
-        addr: addr.clone(),
+        addr,
         restarts: 0,
     };
     let together_ids = match two_slot_steps(s, &d, &mut two, &mut ok) {
