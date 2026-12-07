@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.4">0.4.4 release notes</a> ·
+  <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.5">0.4.5 release notes</a> ·
   <a href="docs/models.md">Models</a> ·
   <a href="docs/serving.md">Serving</a> ·
   <a href="docs/agents.md">Agents</a> ·
@@ -124,12 +124,12 @@ docker run --gpus all -p 8080:8080 -v bloomery-cache:/root/.cache/bloomery \
   ghcr.io/midagedev/bloomery --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 
 # or the plain tarball
-tar -xzf bloomery-0.4.4-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.4-linux-x86_64-cuda-sm86
+tar -xzf bloomery-0.4.5-linux-x86_64-cuda-sm86.tar.gz && cd bloomery-0.4.5-linux-x86_64-cuda-sm86
 bin/bloomery-serve --hf unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M
 ```
 
 The tarballs are on the [releases page](https://github.com/midagedev/bloomery/releases)
-([0.4.4](https://github.com/midagedev/bloomery/releases/tag/v0.4.4)).
+([0.4.5](https://github.com/midagedev/bloomery/releases/tag/v0.4.5)).
 
 From 0.3.11 the release carries an archive for the RTX 50 series (`linux-x86_64-cuda-sm120a`, compute capability 12.0:
 the RTX 5090 and the RTX PRO Blackwell cards), built for the Blackwell FP4 and FP8 tensor cores. The installer takes it
@@ -143,8 +143,8 @@ page.
 
 ### Windows (native)
 
-From 0.4.1 the release carries a Windows archive, `bloomery-0.4.4-windows-x86_64-cuda-sm120a.zip` in this release, on the
-[releases page](https://github.com/midagedev/bloomery/releases/tag/v0.4.4) with its `.sha256`. It is a preview: it has
+From 0.4.1 the release carries a Windows archive, `bloomery-0.4.5-windows-x86_64-cuda-sm120a.zip` in this release, on the
+[releases page](https://github.com/midagedev/bloomery/releases/tag/v0.4.5) with its `.sha256`. It is a preview: it has
 run on one RTX 5090 (Windows 11) and loads on no other kind of card.
 
 The machine needs Windows 10 or 11 on x86-64 with AVX2 and FMA, an NVIDIA card of compute capability 12.0 (the RTX 50
@@ -152,14 +152,14 @@ series and the RTX PRO Blackwell cards) and a driver for CUDA 13.1 or newer (an 
 archive carries its own Visual C++ runtime DLL, and no CUDA toolkit is needed. The installer, Homebrew and Docker do not
 take this archive: unpack the zip.
 
-From 0.4.3 the release also carries `bloomery-0.4.4-windows-x86_64-cuda-sm86.zip`, for a card of compute capability 8.6
+From 0.4.3 the release also carries `bloomery-0.4.5-windows-x86_64-cuda-sm86.zip`, for a card of compute capability 8.6
 or newer (the RTX 30 series on; the driver compiles its PTX for the card on the first start). It has started and answered
 a request on one RTX 5090 (Windows 11); no RTX 30 or 40 card has run it yet. `tools/release/build-windows.sh` builds it
 with `BLOOMERY_ARCH=sm_86`.
 
 ```powershell
-Expand-Archive bloomery-0.4.4-windows-x86_64-cuda-sm120a.zip -DestinationPath .
-cd bloomery-0.4.4-windows-x86_64-cuda-sm120a
+Expand-Archive bloomery-0.4.5-windows-x86_64-cuda-sm120a.zip -DestinationPath .
+cd bloomery-0.4.5-windows-x86_64-cuda-sm120a
 bin\bloomery-serve.exe --recommend --json                    # what this machine can serve
 bin\bloomery-serve.exe --model inkling-2-mini --port 8080    # or -m C:\models\model.gguf for a file you have
 ```
@@ -195,7 +195,7 @@ The Mac needs macOS 26.2 or newer; the binaries are signed and notarized. The se
 brew install midagedev/tap/bloomery
 bloomery-serve-metal -m PATH/Qwen3.6-35B-A3B-Q4_K_M.gguf
 
-# or the same installer as on Linux (bloomery-0.4.4-macos-arm64-metal.tar.gz on the releases page)
+# or the same installer as on Linux (bloomery-0.4.5-macos-arm64-metal.tar.gz on the releases page)
 curl -fsSL https://raw.githubusercontent.com/midagedev/bloomery/main/tools/release/install.sh | sh
 ~/.local/bin/bloomery-serve-metal -m PATH/Qwen3.6-35B-A3B-Q4_K_M.gguf
 ```
@@ -272,6 +272,14 @@ limit). A larger context is asked with `--ctx-size`; the start's `ctx` line name
 serves the most slots, up to 8, that memory holds at one request's context. A request field the server does not know is ignored, as in llama-server, so a misspelled sampling field runs at its default.
 [`docs/serving.md`](docs/serving.md) is the serving guide: slots and context, drafts, placement, the settings file,
 API keys and every route.
+
+A Korean answer that must stay Korean: `--output-lang ko` keeps Chinese characters, kana, Cyrillic and fullwidth CJK
+punctuation out of it as it is written, and a request's `output_lang` sets or turns it off for one call. The flags, the
+presets and their limits are in [`docs/serving.md`](docs/serving.md), and the rows under [Status](#status-045).
+
+```sh
+bloomery-serve --hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL --output-lang ko
+```
 
 An agent or a script starts the server by a model's name: [`docs/agents.md`](docs/agents.md) has the exact commands,
 the events to wait on and every exit code.
@@ -388,13 +396,95 @@ Ada cards (sm_89) have no report yet, and AMD GPUs are not supported yet. On an 
 accelerators for the prompt's GEMMs. What each part of the machine costs in a decode step:
 [`docs/HARDWARE.md`](docs/HARDWARE.md).
 
-## Status (0.4.4)
+## Status (0.4.5)
 
 Four common machines, one table each, tok/s. Every other record (two cards, the RTX 3090 and RTX A6000 that left our
 workstation, older releases, other cards and Macs, the reference engines) is in [`docs/numbers.md`](docs/numbers.md),
 with its machine and conditions. Each table names the release or commit it was measured on; the rows this table carried
 through 0.3.17 (the 0.3.15, 0.3.16 and 0.3.17 binaries) are in the
 [0.3.17 README](https://github.com/midagedev/bloomery/blob/v0.3.17/README.md#status-0317).
+
+0.4.5 adds `--output-lang`, a decode-time filter that keeps other scripts out of a Korean answer, and makes **Inkling 2
+Small** faster on one RTX 5090.
+
+**`--output-lang`.** A Korean answer from a model sometimes holds a Chinese character, a Cyrillic word or a kana.
+`bloomery-serve --output-lang ko` stops that while the answer is written: before each token is chosen, the server lowers
+the score of every token that would write a script the answer should not hold (Chinese characters, kana, Cyrillic and
+other foreign scripts, fullwidth CJK punctuation). It tracks a character that the tokenizer splits into bytes, so a
+split Chinese character does not pass. It changes no weight and needs no fine-tuning. Hangul, ASCII (code, English
+terms, Markdown), Greek and math symbols and emoji stay allowed. The default bias is −5.0, a soft push, so a request
+that asks for Chinese or Japanese still gets it; `--output-lang-bias hard` bans the tokens. By default the filter reads
+the answer and leaves the `<think>` span alone (`--output-lang-scope all` reads both). It is off unless a server flag or
+a request's `output_lang` asks for it, and `"output_lang": "off"` turns a server default off for one request. The CUDA
+seats and `bloomery-serve-metal` take the flags. [`docs/serving.md`](docs/serving.md) has the request fields, and
+[`docs/research/output-lang-filter.md`](docs/research/output-lang-filter.md) the design, the bias sweep and every row
+below (commit 6b50c9f56; 4b66a687f lets the Korean set write symbols such as ㎡ and ㈜).
+
+Measured on one DGX Spark (GB10, driver 580.178.04), not under the timing lease: `ctx=8192`, f16 cache, temperature 0.6,
+top-p 0.95, top-k 20, seed 42, 320 tokens, thinking off, `cache_prompt` false, the same 10 Korean prompts a model. A
+count is the prompts whose answer held a character of another script (Chinese, Cyrillic or kana):
+
+| Model | Draft | Filter off | Default bias (−5.0) | `hard` |
+|---|---|---|---|---|
+| Qwen4-35B-A3B `UD-Q4_K_XL` | off, lookup | 7 of 10 (45 characters: 39 Chinese, 6 Cyrillic) | 0 of 10 | 0 of 10 |
+| Qwen3.8-Flash-Next `UD-Q4_K_XL` | mtp | 1 of 10 (9 Chinese characters) | 0 of 10 | 0 of 10 |
+| Inkling 2 Mini `UD-Q4_K_XL` | recall | 0 of 10 | 0 of 10 (the same output as off) | 0 of 10 |
+
+No answer held a U+FFFD replacement character. Two explicit requests for Chinese and Japanese text, at temperature 0 on
+Qwen4-35B-A3B, passed under the default bias. The tapes of Qwen4-35B-A3B on three of the prompts:
+[filter off](https://tape.midagedev.com/r/2wupf6ib2i8ie693mt7n) (32 foreign characters),
+[`--output-lang ko`](https://tape.midagedev.com/r/pt9kq726gz5w4e8rbrqx) (none) and
+[the explicit requests](https://tape.midagedev.com/r/tujgi4d59zfuqggbbrgp). Speed, Qwen4-35B-A3B with no draft, three
+interleaved rounds of 200 tokens at a prompt depth of about 16 to 40: 58.49 → 58.18 tok/s (−0.53 %) at temperature 0.7
+and 60.97 → 58.71 (−3.71 %) at temperature 0. Reading the logits on the host switches off `next_ahead` pipelining, which
+is the greedy loss; with the filter off there is no cost. With the lookup draft the same A/B read +0.13 % and +0.80 %,
+and with Qwen3.8-Flash-Next's MTP draft +2.46 % and +0.02 %.
+
+**Inkling 2 Small** (`UD-Q2_K_XL`) reads a prompt faster and decodes faster on one RTX 5090, from two changes. Each was
+measured in its own sitting against the same binary with that change left out, so the two gains are not multiplied:
+
+- The prompt pass takes the common prompt stream, which V4.1 already used (commit 139ce4ba3). Each 512-row walk moves
+  the residency pool toward the host experts the walk uses most before the card runs its share, and
+  `BLOOMERY_XSTREAM=off` leaves it out. In the gate's run on the real file (a 2,048-position plan, 1,024 prose ids) the
+  card served 0.079 of the router's picks without the stream and 0.553 with it.
+- The plan puts card experts at a K/V floor of 8,192 positions, not at the context. At the serving defaults (context
+  262,144) it holds 2,300 experts on the card where the plan at the context holds 1,531 (`BLOOMERY_KV_FLOOR=off`). A
+  request that runs past the floor takes the K/V room it needs by sending card experts back to the host (commit
+  770553977). The experts do not come back until the server restarts, so after a long request the Small serves short
+  ones at the slower rate of the plan at the context.
+
+Both sittings: `bloomery-serve` at the serving defaults (`--place` unset, context 262,144), one RTX 5090 at 600 W, the
+first D ids of a prose corpus as the prompt, then 128 tokens at temperature 0, one fresh server a row, four rounds under
+the timing lease, no row flagged `[cold]`, `[cpu-busy]` or `[other-busy]`. tok/s, with the 95 % interval of the change.
+The prompt stream, `BLOOMERY_XSTREAM=off` against unset:
+
+| Row | Off | On | Change |
+|---|---|---|---|
+| Prompt, 512 ids | 80.13 | 170.29 | +112.53 % ± 1.14 % |
+| Prompt, 4,096 ids | 82.84 | 154.17 | +86.11 % ± 0.74 % |
+| Decode at depth 512 | 29.75 | 35.76 | +20.19 % ± 0.58 % |
+| Decode at depth 4,096 | 26.68 | 32.31 | +21.08 % ± 0.50 % |
+
+The K/V floor, `BLOOMERY_KV_FLOOR=off` against unset, the prompt stream on in both arms:
+
+| Depth | Prompt, off → floor | Change | Decode, off → floor | Change |
+|---|---|---|---|---|
+| 512 | 172.76 → 185.07 | +7.12 % ± 0.94 % | 36.09 → 38.72 | +7.27 % ± 1.13 % |
+| 4,096 | 155.93 → 180.70 | +15.89 % ± 0.18 % | 32.65 → 36.44 | +11.62 % ± 1.97 % |
+| 32,768 | 149.60 → 179.18 | +19.77 % ± 0.18 % | 32.45 → 35.99 | +10.93 % ± 1.33 % |
+
+**Inkling 2 Mini**'s prompt rate is back. The 0.4.4 re-release made each prefix checkpoint copy a window of K/V rows (so
+a conversation survives a long answer), and the copy ran in front of the logits read: pp512 read 6,494.36 tok/s against
+the first 0.4.4's 7,018.26. The copy now runs on its own stream under the first decode step (commit 4f21d17b0). `UD-Q4_K_XL`,
+the same conditions as above, four rounds, main c75347b8c against this change: prompt 512 ids 6,464.65 → 7,013.56 tok/s
+(+8.49 % ± 0.69 %), prompt 4,096 ids 6,620.75 → 6,665.04 (+0.67 % ± 0.77 %), decode at depth 512 184.62 → 184.81 and at
+depth 4,096 178.55 → 179.16.
+
+**The support table.** `bloomery-serve --support [--json]` (and `bloomery-serve-metal --support`) prints, with no model
+read, which common features each model family attaches on each backend: the host and NVMe tiers, the prompt stream,
+expert residency, checkpoints, drafts, parallel slots, tool calls, images and the rest. [`docs/support.tsv`](docs/support.tsv)
+holds the same table, and `tools/support.py check` holds it to the code in 0.2 s. The release script
+refuses a release that lost an attach since the last tag, and the release notes list every missing cell.
 
 0.4.4 is the first release that serves **Amazon Ergo**: `bloomery-serve --model ergo -m Amazon-Ergo-mixed-00001-of-00013.gguf`,
 one slot, its chat template read from the file, tool calls returned as `tool_calls` (OpenAI) and `tool_use` (Anthropic).
@@ -418,8 +508,8 @@ A Korean chat prompt of 65 ids decoded at 6.53 tok/s. Through `bloomery-serve` t
 `--ctx 32768` the plan kept 317 of the routed experts on the card, the load took 44.3 s, and one English and one Korean
 chat were answered. Its limits are the first ones under Known limits.
 
-**Inkling 2 Small** decodes faster on one RTX 5090. Its mixed load (`UD-Q2_K_XL`, 2,228 experts on the card) now runs
-adaptive expert residency by default: after a 512-id prompt, 128 tokens at temperature 0, `--ctx-size 32768`, one fresh
+0.4.4 made **Inkling 2 Small** decode faster on one RTX 5090. Its mixed load (`UD-Q2_K_XL`, 2,228 experts on the card)
+runs adaptive expert residency by default: after a 512-id prompt, 128 tokens at temperature 0, `--ctx-size 32768`, one fresh
 server a row, six rounds, decode read 21.20 tok/s with `BLOOMERY_RESIDENCY=off` and 26.59 tok/s at the default
 (+25.4 % ± 3.6 %), and the prompt rate did not move (83.22 against 82.83 tok/s). The serve seats then pin their engine
 thread to the worker pool's dispatcher slot: a second sitting on the same conditions read 26.88 → 30.48 tok/s
@@ -574,11 +664,27 @@ release's check:
 Output is checked layer by layer against ik_llama.cpp (V4.1: PPL 2.2401 against 2.2378, same top token 97.46 %), and
 every gate is shown to fail on its defect before the fix lands ([how](docs/performance.md#how-it-is-verified)).
 
-## Known limits (0.4.4)
+## Known limits (0.4.5)
 
 Which common features each model family attaches on each backend, and which it does not yet, is printed by
 `bloomery-serve --support` (`bloomery-serve-metal --support` on a Mac) from the source, with no model read
-([`docs/support.tsv`](docs/support.tsv)); binaries built after 0.4.4 carry the flag.
+([`docs/support.tsv`](docs/support.tsv)); the flag is in 0.4.5 and later. The release notes list every cell that is
+missing.
+
+- `--output-lang` removes characters of other scripts, not poor Korean: it does not rewrite translationese or weak word
+  choice already written in Hangul, and it cannot tell apart languages that share the Latin alphabet. Under `ko`, accented
+  Latin letters (`é`, `ü`) are penalized too; `"output_lang": "ko,en"` keeps them. Under `hard`, a Chinese or Japanese
+  string inside code (an i18n test) is blocked. Under the default bias, a request for Hanja in parentheses usually passes,
+  but a character can be dropped or mixed; `"ko,hanja"` allows Hanja and still blocks kana, Cyrillic and Chinese
+  punctuation. `--output-lang-scope all` made one reasoning trace 62 % longer (3,193 to 5,171 characters, bias −6.0, one prompt),
+  which is why the answer-only scope is the default.
+- The `--output-lang` rows are one machine's (a DGX Spark, not under the lease): three models, 10 prompts each, one seed,
+  and speed from three rounds of 200 tokens. The Metal server takes the flags, and no run of the filter on a Mac, on
+  Windows or on an RTX 5090 is recorded.
+- Inkling 2 Small's prompt pass still serves part of its expert picks on the host: the card served 0.553 of the router's
+  picks in the gate's run, and a 4,096-id prompt reads at 154.17 tok/s. A prompt past the K/V floor of 8,192 positions
+  takes card experts back to the host for its K/V room (about 1 GiB at 32,768 ids), and no row is deeper than 32,768
+  positions.
 
 - **Amazon Ergo's GGUF is ours, not Amazon's.** It is an unofficial quantization, and it has run on bloomery only.
 - **Amazon Ergo drifts more in Korean than in English and code.** Against ggml-org's MXFP4 file, the same tensor recipe
