@@ -579,7 +579,8 @@ const USAGE: &str = "usage: bloomery-serve-qwen38 [--host H] [--port P] \
                      [--mmproj FILE | --no-mmproj] [--image-min-tokens N] \
                      [--image-max-tokens N] [-ub N | --ubatch-size N] \
                      [--cache-type-k f16|q8_0] [--autotune on|off] [--plan] [--api-key KEY] \
-                     [--api-key-file FNAME]";
+                     [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
+                     [--output-lang-scope SCOPE]";
 
 /// The context a slot asks before the context is chosen (the placement's
 /// offer, the draft's window): the plan every Qwen3.8 measurement ran at, and
@@ -1553,6 +1554,8 @@ pub(crate) struct Args {
     autotune: Option<bool>,
     /// `--plan`: the records before the load, then exit.
     plan_only: bool,
+    /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`: default script filter.
+    script_filter: Option<serve::script::ScriptFilter>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, GateError> {
@@ -1576,8 +1579,10 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
         cache_type_k: None,
         autotune: None,
         plan_only: false,
+        script_filter: None,
     };
     let mut slots = SlotFlags::default();
+    let mut script = serve::flag::ScriptFlags::default();
     let mut it = args.iter().map(|s| s.as_str());
     while let Some(flag) = it.next() {
         if flag == "--help" || flag == "-h" {
@@ -1606,6 +1611,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
             "--queue-depth" => a.queue_depth = Some(serve::flag::number(flag, v)?),
             "--park-ram" => a.park_ram = Some(CacheRam::parse_mib(flag, v)?),
             f if serve::flag::KEYS.contains(&f) => a.api_keys.add(f, v)?,
+            f if serve::flag::SCRIPT.contains(&f) => script.add(f, v)?,
             f if serve::flag::UBATCH.contains(&f) => a.ubatch = Some(serve::flag::number(flag, v)?),
             "--cache-type-k" => a.cache_type_k = Some(v.to_owned()),
             "--autotune" => a.autotune = Some(autotune_word(v)?),
@@ -1621,6 +1627,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
         }
     }
     (a.ctx, a.parallel, a.auto) = slots.asked(a.ctx)?;
+    a.script_filter = script.finish()?;
     if a.ctx == Some(0) {
         return Err("--ctx-size 0: the stores hold no position".into());
     }
@@ -2700,6 +2707,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             queue_depth: a.queue_depth,
             schema_jump: levers.schema_jump(),
             side,
+            script_filter: a.script_filter,
         },
     )?;
     setup38(

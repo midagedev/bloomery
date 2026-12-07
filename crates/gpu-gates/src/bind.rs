@@ -128,6 +128,8 @@ pub struct Listen<'a> {
     /// The embedding model the server holds beside the engine (`--embd-model`), which its
     /// embeddings routes answer from; `None` answers them with a 501.
     pub side: Option<SideEngine>,
+    /// Default output-language script filter (`--output-lang`), `None` when disabled.
+    pub script_filter: Option<serve::script::ScriptFilter>,
 }
 
 /// The server over a seat's `engine` (a [`SeatEngine`], or any other
@@ -162,6 +164,10 @@ pub fn bind_server<E: Engine + 'static>(engine: E, l: Listen<'_>) -> Result<Serv
         None => server,
     }
     .with_starts(STARTS);
+    let server = match l.script_filter {
+        Some(f) => server.with_script_filter(f),
+        None => server,
+    };
     Ok(match l.side {
         Some(side) => server.with_side(Box::new(side)),
         None => server,
@@ -548,6 +554,8 @@ pub struct SeatFlags {
     /// `--slot-save-path`: the directory the slot actions answer from; `None`
     /// refuses every one.
     pub slot_save_path: Option<PathBuf>,
+    /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`: default script filter.
+    pub script_filter: Option<serve::script::ScriptFilter>,
 }
 
 impl SeatFlags {
@@ -573,8 +581,10 @@ impl SeatFlags {
             queue_depth: None,
             api_keys: serve::flag::ApiKeys::default(),
             slot_save_path: None,
+            script_filter: None,
         };
         let mut slots = SlotFlags::default();
+        let mut script = serve::flag::ScriptFlags::default();
         let mut it = args.iter().map(String::as_str);
         while let Some(flag) = it.next() {
             if flag == "--help" || flag == "-h" {
@@ -597,6 +607,7 @@ impl SeatFlags {
                 "--queue-depth" => a.queue_depth = Some(serve::flag::number(flag, v)?),
                 SLOT_SAVE_FLAG => a.slot_save_path = Some(PathBuf::from(v)),
                 f if serve::flag::KEYS.contains(&f) => a.api_keys.add(f, v)?,
+                f if serve::flag::SCRIPT.contains(&f) => script.add(f, v)?,
                 f if slots.take(f, v)? => {}
                 other => {
                     if !own(other, v)? {
@@ -610,6 +621,7 @@ impl SeatFlags {
             return Err("--ctx 0: the stores hold no position".into());
         }
         a.template_file.check()?;
+        a.script_filter = script.finish()?;
         check_slot_ctx(a.ctx, a.parallel)?;
         Ok(a)
     }
@@ -670,6 +682,7 @@ impl SeatFlags {
             api_keys,
             queue_depth,
             slot_save_path,
+            script_filter,
             ..
         } = self;
         bind_server(
@@ -687,6 +700,7 @@ impl SeatFlags {
                 queue_depth,
                 schema_jump: levers.schema_jump(),
                 side,
+                script_filter,
             },
         )
     }
@@ -5301,6 +5315,7 @@ mod tests {
                 queue_depth: None,
                 schema_jump: false,
                 side: None,
+                script_filter: None,
             },
         )
         .expect("bind")

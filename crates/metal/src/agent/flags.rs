@@ -29,6 +29,7 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             [--recommend] [--dry-run] [--json] [--host H] [--port P] [--ctx C]
                             [--chat-template-file PATH] [--alias NAME] [--queue-depth Q]
                             [--api-key KEY] [--api-key-file F]
+                            [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE]
                             [--draft lookup | --draft mtp --mtp SIDECAR]
                             [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N]
                             | --support [--json] | --version
@@ -87,6 +88,9 @@ const VALUE_FLAGS: &[&str] = &[
     "--queue-depth",
     "--api-key",
     "--api-key-file",
+    "--output-lang",
+    "--output-lang-bias",
+    "--output-lang-scope",
     "--draft",
     "--mtp",
     "--mmproj",
@@ -249,6 +253,8 @@ pub struct Args {
     pub alias: Option<String>,
     pub queue_depth: Option<usize>,
     pub api_keys: ApiKeys,
+    /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`: default script filter.
+    pub script_filter: Option<serve::script::ScriptFilter>,
     /// `--draft`: which draft the server runs beside the session.
     pub draft: Option<Draft>,
     /// `--mtp`: the sidecar of `--draft mtp`.
@@ -284,6 +290,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
         alias: None,
         queue_depth: None,
         api_keys: ApiKeys::default(),
+        script_filter: None,
         draft: None,
         mtp: None,
         width: WidthMode::Cost,
@@ -291,6 +298,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
         image: None,
     };
     let mut image = ImageFlags::default();
+    let mut script = flag::ScriptFlags::default();
     let mut it = args.iter();
     while let Some(f) = it.next() {
         let mut val = || {
@@ -307,6 +315,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
             "--alias" => a.alias = Some(val()?),
             "--queue-depth" => a.queue_depth = Some(flag::number(f, &val()?).map_err(usage)?),
             k if flag::KEYS.contains(&k) => a.api_keys.add(f, &val()?).map_err(usage)?,
+            s if flag::SCRIPT.contains(&s) => script.add(f, &val()?).map_err(usage)?,
             "--draft" => match val()?.as_str() {
                 "mtp" => a.draft = Some(Draft::Mtp),
                 "lookup" => a.draft = Some(Draft::Lookup),
@@ -330,6 +339,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
         }
     }
     a.image = image.input().map_err(usage)?;
+    a.script_filter = script.finish().map_err(usage)?;
     if !model.is_empty() {
         a.model = Some(
             model_arg::named(&model, PATH_FLAGS, None, "-m PATH or --hf REPO").map_err(usage)?,
@@ -627,5 +637,25 @@ mod tests {
             text.contains("qwen3.6-35b-a3b  [mlx-4bit, Q4_K_M, UD-Q4_K_XL]"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_output_lang_flags_parse_and_refuse_invalid_combinations() {
+        use serve::script::{Scope, ScriptSet, Strength};
+        let a = parsed("-m /x --output-lang ko").expect("ko default");
+        let f = a.script_filter.expect("some");
+        assert_eq!(f.scripts, ScriptSet::KOREAN);
+        assert_eq!(f.strength, Strength::default());
+        assert_eq!(f.scope, Scope::Answer);
+
+        let a = parsed("-m /x --output-lang ko --output-lang-bias hard --output-lang-scope all")
+            .expect("ko hard all");
+        let f = a.script_filter.expect("some");
+        assert_eq!(f.strength, Strength::Hard);
+        assert_eq!(f.scope, Scope::All);
+
+        let e = parsed("-m /x --output-lang-bias hard").expect_err("bias without lang");
+        assert_eq!(e.code, Code::Usage, "{}", e.message);
+        assert!(e.message.contains("--output-lang"), "{}", e.message);
     }
 }

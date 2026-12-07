@@ -34,8 +34,9 @@ use std::time::Duration;
 
 use serve::event::{self, Event};
 use serve::exit::{self, Code};
-use serve::flag::ApiKeys;
+use serve::flag::{ApiKeys, ScriptFlags};
 use serve::listener::Phase;
+use serve::script::ScriptFilter;
 use serve::{
     FATAL_LINGER, Listener, MAX_CONNECTIONS, MockEngine, ServeError, Server, ServerConfig,
     SlotConfig,
@@ -44,7 +45,8 @@ use serve::{
 const USAGE: &str = "usage: bloomery-serve [--host H] [--port P] [--model GGUF] \
                      [--chat-template-file PATH] [--alias NAME] [--ctx-size N] [--print-template] \
                      [--mock-fail-at K] [--mock-load-ms MS] [--slot-save-path DIR] [--parallel N] \
-                     [--queue-depth Q] [--api-key KEY] [--api-key-file FNAME]";
+                     [--queue-depth Q] [--api-key KEY] [--api-key-file FNAME] \
+                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE]";
 
 /// Used when neither `--model` nor `--chat-template-file` gives one.
 const FALLBACK_TEMPLATE: &str = "{{- bos_token -}}{%- for m in messages -%}<|{{ m['role'] }}|>{{ m['content'] or '' }}\n{%- endfor -%}{%- if add_generation_prompt -%}<|assistant|>{%- endif -%}";
@@ -69,6 +71,7 @@ struct Args {
     parallel: usize,
     queue_depth: Option<usize>,
     api_keys: ApiKeys,
+    script_filter: Option<ScriptFilter>,
 }
 
 /// The arguments, or `None` when the usage was asked for.
@@ -87,7 +90,9 @@ fn parse_args() -> Result<Option<Args>, String> {
         parallel: 1,
         queue_depth: None,
         api_keys: ApiKeys::default(),
+        script_filter: None,
     };
+    let mut script = ScriptFlags::default();
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -115,10 +120,12 @@ fn parse_args() -> Result<Option<Args>, String> {
                 a.queue_depth = Some(val()?.parse().map_err(|e| format!("--queue-depth: {e}"))?)
             }
             f if serve::flag::KEYS.contains(&f) => a.api_keys.add(f, &val()?)?,
+            f if serve::flag::SCRIPT.contains(&f) => script.add(f, &val()?)?,
             "--help" | "-h" => return Ok(None),
             other => return Err(format!("unknown flag {other}")),
         }
     }
+    a.script_filter = script.finish()?;
     Ok(Some(a))
 }
 
@@ -222,7 +229,13 @@ fn main() -> ExitCode {
         ..SlotConfig::default()
     };
     let server = match Server::bind_listener(listener, Box::new(engine), config, slots) {
-        Ok(s) => s.with_starts(STARTS),
+        Ok(s) => {
+            let s = s.with_starts(STARTS);
+            match args.script_filter {
+                Some(f) => s.with_script_filter(f),
+                None => s,
+            }
+        }
         Err(e) => return refused(&e),
     };
     match server.local_addr() {

@@ -213,6 +213,12 @@ pub trait Tokenizer: Send + Sync {
     fn encode_marked(&self, text: &str, mark: &str) -> Vec<u32>;
     /// Token ids to text, special tokens rendered as their strings.
     fn decode(&self, ids: &[u32]) -> String;
+    /// Raw bytes of one token's piece, preserving incomplete UTF-8 byte-level
+    /// BPE fragments. The default falls back to [`Tokenizer::decode`] for mock
+    /// vocabularies whose pieces are complete UTF-8 strings.
+    fn piece_bytes(&self, id: u32) -> Cow<'_, [u8]> {
+        Cow::Owned(self.decode(&[id]).into_bytes())
+    }
     /// A fresh streaming decoder.
     fn decoder(&self) -> Box<dyn Decoder>;
     /// Beginning-of-sequence token id; `None` where the vocabulary names none, which a

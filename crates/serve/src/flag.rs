@@ -12,6 +12,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use crate::admit::{Limits, Meter};
+use crate::script::{Scope as ScriptScope, ScriptFilter, ScriptSet, Strength};
 
 /// Startup configuration files are read once per path, including failures and pipe inputs.
 pub(crate) fn file_snapshot(path: &Path) -> Result<String, String> {
@@ -40,6 +41,63 @@ pub const UBATCH: [&str; 2] = ["--ubatch-size", "-ub"];
 
 /// The spellings of the key flags: `--api-key` and `--api-key-file`.
 pub const KEYS: [&str; 2] = ["--api-key", "--api-key-file"];
+
+/// The spellings of the output-language script filter flags: `--output-lang`,
+/// `--output-lang-bias`, and `--output-lang-scope`.
+pub const SCRIPT: [&str; 3] = ["--output-lang", "--output-lang-bias", "--output-lang-scope"];
+
+/// The server's default output-language script filter parsed from
+/// [`SCRIPT`] flags (`--output-lang`, `--output-lang-bias`,
+/// `--output-lang-scope`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptFlags {
+    scripts: Option<ScriptSet>,
+    strength: Option<Strength>,
+    scope: Option<ScriptScope>,
+}
+
+impl ScriptFlags {
+    /// Parses one flag in [`SCRIPT`] and its `value`, refusing unknown flags
+    /// or invalid values by name.
+    pub fn add(&mut self, flag: &str, value: &str) -> Result<(), String> {
+        match flag {
+            "--output-lang" => {
+                self.scripts = ScriptSet::parse_opt(value).map_err(|e| format!("{flag}: {e}"))?;
+            }
+            "--output-lang-bias" => {
+                self.strength = Some(Strength::parse(value).map_err(|e| format!("{flag}: {e}"))?);
+            }
+            "--output-lang-scope" => {
+                self.scope = Some(ScriptScope::parse(value).map_err(|e| format!("{flag}: {e}"))?);
+            }
+            other => return Err(format!("unknown script filter flag {other:?}")),
+        }
+        Ok(())
+    }
+
+    /// Validates the combined flags and builds the server's default
+    /// [`ScriptFilter`], or `None` when `--output-lang` is unset or disabled.
+    pub fn finish(&self) -> Result<Option<ScriptFilter>, String> {
+        let Some(scripts) = self.scripts else {
+            if self.strength.is_some() {
+                return Err(
+                    "--output-lang-bias requires --output-lang (e.g. --output-lang ko)".to_owned(),
+                );
+            }
+            if self.scope.is_some() {
+                return Err(
+                    "--output-lang-scope requires --output-lang (e.g. --output-lang ko)".to_owned(),
+                );
+            }
+            return Ok(None);
+        };
+        Ok(Some(ScriptFilter {
+            scripts,
+            strength: self.strength.unwrap_or_default(),
+            scope: self.scope.unwrap_or_default(),
+        }))
+    }
+}
 
 /// The flags a caller's command line starts the server's optional parts with: the routes of a part
 /// the server does not hold answer 501 and name these, and a caller that takes none names none, so

@@ -60,6 +60,7 @@ pub mod reasoning;
 pub mod sampling;
 mod sched;
 pub mod screen;
+pub mod script;
 mod slotfile;
 mod stop;
 mod swap;
