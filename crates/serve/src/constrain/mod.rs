@@ -61,7 +61,7 @@ pub(crate) use schema::{
     Arg, Ask, Call, CallMode, Fun, Order, any_start, call, is_text, object_parameters, outside,
     request, starts_at_once, value,
 };
-pub(crate) use vocab::Vocab;
+pub(crate) use vocab::{Bits, Vocab};
 
 /// A request the constrained path will not take, named. The route answers it
 /// as a 400, or as a 501 when the chat template's tool-call markup is one no

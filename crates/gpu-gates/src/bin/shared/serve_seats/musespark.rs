@@ -179,7 +179,8 @@ const NAME: &str = "bloomery-serve-musespark";
 const USAGE: &str = "usage: bloomery-serve --model musespark [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--cache-ram MIB] [--queue-depth Q] \
-                     [--slot-save-path DIR] [--api-key KEY] [--api-key-file FNAME]";
+                     [--slot-save-path DIR] [--output-lang LANG] [--output-lang-bias BIAS] \
+                     [--output-lang-scope SCOPE] [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget and the host set's
 /// load settings, which the open reads (`PlanLevers::from_levers`,

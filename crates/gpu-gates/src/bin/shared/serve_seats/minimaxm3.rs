@@ -190,7 +190,9 @@ const NAME: &str = "bloomery-serve-minimaxm3";
 const USAGE: &str = "usage: bloomery-serve --model minimaxm3 [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--parallel N|auto] [--slot-ctx S] [--cache-ram MIB] \
-                     [--queue-depth Q] [--slot-save-path DIR] [--api-key KEY] [--api-key-file FNAME]";
+                     [--queue-depth Q] [--slot-save-path DIR] [--output-lang LANG] \
+                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--api-key KEY] \
+                     [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget and the host set's
 /// load settings, which the open reads (`PlanLevers::from_levers`,

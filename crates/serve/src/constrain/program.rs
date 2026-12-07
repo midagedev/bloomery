@@ -913,14 +913,24 @@ impl Draw<'_> {
                 MASKS.with(|n| n.set(n.get() + 1));
                 masked.clear();
                 masked.resize(row.len(), f32::NEG_INFINITY);
-                let mut any = false;
+                let mut first = None;
+                let mut any_finite = false;
                 for id in ids {
                     if let Some(&l) = row.get(id as usize) {
+                        if first.is_none() {
+                            first = Some(id);
+                        }
                         masked[id as usize] = l;
-                        any = true;
+                        if l.is_finite() {
+                            any_finite = true;
+                        }
                     }
                 }
-                any.then(|| sampler(masked, history))
+                if any_finite {
+                    Some(sampler(masked, history))
+                } else {
+                    first
+                }
             }
         }
     }

@@ -44,7 +44,9 @@ const NAME: &str = "bloomery-serve-kimik3";
 const USAGE: &str = "usage: bloomery-serve --model kimik3 [-m PATH | --hf <repo>[:<quant>]] \
                      [--host H] [--port P] [--ctx C] [--parallel 1] [--slot-ctx S] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--prefill pass|steps] \
-                     [--queue-depth Q] [--slot-save-path DIR] [--api-key KEY] [--api-key-file FNAME]";
+                     [--queue-depth Q] [--slot-save-path DIR] [--output-lang LANG] \
+                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--api-key KEY] \
+                     [--api-key-file FNAME]";
 
 /// The placement, host load, residency, caller, expert tier node and K/V (floor, host backing)
 /// settings the seat acts on.

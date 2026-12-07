@@ -28,6 +28,13 @@ use serve::{
 /// 8: `[0xE6]` (unambiguous CJK lead byte for `'是'` = `E6 98 AF`)
 /// 9: `[0x98, 0xAF]` (UTF-8 continuation completing `'是'`)
 /// 10: `"!"` (ASCII)
+/// 11: `"{"`
+/// 12: `"}"`
+/// 13: `"\""`
+/// 14: `":"`
+/// 15: `"k"`
+/// 16: `" "`
+/// 17: `"\n"`
 struct ScriptVocab {
     pieces: Vec<Vec<u8>>,
 }
@@ -47,6 +54,13 @@ impl ScriptVocab {
                 vec![0xE6],
                 vec![0x98, 0xAF],
                 b"!".to_vec(),
+                b"{".to_vec(),
+                b"}".to_vec(),
+                b"\"".to_vec(),
+                b":".to_vec(),
+                b"k".to_vec(),
+                b" ".to_vec(),
+                b"\n".to_vec(),
             ],
         })
     }
@@ -62,6 +76,33 @@ impl Tokenizer for ScriptVocab {
                 rest = after;
             } else if let Some(after) = rest.strip_prefix("</think>") {
                 out.push(2);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("안녕") {
+                out.push(3);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("问题") {
+                out.push(4);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix('{') {
+                out.push(11);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix('}') {
+                out.push(12);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix('"') {
+                out.push(13);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix(':') {
+                out.push(14);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix('k') {
+                out.push(15);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix(' ') {
+                out.push(16);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix('\n') {
+                out.push(17);
                 rest = after;
             } else {
                 // Map any other prompt characters to ASCII `!` so prompts stay short.
@@ -173,6 +214,7 @@ struct RowEngine {
     script: Vec<Vec<f32>>,
     step: usize,
     draft_proposals: Option<VecDeque<u32>>,
+    greedy_only_draft: bool,
 }
 
 impl RowEngine {
@@ -182,6 +224,7 @@ impl RowEngine {
             script: rows,
             step: 0,
             draft_proposals: None,
+            greedy_only_draft: false,
         }
     }
 
@@ -191,6 +234,17 @@ impl RowEngine {
             script: rows,
             step: 0,
             draft_proposals: Some(proposals.into()),
+            greedy_only_draft: false,
+        }
+    }
+
+    fn greedy_drafting(rows: Vec<Vec<f32>>) -> RowEngine {
+        RowEngine {
+            vocab: ScriptVocab::new(),
+            script: rows,
+            step: 0,
+            draft_proposals: None,
+            greedy_only_draft: true,
         }
     }
 
@@ -207,7 +261,7 @@ impl RowEngine {
 }
 
 fn row_of(scores: &[(u32, f32)]) -> Vec<f32> {
-    let mut r = vec![-50.0f32; 11];
+    let mut r = vec![-50.0f32; 18];
     for &(id, v) in scores {
         r[id as usize] = v;
     }
@@ -240,7 +294,11 @@ impl Engine for RowEngine {
     }
 
     fn advance_rows(&self) -> usize {
-        if self.draft_proposals.is_some() { 3 } else { 1 }
+        if self.draft_proposals.is_some() || self.greedy_only_draft {
+            3
+        } else {
+            1
+        }
     }
 
     fn drafts_sampled(&self) -> bool {
@@ -292,6 +350,15 @@ impl Engine for RowEngine {
 }
 
 fn start(engine: RowEngine, template: &str, default_filter: Option<ScriptFilter>) -> SocketAddr {
+    start_with(engine, template, default_filter, SlotConfig::default())
+}
+
+fn start_with(
+    engine: RowEngine,
+    template: &str,
+    default_filter: Option<ScriptFilter>,
+    slot: SlotConfig,
+) -> SocketAddr {
     let config = ServerConfig {
         model_alias: "m".to_owned(),
         model_path: "mock.gguf".to_owned(),
@@ -302,13 +369,7 @@ fn start(engine: RowEngine, template: &str, default_filter: Option<ScriptFilter>
         slot_save_path: None,
         api_keys: serve::flag::ApiKeys::default(),
     };
-    let server = Server::bind_with(
-        ("127.0.0.1", 0),
-        Box::new(engine),
-        config,
-        SlotConfig::default(),
-    )
-    .expect("bind");
+    let server = Server::bind_with(("127.0.0.1", 0), Box::new(engine), config, slot).expect("bind");
     let server = match default_filter {
         Some(f) => server.with_script_filter(f),
         None => server,
@@ -644,5 +705,188 @@ fn invalid_api_fields_and_cli_flags_are_refused_by_name() {
     assert!(
         bad.finish().is_err(),
         "--output-lang-bias without --output-lang must fail"
+    );
+}
+
+#[test]
+fn schema_jump_with_open_think_still_activates_script_filter_for_json_values() {
+    // Prompt leaves `<think>` open; `json_schema` forces `</think>{"k":"` via
+    // `Gen::take_lead` when `schema_jump` is on. ScriptGuard must observe the
+    // forced `</think>` in the lead so the string value row is filtered.
+    let engine = RowEngine::new(vec![
+        // Value of `"k"`: model favors CJK `问题` (4) at 10.0 over Korean `안녕` (3) at 7.0.
+        row_of(&[(4, 10.0), (3, 7.0)]),
+        // Closing quote `"` (13)
+        row_of(&[(13, 10.0)]),
+        // Closing brace `}` (12)
+        row_of(&[(12, 10.0)]),
+        // EOS
+        row_of(&[(0, 10.0)]),
+    ]);
+    let addr = start_with(
+        engine,
+        THINK_TEMPLATE,
+        Some(ScriptFilter::new(ScriptSet::KOREAN).with_strength(Strength::Hard)),
+        SlotConfig {
+            schema_jump: true,
+            ..SlotConfig::default()
+        },
+    );
+    let (st, v) = post(
+        addr,
+        "/v1/chat/completions",
+        &json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.0,
+            "cache_prompt": false,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "s",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"k": {"type": "string"}},
+                        "required": ["k"]
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(st, 200, "{v}");
+    let parsed: Value = serde_json::from_str(
+        v["choices"][0]["message"]["content"]
+            .as_str()
+            .expect("content string"),
+    )
+    .expect("valid JSON");
+    assert_eq!(
+        parsed,
+        json!({"k": "안녕"}),
+        "forced </think> lead under schema_jump must activate ScriptGuard"
+    );
+}
+
+#[test]
+fn hard_script_filter_with_conflicting_sampled_schema_enum_does_not_500() {
+    // Schema enum only permits `"问题"`, which hard Korean filter sets to -inf.
+    // Sampled Walk must fall back cleanly to an allowed token rather than
+    // drawing illegal id 0 and returning HTTP 500.
+    let engine = RowEngine::new(vec![
+        row_of(&[(4, 10.0)]),
+        row_of(&[(13, 10.0)]),
+        row_of(&[(12, 10.0)]),
+        row_of(&[(0, 10.0)]),
+    ]);
+    let addr = start(
+        engine,
+        PLAIN_TEMPLATE,
+        Some(ScriptFilter::new(ScriptSet::KOREAN).with_strength(Strength::Hard)),
+    );
+    let (st, v) = post(
+        addr,
+        "/v1/chat/completions",
+        &json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.7,
+            "seed": 1,
+            "cache_prompt": false,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "e",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"k": {"type": "string", "enum": ["问题"]}},
+                        "required": ["k"]
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(st, 200, "{v}");
+    let parsed: Value = serde_json::from_str(
+        v["choices"][0]["message"]["content"]
+            .as_str()
+            .expect("content string"),
+    )
+    .expect("valid JSON");
+    assert_eq!(parsed, json!({"k": "问题"}));
+}
+
+#[test]
+fn logit_bias_works_alongside_output_lang_inside_and_outside_think() {
+    // Step 0 (inside <think>, script paused): logit_bias boosts `!` (10) by +4
+    //   over `问题` (4) at 8.0 vs 6.0 -> `!` (10) wins only if logit_bias stays
+    //   active while script is paused.
+    // Step 1: `</think>` (2).
+    // Step 2 (outside <think>, script active at soft -5): `안녕` (3) at 8.0 vs
+    //   `!` (10) at 5.0 with logit_bias +2 on `!` (10) -> 8.0 vs 7.0 (`안녕` wins;
+    //   if logit_bias were applied twice, `!` would reach 9.0 and beat `안녕`).
+    // Step 3: EOS.
+    let engine = RowEngine::new(vec![
+        row_of(&[(4, 8.0), (10, 6.0)]),
+        row_of(&[(2, 10.0)]),
+        row_of(&[(3, 8.0), (10, 5.0)]),
+        row_of(&[(0, 10.0)]),
+    ]);
+    let addr = start(
+        engine,
+        THINK_TEMPLATE,
+        Some(ScriptFilter::new(ScriptSet::KOREAN)),
+    );
+    let (st, v) = post(
+        addr,
+        "/v1/chat/completions",
+        &json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.0,
+            "cache_prompt": false,
+            "logit_bias": {"10": 2.5},
+        }),
+    );
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(
+        v["choices"][0]["message"]["reasoning_content"], "!",
+        "logit_bias must still apply while script filter is paused inside <think>"
+    );
+    assert_eq!(
+        v["choices"][0]["message"]["content"], "안녕",
+        "logit_bias must be applied once, not twice, alongside output_lang"
+    );
+}
+
+#[test]
+fn completion_endpoint_respects_think_scope_and_reports_draft_off() {
+    // `/completion` prompt opens `<think>`, emits CJK inside `<think>`, closes,
+    // then tries CJK in the answer; greedy-only drafting engine reports
+    // `timings.draft_off == "output_lang"`.
+    let engine = RowEngine::greedy_drafting(vec![
+        row_of(&[(4, 10.0), (3, 7.0)]),
+        row_of(&[(2, 10.0)]),
+        row_of(&[(4, 10.0), (3, 7.0)]),
+        row_of(&[(0, 10.0)]),
+    ]);
+    let addr = start(
+        engine,
+        THINK_TEMPLATE,
+        Some(ScriptFilter::new(ScriptSet::KOREAN).with_strength(Strength::Hard)),
+    );
+    let (st, v) = post(
+        addr,
+        "/completion",
+        &json!({
+            "prompt": "<think>",
+            "temperature": 0.0,
+            "cache_prompt": false,
+        }),
+    );
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(
+        v["content"], "问题</think>안녕",
+        "/completion pauses inside <think> and filters after </think>"
+    );
+    assert_eq!(
+        v["timings"]["draft_off"], "output_lang",
+        "greedy-only drafting engine names output_lang as draft_off reason"
     );
 }

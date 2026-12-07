@@ -894,8 +894,10 @@ A request field is read, refused or ignored.
     reachability so split-byte tokens cannot bypass the filter or corrupt UTF-8.
   - `output_lang_bias`: `"hard"` (`-inf` ban) or a finite negative number (default `-5.0` soft bias, calibrated to stop
     accidental leakage while still allowing explicit translation/i18n requests to break through).
-  - `output_lang_scope`: `"answer"` (default — pauses inside `<think>...</think>` so reasoning keeps its native quality
-    and activates on the final answer) or `"all"`.
+  - `output_lang_scope`: `"answer"` (default — pauses inside `<think>...</think>` or the model's configured `ThinkTags`
+    so reasoning keeps its native quality and activates on the final answer; block-protocol models without tag spans are
+    filtered throughout) or `"all"`. `logprobs` report the model's unbiased row before script filtering, matching
+    `logit_bias`.
   - When a server default is configured, `GET /props` includes `"output_lang": {"lang": ..., "bias": ..., "scope": ...}`.
     Unknown languages, non-negative biases, or `output_lang_bias`/`output_lang_scope` without an active `output_lang`
     are 400s naming the field. See [`research/output-lang-filter.md`](research/output-lang-filter.md) for the design,
