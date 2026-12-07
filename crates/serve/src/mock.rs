@@ -48,9 +48,9 @@
 //! and the ids, little-endian.
 
 use std::borrow::Cow;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -110,6 +110,9 @@ pub struct MockEngine {
     /// The log of its image calls, when it takes images
     /// ([`MockEngine::with_media`]).
     media: Option<Arc<Mutex<Vec<MediaCall>>>>,
+    /// How long each [`Engine::prefill_media`] call takes
+    /// ([`MockEngine::with_media_delay`]): the encoder's time a gate can read.
+    media_delay: Duration,
     /// Its saves, when it copies its states off the request path and puts a
     /// prefix back ([`MockEngine::with_async_snapshots`]).
     saves: Option<AsyncSaves>,
@@ -124,6 +127,11 @@ pub struct MockEngine {
     no_cache_file: bool,
     /// What a gate counts and injects in the cache file calls ([`MockEngine::with_file_hooks`]).
     hooks: Option<Arc<FileHooks>>,
+    /// The ids its prompt calls were fed, when counted ([`MockEngine::with_rows`]).
+    rows: Option<Arc<AtomicUsize>>,
+    /// What its resumes refuse with, when a gate sets it
+    /// ([`MockEngine::with_refused_resumes`]).
+    refusal: Option<Arc<AtomicU8>>,
     /// The answer the last call stepped ahead ([`Engine::next_ahead`]), in
     /// the context already: a `next_ahead` of it next takes it, and any
     /// other call leaves it there.
@@ -414,12 +422,15 @@ impl MockEngine {
             cache_ram: 0,
             prompt_quantum: None,
             media: None,
+            media_delay: Duration::ZERO,
             saves: None,
             shares: false,
             runs_ahead: false,
             identity: None,
             no_cache_file: false,
             hooks: None,
+            rows: None,
+            refusal: None,
             stepped: None,
             giveback: None,
             gave_back: 0,
@@ -563,6 +574,48 @@ impl MockEngine {
         }
     }
 
+    /// The same mock counting the ids its prompt calls are fed
+    /// ([`Engine::prefill`] and [`Engine::prefill_media`]; a generated token's
+    /// step is not one): a gate reads the rows a request ran by the count
+    /// before and after.
+    #[must_use]
+    pub fn with_rows(self) -> (Self, Arc<AtomicUsize>) {
+        let rows = Arc::new(AtomicUsize::new(0));
+        let mock = MockEngine {
+            rows: Some(Arc::clone(&rows)),
+            ..self
+        };
+        (mock, rows)
+    }
+
+    /// The same mock whose resumes (taking a saved state back) a gate can
+    /// refuse: the cell holds [`RESUME_OK`], [`RESUME_FINAL`] (a
+    /// [`StateError::Format`], which the server takes as final for the state)
+    /// or [`RESUME_LATER`] (an [`StateError::Io`], which it takes as a refusal
+    /// of now), each read at every resume.
+    #[must_use]
+    pub fn with_refused_resumes(self) -> (Self, Arc<AtomicU8>) {
+        let cell = Arc::new(AtomicU8::new(RESUME_OK));
+        let mock = MockEngine {
+            refusal: Some(Arc::clone(&cell)),
+            ..self
+        };
+        (mock, cell)
+    }
+
+    /// The refusal a gate set, if one is.
+    fn refused_resume(&self) -> Result<(), StateError> {
+        match self.refusal.as_ref().map(|c| c.load(Ordering::SeqCst)) {
+            Some(RESUME_FINAL) => Err(StateError::Format(
+                "mock: this state is refused for good".to_owned(),
+            )),
+            Some(RESUME_LATER) => Err(StateError::Io(io::Error::other(
+                "mock: the state could not be read back now",
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// The same mock taking images (see the module header), and the log of
     /// its [`Engine::prefill_media`] calls.
     #[must_use]
@@ -574,6 +627,16 @@ impl MockEngine {
             ..self
         };
         (mock, log)
+    }
+
+    /// The same mock whose image calls each take `delay`, as an encoder's
+    /// time on a real engine: a gate reads it back as the fork's `encode_ms`.
+    #[must_use]
+    pub fn with_media_delay(self, delay: Duration) -> Self {
+        MockEngine {
+            media_delay: delay,
+            ..self
+        }
     }
 
     /// The same mock whose tokenizer asks for a BOS ([`BosTokenizer`]), as a
@@ -777,6 +840,9 @@ impl Engine for MockEngine {
     /// in the context, and a fed id lands past it.
     fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
         self.stepped = None;
+        if let Some(rows) = &self.rows {
+            rows.fetch_add(ids.len(), Ordering::SeqCst);
+        }
         if self.media.is_some()
             && let Some(at) = ids.iter().position(|&id| id == IMAGE_ID)
         {
@@ -793,11 +859,15 @@ impl Engine for MockEngine {
     /// positions enter the context as its key's letters.
     fn prefill_media(&mut self, ids: &[u32], media: &[MediaFeed]) -> Result<(), EngineError> {
         self.stepped = None;
+        if let Some(rows) = &self.rows {
+            rows.fetch_add(ids.len(), Ordering::SeqCst);
+        }
         let Some(log) = self.media.as_ref().map(Arc::clone) else {
             return Err(EngineError(
                 "mock: this mock takes no image input".to_owned(),
             ));
         };
+        std::thread::sleep(self.media_delay);
         let mut fed = ids.to_vec();
         let mut free = 0;
         for f in media {
@@ -1088,6 +1158,7 @@ impl Engine for MockEngine {
     }
 
     fn resume(&mut self, state: &Arc<dyn Saved>) -> Result<(), StateError> {
+        self.refused_resume()?;
         let Some(saves) = &self.saves else {
             if self.hooks.is_some()
                 && let Some(saved) = state.as_any().downcast_ref::<MockSaved>()
@@ -1105,6 +1176,7 @@ impl Engine for MockEngine {
 
     /// The first `n` positions of the state: only those are put back.
     fn resume_prefix(&mut self, state: &Arc<dyn Saved>, n: usize) -> Result<usize, StateError> {
+        self.refused_resume()?;
         if self.saves.is_none() {
             self.resume(state)?;
             return Ok(state.n_tokens());
@@ -1498,6 +1570,13 @@ impl MediaModel for MockMedia {
         ))
     }
 }
+
+/// [`MockEngine::with_refused_resumes`]: resumes work.
+pub const RESUME_OK: u8 = 0;
+/// [`MockEngine::with_refused_resumes`]: resumes are refused for good.
+pub const RESUME_FINAL: u8 = 1;
+/// [`MockEngine::with_refused_resumes`]: resumes are refused for now.
+pub const RESUME_LATER: u8 = 2;
 
 /// One [`Engine::prefill_media`] call of the media mock: the ids it was handed
 /// and its images' spans, at the call's own positions.

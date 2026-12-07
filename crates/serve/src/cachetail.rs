@@ -37,6 +37,10 @@
 //! that runs anyway cost, and it errs toward the copy. `MARGIN` covers the two
 //! rates' own error.
 //!
+//! A state whose sequence started from a named cache and whose request did not
+//! ask to keep its end is not copied, without the trade: the named cache is
+//! what the next item starts from ([`Ask::from_named`]).
+//!
 //! The state is copied as it always was when any term is unknown (no gap yet,
 //! no copy landed, no prompt measured, no size for the snapshot), when the
 //! copy rate is older than [`STALE`] skips (a skip ends the copies that would
@@ -287,6 +291,14 @@ pub(crate) struct Ask {
     pub media: bool,
     /// The trade, `None` when a term of it is unknown.
     pub wait: Option<Wait>,
+    /// The slot's sequence started from a named (pinned) cache and the request
+    /// did not ask to keep its own end (`cache.keep`): the state is not copied
+    /// whatever the bound, the size and the trade say, since the named cache
+    /// is the state the next item starts from and the item's own rows are
+    /// what a bulk job throws away. The caller asks only where a cache
+    /// restores the rest of the state; without one the state is copied as it
+    /// always was.
+    pub from_named: bool,
 }
 
 /// Whether the rule looks at a state of `held` positions at all: the bound is
@@ -301,11 +313,15 @@ pub(crate) fn applies(tail: usize, held: usize) -> bool {
 /// the bound and hold no image span, and the wait the skip avoids is more than
 /// [`MARGIN`] times what reading the rows again costs (`wait` known, see the
 /// module's trade).
+///
+/// Or the state's sequence started from a named cache and the request did not
+/// ask to keep its own end ([`Ask::from_named`]): then none of that is read.
 pub(crate) fn skips(ask: &Ask) -> bool {
-    applies(ask.tail, ask.held)
-        && ask.rows <= ask.tail
-        && !ask.media
-        && ask
-            .wait
-            .is_some_and(|w| w.avoided_ms() > MARGIN * w.reread_ms)
+    ask.from_named
+        || (applies(ask.tail, ask.held)
+            && ask.rows <= ask.tail
+            && !ask.media
+            && ask
+                .wait
+                .is_some_and(|w| w.avoided_ms() > MARGIN * w.reread_ms))
 }

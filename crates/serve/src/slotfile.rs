@@ -490,6 +490,14 @@ pub(crate) fn valid_cache_name(name: &str) -> Result<(), NameError> {
     Ok(())
 }
 
+/// What two cache names are compared by: letter case folded, as the cache keeps names (`Base` and `base` are
+/// one name: they are one file on macOS and Windows). A lookup by name stays exact; this is for uniqueness,
+/// the one owner of the fold for the cache (`promptcache.rs`), `POST /cache/fork` and the cache files' name
+/// lists.
+pub(crate) fn cache_name_key(name: &str) -> String {
+    name.to_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -241,6 +241,7 @@ const KNOWN: &[&str] = &[
     "audio",
     "background",
     "best_of",
+    "cache",
     "cache_prompt",
     "chat_template_kwargs",
     "dry_allowed_length",

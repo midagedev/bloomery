@@ -718,7 +718,7 @@ fn a_version_mismatch_and_an_unknown_key_are_refused() {
 
     // A newer writer: a newer version and a key this one does not know.
     rewrite_manifest(&path, |v| {
-        v["version"] = json!(2);
+        v["version"] = json!(CONTAINER_VERSION + 1);
         v["from_the_future"] = json!(true);
     });
     for e in [
@@ -728,10 +728,8 @@ fn a_version_mismatch_and_an_unknown_key_are_refused() {
         assert!(
             matches!(
                 e,
-                CacheError::Version {
-                    file: 2,
-                    supported: 1
-                }
+                CacheError::Version { file, supported }
+                    if file == CONTAINER_VERSION + 1 && supported == CONTAINER_VERSION
             ),
             "{e}"
         );
@@ -793,7 +791,7 @@ fn a_version_mismatch_and_an_unknown_key_are_refused() {
     // not, and a file could list and not open), so the listing and the open refuse alike.
     fs::write(&path, &pristine).unwrap();
     let mut bytes = pristine.clone();
-    bytes[9..13].copy_from_slice(&2u32.to_le_bytes());
+    bytes[9..13].copy_from_slice(&(CONTAINER_VERSION + 1).to_le_bytes());
     fs::write(&path, &bytes).unwrap();
     for e in [
         refused(CacheFile::list(&path)),
@@ -801,10 +799,8 @@ fn a_version_mismatch_and_an_unknown_key_are_refused() {
     ] {
         assert!(matches!(
             e,
-            CacheError::Version {
-                file: 2,
-                supported: 1
-            }
+            CacheError::Version { file, supported }
+                if file == CONTAINER_VERSION + 1 && supported == CONTAINER_VERSION
         ));
     }
     let mut bytes = pristine;
@@ -878,6 +874,7 @@ fn each_identity_field_alone_is_named() {
         build: build(),
         identity: identity(),
         entries: Vec::new(),
+        forks: Vec::new(),
     };
     m.check_identity(&identity()).expect("the same model");
     type Change = fn(&mut Identity);
@@ -972,6 +969,7 @@ fn manifest_with(media: bool, encoder: Option<Encoder>) -> Manifest {
             chunk_crc32: vec![0],
             digest: "sha256:e".to_owned(),
         }],
+        forks: Vec::new(),
     }
 }
 
@@ -1295,6 +1293,111 @@ fn pinned_parent_and_messages_round_trip() {
         let mut want = header_of(held);
         want.extend_from_slice(state);
         assert_eq!(read_entry(&mut cf, i).unwrap(), want, "entry {i}");
+    }
+}
+
+/// A fork record (`label`, `appended`, `render`) comes back as it went in, and an entry no fork made lists none;
+/// its keys are read strictly (an unknown key, a number for a string, a missing `appended`); and a file of
+/// container version 1, which had no such record, is refused by name from a listing and an open rather than
+/// read as entries no fork made. Mutants: the record not written; not read back; `CONTAINER_VERSION` left at 1.
+#[test]
+fn a_fork_record_round_trips_and_a_version_one_file_is_refused() {
+    let s = Scratch::new("forkrecord");
+    let root = s.root();
+    let record = ForkRecord {
+        label: Some("router base, one image".to_owned()),
+        appended: 81,
+        render: Some(r#"{"chat_template_kwargs":{"enable_thinking":false},"tools":[]}"#.to_owned()),
+    };
+    let bare = ForkRecord {
+        label: None,
+        appended: 0,
+        render: None,
+    };
+    let named = |name: &str, fork: Option<ForkRecord>| EntrySpec {
+        name: Some(name.to_owned()),
+        pinned: true,
+        fork,
+        ..spec(EntryKind::Prompt)
+    };
+    let entries: Vec<Planned> = vec![
+        (
+            named("a", Some(record.clone())),
+            held(5, Vec::new()),
+            body(40, 1),
+        ),
+        (
+            named("b", Some(bare.clone())),
+            held(5, Vec::new()),
+            body(40, 2),
+        ),
+        (named("c", None), held(5, Vec::new()), body(40, 3)),
+    ];
+    let saved = save_with(&root, "f", &opts(), &identity(), &entries).unwrap();
+    let path = s.path("f.bcache");
+    let listing = CacheFile::list(&path).unwrap();
+    assert_eq!(manifest_of(&listing), &saved.manifest);
+    let m = manifest_of(&listing);
+    assert_eq!(m.fork_of(0), Some(&record));
+    assert_eq!(
+        m.fork_of(1),
+        Some(&bare),
+        "a fork with nothing to say is still a fork's"
+    );
+    assert_eq!(m.fork_of(2), None, "an entry no fork made lists none");
+    let opened = CacheFile::open(&path).unwrap();
+    assert_eq!(manifest_of(opened.listing()), &saved.manifest);
+    // On disk: the record is an object of its three keys, and an entry with none names no `fork`.
+    let bytes = fs::read(&path).unwrap();
+    let json: Value =
+        serde_json::from_slice(&bytes[manifest_start(&bytes)..bytes.len() - 20]).unwrap();
+    assert_eq!(
+        json["entries"][0]["fork"],
+        json!({"label": "router base, one image", "appended": 81,
+               "render": r#"{"chat_template_kwargs":{"enable_thinking":false},"tools":[]}"#})
+    );
+    assert!(json["entries"][2].get("fork").is_none());
+
+    // Read strictly.
+    let strict: [(&str, Edit); 4] = [
+        ("entries[0].fork.zzz", |v| {
+            v["entries"][0]["fork"]["zzz"] = json!(1);
+        }),
+        ("entries[0].fork.appended", |v| {
+            v["entries"][0]["fork"]["appended"] = json!("81");
+        }),
+        ("entries[0].fork.appended", |v| {
+            v["entries"][0]["fork"]
+                .as_object_mut()
+                .unwrap()
+                .remove("appended");
+        }),
+        ("entries[0].fork.render", |v| {
+            v["entries"][0]["fork"]["render"] = json!({"tools": []});
+        }),
+    ];
+    for (what, edit) in strict {
+        fs::write(&path, &bytes).unwrap();
+        rewrite_manifest(&path, edit);
+        let (_, _, _, d) = corrupt_parts(refused(CacheFile::list(&path)));
+        let Defect::Manifest(m) = d else {
+            panic!("{what}: {d:?}")
+        };
+        assert!(m.contains(what), "{what}: {m}");
+    }
+
+    // A version-1 file had no fork record: refused by name, never read as entries no fork made.
+    fs::write(&path, &bytes).unwrap();
+    rewrite_manifest(&path, |v| v["version"] = json!(1));
+    for e in [
+        refused(CacheFile::list(&path)),
+        refused(CacheFile::open(&path)),
+    ] {
+        assert!(
+            matches!(&e, CacheError::Version { file: 1, supported } if *supported == CONTAINER_VERSION),
+            "{e}"
+        );
+        assert_eq!(e.code(), "cache_version");
     }
 }
 
@@ -3470,14 +3573,14 @@ fn a_chunk_with_no_stored_checksum_is_an_error_not_a_skip() {
 }
 
 /// A container of a newer version that ends in another trailer is `cache_version`, from a listing and from an
-/// open, never "cut short"; a version-1 file cut short still is.
+/// open, never "cut short"; a file of this version cut short still is.
 #[test]
 fn a_newer_container_with_another_trailer_is_a_version_not_cut_short() {
     let s = Scratch::new("newer");
     let path = s.path("n.bcache");
     let mut head = Vec::new();
     head.extend_from_slice(&MAGIC);
-    head.extend_from_slice(&2u32.to_le_bytes());
+    head.extend_from_slice(&(CONTAINER_VERSION + 1).to_le_bytes());
     head.extend_from_slice(&0u32.to_le_bytes());
     head.extend_from_slice(&[0xAB; 100]);
     fs::write(&path, &head).unwrap();
@@ -3488,19 +3591,21 @@ fn a_newer_container_with_another_trailer_is_a_version_not_cut_short() {
         assert!(
             matches!(
                 e,
-                CacheError::Version {
-                    file: 2,
-                    supported: 1
-                }
+                CacheError::Version { file, supported }
+                    if file == CONTAINER_VERSION + 1 && supported == CONTAINER_VERSION
             ),
             "{e}"
         );
         assert_eq!(e.code(), "cache_version");
     }
-    head[9..13].copy_from_slice(&1u32.to_le_bytes());
+    head[9..13].copy_from_slice(&CONTAINER_VERSION.to_le_bytes());
     fs::write(&path, &head).unwrap();
     let (_, _, _, d) = corrupt_parts(refused(CacheFile::list(&path)));
-    assert_eq!(d, Defect::TrailerMark, "version 1, no trailer: cut short");
+    assert_eq!(
+        d,
+        Defect::TrailerMark,
+        "this version, no trailer: cut short"
+    );
 }
 
 /// A rename the filesystem answers with the error of a flag it does not have (`EINVAL`, `ENOSYS`, `ENOTSUP`) is

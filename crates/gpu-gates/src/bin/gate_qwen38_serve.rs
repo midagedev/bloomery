@@ -319,6 +319,16 @@
 //!   first ids restores from the host cache at the spacing's multiple
 //!   below them (the saved state carries the doubling multiples beside its
 //!   last point), its ids a fresh run's.
+//! - the fork clause ([`fork_item`], on the main server before the `systemone`
+//!   clause): the conversation `[user, assistant, user]` answered fresh, then
+//!   its first turn made a named cache by `POST /cache/fork`, the slot
+//!   erased, and the other two messages sent as an item naming the cache
+//!   (`"cache": "<name>"`): the item restores exactly the entry's positions
+//!   (`timings.cache_n`), its prompt is the whole conversation's length, its
+//!   reply and generated tokens are the fresh run's, a whole-conversation
+//!   request that does not start with the entry (`require`) is the named
+//!   409 `cache_miss` with no position fed, and a cleared name answers
+//!   404 `cache_not_found`.
 //! - the sampled rounds clauses ([`slots_sampled_rounds`], a server of its
 //!   own under `BLOOMERY_DRAFT=off`, `BLOOMERY_RESIDENCY=off` and
 //!   `BLOOMERY_STEP_STATS=1`, `--parallel 2`): two sampled streamed
@@ -1706,6 +1716,188 @@ mod gate {
         let (st, body) = curl(&url("/slots/0?action=erase"), Some(&json!({})), false)?;
         json_of("/slots/0?action=erase", st, &body)?;
         Ok(())
+    }
+
+    /// The fork clause (`docs/serving.md` §6; the module header): `[user, assistant, user]`
+    /// answered fresh (the slot erased and the unpinned prompt cache cleared first, so no state
+    /// shares its ids), then its first message made the named cache `gate-fork` by
+    /// `POST /cache/fork`, the slot erased, and the other two sent as an item naming it. The item
+    /// starts from the entry whole (`cache_n` is the entry's `tokens`, no more: the slot holds
+    /// nothing and no unpinned state does), feeds the rest (`usage.prompt_tokens` is the whole
+    /// conversation's, as the fresh run's) and answers as the fresh run did: the same reply,
+    /// token strings and count. Its rows past the entry are at least
+    /// `Prompt38::GEMM_FROM`, as the fresh run's were, so both feed them by the same path. A
+    /// whole-conversation request naming the entry `require` that does not start with it is
+    /// 409 `cache_miss` before any position is fed; a cleared name is 404 `cache_not_found`.
+    fn fork_item(url: &dyn Fn(&str) -> String) -> Result<bool, GateError> {
+        const FORK_NAME: &str = "gate-fork";
+        let base = json!({ "role": "user",
+            "content": format!("Fork clause. {TURN_A} {TURN_B} {TURN_A}") });
+        let reply = json!({ "role": "assistant", "content": "Understood." });
+        let item = json!({ "role": "user",
+            "content": format!("Fork clause item. {TURN_B} {TURN_A}") });
+        let whole = json!([base, reply, item]);
+        let tail = json!([reply, item]);
+        let ask = |messages: &Value, cache: Option<Value>| -> Result<(u16, Value), GateError> {
+            let mut body = json!({
+                "messages": messages, "temperature": 0, "max_tokens": N_PREDICT,
+                "logprobs": true,
+            });
+            if let Some(c) = cache {
+                body["cache"] = c;
+            }
+            let (st, text) = curl(&url("/v1/chat/completions"), Some(&body), false)?;
+            let v: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("/v1/chat/completions: {st}: not JSON ({e}): {text}"))?;
+            Ok((st, v))
+        };
+        let answer = |what: &str,
+                      st: u16,
+                      v: &Value|
+         -> Result<(String, Vec<String>, u64), GateError> {
+            if st != 200 {
+                return Err(format!("fork clause {what}: HTTP {st}: {v}").into());
+            }
+            let content = v["choices"][0]["message"]["content"]
+                .as_str()
+                .ok_or_else(|| format!("fork clause {what}: no content: {v}"))?
+                .to_owned();
+            let tokens = v["choices"][0]["logprobs"]["content"]
+                .as_array()
+                .ok_or_else(|| format!("fork clause {what}: no logprobs: {v}"))?
+                .iter()
+                .map(|t| t["token"].as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| format!("fork clause {what}: a logprob entry has no token: {v}"))?;
+            let prompt = v["usage"]["prompt_tokens"]
+                .as_u64()
+                .ok_or_else(|| format!("fork clause {what}: no usage.prompt_tokens: {v}"))?;
+            Ok((content, tokens, prompt))
+        };
+        let clear_prompt = || -> Result<(), GateError> {
+            let (st, body) = curl(
+                &url("/cache/clear"),
+                Some(&json!({ "kind": "prompt" })),
+                false,
+            )?;
+            json_of("/cache/clear kind prompt", st, &body)?;
+            Ok(())
+        };
+        let mut ok = true;
+
+        erase(url)?;
+        clear_prompt()?;
+        let (st, fresh) = ask(&whole, None)?;
+        let (want_text, want_tokens, want_prompt) = answer("the fresh run", st, &fresh)?;
+        let fresh_cache_n = fresh["timings"]["cache_n"].as_u64();
+        println!(
+            "fork clause: fresh run prompt={want_prompt} cache_n={fresh_cache_n:?} tokens={want_tokens:?}"
+        );
+        check(
+            &mut ok,
+            "fork_fresh_run_reused_nothing",
+            fresh_cache_n == Some(0),
+        );
+
+        erase(url)?;
+        clear_prompt()?;
+        let (st, body) = curl(
+            &url("/cache/fork"),
+            Some(&json!({ "name": FORK_NAME, "append": { "messages": [base] } })),
+            false,
+        )?;
+        let made = json_of("/cache/fork", st, &body)?;
+        println!("fork clause: made {made}");
+        let entry = made["tokens"]
+            .as_u64()
+            .ok_or("fork clause: no tokens in the answer")?;
+        check(
+            &mut ok,
+            "fork_made_a_pinned_named_entry",
+            made["name"] == FORK_NAME
+                && made["pinned"] == true
+                && made["parent"].is_null()
+                && made["appended_tokens"].as_u64() == Some(entry)
+                && entry > 0,
+        );
+        // The item's rows are the rest of the conversation: past the pass width, as the
+        // fresh run's rows past the entry were.
+        let rows = want_prompt.saturating_sub(entry);
+        let gemm = bloomery_gpu::arch::qwen3moe::Prompt38::GEMM_FROM as u64;
+        if rows < gemm {
+            return Err(format!(
+                "the fork clause's item is {rows} rows past the entry's {entry} ids; it needs at \
+                 least {gemm}"
+            )
+            .into());
+        }
+        let (st, listed) = curl(&url("/cache"), None, false)?;
+        let listed = json_of("/cache", st, &listed)?;
+        let tokens_listed = listed["entries"]
+            .as_array()
+            .and_then(|l| l.iter().find(|e| e["name"] == FORK_NAME))
+            .and_then(|e| e["tokens"].as_u64());
+        check(
+            &mut ok,
+            "fork_entry_is_listed_with_its_tokens",
+            tokens_listed == Some(entry),
+        );
+
+        // Nothing but the entry may be what the item restores from.
+        erase(url)?;
+        let (st, got) = ask(&tail, Some(json!(FORK_NAME)))?;
+        let (text, tokens, prompt) = answer("the item", st, &got)?;
+        let (cache_n, prompt_n) = (
+            got["timings"]["cache_n"].as_u64(),
+            got["timings"]["prompt_n"].as_u64(),
+        );
+        println!(
+            "fork clause: item prompt={prompt} cache_n={cache_n:?} prompt_n={prompt_n:?} tokens={tokens:?}"
+        );
+        check(
+            &mut ok,
+            "fork_item_restores_exactly_the_entry",
+            cache_n == Some(entry),
+        );
+        check(
+            &mut ok,
+            "fork_item_feeds_the_rest_of_the_conversation",
+            prompt == want_prompt && prompt_n == Some(want_prompt - entry),
+        );
+        check(
+            &mut ok,
+            "fork_item_answers_as_the_fresh_run_did",
+            text == want_text && tokens == want_tokens,
+        );
+
+        // Never a silent full prefill: the whole conversation, naming the entry `require`,
+        // with a first message that is not the entry's.
+        let other = json!([
+            { "role": "user", "content": format!("Not the fork clause. {TURN_B}") },
+            reply, item
+        ]);
+        let (st, miss) = ask(&other, Some(json!({ "name": FORK_NAME, "require": true })))?;
+        println!("fork clause: a conversation that is not the entry's: {st} {miss}");
+        check(
+            &mut ok,
+            "fork_require_with_another_conversation_is_cache_miss",
+            st == 409 && miss["error"]["type"] == "cache_miss",
+        );
+
+        let (st, body) = curl(
+            &url("/cache/clear"),
+            Some(&json!({ "names": [FORK_NAME] })),
+            false,
+        )?;
+        json_of("/cache/clear names", st, &body)?;
+        let (st, gone) = ask(&tail, Some(json!(FORK_NAME)))?;
+        println!("fork clause: after the clear: {st} {gone}");
+        check(
+            &mut ok,
+            "fork_cleared_name_is_cache_not_found",
+            st == 404 && gone["error"]["type"] == "cache_not_found",
+        );
+        Ok(ok)
     }
 
     /// The `cache` clause on one server (`drafted`: its MTP draft runs):
@@ -6293,6 +6485,7 @@ mod gate {
         ok &= props_ctx(&url)?;
         ok &= cache(&url, &err_log, false, "plain")?;
         ok &= shared_system_prompt(&url, dir, TURN_A, [TURN_A, TURN_B], N_PREDICT)?;
+        ok &= fork_item(&url)?;
         // Last on the main server: its requests leave the slot another conversation's.
         ok &= crate::systemone_clause::is_the_schema_path(&url, dir)?;
 

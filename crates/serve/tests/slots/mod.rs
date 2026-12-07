@@ -17,12 +17,14 @@
 //! a parked idle state taken into the prompt cache without a copy, and the
 //! idle states the turns stop parking taken into it too. A prompt run a call a
 //! round beside the decoding slots is [`yields`]'s; what `GET /cache` lists and `POST /cache/clear` drops
-//! is [`cache`]'s; a target whose recurrent
-//! state keeps a conversation only at its marks is [`recurrent`]'s.
+//! is [`cache`]'s; a forked cache saved to a file and loaded by a new server is [`forkfiles`]'s; a target whose
+//! recurrent state keeps a conversation only at its marks is [`recurrent`]'s.
 
 mod cache;
 mod cachefiles;
 mod cachetail;
+mod fork;
+mod forkfiles;
 mod kvsave;
 mod recurrent;
 mod yields;

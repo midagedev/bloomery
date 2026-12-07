@@ -395,6 +395,7 @@ fn ask(tail: usize, held: usize, rows: usize, wait: Option<Wait>) -> Ask {
         rows,
         media: false,
         wait,
+        from_named: false,
     }
 }
 
@@ -1674,4 +1675,47 @@ fn the_rule_reads_no_more_than_it_saves_wait_for_in_any_row() {
     assert_eq!((on.copies, on.skipped), (1, 39));
     assert_eq!(off.copies, 40);
     assert_eq!(on.prefilled, off.prefilled);
+}
+
+/// A request that started from a named cache skips its end state whatever the numbers say: with the
+/// bound off, a state under the floor, rows past the bound, an image among them and a copy that
+/// would be waited for, and without the origin the same numbers decide as they did. Mutants: the
+/// clause removed; the clause ignoring its flag.
+#[test]
+fn a_named_origin_skips_whatever_the_numbers_say() {
+    // A copy that costs nothing against rows that cost a lot: the trade alone would copy.
+    let wait = on_path(1.0, 1e9);
+    let named = |tail, held, rows, media, wait| Ask {
+        media,
+        from_named: true,
+        ..ask(tail, held, rows, wait)
+    };
+    for (tail, held, rows, media, wait) in [
+        (0, 100, 5000, false, wait),
+        (TAIL, 100, 5000, false, wait),
+        (TAIL, cachetail::FLOOR + 10, 10 * TAIL, false, wait),
+        (TAIL, cachetail::FLOOR + 10, 1, true, wait),
+        (TAIL, cachetail::FLOOR + 10, 1, false, None),
+    ] {
+        assert!(
+            cachetail::skips(&named(tail, held, rows, media, wait)),
+            "tail {tail}, held {held}, rows {rows}, media {media}, wait {wait:?}: the origin skips"
+        );
+    }
+    // Without it the rule decides: under the floor, over the bound, with the bound off or with a
+    // term unknown, nothing is skipped.
+    assert!(!cachetail::skips(&ask(0, 100, 5000, wait)));
+    assert!(!cachetail::skips(&ask(TAIL, 100, 5000, wait)));
+    assert!(!cachetail::skips(&ask(
+        TAIL,
+        cachetail::FLOOR + 10,
+        10 * TAIL,
+        wait
+    )));
+    assert!(!cachetail::skips(&ask(
+        TAIL,
+        cachetail::FLOOR + 10,
+        1,
+        None
+    )));
 }

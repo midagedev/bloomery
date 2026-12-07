@@ -59,16 +59,16 @@ use serde_json::{Map, Value, json};
 
 use super::{ApiError, State, body, on_engine, relock, send_json};
 use crate::cachefile::{
-    self, Build, CacheError, CacheRoot, Contents, EntryKind, EntrySpec, Identity, Listing, Parent,
-    SaveOptions,
+    self, Build, CacheError, CacheRoot, Contents, EntryKind, EntrySpec, ForkRecord, Identity,
+    Listing, Messages, Parent, SaveOptions,
 };
 use crate::engine::{EngineError, StateError};
 use crate::genloop::{FileLoad, LoadRefused, SaveRefused, Slot, ms_since};
 use crate::http::Request;
 use crate::media::Held;
-use crate::promptcache::{Incoming, Saveable};
+use crate::promptcache::{Incoming, NamedMeta, Saveable};
 use crate::sched::Reserve;
-use crate::slotfile::valid_cache_name;
+use crate::slotfile::{cache_name_key, valid_cache_name};
 
 /// The files one `GET /cache/files` answer may carry at the most; a request for more is held to it.
 const FILES_LIMIT_MAX: usize = 4096;
@@ -144,9 +144,9 @@ impl Refusal {
             CacheError::Exists { .. }
             | CacheError::OverCtx { .. }
             | CacheError::IdentityMismatch { .. } => 409,
+            CacheError::MessagesTooLarge { .. } => 413,
             CacheError::Version { .. }
             | CacheError::Corrupt { .. }
-            | CacheError::MessagesTooLarge { .. }
             | CacheError::ManifestTooLarge { .. }
             | CacheError::ManifestTooMany { .. } => 422,
             CacheError::DiskFull { .. } => 507,
@@ -480,7 +480,7 @@ fn names_of(names: &[Value]) -> Result<Vec<String>, Refusal> {
         .collect::<Result<Vec<_>, _>>()?;
     let mut seen = HashSet::new();
     for n in &names {
-        if !seen.insert(n.to_lowercase()) {
+        if !seen.insert(cache_name_key(n)) {
             return Err(Refusal::cache(&CacheError::EntryNameDuplicate {
                 name: n.chars().take(80).collect(),
             })
@@ -674,17 +674,29 @@ fn write_file(
     let mut writer = root
         .create(file, &opts, identity, build)
         .map_err(|e| Refusal::cache(&e))?;
-    for it in &gathered.items {
+    // A child names its parent by the parent's digest in this file, so the parent is written first.
+    let items = parents_first(gathered.items);
+    let mut digests: HashMap<u64, String> = HashMap::new();
+    for it in &items {
         let mut spec = EntrySpec::new(match it.slot {
             Some(i) => EntryKind::Slot(i as u64),
             None => EntryKind::Prompt,
         });
         spec.name = it.name.clone();
         spec.pinned = true;
+        // A parent that is not in this file has no digest here: the child keeps its name and loads with the
+        // parent gone (`parent_alive: false`).
         spec.parent = it.parent.as_ref().map(|p| Parent {
             name: p.name.clone(),
-            digest: String::new(),
+            digest: p
+                .id
+                .and_then(|id| digests.get(&id))
+                .cloned()
+                .unwrap_or_default(),
         });
+        if let Some(m) = &it.meta {
+            (spec.messages, spec.fork) = fork_part(m)?;
+        }
         let mut ew = writer
             .begin_entry(spec, &it.held)
             .map_err(|e| Refusal::cache(&e))?;
@@ -705,6 +717,9 @@ fn write_file(
             ));
         }
         writer = ew.finish().map_err(|e| Refusal::cache(&e))?;
+        if let (Some(id), Some(digest)) = (it.id, writer.last_digest()) {
+            digests.insert(id, digest.to_owned());
+        }
     }
     let write_ms = ms_since(t1);
     let t2 = Instant::now();
@@ -738,6 +753,110 @@ fn write_file(
             "fsync_ms": fsync_ms,
         },
     }))
+}
+
+/// The items with each parent before its children, the order given kept otherwise: a file's child names its
+/// parent by the parent's digest, which exists once the parent is written. A parent that is not among the
+/// items (or whose entry is not the one the child was made from) changes nothing.
+fn parents_first(items: Vec<Saveable>) -> Vec<Saveable> {
+    let at: HashMap<u64, usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, it)| it.id.map(|id| (id, i)))
+        .collect();
+    let mut order = Vec::with_capacity(items.len());
+    let mut placed = vec![false; items.len()];
+    for start in 0..items.len() {
+        let mut chain = Vec::new();
+        let mut i = start;
+        while !placed[i] {
+            // Marked as it is taken, so a loop of parents (there is none) could not run for ever.
+            placed[i] = true;
+            chain.push(i);
+            match items[i]
+                .parent
+                .as_ref()
+                .and_then(|p| p.id)
+                .and_then(|id| at.get(&id))
+            {
+                Some(&parent) => i = parent,
+                None => break,
+            }
+        }
+        order.extend(chain.into_iter().rev());
+    }
+    let mut slots: Vec<Option<Saveable>> = items.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|i| slots[i].take().expect("each item is placed once"))
+        .collect()
+}
+
+/// What a fork kept beside a named cache's state, as the file holds it: the conversation (a JSON array, the
+/// text the cache counts its bound by) and the record. A cache that no fork made has neither.
+fn fork_part(m: &NamedMeta) -> Result<(Option<Messages>, Option<ForkRecord>), Refusal> {
+    let broken = |what: &str, e: serde_json::Error| {
+        Refusal::new(
+            500,
+            "cache_failed",
+            format!("cannot write the {what} of a named cache: {e}"),
+        )
+    };
+    let messages = match &m.messages {
+        Some(v) => {
+            let text = serde_json::to_string(&v[..]).map_err(|e| broken("conversation", e))?;
+            Some(Messages::from_json(&text).map_err(|e| Refusal::cache(&e))?)
+        }
+        None => None,
+    };
+    let render = match &m.render {
+        Some(r) => Some(serde_json::to_string(&**r).map_err(|e| broken("render fields", e))?),
+        None => None,
+    };
+    let record = ForkRecord {
+        label: m.label.clone(),
+        appended: m.appended as u64,
+        render,
+    };
+    Ok((messages, Some(record)))
+}
+
+/// A file entry a fork made, back as the cache's own record of it; the words of the `Err` say what is wrong
+/// with the entry (a file that parses and holds no conversation the cache can use).
+fn named_meta(
+    held: &Held,
+    messages: Option<&Messages>,
+    f: &ForkRecord,
+) -> Result<NamedMeta, String> {
+    let (messages, messages_bytes) = match messages {
+        Some(m) => {
+            let Value::Array(v) = m
+                .to_value()
+                .map_err(|e| format!("its messages do not parse: {e}"))?
+            else {
+                return Err("its messages are not a list".to_owned());
+            };
+            (Some(Arc::<[Value]>::from(v)), m.as_str().len())
+        }
+        None => (None, 0),
+    };
+    let render = match &f.render {
+        Some(t) => match serde_json::from_str::<Value>(t) {
+            Ok(Value::Object(o)) => Some(Arc::new(o)),
+            _ => return Err("its render fields are not a JSON object".to_owned()),
+        },
+        None => None,
+    };
+    let appended = usize::try_from(f.appended)
+        .map_err(|_| format!("its appended count {} passes usize", f.appended))?;
+    Ok(NamedMeta {
+        held: held.clone(),
+        messages,
+        messages_bytes,
+        label: f.label.clone(),
+        appended,
+        render,
+    })
 }
 
 /// An engine's refusal of a state call as the route's.
@@ -905,14 +1024,33 @@ fn load_from(state: &State, req: &Request, peer: io::Result<SocketAddr>) -> Resu
     let mut has_messages = 0usize;
     for &i in &picks {
         let e = &manifest.entries[i];
-        has_messages += usize::from(e.messages.is_some());
-        let parent = e.parent.as_ref().map(|p| crate::promptcache::Parent {
-            name: p.name.clone(),
-            id: None,
-        });
+        let fork = manifest.fork_of(i);
+        // The conversation of an entry a fork made is kept (the `cache` field renders from it); one that
+        // no fork made has none the cache can use, and the answer counts it.
+        has_messages += usize::from(e.messages.is_some() && fork.is_none());
+        let (parent, parent_digest) = match &e.parent {
+            Some(p) => (
+                Some(crate::promptcache::Parent {
+                    name: p.name.clone(),
+                    id: None,
+                }),
+                p.digest.clone(),
+            ),
+            None => (None, String::new()),
+        };
         let name = e.name.clone().unwrap_or_default();
         let mut r = cf.entry(i).map_err(|e| Refusal::cache(&e))?;
         let held: Held = r.read_held(ctx_max).map_err(|e| Refusal::cache(&e))?;
+        let meta = fork
+            .map(|f| named_meta(&held, e.messages.as_ref(), f))
+            .transpose()
+            .map_err(|why| {
+                Refusal::new(
+                    422,
+                    "cache_corrupt",
+                    format!("entry {i} of {file_name:?}: {why}"),
+                )
+            })?;
         let n = r.remaining();
         let mut bytes = Vec::with_capacity(usize::try_from(n).unwrap_or(0));
         (&mut r).take(n).read_to_end(&mut bytes).map_err(|e| {
@@ -936,7 +1074,10 @@ fn load_from(state: &State, req: &Request, peer: io::Result<SocketAddr>) -> Resu
             name,
             held,
             bytes,
+            digest: e.digest.clone(),
             parent,
+            parent_digest,
+            meta,
         });
     }
     let read_ms = ms_since(t_read);
@@ -1029,6 +1170,18 @@ fn load_refusal(r: LoadRefused) -> (Refusal, Option<EngineError>) {
             bytes,
             budget,
         } => (over_budget(pinned, bytes, budget), None),
+        LoadRefused::MessagesTooLarge { kept, loading } => (
+            Refusal::new(
+                413,
+                "cache_messages_too_large",
+                format!(
+                    "the named caches keep {kept} bytes of messages and this file's {loading} pass \
+                     the {} they may keep together; nothing was loaded; clear one by name",
+                    crate::genloop::forkjob::MESSAGES_TOTAL_BYTES
+                ),
+            ),
+            None,
+        ),
         LoadRefused::Busy => (
             Refusal::new(
                 500,
@@ -1285,5 +1438,84 @@ mod tests {
                 "{name}: a keyed server's gate is the key"
             );
         }
+    }
+    /// A state of no bytes, for the items a test orders.
+    struct Nil;
+
+    impl crate::engine::Saved for Nil {
+        fn n_tokens(&self) -> usize {
+            0
+        }
+        fn n_bytes(&self) -> u64 {
+            0
+        }
+        fn keepable(&self, n: usize) -> usize {
+            n
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn item(id: u64, name: &str, parent: Option<u64>) -> crate::promptcache::Saveable {
+        crate::promptcache::Saveable {
+            slot: None,
+            id: Some(id),
+            name: Some(name.to_owned()),
+            held: crate::media::Held::default(),
+            state: Arc::new(Nil),
+            parent: parent.map(|id| crate::promptcache::Parent {
+                name: "parent".to_owned(),
+                id: Some(id),
+            }),
+            meta: None,
+            copy: None,
+        }
+    }
+
+    /// A child names its parent by the parent's digest in the file, so the parent is written first: in a
+    /// set that lists a grandchild, a child and the root in the cache's order (least recently used first),
+    /// each goes after its parent; an item whose parent is not among them (or has none) keeps its place
+    /// among the rest, and the order given is kept where no parent link says otherwise. Mutants: the order
+    /// as given (the grandchild first); a sort by name.
+    #[test]
+    fn a_save_writes_each_parent_before_its_children() {
+        let names = |v: Vec<crate::promptcache::Saveable>| -> Vec<String> {
+            v.into_iter().filter_map(|i| i.name).collect()
+        };
+        let set = vec![
+            item(30, "grandchild", Some(20)),
+            item(5, "other", None),
+            item(20, "child", Some(10)),
+            item(10, "root", None),
+            item(40, "orphan", Some(99)),
+        ];
+        assert_eq!(
+            names(super::parents_first(set)),
+            ["root", "child", "grandchild", "other", "orphan"]
+        );
+        let sorted = vec![
+            item(1, "a", None),
+            item(2, "b", Some(1)),
+            item(3, "c", None),
+        ];
+        assert_eq!(
+            names(super::parents_first(sorted)),
+            ["a", "b", "c"],
+            "an order that already puts parents first is kept"
+        );
+    }
+
+    /// A conversation past the container's cap for one entry is a 413 `cache_messages_too_large`, the
+    /// status and the code a fork answers the 64 MiB bound with: one status for one code, which
+    /// `docs/serving.md` lists once.
+    #[test]
+    fn the_containers_messages_bound_answers_as_the_forks_does() {
+        let e = super::Refusal::cache(&crate::cachefile::CacheError::MessagesTooLarge {
+            entry: 0,
+            bytes: 5 << 20,
+            max: 4 << 20,
+        });
+        assert_eq!((e.status, e.name), (413, "cache_messages_too_large"));
     }
 }

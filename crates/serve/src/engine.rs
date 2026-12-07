@@ -1284,6 +1284,22 @@ impl CacheNote {
     }
 }
 
+impl CacheNote {
+    /// The `Skip` of a state not copied because its request started from a
+    /// named cache and did not ask to keep its end (`cache.keep`): the cache
+    /// restores all but the last `rows` rows, and the item's own rows are not
+    /// read again. `at` is where the copy would have been taken.
+    pub(crate) fn named_skip(positions: usize, rows: usize, at: &'static str) -> CacheNote {
+        CacheNote::Skip {
+            positions,
+            why: format!(
+                "at={at} rows={rows}: the request started from a named cache and did not ask to \
+                 keep its end (cache.keep): the cache restores all but those rows"
+            ),
+        }
+    }
+}
+
 impl std::fmt::Display for CacheNote {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

@@ -49,12 +49,10 @@ fn refused_alike(s: &Scratch, path: &Path, why: &str) {
 fn a_key_twice_is_corrupt_at_every_level_and_list_and_open_agree() {
     let s = Scratch::new("twice");
     let plain_id = identity();
+    let version = format!("\"version\":{CONTAINER_VERSION},");
+    let twice = format!("{version}{version}");
     let cases = [
-        (
-            "the manifest",
-            "\"version\":1,",
-            "\"version\":1,\"version\":1,",
-        ),
+        ("the manifest", version.as_str(), twice.as_str()),
         (
             "build",
             "\"git\":\"abc123\"",

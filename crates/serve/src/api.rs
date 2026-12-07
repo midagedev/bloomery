@@ -84,6 +84,7 @@ use crate::engine::{
 use crate::event;
 use crate::exit::Code;
 use crate::flag::{self, ApiKeys, Denied};
+use crate::genloop::forkjob::CacheAsk;
 use crate::genloop::{self, Depth, Event, GenError, GenParams, Outcome, Slot, Timings, ms_since};
 use crate::glmxml::ArgTypes;
 use crate::guard::{Guard, GuardError, Guarded};
@@ -121,6 +122,14 @@ mod cachestore;
 /// they read a prompt as the completion path does.
 #[path = "embeddings.rs"]
 pub mod embeddings;
+/// `POST /cache/fork` and the chat routes' `cache` field: named caches made
+/// from a prompt and requests that start from them by name; a child of this
+/// module so it runs the chat path's own steps.
+#[path = "fork.rs"]
+mod fork;
+#[cfg(test)]
+#[path = "fork_tests.rs"]
+mod fork_tests;
 /// The listening socket bound before the model loads, which answers `loading`
 /// until a server takes it over; a child of this module so it serves through
 /// the accept loop and the refusal written here.
@@ -1880,6 +1889,8 @@ fn route(state: &Arc<State>, req: &Request, w: &mut TcpStream) -> io::Result<boo
         ("POST", "/cache/save") => return cachestore::save(state, req, w),
         ("POST", "/cache/load") => return cachestore::load(state, req, w),
         ("POST", "/cache/files/delete") => return cachestore::delete(state, req, w),
+        ("POST", "/cache/fork") => return fork::post(state, req, w),
+        ("POST", p) if let Err(e) = fork::route_refusal(p, req) => Err(e),
         ("POST", "/residency/reset") => return residency_reset(state, req, w),
         ("POST", "/shutdown") => return post_shutdown(state, req, w),
         ("POST", p) if let Err(e) = scores::route_refusal(p, req) => Err(e),
@@ -4639,6 +4650,7 @@ fn run_choices(
                     choice,
                     choices: ps.len(),
                 },
+                cache: client.ask.clone(),
             })
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
@@ -4705,6 +4717,10 @@ fn run_choices(
                 }
                 Ok(())
             }
+            Msg::Done(Err(GenError::Named(r))) => {
+                leave();
+                return Err(fork::named_refusal(r));
+            }
             Msg::Done(Err(e)) => {
                 leave();
                 return Ok(Err(e));
@@ -4743,14 +4759,23 @@ pub(crate) struct Client {
     /// The request's key place: each of its engine jobs holds a share until
     /// it ends ([`Events`]). Weak, so the client itself holds none.
     place: Weak<admit::Place>,
+    /// The named cache the request starts from, which each of its engine jobs
+    /// carries ([`Submit::cache`]); `None` for a request that names none.
+    ask: Option<CacheAsk>,
 }
 
 impl Client {
     /// The client of `req` on the request's connection `stream`.
     fn of(stream: TcpStream, req: &Request) -> Arc<Client> {
+        Client::asking(stream, req, None)
+    }
+
+    /// [`Client::of`] for a request that names the cache `ask`.
+    fn asking(stream: TcpStream, req: &Request, ask: Option<CacheAsk>) -> Arc<Client> {
         Arc::new(Client {
             stream: Some(stream),
             place: Client::place(req),
+            ask,
             ..Client::detached()
         })
     }
@@ -4761,6 +4786,7 @@ impl Client {
             stream: None,
             gone: Mutex::new(false),
             place: Weak::new(),
+            ask: None,
         }
     }
 
@@ -4825,7 +4851,20 @@ fn run_whole(
     req: &Request,
     w: &TcpStream,
 ) -> io::Result<Result<(Outcome, usize), ApiError>> {
-    let ran = run_whole_choices(state, input, prompt, std::slice::from_ref(p), req, w)?;
+    run_whole_asking(state, input, prompt, p, req, w, None)
+}
+
+/// [`run_whole`] of a request that names the cache `ask`.
+fn run_whole_asking(
+    state: &State,
+    input: &Prompt,
+    prompt: Value,
+    p: &GenParams,
+    req: &Request,
+    w: &TcpStream,
+    ask: Option<CacheAsk>,
+) -> io::Result<Result<(Outcome, usize), ApiError>> {
+    let ran = run_whole_choices_asking(state, input, prompt, std::slice::from_ref(p), req, w, ask)?;
     Ok(ran.map(|mut all| all.swap_remove(0)))
 }
 
@@ -4842,13 +4881,26 @@ fn run_whole_choices(
     req: &Request,
     w: &TcpStream,
 ) -> io::Result<Result<Vec<(Outcome, usize)>, ApiError>> {
+    run_whole_choices_asking(state, input, prompt, ps, req, w, None)
+}
+
+/// [`run_whole_choices`] of a request that names the cache `ask`.
+fn run_whole_choices_asking(
+    state: &State,
+    input: &Prompt,
+    prompt: Value,
+    ps: &[GenParams],
+    req: &Request,
+    w: &TcpStream,
+    ask: Option<CacheAsk>,
+) -> io::Result<Result<Vec<(Outcome, usize)>, ApiError>> {
     match run_choices(
         state,
         &req.path,
         input,
         prompt,
         ps,
-        Client::of(os::try_clone(w)?, req),
+        Client::asking(os::try_clone(w)?, req, ask),
         &mut |_, _, _| Ok(()),
     ) {
         Err(e) => Ok(Err(e)),
@@ -5109,10 +5161,12 @@ fn cache_write_gate(keyed: bool, peer: io::Result<SocketAddr>) -> Result<(), Api
     )
 }
 
-/// The routes that change the cache's own contents or its files: the clear and the cache files' save,
-/// load and delete. They take the same gates in the same order ([`cache_write_gates`]).
-const CACHE_WRITES: [&str; 4] = [
+/// The routes that change the cache's own contents or its files: the clear, the fork of a named cache
+/// and the cache files' save, load and delete. They take the same gates in the same order
+/// ([`cache_write_gates`]).
+const CACHE_WRITES: [&str; 5] = [
     "/cache/clear",
+    "/cache/fork",
     "/cache/save",
     "/cache/load",
     "/cache/files/delete",
@@ -5133,7 +5187,7 @@ fn cache_write_gates(
 }
 
 /// Whether `path` is a route that changes what the server keeps: the cache's
-/// clear, save, load and file delete ([`CACHE_WRITES`]), the slots' actions and
+/// clear, fork, save, load and file delete ([`CACHE_WRITES`]), the slots' actions and
 /// the residency reset ([`cross_origin_gate`]). `POST /shutdown` is among them
 /// for the origin rule, and answers a loopback peer alone besides.
 fn writes_state(path: &str) -> bool {
@@ -5945,14 +5999,21 @@ fn chat_plan_logprobs(state: &State, b: &mut Map<String, Value>) -> Result<ChatP
 }
 
 fn chat(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
-    let parsed = gen_body(req).and_then(|mut b| {
-        let n = take_choices(state, &mut b)?;
-        let plan = chat_plan_logprobs(state, &mut b)?;
-        Ok((b, n, plan))
-    });
-    let (b, n, plan) = match parsed {
+    let parsed = gen_body(req)
+        .map_err(fork::CacheError::from)
+        .and_then(|mut b| {
+            // A request that names a cache (`cache`) is the item after the
+            // cache's conversation, or the whole conversation ([`fork`]).
+            let cache = b.remove("cache");
+            let asked = fork::resolve(state, cache.as_ref(), &mut b)?;
+            let n = take_choices(state, &mut b)?;
+            let plan = chat_plan_logprobs(state, &mut b)?;
+            fork::check_prefix(asked.as_ref(), &plan.input)?;
+            Ok((b, n, plan, asked.map(|a| a.ask())))
+        });
+    let (b, n, plan, ask) = match parsed {
         Ok(x) => x,
-        Err(e) => return send_error(w, req, &e),
+        Err(e) => return fork::send(w, req, &e),
     };
     let ChatPlan {
         p,
@@ -5981,7 +6042,7 @@ fn chat(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
     };
     let vocab = &*state.tok;
     if !p.stream {
-        let all = match run_whole_choices(state, &input, prompt, &ps, req, w)? {
+        let all = match run_whole_choices_asking(state, &input, prompt, &ps, req, w, ask)? {
             Ok(all) => all,
             Err(e) => return send_error(w, req, &e),
         };
@@ -6080,7 +6141,7 @@ fn chat(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
             &input,
             prompt,
             ps,
-            Client::of(peer, req),
+            Client::asking(peer, req, ask),
             &mut sink,
         )
     };
@@ -10089,6 +10150,7 @@ mod tests {
                             choices: 1,
                         },
                         client,
+                        cache: None,
                     },
                 )
                 .unwrap_or_else(|_| panic!("queue refused"));

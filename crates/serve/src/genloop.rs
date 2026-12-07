@@ -127,13 +127,13 @@ use crate::engine::{
 };
 use crate::media::{Held, MediaFeed, MediaSpan, common_prefix, keep_whole_spans};
 use crate::promptcache::{
-    Drained, Filed, Incoming, Listed, Lost, Naming, Placed, PromptCache, Refused, Saveable, Taken,
-    Which,
+    Drained, Filed, Incoming, Listed, Lost, NamedMeta, Naming, Parent, Placed, PromptCache,
+    Refused, Saveable, Taken, Which,
 };
 use crate::reasoning::{ThinkEntry, ThinkSplit, ThinkTags};
 use crate::sampling;
 use crate::script::{ActiveScript, ScriptGuard};
-use crate::slotfile::{self, Counting};
+use crate::slotfile::{self, Counting, cache_name_key};
 use crate::stop::{Pushed, StopScan};
 
 /// The tail rule: when a finished request's state is not copied.
@@ -142,6 +142,10 @@ pub(crate) mod cachetail;
 #[cfg(test)]
 #[path = "cachetail_tests.rs"]
 mod cachetail_tests;
+/// The fork of a named cache and the check of a request that starts from one,
+/// on the engine thread; a child of this module so it runs the slot's own steps.
+#[path = "forkjob.rs"]
+pub(crate) mod forkjob;
 
 /// Request knobs after parsing, llama-server defaults filled in.
 #[derive(Clone, Debug)]
@@ -481,6 +485,11 @@ pub(crate) enum GenError {
     /// text. The request ends; the server keeps serving the others.
     #[error("special token {0} was not released whole by the streaming decoder")]
     SpecialPiece(u32),
+    /// A request that named its cache (`cache`) could not start from it: it
+    /// ran no prompt call, and the refusal is the request's answer by its
+    /// name and status ([`forkjob::Refusal`]).
+    #[error("{0}")]
+    Named(forkjob::Refusal),
 }
 
 pub(crate) fn ms_since(t: Instant) -> f64 {
@@ -911,6 +920,9 @@ pub(crate) struct Slot {
     /// What became of the named cache the engine would not take back for the
     /// request [`Slot::reuse`] runs ([`NAMED_KEPT`], [`NAMED_DROPPED`]).
     refused: Option<&'static str>,
+    /// What the engine said of that refusal, for the answer of a request that
+    /// named the cache ([`Slot::check_named`]).
+    refused_why: Option<String>,
     /// The tail rule's bound in rows, 0 off ([`cachetail`]).
     tail: usize,
     /// Each slot's request ends and the arrivals that followed.
@@ -928,6 +940,12 @@ pub(crate) struct Slot {
     /// seal; the request that takes the slot next reads it ([`Slot::reuse`]),
     /// and a state judged again is not counted again.
     told: Vec<bool>,
+    /// Each slot's last request started from a named cache and did not ask to
+    /// keep its own end: its state is not copied ([`cachetail::skips`]).
+    from_named: Vec<bool>,
+    /// The time the selected calls of a prompt that fed an image spent in the
+    /// engine since it was last taken ([`Slot::take_media_ms`]).
+    media_ms: f64,
     /// The clock the arrivals' gaps read: `Instant::now`, and a test's own.
     clock: fn() -> Instant,
 }
@@ -1011,6 +1029,7 @@ impl Slot {
             sealed: vec![None; n],
             jump: true,
             refused: None,
+            refused_why: None,
             tail: cachetail::from_env(),
             gaps: vec![cachetail::Gap::default(); n],
             rate: cachetail::Rate::default(),
@@ -1018,6 +1037,8 @@ impl Slot {
             queued: 0,
             skipped: 0,
             told: vec![false; n],
+            from_named: vec![false; n],
+            media_ms: 0.0,
             clock: Instant::now,
         }
     }
@@ -1185,10 +1206,6 @@ impl Slot {
     /// ([`PromptCache::insert_named`]), noted as any save is; the entry's id,
     /// or why it is refused. `copied`: the state is a snapshot taken for it
     /// (`false` for a slot's own state taken as it is).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the fork round (F1) is the caller")
-    )]
     pub(crate) fn keep_named(
         &mut self,
         held: Held,
@@ -1206,7 +1223,10 @@ impl Slot {
     /// any state's does ([`Slot::refresh`]).
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the fork round (F1) is the caller")
+        expect(
+            dead_code,
+            reason = "the engines' own copy stream's caller is a later round"
+        )
     )]
     pub(crate) fn keep_named_pending(
         &mut self,
@@ -1220,10 +1240,6 @@ impl Slot {
     }
 
     /// The notes of a named cache's placing, told to the engine; its id.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the fork round (F1) is the caller")
-    )]
     fn noted(&self, placed: Placed) -> Result<u64, Refused> {
         for note in &placed.notes {
             self.engine.note(note);
@@ -1439,6 +1455,7 @@ impl Slot {
     /// no prefix it shared is noted.
     fn reuse(&mut self, req: &Held, want: bool) -> Result<usize, EngineError> {
         self.refused = None;
+        self.refused_why = None;
         self.gaps[self.cur].arrived((self.clock)());
         let away = self.away.take();
         let sealed = self.sealed[self.cur].take();
@@ -1715,11 +1732,33 @@ impl Slot {
     /// its time that size at the last copy's rate, which is [`cachetail::STALE`]
     /// skips old at most; the read of the rows lost is their number at the
     /// prompt rate.
+    ///
+    /// A slot whose request started from a named cache and did not ask to keep
+    /// its end ([`Slot::set_from_named`]) is asked about on its origin alone
+    /// ([`cachetail::Ask::from_named`]): no term of the trade is read, so the
+    /// bound, the floor, the rates and the arrivals are not needed, only a
+    /// cache state that restores the rest.
     fn tail_ask(
         &self,
         slot: usize,
         gap_ms: Option<f64>,
     ) -> Result<Option<(cachetail::Ask, Lost)>, EngineError> {
+        if self.from_named[slot] {
+            let held = self.held_of(slot);
+            let lost = self.cache.lost_tail(held);
+            if lost.cover_bytes().is_none() {
+                return Ok(None);
+            }
+            let ask = cachetail::Ask {
+                tail: self.tail,
+                held: held.len(),
+                rows: lost.rows,
+                media: lost.media,
+                wait: None,
+                from_named: true,
+            };
+            return Ok(Some((ask, lost)));
+        }
         let Some(ms_per_row) = self.prompt.ms_per_row() else {
             return Ok(None);
         };
@@ -1745,6 +1784,7 @@ impl Slot {
                 copy_est_ms,
                 reread_ms: lost.rows as f64 * ms_per_row,
             }),
+            from_named: false,
         };
         Ok(Some((ask, lost)))
     }
@@ -1766,8 +1806,8 @@ impl Slot {
         if !cachetail::skips(&ask) {
             return Ok(false);
         }
-        if !told && let Some(wait) = ask.wait {
-            self.tail_skipped(slot, at, &lost, wait);
+        if !told {
+            self.tail_skipped(slot, at, &lost, &ask);
         }
         Ok(true)
     }
@@ -1776,12 +1816,14 @@ impl Slot {
     /// ([`Slot::seal`]): the next request is predicted `gap_ms` after the end
     /// (the slot's arrivals' median, 0 with a request queued), so it waits for
     /// what the copy has left. With no history of arrivals the state is copied
-    /// as it always was.
+    /// as it always was, unless its request started from a named cache, which
+    /// needs no arrival to be predicted ([`Slot::tail_ask`]).
     fn tail_skips_seal(&mut self, slot: usize) -> Result<bool, EngineError> {
-        let Some(gap_ms) = self.gaps[slot].predicted_ms(self.queued) else {
+        let gap_ms = self.gaps[slot].predicted_ms(self.queued);
+        if gap_ms.is_none() && !self.from_named[slot] {
             return Ok(false);
-        };
-        self.tail_skips(slot, "seal", Some(gap_ms), false)
+        }
+        self.tail_skips(slot, "seal", gap_ms, false)
     }
 
     /// A state of `slot` the tail rule did not copy: the state that covers
@@ -1789,16 +1831,21 @@ impl Slot {
     /// ([`PromptCache::touch`]), so a prefix a bulk job keeps in use never
     /// ages under the byte budget or `--cache-ttl` for want of a copy; the
     /// skip is counted, ages the copy rate, is marked for the slot's next
-    /// request and noted.
-    fn tail_skipped(&mut self, slot: usize, at: &'static str, lost: &Lost, wait: cachetail::Wait) {
+    /// request and noted, as the trade's skip or as a named cache's
+    /// (`ask.from_named`).
+    fn tail_skipped(&mut self, slot: usize, at: &'static str, lost: &Lost, ask: &cachetail::Ask) {
         self.cache.touch(lost, Instant::now());
         self.skipped += 1;
         self.rate.skipped();
         self.told[slot] = true;
         let positions = self.held_of(slot).len();
-        self.engine.note(&CacheNote::tail_skip(
-            positions, lost.rows, self.tail, at, wait,
-        ));
+        let note = if ask.from_named {
+            CacheNote::named_skip(positions, lost.rows, at)
+        } else {
+            let wait = ask.wait.expect("a state the trade skips has its wait");
+            CacheNote::tail_skip(positions, lost.rows, self.tail, at, wait)
+        };
+        self.engine.note(&note);
     }
 
     /// `state` of what `slot` holds into the prompt cache, timed from `t`;
@@ -2074,6 +2121,7 @@ impl Slot {
         self.cache.remove(p.state());
         let named = pinned.map_or(String::new(), |(id, name)| {
             self.name_fate(NAMED_DROPPED);
+            self.refused_why = Some(format!("the copy of its state failed: {why}"));
             format!(" (the named cache {name:?}, p{id}, is gone with it)")
         });
         self.engine.note(&CacheNote::Skip {
@@ -2165,6 +2213,7 @@ impl Slot {
             ("could not take it back now: it stays cached", NAMED_KEPT)
         };
         self.name_fate(tag);
+        self.refused_why = Some(why.to_string());
         self.engine.note(&CacheNote::Skip {
             positions,
             why: format!(
@@ -2186,6 +2235,8 @@ impl Slot {
         self.cache.remove(state);
         if pinned.is_some() {
             self.name_fate(NAMED_DROPPED);
+            self.refused_why
+                .get_or_insert_with(|| "the copy of its state failed".to_owned());
         }
         self.rows()?.reset()?;
         Ok(None)
@@ -2263,7 +2314,9 @@ impl Slot {
     ) -> Result<(), EngineError> {
         let (feeds, inside) = call_parts(at, at + ids.len(), media, marks)?;
         let held = std::mem::take(&mut self.held);
+        let t = (!feeds.is_empty()).then(Instant::now);
         self.engine.prefill_marked(ids, &feeds, &inside)?;
+        self.media_ms += t.map_or(0.0, ms_since);
         self.held = held;
         self.book(ids, at, &feeds);
         Ok(())
@@ -2336,7 +2389,9 @@ impl Slot {
         let run = ids.len().checked_sub(1).expect("the prompt's last id");
         let (feeds, inside) = call_parts(at, at + run, media, marks)?;
         let held = std::mem::take(&mut self.held);
+        let t = (!feeds.is_empty()).then(Instant::now);
         let g = self.engine.prefill_next(ids, &feeds, &inside, logits)?;
+        self.media_ms += t.map_or(0.0, ms_since);
         self.held = held;
         self.book(ids, at, &feeds);
         Ok(g)
@@ -2608,6 +2663,12 @@ pub(crate) enum LoadRefused {
     },
     /// The room is held by copies that still run.
     Busy,
+    /// The named caches' conversations would pass what they may keep together
+    /// ([`forkjob::MESSAGES_TOTAL_BYTES`]): the same bound a fork keeps.
+    MessagesTooLarge {
+        kept: usize,
+        loading: usize,
+    },
     Fatal(EngineError),
 }
 
@@ -2661,10 +2722,12 @@ impl Slot {
         self.saving[slot] = Some(pending.clone());
         Ok(Saveable {
             slot: Some(slot),
+            id: None,
             name: None,
             held: self.held.clone(),
             state: Arc::clone(pending.state()),
             parent: None,
+            meta: None,
             copy: Some(pending),
         })
     }
@@ -2693,7 +2756,7 @@ impl Slot {
         }
         if !overwrite {
             for i in &incoming {
-                if let Some(id) = self.cache.named_id(&i.name) {
+                if let Some(id) = self.cache.id_named(&i.name) {
                     return Err(LoadRefused::Exists {
                         name: i.name.clone(),
                         id,
@@ -2701,18 +2764,40 @@ impl Slot {
                 }
             }
         }
+        // The conversations the entries bring count against the bound a fork keeps, beside those of the
+        // caches that stay (a name this load replaces leaves its own out).
+        let loading: usize = incoming
+            .iter()
+            .filter_map(|i| i.meta.as_ref())
+            .map(|m| m.messages_bytes)
+            .sum();
+        let keys: std::collections::HashSet<String> =
+            incoming.iter().map(|i| cache_name_key(&i.name)).collect();
+        let kept = self.cache.messages_bytes_but(&keys);
+        if kept + loading > forkjob::MESSAGES_TOTAL_BYTES {
+            return Err(LoadRefused::MessagesTooLarge { kept, loading });
+        }
         let mut taken = Vec::with_capacity(incoming.len());
         for i in incoming {
             let n = i.held.ids.len();
             match self.engine.read_saved(i.bytes, n) {
-                Ok(state) => taken.push((i.name, i.held, state, i.parent)),
+                Ok(state) => taken.push(LoadTaken {
+                    name: i.name,
+                    held: i.held,
+                    state,
+                    parent: i.parent,
+                    parent_digest: i.parent_digest,
+                    digest: i.digest,
+                    meta: i.meta,
+                }),
                 Err(StateError::Engine(e)) => return Err(LoadRefused::Fatal(e)),
                 Err(why) => return Err(LoadRefused::Engine { name: i.name, why }),
             }
         }
-        let names: std::collections::HashSet<&str> = taken.iter().map(|t| t.0.as_str()).collect();
+        let names: std::collections::HashSet<&str> =
+            taken.iter().map(|t| t.name.as_str()).collect();
         let pinned = self.cache.pinned_bytes_but(&names);
-        let bytes: u64 = taken.iter().map(|t| t.2.n_bytes()).sum();
+        let bytes: u64 = taken.iter().map(|t| t.state.n_bytes()).sum();
         if pinned + bytes > self.cache.budget() {
             return Err(LoadRefused::OverBudget {
                 pinned,
@@ -2725,8 +2810,21 @@ impl Slot {
         }
         let mut placed: Vec<Filed> = Vec::with_capacity(taken.len());
         let mut evicted: Vec<Evicted> = Vec::new();
-        for (name, held, state, parent) in taken {
+        // The children whose parent is a file entry: linked once every entry of the load is in, so that a
+        // file that lists a child before its parent links as one that does not.
+        let mut links: Vec<(u64, String, String)> = Vec::new();
+        for LoadTaken {
+            name,
+            held,
+            state,
+            parent,
+            parent_digest,
+            digest,
+            meta,
+        } in taken
+        {
             let (tokens, bytes) = (held.ids.len(), state.n_bytes());
+            let parent_name = parent.as_ref().map(|p| p.name.clone());
             let prefixes = crate::promptcache::keeps_prefixes(&*state, tokens, |n| n);
             let naming = Naming {
                 name: name.clone(),
@@ -2750,8 +2848,18 @@ impl Slot {
                             });
                         }
                     }
+                    let id = p.id.expect("a named state is kept or refused");
+                    self.cache.file_in(id, digest);
+                    if let Some(meta) = meta {
+                        self.cache.annotate(id, meta);
+                    }
+                    if let Some(parent) = parent_name
+                        && !parent_digest.is_empty()
+                    {
+                        links.push((id, parent, parent_digest));
+                    }
                     placed.push(Filed {
-                        id: p.id.expect("a named state is kept or refused"),
+                        id,
                         name,
                         tokens,
                         bytes,
@@ -2778,8 +2886,22 @@ impl Slot {
                 }
             }
         }
+        for (child, parent, digest) in links {
+            self.cache.link_filed_parent(child, &parent, &digest);
+        }
         Ok(FileLoad { placed, evicted })
     }
+}
+
+/// An entry of a load whose state the engine has taken ([`Slot::cache_load`]).
+struct LoadTaken {
+    name: String,
+    held: Held,
+    state: Arc<dyn Saved>,
+    parent: Option<Parent>,
+    parent_digest: String,
+    digest: String,
+    meta: Option<NamedMeta>,
 }
 
 /// What a cache file's load did on the engine thread ([`Slot::cache_load`]).

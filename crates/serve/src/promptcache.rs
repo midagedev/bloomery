@@ -41,9 +41,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use serde_json::{Map, Value};
+
 use crate::engine::{CacheNote, Pending, Saved};
 use crate::media::{Held, common_prefix, keep_whole_spans};
-use crate::slotfile::{NameError, valid_cache_name};
+use crate::slotfile::{NameError, cache_name_key, valid_cache_name};
 
 struct Entry {
     /// Names the state for `GET /cache` and `POST /cache/clear` (`p<id>`):
@@ -62,6 +64,40 @@ struct Entry {
     parent: Option<Parent>,
     /// Exempt from every way the cache drops a state by itself.
     pinned: bool,
+    /// What a request that starts from the name needs of it ([`NamedMeta`]),
+    /// set by [`PromptCache::annotate`] once a fork made the entry.
+    meta: Option<Arc<NamedMeta>>,
+    /// The digest of the cache file's entry this state was loaded from
+    /// ([`Incoming::digest`]); `None` for a state a request or a fork made. A
+    /// file's child names its parent by name and this digest, so a child
+    /// loaded after its parent finds it ([`PromptCache::link_filed_parent`]).
+    filed: Option<String>,
+}
+
+/// What the HTTP threads read of a named cache to start a request from it by
+/// name (the `cache` field): the ids and image spans the state holds, to check
+/// that a request's prompt starts with them before any engine work, and the
+/// conversation that made them, which the request's own messages follow.
+/// Shared by [`Arc`], so the listing the engine thread publishes
+/// ([`Listed::meta`]) carries a pointer, never a copy of the messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NamedMeta {
+    /// What the state holds.
+    pub held: Held,
+    /// The conversation the cache was made from, as the OpenAI chat route
+    /// takes it (a fork's parent's messages and its own); `None` for a cache
+    /// made from a slot's sequence or a raw prompt, which no conversation
+    /// renders.
+    pub messages: Option<Arc<[Value]>>,
+    /// The bytes of the messages' JSON text, which the messages' bound counts.
+    pub messages_bytes: usize,
+    pub label: Option<String>,
+    /// The positions the fork that made it appended to its parent's.
+    pub appended: usize,
+    /// The request fields that change how the template renders the prefix
+    /// (`tools`, `chat_template_kwargs`) the fork was made with, which a child
+    /// fork renders with too.
+    pub render: Option<Arc<Map<String, Value>>>,
 }
 
 /// What a named cache was made from.
@@ -234,6 +270,9 @@ pub(crate) struct Listed {
     /// a host state is a flat copy, no [`Saved`] reports sharing, and a 0 here
     /// would claim a fact nobody measured.
     pub shared_bytes: Option<u64>,
+    /// What a request starting from the name reads ([`NamedMeta`]); `None` for
+    /// an unnamed state and for a name nothing annotated.
+    pub meta: Option<Arc<NamedMeta>>,
 }
 
 /// A state that left the cache by name ([`PromptCache::drain`]).
@@ -356,6 +395,7 @@ impl PromptCache {
                     .map(|p| p.id.is_some_and(|id| alive.contains(&id))),
                 pinned: e.pinned,
                 shared_bytes: None,
+                meta: e.meta.clone(),
             })
             .collect()
     }
@@ -539,7 +579,15 @@ impl PromptCache {
             let kept = keep_whole_spans(req, common.min(last), |n| e.state.keepable(n));
             if kept > best.map_or(floor, |b| b.kept)
                 || best.is_some_and(|b| {
-                    kept == b.kept && e.pending.is_none() && self.entries[b.index].pending.is_some()
+                    let held = &self.entries[b.index];
+                    kept == b.kept
+                        && ((e.pending.is_none() && held.pending.is_some())
+                            // Of equals that both landed (or both run), a named
+                            // cache is the pick, whatever is more recent: the
+                            // one the user made stays what a request starts from.
+                            || (e.pending.is_some() == held.pending.is_some()
+                                && e.pinned
+                                && !held.pinned))
                 })
             {
                 best = Some(Pick {
@@ -854,12 +902,12 @@ impl PromptCache {
         if let Some(n) = &naming {
             valid_cache_name(&n.name).map_err(Refused::BadName)?;
             // Two names that differ only in letter case are one name: they are
-            // one file on macOS and Windows (`to_lowercase()` forms).
-            let lowered = n.name.to_lowercase();
+            // one file on macOS and Windows ([`cache_name_key`]).
+            let key = cache_name_key(&n.name);
             if let Some(i) = self
                 .entries
                 .iter()
-                .position(|e| e.name.as_ref().is_some_and(|x| x.to_lowercase() == lowered))
+                .position(|e| e.name.as_ref().is_some_and(|x| cache_name_key(x) == key))
             {
                 if !n.overwrite {
                     return Err(Refused::Exists {
@@ -968,6 +1016,8 @@ impl PromptCache {
             name,
             parent,
             pinned,
+            meta: None,
+            filed: None,
         });
         notes.push(CacheNote::Save {
             positions,
@@ -983,6 +1033,115 @@ impl PromptCache {
             id: Some(id),
             notes,
         })
+    }
+}
+
+/// What the fork route and the `cache` field ask of the named caches.
+impl PromptCache {
+    /// Attaches `meta` to the entry `id`, which a fork just made: false when
+    /// the cache no longer holds it. The listing changes, so the view is
+    /// published again.
+    pub(crate) fn annotate(&mut self, id: u64, meta: NamedMeta) -> bool {
+        let Some(e) = self.entries.iter_mut().find(|e| e.id == id) else {
+            return false;
+        };
+        e.meta = Some(Arc::new(meta));
+        self.changes += 1;
+        true
+    }
+
+    /// Records that the entry `id`, which a load just placed, is the file entry of `digest`
+    /// ([`Incoming::digest`]).
+    pub(crate) fn file_in(&mut self, id: u64, digest: String) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+            e.filed = Some(digest);
+            self.changes += 1;
+        }
+    }
+
+    /// Makes the entry `child`, which a load just placed with a parent that the cache did not hold
+    /// ([`Parent::id`] `None`), the child of the entry named `parent` that was loaded from the file entry of
+    /// `digest`: the one this file's child was made from, whether it came in the same load or an earlier
+    /// one. False (the parent stays gone) when no entry of that name and digest is held, so a parent
+    /// replaced by another entry of the name is not taken for the one the child was made from.
+    pub(crate) fn link_filed_parent(&mut self, child: u64, parent: &str, digest: &str) -> bool {
+        let Some(found) = self
+            .entries
+            .iter()
+            .find(|e| e.name.as_deref() == Some(parent) && e.filed.as_deref() == Some(digest))
+            .map(|e| e.id)
+        else {
+            return false;
+        };
+        let Some(e) = self.entries.iter_mut().find(|e| e.id == child) else {
+            return false;
+        };
+        let Some(p) = e.parent.as_mut() else {
+            return false;
+        };
+        p.id = Some(found);
+        self.changes += 1;
+        true
+    }
+
+    /// The positions of the pinned entry `id`, `None` when the cache holds no
+    /// pinned entry of that id (it was cleared, replaced or never pinned).
+    pub(crate) fn pinned_tokens(&self, id: u64) -> Option<usize> {
+        self.entries
+            .iter()
+            .find(|e| e.id == id && e.pinned)
+            .map(|e| e.held.ids.len())
+    }
+
+    /// The bytes of JSON text the named caches' messages hold, which a fork's
+    /// bound counts; `without`: the entry of this name (case folded), the one
+    /// a fork that overwrites it replaces, is left out.
+    pub(crate) fn messages_bytes(&self, without: Option<&str>) -> usize {
+        let key = without.map(cache_name_key);
+        self.entries
+            .iter()
+            .filter(|e| {
+                key.as_deref()
+                    .is_none_or(|k| e.name.as_ref().is_none_or(|n| cache_name_key(n) != k))
+            })
+            .filter_map(|e| e.meta.as_ref())
+            .map(|m| m.messages_bytes)
+            .sum()
+    }
+
+    /// The bytes of JSON text the named caches' messages hold but for the caches whose names (as
+    /// [`cache_name_key`] folds them) are in `keys`: what stays beside the caches a load replaces.
+    pub(crate) fn messages_bytes_but(&self, keys: &HashSet<String>) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.name
+                    .as_ref()
+                    .is_none_or(|n| !keys.contains(&cache_name_key(n)))
+            })
+            .filter_map(|e| e.meta.as_ref())
+            .map(|m| m.messages_bytes)
+            .sum()
+    }
+
+    /// The host bytes of the cache named `name` (case folded), 0 when none is.
+    pub(crate) fn bytes_named(&self, name: &str) -> u64 {
+        let key = cache_name_key(name);
+        self.entries
+            .iter()
+            .find(|e| e.name.as_ref().is_some_and(|n| cache_name_key(n) == key))
+            .map_or(0, |e| e.state.n_bytes())
+    }
+
+    /// The id of the cache named `name`, letter case folded as names are
+    /// ([`PromptCache::insert_named`]): the one a fork of that name would
+    /// find taken.
+    pub(crate) fn id_named(&self, name: &str) -> Option<u64> {
+        let key = cache_name_key(name);
+        self.entries
+            .iter()
+            .find(|e| e.name.as_ref().is_some_and(|n| cache_name_key(n) == key))
+            .map(|e| e.id)
     }
 }
 
@@ -1004,10 +1163,16 @@ pub(crate) fn keeps_prefixes(
 pub(crate) struct Saveable {
     /// The slot a snapshot is of.
     pub slot: Option<usize>,
+    /// The cache entry this is, `None` for a slot's snapshot: a child's `parent.id` names the entry a file's
+    /// parent link is made to.
+    pub id: Option<u64>,
     pub name: Option<String>,
     pub held: Held,
     pub state: Arc<dyn Saved>,
     pub parent: Option<Parent>,
+    /// What a fork kept beside the state ([`NamedMeta`]): the file keeps it, so that the entry loaded back is
+    /// the one the fork made.
+    pub meta: Option<Arc<NamedMeta>>,
     /// The state's copy, when it may still run ([`Engine::snapshot_begin`]): its bytes are read only after
     /// the copy's flight has landed (`Flight::wait`, which any thread may call).
     pub copy: Option<Pending>,
@@ -1020,7 +1185,15 @@ pub(crate) struct Incoming {
     pub held: Held,
     /// The engine's bytes of the state (`Saved::write_state`'s), the entry's header not among them.
     pub bytes: Vec<u8>,
+    /// The entry's own digest in the file ([`crate::cachefile::Entry::digest`]): what a child's `parent_digest`
+    /// names.
+    pub digest: String,
+    /// The parent the file names (its `id` is `None`: the cache has not placed it), and the digest it gives
+    /// for the parent entry; `""` where the file's parent was not in the file when it was saved.
     pub parent: Option<Parent>,
+    pub parent_digest: String,
+    /// What the fork that made the entry kept beside its state, when the file says a fork made it.
+    pub meta: Option<NamedMeta>,
 }
 
 /// A state a cache file's load put into the cache.
@@ -1037,14 +1210,6 @@ pub(crate) struct Filed {
 }
 
 impl PromptCache {
-    /// The id of the cache named `name`, whether or not it is pinned (every named cache is).
-    pub(crate) fn named_id(&self, name: &str) -> Option<u64> {
-        self.entries
-            .iter()
-            .find(|e| e.name.as_deref() == Some(name))
-            .map(|e| e.id)
-    }
-
     /// The named states of `names` (or of every name, `None`), least recently used first within the
     /// order given, shared not copied, and how many states have no name (a cache file keeps named
     /// states alone). A name the cache does not hold is the `Err`.
@@ -1054,10 +1219,12 @@ impl PromptCache {
     ) -> Result<(Vec<Saveable>, usize), &'n str> {
         let make = |e: &Entry| Saveable {
             slot: None,
+            id: Some(e.id),
             name: e.name.clone(),
             held: e.held.clone(),
             state: Arc::clone(&e.state),
             parent: e.parent.clone(),
+            meta: e.meta.clone(),
             copy: e.pending.clone(),
         };
         match names {
@@ -2325,3 +2492,8 @@ mod tests {
 #[cfg(test)]
 #[path = "promptcache_name_tests.rs"]
 mod name_tests;
+
+/// What a fork keeps beside a named state, and the pick of a pinned state among equals.
+#[cfg(test)]
+#[path = "promptcache_fork_tests.rs"]
+mod fork_tests;

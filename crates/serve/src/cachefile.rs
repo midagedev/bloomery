@@ -36,8 +36,9 @@
 //! digest and the two token limits). A bare slot file cannot name an encoder: one that holds an image spans
 //! lists with no encoder and [`Listing::check_identity`] refuses it by `encoder`. Each entry carries its `name`
 //! (the cache name rule, `slotfile::valid_cache_name`: 1 to [`ENTRY_NAME_MAX`] bytes of a plain file name,
-//! no format character, not spelled as an id; and unique in the file), its `parent` (`{name, digest}`: the parent entry's own `digest`), `pinned`, `messages`, its image
-//! spans and its own `digest`.
+//! no format character, not spelled as an id; and unique in the file), its `parent` (`{name, digest}`: the parent entry's own `digest`), `pinned`, `messages`, `fork`
+//! ([`ForkRecord`]: the `label`, the positions it `appended` and the `render` fields of the fork that made it,
+//! written and returned as given), its image spans and its own `digest`.
 //!
 //! **`messages` is opaque.** It is the caller's JSON, kept as the text it was given ([`Messages`]); this module
 //! checks only that it is one JSON array (or absent: `null` and a scalar are no messages) of bounded depth and
@@ -103,7 +104,11 @@ use crate::media::{Held, ImageKey, MediaSpan};
 use crate::slotfile;
 
 /// The layout above. A file of another version is refused by name, never read.
-pub const CONTAINER_VERSION: u32 = 1;
+///
+/// 2 (2026-12-08): an entry may carry `fork`, what a fork kept beside the state ([`ForkRecord`]), so that a
+/// named cache saved and loaded back is still what the fork made. Version 1 files (the first, never
+/// released, layout) are refused as `cache_version`; none is read as an entry that was not a fork's.
+pub const CONTAINER_VERSION: u32 = 2;
 /// What a cache file's name ends in; the caller's name never carries it.
 pub const SUFFIX: &str = ".bcache";
 /// The bytes one checksum covers: an entry's bytes are cut into chunks of this size from its first byte.
@@ -415,8 +420,8 @@ fn cut(s: &str) -> String {
     s.chars().take(SHOWN_MAX).collect()
 }
 
-/// The part of an entry that takes the most of a manifest: which entry, which field (`messages`, or `media` at
-/// `MEDIA_SPAN_TEXT_MIN` bytes a span), and how many bytes of the manifest it is.
+/// The part of an entry that takes the most of a manifest: which entry, which field (`messages`, `fork`, or
+/// `media` at `MEDIA_SPAN_TEXT_MIN` bytes a span), and how many bytes of the manifest it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Largest {
     pub entry: usize,
@@ -426,10 +431,10 @@ pub struct Largest {
 
 fn largest_note(largest: &Option<Largest>) -> String {
     largest.map_or_else(String::new, |l| {
-        let hint = if l.field == "messages" {
-            "image data belongs in `media`, not in `messages`"
-        } else {
-            "an entry that holds fewer images, or a smaller context, fits"
+        let hint = match l.field {
+            "messages" => "image data belongs in `media`, not in `messages`",
+            "fork" => "a fork made with less in its `tools` and `chat_template_kwargs` fits",
+            _ => "an entry that holds fewer images, or a smaller context, fits",
         };
         format!(
             "; entry {}'s `{}` is the largest, {} bytes; {hint}",
@@ -804,6 +809,28 @@ pub struct Parent {
     pub digest: String,
 }
 
+/// What a fork kept beside an entry's state, as the caller gave it: written and returned as given, never read
+/// here. `label` is free text, `appended` the positions the fork added to its parent's, `render` the request
+/// fields that change how the template renders the prefix (`tools`, `chat_template_kwargs`) as JSON text: a
+/// string here, so the container holds no tree of it. Together they count against the manifest's bound
+/// ([`MANIFEST_MAX`]) as the text they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkRecord {
+    pub label: Option<String>,
+    pub appended: u64,
+    pub render: Option<String>,
+}
+
+impl ForkRecord {
+    /// The bytes of text the record holds, which the manifest's room counts.
+    fn text_bytes(&self) -> u64 {
+        len64(
+            self.label.as_ref().map_or(0, String::len)
+                + self.render.as_ref().map_or(0, String::len),
+        )
+    }
+}
+
 /// An entry's `messages`: the caller's JSON, held as the text it was given. It is opaque to this module: the
 /// text is checked to be well-formed JSON nested no deeper than [`MESSAGES_DEPTH_MAX`] and is never expanded
 /// into a tree here, on a listing or an open. A reader that wants the tree asks for it
@@ -882,10 +909,13 @@ pub struct EntrySpec {
     /// The messages the entry's prompt was made from, as the caller's JSON: kept as the text it was given
     /// ([`Messages`]), at most [`MESSAGES_MAX`] bytes. Image data belongs in `media`, not here.
     pub messages: Option<Messages>,
+    /// What the fork that made the entry kept beside its state ([`ForkRecord`]); `None` for an entry no fork
+    /// made.
+    pub fork: Option<ForkRecord>,
 }
 
 impl EntrySpec {
-    /// An entry of `kind` with no name, parent or messages, not pinned.
+    /// An entry of `kind` with no name, parent, messages or fork record, not pinned.
     #[must_use]
     pub fn new(kind: EntryKind) -> EntrySpec {
         EntrySpec {
@@ -894,6 +924,7 @@ impl EntrySpec {
             parent: None,
             pinned: false,
             messages: None,
+            fork: None,
         }
     }
 }
@@ -979,9 +1010,19 @@ pub struct Manifest {
     pub build: Build,
     pub identity: Identity,
     pub entries: Vec<Entry>,
+    /// What the forks that made entries kept beside their states ([`ForkRecord`]), by the entry's index,
+    /// ascending: a side list, not a field of [`Entry`], so that a listing of tens of thousands of entries that
+    /// no fork made holds nothing for them (`tests/bounds.rs`).
+    pub forks: Vec<(usize, ForkRecord)>,
 }
 
 impl Manifest {
+    /// The record of the fork that made entry `entry`; `None` for an entry no fork made.
+    #[must_use]
+    pub fn fork_of(&self, entry: usize) -> Option<&ForkRecord> {
+        fork_in(&self.forks, entry)
+    }
+
     /// Whether any entry holds an image, which the identity check then needs the encoder for.
     #[must_use]
     pub fn has_media(&self) -> bool {
@@ -1008,9 +1049,13 @@ impl Manifest {
 }
 
 /// The part of an entry that takes the most of the manifest (the first of several as large): an entry's
-/// `messages` at their text's bytes, its `media` at [`MEDIA_SPAN_TEXT_MIN`] bytes a span (their least). `None`
-/// when no entry has either.
-fn largest_part(entries: &[Entry]) -> Option<Largest> {
+/// `messages` and `fork` at their text's bytes, its `media` at [`MEDIA_SPAN_TEXT_MIN`] bytes a span (their
+/// least). `None` when no entry has any.
+fn fork_in(forks: &[(usize, ForkRecord)], entry: usize) -> Option<&ForkRecord> {
+    forks.iter().find(|(i, _)| *i == entry).map(|(_, f)| f)
+}
+
+fn largest_part(entries: &[Entry], forks: &[(usize, ForkRecord)]) -> Option<Largest> {
     entries
         .iter()
         .enumerate()
@@ -1020,12 +1065,17 @@ fn largest_part(entries: &[Entry]) -> Option<Largest> {
                 field: "messages",
                 bytes: len64(m.as_str().len()),
             });
+            let fork = fork_in(forks, entry).map(|f| Largest {
+                entry,
+                field: "fork",
+                bytes: f.text_bytes(),
+            });
             let media = (!e.media.is_empty()).then(|| Largest {
                 entry,
                 field: "media",
                 bytes: len64(e.media.len()) * MEDIA_SPAN_TEXT_MIN,
             });
-            [messages, media].into_iter().flatten()
+            [messages, fork, media].into_iter().flatten()
         })
         .fold(None, |best: Option<Largest>, this| match best {
             Some(b) if b.bytes >= this.bytes => best,
@@ -1065,29 +1115,30 @@ impl Serialize for ManifestOut<'_> {
         map.serialize_entry("model", &model)?;
         map.serialize_entry("server", &json!({ "ctx": id.ctx }))?;
         map.serialize_entry("state_format", &id.state_format)?;
-        map.serialize_entry("entries", &EntriesOut(&m.entries))?;
+        map.serialize_entry("entries", &EntriesOut(&m.entries, &m.forks))?;
         map.end()
     }
 }
 
-struct EntriesOut<'a>(&'a [Entry]);
+struct EntriesOut<'a>(&'a [Entry], &'a [(usize, ForkRecord)]);
 
 impl Serialize for EntriesOut<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut seq = s.serialize_seq(Some(self.0.len()))?;
-        for e in self.0 {
-            seq.serialize_element(&EntryOut(e))?;
+        for (i, e) in self.0.iter().enumerate() {
+            seq.serialize_element(&EntryOut(e, fork_in(self.1, i)))?;
         }
         seq.end()
     }
 }
 
-/// One entry as it is written: its fields as a JSON object, then `messages` as the text it was given.
-struct EntryOut<'a>(&'a Entry);
+/// One entry as it is written: its fields as a JSON object, then `messages` as the text it was given, then the
+/// record of the fork that made it.
+struct EntryOut<'a>(&'a Entry, Option<&'a ForkRecord>);
 
 impl Serialize for EntryOut<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let e = self.0;
+        let (e, fork) = (self.0, self.1);
         let (kind, slot) = match e.kind {
             EntryKind::Slot(i) => ("slot", json!(i)),
             EntryKind::Prompt => ("prompt", Value::Null),
@@ -1116,6 +1167,17 @@ impl Serialize for EntryOut<'_> {
         }
         if let Some(m) = &e.messages {
             map.serialize_entry("messages", &*m.0)?;
+        }
+        if let Some(f) = fork {
+            let mut record = serde_json::Map::new();
+            if let Some(label) = &f.label {
+                record.insert("label".to_owned(), json!(label));
+            }
+            record.insert("appended".to_owned(), json!(f.appended));
+            if let Some(render) = &f.render {
+                record.insert("render".to_owned(), json!(render));
+            }
+            map.serialize_entry("fork", &record)?;
         }
         map.end()
     }
@@ -1202,8 +1264,10 @@ const ENTRY_KEYS: &[&str] = &[
     "name",
     "parent",
     "messages",
+    "fork",
 ];
 const PARENT_KEYS: &[&str] = &["name", "digest"];
+const FORK_KEYS: &[&str] = &["label", "appended", "render"];
 const SPAN_KEYS: &[&str] = &["at", "len", "key"];
 
 /// A JSON object read key by key. Only the keys of its level are kept, each as the text of its value, so
@@ -1662,6 +1726,7 @@ fn parse_manifest(bytes: Vec<u8>, entries_room: u64) -> Result<Manifest, Unreada
     o.done()?;
     let crc_max = usize::try_from(chunks_of(entries_room)).unwrap_or(usize::MAX);
     let entry_cap = usize::try_from(entries_room / FRAME_LEN).unwrap_or(usize::MAX);
+    let mut forks = Vec::new();
     let entries = each_of(
         &raw_entries,
         "entries",
@@ -1669,7 +1734,7 @@ fn parse_manifest(bytes: Vec<u8>, entries_room: u64) -> Result<Manifest, Unreada
         "the file has room for no more",
         ENTRY_KEYS,
         |i| format!("entries[{i}]."),
-        |i, o| parse_entry(o, i, crc_max),
+        |i, o| parse_entry(o, i, crc_max, &mut forks),
     )?;
     Ok(Manifest {
         created_unix,
@@ -1686,6 +1751,7 @@ fn parse_manifest(bytes: Vec<u8>, entries_room: u64) -> Result<Manifest, Unreada
             state_format,
         },
         entries,
+        forks,
     })
 }
 
@@ -1703,7 +1769,14 @@ fn parse_span(mut s: Obj) -> Result<MediaSpan, String> {
     Ok(span)
 }
 
-fn parse_entry(mut o: Obj, i: usize, crc_max: usize) -> Result<Entry, String> {
+/// Entry `i` of the manifest from its object `o`; the record of the fork that made it, if one did, goes to
+/// `forks`.
+fn parse_entry(
+    mut o: Obj,
+    i: usize,
+    crc_max: usize,
+    forks: &mut Vec<(usize, ForkRecord)>,
+) -> Result<Entry, String> {
     let kind = match o.string("kind")?.as_str() {
         "slot" => EntryKind::Slot(o.u64("slot")?),
         "prompt" => match o.take("slot")?.get() {
@@ -1765,6 +1838,15 @@ fn parse_entry(mut o: Obj, i: usize, crc_max: usize) -> Result<Entry, String> {
             }
         },
     };
+    if let Some(mut f) = o.opt_object("fork", FORK_KEYS)? {
+        let record = ForkRecord {
+            label: f.opt_string("label")?,
+            appended: f.u64("appended")?,
+            render: f.opt_string("render")?,
+        };
+        f.done()?;
+        forks.push((i, record));
+    }
     o.done()?;
     Ok(Entry {
         kind,
@@ -2093,6 +2175,10 @@ pub fn held_bytes(l: &Listing) -> u64 {
                         .as_ref()
                         .map_or(0, |p| p.name.capacity() + p.digest.capacity())
                     + e.messages.as_ref().map_or(0, |m| m.as_str().len());
+            }
+            n += m.forks.capacity() * size_of::<(usize, ForkRecord)>();
+            for (_, f) in &m.forks {
+                n += usize::try_from(f.text_bytes()).unwrap_or(usize::MAX);
             }
             n
         }
@@ -2961,8 +3047,10 @@ pub struct CacheWriter {
     build: Build,
     created_unix: u64,
     entries: Vec<Entry>,
-    /// The bytes the entries begun so far take of the manifest at the least (their `messages` and their `media`
-    /// at [`MEDIA_SPAN_TEXT_MIN`] bytes a span): a lower bound of the manifest.
+    /// The fork records of the entries finished so far, by index ([`Manifest::forks`]).
+    forks: Vec<(usize, ForkRecord)>,
+    /// The bytes the entries begun so far take of the manifest at the least (their `messages`, their `fork`
+    /// records and their `media` at [`MEDIA_SPAN_TEXT_MIN`] bytes a span): a lower bound of the manifest.
     manifest_floor: u64,
 }
 
@@ -2984,6 +3072,13 @@ pub struct Saved {
 }
 
 impl CacheWriter {
+    /// The digest of the entry finished last ([`Entry::digest`]), which a later entry names as its parent's;
+    /// `None` before any entry is finished.
+    #[must_use]
+    pub fn last_digest(&self) -> Option<&str> {
+        self.entries.last().map(|e| e.digest.as_str())
+    }
+
     /// Starts an entry: writes its length word and its `BLMSLOT` v2 header (`held`'s ids and image spans,
     /// under the identity's vocabulary), and returns the writer the engine's state goes to. The state is
     /// written to it as a `Write`, in any pieces; the entry is whole at [`EntryWriter::finish`].
@@ -3039,24 +3134,30 @@ impl CacheWriter {
                 max: len64(MESSAGES_MAX),
             });
         }
-        // The manifest holds at least the messages and the spans of every entry: past the cap already, no later
-        // entry can bring it under, and the bytes of this one's state are not worth writing.
+        // The manifest holds at least the messages, the fork records and the spans of every entry: past the cap
+        // already, no later entry can bring it under, and the bytes of this one's state are not worth writing.
+        let fork_bytes = spec.fork.as_ref().map_or(0, ForkRecord::text_bytes);
         let media_bytes = len64(held.media.len()) * MEDIA_SPAN_TEXT_MIN;
         let so_far = self
             .manifest_floor
             .saturating_add(messages_bytes)
+            .saturating_add(fork_bytes)
             .saturating_add(media_bytes);
         if so_far > MANIFEST_MAX {
-            let this = [(messages_bytes, "messages"), (media_bytes, "media")]
-                .into_iter()
-                .filter(|&(bytes, _)| bytes > 0)
-                .max_by_key(|&(bytes, _)| bytes)
-                .map(|(bytes, field)| Largest {
-                    entry,
-                    field,
-                    bytes,
-                });
-            let before = largest_part(&self.entries);
+            let this = [
+                (messages_bytes, "messages"),
+                (fork_bytes, "fork"),
+                (media_bytes, "media"),
+            ]
+            .into_iter()
+            .filter(|&(bytes, _)| bytes > 0)
+            .max_by_key(|&(bytes, _)| bytes)
+            .map(|(bytes, field)| Largest {
+                entry,
+                field,
+                bytes,
+            });
+            let before = largest_part(&self.entries, &self.forks);
             let largest = match (before, this) {
                 (Some(b), Some(t)) if b.bytes >= t.bytes => Some(b),
                 (_, this) => this,
@@ -3134,6 +3235,7 @@ impl CacheWriter {
             build,
             created_unix,
             entries,
+            forks,
             ..
         } = self;
         let manifest = Manifest {
@@ -3141,6 +3243,7 @@ impl CacheWriter {
             build,
             identity,
             entries,
+            forks,
         };
         let json = manifest.to_json().map_err(|e| CacheError::Io {
             op: "manifest",
@@ -3151,7 +3254,7 @@ impl CacheWriter {
             return Err(CacheError::ManifestTooLarge {
                 bytes: len64(json.len()),
                 max: MANIFEST_MAX,
-                largest: largest_part(&manifest.entries),
+                largest: largest_part(&manifest.entries, &manifest.forks),
             });
         }
         let mut trailer = [0u8; TRAILER_BYTES];
@@ -3265,6 +3368,9 @@ impl EntryWriter {
             crcs,
         } = self;
         let digest = entry_digest(tokens, len, &crcs, &media);
+        if let Some(fork) = spec.fork {
+            w.forks.push((w.entries.len(), fork));
+        }
         w.entries.push(Entry {
             kind: spec.kind,
             tokens,
@@ -3501,6 +3607,7 @@ impl CacheRoot {
             build,
             created_unix: opts.created_unix,
             entries: Vec::new(),
+            forks: Vec::new(),
             manifest_floor: 0,
         })
     }

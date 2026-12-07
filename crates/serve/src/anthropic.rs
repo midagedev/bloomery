@@ -58,12 +58,14 @@ use std::net::TcpStream;
 
 use serde_json::{Map, Value, json};
 
+use super::fork::{self, CacheError};
 use super::{
     ApiError, ChatPlan, Client, JSON, RETRY_AFTER_SECS, State, body, chat_input, chat_plan,
-    engine_error, error_body, get_i, invalid, json_type, note_unnamed_blocks, run_gen, run_whole,
-    scores, send_json, tool_markup_error,
+    engine_error, error_body, get_i, invalid, json_type, note_unnamed_blocks, run_gen,
+    run_whole_asking, scores, send_json, tool_markup_error,
 };
 use crate::dsml::{Message, ToolCall};
+use crate::genloop::forkjob::CacheAsk;
 use crate::genloop::{Event, GenError, Outcome, StopKind, Timings};
 use crate::http::{self, EventStream, Request};
 
@@ -75,28 +77,32 @@ const CCH_LEN: usize = 5;
 
 /// `POST /v1/messages`.
 pub(super) fn messages(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
-    let parsed = body(req).and_then(|b| {
+    let parsed = body(req).map_err(CacheError::from).and_then(|b| {
         let mut chat = to_chat(&b, true)?;
         let unkept = unkept_budget(state, &mut chat);
+        // `cache`: the request is the item after a named cache's conversation,
+        // or the whole conversation ([`fork`]).
+        let asked = fork::resolve(state, b.get("cache"), &mut chat)?;
         // Anthropic has no `reasoning_format`: the chat path's default, which
         // splits the think span off into the thinking block.
         let mut plan = chat_plan(state, &chat, None)?;
+        fork::check_prefix(asked.as_ref(), &plan.input)?;
         scores::attach(&b, std::slice::from_mut(&mut plan.p))?;
-        Ok((Ids::new(state, &b), plan, unkept))
+        Ok((Ids::new(state, &b), plan, unkept, asked.map(|a| a.ask())))
     });
-    let (ids, plan) = match parsed {
-        Ok((ids, plan, unkept)) => {
+    let (ids, plan, ask) = match parsed {
+        Ok((ids, plan, unkept, ask)) => {
             if let Some(budget) = unkept {
                 state.shared.note(unkept_line(&ids, budget));
             }
-            (ids, plan)
+            (ids, plan, ask)
         }
-        Err(e) => return send_error(w, req, &e),
+        Err(e) => return fork::send_anthropic(w, req, &e),
     };
     if plan.p.stream {
-        stream(state, req, w, &ids, plan)
+        stream(state, req, w, &ids, plan, ask)
     } else {
-        whole(state, req, w, &ids, plan)
+        whole(state, req, w, &ids, plan, ask)
     }
 }
 
@@ -649,6 +655,7 @@ fn whole(
     w: &mut TcpStream,
     ids: &Ids,
     plan: ChatPlan,
+    ask: Option<CacheAsk>,
 ) -> io::Result<bool> {
     let ChatPlan {
         p,
@@ -656,7 +663,7 @@ fn whole(
         prompt,
         mut parser,
     } = plan;
-    let (o, _) = match run_whole(state, &prompt_ids, prompt, &p, req, w)? {
+    let (o, _) = match run_whole_asking(state, &prompt_ids, prompt, &p, req, w, ask)? {
         Err(e) => return send_error(w, req, &e),
         Ok(done) => done,
     };
@@ -890,6 +897,7 @@ fn stream(
     w: &mut TcpStream,
     ids: &Ids,
     plan: ChatPlan,
+    ask: Option<CacheAsk>,
 ) -> io::Result<bool> {
     let ChatPlan {
         p,
@@ -933,7 +941,7 @@ fn stream(
             &prompt_ids,
             prompt,
             &p,
-            Client::of(peer, req),
+            Client::asking(peer, req, ask),
             &mut sink,
         )
         .map(|r| r.map(|(o, _)| o))

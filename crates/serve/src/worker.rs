@@ -61,6 +61,7 @@ use crate::api::{Answers, End, EngineFailure, Stop, Waited, client_gone, panic_t
 use crate::engine::{
     Drafted, EngineError, Sampler, SamplerFactory, Saved, SlotPass, SlotRow, StateError, Waits,
 };
+use crate::genloop::forkjob::CacheAsk;
 use crate::genloop::{
     Depth, Event, Gen, GenError, GenParams, Need, Outcome, Prompt, Slot, StopKind, Timings,
     cause_word, ms_since,
@@ -235,6 +236,10 @@ pub(crate) struct Submit {
     pub client: Arc<crate::api::Client>,
     /// What the server's stderr lines name the request by.
     pub name: ReqName,
+    /// The named cache the request starts from (its `cache` field): after
+    /// reuse the engine thread checks the cache's rows came back, and the
+    /// request ends by name before any prompt call when they did not.
+    pub cache: Option<CacheAsk>,
 }
 
 /// A request's side of its HTTP thread's channel. The choices of one request
@@ -1420,6 +1425,7 @@ impl Worker {
             events,
             name,
             client: _,
+            cache,
         } = sub;
         *relock(&self.sh.board).view_mut(slot) = SlotView {
             id_task: name.id,
@@ -1436,7 +1442,20 @@ impl Worker {
         let n = held.ids.len();
         let mut job = Gen::new(&self.slot, sampler, n, &p);
         let kept = match self.slot.select(slot).and_then(|()| self.drop_stale(slot)) {
-            Ok(()) => job.open(&mut self.slot, held, &p),
+            Ok(()) => job.open(&mut self.slot, held, &p).and_then(|k| {
+                // The state this request leaves is not copied when it started
+                // from a named cache and did not ask to keep its end.
+                self.slot
+                    .set_from_named(slot, cache.as_ref().is_some_and(|c| !c.keep));
+                match &cache {
+                    Some(ask) => self
+                        .slot
+                        .check_named(ask, &k)
+                        .map(|()| k)
+                        .map_err(GenError::Named),
+                    None => Ok(k),
+                }
+            }),
             Err(e) => Err(GenError::Engine(e)),
         };
         let r = match kept {

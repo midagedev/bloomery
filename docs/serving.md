@@ -429,6 +429,15 @@ published view and never calls the engine, so it answers while a generation runs
 key of `read` scope may call it. `/metrics` carries the same totals as `prompt_cache_bytes`, `prompt_cache_entries` and
 `prompt_cache_limit_bytes`.
 
+**One model of a named cache.** The routes below speak of one thing. A named cache is an entry of the prompt cache
+with a `name` (one rule, below), pinned (it leaves only by its name or id), and perhaps a `parent` (the cache it was
+forked from). `POST /cache/fork` makes one and a request's `cache` field starts from one. `POST /cache/clear` drops
+one. `POST /cache/save` writes it to a file and `POST /cache/load` makes it again in a server that was never given the
+fork: with the same name, its pin, its parent (while the parent is loaded), its `label`, its `appended_tokens` and
+its conversation, so that the `cache` field serves it as it served the fork's own. A cache made from a raw prompt or a
+slot's sequence has no conversation, before and after a save. The errors of the fork routes are the first table below,
+those of the file routes the second.
+
 **Named caches are pinned states.** A prompt-cache state may carry a `name`, a `parent` (the name of the cache it was
 made from) and `pinned`; a named state is pinned, and there is no second store. A pinned state is exempt from the three
 things that drop a state: the byte budget's LRU, `--cache-ttl` (its `ttl_left_s` is `null`; it never wakes the
@@ -451,14 +460,14 @@ and digits, as in `p3`, `s0`), and it is unique, with letter case ignored: `Base
 macOS and Windows), the second is `cache_exists`, while a lookup by name stays exact. Making a pinned state that does not fit beside the pinned
 ones is refused by name, `cache_over_budget`, and no pinned state is evicted for it; the other refusals are
 `cache_name_invalid`, `cache_exists` (the name is taken) and `cache_busy`. `parent_alive` says whether the parent is
-still in the cache: it is `false` once the parent was cleared or overwritten (a child holds its own state, so it
-stays) and `null` for a state with no parent. `shared_bytes` is what a state shares with its parent and `own_bytes` the
+still in the cache: it is `false` once the parent was cleared or overwritten, or was not loaded with a child loaded from
+a file (a child holds its own state, so it stays) and `null` for a state with no parent. `shared_bytes` is what a state shares with its parent and `own_bytes` the
 rest; a host state is a flat copy and no seat reports sharing yet, so both are `null`, never 0. A pinned state the
 engine will not take back for a request is dropped only when the refusal is final for that state (its model, layout or
 bytes are not ones this engine takes); a refusal that may pass (an engine that answers a state with no room now, or a
 failed read, so) leaves it cached. No seat answers a resume that way today: a seat's refusal at a resume is final, or
 it is an engine failure, which ends the server. A pinned state whose copy failed is gone for good. Either way the request runs from a full prefill, its `timings` carry
-`cache_refused` saying which, and the log line names the cache. Creating a named state (a fork, a request's `cache` field) is not part of this section.
+`cache_refused` saying which, and the log line names the cache. A named state is made by `POST /cache/fork` and used by the `cache` field of a chat request, both below.
 
 `POST /cache/clear` drops what its body names, and a body that names nothing is a 400, so an empty body never clears
 everything. One selector: `{"all": true}` (every unpinned state and every slot's sequence), `{"kind": "prompt"}`
@@ -504,8 +513,340 @@ so; with keys the key's scope is the gate and the peer does not matter. `GET /ca
 The loopback rule reads the TCP peer, nothing else: behind a reverse proxy on the same host every peer is loopback, so
 it lets through whatever the proxy forwards. Set a key there.
 
+**Fork: a named cache made from a prompt.** A bulk job sends one long prefix (instructions, examples, even example
+images) and many short items after it. `POST /cache/fork` runs the prefix once and keeps its state as a named, pinned
+cache; each item then names it (the `cache` field, next) and pays for its own rows. `base`, then `base+examples` forked
+from it, then `base+examples+task` forked from that are three forks: appending is a fork with more text. Nothing edits a
+cache: to change one, fork a new one, or make a cache of the same name with `overwrite`.
+
+```json
+{"name": "base+ex", "from": "base", "label": "router, one image example",
+ "append": {"messages": [{"role": "assistant", "content": "Ready."},
+                         {"role": "user", "content": "Example, class D: ..."}]},
+ "chat_template_kwargs": {"enable_thinking": false}}
+```
+
+- `name` follows the name rule above (a 400, `cache_name_invalid`, otherwise). `from` is a cache's name, `{"slot": i}`
+  (what slot `i` held at the end of its last prompt: the prompt's positions, not its answer's) or absent (a fork from
+  nothing). `append` is `{"messages": [...]}`, rendered by the chat template and tokenised exactly as a chat request's
+  messages are, images included, with no generation prompt at the end; or `{"prompt": "text"}`, tokenised as a
+  `/completion` prompt is, with no template. It may be left out only when `from` is a slot (the fork is the slot's
+  prompt as it stands). A fork from a name needs something to append that renders at least one position.
+- `tools` and `chat_template_kwargs` are read as a chat request's are and kept with the cache; a child inherits its
+  parent's and may add to them. `label` is free text of at most 256 bytes (`crates/serve/src/fork.rs:55`) that
+  `GET /cache` shows. `overwrite: true` replaces a cache of that name; its children stay, with `parent_alive` false.
+  Any other field is a 400.
+- A cache made from `messages` keeps them (and its `tools` and `chat_template_kwargs`), so an item can be the new
+  messages alone. A cache made from a prompt or a slot keeps none, and messages cannot follow it (409,
+  `cache_no_messages`): append a prompt, or send items as whole conversations (`require`, below).
+- The conversation the cache keeps is bounded: 64 MiB of JSON for one cache (`crates/serve/src/forkjob.rs:32`) and
+  256 MiB for all named caches together (`crates/serve/src/forkjob.rs:36`), a 413 `cache_messages_too_large`
+  otherwise. Send smaller images or fewer messages. `GET /cache` shows each cache's `message_count` and `messages_bytes`
+  and never the messages or the ids.
+- End the conversation of a fork with a user message (examples inside one user message, or the last assistant turn left
+  out). A chat template may write an assistant turn differently once a message follows it (Qwen's, for the reasoning
+  block), so no item could start from such a fork; the fork says so at once, a 409 `cache_prefix_unstable` with the
+  position where the two renders differ, and nothing runs.
+- It takes one slot and waits for it as a request does: it polls for a free slot every 20 ms
+  (`crates/serve/src/fork.rs:52`) up to 30 s (`crates/serve/src/sched.rs:177`), then answers 503 `cache_busy` with
+  `Retry-After: 1` (`crates/serve/src/api.rs:228`), having run nothing. A fork from a slot waits for that slot alone.
+  A fork behind a queue of requests waiting for slots may wait the whole 30 s.
+- A fork that fails leaves nothing. What can be known before the engine moves is refused first (the name, the parent,
+  the bounds, the room); a failure after that erases the slot's sequence, so no half-fed state is left in it, and no
+  entry is made. With `overwrite`, the cache being replaced stays until the new one is placed, and a refusal leaves it.
+- It needs `admin` scope, and with no API key a loopback peer, and the `Origin` rule below applies, as for
+  `POST /cache/clear`.
+
+The answer:
+
+```json
+{"name": "base+ex", "id": "p1", "parent": "base", "label": "router base with one image example",
+ "tokens": 2169, "appended_tokens": 81, "bytes": 304510368, "pinned": true,
+ "timings": {"restore_ms": 0.027, "encode_ms": 45.168, "prefill_ms": 50.985, "snapshot_ms": 43.415}}
+```
+
+(A reading from `tools/ref/fork-bulk.sh`: Qwen4-35B-A3B UD-Q4_K_XL with its mmproj on one RTX 5090, a 224x224 image,
+the parent `base` of 2,088 tokens. No lease: a side reading, not a result.)
+
+`tokens` is the cache's whole length and `appended_tokens` what this fork added to its parent's. `restore_ms` is the
+parent's state coming back, `encode_ms` the engine's time in the prompt calls that carry an image (the encoder and those
+calls' rows; 0 for a text-only fork), `prefill_ms` the rest of the fork's prompt time and `snapshot_ms` the copy into the
+cache. The state counts against `--cache-ram` as every pinned state does, and a fork
+that does not fit beside the other pinned states is refused by name (413 `cache_over_budget`) without evicting any
+of them: give `--cache-ram` room for every named cache's `bytes` and for the unpinned states beside them. `GET /cache`
+lists the tree: a fork-made entry also carries `label`, `appended_tokens`, `message_count`, `messages_bytes` and
+`children` (their names).
+
+**A request that starts from a named cache.** The `cache` field of `POST /v1/chat/completions` and `POST /v1/messages`:
+
+- `"cache": "base+ex"` (the item form): the request's messages are the item alone. The server renders the cache's
+  messages followed by the request's through the normal path and checks that the ids start with the cache's. Send the
+  item's own `tools`, `chat_template_kwargs` and sampling; a request whose render does not start with the cache's ids
+  (a different `tools`, `chat_template_kwargs` or system prompt, which come first in the render) is a 409
+  `cache_prefix_mismatch` with `first_diff_pos` and `entry_tokens`, and no position is fed. On the Messages route leave
+  out `system`: the cache carries it.
+- `"cache": {"name": "base+ex", "require": true}` (the whole-conversation form): the client sends the whole
+  conversation, as it would to a server with no cache. After reuse the request must have kept at least the cache's
+  `tokens` positions, else a 409 `cache_miss` names the number it kept. A conversation that does not start with the
+  cache's ids is the same 409, before any position is fed. Use it for a cache made from a prompt or a slot, or to keep
+  one client for servers with and without the field.
+- `"keep": true` inside the object asks for the request's own end state to be saved as any request's is. The default
+  for a request that starts from a named cache is not to copy its end state: an item's tail is read by nobody, and its
+  copy would hold the slot. (The log prints `cache skip ... the request started from a named cache`, and `/metrics`
+  counts it in `prompt_cache_snapshots_skipped_total`.) The cache's own state is never touched by an item.
+- A request that names a cache never falls back to a full prefill without saying so. A cache that is not there is a 404
+  `cache_not_found` (the message points at a name that differs in letter case only); one the engine will never take back
+  is a 410 `cache_lost`, and the cache is dropped; one it could not take back now is a 503 `cache_unavailable` with
+  `Retry-After` and the engine's reason, and the cache is kept. In all three no request ran and no position was fed.
+  A request with no `cache` field keeps the fallback of the start of this section, tagged in `timings.cache_refused`.
+- The field is refused on a route that has no named-cache path (`/completion`, `/v1/completions`, `/v1/responses`) with
+  a 400 `cache_unsupported_route`, and a server with no prompt cache (a seat that has none, or `--cache-ram 0`) answers
+  every fork and every request that names a cache with a 501 `cache_unsupported`.
+- It composes with `n` above 1 (each choice starts from the cache and feeds the item's rows, never the cache's
+  positions again), `stream`, `tools`, `response_format` and `scores`; the mock-engine gates (`just gate-serve`) run
+  each of them over a named cache and compare the answer with the same conversation sent whole.
+
+The errors of the two routes, with the work they cost the engine:
+
+| code | status | when | positions fed |
+|---|---|---|---|
+| `cache_name_invalid` | 400 | a name the name rule refuses (`name`, `from` or `cache`) | 0 |
+| `cache_exists` | 409 | `name` is taken and `overwrite` is not set | 0 |
+| `cache_not_found` | 404 | the parent or the named cache is not held | 0 |
+| `cache_over_budget` | 413 | the new pinned state does not fit beside the others; none is evicted | 0 when the pinned states already fill the budget; else the fork's own rows, then the slot is erased |
+| `cache_busy` | 503 | no slot was free for a fork in 30 s | 0 |
+| `cache_unsupported` | 501 | the seat runs no prompt cache, or `--cache-ram` is 0 | 0 |
+| `cache_too_long` | 400 | the fork would not leave room in the context (`tokens`, `ctx_max`, `parent_tokens`, `appended_tokens`) | 0 |
+| `cache_no_messages` | 409 | messages follow, or an item-only request names, a cache that kept none | 0 |
+| `cache_messages_too_large` | 413 | the conversation is past 64 MiB for one cache or 256 MiB for all; or, on `POST /cache/save`, past 4 MiB for one cache written to a file; or, on `POST /cache/load`, a file's conversations pass the 256 MiB with those held | 0 |
+| `cache_prefix_unstable` | 409 | the template writes the fork's end differently once a message follows | 0 |
+| `cache_prefix_mismatch` | 409 | an item's render does not start with the cache's ids (`first_diff_pos`, `entry_tokens`) | 0 |
+| `cache_miss` | 409 | a whole-conversation request kept fewer positions than the cache holds, or does not start with it | 0 |
+| `cache_lost` | 410 | the engine will never take the cache back; it is dropped | 0 |
+| `cache_unavailable` | 503 | the engine could not take the cache back now; it is kept (`Retry-After`) | 0 |
+| `cache_slot_empty` / `cache_slot_unavailable` | 409 | a fork from a slot that holds no prompt, or that the engine cannot cut back to its prompt's end | 0 |
+| `cache_unsupported_route` | 400 | the `cache` field sent to a route that has no named-cache path | 0 |
+
+**Slots.** On `--parallel N`, N requests that name one cache run at once, each on its own slot. A pinned state is what a
+request that shares its ids picks among equal states (`crates/serve/src/promptcache.rs`, `best`), and a slot whose own
+sequence shares more than the cache (a slot that ran an item before) is used as it is. On the Qwen3.8 seat the slots
+share the cache's prefix pages (the card holds the prefix once, and each slot adds its recurrent state and its own
+rows); on every other seat each slot restores the cache from its host copy, so the card holds N copies of the prefix and
+`--parallel N` costs N times the prefix's K/V bytes. Size `--ctx-size` and `--parallel` for that before a long prefix.
+
+**A bulk recipe.** Make the cache, run the items by name, clear it.
+
+1. Fork the base: `POST /cache/fork` with `{"name": "router", "append": {"messages": [{"role": "system", ...},
+   {"role": "user", "content": "...the rules, the examples, then the tickets follow."}]}}`. If examples or a task come
+   later, fork them from it (`"from": "router"`). End each fork's conversation with a user message.
+2. Send each item as a chat request with `"cache": "router"`, `messages` the item alone (it may start with the
+   assistant turn that answers the user message the fork ended with), `temperature` 0 for a reproducible answer, a
+   `response_format` of type `json_schema` whose enum is single-token labels (letters or digits), and `"scores": true`
+   (section 11.5): `p` of an `X` for "none of these" is the model's own abstain probability, and `mass` says how much
+   weight the labels held. A client sends one request per item, the same way, and reads `choices[0].scores[0]`. Two at
+   a time on `--parallel 2`, more with more slots.
+3. An item's `timings` says what it cost: `cache_n` is the cache's `tokens` (more if its slot already held more of
+   the same prefix) and `prompt_n` the item's own rows. An image in the cache is encoded by the fork alone; an item
+   that names the cache decodes and prepares the image again from the cache's messages on the request thread (a hit in
+   the prepared-image cache, `prepared_image_hits_total`), and the engine's encoder does not run for it.
+   A reading from `tools/ref/fork-bulk.sh` (Qwen4-35B-A3B UD-Q4_K_XL, one RTX 5090, `--parallel 2`, a 2,169-token cache
+   with one image, 20 tickets of 22 to 36 rows, no lease, so a side reading and not a result): the engine's time for an
+   item (`prompt_ms + cache_ms + predicted_ms`) had a median of 32 ms when its slot already held the cache's end, 83 ms
+   when every slot was erased first (the entry restored from the host, 29 ms for 305 MB, and the 36 rows cut into two
+   prompt calls at the first message end, 53 ms), and 66 ms for the same item sent whole to a server whose own prompt
+   cache held the prefix; the first whole request, with nothing held, took 235 ms to prefill. Two items at a time share
+   the engine, so an item's wall time is about twice its own.
+4. `POST /cache/clear` with `{"names": ["router"]}` when the job is done. Children outlive a cleared parent.
+
+`--cache-ram` must hold every named cache's `bytes` (`GET /cache`) beside what the job's other requests save. Items
+skip their own end states by default, so a bulk job does not fill the cache with them.
+
+**Cache files.** A named cache (or a slot's sequence, under a name) can be written to a file in `--slot-save-path DIR`
+and read back by another server process, so a long prompt (instructions, examples, a document) that was prefilled once
+is an asset that survives a restart. A cache a fork made keeps in the file what the fork made (see "One model of a named
+cache"). There is no new flag: the folder is `--slot-save-path`, and a server without one
+refuses the four routes with a 501 `cache_dir_not_set`. A file is `DIR/<name>.bcache`; the name follows the entry
+names' rule (one plain file name: no path, no `..`, no `.bcache` of its own, NFC, no invisible, bidirectional or
+combining character, no device name, not spelled like an id) and `Work` and `work` are one name, as they are one file
+on macOS and Windows: a save under one while the other exists is `cache_exists`. `/slots` keeps its own format and
+routes.
+
+`POST /cache/save` takes `{"file": "work", "names": ["base"]}`, `{"file": "work", "all": true}` (every named cache) or
+`{"file": "work", "slot": 0, "name": "base"}` (the sequence slot 0 holds, saved as a cache under that name), and
+`"overwrite": true` to replace a file that exists (else a 409 `cache_exists`). A name listed twice in `names` is a 400
+`cache_name_duplicate`. An unnamed prompt-cache state is not kept in a file: `all` leaves them out and
+`unnamed_left_out` says how many.
+
+```json
+{"file": "work", "file_name": "work.bcache", "bytes": 1103, "dir_synced": true, "unnamed_left_out": 0,
+ "entries": [{"name": "base", "tokens": 61, "bytes": 536, "kind": "slot"}],
+ "timings": {"gather_ms": 0.056, "engine_ms": 0.006, "copy_wait_ms": 0.0003, "write_ms": 0.294, "fsync_ms": 14.486}}
+```
+
+(The values are one run on the mock engine.) `engine_ms` is the time the engine thread spent on the save, the one
+term that delays other requests; `copy_wait_ms` is how long the connection waited for a slot's copy to land on its
+copy stream, `write_ms` the writing of the bytes and `fsync_ms` the syncs and the rename.
+
+`POST /cache/load` takes `{"file": "work", "names": ["base"], "overwrite": false}` (`names` and `overwrite` are
+optional; a `verify` field is a 400, since the one read pass checks every chunk's crc32 before any byte reaches the
+engine). The entries come back as named, pinned caches, so a request whose prompt begins with an entry is served from
+it (`cache_n` is the entry's tokens), as after a fork. `skipped` names the entries `names` left out. `evicted` lists the
+unpinned states the load threw out to make room (their tokens, bytes and the reason), empty when none left. A name
+listed twice in `names` is a 400 `cache_name_duplicate`; a name the cache already has is a 409 `cache_exists` and
+nothing was loaded, unless `overwrite` is true, which replaces that cache with the file's entry (the replaced one's id
+is gone). `messages_dropped` counts the entries of the file that carry a conversation and no fork's record: the `cache` field
+renders from the conversation of a cache a fork made, so a conversation that came from another writer is left behind
+and counted, never kept without the record that says what it is. A file saved from named caches keeps the
+conversations of the forks among them, and `messages_dropped` is 0. `prefix_reuse` says whether a request that shares only the front of an entry is served from it: `true` where
+the seat's state keeps every prefix, `false` where a seat takes a state whole (see Seats below): then a request must
+begin with all of the entry's ids, and one that shares less runs from a full prefill with `cache_n` 0 and no
+`cache_refused`, since nothing was refused.
+
+```json
+{"file": "work", "loaded": [{"name": "base", "id": "p0", "tokens": 61, "bytes": 260, "prefix_reuse": true}],
+ "skipped": [], "evicted": [], "messages_dropped": 0,
+ "timings": {"read_ms": 0.009, "insert_ms": 0.064, "engine_ms": 0.032}}
+```
+
+`GET /cache/files?after=NAME&limit=N` (read scope) lists the folder's `*.bcache` files by page (`limit` 1 to 4,096,
+default 100; `next` is the cursor for `after`): per file its entries' name, tokens, bytes and kind, `loadable`, and
+for a file this server cannot load the reason (`mismatch` lists the differing identity fields). It never carries ids,
+messages or a path of the server, and it reads only each file's trailer and manifest, so a damaged chunk shows at the
+load, not in the list. **`loadable` is the container's identity check and nothing deeper:** the file's family,
+architecture, quantization, vocabulary, model digest, context, image encoder and state format against this server's.
+The engine's own header at the front of each state's bytes (the seat's architecture, the model file's first shard as a
+path, the card and the context its stores were sized for) is read by the engine at the load, so a file from another
+model path or card can be `loadable: true` and still be refused there, with `layer: "engine"`. `POST /cache/files/delete`
+takes `{"file": "work"}` and removes that regular `*.bcache` file of the folder and nothing else.
+
+*Gates.* `save`, `load` and `delete` take the gates `POST /cache/clear` takes, in its order, from one function: the key
+check (401), the key's scope (`admin`, else 403), a request from a web page (a foreign `Origin`, with no API key) is a 403
+`cross_origin_write`, and with no API key a peer that is not loopback is a 403 `permission_error`; their preflights are
+refused as the clear's is. `GET /cache/files` needs `read` scope.
+
+*What a request sees.* A save of a slot reserves that one slot: the slot must be idle with no request waiting for it, else
+a 503 `unavailable_error` at once, naming what holds it, with `Retry-After`, as the `/slots` actions answer. A save of
+named caches and a load's insert reserve no slot: they read and change the prompt cache alone on the engine thread
+between two rounds, so no request is refused or held for them but for the engine thread's own time (`engine_ms` in the
+answer). The one-slot-per-request rule is why a save of a slot is the one that can be refused. A `POST /cache/clear` that
+needs every slot waits for them as it always did, up to 30 seconds with no request admitted meanwhile, then a 503 naming
+what still ran; it meets a load only on the engine thread, in the order the board reserved them, so it finds the loaded
+entries whole or not there at all. A load that is reading its file off the engine thread reserves nothing, and requests
+run beside it.
+
+*Restart recipe.* `POST /cache/save {"file":"work","slot":0,"name":"base"}`, stop the server, start it with the same
+model file and the same `--ctx-size` and `--slot-save-path`, `GET /cache/files` (`loadable: true`),
+`POST /cache/load {"file":"work"}`, then send a request whose prompt begins with the cached ids: its `timings`
+carry `cache_n` of the entry's tokens and `prompt_n` of the rest. **A slot's sequence is what the slot holds: the
+prompt and the answer's tokens**, so the next request must begin with both (a conversation continued as it was). On a
+seat that takes a state whole (`prefix_reuse: false` in the load's answer) a request that shares only the prompt runs
+from the start; to serve a prompt alone, save a named cache made from the prompt (a fork, or a request's `cache` field), by `names`, not the slot.
+
+*What a file holds.* The ids of each entry (so a file is the prompt in token form), its image spans, the engine's state
+bytes (the K/V rows and recurrent state of the prompt), the entry's name, parent and kind, and, for a cache a fork
+made, its record: the conversation (`messages`, at most 4 MiB for one entry: a conversation past that is saved by no
+route and answers 413 `cache_messages_too_large`, though the fork's own bound is 64 MiB), the `label`, the
+`appended` positions and the render fields. A child names its parent by the parent's name and its digest in the file
+(a save writes the parent first), so the link is made on a load by what the child was made from, not by a name that
+another entry may have taken: the parent is linked when it is loaded in the same call or was loaded from the same file
+entry by an earlier one, and a child loaded without it lists `parent_alive: false` and stays so if the parent is
+loaded afterwards (clear the child and load it again). A child saved without its parent keeps the parent's name and
+no digest, and loads with the parent gone. A load whose conversations, with those the caches already hold, pass
+256 MiB together is the same 413, the bound a fork keeps. The container is version 2 (version 1 had no room for the
+fork's record): a file of version 1 is refused by name, 422 `cache_version`, naming both versions, and is not read.
+The file also holds the identity of the
+server that wrote it: family, architecture, quantization, vocabulary size, a digest of the model shards (the first
+MiB, sixteen 64 KiB samples and the shard sizes; paths and times are no part of the container's identity), the slot
+context (`--ctx-size`), the image encoder when an entry holds images, and the state's byte format. It does not hold the
+weights, a sampler, a template or the API key. **The engine's state bytes do hold a path: the model file's first shard
+as the writing server read it, with the card's name,** so a file is not portable by its container identity alone: a
+load on another path or card is refused by the engine (`layer: "engine"`). (Comparing the digest and the file's name in
+place of the path is a change to the engines' state header, which the slot files share: not made here.) A file is the
+conversation in token form: **it is written as the owner's alone (mode 0600 on Linux and macOS, a link at the name
+refused) because the ids are the prompt text.** On Windows the new file takes the access list its folder passes down
+(the folder's own ACL is the privacy), and a link at the name is refused as well. A file made at another `--ctx-size`
+is refused by name (`cache_identity_mismatch`, field `ctx`): a saved state opens only in a context of the size it was
+saved in, and no file is fitted to another. A file's identity carries no engine build: what protects a change of a seat's
+byte form is the `state_format` the seat writes (its tag and format number) and the same tag and number at the front of
+the state bytes, which the engine checks when it reads them; a seat that changes its layout without raising the number
+is not caught by either.
+
+*Writes are all or nothing.* A save writes a temporary name in the same folder (exclusive create, no link followed),
+syncs the file, renames it over the target and syncs the folder; a crash or a failed write leaves the old file or the new
+one and never a part of a `*.bcache`. A temporary name a dead process left is no file of the list, and the first route
+use after a start removes it (never one whose process is alive). A folder that refuses to sync is not a failed save:
+`dir_synced` says `false`. The state bytes go through the engine in 4 MiB chunks, so a save of a named cache holds no
+copy beyond the chunk, the writer's buffer and the manifest (a 4,096-entry file's manifest stays far under its 16 MiB
+bound), and a save of a slot holds one snapshot of that slot for the length of the write. The engine thread is held only
+to gather the states and begin a slot's copy, never for the write. A load reads and checks the whole file off the engine
+thread in one pass (requests keep running), then takes the engine thread for one step that asks the engine to check and
+take each entry's bytes and inserts them all, or none: an entry appears whole or not at all, and bytes read and not
+inserted are a buffer that is dropped, so nothing half read ever reaches the engine or a card. One lock per file (its
+lowercase name) serialises a save, a load and a delete of that file.
+
+*Refusals.* Each is checked in this order, before any state reaches the engine except where the table says so. The
+answers name a file by its own name and never the folder's path.
+
+| `error.type` | status | when | engine bytes touched |
+|---|---|---|---|
+| `authentication_error`, `permission_error` | 401, 403 | no key, a key without `admin`, or no key and a peer that is not loopback | none |
+| `cross_origin_write` | 403 | a request from a web page (a foreign `Origin`) with no API key | none |
+| `cache_dir_not_set` | 501 | no `--slot-save-path` | none |
+| `cache_unsupported` | 501 | the seat writes no state bytes (`docs/support.tsv`, column `cache_file`) | none |
+| `invalid_request_error` | 400 | a missing or mistyped field, or a field the route does not take (`verify`) | none |
+| `cache_invalid_name`, `cache_name_invalid`, `cache_name_duplicate`, `cache_path_escape` | 400 | a file name that is not one plain name; an entry name that breaks the name rule; a name listed twice; a link or non-file at the name | none |
+| `cache_not_found` | 404 | no such file, or no entry or cache of that name | none |
+| `cache_corrupt`, `cache_version` | 422 | a file that is cut, whose checksum fails, or of another container version (this server writes and reads version 2; the answer names the file's and the server's) | none |
+| `cache_not_a_container` | 422 | the file is an old slot file (what `/slots` saved) | none |
+| `cache_entry_unnamed` | 422 | the file has an entry with no name, and a loaded cache is named | none |
+| `cache_identity_mismatch` | 409 | the file's model, vocabulary, state format, context or image encoder differ: `differs` lists each field with both values, `file` and `server` carry both identities, `layer` is `container` | none |
+| `cache_over_ctx` | 409 | an entry has more tokens than the server's context | none |
+| `cache_exists` | 409 | a file name or letter-case twin is taken (and `overwrite` is not set), or a cache name is taken | none |
+| `cache_off` | 409 | the prompt cache is off (`--cache-ram 0`), so a load has nowhere to put an entry | none |
+| `cache_over_budget` | 422 | the pinned caches and the load pass `--cache-ram`: nothing is evicted, nothing is loaded | none when the entries' sizes show it; else the host copy of each entry was checked and dropped |
+| `cache_identity_mismatch` with `layer: "engine"` | 409 | the engine's own head check refuses the bytes (another model file, build, card or layout); the answer carries no path, the server's log has the engine's words | the host copy of the entry was checked, the card untouched |
+| `unavailable_error` | 503 | a save of a slot whose slot is held by a request or an action (`Retry-After`) | none |
+| `cache_empty` | 409 | a save of a slot that holds nothing; `all` with no named cache | none |
+| `cache_disk_full` | 507 | the folder's drive has less room than the save needs | none |
+| `cache_failed` | 500 | the engine failed to give or take a state, or a write stopped | none that reached the cache |
+| `cache_io` | 500 | the folder or a file could not be opened, read or written (the answer names the file, or "the cache folder"; the cause is the operating system's) | none |
+
+`cache_slot_parked` (409) is a guard in the save of a slot against a slot whose state is parked off the engine; the
+board selects the slot before the save, so no request reaches it today. A save of a fork's cache whose conversation
+passes the container's 4 MiB, and a load that would pass the 256 MiB the named caches may keep together, answer 413
+`cache_messages_too_large` (the fork table below has the row; the mock's byte vocabulary cannot make a conversation of
+4 MiB inside its context, so no HTTP gate saves one, and the container's own tests hold the bound).
+`cache_manifest_too_large` is answered by no route: a manifest stays far under its bound. `cache_over_budget` is a 413
+from `POST /cache/fork` and a 422 from `POST /cache/load`: each route's gates assert its own status.
+
+*Sizes.* A file is `17 + Σ entries (8 + 32 + 4·tokens + 48·image spans + state) + manifest + 20` bytes
+(`crates/serve/src/cachefile.rs:5`: the container; `crates/serve/src/slotfile.rs:3`: the entry's 32 fixed bytes, 4 per
+id, 48 per image span; the manifest is 522 bytes for the mock's one entry and 1,680 for the one entry of a two-shard Qwen3.8 file, 300 or so
+more per entry; the mock's one entry of 61 tokens is 17 + 8 + 536 + 522 + 20 = 1,103 bytes, of which the state is 260;
+Qwen4-35B-A3B UD-Q4_K_XL after an 8,192-id prompt is 17 + 8 + 32 + 32,768 + 431,716,362 + 1,680 + 20 = 431,750,887 bytes). `state` is what
+the seat's cached state holds: for the plane bodies `seq_bytes(kv, layers, positions)`
+(`crates/gpu/src/checkpoint/planes.rs:348`); for Qwen3.8 the shared state, its recurrent stores and checkpoints, and
+the draft's side (`Seq38::bytes`, `crates/gpu/src/arch/qwen3moe/body38.rs`). A load holds each entry's state bytes in
+host memory once, off the engine thread, until the engine has taken them (the prompt cache then charges them to
+`--cache-ram`), so its peak is the largest single entry beyond the cache's own bytes (on that Qwen4-35B-A3B file the server's peak resident
+size rose by 436,297,728 bytes over a load and by 415,936,512 over a save of the slot, read from `/proc/<pid>/status`
+around each call).
+
+*Seats.* The seats whose `cache_file` cell is attached in `docs/support.tsv` write and read state bytes (DeepSeek
+V4.1, Qwen3.8, Mistral Large 4); the others refuse with `cache_unsupported` and say so in `--support`. A state that a
+load put back is kept as the file's bytes, which the seat reads onto the card when a request takes it: Qwen3.8 and
+V4.1 take it whole (`prefix_reuse: false` in the load's answer: a request that shares less than the whole state with it reads from the start, and under V4.1's
+DSpark draft the request must go the draft's window past it), Mistral Large 4 takes any prefix of it. Not done: a file made at
+another context, delta files between entries, images in a seat's file (the encoder identity is not attached on the
+seats yet, so an entry with images is refused by name), and startup and exit flags that save and load on their own.
+
+**Not in the routes above:** editing a cache (never: fork a new one); a card-side "no room at resume" that is transient instead of fatal
+(`seat_failure` in `crates/gpu-gates/src/bind.rs`, another round's file); running N items in one prompt pass (each item is its own request on its own slot); the Metal
+backend and the seats that run no prompt cache, which answer 501.
+
 **A browser page cannot change the cache or a slot.** With no API key, a request to a route that changes state
-(`POST /cache/clear`, the slot actions `POST /slots/N?action=…`, `POST /residency/reset`, `POST /shutdown`) that
+(`POST /cache/clear`, `POST /cache/fork`, `POST /cache/save`, `POST /cache/load`, `POST /cache/files/delete`, the slot
+actions `POST /slots/N?action=…`, `POST /residency/reset`, `POST /shutdown`) that
 carries an `Origin` header is refused with a 403 (`cross_origin_write`), unless the origin is local: its scheme is not `http` or `https`
 (an app's webview, `tauri://localhost`), its host is a loopback address or name (`127.0.0.0/8`, `::1`, `localhost`,
 `*.localhost`), or it equals the request's `Host`. A browser sets `Origin` from the page it runs, and a page cannot
@@ -560,167 +901,6 @@ not been run.
 
 **Slot files.** `--slot-save-path DIR` lets llama-server's slot actions save a slot to a file and restore it. The
 qwen3 seat refuses it.
-
-**Cache files.** A named cache (or a slot's sequence, under a name) can be written to a file in `--slot-save-path DIR`
-and read back by another server process, so a long prompt (instructions, examples, a document) that was prefilled once
-is an asset that survives a restart. There is no new flag: the folder is `--slot-save-path`, and a server without one
-refuses the four routes with a 501 `cache_dir_not_set`. A file is `DIR/<name>.bcache`; the name follows the entry
-names' rule (one plain file name: no path, no `..`, no `.bcache` of its own, NFC, no invisible, bidirectional or
-combining character, no device name, not spelled like an id) and `Work` and `work` are one name, as they are one file
-on macOS and Windows: a save under one while the other exists is `cache_exists`. `/slots` keeps its own format and
-routes.
-
-`POST /cache/save` takes `{"file": "work", "names": ["base"]}`, `{"file": "work", "all": true}` (every named cache) or
-`{"file": "work", "slot": 0, "name": "base"}` (the sequence slot 0 holds, saved as a cache under that name), and
-`"overwrite": true` to replace a file that exists (else a 409 `cache_exists`). A name listed twice in `names` is a 400
-`cache_name_duplicate`. An unnamed prompt-cache state is not kept in a file: `all` leaves them out and
-`unnamed_left_out` says how many.
-
-```json
-{"file": "work", "file_name": "work.bcache", "bytes": 1103, "dir_synced": true, "unnamed_left_out": 0,
- "entries": [{"name": "base", "tokens": 61, "bytes": 536, "kind": "slot"}],
- "timings": {"gather_ms": 0.056, "engine_ms": 0.006, "copy_wait_ms": 0.0003, "write_ms": 0.294, "fsync_ms": 14.486}}
-```
-
-(The values are one run on the mock engine.) `engine_ms` is the time the engine thread spent on the save, the one
-term that delays other requests; `copy_wait_ms` is how long the connection waited for a slot's copy to land on its
-copy stream, `write_ms` the writing of the bytes and `fsync_ms` the syncs and the rename.
-
-`POST /cache/load` takes `{"file": "work", "names": ["base"], "overwrite": false}` (`names` and `overwrite` are
-optional; a `verify` field is a 400, since the one read pass checks every chunk's crc32 before any byte reaches the
-engine). The entries come back as named, pinned caches, so a request whose prompt begins with an entry is served from
-it (`cache_n` is the entry's tokens), as after a fork. `skipped` names the entries `names` left out. `evicted` lists the
-unpinned states the load threw out to make room (their tokens, bytes and the reason), empty when none left. A name
-listed twice in `names` is a 400 `cache_name_duplicate`; a name the cache already has is a 409 `cache_exists` and
-nothing was loaded, unless `overwrite` is true, which replaces that cache with the file's entry (the replaced one's id
-is gone). `prefix_reuse` says whether a request that shares only the front of an entry is served from it: `true` where
-the seat's state keeps every prefix, `false` where a seat takes a state whole (see Seats below): then a request must
-begin with all of the entry's ids, and one that shares less runs from a full prefill with `cache_n` 0 and no
-`cache_refused`, since nothing was refused.
-
-```json
-{"file": "work", "loaded": [{"name": "base", "id": "p0", "tokens": 61, "bytes": 260, "prefix_reuse": true}],
- "skipped": [], "evicted": [], "messages_dropped": 0,
- "timings": {"read_ms": 0.009, "insert_ms": 0.064, "engine_ms": 0.032}}
-```
-
-`GET /cache/files?after=NAME&limit=N` (read scope) lists the folder's `*.bcache` files by page (`limit` 1 to 4,096,
-default 100; `next` is the cursor for `after`): per file its entries' name, tokens, bytes and kind, `loadable`, and
-for a file this server cannot load the reason (`mismatch` lists the differing identity fields). It never carries ids,
-messages or a path of the server, and it reads only each file's trailer and manifest, so a damaged chunk shows at the
-load, not in the list. **`loadable` is the container's identity check and nothing deeper:** the file's family,
-architecture, quantization, vocabulary, model digest, context, image encoder and state format against this server's.
-The engine's own header at the front of each state's bytes (the seat's architecture, the model file's first shard as a
-path, the card and the context its stores were sized for) is read by the engine at the load, so a file from another
-model path or card can be `loadable: true` and still be refused there, with `layer: "engine"`. `POST /cache/files/delete`
-takes `{"file": "work"}` and removes that regular `*.bcache` file of the folder and nothing else.
-
-*Gates.* `save`, `load` and `delete` take the gates `POST /cache/clear` takes, in its order, from one function: the key
-check (401), the key's scope (`admin`, else 403), a request from a web page (a foreign `Origin`, with no API key) is a 403
-`cross_origin_write`, and with no API key a peer that is not loopback is a 403 `permission_error`; their preflights are
-refused as the clear's is. `GET /cache/files` needs `read` scope.
-
-*What a request sees.* A save of a slot reserves that one slot: the slot must be idle with no request waiting for it, else
-a 503 `unavailable_error` at once, naming what holds it, with `Retry-After`, as the `/slots` actions answer. A save of
-named caches and a load's insert reserve no slot: they read and change the prompt cache alone on the engine thread
-between two rounds, so no request is refused or held for them but for the engine thread's own time (`engine_ms` in the
-answer). The one-slot-per-request rule is why a save of a slot is the one that can be refused. A `POST /cache/clear` that
-needs every slot waits for them as it always did, up to 30 seconds with no request admitted meanwhile, then a 503 naming
-what still ran; it meets a load only on the engine thread, in the order the board reserved them, so it finds the loaded
-entries whole or not there at all. A load that is reading its file off the engine thread reserves nothing, and requests
-run beside it.
-
-*Restart recipe.* `POST /cache/save {"file":"work","slot":0,"name":"base"}`, stop the server, start it with the same
-model file and the same `--ctx-size` and `--slot-save-path`, `GET /cache/files` (`loadable: true`),
-`POST /cache/load {"file":"work"}`, then send a request whose prompt begins with the cached ids: its `timings`
-carry `cache_n` of the entry's tokens and `prompt_n` of the rest. **A slot's sequence is what the slot holds: the
-prompt and the answer's tokens**, so the next request must begin with both (a conversation continued as it was). On a
-seat that takes a state whole (`prefix_reuse: false` in the load's answer) a request that shares only the prompt runs
-from the start; to serve a prompt alone, save a named cache made from the prompt (a fork, or a request's `cache` field), by `names`, not the slot.
-
-*What a file holds.* The ids of each entry (so a file is the prompt in token form), its image spans, the engine's state
-bytes (the K/V rows and recurrent state of the prompt), the entry's name, parent and kind, and the identity of the
-server that wrote it: family, architecture, quantization, vocabulary size, a digest of the model shards (the first
-MiB, sixteen 64 KiB samples and the shard sizes; paths and times are no part of the container's identity), the slot
-context (`--ctx-size`), the image encoder when an entry holds images, and the state's byte format. It does not hold the
-weights, a sampler, a template or the API key. **The engine's state bytes do hold a path: the model file's first shard
-as the writing server read it, with the card's name,** so a file is not portable by its container identity alone: a
-load on another path or card is refused by the engine (`layer: "engine"`). (Comparing the digest and the file's name in
-place of the path is a change to the engines' state header, which the slot files share: not made here.) A file is the
-conversation in token form: **it is written as the owner's alone (mode 0600 on Linux and macOS, a link at the name
-refused) because the ids are the prompt text.** On Windows the new file takes the access list its folder passes down
-(the folder's own ACL is the privacy), and a link at the name is refused as well. A file made at another `--ctx-size`
-is refused by name (`cache_identity_mismatch`, field `ctx`): a saved state opens only in a context of the size it was
-saved in, and no file is fitted to another. A file's identity carries no engine build: what protects a change of a seat's
-byte form is the `state_format` the seat writes (its tag and format number) and the same tag and number at the front of
-the state bytes, which the engine checks when it reads them; a seat that changes its layout without raising the number
-is not caught by either.
-
-*Writes are all or nothing.* A save writes a temporary name in the same folder (exclusive create, no link followed),
-syncs the file, renames it over the target and syncs the folder; a crash or a failed write leaves the old file or the new
-one and never a part of a `*.bcache`. A temporary name a dead process left is no file of the list, and the first route
-use after a start removes it (never one whose process is alive). A folder that refuses to sync is not a failed save:
-`dir_synced` says `false`. The state bytes go through the engine in 4 MiB chunks, so a save of a named cache holds no
-copy beyond the chunk, the writer's buffer and the manifest (a 4,096-entry file's manifest stays far under its 16 MiB
-bound), and a save of a slot holds one snapshot of that slot for the length of the write. The engine thread is held only
-to gather the states and begin a slot's copy, never for the write. A load reads and checks the whole file off the engine
-thread in one pass (requests keep running), then takes the engine thread for one step that asks the engine to check and
-take each entry's bytes and inserts them all, or none: an entry appears whole or not at all, and bytes read and not
-inserted are a buffer that is dropped, so nothing half read ever reaches the engine or a card. One lock per file (its
-lowercase name) serialises a save, a load and a delete of that file.
-
-*Refusals.* Each is checked in this order, before any state reaches the engine except where the table says so. The
-answers name a file by its own name and never the folder's path.
-
-| `error.type` | status | when | engine bytes touched |
-|---|---|---|---|
-| `authentication_error`, `permission_error` | 401, 403 | no key, a key without `admin`, or no key and a peer that is not loopback | none |
-| `cross_origin_write` | 403 | a request from a web page (a foreign `Origin`) with no API key | none |
-| `cache_dir_not_set` | 501 | no `--slot-save-path` | none |
-| `cache_unsupported` | 501 | the seat writes no state bytes (`docs/support.tsv`, column `cache_file`) | none |
-| `invalid_request_error` | 400 | a missing or mistyped field, or a field the route does not take (`verify`) | none |
-| `cache_invalid_name`, `cache_name_invalid`, `cache_name_duplicate`, `cache_path_escape` | 400 | a file name that is not one plain name; an entry name that breaks the name rule; a name listed twice; a link or non-file at the name | none |
-| `cache_not_found` | 404 | no such file, or no entry or cache of that name | none |
-| `cache_corrupt`, `cache_version` | 422 | a file that is cut, whose checksum fails, or of another container version | none |
-| `cache_not_a_container` | 422 | the file is an old slot file (what `/slots` saved) | none |
-| `cache_entry_unnamed` | 422 | the file has an entry with no name, and a loaded cache is named | none |
-| `cache_identity_mismatch` | 409 | the file's model, vocabulary, state format, context or image encoder differ: `differs` lists each field with both values, `file` and `server` carry both identities, `layer` is `container` | none |
-| `cache_over_ctx` | 409 | an entry has more tokens than the server's context | none |
-| `cache_exists` | 409 | a file name or letter-case twin is taken (and `overwrite` is not set), or a cache name is taken | none |
-| `cache_off` | 409 | the prompt cache is off (`--cache-ram 0`), so a load has nowhere to put an entry | none |
-| `cache_over_budget` | 422 | the pinned caches and the load pass `--cache-ram`: nothing is evicted, nothing is loaded | none when the entries' sizes show it; else the host copy of each entry was checked and dropped |
-| `cache_identity_mismatch` with `layer: "engine"` | 409 | the engine's own head check refuses the bytes (another model file, build, card or layout); the answer carries no path, the server's log has the engine's words | the host copy of the entry was checked, the card untouched |
-| `unavailable_error` | 503 | a save of a slot whose slot is held by a request or an action (`Retry-After`) | none |
-| `cache_empty` | 409 | a save of a slot that holds nothing; `all` with no named cache | none |
-| `cache_disk_full` | 507 | the folder's drive has less room than the save needs | none |
-| `cache_failed` | 500 | the engine failed to give or take a state, or a write stopped | none that reached the cache |
-| `cache_io` | 500 | the folder or a file could not be opened, read or written (the answer names the file, or "the cache folder"; the cause is the operating system's) | none |
-
-`cache_slot_parked` (409) is a guard in the save of a slot against a slot whose state is parked off the engine; the
-board selects the slot before the save, so no request reaches it today. A container that cannot be written by a route
-(`cache_messages_*`, `cache_manifest_too_large`) is not answered by one: a route writes no messages, and its manifest
-stays far under the bound.
-
-*Sizes.* A file is `17 + Σ entries (8 + 32 + 4·tokens + 48·image spans + state) + manifest + 20` bytes
-(`crates/serve/src/cachefile.rs:5`: the container; `crates/serve/src/slotfile.rs:3`: the entry's 32 fixed bytes, 4 per
-id, 48 per image span; the manifest is 522 bytes for the mock's one entry and 1,680 for the one entry of a two-shard Qwen3.8 file, 300 or so
-more per entry; the mock's one entry of 61 tokens is 17 + 8 + 536 + 522 + 20 = 1,103 bytes, of which the state is 260;
-Qwen4-35B-A3B UD-Q4_K_XL after an 8,192-id prompt is 17 + 8 + 32 + 32,768 + 431,716,362 + 1,680 + 20 = 431,750,887 bytes). `state` is what
-the seat's cached state holds: for the plane bodies `seq_bytes(kv, layers, positions)`
-(`crates/gpu/src/checkpoint/planes.rs:348`); for Qwen3.8 the shared state, its recurrent stores and checkpoints, and
-the draft's side (`Seq38::bytes`, `crates/gpu/src/arch/qwen3moe/body38.rs`). A load holds each entry's state bytes in
-host memory once, off the engine thread, until the engine has taken them (the prompt cache then charges them to
-`--cache-ram`), so its peak is the largest single entry beyond the cache's own bytes (on that Qwen4-35B-A3B file the server's peak resident
-size rose by 436,297,728 bytes over a load and by 415,936,512 over a save of the slot, read from `/proc/<pid>/status`
-around each call).
-
-*Seats.* The seats whose `cache_file` cell is attached in `docs/support.tsv` write and read state bytes (DeepSeek
-V4.1, Qwen3.8, Mistral Large 4); the others refuse with `cache_unsupported` and say so in `--support`. A state that a
-load put back is kept as the file's bytes, which the seat reads onto the card when a request takes it: Qwen3.8 and
-V4.1 take it whole (`prefix_reuse: false` in the load's answer: a request that shares less than the whole state with it reads from the start, and under V4.1's
-DSpark draft the request must go the draft's window past it), Mistral Large 4 takes any prefix of it. Not done: a file made at
-another context, delta files between entries, images in a seat's file (the encoder identity is not attached on the
-seats yet, so an entry with images is refused by name), and startup and exit flags that save and load on their own.
 
 **The KV cache format.** `--cache-type-k f16|q8_0` (the qwen3 and qwen38 seats; also the `BLOOMERY_QWEN3_KV` lever)
 sets the format of both planes; `--cache-type-v` does not exist. Unset is f16, for a GGUF file and a checkpoint folder
@@ -877,8 +1057,8 @@ A key file line can narrow its key with fields after it, separated by whitespace
 - `scope=` takes `inference` (generation, token counts, the tokenizer, embeddings, stored responses, `/v1/systemone`),
   `read` (`GET /props`, `/slots`, `/metrics`, `/cache`) or `admin` (every route, the default), comma-separated.
   `inference` and `read` both reach the model list and lookups. A route outside the scope answers 403
-  (`permission_error`) and closes the connection. Slot actions, `POST /cache/clear`, `/residency/reset` and `/shutdown`
-  need `admin`.
+  (`permission_error`) and closes the connection. Slot actions, `POST /cache/clear`, `POST /cache/fork`,
+  `/residency/reset` and `/shutdown` need `admin`.
 - `inflight=N` is the most requests the key may have answered at once. A request holds its place until its answer is
   written and the engine has left its generation, also after a cancel or a disconnect.
 - `rate=N/s` or `rate=N/m` is a bucket of `burst=B` requests (`N` unless set) that refills `N` a second or a minute.
@@ -1215,8 +1395,8 @@ maximum absolute difference; the tool applies no acceptance band. The gates are 
 
 - **llama-server's routes**: `/completion`, `/apply-template`, `/tokenize`, `/detokenize`, `/slots`, `/metrics`,
   `/props`, `/health`, streaming, `cache_prompt`. OpenAI SDKs, curl and llama-server tutorials apply as they are.
-- **The cache**: `GET /cache` and `POST /cache/clear`, bloomery's own (section 6): what the slots and the prompt cache
-  hold, and the clear that names what it drops.
+- **The cache**: `GET /cache`, `POST /cache/clear` and `POST /cache/fork`, bloomery's own (section 6): what the slots
+  and the prompt cache hold, the clear that names what it drops, and the fork that makes a named cache from a prompt.
 - **OpenAI chat completions**: `/v1/chat/completions`, with tool calls and `reasoning_content` (section 11.3).
 - **OpenAI text completions**: `POST /v1/completions` runs `/completion` in OpenAI's shape (`object:
   "text_completion"`, `choices`, `usage`, a stream ending in `data: [DONE]`). One prompt a request: a `prompt` array

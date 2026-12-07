@@ -73,6 +73,7 @@ fn submit(n_predict: i64) -> (Submit, mpsc::Receiver<(usize, Msg)>) {
             choice: 0,
             choices: 1,
         },
+        cache: None,
     };
     (sub, rx)
 }

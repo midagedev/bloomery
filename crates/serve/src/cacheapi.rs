@@ -12,7 +12,9 @@
 //! clears: a body with no selector clears nothing.
 //!
 //! A named cache is a pinned prompt-cache state ([`crate::promptcache`]): the
-//! list shows its name, its parent and whether the parent is still there, and
+//! list shows its name, its parent and whether the parent is still there (a
+//! cache a fork made ([`super::fork`]) also its children, its label and the
+//! size of the conversation it keeps, never the conversation), and
 //! the clear drops it only when it is selected by name or id, or with
 //! `{"all":true,"pinned":true}`; `{"kind":"prompt"}` and `{"all":true}` leave
 //! the pinned states and say how many.
@@ -94,7 +96,7 @@ fn render(view: &CacheView, slots: &[(Use, usize)], now: Instant) -> Value {
     }
     for e in &view.entries {
         let idle = now.saturating_duration_since(e.used);
-        entries.push(json!({
+        let mut entry = json!({
             "id": format!("p{}", e.id),
             "kind": "prompt",
             "tokens": e.tokens,
@@ -107,7 +109,23 @@ fn render(view: &CacheView, slots: &[(Use, usize)], now: Instant) -> Value {
             "own_bytes": e.shared_bytes.map(|s| e.bytes.saturating_sub(s)),
             "age_s": secs(idle),
             "ttl_left_s": if e.pinned { None } else { left(idle) },
-        }));
+        });
+        if let Some(meta) = &e.meta {
+            // What a fork kept beside the state: the tree's sizes, never the
+            // conversation or the ids.
+            entry["label"] = json!(meta.label);
+            entry["appended_tokens"] = json!(meta.appended);
+            entry["message_count"] = json!(meta.messages.as_ref().map(|m| m.len()));
+            entry["messages_bytes"] = json!(meta.messages_bytes);
+            entry["children"] = json!(
+                view.entries
+                    .iter()
+                    .filter(|c| c.parent.as_ref().and_then(|p| p.id) == Some(e.id))
+                    .filter_map(|c| c.name.as_deref())
+                    .collect::<Vec<_>>()
+            );
+        }
+        entries.push(entry);
     }
     let pinned_bytes: u64 = view
         .entries

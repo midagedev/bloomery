@@ -179,9 +179,10 @@ where
 /// counterpart for follow the same rule, so they need the key too: the
 /// generation and tokenizer routes, `/props`, `/slots` and `/slots/{id}`'s
 /// actions, `/metrics`, `/v1/models` (`/models`), `/v1/messages` and its
-/// `count_tokens`, `GET /cache`, `POST /cache/clear`, `/residency/reset`,
-/// `POST /shutdown` (loopback-only as well) and the decision server's routes
-/// (`/v1/systemone`).
+/// `count_tokens`, `GET /cache` and `GET /cache/files`, the cache routes that
+/// write (`POST /cache/clear`, `/cache/fork`, `/cache/save`, `/cache/load` and
+/// `/cache/files/delete`), `/residency/reset`, `POST /shutdown` (loopback-only
+/// as well) and the decision server's routes (`/v1/systemone`).
 ///
 /// A key file line may narrow its key past llama-server's: `scope=` limits
 /// the routes it reaches ([`Scope`]; a route outside them is a 403), and
@@ -212,7 +213,7 @@ struct Key {
 /// responses, the decision routes) and the model list; `read` the status
 /// routes (`GET /props`, `/slots`, `/metrics`, `/cache`) and the model list;
 /// `admin` every route, as a key with no `scope=` reaches. The routes neither
-/// of the first two names (slot actions, `POST /cache/clear`,
+/// of the first two names (slot actions, the cache routes that write,
 /// `/residency/reset`, `/shutdown`) need `admin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Scope(u8);
@@ -548,6 +549,7 @@ mod tests {
         let admin = [
             ("POST", "/slots/0"),
             ("POST", "/cache/clear"),
+            ("POST", "/cache/fork"),
             ("POST", "/cache/save"),
             ("POST", "/cache/load"),
             ("POST", "/cache/files/delete"),
