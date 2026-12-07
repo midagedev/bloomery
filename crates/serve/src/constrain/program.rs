@@ -194,9 +194,39 @@ struct Trie {
     nodes: Vec<Node>,
     /// The continuation of each option, by option.
     subs: Vec<Option<Arc<Program>>>,
+    /// Each option's text as the reply spells it, by option ([`option_text`]
+    /// reads it as a person does).
+    labels: Arc<[String]>,
+    /// The property the options are the value of, read off the text before
+    /// the choice ([`field_before`]); `None` where that text names none.
+    field: Option<Arc<str>>,
 }
 
 impl Trie {
+    /// Whether one pick tells every option apart: the options share a leading
+    /// run of ids, possibly none, and each child of the node where they part
+    /// leads to one option alone. If not, two options that begin alike past
+    /// that node, by option index.
+    fn told_apart(&self) -> Result<(), (usize, usize)> {
+        let mut at = 0;
+        while let [(_, only)] = self.nodes[at].kids.as_slice() {
+            at = *only;
+        }
+        for &(_, child) in &self.nodes[at].kids {
+            let mut found = Vec::with_capacity(2);
+            let mut open = vec![child];
+            while let Some(n) = open.pop() {
+                found.extend(self.nodes[n].leaf);
+                if found.len() > 1 {
+                    found.sort_unstable();
+                    return Err((found[0], found[1]));
+                }
+                open.extend(self.nodes[n].kids.iter().map(|&(_, c)| c));
+            }
+        }
+        Ok(())
+    }
+
     /// The id and node of the only child of `node`, when it has one.
     fn only_kid(&self, node: usize) -> Option<(u32, usize)> {
         match self.nodes[node].kids.as_slice() {
@@ -370,7 +400,15 @@ pub(super) fn compile_in(parts: &[Part], env: &Env<'_>, reached: bool) -> Result
                         "internal: a choice with continuations is not last in its list".to_owned(),
                     ));
                 }
-                steps.push(Step::Pick(trie(alts, env)?));
+                let mut t = trie(alts, env)?;
+                t.field = i
+                    .checked_sub(2)
+                    .and_then(|before| match &parts[before] {
+                        Part::Text(text) => field_before(text),
+                        _ => None,
+                    })
+                    .map(Arc::from);
+                steps.push(Step::Pick(t));
                 reach = false;
             }
             Part::Free { max, style } => {
@@ -604,7 +642,58 @@ fn trie(alts: &[Alt], env: &Env<'_>) -> Result<Trie, Refusal> {
             Some(Arc::new(compile(&alt.then, env)?))
         });
     }
-    Ok(Trie { nodes, subs })
+    Ok(Trie {
+        nodes,
+        subs,
+        labels: alts.iter().map(|a| a.text.clone()).collect(),
+        field: None,
+    })
+}
+
+/// An option's text as a reader of the reply sees it: the JSON string the
+/// escaped body spells, or the body itself when it is not a string's (a
+/// number, `true`).
+fn option_text(body: &str) -> String {
+    serde_json::from_str::<String>(&format!("\"{body}\"")).unwrap_or_else(|_| body.to_owned())
+}
+
+/// The property a choice is the value of, from the forced text just before
+/// it: the key of a JSON property (`"label": "`), of Qwen's `<parameter=KEY>`,
+/// GLM's `<arg_key>KEY</arg_key><arg_value>` and the `name="KEY"` of a DSML or
+/// ATEM parameter. `None` where the text ends in none of them (an array's
+/// item, a format this does not spell).
+fn field_before(text: &str) -> Option<String> {
+    let t = text.trim_end_matches([' ', '\n']);
+    let key = if let Some(head) = t.strip_suffix("<arg_value>") {
+        let head = head.strip_suffix("</arg_key>")?;
+        head.rsplit_once("<arg_key>")?.1.to_owned()
+    } else if let Some(head) = t.strip_suffix('>') {
+        match head.rsplit_once("<parameter=") {
+            Some((_, key)) if !key.contains(['<', '>']) => key.to_owned(),
+            _ => {
+                let (_, rest) = head.rsplit_once(" name=\"")?;
+                rest.split_once('"')?.0.to_owned()
+            }
+        }
+    } else {
+        // `"key": ` or, with a string's opening quote, `"key": "`.
+        let t = t.strip_suffix('"').unwrap_or(t);
+        let t = t
+            .trim_end()
+            .strip_suffix(':')?
+            .trim_end()
+            .strip_suffix('"')?;
+        let mut open = None;
+        for (at, c) in t.char_indices().rev() {
+            let slashes = t[..at].bytes().rev().take_while(|&b| b == b'\\').count();
+            if c == '"' && slashes % 2 == 0 {
+                open = Some(at);
+                break;
+            }
+        }
+        option_text(&t[open? + 1..])
+    };
+    (!key.is_empty()).then_some(key)
 }
 
 /// A free string's step, and the bytes of the text after it the step holds.
@@ -742,25 +831,98 @@ pub(crate) struct Kid {
 
 /// A pick among the children of a choice's node (more than one), as the engine's
 /// own row held them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Decision {
     /// In ascending id order.
     pub kids: Vec<Kid>,
     /// The child taken.
     pub picked: u32,
+    /// The text of each option of the choice as the reply spells it, by option
+    /// ([`Kid::option`]; [`option_text`] reads it as a person does).
+    pub labels: Arc<[String]>,
+    /// The property the options are the value of, where the program's text
+    /// names it ([`field_before`]).
+    pub field: Option<Arc<str>>,
+    /// The log-sum-exp of the engine's whole row at the decision
+    /// ([`log_sum_exp`]), `Some` only where the watch asked for it
+    /// ([`Watch::with_mass`]).
+    pub lse: Option<f32>,
+}
+
+impl Decision {
+    /// Option `option`'s text as a person reads it: the JSON string its body
+    /// spells, or the body itself for a number or a boolean. Empty for an
+    /// index past the options.
+    pub(crate) fn label(&self, option: usize) -> String {
+        self.labels
+            .get(option)
+            .map_or_else(String::new, |body| option_text(body))
+    }
 }
 
 /// The decisions of the walk that follows a constraint, in order, for the
 /// route that reads them once the generation is done. A walk starts the record
 /// afresh.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Watch(Arc<Mutex<Vec<Decision>>>);
+pub(crate) struct Watch {
+    record: Arc<Mutex<Vec<Decision>>>,
+    /// Whether each decision carries the whole row's log-sum-exp: one pass
+    /// over the vocabulary at each decision, which a watch that reads only
+    /// the options' own logits does not pay.
+    mass: bool,
+}
 
 impl Watch {
+    /// A watch whose decisions carry [`Decision::lse`].
+    pub(crate) fn with_mass() -> Watch {
+        Watch {
+            record: Arc::default(),
+            mass: true,
+        }
+    }
+
+    /// Whether its decisions carry [`Decision::lse`].
+    pub(crate) fn has_mass(&self) -> bool {
+        self.mass
+    }
+
     /// The decisions so far, taken out.
     pub(crate) fn take(&self) -> Vec<Decision> {
-        std::mem::take(&mut *relock(&self.0))
+        std::mem::take(&mut *relock(&self.record))
     }
+}
+
+/// The natural log of the sum of `exp` over `row`: `max + ln Σ exp(x - max)`.
+/// NaN when the row holds a NaN, or no finite value, never a number made up
+/// of the rest.
+///
+/// The sum is the one host pass a decision's `mass` costs, over the whole
+/// vocabulary: eight `f32` lanes, each block of 1,024 added to an `f64`, so
+/// the rounding of a 250,000-term sum stays far under the `f32` result's own
+/// (0.40 ms on an M-series Mac over 248,320 floats, release).
+pub(crate) fn log_sum_exp(row: &[f32]) -> f32 {
+    let mut max = f32::NEG_INFINITY;
+    let mut nan = false;
+    for &x in row {
+        nan |= x.is_nan();
+        max = if x > max { x } else { max };
+    }
+    if nan || !max.is_finite() {
+        return f32::NAN;
+    }
+    let mut total = 0.0f64;
+    for block in row.chunks(1024) {
+        let mut lanes = [0.0f32; 8];
+        let (eights, rest) = block.as_chunks::<8>();
+        for c in eights {
+            for (lane, &x) in lanes.iter_mut().zip(c) {
+                *lane += (x - max).exp();
+            }
+        }
+        let tail: f32 = rest.iter().map(|&x| (x - max).exp()).sum();
+        total += f64::from(lanes.iter().sum::<f32>() + tail);
+    }
+    max + (total.ln() as f32)
 }
 
 /// The text that opens a call in a chat format's markup, and the program a
@@ -877,6 +1039,73 @@ impl Constraint {
     pub(crate) fn watched(mut self, watch: &Watch) -> Constraint {
         self.watch = Some(watch.clone());
         self
+    }
+
+    /// The watch its walks write their decisions to, if any.
+    pub(crate) fn watch(&self) -> Option<&Watch> {
+        self.watch.as_ref()
+    }
+
+    /// How many choices of two or more options the program holds, each told
+    /// apart by one pick: the options share a leading run of ids, and the id
+    /// after it differs between every pair, so the row at that id is the
+    /// choice's distribution. The `Err` names two options a pick cannot tell
+    /// apart (and the property they are the value of), so a caller refuses a
+    /// request that reads the row as one rather than read a chain's product
+    /// as a distribution.
+    pub(crate) fn checked_picks(&self) -> Result<usize, String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut picks = 0;
+        self.check_picks(&self.prog, &mut seen, &mut picks)?;
+        Ok(picks)
+    }
+
+    fn check_picks(
+        &self,
+        prog: &Arc<Program>,
+        seen: &mut std::collections::HashSet<*const Program>,
+        picks: &mut usize,
+    ) -> Result<(), String> {
+        if !seen.insert(Arc::as_ptr(prog)) {
+            return Ok(());
+        }
+        for step in &prog.steps {
+            match step {
+                Step::Pick(t) => {
+                    if t.subs.len() > 1 {
+                        *picks += 1;
+                        t.told_apart().map_err(|(a, b)| {
+                            let of = t
+                                .field
+                                .as_deref()
+                                .map_or_else(String::new, |f| format!(" of {f:?}"));
+                            format!(
+                                "the options {:?} and {:?}{of} start with the same token and \
+                                 part after it, so no one pick tells them apart",
+                                option_text(&t.labels[a]),
+                                option_text(&t.labels[b])
+                            )
+                        })?;
+                    }
+                    for sub in t.subs.iter().flatten() {
+                        self.check_picks(sub, seen, picks)?;
+                    }
+                }
+                Step::Fork(options) => {
+                    for o in options {
+                        self.check_picks(o, seen, picks)?;
+                    }
+                }
+                Step::Rep { close, more } => {
+                    self.check_picks(close, seen, picks)?;
+                    self.check_picks(more, seen, picks)?;
+                }
+                Step::Sub(p) => self.check_picks(p, seen, picks)?,
+                Step::Rule(r) => self.check_picks(&self.rules[*r], seen, picks)?,
+                Step::Forced(_) | Step::Free(_) | Step::Num { .. } => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1184,7 +1413,7 @@ impl Walk {
     /// the reasoning, so no span is ever force-closed before it.
     pub(crate) fn new(c: &Constraint, close_think: bool) -> Walk {
         if let Some(w) = &c.watch {
-            relock(&w.0).clear();
+            relock(&w.record).clear();
         }
         let waiting = c.waiting_for_call.clone();
         assert!(
@@ -2019,7 +2248,7 @@ impl Walk {
                     picked.ok_or_else(|| self.stuck("the row holds none of the option ids"))?;
                 let kids = &t.nodes[*node].kids;
                 if let Some(w) = &self.watch {
-                    relock(&w.0).push(Decision {
+                    relock(&w.record).push(Decision {
                         kids: kids
                             .iter()
                             .map(|&(kid, below)| Kid {
@@ -2029,6 +2258,9 @@ impl Walk {
                             })
                             .collect(),
                         picked: id,
+                        labels: Arc::clone(&t.labels),
+                        field: t.field.clone(),
+                        lse: w.mass.then(|| log_sum_exp(evidence)),
                     });
                 }
                 self.picks.decisions += 1;
@@ -2137,6 +2369,141 @@ mod tests {
             [(id(b'a'), 2.0), (id(b'c'), 0.5)],
             "the scores are the evidence row's"
         );
+    }
+
+    /// A choice's decision carries the options' texts and the property they are the value of
+    /// (the key before them in the program's text), and its row's log-sum-exp when the watch
+    /// asks for it: `a` and `c` at 2.0 and 0.5 among 262 ids, the rest at -8.
+    #[test]
+    fn a_decision_names_its_options_and_carries_the_rows_mass() {
+        let tok = MockTokenizer;
+        let vocab = Arc::new(Vocab::read(&tok));
+        let schema = json!({"type": "object", "properties": {
+            "label": {"type": "string", "enum": ["ab", "cd"]},
+        }, "required": ["label"]});
+        let parts = super::super::schema::value(&schema, Style::Json, "schema").unwrap();
+        let prog = compile(&parts, &Env::new(&tok, &vocab)).unwrap();
+        let id = |b: u8| u32::try_from(SPECIALS.len()).unwrap() + u32::from(b);
+        let mut evidence = vec![-8.0f32; SPECIALS.len() + 256];
+        evidence[id(b'a') as usize] = 2.0;
+        evidence[id(b'c') as usize] = 0.5;
+        for (watch, mass) in [(Watch::default(), false), (Watch::with_mass(), true)] {
+            let c = Constraint::new(
+                compile(&parts, &Env::new(&tok, &vocab)).unwrap(),
+                Vec::new(),
+                Vec::new(),
+                Arc::clone(&vocab),
+            )
+            .watched(&watch);
+            let mut walk = Walk::new(&c, false);
+            while walk.fixed_next() {
+                walk.choose(&[]).unwrap();
+            }
+            walk.choose_by(&evidence, &evidence, &mut Draw::Greedy)
+                .unwrap();
+            let seen = watch.take();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(&*seen[0].labels, ["ab", "cd"]);
+            assert_eq!(seen[0].field.as_deref(), Some("label"));
+            assert_eq!(seen[0].lse.is_some(), mass);
+            if let Some(lse) = seen[0].lse {
+                let z: f64 = evidence.iter().map(|&x| f64::from(x).exp()).sum();
+                assert!(
+                    (f64::from(lse) - z.ln()).abs() < 1e-6,
+                    "{lse} vs {}",
+                    z.ln()
+                );
+            }
+        }
+        drop(prog);
+    }
+
+    /// The program's check of one-pick choices: options that share a leading run and part where
+    /// each child leads to one option are told apart (`refund_part`, `refund_full`), and options
+    /// that begin with the same id and part after it are not, the two named.
+    #[test]
+    fn a_choice_is_told_apart_by_one_pick_or_two_options_are_named() {
+        let tok = MockTokenizer;
+        let vocab = Arc::new(Vocab::read(&tok));
+        let checked = |options: &[&str], key: &str| {
+            let schema = json!({"type": "object", "properties": {
+                key: {"type": "string", "enum": options},
+            }, "required": [key]});
+            let parts = super::super::schema::value(&schema, Style::Json, "schema").unwrap();
+            let prog = compile(&parts, &Env::new(&tok, &vocab)).unwrap();
+            Constraint::new(prog, Vec::new(), Vec::new(), Arc::clone(&vocab)).checked_picks()
+        };
+        assert_eq!(checked(&["billing", "technical", "other"], "q"), Ok(1));
+        // An option is named as a person reads it: its JSON escapes undone.
+        let Err(why) = checked(&["a\"x", "a\"y", "b"], "q") else {
+            panic!("a\"x and a\"y begin alike and part after the first token");
+        };
+        assert!(why.contains(r#""a\"x" and "a\"y""#), "{why}");
+        assert_eq!(checked(&["refund_part", "refund_full"], "q"), Ok(1));
+        assert_eq!(checked(&["only"], "q"), Ok(0), "one option is no decision");
+        let Err(why) = checked(&["d", "ab", "ac"], "dept") else {
+            panic!("ab and ac start alike");
+        };
+        assert!(
+            why.contains("\"ab\" and \"ac\"") && why.contains("\"dept\""),
+            "{why}"
+        );
+    }
+
+    /// The property a choice is the value of, read off the forced text before it, in each
+    /// spelling the program writes: JSON, Qwen's parameter, GLM's argument key, a DSML and an
+    /// ATEM parameter; not an array item or text that names none.
+    #[test]
+    fn the_field_is_read_off_the_text_before_the_choice() {
+        for (text, want) in [
+            ("{\"label\": \"", Some("label")),
+            ("{\"a\": 1, \"urgency\": ", Some("urgency")),
+            ("{\"na\\\"me\": \"", Some("na\"me")),
+            (
+                "<tool_call>\n<function=f>\n<parameter=unit>\n",
+                Some("unit"),
+            ),
+            (
+                "<tool_call>f<arg_key>unit</arg_key><arg_value>",
+                Some("unit"),
+            ),
+            (
+                "<｜DSML｜parameter name=\"unit\" string=\"true\">",
+                Some("unit"),
+            ),
+            ("<atem:parameter name=\"unit\">", Some("unit")),
+            ("[", None),
+            ("[\"", None),
+            ("{\"\": \"", None),
+            ("", None),
+        ] {
+            assert_eq!(field_before(text).as_deref(), want, "{text:?}");
+        }
+    }
+
+    /// `log_sum_exp` is the f64 reference's on a row of every kind of value (a quarter million
+    /// terms, minus infinity among them), NaN where the row holds a NaN, no finite value or no
+    /// value, and `ln n` for `n` equal zeros.
+    #[test]
+    fn the_row_mass_arithmetic_is_the_references() {
+        let row: Vec<f32> = (0..250_001u32)
+            .map(|i| match i % 7 {
+                0 => -8.0,
+                1 => (i % 1000) as f32 * 0.01 - 5.0,
+                2 => f32::NEG_INFINITY,
+                3 => 12.5,
+                _ => -((i % 311) as f32) * 0.3,
+            })
+            .collect();
+        let want = row.iter().map(|&x| f64::from(x).exp()).sum::<f64>().ln();
+        let got = f64::from(log_sum_exp(&row));
+        assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+        let mut nan = row;
+        nan[4242] = f32::NAN;
+        assert!(log_sum_exp(&nan).is_nan());
+        assert!(log_sum_exp(&[f32::NEG_INFINITY; 4]).is_nan());
+        assert!(log_sum_exp(&[]).is_nan());
+        assert!((log_sum_exp(&[0.0; 5]) - 5f32.ln()).abs() < 1e-6);
     }
 
     #[test]

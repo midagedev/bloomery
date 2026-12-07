@@ -48,6 +48,8 @@ use crate::decide::{Decided, with_timings};
 use crate::genloop::Outcome;
 use crate::http::{self, Request};
 
+use super::scores::ChoiceScores;
+
 /// The routes a SystemOne request is posted to: the decision models' own.
 pub(crate) const ROUTES: &[&str] = decision::request::ROUTES;
 
@@ -180,32 +182,16 @@ fn decisions(asked: &Asked, picks: &[Picked]) -> Result<Vec<Decision>, ApiError>
 /// option, so its logit is that option's score. A pick that does not is the server's fault, not
 /// the request's ([`generative::ask`] asks only what one pick tells apart).
 fn decided(q: &Question, pick: &Picked) -> Result<Decision, ApiError> {
-    let options = q.options().len();
-    let mut scores = vec![None; options];
-    let mut picked = None;
-    for kid in &pick.kids {
-        if let Some(k) = kid.option.filter(|&k| k < options) {
-            scores[k] = Some(kid.logit);
-            if kid.id == pick.picked {
-                picked = Some(k);
-            }
-        }
-    }
-    match (scores.iter().copied().collect::<Option<Vec<f32>>>(), picked) {
-        (Some(scores), Some(picked)) if pick.kids.len() == options => {
-            Ok(Decision { scores, picked })
-        }
-        _ => Err(engine_error(&format!(
-            "question {}: the pick has {} children for {options} options, and not each leads \
-             to one option",
-            q.id,
-            pick.kids.len()
-        ))),
-    }
+    let s = ChoiceScores::of(pick, q.options().len())
+        .map_err(|e| engine_error(&format!("question {}: {e}", q.id)))?;
+    Ok(Decision {
+        scores: s.logits,
+        picked: s.picked,
+    })
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use decision::request::Request as Asked;
@@ -219,29 +205,29 @@ mod tests {
     use crate::script::{ScriptFilter, ScriptSet, Strength};
 
     /// The mock's id of a byte: its specials come first.
-    fn byte(b: u8) -> u32 {
+    pub(in crate::api) fn byte(b: u8) -> u32 {
         u32::try_from(SPECIALS.len()).unwrap() + u32::from(b)
     }
 
     /// The first byte's id of `text`, the token an option of the byte-level mock starts with.
-    fn first(text: &str) -> u32 {
+    pub(in crate::api) fn first(text: &str) -> u32 {
         byte(text.as_bytes()[0])
     }
 
     /// Raises: after the context ends in the ids of the text, the ids' logits.
     type Raises = Vec<(u32, f32)>;
-    type Rule = (String, Raises);
+    pub(in crate::api) type Rule = (String, Raises);
 
     /// An engine whose row is a floor, raised where the ids fed so far end in a rule's text: the
     /// decisions' rows the tests choose, and nothing else.
-    struct Rows {
+    pub(in crate::api) struct Rows {
         tok: Arc<dyn Tokenizer>,
         fed: Vec<u32>,
         rules: Vec<(Vec<u32>, Raises)>,
     }
 
     impl Rows {
-        fn new(rules: &[Rule]) -> Rows {
+        pub(in crate::api) fn new(rules: &[Rule]) -> Rows {
             Rows {
                 tok: Arc::new(MockTokenizer),
                 fed: Vec::new(),
@@ -731,6 +717,7 @@ mod tests {
         let pick = Picked {
             kids: vec![kid(1, None), kid(2, Some(2))],
             picked: 1,
+            ..Picked::default()
         };
         let e = decided(&req.questions[0], &pick).unwrap_err();
         assert_eq!(e.code, 500);
