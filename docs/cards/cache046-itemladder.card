@@ -1,0 +1,133 @@
+# RESULT 2026-12-07 (lease 10:43:42Z-10:53:44Z, 601 s; one RTX 5090 600 W, driver 615.71.09; Qwen4-35B-A3B UD-Q4_K_XL;
+#   bloomery-serve 0.4.6 6e3490cb-dirty sha b58356c598fb; witness gpu-apps [] at start and end, 0 Xid, no [cpu-busy] cell):
+#   term 251.5 ms @ cache_n 132,101, m = 256 (d128k_again 251.7): inside the predicted 215..290 -> decide-in.
+#   prompt_ms + cache_ms p50, prompt cache at its default | --cache-ram 0:
+#     cache_n   9,221: 49.4 +  59.5 = 109.0 (8.98 items/s) | 49.2 (19.49 items/s)   snapshot  631 MB at 10.3 GB/s
+#     cache_n  33,797: 50.6 + 102.6 = 153.2 (6.34 items/s) | 51.0 (18.00 items/s)   snapshot 1.32 GB at 12.4 GB/s
+#     cache_n 132,101: 58.3 + 193.4 = 251.5 (3.77 items/s) | 58.9 (13.76 items/s)   snapshot 3.57 GB at 17.3 GB/s
+#   m ladder (prompt_ms p50, ctx 262144): m 13 28.9, 32 31.7, 128 41.5, 256 49.4, 512 63.6, 2048 164.1 ms;
+#     fit rows <= 128: intercept 27.9 ms, 107 us/row; ctx 32768 differs by 0.09 ms at m 13 and 7.04 ms at m 2048
+#     (per row, not per call: the card's 7 ms-per-call ctx term was wrong).
+#   --parallel at cache_n 9,221 (200 items): p1c1 8.97, p4c4 16.06, p8c8 17.49 items/s (cache_ms p50 0.36..0.40);
+#     A/A: p1c1 vs p4c4, vs p8c8, vs --cache-ram 0: 0 of 200 outputs differ.
+#   Missed predictions: cache_ms at 8k 38 -> 59.5, at 32k 75 -> 102.6 (the snapshot is larger than assumed).
+#   The P labels (8k/32k/128k) are 1,029 ids short of the measured cache_n (calibration probe read a checkpoint cut).
+#   Mechanism: worker.rs seal_ended -> genloop.rs Slot::seal copies the finished request's whole slot state to the
+#     host; the next request's Slot::reuse waits for that copy (settle) before it may cut. Data: run1-report.txt.
+# cache046 F3a (2026-12-07): the item ladder. One bulk classification item is one prompt call (a constrained jump, 0 decode steps) over a cached
+# prefix. Its server-side cost has TWO parts the server prints in `timings`: prompt_ms (the walk) and cache_ms (the cache's work before it). The item
+# term of this card is their sum. Qwen4-35B-A3B UD-Q4_K_XL (`--model qwen38`), one RTX 5090, bloomery-serve of this tree's commit, serving defaults
+# beside --ctx-size / --parallel / --cache-ram. Decomposition on paper first (from the code and rows measured elsewhere), then the resource timeline,
+# then the predictions. History of this text: the first draft priced cache_ms at 2 ms (one 55 MB checkpoint H2D) and had no snapshot term; an
+# UNLEASED functional shakedown of the runner (no lease, 6..10 items a cell, side readings, not results) printed `cache landed ... waited_ms=28` and a
+# cache_ms of 28 ms at P = 3k, so the paper was redone below and the term moved from prompt_ms to the sum. The bands below were set after that
+# shakedown; the timed run decides on its ladder shape and on the S5-against-S1 gap, not on the point values.
+#
+# Anchors [measured elsewhere]: (a) c1probe run2 (ctx 32768, --parallel 1, --cache-ram 0, 1180-token prefix, 200 items, no lease): prompt_ms = 25.1 +
+# 0.208 n over n = 19..43 rows, median 31.74 ms at n = 32, cache_n 1180, `capture graph_nodes=1034 kernel=1032` (the decode step's captured graph, 3.74 ms
+# a step); (b) README.md:550 (ctx 32768, 0.4.2): pp512 9,994 tok/s = 51.2 ms, pp4096 15,428 = 265.5 ms; (c) ctxfit rows (0.4.3, same card): pp4096
+# 14,952 tok/s at ctx 32768 (273.95 ms) and 14,573 at ctx 262144 (281.1 ms), pp512 8,066 at ctx 262144 (63.5 ms); (d) plan lines: experts 21.39 GB +
+# dense 2.72 GB on the card, 10,240 experts = 40 layers x 256, top-8, 2.09 MB an expert [derived: 21.39e9 / 10,240]; one token reads 0.67 GB of
+# experts; (e) ctxfit plan table: checkpoints 4.23 GB at ctx 262144 and 1.12 GB at 32768 = 55.5 MB a checkpoint [derived: (4.23 - 1.12) GB / (64 - 8)
+# points], 27.7 GB/s a pinned copy (commit 4f21d17b0).
+# Side readings [unleased shakedown of this runner, this tree's binary, the 5090 alone but a peer's rustc ran on the box (the [cpu-busy] tag): NOT results]:
+# (f) ctx 32768, --parallel 1, P = 3,077 (smoke sizes), m = 256, 6..10 items a cell: prompt_ms p50 47.9, cache_ms p50 28.0, wall 77 ms; the server's own
+# lines per item: `cache save positions=3337 bytes=329,178,528 ... copied=true off_path=true`, then `cache landed ... calls=131 copy_ms=29.5 waited_ms=28.3`,
+# then `cache reuse ... reason=checkpoint: the recurrent state copied back at 3077`; m = 13/32/128/512: prompt_ms 28.5/31.3/40.7/61.1; (g) ctx 262144,
+# --parallel 1, P = 132,101, m = 256, 6 items: default cache: prompt_ms 58.7, cache_ms 191 ms, snapshot 3.57 GB landed in 205.9 ms (17.2 GB/s),
+# waited 190.8 ms, wall 265 ms (3.8 items/s), H 15 ms; with --cache-ram 0: prompt_ms 58.7, cache_ms 0.21, wall 72.7 ms (13.6 items/s), H 13.6 ms;
+# (h) ctx 32768, --parallel 4 (slot_ctx 8192), P = 3,077: cache_ms p50 0.19 (a device share, no snapshot wait), items/s 17.2 against 12.9 at --parallel 1.
+#
+# Paper decomposition of one item call, m item rows (prompt_n = the user message plus the template's ~13 rows) over a cached prefix P:
+#  T_H    host before and after the call (client send of the whole messages, HTTP, JSON, the chat template, tokenisation of everything sent, the
+#         `common_prefix` compares of the P ids in best_slot / share_pick / cache.best: crates/serve/src/sched.rs:413, genloop.rs:1237, media.rs:484).
+#         Not in prompt_ms or cache_ms; read as client wall - prompt_ms - cache_ms - predicted_ms. Grows with P: 1 ms at 3k, 15 ms at 132k (g) [side reading].
+#  T_snap THE END-OF-REQUEST SNAPSHOT (the term the first draft lacked). With the prompt cache on (the default; --cache-ram 0 turns it off), a finished
+#         request's whole slot state is copied to host RAM on the engine's own copy stream, off the request path (engine.rs:60-67, `snapshot_begin`; the
+#         `cache save ... off_path=true` line, 0.3 ms to enqueue); the slot's NEXT request waits for that copy to land before it may cut, reset or replace
+#         the rows the copy reads (`Slot::reuse` -> `settle`, genloop.rs:1190-1215 and 1610; the `SaveInFlight` rule). That wait is the next item's
+#         `cache_ms`: cache_ms = max(0, copy_ms - the client's gap) ~ copy_ms. Bytes = one checkpoint family (~0.26 GB: 329.18 MB - 3,337 x 21 KB) + the
+#         K/V of every held position (25 KB a position at P = 132k: (3.57 GB - 0.26 GB) / 132,101 [derived from (g)]): 8k 0.47 GB, 32k 1.08 GB, 128k 3.57
+#         GB. Rate: 11.2 GB/s at 0.33 GB in 131 copy calls, 17.2 GB/s at 3.57 GB [side readings (f), (g); the 27.7 GB/s of (e) is one pinned copy].
+#         => cache_ms [derived]: 8k ~38 ms (28..50), 32k ~75 (55..100), 128k ~190 (160..230). The prompt cache keeps these entries (8 GiB budget, `entries`
+#         2 at 128k) and an item's entry is never served again: a bulk job's items are distinct, so the snapshot is a copy nobody reads.
+#  T_R    the restore to the prefix end: one checkpoint H2D (55.5 MB / 27.7 GB/s = 2.0 ms [derived]) inside the same cache_ms; K/V is a cut (positions),
+#         no copy. Hidden under T_snap's wait, and what is left of cache_ms with the cache off: 0.2 ms measured as a side reading (g).
+#  T_ck   checkpoint writes inside the call ("a prompt call copies the recurrent stores to the host at its start when it continues a sequence ... and at
+#         its end", crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs:140-150): 2 x 2.0 = 4.0 ms [derived] inside prompt_ms.
+#  T_G    the indexer's capacity-sized score grid, ceil(ctx/4/32) blocks a qsa layer (ctxfit probe.md, qsa.rs): a PER-CALL term: pp4096 pays 7.1 ms between
+#         ctx 32768 and 262144 and pp512 ~10.7 ms [derived from (b), (c)]: 7..11 ms a call at ctx 262144, 0 at ctx 32768. If it were per row m = 2048 would
+#         show 3.6 ms and m = 13 none. The S2 life (ctx 32768) against S1 separates it.
+#  T_W    weight streaming: f(m) = 1 - (1 - 8/256)^m of the 21.39 GB of experts is touched (uniform routing: an upper bound on coverage) plus ~1 GB of
+#         dense: 3.8 ms at m = 8, 9.6 at 32, 14.3 at 128, 14.5 from ~240 rows [derived, 1.52 TB/s = 85 % of 1.79]; under T_row from m ~ 243.
+#  T_row  0.0598 ms a row x m [derived from (b)]; the shakedown's slope between m = 256 and 512 is 0.052 ms a row [side reading (f)].
+#  T_0    the walk's fixed cost, what is left: F(m) at ctx 32768 = 34.7 + 0.0516 m for m >= 128 [side reading (f)], so T_0 + the hidden terms = ~35 ms at
+#         m -> 0 on the large-m line and 26.5 at m = 13 on the small-m cells: the fixed part is NOT bytes (weights bound the call at 4..14 ms) and not
+#         the step's graph: the walk runs eager ("the ubatches run eager in both step modes", ubatch.rs:49-50; `Prompt38::Auto` runs the ubatch walk from
+#         any position past 9 ids, body38.rs:4854): one launch chain over the 40 layers the decode graph runs as 1,032 captured kernels in 3.74 ms (3.6 us
+#         a kernel); a walk has ~1.5-2.5x the step's launches [assumed: not counted]; ~20 ms over 1.5-2.6k launches = 8-13 us a kernel, enqueue plus
+#         dependent-launch latency [derived]. EXPECTED DOMINANT TERM OF prompt_ms: T_0, ~20 of ~48 ms. The server prints no per-term trace for the walk
+#         (no lever in `bloomery-serve --levers` splits it), so the m ladder and the ctx pair are the only separators; T_0 is not split further this round.
+#  delta(P) the indexer at depth, rows x P/4 pools at 10 qsa layers: 3..20 ms at 128k [derived, rough]. Side reading (g): prompt_ms 58.7 at 128k, ctx
+#         262144, against 47.9 at 3k, ctx 32768: +10.8 ms for G + delta together, so delta(128k) <= ~4 ms if G is 7 [derived].
+#  Item (prompt + cache) at P, --parallel 1, default cache [derived]: 8k 52 + 38 = ~90 ms; 32k 54 + 75 = ~130; 128k 59 + 190 = ~250 (g: 250.2).
+#
+# Resource timeline of one item, m = 256, ctx 262144, --parallel 1, default cache (ms busy; the wall is a SUM: the copy must land before the next cut):
+#                 P = 8k           P = 128k
+#   host CPU      H ~2 + engine ~52 (enqueue + wait; launch-bound)      H ~15 (tokenise + template + common_prefix over 132k ids) + engine ~59
+#   card SMs      ~52 (weights 14.5 hidden under rows 15.3, G 7, T_0 ~20 latency)   ~59 (the fixed part is latency, not bytes)
+#   PCIe          D2H snapshot 0.47 GB ~38 + H2D restore 2 + logits 0.04   D2H snapshot 3.57 GB ~206 + restore 2 + logits 0.04  <- the busiest unit at depth
+#   host DRAM     0.47 GB written an item (12 GB/s, < 40 % of one socket)  3.57 GB an item (17 GB/s); the LRU frees the oldest entry each item
+#   NVMe          0                                                         0
+#   wall          ~2 + 52 + 38 = ~92 (SUM)                                  ~15 + 59 + 191 = 265 (SUM) [g]
+#   Largest demand at 128k = PCIe (206 of 265 ms): a lever on the walk's terms predicts <= 59 of 265 and T_0 is a quarter of that; the levers are flow:
+#   (1) no snapshot of a finished item (cache off, or prefix-only / dedup'd by prefix: the prefix state is one entry, not one per item): 265 -> 73 ms at
+#       128k (x3.6), 92 -> ~56 at 8k (x1.6) [(g) measured as a side reading, S5 of this run measures it under the lease]; this is the single change that cuts
+#       the most; (2) async: with >= 2 slots another slot's walk overlaps a slot's copy (side reading (h): cache_ms 0.19, items/s x1.34 at P = 3k): bounded
+#       by the copy stream, 1 / 0.206 = 4.9 items/s at 128k; (3) bulk: K items a walk, (T_0 + max(T_W, T_row m K) + G) / K = 151/8 = ~19 ms for m = 256,
+#       K = 8 [derived], needs a multi-sequence ubatch (not buildable on the server today); (4) capture the walk as a graph per row bucket: T_0 20 -> ~5 ms,
+#       -15 ms a call [derived].
+#
+# Side predictions [derived], checked in the report (the card's own term is the one below):
+#   prompt_ms p50, ctx 262144, m 256, --parallel 1 (S1, S5): 8k 52 (47..58), 32k 54 (49..60), 128k 59 (54..65);
+#   cache_ms p50 (S1): 8k 38 (28..50), 32k 75 (55..100), 128k 190 (160..230); (S5, --cache-ram 0): 0.2 (0.1..2.5) at every P;
+#   items/s (client wall): S1 8k 11 (9..14), 32k 7 (5..9), 128k 3.8 (3.0..4.6); S5 8k 17, 32k 16, 128k 13.6 (11..15);
+#   m ladder at P 8k: ctx 32768 m 13/32/128/512/2048 -> 28/31/41/61/~150 ms (side reading (f); m = 2048 is [derived] 34.7 + 0.0516 x 2048 = 140), ctx 262144
+#   adds G 7 (7..11) at every m (per row would be 0.01 ... 3.6); cache_ms in the m ladder = the depth cell's, whatever m (the snapshot's bytes grow
+#   by 25 KB a row only);
+#   parallel at P 8k, 200 items: items/s p4 c4 / p1 c1 = 1.5 (1.2..1.9), p8 c8 / p1 c1 = 1.5 (1.2..1.9) [(h): 1.34 at P = 3k; the snapshot copy
+#   overlaps another slot's walk, bound 1 / max(52, 38) -> ~19 items/s]; p1 with 2 clients = 1.0..1.15 (the client's gap hides ~2 ms of the wait);
+#   A/A: S1 p1c1 vs S3 p4c4 outputs, and S1 vs S5 (cache on against off): 0 of 200 differ in each [derived: wide38.rs "a token's bits depend neither on
+#   its neighbours' values nor on the ubatch it lands in"; each slot's call is its own walk; a cut or a share restores the same checkpoint; side reading:
+#   0 of 10 in the shakedown].
+#
+# The terms the derivation does not fix: the snapshot's rate at 8k and 32k (11..17 GB/s: the 8k and 32k cells), whether cache_ms scales with P as
+# bytes do, delta(P) and G inside prompt_ms (S1 against S2), and T_0's split (not separable here). The card's term is the 128k item sum.
+kind: profile
+question: on the unmodified build at the serving defaults, what does one classification item cost in the server's own time at a cached prefix of
+  131,072 ids (prompt_ms + cache_ms of its one prompt call, m ~ 256 item rows), against 8,192 and 32,768, and how much of it is the finished item's
+  snapshot (the S5 life, --cache-ram 0, answers that)?
+term: (timings.prompt_ms + timings.cache_ms) p50 per item @ m = 256 item rows (prompt_n), P = 131,072 cached prefix ids ending at a message boundary
+  (cache_n = P), 100 items, Qwen4-35B-A3B UD-Q4_K_XL, plan a (whole model on the card), one RTX 5090 600 W, bloomery-serve of this tree at the serving
+  defaults beside --ctx-size 262144, --parallel 1 (prompt cache on at its default budget), schema-jump on (response_format json_schema, one enum of
+  seven letters), temperature 0, cache_prompt true
+unit: ms
+predict: 215..290
+condition: one lease held by tools/ref/lease-hold.sh for the whole sitting and one binary; the 5090 alone (no ComfyUI, no /root/bloomery-comfy-hold, no
+  compute process that is not the sitting's server, read by nvidia-smi before each server start; the card's used memory back within 128 MiB of the
+  sitting's start before each server; Xid count read from the kernel journal at the start and after every server life); each counted item of a cell
+  shows timings.cache_n == the cell's P, timings.constrained next_calls 0, prefill_calls 0, lead >= 3 and prompt_n within 2 of the cell's m; every cell
+  has its own item texts (the prompt cache would serve a repeated prompt), except the A/A set, which each life sees for the first time; the P = 8,192
+  cell is run again at the end of the S1 life (drift) and the 128k cell too (d128k_again); a cell whose window shows a cargo, rustc, nvcc or ptxas
+  process over 50 % of one cpu is tagged [cpu-busy]: its rows are kept and shown beside the repeat, and the term is read from d128k, or from
+  d128k_again when d128k is tagged and the repeat is not; the m ladder, the parallel table and the S5 life are side readings of the same sitting
+decide-in: the 128k item costs about 250 ms of which the finished item's snapshot is ~190 and the walk ~59: the next code round is the bulk path's
+  cache policy (no snapshot of an item's tail; the prefix state kept once), its gain read from the S5 cells of this run (prompt_ms + ~0.2 ms: x3.6 at
+  128k) and not advertised before it lands; the item-batching research round (T_0, the m = 13 and m = 32 cells) opens only after that, on the S5
+  ladder's fixed term (T_0 >= 15 ms)
+decide-below: under 215 ms: the snapshot copies faster than the side reading (a rate over ~22 GB/s at depth, or the client's gap hides part of it):
+  read S1 against S5 per depth; when their gap at 128k is under 100 ms the cache lever is worth under a third of the item and the order flips: the
+  walk's fixed term (graph capture, item batching) is costed first; the cache policy waits for the 8k and 32k gaps
+decide-above: over 290 ms: another term scales with P beside the snapshot (the copy stream contending with the walk, host DRAM, H): read d128k_again,
+  the cpu tags and the S5 128k cell; if S5 is also above its 59 ms side reading the walk itself pays delta(P) at depth and the indexer-over-rows round
+  opens before the cache lever; if S5 holds at ~59 the cache cost is larger than derived and the cache policy is more urgent, not less
