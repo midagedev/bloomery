@@ -540,7 +540,13 @@ reset's elastic records. **The default stays `off`.** Measured once on one RTX 5
 38.540 tok/s on the same server's first request (-0.02 %), and a second 98,000-token request took 573.65 s with `reset`
 against 575.21 s with `off` (-0.27 %, inside the pair's 2.4 % noise); one pair, n = 1, `docs/cards/cache046-giveback-pair.card`.
 In the same pair the `off` server's 512-token request after its long one ran at 40.189 tok/s, 4.22 % over its own first
-request (the card predicted 1.4 to 2.4 % under; not explained), so on this pair `reset` was 4.12 % slower than `off` there.
+request (the card predicted 1.4 to 2.4 % under), so on this pair `reset` was 4.12 % slower than `off` there. A second pair
+(2026-12-08, the same card, file and settings, two short requests before the long one and two after it; one pair, n = 1,
+`docs/cards/cache046-giveback-pair2.card`) explains it: a fresh server's second 512-token request is about 9.5 % faster than
+its first (42.207 against 38.520 tok/s), `reset` puts the machine back in the fresh load's state, and so the first request
+after a `reset` is the slow first one again (38.687 tok/s, 3.58 % under `off`'s 40.221 when each is taken over its own
+second request) and the one after it is back at the warm rate (42.451 tok/s), while `off` stays under it (40.221, then
+39.138 tok/s: 4.7 % and 7.3 % under its second request). What makes the first request on a fresh layout slow is not read yet.
 That reset took 1,721.6 ms to restore 2,130,706,432 bytes, which is measured and about 16 times the 107 ms the link's
 speed predicts [derived]: the short request after the long one took 7.8 s with `reset` and 5.9 s with `off`. A second
 run on the same card and file (one run, no lease; a 98,000-token request, then `POST /cache/clear`) read the reset at

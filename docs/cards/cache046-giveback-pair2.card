@@ -1,3 +1,25 @@
+# RESULT 2026-12-08 (two leased calls, the reset call first, one pair, n = 1; one RTX 5090 600 W, driver 615.71.09;
+#   Inkling-2-Small-UD-Q2_K_XL; ctx 98304, place a, plan card_experts=2300 kv_floor=8192 in both calls; bloomery-serve of 92092f42b,
+#   sha256 92b1046fa40c; no [cold], [cpu-busy] or [other-busy] row, 0 Xid; order SLSS; tg tok/s, off then reset):
+#   noise pairs: S1a (S0) 38.520 / 38.500 (-0.05 %), S1b (S1) 42.207 / 42.104 (-0.24 %), L1 wall 571.7 / 571.1 s (-0.10 %): inside 2.4 %.
+#   b, S1b against S1a on an untouched pool: off +9.57 %, reset +9.36 % (pp +7.04 / +7.17 %). Predicted 0 (H_A, H_N) or +4 (H_B): MISSED
+#     by all three. A fresh server's first short request is about 9.5 % slower than its second.
+#   S2a (the first short request after the long one): 40.221 / 38.687; each over its own S1b: off -4.71 %, reset -8.12 %;
+#     X_a = -3.58 % (the term; inside the predicted -6.5..-1.8). The first pair's -4.12 % is reproduced. Off's S2a is BELOW its S1b
+#     (H_A predicted +4.2 % above): the first pair's "+4.22 % over its own S0" was b, not a gain from the long request's layout.
+#   S2b (the second short request after it): 39.138 / 42.451; over S1b: off -7.27 %, reset +0.82 %; X_b = +8.73 %. Predicted equal to
+#     S2a in each arm within 2.4 %: MISSED in both arms (off -2.7 % against its S2a, reset +9.7 %).
+#   the reset before S2a: 1,763.5 ms (seed_ms 1,605.3, m_copies 1,993, m_sent 1,801; freed 2,130,706,432 bytes), 0.1..0.2 ms and
+#     moves=0 at S1b, L1 and S2b; S2a wall 5.90 s (off) against 7.82 s (reset).
+#   Reading (lead; no hypothesis of the card as written): reset returns the machine to the fresh load's state, and the first
+#     request on that state is the slow one (reset's S2a 38.687 against the fresh S1a 38.500); its second is back at the warm rate
+#     (S2b 42.451 against S1b 42.104). Off never returns: after the long request both short requests stay 4.7 and 7.3 % under S1b.
+#     So over the requests after a long one reset is the faster arm from the second request on, at one request's first-use cost
+#     and 1.76 s. What makes a first request on a fresh layout 9.5 % slow is not read here (the residency's adaptation is the
+#     candidate: the reset log's 1,801 experts sent back are what one long request moved).
+#   Decision (lead): the card's letter is decide-in (X_a in the band), and its next step stands: the partial relay (copy back
+#     only the slots the fill restored, keeping the adapted layout). Its pair carries three arms (off, reset, partial) and S2a, S2b
+#     and a third short request, and the default moves once, to that pair's winner. Until then the default stays `off`.
 # cache046 givefix: the second give-back pair (docs/cards/cache046-giveback-pair.card has the first and its RESULT). Written before the run.
 # The first pair left one reading the code does not explain: after the long request, off's short request ran 4.22 % above its
 # own fresh S0 (tg 40.189 against 38.560 tok/s, pp +2.55 %) and reset's ran -0.02 % (38.534 against 38.540, pp -0.29 %), so reset's
