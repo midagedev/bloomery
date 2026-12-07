@@ -61,7 +61,7 @@ use serde_json::{Map, Value, json};
 use super::{
     ApiError, ChatPlan, Client, JSON, RETRY_AFTER_SECS, State, body, chat_input, chat_plan,
     engine_error, error_body, get_i, invalid, json_type, note_unnamed_blocks, run_gen, run_whole,
-    send_json, tool_markup_error,
+    scores, send_json, tool_markup_error,
 };
 use crate::dsml::{Message, ToolCall};
 use crate::genloop::{Event, GenError, Outcome, StopKind, Timings};
@@ -80,7 +80,9 @@ pub(super) fn messages(state: &State, req: &Request, w: &mut TcpStream) -> io::R
         let unkept = unkept_budget(state, &mut chat);
         // Anthropic has no `reasoning_format`: the chat path's default, which
         // splits the think span off into the thinking block.
-        Ok((Ids::new(state, &b), chat_plan(state, &chat, None)?, unkept))
+        let mut plan = chat_plan(state, &chat, None)?;
+        scores::attach(&b, std::slice::from_mut(&mut plan.p))?;
+        Ok((Ids::new(state, &b), plan, unkept))
     });
     let (ids, plan) = match parsed {
         Ok((ids, plan, unkept)) => {
@@ -665,7 +667,10 @@ fn whole(
         return send_error(w, req, &tool_markup_error(&e));
     }
     note_unnamed_blocks(state, &ids.id, &req.path, parser.unnamed_blocks());
-    match message_object(ids, &o, parser.message()) {
+    match message_object(ids, &o, parser.message()).and_then(|mut v| {
+        scores::add(&p, &o, &mut v)?;
+        Ok(v)
+    }) {
         Ok(v) => send_json(w, req, 200, &v),
         Err(e) => send_error(w, req, &e),
     }
@@ -956,15 +961,21 @@ fn stream(
                     note_unnamed_blocks(state, &ids.id, &req.path, parser.unnamed_blocks());
                     let mut ev = blocks.push(ids, &d);
                     blocks.stop(&mut ev);
-                    ev.push(json!({
+                    let mut delta = json!({
                         "type": "message_delta",
                         "delta": {
                             "stop_reason": stop_reason(&o, parser.message()),
                             "stop_sequence": stop_sequence(&o),
                         },
                         "usage": { "output_tokens": o.timings.predicted_n },
-                    }));
-                    ev.push(json!({ "type": "message_stop" }));
+                    });
+                    match scores::add(&p, &o, &mut delta) {
+                        Ok(()) => {
+                            ev.push(delta);
+                            ev.push(json!({ "type": "message_stop" }));
+                        }
+                        Err(e) => ev.push(envelope(&e)),
+                    }
                     ev.iter().try_for_each(|v| event(&mut s, v))?;
                 }
                 Err(e) => event(&mut s, &envelope(&tool_markup_error(&e)))?,

@@ -134,6 +134,10 @@ mod response_store;
 /// own steps.
 #[path = "responses.rs"]
 mod responses;
+/// `"scores": true` on the chat routes: the probability of each option at an enum decision, and
+/// `/v1/systemone`'s shared owner of them.
+#[path = "scores.rs"]
+mod scores;
 /// The decision models' `POST /v1/systemone`, answered by the generative model
 /// through the chat path's structured output, a child of this module so it runs
 /// the chat path's own steps.
@@ -5742,7 +5746,10 @@ fn chat(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
     };
     // Each choice parses its own output.
     let mut parsers = vec![parser; n];
-    let ps = choice_params(state, &p, n);
+    let mut ps = choice_params(state, &p, n);
+    if let Err(e) = scores::attach(&b, &mut ps) {
+        return send_error(w, req, &e);
+    }
     let ids_meta = ChatIds {
         id: format!("chatcmpl-{}", state.random_id()),
         created: unix_now(),
@@ -5769,7 +5776,11 @@ fn chat(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
                 .logprobs
                 .as_ref()
                 .map(|a| logprobs::chat_object(a.whole(vocab)));
-            choices.push(chat_choice(&ids_meta, i, o, parser.message(), lp));
+            let mut choice = chat_choice(&ids_meta, i, o, parser.message(), lp);
+            if let Err(e) = scores::add(&ps[i], o, &mut choice) {
+                return send_error(w, req, &e);
+            }
+            choices.push(choice);
         }
         let unnamed = parsers.iter().map(ChatParser::unnamed_blocks).sum();
         note_unnamed_blocks(state, &ids_meta.id, &req.path, unnamed);
@@ -5899,6 +5910,9 @@ fn chat(state: &State, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
             }]));
             if let Some(e) = left.take() {
                 last["choices"][0]["logprobs"] = logprobs::chat_object(e);
+            }
+            if let Err(e) = scores::add(&ps[i], o, &mut last["choices"][0]) {
+                return sse(s, &e.body());
             }
         }
         let unnamed = parsers.iter().map(ChatParser::unnamed_blocks).sum();
