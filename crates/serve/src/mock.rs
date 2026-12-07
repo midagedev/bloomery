@@ -218,10 +218,22 @@ impl Saved for MockSaved {
     }
 
     fn n_bytes(&self) -> u64 {
-        MOCK_STATE_HEAD + 4 * self.ctx.len() as u64
+        MOCK_STATE_HEAD
+            + 4 * self.ctx.len() as u64
+            + self
+                .hooks
+                .as_ref()
+                .map_or(0, |h| h.inflate_bytes.load(Ordering::SeqCst))
     }
 
     fn keepable(&self, n: usize) -> usize {
+        let whole = self
+            .hooks
+            .as_ref()
+            .is_some_and(|h| h.whole_only.load(Ordering::SeqCst));
+        if whole && n < self.ctx.len() {
+            return 0;
+        }
         n.min(self.ctx.len())
     }
 
@@ -254,6 +266,15 @@ pub struct FileHooks {
     pub write_delay_ms: AtomicUsize,
     /// A `write_state` writes the state's head and then fails, as a process that stopped there.
     pub fail_write: std::sync::atomic::AtomicBool,
+    /// How long each decode step ([`Engine::next`]) takes, in ms: a request that runs for a while.
+    pub step_delay_ms: AtomicUsize,
+    /// Bytes a `write_state` reports beyond the ones it wrote: an engine that miscounts.
+    pub overcount: std::sync::atomic::AtomicU64,
+    /// The states of this engine take back whole only (as the Qwen3.8 and V4.1 seats' do): `keepable` of
+    /// a shorter prefix is 0.
+    pub whole_only: std::sync::atomic::AtomicBool,
+    /// Bytes a state claims beyond its own (`Saved::n_bytes`): a save that the drive has no room for.
+    pub inflate_bytes: std::sync::atomic::AtomicU64,
     active: AtomicUsize,
 }
 
@@ -279,7 +300,7 @@ impl FileHooks {
                     "the mock stopped in the middle of a write".to_owned(),
                 ));
             }
-            write_mock_state(out, ctx)
+            write_mock_state(out, ctx).map(|n| n + self.overcount.load(Ordering::SeqCst))
         })();
         self.active.fetch_sub(1, Ordering::SeqCst);
         r
@@ -808,6 +829,12 @@ impl Engine for MockEngine {
 
     fn next(&mut self, last: u32, logits_out: Option<&mut [f32]>) -> Result<u32, EngineError> {
         self.nexts += 1;
+        if let Some(h) = &self.hooks {
+            let ms = h.step_delay_ms.load(Ordering::SeqCst);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms as u64));
+            }
+        }
         if self.fail_at == Some(self.nexts) {
             return Err(EngineError(format!(
                 "mock: injected failure at next #{} (position {})",

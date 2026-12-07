@@ -377,15 +377,15 @@ pub(super) fn clear(state: &State, req: &Request, w: &mut TcpStream) -> io::Resu
 }
 
 /// [`clear`]'s answer for a request from `peer`: the gates of the routes that
-/// change the cache first ([`super::cross_origin_gate`] against a web page,
-/// [`super::cache_write_gate`] against another machine), then the body.
+/// change the cache first ([`super::cache_write_gates`]: against a web page,
+/// then against another machine; the same ones, from the same function, as
+/// the cache files' save, load and delete), then the body.
 fn clear_from(
     state: &State,
     req: &Request,
     peer: io::Result<SocketAddr>,
 ) -> Result<Value, ApiError> {
-    super::cross_origin_gate(!state.api_keys.is_empty(), req)?;
-    super::cache_write_gate(!state.api_keys.is_empty(), peer)?;
+    super::cache_write_gates(!state.api_keys.is_empty(), req, peer)?;
     selector(req, state.parallel).and_then(|sel| reserve(state, sel))
 }
 

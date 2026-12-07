@@ -3,10 +3,10 @@
 
     tools/box.sh 'python3 tools/ref/cache-file-real.py /root/cache-file-real/<stamp> \
         /models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/<first shard>.gguf'   (target/release/bloomery-serve built by a recipe)
-    python3 tools/ref/cache-file-real.py <out dir> <model file> [--ctx-size N] [--prompt-ids N] [--n-predict N]
+    python3 tools/ref/cache-file-real.py <out dir> <model file> [--seat WORD] [--ctx-size N] [--prompt-ids N] [--n-predict N]
     python3 tools/ref/cache-file-real.py --self-test        (a stub server; runs anywhere)
 
-The server is `bloomery-serve --model qwen38 -m <model file> --ctx-size N --parallel 1 --slot-save-path <out>/save`, every lever
+The server is `bloomery-serve --model <seat, default qwen38> -m <model file> --ctx-size N --parallel 1 --slot-save-path <out>/save`, every lever
 unset (the serving defaults) and the one flag the routes need, --slot-save-path. What the script does:
 
   server A  a document of --prompt-ids ids (default 8192) as ids, one token asked (the slot holds the document and
@@ -18,7 +18,7 @@ unset (the serving defaults) and the one flag the routes need, --slot-save-path.
 It prints one line a fact and a verdict line: the ids of B equal A's and the full prefill's, B's cache_n equals A's and the
 document's length, B's prompt_n is the question's, the file is mode 0600, and the file's bytes next to the formula's terms
 (the container's fixed bytes and the entry's ids are derived here; the state's bytes are the file less those, to be set
-against the seat's own figure). `[side reading, no lease]`: write_ms, read_ms, verify_ms and the request walls are the
+against the seat's own figure). `[side reading, no lease]`: write_ms, read_ms, engine_ms and the request walls are the
 server's own timings; VmRSS and the peak VmHWM (reset by clear_refs 5 just before) of the server process around the save and
 around the load come from /proc.
 
@@ -189,12 +189,12 @@ def completion(addr, ids, n_predict, cache=True):
     return {"ids": v["tokens"], "timings": v["timings"], "wall_s": round(wall, 3)}
 
 
-def run(out, model, ctx, prompt_ids, n_predict):
+def run(out, model, ctx, prompt_ids, n_predict, seat="qwen38"):
     save = os.path.join(out, "save")
     os.makedirs(save)
     env = dict(os.environ)
     env.setdefault("BLOOMERY_GATE_BOUND", "3000")
-    args = ["--model", "qwen38", "-m", model, "--ctx-size", str(ctx), "--parallel", "1", "--slot-save-path", save]
+    args = ["--model", seat, "-m", model, "--ctx-size", str(ctx), "--parallel", "1", "--slot-save-path", save]
     facts, verdicts = {}, {}
 
     a = Server(out, "A", args, env)
@@ -346,10 +346,14 @@ def main():
     argv = sys.argv[1:]
     if argv == ["--self-test"]:
         sys.exit(self_test())
-    ctx, prompt_ids, n_predict, pos = 32768, 8192, 16, []
+    ctx, prompt_ids, n_predict, seat, pos = 32768, 8192, 16, "qwen38", []
     it = iter(argv)
     for a in it:
-        if a in ("--ctx-size", "--prompt-ids", "--n-predict"):
+        if a == "--seat":
+            seat = next(it, "")
+            if not re.fullmatch(r"[a-z0-9]+", seat):
+                die(64, f"--seat takes a seat word (qwen38, mistrallarge4, ...), got {seat!r}")
+        elif a in ("--ctx-size", "--prompt-ids", "--n-predict"):
             v = next(it, "")
             if not v.isdigit() or int(v) == 0:
                 die(64, f"{a} takes a whole number above 0, got {v!r}")
@@ -364,7 +368,7 @@ def main():
         else:
             pos.append(a)
     if len(pos) != 2:
-        die(64, "usage: cache-file-real.py <out dir> <model file> [--ctx-size N] [--prompt-ids N] [--n-predict N] | --self-test")
+        die(64, "usage: cache-file-real.py <out dir> <model file> [--seat WORD] [--ctx-size N] [--prompt-ids N] [--n-predict N] | --self-test")
     out, model = pos
     if not os.path.isabs(out):
         die(64, f"the out dir is an absolute path outside the synced tree, got {out!r}")
@@ -375,7 +379,7 @@ def main():
     if prompt_ids + 64 + n_predict > ctx:
         die(64, f"--prompt-ids {prompt_ids} plus the question and {n_predict} predicted ids does not fit --ctx-size {ctx}")
     os.makedirs(out)
-    facts, verdicts = run(out, model, ctx, prompt_ids, n_predict)
+    facts, verdicts = run(out, model, ctx, prompt_ids, n_predict, seat)
     sys.exit(report(facts, verdicts, out))
 
 

@@ -168,6 +168,11 @@ pub(crate) struct SlotState {
 pub(crate) enum Reserve {
     One(usize),
     All,
+    /// None: the action touches the prompt cache alone, which pairs with no slot and which no running request
+    /// holds across a step (a request reads or takes a cached state inside its own step, on the same thread).
+    /// It runs on the engine thread between two rounds, takes no slot, goes ahead of no request and holds
+    /// none back; the cache file routes' steps are this ([`crate::cachestore`]).
+    Cache,
 }
 
 /// How long an action on every slot waits for the slots to fall idle
@@ -314,9 +319,14 @@ impl<R, A> Board<R, A> {
         if let Some(reason) = &self.dead {
             return Err((Refusal::Dead(reason.clone()), action));
         }
+        if what == Reserve::Cache {
+            self.actions.push_back((what, action));
+            return Ok(());
+        }
         let free = match what {
             Reserve::One(i) => self.slots[i].state == Use::Free,
             Reserve::All => self.free() == self.slots.len(),
+            Reserve::Cache => unreachable!("taken above"),
         };
         if !free {
             return Err((Refusal::Busy, action));
@@ -990,6 +1000,54 @@ mod tests {
         }
         assert_eq!(order, [3, 2, 1, 0]);
         b.reserve(Reserve::All, ()).expect("nothing waits");
+    }
+
+    /// An action on the cache alone ([`Reserve::Cache`]) takes no slot and waits for no request: with every
+    /// slot running a request and one more waiting, it is reserved at once and handed out by the next
+    /// `take_actions`, the slots still held, and the request that waits still waits; an action that waits for
+    /// every slot (a clear) is not in its way and does not move it behind itself; it runs ahead of that
+    /// action when both are due. A dead board refuses it by name. Mutants: the cache action refused as busy,
+    /// holding a slot (the board is not free again for the next request), or queued behind the draining action.
+    #[test]
+    fn a_cache_action_takes_no_slot_and_goes_ahead_of_a_draining_one() {
+        use super::Reserved;
+        let mut b = board(2, 8);
+        for r in 0..3 {
+            b.enqueue(Held::from(vec![r]), r).expect("room");
+        }
+        assert_eq!(b.admit(nothing, None).len(), 2, "both slots run a request");
+        assert_eq!(b.waiting(), 1);
+
+        b.reserve(Reserve::Cache, "save")
+            .expect("no slot is needed");
+        assert!(matches!(
+            b.reserve_or_wait(Reserve::All, "clear"),
+            Ok(Reserved::Waiting(_))
+        ));
+        b.reserve(Reserve::Cache, "load")
+            .expect("a waiting clear is not in its way");
+        let due: Vec<(Reserve, &str)> = b.take_actions();
+        assert_eq!(due, [(Reserve::Cache, "save"), (Reserve::Cache, "load")]);
+        assert_eq!(b.waiting(), 1, "the request that waits still waits");
+        assert!(
+            matches!(b.reserve(Reserve::One(0), "slot"), Err(Refusal::Busy)),
+            "the cache actions took no slot and gave none back"
+        );
+
+        // The running requests end: the clear takes every slot, after a cache action reserved beside it.
+        b.release(0);
+        b.release(1);
+        b.reserve(Reserve::Cache, "later")
+            .expect("beside the clear");
+        let due = b.take_actions();
+        assert_eq!(due, [(Reserve::Cache, "later"), (Reserve::All, "clear")]);
+
+        let mut dead = board(1, 1);
+        dead.kill("the engine ended");
+        assert!(matches!(
+            dead.reserve(Reserve::Cache, "save"),
+            Err(Refusal::Dead(_))
+        ));
     }
 }
 

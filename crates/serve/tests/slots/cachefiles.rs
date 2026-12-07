@@ -10,7 +10,9 @@
 //! encoder; and the `/slots` save written the same private way. The seats' own state bytes are the seats'
 //! serve gates'.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +21,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use serve::cachefile::{Build, CacheRoot, EntryKind, EntrySpec, Messages, SaveOptions};
 use serve::flag::ApiKeys;
+use serve::media::Held;
 use serve::{FileHooks, MockEngine, SlotConfig};
 
 use super::config;
@@ -141,6 +145,10 @@ fn hw_cache_file_round_trip_serves_the_prefix_from_a_new_server() {
     let files = get(second, "/cache/files").json();
     let f = listed(&files, "work");
     assert_eq!(f["loadable"], true, "{f}");
+    assert_eq!(
+        f["entries"][0]["pinned"], true,
+        "a saved entry is pinned: {f}"
+    );
     assert_eq!(f["entries"][0]["name"], "base", "{f}");
     assert_eq!(f["entries"][0]["tokens"], tokens, "{f}");
     assert!(f["entries"][0].get("ids").is_none() && f["entries"][0].get("messages").is_none());
@@ -156,9 +164,12 @@ fn hw_cache_file_round_trip_serves_the_prefix_from_a_new_server() {
     assert_eq!(v["loaded"][0]["name"], "base", "{v}");
     assert_eq!(v["loaded"][0]["tokens"], tokens, "{v}");
     assert_eq!(v["skipped"], json!([]), "{v}");
-    for t in ["read_ms", "verify_ms"] {
+    for t in ["read_ms", "insert_ms", "engine_ms"] {
         assert!(v["timings"][t].is_number(), "{t} in {v}");
     }
+    assert!(v["timings"].get("verify_ms").is_none(), "{v}");
+    assert_eq!(v["evicted"], json!([]), "{v}");
+    assert_eq!(v["loaded"][0]["prefix_reuse"], true, "{v}");
     assert_eq!(
         hooks.read_calls.load(SeqCst),
         1,
@@ -221,10 +232,11 @@ fn made(test: &str) -> (PathBuf, u64) {
 }
 
 /// The refusals of a load, each before the engine sees a byte: a file that is not there, a truncated
-/// file, a flipped byte in an entry's chunk (under both `verify` modes), a flipped byte of the trailer, and
-/// a file of the folder that is no cache file. The server keeps serving, holds no cache, and the engine
-/// (counted by the mock) was never asked to read. Mutants: the engine asked before the entry's chunks are
-/// read, a chunk's checksum compared after the entry is handed on.
+/// file, a flipped byte in an entry's chunk, a flipped byte of the trailer, and a file of the folder that is
+/// no cache file. The one read pass holds every chunk to its crc32 before any entry is handed to the engine
+/// (the mock counts the engine's calls), the server keeps serving and holds no cache, and the old `verify`
+/// field is refused by name, not ignored. Mutants: the engine asked before the entry's chunks are read, a
+/// chunk's checksum compared after the entry is handed on or not at all (the flipped chunk byte loads).
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_cache_load_refuses_a_damaged_file_before_the_engine_sees_a_byte() {
@@ -250,21 +262,19 @@ fn hw_cache_load_refuses_a_damaged_file_before_the_engine_sees_a_byte() {
     ];
     for (what, bytes) in damaged {
         fs::write(file_path(&dir, "bad"), &bytes).expect("the damaged file");
-        for verify in ["full", "frames"] {
-            let r = load(addr, &json!({"file": "bad", "verify": verify}));
-            let e = refused(&r, 422, "cache_corrupt", "");
-            assert!(e["message"].as_str().is_some(), "{what} {verify}: {e}");
-            assert_eq!(
-                hooks.read_calls.load(SeqCst),
-                0,
-                "{what} {verify}: the engine saw a byte"
-            );
-            assert_eq!(
-                named(addr),
-                Vec::<String>::new(),
-                "{what} {verify}: an entry appeared"
-            );
-        }
+        let r = load(addr, &json!({"file": "bad"}));
+        let e = refused(&r, 422, "cache_corrupt", "");
+        assert!(e["message"].as_str().is_some(), "{what}: {e}");
+        assert_eq!(
+            hooks.read_calls.load(SeqCst),
+            0,
+            "{what}: the engine saw a byte"
+        );
+        assert_eq!(
+            named(addr),
+            Vec::<String>::new(),
+            "{what}: an entry appeared"
+        );
         // The listing reads the manifest and the trailer, not the chunks: a damaged chunk is the load's.
         let listed_bad = get(addr, "/cache/files").json();
         if what != "flipped chunk byte" {
@@ -284,14 +294,21 @@ fn hw_cache_load_refuses_a_damaged_file_before_the_engine_sees_a_byte() {
     );
     assert_eq!(hooks.read_calls.load(SeqCst), 0);
     // The server serves, and the good file still loads whole.
-    let r = load(addr, &json!({"file": "work", "verify": "frames"}));
+    let r = load(addr, &json!({"file": "work"}));
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(hooks.read_calls.load(SeqCst), 1);
-    refused(
-        &load(addr, &json!({"file": "work", "verify": "most"})),
-        400,
-        "invalid_request_error",
-        "verify",
+    for verify in ["full", "frames", "most"] {
+        refused(
+            &load(addr, &json!({"file": "work", "verify": verify})),
+            400,
+            "invalid_request_error",
+            "verify",
+        );
+    }
+    assert_eq!(
+        hooks.read_calls.load(SeqCst),
+        1,
+        "a refused field loads nothing"
     );
     drop_dir(&dir);
 }
@@ -625,9 +642,13 @@ fn hw_cache_file_locks_serialise_saves_and_hold_a_load_back() {
     drop_dir(&dir);
 }
 
-/// A load holds the board for its one engine step: a clear that arrives during it is a 503 with
-/// `Retry-After` and drops nothing, and the entry is whole after the load and gone, whole, after the clear.
-/// Mutants: the engine step run off the board (the clear answers 200 with nothing to drop).
+/// A clear that meets a load waits its turn on the engine thread, as the board orders them, and finds the
+/// loaded entries whole: the load's engine step (the mock's read takes 500 ms there) is an action that holds
+/// no slot ([`Reserve::Cache`]); the clear reserves every slot, which are free, at once, and runs after the
+/// step, so it answers 200 and lists the loaded entry whole (its full tokens) among what it cleared, and
+/// the entry is gone after it. No 503, no half entry: neither of the two sees the other half done. Mutants:
+/// the clear running ahead of the step (its `cleared` is empty and the entry survives); the load's step
+/// refused while the clear waits (a 503).
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_cache_clear_during_a_load_waits_its_turn() {
@@ -636,6 +657,7 @@ fn hw_cache_clear_during_a_load_waits_its_turn() {
     hooks.read_delay_ms.store(500, SeqCst);
     let loader = thread::spawn(move || load(addr, &json!({"file": "work"})));
     thread::sleep(Duration::from_millis(200));
+    let t0 = Instant::now();
     let r = call_headers(
         addr,
         "POST",
@@ -643,15 +665,23 @@ fn hw_cache_clear_during_a_load_waits_its_turn() {
         &[],
         Some(r#"{"all":true,"pinned":true}"#),
     );
-    assert_eq!(r.status, 503, "{}", r.body);
-    assert!(r.header("retry-after").is_some(), "{:?}", r.headers);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        t0.elapsed() >= Duration::from_millis(200),
+        "the clear ran at once, ahead of the load's step: {:?}",
+        t0.elapsed()
+    );
+    let cleared = r.json()["cleared"].clone();
+    assert_eq!(cleared.as_array().map(Vec::len), Some(1), "{cleared}");
+    assert_eq!(cleared[0]["name"], "base", "{cleared}");
+    assert_eq!(
+        cleared[0]["tokens"], tokens,
+        "the entry was whole: {cleared}"
+    );
     let r = loader.join().expect("the load");
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["loaded"][0]["tokens"], tokens);
-    assert_eq!(named(addr), ["base"], "the entry is whole after the load");
-    let r = post(addr, "/cache/clear", &json!({"all": true, "pinned": true}));
-    assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(named(addr), Vec::<String>::new());
+    assert_eq!(named(addr), Vec::<String>::new(), "gone after the clear");
     drop_dir(&dir);
 }
 
@@ -702,6 +732,14 @@ fn hw_cache_files_list_pages_past_the_containers_bound_and_delete_removes_one() 
     );
     assert_eq!(get(addr, "/cache/files?limit=4097").status, 400);
     assert_eq!(get(addr, "/cache/files?limit=0").status, 400);
+    // No `limit`: the default page is 100 files and a cursor.
+    let first = get(addr, "/cache/files").json();
+    assert_eq!(
+        first["files"].as_array().map(Vec::len),
+        Some(100),
+        "{first}"
+    );
+    assert!(first["next"].is_string(), "{first}");
 
     let r = post(addr, "/cache/files/delete", &json!({"file": "f00007"}));
     assert_eq!(r.status, 200, "{}", r.body);
@@ -926,5 +964,907 @@ fn hw_cache_file_routes_need_a_folder_a_scope_and_an_engine_that_writes_state() 
     );
     let v = get(addr, "/cache/files").json();
     assert_eq!(v["files"], json!([]), "{v}");
+    drop_dir(&dir);
+}
+
+/// The three routes that write take the gates `POST /cache/clear` takes, in its order: a request from a web page
+/// (a foreign `Origin`, no key) is a 403 `cross_origin_write` that did nothing (no file written, nothing
+/// loaded, the file still there), its preflight is a 403 without `Access-Control-Allow-Origin`, and a local
+/// origin passes. The clear is the reference in every clause. (A peer that is no loopback is the unit test of
+/// `cachestore`'s: a test over TCP has a loopback peer; a key without `admin` is
+/// `hw_cache_file_routes_need_a_folder_a_scope_and_an_engine_that_writes_state`.) Mutants: the gate never run
+/// (`write_gate` always Ok): the saves, loads and deletes run; a route missing from `writes_state`: its
+/// preflight answers 204.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_cache_write_routes_take_the_clears_gates() {
+    let (dir, _) = made("cachefile-origin");
+    let (addr, hooks) = start_hooked(&dir, ROOM);
+    let evil = [("Origin", "http://evil.example")];
+    let routes = [
+        ("/cache/clear", r#"{"all":true,"pinned":true}"#),
+        ("/cache/save", r#"{"slot":0,"name":"x","file":"made"}"#),
+        ("/cache/load", r#"{"file":"work"}"#),
+        ("/cache/files/delete", r#"{"file":"work"}"#),
+    ];
+    for (path, body) in routes {
+        let r = call_headers(addr, "POST", path, &evil, Some(body));
+        refused(&r, 403, "cross_origin_write", "evil.example");
+        let pre = call_headers(
+            addr,
+            "OPTIONS",
+            path,
+            &[
+                ("Origin", "http://evil.example"),
+                ("Access-Control-Request-Method", "POST"),
+            ],
+            None,
+        );
+        assert_eq!(pre.status, 403, "{path}: {}", pre.body);
+        assert!(
+            pre.header("access-control-allow-origin").is_none(),
+            "{path}: {:?}",
+            pre.headers
+        );
+        assert_eq!(
+            call_headers(
+                addr,
+                "OPTIONS",
+                path,
+                &[("Origin", "http://localhost")],
+                None
+            )
+            .status,
+            204,
+            "{path}: a local page's preflight passes"
+        );
+    }
+    assert!(file_path(&dir, "work").is_file(), "the delete went through");
+    assert!(!file_path(&dir, "made").exists(), "the save went through");
+    assert_eq!(
+        hooks.read_calls.load(SeqCst),
+        0,
+        "the load reached the engine"
+    );
+    assert_eq!(
+        named(addr),
+        Vec::<String>::new(),
+        "the load put an entry in"
+    );
+
+    // A local page, and a client that sets no Origin at all, pass every gate.
+    let local = [("Origin", "http://127.0.0.1:3000")];
+    let r = call_headers(
+        addr,
+        "POST",
+        "/cache/load",
+        &local,
+        Some(r#"{"file":"work"}"#),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = call_headers(
+        addr,
+        "POST",
+        "/cache/save",
+        &local,
+        Some(r#"{"names":["base"],"file":"made"}"#),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(file_path(&dir, "made").is_file());
+    let r = call_headers(
+        addr,
+        "POST",
+        "/cache/files/delete",
+        &[],
+        Some(r#"{"file":"made"}"#),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    drop_dir(&dir);
+}
+
+/// A file's name follows the entry names' rule (`slotfile::valid_cache_name`) and the extension rule on every
+/// route: the review's names (a right-to-left override, a zero-width joiner, a Hangul filler, a decomposed
+/// letter, a leading dot, a device name, an id spelling) are 400 `cache_invalid_name` for the save, the load
+/// and the delete, and nothing is written. `Work` and `work` are one name: a save under the second while the
+/// first is there is 409 `cache_exists` (one file on macOS and Windows), and the per-file lock keys by the
+/// lowercase form, so two saves under the two spellings run one after the other. Mutants: the file rule alone
+/// (the names are saved); the lock keyed by the name as given (two writes at once).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_cache_file_names_follow_the_entry_name_rule_and_case_is_one_name() {
+    let dir = fresh_dir("cachefile-names");
+    let (addr, hooks) = start_hooked(&dir, ROOM);
+    ask(addr, PROMPT, 4);
+    for bad in [
+        "evil\u{202e}gnp",
+        "a\u{200d}b",
+        "x\u{3164}y",
+        "e\u{301}",
+        ".hidden",
+        "CONIN$",
+        "con",
+        "p12",
+    ] {
+        refused(
+            &save(addr, &json!({"slot": 0, "name": "x", "file": bad})),
+            400,
+            "cache_invalid_name",
+            "",
+        );
+        refused(
+            &load(addr, &json!({"file": bad})),
+            400,
+            "cache_invalid_name",
+            "",
+        );
+        refused(
+            &post(addr, "/cache/files/delete", &json!({"file": bad})),
+            400,
+            "cache_invalid_name",
+            "",
+        );
+    }
+    let strays: Vec<_> = fs::read_dir(&dir)
+        .expect("the folder")
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(strays.is_empty(), "a refused name wrote {strays:?}");
+
+    save_slot(addr, "Work", "base");
+    let twin = save(
+        addr,
+        &json!({"slot": 0, "name": "base", "file": "work", "overwrite": true}),
+    );
+    refused(&twin, 409, "cache_exists", "letter case");
+    // Both spellings are one lock: two saves of a name no file has yet, under its two spellings at once, never
+    // write at once, and the second finds the first's file as its twin.
+    hooks.write_delay_ms.store(300, SeqCst);
+    let racers: Vec<_> = ["Alpha", "ALPHA"]
+        .into_iter()
+        .map(|f| {
+            let body = json!({"slot": 0, "name": "base", "file": f});
+            thread::spawn(move || save(addr, &body))
+        })
+        .collect();
+    let mut statuses: Vec<u16> = racers
+        .into_iter()
+        .map(|h| h.join().expect("a save").status)
+        .collect();
+    statuses.sort_unstable();
+    assert_eq!(
+        hooks.max_writes_at_once.load(SeqCst),
+        1,
+        "two spellings of one name wrote at once: {statuses:?}"
+    );
+    assert_eq!(statuses, [200, 409], "one file, one refusal");
+    drop_dir(&dir);
+}
+
+/// No answer carries a path of the server: the listing's error for a link in the folder, and each route's
+/// refusal for a link, a folder of the name, a missing file and a name that is no file, say the file by its
+/// cache name, never the folder's absolute path (the cache root is the operator's, a READ key sees the
+/// listing). Mutants: `Display` for the answer (`shown()` unused); the listing's `error.message` as before.
+#[cfg(unix)]
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_cache_answers_never_name_a_server_path() {
+    use std::os::unix::fs::symlink;
+    let dir = fresh_dir("cachefile-nopath");
+    let outside = fresh_dir("cachefile-nopath-outside");
+    let addr = start(&dir);
+    ask(addr, PROMPT, 4);
+    symlink(outside.join("target.bcache"), dir.join("lnk.bcache")).expect("a link");
+    fs::create_dir(dir.join("fold.bcache")).expect("a folder of a file's name");
+    let canon = fs::canonicalize(&dir).expect("canonical");
+    let mut texts: Vec<String> = Vec::new();
+    texts.push(get(addr, "/cache/files").body);
+    for file in ["lnk", "fold"] {
+        texts.push(
+            save(
+                addr,
+                &json!({"slot": 0, "name": "x", "file": file, "overwrite": true}),
+            )
+            .body,
+        );
+        texts.push(load(addr, &json!({"file": file})).body);
+        texts.push(post(addr, "/cache/files/delete", &json!({"file": file})).body);
+    }
+    texts.push(load(addr, &json!({"file": "missing"})).body);
+    let listing = get(addr, "/cache/files").json();
+    let lnk = listed(&listing, "lnk");
+    assert_eq!(lnk["loadable"], false, "{lnk}");
+    let message = lnk["error"]["message"].as_str().expect("the error message");
+    assert!(
+        message.contains("lnk.bcache"),
+        "named by its file: {message}"
+    );
+    for t in &texts {
+        for forbidden in [
+            dir.display().to_string(),
+            canon.display().to_string(),
+            outside.display().to_string(),
+        ] {
+            assert!(!t.contains(&forbidden), "{forbidden:?} in {t}");
+        }
+    }
+    drop_dir(&dir);
+    drop_dir(&outside);
+}
+
+/// The crash of a save leaves a partial name behind; the first route use after a start sweeps the ones whose
+/// process is gone (here a child that exited, a cache save's and a slot save's name), never one of a live pid
+/// (this very process: a save in progress), and never another file. Mutants: no sweep; the sweep removing a
+/// live pid's partial.
+#[cfg(unix)]
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_cache_leftover_partials_are_swept_at_the_first_use() {
+    let dir = fresh_dir("cachefile-sweep");
+    let mut child = std::process::Command::new("true").spawn().expect("a child");
+    let dead = child.id();
+    child.wait().expect("the child ends");
+    let live = std::process::id();
+    let leftovers = [
+        format!(".bloomery-cache-{dead}-0..partial"),
+        format!(".bloomery-slot-{dead}-3..partial"),
+    ];
+    let kept = [
+        format!(".bloomery-cache-{live}-0..partial"),
+        "notes.txt".to_owned(),
+    ];
+    for n in leftovers.iter().chain(kept.iter()) {
+        fs::write(dir.join(n), b"x").expect("a file");
+    }
+    let addr = start(&dir);
+    assert!(
+        leftovers.iter().all(|n| dir.join(n).exists()),
+        "swept at start, before any route use"
+    );
+    assert_eq!(get(addr, "/cache/files").status, 200);
+    for n in &leftovers {
+        assert!(!dir.join(n).exists(), "{n} was left");
+    }
+    for n in &kept {
+        assert!(dir.join(n).exists(), "{n} was swept");
+    }
+    drop_dir(&dir);
+}
+
+/// A load says what it did to the cache: the unpinned states it evicted for room, each with its tokens, bytes
+/// and why; a request that lists a name twice (or twice by letter case) is a 400 `cache_name_duplicate` for
+/// the save and the load, with and without `overwrite`, and nothing is saved or loaded. Mutants: the list
+/// left empty; the duplicate check dropped (the load answers `loaded` twice).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_cache_load_names_what_it_evicted_and_duplicates_are_refused() {
+    let (dir, tokens) = made("cachefile-evicted");
+    // Room for the loaded entry beside two unpinned ones, not three.
+    let entry_bytes = {
+        let (probe, _) = start_hooked(&dir, ROOM);
+        load(probe, &json!({"file": "work"})).json()["loaded"][0]["bytes"]
+            .as_u64()
+            .expect("bytes")
+    };
+    let (addr, hooks) = start_hooked(&dir, 3 * entry_bytes + entry_bytes / 2);
+    for p in [
+        "first one conversation, longer than the entry by a fair margin of words",
+        "a second and different conversation, also longer than the entry that was saved",
+        "and a third conversation again, unlike the two before it in all of its words",
+    ] {
+        ask(addr, p, 4);
+    }
+    let r = load(addr, &json!({"file": "work"}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    let evicted = v["evicted"].as_array().expect("evicted");
+    assert!(
+        !evicted.is_empty(),
+        "the load made room and said nothing: {v}"
+    );
+    for e in evicted {
+        assert!(e["tokens"].as_u64().is_some_and(|t| t > 0), "{e}");
+        assert!(e["bytes"].as_u64().is_some_and(|t| t > 0), "{e}");
+        assert!(e["why"].as_str().is_some(), "{e}");
+    }
+    assert_eq!(v["loaded"][0]["tokens"], tokens, "{v}");
+
+    let reads = hooks.read_calls.load(SeqCst);
+    for names in [json!(["base", "base"]), json!(["base", "BASE"])] {
+        for overwrite in [false, true] {
+            refused(
+                &load(
+                    addr,
+                    &json!({"file": "work", "names": names, "overwrite": overwrite}),
+                ),
+                400,
+                "cache_name_duplicate",
+                "",
+            );
+            refused(
+                &save(
+                    addr,
+                    &json!({"names": names, "file": "dup", "overwrite": overwrite}),
+                ),
+                400,
+                "cache_name_duplicate",
+                "",
+            );
+        }
+    }
+    assert!(!file_path(&dir, "dup").exists());
+    assert_eq!(
+        hooks.read_calls.load(SeqCst),
+        reads,
+        "a refused load reached the engine"
+    );
+    drop_dir(&dir);
+}
+
+/// A save of named caches and a load's insert hold no slot and wait for no request: with a request running
+/// on one of two slots (each decode step 25 ms, 40 of them), a save by name and a load with `overwrite`
+/// each answer well inside the request's run, a second request is admitted and ends before the first, and
+/// the save of the busy slot is the one 503 (`unavailable_error`, `Retry-After`, naming the slot's
+/// request): the slot's own state is the one thing a save of a slot cannot take under a running request.
+/// Mutants: the cache steps reserve every slot (the save and the load wait for the request, past 1 s; the
+/// second request is held behind them).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_cache_save_and_load_hold_no_slot_and_wait_for_no_request() {
+    let (dir, _) = made("cachefile-no-slot");
+    let hooks = FileHooks::new();
+    let engine = MockEngine::new(4096)
+        .with_slots(2)
+        .with_cache_ram(ROOM)
+        .with_file_hooks(Arc::clone(&hooks));
+    let mut cfg = config(Some(&dir));
+    cfg.api_keys = ApiKeys::default();
+    let addr = serve::Server::bind_with(
+        "127.0.0.1:0",
+        Box::new(engine),
+        cfg,
+        SlotConfig {
+            parallel: 2,
+            ..SlotConfig::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("bind: {e}"))
+    .spawn()
+    .expect("spawn");
+    assert_eq!(load(addr, &json!({"file": "work"})).status, 200);
+    hooks.step_delay_ms.store(25, SeqCst);
+    let t0 = Instant::now();
+    let long = thread::spawn(move || {
+        post(
+            addr,
+            "/completion",
+            &json!({"prompt": "a long answer to be given", "n_predict": 40, "temperature": 0,
+                    "ignore_eos": true}),
+        )
+    });
+    thread::sleep(Duration::from_millis(150));
+    let busy = save(addr, &json!({"slot": 0, "name": "now", "file": "now"}));
+    assert_eq!(busy.status, 503, "{}", busy.body);
+    assert!(busy.header("retry-after").is_some(), "{:?}", busy.headers);
+    assert_error(&busy, 503, "unavailable_error", "processing a request");
+    let t_save = Instant::now();
+    let r = save(addr, &json!({"names": ["base"], "file": "by-name"}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = load(addr, &json!({"file": "work", "overwrite": true}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let both = t_save.elapsed();
+    let r2 = post(
+        addr,
+        "/completion",
+        &json!({"prompt": "another one", "n_predict": 2, "temperature": 0}),
+    );
+    assert_eq!(r2.status, 200, "{}", r2.body);
+    let second = t0.elapsed();
+    let first = long.join().expect("the long request");
+    assert_eq!(first.status, 200, "{}", first.body);
+    let whole = t0.elapsed();
+    assert!(
+        both < Duration::from_millis(500),
+        "the save and the load waited for the request: {both:?} of {whole:?}"
+    );
+    assert!(
+        second < whole,
+        "the second request was held behind them: {second:?} of {whole:?}"
+    );
+    drop_dir(&dir);
+}
+
+/// A save of a slot begins the copy on the engine's own copy stream ([`Engine::snapshot_begin`]) and the
+/// connection's thread waits for it: the engine thread pays the call that begins it (`engine_ms`), the
+/// copy's 300 ms is `copy_wait_ms`, no snapshot is taken on the request path, and a request that takes the
+/// slot right after the save lands the copy before it cuts the slot's rows (no hazard). Mutants: the
+/// synchronous `snapshot()` (`sync_snapshots` 1, `engine_ms` past 300); the slot not registered as saving
+/// (a hazard).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_cache_slot_save_uses_the_copy_lane_and_the_next_request_waits_for_it() {
+    let dir = fresh_dir("cachefile-lane");
+    let (engine, stats) = MockEngine::new(4096)
+        .with_cache_ram(ROOM)
+        .with_async_snapshots(Duration::from_millis(300));
+    let addr = start_with(engine, &dir, ApiKeys::default());
+    ask(addr, PROMPT, 4);
+    thread::sleep(Duration::from_millis(450));
+    let (begun, sync) = (stats.begun.load(SeqCst), stats.sync_snapshots.load(SeqCst));
+    let r = save(addr, &json!({"slot": 0, "name": "base", "file": "lane"}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let t = &r.json()["timings"];
+    assert_eq!(stats.begun.load(SeqCst), begun + 1, "no copy was begun");
+    assert_eq!(
+        stats.sync_snapshots.load(SeqCst),
+        sync,
+        "a snapshot on the request path"
+    );
+    let engine_ms = t["engine_ms"].as_f64().expect("engine_ms");
+    let wait_ms = t["copy_wait_ms"].as_f64().expect("copy_wait_ms");
+    assert!(engine_ms < 150.0, "the engine thread paid the copy: {t}");
+    assert!(
+        wait_ms > 150.0,
+        "the connection did not wait for the copy: {t}"
+    );
+    // The slot is used again at once: its request cuts the rows the copy read.
+    ask(
+        addr,
+        "a different conversation that cuts the slot's rows right away",
+        4,
+    );
+    assert_eq!(stats.hazards.load(SeqCst), 0, "a copy still read cut rows");
+    let (second, _) = start_hooked(&dir, ROOM);
+    assert_eq!(load(second, &json!({"file": "lane"})).status, 200);
+    drop_dir(&dir);
+}
+
+/// A cache file made by hand in `dir` as the mock's own identity: each entry is `(name, ids, state bytes)`.
+/// For the refusals a real save cannot make (an entry with no name, more ids than the context, bytes that no
+/// engine takes).
+fn crafted(dir: &Path, file: &str, entries: &[(Option<&str>, Vec<u32>, &[u8])]) {
+    let identity = MockEngine::new(4096).own_identity();
+    let root = CacheRoot::new(dir).unwrap_or_else(|e| panic!("root: {e}"));
+    let mut w = root
+        .create(
+            file,
+            &SaveOptions::new(1 << 20),
+            identity,
+            Build {
+                version: "test".to_owned(),
+                git: "test".to_owned(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("create: {e}"));
+    for (name, ids, state) in entries {
+        let mut spec = EntrySpec::new(EntryKind::Prompt);
+        spec.name = name.map(str::to_owned);
+        spec.pinned = true;
+        let mut ew = w
+            .begin_entry(spec, &Held::from(ids.clone()))
+            .unwrap_or_else(|e| panic!("entry: {e}"));
+        ew.write_all(state).expect("state bytes");
+        w = ew.finish().unwrap_or_else(|e| panic!("finish: {e}"));
+    }
+    w.finish().unwrap_or_else(|e| panic!("finish: {e}"));
+}
+
+/// The refusal table of `docs/serving.md`: each `error.type` (first column, back-ticked words) with the
+/// statuses its rows give (second column).
+fn documented_codes() -> BTreeMap<String, BTreeSet<u16>> {
+    let text = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/serving.md"
+    ))
+    .expect("docs/serving.md");
+    let rows = text
+        .lines()
+        .skip_while(|l| !l.starts_with("| `error.type` |"))
+        .take_while(|l| l.starts_with('|'))
+        .skip(2);
+    let mut codes: BTreeMap<String, BTreeSet<u16>> = BTreeMap::default();
+    for row in rows {
+        let mut cols = row.split('|').skip(1);
+        let (first, status) = (cols.next().expect("types"), cols.next().expect("statuses"));
+        let statuses: Vec<u16> = status
+            .split(',')
+            .map(|n| {
+                n.trim()
+                    .parse()
+                    .unwrap_or_else(|_| panic!("a status in {row}"))
+            })
+            .collect();
+        for word in first.split('`').skip(1).step_by(2) {
+            if word.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                codes
+                    .entry(word.to_owned())
+                    .or_default()
+                    .extend(statuses.iter().copied());
+            }
+        }
+    }
+    assert!(!codes.is_empty(), "no refusal table in docs/serving.md");
+    codes
+}
+
+/// The refusal table of `docs/serving.md` and the routes agree: every code a route answers below is a row
+/// of the table (by `error.type`), and every row of the table is reached here, over HTTP, with the status
+/// the table says. One folder, the mock, a file made by hand where a real save cannot make the defect
+/// (unnamed entry, entry past the context, bytes no engine takes, another container version, an old slot
+/// file). Mutants: a row removed from the table (a code answered and not documented); a code renamed in the
+/// source (a row never reached).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_cache_refusal_table_is_what_the_routes_answer() {
+    let dir = fresh_dir("cachefile-table");
+    let mut seen: BTreeSet<(u16, String)> = BTreeSet::new();
+    let mut note = |r: &Reply| -> Value {
+        let v = r.json();
+        let t = v["error"]["type"]
+            .as_str()
+            .expect("an error type")
+            .to_owned();
+        seen.insert((r.status, t));
+        v["error"].clone()
+    };
+
+    // The folder, a good file, an old slot file, and the files made by hand.
+    let (good, hooks) = start_hooked(&dir, ROOM);
+    ask(good, PROMPT, 4);
+    save_slot(good, "work", "base");
+    assert_eq!(
+        post(
+            good,
+            "/slots/0?action=save",
+            &json!({"filename": "old.bin"})
+        )
+        .status,
+        200
+    );
+    fs::rename(dir.join("old.bin"), file_path(&dir, "oldslot")).expect("an old slot file");
+    crafted(&dir, "unnamed", &[(None, vec![5, 6, 7], b"")]);
+    crafted(&dir, "overctx", &[(Some("big"), vec![5; 5000], b"")]);
+    crafted(
+        &dir,
+        "junk",
+        &[(Some("junk"), vec![5, 6, 7], b"not a state")],
+    );
+    let mut v99 = fs::read(file_path(&dir, "work")).expect("the file");
+    v99[9] = 99;
+    fs::write(file_path(&dir, "v99"), &v99).expect("another version");
+    let mut cut = fs::read(file_path(&dir, "work")).expect("the file");
+    cut.truncate(cut.len() - 5);
+    fs::write(file_path(&dir, "cut"), &cut).expect("a cut file");
+
+    // The gates, in the clear's order: the key, the scope, the page.
+    let keyed = {
+        let keys_file = dir.join("keys");
+        fs::write(&keys_file, "sk-look scope=read\nsk-root\n").expect("keys");
+        let mut keys = ApiKeys::default();
+        keys.add("--api-key-file", &keys_file.display().to_string())
+            .expect("keys");
+        fs::remove_file(&keys_file).ok();
+        start_with(MockEngine::new(4096).with_cache_ram(ROOM), &dir, keys)
+    };
+    let with = |key: &str, path: &str, body: &str| {
+        let bearer = format!("Bearer {key}");
+        call_headers(
+            keyed,
+            "POST",
+            path,
+            &[("Authorization", &bearer)],
+            Some(body),
+        )
+    };
+    let r = call(keyed, "POST", "/cache/load", Some(r#"{"file":"work"}"#));
+    assert_eq!(
+        (r.status, note(&r)["type"].clone()),
+        (401, json!("authentication_error"))
+    );
+    let r = with("sk-look", "/cache/load", r#"{"file":"work"}"#);
+    assert_eq!(
+        (r.status, note(&r)["type"].clone()),
+        (403, json!("permission_error"))
+    );
+    let r = call_headers(
+        good,
+        "POST",
+        "/cache/load",
+        &[("Origin", "http://evil.example")],
+        Some(r#"{"file":"work"}"#),
+    );
+    assert_eq!(
+        (r.status, note(&r)["type"].clone()),
+        (403, json!("cross_origin_write"))
+    );
+
+    // The request's own shape and names.
+    let e = note(&load(good, &json!({})));
+    assert_eq!(e["param"], "file", "{e}");
+    for (r, name) in [
+        (load(good, &json!({"file": "../x"})), "cache_invalid_name"),
+        (
+            load(good, &json!({"file": "work", "names": ["base", "base"]})),
+            "cache_name_duplicate",
+        ),
+        (
+            save(
+                good,
+                &json!({"slot": 0, "name": "a\u{202e}b", "file": "bad-entry"}),
+            ),
+            "cache_name_invalid",
+        ),
+        (load(good, &json!({"file": "missing"})), "cache_not_found"),
+        (load(good, &json!({"file": "cut"})), "cache_corrupt"),
+        (load(good, &json!({"file": "v99"})), "cache_version"),
+        (
+            load(good, &json!({"file": "oldslot"})),
+            "cache_not_a_container",
+        ),
+        (
+            load(good, &json!({"file": "unnamed"})),
+            "cache_entry_unnamed",
+        ),
+        (load(good, &json!({"file": "overctx"})), "cache_over_ctx"),
+        (
+            save(good, &json!({"slot": 0, "name": "base", "file": "work"})),
+            "cache_exists",
+        ),
+    ] {
+        let e = note(&r);
+        assert_eq!(e["type"], name, "{e}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.join("work.bcache"), file_path(&dir, "lnk"))
+            .expect("a link");
+        let e = note(&load(good, &json!({"file": "lnk"})));
+        assert_eq!(e["type"], "cache_path_escape", "{e}");
+    }
+    // A name the folder has none of, in a save; a save of an empty slot.
+    let e = note(&save(good, &json!({"names": ["nothing"], "file": "n"})));
+    assert_eq!(e["type"], "cache_not_found", "{e}");
+    let (fresh, _) = start_hooked(&fresh_dir("cachefile-table-empty"), ROOM);
+    let e = note(&save(fresh, &json!({"slot": 0, "name": "x", "file": "x"})));
+    assert_eq!(e["type"], "cache_empty", "{e}");
+    let e = note(&save(fresh, &json!({"all": true, "file": "x"})));
+    assert_eq!(e["type"], "cache_empty", "{e}");
+
+    // The engine's own check, layer "engine": bytes the mock does not take.
+    let e = note(&load(good, &json!({"file": "junk"})));
+    assert!(
+        e["message"].as_str().is_some_and(|m| m.contains("log")),
+        "{e}"
+    );
+    assert_eq!(
+        (e["type"].clone(), e["layer"].clone()),
+        (json!("cache_identity_mismatch"), json!("engine"))
+    );
+    // The container's: another model's vocabulary.
+    let mut other = MockEngine::new(4096).own_identity();
+    other.n_vocab += 1;
+    let theirs = start_with(
+        MockEngine::new(4096)
+            .with_cache_ram(ROOM)
+            .with_cache_identity(other),
+        &dir,
+        ApiKeys::default(),
+    );
+    let e = note(&load(theirs, &json!({"file": "work"})));
+    assert_eq!(
+        (e["type"].clone(), e["layer"].clone()),
+        (json!("cache_identity_mismatch"), json!("container"))
+    );
+    // The cache's room: off, and a budget the entry passes.
+    let off = start_with(MockEngine::new(4096), &dir, ApiKeys::default());
+    let e = note(&load(off, &json!({"file": "work"})));
+    assert_eq!(e["type"], "cache_off", "{e}");
+    let small = start_with(
+        MockEngine::new(4096).with_cache_ram(8),
+        &dir,
+        ApiKeys::default(),
+    );
+    let e = note(&load(small, &json!({"file": "work"})));
+    assert_eq!(e["type"], "cache_over_budget", "{e}");
+    // A load that meets a name taken.
+    assert_eq!(load(good, &json!({"file": "work"})).status, 200);
+    let e = note(&load(good, &json!({"file": "work"})));
+    assert_eq!(e["type"], "cache_exists", "{e}");
+
+    // The drive, the write, the board.
+    hooks.inflate_bytes.store(1 << 60, SeqCst);
+    let e = note(&save(good, &json!({"names": ["base"], "file": "huge"})));
+    assert_eq!(e["type"], "cache_disk_full", "{e}");
+    hooks.inflate_bytes.store(0, SeqCst);
+    hooks.fail_write.store(true, SeqCst);
+    let e = note(&save(good, &json!({"names": ["base"], "file": "stops"})));
+    assert_eq!(e["type"], "cache_failed", "{e}");
+    hooks.fail_write.store(false, SeqCst);
+    // An engine that reports more bytes than it wrote is a failed save, not a file: the size is the check.
+    hooks.overcount.store(9, SeqCst);
+    let e = note(&save(good, &json!({"names": ["base"], "file": "miscount"})));
+    assert_eq!(e["type"], "cache_failed", "{e}");
+    assert!(
+        e["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("reached the file")),
+        "{e}"
+    );
+    assert!(
+        !file_path(&dir, "miscount").exists(),
+        "a file of a miscounted save"
+    );
+    hooks.overcount.store(0, SeqCst);
+    hooks.step_delay_ms.store(40, SeqCst);
+    let long = thread::spawn(move || {
+        post(
+            good,
+            "/completion",
+            &json!({"prompt": "a long one", "n_predict": 30, "temperature": 0, "ignore_eos": true}),
+        )
+    });
+    thread::sleep(Duration::from_millis(200));
+    let e = note(&save(
+        good,
+        &json!({"slot": 0, "name": "now", "file": "now"}),
+    ));
+    assert_eq!(e["type"], "unavailable_error", "{e}");
+    long.join().expect("the long request");
+
+    // The folder gone from under a running server: an I/O error, named by what failed, with no path.
+    let gone = fresh_dir("cachefile-table-gone");
+    let orphan = start(&gone);
+    fs::remove_dir_all(&gone).expect("remove the folder");
+    for r in [
+        get(orphan, "/cache/files"),
+        save(orphan, &json!({"slot": 0, "name": "x", "file": "x"})),
+        load(orphan, &json!({"file": "x"})),
+    ] {
+        let e = note(&r);
+        assert_eq!(e["type"], "cache_io", "{e}");
+        let m = e["message"].as_str().expect("a message");
+        assert!(
+            m.contains("the cache folder") && !m.contains("cachefile-table-gone"),
+            "the folder is named by its role, not its name: {m}"
+        );
+    }
+
+    // The server without a folder, and one whose engine writes no state.
+    let plain = serve::Server::bind_with(
+        "127.0.0.1:0",
+        Box::new(MockEngine::new(4096).with_cache_ram(ROOM)),
+        config(None),
+        SlotConfig::default(),
+    )
+    .unwrap_or_else(|e| panic!("bind: {e}"))
+    .spawn()
+    .expect("spawn");
+    let e = note(&load(plain, &json!({"file": "work"})));
+    assert_eq!(e["type"], "cache_dir_not_set", "{e}");
+    let none = start_with(
+        MockEngine::new(4096)
+            .with_cache_ram(ROOM)
+            .without_cache_file(),
+        &dir,
+        ApiKeys::default(),
+    );
+    let e = note(&load(none, &json!({"file": "work"})));
+    assert_eq!(e["type"], "cache_unsupported", "{e}");
+
+    let documented = documented_codes();
+    for (status, kind) in &seen {
+        assert!(
+            documented.get(kind).is_some_and(|s| s.contains(status)),
+            "{status} {kind} answered, and the table does not list it: {documented:?}"
+        );
+    }
+    let reached: BTreeSet<&String> = seen.iter().map(|(_, t)| t).collect();
+    let unreached: Vec<&String> = documented.keys().filter(|k| !reached.contains(k)).collect();
+    assert!(
+        unreached.is_empty(),
+        "in the table and never answered: {unreached:?} of {seen:?}"
+    );
+    drop_dir(&dir);
+}
+
+/// A load says whether a request that shares only the front of an entry is served from it (`prefix_reuse`):
+/// `true` on an engine whose states keep every prefix, `false` on a seat that takes a state whole, where a
+/// request must begin with all of the entry's ids (a slot's prompt and its answer) and one that shares less
+/// runs from a full prefill with `cache_n` 0 (and no `cache_refused`, since nothing was refused). The answer
+/// is where the case is said, before the request. Mutants: `prefix_reuse` always `true`; the whole-only
+/// state served as a prefix (`cache_n` past 0 for the shorter prompt).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_cache_load_says_when_an_entry_serves_only_a_request_that_matches_all_of_it() {
+    let (dir, tokens) = made("cachefile-whole");
+    let (addr, hooks) = start_hooked(&dir, ROOM);
+    hooks.whole_only.store(true, SeqCst);
+    let r = load(addr, &json!({"file": "work"}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["loaded"][0]["prefix_reuse"], false, "{}", r.body);
+    assert_eq!(r.json()["loaded"][0]["tokens"], tokens);
+    // The front of the entry only: nothing is served from it, and nothing says it was refused.
+    let shorter = &PROMPT[..PROMPT.len() - 10];
+    let v = ask(addr, shorter, 2);
+    assert_eq!(v["timings"]["cache_n"], 0, "{v}");
+    assert!(v["timings"].get("cache_refused").is_none(), "{v}");
+    drop_dir(&dir);
+}
+
+/// A file whose entry carries the messages its prompt was made from (a fork's `messages`, which no route here
+/// writes) loads without them: they are the writer's text, never the cache's, and the answer counts how many
+/// entries had some (`messages_dropped`), the listing never shows them. The file here is the saved `work`
+/// rewritten with messages by hand. Mutants: `messages_dropped` always 0; the listing carrying messages.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_cache_load_counts_the_messages_it_leaves_behind() {
+    let (dir, tokens) = made("cachefile-messages");
+    {
+        let root = CacheRoot::new(&dir).expect("root");
+        let mut cf = root.open("work.bcache").expect("open");
+        let mut r = cf.entry(0).expect("entry 0");
+        let held = r.read_held(4096).expect("the ids");
+        let n = r.remaining();
+        let mut bytes = Vec::new();
+        (&mut r).take(n).read_to_end(&mut bytes).expect("the state");
+        drop(r);
+        let mut w = root
+            .create(
+                "withmsg",
+                &SaveOptions::new(1 << 20),
+                MockEngine::new(4096).own_identity(),
+                Build {
+                    version: "test".to_owned(),
+                    git: "test".to_owned(),
+                },
+            )
+            .expect("create");
+        let mut spec = EntrySpec::new(EntryKind::Prompt);
+        spec.name = Some("base".to_owned());
+        spec.pinned = true;
+        spec.messages = Some(
+            Messages::from_json(r#"[{"role":"user","content":"a secret question"}]"#)
+                .expect("messages"),
+        );
+        let mut ew = w.begin_entry(spec, &held).expect("entry");
+        ew.write_all(&bytes).expect("state");
+        w = ew.finish().expect("finish entry");
+        w.finish().expect("finish");
+    }
+    let addr = start(&dir);
+    let listing = get(addr, "/cache/files");
+    assert!(!listing.body.contains("secret"), "{}", listing.body);
+    let r = load(addr, &json!({"file": "withmsg"}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["messages_dropped"], 1, "{v}");
+    assert_eq!(v["loaded"][0]["tokens"], tokens, "{v}");
+    assert!(!r.body.contains("secret"), "{}", r.body);
+    drop_dir(&dir);
+}
+
+/// A delete of a file waits for a load that is reading it (one lock per file, the load holds it through its
+/// engine step, here 500 ms), then removes it: the answer says `deleted`, comes after the load's, and the
+/// load had its entry whole. Mutant: the delete without the file's lock (it answers at once and the file
+/// goes under the load).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_cache_delete_waits_for_a_load_of_its_file() {
+    let (dir, tokens) = made("cachefile-delete-wait");
+    let (addr, hooks) = start_hooked(&dir, ROOM);
+    hooks.read_delay_ms.store(500, SeqCst);
+    let loader = thread::spawn(move || load(addr, &json!({"file": "work"})));
+    thread::sleep(Duration::from_millis(150));
+    let t0 = Instant::now();
+    let r = post(addr, "/cache/files/delete", &json!({"file": "work"}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        t0.elapsed() >= Duration::from_millis(200),
+        "the delete did not wait for the load: {:?}",
+        t0.elapsed()
+    );
+    let l = loader.join().expect("the load");
+    assert_eq!(l.status, 200, "{}", l.body);
+    assert_eq!(l.json()["loaded"][0]["tokens"], tokens);
+    assert!(!file_path(&dir, "work").exists());
     drop_dir(&dir);
 }

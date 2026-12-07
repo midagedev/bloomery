@@ -1381,6 +1381,8 @@ impl Worker {
                         b.release(i);
                     }
                 }
+                // It took no slot: nothing to give back.
+                Reserve::Cache => {}
             }
             Worker::watch(&mut self.seen, |i| self.slot.held_of(i).len(), &b);
         }
@@ -1970,8 +1972,18 @@ impl Worker {
                 .collect();
             // Requests that took slots together: the shortest prompt first.
             new.sort_by_key(|p| p.held.ids.len());
+            // An action on the cache alone takes no slot and waits for no request: it runs now, between this
+            // round's turns, where a slot's action waits for the engine to be free of requests (below).
+            let mut deferred = Vec::with_capacity(actions.len());
+            for (what, a) in actions {
+                if what != Reserve::Cache {
+                    deferred.push((what, a));
+                } else if self.act(what, a, false).is_err() {
+                    return;
+                }
+            }
             let t = self.t_mut();
-            t.deferred.extend(actions);
+            t.deferred.extend(deferred);
             t.pending.extend(new);
             if self.active.is_empty() && self.t().pending.is_empty() {
                 for (what, a) in std::mem::take(&mut self.t_mut().deferred) {
@@ -1982,7 +1994,7 @@ impl Worker {
                             Ok(true)
                         }
                         Reserve::One(i) => self.switch(i, false).map(|_| false),
-                        Reserve::All => Ok(false),
+                        Reserve::All | Reserve::Cache => Ok(false),
                     };
                     let Ok(off) = off else { return };
                     if self.act(what, a, off).is_err() {
@@ -2214,7 +2226,7 @@ impl Worker {
         keep.extend(t.pending.iter().map(|p| p.slot));
         keep.extend(t.deferred.iter().filter_map(|(what, _)| match what {
             Reserve::One(i) => Some(*i),
-            Reserve::All => None,
+            Reserve::All | Reserve::Cache => None,
         }));
         keep
     }

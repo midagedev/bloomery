@@ -2428,13 +2428,24 @@ impl Slot {
     /// name before anything is written: the rename would replace it, and a slot file is never written
     /// through one. The cache is unchanged. Returns the positions saved and the file's bytes.
     pub(crate) fn save(&self, path: &Path) -> Result<(usize, u64), StateError> {
+        self.save_with(path, os::sync_dir)
+    }
+
+    /// [`Slot::save`] with the folder's sync as `dir_sync`: a folder that refuses it (a file system with no
+    /// directory fsync) leaves the save done, as it was before the folder was synced at all; the sync is
+    /// advice for a crash right after the rename.
+    fn save_with(
+        &self,
+        path: &Path,
+        dir_sync: fn(&Path) -> Result<(), os::OsError>,
+    ) -> Result<(usize, u64), StateError> {
         refuse_link(path)?;
-        let partial = partial_path(path);
-        let r = self.save_to(&partial).and_then(|bytes| {
+        let (partial, file) = open_partial(|| partial_path(path))?;
+        let r = self.save_to(file).and_then(|bytes| {
             refuse_link(path)?;
             std::fs::rename(&partial, path)?;
             if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                os::sync_dir(dir).map_err(io::Error::from)?;
+                let _ = dir_sync(dir);
             }
             Ok(bytes)
         });
@@ -2446,10 +2457,8 @@ impl Slot {
         r.map(|bytes| (self.held.len(), bytes))
     }
 
-    fn save_to(&self, partial: &Path) -> Result<u64, StateError> {
-        let mut w = Counting::new(BufWriter::new(
-            os::open_private(partial, true).map_err(io::Error::from)?,
-        ));
+    fn save_to(&self, file: File) -> Result<u64, StateError> {
+        let mut w = Counting::new(BufWriter::new(file));
         slotfile::write_header(&mut w, self.vocab.n_vocab(), &self.held)?;
         let head = w.bytes;
         let saved = self.engine.save_state(&mut w)?;
@@ -2603,34 +2612,27 @@ pub(crate) enum LoadRefused {
 }
 
 impl Slot {
-    /// The named states `POST /cache/save` writes: those of `names`, or every named one, each
-    /// landed first when its copy still runs (waited for, as a clear does). Returns them with the
-    /// count of unnamed states left out. The cache is unchanged.
+    /// The named states `POST /cache/save` writes: those of `names`, or every named one, shared and
+    /// never copied, each with its copy's flight when the copy still runs (the connection's thread waits
+    /// for it, [`Saveable::copy`]: no copy is waited for on this thread). Returns them with the count of
+    /// unnamed states left out. The cache is unchanged, and no card is called.
     pub(crate) fn cache_for_save(
         &mut self,
         names: Option<&[String]>,
     ) -> Result<(Vec<Saveable>, usize), SaveRefused> {
-        let (found, _) = self
-            .cache
-            .saveables(names)
-            .map_err(|n| SaveRefused::NoName(n.to_owned()))?;
-        for f in &found {
-            let Some(id) = f.id else { continue };
-            let pending: Vec<Pending> = self.cache.in_flight_of(Which::Ids(&[id]));
-            for p in pending {
-                self.land(&p).map_err(SaveRefused::Fatal)?;
-            }
-        }
-        // A copy that failed took its state out of the cache on its own: look again, so a state
-        // that is gone is not written.
         self.cache
             .saveables(names)
             .map_err(|n| SaveRefused::NoName(n.to_owned()))
     }
 
-    /// The selected slot's held sequence as a host state, for `POST /cache/save` to write: the engine's
-    /// snapshot of it (taken on this thread, the wall of the card's copy), the slot unchanged. The
-    /// caller holds the slot (`Reserve::One`) and has it selected.
+    /// The selected slot's held sequence as a host state, for `POST /cache/save` to write: the copy is
+    /// begun on the engine's own copy stream ([`Engine::snapshot_begin`], the lane a request's end uses:
+    /// this thread pays the call that begins it, not the card's copy), and the connection's thread waits
+    /// for it to land ([`Saveable::copy`]). The slot is registered as saving, so a request that takes it
+    /// next lands the copy before it cuts, resets or replaces the rows the copy still reads
+    /// ([`Slot::settle`]). A staging pool with no room, or an engine that has no such lane, takes the
+    /// snapshot on this thread, as before. The slot is unchanged. The caller holds the slot
+    /// (`Reserve::One`) and has it selected.
     pub(crate) fn snapshot_for_save(&mut self, slot: usize) -> Result<Saveable, SaveRefused> {
         if self.off || self.away.is_some() {
             return Err(SaveRefused::Parked(slot));
@@ -2639,27 +2641,40 @@ impl Slot {
         if self.held.is_empty() {
             return Err(SaveRefused::Empty(slot));
         }
-        let state = match self.engine.snapshot() {
-            Ok(s) => s,
-            Err(StateError::Unsupported(what)) => return Err(SaveRefused::Unsupported(what)),
-            Err(StateError::Engine(e)) => return Err(SaveRefused::Fatal(e)),
-            Err(e) => return Err(SaveRefused::State(e)),
+        let pending = match self.engine.snapshot_begin() {
+            Ok(p) => p,
+            Err(StateError::NoRoom { .. }) => match self.engine.snapshot() {
+                Ok(s) => Pending::landed(s),
+                Err(e) => return Err(Self::save_refusal(e)),
+            },
+            Err(e) => return Err(Self::save_refusal(e)),
         };
-        if state.n_tokens() != self.held.len() {
-            return Err(SaveRefused::State(StateError::Format(format!(
+        if pending.state().n_tokens() != self.held.len() {
+            let why = format!(
                 "the engine's snapshot holds {} positions; the slot holds {}",
-                state.n_tokens(),
+                pending.state().n_tokens(),
                 self.held.len()
-            ))));
+            );
+            self.discard(&pending).map_err(SaveRefused::Fatal)?;
+            return Err(SaveRefused::State(StateError::Format(why)));
         }
+        self.saving[slot] = Some(pending.clone());
         Ok(Saveable {
-            id: None,
             slot: Some(slot),
             name: None,
             held: self.held.clone(),
-            state,
+            state: Arc::clone(pending.state()),
             parent: None,
+            copy: Some(pending),
         })
+    }
+
+    fn save_refusal(e: StateError) -> SaveRefused {
+        match e {
+            StateError::Unsupported(what) => SaveRefused::Unsupported(what),
+            StateError::Engine(e) => SaveRefused::Fatal(e),
+            e => SaveRefused::State(e),
+        }
     }
 
     /// The states a cache file kept, put into the prompt cache as named, pinned caches, all or none.
@@ -2672,7 +2687,7 @@ impl Slot {
         &mut self,
         incoming: Vec<Incoming>,
         overwrite: bool,
-    ) -> Result<Vec<Filed>, LoadRefused> {
+    ) -> Result<FileLoad, LoadRefused> {
         if !self.cache.enabled() {
             return Err(LoadRefused::Off);
         }
@@ -2709,8 +2724,10 @@ impl Slot {
             self.land(&p).map_err(LoadRefused::Fatal)?;
         }
         let mut placed: Vec<Filed> = Vec::with_capacity(taken.len());
+        let mut evicted: Vec<Evicted> = Vec::new();
         for (name, held, state, parent) in taken {
             let (tokens, bytes) = (held.ids.len(), state.n_bytes());
+            let prefixes = crate::promptcache::keeps_prefixes(&*state, tokens, |n| n);
             let naming = Naming {
                 name: name.clone(),
                 parent,
@@ -2720,12 +2737,25 @@ impl Slot {
                 Ok(p) => {
                     for note in &p.notes {
                         self.engine.note(note);
+                        if let CacheNote::Evict {
+                            positions,
+                            bytes,
+                            why,
+                        } = note
+                        {
+                            evicted.push(Evicted {
+                                tokens: *positions,
+                                bytes: *bytes,
+                                why,
+                            });
+                        }
                     }
                     placed.push(Filed {
                         id: p.id.expect("a named state is kept or refused"),
                         name,
                         tokens,
                         bytes,
+                        prefixes,
                     });
                 }
                 Err(r) => {
@@ -2748,8 +2778,23 @@ impl Slot {
                 }
             }
         }
-        Ok(placed)
+        Ok(FileLoad { placed, evicted })
     }
+}
+
+/// What a cache file's load did on the engine thread ([`Slot::cache_load`]).
+pub(crate) struct FileLoad {
+    /// The states put into the cache, in the file's order.
+    pub placed: Vec<Filed>,
+    /// The unpinned states (and the caches of a name replaced) that left to make room for them.
+    pub evicted: Vec<Evicted>,
+}
+
+/// A state that left the cache for a load's.
+pub(crate) struct Evicted {
+    pub tokens: usize,
+    pub bytes: u64,
+    pub why: &'static str,
 }
 
 /// The marks of a prompt call ([`Slot::marked_cuts`]): its message starts,
@@ -2803,6 +2848,29 @@ fn partial_path(path: &Path) -> PathBuf {
         ".bloomery-slot-{}-{n}..partial",
         std::process::id()
     ))
+}
+
+/// How many names a save tries when the partial's name is taken (a stale partial of an earlier process
+/// with this id, as in a container where every server is process 1).
+const PARTIAL_TRIES: u32 = 16;
+
+/// The partial file of a save to `path`, made private and exclusive under the first of the names
+/// `next_name` gives that is free: a name taken is a stale partial of an earlier process, left alone for
+/// the sweep ([`crate::cachefile::sweep_partials`]) to remove.
+fn open_partial(mut next_name: impl FnMut() -> PathBuf) -> Result<(PathBuf, File), StateError> {
+    let mut tries = 0;
+    loop {
+        let partial = next_name();
+        match os::open_private(&partial, true) {
+            Ok(file) => return Ok((partial, file)),
+            Err(os::OsError::Io(e))
+                if e.kind() == io::ErrorKind::AlreadyExists && tries < PARTIAL_TRIES =>
+            {
+                tries += 1;
+            }
+            Err(e) => return Err(StateError::Io(io::Error::from(e))),
+        }
+    }
 }
 
 /// `path` must not name a symbolic link or anything but a regular file: a slot file is replaced by a
@@ -4330,11 +4398,12 @@ pub(crate) fn generate_in_quanta(
 
 #[cfg(test)]
 mod tests {
-    use super::{Depth, book_depths, partial_path, prompt_tail};
-    use crate::engine::Drafted;
+    use super::{Depth, book_depths, open_partial, partial_path, prompt_tail};
+    use crate::engine::{Drafted, StateError};
     use crate::media::{Held, ImageKey, MediaSpan};
     use crate::slotfile;
-    use std::path::Path;
+    use std::io;
+    use std::path::{Path, PathBuf};
 
     /// A pass's draft counts land at their depths, a kept prefix's: three
     /// proposed and one kept, then two proposed and both kept, then a pass
@@ -4368,6 +4437,48 @@ mod tests {
         assert_eq!(prompt_tail(&held, 0), Vec::<u32>::new());
         let plain = Held::from(vec![7, 8, 9]);
         assert_eq!(prompt_tail(&plain, 2), vec![8, 9]);
+    }
+
+    /// A slot save keeps its old contract: a folder that refuses to sync is not a failed save (the file is
+    /// there, whole), and a partial name that is taken (a stale one of an earlier process with this id) is
+    /// left alone and the next name is used, 16 times, then the error names it. Mutants: the sync's error
+    /// returned; the retry dropped; the stale partial removed or written through.
+    #[test]
+    fn a_slot_save_is_not_failed_by_a_folder_that_will_not_sync_and_retries_a_taken_partial() {
+        use super::Slot;
+        use crate::MockEngine;
+        let dir = std::env::temp_dir().join(format!("bloomery-slot-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the folder");
+        let mut slot = Slot::with_slots(Box::new(MockEngine::new(64)), 1);
+        slot.prefill_range(&[1, 2, 3, 4], 0, &[], &[])
+            .expect("a prompt");
+        let path = dir.join("kv.bin");
+        let refuse = |_: &Path| Err(os::OsError::Io(io::Error::from(io::ErrorKind::Unsupported)));
+        let (n, bytes) = slot.save_with(&path, refuse).expect("not a failed save");
+        assert_eq!(n, 4);
+        assert_eq!(std::fs::metadata(&path).expect("the file").len(), bytes);
+
+        // The first two partial names are taken by stale files: the third is used, the stale ones stay.
+        let names: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("p{i}.partial"))).collect();
+        for stale in &names[..2] {
+            std::fs::write(stale, b"stale").expect("a stale partial");
+        }
+        let mut next = names.iter().cloned();
+        let (got, file) = open_partial(|| next.next().expect("a name")).expect("the third name");
+        drop(file);
+        assert_eq!(got, names[2]);
+        for stale in &names[..2] {
+            assert_eq!(std::fs::read(stale).expect("kept"), b"stale");
+        }
+        // Past the tries the error is the refusal of the name.
+        let taken = dir.join("taken.partial");
+        std::fs::write(&taken, b"stale").expect("a stale partial");
+        let e = open_partial(|| taken.clone()).expect_err("every name taken");
+        assert!(
+            matches!(&e, StateError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists),
+            "{e}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Two saves to one path write two partial files, neither of which a

@@ -4956,6 +4956,7 @@ fn busy<R, A>(b: &Board<R, A>, what: Reserve) -> ApiError {
     let wanted: Vec<usize> = match what {
         Reserve::One(i) => vec![i],
         Reserve::All => (0..b.slots().len()).collect(),
+        Reserve::Cache => Vec::new(),
     };
     let on = |u: Use| -> Vec<usize> {
         wanted
@@ -5108,11 +5109,37 @@ fn cache_write_gate(keyed: bool, peer: io::Result<SocketAddr>) -> Result<(), Api
     )
 }
 
+/// The routes that change the cache's own contents or its files: the clear and the cache files' save,
+/// load and delete. They take the same gates in the same order ([`cache_write_gates`]).
+const CACHE_WRITES: [&str; 4] = [
+    "/cache/clear",
+    "/cache/save",
+    "/cache/load",
+    "/cache/files/delete",
+];
+
+/// The gates of every route in [`CACHE_WRITES`], in their one order and run by their one owner: first
+/// against a web page ([`cross_origin_gate`]: a foreign `Origin` is a 403 `cross_origin_write`, whatever
+/// the peer), then against another machine ([`cache_write_gate`]: with no API key, a loopback peer
+/// alone). With keys the key's scope is the gate (`admin`, [`flag::ApiKeys::check`]) and neither reads
+/// anything. `keyed`: the server has keys; `peer`: the connection's.
+fn cache_write_gates(
+    keyed: bool,
+    req: &Request,
+    peer: io::Result<SocketAddr>,
+) -> Result<(), ApiError> {
+    cross_origin_gate(keyed, req)?;
+    cache_write_gate(keyed, peer)
+}
+
 /// Whether `path` is a route that changes what the server keeps: the cache's
-/// clear, the slots' actions and the residency reset ([`cross_origin_gate`]).
-/// `POST /shutdown` is not among them: it answers a loopback peer alone.
+/// clear, save, load and file delete ([`CACHE_WRITES`]), the slots' actions and
+/// the residency reset ([`cross_origin_gate`]). `POST /shutdown` is among them
+/// for the origin rule, and answers a loopback peer alone besides.
 fn writes_state(path: &str) -> bool {
-    matches!(path, "/cache/clear" | "/residency/reset" | "/shutdown") || path.starts_with("/slots/")
+    CACHE_WRITES.contains(&path)
+        || matches!(path, "/residency/reset" | "/shutdown")
+        || path.starts_with("/slots/")
 }
 
 /// The gate of the routes that change state ([`writes_state`]) against a web

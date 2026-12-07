@@ -475,6 +475,33 @@ impl CacheError {
         }
     }
 
+    /// This error's words for an answer to a client: the same as `Display`, but a file is named by its own
+    /// name in the cache folder and the folder is not named at all, so no server path leaves the process (a
+    /// `Display` is for the operator's log, which has the whole path). The names a file's bytes reach
+    /// are escaped ([`plain`]) as in `Display`.
+    #[must_use]
+    pub fn shown(&self) -> String {
+        let base = |p: &Path| {
+            p.file_name()
+                .map_or_else(String::new, |n| plain(&n.to_string_lossy()))
+        };
+        match self {
+            CacheError::PathEscape { path, why } => format!("{}: {why}", base(path)),
+            // The folder's own name is the operator's: it is "the cache folder" in an answer.
+            CacheError::Io { op, source, .. } if *op == "resolve folder" => {
+                format!("the cache folder cannot be used ({op}): {source}")
+            }
+            CacheError::Io { op, path, source } => match base(path).as_str() {
+                "" => format!("{op}: {source}"),
+                name => format!("{op} {name}: {source}"),
+            },
+            CacheError::DiskFull { needed, free, .. } => {
+                format!("the cache folder: {free} bytes free; this save needs {needed}")
+            }
+            other => other.to_string(),
+        }
+    }
+
     /// The error an I/O error of a [`EntryReader`] or an [`EntryWriter`] carries, else the I/O error as
     /// [`CacheError::Io`] of `op` on `path`. A reader and a writer return their failures as `io::Error`s
     /// because the engine's calls take `Read` and `Write`; this gets the named error back out.

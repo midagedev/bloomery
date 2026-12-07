@@ -406,7 +406,14 @@ pub(crate) enum NameError {
 
 impl std::fmt::Display for NameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+        f.write_str(self.text())
+    }
+}
+
+impl NameError {
+    /// The rule the name broke, in the words the client reads.
+    pub(crate) fn text(&self) -> &'static str {
+        match self {
             NameError::Length => "a name is 1 to 128 bytes",
             NameError::Space => "a name has no space at either end",
             NameError::LeadingDot => "a name does not begin with a dot",
@@ -432,7 +439,7 @@ impl std::fmt::Display for NameError {
                  em space, ideographic space or line separator)"
             }
             NameError::IdLike => "a name is not spelled as an id (p<n> or s<n>)",
-        })
+        }
     }
 }
 
