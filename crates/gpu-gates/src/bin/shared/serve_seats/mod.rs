@@ -508,4 +508,203 @@ mod tests {
             bad.join("\n")
         );
     }
+
+    /// The seats that keep saved sequence states in host RAM, so take `--cache-ram`.
+    /// PIN(2026-12-07): the seven seats of main at the cache flags' round; a seat that gains or
+    /// loses a prompt cache changes this list with its parser and its usage line.
+    const KEEPS_PROMPT_CACHE: [&str; 7] = [
+        "ds41",
+        "qwen38",
+        "glm",
+        "mimo2",
+        "minimaxm3",
+        "musespark",
+        "mistrallarge4",
+    ];
+
+    /// A seat's usage text, as `--help` returns it.
+    fn usage(check: super::Check) -> String {
+        match check(&["--help".to_owned()], false, false) {
+            Err(e) => e.to_string(),
+            Ok(()) => panic!("--help ended a start"),
+        }
+    }
+
+    /// Every seat's flag path takes each of the five cache flags (`serve::flag::CACHE`): none
+    /// answers "unknown argument"; each is honoured or refused by name with the support-table
+    /// message; the usage names exactly the flags the seat honours; and a seat that lists
+    /// `--output-lang` lists `--output-lang-gloss`. The expectations: `--cache-ram` is honoured by
+    /// the seats of [`KEEPS_PROMPT_CACHE`]; `--checkpoint-budget` where the support row attaches
+    /// checkpoints; `--kv-floor` never reaches a seat's parser (the launcher takes it), so the
+    /// parser's answer is the refusal that names the lever (a K/V floor row) or the owner it
+    /// lacks; `--cache-ttl` above 0 and `--kv-giveback reset` are refused while their consts say
+    /// so. The budget is the default's figure, `4G` (`seqstate::HOST_BUDGET`): the start fixes it for
+    /// the process, and the seat tests of this binary read the default. Mutants: a seat's own loop
+    /// without the cache arm (an "unknown argument"), a seat's `--cache-ram` taken by one that
+    /// keeps no cache or left by one that does, a usage line left out or left in.
+    #[test]
+    fn every_seat_takes_or_refuses_each_cache_flag_by_name() {
+        use serve::cachepolicy::{GIVEBACK_WIRED, Has, TTL_WIRED};
+        let mut bad: Vec<String> = Vec::new();
+        let mut ram_seats: Vec<&str> = Vec::new();
+        for seat in super::SEATS {
+            let word = seat.word;
+            let run = |args: &[&str]| {
+                let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+                (seat.check)(&args, false, false).map_err(|e| e.to_string())
+            };
+            if let Err(e) = run(&[]) {
+                bad.push(format!("{word}: no flag at all is refused: {e}"));
+                continue;
+            }
+            let help = usage(seat.check);
+            let owns = bloomery_gpu_gates::bind::cache_owns(word, false);
+            // A flag the seat refuses: by its name, never as an unknown argument, and the refusal
+            // holds `must`, the words that say why.
+            let refusal = |flag: &str, value: &str, must: &str| -> Option<String> {
+                match run(&[flag, value]) {
+                    Ok(()) => Some(format!("{word}: {flag} {value} is taken, want a refusal")),
+                    Err(e) if e.contains("unknown argument") => Some(format!(
+                        "{word}: {flag} {value} is an unknown argument: {e}"
+                    )),
+                    Err(e) if !e.starts_with(&format!("{flag}:")) || !e.contains(must) => Some(
+                        format!("{word}: {flag} {value}: want {must:?} after the name: {e}"),
+                    ),
+                    Err(_) => None,
+                }
+            };
+            // --cache-ram: honoured where the seat keeps a prompt cache.
+            let ram = run(&["--cache-ram", "64"]);
+            if ram.is_ok() {
+                ram_seats.push(word);
+            } else {
+                bad.extend(refusal(
+                    "--cache-ram",
+                    "64",
+                    &format!("the {word} seat runs no prompt_cache"),
+                ));
+            }
+            // The default-valued flags are no refusal on any seat.
+            for (flag, value) in [("--cache-ttl", "0"), ("--kv-giveback", "off")] {
+                if let Err(e) = run(&[flag, value]) {
+                    bad.push(format!("{word}: {flag} {value} is the default: {e}"));
+                }
+            }
+            // --cache-ttl and --kv-giveback reset: refused behind their consts.
+            if !TTL_WIRED {
+                bad.extend(refusal("--cache-ttl", "60", "arrives in a later round"));
+            }
+            if !GIVEBACK_WIRED {
+                bad.extend(refusal(
+                    "--kv-giveback",
+                    "reset",
+                    "arrives in a later round",
+                ));
+            }
+            // --kv-floor: the launcher's; past it the parser names why.
+            if owns.ctx_floor == Has::Yes {
+                bad.extend(refusal("--kv-floor", "4096", "BLOOMERY_KV_FLOOR"));
+            } else {
+                bad.extend(refusal(
+                    "--kv-floor",
+                    "4096",
+                    &format!("the {word} seat runs no ctx_floor"),
+                ));
+            }
+            // --checkpoint-budget: honoured where the support row attaches checkpoints.
+            let ckpt = run(&["--checkpoint-budget", "4G"]);
+            if owns.checkpoint == Has::Yes {
+                if let Err(e) = &ckpt {
+                    bad.push(format!(
+                        "{word}: --checkpoint-budget 4G: the row attaches: {e}"
+                    ));
+                }
+            } else {
+                bad.extend(refusal(
+                    "--checkpoint-budget",
+                    "4G",
+                    &format!("the {word} seat runs no checkpoint"),
+                ));
+            }
+            // The usage names what the seat honours, and only that.
+            for (flag, honoured) in [
+                ("--cache-ram", ram.is_ok()),
+                ("--cache-ttl", TTL_WIRED),
+                ("--kv-floor", owns.ctx_floor == Has::Yes),
+                ("--kv-giveback", GIVEBACK_WIRED),
+                ("--checkpoint-budget", ckpt.is_ok()),
+            ] {
+                if help.contains(flag) != honoured {
+                    bad.push(format!(
+                        "{word}: the usage lists {flag} exactly when the seat honours it ({honoured}):\n{help}"
+                    ));
+                }
+            }
+            if help.contains("--output-lang ") && !help.contains("--output-lang-gloss") {
+                bad.push(format!(
+                    "{word}: the usage lists --output-lang and not --output-lang-gloss:\n{help}"
+                ));
+            }
+        }
+        let mut want: Vec<&str> = KEEPS_PROMPT_CACHE
+            .into_iter()
+            .filter(|w| super::SEATS.iter().any(|s| s.word == *w))
+            .collect();
+        want.sort_unstable();
+        ram_seats.sort_unstable();
+        if ram_seats != want {
+            bad.push(format!(
+                "the seats that take --cache-ram: {ram_seats:?}, want {want:?}"
+            ));
+        }
+        assert!(
+            super::SEATS.len() >= 11,
+            "the seats were not walked: {}",
+            super::SEATS.len()
+        );
+        assert!(
+            bad.is_empty(),
+            "the cache flags on the seats:\n{}",
+            bad.join("\n")
+        );
+    }
+
+    /// The seats with a flag loop of their own and the decide seat, which no `SEATS` row carries
+    /// a decision model through, hold the cache flags the same way: the decide seat refuses each
+    /// by name (it answers one decision a request and keeps none of them), and the Qwen3 seat
+    /// waits with `--checkpoint-budget` for the file's family: the `qwen3moe` family runs no
+    /// checkpoint. Mutants: the decide seat's cache arm dropped (an "unknown argument"), the
+    /// family check dropped.
+    #[test]
+    fn the_decide_seat_refuses_the_cache_flags_and_qwen3_holds_the_family() {
+        for flag in serve::flag::CACHE {
+            let args = [flag.to_owned(), "1".to_owned()];
+            let e = super::decide::check(&args, false)
+                .map(drop)
+                .expect_err(flag)
+                .to_string();
+            assert!(e.starts_with(&format!("{flag}:")), "{e}");
+            assert!(e.contains("the decide seat"), "{e}");
+            assert!(!e.contains("unknown argument"), "{e}");
+        }
+        let policy = |flag, value| {
+            let mut p = serve::cachepolicy::CachePolicy::default();
+            p.add(flag, value).expect("a value of its grammar");
+            p
+        };
+        let budget = policy("--checkpoint-budget", "1G");
+        bloomery_gpu_gates::bind::hold_family("qwen3", "qwen35moe", &budget)
+            .expect("qwen35moe attaches checkpoints");
+        let e = bloomery_gpu_gates::bind::hold_family("qwen3", "qwen3moe", &budget)
+            .expect_err("qwen3moe runs no checkpoint")
+            .to_string();
+        assert!(
+            e.contains("qwen3moe")
+                && e.starts_with("--checkpoint-budget:")
+                && e.contains("(docs/support.tsv: checkpoint na)"),
+            "{e}"
+        );
+        bloomery_gpu_gates::bind::hold_family("qwen3", "qwen3moe", &policy("--cache-ram", "64"))
+            .expect("no budget flag, nothing to hold");
+    }
 }

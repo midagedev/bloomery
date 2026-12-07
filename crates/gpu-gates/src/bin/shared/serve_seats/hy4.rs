@@ -77,7 +77,7 @@ const USAGE: &str = "usage: bloomery-serve --model hy4 [-m PATH | --hf <repo>[:<
                      [--host H] [--port P] [--ctx C] [--parallel N] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--prefill pass|steps] \
                      [--queue-depth Q] [--slot-save-path DIR] [--output-lang LANG] \
-                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--api-key KEY] \
+                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE] [--api-key KEY] \
                      [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget and margin, the residency machine's word,

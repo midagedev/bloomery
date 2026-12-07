@@ -152,7 +152,7 @@ use runtime::Target as _;
 use serve::{CacheNote, Saved, ServeError};
 
 use super::rounds;
-use super::tiered::{self, CacheFlag, Tiered};
+use super::tiered::{self, Tiered};
 
 // The engine thread's pin, the seats' one owner, by path: every seat that pins includes it the
 // same way, the per-model seat binaries' root modules among them ([`pin::engine`]).
@@ -169,7 +169,7 @@ const USAGE: &str = "usage: bloomery-serve --model mimo2 [-m PATH | --hf <repo>[
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--cache-ram MIB] [--prefill batch|steps] \
                      [--parallel N|auto] [--slot-ctx S] [--queue-depth Q] [--slot-save-path DIR] \
-                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] \
+                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] \
                      [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget and the host set's
@@ -213,15 +213,12 @@ const WHOSE: &str = "a mimo2 body's";
 struct Flags {
     /// `--prefill`: how a prompt call is fed.
     prefill: PrefillMode,
-    /// `--cache-ram` and the budget over it.
-    cache_ram: CacheFlag,
 }
 
 impl Default for Flags {
     fn default() -> Self {
         Flags {
             prefill: PrefillMode::Batch,
-            cache_ram: CacheFlag::default(),
         }
     }
 }
@@ -524,7 +521,8 @@ impl Tiered for Mimo {
                     .ok_or_else(|| format!("--prefill is batch or steps, not {value}"))?;
                 Ok(true)
             }
-            _ => out.cache_ram.take(flag, value),
+            // The seat keeps a prompt cache: `--cache-ram` is the common parser's to hold.
+            _ => Ok(tiered::takes_cache_ram(flag)),
         }
     }
 
@@ -532,18 +530,19 @@ impl Tiered for Mimo {
         flags.prefill == PrefillMode::Steps
     }
 
-    /// [`CacheFlag::budget`] over the plan's store bytes ([`seq_bytes`]: one position, each
+    /// [`tiered::cache_budget`] over the plan's store bytes ([`seq_bytes`]: one position, each
     /// window layer's ring whole): a default under one saved state is off.
     fn cache_budget(
-        flags: &Self::Flags,
+        _flags: &Self::Flags,
+        ram: Option<u64>,
         plan: &Plan<'_>,
         pool: u64,
         slot_ctx: usize,
         inputs: &model::arch::place_hybrid::PlanInputs<Self::H>,
     ) -> Result<u64, GateError> {
-        flags
-            .cache_ram
-            .budget(plan, pool, slot_ctx, |n| seq_bytes(inputs, slot_ctx, n))
+        tiered::cache_budget(ram, plan, pool, slot_ctx, |n| {
+            seq_bytes(inputs, slot_ctx, n)
+        })
     }
 
     /// `BLOOMERY_RESIDENCY`: set as given, else the serving word on a serving placement, which

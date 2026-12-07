@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use hf::source::Source;
 use runtime::width::Mode as WidthMode;
+use serve::cachepolicy::{CachePolicy, Has, Owns};
 use serve::exit::Code;
 use serve::flag::{self, ApiKeys};
 use serve::vocab::TemplateFile;
@@ -30,7 +31,7 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             [--chat-template-file PATH] [--alias NAME] [--queue-depth Q]
                             [--api-key KEY] [--api-key-file F]
                             [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE]
-                            [--output-lang-gloss on|off]
+                            [--output-lang-gloss on|off] [--checkpoint-budget SIZE]
                             [--draft lookup | --draft mtp --mtp SIDECAR]
                             [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N]
                             | --support [--json] | --version
@@ -47,7 +48,10 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             unset, at most 4096)
   --ctx (--ctx-size, -c) defaults to the smaller of 32768 and the file's context_length,
   cut to the largest that fits the device's free bytes
-  --place, --parallel and -ngl are refused: the model sits in this Mac's unified memory, in one slot";
+  --checkpoint-budget SIZE  host bytes one sequence's checkpoints may hold, 512M, 4G or a byte count; default 4G
+  --place, --parallel and -ngl are refused: the model sits in this Mac's unified memory, in one slot
+  --cache-ram, --cache-ttl, --kv-floor and --kv-giveback are refused: no prompt cache, and every weight is
+  resident, so no K/V floor; the TTL and the give-back arrive in a later round";
 
 /// The first line of a bare start and of `--help`: what an agent runs to learn what this Mac
 /// serves, and how it starts one.
@@ -93,12 +97,26 @@ const VALUE_FLAGS: &[&str] = &[
     "--output-lang-bias",
     "--output-lang-scope",
     "--output-lang-gloss",
+    "--cache-ram",
+    "--cache-ttl",
+    "--kv-floor",
+    "--kv-giveback",
+    "--checkpoint-budget",
     "--draft",
     "--mtp",
     "--mmproj",
     "--image-min-tokens",
     "--image-max-tokens",
 ];
+
+/// What this server attaches of the owners the cache flags stand on (docs/support.tsv, the Metal
+/// rows): the checkpoints of every family it serves, no prompt cache, and no K/V floor, since one
+/// pool of unified memory holds every weight.
+const OWNS: Owns = Owns {
+    prompt_cache: Has::Missing,
+    ctx_floor: Has::Na,
+    checkpoint: Has::Yes,
+};
 
 /// The merged tokens an image takes at most when no flag says: a quarter of mtmd's 4,096, so
 /// the tower's activations (sized for the maximum) stay near 0.2 GB [derived].
@@ -258,6 +276,9 @@ pub struct Args {
     /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`, `--output-lang-gloss`: default
     /// script filter.
     pub script_filter: Option<serve::script::ScriptFilter>,
+    /// `--checkpoint-budget` and the other cache flags, which [`CachePolicy::refuse`] held against
+    /// what this server attaches: only the checkpoint budget is ever set.
+    pub cache: CachePolicy,
     /// `--draft`: which draft the server runs beside the session.
     pub draft: Option<Draft>,
     /// `--mtp`: the sidecar of `--draft mtp`.
@@ -294,6 +315,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
         queue_depth: None,
         api_keys: ApiKeys::default(),
         script_filter: None,
+        cache: CachePolicy::default(),
         draft: None,
         mtp: None,
         width: WidthMode::Cost,
@@ -319,6 +341,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
             "--queue-depth" => a.queue_depth = Some(flag::number(f, &val()?).map_err(usage)?),
             k if flag::KEYS.contains(&k) => a.api_keys.add(f, &val()?).map_err(usage)?,
             s if flag::SCRIPT.contains(&s) => script.add(f, &val()?).map_err(usage)?,
+            c if flag::CACHE.contains(&c) => a.cache.add(f, &val()?).map_err(usage)?,
             "--draft" => match val()?.as_str() {
                 "mtp" => a.draft = Some(Draft::Mtp),
                 "lookup" => a.draft = Some(Draft::Lookup),
@@ -343,6 +366,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
     }
     a.image = image.input().map_err(usage)?;
     a.script_filter = script.finish().map_err(usage)?;
+    a.cache.refuse(NAME, OWNS).map_err(usage)?;
     if !model.is_empty() {
         a.model = Some(
             model_arg::named(&model, PATH_FLAGS, None, "-m PATH or --hf REPO").map_err(usage)?,
@@ -381,11 +405,15 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
 
 /// The files the flags name, which a start reads whatever model it runs: the template and the MTP
 /// sidecar. A file that is not there is `no-model`, said before anything is picked or fetched, so
-/// that a dry run and a start end alike.
+/// that a dry run and a start end alike. The same pre-flight fixes the checkpoint budget
+/// `--checkpoint-budget` names ([`CachePolicy::apply_budget`]), which the first price of the start
+/// would otherwise read from the environment.
 ///
 /// # Errors
-/// The first flag whose file cannot be read, as `no-model`.
+/// The first flag whose file cannot be read, as `no-model`; a budget the process fixed at another
+/// figure already, as a usage refusal.
 pub fn check_files(a: &Args) -> Result<(), Refusal> {
+    a.cache.apply_budget().map_err(usage)?;
     a.template_file
         .check()
         .map_err(|e| Refusal::new(Code::NoModel, e))?;
@@ -528,6 +556,58 @@ mod tests {
         }
         let e = parsed("--hf o/r --embd-model x").unwrap_err();
         assert_eq!(e.message, "unknown flag --embd-model");
+    }
+
+    /// The cache flags are `serve::cachepolicy`'s: `--checkpoint-budget` is taken (the server
+    /// prices every family's checkpoints), the three others of the five the server has no owner
+    /// or no action for are refused by name in the table's words, each flag takes a value past
+    /// the agent scan, and a start with none is the default policy. Mutants: a flag out of
+    /// `VALUE_FLAGS` (its value read as an agent flag), the budget not carried, a refusal skipped.
+    #[test]
+    fn the_cache_flags_are_the_one_owners() {
+        assert!(parsed("--port 0").unwrap().cache.is_default());
+        let a = parsed("--hf o/r --checkpoint-budget 2G").unwrap();
+        assert_eq!(a.cache.checkpoint_budget(), Some(2 << 30));
+        for flag in serve::flag::CACHE {
+            let (agent, rest) =
+                take_agent(&line(&format!("{flag} --json --dry-run"))).expect("taken");
+            assert!(!agent.json, "{flag}: --json is its value");
+            assert_eq!(rest, line(&format!("{flag} --json")), "{flag}");
+        }
+        for (flags, said) in [
+            (
+                "--cache-ram 256",
+                "--cache-ram: the bloomery-serve-metal seat runs no prompt_cache (docs/support.tsv: prompt_cache missing)",
+            ),
+            (
+                "--kv-floor 8192",
+                "--kv-floor: the bloomery-serve-metal seat runs no ctx_floor (docs/support.tsv: ctx_floor na)",
+            ),
+            ("--cache-ttl 60", "--cache-ttl: arrives in a later round"),
+            (
+                "--kv-giveback reset",
+                "--kv-giveback: arrives in a later round",
+            ),
+        ] {
+            let e = parsed(&format!("--hf o/r {flags}")).unwrap_err();
+            assert_eq!(e.code, Code::Usage, "{flags}");
+            assert_eq!(e.message, said, "{flags}");
+        }
+        let e = parsed("--hf o/r --checkpoint-budget 0").unwrap_err();
+        assert!(
+            e.message
+                .starts_with("--checkpoint-budget \"0\": expected bytes above 0"),
+            "{}",
+            e.message
+        );
+        // The usage says what the flags above say, so a flag that comes alive changes it.
+        assert!(
+            !serve::cachepolicy::TTL_WIRED && !serve::cachepolicy::GIVEBACK_WIRED,
+            "USAGE says the TTL and the give-back arrive in a later round: update it"
+        );
+        for flag in serve::flag::CACHE {
+            assert!(USAGE.contains(flag), "{flag} is in the usage");
+        }
     }
 
     /// The model flags: `-m`, `--model-file` and `--hf` name the model once, none leaves it to a

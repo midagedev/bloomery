@@ -27,6 +27,7 @@ mod admit;
 mod api;
 pub use api::embeddings;
 pub use api::listener::{self, Listener};
+pub mod cachepolicy;
 pub mod callstream;
 mod caps;
 mod constrain;

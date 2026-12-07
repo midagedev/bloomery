@@ -45,7 +45,7 @@ const USAGE: &str = "usage: bloomery-serve --model kimik3 [-m PATH | --hf <repo>
                      [--host H] [--port P] [--ctx C] [--parallel 1] [--slot-ctx S] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--prefill pass|steps] \
                      [--queue-depth Q] [--slot-save-path DIR] [--output-lang LANG] \
-                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--api-key KEY] \
+                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE] [--api-key KEY] \
                      [--api-key-file FNAME]";
 
 /// The placement, host load, residency, caller, expert tier node and K/V (floor, host backing)

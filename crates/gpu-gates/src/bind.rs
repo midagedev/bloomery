@@ -556,6 +556,79 @@ pub struct SeatFlags {
     pub slot_save_path: Option<PathBuf>,
     /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`: default script filter.
     pub script_filter: Option<serve::script::ScriptFilter>,
+    /// The cache options (`--cache-ram`, `--cache-ttl`, `--kv-floor`, `--kv-giveback`,
+    /// `--checkpoint-budget`: [`serve::cachepolicy::CachePolicy`]), held against what the seat
+    /// attaches before `parse` returns; `--checkpoint-budget` is fixed for the process there.
+    pub cache: serve::cachepolicy::CachePolicy,
+}
+
+/// What the seat `seat` (the word after `--model` in its usage) attaches of the owners the cache
+/// flags stand on, from the support table's rows of the families the seat serves
+/// ([`crate::llama_place::support_of`]: `ds41` is `deepseek41`'s, `kimik3` is `kimi-k3`'s); a seat
+/// with no row attaches none. `took_ram` is whether the seat's own flags took `--cache-ram`, which
+/// it does where it keeps a prompt cache.
+pub fn cache_owns(seat: &str, took_ram: bool) -> serve::cachepolicy::Owns {
+    use crate::llama_place::{support_any, support_of};
+    use model::placement::support::Owner;
+    use serve::cachepolicy::{Has, Owns};
+    Owns {
+        prompt_cache: if took_ram { Has::Yes } else { Has::Missing },
+        ctx_floor: has_of(support_of(seat, Owner::CtxFloor)),
+        // A seat that serves several families takes `--checkpoint-budget` when one attaches
+        // checkpoints; its open holds the file's own ([`hold_family`]).
+        checkpoint: has_of(support_any(seat, Owner::Checkpoint)),
+    }
+}
+
+/// A support cell as the cache policy reads it.
+fn has_of(cell: crate::llama_place::Support) -> serve::cachepolicy::Has {
+    use crate::llama_place::Support;
+    use serve::cachepolicy::Has;
+    match cell {
+        Support::Attached => Has::Yes,
+        Support::NotApplicable => Has::Na,
+        Support::Missing | Support::NoRow => Has::Missing,
+    }
+}
+
+/// The seat `seat`'s open, with the file's `family` known: `--checkpoint-budget` on a family of the
+/// support table that runs no checkpoint is refused by name. A seat that serves one family has
+/// this held at its flags already ([`hold_cache`]); the qwen3 seat serves two with different
+/// cells, so the flag waits for the file.
+pub fn hold_family(
+    seat: &str,
+    family: &str,
+    cache: &serve::cachepolicy::CachePolicy,
+) -> Result<(), GateError> {
+    use crate::llama_place::{Support, support_in};
+    use model::placement::support::Owner;
+    let cell = support_in(family, Owner::Checkpoint);
+    if cache.checkpoint_budget().is_some() && cell != Support::Attached {
+        return Err(format!(
+            "{}: the {seat} seat serves this file as {family}, which runs no checkpoint \
+             (docs/support.tsv: checkpoint {})",
+            serve::cachepolicy::CHECKPOINT_BUDGET,
+            cell.state()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The cache flags `cache` an own-loop seat's parser took (`f if serve::flag::CACHE.contains(&f) =>
+/// cache.add(f, v)?`), held against `seat` as [`SeatFlags::parse`] holds a common one: a flag the
+/// seat's support row says it cannot honour is refused by name, and `--checkpoint-budget` (or the
+/// variable it stands for) is fixed for the process. `keeps_prompt_cache` is whether the seat
+/// reads `--cache-ram` (its saved states live in host RAM). `seat` is the `--model` word, which
+/// the support table's rows are looked up by ([`crate::llama_place::SEAT_FAMILIES`]).
+pub fn hold_cache(
+    seat: &str,
+    cache: &serve::cachepolicy::CachePolicy,
+    keeps_prompt_cache: bool,
+) -> Result<(), GateError> {
+    cache.refuse(seat, cache_owns(seat, keeps_prompt_cache))?;
+    cache.apply_budget()?;
+    Ok(())
 }
 
 impl SeatFlags {
@@ -563,6 +636,10 @@ impl SeatFlags {
     /// `own` with its value: `Ok(true)` took it, `Ok(false)` is an unknown
     /// argument, refused by name with `usage`. `--help` returns `usage` as
     /// the error; `--ctx 0` and `--parallel 0` are refused by name ([`SlotFlags::asked`]).
+    /// The cache flags ([`serve::flag::CACHE`]) are the common set's, held against the seat the
+    /// usage names (`--model <seat>`): `--cache-ram` is offered to `own` as well, which takes it
+    /// where the seat keeps a prompt cache, and a flag the seat cannot honour is refused by name
+    /// ([`serve::cachepolicy::CachePolicy::refuse`]).
     pub fn parse(
         args: &[String],
         usage: &str,
@@ -582,9 +659,11 @@ impl SeatFlags {
             api_keys: serve::flag::ApiKeys::default(),
             slot_save_path: None,
             script_filter: None,
+            cache: serve::cachepolicy::CachePolicy::default(),
         };
         let mut slots = SlotFlags::default();
         let mut script = serve::flag::ScriptFlags::default();
+        let mut took_ram = false;
         let mut it = args.iter().map(String::as_str);
         while let Some(flag) = it.next() {
             if flag == "--help" || flag == "-h" {
@@ -608,6 +687,14 @@ impl SeatFlags {
                 SLOT_SAVE_FLAG => a.slot_save_path = Some(PathBuf::from(v)),
                 f if serve::flag::KEYS.contains(&f) => a.api_keys.add(f, v)?,
                 f if serve::flag::SCRIPT.contains(&f) => script.add(f, v)?,
+                f if serve::flag::CACHE.contains(&f) => {
+                    a.cache.add(f, v)?;
+                    // A seat that keeps a prompt cache says so by taking `--cache-ram` as its own;
+                    // the figure is `a.cache.ram`, parsed once by the cache flags' owner.
+                    if f == serve::cachepolicy::CACHE_RAM {
+                        took_ram = own(f, v)?;
+                    }
+                }
                 f if slots.take(f, v)? => {}
                 other => {
                     if !own(other, v)? {
@@ -623,6 +710,8 @@ impl SeatFlags {
         a.template_file.check()?;
         a.script_filter = script.finish()?;
         check_slot_ctx(a.ctx, a.parallel)?;
+        let seat = serve::cachepolicy::seat_word(usage).unwrap_or("this");
+        hold_cache(seat, &a.cache, took_ram)?;
         Ok(a)
     }
 
@@ -1294,11 +1383,10 @@ pub struct CacheRam {
 
 impl CacheRam {
     /// The `flag`'s value (`--cache-ram`, `--park-ram`), `mib` MiB, in
-    /// bytes; refused by name past u64.
+    /// bytes; refused by name past u64. The grammar is the cache flags' one owner's
+    /// ([`serve::cachepolicy::mib_bytes`]).
     pub fn parse_mib(flag: &str, mib: &str) -> Result<u64, GateError> {
-        let n: u64 = serve::flag::number(flag, mib)?;
-        Ok(n.checked_mul(1 << 20)
-            .ok_or_else(|| format!("{flag} {n} MiB passes u64 bytes"))?)
+        Ok(serve::cachepolicy::mib_bytes(flag, mib)?)
     }
 
     /// The budget (the type's doc): `set` in bytes as given, else the
@@ -5239,6 +5327,180 @@ mod tests {
         assert!(
             e.to_string().starts_with("--slot-save-path needs a value"),
             "{e}"
+        );
+    }
+
+    /// `--checkpoint-budget` and `BLOOMERY_CKPT_BUDGET` read bytes as the lever's kind does, the
+    /// grammar the start checks the variable by (`bloomery_levers::parse_bytes`, `Kind::Bytes`): a
+    /// value the kind takes and the budget's own read does not ends the first price read, not the
+    /// start (`BLOOMERY_CKPT_BUDGET=1_024M` was one). A 0 is the one value the budget refuses that
+    /// the kind takes; it is refused by name at the start ([`runtime::seqstate::check_lever`]).
+    /// Mutants: `_` dropped from the budget's digits, a unit's factor changed.
+    #[test]
+    fn the_checkpoint_budget_reads_bytes_as_the_lever_does() {
+        for v in [
+            "1G",
+            "512M",
+            "4096",
+            "1_024M",
+            "4_096",
+            "1_0G",
+            "0",
+            "0G",
+            "0_0",
+            "",
+            "G",
+            "_",
+            "_M",
+            "1.5G",
+            "-1G",
+            "1T",
+            "12k",
+            "1 G",
+            "99999999999999999999",
+            "18446744073709551615G",
+        ] {
+            let lever = bloomery_levers::parse_bytes(v).ok().filter(|&b| b > 0);
+            assert_eq!(
+                runtime::seqstate::budget_bytes(v),
+                lever,
+                "{v:?}: the budget's read against the lever kind's"
+            );
+        }
+    }
+
+    /// The cache flags are the common set's, held against the seat the usage names: a seat whose
+    /// own flags take `--cache-ram` keeps a prompt cache and one that does not refuses the flag
+    /// in the support table's words, `--kv-floor` and `--checkpoint-budget` go by the seat's
+    /// `ctx_floor` and `checkpoint` cells (`nemotron` is `nemotron_h`'s row), and a flag no seat
+    /// acts on yet is refused behind its const. `--checkpoint-budget` is left out of the accepted
+    /// lines: it fixes a process-wide figure other tests read.
+    #[test]
+    fn the_seats_hold_the_cache_flags_against_their_support_row() {
+        use super::SeatFlags;
+        use serve::cachepolicy::{GIVEBACK_WIRED, TTL_WIRED};
+        let _note = crate::start::slot_note_tests();
+        let parse = |usage: &str, ram: bool, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            SeatFlags::parse(&args, usage, |f, _| Ok(ram && f == "--cache-ram"))
+                .map(|a| a.cache)
+                .map_err(|e| e.to_string())
+        };
+        let mimo2 = "usage: bloomery-serve --model mimo2 [--cache-ram MIB]";
+        let nemotron = "usage: bloomery-serve --model nemotron [--place W]";
+        let inkling2 = "usage: bloomery-serve --model inkling2 [--place W]";
+        let ram = parse(mimo2, true, &["--cache-ram", "256"]).expect("a seat with a prompt cache");
+        assert_eq!(ram.ram, Some(256 << 20));
+        assert!(parse(mimo2, true, &[]).expect("none").is_default());
+        for (usage, flags, said) in [
+            (
+                nemotron,
+                &["--cache-ram", "256"][..],
+                "--cache-ram: the nemotron seat runs no prompt_cache (docs/support.tsv: prompt_cache missing)",
+            ),
+            (
+                nemotron,
+                &["--kv-floor", "off"][..],
+                "--kv-floor: the nemotron seat runs no ctx_floor (docs/support.tsv: ctx_floor na)",
+            ),
+            (
+                nemotron,
+                &["--checkpoint-budget", "1G"][..],
+                "--checkpoint-budget: the nemotron seat runs no checkpoint (docs/support.tsv: checkpoint missing)",
+            ),
+            (
+                mimo2,
+                &["--kv-floor", "8192"][..],
+                "--kv-floor: the mimo2 seat runs no ctx_floor (docs/support.tsv: ctx_floor missing)",
+            ),
+            (
+                mimo2,
+                &["--cache-ram", "x"][..],
+                "--cache-ram \"x\": invalid digit found in string",
+            ),
+        ] {
+            assert_eq!(
+                parse(usage, usage == mimo2, flags),
+                Err(said.to_owned()),
+                "{flags:?}"
+            );
+        }
+        // The launcher takes `--kv-floor` out of a start's arguments before any seat parses them,
+        // so a seat that attaches a floor and is handed the flag anyway is refused by name; a seat
+        // that attaches none says so in the support table's words, as the launcher's own refusal
+        // does ([`crate::llama_place::Flags::levers`]): the two texts are one.
+        assert_eq!(
+            parse(inkling2, false, &["--kv-floor", "8192"]),
+            Err(
+                "--kv-floor: the inkling2 seat's parser was handed it past the launcher, which \
+                 takes it as BLOOMERY_KV_FLOOR before any seat reads its arguments; set \
+                 BLOOMERY_KV_FLOOR"
+                    .to_owned()
+            )
+        );
+        for seat in ["mimo2", "nemotron", "raon1", "glm", "qwen3", "ergo", "host"] {
+            let usage = format!("usage: bloomery-serve --model {seat} [--place W]");
+            let args = ["--kv-floor".to_owned(), "8192".to_owned()];
+            let (taken, _) = crate::llama_place::take(&args).expect("a floor");
+            let target = crate::llama_place::Target {
+                seat,
+                layers: None,
+                ctx_floor: 4096,
+            };
+            assert_eq!(
+                parse(&usage, false, &["--kv-floor", "8192"]).map(drop),
+                taken.levers(&target).map(drop).map_err(|e| e.to_string()),
+                "{seat}: the seat parser and the launcher refuse in one text"
+            );
+        }
+        // The seats that attach a K/V floor or a checkpoint under a word that is no family name
+        // (`ds41`, `kimik3`) are read through the table of words, not refused as unknown.
+        for seat in ["ds41", "kimik3", "qwen38", "hy4", "inkling2"] {
+            let usage = format!("usage: bloomery-serve --model {seat} [--place W]");
+            let e = parse(&usage, false, &["--kv-floor", "8192"]).expect_err(seat);
+            assert!(e.contains("handed it past the launcher"), "{seat}: {e}");
+        }
+        // The launcher's grammar for the value is the pure servers' ([`serve::cachepolicy::Floor`]).
+        for value in [
+            "off",
+            "1",
+            "8192",
+            "4294967295",
+            "0",
+            "-1",
+            "+5",
+            "007",
+            "1e3",
+            "",
+            "4294967296",
+            "Off",
+            "8k",
+            "all",
+        ] {
+            let mut policy = serve::cachepolicy::CachePolicy::default();
+            let pure = policy.add(serve::cachepolicy::KV_FLOOR, value).is_ok();
+            let launcher = crate::llama_place::kv_floor_value("--kv-floor", value).is_ok();
+            assert_eq!(pure, launcher, "{value:?}");
+        }
+        assert_eq!(
+            parse(inkling2, false, &["--cache-ttl", "60"]).is_err(),
+            !TTL_WIRED
+        );
+        assert_eq!(
+            parse(inkling2, false, &["--kv-giveback", "reset"]).is_err(),
+            !GIVEBACK_WIRED
+        );
+        assert!(
+            parse(
+                inkling2,
+                false,
+                &["--cache-ttl", "0", "--kv-giveback", "off"]
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            bloomery_levers::KV_FLOOR,
+            serve::cachepolicy::KV_FLOOR_LEVER
         );
     }
 

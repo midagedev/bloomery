@@ -168,7 +168,7 @@ use serve::{CacheNote, Pending, Saved, ServeError};
 
 use super::minimaxm3_folder;
 use super::planes;
-use super::tiered::{self, CacheFlag, Open, Read, Tiered};
+use super::tiered::{self, Open, Read, Tiered};
 
 use super::xstream_rule::{Stage, plans_ring, xstream_rule};
 
@@ -191,7 +191,7 @@ const USAGE: &str = "usage: bloomery-serve --model minimaxm3 [-m PATH | --hf <re
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--parallel N|auto] [--slot-ctx S] [--cache-ram MIB] \
                      [--queue-depth Q] [--slot-save-path DIR] [--output-lang LANG] \
-                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--api-key KEY] \
+                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--api-key KEY] \
                      [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget and the host set's
@@ -249,7 +249,7 @@ impl MiniMax {
     /// the same call the run's probe made, and the body is opened for that
     /// many sequences. The shared session open plans one sequence, so this
     /// seat does not use it.
-    fn open(a: Open<CacheFlag>) -> Result<MiniMax, GateError> {
+    fn open(a: Open<()>) -> Result<MiniMax, GateError> {
         let pinned = pin::engine(a.pin_main);
         let t = Instant::now();
         let file = match a.folder {
@@ -451,7 +451,7 @@ impl Seat for MiniMax {
 
 impl Tiered for MiniMax {
     type H = model::arch::minimaxm3::hparams::Hparams;
-    type Flags = CacheFlag;
+    type Flags = ();
 
     const NAME: &'static str = NAME;
     const USAGE: &'static str = USAGE;
@@ -506,20 +506,22 @@ impl Tiered for MiniMax {
         model::arch::minimaxm3::place::PlanInputs::describe(split)
     }
 
-    fn flags(flag: &str, value: &str, out: &mut CacheFlag) -> Result<bool, GateError> {
-        out.take(flag, value)
+    /// The seat keeps a prompt cache: it takes `--cache-ram`, which the common parser holds.
+    fn flags(flag: &str, _value: &str, _out: &mut ()) -> Result<bool, GateError> {
+        Ok(tiered::takes_cache_ram(flag))
     }
 
-    /// [`CacheFlag::budget`] over the plan's store bytes ([`seq_bytes`]): a default under one saved
-    /// state (one position) is off. A slot's context is the state's most.
+    /// [`tiered::cache_budget`] over the plan's store bytes ([`seq_bytes`]): a default under one
+    /// saved state (one position) is off. A slot's context is the state's most.
     fn cache_budget(
-        flags: &CacheFlag,
+        _flags: &(),
+        ram: Option<u64>,
         plan: &Plan<'_>,
         pool: u64,
         slot_ctx: usize,
         inputs: &PlanInputs<Self::H>,
     ) -> Result<u64, GateError> {
-        flags.budget(plan, pool, slot_ctx, |n| {
+        tiered::cache_budget(ram, plan, pool, slot_ctx, |n| {
             seq_bytes(&inputs.kv, inputs.model.layers, n)
         })
     }

@@ -41,34 +41,101 @@ use crate::stores::PASS_ROWS;
 /// another budget: exllamav3's recurrent cache default.
 pub const HOST_BUDGET: u64 = 4 << 30;
 
-/// The checkpoint budget's lever: bytes (`M` and `G` binary units) in place
+/// The checkpoint budget's lever: bytes (`_` separators, `M` and `G` binary units) in place
 /// of [`HOST_BUDGET`] for every price of this process ([`host_budget`]).
 pub const CKPT_BUDGET: &str = "BLOOMERY_CKPT_BUDGET";
 
-/// The host bytes one sequence's checkpoints may hold: `BLOOMERY_CKPT_BUDGET`
-/// when set, else [`HOST_BUDGET`], read once a process, so the plan's reserve
-/// and the body's ledger, which both price through [`Price`], take the same
-/// figure. A value that is no byte count, or 0, is a named panic.
+/// The process's checkpoint budget: fixed once, by [`set_host_budget`] or by the first
+/// [`host_budget`] read, whichever comes first.
+static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// The host bytes one sequence's checkpoints may hold: what `--checkpoint-budget` set
+/// ([`set_host_budget`]), else `BLOOMERY_CKPT_BUDGET` when set, else [`HOST_BUDGET`], fixed at the
+/// first read of a process, so the plan's reserve and the body's ledger, which both price through
+/// [`Price`], take the same figure. A lever value that is no byte count, or 0, is a named panic.
 #[must_use]
 pub fn host_budget() -> u64 {
-    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *B.get_or_init(|| match std::env::var(CKPT_BUDGET) {
-        Err(std::env::VarError::NotPresent) => HOST_BUDGET,
-        Ok(v) => budget_bytes(&v).unwrap_or_else(|| {
-            panic!("{CKPT_BUDGET}={v:?}: expected bytes above 0, a count with an optional M or G")
-        }),
-        Err(e) => panic!("{CKPT_BUDGET}: {e}"),
+    *BUDGET.get_or_init(|| match lever() {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => HOST_BUDGET,
+        Err(e) => panic!("{e}"),
     })
 }
 
-/// `v` as bytes: digits, optionally followed by `M` (MiB) or `G` (GiB); none
-/// for anything else and for 0.
-fn budget_bytes(v: &str) -> Option<u64> {
+/// `BLOOMERY_CKPT_BUDGET` as the process's environment holds it: bytes when set, `None` unset,
+/// refused by name otherwise ([`budget_of_lever`]).
+fn lever() -> Result<Option<u64>, String> {
+    match std::env::var(CKPT_BUDGET) {
+        Err(std::env::VarError::NotPresent) => budget_of_lever(None),
+        Ok(v) => budget_of_lever(Some(&v)),
+        Err(e) => Err(format!("{CKPT_BUDGET}: {e}")),
+    }
+}
+
+/// The lever's value `v` (`None` unset) as bytes, refused by name: the start asks it
+/// ([`check_lever`]) so a value the lever's kind took and this read does not (a 0) ends the start,
+/// not the first price read.
+fn budget_of_lever(v: Option<&str>) -> Result<Option<u64>, String> {
+    v.map(|v| {
+        budget_bytes(v).ok_or_else(|| {
+            format!("{CKPT_BUDGET}={v:?}: expected bytes above 0, a count with an optional M or G")
+        })
+    })
+    .transpose()
+}
+
+/// Reads `BLOOMERY_CKPT_BUDGET` at the start, so a value the lever's own check
+/// (`bloomery_levers`, kind `Bytes`) lets through and [`host_budget`] cannot read ends the
+/// start with the variable's name; the figure is not fixed (a flag may still set it,
+/// [`set_host_budget`]).
+///
+/// # Errors
+/// The variable is set to anything but bytes above 0 with an optional `M` or `G`.
+pub fn check_lever() -> Result<(), String> {
+    lever().map(drop)
+}
+
+/// Fixes the process's checkpoint budget at `bytes`, for a flag that stands for
+/// `BLOOMERY_CKPT_BUDGET`: it replaces the lever without writing the environment. It must come
+/// before the first [`host_budget`] read, which fixes the figure for the process; after that it
+/// is refused by name with the figure in force, unless that figure is `bytes` itself. 0 is
+/// refused.
+///
+/// # Errors
+/// `bytes` is 0, or the budget was fixed at another figure already.
+pub fn set_host_budget(bytes: u64) -> Result<(), String> {
+    fix(&BUDGET, bytes)
+}
+
+/// [`set_host_budget`] over `cell`: the first figure that reaches it stays.
+fn fix(cell: &std::sync::OnceLock<u64>, bytes: u64) -> Result<(), String> {
+    if bytes == 0 {
+        return Err("the checkpoint budget is bytes above 0".to_owned());
+    }
+    let held = *cell.get_or_init(|| bytes);
+    if held == bytes {
+        Ok(())
+    } else {
+        Err(format!(
+            "the checkpoint budget is {held} bytes already, fixed by an earlier setting or by the \
+             first price read in this process; {bytes} came too late"
+        ))
+    }
+}
+
+/// `v` as bytes: digits with optional `_` separators, optionally followed by `M` (MiB) or `G`
+/// (GiB); none for anything else and for 0. The grammar of `BLOOMERY_CKPT_BUDGET` and of
+/// `--checkpoint-budget`: the lever's own (`bloomery_levers::parse_bytes`, the registry's
+/// `Kind::Bytes`, which the start checks the variable by), less the 0 it takes. A grammar that
+/// is narrower than the lever's lets a value through the start and ends the first price read.
+#[must_use]
+pub fn budget_bytes(v: &str) -> Option<u64> {
     let (digits, unit) = match (v.strip_suffix('G'), v.strip_suffix('M')) {
         (Some(d), _) => (d, 1u64 << 30),
         (_, Some(d)) => (d, 1u64 << 20),
         _ => (v, 1),
     };
+    let digits: String = digits.chars().filter(|&c| c != '_').collect();
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -1188,9 +1255,53 @@ mod tests {
             ("1.5G", None),
             ("-1G", None),
             ("1T", None),
+            // The lever's grammar (`bloomery_levers::parse_bytes`, the registry's `Kind::Bytes`)
+            // takes `_` separators between digits, which the start checked and this read refused.
+            ("1_024M", Some(1u64 << 30)),
+            ("4_096", Some(4096)),
+            ("1_0G", Some(10u64 << 30)),
+            ("_", None),
+            ("_M", None),
+            ("0_0", None),
         ] {
             assert_eq!(super::budget_bytes(v), want, "{v:?}");
         }
+    }
+
+    /// The lever's value is read at the start by name, not at the first price: `1_024M` is a
+    /// figure, a 0 is refused naming the variable, and an unset lever reads as none. Mutants: the
+    /// 0 taken, the variable's name dropped from the refusal.
+    #[test]
+    fn the_lever_is_read_at_the_start_by_name() {
+        assert_eq!(super::budget_of_lever(None), Ok(None));
+        assert_eq!(super::budget_of_lever(Some("1_024M")), Ok(Some(1 << 30)));
+        for v in ["0", "0M", "", "G", "1.5G", "1T"] {
+            let e = super::budget_of_lever(Some(v)).expect_err(v);
+            assert!(e.starts_with("BLOOMERY_CKPT_BUDGET="), "{v:?}: {e}");
+            assert!(e.contains("expected bytes above 0"), "{v:?}: {e}");
+        }
+    }
+
+    /// A flag's budget is fixed once: the first figure stays, the same figure again is no
+    /// error, another one is refused naming the figure in force, and 0 is refused. Mutants: the
+    /// later figure replacing the first, the refusal dropped, 0 taken.
+    #[test]
+    fn the_budget_is_fixed_once() {
+        let cell = std::sync::OnceLock::new();
+        assert_eq!(
+            super::fix(&cell, 0),
+            Err("the checkpoint budget is bytes above 0".to_owned())
+        );
+        assert_eq!(cell.get(), None, "a refused 0 fixes nothing");
+        assert_eq!(super::fix(&cell, 1 << 30), Ok(()));
+        assert_eq!(super::fix(&cell, 1 << 30), Ok(()), "the same figure again");
+        let e = super::fix(&cell, 2 << 30).unwrap_err();
+        assert!(
+            e.starts_with("the checkpoint budget is 1073741824 bytes already")
+                && e.ends_with("2147483648 came too late"),
+            "{e}"
+        );
+        assert_eq!(cell.get(), Some(&(1 << 30)), "the first figure stays");
     }
 
     use super::*;

@@ -14,6 +14,7 @@
 //! | `-devd` | `BLOOMERY_DSPARK_CARD` on the ds41 seat |
 //! | `-dev none`, `-ngl 0` | the host stage ([`Flags::host_ask`]): every layer, the head and the embedding on the host, no card in the plan; the one-binary server seats the file on its host seat |
 //! | `-sm row`, `-sm tensor` | refused: bloomery has no row split |
+//! | `--kv-floor POSITIONS\|off` | bloomery's own, no llama flag: `BLOOMERY_KV_FLOOR`, the K/V positions the plan holds on the card before routed experts give way ([`Flags::levers`]); a seat whose family has no `ctx_floor` in `docs/support.tsv` refuses it by name |
 //!
 //! [`take`] cuts these flags out of a seat's arguments. What a flag comes to is a lever
 //! ([`Flags::levers`], no device read) or a `--place` word ([`Flags::place`], against the census):
@@ -27,6 +28,7 @@
 
 use std::ffi::OsStr;
 
+use model::placement::support::{Backend, Cell, Owner, ROWS};
 use model::placement::workstation::{self, DeviceInfo, MIB, Pick, spec_of_device};
 
 use crate::GateError;
@@ -53,9 +55,12 @@ const FIT: &[&str] = &["-fit", "--fit"];
 const FIT_TARGET: &[&str] = &["-fitt", "--fit-target"];
 const FIT_CTX: &[&str] = &["-fitc", "--fit-ctx"];
 const DEVICE_DRAFT: &[&str] = &["-devd", "--device-draft", "--spec-draft-device"];
+/// `--kv-floor`: bloomery's own flag, taken out with the placement flags so every seat and every
+/// early check sees the line without it, and handed over as the lever the flag stands for.
+const KV_FLOOR: &[&str] = &["--kv-floor"];
 
 /// Every flag [`take`] cuts out.
-const FLAGS: [&[&str]; 12] = [
+const FLAGS: [&[&str]; 13] = [
     DEVICE,
     SPLIT,
     TENSOR_SPLIT,
@@ -68,6 +73,7 @@ const FLAGS: [&[&str]; 12] = [
     FIT_TARGET,
     FIT_CTX,
     DEVICE_DRAFT,
+    KV_FLOOR,
 ];
 
 /// The patterns of `-ot <pattern>=CPU` that name every routed expert: the regex `--cpu-moe` itself
@@ -125,6 +131,8 @@ pub struct Flags {
     fit_ctx: Option<u64>,
     /// `-devd` as given, and its ordinal.
     draft: Option<(String, u32)>,
+    /// `--kv-floor`'s value, as the lever takes it (`off` or a count of positions).
+    kv_floor: Option<String>,
 }
 
 /// The word of the host seat (`bloomery-serve --model host`): the one seat the flags that ask for
@@ -244,7 +252,9 @@ where
                 .to_str()
                 .ok_or_else(|| format!("{arg}: the value is not UTF-8"))?;
             flags.set(arg, &name, v)?;
-            flags.given.push(format!("{arg} {v}"));
+            if !KV_FLOOR.contains(&name.as_str()) {
+                flags.given.push(format!("{arg} {v}"));
+            }
         }
         typed.push(name);
     }
@@ -335,9 +345,9 @@ pub fn list_devices(census: &[DeviceInfo]) -> String {
 }
 
 impl Flags {
-    /// No placement flag was given.
+    /// No placement flag was given, `--kv-floor` included.
     pub fn is_empty(&self) -> bool {
-        self.given.is_empty()
+        self.given.is_empty() && self.kv_floor.is_none()
     }
 
     /// A flag compares the file's layer count (`-ngl N`, `-ncmoe N`): the caller reads it.
@@ -417,6 +427,13 @@ impl Flags {
                 arg,
                 "the draft's device",
                 (format!("{arg} {v}"), draft_device(arg, v)?),
+            )?;
+        } else if is(KV_FLOOR) {
+            once(
+                &mut self.kv_floor,
+                arg,
+                "the K/V floor",
+                kv_floor_value(arg, v)?,
             )?;
         }
         if is(DEVICE) || is(SPLIT) || is(TENSOR_SPLIT) || is(MAIN_GPU) {
@@ -525,7 +542,44 @@ impl Flags {
         let mut out = Levers::default();
         self.experts(t, &mut out)?;
         self.draft_lever(t, &mut out)?;
+        self.kv_floor_lever(t, &mut out)?;
         Ok(out)
+    }
+
+    /// `--kv-floor`: `BLOOMERY_KV_FLOOR`, which the launcher's one hand-over sets in place of the
+    /// environment's value. A seat whose family attaches no K/V floor in the support table
+    /// (`docs/support.tsv`, owner `ctx_floor`) refuses it by name: it has no floor to move.
+    fn kv_floor_lever(&self, t: &Target<'_>, out: &mut Levers) -> Result<(), GateError> {
+        let Some(value) = &self.kv_floor else {
+            return Ok(());
+        };
+        let flag = "--kv-floor";
+        match support_of(t.seat, Owner::CtxFloor) {
+            Support::Attached => {}
+            Support::NoRow => {
+                return Err(format!(
+                    "{flag}: the {} seat is in no row of SEAT_FAMILIES (llama_place.rs), so its \
+                     ctx_floor cell in docs/support.tsv is unread; add the seat's families there",
+                    t.seat
+                )
+                .into());
+            }
+            held => {
+                return Err(format!(
+                    "{flag}: the {} seat runs no ctx_floor (docs/support.tsv: ctx_floor {})",
+                    t.seat,
+                    held.state()
+                )
+                .into());
+            }
+        }
+        let lever = bloomery_levers::KV_FLOOR;
+        out.notes.push(format!(
+            "{flag} {value} sets {lever}={value}: the K/V positions the plan holds on the card \
+             before routed experts give way"
+        ));
+        out.set.push((lever, value.clone()));
+        Ok(())
     }
 
     /// `--cpu-moe` and what equals it: the whole set of routed experts on the host, which only the
@@ -885,6 +939,123 @@ fn once<T>(slot: &mut Option<T>, flag: &str, what: &str, value: T) -> Result<(),
         return Err(format!("{flag}: {what} is named twice").into());
     }
     Ok(())
+}
+
+/// `--kv-floor`'s value as `BLOOMERY_KV_FLOOR` takes it: `off`, or a whole number from 1 to
+/// `u32::MAX`, digits only with no leading zero. The grammar of `serve::cachepolicy::Floor`, which
+/// the pure servers read the flag with; a test of the gate that links both holds the two equal.
+pub(crate) fn kv_floor_value(flag: &str, value: &str) -> Result<String, GateError> {
+    let whole = !value.is_empty()
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && (value.len() == 1 || !value.starts_with('0'));
+    let counted = value
+        .parse::<u64>()
+        .is_ok_and(|n| (1..=u64::from(u32::MAX)).contains(&n));
+    if value == "off" || (whole && counted) {
+        return Ok(value.to_owned());
+    }
+    Err(format!(
+        "{flag} {value:?}: it takes off, or a whole number from 1 to {} (base 10, no sign or \
+         leading zero)",
+        u32::MAX
+    )
+    .into())
+}
+
+/// The support-table families (`docs/support.tsv`, `ROWS`) each `bloomery-serve --model <word>` seat
+/// serves, which the cache flags read their owners' cells through. A word with no row here is
+/// refused by name where a flag needs its cell ([`Support::NoRow`]), never read as missing.
+pub(crate) const SEAT_FAMILIES: &[(&str, &[&str])] = &[
+    ("ds41", &["deepseek41"]),
+    ("qwen38", &["qwen38"]),
+    ("glm", &["glm5next"]),
+    ("qwen3", &["qwen3moe", "qwen35moe"]),
+    ("mimo2", &["mimo2"]),
+    ("solar2", &["solar2"]),
+    ("minimaxm3", &["minimaxm3"]),
+    ("nemotron", &["nemotron_h", "nemotron_h_moe"]),
+    ("raon1", &["raon1"]),
+    ("inkling2", &["inkling2"]),
+    ("musespark", &["musespark"]),
+    ("flint", &["flint"]),
+    ("kimik3", &["kimi-k3"]),
+    ("hy4", &["hy4"]),
+    ("ernie55", &["ernie55"]),
+    ("mistrallarge4", &["mistrallarge4"]),
+    ("ergo", &["ergo"]),
+    (HOST_SEAT, &["host"]),
+];
+
+/// What the support table says a seat attaches of one owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Support {
+    /// Every family the seat serves attaches it.
+    Attached,
+    /// The first family of the seat that does not attach it is `missing`.
+    Missing,
+    /// The first family of the seat that does not attach it is `na`.
+    NotApplicable,
+    /// The seat's word is in no row of [`SEAT_FAMILIES`], or a family it names is in no row of
+    /// the table.
+    NoRow,
+}
+
+impl Support {
+    /// The word the table's cell states, as `docs/support.tsv` writes it.
+    pub(crate) fn state(self) -> &'static str {
+        match self {
+            Support::Attached => "attached",
+            Support::Missing => "missing",
+            Support::NotApplicable => "na",
+            Support::NoRow => "no row",
+        }
+    }
+}
+
+/// `owner`'s cell for the seat `seat` (`bloomery-serve --model <seat>`): the first family of the
+/// seat whose cell is not attached, else attached. The Metal rows are the Metal servers'.
+pub(crate) fn support_of(seat: &str, owner: Owner) -> Support {
+    let Some((_, families)) = SEAT_FAMILIES.iter().find(|(word, _)| *word == seat) else {
+        return Support::NoRow;
+    };
+    for family in *families {
+        let got = support_in(family, owner);
+        if got != Support::Attached {
+            return got;
+        }
+    }
+    Support::Attached
+}
+
+/// [`support_of`] for a flag the seat can hold until the file names its family: attached when any
+/// family of the seat attaches `owner` (the qwen3 seat's `qwen35moe` attaches checkpoints, its
+/// `qwen3moe` does not), else the first family's cell. The open then holds the file's own family
+/// ([`support_in`], [`crate::bind::hold_family`]).
+pub(crate) fn support_any(seat: &str, owner: Owner) -> Support {
+    let Some((_, families)) = SEAT_FAMILIES.iter().find(|(word, _)| *word == seat) else {
+        return Support::NoRow;
+    };
+    if families
+        .iter()
+        .any(|f| support_in(f, owner) == Support::Attached)
+    {
+        return Support::Attached;
+    }
+    support_of(seat, owner)
+}
+
+/// `owner`'s cell for one `family` of the table (a CUDA row; the Metal rows are the Metal servers'):
+/// [`Support::NoRow`] for a family in no row.
+pub(crate) fn support_in(family: &str, owner: Owner) -> Support {
+    let row = ROWS
+        .iter()
+        .find(|r| r.backend != Backend::Metal && r.family() == family);
+    match row.map(|r| r.cell(owner)) {
+        Some(Cell::Attached { .. }) => Support::Attached,
+        Some(Cell::NotApplicable(_)) => Support::NotApplicable,
+        Some(Cell::Missing { .. }) => Support::Missing,
+        None => Support::NoRow,
+    }
 }
 
 /// `arg` as llama-server matches it: a long flag's `_` is `-`.
@@ -1334,9 +1505,16 @@ mod tests {
             one("LLAMA_ARG_N_GPU_LAYERS", "99").given,
             ["LLAMA_ARG_N_GPU_LAYERS 99"]
         );
+        // PIN(2026-12-07): `--kv-floor` joins `-devd` as a flag with no llama variable: it is
+        // bloomery's own (cache046 R1), and its environment is the lever it sets, which the flag
+        // replaces. Every other flag names the variable llama-server reads it from.
         for set in FLAGS {
             let var = ENV.iter().find(|(s, _)| *s == set).map(|(_, v)| *v);
-            assert_eq!(var.is_some(), set != DEVICE_DRAFT, "{set:?}");
+            assert_eq!(
+                var.is_some(),
+                set != DEVICE_DRAFT && set != KV_FLOOR,
+                "{set:?}"
+            );
         }
         let mut names: Vec<&str> = ENV.iter().map(|(_, v)| *v).collect();
         names.sort_unstable();
@@ -2025,6 +2203,192 @@ mod tests {
         assert!(refused("-devd none").contains("the draft opens on one card"));
         assert!(placed_err("-devd CUDA5", &two()).starts_with("-devd CUDA5: no such device"));
         assert_eq!(word("-devd CUDA1", &two()), None);
+    }
+
+    /// `--kv-floor` is cut out of the line with the placement flags, is no card's flag (beside
+    /// `--place` it is no refusal and it leaves `given` alone), and comes to its lever on every seat
+    /// whose family attaches a K/V floor, read from no device.
+    #[test]
+    fn kv_floor_is_taken_out_and_comes_to_its_lever() {
+        let line = |s: &str| -> Vec<String> { s.split_whitespace().map(str::to_owned).collect() };
+        let (f, rest) = take(&line("--alias x --kv-floor 4096 --port 80")).expect("a floor");
+        assert_eq!(rest, line("--alias x --port 80"));
+        assert!(!f.is_empty() && f.given.is_empty(), "{f:?}");
+        let (f, rest) = take(&line("--place a --kv_floor off")).expect("beside --place");
+        assert_eq!(
+            (rest, f.kv_floor.as_deref()),
+            (line("--place a"), Some("off"))
+        );
+        assert!(
+            flags("")
+                .levers(&target("qwen38"))
+                .expect("none")
+                .set
+                .is_empty()
+        );
+        for seat in ["ds41", "qwen38", "kimik3", "hy4", "inkling2"] {
+            let l = levers("--kv-floor 4096", seat).expect(seat);
+            assert_eq!(
+                l.set,
+                [(bloomery_levers::KV_FLOOR, "4096".to_owned())],
+                "{seat}"
+            );
+            assert_eq!(l.notes.len(), 1, "{seat}: {:?}", l.notes);
+            assert!(
+                l.notes[0].starts_with("--kv-floor 4096 sets BLOOMERY_KV_FLOOR=4096: "),
+                "{:?}",
+                l.notes
+            );
+        }
+        let off = levers("-ngl all --kv-floor off", "qwen38").expect("beside -ngl");
+        assert_eq!(off.set, [(bloomery_levers::KV_FLOOR, "off".to_owned())]);
+        let resolved =
+            crate::llama_launch::resolve(&flags("--kv-floor 8192"), &target("ds41"), || {
+                Err::<Vec<DeviceInfo>, GateError>("the census is read for nothing".into())
+            })
+            .expect("no card is named");
+        assert_eq!(
+            (&resolved.word, &resolved.set),
+            (&None, &vec![(bloomery_levers::KV_FLOOR, "8192".to_owned())])
+        );
+    }
+
+    /// A seat whose family attaches no K/V floor refuses `--kv-floor` by name in the support
+    /// table's words (the first family of the seat that does not attach it states the cell), and a
+    /// seat the table of words has no row for is named, never read as missing.
+    #[test]
+    fn kv_floor_is_refused_by_name_where_no_floor_is_attached() {
+        for (seat, state) in [
+            ("mimo2", "missing"),
+            ("glm", "missing"),
+            ("qwen3", "missing"),
+            ("ergo", "missing"),
+            ("nemotron", "na"),
+            ("raon1", "na"),
+            (HOST_SEAT, "na"),
+        ] {
+            let e = levers("--kv-floor 4096", seat).expect_err(seat);
+            assert_eq!(
+                e,
+                format!(
+                    "--kv-floor: the {seat} seat runs no ctx_floor (docs/support.tsv: ctx_floor {state})"
+                ),
+                "{seat}"
+            );
+        }
+        let e = levers("--kv-floor 4096", "nosuch").expect_err("no row");
+        assert!(
+            e.starts_with("--kv-floor: the nosuch seat is in no row of SEAT_FAMILIES"),
+            "{e}"
+        );
+    }
+
+    /// `--kv-floor` takes the lever's grammar: `off`, or 1 to `u32::MAX` in digits with no sign or
+    /// leading zero; a bad value, a second flag and a missing value are refused by name.
+    #[test]
+    fn kv_floor_takes_the_levers_grammar() {
+        let one = |v: &str| {
+            take(&["--kv-floor".to_owned(), v.to_owned()])
+                .map(|(f, _)| f.kv_floor)
+                .map_err(|e| e.to_string())
+        };
+        for ok in ["off", "1", "8192", "4294967295"] {
+            assert_eq!(one(ok), Ok(Some(ok.to_owned())), "{ok}");
+        }
+        for bad in [
+            "0",
+            "-1",
+            "+5",
+            "007",
+            "1e3",
+            "",
+            "4294967296",
+            "Off",
+            "8k",
+            "all",
+        ] {
+            let e = one(bad).expect_err(bad);
+            assert!(
+                e.starts_with(&format!(
+                    "--kv-floor {bad:?}: it takes off, or a whole number from 1 to 4294967295"
+                )),
+                "{bad}: {e}"
+            );
+        }
+        assert_eq!(
+            refused("--kv-floor 1 --kv-floor 2"),
+            "--kv-floor: the K/V floor is named twice"
+        );
+        assert_eq!(refused("--kv-floor"), "--kv-floor needs a value");
+    }
+
+    /// Every family `SEAT_FAMILIES` names is a CUDA or host row of the support table, no seat word
+    /// is listed twice, and the cell of each seat for each owner is read (never `no row`).
+    #[test]
+    fn the_seat_families_are_rows_of_the_support_table() {
+        let mut words: Vec<&str> = SEAT_FAMILIES.iter().map(|(w, _)| *w).collect();
+        words.sort_unstable();
+        words.dedup();
+        assert_eq!(
+            words.len(),
+            SEAT_FAMILIES.len(),
+            "a seat word is listed once"
+        );
+        for (word, families) in SEAT_FAMILIES {
+            assert!(!families.is_empty(), "{word}");
+            for family in *families {
+                assert!(
+                    ROWS.iter()
+                        .any(|r| r.backend != Backend::Metal && r.family() == *family),
+                    "{word}: the family {family} is in no row of the support table"
+                );
+            }
+            for owner in [Owner::CtxFloor, Owner::Checkpoint] {
+                assert_ne!(support_of(word, owner), Support::NoRow, "{word} {owner:?}");
+            }
+        }
+        assert_eq!(support_of("ds41", Owner::CtxFloor), Support::Attached);
+        assert_eq!(support_of("kimik3", Owner::CtxFloor), Support::Attached);
+        assert_eq!(support_of("nosuch", Owner::CtxFloor), Support::NoRow);
+    }
+
+    /// A seat of two families with different cells: `support_of` says what every family attaches
+    /// (the first that does not is the answer), `support_any` what a flag may wait on until the
+    /// file names its family, `support_in` one family's cell. The qwen3 seat serves `qwen3moe`
+    /// (no checkpoints) and `qwen35moe` (attached). Mutants: `support_any` read as `support_of`,
+    /// `support_in` naming the wrong family's row, an unknown word read as attached.
+    #[test]
+    fn a_seat_of_two_families_is_attached_for_a_flag_its_file_settles() {
+        assert_eq!(
+            support_in("qwen3moe", Owner::Checkpoint),
+            Support::NotApplicable
+        );
+        assert_eq!(
+            support_in("qwen35moe", Owner::Checkpoint),
+            Support::Attached
+        );
+        assert_eq!(support_in("nosuch", Owner::Checkpoint), Support::NoRow);
+        assert_eq!(
+            support_of("qwen3", Owner::Checkpoint),
+            Support::NotApplicable,
+            "the first family that attaches none"
+        );
+        assert_eq!(support_any("qwen3", Owner::Checkpoint), Support::Attached);
+        // No family attaches a floor: the answer is the strict one, whichever read.
+        assert_eq!(
+            support_any("qwen3", Owner::CtxFloor),
+            support_of("qwen3", Owner::CtxFloor)
+        );
+        assert_eq!(support_any("qwen3", Owner::CtxFloor), Support::Missing);
+        // A seat of one family reads the same under both.
+        for (seat, owner) in [
+            ("ds41", Owner::Checkpoint),
+            ("hy4", Owner::Checkpoint),
+            ("glm", Owner::CtxFloor),
+        ] {
+            assert_eq!(support_any(seat, owner), support_of(seat, owner), "{seat}");
+        }
+        assert_eq!(support_any("nosuch", Owner::Checkpoint), Support::NoRow);
     }
 }
 

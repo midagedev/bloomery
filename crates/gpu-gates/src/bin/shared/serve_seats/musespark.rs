@@ -160,7 +160,7 @@ use runtime::Target as _;
 use serve::{CacheNote, Pending, Saved, ServeError};
 
 use super::planes;
-use super::tiered::{self, CacheFlag, Open, Tiered};
+use super::tiered::{self, Open, Tiered};
 
 use super::xstream_rule::{Stage, plans_ring, xstream_rule};
 
@@ -180,7 +180,7 @@ const USAGE: &str = "usage: bloomery-serve --model musespark [-m PATH | --hf <re
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--cache-ram MIB] [--queue-depth Q] \
                      [--slot-save-path DIR] [--output-lang LANG] [--output-lang-bias BIAS] \
-                     [--output-lang-scope SCOPE] [--api-key KEY] [--api-key-file FNAME]";
+                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--api-key KEY] [--api-key-file FNAME]";
 
 /// The levers this seat acts on: the plan's card budget and the host set's
 /// load settings, which the open reads (`PlanLevers::from_levers`,
@@ -246,7 +246,7 @@ impl Muse {
     /// the plan's card segment of each layer's stacks resident, the rest on
     /// the host tier), and the expert stream is resolved last, after the
     /// capture, for a started ring takes the card's free bytes past its keep.
-    fn open(a: Open<CacheFlag>) -> Result<Muse, GateError> {
+    fn open(a: Open<()>) -> Result<Muse, GateError> {
         let pinned = pin::engine(a.pin_main);
         let t = Instant::now();
         let file = Split::open(&a.path).map_err(|e| format!("open {}: {e}", a.path.display()))?;
@@ -427,7 +427,7 @@ impl Seat for Muse {
 
 impl Tiered for Muse {
     type H = Hparams;
-    type Flags = CacheFlag;
+    type Flags = ();
 
     const NAME: &'static str = NAME;
     const USAGE: &'static str = USAGE;
@@ -449,20 +449,22 @@ impl Tiered for Muse {
         MuseInputs::read(split)
     }
 
-    fn flags(flag: &str, value: &str, out: &mut CacheFlag) -> Result<bool, GateError> {
-        out.take(flag, value)
+    /// The seat keeps a prompt cache: it takes `--cache-ram`, which the common parser holds.
+    fn flags(flag: &str, _value: &str, _out: &mut ()) -> Result<bool, GateError> {
+        Ok(tiered::takes_cache_ram(flag))
     }
 
-    /// [`CacheFlag::budget`] over the plan's store bytes ([`seq_bytes`]): a default under one saved
-    /// state (one position) is off.
+    /// [`tiered::cache_budget`] over the plan's store bytes ([`seq_bytes`]): a default under one
+    /// saved state (one position) is off.
     fn cache_budget(
-        flags: &CacheFlag,
+        _flags: &(),
+        ram: Option<u64>,
         plan: &Plan<'_>,
         pool: u64,
         slot_ctx: usize,
         inputs: &PlanInputs<Self::H>,
     ) -> Result<u64, GateError> {
-        flags.budget(plan, pool, slot_ctx, |n| {
+        tiered::cache_budget(ram, plan, pool, slot_ctx, |n| {
             seq_bytes(&inputs.kv, inputs.model.layers, n)
         })
     }

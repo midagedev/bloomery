@@ -1,9 +1,9 @@
 //! The seats' flags as llama-server spells them: the context flag's
 //! spellings ([`CTX`]) and bloomery's one request's context beside it
 //! ([`SLOT_CTX`]), the prompt pass size's ([`UBATCH`]), a flag's number,
-//! whose refusal names the flag and the value ([`number`]), and the API keys
-//! ([`ApiKeys`]) both key flags add to and every request of both servers is
-//! checked against.
+//! whose refusal names the flag and the value ([`number`]), the cache options'
+//! ([`CACHE`]) and the API keys ([`ApiKeys`]) both key flags add to and every
+//! request of both servers is checked against.
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -50,6 +50,11 @@ pub const SCRIPT: [&str; 4] = [
     "--output-lang-scope",
     "--output-lang-gloss",
 ];
+
+/// The spellings of the cache option flags: `--cache-ram`, `--cache-ttl`, `--kv-floor`,
+/// `--kv-giveback` and `--checkpoint-budget`, which [`CachePolicy`](crate::cachepolicy::CachePolicy)
+/// parses and every seat reads from there.
+pub const CACHE: [&str; 5] = crate::cachepolicy::FLAGS;
 
 /// The server's default output-language script filter parsed from
 /// [`SCRIPT`] flags (`--output-lang`, `--output-lang-bias`,

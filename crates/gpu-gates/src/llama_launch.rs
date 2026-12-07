@@ -279,8 +279,9 @@ static ARGS: OnceLock<Vec<OsString>> = OnceLock::new();
 #[cfg(feature = "gpu")]
 impl Launcher<'_> {
     /// `args` without llama-server's placement flags and variables, and with the cards they name
-    /// appended as the `--place` word the seat parses. The levers they are replace the
-    /// environment's once, so this runs once a process, before any lever is read; a line on stderr
+    /// appended as the `--place` word the seat parses. The levers they are (`-fitt`, `--cpu-moe`,
+    /// `-devd`, and `--kv-floor`, bloomery's own) replace the environment's in one
+    /// `override_with`, so this runs once a process, before any lever is read; a line on stderr
     /// says each reading, and one with none is returned as it is.
     pub fn placed<A>(&self, args: &[A]) -> Result<Vec<A>, GateError>
     where
@@ -1208,5 +1209,156 @@ mod tests {
             ]
         );
         assert!(unplaced(&[]).is_empty());
+    }
+    /// `--kv-floor` is a lever of the launcher's one hand-over: taken out of the line with the
+    /// placement flags, resolved with no card read, listed once beside the other placement
+    /// levers, and refused by name on a seat with no K/V floor.
+    #[test]
+    fn a_kv_floor_flag_is_a_lever_of_the_one_hand_over() {
+        let r = resolved("--kv-floor 4096", &[], "qwen38").expect("a floor");
+        assert_eq!(r.set, [(bloomery_levers::KV_FLOOR, "4096".to_owned())]);
+        assert_eq!(r.word, None);
+        assert_eq!(r.notes.len(), 1, "{:?}", r.notes);
+        let no_card = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            let (flags, rest, _) = take_with_env(&args, &[], &[]).expect("a line");
+            assert!(rest.is_empty(), "{rest:?}");
+            resolve(
+                &flags,
+                &target("qwen38"),
+                || -> Result<Vec<DeviceInfo>, GateError> {
+                    unreachable!("--kv-floor names no card")
+                },
+            )
+        };
+        assert_eq!(
+            no_card("--kv-floor off").expect("off").set,
+            [(bloomery_levers::KV_FLOOR, "off".to_owned())]
+        );
+        let both = resolved("-fitt 512 --kv-floor off --cpu-moe", &[], "qwen38").expect("beside");
+        let floors = both
+            .set
+            .iter()
+            .filter(|(n, _)| *n == bloomery_levers::KV_FLOOR);
+        assert_eq!(floors.count(), 1, "{:?}", both.set);
+        assert!(
+            both.set
+                .iter()
+                .any(|(n, _)| *n == bloomery_levers::QWEN38_EXPERTS),
+            "{:?}",
+            both.set
+        );
+        let e = resolved("--kv-floor 4096", &[], "mimo2").expect_err("no floor");
+        assert_eq!(
+            e,
+            "--kv-floor: the mimo2 seat runs no ctx_floor (docs/support.tsv: ctx_floor missing)"
+        );
+    }
+
+    /// A seat is handed a line with no `--kv-floor` in it, and a line with the floor alone is
+    /// still a placement the start resolves (it has a lever to hand over). Mutant: the flag left
+    /// in `rest`, or `Flags::is_empty` blind to it.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn the_seats_never_see_the_kv_floor_flag() {
+        let line = |s: &str| -> Vec<String> { s.split_whitespace().map(str::to_owned).collect() };
+        let (flags, rest, _) =
+            seat_view(&line("--kv-floor 4096 -cram 256 --alias x"), &[], SEAT).expect("a view");
+        assert!(!flags.is_empty());
+        assert_eq!(rest, line("--cache-ram 256 --alias x"));
+        let (flags, rest, _) = seat_view(&line("--kv-floor off"), &[], SEAT).expect("the floor");
+        assert!(!flags.is_empty() && rest.is_empty(), "{rest:?}");
+        let (flags, rest, _) = seat_view(&line("--alias x"), &[], SEAT).expect("no flag");
+        assert!(flags.is_empty() && rest == line("--alias x"));
+    }
+
+    /// The flag's value reaches the seat's reader over the lever the environment holds. A child
+    /// process (the hand-over is once a process) has `BLOOMERY_KV_FLOOR=1000` and a line: the one
+    /// `override_with` over [`resolve`]'s set is what the levers then read, and its line says the
+    /// value it replaced. With no flag the same environment reads 1000. Mutants: the pair left
+    /// out of the set, the flag read after the environment.
+    #[test]
+    fn the_kv_floor_flag_reaches_the_reader_over_the_environment_lever() {
+        const CHILD: &str = "LLAMA_LAUNCH_KV_FLOOR_LINE";
+        if let Some(line) = std::env::var_os(CHILD) {
+            let line = line.into_string().expect("the line is text");
+            let set = if line.is_empty() {
+                Vec::new()
+            } else {
+                resolved(&line, &[], "qwen38")
+                    .expect("the child's line")
+                    .set
+            };
+            let said = bloomery_levers::override_with(&set).expect("the one hand-over");
+            let read = bloomery_levers::Levers::from_env()
+                .expect("the levers under the hand-over")
+                .kv_floor_set();
+            println!("floor={read:?} said={}", said.join("|"));
+            return;
+        }
+        let run = |line: &str| -> String {
+            let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                .args([
+                    "--exact",
+                    "llama_launch::tests::the_kv_floor_flag_reaches_the_reader_over_the_environment_lever",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, line)
+                .env(bloomery_levers::KV_FLOOR, "1000")
+                .output()
+                .expect("run the child");
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                out.status.success(),
+                "{line:?}: {text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            text.lines()
+                .find(|l| l.starts_with("floor="))
+                .unwrap_or_else(|| panic!("{line:?}: no reading in {text}"))
+                .to_owned()
+        };
+        let replaced = |new: &str| {
+            format!("BLOOMERY_KV_FLOOR: the environment's value \"1000\" is replaced by \"{new}\"")
+        };
+        assert_eq!(
+            run("--kv-floor 4096"),
+            format!("floor=At(4096) said={}", replaced("4096"))
+        );
+        assert_eq!(
+            run("--kv-floor off"),
+            format!("floor=Off said={}", replaced("off"))
+        );
+        assert_eq!(run("--kv-floor 1000"), "floor=At(1000) said=");
+        assert_eq!(run(""), "floor=At(1000) said=");
+    }
+
+    /// `--cache-ram` has no lever to hand over: its flag replaces `LLAMA_ARG_CACHE_RAM` on the line
+    /// the seat parses (the command line's `-cram` or the variable, never both), and the value
+    /// that reaches the cache policy is the flag's.
+    #[test]
+    fn the_cache_ram_flag_replaces_its_variable_before_the_seat_parses_it() {
+        let line = |s: &str| -> Vec<String> { s.split_whitespace().map(str::to_owned).collect() };
+        let env = env_of(&[("LLAMA_ARG_CACHE_RAM", "256")]);
+        let (by_flag, notes) = seat_args(line("-cram 512"), &env, SEAT).expect("the flag");
+        assert_eq!(by_flag, line("--cache-ram 512"));
+        assert_eq!(
+            notes,
+            ["LLAMA_ARG_CACHE_RAM is set, and the command line's -cram replaces it"]
+        );
+        let (by_variable, notes) = seat_args(line("--port 1"), &env, SEAT).expect("the variable");
+        assert_eq!(by_variable, line("--port 1 --cache-ram 256"));
+        assert_eq!(notes, ["LLAMA_ARG_CACHE_RAM is read as --cache-ram 256"]);
+        #[cfg(feature = "gpu")]
+        for (args, mib) in [(by_flag, 512_u64), (by_variable, 256)] {
+            let mut policy = serve::cachepolicy::CachePolicy::default();
+            for (flag, value) in serve_args(&args) {
+                if flag == serve::cachepolicy::CACHE_RAM {
+                    policy.add(flag, value.expect("a value")).expect("MiB");
+                }
+            }
+            assert_eq!(policy.ram, Some(mib << 20), "{args:?}");
+        }
     }
 }

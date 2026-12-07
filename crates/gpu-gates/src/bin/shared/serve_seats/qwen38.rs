@@ -580,7 +580,7 @@ const USAGE: &str = "usage: bloomery-serve-qwen38 [--host H] [--port P] \
                      [--image-max-tokens N] [-ub N | --ubatch-size N] \
                      [--cache-type-k f16|q8_0] [--autotune on|off] [--plan] [--api-key KEY] \
                      [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
-                     [--output-lang-scope SCOPE]";
+                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--kv-floor POSITIONS|off] [--checkpoint-budget SIZE]";
 
 /// The context a slot asks before the context is chosen (the placement's
 /// offer, the draft's window): the plan every Qwen3.8 measurement ran at, and
@@ -1583,6 +1583,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
     };
     let mut slots = SlotFlags::default();
     let mut script = serve::flag::ScriptFlags::default();
+    let mut cache = serve::cachepolicy::CachePolicy::default();
     let mut it = args.iter().map(|s| s.as_str());
     while let Some(flag) = it.next() {
         if flag == "--help" || flag == "-h" {
@@ -1605,7 +1606,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
             "--place" => a.flag = Some(Place38::parse(v)?),
             f if serve::flag::CTX.contains(&f) => a.ctx = Some(serve::flag::number(flag, v)?),
             "--alias" => a.alias = Some(v.to_owned()),
-            "--cache-ram" => a.cache_ram = Some(CacheRam::parse_mib(flag, v)?),
+            f if serve::flag::CACHE.contains(&f) => cache.add(f, v)?,
             TemplateFile::FLAG => a.template_file.set(v),
             "--slot-save-path" => a.slot_save_path = Some(PathBuf::from(v)),
             "--queue-depth" => a.queue_depth = Some(serve::flag::number(flag, v)?),
@@ -1628,6 +1629,10 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
     }
     (a.ctx, a.parallel, a.auto) = slots.asked(a.ctx)?;
     a.script_filter = script.finish()?;
+    // The seat keeps a prompt cache: `--cache-ram` is its budget; the other cache flags are held
+    // against the Qwen3.8 support row (checkpoints and a K/V floor).
+    bloomery_gpu_gates::bind::hold_cache("qwen38", &cache, true)?;
+    a.cache_ram = cache.ram;
     if a.ctx == Some(0) {
         return Err("--ctx-size 0: the stores hold no position".into());
     }

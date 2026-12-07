@@ -49,7 +49,7 @@ const USAGE: &str = "usage: bloomery-serve --model ernie55 [-m PATH | --hf <repo
                      [--port P] [--ctx C] [--parallel 1] [--slot-ctx S] [--alias NAME] \
                      [--chat-template-file PATH] [--place W] [--plan] [--queue-depth Q] \
                      [--slot-save-path DIR] [--output-lang LANG] [--output-lang-bias BIAS] \
-                     [--output-lang-scope SCOPE] [--api-key KEY] [--api-key-file FNAME]";
+                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--checkpoint-budget SIZE] [--api-key KEY] [--api-key-file FNAME]";
 
 /// The placement, host load, residency, caller and start settings the seat acts on. There is no
 /// prompt group (a prompt runs as the pass's units or stepped) and no K/V lever (the stores

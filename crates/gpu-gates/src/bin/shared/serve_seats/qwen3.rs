@@ -300,7 +300,7 @@ const USAGE: &str = "usage: bloomery-serve --model qwen3 [-m PATH | --hf <repo>[
                      [--mmproj FILE | --no-mmproj] \
                      [--image-min-tokens N] \
                      [--image-max-tokens N] [--api-key KEY] [--api-key-file FNAME] \
-                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE]";
+                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--checkpoint-budget SIZE]";
 
 /// What shapes the load beside its context and slots ([`q3place::ServeOpts`]),
 /// `--mmproj`'s part read by [`vision_seat::images_of`], `embedding` the side model's reserve on
@@ -385,6 +385,9 @@ pub(crate) struct Args {
     template_file: TemplateFile,
     /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`: default script filter.
     script_filter: Option<serve::script::ScriptFilter>,
+    /// The cache flags ([`serve::cachepolicy::CachePolicy`]): `--checkpoint-budget` waits here for
+    /// the file's family ([`bloomery_gpu_gates::bind::hold_family`]).
+    cache: serve::cachepolicy::CachePolicy,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, GateError> {
@@ -407,6 +410,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
         plan_only: false,
         template_file: TemplateFile::default(),
         script_filter: None,
+        cache: serve::cachepolicy::CachePolicy::default(),
     };
     let mut slots = SlotFlags::default();
     let mut script = serve::flag::ScriptFlags::default();
@@ -461,6 +465,7 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
             },
             f if serve::flag::KEYS.contains(&f) => a.api_keys.add(f, v)?,
             f if serve::flag::SCRIPT.contains(&f) => script.add(f, v)?,
+            f if serve::flag::CACHE.contains(&f) => a.cache.add(f, v)?,
             "--park-ram" => {
                 return Err(
                     "--park-ram names a budget of parked states; the qwen3 seat parks none — \
@@ -474,10 +479,24 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
     }
     (a.ctx, a.parallel, a.auto) = slots.asked(a.ctx)?;
     a.script_filter = script.finish()?;
+    // The seat keeps no prompt cache (its resident slots keep their sequences on the card), so a
+    // `--cache-ram` is refused by name; the other cache flags are held against the qwen3 support
+    // rows. `--checkpoint-budget` waits for the file's family, as one of the seat's two attaches
+    // checkpoints ([`support_family`]).
+    bloomery_gpu_gates::bind::hold_cache("qwen3", &a.cache, false)?;
     if let Some(total) = a.ctx {
         slot_ctx(total, a.parallel.unwrap_or(1))?;
     }
     Ok(a)
+}
+
+/// The family of `docs/support.tsv` a file of `arch` is served as: the dense Qwen3.5 trunk runs
+/// the `qwen35moe` row's body.
+fn support_family(arch: Family) -> &'static str {
+    match arch {
+        Family::Qwen3moe => "qwen3moe",
+        Family::Qwen35moe | Family::Qwen35 => "qwen35moe",
+    }
 }
 
 /// The model's open on the engine thread ([`Weights::hand_over`]).
@@ -2815,6 +2834,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let split = weights.header();
     let name = split.architecture().unwrap_or("<missing>").to_owned();
     let arch = Family::of(split).map_err(|e| format!("{}: {e}", path.display()))?;
+    bloomery_gpu_gates::bind::hold_family("qwen3", support_family(arch), &a.cache)?;
     // The draft word, before anything is planned or loaded.
     let word = draft_of(arch, &name, &levers, &path)?;
     let served = served_draft(word);

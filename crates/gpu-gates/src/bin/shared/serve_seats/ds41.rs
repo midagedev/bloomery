@@ -287,7 +287,7 @@ const USAGE: &str = "usage: bloomery-serve-ds41 [--host H] [--port P] \
                      [--slot-save-path DIR] [--chat-template-file PATH] \
                      [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N] [--api-key KEY] \
                      [--api-key-file FNAME] [--output-lang LANG] [--output-lang-bias BIAS] \
-                     [--output-lang-scope SCOPE]";
+                     [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--kv-floor POSITIONS|off]";
 
 /// What the server says when it serves the chat template (the file's, or
 /// `--chat-template-file`'s) with its DSML tags respelled ([`respell`]).
@@ -372,6 +372,7 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
     let mut place_flag = None;
     let mut slots = SlotFlags::default();
     let mut script = serve::flag::ScriptFlags::default();
+    let mut cache = serve::cachepolicy::CachePolicy::default();
     let mut it = args.iter().map(|s| s.as_str());
     while let Some(flag) = it.next() {
         if flag == "--help" || flag == "-h" {
@@ -393,7 +394,7 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
             "--place" => place_flag = Some(place::parse(v)?),
             f if CTX.contains(&f) => a.ctx = Some(number(flag, v)?),
             "--alias" => a.alias = Some(v.to_owned()),
-            "--cache-ram" => a.cache_ram = Some(mib_bytes(flag, v)?),
+            f if serve::flag::CACHE.contains(&f) => cache.add(f, v)?,
             "--queue-depth" => a.queue_depth = Some(number(flag, v)?),
             "--slot-save-path" => a.slot_save_path = Some(PathBuf::from(v)),
             TemplateFile::FLAG => a.template_file.set(v),
@@ -409,6 +410,10 @@ fn parse_args(args: &[String]) -> Result<(Args, Option<Place>), GateError> {
     }
     (a.ctx, a.parallel, a.auto) = slots.asked(a.ctx)?;
     a.script_filter = script.finish()?;
+    // The seat keeps a prompt cache: `--cache-ram` is its budget; the other cache flags are held
+    // against the V4.1 support row (a K/V floor, no checkpoints).
+    bloomery_gpu_gates::bind::hold_cache("ds41", &cache, true)?;
+    a.cache_ram = cache.ram;
     if park_ram {
         return Err(
             "--park-ram holds the states of slots that take the model in turns; this seat's \
@@ -473,12 +478,10 @@ pub(crate) fn check(
     )
 }
 
-/// A flag's value in MiB, as bytes.
+/// A flag's value in MiB, as bytes: the cache flags' one grammar
+/// ([`serve::cachepolicy::mib_bytes`]).
 fn mib_bytes(flag: &str, v: &str) -> Result<u64, GateError> {
-    let mib: u64 = number(flag, v)?;
-    Ok(mib
-        .checked_mul(1 << 20)
-        .ok_or_else(|| format!("{flag} {mib} MiB passes u64 bytes"))?)
+    Ok(serve::cachepolicy::mib_bytes(flag, v)?)
 }
 
 /// The resident sequences the seat serves and what set the count:

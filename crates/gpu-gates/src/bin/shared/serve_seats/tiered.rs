@@ -10,9 +10,10 @@
 //! [`solar2`](super::solar2) keeps the hybrid seat's run. A seat
 //! whose body is opened whole on the card ([`nemotron`](super::nemotron)) plans a placed load of
 //! its own and keeps its run. A seat may name a prompt-cache budget
-//! ([`Tiered::cache_budget`]; [`CacheFlag`] is the `--cache-ram` flag and the budget over the
-//! plan for a seat that saves states in host RAM, whose copy lane the open makes of
-//! [`Open::cache_ram`] bytes); the default is 0 and prints nothing.
+//! ([`Tiered::cache_budget`]; [`takes_cache_ram`] is the seat's word that it saves states in host
+//! RAM, [`cache_budget`] the budget over the plan, from the figure `--cache-ram` gave
+//! ([`SeatFlags::cache`]), whose copy lane the open makes of [`Open::cache_ram`] bytes); the
+//! default is 0 and prints nothing.
 //!
 //! A seat that takes images ([`Tiered::vision`]) has its `--mmproj` encoder held against the text
 //! model and seated before the plan ([`vision_seat::open_seat`], [`vision_seat::kept`]): a tower on
@@ -168,46 +169,38 @@ pub struct Folder {
     pub source: FolderSource,
 }
 
-/// `--cache-ram`, the flag of a seat that keeps saved sequence states in host RAM: the budget in MiB
-/// as given, unset the default ([`CacheRam`]).
-#[derive(Default)]
-pub struct CacheFlag {
-    ram: Option<u64>,
+/// Whether `flag` is `--cache-ram`, for a seat's own flag ([`Tiered::flags`]) that keeps saved
+/// sequence states in host RAM: `Ok(true)` tells the common parser the seat has a prompt cache
+/// ([`SeatFlags::parse`]), which holds the budget in MiB as given in [`SeatFlags::cache`] (one
+/// grammar, [`serve::cachepolicy`]'s), unset the default ([`CacheRam`]). A seat that answers
+/// `Ok(false)` has its `--cache-ram` refused by name.
+#[must_use]
+pub fn takes_cache_ram(flag: &str) -> bool {
+    flag == serve::cachepolicy::CACHE_RAM
 }
 
-impl CacheFlag {
-    /// `flag` and `value` as the seat's own flag ([`Tiered::flags`]): `Ok(true)` took `--cache-ram`.
-    pub fn take(&mut self, flag: &str, value: &str) -> Result<bool, GateError> {
-        if flag != "--cache-ram" {
-            return Ok(false);
-        }
-        self.ram = Some(CacheRam::parse_mib(flag, value)?);
-        Ok(true)
-    }
-
-    /// The budget in bytes ([`Tiered::cache_budget`]), its `cache` line printed: the flag as given,
-    /// else the default over the plan's host need and the residency's `pool`; a default under one
-    /// saved state is off. `state` is the host bytes a saved state of that many positions holds. A
-    /// budget that holds no full session at the slot's context `slot_ctx` stays on for the shorter
-    /// ones and says so.
-    pub fn budget(
-        &self,
-        plan: &Plan<'_>,
-        pool: u64,
-        slot_ctx: usize,
-        state: impl Fn(usize) -> u64,
-    ) -> Result<u64, GateError> {
-        let cache = CacheRam::of(
-            self.ram,
-            HostNeed::of(plan, 0).bytes(),
-            pool,
-            checkpoints_reserved(plan.machine),
-        )?
-        .holding(state(1))
-        .short_of(slot_ctx, state(slot_ctx));
-        eprint_noted(&cache.line());
-        Ok(cache.ram)
-    }
+/// The budget in bytes ([`Tiered::cache_budget`]), its `cache` line printed: `ram`, the figure
+/// `--cache-ram` gave ([`SeatFlags::cache`]), as given, else the default over the plan's host
+/// need and the residency's `pool`; a default under one saved state is off. `state` is the host
+/// bytes a saved state of that many positions holds. A budget that holds no full session at the
+/// slot's context `slot_ctx` stays on for the shorter ones and says so.
+pub fn cache_budget(
+    ram: Option<u64>,
+    plan: &Plan<'_>,
+    pool: u64,
+    slot_ctx: usize,
+    state: impl Fn(usize) -> u64,
+) -> Result<u64, GateError> {
+    let cache = CacheRam::of(
+        ram,
+        HostNeed::of(plan, 0).bytes(),
+        pool,
+        checkpoints_reserved(plan.machine),
+    )?
+    .holding(state(1))
+    .short_of(slot_ctx, state(slot_ctx));
+    eprint_noted(&cache.line());
+    Ok(cache.ram)
 }
 
 /// The model at a path as the common run reads it ([`Tiered::read_model`]): the header it plans
@@ -515,9 +508,11 @@ pub trait Tiered: Seat + Sized + 'static {
 
     /// The prompt-cache budget in bytes, printed on the seat's `cache` line when the seat has one.
     /// The default is 0 and prints nothing: a seat with no saved state serves every request from
-    /// the slot it holds. `pool` is the host bytes [`Tiered::settle`] counted beside the plan.
+    /// the slot it holds. `ram` is `--cache-ram`'s figure in bytes ([`SeatFlags::cache`]), `None`
+    /// unset; `pool` is the host bytes [`Tiered::settle`] counted beside the plan.
     fn cache_budget(
         _flags: &Self::Flags,
+        _ram: Option<u64>,
         _plan: &Plan<'_>,
         _pool: u64,
         _slot_ctx: usize,
@@ -1196,7 +1191,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
         Some(pick) => S::settle(&plan, pick)?,
         None => (Residency::Off, 0),
     };
-    let cache_ram = S::cache_budget(&flags, &plan, extra, slot_ctx, &inputs)?;
+    let cache_ram = S::cache_budget(&flags, a.cache.ram, &plan, extra, slot_ctx, &inputs)?;
     need::print(&plan, extra, cache_ram, true)?;
     parallel_line(slots, slot_ctx, from, Pass::of(slots, S::ONE_PASS));
     if a.plan_only {

@@ -172,7 +172,7 @@ use vision::arch::pixtral;
 
 use super::planes;
 use super::served::ServedDraft;
-use super::tiered::{self, CacheFlag, Drafting, Open, Tiered};
+use super::tiered::{self, Drafting, Open, Tiered};
 use super::xstream_rule::{Stage, plans_ring, xstream_rule};
 use crate::draft::Draft;
 use crate::quiet::Quiet;
@@ -193,7 +193,7 @@ const USAGE: &str = "usage: bloomery-serve --model mistrallarge4 [-m PATH | --hf
                      [--host H] [--port P] [--ctx C] [--alias NAME] [--chat-template-file PATH] \
                      [--place W] [--plan] [--parallel N] [--slot-ctx S] [--cache-ram MIB] \
                      [--queue-depth Q] [--slot-save-path DIR] [--output-lang LANG] \
-                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--api-key KEY] \
+                     [--output-lang-bias BIAS] [--output-lang-scope SCOPE] [--output-lang-gloss on|off] [--api-key KEY] \
                      [--api-key-file FNAME] [--mmproj FILE] [--image-min-tokens N] \
                      [--image-max-tokens N]";
 
@@ -240,10 +240,9 @@ const THINK: ThinkTags = ThinkTags {
     response: None,
 };
 
-/// The seat's own flags: `--cache-ram` and the image input's.
+/// The seat's own flags: the image input's (`--cache-ram` is the common parser's).
 #[derive(Default)]
 pub struct Flags {
-    cache: CacheFlag,
     vision: vision_seat::Flags,
 }
 
@@ -746,7 +745,7 @@ impl Tiered for MistralLarge4 {
     }
 
     fn flags(flag: &str, value: &str, out: &mut Flags) -> Result<bool, GateError> {
-        if out.cache.take(flag, value)? {
+        if tiered::takes_cache_ram(flag) {
             return Ok(true);
         }
         // The image flags are llama-server's, each with a value: the shared parser hands a flag
@@ -768,16 +767,17 @@ impl Tiered for MistralLarge4 {
         })
     }
 
-    /// [`CacheFlag::budget`] over the plan's store bytes ([`seq_bytes`]): a default under one
+    /// [`tiered::cache_budget`] over the plan's store bytes ([`seq_bytes`]): a default under one
     /// saved state (one position) is off. A slot's context is the state's most.
     fn cache_budget(
-        flags: &Flags,
+        _flags: &Flags,
+        ram: Option<u64>,
         plan: &Plan<'_>,
         pool: u64,
         slot_ctx: usize,
         inputs: &PlanInputs<Self::H>,
     ) -> Result<u64, GateError> {
-        flags.cache.budget(plan, pool, slot_ctx, |n| {
+        tiered::cache_budget(ram, plan, pool, slot_ctx, |n| {
             seq_bytes(&inputs.kv, inputs.model.layers, n)
         })
     }

@@ -409,6 +409,14 @@ fn parse_args(args: &[String]) -> Result<Args, GateError> {
                 }
             },
             f if serve::flag::KEYS.contains(&f) => a.api_keys.add(f, v)?,
+            f if serve::flag::CACHE.contains(&f) => {
+                return Err(format!(
+                    "{f}: the decide seat answers one decision a request: it keeps no prompt \
+                     cache, K/V floor or checkpoint (it has no row in docs/support.tsv), so it \
+                     takes none of the cache flags"
+                )
+                .into());
+            }
             other => return Err(format!("unknown argument {other:?}: {USAGE}").into()),
         }
     }
