@@ -30,6 +30,7 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             [--chat-template-file PATH] [--alias NAME] [--queue-depth Q]
                             [--api-key KEY] [--api-key-file F]
                             [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE]
+                            [--output-lang-gloss on|off]
                             [--draft lookup | --draft mtp --mtp SIDECAR]
                             [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N]
                             | --support [--json] | --version
@@ -91,6 +92,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--output-lang",
     "--output-lang-bias",
     "--output-lang-scope",
+    "--output-lang-gloss",
     "--draft",
     "--mtp",
     "--mmproj",
@@ -253,7 +255,8 @@ pub struct Args {
     pub alias: Option<String>,
     pub queue_depth: Option<usize>,
     pub api_keys: ApiKeys,
-    /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`: default script filter.
+    /// `--output-lang`, `--output-lang-bias`, `--output-lang-scope`, `--output-lang-gloss`: default
+    /// script filter.
     pub script_filter: Option<serve::script::ScriptFilter>,
     /// `--draft`: which draft the server runs beside the session.
     pub draft: Option<Draft>,
@@ -475,6 +478,22 @@ mod tests {
         assert!(agent.help && agent.version && agent.support && rest.is_empty());
     }
 
+    /// The flags of `flag::SCRIPT` take a value, so the agent scan never reads that value as an
+    /// agent flag: `--output-lang-gloss --json` is the gloss flag with the value `--json`.
+    ///
+    /// FAIL-first (mutant: `--output-lang-gloss` out of `VALUE_FLAGS`): `--json` was read as the
+    /// agent flag.
+    #[test]
+    fn a_script_flag_takes_its_value_before_the_agent_flags_do() {
+        for flag in serve::flag::SCRIPT {
+            let (agent, rest) =
+                take_agent(&line(&format!("{flag} --json --dry-run"))).expect("taken");
+            assert!(!agent.json, "{flag}: --json is its value");
+            assert!(agent.dry_run);
+            assert_eq!(rest, line(&format!("{flag} --json")), "{flag}");
+        }
+    }
+
     /// `--model` with no value, or twice, is a usage refusal naming it.
     #[test]
     fn a_model_flag_without_a_value_or_twice_is_refused() {
@@ -653,6 +672,10 @@ mod tests {
         let f = a.script_filter.expect("some");
         assert_eq!(f.strength, Strength::Hard);
         assert_eq!(f.scope, Scope::All);
+        assert!(f.gloss, "the Hanja gloss is on unless a flag turns it off");
+
+        let a = parsed("-m /x --output-lang ko --output-lang-gloss off").expect("ko, no gloss");
+        assert!(!a.script_filter.expect("some").gloss);
 
         let e = parsed("-m /x --output-lang-bias hard").expect_err("bias without lang");
         assert_eq!(e.code, Code::Usage, "{}", e.message);

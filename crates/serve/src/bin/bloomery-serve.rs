@@ -46,7 +46,8 @@ const USAGE: &str = "usage: bloomery-serve [--host H] [--port P] [--model GGUF] 
                      [--chat-template-file PATH] [--alias NAME] [--ctx-size N] [--print-template] \
                      [--mock-fail-at K] [--mock-load-ms MS] [--slot-save-path DIR] [--parallel N] \
                      [--queue-depth Q] [--api-key KEY] [--api-key-file FNAME] \
-                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE]";
+                     [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE] \
+                     [--output-lang-gloss on|off]";
 
 /// Used when neither `--model` nor `--chat-template-file` gives one.
 const FALLBACK_TEMPLATE: &str = "{{- bos_token -}}{%- for m in messages -%}<|{{ m['role'] }}|>{{ m['content'] or '' }}\n{%- endfor -%}{%- if add_generation_prompt -%}<|assistant|>{%- endif -%}";

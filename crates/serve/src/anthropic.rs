@@ -214,6 +214,7 @@ fn to_chat(b: &Map<String, Value>, generate: bool) -> Result<Map<String, Value>,
         "output_lang",
         "output_lang_bias",
         "output_lang_scope",
+        "output_lang_gloss",
     ] {
         if let Some(v) = b.get(key) {
             chat.insert(key.into(), v.clone());

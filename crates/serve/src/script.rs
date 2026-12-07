@@ -32,6 +32,15 @@
 //! - A sequence the stream left broken (an invalid byte run, a special id or the end
 //!   of the generation inside a character) is counted ([`ScriptGuard::cuts`]) and
 //!   named by the request's `timings.script_cut` and its finish line.
+//! - A Hanja gloss is allowed. Korean writes a word's Chinese characters in brackets right
+//!   behind it (`채무불이행(債務不履行)`), and the bias cannot tell that from a leak
+//!   (`시스템에서的一致性`), so the context does: a set that holds Hangul and bans Han
+//!   compiles a second view of its table with the ideographs allowed ([`CompiledFilter`]),
+//!   and the guard reads the text it writes ([`Gloss`]) and takes that view while the
+//!   stream stands inside a gloss: a bracket behind a Hangul syllable (and at most one
+//!   space), until a `)`, any character but Han, `·`, `、` and a space, or [`GLOSS_MAX`]
+//!   Han characters. Kana, Cyrillic and every other banned script stay banned in it.
+//!   Per request `output_lang_gloss` (`--output-lang-gloss`) turns it off.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -39,6 +48,10 @@ use std::sync::{Arc, Mutex};
 use crate::constrain::Bits;
 use crate::engine::{Decoder, Tokenizer};
 use crate::reasoning::{ThinkEntry, ThinkSplit, ThinkTags};
+
+/// The most Han characters one gloss holds: a Hanja gloss is a word's reading, `債務不履行`
+/// (five), `實學思想` (four); a run past twelve is not one.
+pub(crate) const GLOSS_MAX: usize = 12;
 
 /// Default soft-bias logit penalty applied to disallowed tokens
 /// (see `docs/research/output-lang-filter.md` for the calibration sweep).
@@ -162,6 +175,10 @@ impl ScriptSet {
     const CORNER_BRACKETS: u32 = 1 << 9;
     /// Chinese/Japanese fullwidth and ideographic punctuation (`，`, `。`, `、`, `：`, `（）`, …).
     const CJK_PUNCT: u32 = 1 << 10;
+    /// The Han ideographs alone (never the radicals, Bopomofo or circled forms of
+    /// [`Self::HAN`]). No language name sets it: it is the one bit [`Self::gloss_window`] adds
+    /// to a set that bans Han, the characters a Hanja gloss may hold.
+    const GLOSS_HAN: u32 = 1 << 11;
 
     /// Korean preset: Hangul (with its parenthesized and circled forms) + the marks
     /// Korean text shares with Japanese and Chinese (`「」『』〈〉《》`, `～`), blocking CJK
@@ -221,6 +238,15 @@ impl ScriptSet {
             bits |= add;
         }
         Ok(Some(ScriptSet(bits)))
+    }
+
+    /// The set a Hanja gloss is written under: this set with the Han ideographs allowed. `None`
+    /// where there is no gloss to allow: the set holds no Hangul to gloss, or already allows Han.
+    #[must_use]
+    fn gloss_window(self) -> Option<ScriptSet> {
+        let hangul = (self.0 & Self::HANGUL) != 0;
+        let han = (self.0 & Self::HAN) != 0;
+        (hangul && !han).then_some(ScriptSet(self.0 | Self::GLOSS_HAN))
     }
 
     /// Whether `ch` is permitted under this script set.
@@ -309,18 +335,29 @@ pub struct ScriptFilter {
     pub strength: Strength,
     /// Whether the filter pauses inside `<think>...</think>` spans.
     pub scope: Scope,
+    /// Whether Han characters are allowed in a Hanja gloss, `채무불이행(債務不履行)`, under a
+    /// set that holds Hangul and bans Han (`ko`).
+    pub gloss: bool,
 }
 
 impl ScriptFilter {
-    /// Builds a filter over `scripts` with the default soft bias (`-5.0`) and
-    /// answer-only scope.
+    /// Builds a filter over `scripts` with the default soft bias (`-5.0`), answer-only
+    /// scope and the Hanja gloss allowed.
     #[must_use]
     pub fn new(scripts: ScriptSet) -> ScriptFilter {
         ScriptFilter {
             scripts,
             strength: Strength::default(),
             scope: Scope::default(),
+            gloss: true,
         }
+    }
+
+    /// Sets whether a Hanja gloss is allowed.
+    #[must_use]
+    pub fn with_gloss(mut self, gloss: bool) -> ScriptFilter {
+        self.gloss = gloss;
+        self
     }
 
     /// Sets the suppression strength.
@@ -384,6 +421,15 @@ const HAN_RANGES: &[(u32, u32)] = &[
     (0x3358, 0x3370),   // Telegraph symbols for the hours (㍘..㍰)
     (0x337B, 0x337F),   // Square era names Heisei..Meiji (㍻..㍾) and corporation (㍿)
     (0x33E0, 0x33FE),   // Telegraph symbols for the days (㏠..㏾)
+    (0x3400, 0x4DBF),   // CJK Unified Ideographs Extension A
+    (0x4E00, 0x9FFF),   // CJK Unified Ideographs
+    (0xF900, 0xFAFF),   // CJK Compatibility Ideographs
+    (0x20000, 0x2FA1F), // CJK Extensions B–F & Compatibility Supplement
+    (0x30000, 0x323AF), // CJK Extensions G–I
+];
+
+/// The Han ideographs inside [`HAN_RANGES`]: what a Hanja gloss may hold.
+const IDEOGRAPH_RANGES: &[(u32, u32)] = &[
     (0x3400, 0x4DBF),   // CJK Unified Ideographs Extension A
     (0x4E00, 0x9FFF),   // CJK Unified Ideographs
     (0xF900, 0xFAFF),   // CJK Compatibility Ideographs
@@ -456,6 +502,7 @@ const SCRIPT_RANGE_TABLES: &[(u32, &[(u32, u32)])] = &[
     (ScriptSet::HEBREW, HEBREW_RANGES),
     (ScriptSet::CORNER_BRACKETS, CORNER_BRACKET_RANGES),
     (ScriptSet::CJK_PUNCT, CJK_PUNCT_RANGES),
+    (ScriptSet::GLOSS_HAN, IDEOGRAPH_RANGES),
 ];
 
 /// Expected UTF-8 sequence length from a lead byte, or 0 if not a valid lead byte.
@@ -627,6 +674,88 @@ impl ContToken {
     }
 }
 
+/// Whether `ch` is a Han ideograph ([`IDEOGRAPH_RANGES`]).
+fn is_ideograph(ch: char) -> bool {
+    let cp = u32::from(ch);
+    cp >= 0x3400 && overlaps(IDEOGRAPH_RANGES, cp, cp)
+}
+
+/// Where the stream stands against a Hanja gloss, `채무불이행(債務不履行)`: the one fact the
+/// gloss window reads, fed the characters the answer writes in order ([`Gloss::feed`]).
+///
+/// A gloss opens at a bracket (`(` or `（`) behind a Hangul syllable and at most one space. It
+/// holds Han ideographs, `·`, `、` and spaces, and ends at a `)` or `）`, at any other
+/// character (which is then read as written outside it), or at the [`GLOSS_MAX`]th Han character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gloss {
+    /// The request has no gloss window: the switch is off, or its set has nothing to allow
+    /// ([`ScriptSet::gloss_window`]). Reads nothing, so the stream pays nothing.
+    Off,
+    /// Outside a gloss, behind a character that is no Hangul syllable.
+    Plain,
+    /// Outside a gloss, behind a Hangul syllable.
+    Syllable,
+    /// Outside a gloss, behind a Hangul syllable and one space.
+    Spaced,
+    /// Inside a gloss that holds `n` Han characters.
+    Inside(u8),
+}
+
+impl Gloss {
+    /// The state after `ch` was written.
+    fn push(self, ch: char) -> Gloss {
+        match self {
+            Gloss::Off => Gloss::Off,
+            Gloss::Inside(n) => {
+                if is_ideograph(ch) {
+                    if usize::from(n) + 1 >= GLOSS_MAX {
+                        Gloss::Plain
+                    } else {
+                        Gloss::Inside(n + 1)
+                    }
+                } else if matches!(ch, '·' | '、' | ' ') {
+                    self
+                } else if matches!(ch, ')' | '）') {
+                    Gloss::Plain
+                } else {
+                    Gloss::Plain.push(ch)
+                }
+            }
+            Gloss::Plain | Gloss::Syllable | Gloss::Spaced => match ch {
+                '(' | '（' if self != Gloss::Plain => Gloss::Inside(0),
+                ' ' if self == Gloss::Syllable => Gloss::Spaced,
+                '\u{AC00}'..='\u{D7A3}' => Gloss::Syllable,
+                _ => Gloss::Plain,
+            },
+        }
+    }
+
+    /// The state after `text` was written.
+    fn feed(&mut self, text: &str) {
+        if *self != Gloss::Off {
+            for ch in text.chars() {
+                *self = self.push(ch);
+            }
+        }
+    }
+
+    /// The state after a special id: it is no text, so nothing written before it opens or holds
+    /// a gloss. A think span ends the same way (its close is a special id, or text that is
+    /// not Han), and text written inside one never reaches the gloss.
+    fn reset(self) -> Gloss {
+        if self == Gloss::Off {
+            Gloss::Off
+        } else {
+            Gloss::Plain
+        }
+    }
+
+    /// Whether the stream stands inside a gloss.
+    fn inside(self) -> bool {
+        matches!(self, Gloss::Inside(_))
+    }
+}
+
 /// Precomputed per-vocabulary script classification for one [`ScriptSet`].
 /// Built once on first use and shared across every request of the server.
 pub(crate) struct CompiledFilter {
@@ -638,11 +767,25 @@ pub(crate) struct CompiledFilter {
     bad_ids: Vec<u32>,
     /// Tokens starting with 1..=3 UTF-8 continuation bytes.
     continuations: Vec<ContToken>,
+    /// The same tables with the Han ideographs allowed ([`ScriptSet::gloss_window`]), read while
+    /// the stream stands inside a Hanja gloss ([`Gloss`]). Its ids are this table's minus the
+    /// ideograph ones. Present where the set holds Hangul and bans Han; never itself holds one.
+    gloss: Option<Box<CompiledFilter>>,
 }
 
 impl CompiledFilter {
-    /// Scans `tok` once and builds the filter tables for `scripts`.
+    /// Scans `tok` once per table and builds the filter tables for `scripts`, and the gloss
+    /// window's where the set has one.
     pub(crate) fn build(tok: &dyn Tokenizer, scripts: ScriptSet) -> CompiledFilter {
+        let mut compiled = CompiledFilter::scan(tok, scripts);
+        compiled.gloss = scripts
+            .gloss_window()
+            .map(|window| Box::new(CompiledFilter::scan(tok, window)));
+        compiled
+    }
+
+    /// One table of `tok` under `scripts`, with no gloss window.
+    fn scan(tok: &dyn Tokenizer, scripts: ScriptSet) -> CompiledFilter {
         let n = tok.n_vocab();
         let stops = tok.stops();
         let mut bad_bits = Bits::new(n);
@@ -688,6 +831,16 @@ impl CompiledFilter {
             bad_bits,
             bad_ids,
             continuations,
+            gloss: None,
+        }
+    }
+
+    /// The table the next token is checked against: the gloss window while `gloss` says the
+    /// stream stands inside a gloss, this table otherwise.
+    fn window(&self, gloss: Gloss) -> &CompiledFilter {
+        match self.gloss.as_deref() {
+            Some(window) if gloss.inside() => window,
+            _ => self,
         }
     }
 
@@ -769,8 +922,10 @@ impl CompiledFilter {
 /// How many compiled filters a server keeps. A request may name any of the 2,047
 /// non-empty combinations of the script bits, and a table costs up to 4 bytes a blocked
 /// token (`bad_ids`) plus one bit a token (`bad_bits`): about 0.6 MB on a 150,000-token
-/// vocabulary when every token is blocked (derived, not measured). Unbounded, a client
-/// could pin about 1.3 GB in the cache; at 16 the worst case is about 10 MB. Sixteen
+/// vocabulary when every token is blocked (derived, not measured). A set that holds Hangul
+/// and bans Han carries a second table, the gloss window's, with no more ids than the first.
+/// Unbounded, a client could pin about 2.6 GB in the cache; at 16 the worst case is about
+/// 20 MB (derived). Sixteen
 /// holds the nine single-language presets and seven combinations of them, the sets a
 /// deployment actually serves; a set past it compiles again on its next request (one
 /// scan of the vocabulary) and costs nothing else.
@@ -810,6 +965,8 @@ pub(crate) struct ActiveScript {
     pub(crate) compiled: Arc<CompiledFilter>,
     pub(crate) strength: Strength,
     pub(crate) scope: Scope,
+    /// Whether the request allows a Hanja gloss where its set has a window for one.
+    pub(crate) gloss: bool,
 }
 
 impl fmt::Debug for ActiveScript {
@@ -818,13 +975,15 @@ impl fmt::Debug for ActiveScript {
             .field("scripts", &self.compiled.scripts.describe())
             .field("strength", &self.strength)
             .field("scope", &self.scope)
+            .field("gloss", &self.gloss)
             .finish()
     }
 }
 
-/// Per-generation stateful guard inside `Pick`: tracks incomplete UTF-8 bytes
-/// and (when `scope == Scope::Answer`) whether the output is currently inside
-/// a `<think>...</think>` reasoning span.
+/// Per-generation stateful guard inside `Pick`: tracks incomplete UTF-8 bytes,
+/// (when `scope == Scope::Answer`) whether the output is currently inside
+/// a `<think>...</think>` reasoning span, and whether the text written stands
+/// inside a Hanja gloss ([`Gloss`]).
 pub(crate) struct ScriptGuard {
     compiled: Arc<CompiledFilter>,
     strength: Strength,
@@ -840,6 +999,9 @@ pub(crate) struct ScriptGuard {
     utf8_buf: Vec<u8>,
     /// Sequences the stream left broken: bytes the decoder writes as U+FFFD ([`ScriptGuard::cuts`]).
     cuts: usize,
+    /// Where the text written stands against a Hanja gloss: [`Gloss::Off`] unless the request
+    /// allows one and its set has a window for it.
+    gloss: Gloss,
 }
 
 struct ThinkTracker {
@@ -883,6 +1045,11 @@ impl ScriptGuard {
             saved: Vec::new(),
             utf8_buf: Vec::new(),
             cuts: 0,
+            gloss: if active.gloss && active.compiled.gloss.is_some() {
+                Gloss::Plain
+            } else {
+                Gloss::Off
+            },
         }
     }
 
@@ -896,7 +1063,11 @@ impl ScriptGuard {
     /// active and `g` itself is penalized, since every script bias is `< 0`).
     #[must_use]
     pub(crate) fn moves(&self, g: u32) -> bool {
-        self.active() && self.compiled.is_penalized(g, self.pending(), self.strength)
+        self.active()
+            && self
+                .compiled
+                .window(self.gloss)
+                .is_penalized(g, self.pending(), self.strength)
     }
 
     /// How many sequences the stream left broken so far: an invalid byte run the
@@ -925,6 +1096,7 @@ impl ScriptGuard {
         }
         let pending = &self.pending[..self.pending_len];
         self.compiled
+            .window(self.gloss)
             .apply(row, self.strength, pending, &mut self.saved);
     }
 
@@ -970,6 +1142,7 @@ impl ScriptGuard {
             // A special id written inside a character leaves the character cut.
             self.cuts += usize::from(self.pending_len > 0);
             self.pending_len = 0;
+            self.gloss = self.gloss.reset();
             return;
         }
         let bytes = self.vocab.piece_bytes(id);
@@ -977,7 +1150,10 @@ impl ScriptGuard {
             return;
         }
         // Fast path: empty pending and token is valid complete UTF-8.
-        if self.pending_len == 0 && std::str::from_utf8(&bytes).is_ok() {
+        if self.pending_len == 0
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            self.gloss.feed(text);
             return;
         }
         self.utf8_buf.clear();
@@ -988,14 +1164,22 @@ impl ScriptGuard {
         self.pending_len = 0;
         while i < self.utf8_buf.len() {
             match std::str::from_utf8(&self.utf8_buf[i..]) {
-                Ok(_) => break,
+                Ok(text) => {
+                    self.gloss.feed(text);
+                    break;
+                }
                 Err(e) => {
                     let valid = e.valid_up_to();
+                    let text = std::str::from_utf8(&self.utf8_buf[i..i + valid])
+                        .expect("utf8::valid_up_to guarantees valid UTF-8");
+                    self.gloss.feed(text);
                     i += valid;
                     match e.error_len() {
                         Some(bad) => {
                             i += bad;
                             self.cuts += 1;
+                            // The decoder writes U+FFFD for the invalid bytes.
+                            self.gloss.feed("\u{FFFD}");
                         }
                         None => {
                             let rem = &self.utf8_buf[i..];
@@ -1281,6 +1465,7 @@ mod tests {
             compiled,
             strength: Strength::Hard,
             scope: Scope::All,
+            gloss: true,
         };
         let mut guard = ScriptGuard::new(
             &active,
@@ -1359,6 +1544,7 @@ mod tests {
             compiled,
             strength: Strength::Hard,
             scope: Scope::All,
+            gloss: true,
         };
         let mut guard = ScriptGuard::new(
             &active,
@@ -1433,6 +1619,7 @@ mod tests {
             compiled,
             strength: Strength::Soft(-12.0),
             scope: Scope::All,
+            gloss: true,
         };
         let mut guard = ScriptGuard::new(
             &active,
@@ -1475,6 +1662,7 @@ mod tests {
             compiled,
             strength: Strength::Hard,
             scope: Scope::Answer,
+            gloss: true,
         };
         let mut guard = ScriptGuard::new(
             &active,
@@ -1518,6 +1706,7 @@ mod tests {
             compiled,
             strength: Strength::Hard,
             scope: Scope::Answer,
+            gloss: true,
         };
         let mut guard = ScriptGuard::new(
             &active,
@@ -1567,6 +1756,7 @@ mod tests {
             compiled,
             strength: Strength::Hard,
             scope: Scope::All,
+            gloss: true,
         };
         let mut guard = ScriptGuard::new(
             &active,
@@ -1646,6 +1836,7 @@ mod tests {
             compiled,
             strength: Strength::Hard,
             scope: Scope::Answer,
+            gloss: true,
         };
         let mut guard = ScriptGuard::new(
             &active,
@@ -1787,10 +1978,20 @@ mod tests {
         compiled: &Arc<CompiledFilter>,
         strength: Strength,
     ) -> ScriptGuard {
+        guard_with_gloss(tok, compiled, strength, true)
+    }
+
+    fn guard_with_gloss(
+        tok: &Arc<ByteTok>,
+        compiled: &Arc<CompiledFilter>,
+        strength: Strength,
+        gloss: bool,
+    ) -> ScriptGuard {
         let active = ActiveScript {
             compiled: Arc::clone(compiled),
             strength,
             scope: Scope::All,
+            gloss,
         };
         ScriptGuard::new(
             &active,
@@ -1961,5 +2162,537 @@ mod tests {
             guard.observe(id);
         }
         assert_eq!((guard.cuts(), guard.mid_char()), (3, false), "이 is whole");
+    }
+
+    // The Hanja gloss (`채무불이행(債務不履行)`): Han characters are allowed while the stream
+    // stands inside a bracket that follows a Hangul syllable.
+
+    /// [`byte_level_vocab`] plus one whole piece for each character the gloss tests write: Hangul,
+    /// Han (thirteen digits of `一二三…`, one past the gloss cap), kana, Cyrillic, a Chinese
+    /// fullwidth bracket and the marks a gloss may hold.
+    fn gloss_vocab() -> Arc<ByteTok> {
+        let mut tok = byte_level_vocab(true);
+        let chars =
+            "채무불이행시스템에서와의的債務不履行理學思想一二三四五六七八九十百千萬あのфР、·（）";
+        tok.pieces
+            .extend(chars.chars().map(|c| c.to_string().into_bytes()));
+        Arc::new(tok)
+    }
+
+    /// The id of the piece that is exactly `ch` in `tok`.
+    fn char_id(tok: &ByteTok, ch: char) -> u32 {
+        let want = ch.to_string().into_bytes();
+        let at = tok
+            .pieces
+            .iter()
+            .position(|p| *p == want)
+            .unwrap_or_else(|| panic!("the test vocabulary has no piece for {ch:?}"));
+        u32::try_from(at).expect("a vocabulary fits u32")
+    }
+
+    /// Writes `text` into `guard`, one piece a character.
+    fn say(guard: &mut ScriptGuard, tok: &ByteTok, text: &str) {
+        for ch in text.chars() {
+            guard.observe(char_id(tok, ch));
+        }
+    }
+
+    /// Whether the next row bans `ch`: its logit moves under the filter. The row path and
+    /// `moves` (the greedy path's check) must agree.
+    fn banned(guard: &mut ScriptGuard, tok: &ByteTok, ch: char) -> bool {
+        let id = char_id(tok, ch);
+        let mut row = vec![0.0f32; tok.n_vocab()];
+        guard.apply(&mut row);
+        let by_row = row[id as usize] != 0.0;
+        assert_eq!(by_row, guard.moves(id), "row and moves disagree on {ch:?}");
+        by_row
+    }
+
+    /// Whether `ch` is banned right after `text` was written, over the Korean set.
+    fn banned_after(tok: &Arc<ByteTok>, strength: Strength, text: &str, ch: char) -> bool {
+        let mut guard = guard_over(tok, ScriptSet::KOREAN, strength);
+        say(&mut guard, tok, text);
+        banned(&mut guard, tok, ch)
+    }
+
+    const BOTH: [Strength; 2] = [Strength::Hard, Strength::Soft(-5.0)];
+
+    /// A Hangul syllable, then `(`: Han characters are allowed, under hard and soft, where
+    /// the same character stays banned in a plain Korean sentence.
+    ///
+    /// FAIL-first on 94c903fac: `債` was banned after `채무불이행(`.
+    #[test]
+    fn a_bracket_after_hangul_lets_han_through() {
+        let tok = gloss_vocab();
+        for strength in BOTH {
+            for han in ['債', '務', '履', '行'] {
+                assert!(
+                    !banned_after(&tok, strength, "채무불이행(", han),
+                    "{strength:?}: {han} stands in a gloss"
+                );
+            }
+            assert!(
+                banned_after(&tok, strength, "채무불이행", '債'),
+                "{strength:?}: 債 with no bracket stays banned"
+            );
+            let mut guard = guard_over(&tok, ScriptSet::KOREAN, strength);
+            say(&mut guard, &tok, "채무불이행(債務不履行");
+            assert!(
+                !banned(&mut guard, &tok, '行'),
+                "{strength:?}: the gloss goes on while Han are written"
+            );
+        }
+    }
+
+    /// Han after a Korean word with no bracket is the leak the filter exists for.
+    ///
+    /// FAIL-first: the contrast arm (`債` in a gloss) was banned.
+    #[test]
+    fn han_after_a_word_with_no_bracket_stays_banned() {
+        let tok = gloss_vocab();
+        for strength in BOTH {
+            assert!(
+                banned_after(&tok, strength, "시스템에서", '的'),
+                "{strength:?}: 的 after 시스템에서 is a leak"
+            );
+            assert!(
+                banned_after(&tok, strength, "시스템에서 ", '的'),
+                "{strength:?}: a space is no bracket"
+            );
+            assert!(
+                !banned_after(&tok, strength, "시스템에서(", '的'),
+                "{strength:?}: the same word with a bracket opens a gloss"
+            );
+        }
+    }
+
+    /// A gloss holds Han only: kana, Cyrillic and a Chinese fullwidth bracket stay banned in it.
+    ///
+    /// FAIL-first: the Han arm (`債`) was banned.
+    #[test]
+    fn kana_and_cyrillic_stay_banned_inside_a_gloss() {
+        let tok = gloss_vocab();
+        for strength in BOTH {
+            for other in ['あ', 'の', 'ф', 'Р', '（', '、'] {
+                assert!(
+                    banned_after(&tok, strength, "채무(", other),
+                    "{strength:?}: {other} is no Han and stays banned in a gloss"
+                );
+            }
+            assert!(!banned_after(&tok, strength, "채무(", '債'));
+        }
+    }
+
+    /// The thirteenth Han character in one gloss is banned: twelve are written and the cap
+    /// ends the gloss.
+    ///
+    /// FAIL-first: the first Han (`一`) was banned.
+    #[test]
+    fn the_thirteenth_han_in_a_gloss_is_banned() {
+        let tok = gloss_vocab();
+        let han: Vec<char> = "一二三四五六七八九十百千萬".chars().collect();
+        assert_eq!(
+            han.len(),
+            GLOSS_MAX + 1,
+            "the vocabulary holds one past the cap"
+        );
+        for strength in BOTH {
+            let mut guard = guard_over(&tok, ScriptSet::KOREAN, strength);
+            say(&mut guard, &tok, "채무(");
+            for (i, &ch) in han.iter().enumerate().take(GLOSS_MAX) {
+                assert!(
+                    !banned(&mut guard, &tok, ch),
+                    "{strength:?}: Han number {} is inside the cap",
+                    i + 1
+                );
+                say(&mut guard, &tok, &ch.to_string());
+            }
+            assert!(
+                banned(&mut guard, &tok, han[GLOSS_MAX]),
+                "{strength:?}: the thirteenth is past the cap"
+            );
+        }
+    }
+
+    /// `)` closes the gloss: Han after it are leaks again, and a second bracket right behind
+    /// it (no Hangul before it) opens nothing.
+    ///
+    /// FAIL-first: the Han inside the bracket (`債`) was banned.
+    #[test]
+    fn a_closing_bracket_ends_the_gloss() {
+        let tok = gloss_vocab();
+        for strength in BOTH {
+            assert!(!banned_after(&tok, strength, "채무(債務", '履'));
+            assert!(
+                banned_after(&tok, strength, "채무(債務)", '的'),
+                "{strength:?}: `)` closes the gloss"
+            );
+            assert!(
+                banned_after(&tok, strength, "채무(債務)(", '的'),
+                "{strength:?}: a bracket behind a bracket opens nothing"
+            );
+        }
+    }
+
+    /// A bracket opens a gloss only behind a Hangul syllable (and at most one space).
+    ///
+    /// FAIL-first: the Hangul arms (`채무(`, `채무 (`) were banned.
+    #[test]
+    fn a_bracket_after_latin_or_a_second_space_opens_no_gloss() {
+        let tok = gloss_vocab();
+        for strength in BOTH {
+            for (text, opens) in [
+                ("채무(", true),
+                ("채무 (", true),
+                ("채무  (", false),
+                ("Raft(", false),
+                ("Raft (", false),
+                ("채무.(", false),
+                ("채무1(", false),
+                ("(", false),
+                ("채무)(", false),
+            ] {
+                assert_eq!(
+                    !banned_after(&tok, strength, text, '債'),
+                    opens,
+                    "{strength:?}: 債 after {text:?}"
+                );
+            }
+        }
+    }
+
+    /// Anything but Han, `·`, `、` and a space ends the gloss at that character.
+    ///
+    /// FAIL-first: the arm that stays inside (`(債務 履行`) was banned.
+    #[test]
+    fn another_character_in_the_bracket_ends_the_gloss() {
+        let tok = gloss_vocab();
+        for strength in BOTH {
+            for (text, inside) in [
+                ("채무(債務 履行", true),
+                ("채무(債·務", true),
+                ("채무(債、務", true),
+                ("채무( 債", true),
+                ("채무(債務,", false),
+                ("채무(債務\n", false),
+                ("채무(債務이", false),
+                ("채무(債務x", false),
+                ("채무(債務의", false),
+            ] {
+                assert_eq!(
+                    !banned_after(&tok, strength, text, '行'),
+                    inside,
+                    "{strength:?}: 行 after {text:?}"
+                );
+            }
+            // A Hangul syllable that ends one gloss is the syllable a second one opens behind.
+            assert!(!banned_after(&tok, strength, "채무(債務이행(", '行'));
+        }
+    }
+
+    /// A special id (end of text, a turn marker) ends a gloss.
+    ///
+    /// FAIL-first: the opening arm (`채무(`) was banned.
+    #[test]
+    fn a_special_id_ends_the_gloss() {
+        let tok = gloss_vocab();
+        let mut guard = guard_over(&tok, ScriptSet::KOREAN, Strength::Hard);
+        say(&mut guard, &tok, "채무(");
+        assert!(!banned(&mut guard, &tok, '債'));
+        guard.observe(1);
+        assert!(banned(&mut guard, &tok, '債'), "a special id closed it");
+    }
+
+    /// 94c903fac's rule holds inside a gloss: a Han lead byte the gloss allows (`E7`) is
+    /// followed, under hard, only by ids that finish an ideograph; outside a gloss the same
+    /// lead byte is banned.
+    ///
+    /// FAIL-first: the lead byte `E7` was banned after `채무(`.
+    #[test]
+    fn hard_finishes_a_han_character_inside_a_gloss() {
+        let tok = gloss_vocab();
+        let n = tok.n_vocab();
+        let han = ScriptSet::parse_opt("ko,hanja")
+            .expect("parses")
+            .expect("a set");
+        let mut guard = guard_over(&tok, ScriptSet::KOREAN, Strength::Hard);
+        say(&mut guard, &tok, "시스템에서");
+        assert!(
+            guard.moves(byte_id(0xE7)),
+            "outside a gloss the Han lead byte is banned"
+        );
+        let mut guard = guard_over(&tok, ScriptSet::KOREAN, Strength::Hard);
+        say(&mut guard, &tok, "채무(");
+        assert!(
+            !guard.moves(byte_id(0xE7)),
+            "the gloss allows the Han lead byte"
+        );
+        guard.observe(byte_id(0xE7));
+        assert!(guard.mid_char());
+        let finite = finite_ids(&mut guard, n);
+        assert!(!finite.is_empty(), "something finishes the character");
+        for id in finite {
+            let joined = [&[0xE7][..], &tok.piece_bytes(id)].concat();
+            assert!(
+                !tail_is_bad(&joined, han),
+                "id {id} ({:02X?}) stays finite behind E7 and leaves {joined:02X?}",
+                tok.piece_bytes(id)
+            );
+        }
+        guard.observe(byte_id(0x90));
+        guard.observe(byte_id(0x86));
+        assert_eq!((guard.cuts(), guard.mid_char()), (0, false), "理 is whole");
+        assert!(!banned(&mut guard, &tok, '債'), "and the gloss goes on");
+    }
+
+    /// A piece that carries the bracket and the lead byte of the first Han (`(` `E7`, the
+    /// shape a real vocabulary has) opens the gloss and leaves the stream inside the character.
+    ///
+    /// FAIL-first (mutant: the slow path of `advance_utf8` not feeding the valid prefix): the
+    /// gloss never opened, so the rest of the character was banned.
+    #[test]
+    fn a_piece_that_holds_the_bracket_and_a_lead_byte_opens_the_gloss() {
+        let tok = gloss_vocab();
+        let piece = tok
+            .pieces
+            .iter()
+            .position(|p| *p == [b'(', 0xE7])
+            .expect("the byte-level vocabulary holds `(` `E7`");
+        let piece = u32::try_from(piece).expect("a vocabulary fits u32");
+        for strength in BOTH {
+            let mut guard = guard_over(&tok, ScriptSet::KOREAN, strength);
+            say(&mut guard, &tok, "채무");
+            guard.observe(piece);
+            assert!(guard.mid_char(), "{strength:?}: the stream stands in 理");
+            guard.observe(byte_id(0x90));
+            guard.observe(byte_id(0x86));
+            assert_eq!((guard.cuts(), guard.mid_char()), (0, false));
+            assert!(
+                !banned(&mut guard, &tok, '債'),
+                "{strength:?}: the gloss the piece opened goes on after 理"
+            );
+        }
+    }
+
+    /// A byte the decoder writes as U+FFFD is a character that is not Han: it ends the gloss.
+    #[test]
+    fn an_invalid_byte_ends_the_gloss() {
+        let tok = gloss_vocab();
+        let mut guard = guard_over(&tok, ScriptSet::KOREAN, Strength::Soft(-5.0));
+        say(&mut guard, &tok, "채무(債");
+        assert!(!banned(&mut guard, &tok, '務'));
+        guard.observe(byte_id(0x80));
+        assert_eq!(guard.cuts(), 1);
+        assert!(banned(&mut guard, &tok, '務'), "the stray byte ended it");
+    }
+
+    /// The switch: a request that turns the gloss off keeps the old rule, and so does a set
+    /// with no window to take (Han already allowed, or no Hangul to gloss).
+    #[test]
+    fn the_gloss_is_off_when_the_request_says_so_or_the_set_has_no_window() {
+        let tok = gloss_vocab();
+        let ko = Arc::new(CompiledFilter::build(&*tok, ScriptSet::KOREAN));
+        for strength in BOTH {
+            let mut on = guard_with_gloss(&tok, &ko, strength, true);
+            let mut off = guard_with_gloss(&tok, &ko, strength, false);
+            say(&mut on, &tok, "채무(");
+            say(&mut off, &tok, "채무(");
+            assert!(!banned(&mut on, &tok, '債'), "{strength:?}: on");
+            assert!(banned(&mut off, &tok, '債'), "{strength:?}: off");
+        }
+        for (name, window) in [
+            ("ko", true),
+            ("hangul", true),
+            ("ko,kana", true),
+            ("ko,hanja", false),
+            ("ko,ja", false),
+            ("ja", false),
+            ("zh", false),
+            ("en", false),
+            ("ru", false),
+        ] {
+            let scripts = ScriptSet::parse_opt(name)
+                .expect("parses")
+                .expect("names a set");
+            assert_eq!(
+                CompiledFilter::build(&*tok, scripts).gloss.is_some(),
+                window,
+                "{name}: gloss window"
+            );
+        }
+        // A set that allows Han already is the same table whatever the switch says.
+        let hanja = ScriptSet::parse_opt("ko,hanja").unwrap().unwrap();
+        let table = Arc::new(CompiledFilter::build(&*tok, hanja));
+        let mut guard = guard_with_gloss(&tok, &table, Strength::Hard, true);
+        assert!(
+            !banned(&mut guard, &tok, '債'),
+            "ko,hanja allows Han anywhere"
+        );
+        assert_eq!(guard.gloss, Gloss::Off, "and reads no text for a gloss");
+    }
+
+    /// The window frees the Han ideographs (and the lead bytes only they start) and nothing
+    /// else a set bans: kana, Cyrillic, fullwidth brackets and `、` stay in it, and it is built
+    /// once with its set, shared by every request.
+    #[test]
+    fn the_gloss_window_frees_the_ideographs_and_nothing_else() {
+        let tok = gloss_vocab();
+        let cache = FilterCache::default();
+        let ko = cache.get(&*tok, ScriptSet::KOREAN);
+        assert!(
+            Arc::ptr_eq(&ko, &cache.get(&*tok, ScriptSet::KOREAN)),
+            "one table, window included, per set"
+        );
+        let window = ko.gloss.as_deref().expect("ko has a window");
+        assert!(window.gloss.is_none(), "a window holds no window");
+        assert!(
+            window.bad_ids.len() < ko.bad_ids.len(),
+            "the window bans fewer ids"
+        );
+        for id in &window.bad_ids {
+            assert!(
+                ko.bad_bits.has(*id),
+                "the window bans an id the set does not: {id}"
+            );
+        }
+        let freed: Vec<u32> = ko
+            .bad_ids
+            .iter()
+            .copied()
+            .filter(|id| !window.bad_bits.has(*id))
+            .collect();
+        for ch in "的債務不履行理學思想一二三四五六七八九十百千萬".chars() {
+            assert!(freed.contains(&char_id(&tok, ch)), "{ch} is freed");
+        }
+        for ch in "あのфР、（。".chars() {
+            assert!(!freed.contains(&char_id(&tok, ch)), "{ch} stays banned");
+        }
+        for lead in [0xE4u8, 0xE7, 0xE9] {
+            assert!(
+                freed.contains(&byte_id(lead)),
+                "the Han lead {lead:02X} is freed"
+            );
+        }
+        assert!(
+            !freed.contains(&byte_id(0xE3)),
+            "E3 stays as the set had it"
+        );
+        assert!(
+            !freed.contains(&byte_id(0xD0)),
+            "the Cyrillic lead stays banned"
+        );
+    }
+
+    /// Text inside a think span is not the answer: a bracket written there opens no gloss in
+    /// the answer after it, and a gloss the answer held open does not outlive a span.
+    ///
+    /// FAIL-first (mutant: no reset where a think span starts): `(債` after the span was allowed.
+    #[test]
+    fn a_think_span_neither_opens_a_gloss_nor_carries_one() {
+        let mut pieces: Vec<Vec<u8>> = vec![
+            b"<|eos|>".to_vec(),
+            b"<think>".to_vec(),
+            b"</think>".to_vec(),
+        ];
+        pieces.extend("채무(債".chars().map(|c| c.to_string().into_bytes()));
+        let tok = Arc::new(ByteTok {
+            pieces,
+            specials: vec![0, 1, 2],
+            eos: 0,
+        });
+        // The ids: 1 `<think>`, 2 `</think>`, then one piece a character of `채무(債`.
+        let (open, close, chae, mu, paren, han) = (1, 2, 3, 4, 5, 6);
+        let compiled = Arc::new(CompiledFilter::build(&*tok, ScriptSet::KOREAN));
+        let guard = |entry| {
+            let active = ActiveScript {
+                compiled: Arc::clone(&compiled),
+                strength: Strength::Hard,
+                scope: Scope::Answer,
+                gloss: true,
+            };
+            ScriptGuard::new(
+                &active,
+                Arc::clone(&tok) as Arc<dyn Tokenizer>,
+                entry,
+                ThinkTags::THINK,
+                None,
+            )
+        };
+
+        // A span the template opened: the bracket in it is not the answer's.
+        let mut guard_open = guard(ThinkEntry::Open);
+        for id in [chae, mu, paren] {
+            guard_open.observe(id);
+        }
+        guard_open.observe(close);
+        assert!(guard_open.active());
+        assert!(guard_open.moves(han), "the bracket was in the think span");
+        for id in [chae, mu, paren] {
+            guard_open.observe(id);
+        }
+        assert!(
+            !guard_open.moves(han),
+            "the answer's own bracket opens a gloss"
+        );
+
+        // A span the model opens behind an open gloss ends the gloss.
+        let mut guard_may = guard(ThinkEntry::MayOpen);
+        for id in [chae, mu, paren] {
+            guard_may.observe(id);
+        }
+        assert!(!guard_may.moves(han), "the gloss is open");
+        guard_may.observe(open);
+        guard_may.observe(close);
+        assert!(guard_may.active());
+        assert!(guard_may.moves(han), "a span between ended the gloss");
+    }
+
+    /// The state machine alone, on the writing the filter was measured on: `(`, `（` and their
+    /// closers, and the real answers' lines (Hy4 and Qwen4-35B-A3B, 2026-12-07) as
+    /// `(Han written inside a gloss, Han written outside one)`. `tools/olf-gloss-replay.py` runs
+    /// the same rules over the whole answers.
+    #[test]
+    fn the_gloss_reads_the_lines_the_filter_was_measured_on() {
+        let count = |text: &str| {
+            let mut state = Gloss::Plain;
+            let (mut inside, mut outside) = (0, 0);
+            for ch in text.chars() {
+                if is_ideograph(ch) {
+                    if state.inside() {
+                        inside += 1;
+                    } else {
+                        outside += 1;
+                    }
+                }
+                state = state.push(ch);
+            }
+            (inside, outside)
+        };
+        for (text, want) in [
+            // Hy4: three glosses, one of them `(實學思想, 17~19세기)`, whose Han come before
+            // the comma that ends the gloss, and the leaks next to them.
+            ("국 민법상 **채무불이행(債務不履行)**은 채무자", (5, 0)),
+            ("조선 후기 실학사상(實學思想, 17~19세기)", (4, 0)),
+            ("상업·수공업 발달, 장시(場市) 확대, 은·", (2, 0)),
+            ("| 배경 요인 |具体内容 |", (0, 4)),
+            ("### ✅ `Mutex`가适合的 경우", (0, 3)),
+            ("**特点:** 태어날", (0, 2)),
+            // Qwen4: glosses (a repeated gloss Han is still a gloss) and leaks.
+            ("**의무(義務) 중심**", (2, 0)),
+            ("### ① 이행지체 (履行滯滯) — 제390조", (4, 0)),
+            ("**란인(亂人)의 등장**", (2, 0)),
+            ("농민 유이(離離)", (2, 0)),
+            ("## 📌 Raft概述", (0, 2)),
+            ("**분산 시스템에서的一致性(Consensus)**을", (0, 4)),
+            ("| 리더로부터心跳(Heartbeat)", (0, 2)),
+            ("| 두次的 외침으로", (0, 2)),
+            ("**당파斗争의 격화**", (0, 2)),
+            // The fullwidth bracket opens and closes a gloss as the ASCII one does.
+            ("채무불이행（債務不履行）的", (5, 1)),
+            // A gloss ends at the twelfth Han character; the thirteenth is outside.
+            ("채무(一二三四五六七八九十百千萬)", (12, 1)),
+        ] {
+            assert_eq!(count(text), want, "{text}");
+        }
     }
 }

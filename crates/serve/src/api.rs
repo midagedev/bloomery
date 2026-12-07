@@ -2435,7 +2435,7 @@ fn program_ends_itself(ignore_eos: bool, budget: Option<usize>) -> Result<(), Ap
 }
 
 /// Per-request output-language script filter (`output_lang`,
-/// `output_lang_bias`, `output_lang_scope`), inheriting `state.script_filter`
+/// `output_lang_bias`, `output_lang_scope`, `output_lang_gloss`), inheriting `state.script_filter`
 /// when `output_lang` is absent and explicitly disabling it on `null`, `false`,
 /// `""`, `"off"`, or `"none"`.
 fn script_filter(
@@ -2486,6 +2486,16 @@ fn script_filter(
             .at("output_lang_scope"));
         }
     };
+    let req_gloss = match o.get("output_lang_gloss") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(v) => {
+            return Err(
+                invalid(format!("output_lang_gloss must be true or false, not {v}"))
+                    .at("output_lang_gloss"),
+            );
+        }
+    };
     let Some(scripts) = scripts else {
         if req_bias.is_some() {
             return Err(invalid(
@@ -2501,16 +2511,25 @@ fn script_filter(
             )
             .at("output_lang_scope"));
         }
+        if req_gloss.is_some() {
+            return Err(invalid(
+                "output_lang_gloss requires output_lang to be active (set output_lang or start \
+                 the server with --output-lang)",
+            )
+            .at("output_lang_gloss"));
+        }
         return Ok(None);
     };
     let default = state.script_filter;
     let strength = req_bias.unwrap_or_else(|| default.map_or_default(|f| f.strength));
     let scope = req_scope.unwrap_or_else(|| default.map_or_default(|f| f.scope));
+    let gloss = req_gloss.unwrap_or_else(|| default.is_none_or(|f| f.gloss));
     let compiled = state.script_cache.get(&*state.tok, scripts);
     Ok(Some(script::ActiveScript {
         compiled,
         strength,
         scope,
+        gloss,
     }))
 }
 
@@ -2768,6 +2787,7 @@ fn props(state: &State) -> Value {
             "lang": f.scripts.describe(),
             "bias": bias,
             "scope": f.scope.as_str(),
+            "gloss": f.gloss,
         });
     }
     props

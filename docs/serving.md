@@ -880,8 +880,8 @@ A request field is read, refused or ignored.
   the bias reorders the ids the schema allows and lets in no other. `logprobs` report the model's own row, before the
   bias. Other forms (an array of pairs, `false`, a token's text), a key that is no id, a value out of range and an id
   named twice are refused.
-- **`output_lang`**, **`output_lang_bias`**, **`output_lang_scope`** (server defaults via `--output-lang`,
-  `--output-lang-bias`, `--output-lang-scope`): decoding-time script filter that suppresses foreign-script mixing
+- **`output_lang`**, **`output_lang_bias`**, **`output_lang_scope`**, **`output_lang_gloss`** (server defaults via
+  `--output-lang`, `--output-lang-bias`, `--output-lang-scope`, `--output-lang-gloss`): decoding-time script filter that suppresses foreign-script mixing
   (such as Chinese Han characters, Japanese kana, CJK fullwidth punctuation, or Cyrillic slipping into Korean answers)
   without LoRA or weight edits. Works across `/v1/chat/completions`, `/v1/messages`, `/completion`, `/v1/completions`,
   and `/v1/responses`, on greedy, sampled, structured-output, and drafted (`drafts_sampled`) paths alike.
@@ -904,13 +904,28 @@ A request field is read, refused or ignored.
     finish it, so a banned continuation cannot leave a cut character (U+FFFD) behind it. A sequence the answer still
     carries broken (a token limit inside a character, a vocabulary with no piece that finishes it) is named: the
     response's `timings.script_cut` and the request's stderr finish line (`output_lang cut <n>`).
+  - `output_lang_gloss`: `true` (default) or `false`; the server flag is `--output-lang-gloss on|off`. A set that holds
+    Hangul and bans Han (`ko`, `hangul`, `ko,kana`) allows the Han characters of a **Hanja gloss**, a word's Chinese
+    characters in brackets right behind it: `채무불이행(債務不履行)`, `의무(義務)`, `실학사상(實學思想)`. The stream
+    stands inside a gloss from a `(` (or `（`) written behind a Hangul syllable and at most one space until a `)` (or
+    `）`), any character that is not a Han character, `·`, `、` or a space, or the 12th Han character; inside it the Han
+    ideographs are not penalized, under soft and hard alike. Kana, Cyrillic, fullwidth punctuation and every other
+    banned script stay banned in a gloss, and outside one nothing changes: `시스템에서的一致性` and `Raft(概述)` are
+    still filtered, and the same rows of the same bias are applied there as before. The rule reads only what is
+    already written, so `실학사상(實學思想, 17~19세기)` gets its four Han before the comma that ends the gloss. A
+    character split into bytes inside a gloss is finished as it is anywhere else under `hard`. `false` (or the flag
+    `off`) puts back the ban on every Han character; a set that already allows Han (`ko,hanja`, `ja`, `zh`) has no
+    gloss to allow. `output_lang_gloss` without an active `output_lang` is a 400 naming the field, as the bias and the
+    scope are. The gloss's table is compiled once with its set (one more scan of the vocabulary, with the set's first
+    request), not per request.
   - `output_lang_scope`: `"answer"` (default — pauses inside `<think>...</think>` or the model's configured `ThinkTags`
     so reasoning keeps its native quality and activates on the final answer; block-protocol models without tag spans are
     filtered throughout) or `"all"`. `logprobs` report the model's unbiased row before script filtering, matching
     `logit_bias`.
-  - When a server default is configured, `GET /props` includes `"output_lang": {"lang": ..., "bias": ..., "scope": ...}`.
-    Unknown languages, non-negative biases, or `output_lang_bias`/`output_lang_scope` without an active `output_lang`
-    are 400s naming the field. See [`research/output-lang-filter.md`](research/output-lang-filter.md) for the design,
+  - When a server default is configured, `GET /props` includes
+    `"output_lang": {"lang": ..., "bias": ..., "scope": ..., "gloss": ...}`.
+    Unknown languages, non-negative biases, a `output_lang_gloss` that is not a boolean, or
+    `output_lang_bias`/`output_lang_scope`/`output_lang_gloss` without an active `output_lang` are 400s naming the field. See [`research/output-lang-filter.md`](research/output-lang-filter.md) for the design,
     bias sweep, and multi-model GB10 benchmarks.
 - **Special-token spellings in client text are text.** llama-server parses special tokens in the rendered chat prompt,
   so a message that spells `<|im_start|>` writes a turn marker. This server keeps what a client sends as text: a

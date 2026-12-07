@@ -1,6 +1,6 @@
 //! End-to-end HTTP tests for the output-language script filter (`--output-lang`
 //! / `Server::with_script_filter` and per-request `output_lang`,
-//! `output_lang_bias`, `output_lang_scope`).
+//! `output_lang_bias`, `output_lang_scope`, `output_lang_gloss`).
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -40,6 +40,8 @@ use serve::{
 /// 20: `[0x82]` (continuation completing `。` after `E3 80`, banned under Korean)
 /// 21: `[0x88]` (continuation completing `〈` after `E3 80`, allowed under Korean)
 /// 22: `"P"` (ASCII)
+/// 23: `"("`
+/// 24: `")"`
 struct ScriptVocab {
     pieces: Vec<Vec<u8>>,
 }
@@ -71,6 +73,8 @@ impl ScriptVocab {
                 vec![0x82],
                 vec![0x88],
                 b"P".to_vec(),
+                b"(".to_vec(),
+                b")".to_vec(),
             ],
         })
     }
@@ -271,7 +275,7 @@ impl RowEngine {
 }
 
 fn row_of(scores: &[(u32, f32)]) -> Vec<f32> {
-    let mut r = vec![-50.0f32; 23];
+    let mut r = vec![-50.0f32; 25];
     for &(id, v) in scores {
         r[id as usize] = v;
     }
@@ -453,7 +457,7 @@ fn soft_bias_suppresses_accidental_cjk_while_allowing_overwhelming_explicit_cjk(
     assert_eq!(st, 200, "{props}");
     assert_eq!(
         props["output_lang"],
-        json!({"lang": "ko", "bias": -5.0, "scope": "answer"}),
+        json!({"lang": "ko", "bias": -5.0, "scope": "answer", "gloss": true}),
         "/props reports active server output_lang"
     );
 
@@ -687,6 +691,11 @@ fn invalid_api_fields_and_cli_flags_are_refused_by_name() {
             "output_lang_scope",
         ),
         (json!({"output_lang_scope": "all"}), "output_lang_scope"),
+        (
+            json!({"output_lang": "ko", "output_lang_gloss": "off"}),
+            "output_lang_gloss",
+        ),
+        (json!({"output_lang_gloss": false}), "output_lang_gloss"),
     ] {
         let mut req = json!({
             "messages": [{"role": "user", "content": "hi"}],
@@ -710,11 +719,37 @@ fn invalid_api_fields_and_cli_flags_are_refused_by_name() {
     assert_eq!(built.strength, Strength::Soft(-20.0));
     assert_eq!(built.scope, Scope::All);
 
+    assert!(built.gloss, "the gloss is on unless a flag turns it off");
+
+    let mut off = ScriptFlags::default();
+    off.add("--output-lang", "ko").expect("ko");
+    off.add("--output-lang-gloss", "off").expect("off");
+    assert!(!off.finish().expect("valid").expect("some").gloss);
+    let mut on = ScriptFlags::default();
+    on.add("--output-lang", "ko").expect("ko");
+    on.add("--output-lang-gloss", "ON")
+        .expect("on, in any case");
+    assert!(on.finish().expect("valid").expect("some").gloss);
+    let refused = ScriptFlags::default()
+        .add("--output-lang-gloss", "maybe")
+        .expect_err("not on or off");
+    assert!(
+        refused.contains("--output-lang-gloss") && refused.contains("\"maybe\""),
+        "{refused}"
+    );
+
     let mut bad = ScriptFlags::default();
     bad.add("--output-lang-bias", "hard").expect("parses");
     assert!(
         bad.finish().is_err(),
         "--output-lang-bias without --output-lang must fail"
+    );
+    let mut bad = ScriptFlags::default();
+    bad.add("--output-lang-gloss", "off").expect("parses");
+    let e = bad.finish().expect_err("a gloss switch needs a language");
+    assert!(
+        e.contains("--output-lang-gloss requires --output-lang"),
+        "{e}"
     );
 }
 
@@ -974,4 +1009,74 @@ fn a_generation_that_ends_inside_a_character_names_the_cut() {
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["content"], "\u{FFFD}", "the limit cut the character");
     assert_eq!(v["timings"]["script_cut"], 1, "the cut is named: {v}");
+}
+
+#[test]
+fn a_hanja_gloss_is_written_behind_hangul_and_a_bracket_and_the_switches_turn_it_off() {
+    // A greedy `hard` request over scripted rows. The model wants `问题` (Han, banned under
+    // Korean) at three places:
+    // Step 0: `안녕` (3). Step 1: `(` (23). Step 2: `问题` (4), inside a gloss. Step 3: `)` (24).
+    // Step 4: `问题` again, behind a closing bracket: a leak. Step 5: EOS.
+    // With the gloss on, step 2 writes it and step 4 falls back to `안녕`; with it off, step 2
+    // falls back as well.
+    let rows = || {
+        vec![
+            row_of(&[(3, 12.0)]),
+            row_of(&[(23, 12.0)]),
+            row_of(&[(4, 12.0), (3, 7.0)]),
+            row_of(&[(24, 12.0)]),
+            row_of(&[(4, 12.0), (3, 7.0)]),
+            row_of(&[(0, 10.0)]),
+        ]
+    };
+    let hard = ScriptFilter::new(ScriptSet::KOREAN).with_strength(Strength::Hard);
+    let body = |extra: Value| {
+        let mut b = json!({"prompt": "hi", "temperature": 0.0, "cache_prompt": false});
+        for (k, v) in extra.as_object().expect("object") {
+            b[k] = v.clone();
+        }
+        b
+    };
+    for (what, filter, extra, want) in [
+        ("server default", hard, json!({}), "안녕(问题)안녕"),
+        (
+            "the request turns it off",
+            hard,
+            json!({"output_lang_gloss": false}),
+            "안녕(안녕)안녕",
+        ),
+        (
+            "the server flag turns it off",
+            hard.with_gloss(false),
+            json!({}),
+            "안녕(안녕)안녕",
+        ),
+        (
+            "the request turns it back on",
+            hard.with_gloss(false),
+            json!({"output_lang_gloss": true}),
+            "안녕(问题)안녕",
+        ),
+        (
+            "the request names a language of its own",
+            hard,
+            json!({"output_lang": "ko", "output_lang_gloss": false}),
+            "안녕(안녕)안녕",
+        ),
+    ] {
+        let addr = start(RowEngine::new(rows()), PLAIN_TEMPLATE, Some(filter));
+        let (st, v) = post(addr, "/completion", &body(extra));
+        assert_eq!(st, 200, "{what}: {v}");
+        assert_eq!(v["content"], want, "{what}");
+    }
+    let addr = start(
+        RowEngine::new(rows()),
+        PLAIN_TEMPLATE,
+        Some(hard.with_gloss(false)),
+    );
+    let (_, props) = get(addr, "/props");
+    assert_eq!(
+        props["output_lang"]["gloss"], false,
+        "/props reports it: {props}"
+    );
 }

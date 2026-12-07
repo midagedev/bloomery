@@ -43,17 +43,23 @@ pub const UBATCH: [&str; 2] = ["--ubatch-size", "-ub"];
 pub const KEYS: [&str; 2] = ["--api-key", "--api-key-file"];
 
 /// The spellings of the output-language script filter flags: `--output-lang`,
-/// `--output-lang-bias`, and `--output-lang-scope`.
-pub const SCRIPT: [&str; 3] = ["--output-lang", "--output-lang-bias", "--output-lang-scope"];
+/// `--output-lang-bias`, `--output-lang-scope`, and `--output-lang-gloss`.
+pub const SCRIPT: [&str; 4] = [
+    "--output-lang",
+    "--output-lang-bias",
+    "--output-lang-scope",
+    "--output-lang-gloss",
+];
 
 /// The server's default output-language script filter parsed from
 /// [`SCRIPT`] flags (`--output-lang`, `--output-lang-bias`,
-/// `--output-lang-scope`).
+/// `--output-lang-scope`, `--output-lang-gloss`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScriptFlags {
     scripts: Option<ScriptSet>,
     strength: Option<Strength>,
     scope: Option<ScriptScope>,
+    gloss: Option<bool>,
 }
 
 impl ScriptFlags {
@@ -69,6 +75,13 @@ impl ScriptFlags {
             }
             "--output-lang-scope" => {
                 self.scope = Some(ScriptScope::parse(value).map_err(|e| format!("{flag}: {e}"))?);
+            }
+            "--output-lang-gloss" => {
+                self.gloss = Some(match value.trim().to_ascii_lowercase().as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("{flag}: expected \"on\" or \"off\", not {value:?}")),
+                });
             }
             other => return Err(format!("unknown script filter flag {other:?}")),
         }
@@ -89,12 +102,18 @@ impl ScriptFlags {
                     "--output-lang-scope requires --output-lang (e.g. --output-lang ko)".to_owned(),
                 );
             }
+            if self.gloss.is_some() {
+                return Err(
+                    "--output-lang-gloss requires --output-lang (e.g. --output-lang ko)".to_owned(),
+                );
+            }
             return Ok(None);
         };
         Ok(Some(ScriptFilter {
             scripts,
             strength: self.strength.unwrap_or_default(),
             scope: self.scope.unwrap_or_default(),
+            gloss: self.gloss.unwrap_or(true),
         }))
     }
 }
