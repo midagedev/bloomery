@@ -111,17 +111,37 @@ tier card on the mimo2 seat.
 
 **How slots share the card.** The slots are resident sequences inside one model, switched by pointer exchange, and
 the plan counts every slot's cache, so their caches together never pass what it holds (`--park-ram` is refused). Each
-round advances every busy slot by one token or one drafted pass. Where the seat runs several slots' rows as one pass,
-the round reads the weights once for all of them; which seats do that is in section 9.1. A placed load's plan counts
-every slot, so `--parallel 2` puts fewer experts on the card than `--parallel 1`.
+round advances every busy slot by one token or one drafted pass. A seat runs a round in one of two shapes, and the
+`parallel` line names it (`pass=one` or `pass=turns`); which seat does which is in section 9.1.
+
+- **One pass.** The busy slots' rows run as one pass, which reads the weights once for the slots it holds. A pass holds
+  eight rows on the qwen38 and qwen3 seats (a plain step is one row, a drafted window several) and two slots on the
+  glm, ds41 and mimo2 seats. With three busy slots or more, the glm, ds41 and mimo2 seats run a round as several
+  passes, and each pass reads the weights.
+- **Turns.** The minimaxm3, mistrallarge4, hy4 and flint seats step their slots in turn, and so do the other seats in
+  the cases section 9.1 names (the qwen38 seat under `--place bp`, for one): a round is one select and one step for
+  each busy slot. The slots' combined rate is about one slot's. A second slot there lets a second request start
+  without waiting for the first to end; it does not make the tokens come faster.
+
+A placed load's plan counts every slot, so `--parallel 2` puts fewer experts on the card than `--parallel 1` (section 12
+has one plan's counts). A load that holds every expert on the card plans the same experts at any slot count, and a slot
+count it cannot hold is refused by the plan.
 
 **A new request's prompt.** A new prompt runs in one call between rounds while the other streams wait. On Qwen3.8,
 unless `--mmproj` loads an image encoder, a prompt with more than 4,096 ids past its cached prefix runs instead as
 calls that end at multiples of 4,096 positions, one a round between the other streams' rounds. The cut calls give the
 same bits and the same cached prefixes as the one call.
 
-**Seats with one slot.** The nemotron, ergo, raon1, solar2 and musespark seats serve one slot, and the decide seat one
-request at a time; `--parallel` above 1 is refused by name there.
+**Seats with one slot.** The nemotron, raon1, solar2, musespark, ergo, ernie55, kimik3 and inkling2 seats and the host
+seat (`--model host`, the CPU engine with no card) hold one sequence and no resident slots. `--parallel` above 1 or
+`auto` is refused by name before any plan, in these words (the seat's name where `ergo` stands):
+
+    --parallel 2: the ergo body holds one sequence and no resident slots; the seat serves --parallel 1
+
+`bloomery-serve-metal` refuses `--parallel` too (its start refuses it with exit 64: the session is one sequence in the
+Mac's one pool of memory). The decide seat answers one request at a time and takes no `--parallel`. The mimo2 seat serves
+one slot beside an expert tier card: `--parallel` above 1 under a `--place` that names a tier card is refused by name,
+and `--parallel auto` there serves one slot.
 
 ## 4. Speculative decoding
 
@@ -157,7 +177,10 @@ reason, never a refusal.
 bias ids (`logit_bias`), on ones that ask for probabilities and on structured output, alone or beside other running
 requests. Each kept id is the request's own pick from its verified row, so a request of one seed takes the same ids
 alone and beside others, and its probabilities are the values its steps would report. On Qwen3.8 the MTP draft runs
-on any slot count. A request under DSpark decodes one token a step.
+on any slot count. The qwen3 seat's in-file MTP draft serves one slot: with `--parallel` above 1 an unset draft goes off
+(`load draft=off (an in-file MTP load supports one resident sequence)`) and a set `mtp` is refused, so a second slot
+there costs the draft, and each request decodes with plain steps where one slot would draft. A request under DSpark
+decodes one token a step.
 
 The model-specific details of each draft (where the DSpark draft sits, which files a qwen3-seat draft fits, the
 checkpoint folder's own MTP layer) are in section 9.
@@ -559,27 +582,31 @@ A seat is the engine of one model family. Sections 1 to 8 hold for every seat; t
 `--levers`, `--list-devices`, `--support` and `--version`. The seat parses every other flag. Every generative seat takes `--host`,
 `--port`, `--ctx-size` (`-c`, `--ctx`), `--parallel` (`-np`), `--slot-ctx`, `--place`, `--plan`, `--queue-depth`,
 `--chat-template-file`, `--api-key`, `--api-key-file`, `--alias` and `--slot-save-path`; the qwen3 seat refuses the
-last two. A flag the seat does not take is refused by name with the seat's usage, before `--hf` downloads anything.
+last two, and the host seat refuses `--place` and `--slot-save-path`. A flag the seat does not take is refused by name
+with the seat's usage, before `--hf` downloads anything.
 
 | Seat | `--parallel` | Several slots in one pass | `--cache-ram` | `-ub` | `--mmproj` ¹ | Its own flags |
 |---|---|---|---|---|---|---|
-| `ds41` | N or `auto` | yes, two slots' rows a pass | yes | no | yes | |
-| `glm` | N or `auto` | yes, drafted windows too | yes | no | yes | `--prefill batch\|steps` |
-| `qwen38` | N or `auto` | yes, drafted and lookup windows too, except under `--place bp` | yes | 1 to 4096 | yes | `--cache-type-k f16\|q8_0`, `--autotune on\|off` |
-| `qwen3` | N or `auto` | on a whole-card load; a placed load steps in turn | no | a file with no routed expert | yes | `--cache-type-k f16\|q8_0` |
-| `mimo2` | N or `auto` | yes, two slots' rows a pass | yes | no | no | `--prefill batch\|steps` |
+| `ds41` | N or `auto` | yes, two slots a pass; the lookup draft's windows step in turn | yes | no | yes | |
+| `glm` | N or `auto` | yes, two slots a pass, drafted windows too | yes | no | yes | `--prefill batch\|steps` |
+| `qwen38` | N or `auto` | yes, eight rows a pass, drafted and lookup windows too, except under `--place bp` | yes | 1 to 4096 | yes | `--cache-type-k f16\|q8_0`, `--autotune on\|off` |
+| `qwen3` | N or `auto` | on a whole-card load, eight rows a pass (the recall draft's windows step in turn); a placed load steps in turn | no | a file with no routed expert | yes | `--cache-type-k f16\|q8_0` |
+| `mimo2` | N or `auto` | yes, two slots a pass | yes | no | no | `--prefill batch\|steps` |
 | `minimaxm3` | N or `auto` | no, slots step in turn | yes | no | no | |
 | `mistrallarge4` | N or `auto` | no, slots step in turn | yes | no | yes (Pixtral) | |
-| `flint` | N or `auto` | | no | no | no | |
+| `flint` | N or `auto` | no, slots step in turn | no | no | no | |
 | `hy4` | N or `auto` | no, slots step in turn | no | no | no | |
 | `musespark` | 1 | | yes | no | no | |
-| `solar2`, `nemotron`, `raon1`, `kimik3` | 1 | | no | no | no | |
+| `solar2`, `nemotron`, `raon1`, `kimik3`, `ernie55`, `ergo` | 1 | | no | no | no | |
+| `inkling2` | 1 | | no | no | yes | |
+| `host` | 1 | | no | no | no | |
 | `decide` | one request at a time | | no | yes | Clef only | `--head`, `--head-config` |
 
-`N` is any count, 1 by default. `1` is the seat's one slot, and `--parallel` above 1 or `auto` is refused by name. `--mmproj`
-stands for the image flags together. `--park-ram` is refused on every seat that reads it, since slots are resident
+`N` is any count, 1 by default. `1` is the seat's one slot, and `--parallel` above 1 or `auto` is refused by name, in the
+words of section 3. The pass column gives the pass's width (section 3); a seat marked `no` steps its slots in turn.
+`--mmproj` stands for the image flags together. `--park-ram` is refused on every seat that reads it, since slots are resident
 sequences. The decide seat takes only `--host`, `--port`, `--ctx-size`, `-ub`, the key flags and the image flags.
-V4.1 and Qwen3.6 with the lookup draft step their slots in turn.
+V4.1 under the lookup draft and Qwen3.6 under the recall draft step their slots in turn.
 
 ¹ A build with the `vision` feature; the release has it, and another build refuses the image flags by name.
 
@@ -710,7 +737,10 @@ with it; otherwise one `vision` line gives its bytes and cost, and the seat serv
   (`image input is not supported: this server reads text only`); the Clef decide seat with a 501 and llama.cpp's hint.
   Lev takes no image: `--mmproj` beside it is refused, and a request with an image is a 501.
 - **Qwen3.8** drafts on an image load by the same rule as a text load, and refuses `BLOOMERY_PREFILL=steps` beside
-  `--mmproj`. A sequence that holds an image is kept out of the prompt cache.
+  `--mmproj`. A sequence that holds an image enters the prompt cache and a slot file as a text sequence does: a saved state
+  carries its images, a request may take the prefix of another slot's sequence that holds them, and every point a state
+  or a share is cut to holds whole images. The cache keeps the image only while a checkpoint at its end is kept (the
+  README's known limits).
 
 ### 10.2 Video input
 
@@ -809,7 +839,10 @@ maximum absolute difference; the tool applies no acceptance band. The gates are 
   of several prompts, `echo`, a non-empty `suffix`, `best_of > 1` and `logprobs` are refused by name.
 - **Several choices**: `n` on `/v1/chat/completions` and `/v1/completions` answers that many choices of the prompt.
   Choice `i` samples with the request's `seed` plus `i`, so choice 0 is the answer `n` 1 gives. The choices queue
-  together, so `n` is at most the slots plus the queue depth. `usage` counts the prompt once; `timings` are the first
+  together, so `n` is at most the free slots plus the queue depth, less the requests already waiting. Each choice is a
+  request of its own: it takes a slot and runs its own prompt call, so `n` does not evaluate the prompt once for all of
+  them. A choice keeps the prefix any request would keep (what its slot holds, the prompt cache, and on the qwen38 seat
+  another slot's sequence at its nearest checkpoint). `usage` counts the prompt once; `timings` are the first
   choice's. Other routes refuse `n` above 1.
 - **OpenAI Responses**: `POST /v1/responses` and `/v1/responses/input_tokens`. A response is kept unless the request
   sends `store: false`: `GET /v1/responses/{id}` reads it, `DELETE` drops it, and `previous_response_id` continues its
@@ -1095,8 +1128,12 @@ Structured output is served for `response_format` of type `json_schema` or `json
 - **Repeatable tokens.** With adaptive residency on, a request's tokens follow the placement its passes ran on, and
   that placement follows the history of passes. The same history gives the same tokens bit for bit; another history
   can reword an answer at a near tie, since an expert on the card and on the host round their activations differently.
-  A placed load's slot count changes how many experts sit on the card (8 fewer on V4.1 at `--parallel 2`), so two
-  servers' answers can differ at a near tie with residency on or off.
+  A placed load's slot count changes how many experts sit on the card: Qwen3.8-Flash-Next `UD-Q4_K_XL` on one RTX 5090
+  at a slot context of 4,096 with residency on plans 6,131 experts on the card at `--parallel 1` and 5,867 at
+  `--parallel 2` (the plan line). So on a placed load a `--parallel 2` server and a `--parallel 1` server can answer one
+  request with different tokens at a near tie, with residency on or off, because their plans differ. On a load that
+  holds the whole model on the card the plan does not change with the slot count, and the tokens are equal: two greedy
+  requests of 64 tokens gave the same ids at `--parallel 2` and `--parallel 1` on Qwen4-35B-A3B and on Qwen3.8-27B.
 - **Clef** reads text states and, with an encoder, images, from backbone weights of Q3_K, Q4_K, Q5_K, Q6_K, Q8_0 and F32
   (not the IQ types, Q2_K, Q4_0 or Q4_1). A head inside a `clef` file is read as stored (bartowski's: Q8_0 matrices,
   which move a probability by under 3e-4 against the release's bf16 head on the eight reference requests).

@@ -71,7 +71,7 @@ fast card set, see [Which coding agent](docs/agents.md#which-coding-agent).
 - **A prompt cache that survives other requests.** Saved prompt states stay in host RAM: a request that shares a prefix
   with an earlier one restores it, even after another request used the slot
   ([recorded on tape](https://tape.midagedev.com/r/u8fnay7pn4djqmy6vvaq)).
-- **Several requests in one pass**, speculative decoding (MTP, DSpark) on by default where a model has a draft, and
+- **Several requests in one pass** (on the `qwen38`, `qwen3`, `glm`, `ds41` and `mimo2` seats), speculative decoding (MTP, DSpark) on by default where a model has a draft, and
   one CUDA graph per decode step with the CPU experts inside it.
 - **Rust all the way down.** Every CUDA kernel is written in Rust and compiled with
   [cuda-oxide](https://github.com/NVIDIA/cuda-rust); the Metal backend's host side is Rust, its kernels Metal
@@ -269,7 +269,9 @@ The server has one slot, so a second request waits for the first. `--parallel 4 
 requests at once with 32,768 positions each; unset, a slot takes 262,144 positions where its plan holds them, and
 below that the largest context it holds, in coarse steps (from 0.4.3; through 0.4.2 the unset context grew to the model's
 limit). A larger context is asked with `--ctx-size`; the start's `ctx` line names the most the plan can hold. `--parallel auto`
-serves the most slots, up to 8, that memory holds at one request's context. A request field the server does not know is ignored, as in llama-server, so a misspelled sampling field runs at its default.
+serves the most slots, up to 8, that memory holds at one request's context. On the `minimaxm3`, `mistrallarge4`, `hy4`
+and `flint` seats the slots step in turn, so their combined rate is about one slot's ([`docs/serving.md` 9.1](docs/serving.md#91-flags-by-seat)
+lists each seat's pass). A request field the server does not know is ignored, as in llama-server, so a misspelled sampling field runs at its default.
 [`docs/serving.md`](docs/serving.md) is the serving guide: slots and context, drafts, placement, the settings file,
 API keys and every route.
 
@@ -760,8 +762,11 @@ missing.
 - Hy4-flash turns thinking off on `reasoning_effort: "none"`; `chat_template_kwargs: {"enable_thinking": false}` is not
   read for it (its template has no such switch).
 - DeepSeek V4.1 on two cards (`--place bp`) is not faster than one card (`--place a`). Unset `--place` picks `a`.
-- The `nemotron`, `raon1`, `solar2` and `musespark` seats serve one slot; `--parallel` above 1 is refused by name.
-  The `ergo`, `nemotron`, `raon1` and `solar2` seats keep no saved prompt states.
+- The `nemotron`, `raon1`, `solar2`, `musespark`, `ergo`, `ernie55`, `kimik3` and `inkling2` seats and the host seat
+  (`--model host`) serve one slot: `--parallel` above 1 or `auto` is refused by name (`--parallel 2: the ergo body holds
+  one sequence and no resident slots; the seat serves --parallel 1`), and `bloomery-serve-metal` refuses `--parallel`
+  too. The `ergo`, `nemotron`, `raon1`, `solar2`, `hy4`, `flint`, `ernie55`, `kimik3` and `inkling2` seats and the host
+  seat keep no saved prompt states.
 - `--place bp` is refused by name on the `nemotron` seat, Qwen3.6 and Qwen3-30B; they run one card plus the host tier.
 - Nemotron-3.5-Lightning `UD-Q4_K_XL` is a placed load: its whole-card expert body is IQ2_XXS, and the other expert
   types stay on the host.
