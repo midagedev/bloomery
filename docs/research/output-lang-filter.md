@@ -164,3 +164,14 @@ Per-request override (works on `/v1/chat/completions`, `/v1/messages`, `/complet
 ```
 
 Pass `"output_lang": "off"` (or `false` / `null`) to disable a server default for a single request. When configured on the server, `GET /props` reports `"output_lang": {"lang": "ko", "bias": -5.0, "scope": "answer"}`.
+
+---
+
+## 6. Practical Notes and Limitations
+
+- **What it fixes vs. what it does not:** Decoding-time script filtering eliminates foreign-script leakage (Han, Kana, Cyrillic, Arabic, Chinese fullwidth punctuation, etc.) without modifying weights or hurting reasoning, but it does **not** rewrite awkward phrasing, translationese word order, or weak native vocabulary that is already emitted in Hangul. Because filtering operates on Unicode script blocks and UTF-8 byte prefixes, it also cannot separate languages that share the Latin alphabet (e.g., English vs. French or German).
+- **English and coding work identically across all presets:** Full ASCII (`U+0000..=U+007F`), technical/math/Greek symbols (`α..Ω`), arrows, box drawing, and emoji always carry `0.0` penalty under every language preset — including `--output-lang-bias hard` — so source code, identifiers, Markdown, and English technical terms are untouched. Two narrow exceptions:
+  1. Accented/extended Latin characters (`é`, `ü`, `ñ`, `U+00C0..=U+024F`) are outside ASCII and are penalized under `ko`; combine presets (`"output_lang": "ko,en"`) if European diacritics are needed.
+  2. Under `hard` (`-inf`), foreign-script string literals inside code (e.g., `"你好"`, `"こんにちは"` in an i18n test) are blocked; under default soft `-5.0`, explicit i18n literals pass cleanly.
+- **Explicit parenthetical Hanja (`사단칠정(四端七情)`):** Under default soft `-5.0`, explicit requests to include Hanja in parentheses usually break through because the model's Hanja logits outweigh the `-5.0` penalty, though borderline characters can occasionally be dropped or mixed (e.g., `無위자연`). Under `hard`, Hanja is strictly blocked. For requests where Hanja annotations are desired while still blocking Japanese kana, Cyrillic, and Chinese fullwidth punctuation (`，`, `。`, `（）`, `【】`), pass `"output_lang": "ko,hanja"`.
+
