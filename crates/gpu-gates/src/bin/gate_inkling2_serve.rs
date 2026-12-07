@@ -970,18 +970,26 @@ mod gate {
             .and_then(word)
             .filter(|why| why.starts_with("checkpoint"));
         let kept = last.and_then(|r| r.u64("kept").ok());
+        // How far past the point the window rings were written: the written end less the mark,
+        // which the long answer put past the slack (`past_slack`) and the server's own count of
+        // the answer's end ([`MarkRuns`]) bounds from above.
+        let past = last.and_then(|r| r.opt_u64("past").ok().flatten());
+        let past_said = past.is_some_and(|p| p > slack && p <= end.saturating_sub(mark) + 1);
         let survives = again.cache_n == mark
             && again.tokens == fresh_b.tokens
             && named.is_some()
             && kept == Some(mark)
+            && past_said
             && overrun == 0;
         println!(
             "mark: the second turn after the long answer kept {} of the mark {mark}, its ids equal the \
-             fresh run's {}, its cache reuse record says {:?} with kept {kept:?}, {overrun} record(s) say \
+             fresh run's {}, its cache reuse record says {:?} with kept {kept:?} and past {past:?} (the \
+             answer ended {} past the mark, the slack {slack}: {past_said}), {overrun} record(s) say \
              overrun: {survives}",
             again.cache_n,
             again.tokens == fresh_b.tokens,
             named.as_deref().map(|w| w.split(':').next().unwrap_or(w)),
+            end.saturating_sub(mark),
         );
         Ok(MarkRuns {
             within_slack,

@@ -264,6 +264,14 @@ pub trait Keep: ChainBody {
         Kept::rule(n, m.pos(), Self::keepable(m, n))
     }
 
+    /// How far past the point a cut to at most `n` restores the body's stores were written, where
+    /// the cut restores a checkpoint and the body has a written end ([`Keep::kept`] says
+    /// `Why::Checkpoint`); `None` otherwise, the default. Debuggability only: it moves nothing.
+    fn past(m: &GpuModel<Self>, n: u32) -> Option<u32> {
+        let _ = (m, n);
+        None
+    }
+
     /// Take back the positions from `n` on; the session asks only for a cut
     /// [`Keep::keepable`] grants.
     fn cut(m: &mut GpuModel<Self>, n: u32) -> Result<(), GpuError>;
@@ -884,6 +892,14 @@ impl<B: Keep> Session<B> {
         let k = B::kept(&self.model, u32::try_from(n).unwrap_or(u32::MAX));
         let at = k.at as usize;
         (at, (at < n.min(held)).then(|| k.to_string()))
+    }
+
+    /// The server's keep query's second answer ([`Keep::past`]): how far past the checkpoint a
+    /// cut to at most `n` restores the body's stores were written, `None` where it restores no
+    /// checkpoint.
+    pub fn keep_past(&self, n: usize) -> Option<usize> {
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        B::past(&self.model, n).map(|p| p as usize)
     }
 }
 

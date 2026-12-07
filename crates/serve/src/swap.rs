@@ -167,6 +167,9 @@ impl Engine for SwapEngine {
     fn keep_limit(&self, n: usize) -> Option<String> {
         self.inner.keep_limit(n)
     }
+    fn keep_past(&self, n: usize) -> Option<usize> {
+        self.inner.keep_past(n)
+    }
     fn cache_ram(&self) -> u64 {
         self.inner.cache_ram()
     }

@@ -1675,13 +1675,13 @@ impl Seat for V41 {
                 ask,
                 kept,
                 held,
+                past,
                 reason,
-            } => Record::new(&record::CACHE_REUSE)
-                .u("common", common)
-                .u("ask", ask)
-                .u("kept", kept)
-                .u("held", held)
-                .w("reason", reason.as_deref().unwrap_or("unstated")),
+            } => bloomery_gpu_gates::bind::reuse_record(
+                (*common, *ask, *kept, *held),
+                *past,
+                reason.as_deref(),
+            ),
             CacheNote::Save {
                 positions,
                 bytes,

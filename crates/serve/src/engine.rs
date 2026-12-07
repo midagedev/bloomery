@@ -519,6 +519,15 @@ pub trait Engine: Send {
         let _ = n;
         None
     }
+    /// How many positions past the checkpoint a cut to at most `n` restores the engine's stores
+    /// were written, when the cut restores one and the engine has a written end that can stand
+    /// beyond it (a body whose windowed K/V rings keep a point's rows whatever was written
+    /// since): the reuse note prints it beside the reason. Asked beside [`Engine::keep_limit`],
+    /// before the cache changes. `None` (the default) names none.
+    fn keep_past(&self, n: usize) -> Option<usize> {
+        let _ = n;
+        None
+    }
     /// The host RAM, in bytes, the server's prompt cache may hold this
     /// engine's saved states in. 0 (the default) turns the cache off.
     fn cache_ram(&self) -> u64 {
@@ -1028,6 +1037,9 @@ pub enum CacheNote {
         ask: usize,
         kept: usize,
         held: usize,
+        /// [`Engine::keep_past`] of `ask`: how far past the restored checkpoint the stores were
+        /// written, where the kept prefix is a checkpoint.
+        past: Option<usize>,
         reason: Option<String>,
     },
     /// The slot's state of `positions` went into the cache. `copied`: the
@@ -1120,12 +1132,15 @@ impl std::fmt::Display for CacheNote {
                 ask,
                 kept,
                 held,
+                past,
                 reason,
-            } => write!(
-                f,
-                "reuse common={common} ask={ask} kept={kept} held={held} reason={}",
-                reason.as_deref().unwrap_or("unstated")
-            ),
+            } => {
+                write!(f, "reuse common={common} ask={ask} kept={kept} held={held}")?;
+                if let Some(past) = past {
+                    write!(f, " past={past}")?;
+                }
+                write!(f, " reason={}", reason.as_deref().unwrap_or("unstated"))
+            }
             CacheNote::Save {
                 positions,
                 bytes,
@@ -1413,8 +1428,32 @@ pub type SamplerFactory =
 
 #[cfg(test)]
 mod tests {
-    use super::Waits;
+    use super::{CacheNote, Waits};
     use std::time::Duration;
+
+    /// The note of a prefix kept less of than shared prints how far past the kept checkpoint the
+    /// stores were written between `held` and `reason` where the engine says it, and the line of
+    /// an engine that names none is the line it always was. Mutants: `past` printed after
+    /// `reason`; `past` printed when none was said.
+    #[test]
+    fn a_reuse_note_prints_past_beside_the_reason_when_it_has_one() {
+        let note = |past| CacheNote::Reuse {
+            common: 1_637,
+            ask: 1_637,
+            kept: 1_636,
+            held: 4_120,
+            past,
+            reason: Some("checkpoint".to_owned()),
+        };
+        assert_eq!(
+            note(Some(2_484)).to_string(),
+            "reuse common=1637 ask=1637 kept=1636 held=4120 past=2484 reason=checkpoint"
+        );
+        assert_eq!(
+            note(None).to_string(),
+            "reuse common=1637 ask=1637 kept=1636 held=4120 reason=checkpoint"
+        );
+    }
 
     #[test]
     fn wait_deltas_require_monotonic_totals() {

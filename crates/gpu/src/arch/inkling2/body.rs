@@ -53,7 +53,7 @@ use crate::arch::hybrid::{Acts, DecodeInput, GqaCx, Site};
 use crate::attn_res::{AttnResKernels, AttnResNormedArgs, MAX_NQ, MAX_VECS};
 use crate::attn_res_step::{AttnResStepKernels, MixStepScratch};
 use crate::card_leg::{CardLeg, LegBufs, LegRun, LegShape, LegStacks, QuantRun};
-use crate::checkpoint::Checkpoints;
+use crate::checkpoint::{self, Checkpoints};
 use crate::draft_taps::DraftTaps;
 use crate::flash_gqa::{FlashGqaKernels, window_segments};
 use crate::folder::Model;
@@ -100,7 +100,7 @@ use model::placement::kernels::DownForms;
 use model::placement::{CardFormat, Plan};
 use placed::{LOAD_ROWS, Open, Placed, PlacedPass, StepWalk, placed_map};
 use runtime::layer::hosted;
-use runtime::seqstate::{Floors, Kept, Take};
+use runtime::seqstate::{Floors, Kept, Price, Take};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -127,6 +127,61 @@ const ROLLBACK: &str = "inkling2::Body::rollback";
 /// rings and the windowed visits' last `window - 1` keys ([`Body::checkpoint`]), so it restores
 /// however far the stores were written past it.
 pub const CHECKPOINT_EVERY: u32 = 0;
+
+/// The visits a file of `hp` walks, in run order ([`visits`] over its loop).
+fn visits_of(hp: &Hparams) -> Vec<Visit> {
+    visits(
+        hp.n_layer,
+        hp.loop_.map(|lp| LoopSpec {
+            core_start: lp.core_start as u32,
+            core_end: lp.core_end as u32,
+            passes: lp.passes as u32,
+            gate_rank: lp.gate_rank as u32,
+        }),
+    )
+}
+
+/// Every visit's stores as a load of `hp` at `ctx` positions sizes them ([`state::shapes`]), the
+/// conv rings built for `window` (the verify window; `None` the captured verify's): the one
+/// place the stores and a checkpoint's price are sized, so a plan that reserves the host for the
+/// sequence's checkpoints ([`checkpoint_price`]) and the load that makes them cannot differ.
+fn store_shapes(
+    hp: &Hparams,
+    visits: &[Visit],
+    ctx: usize,
+    window: Option<place::WideVerify>,
+) -> Vec<state::StoreShape> {
+    let pass = window.map_or(runtime::stores::PASS_ROWS, place::WideVerify::rows);
+    let kvw = hp.n_head_kv[0] * HEAD;
+    state::shapes(
+        visits.iter().map(|v| hp.windowed[v.layer as usize]),
+        (hp.n_head_kv[0], HEAD),
+        (hp.swa, ctx),
+        (Ring::with_pass(hp.conv, pass), 2 * kvw + 2 * hp.n_embd),
+    )
+}
+
+/// What one checkpoint of a load of `hp` at `ctx` positions costs on the host and how a prompt
+/// call spaces them ([`CHECKPOINT_EVERY`]): the conv rings of every visit and, where a visit's
+/// planes ring, the window rows of each ([`state::ring_window`]). The figure every sequence's
+/// `Checkpoints` is made with ([`Body::open`]) and a plan's host reserve prices
+/// (`residency38::reserve_checkpoints`), so the two cannot differ. Refused by name for a file
+/// whose window the point's copy does not hold ([`checkpoint::RingWindow`]).
+pub fn checkpoint_price(
+    hp: &Hparams,
+    ctx: usize,
+    window: Option<place::WideVerify>,
+) -> Result<Price, GpuError> {
+    let shapes = store_shapes(hp, &visits_of(hp), ctx, window);
+    let lens: Vec<usize> = shapes.iter().map(|s| s.conv).collect();
+    match state::ring_window(&shapes, hp.swa) {
+        Some(win) => {
+            win.check()?;
+            Ok(checkpoint::price_windowed(&lens, &win, CHECKPOINT_EVERY))
+        }
+        None => Ok(checkpoint::price(&lens, CHECKPOINT_EVERY)),
+    }
+}
 
 /// The mixes' and the controllers' fixed epsilon (`inkling2.cpp`'s `mix` and `control`).
 const MIX_EPS: f32 = 1e-6;
@@ -1293,13 +1348,7 @@ impl Body {
         }
         let k = Kernels::load(gpu, hp.n_expert, n)?;
         let core = hp.loop_.filter(|lp| lp.passes > 1);
-        let loop_spec = hp.loop_.map(|lp| LoopSpec {
-            core_start: lp.core_start as u32,
-            core_end: lp.core_end as u32,
-            passes: lp.passes as u32,
-            gate_rank: lp.gate_rank as u32,
-        });
-        let visits = visits(hp.n_layer, loop_spec);
+        let visits = visits_of(&hp);
         if visits.len() >= crate::fault::LAYER_HEAD as usize {
             return Err(GpuError::shape(
                 WHAT,
@@ -1414,12 +1463,7 @@ impl Body {
         }
         vector(w, names::TOKEN_EMBD_NORM.to_owned(), n)?;
         vector(w, names::OUTPUT_RES_QUERY.to_owned(), n)?;
-        let shapes = state::shapes(
-            visits.iter().map(|v| hp.windowed[v.layer as usize]),
-            (n_kv, HEAD),
-            (hp.swa, ctx),
-            (d.ring, d.ch),
-        );
+        let shapes = store_shapes(&hp, &visits, ctx, window);
         let stores = shapes
             .iter()
             .map(|&s| VisitStore::new(stream, s))
@@ -1437,6 +1481,19 @@ impl Body {
             }
             None => Checkpoints::sequence(gpu.context(), lens, ctx, CHECKPOINT_EVERY)?,
         };
+        // The plan reserved the host for the price [`checkpoint_price`] says; the sequence made is
+        // that point, or the host holds bytes the plan did not count.
+        let priced = checkpoint_price(&hp, ctx, window)?;
+        if ckpt.bytes() != priced.point_bytes {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "a checkpoint of {} B where the plan priced {} B (checkpoint_price)",
+                    ckpt.bytes(),
+                    priced.point_bytes
+                ),
+            ));
+        }
         let acts = Acts::new(stream, layers.iter().flat_map(Layer::sites))?;
         let pad = hp.n_vocab - hp.n_vocab_unpadded;
         let placed = placed
@@ -1614,6 +1671,17 @@ impl Body {
         kept
     }
 
+    /// How far past the checkpoint a cut to at most `n` of the `pos` positions the model stands at
+    /// restores the window rings were written ([`Kept::past`] of the written end,
+    /// [`Body::end`]): the number of keys a restore puts back that a later write had taken. `None`
+    /// where the cut restores no checkpoint (every position, the empty model, a cut by position,
+    /// or nothing kept). The server's `cache reuse` record says it, so a restore after a long
+    /// answer reads apart from one after a short one.
+    #[must_use]
+    pub fn past(&self, n: u32, pos: u32) -> Option<u32> {
+        self.kept(n, pos).past(self.end)
+    }
+
     /// [`Body::kept`] before the images' record is held against it.
     fn kept_by_rule(&self, n: u32, pos: u32) -> Kept {
         if self.held != pos {
@@ -1648,8 +1716,10 @@ impl Body {
     /// A checkpoint at `pos`, the position the model stands at, after any waiting cut: each
     /// visit's conv ring and each ring visit's K and V rows of the `window - 1` keys below `pos`
     /// ([`runtime::stores::window_keep_runs`], every key head) copied to a host slot, or nothing
-    /// where one stands. Refused by name when the stores hold another position. Waits for the
-    /// copies.
+    /// where one stands. Refused by name when the stores hold another position. The conv rings'
+    /// copies are on the engine stream behind the pass; the window rows are enqueued on the
+    /// checkpoints' lane at the next launch's fence ([`Body::fence`]), where they drain beside
+    /// that launch, which waits for them only where it would write a row the point keeps.
     pub(super) fn checkpoint(&mut self, gpu: &Gpu, pos: u32) -> Result<Take, GpuError> {
         if self.held != pos {
             return Err(GpuError::shape(
@@ -1677,6 +1747,23 @@ impl Body {
         let Body { stores, ckpt, .. } = self;
         let (mut rings, mut planes) = state::lend(stores);
         ckpt.apply_with(stream, &mut rings, &mut planes)
+    }
+
+    /// Before a step, a pass or a verify that writes the K/V rows of positions below `end`: the
+    /// window rows a take left waiting are enqueued on the lane ([`Checkpoints::kick`]), so the
+    /// call that took the point has read its logits before the copy engine is busy with them; the
+    /// copy on the lane is waited for when the launch would take a row it reads, and left running
+    /// beside the launch when not ([`Checkpoints::fence`]: a point at `at` keeps its rows through
+    /// every write below `at + reach`, [`runtime::stores::ring_cut_reach`]).
+    pub(super) fn fence(&mut self, end: u32) -> Result<(), GpuError> {
+        if self.ckpt.deferred().is_some() {
+            // The window rows a take left waiting go to the lane now: after the readbacks the
+            // call that took the point made (a prompt's logits row), and before this launch.
+            let Body { stores, ckpt, .. } = self;
+            let (_, planes) = state::lend(stores);
+            ckpt.kick(&planes)?;
+        }
+        self.ckpt.fence(end)
     }
 
     /// The stores written up to `held`: both written ends move.
@@ -3052,6 +3139,7 @@ impl ChainBody for Body {
             ));
         }
         self.apply_cut(stream)?;
+        self.fence(input.pos + 1)?;
         let tau = state::tau_of(input.pos, self.hp.log_floor, self.hp.log_alpha);
         self.step_in
             .refresh(stream, (input.token, input.pos), (self.ring, tau))?;
@@ -3123,9 +3211,80 @@ impl ChainBody for Body {
 
 #[cfg(test)]
 mod tests {
-    use super::{CardFormat, Program, accepts, conv_scale, dense_card};
+    use super::{
+        CHECKPOINT_EVERY, CardFormat, Program, accepts, checkpoint_price, conv_scale, dense_card,
+    };
+    use chain::linear::Ring;
     use gguf::{GgmlType, TensorInfo};
+    use model::arch::delta_mla::Situ;
+    use model::arch::inkling2::hparams::{Dialect, Hparams, Loop};
     use model::placement::{ModelTensor, Role};
+
+    /// A looped file of three stored layers (windowed, windowless, windowed) whose last two run
+    /// twice: five visits (layers 0, 1, 2, 1, 2), three of them windowed (0, 2, 2). Two key heads
+    /// of 128 values under a window of 1,024.
+    fn looped() -> Hparams {
+        Hparams {
+            dialect: Dialect::Unsloth,
+            n_blocks: 5,
+            n_layer: 3,
+            n_embd: 256,
+            n_head: vec![8; 3],
+            n_head_kv: vec![2; 3],
+            head_dim: 128,
+            rms_eps: 1e-6,
+            n_ctx_train: 8192,
+            n_vocab: 512,
+            n_vocab_unpadded: 500,
+            n_expert: 8,
+            n_used: vec![4; 3],
+            expert_ff: vec![64; 3],
+            weights_scale: 1.0,
+            softcap: 30.0,
+            situ: Situ {
+                gate_beta: 1.0,
+                value_beta: 1.0,
+            },
+            d_rel: 8,
+            extent: 4096,
+            qk_clip: 100.0,
+            rel_clip: 100.0,
+            log_floor: 8192,
+            log_alpha: 0.1,
+            conv: 4,
+            swa: 1024,
+            windowed: vec![true, false, true],
+            block: 4,
+            loop_: Some(Loop {
+                core_start: 1,
+                core_end: 3,
+                passes: 2,
+                gate_rank: 4,
+            }),
+            defaults: Vec::new(),
+        }
+    }
+
+    /// A point's host bytes are the conv rings of every visit (f32) and the window rows of each
+    /// ringing visit's K and V planes (u16, `window - 1` keys of every key head).
+    /// Mutants: the planes of every visit (not only the windowed ones) change the window term;
+    /// the stores' rows in place of `window - 1` keys change it too; the conv ring at the reach
+    /// alone drops `pass` rows from the conv term.
+    #[test]
+    fn a_point_prices_the_conv_rings_and_the_ringing_visits_window_rows() {
+        let hp = looped();
+        let price = checkpoint_price(&hp, 4096, None).expect("a price");
+        let ch = 2 * 2 * 128 + 2 * 256;
+        let conv_per_visit = Ring::with_pass(4, runtime::stores::PASS_ROWS).values(ch) as u64 * 4;
+        let windowed_visits = 3u64;
+        let window = windowed_visits * 2 * 2 * 1023 * 128 * 2;
+        assert_eq!(price.point_bytes, 5 * conv_per_visit + window);
+        assert_eq!(price.every, CHECKPOINT_EVERY);
+        // Under the ring's rows nothing rings: the planes hold every position, a point is the conv
+        // rings alone.
+        let short = checkpoint_price(&hp, 1536, None).expect("a price");
+        assert_eq!(short.point_bytes, 5 * conv_per_visit);
+    }
 
     fn tensor(name: &str, ty: GgmlType) -> TensorInfo {
         TensorInfo {

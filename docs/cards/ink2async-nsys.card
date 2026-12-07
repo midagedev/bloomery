@@ -1,0 +1,34 @@
+# Round ink2async, after the A/B (docs/cards/ink2async.card; depth-serve, 4 rounds, RTX 5090, Inkling 2 Mini, serving defaults):
+# pp512 base 6,471.07 tok/s (sd 0.20 %), changed 6,454.07 (sd 0.13 %), difference -0.26 % +- 0.29 %; predicted +6.0..+7.6 %. D=4096
+# +0.04 % +- 0.16 %. The lane copy bought nothing, so either the copy still sits inside the prompt's wall (the host blocks in the
+# calls, or a wait on the lane sits before the request ends) or the 5.89 ms the 0.4.4 sittings differ by is not this copy
+# ([derived] there as 512 / 6,494.36 - 512 / 7,018.26; the rate 29 GB/s was read back from that gap, not measured).
+# Paper. The point's window rows are ~160 cuMemcpy2DAsync calls of ~1.07 MB (171,442,176 B / 160, [derived]) behind an event
+# on a second non-blocking stream (cuda-core's new_stream, wait = cuStreamWaitEvent). Terms and where each can hide:
+#   host enqueue of the calls: 160 x 2..5 us = 0.3..0.8 ms [derived, no measurement] in both trees; a call that blocks the host
+#     (a staged 2-D copy, a full submission queue) puts the whole copy back inside prompt_ms, the lane or not;
+#   the copy engine: 171 MB at 25..34 GB/s = 5.0..6.9 ms, under the closing step (~5.3 ms) in the changed tree, serial in the base;
+#   a wait on the lane before the request ends: the take's only synchronize is the engine stream's, the lane is landed at the next
+#     take, a fence at point + 513, the reset or the drop; nothing reads it in a 128-token request [read from the code].
+# First-use terms are also possible (firstreq-ab.card: a fresh server's first request paid 3.9 ms of page faults in the draft taps'
+# readback while the warm request did not): the first 2-D copy on a new stream, or the slot's pinned host pages first touched.
+# The probe reads the first request of a fresh server under nsys -t cuda, in the changed tree and the base tree, one lease.
+kind: profile
+question: where does the Inkling 2 Mini point's window copy sit on the host and the card in the first prompt call of a fresh
+  server, in the changed tree and in the base tree: does a 2-D copy call or a wait on the lane hold the host for the copy's length?
+term: host wall of the point's cuMemcpy2D calls (first call's start to last call's end) in us @ D=512, n_predict 8, fresh
+  server's first request, bloomery-serve at the serving defaults, Inkling-2-Mini-UD-Q4_K_XL.gguf, RTX 5090, the changed tree
+  (the base tree's trace is read beside it, for the same row)
+unit: us
+predict: 300..800
+condition: one lease (lease-hold.sh), the 5090 alone (ComfyUI down, no compute process but the server), two traces in one lease,
+  the changed tree first and the base tree second (tools/ref/ink2async-nsys.sh, the trace's table prints the copies per stream, the
+  host's calls and the waits within -2..+40 ms of the first window copy), the same 512 prose ids, cache_prompt off
+decide-in: the host wall is in the band and no wait on the lane or the engine stream covers the copy in the changed tree: the copy
+  is hidden and the 5.89 ms gap between the 0.4.4 sittings is another term; run depth-serve for the 0.4.4 release branch's
+  cherry-picks one by one (the first-request shape of firstreq-ab.card), no further code in this round
+decide-below: under 300 us: the calls are cheaper than the derivation and the copy is on the lane; read the [sync] lines for the
+  wait that returns the copy to the prompt's wall before changing anything
+decide-above: over 1,500 us: the 2-D calls hold the host for most of the copy (the base trace's host wall will be of the same length);
+  the lever is the flow of the enqueue, not the lane: one gather kernel of the kept rows into one staging buffer and one copy a
+  point, or the copies' enqueue on a helper thread, predicted by the host wall less the prompt's remaining 0.3 ms

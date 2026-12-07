@@ -1178,6 +1178,7 @@ impl Slot {
                 ask,
                 kept: k,
                 held: self.held.len(),
+                past: self.engine.keep_past(ask),
                 reason: self.engine.keep_limit(ask),
             });
         }
@@ -3776,6 +3777,9 @@ mod cache_tests {
         fn keep_limit(&self, n: usize) -> Option<String> {
             rule(n.min(self.ctx.len()), &self.calls).1
         }
+        fn keep_past(&self, n: usize) -> Option<usize> {
+            Some(self.ctx.len() - self.keepable(n))
+        }
         fn cut(&mut self, n: usize) -> Result<(), EngineError> {
             if self.keepable(n) != n {
                 return Err(EngineError(format!("probe: {n} is not a kept point")));
@@ -3946,7 +3950,9 @@ mod cache_tests {
     }
 
     /// A prefix the engine keeps less of than the request shares is noted,
-    /// with the engine's reason.
+    /// with the engine's reason and how far past the kept prefix its stores
+    /// stand (`Engine::keep_past`): the note carries what the engine says, asked
+    /// before the cut. Mutant: the note built with no `past`.
     #[test]
     fn a_prefix_the_engine_drops_is_noted_with_its_reason() {
         let (mut slot, log) = Probe::slot(0, false);
@@ -3962,6 +3968,17 @@ mod cache_tests {
                 |n| matches!(n, CacheNote::Reuse { common: 20, ask: 20, kept: 0,
                 reason: Some(r), .. } if r.contains("inside prompt call"))
             ),
+            "{notes:?}"
+        );
+        let held_past = notes.iter().find_map(|n| match n {
+            CacheNote::Reuse {
+                kept, held, past, ..
+            } => Some((held - kept, *past)),
+            _ => None,
+        });
+        assert_eq!(
+            held_past.map(|(want, got)| got == Some(want)),
+            Some(true),
             "{notes:?}"
         );
     }

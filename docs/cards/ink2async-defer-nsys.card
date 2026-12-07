@@ -1,0 +1,17 @@
+# Round ink2async, second build, the untimed look before the A/B (docs/cards/ink2async-defer.card). The first build's trace (docs/cards/ink2async-nsys.card)
+# put the prompt's logits read (804,096 B) at +6,715 us after the pass's last kernel: 0.63 ms of conv-ring copies and host turn, then the 160 window
+# copies 6.02 ms, then the read. With the window rows enqueued at the next launch's fence the read follows the conv-ring copies and the host turn
+# alone: [derived] 24 conv-ring copies x 10.6 us a copy at 12.5 us apart = 0.30 ms (nsys, both traces), the host's turn to the read 0.2 .. 0.4 ms.
+kind: profile
+question: in the changed tree does the prompt's logits row start its read within ~1 ms of the pass's last kernel, ahead of the window copies, which
+  start after it at the first decode step's fence?
+term: us from the end of the pass's last kernel to the start of the prompt's logits device-to-host copy @ D=512, n_predict 8, fresh server's first
+  request, bloomery-serve at the serving defaults, Inkling-2-Mini-UD-Q4_K_XL.gguf, RTX 5090, the changed tree (the base tree beside it: 6,715 us)
+unit: us
+predict: 300..1000
+condition: one lease (lease-hold.sh), the 5090 alone (ComfyUI down, no compute process but the server), the changed tree traced once by
+  tools/ref/ink2async-nsys.sh (its [prompt] line), the same 512 prose ids, cache_prompt off
+decide-in: in the band and the window copies start after the read: run the depth-serve A/B (docs/cards/ink2async-defer.card)
+decide-below: under 300 us: the read left before the conv-ring copies finished: read the [copies] lines before trusting the order; the A/B still runs
+decide-above: over 1,500 us, or the window copies before the read: a fence ran before the read (the call's own launch or the session's), so the copy
+  is still ahead of it; find the caller from the [api] lines and fix the order before any A/B

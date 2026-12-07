@@ -1036,6 +1036,26 @@ pub fn plan_tiers(plan: &Plan<'_>, gpus: &[String]) -> Result<Vec<Tier>, String>
     Ok(tiers_of(&cards, plan.machine.cards.len(), &host))
 }
 
+/// The `cache reuse` record of a request that shared `common` ids with the slot, asked to keep
+/// `ask` and was kept `kept` of, the slot holding `held`: with `past` (how far past the kept
+/// checkpoint the stores were written) where the engine says it.
+pub fn reuse_record(
+    (common, ask, kept, held): (usize, usize, usize, usize),
+    past: Option<usize>,
+    reason: Option<&str>,
+) -> Record {
+    let r = Record::new(&crate::record::CACHE_REUSE)
+        .u("common", common)
+        .u("ask", ask)
+        .u("kept", kept)
+        .u("held", held);
+    let r = match past {
+        Some(p) => r.u("past", p),
+        None => r,
+    };
+    r.w("reason", reason.unwrap_or("unstated"))
+}
+
 /// A seat's [`Seat::note`]: a prefix kept less of than shared is a `cache
 /// reuse` record; every other note prints as `name`'s line.
 pub fn note_line(name: &str, note: &CacheNote) {
@@ -1044,16 +1064,11 @@ pub fn note_line(name: &str, note: &CacheNote) {
         ask,
         kept,
         held,
+        past,
         reason,
     } = note
     {
-        Record::new(&crate::record::CACHE_REUSE)
-            .u("common", common)
-            .u("ask", ask)
-            .u("kept", kept)
-            .u("held", held)
-            .w("reason", reason.as_deref().unwrap_or("unstated"))
-            .eprint();
+        reuse_record((*common, *ask, *kept, *held), *past, reason.as_deref()).eprint();
         return;
     }
     eprintln!("{name}: {note}");
@@ -1615,8 +1630,9 @@ pub struct RowDraw {
 /// What a reply carries besides its result.
 enum Extra {
     None,
-    /// A `Keep`'s rule.
-    Why(Option<String>),
+    /// A `Keep`'s rule, and how far past the kept checkpoint the stores were written
+    /// ([`Seat::keep_past`]; asked only when a rule kept less).
+    Why(Option<String>, Option<usize>),
     /// A `Splits`' cuts.
     Splits(Vec<usize>),
     /// A `Save`'s state, or its failure with its kind ([`snapshot_of`]).
@@ -1875,6 +1891,13 @@ pub trait Seat: 'static {
     /// holds) a rollback keeps and the next request can run from, and the
     /// rule that kept less.
     fn keep(&self, n: usize) -> (usize, Option<String>);
+    /// How many positions past the checkpoint a cut to at most `n` restores the seat's stores
+    /// were written, where [`Seat::keep`] keeps a checkpoint and the body has a written end
+    /// that can stand beyond it (`serve::Engine::keep_past`); the default names none.
+    fn keep_past(&self, n: usize) -> Option<usize> {
+        let _ = n;
+        None
+    }
     /// [`Seat::keep`] for a request whose reply makes at most `reply` tokens
     /// through passes (`serve::Engine::will_reply`): a seat whose kept prefix
     /// costs its draft weighs one against the other. The default is `keep`'s.
@@ -2125,12 +2148,13 @@ impl SeatEngine {
                     let (mut result, logits, extra) = match cmd {
                         Cmd::Keep(n, reply) => {
                             let (k, why) = g.keep_for(n.min(g.pos()), reply);
+                            let past = why.as_ref().and_then(|_| g.keep_past(n.min(g.pos())));
                             (
                                 u32::try_from(k).map_err(|_| {
                                     format!("a kept prefix of at most {n} passes u32")
                                 }),
                                 None,
-                                Extra::Why(why),
+                                Extra::Why(why, past),
                             )
                         }
                         Cmd::Splits { first, end, marks } => {
@@ -3880,11 +3904,23 @@ impl Engine for SeatEngine {
     fn keep_limit(&self, n: usize) -> Option<String> {
         match self.link.ask(Cmd::Keep(n, self.reply)) {
             Ok(Reply {
-                extra: Extra::Why(why),
+                extra: Extra::Why(why, _),
                 ..
             }) => why,
             Ok(_) => Some("the engine thread answered a keep query with no rule".to_owned()),
             Err(e) => Some(e.0),
+        }
+    }
+
+    /// The seat's [`Seat::keep_past`], asked beside the rule: none when the thread does not
+    /// answer (the reason says why).
+    fn keep_past(&self, n: usize) -> Option<usize> {
+        match self.link.ask(Cmd::Keep(n, self.reply)) {
+            Ok(Reply {
+                extra: Extra::Why(_, past),
+                ..
+            }) => past,
+            _ => None,
         }
     }
 
@@ -4040,6 +4076,39 @@ mod tests {
         fn layer_bytes(&self, _: usize, _: u64) -> u64 {
             0
         }
+    }
+
+    /// A `cache reuse` record of a checkpoint restore says how far past the point the stores were
+    /// written, between `held` and `reason`, and reads back by name: `past` is optional, so the
+    /// line of an engine that names none (every other body) is the line it always was, and the
+    /// record's reader gives `None` for it. Mutants: `past` left out of the line; the part placed
+    /// after `reason`, which is text to the line's end.
+    #[test]
+    fn a_reuse_record_names_how_far_past_the_point_the_stores_were_written() {
+        use super::reuse_record;
+        use crate::record::{BLOOMERY_SERVE_INKLING2, CACHE_REUSE};
+        use bloomery_record::Log;
+        let with = reuse_record(
+            (1_636, 4_119, 1_636, 4_120),
+            Some(2_484),
+            Some("checkpoint: back"),
+        )
+        .line();
+        assert_eq!(
+            with,
+            "cache reuse common=1636 ask=4119 kept=1636 held=4120 past=2484 reason=checkpoint: back"
+        );
+        let without = reuse_record((40, 40, 38, 46), None, None).line();
+        assert_eq!(
+            without,
+            "cache reuse common=40 ask=40 kept=38 held=46 reason=unstated"
+        );
+        let log = Log::of(&format!("{with}\n{without}"), BLOOMERY_SERVE_INKLING2);
+        let rows = log.all(&CACHE_REUSE).expect("both records read whole");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].opt_u64("past"), Ok(Some(2_484)));
+        assert_eq!(rows[0].text("reason"), Ok("checkpoint: back"));
+        assert_eq!(rows[1].opt_u64("past"), Ok(None));
     }
 
     /// A one-layer model on the A6000 of a token table (64 × 100 f32, 25,600 B, the bytes a card

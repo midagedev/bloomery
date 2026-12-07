@@ -612,6 +612,9 @@ impl GpuModel<Body> {
                         .map(|r| r - first)
                         .collect(),
                 };
+                // A pass of up to a ring's slack ([`place::PASS_ROWS`]) reaches no row a point at its
+                // first position keeps: the checkpoint copy taken there runs beside it.
+                body.fence(at.pos0 + chunk.len() as u32)?;
                 if let Some(media) = body.media.as_mut() {
                     // The pass's positions: the rows of a media span inside them are copied over
                     // the stream the embedding norm writes ([`RowWalk::embed_norm`]).

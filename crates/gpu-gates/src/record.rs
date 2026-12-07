@@ -3093,12 +3093,13 @@ pub static CACHE_CONFIG: Kind = Kind {
 pub static CACHE_REUSE: Kind = Kind {
     name: "cache_reuse",
     head: "cache reuse",
-    doc: "A request shared common ids with the slot, asked to keep ask of them, and the engine kept fewer, for the reason given.",
+    doc: "A request shared common ids with the slot, asked to keep ask of them, and the engine kept fewer, for the reason given; where the kept prefix is a checkpoint of a body whose window rings keep the point's rows, past is how many positions the rings were written past it (the written end less the point), so a restore after a long answer reads apart from one after a short one.",
     parts: &[
         key("common", U64, "positions"),
         key("ask", U64, "positions"),
         key("kept", U64, "positions"),
         key("held", U64, "positions"),
+        opt("past", U64, "positions"),
         key("reason", Text, ""),
     ],
 };

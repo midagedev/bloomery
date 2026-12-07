@@ -147,7 +147,7 @@ use super::served::ServedDraft;
 use super::tiered;
 use super::xstream_rule::{Stage, xstream_rule};
 use app::{Prompt, Session};
-use bloomery_gpu::arch::inkling2::Body;
+use bloomery_gpu::arch::inkling2::{Body, checkpoint_price};
 use bloomery_gpu::folder::Model;
 use bloomery_gpu::host::swap::Residency;
 use bloomery_gpu::model::{ChainBody, Rows, StepMode};
@@ -161,6 +161,7 @@ use bloomery_gpu_gates::bind::{
 use bloomery_gpu_gates::generate::{self, Place, SEAT_STEPS, choose_ctx};
 use bloomery_gpu_gates::need;
 use bloomery_gpu_gates::record::{self, Record};
+use bloomery_gpu_gates::residency38::{Seqs, check_reserve, reserve_checkpoints};
 use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::start;
 use bloomery_gpu_gates::vision_seat::{self, PleImage, TextFacts};
@@ -1223,6 +1224,17 @@ impl Seat for Inkling2 {
             .keep(n, self.s.model().pos(), |m| self.body_keep(m))
     }
 
+    /// How far past the checkpoint a cut to `n` restores the window rings were written
+    /// ([`Session::keep_past`]), where the body's rule is what kept the prefix: under the DSpark
+    /// draft a cut anywhere but where the draft stands keeps nothing, and no checkpoint is
+    /// restored.
+    fn keep_past(&self, n: usize) -> Option<usize> {
+        if self.keep(n).0 != self.body_keep(n).0 {
+            return None;
+        }
+        self.s.keep_past(n)
+    }
+
     /// At every mark inside the call: the body takes a checkpoint where a prompt call ends
     /// ([`app::Prompt`]), so a call cut at a mark leaves the point a later request that shares
     /// the conversation up to it restarts from. The body keeps two points (its budget at no
@@ -1573,7 +1585,8 @@ fn unit<P>(probe: Probe<P>) -> Probe<()> {
 }
 
 /// The machine the seat plans over at `ctx` positions: the placement's, the side model's bytes
-/// set aside ([`beside::reserve_on`]) and, under a DSpark draft, the draft's reserve
+/// set aside ([`beside::reserve_on`]), the sequence's checkpoints ([`checkpoints_of`]: the host
+/// bytes its points pin) and, under a DSpark draft, the draft's reserve
 /// ([`OpenDraft::reserve_at`]). Nothing of the lookup's: its verify runs on the body's own pass.
 /// The one place that says where the token table sits: a whole-card plan (the whole shape's, and
 /// every plan under a draft, which asks for the whole-card load) plans over `make_whole`'s
@@ -1584,7 +1597,7 @@ fn machine_at(
     (make_host_table, make_whole): (impl Fn(usize) -> Machine, impl Fn(usize) -> Machine),
     (layers, held): (usize, Beside),
     (shape, draft): (Shape, Option<&OpenDraft>),
-    ctx: u64,
+    (inputs, ctx): (&Inputs, u64),
 ) -> Result<Machine, PlaceError> {
     let mut machine = if shape == Shape::Whole || draft.is_some() {
         make_whole(layers)
@@ -1592,10 +1605,42 @@ fn machine_at(
         make_host_table(layers)
     };
     beside::reserve_on(&mut machine, held);
+    reserve_checkpoints_of(&mut machine, (&inputs.hp, inputs.verify_window), ctx)?;
     if let Some(bytes) = draft.map(|d| d.reserve_at(ctx)) {
         machine.reserve(draft_reserve(Device::Card(0), bytes))?;
     }
     Ok(machine)
+}
+
+/// The host bytes one sequence's checkpoints pin at most in a load of `ctx` positions: the
+/// body's budget of its price ([`checkpoint_price`]), refused by name as the rule refuses.
+fn checkpoint_budget(
+    (hp, window): (&Hparams, Option<place::WideVerify>),
+    ctx: u64,
+) -> Result<u64, GateError> {
+    let price = checkpoint_price(hp, usize::try_from(ctx)?, window)?;
+    Ok(bloomery_gpu::checkpoint::budget(price, ctx)?)
+}
+
+/// `machine`'s host with the seat's sequence's checkpoints reserved
+/// ([`reserve_checkpoints`]) for a load of `ctx` positions: one sequence of the body's price
+/// ([`checkpoint_price`]: the conv rings and the windowed visits' window rows of a point, two
+/// points a sequence), the figure the body's `Checkpoints` is made with, so the plan's host need
+/// holds the host slots the load pins. A price or reserve the rule refuses is refused by name.
+fn reserve_checkpoints_of(
+    machine: &mut Machine,
+    (hp, window): (&Hparams, Option<place::WideVerify>),
+    ctx: u64,
+) -> Result<(), PlaceError> {
+    let refused = |what: &str, e: &dyn std::fmt::Display| PlacementError::Metadata {
+        key: "attention.sliding_window".to_owned(),
+        detail: format!("the checkpoint {what} at {ctx} positions: {e}"),
+    };
+    let at = usize::try_from(ctx).unwrap_or(usize::MAX);
+    let price = checkpoint_price(hp, at, window).map_err(|e| refused("price", &e))?;
+    reserve_checkpoints(machine, Seqs::priced(1, price), ctx)
+        .map_err(|e| refused("reserve", &e))?;
+    Ok(())
 }
 
 /// The plan of `inputs` on `machine` at `ctx` positions: under a draft the whole-card plan (a
@@ -1806,7 +1851,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
                    draft: Option<&OpenDraft>,
                    (c, least): (u64, Option<u64>)|
      -> Result<(), PlaceError> {
-        let machine = machine_at(makers, (layers, held), (shape, draft), c)?;
+        let machine = machine_at(makers, (layers, held), (shape, draft), (at, c))?;
         let plan = plan_on(&machine, (at, &plan_levers), (shape, draft.is_some()), c)?;
         // A mixed load's default context leaves the card leg its share ([`mixed_least`]): under
         // it the plan is short on the card, and the default searches below.
@@ -1821,7 +1866,12 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         if a.ctx.is_some() || shape != Shape::Mixed {
             return Ok(None);
         }
-        let machine = machine_at(makers, (layers, held), (shape, draft), SEAT_STEPS.floor)?;
+        let machine = machine_at(
+            makers,
+            (layers, held),
+            (shape, draft),
+            (at, SEAT_STEPS.floor),
+        )?;
         let plan = plan_on(
             &machine,
             (at, &plan_levers),
@@ -1919,7 +1969,14 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         makers,
         (layers, held),
         (shape, draft.as_ref()),
-        asked.slot_ctx,
+        (&inputs, asked.slot_ctx),
+    )?;
+    // The load's one sequence pins what the plan's machine reserved for its checkpoints
+    // ([`machine_at`]): the body's budget at the context it is opened with.
+    check_reserve(
+        &machine,
+        1,
+        checkpoint_budget((&inputs.hp, inputs.verify_window), asked.slot_ctx)?,
     )?;
     let plan = plan_on(
         &machine,
@@ -2031,7 +2088,105 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, DraftWord, images_refuse_draft, parse_args};
+    use super::{
+        Args, DraftWord, checkpoint_budget, images_refuse_draft, parse_args, reserve_checkpoints_of,
+    };
+    use bloomery_gpu_gates::residency38::{check_reserve, checkpoints_reserved};
+    use model::arch::delta_mla::Situ;
+    use model::arch::inkling2::hparams::{Dialect, Hparams, Loop};
+    use model::placement::{Host, Machine, Node};
+
+    /// A looped file of three stored layers (windowed, windowless, windowed) whose last two run
+    /// twice: five visits (layers 0, 1, 2, 1, 2), three of them windowed (0, 2, 2); two key heads
+    /// of 128 values under a window of 1,024.
+    fn looped() -> Hparams {
+        Hparams {
+            dialect: Dialect::Unsloth,
+            n_blocks: 5,
+            n_layer: 3,
+            n_embd: 256,
+            n_head: vec![8; 3],
+            n_head_kv: vec![2; 3],
+            head_dim: 128,
+            rms_eps: 1e-6,
+            n_ctx_train: 8192,
+            n_vocab: 512,
+            n_vocab_unpadded: 500,
+            n_expert: 8,
+            n_used: vec![4; 3],
+            expert_ff: vec![64; 3],
+            weights_scale: 1.0,
+            softcap: 30.0,
+            situ: Situ {
+                gate_beta: 1.0,
+                value_beta: 1.0,
+            },
+            d_rel: 8,
+            extent: 4096,
+            qk_clip: 100.0,
+            rel_clip: 100.0,
+            log_floor: 8192,
+            log_alpha: 0.1,
+            conv: 4,
+            swa: 1024,
+            windowed: vec![true, false, true],
+            block: 4,
+            loop_: Some(Loop {
+                core_start: 1,
+                core_end: 3,
+                passes: 2,
+                gate_rank: 4,
+            }),
+            defaults: Vec::new(),
+        }
+    }
+
+    /// A machine with a host and no card: the reserve's row is all these tests read.
+    fn bare() -> Machine {
+        Machine {
+            cards: Vec::new(),
+            tiers: Vec::new(),
+            nodes: vec![Node {
+                host: Host {
+                    usable_bytes: 0,
+                    reserves: Vec::new(),
+                },
+                unified: None,
+            }],
+        }
+    }
+
+    /// The plan's machine counts the host slots the load's sequence pins for its checkpoints: two
+    /// points of the body's price (the conv rings of five visits, the K and V window rows of
+    /// three, 1,023 keys of two key heads), at a context the rings exist in. Under the rings'
+    /// rows nothing of the planes is copied, so a plan made at a short context reserves less,
+    /// and the load's check at a longer one refuses it by name. Mutants: no reserve declared
+    /// (the first assertion reads 0); the price without the window rows (the point is the conv
+    /// rings alone); the reserve priced at a context other than the load's (the check passes
+    /// where it must refuse).
+    #[test]
+    fn the_plan_counts_the_host_slots_a_sequence_pins_for_its_checkpoints() {
+        let hp = looped();
+        let conv_per_visit = chain::linear::Ring::with_pass(4, runtime::stores::PASS_ROWS)
+            .values(2 * 2 * 128 + 2 * 256) as u64
+            * 4;
+        let window = 3 * 2 * 2 * 1023 * 128 * 2;
+        let point = 5 * conv_per_visit + window;
+        let mut machine = bare();
+        reserve_checkpoints_of(&mut machine, (&hp, None), 4096).expect("a reserve");
+        assert_eq!(checkpoints_reserved(&machine), 2 * point);
+        assert_eq!(
+            checkpoint_budget((&hp, None), 4096).expect("a budget"),
+            2 * point
+        );
+        check_reserve(&machine, 1, 2 * point).expect("the load pins what the plan counted");
+        // At 1,536 positions no visit rings: a point is the conv rings alone.
+        let mut short = bare();
+        reserve_checkpoints_of(&mut short, (&hp, None), 1536).expect("a reserve");
+        assert_eq!(checkpoints_reserved(&short), 2 * 5 * conv_per_visit);
+        let e = check_reserve(&short, 1, 2 * point).expect_err("a plan made for a smaller context");
+        assert!(e.to_string().contains("the plan's machine reserves"), "{e}");
+    }
 
     fn args(flags: &[&str]) -> Vec<String> {
         flags.iter().map(|f| (*f).to_owned()).collect()

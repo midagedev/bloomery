@@ -8,7 +8,14 @@
 //! ever read, reused or freed under a copy in flight. A cut is planned when
 //! the model is cut and carried out at the body's next device call
 //! ([`Checkpoints::apply`]), since a cut has no stream; a take carries out
-//! a waiting cut first.
+//! a waiting cut first. The one exception is a take of window rows
+//! ([`RingWindow`]): its rows (the bulk of the bytes) are copied on the
+//! checkpoints' own lane stream, enqueued not by the take but at the body's next
+//! launch ([`Checkpoints::kick`]), behind the engine stream's work the take
+//! recorded, and not waited for. The take returns at once; the call that took the
+//! point reads its logits before the one device-to-host copy engine is busy with
+//! the rows, and the engine's next launches run beside them
+//! ([`Checkpoints::fence`], [`Checkpoints::land`]).
 //!
 //! A prompt group's inner marks are taken store by store: a take opened
 //! before the group ([`Checkpoints::open_take`]) gets each store's copy
@@ -41,6 +48,15 @@
 //! copies ([`Checkpoints::take_with`], [`Checkpoints::apply_with`]); the f32 stores' calls
 //! ([`Checkpoints::take`], [`Checkpoints::apply`]) refuse by name a checkpoint made with
 //! them, and so does everything that reads a point's slot as f32s alone (a saved state).
+//!
+//! The take's rows are on the lane until the body says it may write them: a ring takes a write
+//! of position `q` at row `q mod rows`, which holds position `q - rows`, so a point at `at`
+//! (keys `at - window + 1 ..= at`) keeps its rows through every write below `at + reach` (the
+//! reach is [`runtime::stores::ring_cut_reach`]) and loses them to the write at it. The body
+//! calls [`Checkpoints::fence`] with the end of each step, pass or verify before launching it;
+//! a call that stays under the reach runs beside the copy, any other waits for it. Every read
+//! of the slot ([`Checkpoints::apply_with`], the next take) lands the copy first, so the slot's
+//! position (`Slot::holds`) is set where the copy is known finished.
 //!
 //! A state's byte form, what a slot file carries, is [`bytes`]'; a restore
 //! from it onto a model, read as it is put, is [`restore`]'s skeleton.
@@ -119,7 +135,7 @@ impl RingWindow {
     }
 
     /// Refused by name unless the copy moves something and the ring holds the window.
-    fn check(&self) -> Result<(), GpuError> {
+    pub(crate) fn check(&self) -> Result<(), GpuError> {
         let RingWindow {
             planes,
             n_kv,
@@ -181,6 +197,33 @@ impl RingWindow {
     }
 }
 
+/// A window take whose rows are on the lane's stream and not waited for: the slot they fill, the
+/// position of the point, and the event the lane records after the last of them.
+struct Inflight {
+    slot: usize,
+    at: u32,
+    done: CudaEvent,
+}
+
+/// A window take whose rows are not enqueued yet: the stores' copies and an event after them are on
+/// the engine stream, and the rows go to the lane at the next [`Checkpoints::kick`], which the body
+/// calls before its next launch (with [`Checkpoints::fence`]). The slot they fill, the position of
+/// the point, and the event the lane waits for (the pass that wrote the rows, the stores' copies).
+struct Deferred {
+    slot: usize,
+    at: u32,
+    ready: CudaEvent,
+}
+
+/// What the lane's takes did: how many went to it, and how many times a call that needed the
+/// slot ([`Checkpoints::fence`], [`Checkpoints::land`]) found the copy not yet finished and
+/// waited. Waits near the takes mean the copy was not hidden.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaneStats {
+    pub takes: u64,
+    pub waited: u64,
+}
+
 /// A take opened inside a prompt group ([`Checkpoints::open_take`]): the
 /// mark it is of, its slot, and which stores' copies are enqueued. Sealed or
 /// abandoned, never dropped: a take neither seals is a slot holding nothing
@@ -211,6 +254,13 @@ pub struct Checkpoints {
     lens: Vec<usize>,
     /// The window rows each point holds beside the stores, or none.
     win: Option<RingWindow>,
+    /// The stream a take's window rows are copied on, made with the checkpoints; none with no
+    /// window.
+    lane: Option<Arc<CudaStream>>,
+    /// The take whose window rows are on the lane, not waited for ([`Checkpoints::land`]).
+    deferred: Option<Deferred>,
+    inflight: Option<Inflight>,
+    lane_stats: LaneStats,
     slots: Vec<Slot>,
     /// The ledger's points and the slot each fills, ascending by position:
     /// the ledger's own map, kept beside it from what its calls return.
@@ -345,6 +395,7 @@ impl Checkpoints {
         let cap = seqstate::capacity(budget, bytes).map_err(refused)?;
         let ledger = Ledger::new(cap, every).map_err(refused)?;
         let planes = win.as_ref().map_or((0, 0), |w| (w.planes, w.plane_len()));
+        let lane = win.as_ref().map(|_| ctx.new_stream()).transpose()?;
         let slots = (0..cap)
             .map(|_| {
                 let bufs = lens
@@ -365,6 +416,10 @@ impl Checkpoints {
             ledger: Some(ledger),
             lens,
             win,
+            lane,
+            deferred: None,
+            inflight: None,
+            lane_stats: LaneStats::default(),
             slots,
             points: Vec::new(),
             open: 0,
@@ -387,6 +442,10 @@ impl Checkpoints {
             ledger: None,
             lens: Vec::new(),
             win: None,
+            lane: None,
+            deferred: None,
+            inflight: None,
+            lane_stats: LaneStats::default(),
             slots: Vec::new(),
             points: Vec::new(),
             open: 0,
@@ -579,6 +638,10 @@ impl Checkpoints {
         let Some(cut) = self.ledger.as_ref().and_then(Ledger::pending) else {
             return Ok(());
         };
+        // A restore reads a slot a window copy may still be filling, and writes rows that copy
+        // may still be reading: the copy a take left waiting is enqueued, and it waits for it.
+        self.kick(planes)?;
+        self.land()?;
         self.check(stores)?;
         self.check_planes(planes)?;
         match cut {
@@ -622,7 +685,10 @@ impl Checkpoints {
     /// [`Checkpoints::take`] of checkpoints that hold window rows: the copy also takes each
     /// plane's rows of the keys below `at` ([`RingWindow`]). `planes` are the
     /// [`RingWindow::planes`] planes, whole, in a fixed order the restore ([`Checkpoints::apply_with`])
-    /// repeats.
+    /// repeats. The stores are waited for as ever; the window rows are not: they are on the
+    /// lane's stream, behind the engine stream's work so far, when the call returns. The caller
+    /// fences every later write ([`Checkpoints::fence`]) and the slot lands at the next read
+    /// of it ([`Checkpoints::land`]).
     pub fn take_with(
         &mut self,
         stream: &CudaStream,
@@ -631,6 +697,9 @@ impl Checkpoints {
         planes: &mut [&mut DeviceBuffer<u16>],
     ) -> Result<Take, GpuError> {
         self.unread("a take")?;
+        // The ledger may hand this take the slot the last one is filling.
+        self.kick(planes)?;
+        self.land()?;
         self.apply_with(stream, stores, planes)?;
         self.check(stores)?;
         self.check_planes(planes)?;
@@ -1015,9 +1084,12 @@ impl Checkpoints {
         }
     }
 
-    /// `stores`, which hold position `at`, into slot `slot`'s buffers; waits
-    /// for the copies. The slot holds `at` once every copy has finished, and
-    /// nothing from the first enqueue on until then.
+    /// `stores`, which hold position `at`, into slot `slot`'s buffers. The stores' copies are
+    /// waited for before a take with no window returns and the slot holds `at` once every copy
+    /// has finished (nothing from the first enqueue on until then). With a window the rows are
+    /// enqueued on the lane behind the engine stream's work (the stores' copies included) and
+    /// the slot holds `at` when they land ([`Checkpoints::land`]); an enqueue that fails waits
+    /// for what was enqueued on both streams before it is returned.
     fn copy_into(
         &mut self,
         stream: &CudaStream,
@@ -1026,6 +1098,7 @@ impl Checkpoints {
         (stores, planes): (&[&mut DeviceBuffer<f32>], &[&mut DeviceBuffer<u16>]),
     ) -> Result<(), GpuError> {
         let win = self.win;
+        let lane = self.lane.clone();
         let dst = self.slots.get_mut(slot).ok_or(GpuError::State {
             what: WHAT,
             missing: "the checkpoint's slot",
@@ -1033,25 +1106,138 @@ impl Checkpoints {
         dst.holds = None;
         let mut sent: Result<(), GpuError> = Ok(());
         for (s, h) in stores.iter().zip(dst.bufs.iter_mut()) {
-            // SAFETY: the stream is synchronized below before this returns,
-            // whether or not every copy was enqueued, and `h` is neither
-            // read nor freed before then: the slots are only touched through
-            // `&mut self`.
+            // SAFETY: the stream is synchronized below, or the lane's event waited for
+            // ([`Checkpoints::land`]), before `h` is read or freed, whether or not every copy
+            // was enqueued: the slots are only touched through `&mut self`.
             sent = unsafe { s.copy_to_pinned_host_async(stream, h) }.map_err(GpuError::from);
             if sent.is_err() {
                 break;
             }
         }
+        let mut ready = None;
         if sent.is_ok()
             && let Some(win) = &win
         {
-            sent = take_window(stream, win, at, planes, &mut dst.wins);
+            sent = match &lane {
+                // The rows wait for the body's next launch ([`Checkpoints::kick`]): only the event
+                // after the pass and the stores' copies is recorded here.
+                Some(_) => stream
+                    .record_event(None)
+                    .map(|e| ready = Some(e))
+                    .map_err(GpuError::from),
+                None => take_window(stream, win, at, planes, &mut dst.wins),
+            };
         }
+        if let (Ok(()), Some(ready)) = (&sent, ready) {
+            // The stream stays unsynchronized: nothing reads the slot before its rows landed.
+            self.deferred = Some(Deferred { slot, at, ready });
+            return Ok(());
+        }
+        let lane_synced = lane.as_ref().map(|l| l.synchronize()).transpose();
         let synced = stream.synchronize();
         sent?;
+        lane_synced?;
         synced?;
         dst.holds = Some(at);
         Ok(())
+    }
+
+    /// The window rows of the last take go to the lane: behind the pass and the stores' copies the
+    /// take recorded (`ready`), as [`Checkpoints::land`]'s copy. The body calls it before the next
+    /// launch of the engine stream, after the readbacks the call's caller made (a prompt's logits
+    /// row), so the one device-to-host copy engine is not busy with the rows when they ask for it.
+    /// Nothing when no take waits. A copy that cannot be enqueued leaves no point: the checkpoints
+    /// are cleared and the error is returned.
+    pub fn kick(&mut self, planes: &[&mut DeviceBuffer<u16>]) -> Result<(), GpuError> {
+        let Some(Deferred { slot, at, ready }) = self.deferred.take() else {
+            return Ok(());
+        };
+        let (Some(lane), Some(win)) = (self.lane.clone(), self.win) else {
+            return Err(GpuError::State {
+                what: WHAT,
+                missing: "a lane for the deferred window copy",
+            });
+        };
+        self.check_planes(planes)?;
+        let dst = self.slots.get_mut(slot).ok_or(GpuError::State {
+            what: WHAT,
+            missing: "the checkpoint's slot",
+        })?;
+        match lane_window(&lane, &ready, &win, at, planes, &mut dst.wins) {
+            Ok(done) => {
+                self.inflight = Some(Inflight { slot, at, done });
+                self.lane_stats.takes += 1;
+                Ok(())
+            }
+            Err(e) => {
+                // What was enqueued is waited for before the slot is read or freed.
+                let waited = lane.synchronize();
+                self.clear();
+                waited?;
+                Err(e)
+            }
+        }
+    }
+
+    /// The position of the take whose window rows wait for [`Checkpoints::kick`], if one does.
+    #[must_use]
+    pub fn deferred(&self) -> Option<u32> {
+        self.deferred.as_ref().map(|d| d.at)
+    }
+
+    /// The window copy of the last take finished, and its slot recorded as holding its position:
+    /// waits for the lane's event (`waited` in [`LaneStats`] counts a wait that found the copy
+    /// still running). Nothing when no copy is in flight. A copy that failed leaves no point:
+    /// the checkpoints are cleared and the error is returned.
+    pub fn land(&mut self) -> Result<(), GpuError> {
+        let Some(Inflight { slot, at, done }) = self.inflight.take() else {
+            return Ok(());
+        };
+        let running = matches!(done.query(), Ok(false));
+        if let Err(e) = done.synchronize() {
+            self.clear();
+            return Err(e.into());
+        }
+        self.lane_stats.waited += u64::from(running);
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.holds = Some(at);
+        }
+        Ok(())
+    }
+
+    /// Called before the body launches work that writes the ring rows of positions below `end`
+    /// (a step, a pass, a verify): lands the window copy in flight when that work reaches
+    /// [`runtime::stores::ring_cut_reach`] past the copy's point, the first write that takes a
+    /// row the point keeps (position `at + reach` at row `(at + reach) mod rows` holds
+    /// position `at + reach - rows`, the oldest key of the point); a call that ends below it
+    /// leaves the copy running beside it. Nothing with no copy in flight.
+    pub fn fence(&mut self, end: u32) -> Result<(), GpuError> {
+        if self.deferred.is_some() {
+            return Err(GpuError::State {
+                what: WHAT,
+                missing: "the deferred window copy enqueued (kick) before the fence",
+            });
+        }
+        let (Some(f), Some(win)) = (&self.inflight, &self.win) else {
+            return Ok(());
+        };
+        let reach = runtime::stores::ring_cut_reach(win.rows as u64, win.window as u64);
+        if u64::from(end) > u64::from(f.at) + reach {
+            self.land()?;
+        }
+        Ok(())
+    }
+
+    /// The position of the window copy in flight, if one is.
+    #[must_use]
+    pub fn in_flight(&self) -> Option<u32> {
+        self.inflight.as_ref().map(|f| f.at)
+    }
+
+    /// What the lane's takes did ([`LaneStats`]).
+    #[must_use]
+    pub fn lane_stats(&self) -> LaneStats {
+        self.lane_stats
     }
 
     /// Every checkpoint dropped and no cut waiting: the model is empty. The
@@ -1186,8 +1372,8 @@ pub fn prompt_marked<B: Marked>(
 }
 
 impl Drop for Checkpoints {
-    /// With a take open, its copies may still write its slot, and a save's
-    /// point copy may still read them: the context is waited for before the
+    /// With a take open, its copies may still write its slot, a window copy may be on the lane
+    /// and a save's point copy may still read them: the context is waited for before the
     /// slots are freed, under the device's capture
     /// lock ([`crate::capsync::ctx_sync_in_drop`], which a drop path calls
     /// because it must not panic).
@@ -1197,7 +1383,7 @@ impl Drop for Checkpoints {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty();
-        if self.open > 0 || reading {
+        if self.open > 0 || reading || self.inflight.is_some() || self.deferred.is_some() {
             let _ = crate::capsync::ctx_sync_in_drop(&self.ctx, "Checkpoints::drop");
         }
     }
@@ -1225,6 +1411,23 @@ fn put_slot(
     sent?;
     synced?;
     Ok(())
+}
+
+/// [`take_window`] on `lane`, behind the work the engine stream held when `ready` was recorded
+/// (the pass that wrote the rows, the stores' copies of the same take): the lane waits for
+/// `ready` and records the event a caller lands on after the last copy. Nothing is waited for
+/// here.
+fn lane_window(
+    lane: &CudaStream,
+    ready: &CudaEvent,
+    win: &RingWindow,
+    at: u32,
+    planes: &[&mut DeviceBuffer<u16>],
+    wins: &mut [PinnedHostBuffer<u16>],
+) -> Result<CudaEvent, GpuError> {
+    lane.wait(ready)?;
+    take_window(lane, win, at, planes, wins)?;
+    Ok(lane.record_event(None)?)
 }
 
 /// `planes`' window rows of the point at `at` into the slot's `wins`, one 2-D copy a run
@@ -1785,6 +1988,17 @@ mod tests {
                     .expect("a take with its planes")
             };
             assert!(matches!(take, Take::Copy { .. }), "{take:?}");
+            assert_eq!((c.deferred(), c.in_flight()), (Some(at32), None), "at {at}");
+            {
+                let lent: Vec<&mut DeviceBuffer<u16>> = planes.iter_mut().collect();
+                c.kick(&lent).expect("the rows go to the lane");
+            }
+            assert_eq!((c.deferred(), c.in_flight()), (None, Some(at32)), "at {at}");
+            // The body's fence before a launch that writes past the ring's slack: the rows
+            // are on the lane until it lands them.
+            c.fence(at32 + 30)
+                .expect("the copy lands before the later writes");
+            assert_eq!(c.in_flight(), None, "at {at}");
             for (p, v) in planes.iter_mut().zip(&later) {
                 p.copy_from_host(&stream, v).expect("later writes");
             }
@@ -1830,5 +2044,250 @@ mod tests {
             .expect_err("a read of a point of planes as stores");
         assert!(read.to_string().contains("hold window rows"), "{read}");
         assert!(c.adopt(9, &[0.0; 3]).is_err());
+    }
+
+    /// A window take returns while its rows drain, and a write that would take them waits for
+    /// the copy: the lane stream is held shut, a point of 2 planes is taken at 20 over a ring of
+    /// 12 rows and a window of 8 keys (the reach 5, [`runtime::stores::ring_cut_reach`]) and the
+    /// call returns with the copy in flight (the hold opens 1.5 s later, from another thread,
+    /// so a take that waited would return after it); a fence at the reach leaves the copy
+    /// running and the slot unlanded, a fence one past it waits for the hold, lands the slot at
+    /// its position, and only then are the later writes made, so the restore gives the rows the
+    /// point was taken with. Mutants, each red on the box: a take that synchronizes the lane
+    /// (it returns after the hold opens), a fence that lands at the reach itself (the same), a
+    /// fence that never lands or never waits (the restore reads the later rows).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_window_take_returns_while_its_rows_drain() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        const ROWS: usize = 12;
+        const HEAD: usize = 4;
+        const HEADS: usize = 2;
+        const AT: usize = 20;
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let win = RingWindow {
+            planes: 2,
+            n_kv: HEADS,
+            head: HEAD,
+            rows: ROWS,
+            window: 8,
+        };
+        let tag = |i: usize, h: usize, p: usize, e: usize| (p * 64 + i * 16 + h * 4 + e) as u16;
+        let written = |upto: usize| -> Vec<Vec<u16>> {
+            (0..2)
+                .map(|i| {
+                    let mut v = vec![0u16; HEADS * ROWS * HEAD];
+                    for p in 0..upto {
+                        for h in 0..HEADS {
+                            for e in 0..HEAD {
+                                v[(h * ROWS + p % ROWS) * HEAD + e] = tag(i, h, p, e);
+                            }
+                        }
+                    }
+                    v
+                })
+                .collect()
+        };
+        let (before, later) = (written(AT), written(AT + 30));
+        let mut c =
+            Checkpoints::sequence_windowed(&ctx, vec![3], win, 512, 0).expect("checkpoints");
+        let mut planes: Vec<DeviceBuffer<u16>> = before
+            .iter()
+            .map(|v| DeviceBuffer::from_host(&stream, v).expect("a plane"))
+            .collect();
+        let mut conv = DeviceBuffer::from_host(&stream, &[1.0f32, 2.0, 3.0]).expect("a conv");
+        stream.synchronize().expect("the planes are in");
+        let lane = Arc::clone(c.lane.as_ref().expect("a lane with a window"));
+        let hold = hold::Hold::on(&lane).expect("a held lane");
+        let opened = AtomicBool::new(false);
+        let at = AT as u32;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(1_500));
+                opened.store(true, Ordering::Release);
+                hold.open();
+            });
+            let take = {
+                let mut lent: Vec<&mut DeviceBuffer<u16>> = planes.iter_mut().collect();
+                c.take_with(&stream, at, &mut [&mut conv], &mut lent)
+                    .expect("a take with its planes")
+            };
+            assert!(matches!(take, Take::Copy { .. }), "{take:?}");
+            assert!(
+                !opened.load(Ordering::Acquire),
+                "the take returned only after the lane ran: it waited for its rows"
+            );
+            assert_eq!(
+                (c.deferred(), c.in_flight(), c.lane_stats().takes),
+                (Some(at), None, 0),
+                "a take enqueues nothing on the lane"
+            );
+            {
+                let lent: Vec<&mut DeviceBuffer<u16>> = planes.iter_mut().collect();
+                c.kick(&lent).expect("the rows go to the lane");
+            }
+            assert!(
+                !opened.load(Ordering::Acquire),
+                "the kick returned only after the lane ran: it waited for its rows"
+            );
+            assert_eq!((c.deferred(), c.in_flight()), (None, Some(at)));
+            assert!(c.slots.iter().all(|s| s.holds.is_none()), "unlanded");
+            // The pass at the point appends rows up to the reach and no further.
+            c.fence(at + 5).expect("a fence at the reach");
+            assert!(
+                !opened.load(Ordering::Acquire) && c.in_flight() == Some(at),
+                "a write that reaches no kept row waited for the copy"
+            );
+            c.fence(at + 6).expect("a fence past the reach");
+            assert!(
+                opened.load(Ordering::Acquire),
+                "a write that takes a kept row did not wait for the copy"
+            );
+            assert_eq!(c.in_flight(), None);
+            assert!(
+                c.slots.iter().any(|s| s.holds == Some(at)),
+                "the slot holds its position once landed"
+            );
+        });
+        assert_eq!(
+            c.lane_stats(),
+            LaneStats {
+                takes: 1,
+                waited: 1
+            }
+        );
+        for (p, v) in planes.iter_mut().zip(&later) {
+            p.copy_from_host(&stream, v).expect("later writes");
+        }
+        c.cut(at, at + 30).expect("a cut to the point");
+        {
+            let mut lent: Vec<&mut DeviceBuffer<u16>> = planes.iter_mut().collect();
+            c.apply_with(&stream, &mut [&mut conv], &mut lent)
+                .expect("a restore with its planes");
+        }
+        let kept: Vec<usize> = (0..7).map(|k| (AT + 12 * 4 - 7 + k) % ROWS).collect();
+        for (i, plane) in planes.iter().enumerate() {
+            let got = plane.to_host_vec(&stream).expect("a plane");
+            let mut want = later[i].clone();
+            for h in 0..HEADS {
+                for &r in &kept {
+                    let at_ = (h * ROWS + r) * HEAD;
+                    want[at_..at_ + HEAD].copy_from_slice(&before[i][at_..at_ + HEAD]);
+                }
+            }
+            assert_eq!(got, want, "plane {i}");
+        }
+    }
+
+    /// The lane's copy follows the engine stream's pending work: the engine stream is held shut,
+    /// plane 0 is zeroed behind the hold, and a point taken then returns with its copy in flight
+    /// (the hold opens 1.5 s later, from another thread). Once the hold has opened and the copy
+    /// landed, the restore gives plane 0's kept rows as zeros, what the stream's last work left,
+    /// and plane 1's as it stood. Mutant, red on the box: a lane that does not wait for the
+    /// engine stream's event copies the rows the zeroing had not yet reached (plane 0 restores
+    /// its old rows).
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_held_a_window_take_follows_the_engine_streams_pending_work() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        const ROWS: usize = 12;
+        const HEAD: usize = 4;
+        const HEADS: usize = 2;
+        const AT: usize = 20;
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let win = RingWindow {
+            planes: 2,
+            n_kv: HEADS,
+            head: HEAD,
+            rows: ROWS,
+            window: 8,
+        };
+        let tag = |i: usize, h: usize, p: usize, e: usize| (1 + p * 64 + i * 16 + h * 4 + e) as u16;
+        let written = |upto: usize| -> Vec<Vec<u16>> {
+            (0..2)
+                .map(|i| {
+                    let mut v = vec![0u16; HEADS * ROWS * HEAD];
+                    for p in 0..upto {
+                        for h in 0..HEADS {
+                            for e in 0..HEAD {
+                                v[(h * ROWS + p % ROWS) * HEAD + e] = tag(i, h, p, e);
+                            }
+                        }
+                    }
+                    v
+                })
+                .collect()
+        };
+        let (before, later) = (written(AT), written(AT + 30));
+        let mut c =
+            Checkpoints::sequence_windowed(&ctx, vec![3], win, 512, 0).expect("checkpoints");
+        let mut planes: Vec<DeviceBuffer<u16>> = before
+            .iter()
+            .map(|v| DeviceBuffer::from_host(&stream, v).expect("a plane"))
+            .collect();
+        let mut conv = DeviceBuffer::from_host(&stream, &[1.0f32, 2.0, 3.0]).expect("a conv");
+        stream.synchronize().expect("the planes are in");
+        let hold = hold::Hold::on(&stream).expect("a held engine stream");
+        planes[0]
+            .zero_raw(&stream)
+            .expect("a zeroing behind the hold");
+        let opened = AtomicBool::new(false);
+        let at = AT as u32;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(1_500));
+                opened.store(true, Ordering::Release);
+                hold.open();
+            });
+            let take = {
+                let mut lent: Vec<&mut DeviceBuffer<u16>> = planes.iter_mut().collect();
+                c.take_with(&stream, at, &mut [&mut conv], &mut lent)
+                    .expect("a take with its planes")
+            };
+            assert!(matches!(take, Take::Copy { .. }), "{take:?}");
+            assert!(
+                !opened.load(Ordering::Acquire),
+                "the take returned only after the engine stream ran: it waited for its rows"
+            );
+            assert_eq!(c.deferred(), Some(at));
+            {
+                let lent: Vec<&mut DeviceBuffer<u16>> = planes.iter_mut().collect();
+                c.kick(&lent).expect("the rows go to the lane");
+            }
+            assert!(
+                !opened.load(Ordering::Acquire),
+                "the kick returned only after the engine stream ran: it waited for its rows"
+            );
+            assert_eq!(c.in_flight(), Some(at));
+            c.fence(at + 6).expect("a fence past the reach");
+            assert!(opened.load(Ordering::Acquire), "the fence did not wait");
+        });
+        for (p, v) in planes.iter_mut().zip(&later) {
+            p.copy_from_host(&stream, v).expect("later writes");
+        }
+        c.cut(at, at + 30).expect("a cut to the point");
+        {
+            let mut lent: Vec<&mut DeviceBuffer<u16>> = planes.iter_mut().collect();
+            c.apply_with(&stream, &mut [&mut conv], &mut lent)
+                .expect("a restore with its planes");
+        }
+        let kept: Vec<usize> = (0..7).map(|k| (AT + 12 * 4 - 7 + k) % ROWS).collect();
+        for (i, plane) in planes.iter().enumerate() {
+            let got = plane.to_host_vec(&stream).expect("a plane");
+            let mut want = later[i].clone();
+            for h in 0..HEADS {
+                for &r in &kept {
+                    let at_ = (h * ROWS + r) * HEAD;
+                    if i == 0 {
+                        want[at_..at_ + HEAD].fill(0);
+                    } else {
+                        want[at_..at_ + HEAD].copy_from_slice(&before[i][at_..at_ + HEAD]);
+                    }
+                }
+            }
+            assert_eq!(got, want, "plane {i}");
+        }
     }
 }

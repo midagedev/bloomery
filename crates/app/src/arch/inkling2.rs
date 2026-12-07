@@ -56,6 +56,11 @@ impl Keep for Body {
             .map_or_else(|_| Kept::rule(n, m.pos(), 0), |b| b.kept(n, m.pos()))
     }
 
+    /// [`Body::past`].
+    fn past(m: &GpuModel<Body>, n: u32) -> Option<u32> {
+        m.body(WHAT).ok()?.past(n, m.pos())
+    }
+
     /// [`cut_checkpointed`]: back to empty at 0 — a reset; else the model's rollback, which the
     /// body takes by position or from a checkpoint and refuses by name elsewhere.
     fn cut(m: &mut GpuModel<Body>, n: u32) -> Result<(), GpuError> {

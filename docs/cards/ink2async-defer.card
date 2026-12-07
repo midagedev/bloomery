@@ -1,0 +1,45 @@
+# Inkling 2 Mini on the 5090: the checkpoint's window rows enqueued at the next launch, behind the prompt's logits read (round ink2async,
+# second build). Base = main at c75347b8c (the 160 cuMemcpy2DAsync calls and a stream synchronize inside the take), changed = this tree (the
+# take records an event; the rows go to the lane stream at the body's next launch fence, Checkpoints::kick, after the call's logits row has
+# been read; the conv rings stay on the engine stream behind the pass).
+# [measured] the first build (lane enqueue inside the take) moved nothing: pp512 -0.26 % +- 0.29 % (docs/cards/ink2async.card). The nsys trace
+# of both trees (docs/cards/ink2async-nsys.card, tools/ref/ink2async-nsys.sh, D=512 n_predict 8, first request of a fresh server): the 160 window
+# copies keep the single device-to-host copy engine busy 6,021 us (base 6,019 us; 27.8 GB/s), the host's 160 calls take 488 us (456 us base),
+# no kernel runs while they do, and the prompt's logits row (804,096 B, a synchronous pageable read) starts at +6,088 us, the moment the
+# window copies end: the host sits 5,691 us in that read (base: 5,635 us in the stream synchronize). The engine stream is idle 7,557 us (base
+# 7,564 us) between the pass's last kernel and the first decode step's kernel. The first build hid the copy from nothing: the copy is the last
+# work of the prompt and the prompt ends in a read that queues behind it.
+# [derived] the lever: kick after the read. The prompt's wall (79.12 ms at the base's 6,471.07 tok/s, 512 ids) loses the copy engine's 6.02 ms; the
+# host's 160 calls (0.46 ms) land in the first decode step's fence, outside prompt_ms (it ends at the logits read, genloop.rs: "the prompt phase
+# ends when the first token's logits are out"). 79.12 - 6.02 = 73.10 ms = 7,004 tok/s, +8.2 %; if the enqueue stayed inside the timer, 73.56 ms
+# = +7.6 %; the first decode step's own logits read waits for the copy only when the copy outlasts the step: 6.0 ms of copy from the fence
+# against a ~5.8 ms step launched 0.5 ms later, so 0 .. 0.2 ms, outside pp. The band is the lead's +7.2..+8.1 %.
+# [derived] resource timeline a request at D=512 (ms): SM pass 72.5 (then idle 0 in the changed tree until the first step; 7.56 in the base),
+# host CPU 0.46 enqueue (changed: after the read; base: before it), copy engine 6.02 (changed: under the first decode step's SM time, 5.8;
+# base: alone before the read), PCIe = the copy engine's, DRAM 168 MB under it, NVMe 0. Base wall = SM + copy engine; changed wall = SM.
+# D=4096 rides in the same call: 6.02 ms of a 620 ms prompt (6,607 tok/s) = +0.97 % [derived], outside the ruler (+-0.16 % at 4 rounds), read
+# beside the card's term, not part of it.
+kind: ab
+question: does enqueueing the checkpoint's window rows after the prompt's logits read take the copy out of the Mini's pp512 (+7.2..+8.1 %
+  over the base tree), the lane's copy running under the first decode step?
+term: pp tok/s @ P=512, depth 0, RTX 5090, bloomery-serve inkling2 Inkling-2-Mini-UD-Q4_K_XL at the serving defaults (no --ctx-size, no
+  --place, no lever), one fresh server a row, cache_prompt off, timings prompt_per_second; (changed - base) / base, tree
+  bloomery-ink2async against bloomery-ink2async-base (main c75347b8c)
+unit: %
+predict: 7.2..8.1
+rounds: 4
+sd: 0.6 % AGENTS.md Know the ruler (same-binary SD; the effect is ten times it)
+condition: one lease on the 5090 alone (the user's ComfyUI down, the witness blocks' card line before and after with no other compute
+  process), both arms' binaries built on the box from their trees (the changed tree's build log shows Compiling bloomery-gpu), both arms at
+  the same plan line (place, ctx_max), no [cold] row (majflt 0 in the rows), depths 512 and 4096 in one call, arms alternating a round with
+  the order rotated; gate-gpu-lib (the deferral's held clause: a take enqueues nothing on the lane) and gate-inkling2-serve at the fixture tier
+  green at the changed tree first, and the untimed nsys table (tools/ref/ink2async-nsys.sh) showing the logits read ahead of the window copies
+decide-in: land the deferral with part 1's lane (the lead splits the hunks); the remaining terms are the first decode step's stretch (0 .. 0.2
+  ms) and the 0.46 ms enqueue now in that step's fence; next lever: copy only the valid rows, min(at, 1,023) a head (80 calls and ~86 MB at
+  D=512 [derived]), which shortens the copy under a shorter first step
+decide-below: under +7.2 %: read the nsys table of the changed tree first (the logits read must start tens of us after the last kernel and the
+  window copies after it, a copy that starts before the read means a fence ran earlier than the read); a pp within +3 % means the copy is
+  still ahead of the read, +3..+7.2 % means the enqueue (0.46 ms of host) or a wait on the lane is inside the timer, and the fewer-calls lever
+  goes first
+decide-above: over +8.1 % (the no-copy bound is the base's 79.12 ms less 6.02 = +8.2 %): the base arm read below its 6,471.07 of the
+  previous sitting; compare the arm means against it before trusting the gap, and rerun at 6 rounds; no code change follows

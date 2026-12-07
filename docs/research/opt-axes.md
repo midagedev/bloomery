@@ -120,7 +120,7 @@ A quant that does not reduce bytes predicts 0. NVFP4 at 4.5 bpw equals Q4_K (144
 | Fills vs hits | `nvtier` `step_fills`, `step_hits`, `misses`, `mapping_reads`, `buffered_reads` |
 | Page faults and engram cold rows | `stat step` `majflt`, `minflt`, `eng_cold`, `eng_warm`, `eng_direct` |
 | Experts read again because the host page was gone | `residency pass` `rereads`, `reread_bytes`, `faulting`, `unresident` |
-| Prompt-cache hits | `cache reuse` `ask` vs `kept`; `cache load` `common`, `kept`; `cache skip` `why` |
+| Prompt-cache hits | `cache reuse` `ask` vs `kept` (and, on an Inkling 2 checkpoint restore, `past`: the positions the window rings were written past the point); `cache load` `common`, `kept`; `cache skip` `why` |
 | Draft acceptance | `draft summary` `accepts` / `proposals`; `mtp window` `accepted` vs `width`; `mtp summary` `realized_e` |
 
 ### F. Locality and placement

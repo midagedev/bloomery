@@ -286,6 +286,15 @@ impl Kept {
             why: Why::Rule,
         }
     }
+
+    /// How far past the restored point a body's stores were written, `written` being the one
+    /// past the highest position any step or pass wrote to them: where the cut restores a
+    /// checkpoint ([`Why::Checkpoint`]), `written` less the point (0 when the last write was the
+    /// point's own); `None` where it restores none. Debuggability only: it moves nothing.
+    #[must_use]
+    pub fn past(&self, written: u32) -> Option<u32> {
+        matches!(self.why, Why::Checkpoint { .. }).then(|| written.saturating_sub(self.at))
+    }
 }
 
 impl fmt::Display for Kept {
@@ -1132,6 +1141,37 @@ impl<H> Rewind<H> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Kept, Why};
+
+    /// A restore says how far past its point the stores were written: the written end less the
+    /// point where a checkpoint is copied back, none for every other cut (all held, empty, a miss,
+    /// a rule, an overrun), and 0 rather than a wrap where the end is at the point. Mutants:
+    /// `Why::Rule` or `Why::Missed` counted too; the point added to the end in place of taken
+    /// from it; the subtraction unsaturated.
+    #[test]
+    fn a_restores_past_is_the_written_end_less_its_point() {
+        let kept = |at, why| Kept {
+            asked: 4_119,
+            held: 4_120,
+            at,
+            why,
+        };
+        let restore = kept(1_636, Why::Checkpoint { lost: None });
+        assert_eq!(restore.past(4_120), Some(2_484));
+        assert_eq!(restore.past(1_636), Some(0));
+        assert_eq!(restore.past(1_000), Some(0));
+        for why in [
+            Why::Current,
+            Why::Empty,
+            Why::Missed { lost: None },
+            Why::Missed { lost: Some(900) },
+            Why::Rule,
+            Why::Overrun { point: 1_636 },
+        ] {
+            assert_eq!(kept(1_636, why).past(4_120), None, "{why:?}");
+        }
+    }
+
     /// The checkpoint budget's lever reads bytes, MiB and GiB, and refuses
     /// the rest and 0 (a named panic at [`super::host_budget`]). Mutant: a
     /// unit dropped (`1G` read as 1) or 0 taken.

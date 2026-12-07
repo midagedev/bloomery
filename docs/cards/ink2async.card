@@ -1,0 +1,46 @@
+# Inkling 2 Mini on the 5090: the checkpoint's window copy on its own stream (round ink2async). Base = main at
+# c75347b8c (the point's 167,608,320 B of window planes + 3.8 MB of conv rings copied as ~160 cuMemcpy2DAsync
+# calls and synchronized before the request goes on), changed = this tree (the planes' copy on a lane stream
+# behind an event, landed only when a later write could touch the point's rows or the host slot is read). One
+# binary each, both built on the box from their trees.
+# [derived] decomposition a request at D=512 on a fresh server (cache_prompt off): one point, at the prompt's
+# end (seqstate::marks gives the start mark only from > 0), 171,442,176 B on the Mini; the copy is serial
+# between the prompt pass and the closing step in the base tree.
+# [derived] 512 / 6,494.36 - 512 / 7,018.26 = 78.84 - 72.95 = 5.89 ms a request: the 0.4.4 re-release sitting's
+# base number against the first 0.4.4 number, which had no window copy (the cost of the copy and nothing else,
+# a rate of 171.4 MB / 5.89 ms = 29 GB/s, a PCIe 5 x16 device-to-host rate).
+# [derived] resource timeline a request at D=512 (ms; SM = the card's kernels): SM pass + closing step 72.95
+# (the no-copy number), the copy engine / PCIe 5.89 (base: after the pass, before the step; changed: under the
+# closing step, 5.3 ms [derived: 1 / 187.8 tok/s], and the decode after it), host CPU 0.3..0.8 enqueueing ~160
+# calls (2..5 us a call [derived, no measurement]) in both trees, host DRAM 171 MB written at the copy's
+# rate (under the PCIe), NVMe 0. Base wall = SM + copy; changed wall = SM + the host's enqueue + what of the copy
+# the closing step does not cover (0 .. 0.6 ms).
+# [derived] changed time 72.95 + (0.3..1.4) = 73.25..74.35 ms = 6,990..6,886 tok/s against the base's 6,494.36:
+# +7.6..+6.0 %. The no-copy bound is +8.1 % [derived: 7,018.26 / 6,494.36]; D=4096 rides in the same call and is
+# not this card's term: the copy is 5.89 ms of a 4096-id prompt's 617 ms, +0.9 % [derived], inside the ruler.
+kind: ab
+question: does the lane copy return the Mini's pp512 to within 0.3..1.4 ms of the no-copy request (+6.0..+7.6 %
+  over the base tree), the host's enqueue of the copy's calls the remaining term?
+term: pp tok/s @ P=512, depth 0, RTX 5090, bloomery-serve inkling2 Inkling-2-Mini-UD-Q4_K_XL at the serving
+  defaults (no --ctx-size, no --place, no lever), one fresh server a row, cache_prompt off, timings
+  prompt_per_second; (changed - base) / base, tree bloomery-ink2async against bloomery-ink2async-base (main c75347b8c)
+unit: %
+predict: 6.0..7.6
+rounds: 4
+sd: 0.6 % AGENTS.md Know the ruler (same-binary SD; the effect is ten times it)
+condition: one lease on the 5090 alone (the user's ComfyUI down, the witness blocks' card line before and after
+  with no other compute process), both arms' binaries built on the box from their trees (the build log shows
+  Compiling bloomery-gpu for the changed tree), both arms at the same plan line (place, ctx_max), no [cold] row
+  (majflt 0 in the rows), depths 512 and 4096 in one call, arms alternating a round with the order rotated; the
+  gate-gpu-lib window-copy tests (hw_a_window_point_restores_the_rows_a_later_write_took and the held pass) green
+  at the changed tree first, so every row restores the rows it saved
+decide-in: land the lane copy; the remaining term is the host's enqueue of ~160 calls, and the next lever is
+  fewer calls (copy only the valid rows, min(at, 1,023) a head: 80 calls and ~86 MB at D=512 [derived]) or one
+  gather kernel and one copy a plane; the bytes are no longer the wall
+decide-below: under +6.0 %: read the request's host stall first (LaneStats waited, the wall of the closing step)
+  and one nsys-gpu.sh of the prompt call; a pp within +3 % of the base means the copy still blocks the request
+  (a land at the call's end, or the lane copies running behind the step's own stream), a pp at +3..+6 % means
+  the enqueue costs more than 1.4 ms (160 calls over 5 us each), and the fewer-calls lever goes first
+decide-above: over +7.6 % (the no-copy bound is +8.1 %): the base arm read below its 6,494.36 of the
+  re-release sitting; compare the arm means against it and against the two sittings' 7,018.26 before trusting
+  the gap, and rerun at 6 rounds; no code change follows
