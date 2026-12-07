@@ -361,6 +361,14 @@ pub const fn waived(
 pub struct Row {
     pub program: Program,
     pub backend: Backend,
+    /// What starts the family as a reader types it: `--model` and the seat's word
+    /// (`serve_seats::SEATS`), `--embd-model` for the side model, or the Mac server's name.
+    pub start: &'static str,
+    /// The models the family serves on this backend, newest first, as a reader knows them. This
+    /// is the one place the page (`docs/support.md`) and `--support` take a row's name from: a
+    /// model the README's seat tables or `docs/models.md` name has a row here
+    /// ([`tests::every_model_the_docs_name_has_a_row`]).
+    pub names: &'static [&'static str],
     /// The files and directories (ending `/`) that hold the family's code on this backend: its
     /// body, its seat, its reader, and the shared seat files it runs through. An attached cell's
     /// file is one of them.
@@ -445,7 +453,8 @@ impl Row {
 /// A row: the program, the backend, its paths, and one cell an owner in the table's order (a
 /// cell left out or out of order does not build).
 macro_rules! row {
-    ($program:ident, $backend:ident, [$($path:literal),* $(,)?], {
+    ($program:ident, $backend:ident, $start:literal, [$($name:literal),+ $(,)?],
+     [$($path:literal),* $(,)?], {
         host: $host:expr,
         nvme: $nvme:expr,
         node: $node:expr,
@@ -471,6 +480,8 @@ macro_rules! row {
         Row {
             program: Program::$program,
             backend: Backend::$backend,
+            start: $start,
+            names: &[$($name),+],
             paths: &[$($path),*],
             cells: [
                 $host, $nvme, $node, $xstream, $residency, $prompt_stream, $checkpoint,
@@ -503,7 +514,7 @@ const NO_ROOMS_UNIFIED: &str =
 
 /// Every served family on every backend it serves on.
 pub const ROWS: &[Row] = &[
-    row!(Deepseek41Chain, Cuda, [
+    row!(Deepseek41Chain, Cuda, "--model ds41", ["DeepSeek-V4.1-Flash"], [
         "crates/gpu-deepseek41/",
         "crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs",
         "crates/gpu-gates/src/bin/shared/ds41_place.rs",
@@ -532,7 +543,7 @@ pub const ROWS: &[Row] = &[
         giveback: missing(GIVEBACK_OFF),
         cut: at("crates/app/src/arch/deepseek41/mod.rs", "keep_point("),
     }),
-    row!(Qwen3moeBody, Cuda, [
+    row!(Qwen3moeBody, Cuda, "--model qwen3", ["Qwen3-30B-A3B-Instruct-2507"], [
         "crates/gpu/src/arch/qwen3moe/body.rs",
         "crates/gpu/src/arch/qwen3moe/placed.rs",
         "crates/gpu/src/arch/qwen3moe/tier_leg.rs",
@@ -567,7 +578,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/qwen3moe/mod.rs", "keep_positions("),
     }),
-    row!(Qwen35Body, Cuda, [
+    row!(Qwen35Body, Cuda, "--model qwen3", ["Qwen3.8-27B", "Ornith-1.5-122B", "Ornith-1.5-35B-A3B", "MiniCPM-V 4.7 35B-A3B", "Sage-A1.5", "Qwen3.6-35B-A3B"], [
         "crates/gpu/src/arch/qwen3moe/body35.rs",
         "crates/gpu/src/arch/qwen3moe/body35_slots.rs",
         "crates/gpu/src/arch/qwen3moe/mtp35.rs",
@@ -604,7 +615,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/qwen3moe/mod.rs", "fn keepable("),
     }),
-    row!(Qwen38Body, Cuda, [
+    row!(Qwen38Body, Cuda, "--model qwen38", ["Qwen4-35B-A3B", "Qwen3.8-Flash-Next"], [
         "crates/gpu/src/arch/qwen3moe/body38.rs",
         "crates/gpu/src/arch/qwen3moe/card38.rs",
         "crates/gpu/src/arch/qwen3moe/mtp38.rs",
@@ -642,7 +653,7 @@ pub const ROWS: &[Row] = &[
         giveback: missing(GIVEBACK_OFF),
         cut: at("crates/app/src/arch/qwen3moe/mod.rs", "fn keepable("),
     }),
-    row!(Glm5nextBody, Cuda, [
+    row!(Glm5nextBody, Cuda, "--model glm", ["GLM-5.3-Flash"], [
         "crates/gpu-glm5next/",
         "crates/gpu-gates/src/bin/shared/serve_seats/glm.rs",
         "crates/gpu-gates/src/bin/shared/glm5next_place.rs",
@@ -671,7 +682,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/glm5next/mod.rs", "fn keepable("),
     }),
-    row!(Mimo2Body, Cuda, [
+    row!(Mimo2Body, Cuda, "--model mimo2", ["MiMo-V2.6-Flash"], [
         "crates/gpu-mimo2/",
         "crates/gpu-gates/src/bin/shared/serve_seats/mimo2.rs",
         "crates/gpu-gates/src/bin/shared/routed_legs/mimo2.rs",
@@ -701,7 +712,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/mimo2/mod.rs", "cut_keeps("),
     }),
-    row!(Solar2Body, Cuda, [
+    row!(Solar2Body, Cuda, "--model solar2", ["Solar-Open2-250B"], [
         "crates/gpu-solar2/",
         "crates/gpu-gates/src/bin/shared/serve_seats/solar2.rs",
         "crates/model/src/arch/solar2/",
@@ -731,7 +742,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/solar2/mod.rs", "cut_checkpointed("),
     }),
-    row!(MiniMaxM3Body, Cuda, [
+    row!(MiniMaxM3Body, Cuda, "--model minimaxm3", ["MiniMax-M3.1-Flash", "MiniMax-M3"], [
         "crates/gpu-minimaxm3/",
         "crates/gpu-gates/src/bin/shared/serve_seats/minimaxm3.rs",
         "crates/gpu-gates/src/bin/shared/serve_seats/minimaxm3_folder.rs",
@@ -762,7 +773,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/mod.rs", "keep_positions("),
     }),
-    row!(NemotronHBody, Cuda, [
+    row!(NemotronHBody, Cuda, "--model nemotron", ["Nemotron 3 Nano 4B"], [
         "crates/gpu/src/arch/nemotron_h/",
         "crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs",
         "crates/model/src/arch/nemotron_h/",
@@ -789,7 +800,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: missing("Mamba-2 state cannot step back: the seat keeps a prefix only where the sequence stands (NO_STEP_BACK), so a request that diverges earlier resets"),
     }),
-    row!(NemotronHMoeBody, Cuda, [
+    row!(NemotronHMoeBody, Cuda, "--model nemotron", ["Nemotron-3.5-Lightning 30B-A3B", "Nemotron 3.5 Bolt 74B-A9B"], [
         "crates/gpu/src/arch/nemotron_h_moe/",
         "crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs",
         "crates/model/src/arch/nemotron_h_moe/",
@@ -816,7 +827,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: missing("Mamba-2 state cannot step back: the seat keeps a prefix only where the sequence stands (NO_STEP_BACK), so a request that diverges earlier resets"),
     }),
-    row!(GemmaEmbedding2Body, Cuda, [
+    row!(GemmaEmbedding2Body, Cuda, "--embd-model", ["EmbeddingGemma 2", "EmbeddingGemma v1"], [
         "crates/gpu-gemma-embedding2/",
         "crates/gpu-gates/src/side_seat.rs",
         "crates/gpu-gates/src/side_seat/",
@@ -844,7 +855,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(ENCODER),
         cut: na(ENCODER),
     }),
-    row!(Raon1Body, Cuda, [
+    row!(Raon1Body, Cuda, "--model raon1", ["Raon-1-mini-preview"], [
         "crates/gpu/src/arch/raon1/",
         "crates/gpu-gates/src/bin/shared/serve_seats/raon1.rs",
         "crates/model/src/arch/raon1/",
@@ -872,7 +883,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/raon1/mod.rs", "cut_checkpointed("),
     }),
-    row!(KimiK3Body, Cuda, [
+    row!(KimiK3Body, Cuda, "--model kimik3", ["Kimi K3.1 Pro", "Kimi K3"], [
         "crates/gpu/src/arch/kimi_k3/",
         "crates/gpu-gates/src/bin/shared/serve_seats/kimi_k3.rs",
         "crates/model/src/arch/kimi_k3/",
@@ -902,7 +913,7 @@ pub const ROWS: &[Row] = &[
         giveback: missing(GIVEBACK_OFF),
         cut: at("crates/app/src/arch/kimi_k3/mod.rs", "cut_checkpointed("),
     }),
-    row!(MuseSparkBody, Cuda, [
+    row!(MuseSparkBody, Cuda, "--model musespark", ["Muse Spark Open 816B-A42B"], [
         "crates/gpu/src/arch/musespark/",
         "crates/gpu-gates/src/bin/shared/serve_seats/musespark.rs",
         "crates/model/src/arch/musespark/",
@@ -931,7 +942,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/musespark/mod.rs", "keep_positions("),
     }),
-    row!(FlintBody, Cuda, [
+    row!(FlintBody, Cuda, "--model flint", ["K-EXAONE-2.0-750B-A37B", "Flint"], [
         "crates/gpu-flint/",
         "crates/gpu-gates/src/bin/shared/serve_seats/flint.rs",
         "crates/gpu-gates/src/bin/shared/serve_seats/hybrid_draft.rs",
@@ -963,7 +974,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/flint.rs", "keepable_at("),
     }),
-    row!(MistralLarge4Body, Cuda, [
+    row!(MistralLarge4Body, Cuda, "--model mistrallarge4", ["Mistral Large 4"], [
         "crates/gpu-mistrallarge4/",
         "crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs",
         "crates/model/src/arch/mistrallarge4/",
@@ -993,7 +1004,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/mod.rs", "keep_positions("),
     }),
-    row!(Hy4Body, Cuda, [
+    row!(Hy4Body, Cuda, "--model hy4", ["Hy4-Flash"], [
         "crates/gpu-hy4/",
         "crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs",
         "crates/model/src/arch/hy4/",
@@ -1023,7 +1034,7 @@ pub const ROWS: &[Row] = &[
         giveback: missing(GIVEBACK_OFF),
         cut: at("crates/app/src/arch/hy4/mod.rs", "cut_checkpointed("),
     }),
-    row!(Ernie55Body, Cuda, [
+    row!(Ernie55Body, Cuda, "--model ernie55", ["ERNIE 5.5 Flash Preview"], [
         "crates/gpu-ernie55/",
         "crates/gpu-gates/src/bin/shared/serve_seats/ernie55.rs",
         "crates/model/src/arch/ernie55/",
@@ -1053,7 +1064,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/app/src/arch/ernie55/mod.rs", "cut_checkpointed("),
     }),
-    row!(Inkling2Body, Cuda, [
+    row!(Inkling2Body, Cuda, "--model inkling2", ["Inkling 2 Small", "Inkling 2 Mini"], [
         "crates/gpu/src/arch/inkling2/",
         "crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs",
         "crates/model/src/arch/inkling2/",
@@ -1081,7 +1092,7 @@ pub const ROWS: &[Row] = &[
         giveback: missing(GIVEBACK_OFF),
         cut: at("crates/app/src/arch/inkling2.rs", "cut_checkpointed("),
     }),
-    row!(ErgoBody, Cuda, [
+    row!(ErgoBody, Cuda, "--model ergo", ["Amazon Ergo"], [
         "crates/gpu-ergo/",
         "crates/gpu-gates/src/bin/shared/serve_seats/ergo.rs",
         "crates/model/src/arch/ergo/",
@@ -1109,7 +1120,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS),
         cut: at("crates/gpu-ergo/src/body.rs", "cut_keeps("),
     }),
-    row!(Host, Cpu, [
+    row!(Host, Cpu, "--model host", ["DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone)"], [
         "crates/gpu-gates/src/bin/shared/serve_seats/host_seat.rs",
         "crates/model/src/arch/deepseek2/",
     ], {
@@ -1135,7 +1146,7 @@ pub const ROWS: &[Row] = &[
         giveback: na("no card: the host engine holds no K/V room to give back"),
         cut: at("crates/model/src/arch/deepseek2/target.rs", "n.min(self.pos())"),
     }),
-    row!(Qwen35Body, Metal, [
+    row!(Qwen35Body, Metal, "bloomery-serve-metal", ["Qwen3.8-27B", "Ornith-1.5-35B-A3B", "MiniCPM-V 4.7 35B-A3B", "Sage-A1.5", "Qwen3.6-35B-A3B", "Qwen3-Coder-30B-A3B-Instruct", "Qwen3-30B-A3B-Instruct-2507", "LFM3-1.7B"], [
         "crates/metal/src/arch/qwen3moe/",
         "crates/metal/src/session/",
         "crates/metal/src/arch/mod.rs",
@@ -1164,7 +1175,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS_UNIFIED),
         cut: at("crates/metal/src/arch/qwen3moe/target.rs", "fn keepable("),
     }),
-    row!(Qwen38Body, Metal, [
+    row!(Qwen38Body, Metal, "bloomery-serve-metal", ["Qwen4-35B-A3B"], [
         "crates/metal/src/arch/qwen4exp/",
         "crates/metal/src/session/",
         "crates/metal/src/arch/mod.rs",
@@ -1193,7 +1204,7 @@ pub const ROWS: &[Row] = &[
         giveback: na(NO_ROOMS_UNIFIED),
         cut: at("crates/metal/src/arch/qwen4exp/session.rs", "fn keepable("),
     }),
-    row!(Inkling2Body, Metal, [
+    row!(Inkling2Body, Metal, "bloomery-serve-metal", ["Inkling 2 Mini"], [
         "crates/metal/src/arch/inkling2/",
         "crates/metal/src/session/",
         "crates/metal/src/arch/mod.rs",
@@ -1230,6 +1241,7 @@ common owners, per backend.\n# Generated: SUPPORT_BLESS=1 cargo test -p bloomery
 tools/support.py check holds it to the code, tools/support.py release to the last tag's.\n\
 # owner<TAB>key<TAB>stale(0|1)<TAB>witness<TAB>what\n\
 # row<TAB>family<TAB>backend<TAB>paths (space-separated; a directory ends /)\n\
+# name<TAB>family<TAB>backend<TAB>start<TAB>model<TAB>model...: what starts the row's family, and the models it serves, newest first\n\
 # cell<TAB>family<TAB>backend<TAB>owner<TAB>state<TAB>a<TAB>b: attached a=file b=needle; na a=fact; \
 missing a=note; waived a=note b=who|date|reason\n";
 
@@ -1252,6 +1264,13 @@ pub fn tsv() -> String {
             r.family(),
             r.backend.word(),
             r.paths.join(" ")
+        ));
+        out.push_str(&format!(
+            "name\t{}\t{}\t{}\t{}\n",
+            r.family(),
+            r.backend.word(),
+            r.start,
+            r.names.join("\t")
         ));
         for o in Owner::ALL {
             let (a, b) = match r.cell(o) {
@@ -1295,7 +1314,8 @@ const HEADS: [&str; OWNERS] = [
 ];
 
 /// The table for a reader: a line a row (`yes` attached, `-` not applicable, `MISSING`, `waived`),
-/// then every missing cell with its note, then what each column is.
+/// then what starts each row and the models it serves, every missing cell with its note, and what each
+/// column is.
 #[must_use]
 pub fn table() -> String {
     let width = |o: usize| HEADS[o].len().max(7);
@@ -1313,6 +1333,16 @@ pub fn table() -> String {
             out.push_str(&format!(" {:<w$}", mark(r.cell(*o)), w = width(i)));
         }
         out.push('\n');
+    }
+    out.push_str("\nmodels (what starts the row, then what it serves, newest first):\n");
+    for r in ROWS {
+        out.push_str(&format!(
+            "  {} {}: {} -- {}\n",
+            r.family(),
+            r.backend.word(),
+            r.start,
+            r.names.join(", ")
+        ));
     }
     out.push_str("\nmissing:\n");
     for r in ROWS {
@@ -1404,10 +1434,13 @@ pub fn json() -> String {
                     )
                 })
                 .collect();
+            let names: Vec<String> = r.names.iter().map(|n| quoted(n)).collect();
             format!(
-                "{{\"family\":{},\"backend\":{},\"cells\":{{{}}}}}",
+                "{{\"family\":{},\"backend\":{},\"start\":{},\"names\":[{}],\"cells\":{{{}}}}}",
                 quoted(r.family()),
                 quoted(r.backend.word()),
+                quoted(r.start),
+                names.join(","),
                 cells.join(",")
             )
         })
@@ -1675,7 +1708,253 @@ mod tests {
             )));
         }
         assert!(t.contains("inkling2 cuda node: no LegFamily"), "{t}");
+        for r in ROWS {
+            let line = format!(
+                "  {} {}: {} -- {}",
+                r.family(),
+                r.backend.word(),
+                r.start,
+                r.names.join(", ")
+            );
+            assert!(t.lines().any(|l| l == line), "{line}\n{t}");
+            assert!(
+                j.contains(&format!(
+                    "\"start\":\"{}\",\"names\":[{}]",
+                    r.start,
+                    r.names
+                        .iter()
+                        .map(|n| format!("\"{n}\""))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )),
+                "{j}"
+            );
+        }
         let w = waived("n", "lead", "2026-12-07", "r");
         assert_eq!(w.state(), "waived");
+    }
+
+    /// A name as a doc spells it, reduced to its lower-case letters and digits.
+    fn norm(s: &str) -> String {
+        s.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+
+    /// Whether the model a doc calls `doc` is the model a row calls `row_name`: the same letters
+    /// and digits (`qwen3.6-35b-a3b` is `Qwen3.6-35B-A3B`), or the doc's shorter name is the start
+    /// of the row's up to a variant (`Qwen3-30B-A3B` and `Qwen3-30B-A3B-Instruct-2507`) or a
+    /// parenthesis. `MiniMax-M3` is not `MiniMax-M3.1-Flash`.
+    fn same_model(doc: &str, row_name: &str) -> bool {
+        let (d, r) = (doc.trim().to_lowercase(), row_name.trim().to_lowercase());
+        norm(&d) == norm(&r)
+            || r.strip_prefix(&d).is_some_and(|rest| {
+                rest.starts_with(" (")
+                    || rest
+                        .strip_prefix('-')
+                        .is_some_and(|x| x.starts_with(char::is_alphabetic))
+            })
+    }
+
+    /// `text` as plain words: a link keeps its text and loses its target, a parenthesis and what
+    /// it holds go.
+    fn plain(text: &str) -> String {
+        let cs: Vec<char> = text.chars().collect();
+        let (mut out, mut depth, mut i) = (String::new(), 0u32, 0);
+        while i < cs.len() {
+            match cs[i] {
+                ']' if depth == 0 && cs.get(i + 1) == Some(&'(') => {
+                    while i < cs.len() && cs[i] != ')' {
+                        i += 1;
+                    }
+                }
+                '[' | ']' => {}
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                c if depth == 0 => out.push(c),
+                _ => {}
+            }
+            i += 1;
+        }
+        out.trim().to_owned()
+    }
+
+    /// A repo file's text.
+    fn repo_file(rel: &str) -> String {
+        let path = format!("{}/../../{rel}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    /// The rows a `--model` word starts on a card backend.
+    fn rows_of_seat(seat: &str) -> Vec<&'static Row> {
+        let start = format!("--model {seat}");
+        ROWS.iter()
+            .filter(|r| r.backend != Backend::Metal && r.start == start)
+            .collect()
+    }
+
+    /// The README's seat tables (`| Seat | Serves |`): each seat's word and its "Serves" cell.
+    fn readme_seats() -> Vec<(String, String)> {
+        let (mut out, mut inside) = (Vec::new(), false);
+        for line in repo_file("README.md").lines() {
+            if line.starts_with("| Seat | Serves |") {
+                inside = true;
+            } else if !line.starts_with('|') {
+                inside = false;
+            } else if inside && !line.starts_with("|---") {
+                let cells: Vec<&str> = line.split('|').collect();
+                if cells.len() >= 4 {
+                    out.push((
+                        cells[1].trim().trim_matches('`').to_owned(),
+                        cells[2].trim().to_owned(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// The README seat table that serves no generated token: the decision models' seat. A row of
+    /// the table is a family's engine program on a backend, and the decide seat runs one head over a
+    /// trunk another seat's program also runs (`Qwen35Body`), so it has no row of its own.
+    const DECISION_SEAT: &str = "decide";
+
+    /// The models `docs/models.md` names that the decide seat serves, for the same reason.
+    const DECISION_MODELS: [&str; 2] = ["Clef-Flash", "lev"];
+
+    /// What a README "Serves" cell holds that is no model.
+    const NOT_MODELS: [&str; 2] = ["checkpoint folders", "two cards"];
+
+    /// Every row names its models and what starts them, and no model has two rows on a backend.
+    #[test]
+    fn every_row_names_its_models() {
+        let mut seen: Vec<(Backend, String, &str)> = Vec::new();
+        for r in ROWS {
+            let who = format!("{} {}", r.family(), r.backend.word());
+            assert!(
+                r.start.starts_with("--model ")
+                    || r.start == "--embd-model"
+                    || (r.backend == Backend::Metal && r.start == "bloomery-serve-metal"),
+                "{who}: start {:?} is no way to start a family",
+                r.start
+            );
+            assert!(!r.names.is_empty(), "{who}: no model is named");
+            for n in r.names {
+                assert!(
+                    !n.is_empty() && *n == n.trim() && !n.contains(['\t', '\n']),
+                    "{who}: the name {n:?} is empty or carries a tab or an edge space"
+                );
+                if let Some((_, other, _)) = seen
+                    .iter()
+                    .find(|(b, o, _)| *b == r.backend && norm(o) == norm(n))
+                {
+                    panic!("{who}: {other} is named on this backend twice");
+                }
+                seen.push((r.backend, (*n).to_owned(), r.family()));
+            }
+        }
+    }
+
+    /// A model the docs name has a row: every model of the README's seat tables is named by a row
+    /// whose `--model` word is that seat's; every model of `docs/models.md`'s table by some row;
+    /// every row of `tools/catalog.tsv` (the map `--model NAME` reads) by a row of its seat; every
+    /// name of the Mac server's rows (`crates/metal/src/agent/rows.rs`) by a Metal row. The decide
+    /// seat's models ([`DECISION_SEAT`]) are the one exception. FAIL-first: a name taken out of a
+    /// row, or a model added to a doc, is this test's red naming the doc and the model.
+    #[test]
+    fn every_model_the_docs_name_has_a_row() {
+        let mut bad: Vec<String> = Vec::new();
+        let named = |rows: &[&Row], model: &str| {
+            rows.iter()
+                .any(|r| r.names.iter().any(|n| same_model(model, n)))
+        };
+        let all: Vec<&Row> = ROWS.iter().collect();
+        // The README's seat tables.
+        let seats = readme_seats();
+        assert!(
+            seats.len() >= 14,
+            "the README's seat tables were not read: {seats:?}"
+        );
+        for (seat, cell) in &seats {
+            if seat == DECISION_SEAT {
+                continue;
+            }
+            let rows = rows_of_seat(seat);
+            if rows.is_empty() {
+                bad.push(format!(
+                    "README.md: seat {seat} starts no row (--model {seat})"
+                ));
+            }
+            for model in plain(cell).replace(" and ", ", ").split(',').map(str::trim) {
+                if !model.is_empty() && !NOT_MODELS.contains(&model) && !named(&rows, model) {
+                    bad.push(format!(
+                        "README.md: {model} (seat {seat}) is named by no row of --model {seat}"
+                    ));
+                }
+            }
+        }
+        // docs/models.md: the first table, under "## Models".
+        let (mut inside, mut listed) = (false, 0);
+        for line in repo_file("docs/models.md").lines() {
+            if line.starts_with("## ") {
+                inside = line == "## Models";
+            } else if inside && line.starts_with("| ") && !line.starts_with("| Model ") {
+                let model = plain(line.split('|').nth(1).unwrap_or_default());
+                listed += 1;
+                if !DECISION_MODELS.contains(&model.as_str()) && !named(&all, &model) {
+                    bad.push(format!("docs/models.md: {model} is named by no row"));
+                }
+            }
+        }
+        assert!(
+            listed >= 20,
+            "docs/models.md's table was not read: {listed} rows"
+        );
+        // tools/catalog.tsv: name, aliases, seat.
+        let mut catalog = 0;
+        for line in repo_file("tools/catalog.tsv").lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            if line.starts_with('#') || f.len() < 3 || f[0] == "name" {
+                continue;
+            }
+            catalog += 1;
+            if !named(&rows_of_seat(f[2]), f[0]) {
+                bad.push(format!(
+                    "tools/catalog.tsv: {} (seat {}) is named by no row of --model {}",
+                    f[0], f[2], f[2]
+                ));
+            }
+        }
+        assert!(
+            catalog >= 25,
+            "tools/catalog.tsv was not read: {catalog} rows"
+        );
+        // The Mac server's rows.
+        let metal: Vec<&Row> = ROWS
+            .iter()
+            .filter(|r| r.backend == Backend::Metal)
+            .collect();
+        let mut mac = 0;
+        for line in repo_file("crates/metal/src/agent/rows.rs").lines() {
+            if let Some(name) = line
+                .trim()
+                .strip_prefix("name: \"")
+                .and_then(|r| r.split('"').next())
+            {
+                mac += 1;
+                if !named(&metal, name) {
+                    bad.push(format!(
+                        "crates/metal/src/agent/rows.rs: {name} is named by no Metal row"
+                    ));
+                }
+            }
+        }
+        assert!(mac >= 9, "the Mac server's rows were not read: {mac}");
+        assert!(
+            bad.is_empty(),
+            "a model the docs name has no row:\n{}",
+            bad.join("\n")
+        );
     }
 }

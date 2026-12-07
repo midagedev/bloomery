@@ -783,4 +783,49 @@ mod tests {
         bloomery_gpu_gates::bind::hold_family("qwen3", "qwen3moe", &policy("--cache-ram", "64"))
             .expect("no budget flag, nothing to hold");
     }
+
+    /// The support table's `--model` words and the seat table's are one set: a card row the table
+    /// starts with `--model W` is a seat of [`super::SEATS`], and every seat starts a row, so a page
+    /// built from the table never sends a reader to a word the server does not take, and a seat
+    /// never serves a model the table does not name. A build without the `ergo` feature has no ergo
+    /// seat, and the table's `--model ergo` row waits for it. `tools/support.py check` holds the same
+    /// two sets on the source text (`seat_reds`). Mutants: a row's start word changed, a seat's
+    /// word changed.
+    #[test]
+    fn every_seat_word_starts_its_support_rows() {
+        use model::placement::support::{Backend, ROWS};
+        let words: Vec<&str> = super::SEATS.iter().map(|s| s.word).collect();
+        let ergo_off = !cfg!(feature = "ergo");
+        let mut bad: Vec<String> = Vec::new();
+        for r in ROWS.iter().filter(|r| r.backend != Backend::Metal) {
+            if let Some(word) = r.start.strip_prefix("--model ")
+                && !words.contains(&word)
+                && !(ergo_off && word == "ergo")
+            {
+                bad.push(format!(
+                    "{} {}: `{}` starts a seat the server does not have ({words:?})",
+                    r.family(),
+                    r.backend.word(),
+                    r.start
+                ));
+            }
+        }
+        for word in &words {
+            let start = format!("--model {word}");
+            if !ROWS
+                .iter()
+                .any(|r| r.backend != Backend::Metal && r.start == start)
+            {
+                bad.push(format!(
+                    "the seat {word} starts no row of the support table"
+                ));
+            }
+        }
+        assert!(
+            words.len() >= 11,
+            "the seats were not walked: {}",
+            words.len()
+        );
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
 }

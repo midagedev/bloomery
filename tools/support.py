@@ -87,13 +87,15 @@ def is_test_file(rel):
 
 
 class Table:
-    """A parsed docs/support.tsv: owners, rows (family, backend) -> paths, cells."""
+    """A parsed docs/support.tsv: owners, rows (family, backend) -> paths, names, cells. A table
+    written before the name lines (a release's last tag) has none."""
 
     def __init__(self, text, name):
         self.owners = {}  # key -> (stale, witness)
         self.what = {}  # key -> the owner's one-line meaning
         self.order = []
         self.paths = {}  # (family, backend) -> [path]
+        self.names = {}  # (family, backend) -> (what starts it, [model names, newest first])
         self.cells = {}  # (family, backend, owner) -> (state, a, b)
         for n, line in enumerate(text.split("\n"), 1):
             if not line or line.startswith("#"):
@@ -106,6 +108,10 @@ class Table:
                 self.order.append(f[1])
             elif kind == "row" and len(f) == 4:
                 self.paths[(f[1], f[2])] = f[3].split()
+            elif kind == "name" and len(f) >= 5:
+                if (f[1], f[2]) not in self.paths:
+                    raise ValueError(f"{name}:{n}: the name line of {f[1]} {f[2]} comes before its row")
+                self.names[(f[1], f[2])] = (f[3], f[4:])
             elif kind == "cell" and len(f) == 7:
                 if (f[1], f[2]) not in self.paths:
                     raise ValueError(f"{name}:{n}: a cell of {f[1]} {f[2]} before its row")
@@ -115,7 +121,7 @@ class Table:
                     raise ValueError(f"{name}:{n}: state {f[4]!r}")
                 self.cells[(f[1], f[2], f[3])] = (f[4], f[5], f[6])
             else:
-                raise ValueError(f"{name}:{n}: not an owner, row or cell line: {line[:80]!r}")
+                raise ValueError(f"{name}:{n}: not an owner, row, name or cell line: {line[:80]!r}")
         for row in self.paths:
             for o in self.order:
                 if (row[0], row[1], o) not in self.cells:
@@ -146,7 +152,7 @@ def expand(root, p):
     return [p] if os.path.isfile(full) else None
 
 
-def check(root, names=None):
+def check(root, real=False):
     t0 = time.monotonic()
     try:
         table = read_table(os.path.join(root, TABLE))
@@ -229,7 +235,8 @@ def check(root, names=None):
                 f"{fam} {be} prompt_stream: the host tier is attached, so the prompt stream "
                 f"applies: attach it or write it missing"
             )
-    reds += page_reds(root, table, names)
+    reds += seat_reds(root, table)
+    reds += page_reds(root, table, real)
     for r in reds:
         print(f"support: RED {r}")
     took = time.monotonic() - t0
@@ -288,35 +295,9 @@ def write_notes(path, section):
 
 PAGE = "docs/support.md"
 
-# Each (family, backend) of the table, as a reader knows it: the model's name and the word that
-# starts it. A row the table has and this map lacks is red (`render` and `check` name it), so a new
-# family cannot join the table without a name on the page.
-NAMES = {
-    ("deepseek41", "cuda"): ("DeepSeek-V4.1-Flash", "--model ds41"),
-    ("qwen3moe", "cuda"): ("Qwen3-30B-A3B", "--model qwen3"),
-    ("qwen35moe", "cuda"): ("Qwen3.5 family: Qwen3.6-35B-A3B, Qwen3.8-27B, Sage-A1.5", "--model qwen3"),
-    ("qwen38", "cuda"): ("Qwen3.8-Flash-Next", "--model qwen38"),
-    ("glm5next", "cuda"): ("GLM-5.3-Flash", "--model glm"),
-    ("mimo2", "cuda"): ("MiMo-V2.6-Flash", "--model mimo2"),
-    ("solar2", "cuda"): ("Solar-Open2 250B", "--model solar2"),
-    ("minimaxm3", "cuda"): ("MiniMax-M3 and M3.1-Flash", "--model minimaxm3"),
-    ("nemotron_h", "cuda"): ("Nemotron 3 Nano 4B", "--model nemotron"),
-    ("nemotron_h_moe", "cuda"): ("Nemotron 3.5 Bolt and Lightning", "--model nemotron"),
-    ("gemma-embedding2", "cuda"): ("Gemma Embedding 2 (the side model)", "--embd-model"),
-    ("raon1", "cuda"): ("Raon-1", "--model raon1"),
-    ("kimi-k3", "cuda"): ("Kimi K3 and K3.1 Pro", "--model kimik3"),
-    ("musespark", "cuda"): ("Muse Spark Open 816B", "--model musespark"),
-    ("flint", "cuda"): ("Flint and K-EXAONE-2.0", "--model flint"),
-    ("mistrallarge4", "cuda"): ("Mistral Large 4", "--model mistrallarge4"),
-    ("hy4", "cuda"): ("Hy4-Flash", "--model hy4"),
-    ("ernie55", "cuda"): ("ERNIE 5.5 Flash", "--model ernie55"),
-    ("inkling2", "cuda"): ("Inkling 2 Mini", "--model inkling2"),
-    ("ergo", "cuda"): ("Amazon Ergo", "--model ergo"),
-    ("host", "cpu"): ("DeepSeek-V2 files on the CPU alone", "--model host"),
-    ("qwen35moe", "metal"): ("Qwen3.6-35B-A3B and Qwen3-30B-A3B, on a Mac", "bloomery-serve-metal"),
-    ("qwen38", "metal"): ("Qwen3.8-Flash-Next, on a Mac", "bloomery-serve-metal"),
-    ("inkling2", "metal"): ("Inkling 2 Mini, on a Mac", "bloomery-serve-metal"),
-}
+# A row's name on the page is the table's (the `name` line of docs/support.tsv, which
+# `crates/placement/src/support.rs` writes: what starts the family, then its models, newest first).
+# A row with no such line is red, so a new family cannot join the table without a name on the page.
 
 # The page's four groups of columns and each owner's heading. An owner of the table that is in no
 # group, or has no heading, is red: a new owner must say where the page shows it.
@@ -340,18 +321,18 @@ HEADINGS = {
 MARK = {"attached": "yes", "na": "n/a", "missing": "no", "waived": "no"}
 
 
-def render_page(table, names=None):
+def render_page(table, real=False):
     """`docs/support.md` for `table`: the matrix in four groups, the legend, the missing cells by
-    model, and the notes the cells point at. Raises ValueError for a row with no name or an owner
-    with no place on the page."""
-    real = names is None
-    names = NAMES if real else names
+    model, and the notes the cells point at. Raises ValueError for a row with no name line or an
+    owner with no place on the page. `real`: the table is bloomery's own, so the page's groups
+    must name only owners the table has."""
+    names = table.names
     rows = list(table.paths)
     for row in rows:
         if row not in names:
             raise ValueError(
-                f"{row[0]} {row[1]} has no entry in NAMES (tools/support.py): add the model's name "
-                f"and the word that starts it"
+                f"{row[0]} {row[1]} has no name line in {TABLE}: the table's source "
+                f"(crates/placement/src/support.rs) names each row's models and what starts it"
             )
     placed = [o for _, owners in GROUPS for o in owners]
     for o in table.order:
@@ -378,8 +359,9 @@ def render_page(table, names=None):
         return f"{MARK[state]} [{note_of(state, a, b)}]"
 
     def label(row):
-        name, word = names[row]
-        return f"{name} (`{word}`)"
+        start, models = names[row]
+        on_mac = ", on a Mac" if row[1] == "metal" else ""
+        return f"{', '.join(models)}{on_mac} (`{start}`)"
 
     counts = {"attached": 0, "na": 0, "missing": 0, "waived": 0}
     for state, _, _ in table.cells.values():
@@ -401,6 +383,9 @@ def render_page(table, names=None):
         "- **yes**: the code attaches it. A test finds the call site (`tools/support.py check`).",
         "- **no [n]**: the model could have it and does not yet. Note n says what is off.",
         "- **n/a [n]**: it does not apply to this model. Note n says the fact that makes it so.",
+        "- A row is one engine program. Its name lists the models that program runs, newest first, and the word",
+        "  in brackets starts it. A model on a row gets the row's cells; a file that lacks what a cell needs (a",
+        "  next-token layer for the MTP draft, a vision tower for images) runs without that feature.",
         "- A model on a Mac runs through `bloomery-serve-metal`; the others run through `bloomery-serve`.",
         "- `n` choices (`n` above 1 on a chat or completion request) work on every model that generates:",
         "  the choices queue behind the slots, so with one slot they run one after another.",
@@ -453,7 +438,7 @@ def render_page(table, names=None):
     return "\n".join(out) + "\n"
 
 
-def page_reds(root, table, names=None):
+def page_reds(root, table, real=False):
     """The reds of `docs/support.md` against the render of `table`: the page missing in a tree that
     is bloomery's own, a row or owner the page cannot place, and a page that is not the render
     byte for byte. A tree with no page and no placement crate (a fixture) has none."""
@@ -462,7 +447,7 @@ def page_reds(root, table, names=None):
     if not os.path.isfile(path) and not own:
         return []
     try:
-        want = render_page(table, names)
+        want = render_page(table, real)
     except ValueError as e:
         return [f"{PAGE}: {e}"]
     try:
@@ -478,11 +463,45 @@ def page_reds(root, table, names=None):
     return []
 
 
+SEATS_RS = "crates/gpu-gates/src/bin/shared/serve_seats/mod.rs"
+
+
+def seat_words(root):
+    """The `--model` words of the generative seats (`serve_seats::SEATS`); None in a tree without it."""
+    try:
+        with open(os.path.join(root, SEATS_RS), encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    return set(re.findall(r'seat!\(\s*\w+,\s*(?:source,\s*)?"(\w+)"', text))
+
+
+def seat_reds(root, table):
+    """The reds between the table's start words and the seats: a row started by a `--model` word
+    that is no seat, and a seat that starts no row. The row's word is the table's, the seat's is
+    the server's (`serve_seats/mod.rs`), and a page that names one the other lacks sends a reader
+    to a start that does not exist."""
+    words = seat_words(root)
+    if words is None:
+        return []
+    reds, started = [], set()
+    for (fam, be), (start, _) in sorted(table.names.items()):
+        if start.startswith("--model "):
+            word = start[len("--model "):]
+            started.add(word)
+            if word not in words:
+                reds.append(f"{fam} {be}: `{start}` is no seat of {SEATS_RS} (its words: "
+                            f"{', '.join(sorted(words))})")
+    for word in sorted(words - started):
+        reds.append(f"the seat {word} ({SEATS_RS}) starts no row of the table: name it in a row's `start`")
+    return reds
+
+
 def render(root):
     """Writes `docs/support.md` from the table. 0 written, 2 on a table or a name that fails."""
     try:
         table = read_table(os.path.join(root, TABLE))
-        text = render_page(table)
+        text = render_page(table, real=True)
     except (OSError, ValueError) as e:
         print(f"support: {e}", file=sys.stderr)
         return 2
@@ -599,10 +618,12 @@ def self_test():
     }
     table = HEAD + (
         "row\ta\tcuda\tcrates/a/\n"
+        "name\ta\tcuda\t--model a\tModel A\n"
         "cell\ta\tcuda\thost\tattached\tcrates/a/src/walk.rs\tHostResidency\n"
         "cell\ta\tcuda\tprompt_stream\tattached\tcrates/a/src/walk.rs\tPromptStream::start_split(\n"
         "cell\ta\tcuda\ttools\tattached\tcrates/a/src/walk.rs\tChatSurface::read(\n"
         "row\tb\tcuda\tcrates/b/\n"
+        "name\tb\tcuda\t--model b\tModel B\n"
         "cell\tb\tcuda\thost\tattached\tcrates/b/src/body.rs\tHostResidency\n"
         "cell\tb\tcuda\tprompt_stream\tmissing\tb2 in flight\t\n"
         "cell\tb\tcuda\ttools\tattached\tcrates/b/src/body.rs\tChatSurface::read(\n"
@@ -664,9 +685,7 @@ def self_test():
               good_files, 1, "b cuda: path crates/c/ is not in the tree")
 
     # The page: the render of the table, byte for byte.
-    fix_names = {("a", "cuda"): ("Model A", "--model a"), ("b", "cuda"): ("Model B", "--model b")}
-
-    def run_page(name, page_text, want_rc, want_text, names=fix_names, own=False, tbl=table):
+    def run_page(name, page_text, want_rc, want_text, own=False, tbl=table):
         with tempfile.TemporaryDirectory() as d:
             fixture_tree(d, tbl, good_files)
             if page_text is not None:
@@ -678,11 +697,11 @@ def self_test():
                     fh.write("// the registry\n")
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-                rc = check(d, names)
+                rc = check(d)
             out = buf.getvalue()
             cases.append((name, rc == want_rc and want_text in out, rc, out))
 
-    page = render_page(Table(table, "t"), fix_names)
+    page = render_page(Table(table, "t"))
     run_page("page: the render of the table is green", page, 0, "green")
     run_page("page: a hand-edited page is red", page.replace("| yes |", "| no |", 1), 1,
              "docs/support.md is stale (first difference at line")
@@ -691,22 +710,39 @@ def self_test():
                                "cell\tb\tcuda\tprompt_stream\tmissing\tb3 in flight\t"))
     run_page("page: no page in the tree's own tree is red", None, 1, "docs/support.md is missing", own=True)
     run_page("page: no page in a tree with no registry (a fixture) is no red", None, 0, "green")
-    run_page("page: a row with no name is red", page, 1, "b cuda has no entry in NAMES",
-             names={("a", "cuda"): ("Model A", "--model a")})
+    run_page("page: a row with no name line is red", page, 1, "b cuda has no name line in docs/support.tsv",
+             tbl=table.replace("name\tb\tcuda\t--model b\tModel B\n", ""))
+    run_page("page: a name edited in the table makes the page stale", page, 1, "docs/support.md is stale",
+             tbl=table.replace("Model B", "Model B, Model C"))
     run_page("page: an owner with no heading is red", page, 1, "owner extra has no group or heading",
              tbl=table.replace("owner\ttools", "owner\textra\t0\tXx\tan extra owner\nowner\ttools")
                       + "cell\ta\tcuda\textra\tna\twhole\t\ncell\tb\tcuda\textra\tna\twhole\t\n")
-    texts = render_page(Table(table, "t"), fix_names)
+    texts = render_page(Table(table, "t"))
     ok = ("no [1]" in texts and "1. b2 in flight" in texts and texts.count("\n1. ") == 1
           and "| Model A (`--model a`) | yes | yes |" in texts)
     cases.append(("page: a missing cell is a numbered note, an attached one is yes", ok, 0, texts))
     with tempfile.TemporaryDirectory() as d:
-        fixture_tree(d, table, good_files)
+        fixture_tree(d, table.replace("name\tb\tcuda\t--model b\tModel B\n", ""), good_files)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
             rc = render(d)
-        ok = rc == 2 and "has no entry in NAMES" in buf.getvalue() and not os.path.exists(os.path.join(d, PAGE))
+        ok = rc == 2 and "has no name line" in buf.getvalue() and not os.path.exists(os.path.join(d, PAGE))
         cases.append(("page: render of a row with no name writes nothing and says so", ok, rc, buf.getvalue()))
+
+    seats_rs = 'seat!(\n    a,\n    "a",\n)\nseat!(\n    b,\n    source,\n    "b",\n)\n'
+    for name, tbl, rs, want_rc, want_text in (
+        ("seats: every row's word is a seat and every seat starts a row", table, seats_rs, 0, "green"),
+        ("seats: a row started by a word that is no seat is red", table.replace("--model b", "--model zz"),
+         seats_rs, 1, "b cuda: `--model zz` is no seat of"),
+        ("seats: a seat that starts no row is red", table, seats_rs + 'seat!(\n    c,\n    "c",\n)\n',
+         1, "the seat c (crates/gpu-gates/src/bin/shared/serve_seats/mod.rs) starts no row"),
+    ):
+        with tempfile.TemporaryDirectory() as d:
+            fixture_tree(d, tbl, dict(good_files, **{SEATS_RS: rs}))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = check(d)
+            cases.append((name, rc == want_rc and want_text in buf.getvalue(), rc, buf.getvalue()))
 
     def run_release(name, old_tbl, new_tbl, want_rc, want_texts, notes_want=None):
         with tempfile.TemporaryDirectory() as d:
@@ -780,7 +816,7 @@ def main(argv):
         root = os.path.abspath(argv[i + 1])
         argv = argv[:i] + argv[i + 2:]
     if argv[:1] == ["check"] and len(argv) == 1:
-        return check(root)
+        return check(root, real=True)
     if argv[:1] == ["render"] and len(argv) == 1:
         return render(root)
     if argv[:1] == ["release"]:
