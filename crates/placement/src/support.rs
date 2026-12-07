@@ -1,7 +1,9 @@
 //! The support table: for every family a backend serves, what it attaches of the common owners
 //! (the host tier, the NVMe tier, the tier card and node, the expert stream, adaptive residency,
 //! the prompt stream, prefix checkpoints, the three drafts, parallel slots, the context fit, the K/V
-//! floor, tool calls and images). One row a (family, backend), one [`Cell`] an owner: [`Cell::Attached`] names
+//! floor, tool calls, images, and the cache and slot owners: the prompt cache, slot files, K/V
+//! sharing between slots, drafting under sampling, the K/V give-back and the prefix cut). One row
+//! a (family, backend), one [`Cell`] an owner: [`Cell::Attached`] names
 //! the call site, [`Cell::NotApplicable`] the architecture or placement fact that makes it so, and
 //! [`Cell::Missing`] what is off, with the [`Waiver`] a family's first release needs for it.
 //!
@@ -17,8 +19,10 @@
 //! cell red; writing `Attached` where no code attaches turns it red; attaching an owner without
 //! flipping its cell turns it red. Its rules over the table itself are this module's tests: a host
 //! tier family streams its prompt or says the stream is missing ([`Row::stream_rule`]), every
-//! program has its rows ([`backends`]), and the committed `docs/support.tsv` is [`tsv`] byte for
-//! byte (`SUPPORT_BLESS=1 cargo test -p bloomery-placement support` rewrites it).
+//! program has its rows ([`backends`]), a cell that stands on another says so ([`Row::follow_rule`]),
+//! every owner a refusal message names is a column, and the committed `docs/support.tsv` is [`tsv`]
+//! byte for byte (`SUPPORT_BLESS=1 cargo test -p bloomery-placement support` rewrites it).
+//! `docs/support.md`, the table as a page, is `tools/support.py render`'s, held by `check`.
 //!
 //! `bloomery-serve --support` and `bloomery-serve-metal --support` print [`table`] (`--json`:
 //! [`json`]) without reading a model. A release reads the table at its last tag against this one
@@ -97,10 +101,16 @@ pub enum Owner {
     CtxFloor,
     Tools,
     Images,
+    PromptCache,
+    SlotFile,
+    KvShare,
+    DraftSampled,
+    Giveback,
+    Cut,
 }
 
 /// How many owners a row has cells for.
-pub const OWNERS: usize = 15;
+pub const OWNERS: usize = 21;
 
 impl Owner {
     /// Every owner, in the table's column order.
@@ -120,6 +130,12 @@ impl Owner {
         Owner::CtxFloor,
         Owner::Tools,
         Owner::Images,
+        Owner::PromptCache,
+        Owner::SlotFile,
+        Owner::KvShare,
+        Owner::DraftSampled,
+        Owner::Giveback,
+        Owner::Cut,
     ];
 
     /// The owner's key in the table.
@@ -141,6 +157,12 @@ impl Owner {
             Owner::CtxFloor => "ctx_floor",
             Owner::Tools => "tools",
             Owner::Images => "images",
+            Owner::PromptCache => "prompt_cache",
+            Owner::SlotFile => "slot_file",
+            Owner::KvShare => "kv_share",
+            Owner::DraftSampled => "draft_sampled",
+            Owner::Giveback => "giveback",
+            Owner::Cut => "cut",
         }
     }
 
@@ -185,6 +207,24 @@ impl Owner {
             Owner::Images => {
                 "image input where the family has a vision tower (vision_seat, --mmproj)"
             }
+            Owner::PromptCache => {
+                "the prompt cache: the seat saves a finished sequence's state in host RAM (Seat::snapshot, --cache-ram) and a later request with the same prefix resumes from it"
+            }
+            Owner::SlotFile => {
+                "slot files: the seat writes a slot's sequence state to a file and reads it back (Seat::save_state and restore_state, --slot-save-path)"
+            }
+            Owner::KvShare => {
+                "K/V sharing between slots: a second slot takes a common prefix from the first slot's rows instead of prefilling it (Seat::share_keep and share_prefix)"
+            }
+            Owner::DraftSampled => {
+                "drafting under sampling: a request with temperature above 0 runs the draft too (Seat::drafts_sampled), not the plain step"
+            }
+            Owner::Giveback => {
+                "K/V give-back: --kv-giveback reset returns a finished sequence's K/V room (set_kv_giveback); applies where the plan fits K/V rooms (ctx_floor)"
+            }
+            Owner::Cut => {
+                "prefix cut: a request that diverges inside the held sequence keeps the shared prefix (Keep::keepable and cut); how deep (any position, a checkpoint, the ring's reach) is in the call site"
+            }
         }
     }
 
@@ -222,6 +262,14 @@ impl Owner {
             }
             Owner::Images => {
                 r"\bvision_seat::|const PROJECTORS: &'static \[&'static str\] = &\[[a-z]|\bTowerMedia\b|image: true"
+            }
+            Owner::PromptCache => r"&a\.cache, true\)|\btakes_cache_ram\(",
+            Owner::SlotFile => r"\bfn save_state\(&mut self, out: &mut dyn Write\)",
+            Owner::KvShare => r"\bfn share_prefix\(&mut self, from: usize, n: usize\)",
+            Owner::DraftSampled => r"\bfn drafts_sampled\(&self\) -> bool",
+            Owner::Giveback => r"\bset_kv_giveback\(",
+            Owner::Cut => {
+                r"\bfn keepable\(|\bkeep_positions\(|\bkeep_point\(|\bcut_keeps\(|\bkeepable_at\(|\bcut_checkpointed\(|\bn\.min\(self\.pos\(\)\)"
             }
         }
     }
@@ -352,6 +400,48 @@ impl Row {
     }
 }
 
+impl Row {
+    /// The rules between a row's cells: a cell that stands on another says so. Drafting under
+    /// sampling applies where a draft is attached and nowhere else; the K/V give-back applies
+    /// where the plan fits K/V rooms (the K/V floor attached) and nowhere else; sharing K/V between
+    /// slots applies where there are slots (parallel attached) and nowhere else. `Err` names the
+    /// row and the cell.
+    ///
+    /// # Errors
+    /// A cell is not applicable where the cell it stands on is attached, or applies where it is not.
+    pub fn follow_rule(&self) -> Result<(), String> {
+        let attached = |o: Owner| self.cell(o).is_attached();
+        let not_applicable = |o: Owner| matches!(self.cell(o), Cell::NotApplicable(_));
+        let any_draft = attached(Owner::DraftMtp)
+            || attached(Owner::DraftBlock)
+            || attached(Owner::DraftLookup);
+        for (owner, applies, because) in [
+            (Owner::DraftSampled, any_draft, "a draft is attached"),
+            (
+                Owner::Giveback,
+                attached(Owner::CtxFloor),
+                "the K/V floor is attached",
+            ),
+            (
+                Owner::KvShare,
+                attached(Owner::Parallel),
+                "parallel slots are attached",
+            ),
+        ] {
+            if applies == not_applicable(owner) {
+                return Err(format!(
+                    "{} {} {}: it applies exactly where {because}, and here it is {}",
+                    self.family(),
+                    self.backend.word(),
+                    owner.key(),
+                    self.cell(owner).state()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A row: the program, the backend, its paths, and one cell an owner in the table's order (a
 /// cell left out or out of order does not build).
 macro_rules! row {
@@ -370,7 +460,13 @@ macro_rules! row {
         ctx: $ctx:expr,
         ctx_floor: $ctx_floor:expr,
         tools: $tools:expr,
-        images: $images:expr $(,)?
+        images: $images:expr,
+        prompt_cache: $prompt_cache:expr,
+        slot_file: $slot_file:expr,
+        kv_share: $kv_share:expr,
+        draft_sampled: $draft_sampled:expr,
+        giveback: $giveback:expr,
+        cut: $cut:expr $(,)?
     }) => {
         Row {
             program: Program::$program,
@@ -379,11 +475,31 @@ macro_rules! row {
             cells: [
                 $host, $nvme, $node, $xstream, $residency, $prompt_stream, $checkpoint,
                 $draft_mtp, $draft_block, $draft_lookup, $parallel, $ctx, $ctx_floor, $tools,
-                $images,
+                $images, $prompt_cache, $slot_file, $kv_share, $draft_sampled, $giveback, $cut,
             ],
         }
     };
 }
+
+/// Notes the cache and slot cells share.
+const STUB_NO_CACHE: &str = "the seat's snapshot is a refusal stub (NO_CACHE) and its parser refuses --cache-ram by name: it runs no prompt cache";
+const HYBRID_NO_CACHE: &str = "the one-chain seat's snapshot is the shared refusal stub (serve_seats/hybrid.rs no_cache) and its cache budget is 0: it runs no prompt cache";
+const NO_SLOT_FILE: &str = "no save_state or restore_state: a slot save or restore answers 501 (the Seat default refuses with Unsupported)";
+const NO_SHARE: &str = "no share_keep or share_prefix: a second slot with the same prefix prefills it again (the Seat default shares nothing between slots)";
+const ONE_SLOT_NO_SHARE: &str = "one sequence: there is no second slot to share with";
+const GREEDY_DRAFT: &str = "the draft verifies greedy requests only: the seat has no drafts_sampled, so a request that samples takes the plain step";
+const NO_DRAFT: &str =
+    "no draft is attached (the three draft cells are off): nothing drafts a request that samples";
+const NO_ROOMS: &str = "no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back";
+const GIVEBACK_OFF: &str = "--kv-giveback reset is refused by name (serve::cachepolicy GIVEBACK_WIRED is false): no seat returns a sequence's K/V room yet";
+const ENCODER: &str = "an encoder: one pass a request, no token generated";
+const NO_PROMPT_CACHE_METAL: &str = "the Metal server keeps no prompt cache (bloomery_serve_metal.rs: no prompt cache); --cache-ram is refused by name";
+const NO_SLOT_FILE_METAL: &str =
+    "the Metal server takes no --slot-save-path: the start refuses it by name";
+const NO_SLOT_METAL: &str =
+    "the Mac server runs one slot over one pool of memory: there is no second slot to share with";
+const NO_ROOMS_UNIFIED: &str =
+    "one pool of unified memory: no K/V room past a floor, so no room is given back";
 
 /// Every served family on every backend it serves on.
 pub const ROWS: &[Row] = &[
@@ -409,6 +525,12 @@ pub const ROWS: &[Row] = &[
         ctx_floor: at("crates/gpu-deepseek41/src/body.rs", "fit_rooms("),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "ChatSurface::read("),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "vision_seat::"),
+        prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "&a.cache, true)"),
+        slot_file: at("crates/gpu-gates/src/bin/shared/serve_seats/ds41.rs", "fn save_state(&mut self, out: &mut dyn Write)"),
+        kv_share: missing(NO_SHARE),
+        draft_sampled: missing(GREEDY_DRAFT),
+        giveback: missing(GIVEBACK_OFF),
+        cut: at("crates/app/src/arch/deepseek41/mod.rs", "keep_point("),
     }),
     row!(Qwen3moeBody, Cuda, [
         "crates/gpu/src/arch/qwen3moe/body.rs",
@@ -438,6 +560,12 @@ pub const ROWS: &[Row] = &[
         ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs", "ChatSurface::read("),
         images: na("Qwen3-30B-A3B has no image input: the qwen3 seat refuses --mmproj for its files by name"),
+        prompt_cache: missing(STUB_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: missing(NO_SHARE),
+        draft_sampled: missing(GREEDY_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/qwen3moe/mod.rs", "keep_positions("),
     }),
     row!(Qwen35Body, Cuda, [
         "crates/gpu/src/arch/qwen3moe/body35.rs",
@@ -469,6 +597,12 @@ pub const ROWS: &[Row] = &[
         ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs", "ChatSurface::read("),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs", "vision_seat::"),
+        prompt_cache: missing(STUB_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: missing(NO_SHARE),
+        draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen3.rs", "fn drafts_sampled(&self) -> bool"),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/qwen3moe/mod.rs", "fn keepable("),
     }),
     row!(Qwen38Body, Cuda, [
         "crates/gpu/src/arch/qwen3moe/body38.rs",
@@ -484,6 +618,7 @@ pub const ROWS: &[Row] = &[
         "crates/gpu-gates/src/bin/shared/serve_seats/qwen38_folder.rs",
         "crates/gpu-gates/src/bin/shared/qwen38_place.rs",
         "crates/model/src/arch/qwen35moe/",
+        "crates/app/src/arch/qwen3moe/mod.rs",
     ], {
         host: at("crates/gpu/src/arch/qwen3moe/body38.rs", "Hybrid<HostRun>"),
         nvme: at("crates/gpu/src/arch/qwen3moe/body38.rs", "NvTier"),
@@ -500,6 +635,12 @@ pub const ROWS: &[Row] = &[
         ctx_floor: at("crates/gpu/src/arch/qwen3moe/body38.rs", "fit_rooms("),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "ChatSurface::read("),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "vision_seat::"),
+        prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "&a.cache, true)"),
+        slot_file: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "fn save_state(&mut self, out: &mut dyn Write)"),
+        kv_share: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "fn share_prefix(&mut self, from: usize, n: usize)"),
+        draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/qwen38.rs", "fn drafts_sampled(&self) -> bool"),
+        giveback: missing(GIVEBACK_OFF),
+        cut: at("crates/app/src/arch/qwen3moe/mod.rs", "fn keepable("),
     }),
     row!(Glm5nextBody, Cuda, [
         "crates/gpu-glm5next/",
@@ -523,6 +664,12 @@ pub const ROWS: &[Row] = &[
         ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/glm.rs", "ChatSurface::read("),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/glm.rs", "vision_seat::"),
+        prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/glm.rs", "&a.cache, true)"),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: missing(NO_SHARE),
+        draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/glm.rs", "fn drafts_sampled(&self) -> bool"),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/glm5next/mod.rs", "fn keepable("),
     }),
     row!(Mimo2Body, Cuda, [
         "crates/gpu-mimo2/",
@@ -547,6 +694,12 @@ pub const ROWS: &[Row] = &[
         ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/mimo2/place.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
+        prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/mimo2.rs", "takes_cache_ram("),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: missing(NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/mimo2/mod.rs", "cut_keeps("),
     }),
     row!(Solar2Body, Cuda, [
         "crates/gpu-solar2/",
@@ -566,11 +719,17 @@ pub const ROWS: &[Row] = &[
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: missing("no DSpark/DFlash draft is served for this family"),
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
-        parallel: missing("one sequence: --parallel above 1 is refused by name"),
+        parallel: missing("the body holds one sequence: gpu-solar2's open_placed_slots refuses slots above 1 (the program has no slots to add), and --parallel above 1 is refused by name"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
         ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/solar2/place.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
+        prompt_cache: missing(HYBRID_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/solar2/mod.rs", "cut_checkpointed("),
     }),
     row!(MiniMaxM3Body, Cuda, [
         "crates/gpu-minimaxm3/",
@@ -579,6 +738,7 @@ pub const ROWS: &[Row] = &[
         "crates/model/src/arch/minimaxm3/",
         "crates/app/src/arch/minimaxm3/",
         "crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs",
+        "crates/app/src/arch/mod.rs",
     ], {
         host: at("crates/gpu-minimaxm3/src/body.rs", "HostResidency"),
         nvme: at("crates/gpu-minimaxm3/src/body.rs", "hosted_hybrid_tiered("),
@@ -595,6 +755,12 @@ pub const ROWS: &[Row] = &[
         ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/minimaxm3/place.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
+        prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/minimaxm3.rs", "takes_cache_ram("),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: missing(NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/mod.rs", "keep_positions("),
     }),
     row!(NemotronHBody, Cuda, [
         "crates/gpu/src/arch/nemotron_h/",
@@ -611,11 +777,17 @@ pub const ROWS: &[Row] = &[
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: missing("no DSpark/DFlash draft is served for this family"),
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
-        parallel: missing("one sequence: --parallel above 1 is refused by name"),
+        parallel: missing("the body holds one sequence: its attention K/V planes of one context and its Mamba-2 scan state and conv ring have no slot rows, and --parallel above 1 is refused by name"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs", "choose_ctx("),
         ctx_floor: na("a dense trunk: no routed experts, so no expert leaves the card"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs", "ChatSurface::read("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
+        prompt_cache: missing(STUB_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: missing("Mamba-2 state cannot step back: the seat keeps a prefix only where the sequence stands (NO_STEP_BACK), so a request that diverges earlier resets"),
     }),
     row!(NemotronHMoeBody, Cuda, [
         "crates/gpu/src/arch/nemotron_h_moe/",
@@ -632,11 +804,17 @@ pub const ROWS: &[Row] = &[
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: missing("no DSpark/DFlash draft is served for this family"),
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
-        parallel: missing("one sequence: --parallel above 1 is refused by name"),
+        parallel: missing("the body holds one sequence: its attention K/V planes of one context and its Mamba-2 scan state and conv ring have no slot rows, and --parallel above 1 is refused by name"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs", "choose_ctx("),
         ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/nemotron.rs", "ChatSurface::read("),
         images: missing("crates/vision reads the RADIO tower (nemotron_omni projector); the nemotron seat takes no --mmproj"),
+        prompt_cache: missing(STUB_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: missing("Mamba-2 state cannot step back: the seat keeps a prefix only where the sequence stands (NO_STEP_BACK), so a request that diverges earlier resets"),
     }),
     row!(GemmaEmbedding2Body, Cuda, [
         "crates/gpu-gemma-embedding2/",
@@ -659,6 +837,12 @@ pub const ROWS: &[Row] = &[
         ctx_floor: na("an encoder: one pass a request, no token generated"),
         tools: na("an encoder: one pass a request, no token generated"),
         images: at("crates/gpu-gates/src/side_seat.rs", "vision_seat::"),
+        prompt_cache: na(ENCODER),
+        slot_file: na(ENCODER),
+        kv_share: na(ENCODER),
+        draft_sampled: na(ENCODER),
+        giveback: na(ENCODER),
+        cut: na(ENCODER),
     }),
     row!(Raon1Body, Cuda, [
         "crates/gpu/src/arch/raon1/",
@@ -676,11 +860,17 @@ pub const ROWS: &[Row] = &[
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: at("crates/gpu-gates/src/bin/shared/serve_seats/raon1.rs", "DraftWord::Dspark"),
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
-        parallel: missing("one sequence: --parallel above 1 is refused by name"),
+        parallel: missing("the body holds one sequence: its latent layers' caches of one context and its RDA states and conv rings have no slot rows, and --parallel above 1 is refused by name"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/raon1.rs", "choose_ctx("),
         ctx_floor: na("whole on the card: its plan keeps nothing on the host tier"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/raon1.rs", "ChatSurface::read("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
+        prompt_cache: missing(STUB_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: missing(GREEDY_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/raon1/mod.rs", "cut_checkpointed("),
     }),
     row!(KimiK3Body, Cuda, [
         "crates/gpu/src/arch/kimi_k3/",
@@ -700,11 +890,17 @@ pub const ROWS: &[Row] = &[
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: missing("no DSpark/DFlash draft is served for this family"),
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
-        parallel: missing("one sequence: --parallel above 1 is refused by name"),
+        parallel: missing("the body has no Slots impl (app::arch::kimi_k3 Sequences = SingleSequence), so the one-chain seat (hybrid.rs RESIDENT follows the body) refuses --parallel above 1 by name; the flint and hy4 bodies implement Slots and serve it"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
         ctx_floor: at("crates/gpu/src/arch/kimi_k3/body.rs", "fit_rooms("),
         tools: at("crates/model/src/arch/kimi_k3/spec.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
+        prompt_cache: missing(HYBRID_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: missing(GIVEBACK_OFF),
+        cut: at("crates/app/src/arch/kimi_k3/mod.rs", "cut_checkpointed("),
     }),
     row!(MuseSparkBody, Cuda, [
         "crates/gpu/src/arch/musespark/",
@@ -719,15 +915,21 @@ pub const ROWS: &[Row] = &[
         xstream: at("crates/gpu/src/arch/musespark/body/stream.rs", "XStreamBody"),
         residency: at("crates/gpu/src/arch/musespark/body.rs", "residency: Residency"),
         prompt_stream: at("crates/gpu/src/arch/musespark/body.rs", "StreamSide"),
-        checkpoint: missing("sliding-window half: a prefix is kept only through the live sequence (keep_query), no checkpoint"),
+        checkpoint: na("every layer's store is a plane of positions, the sliding layers too (the head-64 flash has no ring entry): a prefix is its K/V rows"),
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: missing("no DSpark/DFlash draft is served for this family"),
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
-        parallel: missing("one sequence: --parallel above 1 is refused by name"),
+        parallel: missing("the body holds one sequence and the plan counts one slot's stores (a plane of positions a layer); --parallel above 1 is refused by name before any plan"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
         ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/musespark/spec.rs", "ToolFormat::"),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
+        prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/musespark.rs", "takes_cache_ram("),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/musespark/mod.rs", "keep_positions("),
     }),
     row!(FlintBody, Cuda, [
         "crates/gpu-flint/",
@@ -754,6 +956,12 @@ pub const ROWS: &[Row] = &[
         ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/flint/spec.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
+        prompt_cache: missing(HYBRID_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: missing(NO_SHARE),
+        draft_sampled: at("crates/gpu-gates/src/bin/shared/serve_seats/hybrid.rs", "fn drafts_sampled(&self) -> bool"),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/flint.rs", "keepable_at("),
     }),
     row!(MistralLarge4Body, Cuda, [
         "crates/gpu-mistrallarge4/",
@@ -761,6 +969,7 @@ pub const ROWS: &[Row] = &[
         "crates/model/src/arch/mistrallarge4/",
         "crates/app/src/arch/mistrallarge4/",
         "crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs",
+        "crates/app/src/arch/mod.rs",
     ], {
         host: at("crates/gpu-mistrallarge4/src/body.rs", "HostResidency"),
         nvme: at("crates/gpu-mistrallarge4/src/body.rs", "hosted_hybrid_tiered("),
@@ -777,6 +986,12 @@ pub const ROWS: &[Row] = &[
         ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/mistrallarge4/spec.rs", "chat_of("),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs", "const PROJECTORS: &'static [&'static str] = &[pixtral"),
+        prompt_cache: at("crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs", "takes_cache_ram("),
+        slot_file: at("crates/gpu-gates/src/bin/shared/serve_seats/mistrallarge4.rs", "fn save_state(&mut self, out: &mut dyn Write)"),
+        kv_share: missing(NO_SHARE),
+        draft_sampled: missing(GREEDY_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/mod.rs", "keep_positions("),
     }),
     row!(Hy4Body, Cuda, [
         "crates/gpu-hy4/",
@@ -801,6 +1016,12 @@ pub const ROWS: &[Row] = &[
         ctx_floor: at("crates/gpu-hy4/src/rooms.rs", "fit_rooms("),
         tools: at("crates/model/src/arch/hy4/spec.rs", "ToolFormat::"),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/hy4.rs", "const PROJECTORS: &'static [&'static str] = &[vision"),
+        prompt_cache: missing(HYBRID_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: missing(NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: missing(GIVEBACK_OFF),
+        cut: at("crates/app/src/arch/hy4/mod.rs", "cut_checkpointed("),
     }),
     row!(Ernie55Body, Cuda, [
         "crates/gpu-ernie55/",
@@ -820,11 +1041,17 @@ pub const ROWS: &[Row] = &[
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: missing("no DSpark/DFlash draft is served for this family"),
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
-        parallel: missing("one sequence: --parallel above 1 is refused by name"),
+        parallel: missing("the body has no Slots impl (app::arch::ernie55 Sequences = SingleSequence; its HCA and MLA state is one resident sequence's), so the one-chain seat (hybrid.rs RESIDENT follows the body) refuses --parallel above 1 by name; the flint and hy4 bodies implement Slots and serve it"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
         ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/ernie55/spec.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
+        prompt_cache: missing(HYBRID_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/app/src/arch/ernie55/mod.rs", "cut_checkpointed("),
     }),
     row!(Inkling2Body, Cuda, [
         "crates/gpu/src/arch/inkling2/",
@@ -842,11 +1069,17 @@ pub const ROWS: &[Row] = &[
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: at("crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs", "DraftWord::Dspark"),
         draft_lookup: at("crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs", "DraftWord::Lookup"),
-        parallel: missing("one sequence: --parallel above 1 is refused by name"),
+        parallel: missing("the body holds one sequence (its visits' stores are one context's): Slots::new_seq refuses a second by name (gpu arch inkling2 seat.rs) and the seat refuses --parallel above 1 before any plan"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs", "choose_ctx("),
         ctx_floor: at("crates/gpu/src/arch/inkling2/rooms.rs", "fit_rooms("),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs", "ChatSurface::read("),
         images: at("crates/gpu-gates/src/bin/shared/serve_seats/inkling2.rs", "vision_seat::"),
+        prompt_cache: missing(STUB_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: missing(GREEDY_DRAFT),
+        giveback: missing(GIVEBACK_OFF),
+        cut: at("crates/app/src/arch/inkling2.rs", "cut_checkpointed("),
     }),
     row!(ErgoBody, Cuda, [
         "crates/gpu-ergo/",
@@ -864,11 +1097,17 @@ pub const ROWS: &[Row] = &[
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: missing("no DSpark/DFlash draft is served for this family"),
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
-        parallel: missing("one sequence: --parallel above 1 is refused by name"),
+        parallel: missing("the body holds one sequence and the plan counts one slot's stores; --parallel above 1 is refused by name before any plan"),
         ctx: at("crates/gpu-gates/src/bin/shared/serve_seats/tiered.rs", "choose_ctx("),
         ctx_floor: missing("no K/V rooms (KvBytes::rooms is none): the plan holds every K/V byte at the context's cap and refuses BLOOMERY_KV_FLOOR by name (KvUnroomed)"),
         tools: at("crates/model/src/arch/ergo/spec.rs", "chat_of("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
+        prompt_cache: missing(STUB_NO_CACHE),
+        slot_file: missing(NO_SLOT_FILE),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na(NO_ROOMS),
+        cut: at("crates/gpu-ergo/src/body.rs", "cut_keeps("),
     }),
     row!(Host, Cpu, [
         "crates/gpu-gates/src/bin/shared/serve_seats/host_seat.rs",
@@ -884,11 +1123,17 @@ pub const ROWS: &[Row] = &[
         draft_mtp: na("DeepSeek-V2 files carry no next-token layer"),
         draft_block: missing("no DSpark/DFlash draft is served for this family"),
         draft_lookup: missing("the seat does not take the lookup draft (BLOOMERY_DRAFT=lookup)"),
-        parallel: missing("one sequence: --parallel above 1 is refused by name"),
+        parallel: missing("the host target holds one sequence (host_seat.rs); --parallel above 1 is refused by name"),
         ctx: na("the host cache grows as positions are fed: no context is fitted, the trained context bounds it"),
         ctx_floor: na("no card: the host engine runs the whole model"),
         tools: at("crates/gpu-gates/src/bin/shared/serve_seats/host_seat.rs", "ChatSurface::read("),
         images: na("no vision tower in crates/vision/src/arch reads this family's checkpoint"),
+        prompt_cache: missing("the host seat runs no prompt cache: its snapshot is a refusal stub (NO_CACHE) and --cache-ram is refused by name"),
+        slot_file: missing("the host seat takes no --slot-save-path: the start refuses it by name (it runs no prompt cache)"),
+        kv_share: na(ONE_SLOT_NO_SHARE),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na("no card: the host engine holds no K/V room to give back"),
+        cut: at("crates/model/src/arch/deepseek2/target.rs", "n.min(self.pos())"),
     }),
     row!(Qwen35Body, Metal, [
         "crates/metal/src/arch/qwen3moe/",
@@ -907,11 +1152,17 @@ pub const ROWS: &[Row] = &[
         draft_mtp: at("crates/metal/src/arch/qwen3moe/session/mtp/host.rs", "MtpDraft"),
         draft_block: missing("no block draft on Metal"),
         draft_lookup: at("crates/metal/src/bin/bloomery_serve_metal.rs", "Lookup::new"),
-        parallel: missing("one slot: --parallel is refused (64)"),
+        parallel: missing("the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)"),
         ctx: missing("unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes"),
         ctx_floor: na("one pool of unified memory: every weight is resident, there is no host tier"),
         tools: at("crates/metal/src/bin/bloomery_serve_metal.rs", "ChatSurface::read("),
         images: missing("--mmproj takes qwen4exp files only (metal/src/arch/mod.rs DEFAULT image: false)"),
+        prompt_cache: missing(NO_PROMPT_CACHE_METAL),
+        slot_file: missing(NO_SLOT_FILE_METAL),
+        kv_share: na(NO_SLOT_METAL),
+        draft_sampled: missing("a request that samples reads the logits row, which leaves the draft off until the next reset (bloomery_serve_metal.rs)"),
+        giveback: na(NO_ROOMS_UNIFIED),
+        cut: at("crates/metal/src/arch/qwen3moe/target.rs", "fn keepable("),
     }),
     row!(Qwen38Body, Metal, [
         "crates/metal/src/arch/qwen4exp/",
@@ -930,11 +1181,17 @@ pub const ROWS: &[Row] = &[
         draft_mtp: missing("the file carries next-token layers; the Metal qwen4exp session takes no draft (metal/src/arch/mod.rs draft: false)"),
         draft_block: missing("no block draft on Metal"),
         draft_lookup: missing("the Metal qwen4exp session takes no draft (draft: false)"),
-        parallel: missing("one slot: --parallel is refused (64)"),
+        parallel: missing("the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)"),
         ctx: missing("unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes"),
         ctx_floor: na("one pool of unified memory: every weight is resident, there is no host tier"),
         tools: at("crates/metal/src/bin/bloomery_serve_metal.rs", "ChatSurface::read("),
         images: at("crates/metal/src/arch/mod.rs", "image: true"),
+        prompt_cache: missing(NO_PROMPT_CACHE_METAL),
+        slot_file: missing(NO_SLOT_FILE_METAL),
+        kv_share: na(NO_SLOT_METAL),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na(NO_ROOMS_UNIFIED),
+        cut: at("crates/metal/src/arch/qwen4exp/session.rs", "fn keepable("),
     }),
     row!(Inkling2Body, Metal, [
         "crates/metal/src/arch/inkling2/",
@@ -953,11 +1210,17 @@ pub const ROWS: &[Row] = &[
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: missing("no block draft on Metal"),
         draft_lookup: missing("the Metal inkling2 session takes no draft (metal/src/arch/mod.rs draft: false)"),
-        parallel: missing("one slot: --parallel is refused (64)"),
+        parallel: missing("the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)"),
         ctx: missing("unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes"),
         ctx_floor: na("one pool of unified memory: every weight is resident, there is no host tier"),
         tools: at("crates/metal/src/bin/bloomery_serve_metal.rs", "ChatSurface::read("),
         images: missing("the Metal inkling2 session takes no --mmproj (metal/src/arch/mod.rs image: false)"),
+        prompt_cache: missing(NO_PROMPT_CACHE_METAL),
+        slot_file: missing(NO_SLOT_FILE_METAL),
+        kv_share: na(NO_SLOT_METAL),
+        draft_sampled: na(NO_DRAFT),
+        giveback: na(NO_ROOMS_UNIFIED),
+        cut: at("crates/metal/src/arch/inkling2/session.rs", "fn keepable("),
     }),
 ];
 
@@ -1028,7 +1291,7 @@ const fn mark(cell: &Cell) -> &'static str {
 /// The short column heads of [`table`], in [`Owner::ALL`]'s order.
 const HEADS: [&str; OWNERS] = [
     "host", "nvme", "node", "xstrm", "resid", "pstrm", "ckpt", "mtp", "block", "lookup", "par",
-    "ctx", "floor", "tools", "image",
+    "ctx", "floor", "tools", "image", "pcache", "slotf", "share", "dsamp", "givbk", "cut",
 ];
 
 /// The table for a reader: a line a row (`yes` attached, `-` not applicable, `MISSING`, `waived`),
@@ -1227,6 +1490,117 @@ mod tests {
         ink.cells[Owner::PromptStream as usize] = na("whole on the card");
         let e = ink.stream_rule().unwrap_err();
         assert!(e.contains("inkling2 cuda"), "{e}");
+    }
+
+    /// The dependency rules over every row ([`Row::follow_rule`]). FAIL-first: the give-back of a
+    /// row with a K/V floor written not applicable, and a draft written beside a row with none.
+    #[test]
+    fn a_cell_that_stands_on_another_says_so() {
+        for r in ROWS {
+            r.follow_rule().unwrap();
+        }
+        let mut ink = *ROWS
+            .iter()
+            .find(|r| r.program == Program::Inkling2Body && r.backend == Backend::Cuda)
+            .unwrap();
+        assert!(ink.cell(Owner::CtxFloor).is_attached());
+        ink.cells[Owner::Giveback as usize] = na("no rooms");
+        let e = ink.follow_rule().unwrap_err();
+        assert!(e.contains("inkling2 cuda giveback"), "{e}");
+        let mut host = *ROWS.iter().find(|r| r.backend == Backend::Cpu).unwrap();
+        assert!(!host.cell(Owner::Parallel).is_attached());
+        host.cells[Owner::KvShare as usize] = missing("a second slot");
+        let e = host.follow_rule().unwrap_err();
+        assert!(e.contains("host cpu kv_share"), "{e}");
+        let mut flint = *ROWS
+            .iter()
+            .find(|r| r.program == Program::FlintBody)
+            .unwrap();
+        flint.cells[Owner::DraftSampled as usize] = na("no draft");
+        let e = flint.follow_rule().unwrap_err();
+        assert!(e.contains("flint cuda draft_sampled"), "{e}");
+    }
+
+    /// The owner words a refusal's text names: the word after `docs/support.tsv: ` and the second
+    /// argument of an `unowned(` call, which is how `CachePolicy::refuse` names its owner.
+    fn owners_named(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let word = |rest: &str| -> String {
+            rest.chars()
+                .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+                .collect()
+        };
+        for (at, _) in text.match_indices("docs/support.tsv: ") {
+            let w = word(&text[at + "docs/support.tsv: ".len()..]);
+            if !w.is_empty() {
+                out.push(w);
+            }
+        }
+        for (at, _) in text.match_indices("unowned(") {
+            let rest = &text[at + "unowned(".len()..];
+            let Some(comma) = rest.find(',') else {
+                continue;
+            };
+            if let Some(quoted) = rest[comma + 1..].trim_start().strip_prefix('"') {
+                let w = word(quoted);
+                if !w.is_empty() && quoted[w.len()..].starts_with('"') {
+                    out.push(w);
+                }
+            }
+        }
+        out
+    }
+
+    /// Every `.rs` file under `dir`, read.
+    fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).expect("a source directory") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                out.push((path.display().to_string(), text));
+            }
+        }
+    }
+
+    /// Every owner a refusal prints is a row of this table: the cache flags' refusal
+    /// (`serve::cachepolicy`), the `--kv-floor` one (`llama_place`), the seats' and Metal's all
+    /// quote `(docs/support.tsv: <owner> <state>)`, so a message that names an owner the table has
+    /// no column for cites a cell nobody can read. FAIL-first: the walk over a text naming
+    /// `prompt_cach` finds the word and the table does not hold it.
+    #[test]
+    fn every_owner_a_refusal_names_is_a_column() {
+        let keys: Vec<&str> = Owner::ALL.iter().map(|o| o.key()).collect();
+        let bad = owners_named(
+            "unowned(CACHE_RAM, \"prompt_cach\", x) and (docs/support.tsv: prompt_cache missing)",
+        );
+        assert_eq!(bad, ["prompt_cache", "prompt_cach"]);
+        assert!(!keys.contains(&"prompt_cach"));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        for dir in ["serve", "gpu-gates", "metal", "placement"] {
+            sources(&root.join(dir).join("src"), &mut files);
+        }
+        let mut seen = 0;
+        let mut wrong = Vec::new();
+        for (path, text) in &files {
+            for owner in owners_named(text) {
+                seen += 1;
+                if !keys.contains(&owner.as_str()) && !path.ends_with("placement/src/support.rs") {
+                    wrong.push(format!(
+                        "{path}: a refusal names {owner:?}, no owner of the table"
+                    ));
+                }
+            }
+        }
+        assert!(
+            seen >= 8,
+            "the refusal sites were not found: {seen} owner words in {} files",
+            files.len()
+        );
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// An attached cell names a file under its row's paths, and no field holds a tab or a line

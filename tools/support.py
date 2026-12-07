@@ -2,6 +2,7 @@
 """The support table's checks (docs/support.tsv, written by bloomery_placement::support).
 
     tools/support.py check [--root DIR]
+    tools/support.py render [--root DIR]
     tools/support.py release --version V [--last TAG | --last-table FILE] [--notes FILE] [--root DIR]
     tools/support.py --self-test
 
@@ -13,8 +14,13 @@ table to the code:
   - a cell that is not attached, of an owner whose witness only an attach writes (the owner's
     stale column), finds no code line matching the witness in the files only its row lists: an
     attach that lands without flipping its cell is red;
-  - a row whose host tier is attached does not write its prompt stream not applicable.
+  - a row whose host tier is attached does not write its prompt stream not applicable;
+  - docs/support.md is the page `render` writes from the table, byte for byte: a hand-edited or
+    stale page is red, and so is a row or owner the page has no name or place for.
 Each red line names the family, the backend and the owner; exit 1 on any.
+
+`render` writes docs/support.md: the matrix (models down, owners across in four groups), the legend,
+what each column means, what is missing by model, and the notes every `no` and `n/a` points at.
 
 `release` (tools/release/publish.sh step 2c) reads the table at the last release tag (the highest
 vX.Y.Z tag below V on any branch, or --last) against this tree's:
@@ -85,6 +91,7 @@ class Table:
 
     def __init__(self, text, name):
         self.owners = {}  # key -> (stale, witness)
+        self.what = {}  # key -> the owner's one-line meaning
         self.order = []
         self.paths = {}  # (family, backend) -> [path]
         self.cells = {}  # (family, backend, owner) -> (state, a, b)
@@ -95,6 +102,7 @@ class Table:
             kind = f[0]
             if kind == "owner" and len(f) == 5:
                 self.owners[f[1]] = (f[2] == "1", f[3])
+                self.what[f[1]] = f[4]
                 self.order.append(f[1])
             elif kind == "row" and len(f) == 4:
                 self.paths[(f[1], f[2])] = f[3].split()
@@ -138,7 +146,7 @@ def expand(root, p):
     return [p] if os.path.isfile(full) else None
 
 
-def check(root):
+def check(root, names=None):
     t0 = time.monotonic()
     try:
         table = read_table(os.path.join(root, TABLE))
@@ -221,6 +229,7 @@ def check(root):
                 f"{fam} {be} prompt_stream: the host tier is attached, so the prompt stream "
                 f"applies: attach it or write it missing"
             )
+    reds += page_reds(root, table, names)
     for r in reds:
         print(f"support: RED {r}")
     took = time.monotonic() - t0
@@ -273,6 +282,214 @@ def write_notes(path, section):
         new = section
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(new)
+
+
+# ---- docs/support.md: the table as a page --------------------------------------------------------
+
+PAGE = "docs/support.md"
+
+# Each (family, backend) of the table, as a reader knows it: the model's name and the word that
+# starts it. A row the table has and this map lacks is red (`render` and `check` name it), so a new
+# family cannot join the table without a name on the page.
+NAMES = {
+    ("deepseek41", "cuda"): ("DeepSeek-V4.1-Flash", "--model ds41"),
+    ("qwen3moe", "cuda"): ("Qwen3-30B-A3B", "--model qwen3"),
+    ("qwen35moe", "cuda"): ("Qwen3.5 family: Qwen3.6-35B-A3B, Qwen3.8-27B, Sage-A1.5", "--model qwen3"),
+    ("qwen38", "cuda"): ("Qwen3.8-Flash-Next", "--model qwen38"),
+    ("glm5next", "cuda"): ("GLM-5.3-Flash", "--model glm"),
+    ("mimo2", "cuda"): ("MiMo-V2.6-Flash", "--model mimo2"),
+    ("solar2", "cuda"): ("Solar-Open2 250B", "--model solar2"),
+    ("minimaxm3", "cuda"): ("MiniMax-M3 and M3.1-Flash", "--model minimaxm3"),
+    ("nemotron_h", "cuda"): ("Nemotron 3 Nano 4B", "--model nemotron"),
+    ("nemotron_h_moe", "cuda"): ("Nemotron 3.5 Bolt and Lightning", "--model nemotron"),
+    ("gemma-embedding2", "cuda"): ("Gemma Embedding 2 (the side model)", "--embd-model"),
+    ("raon1", "cuda"): ("Raon-1", "--model raon1"),
+    ("kimi-k3", "cuda"): ("Kimi K3 and K3.1 Pro", "--model kimik3"),
+    ("musespark", "cuda"): ("Muse Spark Open 816B", "--model musespark"),
+    ("flint", "cuda"): ("Flint and K-EXAONE-2.0", "--model flint"),
+    ("mistrallarge4", "cuda"): ("Mistral Large 4", "--model mistrallarge4"),
+    ("hy4", "cuda"): ("Hy4-Flash", "--model hy4"),
+    ("ernie55", "cuda"): ("ERNIE 5.5 Flash", "--model ernie55"),
+    ("inkling2", "cuda"): ("Inkling 2 Mini", "--model inkling2"),
+    ("ergo", "cuda"): ("Amazon Ergo", "--model ergo"),
+    ("host", "cpu"): ("DeepSeek-V2 files on the CPU alone", "--model host"),
+    ("qwen35moe", "metal"): ("Qwen3.6-35B-A3B and Qwen3-30B-A3B, on a Mac", "bloomery-serve-metal"),
+    ("qwen38", "metal"): ("Qwen3.8-Flash-Next, on a Mac", "bloomery-serve-metal"),
+    ("inkling2", "metal"): ("Inkling 2 Mini, on a Mac", "bloomery-serve-metal"),
+}
+
+# The page's four groups of columns and each owner's heading. An owner of the table that is in no
+# group, or has no heading, is red: a new owner must say where the page shows it.
+GROUPS = (
+    ("Placement and speed", ("host", "nvme", "node", "xstream", "residency", "prompt_stream",
+                             "ctx", "ctx_floor", "draft_mtp", "draft_block", "draft_lookup",
+                             "draft_sampled")),
+    ("Cache and state", ("prompt_cache", "checkpoint", "slot_file", "cut", "giveback")),
+    ("Requests", ("tools", "images")),
+    ("Multi-slot", ("parallel", "kv_share")),
+)
+HEADINGS = {
+    "host": "Host tier", "nvme": "NVMe tier", "node": "Spark node", "xstream": "Expert stream",
+    "residency": "Residency", "prompt_stream": "Prompt stream", "ctx": "Context fit",
+    "ctx_floor": "K/V floor", "draft_mtp": "MTP draft", "draft_block": "Block draft",
+    "draft_lookup": "Lookup draft", "draft_sampled": "Draft under sampling",
+    "prompt_cache": "Prompt cache", "checkpoint": "Checkpoints", "slot_file": "Slot files",
+    "cut": "Prefix cut", "kv_share": "K/V share between slots", "giveback": "K/V give-back",
+    "tools": "Tool calls", "images": "Images", "parallel": "Parallel slots",
+}
+MARK = {"attached": "yes", "na": "n/a", "missing": "no", "waived": "no"}
+
+
+def render_page(table, names=None):
+    """`docs/support.md` for `table`: the matrix in four groups, the legend, the missing cells by
+    model, and the notes the cells point at. Raises ValueError for a row with no name or an owner
+    with no place on the page."""
+    real = names is None
+    names = NAMES if real else names
+    rows = list(table.paths)
+    for row in rows:
+        if row not in names:
+            raise ValueError(
+                f"{row[0]} {row[1]} has no entry in NAMES (tools/support.py): add the model's name "
+                f"and the word that starts it"
+            )
+    placed = [o for _, owners in GROUPS for o in owners]
+    for o in table.order:
+        if o not in placed or o not in HEADINGS:
+            raise ValueError(f"owner {o} has no group or heading in tools/support.py (GROUPS, HEADINGS)")
+    if real:
+        for o in placed:
+            if o not in table.owners:
+                raise ValueError(f"GROUPS names {o}, which the table has no owner line for")
+
+    notes = {}  # text -> number, by first use
+
+    def note_of(state, a, b):
+        text = a
+        if state == "waived":
+            who, date, reason = (b.split("|") + ["", "", ""])[:3]
+            text += f" (waived by {who} {date}: {reason})"
+        return notes.setdefault(text, len(notes) + 1)
+
+    def cell(row, o):
+        state, a, b = table.cells[(row[0], row[1], o)]
+        if state == "attached":
+            return MARK[state]
+        return f"{MARK[state]} [{note_of(state, a, b)}]"
+
+    def label(row):
+        name, word = names[row]
+        return f"{name} (`{word}`)"
+
+    counts = {"attached": 0, "na": 0, "missing": 0, "waived": 0}
+    for state, _, _ in table.cells.values():
+        counts[state] += 1
+    out = [
+        "# Support table",
+        "",
+        "What each model can do on each backend, and what it cannot do yet. This page is generated",
+        f"from [`docs/support.tsv`](support.tsv), which `crates/placement/src/support.rs` writes: do",
+        "not edit it by hand. `python3 tools/support.py render` rewrites it, and `python3",
+        "tools/support.py check` fails when it is stale. `bloomery-serve --support` prints the same",
+        "table without reading a model.",
+        "",
+        f"{len(rows)} rows, {sum(counts.values())} cells: {counts['attached']} yes, "
+        f"{counts['na']} n/a, {counts['missing'] + counts['waived']} no.",
+        "",
+        "## How to read it",
+        "",
+        "- **yes**: the code attaches it. A test finds the call site (`tools/support.py check`).",
+        "- **no [n]**: the model could have it and does not yet. Note n says what is off.",
+        "- **n/a [n]**: it does not apply to this model. Note n says the fact that makes it so.",
+        "- A model on a Mac runs through `bloomery-serve-metal`; the others run through `bloomery-serve`.",
+        "- `n` choices (`n` above 1 on a chat or completion request) work on every model that generates:",
+        "  the choices queue behind the slots, so with one slot they run one after another.",
+        "",
+        "## The matrix",
+    ]
+    groups = [(t, [o for o in owners if o in table.owners]) for t, owners in GROUPS]
+    for title, owners in groups:
+        out += ["", f"### {title}", ""]
+        out.append("| Model | " + " | ".join(HEADINGS[o] for o in owners) + " |")
+        out.append("|---|" + "---|" * len(owners))
+        for row in rows:
+            out.append(f"| {label(row)} | " + " | ".join(cell(row, o) for o in owners) + " |")
+        if "parallel" in owners:
+            one = [row for row in rows if table.cells[(row[0], row[1], "parallel")][0] != "attached"]
+            out += ["", "Why a model holds one slot, as its own refusal says it:", ""]
+            for row in one:
+                state, a, b = table.cells[(row[0], row[1], "parallel")]
+                if state in ("missing", "waived"):
+                    out.append(f"- **{label(row)}**: {a}")
+            under = [row for row in rows
+                     if table.cells.get((row[0], row[1], "draft_block"), ("",))[0] == "attached"
+                     and table.cells[(row[0], row[1], "parallel")][0] == "attached"]
+            if under:
+                out += ["", "The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own "
+                        "card, so `--parallel` above 1 is refused by name while it runs "
+                        "(`draft_slots` in `serve_seats/served.rs`). The MTP and lookup drafts keep the "
+                        "slots. It holds for: " + ", ".join(label(row) for row in under) + "."]
+    out += ["", "## What the columns mean", ""]
+    for title, owners in groups:
+        out.append(f"**{title}**")
+        out.append("")
+        for o in owners:
+            out.append(f"- {HEADINGS[o]} (`{o}`): {table.what[o]}")
+        out.append("")
+    out += ["## What is missing, by model", ""]
+    for row in rows:
+        lost = [o for o in table.order
+                if table.cells[(row[0], row[1], o)][0] in ("missing", "waived")]
+        if lost:
+            items = ", ".join(
+                f"{HEADINGS[o]} [{note_of(*table.cells[(row[0], row[1], o)])}]" for o in lost
+            )
+            out.append(f"- **{label(row)}**, {len(lost)} missing: {items}")
+        else:
+            out.append(f"- **{label(row)}**: nothing missing.")
+    out += ["", "## Notes", ""]
+    for text, n in sorted(notes.items(), key=lambda kv: kv[1]):
+        out.append(f"{n}. {text}")
+    return "\n".join(out) + "\n"
+
+
+def page_reds(root, table, names=None):
+    """The reds of `docs/support.md` against the render of `table`: the page missing in a tree that
+    is bloomery's own, a row or owner the page cannot place, and a page that is not the render
+    byte for byte. A tree with no page and no placement crate (a fixture) has none."""
+    path = os.path.join(root, PAGE)
+    own = os.path.isfile(os.path.join(root, "crates", "placement", "src", "support.rs"))
+    if not os.path.isfile(path) and not own:
+        return []
+    try:
+        want = render_page(table, names)
+    except ValueError as e:
+        return [f"{PAGE}: {e}"]
+    try:
+        with open(path, encoding="utf-8") as fh:
+            have = fh.read()
+    except OSError:
+        return [f"{PAGE} is missing: python3 tools/support.py render writes it"]
+    if have != want:
+        first = next((n for n, (x, y) in enumerate(zip(have.split("\n"), want.split("\n")), 1)
+                      if x != y), min(len(have.split("\n")), len(want.split("\n"))) + 1)
+        return [f"{PAGE} is stale (first difference at line {first}): python3 tools/support.py "
+                f"render rewrites it from {TABLE}; edit the table's source, never the page"]
+    return []
+
+
+def render(root):
+    """Writes `docs/support.md` from the table. 0 written, 2 on a table or a name that fails."""
+    try:
+        table = read_table(os.path.join(root, TABLE))
+        text = render_page(table)
+    except (OSError, ValueError) as e:
+        print(f"support: {e}", file=sys.stderr)
+        return 2
+    with open(os.path.join(root, PAGE), "w", encoding="utf-8") as fh:
+        fh.write(text)
+    print(f"support: wrote {PAGE} ({len(text.splitlines())} lines)")
+    return 0
 
 
 def last_tag(root, version):
@@ -446,6 +663,51 @@ def self_test():
     run_check("check: a row path the tree lacks is red", table.replace("crates/b/\n", "crates/c/\n"),
               good_files, 1, "b cuda: path crates/c/ is not in the tree")
 
+    # The page: the render of the table, byte for byte.
+    fix_names = {("a", "cuda"): ("Model A", "--model a"), ("b", "cuda"): ("Model B", "--model b")}
+
+    def run_page(name, page_text, want_rc, want_text, names=fix_names, own=False, tbl=table):
+        with tempfile.TemporaryDirectory() as d:
+            fixture_tree(d, tbl, good_files)
+            if page_text is not None:
+                with open(os.path.join(d, PAGE), "w") as fh:
+                    fh.write(page_text)
+            if own:
+                os.makedirs(os.path.join(d, "crates", "placement", "src"), exist_ok=True)
+                with open(os.path.join(d, "crates", "placement", "src", "support.rs"), "w") as fh:
+                    fh.write("// the registry\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = check(d, names)
+            out = buf.getvalue()
+            cases.append((name, rc == want_rc and want_text in out, rc, out))
+
+    page = render_page(Table(table, "t"), fix_names)
+    run_page("page: the render of the table is green", page, 0, "green")
+    run_page("page: a hand-edited page is red", page.replace("| yes |", "| no |", 1), 1,
+             "docs/support.md is stale (first difference at line")
+    run_page("page: a page the table's cells moved on is red", page, 1, "docs/support.md is stale",
+             tbl=table.replace("cell\tb\tcuda\tprompt_stream\tmissing\tb2 in flight\t",
+                               "cell\tb\tcuda\tprompt_stream\tmissing\tb3 in flight\t"))
+    run_page("page: no page in the tree's own tree is red", None, 1, "docs/support.md is missing", own=True)
+    run_page("page: no page in a tree with no registry (a fixture) is no red", None, 0, "green")
+    run_page("page: a row with no name is red", page, 1, "b cuda has no entry in NAMES",
+             names={("a", "cuda"): ("Model A", "--model a")})
+    run_page("page: an owner with no heading is red", page, 1, "owner extra has no group or heading",
+             tbl=table.replace("owner\ttools", "owner\textra\t0\tXx\tan extra owner\nowner\ttools")
+                      + "cell\ta\tcuda\textra\tna\twhole\t\ncell\tb\tcuda\textra\tna\twhole\t\n")
+    texts = render_page(Table(table, "t"), fix_names)
+    ok = ("no [1]" in texts and "1. b2 in flight" in texts and texts.count("\n1. ") == 1
+          and "| Model A (`--model a`) | yes | yes |" in texts)
+    cases.append(("page: a missing cell is a numbered note, an attached one is yes", ok, 0, texts))
+    with tempfile.TemporaryDirectory() as d:
+        fixture_tree(d, table, good_files)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = render(d)
+        ok = rc == 2 and "has no entry in NAMES" in buf.getvalue() and not os.path.exists(os.path.join(d, PAGE))
+        cases.append(("page: render of a row with no name writes nothing and says so", ok, rc, buf.getvalue()))
+
     def run_release(name, old_tbl, new_tbl, want_rc, want_texts, notes_want=None):
         with tempfile.TemporaryDirectory() as d:
             fixture_tree(d, new_tbl, good_files)
@@ -519,6 +781,8 @@ def main(argv):
         argv = argv[:i] + argv[i + 2:]
     if argv[:1] == ["check"] and len(argv) == 1:
         return check(root)
+    if argv[:1] == ["render"] and len(argv) == 1:
+        return render(root)
     if argv[:1] == ["release"]:
         opts = {"--version": None, "--last": None, "--last-table": None, "--notes": None}
         rest = argv[1:]

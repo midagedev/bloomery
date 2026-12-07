@@ -511,19 +511,6 @@ mod tests {
         );
     }
 
-    /// The seats that keep saved sequence states in host RAM, so take `--cache-ram`.
-    /// PIN(2026-12-07): the seven seats of main at the cache flags' round; a seat that gains or
-    /// loses a prompt cache changes this list with its parser and its usage line.
-    const KEEPS_PROMPT_CACHE: [&str; 7] = [
-        "ds41",
-        "qwen38",
-        "glm",
-        "mimo2",
-        "minimaxm3",
-        "musespark",
-        "mistrallarge4",
-    ];
-
     /// A seat's usage text, as `--help` returns it.
     fn usage(check: super::Check) -> String {
         match check(&["--help".to_owned()], false, false) {
@@ -536,7 +523,10 @@ mod tests {
     /// answers "unknown argument"; each is honoured or refused by name with the support-table
     /// message; the usage names exactly the flags the seat honours; and a seat that lists
     /// `--output-lang` lists `--output-lang-gloss`. The expectations: `--cache-ram` is honoured by
-    /// the seats of [`KEEPS_PROMPT_CACHE`]; `--checkpoint-budget` where the support row attaches
+    /// the seats whose `prompt_cache` cell in `docs/support.tsv` is attached (the table's column,
+    /// read through `cache_owns`: a seat that gains or loses a prompt cache changes its cell with
+    /// its parser and its usage line, and `tools/support.py check` holds the cell to the code);
+    /// `--checkpoint-budget` where the support row attaches
     /// checkpoints; `--kv-floor` never reaches a seat's parser (the launcher takes it), so the
     /// parser's answer is the refusal that names the lever (a K/V floor row) or the owner it
     /// lacks; `--kv-giveback reset` is refused while its const says so; `--cache-ttl` is taken on every
@@ -548,7 +538,9 @@ mod tests {
     /// without the cache arm (an "unknown argument"), a seat's `--cache-ram` taken by one that
     /// keeps no cache or left by one that does, a usage line left out or left in, a seat whose
     /// `--cache-ttl` is parsed and not handed on (a `check` that reads none, an `Args` that holds
-    /// no policy), the TTL's old refusal.
+    /// no policy), the TTL's old refusal; a `prompt_cache` cell written missing for a seat that
+    /// takes the flag (its usage line lists a flag the seat now refuses), or attached for a seat
+    /// whose parser does not take it.
     #[test]
     fn every_seat_takes_or_refuses_each_cache_flag_by_name() {
         use serve::cachepolicy::{GIVEBACK_WIRED, Has};
@@ -567,6 +559,9 @@ mod tests {
             }
             let help = usage(seat.check);
             let owns = bloomery_gpu_gates::bind::cache_owns(word, false);
+            // The table's `prompt_cache` cell for this seat, as the policy reads it when the
+            // seat's parser takes the flag.
+            let cell = bloomery_gpu_gates::bind::cache_owns(word, true).prompt_cache;
             // A flag the seat refuses: by its name, never as an unknown argument, and the refusal
             // holds `must`, the words that say why.
             let refusal = |flag: &str, value: &str, must: &str| -> Option<String> {
@@ -583,6 +578,12 @@ mod tests {
             };
             // --cache-ram: honoured where the seat keeps a prompt cache.
             let ram = run(&["--cache-ram", "64"]);
+            if (cell == Has::Yes) != ram.is_ok() {
+                bad.push(format!(
+                    "{word}: docs/support.tsv says prompt_cache is {cell:?} and the seat's \
+                     --cache-ram answers {ram:?}: the cell and the seat's parser disagree"
+                ));
+            }
             if ram.is_ok() {
                 ram_seats.push(word);
             } else {
@@ -673,9 +674,10 @@ mod tests {
                 ));
             }
         }
-        let mut want: Vec<&str> = KEEPS_PROMPT_CACHE
-            .into_iter()
-            .filter(|w| super::SEATS.iter().any(|s| s.word == *w))
+        let mut want: Vec<&str> = super::SEATS
+            .iter()
+            .map(|s| s.word)
+            .filter(|w| bloomery_gpu_gates::bind::cache_owns(w, true).prompt_cache == Has::Yes)
             .collect();
         want.sort_unstable();
         ram_seats.sort_unstable();

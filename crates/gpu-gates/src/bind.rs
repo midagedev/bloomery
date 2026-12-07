@@ -600,14 +600,19 @@ impl<A: HoldsCache, B> HoldsCache for (A, B) {
 /// What the seat `seat` (the word after `--model` in its usage) attaches of the owners the cache
 /// flags stand on, from the support table's rows of the families the seat serves
 /// ([`crate::llama_place::support_of`]: `ds41` is `deepseek41`'s, `kimik3` is `kimi-k3`'s); a seat
-/// with no row attaches none. `took_ram` is whether the seat's own flags took `--cache-ram`, which
-/// it does where it keeps a prompt cache.
+/// with no row attaches none. The prompt cache is the table's `prompt_cache` cell, and `took_ram`
+/// is whether the seat's own flags took `--cache-ram`, which it does where it keeps one: a cell
+/// that says attached beside a parser that took no flag is `missing`, so the flag is refused
+/// rather than taken and ignored (`serve_seats`' cache-flag test names the disagreement).
 pub fn cache_owns(seat: &str, took_ram: bool) -> serve::cachepolicy::Owns {
     use crate::llama_place::{support_any, support_of};
     use model::placement::support::Owner;
     use serve::cachepolicy::{Has, Owns};
     Owns {
-        prompt_cache: if took_ram { Has::Yes } else { Has::Missing },
+        prompt_cache: match has_of(support_of(seat, Owner::PromptCache)) {
+            Has::Yes if !took_ram => Has::Missing,
+            held => held,
+        },
         ctx_floor: has_of(support_of(seat, Owner::CtxFloor)),
         // A seat that serves several families takes `--checkpoint-budget` when one attaches
         // checkpoints; its open holds the file's own ([`hold_family`]).
