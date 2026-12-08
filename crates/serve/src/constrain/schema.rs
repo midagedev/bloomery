@@ -96,7 +96,9 @@ pub(crate) struct Ask<'a> {
     pub vocab: &'a Arc<Vocab>,
     pub format: ToolFormat,
     /// The tags of the model's think span: a prompt that left the span open
-    /// has it closed with `think.close` before the program.
+    /// has it closed with `think.close` before the program. A JSON document's prompt
+    /// is closed already where the template can be asked for no thinking
+    /// (`api::Ending::NoThinking`); the close is for a template that cannot.
     pub think: ThinkTags,
 }
 
@@ -1159,7 +1161,9 @@ pub(crate) enum ReplyKind {
     /// generated id, or at the model's own close of its reasoning.
     Call,
     /// A JSON document (`response_format` of type `json_schema` or `json_object`): the program
-    /// starts with the first generated id, where a no-thinking answer is written.
+    /// starts with the first generated id, where a no-thinking answer is written. The prompt
+    /// decides whether a think span is open there; the program closes one only where the prompt
+    /// left it open, never one the prompt closed.
     Document,
     /// Neither: free text, which a `tool_choice: auto` watch may end in a call.
     Free,

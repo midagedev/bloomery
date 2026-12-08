@@ -682,10 +682,15 @@ fn hw_inkling2_a_request_that_may_call_gets_no_answer_block() {
         assert!(!p.ends_with(ANSWER), "{extra}: {p}");
     }
     // PIN(2026-12-08): a JSON document ends the prompt in the answer block, beside tools or not.
-    // Derivation: a request with a `response_format` of `json_object` and no forced call is a
-    // document, whose program is the whole reply (no call opens in the block), and a document
-    // that started with no block open was answered less often than the same question asked for
-    // free text (`tools/ref/schema-accuracy/README.md`). It stood in the first list above.
+    // Derivation: the rule is that a document is written where a no-thinking answer is written
+    // (docs/serving.md 11.4). The free request for no thinking with `tool_choice: "none"` or no
+    // tools reads no call and ends in the block (the last list below). A document's program is the
+    // whole reply, so a call never opens in the block and the tools beside it change nothing: its
+    // prompt is that request's, with the effort the request asked for. Only a forced call writes
+    // its own header (the first list). Before: the `json_object` rows stood in the first list, on
+    // the premise that a request with tools has no answer block to end in.
+    // FAIL-first: a server that gives a document the template's own prompt (the `Ending::Answer`
+    // arm unreachable for it) fails `p.ends_with(ANSWER)` on both rows.
     for extra in [
         json!({"response_format": {"type": "json_object"}}),
         json!({"response_format": {"type": "json_object"}, "tool_choice": "auto"}),
@@ -976,11 +981,82 @@ fn hw_inkling2_a_json_request_keeps_the_prompt_cache() {
     assert_eq!(r.status, 200, "{}", r.body);
     let v = r.json();
     assert_eq!(v["timings"]["cache_n"], free_ids, "{v}");
-    assert_eq!(
-        v["usage"]["prompt_tokens"].as_u64(),
-        Some(free_ids + answer_ids(addr).len() as u64),
-        "{v}"
-    );
+    let json_ids = free_ids + answer_ids(addr).len() as u64;
+    assert_eq!(v["usage"]["prompt_tokens"].as_u64(), Some(json_ids), "{v}");
+    // the same JSON request again keeps all of its prompt but the last id
+    let r = post(addr, "/v1/chat/completions", &asked);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["timings"]["cache_n"], json_ids - 1, "{v}");
+    assert_eq!(v["usage"]["prompt_tokens"].as_u64(), Some(json_ids), "{v}");
+}
+
+/// A kept context under the `cache` field, five JSON items in a row and then a free one, on both
+/// templates: each starts from the cache (`cache_n` is at least its positions, the item feeds only
+/// its own rows) and the cache is the same entry after each. The opener is the end of the item's
+/// prompt, past everything the cache holds. Mutant: an opener written where the cache's render
+/// changes is a 409 `cache_prefix_mismatch` on the first JSON item.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_json_items_start_from_a_named_cache() {
+    for (key, template) in [("mini", MINI), ("small", SMALL)] {
+        common::json_items_start_from_a_named_cache(key, template);
+    }
+}
+
+/// A JSON document whose string spells block markup comes back whole and parses, streamed and not:
+/// the document's program is the whole reply and ends it, so what a request for no thinking sets
+/// around its answer block is not set for it. Three spellings: what ends a no-thinking answer (a
+/// thinking or a text block opening after the answer block, the generation's stop), the block's
+/// own end, and a call block after that end. Mutants: the stops set for a document cut the string
+/// at the first spelling (`content` is a document that does not parse); a scan that reads the
+/// document as a block takes the end for the block's end and drops it from the value, and the
+/// header after it opens a block. The control: the free request for no thinking with the first
+/// reply is cut at the spelling, which is what the stops are for.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_a_json_string_that_spells_block_markup_is_whole() {
+    let spellings = [
+        format!("a{H}<|content_thinking|>b{H}<|content_text|>c"),
+        format!("a{E}b"),
+        format!("a{E}{H}get_weather<|content_invoke_tool_json|>b"),
+    ];
+    let note = json!({"type": "json_schema", "json_schema": {"name": "note", "schema": {
+        "type": "object",
+        "properties": {"note": {"type": "string"}},
+        "required": ["note"],
+        "additionalProperties": false}}});
+    for (n, spelled) in spellings.iter().enumerate() {
+        for stream in [false, true] {
+            // the program feeds its fixed opening, `{"note": "`, before the engine's first row, so
+            // the script starts at the string's first character
+            let addr = start(&format!("{spelled}\"}}{E}"), MINI);
+            let mut body = plain_body(stream);
+            body["response_format"] = note.clone();
+            // the document spells block markup in its string, so none is "leaked" markup here
+            let (finish, reasoning, content, calls) =
+                message_of(&post(addr, "/v1/chat/completions", &body), stream, &[]);
+            assert_eq!(
+                (finish, reasoning.as_str(), calls.len()),
+                (json!("stop"), "", 0),
+                "spelling {n}, stream {stream}: {content:?}"
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(&content).ok(),
+                Some(json!({"note": spelled})),
+                "spelling {n}, stream {stream}: {content:?}"
+            );
+        }
+    }
+    // the control: the first reply asked for as free text with no thinking ends at the spelling
+    for stream in [false, true] {
+        let addr = start(&format!("{}{E}", spellings[0]), MINI);
+        let mut body = plain_body(stream);
+        body["reasoning_effort"] = json!("none");
+        let (_, _, content, _) =
+            message_of(&post(addr, "/v1/chat/completions", &body), stream, &[H, E]);
+        assert_eq!(content, "a", "control, stream {stream}");
+    }
 }
 
 // ---------------------------------------------------------------- the server

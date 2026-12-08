@@ -1012,6 +1012,18 @@ impl ChatParser {
         self
     }
 
+    /// The same parser for a reply that is one JSON document written in Inkling 2's answer block:
+    /// every byte is the document's ([`InklingScan::verbatim`]). A parser of any other markup is
+    /// returned as it is.
+    #[must_use]
+    pub(crate) fn verbatim_document(mut self) -> Self {
+        self.scan = match self.scan.take() {
+            Some(Scan::Inkling(scan)) => Some(Scan::Inkling(scan.verbatim())),
+            other => other,
+        };
+        self
+    }
+
     /// Parses a whole generation.
     #[must_use]
     pub fn parse(

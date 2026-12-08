@@ -483,8 +483,10 @@ impl Server {
             eprintln!(
                 "bloomery-serve: chat template: no generation prompt; reasoning_effort \"none\", \
                  enable_thinking false and reasoning_budget 0 end the prompt with {open}, the \
-                 answer block, except on a request whose output is scanned for tool calls: the \
-                 answer block takes the slot where the model opens a call, so that prompt is the \
+                 answer block, and so does a JSON response_format whatever the thinking choice \
+                 and the tools beside it (the document is the whole reply), except on a request \
+                 whose output is scanned for tool calls and whose reply is free text: the answer \
+                 block takes the slot where the model opens a call, so that prompt is the \
                  template's own effort-0 render, the model may think before it calls and its \
                  thinking comes back as reasoning_content (/props thinking_off_with_tools: \
                  may_think)"
@@ -492,11 +494,12 @@ impl Server {
         } else if tool_format == ToolFormat::Inkling {
             eprintln!(
                 "bloomery-serve: chat template: no generation prompt and an assistant turn that is \
-                 not an answer block; reasoning_effort \"none\", enable_thinking false and \
-                 reasoning_budget 0 are refused, except on a request whose output is scanned for \
-                 tool calls: that prompt is the template's own effort-0 render, the model may \
-                 think before it calls and its thinking comes back as reasoning_content \
-                 (/props thinking_off_with_tools: may_think)"
+                 not an answer block; reasoning_effort \"none\", enable_thinking false, \
+                 reasoning_budget 0 and a JSON response_format are refused, except on a request \
+                 whose output is scanned for tool calls and whose reply is free text: that \
+                 prompt is the template's own effort-0 render, the model may think before it \
+                 calls and its thinking comes back as reasoning_content (/props \
+                 thinking_off_with_tools: may_think)"
             );
         }
         let vocab = Arc::new(constrain::Vocab::read(&*tok));
@@ -3600,9 +3603,10 @@ impl Rendered {
 /// special-token spelling in the client's text (a message, a tool call, a tool,
 /// a `chat_template_kwargs` value; not an assistant message's content or
 /// reasoning, which the model wrote) reaches the template marked
-/// ([`crate::guard`]) and is text in the prompt. A request for no thinking or for a JSON reply on
-/// a template that writes no generation prompt ends the prompt in the template's answer block
-/// ([`thinking_off_prompt`]), after the guarded render.
+/// ([`crate::guard`]) and is text in the prompt. How the prompt ends is [`prompt_ending`]: a
+/// request for no thinking or for a JSON reply on a template that writes no generation prompt
+/// ends it in the template's answer block, and a JSON reply on a template with a think span ends
+/// it with the tail that template writes for no thinking, both after the guarded render.
 fn render_chat(state: &State, b: &Map<String, Value>) -> Result<Rendered, ApiError> {
     let Some(Value::Array(msgs)) = b.get("messages") else {
         return Err(invalid("'messages' is required and must be an array").at("messages"));
@@ -3736,16 +3740,13 @@ fn render_chat(state: &State, b: &Map<String, Value>) -> Result<Rendered, ApiErr
         guard.message(role, &mut flat);
         messages.push(Value::Object(flat));
     }
-    let mut vars = Map::new();
-    vars.insert(
-        "add_generation_prompt".into(),
-        Value::Bool(get_b(b, "add_generation_prompt")?.unwrap_or(true)),
-    );
-    vars.insert(
+    let generating = get_b(b, "add_generation_prompt")?.unwrap_or(true);
+    let mut base = Map::new();
+    base.insert(
         "bos_token".into(),
         Value::String(state.info.bos_text.clone()),
     );
-    vars.insert(
+    base.insert(
         "eos_token".into(),
         Value::String(state.info.eos_text.clone()),
     );
@@ -3754,55 +3755,108 @@ fn render_chat(state: &State, b: &Map<String, Value>) -> Result<Rendered, ApiErr
         Some(v @ Value::Array(_)) => {
             let mut tools = v.clone();
             guard.value(&mut tools);
-            vars.insert("tools".into(), tools);
+            base.insert("tools".into(), tools);
         }
         Some(other) => return Err(wrong_type("tools", "an array", other)),
     }
-    let mut off = thinking_vars(b, &mut vars, state.thinking_off)?;
-    if state.tool_format == ToolFormat::Inkling && reasoning_budget(b)? == Some(0) {
-        // A budget of 0 is the request for no thinking: the effort the client did not name is
-        // the template's word for it, so the prompt is the one `"none"` makes.
-        if let (ThinkingOff::OffWord(word), false) =
-            (state.thinking_off, vars.contains_key("reasoning_effort"))
-        {
-            vars.insert("reasoning_effort".into(), Value::String(word.to_owned()));
-        }
-        off = true;
-    }
-    let answer = thinking_off_prompt(state, b, off)?;
-    if let Some(preparation) = state.preparation {
-        // The family's preparation shapes the request before the template
-        // renders it: it rewrites the messages and adds the variables its
-        // template reads.
-        let mut request = ChatRequest {
-            messages: &mut messages,
-            body: b,
-            vars: &mut vars,
-            marker: &|value| guard.value(value),
-        };
-        preparation(&mut request).map_err(|e| invalid(e).at("messages"))?;
-    }
-    // The messages go in last: a preparation may have rewritten them.
-    vars.insert("messages".into(), Value::Array(messages));
-    if let Some(Value::Object(kwargs)) = b.get("chat_template_kwargs") {
-        // What the kwargs put into the vars as they came is the client's text.
-        for (k, v) in kwargs {
-            if let Some(var) = vars.get_mut(k)
-                && var == v
+    // What `body` asks of the thinking, read into the template's variables, and whether the
+    // template now reads a request for no thinking.
+    let thinking = |body: &Map<String, Value>,
+                    generation_prompt: bool|
+     -> Result<(Map<String, Value>, bool), ApiError> {
+        let mut vars = base.clone();
+        vars.insert(
+            "add_generation_prompt".into(),
+            Value::Bool(generation_prompt),
+        );
+        let mut off = thinking_vars(body, &mut vars, state.thinking_off)?;
+        if state.tool_format == ToolFormat::Inkling && reasoning_budget(body)? == Some(0) {
+            // A budget of 0 is the request for no thinking: the effort the client did not name is
+            // the template's word for it, so the prompt is the one `"none"` makes.
+            if let (ThinkingOff::OffWord(word), false) =
+                (state.thinking_off, vars.contains_key("reasoning_effort"))
             {
-                guard.value(var);
+                vars.insert("reasoning_effort".into(), Value::String(word.to_owned()));
+            }
+            off = true;
+        }
+        Ok((vars, off))
+    };
+    // The template's render of `messages` with `vars`: the family's preparation first, which
+    // shapes the request before the template renders it (it rewrites the messages and adds the
+    // variables its template reads).
+    let render = |body: &Map<String, Value>,
+                  mut messages: Vec<Value>,
+                  mut vars: Map<String, Value>|
+     -> Result<(String, Option<Guarded>), ApiError> {
+        if let Some(preparation) = state.preparation {
+            let mut request = ChatRequest {
+                messages: &mut messages,
+                body,
+                vars: &mut vars,
+                marker: &|value| guard.value(value),
+            };
+            preparation(&mut request).map_err(|e| invalid(e).at("messages"))?;
+        }
+        // The messages go in last: a preparation may have rewritten them.
+        vars.insert("messages".into(), Value::Array(messages));
+        if let Some(Value::Object(kwargs)) = body.get("chat_template_kwargs") {
+            // What the kwargs put into the vars as they came is the client's text.
+            for (k, v) in kwargs {
+                if let Some(var) = vars.get_mut(k)
+                    && var == v
+                {
+                    guard.value(var);
+                }
             }
         }
-    }
-    let marked = state.template.render(&vars).map_err(template_error)?;
-    let (mut text, mut guarded) = guard
-        .finish(marked, &state.template, &vars)
-        .map_err(guard_error)?;
-    // The server's own text after the template's, which holds no client string.
-    if let Some(open) = answer {
-        text.push_str(open);
+        let marked = state.template.render(&vars).map_err(template_error)?;
+        guard
+            .finish(marked, &state.template, &vars)
+            .map_err(guard_error)
+    };
+    let (vars, off) = thinking(b, generating)?;
+    // What the server writes after the template's render, which holds no client string.
+    let (mut text, mut guarded, appended) = match prompt_ending(state, b, off)? {
+        Ending::Own => {
+            let (text, guarded) = render(b, messages, vars)?;
+            (text, guarded, None)
+        }
+        Ending::Answer(open) => {
+            let (text, guarded) = render(b, messages, vars)?;
+            (text, guarded, Some(open.to_owned()))
+        }
+        Ending::NoThinking => {
+            // The conversation's own render with no generation prompt, then the tail the template
+            // writes for no thinking: the render for no thinking past its own render with no
+            // generation prompt. What the template writes earlier for no thinking (a system text,
+            // an effort line) is not taken: only the tail is the generation prompt's.
+            let off_body = asking_no_thinking(b);
+            let (off_vars, _) = thinking(&off_body, true)?;
+            let (generated, _) = render(&off_body, messages.clone(), off_vars.clone())?;
+            let mut off_bare = off_vars;
+            off_bare.insert("add_generation_prompt".into(), Value::Bool(false));
+            let (off_bare, _) = render(&off_body, messages.clone(), off_bare)?;
+            let tail = generated.strip_prefix(&off_bare).ok_or_else(|| ApiError {
+                retry_after: false,
+                param: None,
+                code: 500,
+                kind: "server_error",
+                message: "this chat template's render for no thinking does not continue its \
+                          render with no generation prompt: a JSON reply has no tail to start \
+                          from"
+                    .to_owned(),
+            })?;
+            let mut bare = vars;
+            bare.insert("add_generation_prompt".into(), Value::Bool(false));
+            let (text, guarded) = render(b, messages, bare)?;
+            (text, guarded, Some(tail.to_owned()))
+        }
+    };
+    if let Some(tail) = appended {
+        text.push_str(&tail);
         if let Some(g) = &mut guarded {
-            g.push_template_text(open);
+            g.push_template_text(&tail);
         }
     }
     Ok(Rendered {
@@ -4010,7 +4064,7 @@ impl ThinkingOff {
 /// What `/props`' `thinking_off_with_tools` says of a request for no thinking whose output is
 /// scanned for tool calls ([`parses_tools`]): `"same"` when it gets what `thinking_off` names,
 /// and `"may_think"` on Inkling 2's template, where the request keeps the template's own effort-0
-/// prompt (the answer block [`thinking_off_prompt`] ends the other requests' prompts with takes
+/// prompt (the answer block [`prompt_ending`] ends the other requests' prompts with takes
 /// the slot where the model opens its call) and the model, which opens a thinking block at effort
 /// 0 whatever the prompt, may think before it calls: its thinking comes back as
 /// `reasoning_content`. A prompt that makes it write no thinking before a call does not exist
@@ -4138,43 +4192,88 @@ fn probe_answer_open(t: &ChatTemplate, format: ToolFormat) -> Option<&'static st
     (head == inkling::ANSWER).then_some(inkling::ANSWER)
 }
 
-/// What a chat request appends to the rendered prompt on a template whose model opens its own
-/// block: [`State::answer_open`], so that the reply starts inside its answer. Two kinds of
-/// request take it: a request for no thinking (`off`: the thinking vars, [`thinking_vars`], and a
-/// `reasoning_budget` of 0) and a JSON document ([`constrain::ReplyKind::Document`]), which is
+/// How a chat request's prompt ends: what the server writes after the template's render of the
+/// conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+    /// The template's own generation prompt, nothing after it.
+    Own,
+    /// [`State::answer_open`], on a template whose model opens its own block (it writes no
+    /// generation prompt), so that the reply starts inside its answer.
+    Answer(&'static str),
+    /// The conversation's render with no generation prompt, then what the template writes after
+    /// it for a request for no thinking ([`asking_no_thinking`]), on a template that can be asked
+    /// for no thinking: the reply starts where a no-thinking answer does.
+    NoThinking,
+}
+
+/// How a chat request's prompt ends. A JSON document ([`constrain::ReplyKind::Document`]) is
 /// written where a no-thinking answer is, whatever the thinking choice and the tools beside it
-/// (its program is the whole reply, so no call opens in the block). A forced call writes its own
-/// header, so it takes none. Nor does a request whose output is scanned for calls
-/// ([`parses_tools`]) and whose reply is free text: the answer block is a text block and takes the
-/// slot where the model opens its call, so such a request keeps the template's own effort-0 render
-/// and the model opens the block it needs, a thinking block before its call among them
+/// (its program is the whole reply, so no call opens in it, and it does not think): on a template
+/// whose model opens its own block that is inside its answer block ([`Ending::Answer`]), on a
+/// template that can be asked for no thinking ([`ThinkingOff`]) it is the tail that request
+/// renders ([`Ending::NoThinking`]), and on any other the template's own generation prompt, where
+/// the program closes a think span the prompt left open ([`constrain::Constraint`]). A request
+/// for no thinking (`off`: the thinking vars, [`thinking_vars`], and a `reasoning_budget` of 0)
+/// on a block template is [`Ending::Answer`] too. A forced call writes its own header, so it has
+/// the template's. Nor does a request whose output is scanned for calls ([`parses_tools`]) and
+/// whose reply is free text take the answer block: the block is a text block and takes the slot
+/// where the model opens its call, so such a request keeps the template's own effort-0 render and
+/// the model opens the block it needs, a thinking block before its call among them
 /// ([`thinking_off_calls`]). Nor does a request that asks for no generation prompt. A request that
-/// needs the block on a template of that kind with no such prompt is a 400.
-fn thinking_off_prompt(
-    state: &State,
-    b: &Map<String, Value>,
-    off: bool,
-) -> Result<Option<&'static str>, ApiError> {
-    if state.tool_format != ToolFormat::Inkling
-        || !get_b(b, "add_generation_prompt")?.unwrap_or(true)
-    {
-        return Ok(None);
+/// needs the answer block on a template of that kind with no such prompt is a 400.
+fn prompt_ending(state: &State, b: &Map<String, Value>, off: bool) -> Result<Ending, ApiError> {
+    if !get_b(b, "add_generation_prompt")?.unwrap_or(true) {
+        return Ok(Ending::Own);
     }
-    let in_answer = match constrain::reply_kind(b) {
+    let kind = constrain::reply_kind(b);
+    if state.tool_format != ToolFormat::Inkling {
+        let asked = matches!(
+            state.thinking_off,
+            ThinkingOff::Switch { .. } | ThinkingOff::OffWord(_) | ThinkingOff::LowEffort
+        );
+        return Ok(if kind == constrain::ReplyKind::Document && !off && asked {
+            Ending::NoThinking
+        } else {
+            Ending::Own
+        });
+    }
+    let in_answer = match kind {
         constrain::ReplyKind::Call => false,
         constrain::ReplyKind::Document => true,
         constrain::ReplyKind::Free => off && !parses_tools(b),
     };
     if !in_answer {
-        return Ok(None);
+        return Ok(Ending::Own);
     }
-    state.answer_open.map(Some).ok_or_else(|| {
-        invalid(format!(
+    state.answer_open.map(Ending::Answer).ok_or_else(|| {
+        let refused = invalid(format!(
             "this chat template's assistant turn is not a block that opens with {}: a request \
              for no thinking or for a JSON reply has no prompt to end in",
             inkling::ANSWER
-        ))
+        ));
+        // A JSON reply is the request's field; a request for no thinking is one of three.
+        if kind == constrain::ReplyKind::Document {
+            refused.at("response_format")
+        } else {
+            refused
+        }
     })
+}
+
+/// `b` asking for no thinking in place of what it asked: `reasoning_effort` `"none"`, which every
+/// template that can be asked for no thinking reads ([`thinking_vars`]), and no switch of its own
+/// (`enable_thinking`, top-level or in the kwargs, or a kwargs `reasoning_effort`). Everything else
+/// the request sent stays: it is the same conversation.
+fn asking_no_thinking(b: &Map<String, Value>) -> Map<String, Value> {
+    let mut off = b.clone();
+    off.remove("enable_thinking");
+    off.insert("reasoning_effort".into(), Value::String("none".to_owned()));
+    if let Some(Value::Object(kwargs)) = off.get_mut("chat_template_kwargs") {
+        kwargs.remove("enable_thinking");
+        kwargs.remove("reasoning_effort");
+    }
+    off
 }
 
 /// `reasoning_budget` on a template whose reasoning only the family's own scan reads (Inkling
@@ -4217,21 +4316,26 @@ fn scanned_reasoning_budget(
 }
 
 /// Whether the chat request asks for a generation prompt and has its output scanned for calls
-/// ([`parses_tools`]): when it also asks for no thinking, [`thinking_off_prompt`] ends its prompt
+/// ([`parses_tools`]): when it also asks for no thinking, [`prompt_ending`] ends its prompt
 /// where the template does and the model may think before it calls.
 fn thinking_off_calls(b: &Map<String, Value>) -> Result<bool, ApiError> {
     Ok(parses_tools(b) && get_b(b, "add_generation_prompt")?.unwrap_or(true))
 }
 
-/// A chat request whose prompt ends in Inkling 2's answer block (a request for no thinking or
-/// for a JSON reply, [`thinking_off_prompt`]) ends its generation where the answer block ends:
-/// the model's next block being a thinking or a text one ([`inkling::after_answer_stops`]) is
-/// the model going on past its answer, and what it wrote there would join the answer in
-/// `content` or leak as reasoning. A call block after the answer is not stopped, as the model wrote it. A prompt that
-/// does not end in the answer block (a request that carries tools) sets no stop: its thinking
-/// block is the reasoning and its call block the call.
-fn stop_after_answer(state: &State, p: &mut GenParams, prompt: &str) {
-    if state.tool_format == ToolFormat::Inkling && prompt.ends_with(inkling::ANSWER) {
+/// A chat request whose prompt ends in Inkling 2's answer block (a request for no thinking,
+/// [`prompt_ending`]) ends its generation where the answer block ends: the model's next block
+/// being a thinking or a text one ([`inkling::after_answer_stops`]) is the model going on past its
+/// answer, and what it wrote there would join the answer in `content` or leak as reasoning. A
+/// call block after the answer is not stopped, as the model wrote it. A JSON document sets no
+/// stop, though its prompt ends in the block: its program is the whole reply and ends it, and a
+/// string of the document that spells a stop would cut the document short and break the schema's
+/// guarantee. A prompt that does not end in the answer block (a forced call, a request scanned
+/// for calls) sets no stop: its thinking block is the reasoning and its call block the call.
+fn stop_after_answer(state: &State, b: &Map<String, Value>, p: &mut GenParams, prompt: &str) {
+    if state.tool_format == ToolFormat::Inkling
+        && prompt.ends_with(inkling::ANSWER)
+        && constrain::reply_kind(b) != constrain::ReplyKind::Document
+    {
         p.stop.extend(inkling::after_answer_stops());
     }
 }
@@ -4316,7 +4420,7 @@ fn check_effort(field: &str, effort: &str, how: ThinkingOff) -> Result<(), ApiEr
 /// ([`ThinkingOff::Fixed`]) has nothing a request for no thinking could turn off: `"none"` and
 /// `enable_thinking: false` are a 400 naming the field there, never a request the template drops.
 /// The result is whether the template now reads a request for no thinking, which
-/// [`thinking_off_prompt`] turns into the prompt's end.
+/// [`prompt_ending`] turns into the prompt's end.
 fn thinking_vars(
     b: &Map<String, Value>,
     vars: &mut Map<String, Value>,
@@ -6062,14 +6166,23 @@ fn chat_plan(
     let (text, input) = chat_input(state, b)?;
     let tools = tool_scan(state, b)?;
     scanned_reasoning_budget(state, &mut p, &text, thinking_off_calls(b)?)?;
-    stop_after_answer(state, &mut p, &text);
+    stop_after_answer(state, b, &mut p, &text);
     gate_think_span(&mut p, &text);
     let mut parser =
         ChatParser::with_tags(&text, format, tools, state.think).for_template(state.tool_format);
     if follows_reasoning(&p) {
         parser = parser.following_reasoning();
     }
-    let parser = parser.reading_specials(&*state.tok);
+    let mut parser = parser.reading_specials(&*state.tok);
+    // A JSON document written inside Inkling 2's answer block is the whole reply: its program ends
+    // it, so every byte is the document's, and a string of it that spells a block's end or header
+    // is text.
+    if state.tool_format == ToolFormat::Inkling
+        && constrain::reply_kind(b) == constrain::ReplyKind::Document
+        && text.ends_with(inkling::ANSWER)
+    {
+        parser = parser.verbatim_document();
+    }
     // Without a reasoning split or tool scan, the guard still tracks the server's think tags.
     p.think_split.clone_from(&parser.think);
     Ok(ChatPlan {
@@ -12475,6 +12588,13 @@ mod tests {
             let (status, answer) = applied(addr, &body);
             assert_eq!(status, 400, "{extra}: {answer}");
             assert!(answer.contains("no prompt to end in"), "{extra}: {answer}");
+            // A JSON reply is the field `response_format`; a request for no thinking is one of
+            // three fields, so its refusal names none.
+            assert_eq!(
+                answer.contains("\"param\":\"response_format\""),
+                extra.get("response_format").is_some(),
+                "{extra}: {answer}"
+            );
         }
         let (status, answer) = applied(addr, &json!({ "messages": messages() }));
         assert_eq!(status, 200, "{answer}");
@@ -12754,7 +12874,23 @@ mod tests {
         let mut not_expressible = Vec::new();
         for case in &cases {
             let name = case["name"].as_str().expect("a case has a name");
-            let expected = case["expected"].as_str().expect("a case has its text");
+            let official = case["expected"].as_str().expect("a case has its text");
+            // PIN(2026-12-08): a request with a JSON `response_format` ends its prompt with the tail
+            // the template writes for no thinking, where the official encoding ends with the open
+            // span. Derivation: a JSON reply is written where a no-thinking answer is
+            // (docs/serving.md 11.4), and this template's no-thinking generation prompt is `</think>`
+            // where its default one is `<think>`; everything before that tail is the official text.
+            // FAIL-first: a server that keeps the template's own generation prompt for the document
+            // renders the official text and the two `response-format` cases are red.
+            let expected = if case["request"].get("response_format").is_some() {
+                let head = official
+                    .strip_suffix("<think>")
+                    .unwrap_or_else(|| panic!("{name}: the official text ends in the open span"));
+                format!("{head}</think>")
+            } else {
+                official.to_owned()
+            };
+            let expected = expected.as_str();
             let (status, answer) = applied(addr, &case["request"]);
             assert_eq!(status, 200, "{name}: {answer}");
             let prompt = applied_prompt(&answer);

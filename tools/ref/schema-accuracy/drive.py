@@ -123,7 +123,9 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     done = done_ids(out)
     todo = [d for d in items if d["id"] not in done]
-    print("arm %s: %d items, %d done, %d to run, load %s" % (a.arm, len(items), len(done), len(todo), os.getloadavg()), flush=True)
+    # the load average is a Unix call: a host without it prints none
+    load = os.getloadavg() if hasattr(os, "getloadavg") else "n/a"
+    print("arm %s: %d items, %d done, %d to run, load %s" % (a.arm, len(items), len(done), len(todo), load), flush=True)
     f = open(out, "a")
     ran = consec = ok200 = 0
     for d in todo:

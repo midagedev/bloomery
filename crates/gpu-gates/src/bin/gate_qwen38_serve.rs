@@ -65,6 +65,19 @@
 //!   same state, while past that the server runs the last id as the ubatch
 //!   walk's last row (`Q38::prefill_next`), a delta chunk it completes left
 //!   to the next step to fold where the CLI's walk folds it;
+//! - `json_reply_starts_where_a_no_thinking_answer_does`: a chat request with a
+//!   `json_schema` `response_format` renders, past the conversation's own render,
+//!   to the ids a free request for no thinking renders past its own
+//!   (`/apply-template` with `return_prompt_ids`), at the template's own
+//!   thinking choice, with none and with the switch spelled in the kwargs: the
+//!   template's own empty think span, closed, and no second close left to the
+//!   program. The premise is checked first (the free request at the template's
+//!   own choice writes another tail, so the clause could be red), and the reply
+//!   is a 200 whose `content` is the schema's document, with no
+//!   `reasoning_content`, the finish `stop` and `usage.prompt_tokens` the
+//!   rendered ids' count. FAIL-first: a server that starts a document from the
+//!   template's own generation prompt renders the free request's default tail
+//!   and the clause is red by name.
 //! - `/completion` once more after one chat turn of another conversation
 //!   (`/v1/chat/completions` at temperature 0): the same ids again (a
 //!   request that does not extend the held sequence keeps the checkpoint at
@@ -1869,6 +1882,111 @@ mod gate {
             .ok_or("/apply-template: no prompt")?
             .to_owned();
         tokenized(url, &text)
+    }
+
+    /// `json_reply_starts_where_a_no_thinking_answer_does` (the module header).
+    fn json_reply_starts_where_a_no_thinking_answer_does(
+        url: &dyn Fn(&str) -> String,
+        dir: &Path,
+    ) -> Result<bool, GateError> {
+        let schema = json!({ "type": "json_schema", "json_schema": {
+            "name": "weather",
+            "schema": {
+                "type": "object",
+                "properties": { "city": { "type": "string", "enum": ["Seoul", "Busan"] } },
+                "required": ["city"],
+                "additionalProperties": false,
+            },
+        } });
+        // The ids a chat request with `extra` is fed (`/apply-template`, the guarded ids), and past
+        // the conversation's own render (the same request with no generation prompt) its tail.
+        let ids_with = |extra: &Value, generation_prompt: bool| -> Result<Vec<u32>, GateError> {
+            let mut ask = json!({
+                "messages": [{ "role": "user", "content": TURN_A }],
+                "return_prompt_ids": true,
+                "add_generation_prompt": generation_prompt,
+            });
+            ask.as_object_mut()
+                .expect("an object")
+                .extend(extra.as_object().expect("an object").clone());
+            let (st, text) = curl(&url("/apply-template"), Some(&ask), false)?;
+            ids_of(&json_of("/apply-template", st, &text)?["prompt_ids"])
+        };
+        let tail = |extra: Value| -> Result<(Vec<u32>, Vec<u32>), GateError> {
+            let ids = ids_with(&extra, true)?;
+            let bare = ids_with(&extra, false)?;
+            if !ids.starts_with(&bare) {
+                return Err(
+                    format!("{extra}: the render does not continue its bare render").into(),
+                );
+            }
+            let tail = ids[bare.len()..].to_vec();
+            Ok((ids, tail))
+        };
+        let json_with = |think: Value| {
+            let mut extra = think;
+            extra["response_format"] = schema.clone();
+            extra
+        };
+        // What the template writes earlier for a thinking choice (a system line naming the
+        // effort) is the request's own: only the generation prompt's tail is the free request for
+        // no thinking's.
+        let (_, free_off_tail) = tail(json!({ "reasoning_effort": "none" }))?;
+        let (_, free_default_tail) = tail(json!({}))?;
+        let premise = free_off_tail != free_default_tail;
+        let mut same = true;
+        let mut json_ids = 0;
+        for think in [
+            json!({}),
+            json!({ "reasoning_effort": "none" }),
+            json!({ "chat_template_kwargs": { "enable_thinking": true } }),
+            json!({ "chat_template_kwargs": { "enable_thinking": false } }),
+        ] {
+            let (ids, json_tail) = tail(json_with(think.clone()))?;
+            let equal = json_tail == free_off_tail;
+            println!(
+                "json prompt {think}: {} ids, its {} tail ids {} the free no-thinking prompt's {} \
+                 tail ids",
+                ids.len(),
+                json_tail.len(),
+                if equal { "equal" } else { "DIFFER from" },
+                free_off_tail.len()
+            );
+            same &= equal;
+            if json_ids == 0 {
+                json_ids = ids.len();
+            }
+        }
+        let body = json!({
+            "messages": [{ "role": "user", "content": TURN_A }],
+            "response_format": schema,
+            "temperature": 0,
+            "max_tokens": 96,
+            "stream": false,
+        });
+        let (st, text) = curl(&url("/v1/chat/completions"), Some(&body), false)?;
+        std::fs::write(dir.join("json-reply.json"), &text)?;
+        let v = json_of("/v1/chat/completions", st, &text)?;
+        let choice = &v["choices"][0];
+        let content = choice["message"]["content"].as_str().unwrap_or("");
+        let document: Option<Value> = serde_json::from_str(content).ok();
+        let in_schema = document.as_ref().is_some_and(|d| {
+            d.as_object().is_some_and(|o| o.len() == 1)
+                && matches!(d["city"].as_str(), Some("Seoul" | "Busan"))
+        });
+        let reasoning = choice["message"]["reasoning_content"]
+            .as_str()
+            .unwrap_or_default();
+        let finish = choice["finish_reason"].as_str().unwrap_or("");
+        let fed = v["usage"]["prompt_tokens"].as_u64() == Some(json_ids as u64);
+        println!(
+            "json reply: content {content:?} is the schema's document {in_schema}; reasoning \
+             {reasoning:?}; finish {finish:?}; the engine was fed the {json_ids} ids rendered \
+             {fed}; the free tails differ at the template's own choice {premise} ({} and {} ids)",
+            free_default_tail.len(),
+            free_off_tail.len()
+        );
+        Ok(premise && same && in_schema && reasoning.is_empty() && finish == "stop" && fed)
     }
 
     /// The slot emptied (`POST /slots/0?action=erase`): its rows are reset and
@@ -6731,6 +6849,11 @@ mod gate {
         ok &= cache(&url, &err_log, false, "plain")?;
         ok &= shared_system_prompt(&url, dir, TURN_A, [TURN_A, TURN_B], N_PREDICT)?;
         ok &= fork_item(&url)?;
+        check(
+            &mut ok,
+            "json_reply_starts_where_a_no_thinking_answer_does",
+            json_reply_starts_where_a_no_thinking_answer_does(&url, dir)?,
+        );
         // Last on the main server: its requests leave the slot another conversation's.
         ok &= crate::systemone_clause::is_the_schema_path(&url, dir)?;
 

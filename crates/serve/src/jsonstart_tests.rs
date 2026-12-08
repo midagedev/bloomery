@@ -6,7 +6,9 @@
 //! template's own render of the conversation, so the two are compared past that render (the
 //! conversation rendered with no generation prompt), which is the one part a thinking choice may
 //! change without moving where the answer starts. On a template whose model opens its own block
-//! (Inkling 2) the start is inside the answer block.
+//! (Inkling 2) the start is inside the answer block; on a template with a think span the prompt
+//! ends with the tail that template writes for no thinking, and the program does not close the span
+//! a second time.
 
 use std::sync::Arc;
 
@@ -52,10 +54,13 @@ fn tags_of(name: &str, source: &str) -> ThinkTags {
     }
 }
 
-/// A server on `source` whose seat names `tags`; only its state is read.
-fn state_of(source: &str, tags: ThinkTags) -> Arc<State> {
+/// A server on `source` whose seat names `tags`; only its state is read. The V4.1 seat runs its
+/// request preparation (its default is the thinking mode the official encoding writes), so a V4.1
+/// template does here.
+fn state_of(name: &str, source: &str, tags: ThinkTags) -> Arc<State> {
     let config = super::ServerConfig {
         chat_template: source.to_owned(),
+        chat_preparation: name.starts_with("v41").then_some(crate::v41::prepare),
         ..testserve::mock_config()
     };
     let server = super::Server::bind(
@@ -143,10 +148,6 @@ enum Class {
     /// that leaves it open): the program ends the span itself, so only that the document is
     /// written outside a span can hold.
     Open,
-    /// A second defect of the class: a request that leaves the template's thinking choice at its
-    /// default starts from the program's own close of the span, whose bytes differ from the
-    /// template's render for no thinking.
-    Red,
 }
 
 /// The expectation of every template this table covers: the fixtures of the shared list, then
@@ -162,10 +163,18 @@ fn class_of(name: &str) -> Class {
         | "minimaxm31"
         | "qwen3-instruct-2507"
         | "qwen3coder"
+        | "qwen3"
+        | "qwen36"
+        | "qwen38"
+        | "nemotron"
+        | "nemotron-bolt"
+        | "nemotron-super"
+        | "mimo"
+        | "ergo"
+        | "hy4"
+        | "solar"
         | "mock" => Class::Same,
         "glm5" => Class::Open,
-        "qwen3" | "qwen36" | "qwen38" | "nemotron" | "nemotron-bolt" | "nemotron-super"
-        | "mimo" | "ergo" | "hy4" | "solar" => Class::Red,
         other => panic!("no expectation for the fixture template {other}: add it to class_of"),
     }
 }
@@ -223,39 +232,53 @@ fn every_template() -> impl Iterator<Item = (&'static str, &'static str)> {
     FIXTURE_TEMPLATES.iter().copied().chain(others())
 }
 
+/// The thinking choices a JSON request is sent with, by label: the template's own, no thinking,
+/// a high effort, and the switch spelled in the kwargs both ways.
+fn thinking_choices() -> Vec<(&'static str, Value)> {
+    vec![
+        ("default", json!({})),
+        ("no thinking", json!({"reasoning_effort": "none"})),
+        ("high effort", json!({"reasoning_effort": "high"})),
+        (
+            "kwargs on",
+            json!({"chat_template_kwargs": {"enable_thinking": true}}),
+        ),
+        (
+            "kwargs off",
+            json!({"chat_template_kwargs": {"enable_thinking": false}}),
+        ),
+    ]
+}
+
 /// Where each JSON request of a template starts, past the render, beside the free request for no
 /// thinking: `(label, start)` rows, the first being the free one. The JSON rows are a schema and
-/// an object, each with the template's own thinking choice and with no thinking asked.
-fn rows(state: &State) -> Vec<(&'static str, Result<String, String>)> {
+/// an object, each on every thinking choice, and a schema beside tools the model may call.
+fn rows(state: &State) -> Vec<(String, Result<String, String>)> {
     let mut out = vec![(
-        "free, no thinking",
+        "free, no thinking".to_owned(),
         past_render(state, &chat(json!({"reasoning_effort": "none"}))),
     )];
     for (kind, format) in [("schema", schema()), ("object", json_object())] {
-        for (label, extra) in [
-            (
-                if kind == "schema" {
-                    "schema, default"
-                } else {
-                    "object, default"
-                },
-                json!({}),
-            ),
-            (
-                if kind == "schema" {
-                    "schema, no thinking"
-                } else {
-                    "object, no thinking"
-                },
-                json!({"reasoning_effort": "none"}),
-            ),
-        ] {
+        for (think, extra) in thinking_choices() {
             let mut body = chat(extra);
             body["response_format"] = format.clone();
-            out.push((label, past_render(state, &body)));
+            out.push((format!("{kind}, {think}"), past_render(state, &body)));
         }
     }
+    // beside tools: only on a template whose tool calls the server reads (any other refuses tools
+    // by name, with or without a JSON reply)
+    let mut body = chat(json!({"tools": tools(), "tool_choice": "auto"}));
+    if chat_plan(state, object(&body), None).is_ok() {
+        body["response_format"] = schema();
+        out.push(("schema, tools, auto".to_owned(), past_render(state, &body)));
+    }
     out
+}
+
+/// A tool the model may call beside a JSON reply.
+fn tools() -> Value {
+    json!([{"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}])
 }
 
 /// Where the JSON requests of the templates in `class` start, against the free request for no
@@ -266,7 +289,7 @@ fn mismatches(class: Class) -> Vec<String> {
         if class_of(name) != class {
             continue;
         }
-        let state = state_of(source, tags_of(name, source));
+        let state = state_of(name, source, tags_of(name, source));
         let rows = rows(&state);
         let free = rows[0].1.clone().unwrap_or_else(|e| panic!("{name}: {e}"));
         for (label, tail) in &rows[1..] {
@@ -285,11 +308,17 @@ fn mismatches(class: Class) -> Vec<String> {
 
 /// A JSON document starts where a free no-thinking reply does, on every template whose
 /// thinking switch can be asked to close the span (or that has no span): a `json_schema` and a
-/// `json_object` request, with the template's own thinking choice and with none, generate from
-/// the text a request for no thinking generates from, past the conversation's render. On
-/// Inkling 2 that is inside the answer block, which the template does not open and the server
-/// appends. Mutant: the Inkling rule read as "a document starts at once" (no opener) leaves the
-/// Inkling rows with an empty start where the free ones have the block's two special tokens.
+/// `json_object` request, on every thinking choice, alone or beside tools, generate from the text
+/// a request for no thinking generates from, past the conversation's render: the template's own
+/// spelling of its empty span, with no second close of it forced by the program (a Qwen3 or MiMo
+/// template writes no span at its default choice, so the document would start with none; a
+/// Qwen3.6 one leaves it open, so the program would close it with a newline fewer than the
+/// template does). On Inkling 2 that is inside the answer block, which the template does not open
+/// and the server appends. Mutants: a document that keeps the template's own generation prompt
+/// (`Ending::NoThinking` read as `Ending::Own`) leaves the Qwen3, MiMo and Qwen3.6 rows red; a tail
+/// cut by a newline leaves every template whose tail ends in one red; the Inkling rule read as
+/// "a document starts at once" (no opener) leaves the Inkling rows with an empty start where the
+/// free ones have the block's two special tokens.
 #[test]
 fn a_json_document_starts_where_a_no_thinking_answer_starts() {
     let red = mismatches(Class::Same);
@@ -298,22 +327,6 @@ fn a_json_document_starts_where_a_no_thinking_answer_starts() {
     for (name, _) in every_template() {
         class_of(name);
     }
-}
-
-/// The same start on the templates with a think span, with the template's default thinking
-/// choice. These rows are red: the second defect of the class, which has not the shape of the
-/// opener (there is no block to open; the span is to be written the template's way). Two
-/// shapes: Qwen3 and MiMo write no span at the default choice, the model opens its own, and the
-/// document starts right after the assistant header, where a free reply for no thinking starts
-/// after the template's empty span (the Inkling defect's shape); the others close the span with
-/// the program's own `</think>` and lines, where the template spells the empty span its own
-/// way (a newline more or less). The rows that ask for no thinking are equal already, because the
-/// template's own switch renders the span.
-#[test]
-#[ignore = "red, default thinking choice, schema and object alike: qwen3 starts \"<|im_start|>assistant\\n\" where the free reply for no thinking has \"<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n\"; mimo starts \"<|im_start|>assistant\\n\" against \"...assistant\\n<think></think>\"; qwen36 and qwen38 start \"<think>\\n</think>\\n\\n\" against \"<think>\\n\\n</think>\\n\\n\"; the three nemotron start \"<think>\\n</think>\\n\\n\" against \"<think></think>\"; hy4, solar and ergo start with the empty span and \"\\n\\n\" against the empty span"]
-fn a_json_document_starts_where_a_no_thinking_answer_starts_on_think_span_templates() {
-    let red = mismatches(Class::Red);
-    assert!(red.is_empty(), "{}", red.join("\n"));
 }
 
 /// A template whose effort switch leaves the span open (GLM's `Low`) has no request for no
@@ -326,7 +339,7 @@ fn a_json_document_on_a_template_that_cannot_close_its_span_is_written_outside_i
             continue;
         }
         let tags = tags_of(name, source);
-        let state = state_of(source, tags);
+        let state = state_of(name, source, tags);
         for extra in [
             json!({}),
             json!({"reasoning_effort": "none"}),
@@ -347,7 +360,7 @@ fn a_json_document_on_a_template_that_cannot_close_its_span_is_written_outside_i
 fn a_json_document_with_thinking_asked_for_does_not_think() {
     for (name, source) in every_template() {
         let tags = tags_of(name, source);
-        let state = state_of(source, tags);
+        let state = state_of(name, source, tags);
         for format in [schema(), json_object()] {
             let mut body = chat(json!({"reasoning_effort": "high"}));
             body["response_format"] = format;
@@ -372,10 +385,9 @@ fn a_json_document_with_thinking_asked_for_does_not_think() {
 /// choice has none); one given to every request that has a program (a forced call has it).
 #[test]
 fn an_inkling_json_reply_ends_its_prompt_in_the_answer_block() {
-    let tools = json!([{"type": "function", "function": {"name": "get_weather",
-        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]);
+    let tools = tools();
     for (key, source) in [("mini", INKLING), ("small", INKLING_SMALL)] {
-        let state = state_of(source, ThinkTags::THINK);
+        let state = state_of("inkling2", source, ThinkTags::THINK);
         let ends = |extra: Value| -> bool {
             let b = chat(extra.clone());
             let plan = chat_plan(&state, object(&b), None)

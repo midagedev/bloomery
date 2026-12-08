@@ -110,6 +110,9 @@ enum State {
     Thinking,
     /// Inside a text block.
     Text,
+    /// Inside a JSON document written in the answer block ([`InklingScan::verbatim`]): every byte
+    /// is the document's.
+    Verbatim,
     /// Inside a block that is no call, because calls are off or its header is followed by no
     /// function name: content, its end tag with it.
     Plain,
@@ -165,6 +168,16 @@ impl InklingScan {
         self
     }
 
+    /// The scan of a generation that is one JSON document written in the answer block ([`ANSWER`]
+    /// ends the prompt): its program is the whole reply and ends it, so every byte is the
+    /// document's, and a string of it that spells a block's end or header is text, never the end of
+    /// the block or the start of the next.
+    #[must_use]
+    pub fn verbatim(mut self) -> Self {
+        self.state = State::Verbatim;
+        self
+    }
+
     /// The scan of a request that asks for no tool call (no tools, or `tool_choice: "none"`): the
     /// thinking and text blocks are read as ever, and a block headed by anything else is content
     /// as the model wrote it, markup included, never a call.
@@ -203,7 +216,7 @@ impl InklingScan {
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => out.content = buf,
             State::Thinking => self.thinking_text(&buf, &mut out),
-            State::Text => out.content = buf,
+            State::Text | State::Verbatim => out.content = buf,
             State::Plain => out.content = buf,
             State::Kind if !self.calls_on => out.content = format!("{HEADER}{buf}"),
             State::Kind => return Err(unterminated(format!("{HEADER}{buf}"))),
@@ -273,6 +286,11 @@ impl InklingScan {
                 let (text, ended) = self.block_text();
                 out.content.push_str(&text);
                 Ok(ended)
+            }
+            State::Verbatim => {
+                out.content.push_str(&self.buf);
+                self.buf.clear();
+                Ok(false)
             }
             State::Plain => {
                 let (text, ended) = self.block_text();

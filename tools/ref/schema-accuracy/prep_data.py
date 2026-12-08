@@ -11,11 +11,15 @@ characters at a word boundary (about 400 tokens at about 4 characters a token). 
 class, seeded and shuffled (200). Pool for taught examples: the train split, minus any item whose first 200 characters
 equal a test item's.
 
+The download is pinned to a dataset commit and checked by SHA-256 (a mismatch is a named exit); the files given with
+--train and --test are used as they are.
+
 usage: prep_data.py WORK [--train FILE --test FILE]      Python 3.8+, standard library only.
 writes WORK/data/{items.json, pool.json, classes.json}
 """
 import argparse
 import collections
+import hashlib
 import json
 import os
 import random
@@ -23,7 +27,15 @@ import re
 import sys
 import urllib.request
 
-BASE_URL = "https://huggingface.co/datasets/SetFit/20_newsgroups/resolve/main/"
+# The dataset at one commit (its last change is 2022-02-03), and the SHA-256 of the two files at it: a moved `main`
+# or a changed file stops the run by name, since the items, the taught pool and the HARD ids of build_prompts.py all
+# come from these bytes.
+REVISION = "f1b91292074e7cfb69be58b642d583ec262f30ed"
+BASE_URL = "https://huggingface.co/datasets/SetFit/20_newsgroups/resolve/" + REVISION + "/"
+SHA256 = {
+    "train.jsonl": "b696a1d6a43a306b2ea21cdf20be62c1e56a04908053f24e606707454e84a728",
+    "test.jsonl": "a0c1f20c01fa77f6b832fdb5e6218018660781e762f3e68ee3e6f279e7839bcc",
+}
 SEED = 20261208
 MIN_CHARS = 800
 CUT_CHARS = 1600
@@ -66,8 +78,26 @@ def load(path):
     return out
 
 
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def verify(name, path):
+    """Exit by name when `path` is not the pinned bytes of `name`."""
+    got = sha256_of(path)
+    if got != SHA256[name]:
+        sys.exit("prep_data: %s is not the pinned file (dataset revision %s): sha256 %s, expected %s; remove it to "
+                 "download it again, or pass your own files with --train and --test (not checked)"
+                 % (path, REVISION, got, SHA256[name]))
+
+
 def fetch(name, dest):
     if os.path.exists(dest):
+        verify(name, dest)
         return dest
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     url = BASE_URL + name
@@ -79,6 +109,7 @@ def fetch(name, dest):
             if not b:
                 break
             f.write(b)
+    verify(name, part)
     os.replace(part, dest)
     return dest
 

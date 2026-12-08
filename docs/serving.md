@@ -1776,16 +1776,17 @@ read from the call it renders, and a `tool_choice` that forces a call writes it 
   thinking block or another text block the model opens after it ends the generation (`finish_reason` `stop`, and
   `end_turn` with no `stop_sequence` on `/v1/messages`), so neither reaches `reasoning_content` nor joins `content`,
   while such a request reads no call, so a block of another kind the model opens after it (a call block under
-  `tool_choice: "none"`) stays in `content` as the model wrote it. A request whose program starts at
-  the first generated id (a forced `tool_choice`, a JSON `response_format`) writes its own header or text and keeps
-  the effort-0 prompt alone, and `add_generation_prompt: false` keeps the template's render. So does a request the
-  server scans for tool calls (non-empty `tools` and a `tool_choice` other than `"none"`): the answer block is a text
-  block and takes the slot where the model opens its call, so a model that starts inside it answers in a sentence
-  and ends without calling. That request's prompt is the template's own effort-0 render, the model may think before it
-  calls, and the thinking comes back as `reasoning_content` (a `thinking` block on `/v1/messages`) although thinking was
-  asked off; `reasoning_budget: 0` is the same switch there and any other budget is still a 400. One line at start
-  says so. A request with `tool_choice: "none"` or no tools keeps the answer block. A template whose assistant
-  turn is not that block refuses the request by name.
+  `tool_choice: "none"`) stays in `content` as the model wrote it. A forced `tool_choice` writes its own header and
+  keeps the effort-0 prompt alone, and `add_generation_prompt: false` keeps the template's render. So does a request
+  the server scans for tool calls (non-empty `tools` and a `tool_choice` other than `"none"`) whose reply is free
+  text: the answer block is a text block and takes the slot where the model opens its call, so a model that starts
+  inside it answers in a sentence and ends without calling. That request's prompt is the template's own effort-0
+  render, the model may think before it calls, and the thinking comes back as `reasoning_content` (a `thinking` block
+  on `/v1/messages`) although thinking was asked off; `reasoning_budget: 0` is the same switch there and any other
+  budget is still a 400. One line at start says so. A request with `tool_choice: "none"` or no tools keeps the answer
+  block, and so does a JSON `response_format` whatever the effort and the tools beside it (section 11.4), since its
+  program is the whole reply and no call opens in the block. A template whose assistant turn is not that block
+  refuses the request by name, a JSON `response_format` too (a 400 whose `param` is `response_format`).
   `/props`' `thinking_off` names the template's case: `"switch"`, `"low_effort"`, `"off_word"`, `"neither"` or
   `"fixed"`, and `thinking_off_with_tools` what a request whose output is scanned for tool calls gets: `"same"`, or
   `"may_think"` on Inkling 2, where the model opens a thinking block at effort 0 whatever the prompt. No prompt turns
@@ -1815,14 +1816,36 @@ Structured output is served for `response_format` of type `json_schema` or `json
   requests (Inkling 2's recall draft) is off for it: the request runs plain steps, its `timings` carry no draft counts,
   and `draft_off` is `"constraint"` unless `ignore_eos`, `logit_bias`, `output_lang`, sampling or `logprobs` holds first.
 - **Thinking.** A JSON `response_format` is written where a no-thinking answer is written, whatever the request says
-  about thinking: a request that asks for thinking with a JSON reply still does not think. On a template whose model
-  opens its own block (Inkling 2) the prompt ends in the answer block, `<|message_model|><|content_text|>`, appended after
-  the template's own render, so a prefix the request shares with an earlier one is still reused; it does so beside
-  `tools` too, since the document is the whole reply. A template that writes no such block there is a 400. On a template
-  with a think span that the prompt leaves open, the program closes the span at once (its own `</think>` and two
-  newlines, which can differ from the template's render for no thinking) and writes the document after it. A forced
-  call lets the model reason freely until it generates the span's close itself, and the call starts after that; a
-  model that ends before closing the span is a 500 naming the missing call.
+  about thinking: a request that asks for thinking with a JSON reply still does not think. The conversation's own
+  render stays the request's (a system line that names the effort stays, so a prefix the request shares with an
+  earlier one is still reused, `cache_n` as before); what the server sets is how the prompt ends. On a template whose
+  model opens its own block (Inkling 2) the prompt ends in the answer block, `<|message_model|><|content_text|>`,
+  appended after the template's own render; it does so beside `tools` too, since the document is the whole reply, and a
+  template that writes no such block there is a 400. That reply is read as the document, every byte: a string of it
+  that spells a block's end or the start of a thinking, text or call block stays in the value, and the stops a request
+  for no thinking sets around its answer block are not set for it. On a template with a think span that can be asked for no thinking
+  (`/props`' `thinking_off` `"switch"`, `"low_effort"` or `"off_word"`) the prompt ends with the tail the template
+  writes for a request for no thinking, past the render with no generation prompt: its own spelling of the empty span
+  (Qwen3 `<think>\n\n</think>\n\n`, MiMo `<think></think>`, Qwen3.8 and V4.1 their own), so a Qwen3 or MiMo
+  template, which writes no span at its default choice, gets one, and a Qwen3.6 or Hy4 one is not closed a second time
+  by the program with a newline more or less. A template whose no-thinking render does not continue its render with no
+  generation prompt is a 500 naming it. On a template whose request for no thinking still leaves the span open (the
+  `"low_effort"` switch of GLM's), the prompt ends with what that request renders, and on a template with no way to
+  ask for no thinking with the template's own generation prompt; in both the program closes the open span at once (its
+  `</think>` and two newlines) and writes the document after it, and closes none the prompt closed. A forced call lets
+  the model reason freely until it generates the span's close itself, and the call starts after that; a model that
+  ends before closing the span is a 500 naming the missing call.
+  Size, measured with `tools/ref/schema-accuracy` (200 documents of a 10-class set, an 8,140-token taught context,
+  temperature 0, one request an item): on Inkling 2 Mini `UD-Q4_K_XL` (RTX 5090) a document started with no block
+  open was answered 77.0 % right with no thinking and 64.0 % at the template's default against 82.0 % for the free
+  answer, and 82.5 % each with the block open. On Qwen4-35B-A3B `UD-Q4_K_XL` (RTX 5090, `bloomery-serve-qwen38`,
+  default serving, one slot) the template's newline difference moved nothing measurable: free answer, no thinking
+  82.5 %; schema, no thinking 86.0 %; schema, template default with the program's own close 84.5 % (4 of 200 answers
+  differ from the no-thinking schema arm, 3 of them from right to wrong and none the other way, exact McNemar p
+  0.25). With the prompt ending the template's no-thinking way the same two arms read 86.0 % and 84.5 % again (the
+  default arm's answers equal the no-thinking arm's on 196 of 200, as before; 198 of 200 equal the arm before the
+  change), and the default arm's gap to the free no-thinking answer is +2.0 points (p 0.125): the effort line this
+  template writes at its default stays in the render, so the default arm is not the no-thinking arm byte for byte.
 - **The jump arm.** By default each run of ids the schema fixes is fed as one call instead of one step each, so a fixed
   run costs one engine call. `BLOOMERY_SCHEMAJUMP=off` returns to stepping every id. The two arms give the same text and
   finish reason; their token lists can differ in the last id, and a decision inside a rounding tie can differ. A
@@ -1834,9 +1857,11 @@ Structured output is served for `response_format` of type `json_schema` or `json
   `minProperties`, a list of types, ...), a `$ref` outside the schema or a recursive one, a schema that writes out to
   more than 4,096 schemas or past 128 nested levels, a schema or tools that write out past 64 MiB, a program of more than
   16 MiB of fixed text, a forced tool's `parameters` with a root `anyOf` or `$ref`, an `anyOf` with a text option in a
-  tool argument written raw, a top-level `json_schema`, `grammar`, a JSON `response_format` beside a forced call,
-  `ignore_eos`, `reasoning_budget`, an enum whose options tokenize so that one is a prefix of another, and a constant,
-  option or property name whose text tokenizes to a stop id.
+  tool argument written raw, a top-level `json_schema`, `grammar`, a JSON `response_format` beside a forced call, a
+  JSON `response_format` on a template whose model opens its own block when that template's assistant turn is not
+  the answer block `<|message_model|><|content_text|>` (a 400 whose `param` is `response_format`), `ignore_eos`,
+  `reasoning_budget`, an enum whose options tokenize so that one is a prefix of another, and a constant, option or
+  property name whose text tokenizes to a stop id.
 - **`<` in tool calls.** A free JSON string inside a tool call takes no token with a `<`, and neither does one in a
   `response_format` reply that comes with tools, since the reply is scanned for a call. A `<` in a constant, option or
   property name is written as `\u003c`. A raw string in a tool call's XML markup is one line (Qwen) or holds no `<`
@@ -1849,7 +1874,11 @@ decision of a structured reply (section 11.4): a `response_format` of type `json
 a call. `false` or `null` asks for nothing, a value that is not a boolean is a 400, and a request without the field is
 answered as before and pays nothing. A request with scores keeps the schema jump: the row is the one the jump arm
 already reads, so the engine makes the calls the same request without `scores` makes. A request that also asks for
-`logprobs` or sets a penalty takes the step arm, and its scores are the same numbers.
+`logprobs` or sets a penalty takes the step arm, and its scores are the same numbers. On a template whose model opens
+its own block (Inkling 2) a JSON reply's scores are read from the row after the answer block's opener, where the
+document starts (section 11.4), not from the row at the template's own generation prompt, so `p` and `mass` of such a
+request differ from the numbers earlier builds gave for the same question, and a threshold chosen on those is chosen
+again.
 
 - **Where it is.** Chat: `choices[i].scores`, and on a stream the chunk of that choice that carries `finish_reason`
   (`n` above 1 scores each choice by its own decisions). Messages: the message's own top-level `scores`, and on a stream

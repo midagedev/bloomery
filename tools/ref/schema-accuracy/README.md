@@ -23,12 +23,13 @@ python3 analyze.py WORK free-off schema-off schema-default --watch xwindows \
 
 | file | what it does |
 |---|---|
-| `prep_data.py` | the 10 classes, `PER_CLASS` 20 test items each (seeded, shuffled, 200) and the train-split pool of taught examples, disjoint from the items. Two ways in: the download, or `--train` / `--test` for files on disk. |
+| `prep_data.py` | the 10 classes, `PER_CLASS` 20 test items each (seeded, shuffled, 200) and the train-split pool of taught examples, disjoint from the items. Two ways in: the download, pinned to one dataset commit and checked by SHA-256 (a mismatch is a named exit, with the file left for you to remove), or `--train` / `--test` for files on disk, which are used as they are. |
 | `build_prompts.py` | three taught contexts: P0 (class list), P2 (the rules for the confusable pairs and 5 worked examples), P8 (the rules and 36 examples). The schema is `{"category": enum of the classes}`. |
 | `drive.py` | one arm: one request an item, a record appended to `WORK/res/<arm>.jsonl` as it goes, resumable, no retry. `--reply schema\|free`, `--thinking default\|off\|on`, `--cut CHARS` (the item's first CHARS characters at a word boundary), `--n N`, `--step` (`logprobs: true`, which sends a constrained reply down the step by step arm), `--scores`, `--no-cache`, `--extra JSON`. `--strict` stops at the first reply that is not the bare document (finish `stop`, a JSON object with a known class, no `<\|` marker, no `reasoning_content`). |
+| `run-box.sh` | one server under the card's gate lock (`tools/gpu-gate.sh`) and the arms of a plan file against it, then the server stopped: `bash tools/ref/schema-accuracy/run-box.sh WORK SERVER MODEL PLAN [MAXSEC]` (it prepares `WORK` when `data/` is missing). A plan line is an arm's name and its `drive.py` arguments. |
 | `analyze.py` | per arm: accuracy with a Wilson 95 % interval, answers that are not a class, the over-answered class (the class whose answer count exceeds its true count the most) and `--watch CLASS`, the confusion pairs above 3 items, `--per-class`; `--pair FIRST SECOND`: b, c, the exact two-sided McNemar p and the count of items with the same answer. An arm is a name under `WORK/res/` or a path to a `.jsonl`. |
 
-`WORK/data` and `WORK/build` come out byte-identical on every run (the seed is in `prep_data.py`). Every field of a
+`WORK/data` and `WORK/build` come out byte-identical on every run and on every host (the seed and the dataset commit are in `prep_data.py`). Every field of a
 record is read from the server's answer (`timings`, `usage`) or is the client's own wall clock around the request. A
 200-item arm at the P8 context took 273 s on the card below; the wall belongs to that run, not to the tool.
 

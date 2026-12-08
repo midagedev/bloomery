@@ -2821,10 +2821,8 @@ dump-lev OUT='$BLOOMERY_DATA/lev/4b/ref':
 # plan before the text, the placeholders paired by id and order, an embeddings input's images and audio charged before its clips
 # are planned, every named refusal, `/props` `modalities.video`. The decoder's own subprocess rules (src/video): an ffprobe past
 # its limit and an ffmpeg that does not end after its last frame are killed and named; a decode is taken only when ffmpeg ended well.
-# One lib test is skipped by name: `a_json_document_starts_where_a_no_thinking_answer_starts_on_think_span_templates` (src/jsonstart_tests.rs) is
-# red by design, the think-span templates' JSON start at the default thinking choice (its #[ignore] reason holds the lines); drop the --skip when it is fixed.
 gate-serve:
-    ./tools/box.sh 'bash tools/gate.sh -p bloomery-serve --lib --test serve --test dsml --test glmxml --test hermes --test qwenxml --test mistral --test callstream --test limits --test fields --test samplers --test anthropic --test penalty --test sampdraft --test contract --test hy4 --test inkling2 --test ergocall --test cache_ttl -- --include-ignored --nocapture --skip a_json_document_starts_where_a_no_thinking_answer_starts_on_think_span_templates'
+    ./tools/box.sh 'bash tools/gate.sh -p bloomery-serve --lib --test serve --test dsml --test glmxml --test hermes --test qwenxml --test mistral --test callstream --test limits --test fields --test samplers --test anthropic --test penalty --test sampdraft --test contract --test hy4 --test inkling2 --test ergocall --test cache_ttl --test jsonstart -- --include-ignored --nocapture'
 
 # The server's video decode against a real ffmpeg (crates/serve/tests/video.rs): a lossless clip whose every frame is one colour
 # naming its index, probed (its frame count counted by decoding where the container states none), planned by a tick rule

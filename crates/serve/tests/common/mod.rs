@@ -95,6 +95,111 @@ fn start_configured(
     server.spawn().expect("spawn")
 }
 
+/// Starts a server on the chat template `template` over a mock of one slot with a prompt cache and
+/// its prompt rows counted: the server a named cache (`POST /cache/fork`, the `cache` field) needs.
+pub fn start_cached(
+    template: &str,
+) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let (engine, rows) = MockEngine::new(16384)
+        .with_slots(1)
+        .with_cache_ram(1 << 26)
+        .with_rows();
+    let config = ServerConfig {
+        model_alias: "mock".to_owned(),
+        model_path: "mock.gguf".to_owned(),
+        chat_template: template.to_owned(),
+        chat_preparation: None,
+        sampler: None,
+        fatal_linger: FATAL_LINGER,
+        slot_save_path: None,
+        api_keys: serve::flag::ApiKeys::default(),
+    };
+    let slots = serve::SlotConfig {
+        parallel: 1,
+        ..serve::SlotConfig::default()
+    };
+    let addr = Server::bind_with("127.0.0.1:0", Box::new(engine), config, slots)
+        .unwrap_or_else(|e| panic!("bind: {e}"))
+        .spawn()
+        .expect("spawn");
+    (addr, rows)
+}
+
+/// JSON items over a named cache, on the chat template `template` (`key` names it in a failure): a
+/// kept context is forked under a name, then five JSON items in a row (a `json_schema` and a
+/// `json_object` each way round) each start from it and feed only their own rows, and the cache is
+/// the same entry after them; a free item after them starts from it as the JSON ones did. A JSON
+/// item's prompt ends with the tail of the no-thinking answer, after everything the cache holds, so
+/// the cache's ids are still its prefix. Mutant: a tail written where the cache's render changes
+/// (the cache's own ids no longer a prefix) is a 409 `cache_prefix_mismatch` on the first item.
+pub fn json_items_start_from_a_named_cache(key: &str, template: &str) {
+    let (addr, rows) = start_cached(template);
+    let rows_now = || rows.load(std::sync::atomic::Ordering::SeqCst);
+    let user = |text: &str| json!({"role": "user", "content": text});
+    let made = post(
+        addr,
+        "/cache/fork",
+        &json!({"name": "base", "append": {"messages": [user(&"abc ".repeat(80))]}}),
+    );
+    assert_eq!(made.status, 200, "{key}: {}", made.body);
+    let tokens = made.json()["tokens"].as_u64().expect("tokens");
+    assert!(tokens >= 80, "{key}: a context of {tokens} positions");
+    let entry = || -> Value {
+        let listing = get(addr, "/cache").json();
+        let named = listing["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|e| e["name"] == "base")
+            .cloned();
+        let e = named.unwrap_or_else(|| panic!("{key}: the cache `base` is gone: {listing}"));
+        json!({"tokens": e["tokens"], "bytes": e["bytes"], "pinned": e["pinned"]})
+    };
+    let before = entry();
+    let schema = json!({"type": "json_schema", "json_schema": {"name": "answer", "schema": {
+        "type": "object",
+        "properties": {"label": {"type": "string", "enum": ["A", "B"]}},
+        "required": ["label"],
+        "additionalProperties": false}}});
+    let object = json!({"type": "json_object"});
+    let ask = |item: &str, format: Option<&Value>| -> (Value, usize) {
+        let mut body = json!({"messages": [user(item)], "cache": "base",
+                              "max_tokens": 24, "temperature": 0});
+        if let Some(format) = format {
+            body["response_format"] = format.clone();
+        }
+        let ran = rows_now();
+        let r = post(addr, "/v1/chat/completions", &body);
+        assert_eq!(r.status, 200, "{key} {item}: {}", r.body);
+        (r.json(), rows_now() - ran)
+    };
+    let items = [
+        ("item 0", Some(&schema)),
+        ("item 1", Some(&object)),
+        ("item 2", Some(&schema)),
+        ("item 3", Some(&object)),
+        ("item 4", Some(&schema)),
+        ("item free", None),
+    ];
+    for (item, format) in items {
+        let (v, ran) = ask(item, format);
+        let kept = v["timings"]["cache_n"].as_u64().expect("cache_n");
+        assert!(
+            kept >= tokens,
+            "{key} {item}: cache_n {kept} < the cache's {tokens}: {v}"
+        );
+        assert!(
+            v["usage"]["prompt_tokens"].as_u64() > Some(kept),
+            "{key} {item}: nothing of the item was fed: {v}"
+        );
+        assert!(
+            (ran as u64) < tokens / 2,
+            "{key} {item}: {ran} prompt rows for an item over a cache of {tokens}: {v}"
+        );
+        assert_eq!(entry(), before, "{key} {item}: the cache changed");
+    }
+}
+
 /// A fresh, empty directory under the system temp dir, named for `test` and
 /// this process, so gates running in parallel never share one.
 pub fn fresh_dir(test: &str) -> PathBuf {
