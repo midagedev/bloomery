@@ -801,10 +801,25 @@ pub struct ArenaDial {
 }
 
 impl ArenaDial {
-    /// The tier's room floor, `base + 3 W` ([`expert_nvme_tier`]'s terms).
-    /// Refused by name past u64.
+    /// The tier's room floor without an arena, `base + 3 W`
+    /// ([`expert_nvme_tier`]'s file-mapping terms: `1 W` kept host segment plus
+    /// `2 W` prompt run-ahead page-cache window). Refused by name past u64.
     pub fn floor(&self) -> Result<u64, PlacementError> {
         3u64.checked_mul(self.heavy)
+            .and_then(|w| w.checked_add(self.base))
+            .ok_or_else(|| PlacementError::Metadata {
+                key: "the NVMe expert tier's floor".to_string(),
+                detail: "passes u64 bytes".to_string(),
+            })
+    }
+
+    /// The tier's room floor with an arena, `base + 2 W`: direct-IO arena reads
+    /// bypass the file mapping's page cache so the `2 W` page-cache run-ahead
+    /// window halves to `1 W` of host headroom beside the `1 W` kept host
+    /// segment, giving the reclaimed `1 W` directly to the arena. Refused by
+    /// name past u64.
+    pub fn arena_floor(&self) -> Result<u64, PlacementError> {
+        2u64.checked_mul(self.heavy)
             .and_then(|w| w.checked_add(self.base))
             .ok_or_else(|| PlacementError::Metadata {
                 key: "the NVMe expert tier's floor".to_string(),
@@ -823,35 +838,44 @@ impl ArenaDial {
             })
     }
 
-    /// What the room leaves above the floor at the step,
-    /// `H/2 + cards − floor` (the deep side's arenas lie under it), when the
-    /// arena's least fits under it; `None` on a plan the dial gives no
+    /// What the room leaves above `arena_floor` at the step,
+    /// `H/2 + cards − arena_floor` (the deep side's arenas lie under it), when
+    /// the arena's least fits under it; `None` on a plan the dial gives no
     /// arena.
-    fn peak(&self, floor: u64) -> Result<Option<u64>, PlacementError> {
+    fn peak(&self, arena_floor: u64) -> Result<Option<u64>, PlacementError> {
         Ok(self
             .half()?
-            .checked_sub(floor)
+            .checked_sub(arena_floor)
             .filter(|&peak| peak >= self.least.bytes))
     }
 
     /// The least room the dial plans at under the lever's `given` arena:
-    /// the floor, and with the lever unset on a plan with a deep side, the
-    /// arena's least above it.
+    /// `base + 3 W` without an arena (`Some(0)` or a plan with no deep side),
+    /// `base + W` for an explicit non-zero arena (checked beside `given` in
+    /// [`nvme_arena_of`]), and `base + W + least` when unset on a plan with a
+    /// deep side.
     pub fn room_floor(&self, given: Option<u64>) -> Result<u64, PlacementError> {
-        let floor = self.floor()?;
-        Ok(match (given, self.peak(floor)?) {
-            (None, Some(_)) => floor + self.least.bytes,
-            _ => floor,
+        let arena_floor = self.arena_floor()?;
+        Ok(match (given, self.peak(arena_floor)?) {
+            (Some(0), _) => self.floor()?,
+            (Some(_), _) => arena_floor,
+            (None, Some(_)) => arena_floor.checked_add(self.least.bytes).ok_or_else(|| {
+                PlacementError::Metadata {
+                    key: "the NVMe expert tier's floor".to_string(),
+                    detail: "passes u64 bytes".to_string(),
+                }
+            })?,
+            (None, None) => self.floor()?,
         })
     }
 
     /// The last room the dial gives an arena, `H/2 + cards − 1` — the deep
-    /// side's largest, `H/2 + cards − 1 − F`, its one step to none at
+    /// side's largest, `H/2 + cards − 1 − (base + W)`, its one step to none at
     /// `H/2 + cards` — or `None` on a plan with no deep side.
     pub fn step_room(&self) -> Result<Option<u64>, PlacementError> {
-        let floor = self.floor()?;
+        let arena_floor = self.arena_floor()?;
         let half = self.half()?;
-        Ok(self.peak(floor)?.map(|_| half - 1))
+        Ok(self.peak(arena_floor)?.map(|_| half - 1))
     }
 }
 
@@ -878,7 +902,7 @@ impl ArenaDial {
 /// or past `room − F` ([`PlacementError::NvTierArena`]). A given 0 pages
 /// through the file mapping at any room the floor holds.
 pub fn nvme_arena_of(dial: &ArenaDial, given: Option<u64>) -> Result<u64, PlacementError> {
-    let floor = dial.floor()?;
+    let arena_floor = dial.arena_floor()?;
     let room_floor = dial.room_floor(given)?;
     let room = dial.room;
     if room < room_floor {
@@ -888,7 +912,7 @@ pub fn nvme_arena_of(dial: &ArenaDial, given: Option<u64>) -> Result<u64, Placem
             base: dial.base,
             layer: dial.heavy,
             need: dial.need,
-            arena: (room_floor > floor).then_some(dial.least),
+            arena: (given.is_none() && dial.peak(arena_floor)?.is_some()).then_some(dial.least),
         });
     }
     let least = dial.least;
@@ -897,16 +921,31 @@ pub fn nvme_arena_of(dial: &ArenaDial, given: Option<u64>) -> Result<u64, Placem
         Some(arena) if arena < least.bytes => {
             return Err(PlacementError::NvTierArenaUnder { arena, least });
         }
-        Some(arena) if arena > room - floor => {
-            return Err(PlacementError::NvTierArena { arena, room, floor });
+        Some(arena) if arena > room - arena_floor => {
+            return Err(PlacementError::NvTierArena {
+                arena,
+                room,
+                floor: arena_floor,
+            });
         }
         Some(arena) => return Ok(arena),
         None => {}
     }
-    if dial.peak(floor)?.is_none() || room >= dial.half()? {
+    if dial.peak(arena_floor)?.is_none() || room >= dial.half()? {
+        let floor = dial.floor()?;
+        if room < floor {
+            return Err(PlacementError::HostRoomFloor {
+                room,
+                floor,
+                base: dial.base,
+                layer: dial.heavy,
+                need: dial.need,
+                arena: None,
+            });
+        }
         return Ok(0);
     }
-    Ok(room - floor)
+    Ok(room - arena_floor)
 }
 
 /// The load's line for a paged plan on Windows, what the user can set about it, or `None` off Windows
@@ -1043,9 +1082,10 @@ pub fn expert_nvme_tier_at(
         .checked_sub(arena)
         .ok_or_else(|| refuse(format!("a room of {room} B under the arena's {arena} B")))?;
     let heavy = layers.iter().map(HostLayer::bytes).max().unwrap_or(0);
-    let window = heavy
-        .checked_mul(2)
-        .and_then(|w| plan.host.reserve_bytes.checked_add(w))
+    let window = plan
+        .host
+        .reserve_bytes
+        .checked_add(heavy)
         .ok_or_else(|| refuse("the host reserve beside the window passes u64 bytes".into()))?;
     let picks: Vec<(Vec<u32>, Vec<u32>)> = layers
         .iter()
@@ -1192,7 +1232,12 @@ fn split_nvme_tier(plan: &mut Plan<'_>, room: u64, grant: Grant) -> Result<(), P
         key: "the NVMe expert tier's split".to_string(),
         detail: format!("{what} passes u64 bytes"),
     };
-    let window = 2 * heavy;
+    // When paging through the file mapping (`arena == 0`), reserve the `2 W`
+    // prompt run-ahead page-cache window. When paging through the direct-IO
+    // arena (`arena > 0`), reads bypass the page cache so `1 W` suffices for
+    // host headroom beside the `1 W` kept host segment, giving the reclaimed
+    // `1 W` straight to the arena.
+    let window = if arena > 0 { heavy } else { 2 * heavy };
     let over = (exact + u128::from(window)).saturating_sub(u128::from(room));
     // A plan whose K/V grows by yields budgets the churn pool the floor's free room can hold
     // before the growth takes it: those bytes page at the cap beside the growth's and the

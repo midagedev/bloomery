@@ -1002,8 +1002,12 @@ fn nvme_arm(room: u64) -> NvmeArm {
         ..HostNeed::of(&twin, 0)
     }
     .bytes();
-    let floor = base + 3 * layer_bytes;
     let arena = super::nvme_arena_of(&dial_of(&twin, room), None).expect("the dial's default");
+    let floor = if arena > 0 {
+        base + 2 * layer_bytes
+    } else {
+        base + 3 * layer_bytes
+    };
     assert_eq!(
         split.host.nvme_arena_bytes, arena,
         "the plan states the arena the dial chose"
@@ -1011,9 +1015,14 @@ fn nvme_arm(room: u64) -> NvmeArm {
 
     let need = HostNeed::of(&split, 0).plan_bytes();
     let moved = split.host.nvme_expert_bytes;
-    // The split plan reserves the prompt run-ahead's window, two of the
-    // heaviest layer's host bytes, beside its host experts.
-    let window = 2 * layer_bytes;
+    // File-mapping splits (`arena == 0`) reserve the prompt run-ahead's `2 W`
+    // page-cache window; direct-IO arena splits (`arena > 0`) reserve `1 W` of
+    // host headroom and give the reclaimed `1 W` to the arena instead.
+    let window = if arena > 0 {
+        layer_bytes
+    } else {
+        2 * layer_bytes
+    };
     let overflow = old_need + window - (room - arena);
     let max_unit = (0..LAYERS)
         .map(|l| layer_unit(&q4, l))
@@ -1353,11 +1362,10 @@ fn the_seats_cache_budget_counts_the_arena_once() {
     }
 }
 
-/// The split leaves the prompt run-ahead's `2 W` page-cache window, a host
-/// reserve of the split plan, and keeps the host experts in what the room
-/// leaves past the arena and the window: on both rooms the reserve grows by
-/// the window and the need stays inside the room past the arena, and at the
-/// largest arena (27 GiB) the host keeps at most `1 W` of experts.
+/// File-mapping splits (`arena == 0`, 58 GiB) reserve the prompt run-ahead's
+/// `2 W` page-cache window, while direct-IO arena splits (`arena > 0`, 27 GiB)
+/// reserve no window and put those `2 W` bytes into the arena instead; at the
+/// largest arena (27 GiB) the host still keeps at most `1 W` of experts.
 #[test]
 fn a_split_leaves_the_run_ahead_window() {
     let (q4, gate) = (model(false), machine_a(RTX_3090));
@@ -1368,10 +1376,15 @@ fn a_split_leaves_the_run_ahead_window() {
             .map(|l| layer_split(&twin, l).2)
             .max()
             .expect("layers");
+        let want_window = if split.host.nvme_arena_bytes > 0 {
+            w
+        } else {
+            2 * w
+        };
         assert_eq!(
             split.host.reserve_bytes,
-            twin.host.reserve_bytes + 2 * w,
-            "room {room}: the window is the split plan's reserve"
+            twin.host.reserve_bytes + want_window,
+            "room {room}: the window matches whether the split pages through an arena"
         );
         assert!(HostNeed::of(&split, 0).plan_bytes() + split.host.nvme_arena_bytes <= room);
         if room == 27 << 30 {
@@ -1654,7 +1667,7 @@ fn a_room_that_leaves_under_the_floors_slots_is_refused_by_name() {
     let units: u64 = (0..LAYERS).map(|l| layer_unit(&q4, l)).sum();
     assert_eq!(least.slot_set, units + LAYERS as u64 * 3 * 2 * ARENA_ALIGN);
     assert_eq!(least.bytes, 37 * least.slot_set);
-    let floor = dial.floor().expect("the floor");
+    let floor = dial.arena_floor().expect("the arena floor");
     for slots in [least.k - 1, least.slots - 1] {
         let room = floor + slots * least.slot_set;
         let planned = plan_at(&q4, &gate, 4096, 1, room).map(|p| p.host.nvme_arena_bytes);
@@ -1705,6 +1718,7 @@ fn a_given_arena_under_the_floor_is_refused_by_name() {
     let dial = dial_of(&twin, 27 << 30);
     let least = dial.least;
     let floor = dial.floor().expect("the floor");
+    let arena_floor = dial.arena_floor().expect("the arena floor");
     let e = nvme_arena_of(&dial, Some(least.bytes - 1)).expect_err("under the floor");
     match &e {
         PlacementError::NvTierArenaUnder { arena, least: l } => {
@@ -1726,7 +1740,7 @@ fn a_given_arena_under_the_floor_is_refused_by_name() {
     assert_eq!(take(&dial, Some(least.bytes)), least.bytes);
     assert_eq!(take(&dial, Some(0)), 0);
     let low = ArenaDial {
-        room: floor + least.bytes - 1,
+        room: arena_floor + least.bytes - 1,
         ..dial
     };
     assert_eq!(take(&low, Some(0)), 0, "a given 0: the mapping path");
@@ -1797,7 +1811,7 @@ fn the_dials_one_step_is_at_half_the_host_leg() {
     let (q4, gate) = (model(false), machine_a(RTX_3090));
     let twin = plan_with(&q4, &gate, 4096, 1, 27 << 30, false).expect("the unsplit plan");
     let dial = dial_of(&twin, 0);
-    let floor = dial.floor().expect("the floor");
+    let floor = dial.arena_floor().expect("the arena floor");
     let last = dial
         .step_room()
         .expect("the step")
@@ -1863,7 +1877,7 @@ fn the_dial_moves_a_byte_a_byte_but_at_its_step() {
         let twin = plan_with(&q4, &m, 4096, 1, 27 << 30, false).expect("the unsplit plan");
         let dial = dial_of(&twin, 0);
         let least = dial.least;
-        let floor = dial.floor().expect("the floor");
+        let floor = dial.arena_floor().expect("the arena floor");
         let half = dial.held / 2;
         let last = dial.step_room().expect("the step").expect("a deep side");
         let arena = |room| nvme_arena_of(&ArenaDial { room, ..dial }, None).ok();
@@ -1921,17 +1935,17 @@ fn the_split_dial_picks_its_arena_or_refuses_a_too_large_one() {
         least,
     };
     let of = |room, given| nvme_arena_of(&dial(room), given).expect("the dial picks an arena");
-    let floor = 4 * G;
-    // The default: the deep split takes the largest arena that fits.
-    assert_eq!(of(27 * G, None), 23 * G);
+    let floor = 3 * G;
+    // The default: the deep split takes the largest arena that fits past `base + 2 W`.
+    assert_eq!(of(27 * G, None), 24 * G);
     // The boundary itself: exactly half the host leg takes no arena.
-    assert_eq!(of(30 * G - 1, None), 26 * G - 1);
+    assert_eq!(of(30 * G - 1, None), 27 * G - 1);
     assert_eq!(of(30 * G, None), 0);
     // A room that covers over half the host leg keeps the split's segments.
     assert_eq!(of(58 * G, None), 0);
     // A given arena is taken as it is, up to the largest that fits.
     assert_eq!(of(27 * G, Some(3 * G)), 3 * G);
-    assert_eq!(of(27 * G, Some(23 * G)), 23 * G);
+    assert_eq!(of(27 * G, Some(24 * G)), 24 * G);
     // One that pushes the host segments under the floor is refused by name.
     let room = 27 * G;
     match nvme_arena_of(&dial(room), Some(room - floor + 1)) {
