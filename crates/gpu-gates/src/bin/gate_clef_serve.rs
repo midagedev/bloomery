@@ -109,6 +109,7 @@ mod gate {
     use std::time::{Duration, Instant};
 
     use bloomery_gpu_gates::serve_client::{self, Served, curl};
+    use bloomery_gpu_gates::tier;
     use bloomery_gpu_gates::ubatch_pick;
     use bloomery_gpu_gates::{GateError, checks_failed};
     use decision::encode::NO_IMAGE_INPUT;
@@ -209,6 +210,9 @@ mod gate {
                 gguf::Value::String("clef".to_owned()),
             ),
             ("clef.embedding_length".to_owned(), gguf::Value::U32(16)),
+            // The fixture tier opens only files its generator wrote: this one carries the generator's key, and
+            // the seat refuses it for what it lacks.
+            (tier::VERSION_KEY.to_owned(), gguf::Value::U32(1)),
         ];
         let layout = gguf::write::Layout::new(&kvs, Vec::new())?;
         let path = dir.join("clef-no-head.gguf");

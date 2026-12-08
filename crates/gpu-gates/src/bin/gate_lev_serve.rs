@@ -55,6 +55,7 @@ mod gate {
     use std::path::{Path, PathBuf};
 
     use bloomery_gpu_gates::serve_client::curl;
+    use bloomery_gpu_gates::tier;
     use bloomery_gpu_gates::{GateError, checks_failed};
     use serde_json::Value;
 
@@ -199,6 +200,9 @@ mod gate {
                 gguf::Value::String("qwen35".to_owned()),
             ),
             ("qwen35.embedding_length".to_owned(), gguf::Value::U32(16)),
+            // The fixture tier opens only files its generator wrote: this one carries the generator's key, and
+            // the seat refuses it on its metadata.
+            (tier::VERSION_KEY.to_owned(), gguf::Value::U32(1)),
         ];
         if let Some(k) = kind {
             kvs.push((
