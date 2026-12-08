@@ -3201,41 +3201,97 @@ impl<'a> PairWork<'a> {
             } else {
                 qdot::TILE_COLS
             };
-            for r in rows {
-                let src = &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes];
-                let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
-                let mut t0 = 0;
-                while t0 < self.ne1 {
-                    let m = (self.ne1 - t0).min(run);
-                    if m == 1 {
-                        let c = self.col(t0);
-                        let v = qdot::dot_row(ty, src, &acol[c * cb..(c + 1) * cb], k)?;
-                        // SAFETY: cell `t0 * n + r` is inside this chunk's row range — see the SharedOut construction site.
-                        unsafe { self.out.write(t0 * n + r, v * self.scale) };
-                    } else {
+            // Single-tile fast path (covers all decode and small column batches):
+            // hoist column slice construction outside the row loop.
+            if self.ne1 == 1 {
+                let c = self.col(0);
+                let col0 = &acol[c * cb..(c + 1) * cb];
+                for r in rows {
+                    let src = &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes];
+                    let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
+                    let v = qdot::dot_row(ty, src, col0, k)?;
+                    // SAFETY: cell `r` is inside this chunk's row range — see the SharedOut construction site.
+                    unsafe { self.out.write(r, v * self.scale) };
+                    if let Some(t_dot) = t_dot {
+                        acc.add_dot(t_dot.elapsed().as_nanos() as u64);
+                    }
+                }
+            } else if self.ne1 <= run {
+                let m = self.ne1;
+                if wide {
+                    let cols: [&[u8]; qdot::WIDE_COLS] = std::array::from_fn(|i| {
+                        let c = self.col(i.min(m - 1));
+                        &acol[c * cb..(c + 1) * cb]
+                    });
+                    for r in rows {
+                        let src = &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes];
+                        let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
                         let mut v = [0.0f32; qdot::WIDE_COLS];
-                        if wide {
-                            let cols: [&[u8]; qdot::WIDE_COLS] = std::array::from_fn(|i| {
-                                let c = self.col(t0 + i.min(m - 1));
-                                &acol[c * cb..(c + 1) * cb]
-                            });
-                            qdot::dot_row_cols_wide(ty, src, &cols[..m], k, &mut v[..m])?;
-                        } else {
-                            let cols: [&[u8]; qdot::TILE_COLS] = std::array::from_fn(|i| {
-                                let c = self.col(t0 + i.min(m - 1));
-                                &acol[c * cb..(c + 1) * cb]
-                            });
-                            qdot::dot_row_cols(ty, src, &cols[..m], k, &mut v[..m])?;
+                        qdot::dot_row_cols_wide(ty, src, &cols[..m], k, &mut v[..m])?;
+                        for (i, &val) in v[..m].iter().enumerate() {
+                            // SAFETY: cell `i * n + r` is inside this chunk's row range — see the SharedOut construction site.
+                            unsafe { self.out.write(i * n + r, val * self.scale) };
                         }
-                        for (i, &v) in v[..m].iter().enumerate() {
-                            // SAFETY: cell `(t0 + i) * n + r` is inside this chunk's row range — see the SharedOut construction site.
-                            unsafe { self.out.write((t0 + i) * n + r, v * self.scale) };
+                        if let Some(t_dot) = t_dot {
+                            acc.add_dot(t_dot.elapsed().as_nanos() as u64);
                         }
                     }
-                    t0 += m;
+                } else {
+                    let cols: [&[u8]; qdot::TILE_COLS] = std::array::from_fn(|i| {
+                        let c = self.col(i.min(m - 1));
+                        &acol[c * cb..(c + 1) * cb]
+                    });
+                    for r in rows {
+                        let src = &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes];
+                        let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
+                        let mut v = [0.0f32; qdot::TILE_COLS];
+                        qdot::dot_row_cols(ty, src, &cols[..m], k, &mut v[..m])?;
+                        for (i, &val) in v[..m].iter().enumerate() {
+                            // SAFETY: cell `i * n + r` is inside this chunk's row range — see the SharedOut construction site.
+                            unsafe { self.out.write(i * n + r, val * self.scale) };
+                        }
+                        if let Some(t_dot) = t_dot {
+                            acc.add_dot(t_dot.elapsed().as_nanos() as u64);
+                        }
+                    }
                 }
-                if let Some(t_dot) = t_dot {
-                    acc.add_dot(t_dot.elapsed().as_nanos() as u64);
+            } else {
+                for r in rows {
+                    let src = &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes];
+                    let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
+                    let mut t0 = 0;
+                    while t0 < self.ne1 {
+                        let m = (self.ne1 - t0).min(run);
+                        if m == 1 {
+                            let c = self.col(t0);
+                            let v = qdot::dot_row(ty, src, &acol[c * cb..(c + 1) * cb], k)?;
+                            // SAFETY: cell `t0 * n + r` is inside this chunk's row range — see the SharedOut construction site.
+                            unsafe { self.out.write(t0 * n + r, v * self.scale) };
+                        } else {
+                            let mut v = [0.0f32; qdot::WIDE_COLS];
+                            if wide {
+                                let cols: [&[u8]; qdot::WIDE_COLS] = std::array::from_fn(|i| {
+                                    let c = self.col(t0 + i.min(m - 1));
+                                    &acol[c * cb..(c + 1) * cb]
+                                });
+                                qdot::dot_row_cols_wide(ty, src, &cols[..m], k, &mut v[..m])?;
+                            } else {
+                                let cols: [&[u8]; qdot::TILE_COLS] = std::array::from_fn(|i| {
+                                    let c = self.col(t0 + i.min(m - 1));
+                                    &acol[c * cb..(c + 1) * cb]
+                                });
+                                qdot::dot_row_cols(ty, src, &cols[..m], k, &mut v[..m])?;
+                            }
+                            for (i, &v) in v[..m].iter().enumerate() {
+                                // SAFETY: cell `(t0 + i) * n + r` is inside this chunk's row range — see the SharedOut construction site.
+                                unsafe { self.out.write((t0 + i) * n + r, v * self.scale) };
+                            }
+                        }
+                        t0 += m;
+                    }
+                    if let Some(t_dot) = t_dot {
+                        acc.add_dot(t_dot.elapsed().as_nanos() as u64);
+                    }
                 }
             }
             Ok(())
@@ -3247,6 +3303,7 @@ impl<'a> PairWork<'a> {
             // SAFETY: `k * src_ne1` f32s as allocated, ordered before this
             // read exactly as the fused arm above.
             let q_f32 = unsafe { std::slice::from_raw_parts(self.q_f32, k * self.src_ne1) };
+            let use_dot_f32 = ty == GgmlType::F32 && qdot::has_dot_f32(k);
             ROW_BUF.with(|cell| {
                 let mut scratch = cell.borrow_mut();
                 if scratch.len() < k {
@@ -3257,7 +3314,7 @@ impl<'a> PairWork<'a> {
                     let src = &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes];
                     // An F32 row against F32 columns: the reference's float
                     // kernel order, straight off the file bytes.
-                    if ty == GgmlType::F32 && qdot::dot_f32(src, &q_f32[..k]).is_some() {
+                    if use_dot_f32 {
                         let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
                         for t in 0..self.ne1 {
                             let c = self.col(t);
@@ -5284,26 +5341,75 @@ impl<'p> UnionPlanView<'p> {
         o: &mut [f32],
     ) {
         let w_col = o.len();
-        o.fill(0.0);
-        for &(e, w) in list {
-            let d = self
-                .ids
-                .binary_search(&e)
-                .expect("every listed expert is in the union");
-            let t = self
-                .cols(d)
-                .binary_search(&j)
-                .expect("a listing column is in its expert's columns");
-            let q = slot[d] + t;
-            let row = &store[q * w_col..(q + 1) * w_col];
-            match post {
-                Some(post) => post.add_normed(o, e, w, row),
-                None => {
-                    for (o, &dv) in o.iter_mut().zip(row) {
-                        *o += w * dv;
-                    }
+        if let Some(post) = post {
+            o.fill(0.0);
+            for &(e, w) in list {
+                let d = self
+                    .ids
+                    .binary_search(&e)
+                    .expect("every listed expert is in the union");
+                let t = self
+                    .cols(d)
+                    .binary_search(&j)
+                    .expect("a listing column is in its expert's columns");
+                let q = slot[d] + t;
+                let row = &store[q * w_col..(q + 1) * w_col];
+                post.add_normed(o, e, w, row);
+            }
+            return;
+        }
+        if list.is_empty() {
+            o.fill(0.0);
+            return;
+        }
+        // Resolve the listed experts' rows once and write `o` in 64-float
+        // strips: preserves exact left-to-right float addition order while
+        // cutting `o` memory traffic from `1 + n` passes to 1 write pass.
+        const STACK_EXPERTS: usize = 16;
+        const STRIP: usize = 64;
+        let mut stack_rows: [(&[f32], f32); STACK_EXPERTS] = [(&[], 0.0); STACK_EXPERTS];
+        let mut heap_rows = Vec::new();
+        let rows: &[(&[f32], f32)] = if list.len() <= STACK_EXPERTS {
+            for (dst, &(e, w)) in stack_rows.iter_mut().zip(list) {
+                let d = self
+                    .ids
+                    .binary_search(&e)
+                    .expect("every listed expert is in the union");
+                let t = self
+                    .cols(d)
+                    .binary_search(&j)
+                    .expect("a listing column is in its expert's columns");
+                let q = slot[d] + t;
+                *dst = (&store[q * w_col..(q + 1) * w_col], w);
+            }
+            &stack_rows[..list.len()]
+        } else {
+            heap_rows.reserve(list.len());
+            for &(e, w) in list {
+                let d = self
+                    .ids
+                    .binary_search(&e)
+                    .expect("every listed expert is in the union");
+                let t = self
+                    .cols(d)
+                    .binary_search(&j)
+                    .expect("a listing column is in its expert's columns");
+                let q = slot[d] + t;
+                heap_rows.push((&store[q * w_col..(q + 1) * w_col], w));
+            }
+            &heap_rows
+        };
+        let mut at = 0usize;
+        while at < w_col {
+            let len = (w_col - at).min(STRIP);
+            let mut acc = [0.0f32; STRIP];
+            for &(row, w) in rows {
+                for (a, &dv) in acc[..len].iter_mut().zip(&row[at..at + len]) {
+                    *a += w * dv;
                 }
             }
+            o[at..at + len].copy_from_slice(&acc[..len]);
+            at += len;
         }
     }
 }
