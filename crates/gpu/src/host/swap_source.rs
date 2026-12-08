@@ -67,7 +67,7 @@ use model::r8file::{R8Pair, Sidecar};
 use runtime::swaprule::KeptRows;
 
 use super::HostExperts;
-use super::nvtier::{DirectPart, DirectScratch, NvTier};
+use super::nvtier::{DirectPart, DirectPartReq, DirectScratch, NvTier};
 use super::swap::{
     BoundaryAt, Filled, Freed, MachineCfg, Nvfp4From, PassReport, Piece, ResetReport, Residency,
     SwapSource, Transform,
@@ -1519,17 +1519,14 @@ impl FileSwap {
         }
     }
 
-    /// Stage one part of an unfilled NVMe expert directly from `tier`'s
-    /// [`DirectFile`](engram::direct::DirectFile) handles when the arena owns
-    /// its stack; scales, sidecar stacks, and any stack the arena does not hold
-    /// fall back to [`FileSwap::piece_of`] in mapping mode.
-    fn stage_unfilled_part(
+    /// Classify whether part `part` of layer `layer` can be read straight from
+    /// `NvTier`'s direct handles (returns `(stack_name, DirectPart, Transform)`)
+    /// or must read from the file/sidecar mapping (`None`).
+    fn direct_part_spec(
         &self,
-        tier: &NvTier,
-        (layer, id, part): (usize, u32, usize),
-        dst: &mut [u8],
-        scratch: &mut DirectScratch,
-    ) -> Result<(), GpuError> {
+        layer: usize,
+        part: usize,
+    ) -> Result<Option<(&str, DirectPart, Transform)>, GpuError> {
         const WHAT: &str = "FileSwap::stage_expert";
         let p = self.layer(layer, WHAT)?;
         let (per, &(stack, plane)) = p
@@ -1562,13 +1559,55 @@ impl FileSwap {
                 Transform::Ue4m3Scales(Nvfp4From::Plane),
             )),
         };
-        if let Some((direct_part, transform)) = direct
-            && tier.read_direct_part((layer, id), &t.name, direct_part, transform, dst, scratch)?
-        {
-            return Ok(());
+        Ok(direct.map(|(dp, tr)| (t.name.as_str(), dp, tr)))
+    }
+
+    /// Stage all parts of an unfilled NVMe expert into `dst`: direct parts run
+    /// in parallel through [`NvTier::read_direct_parts`] (so `gate`/`up`/`down`
+    /// overlap on the NVMe queue), and any non-direct or unowned part falls
+    /// back to [`FileSwap::piece_of`] in mapping mode.
+    fn stage_unfilled_parts(
+        &self,
+        tier: &NvTier,
+        (layer, id): (usize, u32),
+        parts: &[usize],
+        dst: &mut [u8],
+        scratch: &mut DirectScratch,
+    ) -> Result<(), GpuError> {
+        let mut reqs = Vec::with_capacity(parts.len());
+        let mut fallback: Vec<(usize, &mut [u8])> = Vec::new();
+        let mut rem = dst;
+        let mut req_parts = Vec::with_capacity(parts.len());
+        for (part, &want) in parts.iter().enumerate() {
+            let (slice, next) = rem.split_at_mut(want);
+            rem = next;
+            if let Some((stack, direct_part, transform)) = self.direct_part_spec(layer, part)? {
+                req_parts.push(part);
+                reqs.push(DirectPartReq {
+                    stack,
+                    part: direct_part,
+                    transform,
+                    dst: slice,
+                    handled: false,
+                });
+            } else {
+                fallback.push((part, slice));
+            }
         }
-        let piece = self.piece_of(layer, id, part, SourceRead::MappingOnly)?;
-        piece.transform.apply(piece.bytes, dst)
+        if !reqs.is_empty() {
+            tier.read_direct_parts((layer, id), &mut reqs, scratch)?;
+            for (part, req) in req_parts.into_iter().zip(reqs) {
+                if !req.handled {
+                    let piece = self.piece_of(layer, id, part, SourceRead::MappingOnly)?;
+                    piece.transform.apply(piece.bytes, req.dst)?;
+                }
+            }
+        }
+        for (part, slice) in fallback {
+            let piece = self.piece_of(layer, id, part, SourceRead::MappingOnly)?;
+            piece.transform.apply(piece.bytes, slice)?;
+        }
+        Ok(())
     }
 }
 
@@ -1640,18 +1679,19 @@ impl SwapSource for FileSwap {
         };
         let pinned = tier.open_direct_read(layer, id)?;
         let copied = (|| {
-            let mut at = 0usize;
-            for (part, &want) in parts.iter().enumerate() {
-                let slice = &mut dst[at..at + want];
-                if pinned {
+            if pinned {
+                let mut at = 0usize;
+                for (part, &want) in parts.iter().enumerate() {
                     let piece = self.piece_of(layer, id, part, SourceRead::ArenaOrMapping)?;
-                    piece.transform.apply(piece.bytes, slice)?;
-                } else {
-                    self.stage_unfilled_part(tier, (layer, id, part), slice, scratch)?;
+                    piece
+                        .transform
+                        .apply(piece.bytes, &mut dst[at..at + want])?;
+                    at += want;
                 }
-                at += want;
+                Ok(())
+            } else {
+                self.stage_unfilled_parts(tier, (layer, id), parts, dst, scratch)
             }
-            Ok(())
         })();
         let released = tier.end_direct_read(layer, id, pinned);
         copied.and(released)

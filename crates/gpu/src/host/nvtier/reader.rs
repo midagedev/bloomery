@@ -43,13 +43,17 @@ pub(super) enum Kind {
     Step,
     /// A prompt batch's misses, read ahead of the compute that waits on them.
     Prompt,
+    /// An unfilled NVMe expert's parts staged directly for a card promotion or
+    /// stream: runs behind decode steps and prompt batches so it never starves
+    /// them, while parallelizing `gate`/`up`/`down` reads across the reader pool.
+    Stage,
     /// A residency flip's victim id: read inside the flip's window, behind
     /// every queued prompt fill.
     Victim,
 }
 
 /// The kinds a job is: the length of every per-kind counter.
-const KINDS: usize = 3;
+const KINDS: usize = 4;
 
 impl Kind {
     /// The queue rank: lower is taken first, and the index of the kind's
@@ -58,7 +62,8 @@ impl Kind {
         match self {
             Kind::Step => 0,
             Kind::Prompt => 1,
-            Kind::Victim => 2,
+            Kind::Stage => 2,
+            Kind::Victim => 3,
         }
     }
 
@@ -66,6 +71,7 @@ impl Kind {
         match rank {
             0 => Kind::Step,
             1 => Kind::Prompt,
+            2 => Kind::Stage,
             _ => Kind::Victim,
         }
     }
@@ -370,6 +376,7 @@ impl std::fmt::Display for StopError {
 
 /// The readers: `threads` of them, a queue by rank and the counters.
 pub(super) struct Reader {
+    threads: usize,
     shared: Arc<Shared>,
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -406,6 +413,7 @@ impl Reader {
                 Ok((h, _)) => handles.push(h),
                 Err(e) => {
                     let reader = Reader {
+                        threads,
                         shared,
                         handles: Mutex::new(handles),
                     };
@@ -420,6 +428,7 @@ impl Reader {
             }
         }
         Ok(Reader {
+            threads,
             shared,
             handles: Mutex::new(handles),
         })
@@ -471,7 +480,13 @@ impl Reader {
                 },
             );
             drop(q);
-            self.shared.work.notify_all();
+            if units < self.threads {
+                for _ in 0..units {
+                    self.shared.work.notify_one();
+                }
+            } else {
+                self.shared.work.notify_all();
+            }
         }
         Ok(())
     }

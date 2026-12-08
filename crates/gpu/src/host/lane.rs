@@ -677,6 +677,14 @@ impl Shared {
         // What opened it, read once it is open: a flush or its landing
         // before the window.
         let by_window = !forced();
+        // For flush/landing-opened jobs, release the receive lock before
+        // waiting on `drained(job.ring)` so a slow copy on one ring slot does
+        // not head-of-line block other lane threads from dequeuing jobs bound
+        // for other ring slots.
+        let mut taken = Some(taken);
+        if !by_window {
+            taken.take();
+        }
         let prev = job.ticket - 1;
         let drained = || self.drained(job.ring).load(Ordering::Acquire) >= prev;
         match self.wait_until(drained, Some(self.deadline)) {
@@ -696,9 +704,9 @@ impl Shared {
         let _staging = if by_window {
             InFlight::enter(&self.in_window, &self.peak_window)
         } else {
-            drop(taken);
             InFlight::enter(&self.in_open, &self.peak_open)
         };
+        let _hold = taken;
         let t0 = Instant::now();
         self.stage(job, scratch)?;
         let took = super::nanos(t0.elapsed());

@@ -4914,7 +4914,17 @@ impl SwapMachine {
             .enumerate()
             .map(|(j, (_, &s))| (j, s))
             .collect();
-        order.sort_unstable_by_key(|&(_, s)| s);
+        // Stage RAM-ready admits (host segment or filled NVMe arena slots)
+        // ahead of disk-backed admits so the earliest landing batches complete
+        // at PCIe speed and overlap card GEMMs with direct NVMe reads.
+        // Non-paged sources return `fast_stage == true` for all experts,
+        // preserving ascending slot order.
+        order.sort_unstable_by_key(|&(j, s)| {
+            (
+                u8::from(!self.shared.source.fast_stage(layer, picks[j].admit)),
+                s,
+            )
+        });
         let per = land_batch_size(order.len());
         let batches = order.len().div_ceil(per);
         // The pick's stamp counter ahead of the first job's issue: the lane
