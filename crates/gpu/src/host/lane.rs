@@ -651,7 +651,9 @@ impl Shared {
         taken: MutexGuard<'_, mpsc::Receiver<Job>>,
         scratch: &mut DirectScratch,
     ) -> Result<bool, GpuError> {
-        if let Some(v) = job.victim {
+        if let Some(v) = job.victim
+            && !self.source.paged(job.layer, v)
+        {
             let t0 = Instant::now();
             self.stamps
                 .note_prepare_at(job.n, since_epoch(self.epoch, t0));

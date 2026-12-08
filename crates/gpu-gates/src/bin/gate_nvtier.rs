@@ -2820,23 +2820,23 @@ fn run() -> Result<(), GateError> {
     );
     pass &= exclusive;
 
-    // `residency_prompt` (clause 12): the lane's victim fills ran on the
-    // tier's fill reader beside the prompt's. Over the prompt call and the
-    // steps the reader counted victim jobs and prompt jobs, each kind alone;
-    // flips landed; and the lane's copies read arena slots. The copies' reads
-    // of the file mapping are printed, not judged.
+    // `residency_prompt` (clause 12): paged card victims are not eagerly
+    // pre-filled from NVMe into the arena (the arena fills them on demand if
+    // routed later), while prompt batches still run on the fill reader, flips
+    // land, and the lane's copies read arena slots. The copies' reads of the
+    // file mapping are printed, not judged.
     let ran = paged
         .reader
         .as_ref()
         .ok_or("the paged arm read no fill reader counters")?;
     let residency_prompt =
-        ran.victim.jobs > 0 && ran.prompt.jobs > 0 && paged.landed > 0 && slot_reads > 0;
+        ran.victim.jobs == 0 && ran.prompt.jobs > 0 && paged.landed > 0 && slot_reads > 0;
     println!(
         "residency_prompt: over the prompt call and {STEPS} steps under the set mid-p0-s1 the fill \
          reader ran {} victim jobs ({} parts, {} waits for {:.1} ms) and {} prompt jobs ({} parts, \
          {} waits for {:.1} ms); {} flips landed; the lane's copies read {slot_reads} arena slots \
          and {mapping_reads} of the file mapping over the steps (the mapping reads are printed, \
-         not judged) (want victim jobs, prompt jobs, flips and slot reads above 0): {}",
+         not judged) (want 0 victim jobs, prompt jobs, flips and slot reads above 0): {}",
         ran.victim.jobs,
         ran.victim.units,
         ran.victim.waits,
