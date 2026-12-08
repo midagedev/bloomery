@@ -1532,6 +1532,8 @@ pub struct ModelProps {
     pub n_experts_used: Option<u64>,
     /// The context the model was trained for.
     pub ctx_train: Option<u64>,
+    /// Admission trust tier (`verified` or `capability-matched`), when reported by the engine.
+    pub trust: Option<String>,
 }
 
 /// Where the weights live (`engine.placement`).

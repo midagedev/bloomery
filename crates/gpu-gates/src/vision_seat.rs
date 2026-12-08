@@ -189,6 +189,46 @@ impl Flags {
         }
     }
 
+    /// [`Flags::encoder`], extended for local `-m PATH` runs: when neither `--mmproj` nor
+    /// `--no-mmproj` is set, the seat `takes` images in this mode, and the model did not come
+    /// from `--hf`, scan `model_path` (if a folder) and its sibling directories for a sole
+    /// unambiguous `clip` projector matching any entry in `projectors` and `target_hidden`
+    /// ([`refset::arch::draft::discover_mmproj_beside`]).
+    ///
+    /// Note: explicit `--image-min-tokens`/`--image-max-tokens` bounds still require `--mmproj`
+    /// or `--hf` (`check_source`) so preflight catches typos before opening the model.
+    pub fn encoder_for(
+        &self,
+        takes: bool,
+        model_path: &Path,
+        target_hidden: usize,
+        projectors: &[&str],
+    ) -> Result<Option<PathBuf>, GateError> {
+        if let Some(file) = self.encoder(takes)? {
+            return Ok(Some(file));
+        }
+        if !takes
+            || !cfg!(feature = "vision")
+            || self.no_mmproj
+            || crate::model_file::hf_repo().is_some()
+        {
+            return Ok(None);
+        }
+        let discovered = refset::arch::draft::discover_mmproj_beside(
+            model_path,
+            target_hidden as u64,
+            projectors,
+        );
+        if let Some(ref path) = discovered {
+            eprintln!(
+                "vision: auto-discovered mmproj {} beside {} (--no-mmproj to disable)",
+                path.display(),
+                model_path.display()
+            );
+        }
+        Ok(discovered)
+    }
+
     /// Whether `--image-min-tokens` or `--image-max-tokens` was given.
     #[must_use]
     pub fn sets_limits(&self) -> bool {
@@ -661,12 +701,12 @@ impl Cost {
     }
 }
 
-/// `vision` as the seat's plan keeps it. A projector the `--hf` repo picked ([`Flags::encoder`])
-/// stays only when it is free: `cost`, the seat's plan with that encoder and without one, gives
-/// the text model the same experts and context. That holds for a tower off the plan too, whose
-/// media load can still take stage-card bytes (a Qwen3 seat's rotation tables). Otherwise it is
-/// dropped by a `vision_seat` record (`seat=not-loaded`) giving its bytes and what it would cost,
-/// and the seat serves text.
+/// `vision` as the seat's plan keeps it. An auto-discovered projector (from `--hf` or beside a
+/// local `-m PATH` via [`Flags::encoder_for`]) stays only when it is free: `cost`, the seat's plan
+/// with that encoder and without one, gives the text model the same experts and context. That holds
+/// for a tower off the plan too, whose media load can still take stage-card bytes (a Qwen3 seat's
+/// rotation tables). Otherwise it is dropped by a `vision_seat` record (`seat=not-loaded`) giving
+/// its bytes and what it would cost, and the seat serves text.
 /// An `--mmproj` file and a limit given (both ask for images) stay as they are. A plan that
 /// refuses the encoder is a cost; one that refuses without it is the seat's own refusal.
 pub fn kept(
@@ -693,7 +733,7 @@ pub fn kept(
     if !said.contains(&line) {
         eprintln!("{line}");
         eprintln!(
-            "vision: images are off: the --hf repo's projector would cost the plan what the record above \
+            "vision: images are off: the auto-discovered projector would cost the plan what the record above \
              says; --mmproj {} loads it anyway",
             v.path.display()
         );
@@ -1833,6 +1873,80 @@ mod tests {
             ..Flags::default()
         };
         assert!(both.encoder(true).is_err());
+    }
+
+    #[test]
+    fn encoder_for_discovers_local_mmproj_and_honors_no_mmproj_and_takes() {
+        let dir = std::env::temp_dir().join(format!(
+            "bloomery-vision-seat-encoder-for-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("target.gguf");
+        std::fs::write(&model, b"placeholder").unwrap();
+
+        let mmproj = dir.join("opaque_projector.bin");
+        let kv = [
+            (
+                gguf::GENERAL_ARCHITECTURE.to_owned(),
+                Value::String("clip".to_owned()),
+            ),
+            (
+                "clip.projector_type".to_owned(),
+                Value::String("qwen3vl_merger".to_owned()),
+            ),
+            ("clip.vision.projection_dim".to_owned(), Value::U32(2048)),
+        ];
+        let layout = gguf::write::Layout::new(&kv, Vec::new()).unwrap();
+        let file = std::fs::File::create(&mmproj).unwrap();
+        gguf::write::Writer::new(file, layout)
+            .and_then(gguf::write::Writer::finish)
+            .unwrap();
+
+        let expected = cfg!(feature = "vision").then_some(mmproj.clone());
+        assert_eq!(
+            Flags::default()
+                .encoder_for(true, &model, 2048, &["qwen3vl_merger"])
+                .unwrap(),
+            expected
+        );
+        // `takes=false`, `--no-mmproj`, wrong hidden, wrong projector type all yield None.
+        assert_eq!(
+            Flags::default()
+                .encoder_for(false, &model, 2048, &["qwen3vl_merger"])
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            flags(&["--no-mmproj"])
+                .unwrap()
+                .encoder_for(true, &model, 2048, &["qwen3vl_merger"])
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            Flags::default()
+                .encoder_for(true, &model, 4096, &["qwen3vl_merger"])
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            Flags::default()
+                .encoder_for(true, &model, 2048, &["deepseek41v"])
+                .unwrap(),
+            None
+        );
+        // Explicit `--mmproj` takes precedence over local discovery.
+        assert_eq!(
+            flags(&["--mmproj", "/explicit/p.gguf"])
+                .unwrap()
+                .encoder_for(true, &model, 2048, &["qwen3vl_merger"])
+                .unwrap(),
+            Some(PathBuf::from("/explicit/p.gguf"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A reserve is free only when the plan gives the same load, experts and context with it; each

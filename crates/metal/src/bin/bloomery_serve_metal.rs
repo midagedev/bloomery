@@ -161,8 +161,8 @@ mod cli {
     use serve::sampling::sampler_factory;
     use serve::vocab::{ChatSurface, Vocab};
     use serve::{
-        DraftProps, DraftWindow, EngineProps, FATAL_LINGER, Server, ServerConfig, SlotConfig,
-        TargetEngine,
+        DraftProps, DraftWindow, EngineProps, FATAL_LINGER, ModelProps, Server, ServerConfig,
+        SlotConfig, TargetEngine,
     };
 
     /// What a family that keeps a byte form of its sequence starts the optional parts with: no
@@ -253,31 +253,21 @@ mod cli {
         Ok(Speculative::new(draft))
     }
 
-    /// The session served through `window`, which drafts as `props` names.
+    /// The session served through `window`, which drafts as `draft` names.
     fn drafted<W: DraftWindow<Session> + Send + 'static>(
         session: Session,
         window: W,
         vocab: Arc<Vocab>,
         what: String,
-        identity: Option<serve::cachefile::Identity>,
         ram: u64,
-        props: DraftProps,
+        mut props: EngineProps,
+        draft: DraftProps,
     ) -> Result<Box<dyn serve::Engine>, String> {
         let head_rows = session.vocab();
+        props.draft = Some(draft);
         Ok(Box::new(
-            TargetEngine::drafted(
-                session,
-                window,
-                head_rows,
-                vocab,
-                what,
-                EngineProps {
-                    draft: Some(props),
-                    cache_identity: identity,
-                    ..EngineProps::default()
-                },
-            )?
-            .with_cache_ram(ram)?,
+            TargetEngine::drafted(session, window, head_rows, vocab, what, props)?
+                .with_cache_ram(ram)?,
         ))
     }
 
@@ -437,19 +427,19 @@ mod cli {
                  restore puts it back"
             );
         }
+        let engine_props = EngineProps {
+            model: Some(ModelProps {
+                arch: Some(arch.clone()),
+                trust: Some(session.trust_tier().as_str().to_owned()),
+                ..ModelProps::default()
+            }),
+            cache_identity: identity,
+            ..EngineProps::default()
+        };
         let engine: Box<dyn serve::Engine> = match a.draft {
             None => Box::new(
-                TargetEngine::new(
-                    session,
-                    head_rows,
-                    vocab,
-                    what,
-                    EngineProps {
-                        cache_identity: identity,
-                        ..EngineProps::default()
-                    },
-                )?
-                .with_cache_ram(ram.bytes())?,
+                TargetEngine::new(session, head_rows, vocab, what, engine_props)?
+                    .with_cache_ram(ram.bytes())?,
             ),
             Some(Draft::Mtp) => {
                 let path = a
@@ -474,8 +464,8 @@ mod cli {
                     window,
                     vocab,
                     what,
-                    identity,
                     ram.bytes(),
+                    engine_props,
                     DraftProps {
                         model: "mtp".to_owned(),
                         n_max: Some(1),
@@ -492,8 +482,8 @@ mod cli {
                     window,
                     vocab,
                     what,
-                    identity,
                     ram.bytes(),
+                    engine_props,
                     DraftProps {
                         model: "lookup".to_owned(),
                         n_max: Some(1),
@@ -540,7 +530,7 @@ mod cli {
         use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
-        use serve::{EngineProps, FATAL_LINGER, Server, ServerConfig, TargetEngine};
+        use serve::{EngineProps, FATAL_LINGER, ModelProps, Server, ServerConfig, TargetEngine};
 
         use super::{Args, CTX_DEFAULT, bind, fit};
 
@@ -618,6 +608,11 @@ mod cli {
                 vocab,
                 format!("metal {ARCH} session"),
                 EngineProps {
+                    model: Some(ModelProps {
+                        arch: Some(ARCH.to_owned()),
+                        trust: Some(model::arch::TrustTier::Verified.as_str().to_owned()),
+                        ..ModelProps::default()
+                    }),
                     cache_identity: identity,
                     ..EngineProps::default()
                 },
@@ -665,7 +660,7 @@ mod cli {
         use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
-        use serve::{EngineProps, FATAL_LINGER, Server, ServerConfig, TargetEngine};
+        use serve::{EngineProps, FATAL_LINGER, ModelProps, Server, ServerConfig, TargetEngine};
         use vision::arch::qwen3vl::media::{IMAGE_TOKEN_ID, VISION_END_ID};
 
         use super::{Args, CTX_DEFAULT, bind, fit};
@@ -774,6 +769,11 @@ mod cli {
                 vocab,
                 format!("metal {ARCH} session"),
                 EngineProps {
+                    model: Some(ModelProps {
+                        arch: Some(ARCH.to_owned()),
+                        trust: Some(model::arch::TrustTier::Verified.as_str().to_owned()),
+                        ..ModelProps::default()
+                    }),
                     cache_identity: identity,
                     ..EngineProps::default()
                 },

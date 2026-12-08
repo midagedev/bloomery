@@ -3042,6 +3042,7 @@ fn model_object(m: &ModelProps) -> Value {
     put(&mut o, "n_experts", m.n_experts);
     put(&mut o, "n_experts_used", m.n_experts_used);
     put(&mut o, "ctx_train", m.ctx_train);
+    put(&mut o, "trust", m.trust.clone());
     Value::Object(o)
 }
 
@@ -8214,6 +8215,22 @@ mod tests {
         assert_eq!(status, 200, "{text}");
         let v: Value = serde_json::from_str(&text).expect("JSON");
         assert_eq!(v["generation_settings"]["samplers"], default_order);
+    }
+
+    #[test]
+    fn props_model_reports_trust_only_when_set() {
+        let plain = super::model_object(&crate::ModelProps {
+            arch: Some("qwen35moe".to_owned()),
+            ..crate::ModelProps::default()
+        });
+        assert!(plain.get("trust").is_none());
+
+        let matched = super::model_object(&crate::ModelProps {
+            arch: Some("mistral".to_owned()),
+            trust: Some("capability-matched".to_owned()),
+            ..crate::ModelProps::default()
+        });
+        assert_eq!(matched["trust"], json!("capability-matched"));
     }
 
     /// `/props` names how the template turns thinking off, in the words of

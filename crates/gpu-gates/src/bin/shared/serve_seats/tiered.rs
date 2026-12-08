@@ -961,9 +961,13 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     // width and vocabulary and seated for this placement, before anything is planned: its refusal
     // is read here by name, not as the plan's. The vocabulary is built here only for a start that
     // has an encoder.
-    let image_file = match S::vision(&flags) {
-        Some(v) => v.encoder(true)?,
+    let image_facts = match S::vision(&flags) {
+        Some(_) => Some(S::text_facts(&inputs)?),
         None => None,
+    };
+    let image_file = match (S::vision(&flags), image_facts.as_ref()) {
+        (Some(v), Some(facts)) => v.encoder_for(true, &path, facts.n_embd, S::PROJECTORS)?,
+        _ => None,
     };
     let early_vocab = if image_file.is_some() {
         let tokenizer = match tokenizer.take() {
@@ -974,10 +978,8 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
     } else {
         None
     };
-    let image = match S::vision(&flags) {
-        None => None,
-        Some(v) => {
-            let facts = S::text_facts(&inputs)?;
+    let image = match (S::vision(&flags), image_facts) {
+        (Some(v), Some(facts)) => {
             let token = |id: u32| {
                 early_vocab
                     .as_ref()
@@ -1008,6 +1010,7 @@ pub fn run<S: Tiered>(args: &[String], side: &side_seat::Flags) -> Result<ServeE
             };
             vision_seat::kept(seat, v, cost)?
         }
+        _ => None,
     };
     beside::reserve_on(
         &mut machine,

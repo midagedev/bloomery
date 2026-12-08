@@ -1793,12 +1793,18 @@ pub(crate) fn check(
 /// `--mmproj` by name.
 fn vision_of(
     flags: &vision_seat::Flags,
+    model_path: &Path,
     (place, takes): (Place, bool),
     spec: &ModelSpec,
     token: &dyn Fn(u32) -> Option<String>,
 ) -> Result<Option<vision_seat::Opened>, GateError> {
     flags.check_before_model(bloomery_gpu_gates::model_file::hf_repo().is_some())?;
-    let file = flags.encoder(takes)?;
+    let file = flags.encoder_for(
+        takes,
+        model_path,
+        spec.hidden as usize,
+        &[vision::arch::qwen3vl::PROJECTOR_TYPE],
+    )?;
     vision_seat::open_seat(
         flags,
         file.as_deref(),
@@ -2112,6 +2118,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let token = |id: u32| tok.text(id).map(str::to_owned);
     let vision = vision_of(
         &a.vision,
+        &path,
         (draft_at.cards, !mtp && !feed.stepped()),
         &inputs.spec,
         &token,

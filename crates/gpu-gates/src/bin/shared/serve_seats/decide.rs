@@ -554,10 +554,15 @@ fn open_image(
         }
         return Ok(None);
     }
-    let file = l.vision.encoder(true)?;
     let split = Split::open(&l.model).map_err(|e| format!("open {}: {e}", l.model.display()))?;
     // Every Qwen3.5 attention layer rotates by IMROPE over the file's sections.
     let text = TextFacts::of_imrope(&model::arch::spec(&split)?.spec)?;
+    let file = l.vision.encoder_for(
+        true,
+        &l.model,
+        text.n_embd,
+        &[vision::arch::qwen3vl::PROJECTOR_TYPE],
+    )?;
     vision_seat::open_seat(
         &l.vision,
         file.as_deref(),
