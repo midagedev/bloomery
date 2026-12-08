@@ -210,8 +210,8 @@ pub(crate) const LAUNCHED: &[SiteTy] = &[
 
 /// The types a layer's projections may be: [`LAUNCHED`] and F32, which the
 /// segmented mat-vec reads (the delta net's `ssm_alpha` and `ssm_beta`). Only
-/// a P1 site runs F32; the arena's checks refuse it at every other site by
-/// name ([`Quant::dense`](crate::kernels::Quant::dense)).
+/// a P1 site runs F32 directly; every other site holds F32 as `Q8_0`,
+/// requantized at load ([`Quant::dense`](crate::kernels::Quant::dense)).
 pub(crate) const PROJECTED: &[SiteTy] = &[
     SiteTy::Q4K,
     SiteTy::Q6K,
@@ -236,6 +236,7 @@ pub const SITES: Sites35 = Sites35 {
     down: LAUNCHED,
     shared: LAUNCHED,
     bias: true,
+    requant_q8_0: true,
 };
 
 /// How long a profiled group's stamps wait for the completed status its

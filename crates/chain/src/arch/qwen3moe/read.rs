@@ -12,7 +12,7 @@ use super::plan::{
 };
 use crate::ChainError;
 use crate::linear::{self, LinearShape, Ring};
-use crate::site::{file_site, shaped};
+use crate::site::{file_site_or_q8, shaped};
 use gguf::Split;
 use gguf::quant::GgmlType;
 use model::arch::models::{Ffn, Gqa, LayerSpec, Mixer, ModelSpec, OutGate, Residual};
@@ -225,6 +225,9 @@ pub struct Sites35 {
     /// (`attn_q.bias`, `attn_k.bias`, `attn_v.bias`) to their projections' outputs: a file whose
     /// layer holds them is refused by name where it does not.
     pub bias: bool,
+    /// Whether the backend requantizes non-native dequantizable weight types to `Q8_0` at load
+    /// (and widens `F16`/`BF16` F32-valued vectors such as `rope_freqs.weight`).
+    pub requant_q8_0: bool,
 }
 
 impl Sites35 {
@@ -251,6 +254,7 @@ impl Sites35 {
             SiteTy::Fp8B128,
         ],
         bias: false,
+        requant_q8_0: false,
     };
 }
 
@@ -277,8 +281,9 @@ fn ty_of(
     rows: usize,
     k: usize,
     allowed: &[SiteTy],
+    requant_q8_0: bool,
 ) -> Result<SiteTy, ChainError> {
-    file_site(file, what, name, (rows, k), allowed)
+    file_site_or_q8(file, what, name, (rows, k), allowed, requant_q8_0)
 }
 
 /// What a read of the file holds a layer's routed stacks to.
@@ -433,7 +438,15 @@ pub fn plan_ffn(
                 if hosted {
                     Ok(HOSTED)
                 } else {
-                    ty_of(file, what, &exps(l, part), n * rows, k, sites.stacks)
+                    ty_of(
+                        file,
+                        what,
+                        &exps(l, part),
+                        n * rows,
+                        k,
+                        sites.stacks,
+                        sites.requant_q8_0,
+                    )
                 }
             };
             let (gate_ty, up_ty, down_ty) = (
@@ -442,7 +455,15 @@ pub fn plan_ffn(
                 stack("down", (h, ff))?,
             );
             let part = |part: &str, (rows, k): (usize, usize)| {
-                ty_of(file, what, &shexp(l, part), rows, k, sites.stacks)
+                ty_of(
+                    file,
+                    what,
+                    &shexp(l, part),
+                    rows,
+                    k,
+                    sites.stacks,
+                    sites.requant_q8_0,
+                )
             };
             let shared_tys = match m.shared {
                 Some(_) => Some([
@@ -515,9 +536,9 @@ pub fn plan_ffn(
             Ok(FfnPlan {
                 ffn_norm,
                 route: FfnRoute::Dense,
-                gate_ty: ty_of(file, what, &gate, ff, h, sites.dense)?,
-                up_ty: ty_of(file, what, &up, ff, h, sites.dense)?,
-                down_ty: ty_of(file, what, &down, h, ff, sites.dense)?,
+                gate_ty: ty_of(file, what, &gate, ff, h, sites.dense, sites.requant_q8_0)?,
+                up_ty: ty_of(file, what, &up, ff, h, sites.dense, sites.requant_q8_0)?,
+                down_ty: ty_of(file, what, &down, h, ff, sites.dense, sites.requant_q8_0)?,
                 gate,
                 up,
                 down,
@@ -592,7 +613,15 @@ pub fn plan_gqa_of(
         }
         let name = blk(l, "attn_gate.weight");
         plan.gate = Some(HeadGate {
-            ty: ty_of(file, what, &name, g.heads as usize, d.hidden, sites.stacks)?,
+            ty: ty_of(
+                file,
+                what,
+                &name,
+                g.heads as usize,
+                d.hidden,
+                sites.stacks,
+                sites.requant_q8_0,
+            )?,
             name,
         });
         plan.window = g.window;
@@ -600,7 +629,9 @@ pub fn plan_gqa_of(
     if g.rope.factors {
         let pairs = g.rope.dims as usize / 2;
         let table = shaped(file, what, ROPE_FREQS, (1, pairs))?;
-        if table.ty != GgmlType::F32 {
+        let ok_ty = table.ty == GgmlType::F32
+            || (sites.requant_q8_0 && matches!(table.ty, GgmlType::F16 | GgmlType::BF16));
+        if !ok_ty {
             return Err(refuse(format!(
                 "{ROPE_FREQS} is {}; the rope's factors are f32",
                 table.ty
@@ -634,10 +665,10 @@ fn gqa_sites(
         attn_norm: blk(l, "attn_norm.weight"),
         attn_q_norm: blk(l, "attn_q_norm.weight"),
         attn_k_norm: blk(l, "attn_k_norm.weight"),
-        q_ty: ty_of(file, what, &q, d.q_rows, h, sites.proj)?,
-        k_ty: ty_of(file, what, &k, kv, h, sites.proj)?,
-        v_ty: ty_of(file, what, &v, kv, h, sites.proj)?,
-        o_ty: ty_of(file, what, &o, h, att, sites.proj)?,
+        q_ty: ty_of(file, what, &q, d.q_rows, h, sites.proj, sites.requant_q8_0)?,
+        k_ty: ty_of(file, what, &k, kv, h, sites.proj, sites.requant_q8_0)?,
+        v_ty: ty_of(file, what, &v, kv, h, sites.proj, sites.requant_q8_0)?,
+        o_ty: ty_of(file, what, &o, h, att, sites.proj, sites.requant_q8_0)?,
         attn_q: q,
         attn_k: k,
         attn_v: v,
@@ -720,8 +751,16 @@ pub fn plan_shortconv(
     }
     Ok(ShortConvPlan {
         attn_norm: blk(l, "attn_norm.weight"),
-        in_ty: ty_of(file, what, &conv_in, 3 * h, h, sites.proj)?,
-        out_ty: ty_of(file, what, &conv_out, h, h, sites.proj)?,
+        in_ty: ty_of(
+            file,
+            what,
+            &conv_in,
+            3 * h,
+            h,
+            sites.proj,
+            sites.requant_q8_0,
+        )?,
+        out_ty: ty_of(file, what, &conv_out, h, h, sites.proj, sites.requant_q8_0)?,
         hidden: h,
         ring,
         conv_in,
@@ -802,11 +841,27 @@ pub fn plan_delta(
         ssm_a: blk(l, "ssm_a"),
         ssm_norm: blk(l, "ssm_norm.weight"),
         shape,
-        qkv_ty: ty_of(file, what, &qkv, c, h, sites.proj)?,
-        gate_ty: ty_of(file, what, &gate, nv * linear::HEAD, h, sites.proj)?,
-        beta_ty: ty_of(file, what, &beta, nv, h, sites.stacks)?,
-        alpha_ty: ty_of(file, what, &alpha, nv, h, sites.stacks)?,
-        out_ty: ty_of(file, what, &out, h, nv * linear::HEAD, sites.proj)?,
+        qkv_ty: ty_of(file, what, &qkv, c, h, sites.proj, sites.requant_q8_0)?,
+        gate_ty: ty_of(
+            file,
+            what,
+            &gate,
+            nv * linear::HEAD,
+            h,
+            sites.proj,
+            sites.requant_q8_0,
+        )?,
+        beta_ty: ty_of(file, what, &beta, nv, h, sites.stacks, sites.requant_q8_0)?,
+        alpha_ty: ty_of(file, what, &alpha, nv, h, sites.stacks, sites.requant_q8_0)?,
+        out_ty: ty_of(
+            file,
+            what,
+            &out,
+            h,
+            nv * linear::HEAD,
+            sites.proj,
+            sites.requant_q8_0,
+        )?,
         qkv,
         gate,
         beta,

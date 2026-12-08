@@ -628,6 +628,7 @@ impl Session {
             cols: 2 * hidden,
             rows: hidden,
             quant: Quant::A4,
+            stored: Quant::A4.ggml(),
         };
         let fc = load_site(alloc, &side, geom, &fc_site)?;
         let vector = |name: &str| {
