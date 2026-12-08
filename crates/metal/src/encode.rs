@@ -6,10 +6,12 @@
 //! after a writer on that encoder needs no barrier. The concurrent encoder's
 //! dispatches overlap until `memory_barrier`.
 //!
-//! The command buffer the encoder is made on retains every object bound to
-//! it, so a buffer dropped by the host after its dispatch was encoded still
-//! lives until the work is done; a command buffer made with unretained
-//! references would need that line rewritten.
+//! A stream without a residency set uses retained command buffers, so a buffer
+//! dropped by the host after its dispatch was encoded still lives until the
+//! work is done. A stream with a residency set uses unretained command buffers
+//! (skipping per-slot ARC retain/release during encoding): the set retains its
+//! buffers and [`MetalStream::drop`](crate::stream::MetalStream) drains the
+//! queue before the session's resources drop.
 
 use core::ffi::c_void;
 use core::marker::PhantomData;
@@ -18,6 +20,7 @@ use core::ptr::NonNull;
 use objc2::ffi::NSUInteger;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSRange;
 use objc2_metal::{
     MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder,
     MTLDispatchType, MTLSize,
@@ -80,7 +83,7 @@ impl<'w> Binding<'w> {
         // SAFETY: `raw` is lent by a window of a live buffer, and this
         // binding borrows the window for `'w`.
         let buffer = unsafe { raw.buffer() };
-        let length = buffer.length();
+        let length = raw.length();
         if offset.get() > length {
             return Err(DeviceError::Range {
                 what: "binding",
@@ -130,6 +133,10 @@ impl<'w> Binding<'w> {
 /// cannot be submitted while it lives.
 pub struct ComputeEncoder<'r> {
     encoder: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    /// Address of the `MTLComputePipelineState` currently bound on `encoder`
+    /// (`0` before the first non-held-back bind), to skip redundant
+    /// `setComputePipelineState:` calls across consecutive dispatches.
+    current_pipeline: usize,
     /// The group size the current pipeline allows, once one is set.
     max_threads_per_group: Option<usize>,
     /// What this encoder has encoded so far.
@@ -225,6 +232,7 @@ impl ComputeEncoder<'_> {
             #[cfg(feature = "encode-trace")]
             trace: crate::trace::EncoderTrace::open(buffer, encoder.dispatchType()),
             encoder,
+            current_pipeline: 0,
             max_threads_per_group: None,
             count: EncodeCount::default(),
             group_open: false,
@@ -241,7 +249,12 @@ impl ComputeEncoder<'_> {
         if self.held_back() {
             return;
         }
-        self.encoder.setComputePipelineState(pipeline.metal());
+        let state = pipeline.metal();
+        let addr = core::ptr::from_ref(state).addr();
+        if self.current_pipeline != addr {
+            self.encoder.setComputePipelineState(state);
+            self.current_pipeline = addr;
+        }
         #[cfg(feature = "encode-trace")]
         self.trace.set_pipeline(pipeline);
     }
@@ -288,6 +301,102 @@ impl ComputeEncoder<'_> {
                 }
                 #[cfg(feature = "encode-trace")]
                 self.trace.set_bytes(index, data);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind `bindings` starting at slot `start`, batching contiguous buffer
+    /// slots into a single `setBuffers:offsets:withRange:` call.
+    pub fn set_bindings(
+        &mut self,
+        start: usize,
+        bindings: &[Binding<'_>],
+    ) -> Result<(), DeviceError> {
+        let end = start
+            .checked_add(bindings.len())
+            .ok_or_else(|| DeviceError::Range {
+                what: "binding",
+                detail: format!(
+                    "slot range from {start} of {} bindings wraps",
+                    bindings.len()
+                ),
+            })?;
+        if end > MAX_BINDINGS {
+            return Err(DeviceError::Range {
+                what: "binding",
+                detail: format!("index {} is not below the {MAX_BINDINGS} slots", end - 1),
+            });
+        }
+        if self.held_back() {
+            return Ok(());
+        }
+        let mut i = 0usize;
+        while i < bindings.len() {
+            match bindings[i].kind {
+                BindingKind::Buffer { .. } => {
+                    let run_start = start + i;
+                    let mut bufs =
+                        [core::ptr::null::<ProtocolObject<dyn MTLBuffer>>(); MAX_BINDINGS];
+                    let mut offsets = [0 as NSUInteger; MAX_BINDINGS];
+                    let mut len = 0usize;
+                    while i < bindings.len() {
+                        let BindingKind::Buffer {
+                            buffer,
+                            offset_bytes,
+                        } = bindings[i].kind
+                        else {
+                            break;
+                        };
+                        bufs[len] = core::ptr::from_ref(buffer);
+                        offsets[len] = to_ns(offset_bytes.get());
+                        #[cfg(feature = "encode-trace")]
+                        self.trace
+                            .set_buffer(run_start + len, buffer, offset_bytes.get());
+                        len += 1;
+                        i += 1;
+                    }
+                    if len == 1 {
+                        // SAFETY: `bufs[0]` came from `bindings`, its offset
+                        // was validated by `Binding::at`, and
+                        // `run_start < MAX_BINDINGS` was checked above.
+                        unsafe {
+                            let buffer = &*bufs[0];
+                            self.encoder.setBuffer_offset_atIndex(
+                                Some(buffer),
+                                offsets[0],
+                                to_ns(run_start),
+                            );
+                        }
+                    } else {
+                        let bufs_ptr = NonNull::from(&bufs[0]);
+                        let offsets_ptr = NonNull::from(&offsets[0]);
+                        let range = NSRange::new(run_start, len);
+                        // SAFETY: `bufs[..len]` holds valid pointers to live
+                        // `MTLBuffer`s from `bindings`, `offsets[..len]` holds
+                        // validated byte offsets, and
+                        // `run_start + len <= MAX_BINDINGS` was checked above.
+                        unsafe {
+                            self.encoder
+                                .setBuffers_offsets_withRange(bufs_ptr, offsets_ptr, range);
+                        }
+                    }
+                }
+                BindingKind::Bytes(data) => {
+                    let slot = to_ns(start + i);
+                    let ptr = NonNull::from(data).cast::<c_void>();
+                    // SAFETY: the encoder copies the bytes into its own
+                    // argument buffer before the call returns, `data` outlives
+                    // the call, and its length is 1..=4096 (checked at
+                    // construction).
+                    unsafe {
+                        self.encoder
+                            .setBytes_length_atIndex(ptr, to_ns(data.len()), slot);
+                    }
+                    #[cfg(feature = "encode-trace")]
+                    self.trace.set_bytes(start + i, data);
+                    i += 1;
+                }
             }
         }
         Ok(())
@@ -461,6 +570,15 @@ impl<'a, 'b> Bindings<'a, 'b> {
         let index = self.next;
         self.next += 1;
         self.encoder.set_binding(index, binding)
+    }
+
+    /// Bind a slice of slots starting at the next slot, batching contiguous
+    /// buffer slots into one `setBuffers:offsets:withRange:` call.
+    pub fn set_all(&mut self, bindings: &[Binding<'_>]) -> Result<(), DeviceError> {
+        let start = self.next;
+        self.encoder.set_bindings(start, bindings)?;
+        self.next += bindings.len();
+        Ok(())
     }
 
     /// [`ComputeEncoder::dispatch_groups`] on the encoder these bindings fill.

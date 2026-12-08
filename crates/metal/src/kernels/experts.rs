@@ -609,18 +609,20 @@ impl super::Kernels {
                 .pair(p.quant, p.shared_quant, p.norm.scaled())?,
         );
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.gate)?)?;
-        slot.set(Binding::of(&p.up)?)?;
         // An instance with no shared slot binds the stacks in their places,
         // which the kernel does not read.
-        slot.set(Binding::of(p.shared_gate.as_ref().unwrap_or(&p.gate))?)?;
-        slot.set(Binding::of(p.shared_up.as_ref().unwrap_or(&p.up))?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(p.norm.window())?)?;
-        slot.set(Binding::of(&p.ids)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(p.fault.binding())?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of(&p.gate)?,
+            Binding::of(&p.up)?,
+            Binding::of(p.shared_gate.as_ref().unwrap_or(&p.gate))?,
+            Binding::of(p.shared_up.as_ref().unwrap_or(&p.up))?,
+            Binding::of(&p.x)?,
+            Binding::of(p.norm.window())?,
+            Binding::of(&p.ids)?,
+            Binding::of_mut(&p.y)?,
+            p.fault.binding(),
+            Binding::bytes(pack(&args))?,
+        ])?;
         slot.dispatch_groups(
             shape.groups_x,
             self.geom.experts.slots,
@@ -646,14 +648,16 @@ impl super::Kernels {
         let args = args_bytes([shape.rows, shape.n_experts, p.layer, 0]);
         encoder.set_pipeline(self.experts.fold(p.quant, shared_quant)?);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.down)?)?;
-        slot.set(Binding::of(&shared)?)?;
-        slot.set(Binding::of(&p.h)?)?;
-        slot.set(Binding::of(&p.w)?)?;
-        slot.set(Binding::of(&p.ids)?)?;
-        slot.set(Binding::of_mut(p.y)?)?;
-        slot.set(p.fault.binding())?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of(&p.down)?,
+            Binding::of(&shared)?,
+            Binding::of(&p.h)?,
+            Binding::of(&p.w)?,
+            Binding::of(&p.ids)?,
+            Binding::of_mut(p.y)?,
+            p.fault.binding(),
+            Binding::bytes(pack(&args))?,
+        ])?;
         slot.dispatch_groups(shape.groups_x, 1, self.threads_per_group())
     }
 }

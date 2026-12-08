@@ -718,17 +718,19 @@ impl Kernels {
         // An instance with no shared group binds the stack in the shared
         // tensors' places, which the kernel does not read.
         let shared = p.shared.as_ref().unwrap_or(&p.stack);
-        slot.set(Binding::of(&p.stack)?)?;
-        slot.set(Binding::of(p.stack_up.as_ref().unwrap_or(&p.stack))?)?;
-        slot.set(Binding::of(shared)?)?;
-        slot.set(Binding::of(p.shared_up.as_ref().unwrap_or(shared))?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::of(&p.tiles)?)?;
-        slot.set(Binding::of(&p.sorted)?)?;
-        slot.set(Binding::of(&p.route_w)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.stack)?,
+            Binding::of(p.stack_up.as_ref().unwrap_or(&p.stack))?,
+            Binding::of(shared)?,
+            Binding::of(p.shared_up.as_ref().unwrap_or(shared))?,
+            Binding::of(&p.x)?,
+            Binding::of_mut(&p.y)?,
+            Binding::of(&p.tiles)?,
+            Binding::of(&p.sorted)?,
+            Binding::of(&p.route_w)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(p.max_tiles, p.rows / tile, GEMM_THREADS)
     }
 
