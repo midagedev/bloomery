@@ -76,19 +76,17 @@ pub fn q8_0_of_rows(
     let blocks = values / BLOCK;
     let mut bytes = Vec::with_capacity(blocks * 34);
     let mut max_abs = 0.0f32;
+    let mut max_abs_err = 0.0f32;
     // `values` is whole blocks (checked above), so the chunks leave no remainder.
     for (block, v) in vals.as_chunks::<BLOCK>().0.iter().enumerate() {
         let q = Q8Block::quantize_ref(v).ok_or(RequantError::Block { ty, block })?;
-        max_abs = v.iter().fold(max_abs, |m, x| m.max(x.abs()));
+        let d = crate::quant::half_to_f32(q.d);
+        for (&x, &c) in v.iter().zip(&q.q) {
+            max_abs = max_abs.max(x.abs());
+            max_abs_err = max_abs_err.max((x - d * f32::from(c)).abs());
+        }
         bytes.extend_from_slice(&q.to_bytes());
     }
-    let mut back = vec![0.0f32; values];
-    dequant_row(GgmlType::Q8_0, &bytes, &mut back)
-        .map_err(|source| RequantError::Dequant { ty, source })?;
-    let max_abs_err = vals
-        .iter()
-        .zip(&back)
-        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
     Ok(Q8_0Rows {
         bytes,
         max_abs,

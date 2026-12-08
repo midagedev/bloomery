@@ -441,7 +441,7 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quan
         GgmlType::MLX_A8 => dequant_mlx_a8(ty, AffinePair::Bf16, &src[..need], dst)?,
         GgmlType::MLX_A4H => dequant_mlx_a4(ty, AffinePair::F16, &src[..need], dst)?,
         GgmlType::MLX_A8H => dequant_mlx_a8(ty, AffinePair::F16, &src[..need], dst)?,
-        GgmlType::F8E4M3 => E4m3Rows::new(1.0).decode(&src[..need], dst)?,
+        GgmlType::F8E4M3 => e4m3_unit().decode(&src[..need], dst)?,
         GgmlType::Q4_0
         | GgmlType::Q4_1
         | GgmlType::I8
@@ -501,6 +501,7 @@ pub fn half_to_f32(bits: u16) -> f32 {
 /// The inverse of [`half_to_f32`]: every f16 but NaN comes back as its own bits. The
 /// engine's one f32 → f16 rounding: the CPU and GPU KV caches, the GPU tensor-core query
 /// rows and the Q8_0 requant's scales all round through here.
+#[inline]
 pub fn f32_to_f16_bits(x: f32) -> u16 {
     let b = x.to_bits();
     let sign = ((b >> 16) & 0x8000) as u16;
@@ -1358,9 +1359,16 @@ pub fn check_mxfp8(src: &[u8]) -> Result<(), QuantError> {
 /// its byte 0 — one rounding, none at all for a normal product.
 /// [`check_mxfp8`]'s refusals come before any value is written; `src` holds
 /// `dst`'s blocks exactly ([`dequant_row`]).
+/// Unit-scale E4M3 lookup table built once on first use, avoiding per-row
+/// `powi` table rebuilds in FP8/MXFP8/FP8_B128 decoders.
+fn e4m3_unit() -> &'static E4m3Rows {
+    static UNIT: std::sync::LazyLock<E4m3Rows> = std::sync::LazyLock::new(|| E4m3Rows::new(1.0));
+    &UNIT
+}
+
 fn dequant_mxfp8(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
     check_mxfp8(src)?;
-    let e4m3 = E4m3Rows::new(1.0);
+    let e4m3 = e4m3_unit();
     for (blk, out) in src
         .as_chunks::<33>()
         .0
@@ -1399,7 +1407,7 @@ pub fn check_fp8_b128(src: &[u8]) -> Result<(), QuantError> {
             n: 128 * (blocks.len() + 1),
         });
     }
-    let e4m3 = E4m3Rows::new(1.0);
+    let e4m3 = e4m3_unit();
     for (block, blk) in blocks.iter().enumerate() {
         let (scale, values) = blk.split_at(4);
         let bits = u32::from_le_bytes([scale[0], scale[1], scale[2], scale[3]]);
@@ -1438,7 +1446,7 @@ pub fn check_fp8_b128(src: &[u8]) -> Result<(), QuantError> {
 /// holds `dst`'s blocks exactly ([`dequant_row`]).
 fn dequant_fp8_b128(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
     check_fp8_b128(src)?;
-    let e4m3 = E4m3Rows::new(1.0);
+    let e4m3 = e4m3_unit();
     for (blk, out) in src
         .as_chunks::<132>()
         .0
