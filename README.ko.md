@@ -14,7 +14,7 @@
   <a href="README.md">English</a> · <b>한국어</b>
   &nbsp;|&nbsp;
   <a href="https://github.com/midagedev/bloomery/releases/tag/v0.4.6">v0.4.6 릴리즈 노트</a> ·
-  <a href="#현황-및-벤치마크-045">벤치마크</a> ·
+  <a href="#현황-및-벤치마크-046">벤치마크</a> ·
   <a href="#설치">설치</a> ·
   <a href="docs/models.md">지원 모델</a> ·
   <a href="docs/serving.md">서빙 가이드</a> ·
@@ -69,7 +69,7 @@ bloomery-serve --model qwen3.8-flash-next --port 0          # stdout JSON 이벤
 ## 왜 bloomery인가?
 
 - **VRAM보다 큰 모델, 심지어 RAM보다 큰 모델까지 한 대로.** MoE 라우팅 expert를 GPU·호스트 RAM·NVMe 3단 계층에 자동 배치하고, 실행 중 자주 호출되는 expert를 실시간으로 GPU에 승격합니다(Adaptive Residency). DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, MiniMax-M3.1-Flash, Muse Spark Open(816B), Amazon Ergo 같은 초대형 모델을 워크스테이션 한 대에서 서빙합니다.
-- **VRAM 초과 대형 MoE부터 단일 GPU 모델까지 실측으로 검증된 속도.** RTX 5090 1장 + CPU 하이브리드 구성에서 **DeepSeek-V4.1-Flash**가 **69.4 tok/s**(@ 512, Adaptive Residency + GPU·CPU 동시 프리필), **Qwen3.8-Flash-Next**가 **122.5 tok/s**(@ 4,096, prefill **1,832 tok/s**)로 동작합니다. GPU 단독 상주 시에는 **Qwen4-35B-A3B**가 prefill **15,428 tok/s**(`llama.cpp` 대비 +40.9 %), 일반 decode **267 tok/s**(+19.7 %), causal DFlash2 투기 디코딩 시 최대 **588 tok/s**를 기록합니다.
+- **VRAM 초과 대형 MoE부터 단일 GPU 모델까지 실측으로 검증된 속도.** RTX 5090 1장 + CPU 하이브리드 구성에서 **DeepSeek-V4.1-Flash**가 **68.8 tok/s**(@ 512, Adaptive Residency + GPU·CPU 동시 프리필), **Qwen3.8-Flash-Next**가 **118.8 tok/s**(@ 4,096, prefill **1,739 tok/s**)로 동작합니다. GPU 단독 상주 시에는 **Qwen4-35B-A3B**가 prefill **15,428 tok/s**(`llama.cpp` 대비 +40.9 %), 일반 decode **267 tok/s**(+19.7 %), causal DFlash2 투기 디코딩 시 최대 **588 tok/s**를 기록합니다.
 - **변환 없이 받은 폴더 그대로 실행.** GGUF는 물론 NVIDIA NVFP4 / FP4-Local safetensors 폴더와 Apple Silicon MLX 4-bit 폴더를 변환 없이 바로 엽니다. 모델 옆의 비전 프로젝터(`mmproj`)와 MTP 드래프트 파일도 파일명이 아닌 헤더 내용으로 자동 탐지하며, 커널 미지원 dense 양자화는 로드 시점에 `Q8_0`으로 자동 변환합니다.
 - **`llama-server` 드롭인 + 사라지지 않는 프롬프트 캐시.** OpenAI·Anthropic HTTP API와 llama 배치 플래그(`-dev`, `-ts`, `-ngl`, `--cpu-moe`, `-ot`, `--fit`)를 그대로 지원합니다. 저장된 프롬프트 prefix는 호스트 RAM에 유지되어 다른 요청이 슬롯을 쓰고 지나가도 복원됩니다([녹화 세션](https://tape.midagedev.com/r/u8fnay7pn4djqmy6vvaq)). Claude Code, OpenCode, `pi`, `dsh`와 바로 연결됩니다.
 - **한국어 스크립트 가드 (`--output-lang ko`).** 가중치 수정이나 파인튜닝 없이 디코드 시점에 뜬금없는 한자·가나·키릴 문자 혼입을 차단합니다(`Qwen4-35B-A3B` 기준 외래 문자 혼입 프롬프트 `7/10 → 0/10`, 기본 soft bias `-5.0`이라 사용자가 명시적으로 중국어·일본어를 요청하면 그대로 응답).
@@ -102,38 +102,40 @@ flowchart LR
 
 ## 현황 및 벤치마크 (0.4.6)
 
+0.4.6에서는 프롬프트 캐시를 직접 다룰 수 있습니다. `GET /cache`로 무엇이 남아 있는지 보고, `POST /cache/fork`로 앞부분을 이름 붙여 두고, `POST /cache/save`·`POST /cache/load`로 재시작 뒤에도 이어 쓰며, `--cache-ttl`로 오래 쓰지 않은 캐시를 비웁니다. 프롬프트 캐시가 있는 자리라면 Mac 서버에서도 같습니다([`docs/serving.md`](docs/serving.md), [`docs/support.md`](docs/support.md)). `bloomery-serve-metal`은 Inkling 2 Mini로 이미지를 읽고, `--parallel N`(슬롯 N개가 한 세션을 번갈아 씁니다. 동시 처리이지 초당 토큰이 늘지는 않습니다)을 받으며, `/props`에 모델 이름을 밝힙니다([`docs/mac.md`](docs/mac.md)). 이번 릴리즈에서 잰 것과 돌리지 못한 것은 [릴리즈 노트](https://github.com/midagedev/bloomery/releases/tag/v0.4.6)에 있습니다.
+
 대표 머신의 **tok/s** 실측 요약입니다. 모든 수치는 `tools/ref/` 러너 또는 기여자의 검증된 실행 기록에서 가져왔습니다. 코퍼스별 전체 표, RTX 3060 소형 RAM 실행, 듀얼 NVMe 미러링 A/B, `--output-lang` 측정, Inkling 2 Small A/B, Amazon Ergo 및 이전 카드 기록은 [`docs/numbers.md`](docs/numbers.md)에 있습니다.
 
 ### 한눈에 보기
 
 | 대표 워크로드 | 하드웨어 | Prefill (tok/s) | Decode (tok/s) |
 |---|---|---:|---:|
-| **DeepSeek-V4.1-Flash** `bq3km` + r8 *(GPU + CPU)* | RTX 5090 32 GB 1장 + RAM | 490 *(pp4096)* | **69.4** *(@ 512)* |
+| **DeepSeek-V4.1-Flash** `bq3km` + r8 *(GPU + CPU)* | RTX 5090 32 GB 1장 + RAM | 494 *(pp4096)* | **68.8** *(@ 512)* |
 | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | RTX 5090 32 GB 1장 | **15,428–17,271** *(llama.cpp 대비 +40.9–58.6 %)* | 267–268 일반 / **588** *(DFlash2)* |
 | **Qwen4-35B-A3B** `NVFP4` 폴더 | DGX Spark GB10 128 GB | **4,006** *(pp2048)* | 61.0 일반 / **153.9** *(DFlash2)* |
 | **Qwen4-35B-A3B** / **Qwen3.6-35B-A3B** | Apple M4 Pro / M5 Ultra *(Metal)* | 405.7 *(M4 Pro)* / **5,972** *(M5 Ultra)* | **50.6** *(M4 Pro)* / **211–212** *(M5 Ultra)* |
 
 ### RTX 5090 32 GB 1장 (Linux 워크스테이션)
 
-32코어 AVX2 호스트, 256 GB RAM, 600 W 카드(드라이버 615.71.09) 기준. `Qwen4-35B-A3B`는 0.4.2(`ctx=32768 --autotune on`), `Qwen3.6`은 `e7180ea9`(`ctx=16896`, MTP 활성, 코드/영어/한국어 범위), 그 외 행은 `main 735102192`(`sm_120a`) 서빙 기본값(`ctx=262144`, warm 2라운드; 소수점 둘째 자리 전체 표와 `ctx=262144` `Qwen4-35B-A3B` 기본값은 [`docs/numbers.md`](docs/numbers.md#one-rtx-5090-32-gb-and-one-dgx-spark-gb10-128-gb-at-the-serving-defaults-main-735102192)) 기준입니다.
+32코어 AVX2 호스트, 256 GB RAM, 600 W 카드(드라이버 615.71.09) 기준. `Qwen4-35B-A3B`는 0.4.2(`ctx=32768 --autotune on`), `Qwen3.6`은 `e7180ea9`(`ctx=16896`, MTP 활성, 코드/영어/한국어 범위), 그 외 행은 0.4.6 릴리즈 측정(`bloomery-serve 0.4.6 (09501eccd)`, `sm_120a` 아카이브, 서빙 기본값 `ctx=262144`, warm 2라운드 평균; 소수점 둘째 자리 전체 표, 첫 요청 검사, 조건은 [`docs/numbers.md`](docs/numbers.md#one-rtx-5090-32-gb-at-the-serving-defaults-046-09501eccd)) 기준입니다. `Qwen4-35B-A3B`와 `Qwen3.6` 행은 0.4.6에서 다시 재지 않아 각자의 조건을 그대로 둡니다.
 
 | 모델 | 배치 | Prefill (512) | Prefill (4,096) | Decode @ 512 | Decode @ 4,096 |
 |---|---|---:|---:|---:|---:|
-| **DeepSeek-V4.1-Flash** `bq3km` + r8 ² | GPU + CPU | 303 | 490 | **69.4** | **51.7** |
-| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | GPU + CPU | 879 | 1,832 | **113.7** | **122.5** |
+| **DeepSeek-V4.1-Flash** `bq3km` + r8 ² | GPU + CPU | 306 | 494 | **68.8** | **51.1** |
+| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | GPU + CPU | 884 | 1,739 | **110.5** | **118.8** |
 | **Qwen4-35B-A3B** `UD-Q4_K_XL` ¹ | 전체 GPU | 9,994 | 15,428 | 267–268 / **528** *(DFlash2)* | 262.6 / **481.0** *(DFlash2)* |
 | **Qwen4-35B-A3B** `NVFP4` 폴더 ¹ | 전체 GPU | 10,362 | 15,628 *(2k에서 17,271)* | 251–252 / **588** *(DFlash2)* | 247.5 / **396.2** *(DFlash2)* |
 | **Qwen3.6-35B-A3B** `UD-Q4_K_M` *(MTP)* | 전체 GPU | 7,922–8,326 | 11,223–11,245 | 273.8–296.0 | 244.5–294.3 |
-| **Nemotron 3.5 Bolt 74B-A9B** `24GB` | 전체 GPU | 5,131 | 7,361 | 201.5 | 199.4 |
-| **Inkling 2 Mini** `UD-Q4_K_XL` *(recall)* ³ | 전체 GPU | 7,053 | 6,803 | **252.8** | 166.1 |
-| **Inkling 2 Small** `UD-Q2_K_XL` | GPU + CPU | 196 | 198 | 39.6 | 37.6 |
-| **Hy4-flash** `Q4_K_M` | GPU + CPU | 460 | 488 | 45.8 | 45.4 |
-| **ERNIE 5.5 Flash Preview** `F8M4` | GPU + CPU | 193 | 173 | 45.9 | 38.8 |
-| **GLM-5.3-Flash** `UD-Q4_K_XL` *(MTP)* | GPU + CPU | 198 | 205 | 31.2 | 26.4 |
+| **Nemotron 3.5 Bolt 74B-A9B** `24GB` | 전체 GPU | 5,113 | 7,347 | 201.1 | 198.6 |
+| **Inkling 2 Mini** `UD-Q4_K_XL` *(recall)* ³ | 전체 GPU | 7,062 | 6,804 | **251.8** | 165.7 |
+| **Inkling 2 Small** `UD-Q2_K_XL` | GPU + CPU | 192 | 191 | 38.8 | 37.2 |
+| **Hy4-flash** `Q4_K_M` | GPU + CPU | 462 | 479 | 45.9 | 45.0 |
+| **ERNIE 5.5 Flash Preview** `F8M4` | GPU + CPU | 196 | 173 | 46.1 | 38.6 |
+| **GLM-5.3-Flash** `UD-Q4_K_XL` *(MTP)* | GPU + CPU | 200 | 214 | 30.8 | 26.7 |
 
-¹ 동일 RTX 5090 및 `UD-Q4_K_XL` 파일 기준 `llama.cpp 59b7165` 대비 prefill **+40.9 %**(15,428 vs 10,949), 일반 decode **+19.7 %**(267–268 vs 223.5), 한국어 채팅 20문항 **+23.1 %**(265.4 vs 215.6). 서빙 기본값(`main 735102192`, `ctx=262144`: `UD-Q4_K_XL` pp4096 14,730 / 일반 264.3, `NVFP4` pp4096 11,211 [2라운드 9,017–13,404] / 일반 248.9) 및 DFlash2 상세 기록: [`docs/numbers.md`](docs/numbers.md#qwen4-35b-a3b-cross-engine--causal-dflash2-042--043).
+¹ 이 행의 0.4.2 조건에서, 동일 RTX 5090 및 `UD-Q4_K_XL` 파일 기준 `llama.cpp 59b7165` 대비 prefill **+40.9 %**(15,428 vs 10,949), 일반 decode **+19.7 %**(267–268 vs 223.5), 한국어 채팅 20문항 **+23.1 %**(265.4 vs 215.6). 서빙 기본값(`ctx=262144`, 일반): `UD-Q4_K_XL` pp4096 **14,811** / **262.7**(0.4.6 `09501eccd`, warm 2라운드, [`docs/numbers.md`](docs/numbers.md#one-rtx-5090-32-gb-at-the-serving-defaults-046-09501eccd)), `NVFP4` pp4096 11,211 [2라운드 9,017–13,404] / 248.9(`main 735102192`, 0.4.6에서 다시 재지 않음, [`docs/numbers.md`](docs/numbers.md#one-rtx-5090-32-gb-and-one-dgx-spark-gb10-128-gb-at-the-serving-defaults-main-735102192)). DFlash2 상세 기록: [`docs/numbers.md`](docs/numbers.md#qwen4-35b-a3b-cross-engine--causal-dflash2-042--043).
 ² 기본 상주 라우터 보너스(`lambda=0.100`, `BLOOMERY_ROUTE_RESIDENT_BONUS=0`으로 해제 가능) 적용. PPL/태스크 검증: [`docs/research/route-dials.md`](docs/research/route-dials.md).
-³ 서빙 기본 recall 투기 디코딩 활성(산문 이어쓰기 기준 D=512 `draft 143/95`, D=4096 `115/39`); HF 폴더 행은 [`docs/numbers.md`](docs/numbers.md#one-rtx-5090-32-gb-and-one-dgx-spark-gb10-128-gb-at-the-serving-defaults-main-735102192) 참고.
+³ 서빙 기본 recall 투기 디코딩 활성(산문 이어쓰기 기준 D=512 `draft 143/95`, D=4096 `115/39`). 4,096에서는 draft가 일반 디코딩보다 느립니다: 여기서 165.7, draft가 아무것도 제안하지 않았던 0.4.3 측정(`10b79c31edb0`)에서 181.4로 **-8.7 %**[두 측정에서 계산한 값이며, 같은 바이너리 A/B가 아님]. HF 폴더 행은 164.1 대 178.9(-8.3 %)이며 [`docs/numbers.md`](docs/numbers.md#one-rtx-5090-32-gb-at-the-serving-defaults-046-09501eccd) 참고.
 
 ### DGX Spark (GB10, 128 GB 통합 메모리)
 

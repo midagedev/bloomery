@@ -1,0 +1,13 @@
+# 0.4.6 rehearsal sitting on main 47d41c6eb (tree binary), the three rows of 0.4.5 at the serving defaults, D 512 and 4096,
+# first-request checks. Go/no-go only: the release rows come from the candidate tarball after the freeze. The band is the
+# 0.4.5 release's Inkling 2 Mini pp512 7,013.56 tok/s (4f21d17b0, RTX 5090) x (1 +- 0.05) [derived].
+kind: baseline
+question: does main at 47d41c6eb keep Inkling 2 Mini's prompt rate at depth 512 on the one RTX 5090 at the serving defaults?
+term: pp tok/s @ depth 512, bloomery-serve at the serving defaults (place unset, no --ctx-size), RTX 5090 32 GB
+unit: tok/s
+predict: 6662..7365
+condition: one lease, the 5090 alone, tools/release/sitting.sh --binary tree at 47d41c6eb, two rounds, cells-0.4.6-rehearsal.tsv
+reason: 0.4.5's sitting row for this cell; the 0.4.6 changes on this path are the prompt cache's (cache046) and the recall sampled fix
+decide-in: the freeze's candidate sitting runs the same cells; no README row from this sitting
+decide-below: read the plan line and witness blocks; bisect the cache046 commits on this cell before the freeze
+decide-above: read the witness blocks before crediting anything

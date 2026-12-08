@@ -1,16 +1,91 @@
 # Numbers
 
-The README's [Status](../README.md#status-045) shows the headline numbers across RTX 5090, DGX Spark, and Apple Silicon. This page holds every
+The README's [Status](../README.md#status-046) shows the headline numbers across RTX 5090, DGX Spark, and Apple Silicon. This page holds every
 other record, detailed corpus breakdowns, and release-specific A/B sittings. Every number here is a release check or a sitting of the runners in `tools/ref/`, with its machine and conditions.
 The reference engines' rows are on
 [rig-log's bench page](https://github.com/midagedev/rig-log/blob/main/docs/bloomery-bench.md) with their flags,
 measured in the same sitting as ours (the Mac's in [its own log](https://github.com/midagedev/rig-log/blob/main/log/2026-10-25.md#mac-m4pro-xeng)). Conditions: [`performance.md`](performance.md#conditions-of-the-numbers).
+
+## One RTX 5090 32 GB at the serving defaults (0.4.6, 09501eccd)
+
+The 0.4.6 release sitting: the `sm_120a` archive's `bloomery-serve 0.4.6 (commit 09501eccd080)` at the serving defaults
+(`--place` unset, `--ctx-size` unset, every lever unset, greedy, 128 generated tokens, one fresh server a row, 2 rounds,
+`[cold 0/n]`, `[cpu-busy 0/n]`, `[other-busy 0/n]` on every mean). Means and sample SDs in **tok/s**. These are the
+README's [RTX 5090 table](../README.md#one-rtx-5090-32-gb-linux-workstation) rows for eight of its models, plus the
+Inkling 2 Mini folder and `Qwen4-35B-A3B` `UD-Q4_K_XL` at `ctx=262144`. The `Qwen4-35B-A3B` `NVFP4` folder, `Qwen3.6` and
+the DFlash2 columns were not part of it and keep their own records.
+
+- **Machine**: NVIDIA GeForce RTX 5090 32 GB (600 W cap, 3210 MHz max), driver `615.71.09`, Ubuntu 24.04.5 LTS
+  (`6.8.0-151-generic`), 64 CPUs (powersave governor), `MemTotal` 263,738,880 kB; 0 NVRM Xid lines in 186 witness blocks.
+- **Binary**: `bloomery-serve 0.4.6 (commit 09501eccd080)`, `sm_120a`, stage `portable`,
+  `sha256=08325ed4227d08802204695c71b054081569cea5a643736ecb80c29cf896401d`, the member of
+  `bloomery-0.4.6-linux-x86_64-cuda-sm120a.tar.gz`
+  (`sha256=2dc8ba91049deba77926610d10659d5ad4775ef94f1a9bebf16cb36dcc4e05ab`).
+- **Runner**: `just release-sitting 0.4.6 <the ten-cell file> --binary portable --tarball <the archive> --keep-going`,
+  then `--resume <verdict> --only <cell>` for the cells that read cold; toktape 0.7.4 tapes on (20 tapes, a witness beside
+  the rows, not table numbers). Verdict `green`: 20 green blocks, 0 red.
+- **Prediction card**: `docs/cards/rel046sit-sitting.card` (term: `Inkling 2 Mini` `UD-Q4_K_XL` decode @ 512, band
+  248..258; measured 251.78, inside).
+- **Hold**: one lease, 2,708 s (main sitting 1,556 s, six re-runs 1,151 s). Cells 1 to 3 were re-run twice each under
+  the same hold (cell 1 for the P1 check failure below; cells 2 and 3 because their main-sitting rows read cold); each
+  first re-run's first server read cold again, so their rows are the second re-run's, all warm. Cells 4 to 10 are the
+  main sitting's.
+
+| Model | Plan (`place`, `ctx`) | Prompt 512 (sd) | Prompt 4,096 (sd) | Decode @ 512 (sd) | Decode @ 4,096 (sd) |
+|---|---|---:|---:|---:|---:|
+| **DeepSeek-V4.1-Flash** `bq3km` + r8 | `a`, `262144` | 305.56 (0.56) | 494.33 (0.66) | 68.84 (0.47) | 51.05 (0.33) |
+| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | `a`, `262144` | 883.53 (6.70) | 1,739.36 (25.29) | 110.50 (1.63) | 118.75 (0.18) |
+| **Qwen4-35B-A3B** `UD-Q4_K_XL` *(plain)* | `a`, `262144` | 8,021.44 (220.70) | 14,810.58 (15.61) | 262.65 (1.01) | 255.17 (1.13) |
+| **Nemotron 3.5 Bolt 74B-A9B** `24GB` | `a`, `262144` | 5,113.41 (3.95) | 7,347.12 (17.88) | 201.11 (0.91) | 198.59 (0.16) |
+| **Inkling 2 Mini** `UD-Q4_K_XL` *(recall)* | `a`, `262144` | 7,061.62 (12.40) | 6,804.27 (13.15) | 251.78 (1.05) | 165.68 (0.15) |
+| **Inkling 2 Mini** HF folder *(recall)* | `a`, `337920` | 4,944.13 (9.14) | 4,832.85 (5.37) | 247.83 (2.50) | 164.12 (0.04) |
+| **Inkling 2 Small** `UD-Q2_K_XL` | `a`, `262144` | 191.67 (4.62) | 191.38 (0.38) | 38.83 (0.21) | 37.18 (0.10) |
+| **Hy4-flash** `Q4_K_M` | `a`, `262144` | 461.57 (1.47) | 478.85 (1.21) | 45.92 (0.14) | 44.98 (0.49) |
+| **ERNIE 5.5 Flash Preview** `F8M4` | `a`, `262144` | 195.50 (1.22) | 172.60 (0.10) | 46.13 (0.06) | 38.55 (0.28) |
+| **GLM-5.3-Flash** `UD-Q4_K_XL` *(MTP)* | `a`, `262144` | 199.88 (0.11) | 214.34 (0.43) | 30.78 (0.11) | 26.70 (0.10) |
+
+Notes:
+- Against the [735102192 table](#one-rtx-5090-32-gb-and-one-dgx-spark-gb10-128-gb-at-the-serving-defaults-main-735102192)
+  every cell here is within 3 % except four: `GLM-5.3-Flash` prompt @ 4,096 +4.76 %, `Qwen3.8-Flash-Next` prompt @ 4,096
+  -5.07 % and decode @ 4,096 -3.02 %, `Inkling 2 Small` prompt @ 4,096 -3.37 %.
+- Plans: `Hy4-flash` `card_experts=4615 host_experts=16377`; `GLM-5.3-Flash` `card_experts=1059 host_experts=11037`;
+  `Qwen3.8-Flash-Next` `card_experts=5886 host_experts=18690`; `Inkling 2 Small` `card_experts=2300 host_experts=16132`;
+  `Qwen4-35B-A3B` `card_experts=10240 host_experts=0`; the `Inkling 2 Mini` folder's `ctx rule=folder-fit ctx=337920`.
+- Drafts as the servers' records show them (`draft` accepted/proposed on the rows): `Inkling 2 Mini` `UD-Q4_K_XL`
+  `143/95` at D=512 and `115/39` at D=4,096; the HF folder `141/95` and `115/39`; `GLM-5.3-Flash` MTP `64/55` and
+  `66/54`; `Qwen3.8-Flash-Next` MTP `92/78` and `91/70`. `Qwen4-35B-A3B` runs plain: its server records `load draft=off`
+  because the draft file found for the target is not one of its drafts.
+- **P5, a loss to read**: `Inkling 2 Mini` decode @ 4,096 with its default recall draft (`115/39`) is below the plain
+  rate: 165.68 here against 181.41 in the 0.4.3 sitting (`10b79c31edb0`), whose draft proposed nothing, -8.7 %; the folder
+  164.12 against 178.94, -8.3 % [derived from two sittings, not a same-binary A/B].
+- **P1, a check that failed once**: the first server of `DeepSeek-V4.1-Flash` in the main sitting failed
+  `second_request_equals_first` (the replay split at token 4 of 13, `' sunny'` vs `' mild'`; the two top-2 gaps sum to
+  2.1922, above the near-tie band 1.485; residency `mid-p20-s1`); both re-runs passed (same 14 ids), so it did not
+  reproduce, and its cause is not isolated.
+
+First-request checks (`pass_short` and `pass_long` passed in every cell; the third check, the replay of `pass_short`,
+as the final verdict reads it):
+
+| Cell | `second_request_equals_first` |
+|---|---|
+| 1 `DeepSeek-V4.1-Flash` | PASS, same 14 ids (the main sitting's first server failed it, P1 above) |
+| 2 `GLM-5.3-Flash` | PASS, same 12 ids |
+| 3 `Hy4-flash` | PASS, split at token 3 of 7 (`' nice'` vs `' sunny'`), gaps 0.5296 + 0.2700 = 0.7996 within the band 1.485 |
+| 4 `ERNIE 5.5 Flash Preview` | PASS, same 14 ids |
+| 5 `Qwen3.8-Flash-Next` | PASS, same 9 ids |
+| 6 `Nemotron 3.5 Bolt` | PASS, same 34 chars |
+| 7 `Inkling 2 Mini` GGUF | PASS, same 76 chars |
+| 8 `Inkling 2 Mini` folder | PASS, same 76 chars |
+| 9 `Qwen4-35B-A3B` | PASS, same 79 chars |
+| 10 `Inkling 2 Small` | PASS, split at token 4 of 21 (`' mild'` vs `' clear'`), gaps 0.2241 + 0.0107 = 0.2348 within the band 1.485 |
 
 ## One RTX 5090 32 GB and one DGX Spark (GB10 128 GB) at the serving defaults (main 735102192)
 
 Lease-guarded warm sittings of `bloomery-serve 0.4.6 (commit 735102192)` at the serving defaults (`--place` unset,
 `--ctx-size` unset, every lever unset unless noted, greedy, 128 generated tokens, raw prose continuation, one fresh
 server a row, `[cold 0/n]`, `[cpu-busy 0/n]`, `[other-busy 0/n]`). Means and sample SDs in **tok/s**.
+The README's RTX 5090 table now reads the rows that the [0.4.6 release sitting](#one-rtx-5090-32-gb-at-the-serving-defaults-046-09501eccd)
+measured from there; the 5090 table below is the earlier record at `735102192`, and the DGX Spark table is still the README's.
 
 ### One RTX 5090 32 GB (`ws`, `sm_120a`)
 

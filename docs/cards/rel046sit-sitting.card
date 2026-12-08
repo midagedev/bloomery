@@ -1,0 +1,24 @@
+# 0.4.6's release sitting on the release commit's binary (commit 09501eccd080fe1d4334bf93abe1c3693a294232, version 0.4.6, the sm120a archive's
+# bloomery-serve): the README "One RTX 5090 32 GB" table's rows on the one RTX 5090 32 GB (DeepSeek-V4.1-Flash bq3km + r8, Qwen3.8-Flash-Next,
+# Hy4-flash, GLM-5.3-Flash, Nemotron 3.5 Bolt, ERNIE 5.5 Flash Preview, Inkling 2 Mini's UD-Q4_K_XL file and its official checkpoint folder,
+# Qwen4-35B-A3B UD-Q4_K_XL) and Inkling 2 Small UD-Q2_K_XL as a tenth cell, at the serving defaults, D = 512 and 4096, two rounds, the first-request
+# checks with toktape's tapes. Cells 1-9 and their order are rel043sit's (/root/agents/specs/rel043sit, docs/cards/rel043sit-sitting.card).
+# The term with a derivation is again Inkling 2 Mini UD-Q4_K_XL's decode at depth 512, but its CENTRE MOVED since rel043sit: that card's band was
+# 182..189 around the plain decode rate (187.53 measured at 10b79c31edb0, the DSpark draft loaded and proposing nothing on a raw /completion of ids).
+# Since then the Mini's serving default drafts by recall: the README's 735102192 sitting (n=2, sd 0.21, `draft 143/95` at D=512) reads 252.82 and the
+# 0.4.6 rehearsal on 47d41c6eb (a tree binary, n=2, sd 1.30 = 0.51 %, [252.16..254.00]) reads 253.08. The release binary differs from the rehearsal's
+# tree by two commits (a0cde8b47 Metal --parallel, ce06e986d serve::SwapEngine, which `git grep 'SwapEngine::new('` at 09501eccd finds only in the Metal
+# server, the Metal gate and serve's tests, plus placement's support-table scan): no CUDA decode path [derived from `git show --stat` and that grep]. The band is the two readings' mean 252.95 x (1 +- 0.019) = 248.2..257.8 [derived: the
+# same-binary sd 0.6 % at 3.3 sd, AGENTS.md "Know the ruler"], which holds both anchors and the rehearsal's own two rounds. The nine other cells read
+# beside it with no band of their own; a warm row that moves more than 3 % from its anchor (the rehearsal's row where it has one, else rel043sit's) goes to PROBLEMS.md with both
+# rows' conditions, split there into moves predictions.md named (from the README's 735102192 column and the commits since 0.4.3) and moves it did not.
+kind: baseline
+question: what decode rate does Inkling 2 Mini UD-Q4_K_XL serve at depth 512 on the one RTX 5090 at the serving defaults (its recall draft on by default), on the 0.4.6 release commit's binary?
+term: tg tok/s @ n=128, depth 512, bloomery-serve at the serving defaults (place unset, no --ctx-size, every lever unset), RTX 5090 32 GB
+unit: tok/s
+predict: 248..258
+condition: one lease, the 5090 alone (local mode, no compute process on it: the sitting's quiet check and baseline), tools/release/sitting.sh --binary portable on the tarball's member at 09501eccd080fe1d4334bf93abe1c3693a294232, two rounds, cells-0.4.6.tsv, the cold cells re-run under the same hold; the row's own `draft n/acc` column and the server's `draft rule` record say whether the recall draft ran on the timed request
+reason: the README's 735102192 sitting measured 252.82 tok/s (sd 0.21, n=2) and the 0.4.6 rehearsal on 47d41c6eb 253.08 (sd 1.30, n=2) on this card with the recall draft as the Mini's serving default; rel043sit's 187.53 at 10b79c31edb0 was the plain rate before that default, so its band no longer holds the term; the release commit sits two Metal/serve-only commits past the rehearsal's tree.
+decide-in: the README's 5090 table takes the measured means with their rounds; a warm row that moved more than 3 % from its anchor (the rehearsal's, else rel043sit's) goes to PROBLEMS.md with both rows' conditions
+decide-below: under 248: read the row's draft n/acc first (about 187 with 0 proposed means the recall draft did not run in the shipped binary: a PROBLEM line, the table keeps the row with that note), then the cell's plan and draft rule records, the witness blocks (clocks, power, cpu-freq, uptime) and `git diff 47d41c6eb..09501eccd -- crates/gpu crates/gpu-gates` before any row is published
+decide-above: beyond 258: read the witness blocks and the draft's accept count against 143/95 before crediting the binary
