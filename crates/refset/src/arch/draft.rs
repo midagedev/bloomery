@@ -529,18 +529,13 @@ pub fn dspark_beside(target: &Path) -> Result<Option<PathBuf>, DsparkBeside> {
     }
     let target_canon = target.canonicalize().ok();
     for dir in sibling_dirs(target) {
-        let listed = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir.as_path()
-        };
         let unread = |e: std::io::Error| DsparkBeside::Dir {
-            dir: listed.to_path_buf(),
+            dir: dir.clone(),
             error: e.to_string(),
         };
         let mut found = Vec::new();
         let mut header_found = Vec::new();
-        for entry in std::fs::read_dir(listed).map_err(unread)? {
+        for entry in std::fs::read_dir(&dir).map_err(unread)? {
             let name = entry.map_err(unread)?.file_name();
             let path = dir.join(&name);
             if !path.is_file() {

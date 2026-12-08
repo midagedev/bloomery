@@ -191,8 +191,9 @@ impl ModelFile {
     /// [`refset::arch::draft::matches_mtp_header`] or an HF/MLX MTP sidecar folder with
     /// `config.json` + `*.safetensors`) beside this model by inspecting headers and config
     /// metadata (never trusting filenames). Fails closed on missing folder hidden/vocab metadata
-    /// when the target declares them, and returns `None` if zero or two+ compatible sidecars
-    /// exist.
+    /// when the target header declares them (`{arch}.embedding_length` and
+    /// `tokenizer.ggml.tokens`; if the target lacks `tokenizer.ggml.tokens`, the vocab check is
+    /// skipped), and returns `None` if zero or two+ compatible sidecars exist.
     #[must_use]
     pub fn discover_mtp(&self) -> Option<PathBuf> {
         let facts = refset::arch::draft::TargetFacts::from_header(self.header());
