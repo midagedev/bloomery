@@ -3201,97 +3201,97 @@ impl<'a> PairWork<'a> {
             } else {
                 qdot::TILE_COLS
             };
-            // Single-tile fast path (covers all decode and small column batches):
-            // hoist column slice construction outside the row loop.
+            // Validate shapes/features and build column pointers once per row
+            // chunk (or 32-row L2 block for large column counts) instead of
+            // per row.
             if self.ne1 == 1 {
+                let nrows = rows.len();
                 let c = self.col(0);
                 let col0 = &acol[c * cb..(c + 1) * cb];
-                for r in rows {
-                    let src = &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes];
-                    let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
-                    let v = qdot::dot_row(ty, src, col0, k)?;
-                    // SAFETY: cell `r` is inside this chunk's row range — see the SharedOut construction site.
-                    unsafe { self.out.write(r, v * self.scale) };
-                    if let Some(t_dot) = t_dot {
-                        acc.add_dot(t_dot.elapsed().as_nanos() as u64);
-                    }
+                let wchunk = &self.bytes[rows.start * self.row_bytes..rows.end * self.row_bytes];
+                // SAFETY: cells `rows.start..rows.end` belong exclusively to this chunk.
+                let out_col = unsafe { self.out.cells_mut(rows.start, nrows) };
+                let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
+                qdot::dot_rows_cols(
+                    ty,
+                    wchunk,
+                    self.row_bytes,
+                    &[col0],
+                    k,
+                    self.scale,
+                    &mut [out_col],
+                )?;
+                if let Some(t_dot) = t_dot {
+                    acc.add_dot(t_dot.elapsed().as_nanos() as u64);
                 }
             } else if self.ne1 <= run {
                 let m = self.ne1;
-                if wide {
-                    let cols: [&[u8]; qdot::WIDE_COLS] = std::array::from_fn(|i| {
-                        let c = self.col(i.min(m - 1));
-                        &acol[c * cb..(c + 1) * cb]
-                    });
-                    for r in rows {
-                        let src = &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes];
-                        let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
-                        let mut v = [0.0f32; qdot::WIDE_COLS];
-                        qdot::dot_row_cols_wide(ty, src, &cols[..m], k, &mut v[..m])?;
-                        for (i, &val) in v[..m].iter().enumerate() {
-                            // SAFETY: cell `i * n + r` is inside this chunk's row range — see the SharedOut construction site.
-                            unsafe { self.out.write(i * n + r, val * self.scale) };
-                        }
-                        if let Some(t_dot) = t_dot {
-                            acc.add_dot(t_dot.elapsed().as_nanos() as u64);
-                        }
+                let nrows = rows.len();
+                let wchunk = &self.bytes[rows.start * self.row_bytes..rows.end * self.row_bytes];
+                let cols: [&[u8]; qdot::WIDE_COLS] = std::array::from_fn(|i| {
+                    let c = self.col(i.min(m - 1));
+                    &acol[c * cb..(c + 1) * cb]
+                });
+                let mut out_cols: [&mut [f32]; qdot::WIDE_COLS] = std::array::from_fn(|i| {
+                    if i < m {
+                        // SAFETY: cells `i * n + rows` belong exclusively to this chunk and `i` is distinct.
+                        unsafe { self.out.cells_mut(i * n + rows.start, nrows) }
+                    } else {
+                        &mut []
                     }
-                } else {
-                    let cols: [&[u8]; qdot::TILE_COLS] = std::array::from_fn(|i| {
-                        let c = self.col(i.min(m - 1));
-                        &acol[c * cb..(c + 1) * cb]
-                    });
-                    for r in rows {
-                        let src = &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes];
-                        let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
-                        let mut v = [0.0f32; qdot::TILE_COLS];
-                        qdot::dot_row_cols(ty, src, &cols[..m], k, &mut v[..m])?;
-                        for (i, &val) in v[..m].iter().enumerate() {
-                            // SAFETY: cell `i * n + r` is inside this chunk's row range — see the SharedOut construction site.
-                            unsafe { self.out.write(i * n + r, val * self.scale) };
-                        }
-                        if let Some(t_dot) = t_dot {
-                            acc.add_dot(t_dot.elapsed().as_nanos() as u64);
-                        }
-                    }
+                });
+                let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
+                qdot::dot_rows_cols(
+                    ty,
+                    wchunk,
+                    self.row_bytes,
+                    &cols[..m],
+                    k,
+                    self.scale,
+                    &mut out_cols[..m],
+                )?;
+                if let Some(t_dot) = t_dot {
+                    acc.add_dot(t_dot.elapsed().as_nanos() as u64);
                 }
             } else {
-                for r in rows {
-                    let src = &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes];
-                    let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
+                const ROW_BLOCK: usize = 32;
+                let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
+                let mut r0 = rows.start;
+                while r0 < rows.end {
+                    let r1 = (r0 + ROW_BLOCK).min(rows.end);
+                    let nr = r1 - r0;
+                    let wblock = &self.bytes[r0 * self.row_bytes..r1 * self.row_bytes];
                     let mut t0 = 0;
                     while t0 < self.ne1 {
                         let m = (self.ne1 - t0).min(run);
-                        if m == 1 {
-                            let c = self.col(t0);
-                            let v = qdot::dot_row(ty, src, &acol[c * cb..(c + 1) * cb], k)?;
-                            // SAFETY: cell `t0 * n + r` is inside this chunk's row range — see the SharedOut construction site.
-                            unsafe { self.out.write(t0 * n + r, v * self.scale) };
-                        } else {
-                            let mut v = [0.0f32; qdot::WIDE_COLS];
-                            if wide {
-                                let cols: [&[u8]; qdot::WIDE_COLS] = std::array::from_fn(|i| {
-                                    let c = self.col(t0 + i.min(m - 1));
-                                    &acol[c * cb..(c + 1) * cb]
-                                });
-                                qdot::dot_row_cols_wide(ty, src, &cols[..m], k, &mut v[..m])?;
-                            } else {
-                                let cols: [&[u8]; qdot::TILE_COLS] = std::array::from_fn(|i| {
-                                    let c = self.col(t0 + i.min(m - 1));
-                                    &acol[c * cb..(c + 1) * cb]
-                                });
-                                qdot::dot_row_cols(ty, src, &cols[..m], k, &mut v[..m])?;
-                            }
-                            for (i, &v) in v[..m].iter().enumerate() {
-                                // SAFETY: cell `(t0 + i) * n + r` is inside this chunk's row range — see the SharedOut construction site.
-                                unsafe { self.out.write((t0 + i) * n + r, v * self.scale) };
-                            }
-                        }
+                        let cols: [&[u8]; qdot::WIDE_COLS] = std::array::from_fn(|i| {
+                            let c = self.col(t0 + i.min(m - 1));
+                            &acol[c * cb..(c + 1) * cb]
+                        });
+                        let mut out_cols: [&mut [f32]; qdot::WIDE_COLS] =
+                            std::array::from_fn(|i| {
+                                if i < m {
+                                    // SAFETY: `(t0 + i) * n + r0..r1` belongs exclusively to this chunk.
+                                    unsafe { self.out.cells_mut((t0 + i) * n + r0, nr) }
+                                } else {
+                                    &mut []
+                                }
+                            });
+                        qdot::dot_rows_cols(
+                            ty,
+                            wblock,
+                            self.row_bytes,
+                            &cols[..m],
+                            k,
+                            self.scale,
+                            &mut out_cols[..m],
+                        )?;
                         t0 += m;
                     }
-                    if let Some(t_dot) = t_dot {
-                        acc.add_dot(t_dot.elapsed().as_nanos() as u64);
-                    }
+                    r0 = r1;
+                }
+                if let Some(t_dot) = t_dot {
+                    acc.add_dot(t_dot.elapsed().as_nanos() as u64);
                 }
             }
             Ok(())
@@ -3304,6 +3304,23 @@ impl<'a> PairWork<'a> {
             // read exactly as the fused arm above.
             let q_f32 = unsafe { std::slice::from_raw_parts(self.q_f32, k * self.src_ne1) };
             let use_dot_f32 = ty == GgmlType::F32 && qdot::has_dot_f32(k);
+            if use_dot_f32 {
+                let nrows = rows.len();
+                let wchunk = &self.bytes[rows.start * self.row_bytes..rows.end * self.row_bytes];
+                let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
+                for t in 0..self.ne1 {
+                    let c = self.col(t);
+                    let xc = &q_f32[c * k..(c + 1) * k];
+                    // SAFETY: cells `t * n + rows` belong exclusively to this chunk.
+                    let out_col = unsafe { self.out.cells_mut(t * n + rows.start, nrows) };
+                    let ok = qdot::dot_f32_rows(wchunk, self.row_bytes, xc, self.scale, out_col);
+                    assert!(ok, "has_dot_f32(k) was verified above");
+                }
+                if let Some(t_dot) = t_dot {
+                    acc.add_dot(t_dot.elapsed().as_nanos() as u64);
+                }
+                return Ok(());
+            }
             ROW_BUF.with(|cell| {
                 let mut scratch = cell.borrow_mut();
                 if scratch.len() < k {
@@ -3312,22 +3329,6 @@ impl<'a> PairWork<'a> {
                 let row = &mut scratch[..k];
                 for r in rows {
                     let src = &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes];
-                    // An F32 row against F32 columns: the reference's float
-                    // kernel order, straight off the file bytes.
-                    if use_dot_f32 {
-                        let t_dot = if lvl >= 2 { Some(Instant::now()) } else { None };
-                        for t in 0..self.ne1 {
-                            let c = self.col(t);
-                            let xc = &q_f32[c * k..(c + 1) * k];
-                            let v = qdot::dot_f32(src, xc).expect("support is per (cpu, k)");
-                            // SAFETY: cell `t * n + r` is inside this chunk's row range — see the SharedOut construction site.
-                            unsafe { self.out.write(t * n + r, v * self.scale) };
-                        }
-                        if let Some(t_dot) = t_dot {
-                            acc.add_dot(t_dot.elapsed().as_nanos() as u64);
-                        }
-                        continue;
-                    }
                     // Weight side: dequant_row, or the byte walk in its place for F32 rows.
                     let t_d = if lvl >= 2 { Some(Instant::now()) } else { None };
                     if ty == GgmlType::F32 {
@@ -5341,69 +5342,50 @@ impl<'p> UnionPlanView<'p> {
         o: &mut [f32],
     ) {
         let w_col = o.len();
-        if let Some(post) = post {
-            o.fill(0.0);
-            for &(e, w) in list {
-                let d = self
-                    .ids
-                    .binary_search(&e)
-                    .expect("every listed expert is in the union");
-                let t = self
-                    .cols(d)
-                    .binary_search(&j)
-                    .expect("a listing column is in its expert's columns");
-                let q = slot[d] + t;
-                let row = &store[q * w_col..(q + 1) * w_col];
-                post.add_normed(o, e, w, row);
-            }
-            return;
-        }
         if list.is_empty() {
             o.fill(0.0);
             return;
         }
-        // Resolve the listed experts' rows once and write `o` in 64-float
-        // strips: preserves exact left-to-right float addition order while
-        // cutting `o` memory traffic from `1 + n` passes to 1 write pass.
+        // Resolve the listed experts' rows once, then write `o` in 64-float
+        // strips (with or without `PostNorm`): preserves exact left-to-right
+        // float addition order while cutting `o` memory traffic to 1 write pass.
         const STACK_EXPERTS: usize = 16;
         const STRIP: usize = 64;
-        let mut stack_rows: [(&[f32], f32); STACK_EXPERTS] = [(&[], 0.0); STACK_EXPERTS];
+        let resolve = |e: u32, w: f32| -> (u32, f32, &[f32]) {
+            let d = self
+                .ids
+                .binary_search(&e)
+                .expect("every listed expert is in the union");
+            let t = self
+                .cols(d)
+                .binary_search(&j)
+                .expect("a listing column is in its expert's columns");
+            let q = slot[d] + t;
+            (e, w, &store[q * w_col..(q + 1) * w_col])
+        };
+        let mut stack_rows: [(u32, f32, &[f32]); STACK_EXPERTS] = [(0, 0.0, &[]); STACK_EXPERTS];
         let mut heap_rows = Vec::new();
-        let rows: &[(&[f32], f32)] = if list.len() <= STACK_EXPERTS {
+        let rows: &[(u32, f32, &[f32])] = if list.len() <= STACK_EXPERTS {
             for (dst, &(e, w)) in stack_rows.iter_mut().zip(list) {
-                let d = self
-                    .ids
-                    .binary_search(&e)
-                    .expect("every listed expert is in the union");
-                let t = self
-                    .cols(d)
-                    .binary_search(&j)
-                    .expect("a listing column is in its expert's columns");
-                let q = slot[d] + t;
-                *dst = (&store[q * w_col..(q + 1) * w_col], w);
+                *dst = resolve(e, w);
             }
             &stack_rows[..list.len()]
         } else {
             heap_rows.reserve(list.len());
             for &(e, w) in list {
-                let d = self
-                    .ids
-                    .binary_search(&e)
-                    .expect("every listed expert is in the union");
-                let t = self
-                    .cols(d)
-                    .binary_search(&j)
-                    .expect("a listing column is in its expert's columns");
-                let q = slot[d] + t;
-                heap_rows.push((&store[q * w_col..(q + 1) * w_col], w));
+                heap_rows.push(resolve(e, w));
             }
             &heap_rows
         };
+        if let Some(post) = post {
+            post.write_normed_rows(o, rows);
+            return;
+        }
         let mut at = 0usize;
         while at < w_col {
             let len = (w_col - at).min(STRIP);
             let mut acc = [0.0f32; STRIP];
-            for &(row, w) in rows {
+            for &(_, w, row) in rows {
                 for (a, &dv) in acc[..len].iter_mut().zip(&row[at..at + len]) {
                     *a += w * dv;
                 }
@@ -5493,16 +5475,27 @@ impl ExpertInput {
             ExpertInput::Direct => 1.0,
             ExpertInput::AmaxF16 => {
                 let mut amax = 0.0f32;
+                let mut non_finite = false;
                 for &v in h.iter() {
-                    assert!(v.is_finite(), "expert input: non-finite activation {v}");
+                    non_finite |= !v.is_finite();
                     amax = amax.max(v.abs());
+                }
+                if non_finite {
+                    let bad = h
+                        .iter()
+                        .copied()
+                        .find(|v| !v.is_finite())
+                        .expect("non_finite flag implies at least one non-finite element");
+                    panic!("expert input: non-finite activation {bad}");
                 }
                 let exponent = ((amax / 1024.0).ln() * std::f32::consts::LOG2_E)
                     .ceil()
                     .clamp(0.0, 127.0);
                 let scale = (exponent * std::f32::consts::LN_2).exp();
-                for v in h {
-                    *v /= scale;
+                if scale != 1.0 {
+                    for v in h {
+                        *v /= scale;
+                    }
                 }
                 scale
             }
@@ -5678,6 +5671,84 @@ impl PostNorm {
                 for ((o, &r), &g) in o.iter_mut().zip(row).zip(gain) {
                     *o += w * (r * scale * g);
                 }
+            }
+        }
+    }
+
+    /// Fused [`PostNorm::add_normed`] across multiple `(expert, weight, row)`
+    /// entries in 64-float strips, replacing `o` in a single write pass while
+    /// preserving exact left-to-right float addition and `PostOrder` order.
+    pub fn write_normed_rows(&self, o: &mut [f32], entries: &[(u32, f32, &[f32])]) {
+        self.fold_normed_rows(o, true, entries);
+    }
+
+    /// Fused [`PostNorm::add_normed`] across multiple `(expert, weight, row)`
+    /// entries in 64-float strips, accumulating into `o` in a single RMW pass
+    /// while preserving exact left-to-right float addition and `PostOrder` order.
+    pub fn add_normed_rows(&self, o: &mut [f32], entries: &[(u32, f32, &[f32])]) {
+        self.fold_normed_rows(o, false, entries);
+    }
+
+    fn fold_normed_rows(&self, o: &mut [f32], clear: bool, entries: &[(u32, f32, &[f32])]) {
+        if entries.is_empty() {
+            if clear {
+                o.fill(0.0);
+            }
+            return;
+        }
+        const STACK_EXPERTS: usize = 16;
+        const STRIP: usize = 64;
+        let mut stack_prep: [(&[f32], &[f32], f32, f32); STACK_EXPERTS] =
+            [(&[], &[], 0.0, 0.0); STACK_EXPERTS];
+        let mut heap_prep = Vec::new();
+        let prep: &[(&[f32], &[f32], f32, f32)] = if entries.len() <= STACK_EXPERTS {
+            for (dst, &(e, w, row)) in stack_prep.iter_mut().zip(entries) {
+                let gain = self.gain_of(e);
+                let scale = self.scale(row, gain);
+                *dst = (row, gain, scale, w);
+            }
+            &stack_prep[..entries.len()]
+        } else {
+            heap_prep.reserve(entries.len());
+            for &(e, w, row) in entries {
+                let gain = self.gain_of(e);
+                let scale = self.scale(row, gain);
+                heap_prep.push((row, gain, scale, w));
+            }
+            &heap_prep
+        };
+        #[inline(always)]
+        fn strip_fold(
+            o: &mut [f32],
+            clear: bool,
+            prep: &[(&[f32], &[f32], f32, f32)],
+            term: impl Fn(f32, f32, f32, f32) -> f32,
+        ) {
+            let width = o.len();
+            let mut at = 0usize;
+            while at < width {
+                let len = (width - at).min(STRIP);
+                let mut acc = [0.0f32; STRIP];
+                if !clear {
+                    acc[..len].copy_from_slice(&o[at..at + len]);
+                }
+                for &(row, gain, scale, w) in prep {
+                    for ((a, &r), &g) in acc[..len]
+                        .iter_mut()
+                        .zip(&row[at..at + len])
+                        .zip(&gain[at..at + len])
+                    {
+                        *a += term(w, r, g, scale);
+                    }
+                }
+                o[at..at + len].copy_from_slice(&acc[..len]);
+                at += len;
+            }
+        }
+        match self.order {
+            PostOrder::Scaled => strip_fold(o, clear, prep, |w, r, g, scale| w * (r * g * scale)),
+            PostOrder::PerExpert { .. } => {
+                strip_fold(o, clear, prep, |w, r, g, scale| w * (r * scale * g))
             }
         }
     }
@@ -7047,12 +7118,7 @@ impl<'c, 'w> UnionCall<'c, 'w> {
         let t0 = if lvl > 0 { Some(Instant::now()) } else { None };
         run_row_pool(&set, lvl, &mut pacc, true, self.spread)?;
         if let Some(scales) = self.scales {
-            for (row, scale) in store.chunks_exact_mut(self.down.n).zip(scales) {
-                let scale = f32::from_bits(scale.load(std::sync::atomic::Ordering::Relaxed));
-                for v in row {
-                    *v *= scale;
-                }
-            }
+            rescale_rows(store, self.down.n, scales);
         }
         let claim_ns = claims.claim_ns.into_inner();
         if let Some(t0) = t0 {
@@ -7106,6 +7172,41 @@ impl<'c, 'w> UnionCall<'c, 'w> {
             }
         });
         true
+    }
+}
+
+/// Rescale each row `r` of `store` (`width` floats per row) by `scales[r]`,
+/// skipping unit scales. Parallelizes once there are more than 16 rows and at
+/// least 16,384 floats (64 KiB) so the thread-pool dispatch pays off over a
+/// single-threaded scan.
+fn rescale_rows(store: &mut [f32], width: usize, scales: &[std::sync::atomic::AtomicU32]) {
+    let n_rows = (store.len() / width).min(scales.len());
+    if n_rows > 16 && store.len() >= 16_384 {
+        // SAFETY: `store` holds at least `n_rows * width` cells borrowed for
+        // the dispatch; each participant rescales disjoint rows `rs`, and the
+        // join publishes every write.
+        let out = SharedOut(store.as_mut_ptr());
+        threads::pool().for_each_chunk(n_rows, |rs| {
+            for r in rs {
+                let scale = f32::from_bits(scales[r].load(std::sync::atomic::Ordering::Relaxed));
+                if scale != 1.0 {
+                    // SAFETY: row `r` is inside `rs`, disjoint across workers.
+                    let row = unsafe { out.cells_mut(r * width, width) };
+                    for v in row {
+                        *v *= scale;
+                    }
+                }
+            }
+        });
+    } else {
+        for (row, scale) in store.chunks_exact_mut(width).zip(scales) {
+            let scale = f32::from_bits(scale.load(std::sync::atomic::Ordering::Relaxed));
+            if scale != 1.0 {
+                for v in row {
+                    *v *= scale;
+                }
+            }
+        }
     }
 }
 
@@ -7263,10 +7364,7 @@ pub(crate) fn matvec_q_local(
             buf.fill(0xA5);
         }
         qdot::quantize_col(ty, x_col, &mut buf);
-        for r in 0..n {
-            let src = &bytes[r * row_bytes..(r + 1) * row_bytes];
-            out[r] = qdot::dot_row(ty, src, &buf, k)?;
-        }
+        qdot::dot_rows_cols(ty, bytes, row_bytes, &[&buf], k, 1.0, &mut [out])?;
         give_u8(buf);
     } else {
         let mut qbuf = take_f32(k);
@@ -7274,6 +7372,10 @@ pub(crate) fn matvec_q_local(
             qbuf.fill(f32::NAN);
         }
         quantize_activations(ty, x_col, &mut qbuf)?;
+        if ty == GgmlType::F32 && qdot::dot_f32_rows(bytes, row_bytes, &qbuf[..k], 1.0, out) {
+            give_f32(qbuf);
+            return Ok(());
+        }
         ROW_BUF.with(|cell| -> Result<(), crate::ModelError> {
             let mut scratch = cell.borrow_mut();
             if scratch.len() < k {
@@ -9919,6 +10021,96 @@ pub(crate) mod planes_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn post_norm_add_normed_rows_matches_add_normed_bit_for_bit() {
+        let width = 137usize;
+        for n_entries in [1usize, 6, 17] {
+            let rows: Vec<Vec<f32>> = (0..n_entries)
+                .map(|i| {
+                    (0..width)
+                        .map(|j| ((i * 31 + j * 17) as f32 * 0.13).sin())
+                        .collect()
+                })
+                .collect();
+            let entries: Vec<(u32, f32, &[f32])> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i as u32, 0.15 + i as f32 * 0.07, r.as_slice()))
+                .collect();
+
+            let gain_scaled: Vec<f32> = (0..width).map(|j| 0.8 + (j as f32 * 0.01)).collect();
+            let post_scaled =
+                super::PostNorm::new(gain_scaled, 1e-6).expect("valid scaled PostNorm");
+
+            let gain_per_expert: Vec<f32> = (0..n_entries * width)
+                .map(|j| 0.7 + ((j % 29) as f32 * 0.03))
+                .collect();
+            let post_per_expert = super::PostNorm::per_expert(gain_per_expert, n_entries, 1e-6)
+                .expect("valid per-expert PostNorm");
+
+            for post in [&post_scaled, &post_per_expert] {
+                for clear in [true, false] {
+                    let seed: Vec<f32> = (0..width).map(|j| (j as f32 * 0.05).cos()).collect();
+                    let mut want = seed.clone();
+                    if clear {
+                        want.fill(0.0);
+                    }
+                    for &(e, w, row) in &entries {
+                        post.add_normed(&mut want, e, w, row);
+                    }
+                    let mut got = seed;
+                    if clear {
+                        post.write_normed_rows(&mut got, &entries);
+                    } else {
+                        post.add_normed_rows(&mut got, &entries);
+                    }
+                    for j in 0..width {
+                        assert_eq!(
+                            got[j].to_bits(),
+                            want[j].to_bits(),
+                            "n_entries={n_entries} clear={clear} idx={j} differs"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rescale_rows_parallel_matches_serial_bit_for_bit() {
+        let width = 1024usize;
+        let n_rows = 17usize;
+        let scales: Vec<std::sync::atomic::AtomicU32> = (0..n_rows)
+            .map(|r| {
+                let s = if r % 3 == 0 {
+                    1.0f32
+                } else {
+                    2.0f32.powi((r % 5) as i32 + 1)
+                };
+                std::sync::atomic::AtomicU32::new(s.to_bits())
+            })
+            .collect();
+        let seed: Vec<f32> = (0..n_rows * width)
+            .map(|i| ((i % 251) as f32 - 125.0) * 0.01)
+            .collect();
+        let mut want = seed.clone();
+        for (row, scale) in want.chunks_exact_mut(width).zip(&scales) {
+            let s = f32::from_bits(scale.load(std::sync::atomic::Ordering::Relaxed));
+            for v in row {
+                *v *= s;
+            }
+        }
+        let mut got = seed;
+        super::rescale_rows(&mut got, width, &scales);
+        for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "parallel rescale differed at idx {i}"
+            );
         }
     }
 }

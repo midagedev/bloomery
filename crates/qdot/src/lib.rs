@@ -559,6 +559,50 @@ fn quantize_col_check(w: GgmlType, x: &[f32], out: &[u8]) {
     );
 }
 
+/// Single-row AVX2 dispatch over already-validated `wrow`/`acol`/`nb`.
+///
+/// # Safety
+/// `has_features(w)` must hold, and `wrow`/`acol` must satisfy `check_row(w, wrow.len(), acol.len(), k)` for `nb`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn dot_row_avx2_inner(w: GgmlType, wrow: &[u8], acol: &[u8], nb: usize) -> f32 {
+    // SAFETY: caller verified `has_features(w)` and `check_row` lengths for `nb`.
+    unsafe {
+        match w {
+            GgmlType::Q4_K => dot_q4k_q82x4_avx2(wrow, acol, nb),
+            GgmlType::Q5_K => dot_q5k_q82x4_avx2(wrow, acol, nb),
+            GgmlType::Q6_K => dot_q6k_q82x4_avx2(wrow, acol, nb),
+            GgmlType::Q5_0 => dot_q5f0_q82x4_avx2(wrow, acol, nb),
+            GgmlType::Q5_1 => dot_q5f1_q82x4_avx2(wrow, acol, nb),
+            GgmlType::Q8_0 => dot_q8f0_q82x4_avx2(wrow, acol, nb),
+            GgmlType::Q2_K => dot_q2k_q8k_avx2(wrow, acol, nb),
+            GgmlType::IQ2_XS => dot_iq2xs_q8k_avx2(wrow, acol, nb),
+            GgmlType::IQ2_XXS => dot_iq2xxs_q8k_avx2(wrow, acol, nb),
+            GgmlType::IQ1_S => dot_iq1s_q8k_avx2(wrow, acol, nb),
+            GgmlType::IQ1_M => dot_iq1m_q8k_avx2(wrow, acol, nb),
+            GgmlType::IQ3_XXS => dot_iq3xxs_q8k_avx2(wrow, acol, nb),
+            GgmlType::IQ3_S => dot_iq3s_q8k_avx2(wrow, acol, nb),
+            GgmlType::MXFP4 => dot_mxfp4_q82x4_avx2(wrow, acol, nb),
+            GgmlType::NVFP4 => {
+                dot_nvfp4_q82x4_avx2::<NV_BLOCKS>(wrow.as_ptr(), wrow.as_ptr(), acol, nb)
+            }
+            GgmlType::NVFP4_ROWS => {
+                dot_nvfp4_q82x4_avx2::<NV_ROWS>(wrow.as_ptr(), wrow.as_ptr(), acol, nb)
+            }
+            GgmlType::IQ4_NL => dot_iq4nl_q82x4_avx2(wrow, acol, nb),
+            GgmlType::IQ4_XS => dot_iq4xs_q8k_avx2(wrow, acol, nb),
+            GgmlType::Q3_K => dot_q3k_q8k_avx2(wrow, acol, nb),
+            GgmlType::Q2_0 => dot_q2f0_q8f0_avx2(wrow, acol, nb),
+            // check_row refused a type with neither a kernel nor an entry.
+            other => {
+                let e = generic::entry(other)
+                    .expect("check_row named a type with neither a hand kernel nor an entry");
+                e.dot_avx2(wrow, acol, nb)
+            }
+        }
+    }
+}
+
 /// Quantized row dot product: `dot(weight row, quantized activation column)`.
 ///
 /// Returns Err on shape or alignment mismatch. Uses AVX2 kernels when supported
@@ -567,112 +611,21 @@ fn quantize_col_check(w: GgmlType, x: &[f32], out: &[u8]) {
 #[cfg(target_arch = "x86_64")]
 pub fn dot_row(w: GgmlType, wrow: &[u8], acol: &[u8], k: usize) -> Result<f32, QdotError> {
     let nb = check_row(w, wrow.len(), acol.len(), k)?;
-    let hw = has_features(w);
-    match (w, hw) {
-        (GgmlType::Q3_K, true) => {
-            // SAFETY: AVX2 was just detected; lengths validated by check_row.
-            Ok(unsafe { dot_q3k_q8k_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::Q4_K, true) if q4k_avx512() => {
+    if has_features(w) {
+        if w == GgmlType::Q4_K && q4k_avx512() {
             // SAFETY: q4k_avx512 saw AVX-512 F+BW+VNNI and AVX2+FMA+F16C;
             // check_row sized the row and the column for nb super-blocks.
-            Ok(unsafe { dot_q4k_q82x4_tile_avx512::<1>(wrow, &[acol.as_ptr()], nb) }[0])
+            return Ok(unsafe { dot_q4k_q82x4_tile_avx512::<1>(wrow, &[acol.as_ptr()], nb) }[0]);
         }
-        (GgmlType::Q4_K, true) => {
-            // SAFETY: AVX2+FMA were just detected; lengths validated above.
-            Ok(unsafe { dot_q4k_q82x4_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::Q5_K, true) => {
-            // SAFETY: AVX2+FMA were just detected; lengths validated above.
-            Ok(unsafe { dot_q5k_q82x4_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::Q6_K, true) => {
-            // SAFETY: AVX2+FMA were just detected; lengths validated above.
-            Ok(unsafe { dot_q6k_q82x4_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::Q5_0, true) => {
-            // SAFETY: AVX2+FMA+F16C were just detected; lengths validated
-            // above.
-            Ok(unsafe { dot_q5f0_q82x4_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::Q5_1, true) => {
-            // SAFETY: AVX2+FMA+F16C were just detected; lengths validated
-            // above.
-            Ok(unsafe { dot_q5f1_q82x4_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::Q8_0, true) => {
-            // SAFETY: AVX2+FMA+F16C were just detected; lengths validated
-            // above.
-            Ok(unsafe { dot_q8f0_q82x4_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::Q2_K, true) => {
-            // SAFETY: AVX2+FMA+F16C were just detected; lengths validated above.
-            Ok(unsafe { dot_q2k_q8k_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::IQ2_XS, true) => {
-            // SAFETY: AVX2+FMA+F16C were just detected; lengths validated above.
-            Ok(unsafe { dot_iq2xs_q8k_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::IQ2_XXS, true) => {
-            // SAFETY: AVX2+FMA+F16C were just detected; lengths validated above.
-            Ok(unsafe { dot_iq2xxs_q8k_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::IQ1_S, true) => {
-            // SAFETY: AVX2+FMA+F16C were just detected; lengths validated above.
-            Ok(unsafe { dot_iq1s_q8k_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::IQ1_M, true) => {
-            // SAFETY: AVX2+FMA+F16C were just detected; lengths validated above.
-            Ok(unsafe { dot_iq1m_q8k_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::IQ3_XXS, true) => {
-            // SAFETY: AVX2+FMA+F16C were just detected; lengths validated above.
-            Ok(unsafe { dot_iq3xxs_q8k_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::IQ3_S, true) => {
-            // SAFETY: AVX2+FMA+F16C were just detected; lengths validated above.
-            Ok(unsafe { dot_iq3s_q8k_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::MXFP4, true) => {
-            // SAFETY: AVX2+FMA were just detected; lengths validated above.
-            Ok(unsafe { dot_mxfp4_q82x4_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::NVFP4, true) => {
-            // SAFETY: AVX2+FMA were just detected; check_row sized the row and the column for nb units.
-            Ok(
-                unsafe {
-                    dot_nvfp4_q82x4_avx2::<NV_BLOCKS>(wrow.as_ptr(), wrow.as_ptr(), acol, nb)
-                },
-            )
-        }
-        (GgmlType::NVFP4_ROWS, true) => {
-            // SAFETY: AVX2+FMA were just detected; check_row sized the row and the column for nb units.
-            Ok(unsafe { dot_nvfp4_q82x4_avx2::<NV_ROWS>(wrow.as_ptr(), wrow.as_ptr(), acol, nb) })
-        }
-        (GgmlType::IQ4_NL, true) => {
-            // SAFETY: AVX2+FMA+F16C were just detected; lengths validated above.
-            Ok(unsafe { dot_iq4nl_q82x4_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::IQ4_XS, true) => {
-            // SAFETY: AVX2+FMA+F16C were just detected; lengths validated above.
-            Ok(unsafe { dot_iq4xs_q8k_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::Q2_0, true) => {
-            // SAFETY: AVX2+FMA+F16C were just detected; lengths validated above.
-            Ok(unsafe { dot_q2f0_q8f0_avx2(wrow, acol, nb) })
-        }
-        (GgmlType::Q4_K, false) => {
-            // A CPU without the AVX2 kernels' ISA still has q4k_avx512 read
-            // the lever, so a refused value stops here too.
-            let _ = q4k_avx512();
-            Ok(dot_row_scalar_ty(w, wrow, acol, nb))
-        }
-        _ => match generic::entry(w) {
-            // SAFETY: has_features saw AVX2+FMA; lengths validated above.
-            Some(e) if hw => Ok(unsafe { e.dot_avx2(wrow, acol, nb) }),
-            _ => Ok(dot_row_scalar_ty(w, wrow, acol, nb)),
-        },
+        // SAFETY: has_features(w) was just detected; lengths validated by check_row.
+        return Ok(unsafe { dot_row_avx2_inner(w, wrow, acol, nb) });
     }
+    if w == GgmlType::Q4_K {
+        // A CPU without the AVX2 kernels' ISA still has q4k_avx512 read
+        // the lever, so a refused value stops here too.
+        let _ = q4k_avx512();
+    }
+    Ok(dot_row_scalar_ty(w, wrow, acol, nb))
 }
 
 /// Off x86_64 no AVX2 kernel is compiled: every type runs its scalar mirror
@@ -733,99 +686,8 @@ pub fn dot_row_avx2(w: GgmlType, wrow: &[u8], acol: &[u8], k: usize) -> Result<f
         "dot_row_avx2 called on a CPU without the kernel's ISA \
          (avx2+f16c for Q3_K, avx2+fma for MXFP4, NVFP4 and NVFP4 rows, avx2+fma+f16c for the rest)"
     );
-    match w {
-        GgmlType::Q4_K => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_q4k_q82x4_avx2(wrow, acol, nb) })
-        }
-        GgmlType::Q5_K => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_q5k_q82x4_avx2(wrow, acol, nb) })
-        }
-        GgmlType::Q6_K => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_q6k_q82x4_avx2(wrow, acol, nb) })
-        }
-        GgmlType::Q5_0 => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_q5f0_q82x4_avx2(wrow, acol, nb) })
-        }
-        GgmlType::Q5_1 => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_q5f1_q82x4_avx2(wrow, acol, nb) })
-        }
-        GgmlType::Q8_0 => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_q8f0_q82x4_avx2(wrow, acol, nb) })
-        }
-        GgmlType::Q2_K => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_q2k_q8k_avx2(wrow, acol, nb) })
-        }
-        GgmlType::IQ2_XS => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_iq2xs_q8k_avx2(wrow, acol, nb) })
-        }
-        GgmlType::IQ2_XXS => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_iq2xxs_q8k_avx2(wrow, acol, nb) })
-        }
-        GgmlType::IQ1_S => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_iq1s_q8k_avx2(wrow, acol, nb) })
-        }
-        GgmlType::IQ1_M => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_iq1m_q8k_avx2(wrow, acol, nb) })
-        }
-        GgmlType::IQ3_XXS => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_iq3xxs_q8k_avx2(wrow, acol, nb) })
-        }
-        GgmlType::IQ3_S => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_iq3s_q8k_avx2(wrow, acol, nb) })
-        }
-        GgmlType::MXFP4 => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_mxfp4_q82x4_avx2(wrow, acol, nb) })
-        }
-        GgmlType::NVFP4 => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(
-                unsafe {
-                    dot_nvfp4_q82x4_avx2::<NV_BLOCKS>(wrow.as_ptr(), wrow.as_ptr(), acol, nb)
-                },
-            )
-        }
-        GgmlType::NVFP4_ROWS => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_nvfp4_q82x4_avx2::<NV_ROWS>(wrow.as_ptr(), wrow.as_ptr(), acol, nb) })
-        }
-        GgmlType::IQ4_NL => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_iq4nl_q82x4_avx2(wrow, acol, nb) })
-        }
-        GgmlType::IQ4_XS => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_iq4xs_q8k_avx2(wrow, acol, nb) })
-        }
-        GgmlType::Q3_K => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_q3k_q8k_avx2(wrow, acol, nb) })
-        }
-        GgmlType::Q2_0 => {
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { dot_q2f0_q8f0_avx2(wrow, acol, nb) })
-        }
-        // check_row refused a type with neither a kernel nor an entry.
-        other => {
-            let e = generic::entry(other)
-                .expect("check_row named a type with neither a hand kernel nor an entry");
-            // SAFETY: asserted just above; lengths validated by check_row.
-            Ok(unsafe { e.dot_avx2(wrow, acol, nb) })
-        }
-    }
+    // SAFETY: asserted just above; lengths validated by check_row.
+    Ok(unsafe { dot_row_avx2_inner(w, wrow, acol, nb) })
 }
 
 /// The most activation columns one [`dot_row_cols`] call takes: the tile
@@ -951,56 +813,52 @@ pub fn dot_row_cols(
     Ok(())
 }
 
+/// The `C`-column tile of `kind` over pre-extracted column pointers.
+///
+/// # Safety
+/// `tile_kind` returned `Some(kind)` for the current CPU, `wrow` holds `nb`
+/// blocks of `kind`, and every pointer in `cols` addresses at least the
+/// activation bytes `nb` blocks require.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn tile_ptrs<const C: usize>(
+    kind: TileKind,
+    wrow: &[u8],
+    cols: &[*const u8; C],
+    nb: usize,
+) -> [f32; C] {
+    // SAFETY: caller verified CPU features via `tile_kind` and buffer lengths via `check_row`.
+    unsafe {
+        match kind {
+            TileKind::Q3K => dot_q3k_q8k_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Q4K => dot_q45k_q82x4_tile_avx2::<C, false>(wrow, cols, nb),
+            TileKind::Q5K => dot_q45k_q82x4_tile_avx2::<C, true>(wrow, cols, nb),
+            TileKind::Q6K => dot_q6k_q82x4_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Q51 => dot_q5f1_q82x4_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Q80 => dot_q8f0_q82x4_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Iq3Xxs => dot_iq3xxs_q8k_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Q2K => dot_q2k_q8k_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Iq2Xs => dot_iq2xs_q8k_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Iq2S => generic::dot_q8k_tile_avx2::<generic::Iq2s, C>(wrow, cols, nb),
+            TileKind::Iq2Xxs => dot_iq2xxs_q8k_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Iq1s => dot_iq1s_q8k_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Iq1m => dot_iq1m_q8k_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Iq3S => dot_iq3s_q8k_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Iq4Xs => dot_iq4xs_q8k_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Iq4Nl => dot_iq4nl_q82x4_tile_avx2::<C>(wrow, cols, nb),
+            TileKind::Mxfp4 => dot_mxfp4_q82x4_tile_avx2::<C>(wrow, cols, nb),
+        }
+    }
+}
+
 /// The `C`-column tile of `kind` over validated inputs: `acols` holds `C`
 /// columns of at least the activation bytes `nb` blocks need, `wrow` the
 /// row's `nb` blocks, `out` `C` values.
 #[cfg(target_arch = "x86_64")]
 fn tile<const C: usize>(kind: TileKind, wrow: &[u8], acols: &[&[u8]], nb: usize, out: &mut [f32]) {
     let cols: [*const u8; C] = std::array::from_fn(|j| acols[j].as_ptr());
-    let v = match kind {
-        // SAFETY: tile_kind saw AVX2+F16C; check_row sized the row and every
-        // column for nb super-blocks.
-        TileKind::Q3K => unsafe { dot_q3k_q8k_tile_avx2::<C>(wrow, &cols, nb) },
-        // SAFETY: tile_kind saw AVX2+FMA+F16C; check_row sized the row and
-        // every column for nb blocks.
-        TileKind::Q4K => unsafe { dot_q45k_q82x4_tile_avx2::<C, false>(wrow, &cols, nb) },
-        // SAFETY: as the Q4_K arm.
-        TileKind::Q5K => unsafe { dot_q45k_q82x4_tile_avx2::<C, true>(wrow, &cols, nb) },
-        // SAFETY: as the Q4_K arm.
-        TileKind::Q6K => unsafe { dot_q6k_q82x4_tile_avx2::<C>(wrow, &cols, nb) },
-        // SAFETY: tile_kind saw AVX2+FMA+F16C; check_row sized the row for nb
-        // blocks and every column for nb blocks' x4 groups and q8_2 tails.
-        TileKind::Q51 => unsafe { dot_q5f1_q82x4_tile_avx2::<C>(wrow, &cols, nb) },
-        // SAFETY: as the Q5_1 arm.
-        TileKind::Q80 => unsafe { dot_q8f0_q82x4_tile_avx2::<C>(wrow, &cols, nb) },
-        // SAFETY: tile_kind saw AVX2+FMA+F16C; check_row sized the row for nb
-        // blocks and every column for nb Q8_K blocks.
-        TileKind::Iq3Xxs => unsafe { dot_iq3xxs_q8k_tile_avx2::<C>(wrow, &cols, nb) },
-        // SAFETY: as the IQ3_XXS arm.
-        TileKind::Q2K => unsafe { dot_q2k_q8k_tile_avx2::<C>(wrow, &cols, nb) },
-        // SAFETY: as the IQ3_XXS arm.
-        TileKind::Iq2Xs => unsafe { dot_iq2xs_q8k_tile_avx2::<C>(wrow, &cols, nb) },
-        // SAFETY: tile_kind saw AVX2+FMA (the generic kernels' ISA); check_row sized the row
-        // for nb blocks and every column for nb Q8_K blocks.
-        TileKind::Iq2S => unsafe {
-            generic::dot_q8k_tile_avx2::<generic::Iq2s, C>(wrow, &cols, nb)
-        },
-        // SAFETY: as the IQ3_XXS arm.
-        TileKind::Iq2Xxs => unsafe { dot_iq2xxs_q8k_tile_avx2::<C>(wrow, &cols, nb) },
-        // SAFETY: as the IQ3_XXS arm.
-        TileKind::Iq1s => unsafe { dot_iq1s_q8k_tile_avx2::<C>(wrow, &cols, nb) },
-        // SAFETY: as the IQ3_XXS arm.
-        TileKind::Iq1m => unsafe { dot_iq1m_q8k_tile_avx2::<C>(wrow, &cols, nb) },
-        // SAFETY: as the IQ3_XXS arm.
-        TileKind::Iq3S => unsafe { dot_iq3s_q8k_tile_avx2::<C>(wrow, &cols, nb) },
-        // SAFETY: as the IQ3_XXS arm.
-        TileKind::Iq4Xs => unsafe { dot_iq4xs_q8k_tile_avx2::<C>(wrow, &cols, nb) },
-        // SAFETY: as the Q5_1 arm.
-        TileKind::Iq4Nl => unsafe { dot_iq4nl_q82x4_tile_avx2::<C>(wrow, &cols, nb) },
-        // SAFETY: tile_kind saw AVX2+FMA; check_row sized the row for nb blocks
-        // and every column for nb blocks' x4 groups and q8_2 tails.
-        TileKind::Mxfp4 => unsafe { dot_mxfp4_q82x4_tile_avx2::<C>(wrow, &cols, nb) },
-    };
+    // SAFETY: tile_kind saw the required ISA; check_row sized wrow and every column for nb blocks.
+    let v = unsafe { tile_ptrs::<C>(kind, wrow, &cols, nb) };
     out.copy_from_slice(&v);
 }
 
@@ -1134,6 +992,179 @@ fn wide_iq1s(wrow: &[u8], acols: &[&[u8]], nb: usize, out: &mut [f32]) {
 #[cfg(not(target_arch = "x86_64"))]
 fn wide_iq1s(_: &[u8], _: &[&[u8]], _: usize, _: &mut [f32]) {
     unreachable!("no qdot wide kernel off x86_64")
+}
+
+/// Chunked row dot product: dots `nrows` contiguous weight rows (`wbytes`, each
+/// `row_bytes` wide) against `1..=WIDE_COLS` quantized activation columns
+/// `acols`, writing `dot_row(w, wrow_r, acols[j], k) * scale` into
+/// `out_cols[j][r]`, bit for bit.
+///
+/// Validates shapes, resolves ISA features and `q4k_avx512`, and builds the
+/// column pointer array once for the entire row chunk instead of per row.
+pub fn dot_rows_cols(
+    w: GgmlType,
+    wbytes: &[u8],
+    row_bytes: usize,
+    acols: &[&[u8]],
+    k: usize,
+    scale: f32,
+    out_cols: &mut [&mut [f32]],
+) -> Result<(), QdotError> {
+    let c = acols.len();
+    if c == 0 || c > WIDE_COLS || out_cols.len() != c {
+        return Err(QdotError::WideShape {
+            cols: c,
+            outs: out_cols.len(),
+        });
+    }
+    let nrows = out_cols[0].len();
+    assert!(
+        out_cols.iter().all(|o| o.len() == nrows),
+        "dot_rows_cols: output column length mismatch"
+    );
+    assert_eq!(
+        wbytes.len(),
+        nrows * row_bytes,
+        "dot_rows_cols: weight slice length vs nrows * row_bytes"
+    );
+    let mut nb = 0;
+    for a in acols {
+        nb = check_row(w, row_bytes, a.len(), k)?;
+    }
+    if nrows == 0 {
+        return Ok(());
+    }
+    if c == 1 {
+        dot_rows_one(w, wbytes, row_bytes, acols[0], nb, scale, out_cols[0]);
+        return Ok(());
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_wide(w) {
+        let cols = wide_col_ptrs(acols);
+        let mut tmp = [0.0f32; WIDE_COLS];
+        for (r, wrow) in wbytes.chunks_exact(row_bytes).enumerate() {
+            match w {
+                // SAFETY: has_wide saw AVX2+FMA+F16C; check_row sized wrow and every column for nb blocks.
+                GgmlType::IQ2_XXS => unsafe {
+                    dot_iq2xxs_q8k_wide_avx2(wrow, &cols[..c], nb, &mut tmp[..c]);
+                },
+                // SAFETY: as IQ2_XXS.
+                GgmlType::IQ1_S => unsafe {
+                    dot_iq1s_q8k_wide_avx2(wrow, &cols[..c], nb, &mut tmp[..c]);
+                },
+                _ => unreachable!("has_wide holds {w:?}, which has no qdot wide kernel"),
+            }
+            for (dst, &val) in out_cols.iter_mut().zip(&tmp[..c]) {
+                dst[r] = val * scale;
+            }
+        }
+        return Ok(());
+    }
+    for (ac, oc) in acols.chunks(TILE_COLS).zip(out_cols.chunks_mut(TILE_COLS)) {
+        if ac.len() == 1 {
+            dot_rows_one(w, wbytes, row_bytes, ac[0], nb, scale, oc[0]);
+            continue;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(kind) = tile_kind(w) {
+            macro_rules! run_rows_tile {
+                ($fn:ident $(, $kind:expr)?) => {
+                    match ac.len() {
+                        2 => $fn::<2>($($kind,)? wbytes, row_bytes, ac, nb, scale, oc),
+                        3 => $fn::<3>($($kind,)? wbytes, row_bytes, ac, nb, scale, oc),
+                        4 => $fn::<4>($($kind,)? wbytes, row_bytes, ac, nb, scale, oc),
+                        5 => $fn::<5>($($kind,)? wbytes, row_bytes, ac, nb, scale, oc),
+                        6 => $fn::<6>($($kind,)? wbytes, row_bytes, ac, nb, scale, oc),
+                        7 => $fn::<7>($($kind,)? wbytes, row_bytes, ac, nb, scale, oc),
+                        _ => $fn::<8>($($kind,)? wbytes, row_bytes, ac, nb, scale, oc),
+                    }
+                };
+            }
+            if matches!(kind, TileKind::Q4K) && q4k_avx512() {
+                run_rows_tile!(tile_rows_q4k_avx512);
+            } else {
+                run_rows_tile!(tile_rows, kind);
+            }
+            continue;
+        }
+        for (a, o) in ac.iter().zip(oc.iter_mut()) {
+            dot_rows_one(w, wbytes, row_bytes, a, nb, scale, o);
+        }
+    }
+    Ok(())
+}
+
+/// One-column chunked dot over validated rows (`wbytes.len() == out.len() * row_bytes`).
+fn dot_rows_one(
+    w: GgmlType,
+    wbytes: &[u8],
+    row_bytes: usize,
+    acol: &[u8],
+    nb: usize,
+    scale: f32,
+    out: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_features(w) {
+        if w == GgmlType::Q4_K && q4k_avx512() {
+            let ptr = [acol.as_ptr()];
+            for (wrow, o) in wbytes.chunks_exact(row_bytes).zip(out.iter_mut()) {
+                // SAFETY: q4k_avx512 saw AVX-512 F+BW+VNNI and AVX2+FMA+F16C; check_row validated lengths.
+                *o = unsafe { dot_q4k_q82x4_tile_avx512::<1>(wrow, &ptr, nb) }[0] * scale;
+            }
+            return;
+        }
+        for (wrow, o) in wbytes.chunks_exact(row_bytes).zip(out.iter_mut()) {
+            // SAFETY: has_features(w) was just detected; check_row validated lengths.
+            *o = unsafe { dot_row_avx2_inner(w, wrow, acol, nb) } * scale;
+        }
+        return;
+    }
+    if w == GgmlType::Q4_K {
+        let _ = q4k_avx512();
+    }
+    for (wrow, o) in wbytes.chunks_exact(row_bytes).zip(out.iter_mut()) {
+        *o = dot_row_scalar_ty(w, wrow, acol, nb) * scale;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn tile_rows<const C: usize>(
+    kind: TileKind,
+    wbytes: &[u8],
+    row_bytes: usize,
+    acols: &[&[u8]],
+    nb: usize,
+    scale: f32,
+    out_cols: &mut [&mut [f32]],
+) {
+    let cols: [*const u8; C] = std::array::from_fn(|j| acols[j].as_ptr());
+    for (r, wrow) in wbytes.chunks_exact(row_bytes).enumerate() {
+        // SAFETY: tile_kind saw the required ISA; check_row sized wrow and every column for nb blocks.
+        let v = unsafe { tile_ptrs::<C>(kind, wrow, &cols, nb) };
+        for (dst, val) in out_cols.iter_mut().zip(v) {
+            dst[r] = val * scale;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn tile_rows_q4k_avx512<const C: usize>(
+    wbytes: &[u8],
+    row_bytes: usize,
+    acols: &[&[u8]],
+    nb: usize,
+    scale: f32,
+    out_cols: &mut [&mut [f32]],
+) {
+    let cols: [*const u8; C] = std::array::from_fn(|j| acols[j].as_ptr());
+    for (r, wrow) in wbytes.chunks_exact(row_bytes).enumerate() {
+        // SAFETY: q4k_avx512 saw AVX-512 F+BW+VNNI and AVX2+FMA+F16C; check_row validated lengths.
+        let v = unsafe { dot_q4k_q82x4_tile_avx512::<C>(wrow, &cols, nb) };
+        for (dst, val) in out_cols.iter_mut().zip(v) {
+            dst[r] = val * scale;
+        }
+    }
 }
 
 /// Rows one group of the row-lane Q3_K layout interleaves ([`repack_q3k_r8`]).
@@ -11443,6 +11474,53 @@ pub fn has_dot_f32(k: usize) -> bool {
     k > 0 && k.is_multiple_of(8)
 }
 
+/// Chunked F32 row dot product: writes `dot_f32(wrow_r, x) * scale` into
+/// `out[r]` for every row in `wbytes`, checking CPU features once for the
+/// whole chunk. Returns `false` if `x.len()` is not accepted by [`has_dot_f32`].
+pub fn dot_f32_rows(
+    wbytes: &[u8],
+    row_bytes: usize,
+    x: &[f32],
+    scale: f32,
+    out: &mut [f32],
+) -> bool {
+    if !has_dot_f32(x.len()) {
+        return false;
+    }
+    assert_eq!(row_bytes, x.len() * 4, "dot_f32_rows: row_bytes vs x.len()");
+    assert_eq!(
+        wbytes.len(),
+        out.len() * row_bytes,
+        "dot_f32_rows: weight bytes vs out.len() * row_bytes"
+    );
+    if out.is_empty() {
+        return true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2+FMA were just detected; lengths checked above.
+        unsafe { dot_f32_rows_avx2(wbytes, row_bytes, x, scale, out) };
+        return true;
+    }
+    for (wrow, o) in wbytes.chunks_exact(row_bytes).zip(out.iter_mut()) {
+        *o = dot_f32_scalar(wrow, x) * scale;
+    }
+    true
+}
+
+fn dot_f32_scalar(wrow: &[u8], x: &[f32]) -> f32 {
+    let (w, _) = wrow.as_chunks::<4>();
+    let w = |i: usize| f32::from_le_bytes(w[i]);
+    let mut acc: [f32; 8] = std::array::from_fn(|l| x[l] * w(l));
+    for i in 1..x.len() / 8 {
+        for (l, a) in acc.iter_mut().enumerate() {
+            *a = x[i * 8 + l].mul_add(w(i * 8 + l), *a);
+        }
+    }
+    let s: [f32; 4] = std::array::from_fn(|l| acc[l] + acc[l + 4]);
+    (s[0] + s[2]) + (s[1] + s[3])
+}
+
 pub fn dot_f32(wrow: &[u8], x: &[f32]) -> Option<f32> {
     assert_eq!(
         wrow.len(),
@@ -11461,16 +11539,41 @@ pub fn dot_f32(wrow: &[u8], x: &[f32]) -> Option<f32> {
     if x.is_empty() || !x.len().is_multiple_of(8) {
         return None;
     }
-    let (w, _) = wrow.as_chunks::<4>();
-    let w = |i: usize| f32::from_le_bytes(w[i]);
-    let mut acc: [f32; 8] = std::array::from_fn(|l| x[l] * w(l));
-    for i in 1..x.len() / 8 {
-        for (l, a) in acc.iter_mut().enumerate() {
-            *a = x[i * 8 + l].mul_add(w(i * 8 + l), *a);
+    Some(dot_f32_scalar(wrow, x))
+}
+
+/// # Safety
+/// The CPU must support AVX2 and FMA. `x` must be non-empty with a length that
+/// is a multiple of eight, `row_bytes == 4 * x.len()`, and `wbytes.len() == out.len() * row_bytes`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_f32_rows_avx2(
+    wbytes: &[u8],
+    row_bytes: usize,
+    x: &[f32],
+    scale: f32,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let nb = x.len() / 8;
+    let xp = x.as_ptr();
+    for (wrow, o) in wbytes.chunks_exact(row_bytes).zip(out.iter_mut()) {
+        let w = wrow.as_ptr() as *const f32;
+        // SAFETY: `i * 8 + 8 <= x.len()` and `wrow` is four bytes per element;
+        // unaligned loads on little-endian x86_64 read the row's f32s.
+        unsafe {
+            let mut acc = _mm256_mul_ps(_mm256_loadu_ps(xp), _mm256_loadu_ps(w));
+            for i in 1..nb {
+                let yv = _mm256_loadu_ps(xp.add(i * 8));
+                let xv = _mm256_loadu_ps(w.add(i * 8));
+                acc = _mm256_fmadd_ps(yv, xv, acc);
+            }
+            let mut s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+            s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            s = _mm_add_ss(s, _mm_movehdup_ps(s));
+            *o = _mm_cvtss_f32(s) * scale;
         }
     }
-    let s: [f32; 4] = std::array::from_fn(|l| acc[l] + acc[l + 4]);
-    Some((s[0] + s[2]) + (s[1] + s[3]))
 }
 
 /// # Safety
