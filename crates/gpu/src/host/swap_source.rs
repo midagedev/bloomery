@@ -67,7 +67,7 @@ use model::r8file::{R8Pair, Sidecar};
 use runtime::swaprule::KeptRows;
 
 use super::HostExperts;
-use super::nvtier::NvTier;
+use super::nvtier::{DirectPart, DirectScratch, NvTier};
 use super::swap::{
     BoundaryAt, Filled, Freed, MachineCfg, Nvfp4From, PassReport, Piece, ResetReport, Residency,
     SwapSource, Transform,
@@ -1264,9 +1264,9 @@ impl FileSwap {
     }
 
     /// Matrix `id` of the stack `t` a checkpoint folder locates, its codes
-    /// and its block scales: the arena's slot when it holds the id filled
-    /// under the lane's open read (the codes, then the scales the fill moved
-    /// after them), else where the folder keeps them
+    /// and its block scales: the arena's slot when `mode` reads the arena and
+    /// it holds the id filled under the lane's open read (the codes, then the
+    /// scales the fill moved after them), else where the folder keeps them
     /// ([`gguf::Split::matrix`]). A slot of another length is refused by
     /// name as `what`'s.
     fn matrix(
@@ -1275,6 +1275,7 @@ impl FileSwap {
         layer: usize,
         id: u32,
         t: &ModelTensor,
+        mode: SourceRead,
     ) -> Result<(&[u8], &[u8]), GpuError> {
         let m = self
             .pair
@@ -1282,7 +1283,11 @@ impl FileSwap {
             .split()
             .matrix(&t.name, id as usize)
             .map_err(|e| GpuError::plan(what, e))?;
-        let Some(slot) = self.slot_of(layer, id, t)? else {
+        let slot = match mode {
+            SourceRead::ArenaOrMapping => self.slot_of(layer, id, t)?,
+            SourceRead::MappingOnly => None,
+        };
+        let Some(slot) = slot else {
             return Ok((m.codes, m.block_scales));
         };
         slot.split_at_checked(m.codes.len())
@@ -1359,16 +1364,25 @@ impl FileSwap {
 
     /// The `per` bytes of layer `layer`'s expert `id` in stack `t` as the
     /// host's source holds them, one run: the r8 sidecar's when it holds the
-    /// stack, else the arena's slot when it holds the id filled under the
-    /// lane's open read (the file's bytes), else the file's.
-    fn run(&self, layer: usize, id: u32, t: &ModelTensor, per: usize) -> Result<&[u8], GpuError> {
+    /// stack, else the arena's slot when `mode` reads the arena and it holds
+    /// the id filled under the lane's open read (the file's bytes), else the
+    /// file's.
+    fn run(
+        &self,
+        layer: usize,
+        id: u32,
+        t: &ModelTensor,
+        per: usize,
+        mode: SourceRead,
+    ) -> Result<&[u8], GpuError> {
         const WHAT: &str = "FileSwap::source";
         let side = self.sidecar_of(t);
         // A part the sidecar does not hold, of an id the arena's slot holds
         // filled under the lane's open read: the slot's bytes, which are the
         // file's. The sidecar's bytes are not the arena's, so its parts read
         // the sidecar as they always did.
-        if side.is_none()
+        if mode == SourceRead::ArenaOrMapping
+            && side.is_none()
             && let Some(bytes) = self.slot_of(layer, id, t)?
         {
             if bytes.len() != per {
@@ -1438,6 +1452,132 @@ impl FileSwap {
             )
         })
     }
+
+    /// Resolve part `part` of layer `layer`'s expert `id`, either through the
+    /// arena slot when pinned ([`SourceRead::ArenaOrMapping`]) or directly from
+    /// the file/sidecar mapping ([`SourceRead::MappingOnly`]).
+    fn piece_of(
+        &self,
+        layer: usize,
+        id: u32,
+        part: usize,
+        mode: SourceRead,
+    ) -> Result<Piece<'_>, GpuError> {
+        const WHAT: &str = "FileSwap::source";
+        let p = self.layer(layer, WHAT)?;
+        let (per, &(stack, plane)) = p
+            .parts
+            .get(part)
+            .zip(p.of.get(part))
+            .ok_or_else(|| GpuError::shape(WHAT, format!("part {part} of an expert")))?;
+        let per = *per;
+        let t = &p.tensors[stack];
+        let (bytes, transform) = match plane {
+            Plane::Whole => (
+                Some(self.run(layer, id, t, per, mode)?),
+                Transform::Identity,
+            ),
+            Plane::Half(h) => {
+                let run = self.run(layer, id, t, file_part(t, self.experts), mode)?;
+                (
+                    Some(half_of(WHAT, (layer, id), run, (h, per))?),
+                    Transform::Identity,
+                )
+            }
+            Plane::Scale => (
+                p.scales[stack].get(4 * id as usize..4 * id as usize + 4),
+                Transform::Identity,
+            ),
+            Plane::Codes | Plane::BlockScales if t.ty == GgmlType::NVFP4 => {
+                let run = self.run(layer, id, t, file_part(t, self.experts), mode)?;
+                let from = Nvfp4From::Blocks;
+                match plane {
+                    Plane::Codes => (Some(run), Transform::Nvfp4Codes(from)),
+                    _ => (Some(run), Transform::Ue4m3Scales(from)),
+                }
+            }
+            Plane::Codes | Plane::BlockScales => {
+                let (codes, block_scales) = self.matrix(WHAT, layer, id, t, mode)?;
+                let from = Nvfp4From::Plane;
+                match plane {
+                    Plane::Codes => (Some(codes), Transform::Nvfp4Codes(from)),
+                    _ => (Some(block_scales), Transform::Ue4m3Scales(from)),
+                }
+            }
+        };
+        match bytes.map(|bytes| Piece { bytes, transform }) {
+            Some(piece) if piece.target_len() == Some(per) => Ok(piece),
+            got => Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "layer {layer} expert {id}: {plane:?} of {} is {} source bytes ({transform:?}), \
+                     the part {per}",
+                    t.name,
+                    got.map_or(0, |p| p.bytes.len())
+                ),
+            )),
+        }
+    }
+
+    /// Stage one part of an unfilled NVMe expert directly from `tier`'s
+    /// [`DirectFile`](engram::direct::DirectFile) handles when the arena owns
+    /// its stack; scales, sidecar stacks, and any stack the arena does not hold
+    /// fall back to [`FileSwap::piece_of`] in mapping mode.
+    fn stage_unfilled_part(
+        &self,
+        tier: &NvTier,
+        (layer, id, part): (usize, u32, usize),
+        dst: &mut [u8],
+        scratch: &mut DirectScratch,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "FileSwap::stage_expert";
+        let p = self.layer(layer, WHAT)?;
+        let (per, &(stack, plane)) = p
+            .parts
+            .get(part)
+            .zip(p.of.get(part))
+            .ok_or_else(|| GpuError::shape(WHAT, format!("part {part} of an expert")))?;
+        let per = *per;
+        let t = &p.tensors[stack];
+        let direct = match plane {
+            Plane::Scale => None,
+            _ if self.sidecar_of(t).is_some() => None,
+            Plane::Whole => Some((DirectPart::Codes, Transform::Identity)),
+            Plane::Half(h) => Some((
+                DirectPart::CodesSlice {
+                    off: h * per,
+                    len: per,
+                },
+                Transform::Identity,
+            )),
+            Plane::Codes if t.ty == GgmlType::NVFP4 => {
+                Some((DirectPart::Codes, Transform::Nvfp4Codes(Nvfp4From::Blocks)))
+            }
+            Plane::BlockScales if t.ty == GgmlType::NVFP4 => {
+                Some((DirectPart::Codes, Transform::Ue4m3Scales(Nvfp4From::Blocks)))
+            }
+            Plane::Codes => Some((DirectPart::Codes, Transform::Nvfp4Codes(Nvfp4From::Plane))),
+            Plane::BlockScales => Some((
+                DirectPart::BlockScales,
+                Transform::Ue4m3Scales(Nvfp4From::Plane),
+            )),
+        };
+        if let Some((direct_part, transform)) = direct
+            && tier.read_direct_part((layer, id), &t.name, direct_part, transform, dst, scratch)?
+        {
+            return Ok(());
+        }
+        let piece = self.piece_of(layer, id, part, SourceRead::MappingOnly)?;
+        piece.transform.apply(piece.bytes, dst)
+    }
+}
+
+/// Whether [`FileSwap::piece_of`] checks a pinned NVMe arena slot first or
+/// reads directly from the host/sidecar mapping.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceRead {
+    ArenaOrMapping,
+    MappingOnly,
 }
 
 impl SwapSource for FileSwap {
@@ -1461,57 +1601,60 @@ impl SwapSource for FileSwap {
     /// with the transform that makes it the card plane's bytes ([`Plane`]); a
     /// stack read whole reads its run as it is.
     fn source(&self, layer: usize, id: u32, part: usize) -> Result<Piece<'_>, GpuError> {
-        const WHAT: &str = "FileSwap::source";
-        let p = self.layer(layer, WHAT)?;
-        let (per, &(stack, plane)) = p
-            .parts
-            .get(part)
-            .zip(p.of.get(part))
-            .ok_or_else(|| GpuError::shape(WHAT, format!("part {part} of an expert")))?;
-        let per = *per;
-        let t = &p.tensors[stack];
-        let (bytes, transform) = match plane {
-            Plane::Whole => (Some(self.run(layer, id, t, per)?), Transform::Identity),
-            Plane::Half(h) => {
-                let run = self.run(layer, id, t, file_part(t, self.experts))?;
-                (
-                    Some(half_of(WHAT, (layer, id), run, (h, per))?),
-                    Transform::Identity,
-                )
-            }
-            Plane::Scale => (
-                p.scales[stack].get(4 * id as usize..4 * id as usize + 4),
-                Transform::Identity,
-            ),
-            Plane::Codes | Plane::BlockScales if t.ty == GgmlType::NVFP4 => {
-                let run = self.run(layer, id, t, file_part(t, self.experts))?;
-                let from = Nvfp4From::Blocks;
-                match plane {
-                    Plane::Codes => (Some(run), Transform::Nvfp4Codes(from)),
-                    _ => (Some(run), Transform::Ue4m3Scales(from)),
-                }
-            }
-            Plane::Codes | Plane::BlockScales => {
-                let (codes, block_scales) = self.matrix(WHAT, layer, id, t)?;
-                let from = Nvfp4From::Plane;
-                match plane {
-                    Plane::Codes => (Some(codes), Transform::Nvfp4Codes(from)),
-                    _ => (Some(block_scales), Transform::Ue4m3Scales(from)),
-                }
-            }
-        };
-        match bytes.map(|bytes| Piece { bytes, transform }) {
-            Some(piece) if piece.target_len() == Some(per) => Ok(piece),
-            got => Err(GpuError::shape(
+        self.piece_of(layer, id, part, SourceRead::ArenaOrMapping)
+    }
+
+    /// Stage every part of layer `layer`'s expert `id` into `dst`. When the
+    /// NVMe tier serves `id`, filled slots are pinned and read from the arena
+    /// while unfilled experts bypass the file mapping and read straight from
+    /// the tier's direct handles ([`NvTier::read_direct_part`]).
+    fn stage_expert(
+        &self,
+        layer: usize,
+        id: u32,
+        dst: &mut [u8],
+        scratch: &mut DirectScratch,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "FileSwap::stage_expert";
+        let parts = self.part_bytes(layer);
+        let total: usize = parts.iter().sum();
+        if dst.len() != total {
+            return Err(GpuError::shape(
                 WHAT,
                 format!(
-                    "layer {layer} expert {id}: {plane:?} of {} is {} source bytes ({transform:?}), \
-                     the part {per}",
-                    t.name,
-                    got.map_or(0, |p| p.bytes.len())
+                    "layer {layer} expert {id}: staging buffer of {} B for parts totaling {total} B",
+                    dst.len()
                 ),
-            )),
+            ));
         }
+        let Some(tier) = self.tier_serving(layer, id) else {
+            let mut at = 0usize;
+            for (part, &want) in parts.iter().enumerate() {
+                let piece = self.piece_of(layer, id, part, SourceRead::MappingOnly)?;
+                piece
+                    .transform
+                    .apply(piece.bytes, &mut dst[at..at + want])?;
+                at += want;
+            }
+            return Ok(());
+        };
+        let pinned = tier.open_direct_read(layer, id)?;
+        let copied = (|| {
+            let mut at = 0usize;
+            for (part, &want) in parts.iter().enumerate() {
+                let slice = &mut dst[at..at + want];
+                if pinned {
+                    let piece = self.piece_of(layer, id, part, SourceRead::ArenaOrMapping)?;
+                    piece.transform.apply(piece.bytes, slice)?;
+                } else {
+                    self.stage_unfilled_part(tier, (layer, id, part), slice, scratch)?;
+                }
+                at += want;
+            }
+            Ok(())
+        })();
+        let released = tier.end_direct_read(layer, id, pinned);
+        copied.and(released)
     }
 
     /// The read-ahead hint of a lent expert (`SwapSource::advise`): each run
@@ -1706,6 +1849,15 @@ impl SwapSource for FileSwap {
     /// An id the arena serves: the tier pages it.
     fn paged(&self, layer: usize, id: u32) -> bool {
         self.tier_serving(layer, id).is_some()
+    }
+
+    /// Host-segment experts and NVMe experts currently filled in the arena can
+    /// stage from RAM without a drive read.
+    fn fast_stage(&self, layer: usize, id: u32) -> bool {
+        match self.tier_serving(layer, id) {
+            Some(tier) => tier.slot_filled(layer, id),
+            None => true,
+        }
     }
 
     /// An id the arena serves goes to the card holding no slot: its slot is

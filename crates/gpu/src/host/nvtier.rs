@@ -122,6 +122,7 @@ use model::placement::{
 use model::r8file::R8Source;
 
 use super::arena_leg::LegOff;
+use super::swap::Transform;
 use crate::GpuError;
 
 const _: () = assert!(model::placement::STEP_PORT_COLUMNS == model::ops::DEFER_MAX_COLS);
@@ -134,6 +135,45 @@ pub use reader::{KindStats, ReaderStats};
 /// drive's rate stops rising near it; a deeper queue puts more reads in
 /// flight and no more bytes through.
 pub(crate) const NVTIER_FILL_THREADS: usize = 16;
+
+/// Maximum aligned span read in one direct-staging chunk (2 MiB): keeps each
+/// fill thread's scratch small enough to stay hot in L3 while amortising each
+/// `O_DIRECT` / `FILE_FLAG_NO_BUFFERING` syscall.
+pub(crate) const DIRECT_STAGE_CHUNK: usize = 2 << 20;
+const _: () = assert!(DIRECT_STAGE_CHUNK.is_multiple_of(DIRECT_ALIGN));
+
+/// Reusable [`DIRECT_ALIGN`]-aligned scratch buffer owned by one staging fill
+/// thread so direct reads of unfilled NVMe parts neither touch the file mapping
+/// nor allocate per job.
+#[derive(Default)]
+pub struct DirectScratch {
+    buf: Vec<std::mem::MaybeUninit<u8>>,
+}
+
+impl DirectScratch {
+    /// A [`DIRECT_ALIGN`]-aligned slice of `len` uninitialized bytes, growing
+    /// the backing storage once to the largest requested span.
+    pub(crate) fn slice_mut(&mut self, len: usize) -> &mut [std::mem::MaybeUninit<u8>] {
+        let want = len.saturating_add(DIRECT_ALIGN);
+        if self.buf.len() < want {
+            self.buf.resize(want, std::mem::MaybeUninit::uninit());
+        }
+        let off = self.buf.as_ptr().align_offset(DIRECT_ALIGN);
+        &mut self.buf[off..off + len]
+    }
+}
+
+/// Which file run of a stack's [`PartRange`] a direct lane read fetches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectPart {
+    /// The stack's whole codes run.
+    Codes,
+    /// Sub-range `[off, off + len)` inside the stack's codes run (a fused
+    /// gate·up stack's half).
+    CodesSlice { off: usize, len: usize },
+    /// A checkpoint folder matrix's block-scales run.
+    BlockScales,
+}
 
 /// How long the tier's drop waits for the reader's threads to leave their
 /// reads.
@@ -1606,6 +1646,11 @@ pub struct NvTierStats {
     /// Lane reads of an id the arena serves that opened it unfilled and read
     /// the model file's mapping, each queuing a drop at its end.
     pub mapping_reads: u64,
+    /// Lane reads of an id the arena serves that opened it unfilled and staged
+    /// its parts directly from the tier's [`DirectFile`] handles, bypassing the
+    /// file mapping and queuing no drop; and the part bytes read that way.
+    pub direct_reads: u64,
+    pub direct_bytes: u64,
     /// Slots freed because the id went to the card ([`NvTier::release`]), and
     /// the releases of an id the arena held no filled slot of.
     pub releases: u64,
@@ -1658,6 +1703,8 @@ struct Stats {
     slot_reads: AtomicU64,
     slot_parts: AtomicU64,
     mapping_reads: AtomicU64,
+    direct_reads: AtomicU64,
+    direct_bytes: AtomicU64,
     releases: AtomicU64,
     release_misses: AtomicU64,
     union_small: AtomicU64,
@@ -2594,6 +2641,8 @@ impl NvTier {
             slot_reads: s.slot_reads.load(Ordering::Relaxed),
             slot_parts: s.slot_parts.load(Ordering::Relaxed),
             mapping_reads: s.mapping_reads.load(Ordering::Relaxed),
+            direct_reads: s.direct_reads.load(Ordering::Relaxed),
+            direct_bytes: s.direct_bytes.load(Ordering::Relaxed),
             releases: s.releases.load(Ordering::Relaxed),
             release_misses: s.release_misses.load(Ordering::Relaxed),
             union_small: s.union_small.load(Ordering::Relaxed),
@@ -2750,6 +2799,141 @@ impl NvTier {
         } else {
             Ok(())
         }
+    }
+
+    /// Open layer `layer`'s expert `id` for a pinned staging lane that reads
+    /// unfilled NVMe experts directly through [`DirectFile`] instead of the
+    /// file mapping.
+    ///
+    /// When the arena holds `id` filled, its slot is pinned against the LRU
+    /// under the books' lock until [`NvTier::end_direct_read`] (returns `true`,
+    /// so [`NvTier::staged_slot`] lends its bytes). When `id` is unfilled,
+    /// nothing is pinned, no drop-queue lock is taken, and no page of the file
+    /// mapping is touched (returns `false`, and [`NvTier::read_direct_part`]
+    /// reads its parts directly from the tier's handles). Returns `false` for
+    /// an id in the plan's host segment.
+    pub fn open_direct_read(&self, layer: usize, id: u32) -> Result<bool, GpuError> {
+        const WHAT: &str = "NvTier::open_direct_read";
+        let arena = self.arena_of(layer, WHAT)?;
+        if arena.host.contains(&id) {
+            return Ok(false);
+        }
+        let _books = self.books.lock().unwrap_or_else(|e| e.into_inner());
+        if id >= arena.n_expert {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "layer {layer} expert {id} is past the {} experts",
+                    arena.n_expert
+                ),
+            ));
+        }
+        if arena.filled(id).is_some() {
+            arena.open(layer, id, WHAT)?;
+            self.stats.slot_reads.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        } else {
+            self.stats.direct_reads.fetch_add(1, Ordering::Relaxed);
+            Ok(false)
+        }
+    }
+
+    /// Close a read opened by [`NvTier::open_direct_read`]: unpins the arena
+    /// slot when `pinned` is `true`, and does nothing when the read staged
+    /// directly from disk (`pinned == false`).
+    pub fn end_direct_read(&self, layer: usize, id: u32, pinned: bool) -> Result<(), GpuError> {
+        const WHAT: &str = "NvTier::end_direct_read";
+        if !pinned {
+            return Ok(());
+        }
+        let arena = self.arena_of(layer, WHAT)?;
+        if arena.host.contains(&id) {
+            return Ok(());
+        }
+        arena.close(layer, id, WHAT)
+    }
+
+    /// Read `part` of stack `stack` for layer `layer`'s unfilled expert `id`
+    /// straight from the tier's [`DirectFile`] handles, apply `transform`, and
+    /// write the result into `dst`.
+    ///
+    /// Returns `Ok(true)` when the arena owns `stack` and populated `dst`, or
+    /// `Ok(false)` when `id` is in the host segment or the arena holds no such
+    /// stack. Any I/O, short-read, alignment, or transform error is returned as
+    /// `Err` without falling back to the file mapping.
+    pub fn read_direct_part(
+        &self,
+        (layer, id): (usize, u32),
+        stack: &str,
+        part: DirectPart,
+        transform: Transform,
+        dst: &mut [u8],
+        scratch: &mut DirectScratch,
+    ) -> Result<bool, GpuError> {
+        const WHAT: &str = "NvTier::read_direct_part";
+        let arena = self.arena_of(layer, WHAT)?;
+        if arena.host.contains(&id) {
+            return Ok(false);
+        }
+        if id >= arena.n_expert {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "layer {layer} expert {id} is past the {} experts",
+                    arena.n_expert
+                ),
+            ));
+        }
+        let Some(row) = arena.names[..arena.rows].iter().position(|n| n == stack) else {
+            return Ok(false);
+        };
+        let range = arena.parts_of(id)[row];
+        let run = match part {
+            DirectPart::Codes => range.codes,
+            DirectPart::CodesSlice { off, len } => {
+                if off.checked_add(len).is_none_or(|end| end > range.codes.len) {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        format!(
+                            "layer {layer} expert {id} {stack}: slice [{off}, +{len}) past codes \
+                             run of {} B",
+                            range.codes.len
+                        ),
+                    ));
+                }
+                Run {
+                    shard: range.codes.shard,
+                    at: range.codes.at + off as u64,
+                    len,
+                }
+            }
+            DirectPart::BlockScales => range.scales.ok_or_else(|| {
+                GpuError::shape(
+                    WHAT,
+                    format!("layer {layer} expert {id} {stack}: stack holds no block-scales run"),
+                )
+            })?,
+        };
+        if transform.target_len(run.len) != Some(dst.len()) {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "layer {layer} expert {id} {stack}: {} source bytes ({transform:?}) into a \
+                     slot part of {}",
+                    run.len,
+                    dst.len()
+                ),
+            ));
+        }
+        let file = arena.file_of(run.shard, id, row);
+        read_run_direct(file, id, run, transform, dst, scratch)?;
+        let len = run.len as u64;
+        self.stats.direct_bytes.fetch_add(len, Ordering::Relaxed);
+        if !file.is_direct() {
+            self.stats.buffered_reads.fetch_add(1, Ordering::Relaxed);
+            self.stats.buffered_bytes.fetch_add(len, Ordering::Relaxed);
+        }
+        Ok(true)
     }
 
     /// Layer `layer`'s expert `id` went to the card: its slot is freed — the
@@ -3674,6 +3858,76 @@ fn read_run(mem: &ArenaMem, id: u32, run: &RunRead) -> Result<(), GpuError> {
         ));
     }
     Ok(())
+}
+
+/// Read `run` from `file` into `scratch` using [`DIRECT_ALIGN`]-aligned reads,
+/// apply `transform`, and write into `dst`. For [`Transform::Identity`], reads
+/// in [`DIRECT_STAGE_CHUNK`] (2 MiB) aligned pieces so the scratch stays small
+/// and warm in L3.
+fn read_run_direct(
+    file: &DirectFile,
+    id: u32,
+    run: Run,
+    transform: Transform,
+    dst: &mut [u8],
+    scratch: &mut DirectScratch,
+) -> Result<(), GpuError> {
+    const WHAT: &str = "NvTier::read_direct_part";
+    if run.len == 0 {
+        return Ok(());
+    }
+    if transform == Transform::Identity {
+        let mut done = 0usize;
+        while done < run.len {
+            let cur_at = run.at + done as u64;
+            let rem = run.len - done;
+            let (start, mut span, mut need) = aligned_span(cur_at, rem as u64);
+            let skew = (cur_at - start) as usize;
+            let take = if span <= DIRECT_STAGE_CHUNK {
+                rem
+            } else {
+                span = DIRECT_STAGE_CHUNK;
+                need = span;
+                span - skew
+            };
+            let window = scratch.slice_mut(span);
+            let got = file
+                .read_span_uninit(window, start)
+                .map_err(|e| GpuError::plan(WHAT, e))?;
+            if got < need {
+                return Err(GpuError::shape(
+                    WHAT,
+                    format!(
+                        "expert {id}: the run ends {got} B in, its part needs {need} B at {start}"
+                    ),
+                ));
+            }
+            // SAFETY: `read_span_uninit` initialized `got >= need == skew + take`
+            // bytes of `window`, so `[skew, skew + take)` is initialized.
+            let src =
+                unsafe { std::slice::from_raw_parts(window.as_ptr().add(skew).cast::<u8>(), take) };
+            dst[done..done + take].copy_from_slice(src);
+            done += take;
+        }
+        return Ok(());
+    }
+    let (start, span, need) = aligned_span(run.at, run.len as u64);
+    let skew = (run.at - start) as usize;
+    let window = scratch.slice_mut(span);
+    let got = file
+        .read_span_uninit(window, start)
+        .map_err(|e| GpuError::plan(WHAT, e))?;
+    if got < need {
+        return Err(GpuError::shape(
+            WHAT,
+            format!("expert {id}: the run ends {got} B in, its part needs {need} B at {start}"),
+        ));
+    }
+    // SAFETY: `read_span_uninit` initialized `got >= need == skew + run.len`
+    // bytes of `window`, so `[skew, skew + run.len)` is initialized.
+    let src =
+        unsafe { std::slice::from_raw_parts(window.as_ptr().add(skew).cast::<u8>(), run.len) };
+    transform.apply(src, dst)
 }
 
 /// One unit of the reused step job. The pick's part is cloned out of the
@@ -8012,5 +8266,239 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    /// Direct staging reads an unfilled NVMe expert straight from the tier's
+    /// file handle without touching the file mapping or queuing a drop; a
+    /// filled expert pins its arena slot and reads from the slot; and
+    /// out-of-range slices are refused by name.
+    #[test]
+    fn direct_staging_reads_unfilled_and_pins_filled_without_mapping_drops() {
+        const LAYER: usize = 1;
+        let scratch = Scratch::new("direct-stage");
+        let mut tier = card_tier(&scratch);
+        let arena = std::sync::Arc::get_mut(&mut tier).unwrap().by_layer[LAYER]
+            .as_mut()
+            .unwrap();
+        arena.names = [
+            "blk.1.ffn_gate_exps.weight".into(),
+            "blk.1.ffn_up_exps.weight".into(),
+            "blk.1.ffn_down_exps.weight".into(),
+        ];
+
+        // Unfilled id: open_direct_read returns false, increments direct_reads,
+        // leaves mapping_reads and drops at zero, and read_direct_part matches
+        // the file's bytes for whole and sliced runs.
+        let pinned = tier.open_direct_read(LAYER, 3).unwrap();
+        assert!(!pinned, "an unfilled expert is not pinned in an arena slot");
+        let mut buf = super::DirectScratch::default();
+        for (row, name) in [
+            "blk.1.ffn_gate_exps.weight",
+            "blk.1.ffn_up_exps.weight",
+            "blk.1.ffn_down_exps.weight",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut got = vec![0u8; CARD_LEN];
+            let read = tier
+                .read_direct_part(
+                    (LAYER, 3),
+                    name,
+                    super::DirectPart::Codes,
+                    super::Transform::Identity,
+                    &mut got,
+                    &mut buf,
+                )
+                .unwrap();
+            assert!(read, "the arena owns stack {name}");
+            let want = &card_bytes(row)[card_at(row, 3)..card_at(row, 3) + CARD_LEN];
+            assert_eq!(
+                got, want,
+                "direct read matches the file's bytes for row {row}"
+            );
+
+            let half = CARD_LEN / 2;
+            let mut slice_got = vec![0u8; half];
+            let read = tier
+                .read_direct_part(
+                    (LAYER, 3),
+                    name,
+                    super::DirectPart::CodesSlice {
+                        off: half,
+                        len: half,
+                    },
+                    super::Transform::Identity,
+                    &mut slice_got,
+                    &mut buf,
+                )
+                .unwrap();
+            assert!(read, "the arena owns the sliced stack {name}");
+            assert_eq!(
+                slice_got,
+                &want[half..],
+                "sliced direct read matches the second half for row {row}"
+            );
+        }
+        // An unknown stack returns Ok(false); an out-of-bounds slice is refused.
+        let mut dummy = vec![0u8; 4];
+        assert!(
+            !tier
+                .read_direct_part(
+                    (LAYER, 3),
+                    "blk.1.unknown.weight",
+                    super::DirectPart::Codes,
+                    super::Transform::Identity,
+                    &mut dummy,
+                    &mut buf,
+                )
+                .unwrap(),
+            "a stack not owned by the arena reports false"
+        );
+        assert!(
+            tier.read_direct_part(
+                (LAYER, 3),
+                "blk.1.ffn_gate_exps.weight",
+                super::DirectPart::CodesSlice {
+                    off: CARD_LEN,
+                    len: 4,
+                },
+                super::Transform::Identity,
+                &mut dummy,
+                &mut buf,
+            )
+            .is_err(),
+            "a slice past the codes run is refused by name"
+        );
+        tier.end_direct_read(LAYER, 3, pinned).unwrap();
+        tier.flush().unwrap();
+
+        let stats = tier.stats();
+        assert_eq!(stats.direct_reads, 1, "one unfilled direct read counted");
+        assert_eq!(stats.mapping_reads, 0, "no file-mapping read occurred");
+        assert_eq!(stats.drops, 0, "no page-cache drop was queued");
+        assert_eq!(
+            stats.direct_bytes,
+            (PARTS * (CARD_LEN + CARD_LEN / 2)) as u64,
+            "direct bytes sum every direct part read"
+        );
+
+        // Filled id: open_direct_read pins its slot against LRU eviction and
+        // staged_slot lends the filled bytes until end_direct_read unpins it.
+        tier.ensure(LAYER, &[1, 2]).unwrap();
+        let pinned = tier.open_direct_read(LAYER, 1).unwrap();
+        assert!(pinned, "a filled expert pins its arena slot");
+        let slot = tier
+            .staged_slot(LAYER, 1, "blk.1.ffn_gate_exps.weight")
+            .unwrap()
+            .expect("pinned slot lends its bytes");
+        assert_eq!(
+            slot,
+            &card_bytes(0)[card_at(0, 1)..card_at(0, 1) + CARD_LEN],
+            "pinned arena slot matches the file's bytes"
+        );
+        // Evicting a third id must keep pinned id 1 in the 2-slot arena.
+        tier.ensure(LAYER, &[4]).unwrap();
+        assert!(tier.slot_filled(LAYER, 1), "LRU skips the pinned slot");
+        tier.end_direct_read(LAYER, 1, pinned).unwrap();
+        assert_eq!(tier.stats().slot_reads, 1, "one filled slot read counted");
+    }
+
+    /// Multi-chunk direct reads across the 2 MiB chunk boundary with non-zero
+    /// initial skew reproduce every byte identically and refuse short files.
+    #[test]
+    fn read_run_direct_handles_multi_chunk_skew_and_short_reads() {
+        let scratch = Scratch::new("direct-chunk");
+        let path = scratch.0.join("big.bin");
+        let skew = 137usize;
+        let len = 2 * super::DIRECT_STAGE_CHUNK + 5003;
+        let file_len = (skew + len + 4096).next_multiple_of(DIRECT_ALIGN);
+        let payload: Vec<u8> = (0..file_len)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 9)) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &payload).unwrap();
+        let file = engram::direct::DirectFile::open_buffered(&path).unwrap();
+        let mut dst = vec![0u8; len];
+        let mut buf = super::DirectScratch::default();
+        super::read_run_direct(
+            &file,
+            7,
+            super::Run {
+                shard: 0,
+                at: skew as u64,
+                len,
+            },
+            super::Transform::Identity,
+            &mut dst,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            dst,
+            &payload[skew..skew + len],
+            "multi-chunk direct read reproduces skewed bytes across 2 MiB boundaries"
+        );
+
+        // A read extending past EOF is refused by name.
+        let mut short_dst = vec![0u8; 64];
+        assert!(
+            super::read_run_direct(
+                &file,
+                7,
+                super::Run {
+                    shard: 0,
+                    at: file_len as u64 - 16,
+                    len: 64,
+                },
+                super::Transform::Identity,
+                &mut short_dst,
+                &mut buf,
+            )
+            .is_err(),
+            "a run past EOF is refused rather than returning partial bytes"
+        );
+
+        // Non-Identity transform path: valid UE4M3 scales pass through and an
+        // invalid scale byte (0x7F) is refused without silently copying.
+        let scale_path = scratch.0.join("scales.bin");
+        let mut scale_file = vec![0x38u8; 2 * DIRECT_ALIGN];
+        scale_file[200] = 0x7f;
+        std::fs::write(&scale_path, &scale_file).unwrap();
+        let scales = engram::direct::DirectFile::open_buffered(&scale_path).unwrap();
+        let mut ok_scales = vec![0u8; 64];
+        super::read_run_direct(
+            &scales,
+            7,
+            super::Run {
+                shard: 0,
+                at: 13,
+                len: 64,
+            },
+            super::Transform::Ue4m3Scales(super::super::swap::Nvfp4From::Plane),
+            &mut ok_scales,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            ok_scales,
+            vec![0x38u8; 64],
+            "non-Identity direct read applies the transform to skewed bytes"
+        );
+        assert!(
+            super::read_run_direct(
+                &scales,
+                7,
+                super::Run {
+                    shard: 0,
+                    at: 180,
+                    len: 64,
+                },
+                super::Transform::Ue4m3Scales(super::super::swap::Nvfp4From::Plane),
+                &mut ok_scales,
+                &mut buf,
+            )
+            .is_err(),
+            "invalid UE4M3 scale byte is refused on the direct transform path"
+        );
     }
 }
