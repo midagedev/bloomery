@@ -42,8 +42,9 @@
 use core::sync::atomic::Ordering;
 
 use bloomery_device::Stream;
-use runtime::mtp::{Chain, Exec, Hidden, Host, HostSink, MtpDraft, Walk, WalkMode};
+use runtime::mtp::{Chain, Exec, Hidden, Host, HostSink, MtpDraft, Parked, Walk, WalkMode};
 use runtime::prompt::CallEnd;
+use runtime::seqbytes::StateFault;
 
 use super::{DraftRow, HiddenAt, RowKind, Session, SessionError, mtp_refuse};
 use crate::arch::qwen3moe::arena::slot_of;
@@ -94,6 +95,11 @@ impl Held {
     /// The session was cut back to `pos`: no position past it is held.
     pub(super) fn cut_to(&mut self, pos: u32) {
         self.0 = self.0.min(pos as usize);
+    }
+
+    /// The store holds `n` positions: the draft's side of a state put back.
+    pub(super) fn set(&mut self, n: usize) {
+        self.0 = n;
     }
 
     /// A walk may start at `pos0`: at position 0, which replaces the count,
@@ -316,6 +322,32 @@ impl Host for Session {
     /// store ([`Session::draft_rejoins`]).
     fn rejoins(&self, pos: u32) -> bool {
         self.draft_rejoins(pos)
+    }
+
+    /// The draft's store and the rows the window waits on ride in the sequence's byte form
+    /// (`side.rs`).
+    fn side_len(&self, parked: &Parked<MtpArena>) -> Option<u64> {
+        self.draft_side_len(parked)
+    }
+
+    fn side_save(
+        &self,
+        parked: &Parked<MtpArena>,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), StateFault> {
+        self.draft_side_save(parked, out)
+    }
+
+    fn side_check(&self, at: u32, side: &[u8]) -> Result<(), StateFault> {
+        self.draft_side_check(at, side)
+    }
+
+    fn side_restore(
+        &mut self,
+        at: u32,
+        side: &mut dyn std::io::Read,
+    ) -> Result<Parked<MtpArena>, StateFault> {
+        self.draft_side_restore(at, side)
     }
 
     fn walk(&mut self, w: &Walk<'_, MtpArena>, (): ()) -> Result<(), SessionError> {

@@ -197,7 +197,12 @@ a request that samples runs plain steps. The lookup draft needs no model: its co
 request cut back to a checkpoint and one that samples both keep drafting. The MTP draft needs the sidecar folder; it
 rejoins a request that cuts back to a checkpoint because each checkpoint a prompt call takes keeps the target's hidden row
 of the position before it (one row of `hidden` values, written to the step arena by the cut), and it stays off after a step that
-reads the logits row until the next reset. `--draft mtp` without `--mtp`, `--mtp` without `--draft mtp`, `--draft lookup`
+reads the logits row until the next reset. `--cache-ram` is taken beside either draft: a state the engine saves (host
+cache, slot file, cache file) carries the draft's side after the target's bytes (the MTP draft's K/V store through the
+positions it walked, the rows waiting for its next walk and their hidden rows; the lookup's context ids), so a restore
+leaves the draft where the saved sequence's stood and it proposes from the first decode step after the restoring
+request's prompt call; a state with no side (saved with no draft, or with the MTP draft off) leaves the MTP draft skipped,
+named in the join line, until the first request that starts at position 0. `--draft mtp` without `--mtp`, `--mtp` without `--draft mtp`, `--draft lookup`
 with `--mtp` and any other `--draft` word (DSpark has no Metal draft model) are refused by name with exit 64,
 `BLOOMERY_MTP_WIDTH` beside no draft (or with a value other than `cost` or `fixed`) with exit 78, and a file the two-row
 pass does not serve before the server listens. `/props`' `engine.draft`

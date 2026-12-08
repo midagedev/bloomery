@@ -73,6 +73,7 @@ use crate::stream::GpuInterval;
 use chain::arch::qwen3moe::plan::LayerPlan;
 
 mod host;
+mod side;
 
 pub use host::MtpArena;
 use host::{Held, STORE_ROWS};

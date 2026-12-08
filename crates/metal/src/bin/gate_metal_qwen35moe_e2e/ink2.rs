@@ -1204,6 +1204,7 @@ pub fn run(
             lengths: &[cache::SHORT],
             long: &long,
             recurrent: true,
+            build: None,
         };
         let result = match &pinned {
             Ok(p) => cache::k_cache(&seat, &path, CTX, &p.ids),

@@ -24,9 +24,10 @@
 //!   a request whose first ids read the logits row (as a request that samples
 //!   does) keeps drafting.
 //! - `v_restore_serve`: a drafted engine takes a saved sequence back (a slot file restore, a
-//!   cache file load) and serves the plain run's ids after it, over the lookup draft on any row
-//!   the verify pass serves and over the MTP draft where `--mtp` names the sidecar; the draft
-//!   starts over from the restored sequence, so the MTP draft proposes nothing until the next reset.
+//!   cache file load, the host cache) and serves the plain run's ids after it, over the lookup
+//!   draft on any row the verify pass serves and over the MTP draft where `--mtp` names the
+//!   sidecar; the draft's side rides in the state's bytes, so the draft stands where the saved one
+//!   did and the request after the restore proposes and keeps what the live continuation does.
 //! - `k_serve` (the `inkling2` row): the engine over the Inkling 2 session
 //!   (`bloomery-serve-metal`'s, no draft) serves greedy requests by ids with
 //!   the plain session's picks: a fresh prompt the target runs in passes, a
@@ -45,6 +46,7 @@ use bloomery_metal::device::MetalDevice;
 use bloomery_metal::kernels::HiddenRow;
 use bloomery_metal::library::Library;
 use model_hf::ModelFile;
+use runtime::mtp::{Host, MtpDraft};
 use runtime::prompt::{CallEnd, PrefillMode};
 use runtime::width::{Chosen, Mode as WidthMode, Wall};
 use runtime::{Choosing, Lookup, Speculative, Target, Want};
@@ -79,6 +81,19 @@ fn serve_request<W: DraftWindow<Session> + Send>(
     drawn: usize,
     what: &str,
 ) -> Result<(Vec<u32>, Counts), String> {
+    serve_request_n(e, ids, marks, drawn, GEN, what)
+}
+
+/// [`serve_request`] for `n` ids: a request of `n` = 1 ends with the prompt call's own id, the
+/// draft's last unit still waiting in the prompt call's arena.
+fn serve_request_n<W: DraftWindow<Session> + Send>(
+    e: &mut TargetEngine<Session, W>,
+    ids: &[u32],
+    marks: &[usize],
+    drawn: usize,
+    n: usize,
+    what: &str,
+) -> Result<(Vec<u32>, Counts), String> {
     let mut logits = vec![0.0f32; e.tokenizer().n_vocab()];
     let first = e
         .prefill_next(ids, &[], marks, (drawn > 0).then_some(&mut logits[..]))
@@ -88,7 +103,7 @@ fn serve_request<W: DraftWindow<Session> + Send>(
         proposed: 0,
         accepted: 0,
     };
-    while got.len() < GEN {
+    while got.len() < n {
         let last = *got.last().expect("the first id is in hand");
         if got.len() < drawn {
             let next = e
@@ -108,7 +123,7 @@ fn serve_request<W: DraftWindow<Session> + Send>(
         counts.accepted += d.accepted;
         got.extend(out);
     }
-    got.truncate(GEN);
+    got.truncate(n);
     Ok((got, counts))
 }
 
@@ -528,47 +543,129 @@ pub fn v_lookup_serve(device: &MetalDevice, library: &Library, path: &Path) -> C
     )))
 }
 
-/// What the clause holds of an engine right after its restore: the draft's own state.
-type AfterRestore<'a, W> = &'a dyn Fn(&TargetEngine<Session, W>) -> Result<(), String>;
+/// What the clause reads of an engine's draft: a description of the state the window holds of
+/// the sequence (its waiting rows, or its context), which a restore must put back as it was saved.
+type Probe<'a, W> = &'a dyn Fn(&TargetEngine<Session, W>) -> Result<String, String>;
 
-/// One drafted engine's round through a saved sequence: a fresh request over `prompt` (the picks
-/// are `plain_ids`), its sequence saved, the engine reset and made to serve another request, the
-/// saved bytes restored, and the request that extends the restored sequence (`extended` is the
-/// prompt, the plain ids and a tail; the engine is given the ids from the restored position on)
-/// serves `plain_more`. Returns the fresh request's counts, the continuation's, and the counts
+/// Decode steps from the sequence the engine stands at with `last` the id waiting to be fed: no
+/// prompt call, the shape of a restore followed by a pure decode. The ids are the [`GEN`] that
+/// follow `last`.
+fn decode_from<W: DraftWindow<Session> + Send>(
+    e: &mut TargetEngine<Session, W>,
+    last: u32,
+    what: &str,
+) -> Result<(Vec<u32>, Counts), String> {
+    let mut got = vec![last];
+    let mut counts = Counts {
+        proposed: 0,
+        accepted: 0,
+    };
+    while got.len() <= GEN {
+        let at = *got.last().expect("the id waiting is in hand");
+        let mut out = Vec::new();
+        let d = e
+            .advance(at, &mut out)
+            .map_err(|err| format!("{what}: {err}"))?;
+        if out.is_empty() {
+            return Err(format!("{what}: a pass kept no id"));
+        }
+        counts.proposed += d.proposed;
+        counts.accepted += d.accepted;
+        got.extend(out);
+    }
+    got.remove(0);
+    got.truncate(GEN);
+    Ok((got, counts))
+}
+
+/// One drafted engine's round through a saved sequence, for a restoring request whose prompt call
+/// walks `p` ids (`p` = 0: no prompt call, the first decode step follows the restore): a fresh
+/// request over `prompt` that ends after `kept` ids (the picks are `plain_ids[..kept]`: the
+/// whole `GEN`, or 1, the prompt call's own id, which leaves the draft's last unit waiting in the
+/// prompt call's arena), its sequence saved, then
+///
+/// 1. the same engine goes on with the request that extends the sequence (its prompt call walks
+///    the id the fresh request left waiting and `p - 1` of `tail`): the live continuation, whose
+///    picks are the plain run's `plain_more` and whose counts are the reference;
+/// 2. the engine is reset, made to serve another request, and the saved bytes restored: the draft
+///    stands where the saved sequence's did (`probe` reads the same before the save and after the
+///    restore);
+/// 3. the extending request again, now from the restored sequence: its picks are `plain_more`, and
+///    its draft counts are the live continuation's: the restored draft proposes what the one that
+///    never left would (the state it holds is the saved one's, bit for bit);
+/// 4. the sequence is saved again and its bytes are the live continuation's, whole: the target's
+///    rows and the draft's side.
+///
+/// Returns the fresh request's counts, the live continuation's, the restored one's and the counts
 /// of a request after one more reset, which the draft joins from its first position.
 fn restore_round<W: DraftWindow<Session> + Send>(
     e: &mut TargetEngine<Session, W>,
     prompt: &[u32],
     plain_ids: &[u32],
-    extended: &[u32],
-    plain_more: &[u32],
+    (kept, p, tail): (usize, usize, &[u32]),
+    (plain_more, plain_state): (&[u32], &[u8]),
     who: &str,
-    after_restore: AfterRestore<'_, W>,
-) -> Result<(Counts, Counts, Counts), String> {
+    probe: Probe<'_, W>,
+) -> Result<(Counts, Counts, Counts, Counts), String> {
+    let who = format!("{who}, saved after {kept} ids, a restoring prompt call of {p} ids");
+    let who = who.as_str();
+    e.reset().map_err(|err| format!("{who}: a reset: {err}"))?;
     let what = format!("{who}: a fresh request");
-    let (ids, fresh) = serve_request(e, prompt, &[], 0, &what)?;
-    same(&ids, plain_ids, &what)?;
-    let at = prompt.len() + GEN - 1;
+    let (ids, fresh) = serve_request_n(e, prompt, &[], 0, kept, &what)?;
+    same(&ids, &plain_ids[..kept], &what)?;
+    let at = prompt.len() + kept - 1;
     if e.target().pos() as usize != at {
         return Err(format!(
             "{what}: the target stands at {} after the request; a sequence of the prompt's {} ids and \
-             the {} picks but the last holds {at}",
+             the {kept} picks but the last holds {at}",
             e.target().pos(),
             prompt.len(),
-            GEN
         ));
     }
+    let last = plain_ids[kept - 1];
+    let ids_of_call: Vec<u32> = std::iter::once(last)
+        .chain(tail.iter().copied())
+        .take(p)
+        .collect();
+    let go = |e: &mut TargetEngine<Session, W>, what: &str| {
+        if p == 0 {
+            decode_from(e, last, what)
+        } else {
+            serve_request(e, &ids_of_call, &[], 0, what)
+        }
+    };
+    let saved_draft = probe(e).map_err(|err| format!("{who}: before the save: {err}"))?;
     let mut bytes = Vec::new();
     let saved = e
         .save_state(&mut bytes)
         .map_err(|err| format!("{who}: the save: {err}"))?;
+    if kept == GEN && p == 0 {
+        // A side reading, not a clause: the drafted engine's target rows against the plain
+        // session's after the same ids, before any restore is in play. The verify pass writes
+        // its rows with the two-row kernels, the plain step with the one-row ones.
+        let n = plain_state.len().min(bytes.len());
+        let first = bytes[..n].iter().zip(plain_state).position(|(a, b)| a != b);
+        println!(
+            "v_restore_serve [side reading, no clause]: {who}: the drafted engine's state after the fresh \
+             request is {} bytes (the target's {} of them), the plain session's {}; the first byte \
+             that differs from the plain session's: {first:?}",
+            bytes.len(),
+            plain_state.len(),
+            plain_state.len()
+        );
+    }
     if saved.n_tokens != at {
         return Err(format!(
             "{who}: the save says {} positions; the sequence holds {at}",
             saved.n_tokens
         ));
     }
+    let what = format!("{who}: the live continuation");
+    let (ids, live) = go(e, &what)?;
+    same(&ids, plain_more, &what)?;
+    let mut live_state = Vec::new();
+    e.save_state(&mut live_state)
+        .map_err(|err| format!("{who}: the save after the live continuation: {err}"))?;
     // Another sequence takes the engine, so the restore has every row and the draft's own store to
     // put back.
     e.reset().map_err(|err| format!("{who}: a reset: {err}"))?;
@@ -585,27 +682,70 @@ fn restore_round<W: DraftWindow<Session> + Send>(
             e.target().pos()
         ));
     }
-    after_restore(e).map_err(|err| format!("{who}: after the restore: {err}"))?;
-    let what = format!("{who}: a request that extends the restored sequence");
-    let (ids, more) = serve_request(e, &extended[at..], &[], 0, &what)?;
+    let back = probe(e).map_err(|err| format!("{who}: after the restore: {err}"))?;
+    if back != saved_draft {
+        return Err(format!(
+            "{who}: after the restore the draft holds {back}; the saved sequence's held {saved_draft}"
+        ));
+    }
+    let what = format!("{who}: the request that continues the restored sequence");
+    let (ids, more) = go(e, &what)?;
     same(&ids, plain_more, &what)?;
+    let mut restored_state = Vec::new();
+    e.save_state(&mut restored_state)
+        .map_err(|err| format!("{who}: the save after the restored continuation: {err}"))?;
+    if restored_state != live_state {
+        let first = restored_state
+            .iter()
+            .zip(&live_state)
+            .position(|(a, b)| a != b);
+        return Err(format!(
+            "{who}: the state after the restored continuation ({} bytes) is not the live \
+             continuation's ({} bytes): target rows and the draft's side included, the first byte \
+             that differs {first:?}",
+            restored_state.len(),
+            live_state.len()
+        ));
+    }
     e.reset().map_err(|err| format!("{who}: a reset: {err}"))?;
     let what = format!("{who}: a request after one more reset");
-    let (ids, again) = serve_request(e, prompt, &[], 0, &what)?;
-    same(&ids, plain_ids, &what)?;
-    Ok((fresh, more, again))
+    let (ids, again) = serve_request_n(e, prompt, &[], 0, kept, &what)?;
+    same(&ids, &plain_ids[..kept], &what)?;
+    Ok((fresh, live, more, again))
+}
+
+/// The restored draft's counts are the live continuation's, from the draft's first call after the
+/// restore.
+fn same_counts(who: &str, live: Counts, more: Counts) -> Result<(), String> {
+    if live == more {
+        return Ok(());
+    }
+    Err(format!(
+        "{who}: the request after the restore proposed {} ids and the target kept {}; the live \
+         continuation of the same sequence proposed {} and kept {}: a restored draft proposes what \
+         the one that never left would",
+        more.proposed, more.accepted, live.proposed, live.accepted
+    ))
 }
 
 /// `v_restore_serve`: the server's engine over a draft takes a saved sequence back
-/// (`Engine::restore_state`, what a slot file restore and a cache file load run) and serves the
-/// plain run's ids after it. The restored state carries no draft row (the MTP draft's store is
-/// emptied by the session's reset, the lookup's context starts over, and neither is part of the
-/// byte form), so a draft is never trusted across a restore: the ids are the target's and equal
-/// the plain run's, and what the draft proposes meanwhile is the draft's own rule. The MTP draft
-/// is joined only at a reset (its first prompt call after the restore skips with
-/// `NOTHING_WAITS`), so it proposes nothing until the next reset, which the clause holds to; the
-/// lookup, which a restore leaves an empty context, may propose from the tail it is fed. The
-/// round runs over the lookup draft on any row the verify pass serves, and over the MTP draft
+/// (`Engine::restore_state`, what a slot file restore, a cache file load and the host cache run)
+/// and serves the plain run's ids after it, the draft proposing again.
+///
+/// PIN(2026-12-08): until this day the restored state carried no draft row, so the MTP draft's
+/// first prompt call after a restore skipped (`NOTHING_WAITS`) and it proposed nothing until the
+/// next reset (this clause pinned "fresh 0/63, after the restore 0/0"), and the lookup's context
+/// started empty. The state's bytes now carry the draft's side ([`serve::DraftWindow::side_len`]):
+/// the MTP draft's K/V store through the positions it walked, the rows that wait for its next walk
+/// and their hidden rows; the lookup's context ids. Derivation: the draft at position p reads its
+/// own store through p and the target's hidden row at p - 1, so a restored sequence whose store and
+/// waiting rows are the saved ones' joins at its first call exactly as the uninterrupted one does,
+/// and every proposal after it is the same (same bits in, same walks): the request after the
+/// restore proposes and keeps what the live continuation of the sequence does. FAIL-first: the
+/// clause is red on the old behaviour (a restore that leaves the draft off proposes 0 ids against
+/// the live continuation's), and on each mutant listed in the round's record.
+///
+/// The round runs over the lookup draft on any row the verify pass serves, and over the MTP draft
 /// where `--mtp` names the sidecar of the `qwen38d` row, else its MTP half is a SKIP line in the
 /// note, never a pass.
 pub fn v_restore_serve(
@@ -625,10 +765,33 @@ pub fn v_restore_serve(
         )));
     }
     let plain_ids = plain(&mut reference, &prompt, PrefillMode::Batch)?;
-    let mut extended = prompt.clone();
-    extended.extend(&plain_ids);
-    extended.extend(&tail);
-    let plain_more = plain(&mut reference, &extended, PrefillMode::Batch)?;
+    let mut plain_state = Vec::new();
+    reference
+        .seq_bytes()
+        .ok_or("the session keeps no byte form of its sequence")?
+        .save(&mut plain_state)
+        .map_err(|e| e.to_string())?;
+    // The sizes of the restoring request's prompt call: none (a decode step follows the restore),
+    // the one id the saved sequence left waiting, the arena's rows (8) and one past them, and the
+    // whole tail. The plain run's ids after each.
+    // The sequence is saved after the whole `GEN` ids, or (the last two) right after the prompt
+    // call, when the draft's last unit is still in the prompt call's arena.
+    let walks = [
+        (GEN, 0),
+        (GEN, 1),
+        (GEN, 8),
+        (GEN, 9),
+        (GEN, tail.len() + 1),
+        (1, 0),
+        (1, 9),
+    ];
+    let mut plain_more = Vec::new();
+    for &(kept, p) in &walks {
+        let mut extended = prompt.clone();
+        extended.extend(&plain_ids[..kept]);
+        extended.extend(&tail[..p.saturating_sub(1)]);
+        plain_more.push(plain(&mut reference, &extended, PrefillMode::Batch)?);
+    }
     drop(reference);
 
     let mut lines = Vec::new();
@@ -645,40 +808,57 @@ pub fn v_restore_serve(
         .map_err(|e| e.to_string())?,
     );
     let mut e = engine(s, window, path)?;
-    let (fresh, more, again) = restore_round(
-        &mut e,
-        &prompt,
-        &plain_ids,
-        &extended,
-        &plain_more,
-        "over the lookup",
-        &|e| {
-            let held = e.window().draft().draft().context().len();
-            if held == 0 {
-                return Ok(());
-            }
-            Err(format!(
-                "the lookup's context holds {held} tokens; a restore starts the draft over from the \
-                 restored sequence, whose tokens the byte form does not carry, so its context is empty"
-            ))
-        },
-    )?;
-    if fresh.proposed == 0 || again.proposed == 0 {
-        return Err(format!(
-            "over the lookup: it proposed {} ids on the fresh request and {} after the reset; a \
-             prompt of its own segment twice has n-grams to find",
-            fresh.proposed, again.proposed
+    let lookup_probe = |e: &TargetEngine<Session, Speculative<Choosing<Lookup>, 2>>| {
+        // The context the window holds of the sequence: the ids the target has run.
+        let ctx = e.window().draft().draft().context();
+        let pos = e.target().pos() as usize;
+        let held = &ctx[..ctx.len().min(pos)];
+        let digest = held.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &id| {
+            (h ^ u64::from(id)).wrapping_mul(0x0100_0000_01b3)
+        });
+        Ok(format!(
+            "a context of {} ids (digest {digest:016x})",
+            held.len()
+        ))
+    };
+    let mut cells = Vec::new();
+    for (&(kept, p), more_ids) in walks.iter().zip(&plain_more) {
+        let (fresh, live, more, again) = restore_round(
+            &mut e,
+            &prompt,
+            &plain_ids,
+            (kept, p, &tail),
+            (more_ids, &plain_state),
+            "over the lookup",
+            &lookup_probe,
+        )?;
+        // A request that ends with the prompt call's own id (`kept` 1) runs no pass: nothing to propose.
+        if more.proposed == 0 || (kept > 1 && (fresh.proposed == 0 || again.proposed == 0)) {
+            return Err(format!(
+                "over the lookup, saved after {kept} ids, a restoring prompt call of {p} ids: it proposed {} ids on the \
+                 fresh request, {} after the restore and {} after the reset; a prompt of its own \
+                 segment twice has n-grams to find",
+                fresh.proposed, more.proposed, again.proposed
+            ));
+        }
+        same_counts(
+            &format!("over the lookup, saved after {kept} ids, a restoring prompt call of {p} ids"),
+            live,
+            more,
+        )?;
+        cells.push(format!(
+            "{kept}+{p}: fresh {}/{}, live {}/{}, restored {}/{}, after a reset {}/{}",
+            fresh.accepted,
+            fresh.proposed,
+            live.accepted,
+            live.proposed,
+            more.accepted,
+            more.proposed,
+            again.accepted,
+            again.proposed
         ));
     }
-    lines.push(format!(
-        "the lookup: fresh {}/{}, after the restore {}/{}, after a reset {}/{} (kept/proposed)",
-        fresh.accepted,
-        fresh.proposed,
-        more.accepted,
-        more.proposed,
-        again.accepted,
-        again.proposed
-    ));
+    lines.push(format!("the lookup (kept/proposed): {}", cells.join("; ")));
     drop(e);
 
     let name = row::current().name;
@@ -696,39 +876,60 @@ pub fn v_restore_serve(
                     .map_err(|e| e.to_string())?,
             );
             let mut e = engine(s, window, path)?;
-            let (fresh, more, again) = restore_round(
-                &mut e,
-                &prompt,
-                &plain_ids,
-                &extended,
-                &plain_more,
-                "over the MTP draft",
-                &|_| Ok(()),
-            )?;
-            if fresh.proposed == 0 || again.proposed == 0 {
-                return Err(format!(
-                    "over the MTP draft: it proposed {} ids on the fresh request and {} after a \
-                     reset; it joins both from their first position",
-                    fresh.proposed, again.proposed
-                ));
-            }
-            if more.proposed != 0 {
-                return Err(format!(
-                    "over the MTP draft: it proposed {} ids on the request after the restore; the \
-                     restore leaves its store empty and the join happens at a reset, so it proposes \
-                     none until the next one",
-                    more.proposed
+            let mtp_probe =
+                |e: &TargetEngine<Session, Speculative<Choosing<MtpDraft<Session>>, 2>>| {
+                    // What the draft holds of the sequence between two calls: the rows waiting for
+                    // its next walk (or why it proposes nothing) and the positions its store holds.
+                    let draft = e.window().draft().draft();
+                    Ok(format!(
+                        "{:?} with {} positions of store",
+                        draft.park(),
+                        Host::held(e.target()).map_err(|err| err.to_string())?
+                    ))
+                };
+            let mut cells = Vec::new();
+            for (&(kept, p), more_ids) in walks.iter().zip(&plain_more) {
+                let (fresh, live, more, again) = restore_round(
+                    &mut e,
+                    &prompt,
+                    &plain_ids,
+                    (kept, p, &tail),
+                    (more_ids, &plain_state),
+                    "over the MTP draft",
+                    &mtp_probe,
+                )?;
+                // A request that ends with the prompt call's own id (`kept` 1) runs no pass: nothing to propose.
+                if more.proposed == 0 || (kept > 1 && (fresh.proposed == 0 || again.proposed == 0))
+                {
+                    return Err(format!(
+                        "over the MTP draft, saved after {kept} ids, a restoring prompt call of {p} ids: it proposed {} ids \
+                         on the fresh request, {} after the restore and {} after a reset; it joins \
+                         each from where the sequence stands",
+                        fresh.proposed, more.proposed, again.proposed
+                    ));
+                }
+                same_counts(
+                    &format!(
+                        "over the MTP draft, saved after {kept} ids, a restoring prompt call of {p} ids"
+                    ),
+                    live,
+                    more,
+                )?;
+                cells.push(format!(
+                    "{kept}+{p}: fresh {}/{}, live {}/{}, restored {}/{}, after a reset {}/{}",
+                    fresh.accepted,
+                    fresh.proposed,
+                    live.accepted,
+                    live.proposed,
+                    more.accepted,
+                    more.proposed,
+                    again.accepted,
+                    again.proposed
                 ));
             }
             lines.push(format!(
-                "the MTP draft: fresh {}/{}, after the restore {}/{} (off until the next reset), \
-                 after a reset {}/{} (kept/proposed)",
-                fresh.accepted,
-                fresh.proposed,
-                more.accepted,
-                more.proposed,
-                again.accepted,
-                again.proposed
+                "the MTP draft (kept/proposed): {}",
+                cells.join("; ")
             ));
         }
         _ => lines.push(format!(
@@ -742,11 +943,15 @@ pub fn v_restore_serve(
         )),
     }
     Ok(Verdict::Noted(format!(
-        "a saved sequence of {} positions restored into the drafted engine continues with the plain \
-         run's {GEN} ids (a request that extends it by {} ids, picked equal to the plain run's), and \
-         the request after one more reset picks them again: {}",
+        "a saved sequence of {} positions (or {}, saved right after the prompt call) restored into \
+         the drafted engine continues with the plain run's {GEN} ids; the cases are (ids the saved \
+         request kept, ids the restoring prompt call walks) {walks:?}, 0 being a decode step right \
+         after the restore; the draft stands where the saved one did and proposes and keeps what \
+         the live continuation of the sequence does, the state after the continuation is the live \
+         one's (the draft's side in it), and the request after one more reset picks the plain ids \
+         again: {}",
         prompt.len() + GEN - 1,
-        tail.len() + 1,
+        prompt.len(),
         lines.join("; ")
     )))
 }

@@ -4,9 +4,10 @@
 
 use std::fmt;
 
-use super::{Chain, Exec, Walk};
+use super::{Chain, Exec, Parked, Walk};
 use crate::Verify;
 use crate::prompt::CallEnd;
+use crate::seqbytes::StateFault;
 
 /// A prompt call's tap: called after each unit the call runs, with the
 /// executor of that unit's walks (`E` its error), the arena the unit's rows'
@@ -209,6 +210,62 @@ pub trait Host: Verify {
     /// is off until the target's next reset.
     fn rejoins(&self, _pos: u32) -> bool {
         false
+    }
+
+    /// The bytes of the draft's side of the held sequence for `parked`, what a state's byte form
+    /// carries beside the target's rows ([`Host::side_save`]): the draft's store through the
+    /// positions it holds and the hidden rows the waiting rows read. `None` (the default): the host
+    /// keeps no byte form of the draft's side, and its sequence's bytes are the target's alone.
+    fn side_len(&self, _parked: &Parked<Self::Arena>) -> Option<u64> {
+        None
+    }
+
+    /// The draft's side of the held sequence for `parked`, exactly [`Host::side_len`] bytes, the
+    /// host unchanged. Called only where `side_len` answered.
+    ///
+    /// # Errors
+    ///
+    /// The stream's, or the host's own.
+    fn side_save(
+        &self,
+        _parked: &Parked<Self::Arena>,
+        _out: &mut dyn std::io::Write,
+    ) -> Result<(), StateFault> {
+        Err(StateFault::Engine(
+            "this host keeps no byte form of the draft's side".to_owned(),
+        ))
+    }
+
+    /// A draft side held against the sequence of `at` positions the host stands at now, nothing
+    /// written: the check a state's draft side gets before it is put back.
+    ///
+    /// # Errors
+    ///
+    /// [`StateFault::Format`] for bytes that are no draft side of this host's sequence of `at`
+    /// positions.
+    fn side_check(&self, _at: u32, _side: &[u8]) -> Result<(), StateFault> {
+        Err(StateFault::Format(
+            "this host keeps no byte form of the draft's side".to_owned(),
+        ))
+    }
+
+    /// The draft's side [`Host::side_save`] wrote put back on the sequence of `at` positions the
+    /// host stands at (its target half restored, the draft's store empty): the draft's store and
+    /// the arenas' waiting rows written, the draft's held positions made what the side held. The
+    /// parked state the window takes back ([`super::MtpDraft::unpark`]) is the one returned.
+    ///
+    /// # Errors
+    ///
+    /// [`StateFault::Format`] for a side that is no draft side of this host's sequence, else the
+    /// stream's or the host's own. A failure leaves the draft's store empty.
+    fn side_restore(
+        &mut self,
+        _at: u32,
+        _side: &mut dyn std::io::Read,
+    ) -> Result<Parked<Self::Arena>, StateFault> {
+        Err(StateFault::Engine(
+            "this host keeps no byte form of the draft's side".to_owned(),
+        ))
     }
 
     /// Copy a shared prompt arena's final hidden row `first`, at position

@@ -31,10 +31,11 @@
 //! ticket and the MTP draft's store emptied), the stores above written, the position set. No
 //! checkpoint stands below it, so a cut keeps the position itself, or, on a file with no
 //! recurrent store, any position below it (the rows are all there); the MTP draft holds no rows
-//! (`Mtp::emptied`) and stays off for the sequence the restore started (the draft window's
-//! restart, then the first prompt call's join: `NOTHING_WAITS`, named in the join line); the
-//! lookup draft's context starts empty. None of that changes an id: a draft proposes, the target
-//! verifies.
+//! (`Mtp::emptied`) until the engine puts its side back: the draft's store, the window's waiting
+//! rows and their hidden rows ride after these bytes (`mtp/side.rs`, `serve::target_seq`), so a
+//! restore of a state saved with a draft leaves the draft where the saved sequence's stood. A
+//! state with no side leaves the draft skipped and the join line names it. None of that changes
+//! an id: a draft proposes, the target verifies.
 //!
 //! The geometry the layout depends on is [`Shape`], a plain description with no device: the
 //! header's checks, the rows a state carries and its size are its methods, so a Mac test holds them

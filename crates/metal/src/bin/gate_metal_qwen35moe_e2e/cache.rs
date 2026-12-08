@@ -40,6 +40,13 @@
 //!    restored sequence (`cache_n` its positions, `prompt_n` the tail) to the plain session's
 //!    picks.
 //!
+//! `k_cache_lookup` and `k_cache_mtp` are the same text over a server that drafts (`--cache-ram`
+//! beside `--draft lookup`, on any row the verify pass serves, or beside `--draft mtp`, on the rows
+//! `--mtp` names a sidecar for): the seat's `build` makes the engine over the draft's window, the
+//! byte form's target half is held to the plain session's (the draft's side follows it, see
+//! `without_side`), and a request that restores a sequence (the host cache's entry, the cache file,
+//! the slot file) is drafted: its `timings.draft_n` is above 0.
+//!
 //! Mutants (one-off host edits, recorded in the round that proves the clause, like the host
 //! mutants of `mutants.rs`): a seat whose `resume` returns Ok without restoring leaves `cache_n`
 //! at the entry's positions (the server trusts a seat's Ok) and moves C's picks off the plain
@@ -61,18 +68,21 @@ use std::time::Duration;
 
 use bloomery_device::conformance::{Clause, Verdict};
 use bloomery_metal::agent::cacheid;
-use bloomery_metal::arch::qwen3moe::session::Session;
+use bloomery_metal::arch::qwen3moe::session::{Session, StepMode};
 use bloomery_metal::device::MetalDevice;
+use bloomery_metal::kernels::HiddenRow;
 use bloomery_metal::library::Library;
 use model_hf::ModelFile;
-use runtime::{Target, Want};
+use runtime::prompt::PrefillMode;
+use runtime::width::{Chosen, Mode as WidthMode, Wall};
+use runtime::{Lookup, Speculative, Target, Want};
 use serde_json::{Value, json};
 use serve::cachefile::Identity;
 use serve::flag::ApiKeys;
 use serve::listener::Listener;
 use serve::sampling::sampler_factory;
 use serve::vocab::Vocab;
-use serve::{EngineProps, Server, ServerConfig, SlotConfig, TargetEngine};
+use serve::{Engine, EngineProps, Server, ServerConfig, SlotConfig, TargetEngine};
 
 /// The picks of each request.
 const GEN: usize = 16;
@@ -152,6 +162,10 @@ struct Answer {
     ids: Vec<u32>,
     cache_n: u64,
     prompt_n: u64,
+    /// The ids the draft proposed and the target kept over the request (`timings.draft_n`,
+    /// `draft_n_accepted`; the server leaves them out when the draft proposed none).
+    draft_n: u64,
+    draft_kept: u64,
 }
 
 /// `POST /completion` of `prompt`, greedy, `GEN` picks, cache on.
@@ -179,16 +193,21 @@ fn complete(addr: SocketAddr, prompt: &[u32], what: &str) -> Result<Answer, Stri
             .as_u64()
             .ok_or_else(|| format!("{what}: no timings.{k} in {v}"))
     };
+    let draft = |k: &str| v["timings"][k].as_u64().unwrap_or(0);
     let answer = Answer {
         ids,
         cache_n: timing("cache_n")?,
         prompt_n: timing("prompt_n")?,
+        draft_n: draft("draft_n"),
+        draft_kept: draft("draft_n_accepted"),
     };
     println!(
-        "k_cache {what}: prompt {} ids, cache_n {}, prompt_n {}, picks {:?}",
+        "k_cache {what}: prompt {} ids, cache_n {}, prompt_n {}, draft {}/{} (kept/proposed), picks {:?}",
         prompt.len(),
         answer.cache_n,
         answer.prompt_n,
+        answer.draft_kept,
+        answer.draft_n,
         answer.ids
     );
     Ok(answer)
@@ -318,6 +337,72 @@ fn files_equal(dir: &Path, names: (&str, &str), positions: u64, what: &str) -> R
     Ok(())
 }
 
+/// A request that restored a state on a drafting server is drafted: the draft proposed ids over it
+/// (it joins the restored sequence where the saved one stood, so it is on from the request's first
+/// call). Nothing is asked of a plain engine.
+///
+/// PIN(2026-12-08): before this day a restore left the MTP draft off until the next reset and the
+/// lookup an empty context, so a hit on a drafting server proposed nothing (the engine refused
+/// `--cache-ram` beside a draft; a slot or cache file restored with the draft off); the draft's
+/// side now rides in the state's bytes ([`serve::DraftWindow::side_len`]). Derivation: C's prompt
+/// repeats A's ids and continues A's picks, so the lookup finds n-grams at once, and the MTP draft
+/// proposes from the first window; FAIL-first: a restore that drops the side leaves `draft_n` 0.
+fn proposes(a: &Answer, drafts: bool, what: &str) -> Result<(), String> {
+    if drafts && a.draft_n == 0 {
+        return Err(format!(
+            "{what}: the draft proposed no id over a request that restored {} positions; a \
+             restored sequence drafts on",
+            a.cache_n
+        ));
+    }
+    Ok(())
+}
+
+/// A request that restored a sequence drafts what the same request does with every id prompted
+/// (`cold`, after a clear): the draft proposed the ids and the target kept the ones the cold run's
+/// draft did. The lookup's proposals are a function of the ids alone; the MTP draft's of its own
+/// store, which the state's side carries bit for bit (`v_restore_serve` holds that to the live
+/// run), and which a prompt call's rows write with the walks the verify pass's rows are written
+/// with on these rows.
+fn drafts_as_cold(
+    restored: &Answer,
+    cold: &Answer,
+    drafts: bool,
+    what: &str,
+) -> Result<(), String> {
+    if drafts && (restored.draft_n, restored.draft_kept) != (cold.draft_n, cold.draft_kept) {
+        return Err(format!(
+            "{what}: the draft kept {} of {} proposed over the request that restored a sequence; \
+             over the same request with every id prompted it kept {} of {}",
+            restored.draft_kept, restored.draft_n, cold.draft_kept, cold.draft_n
+        ));
+    }
+    Ok(())
+}
+
+/// The positions a slot holds after a request, as the server says: `expected` exactly on a plain
+/// engine; on a drafting one up to one more, since a pass that keeps the last id the request asks
+/// for and the bonus id behind it feeds the position the response cuts at `n_predict`.
+fn held_within(
+    got: u64,
+    expected: u64,
+    drafts: bool,
+    what: &str,
+    name: &str,
+) -> Result<u64, String> {
+    if got == expected || (drafts && got == expected + 1) {
+        return Ok(got);
+    }
+    let also = if drafts {
+        format!(" or {}", expected + 1)
+    } else {
+        String::new()
+    };
+    Err(format!(
+        "{what}: {name} is {got}; it must be {expected}{also}"
+    ))
+}
+
 /// What the clause asks of a row besides [`Target`]: the row hands it one, and everything a row
 /// differs in is read from it.
 pub struct Seat<'a, T> {
@@ -339,7 +424,22 @@ pub struct Seat<'a, T> {
     /// Whether the session holds a recurrent store: where it does, a request that diverges inside
     /// a restored sequence has no checkpoint to cut back to and prompts every id.
     pub recurrent: bool,
+    /// How the server's engine is built over a session: with a draft beside it, the cache budget
+    /// taken ([`Build`]). `None`: the plain engine.
+    pub build: Option<&'a Build<'a, T>>,
 }
+
+impl<T> Seat<'_, T> {
+    /// Whether the engine drafts: a request that restores a state is then held to proposing again.
+    fn drafts(&self) -> bool {
+        self.build.is_some()
+    }
+}
+
+/// The server's engine over a session `T`, its head's rows, the vocabulary and the props, with the
+/// prompt cache's budget: a drafted engine ([`TargetEngine::drafted`]) or a plain one.
+pub type Build<'a, T> =
+    dyn Fn(T, usize, Arc<Vocab>, EngineProps, u64) -> Result<Box<dyn Engine>, String> + 'a;
 
 /// A server over a fresh session on a loopback port, with the cache budget and `dir` for files.
 fn start<T>(seat: &Seat<'_, T>, path: &Path, dir: &Path) -> Result<SocketAddr, String>
@@ -352,17 +452,17 @@ where
     let vocab = Arc::new(Vocab::new(file.tokenizer().map_err(|e| e.to_string())?)?);
     drop(file);
     let identity = (seat.identity)(&s)?;
-    let engine = TargetEngine::new(
-        s,
-        head_rows,
-        vocab,
-        seat.what.into(),
-        EngineProps {
-            cache_identity: Some(identity),
-            ..EngineProps::default()
-        },
-    )?
-    .with_cache_ram(BUDGET)?;
+    let props = EngineProps {
+        cache_identity: Some(identity),
+        ..EngineProps::default()
+    };
+    let engine: Box<dyn Engine> = match seat.build {
+        Some(build) => build(s, head_rows, vocab, props, BUDGET)?,
+        None => Box::new(
+            TargetEngine::new(s, head_rows, vocab, seat.what.into(), props)?
+                .with_cache_ram(BUDGET)?,
+        ),
+    };
     let config = ServerConfig {
         model_alias: "e2e".to_owned(),
         model_path: path.display().to_string(),
@@ -374,7 +474,7 @@ where
         api_keys: ApiKeys::default(),
     };
     let listener = Listener::early(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
-    Server::bind_listener(listener, Box::new(engine), config, SlotConfig::default())
+    Server::bind_listener(listener, engine, config, SlotConfig::default())
         .map_err(|e| e.to_string())?
         .spawn()
         .map_err(|e| e.to_string())
@@ -460,8 +560,7 @@ fn case_of<T: Target>(s: &mut T, ids: &[u32], tail: &[u32], len: usize) -> Resul
 
 /// Steps 1 to 7 of the module's doc on `addr`, for the case `c` (number `n`: the files of each
 /// case have a name of their own).
-fn walk(addr: SocketAddr, dir: &Path, n: usize, c: &Case) -> Result<(), String> {
-    let at = c.at as u64;
+fn walk(addr: SocketAddr, dir: &Path, n: usize, c: &Case, drafts: bool) -> Result<(), String> {
     let what = |step: &str| format!("case {n} (a prompt of {} ids): {step}", c.prompt.len());
     clear_all(addr, &what("before the case"))?;
     let (file, below) = (
@@ -473,14 +572,18 @@ fn walk(addr: SocketAddr, dir: &Path, n: usize, c: &Case) -> Result<(), String> 
     is(a.cache_n, 0, &what("request A (cold)"), "cache_n")?;
     same(&a.ids, &c.first, &what("request A (cold)"))?;
     let held = listed(addr, "slot", &what("after A"))?;
-    is(
+    // The positions A's sequence holds: the plain session's (`c.at`), or on a drafting server one
+    // more where its last pass fed the id past the request's last.
+    let at = held_within(
         held.first()
             .copied()
             .ok_or_else(|| what("after A: GET /cache lists no slot"))?,
-        at,
+        c.at as u64,
+        drafts,
         &what("after A"),
         "slot 0 tokens",
     )?;
+    let tail_n = c.extended.len() as u64 - at;
 
     let (status, saved) = http(
         addr,
@@ -505,13 +608,25 @@ fn walk(addr: SocketAddr, dir: &Path, n: usize, c: &Case) -> Result<(), String> 
 
     let r = complete(addr, &c.extended, &what("request C (hit)"))?;
     is(r.cache_n, at, &what("request C (hit)"), "cache_n")?;
-    is(r.prompt_n, c.tail_n, &what("request C (hit)"), "prompt_n")?;
+    is(r.prompt_n, tail_n, &what("request C (hit)"), "prompt_n")?;
     same(&r.ids, &c.more, &what("request C (hit)"))?;
+    proposes(&r, drafts, &what("request C (hit)"))?;
     // The picks are the argmax of a state; the state itself is held to the plain session's bits:
     // the slot's file ends in the engine's state, the byte form the plain session saves at the
-    // same position after the same ids.
+    // same position after the same ids. (A drafting server's target rows are not the plain
+    // session's: the rows a verify pass writes are another kernel's, so its state is held by
+    // `v_restore_serve` to the live drafted run's instead, and here by the file round trips.)
     let chit = format!("chit{n}.bin");
-    let held = (c.extended.len() + GEN - 1) as u64;
+    let held = held_within(
+        listed(addr, "slot", &what("after C"))?
+            .first()
+            .copied()
+            .ok_or_else(|| what("after C: GET /cache lists no slot"))?,
+        (c.extended.len() + GEN - 1) as u64,
+        drafts,
+        &what("after C"),
+        "slot 0 tokens",
+    )?;
     slot_file(addr, "save", &chit, "n_saved", held, &what("C's slot file"))?;
     let bytes = std::fs::read(dir.join(&chit)).map_err(|e| {
         format!(
@@ -520,7 +635,7 @@ fn walk(addr: SocketAddr, dir: &Path, n: usize, c: &Case) -> Result<(), String> 
             dir.join(&chit).display()
         )
     })?;
-    if !bytes.ends_with(&c.state) {
+    if !drafts && !bytes.ends_with(&c.state) {
         let from = bytes.len().saturating_sub(c.state.len());
         let at_byte = bytes[from..].iter().zip(&c.state).position(|(x, y)| x != y);
         return Err(format!(
@@ -561,6 +676,7 @@ fn walk(addr: SocketAddr, dir: &Path, n: usize, c: &Case) -> Result<(), String> 
         "prompt_n",
     )?;
     same(&d.ids, &c.more, &what("request C (after the clear)"))?;
+    drafts_as_cold(&r, &d, drafts, &what("request C (hit)"))?;
 
     // What a restart leaves: an empty slot, an empty cache, and the file. A second session does
     // not fit beside the first on the Inkling 2 row's Mac (the fixture's load asks 9.3 GB of a
@@ -594,20 +710,26 @@ fn walk(addr: SocketAddr, dir: &Path, n: usize, c: &Case) -> Result<(), String> 
     is(e.cache_n, at, &what("request C (file loaded)"), "cache_n")?;
     is(
         e.prompt_n,
-        c.tail_n,
+        tail_n,
         &what("request C (file loaded)"),
         "prompt_n",
     )?;
     same(&e.ids, &c.more, &what("request C (file loaded)"))?;
+    proposes(&e, drafts, &what("request C (file loaded)"))?;
+    drafts_as_cold(&e, &d, drafts, &what("request C (file loaded)"))?;
 
     // A slot file below the window: saved, the server cleared, restored, saved again.
-    slot_round_trip(
-        addr,
-        dir,
-        (&below.0, &below.1),
+    let held = held_within(
+        listed(addr, "slot", &what("after the load"))?
+            .first()
+            .copied()
+            .ok_or_else(|| what("after the load: GET /cache lists no slot"))?,
         (c.extended.len() + GEN - 1) as u64,
-        &what("a slot file"),
-    )
+        drafts,
+        &what("after request C (file loaded)"),
+        "slot 0 tokens",
+    )?;
+    slot_round_trip(addr, dir, (&below.0, &below.1), held, &what("a slot file"))
 }
 
 /// `k_cache`: see the module's doc. `ids` are the pin's, from which each case's prompt, C's tail
@@ -672,7 +794,7 @@ where
     let run = || -> Result<Verdict, String> {
         let addr = start(seat, path, &dir)?;
         for (n, c) in cases.iter().enumerate() {
-            walk(addr, &dir, n, c)?;
+            walk(addr, &dir, n, c, seat.drafts())?;
         }
 
         // The long sequence, past the window and the ring.
@@ -681,26 +803,28 @@ where
         is(p.cache_n, 0, "request P", "cache_n")?;
         same(&p.ids, &deep_first, "request P")?;
         let held = listed(addr, "slot", "after P")?;
-        is(
+        // P's positions as the server says (a drafting one may hold one more, see `held_within`).
+        let at2p = held_within(
             held.first()
                 .copied()
                 .ok_or("after P: GET /cache lists no slot")?,
             at2 as u64,
+            seat.drafts(),
             "after P",
             "slot 0 tokens",
         )?;
         let slot = |action: &str, file: &str, n: &str, what: &str| {
-            slot_file(addr, action, file, n, at2 as u64, what)
+            slot_file(addr, action, file, n, at2p, what)
         };
         slot("save", "deep1.bin", "n_saved", "P's slot file")?;
         // X takes the slot and leaves its own checkpoint (at its end) in the session.
         let x = complete(addr, &deep_other, "request X (shares nothing with P)")?;
         is(x.cache_n, 0, "request X", "cache_n")?;
         let entries = listed(addr, "prompt", "after X")?;
-        if entries != [at2 as u64] {
+        if entries != [at2p] {
             return Err(format!(
                 "after X: GET /cache lists prompt entries of {entries:?} tokens; P's sequence, \
-                 {at2} tokens, must be the one entry"
+                 {at2p} tokens, must be the one entry"
             ));
         }
         slot(
@@ -713,7 +837,7 @@ where
         files_equal(
             &dir,
             ("deep1.bin", "deep2.bin"),
-            at2 as u64,
+            at2p,
             "a sequence past the window and the ring",
         )?;
         // R diverges from the restored P at P's length, where X's checkpoint would be: a restore
@@ -724,14 +848,15 @@ where
         same(&r.ids, &r_picks, "request R")?;
         slot("restore", "deep1.bin", "n_restored", "P's file again")?;
         let q = complete(addr, &q_ids, "request Q (continues the restored P)")?;
-        is(q.cache_n, at2 as u64, "request Q", "cache_n")?;
+        is(q.cache_n, at2p, "request Q", "cache_n")?;
         is(
             q.prompt_n,
-            (q_ids.len() - at2) as u64,
+            q_ids.len() as u64 - at2p,
             "request Q",
             "prompt_n",
         )?;
         same(&q.ids, &deep_more, "request Q")?;
+        proposes(&q, seat.drafts(), "request Q")?;
 
         let walked: Vec<String> = cases
             .iter()
@@ -749,8 +874,14 @@ where
                 )
             })
             .collect();
+        let more = if seat.drafts() {
+            " (a drafting server holds up to one position more: its last pass feeds the id past the \
+             request's last)"
+        } else {
+            ""
+        };
         Ok(Verdict::Noted(format!(
-            "{GEN} picks a request; {}; a sequence of {at2} positions ({}) does the slot file too, R \
+            "{GEN} picks a request{more}; {}; a sequence of {at2} positions ({}) does the slot file too, R \
              inside it takes cache_n {r_cache} (prompt_n {r_prompt}) and Q after it restores {at2} \
              positions (prompt_n {}), all to the plain session's picks",
             walked.join("; "),
@@ -798,6 +929,148 @@ pub fn k_cache_row(device: &MetalDevice, library: &Library, path: &Path) -> Clau
         lengths: &LENGTHS,
         long: &long,
         recurrent: super::row::current().recurrent,
+        build: None,
     };
     k_cache(&seat, path, CTX_ROW, &ids)
+}
+
+/// The draft a `k_cache` run over a drafting server sits beside.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Draft {
+    Lookup,
+    Mtp,
+}
+
+/// `k_cache` over a server that drafts (`--cache-ram` beside `--draft lookup|mtp`, and the slot and
+/// cache files beside it): the clause's every request picks the plain session's ids, the byte
+/// form's target half is the plain session's, a save, a restore and a save write the same bytes
+/// (the draft's side within them), and a request that restores a sequence (from the host cache, a
+/// cache file or a slot file) is drafted: the draft proposed ids over it. The lookup runs on any row
+/// the verify pass serves, the MTP draft on the rows `--mtp` names a sidecar for.
+fn k_cache_drafted(
+    device: &MetalDevice,
+    library: &Library,
+    path: &Path,
+    sidecar: Option<&Path>,
+    draft: Draft,
+) -> Clause {
+    let name = super::row::current().name;
+    if draft == Draft::Mtp {
+        if !super::mtp::ROWS.contains(&name) {
+            return Ok(Verdict::Skip(format!(
+                "row {name}: the sidecar is made for the rows {:?}",
+                super::mtp::ROWS
+            )));
+        }
+        if sidecar.is_none() {
+            return Ok(Verdict::Skip(
+                "no sidecar named (--mtp SIDECAR): the MTP draft is not opened".to_owned(),
+            ));
+        }
+    }
+    let ids = super::sets::prompt_ids(64)?;
+    {
+        let probe = Session::open(device, library, path, CTX_ROW).map_err(|e| e.to_string())?;
+        if let Err(e) = probe.verify_serves() {
+            return Ok(Verdict::Skip(format!(
+                "the verify pass does not serve this file: {e}"
+            )));
+        }
+    }
+    let open = || {
+        let mut s = Session::open(device, library, path, CTX_ROW).map_err(|e| e.to_string())?;
+        if let (Draft::Mtp, Some(sidecar)) = (draft, sidecar) {
+            s.open_mtp(sidecar).map_err(|e| e.to_string())?;
+            s.set_mtp_reading(HiddenRow::Post)
+                .map_err(|e| e.to_string())?;
+        }
+        s.set_prefill(PrefillMode::Batch);
+        s.set_argmax_mode(StepMode::HostFed)
+            .map_err(|e| e.to_string())?;
+        Ok(s)
+    };
+    let long = |s: &Session| {
+        let every = s.checkpoint_every().map_or(2048, |e| e as usize);
+        (
+            every + 52,
+            format!("52 past the checkpoint spacing of {every}"),
+        )
+    };
+    let identity = |s: &Session| {
+        let file = ModelFile::open(path).map_err(|e| e.to_string())?;
+        let arch = file.header().architecture().unwrap_or("unnamed");
+        cacheid::identity_of_model(path, file.header(), arch, CTX_ROW, s.vocab(), s)
+    };
+    let build = |s: Session,
+                 head_rows: usize,
+                 vocab: Arc<Vocab>,
+                 props: EngineProps,
+                 ram: u64|
+     -> Result<Box<dyn Engine>, String> {
+        match draft {
+            Draft::Lookup => {
+                let window: Speculative<_, 2> = Speculative::new(
+                    <Lookup as Chosen<Session>>::choosing_by(
+                        Lookup::new(),
+                        WidthMode::Fixed,
+                        Lookup::RULE,
+                        Wall::new(),
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+                let e = TargetEngine::drafted(
+                    s,
+                    window,
+                    head_rows,
+                    vocab,
+                    "the e2e drafted cache".into(),
+                    props,
+                )?;
+                Ok(Box::new(e.with_cache_ram(ram)?))
+            }
+            Draft::Mtp => {
+                let window: Speculative<_, 2> = Speculative::new(
+                    s.mtp_draft()
+                        .map_err(|e| e.to_string())?
+                        .choosing(WidthMode::Fixed)
+                        .map_err(|e| e.to_string())?,
+                );
+                let e = TargetEngine::drafted(
+                    s,
+                    window,
+                    head_rows,
+                    vocab,
+                    "the e2e drafted cache".into(),
+                    props,
+                )?;
+                Ok(Box::new(e.with_cache_ram(ram)?))
+            }
+        }
+    };
+    let seat = Seat {
+        open: &open,
+        head_rows: &|s: &Session| s.vocab(),
+        identity: &identity,
+        what: "the e2e drafted qwen3moe-session cache",
+        lengths: &LENGTHS,
+        long: &long,
+        recurrent: super::row::current().recurrent,
+        build: Some(&build),
+    };
+    k_cache(&seat, path, CTX_ROW, &ids)
+}
+
+/// `k_cache_lookup`: [`k_cache_drafted`] beside the lookup draft.
+pub fn k_cache_lookup(device: &MetalDevice, library: &Library, path: &Path) -> Clause {
+    k_cache_drafted(device, library, path, None, Draft::Lookup)
+}
+
+/// `k_cache_mtp`: [`k_cache_drafted`] beside the MTP draft of the sidecar `--mtp` names.
+pub fn k_cache_mtp(
+    device: &MetalDevice,
+    library: &Library,
+    path: &Path,
+    sidecar: Option<&Path>,
+) -> Clause {
+    k_cache_drafted(device, library, path, sidecar, Draft::Mtp)
 }

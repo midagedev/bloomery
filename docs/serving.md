@@ -440,11 +440,19 @@ bytes a position: **263,516, 26,215,772, 2,147,485,020, 8,589,935,964** [derived
 `config.json`, not measured; `a_state_holds_only_what_the_sequence_holds` in `qwen3moe/session/state.rs` pins the
 arithmetic]. A restore resets the session first and leaves no checkpoint, so a request that diverges inside a restored
 sequence prompts every id again on a file with a recurrent store (gated delta, short conv) and, on a pure attention file
-(Qwen3-30B-A3B, Qwen3-32B, Llama), cuts the restored sequence to the shared prefix. `--cache-ram` with `--draft` is
-refused by name at the start (a draft keeps rows a restored state does not carry); a slot file or a cache file with a
-draft is kept, and the draft starts over from the restored sequence: the MTP draft proposes nothing until the next reset
-(its first prompt call after a restore is skipped, and the log line says so) and the lookup draft's context starts empty;
-the ids are the target's either way.
+(Qwen3-30B-A3B, Qwen3-32B, Llama), cuts the restored sequence to the shared prefix. `--cache-ram` is taken beside `--draft`, and the slot files and cache files beside it: a state a drafting
+engine saves (a host-cache entry, a slot file, a cache file) is the target's bytes above followed by the draft's
+side (a 16-byte tail, the side's length and `BLDRAFT1`; a plain engine reads past it, and a state with no tail is a plain
+state). The MTP draft's side is its own K/V store through the positions it walked (`2 x kv_heads x head x 2` bytes a
+position, f16, on top of the target's bytes), the rows that wait for its next walk and the target's hidden rows they read
+(`hidden x 4` bytes a row); the lookup draft's is the ids of its context. A restore puts them back with the target's
+rows, so the draft stands where the saved sequence's did and proposes again at the first decode step after the
+restoring request's prompt call, with the acceptance of the sequence that never left (the gate holds the counts to the
+live continuation's); the ids are the target's either way. A state with no side (saved by a server with no draft or with
+the other draft, or with the MTP draft off) restores with the draft skipped for that request, and the join line names
+why and the step it resumes at: the first request that starts at position 0 (the draft's store below the restored
+positions cannot be rebuilt without the target's hidden rows, which such a state does not hold); the lookup draft's
+context is refilled from the ids the engine knows, so it proposes at once.
 
 The Qwen4 (`qwen4exp`) family refuses `--cache-ram` and `--slot-save-path` by name at the start (exit 64, before any model
 is loaded and, for a catalog name or `-m`, before anything is fetched; an `--hf` repo's family is known only after its
