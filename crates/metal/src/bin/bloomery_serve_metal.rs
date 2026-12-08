@@ -80,8 +80,10 @@
 //! at most); another family's file is refused by name, and an image sent with
 //! no `--mmproj` gets the server's own 400.
 //!
-//! `--draft mtp --mtp SIDECAR` serves with the MTP draft of a Qwen3.5-family
-//! file (`generate_metal`'s flags and sidecar, `mlx-community/Qwen3.8-27B-MTP-4bit`):
+//! `--draft mtp [--mtp SIDECAR]` serves with the MTP draft of a Qwen3.5-family
+//! file (`generate_metal`'s flags and sidecar, `mlx-community/Qwen3.8-27B-MTP-4bit`,
+//! or an unambiguous sibling MTP sidecar discovered by header/config when `--mtp`
+//! is omitted):
 //! `serve::TargetEngine::drafted` over `runtime::mtp::MtpDraft` with the session
 //! as its host behind the width chooser (`BLOOMERY_MTP_WIDTH`, `cost` unset), two
 //! rows a pass. A greedy request is verified in passes and keeps the ids the
@@ -104,11 +106,12 @@
 //! draft's side (`serve::target_seq`), so the draft proposes again after a restore.
 //!
 //! `/props`' `engine.draft` names the draft; each request's passes are one
-//! `draft:` line when the next request opens. `--draft mtp` without `--mtp`,
-//! `--mtp` without `--draft mtp`, a `--draft` that is neither, and
-//! `BLOOMERY_MTP_WIDTH` beside no draft are refused by name, and so is a file the
-//! verify pass does not serve (at open, before the server listens). DSpark has no
-//! Metal draft model: `--draft dspark` is refused like any other word.
+//! `draft:` line when the next request opens. `--draft mtp` without `--mtp`
+//! discovers an unambiguous sibling MTP sidecar by header/config and refuses at
+//! open when none exists; `--mtp` without `--draft mtp`, a `--draft` that is
+//! neither, and `BLOOMERY_MTP_WIDTH` beside no draft are refused by name, and so
+//! is a file the verify pass does not serve (at open, before the server listens).
+//! DSpark has no Metal draft model: `--draft dspark` is refused like any other word.
 //!
 //! An Inkling 2 file (architecture `inkling2`, the MLX folder) opens the
 //! family's own session: a prompt span runs in passes of up to its
@@ -398,6 +401,16 @@ mod cli {
             )?),
             _ => None,
         };
+        let discovered_mtp = if matches!(a.draft, Some(Draft::Mtp)) && a.mtp.is_none() {
+            file.discover_mtp().inspect(|p| {
+                eprintln!(
+                    "bloomery-serve-metal: discovered MTP sidecar {}",
+                    p.display()
+                );
+            })
+        } else {
+            None
+        };
         // The session holds its own buffers: the file's mapping is not kept for the run.
         drop(file);
         let checkpoints = match session.checkpoint_every() {
@@ -442,7 +455,13 @@ mod cli {
                 let path = a
                     .mtp
                     .as_deref()
-                    .ok_or("--draft mtp: the draft layer is the sidecar's; give --mtp SIDECAR")?;
+                    .or(discovered_mtp.as_deref())
+                    .ok_or_else(|| {
+                        Refusal::new(
+                            Code::Usage,
+                            "--draft mtp: no --mtp SIDECAR given and no unambiguous sibling MTP sidecar found",
+                        )
+                    })?;
                 if !path.exists() {
                     return Err(Refusal::new(
                         Code::NoModel,
@@ -668,13 +687,38 @@ mod cli {
             bloomery_metal::agent::flags::hold_cache(ARCH, &a.cache)?;
             a.refuse_slot_files(ARCH)?;
             let path = &model.path;
+            let discovered_image = if a.image.is_none() && !a.no_mmproj {
+                file.discover_mmproj(vision::arch::qwen3vl::PROJECTOR_TYPE)
+                    .map(|mmproj| {
+                        eprintln!(
+                            "bloomery-serve-metal: discovered mmproj {}",
+                            mmproj.display()
+                        );
+                        ImageInput {
+                            mmproj,
+                            limits: seat::default_limits(),
+                        }
+                    })
+            } else {
+                None
+            };
+            let image = a.image.as_ref().or(discovered_image.as_ref());
             let split = file.header();
-            let beside = match &a.image {
+            let beside = match image {
                 None => 0,
                 Some(image) => seat::device_bytes(&image.mmproj, image.limits)
                     .map_err(|e| Refusal::new(Code::Unsupported, e))?,
             };
-            let judged = fit::at_open_beside(split, path, a.ctx, CTX_DEFAULT, beside)?;
+            let judged = fit::at_open_beside(split, path, a.ctx, CTX_DEFAULT, beside).map_err(
+                |mut r| {
+                    if discovered_image.is_some() {
+                        r.message.push_str(
+                            " (includes auto-discovered sibling mmproj; pass --no-mmproj to open text-only)",
+                        );
+                    }
+                    r
+                },
+            )?;
             if let Some(note) = judged.note() {
                 eprintln!("bloomery-serve-metal: {note}");
             }
@@ -719,7 +763,7 @@ mod cli {
                 session.checkpoint_bytes(),
                 session.checkpoint_capacity()
             );
-            let media = match &a.image {
+            let media = match image {
                 None => None,
                 Some(image) => Some(open_media(device, &mut session, &pieces, image, beside)?),
             };

@@ -33,7 +33,7 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE]
                             [--output-lang-gloss on|off] [--checkpoint-budget SIZE] [--cache-ttl SECONDS]
                             [--cache-ram MIB] [--slot-save-path DIR]
-                            [--draft lookup | --draft mtp --mtp SIDECAR]
+                            [--draft lookup | --draft mtp [--mtp SIDECAR]]
                             [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N]
                             | --support [--json] | --version
   --model NAME[:VARIANT]    a model this server starts by name (the rows of docs/mac.md); the best row that
@@ -43,8 +43,9 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
   --support [--json]        what each model family attaches on each backend (docs/support.tsv), no model read
   -m PATH                   a GGUF file (its first shard) or a checkpoint folder; --hf REPO is fetched into the cache
   --draft lookup            serves the n-gram lookup draft (no sidecar), two rows a pass
-  --draft mtp --mtp SIDECAR serves the MTP draft layer of the sidecar's folder, two rows a pass
-  --mmproj FILE             takes images with the encoder file (a qwen3vl_merger projector, a Qwen4 model);
+  --draft mtp [--mtp SIDECAR] serves the MTP draft layer (explicit sidecar or unambiguous sibling), two rows a pass
+  --mmproj FILE             takes images with the encoder file (a qwen3vl_merger projector, a Qwen4 model;
+                            omitting both --mmproj and --no-mmproj auto-discovers an unambiguous sibling projector);
                             --image-min-tokens and --image-max-tokens bound an image's tokens (8 and 1024
                             unset, at most 4096)
   --ctx (--ctx-size, -c) defaults to the smaller of 32768 and the file's context_length,
@@ -354,6 +355,8 @@ pub struct Args {
     pub mx8: Option<&'static str>,
     /// `--mmproj` and its limits: the image input the server takes; `None` takes none.
     pub image: Option<ImageInput>,
+    /// `--no-mmproj`: suppress automatic sibling `mmproj` discovery.
+    pub no_mmproj: bool,
 }
 
 impl Args {
@@ -426,6 +429,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
         width: WidthMode::Cost,
         mx8: None,
         image: None,
+        no_mmproj: false,
     };
     let mut image = ImageFlags::default();
     let mut script = flag::ScriptFlags::default();
@@ -471,6 +475,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
         }
     }
     a.image = image.input().map_err(usage)?;
+    a.no_mmproj = image.no_mmproj;
     a.script_filter = script.finish().map_err(usage)?;
     a.cache.refuse(NAME, OWNS).map_err(usage)?;
     if !model.is_empty() {
@@ -479,11 +484,6 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
         );
     }
     match (a.draft, &a.mtp) {
-        (Some(Draft::Mtp), None) => {
-            return Err(usage(
-                "--draft mtp: the draft layer is the sidecar's; give --mtp SIDECAR",
-            ));
-        }
         (None, Some(_)) => {
             return Err(usage(
                 "--mtp: the server drafts with the sidecar only under --draft mtp",
@@ -854,12 +854,14 @@ mod tests {
     /// is refused too.
     #[test]
     fn the_draft_flags_are_checked_together() {
-        assert!(
-            parsed("-m /x --draft mtp")
-                .unwrap_err()
-                .message
-                .contains("--mtp SIDECAR")
-        );
+        // PIN(2026-12-08): `--draft mtp` without `--mtp` now defers to
+        // `ModelFile::discover_mtp()` at open time; `open()` still refuses with
+        // `Code::Usage` naming `--mtp SIDECAR` when no unambiguous sibling sidecar exists.
+        let mtp_auto = parsed("-m /x --draft mtp").expect("--draft mtp without --mtp");
+        assert_eq!(mtp_auto.draft, Some(Draft::Mtp));
+        assert!(mtp_auto.mtp.is_none());
+        assert!(parsed("-m /x --no-mmproj").unwrap().no_mmproj);
+        assert!(!parsed("-m /x").unwrap().no_mmproj);
         assert!(
             parsed("-m /x --mtp /s")
                 .unwrap_err()

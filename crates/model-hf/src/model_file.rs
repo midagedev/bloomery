@@ -103,17 +103,111 @@ impl ModelFile {
         if let Some(name) = self.header().value("general.name").and_then(|v| v.as_str()) {
             return Some(name.to_string());
         }
-        let ModelFile::Folder(opened) = self else {
+        let ModelFile::Folder(_) = self else {
             return None;
         };
-        // A header over no file is named by the folder; one over the folder's shards by the first.
-        let at = opened.header.shard_path(0)?;
-        let dir = if opened.header.is_header_only() {
-            at
-        } else {
-            at.parent()?
+        self.disk_path()?
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+    }
+
+    /// The model's path on disk: the first shard of a GGUF split, or the checkpoint folder's path.
+    fn disk_path(&self) -> Option<&Path> {
+        match self {
+            ModelFile::Gguf(split) => split.shard_path(0),
+            ModelFile::Folder(opened) => {
+                // A header over no file is named by the folder; one over the folder's shards by the first.
+                let at = opened.header.shard_path(0)?;
+                if opened.header.is_header_only() {
+                    Some(at)
+                } else {
+                    at.parent()
+                }
+            }
+        }
+    }
+
+    /// Directories to probe for sibling sidecars, nearest scope first: for a checkpoint folder,
+    /// the folder itself then its parent(s) from [`refset::arch::draft::sibling_dirs`]; for a
+    /// GGUF split, its parent(s).
+    fn sibling_dirs(&self) -> Vec<PathBuf> {
+        let Some(disk) = self.disk_path() else {
+            return Vec::new();
         };
-        dir.file_name().map(|n| n.to_string_lossy().into_owned())
+        let mut raw = Vec::new();
+        if matches!(self, ModelFile::Folder(_)) {
+            raw.push(disk.to_path_buf());
+        }
+        raw.extend(refset::arch::draft::sibling_dirs(disk));
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for dir in raw {
+            let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            if !seen.contains(&key) {
+                seen.push(key);
+                out.push(dir);
+            }
+        }
+        out
+    }
+
+    /// Probe sibling directories in order and return the sole entry matching `pred` in the first
+    /// directory that yields any match. Two or more matches in one directory are ambiguous and
+    /// stop the search (`None`).
+    fn scan_beside(&self, pred: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+        let self_canon = self.disk_path().and_then(|p| p.canonicalize().ok());
+        for dir in self.sibling_dirs() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut found: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| self_canon.is_none() || p.canonicalize().ok() != self_canon)
+                .filter(|p| pred(p))
+                .collect();
+            found.sort();
+            if found.len() == 1 {
+                return Some(found.remove(0));
+            }
+            if found.len() > 1 {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Discover a sole unambiguous compatible vision projector (`clip` GGUF) of `projector_type`
+    /// beside this model by inspecting GGUF headers (never trusting filenames). Fails closed
+    /// (`None`) if this model's hidden size is absent, or if zero or two+ compatible projectors
+    /// exist.
+    #[must_use]
+    pub fn discover_mmproj(&self, projector_type: &str) -> Option<PathBuf> {
+        let hidden = refset::arch::draft::TargetFacts::from_header(self.header()).hidden?;
+        self.scan_beside(|p| p.is_file() && matches_mmproj_header(p, projector_type, hidden))
+    }
+
+    /// Discover a sole unambiguous compatible MTP draft sidecar (either a GGUF MTP file via
+    /// [`refset::arch::draft::matches_mtp_header`] or an HF/MLX MTP sidecar folder with
+    /// `config.json` + `*.safetensors`) beside this model by inspecting headers and config
+    /// metadata (never trusting filenames). Fails closed on missing folder hidden/vocab metadata
+    /// when the target header declares them (`{arch}.embedding_length` and
+    /// `tokenizer.ggml.tokens`; if the target lacks `tokenizer.ggml.tokens`, the vocab check is
+    /// skipped), and returns `None` if zero or two+ compatible sidecars exist.
+    #[must_use]
+    pub fn discover_mtp(&self) -> Option<PathBuf> {
+        let facts = refset::arch::draft::TargetFacts::from_header(self.header());
+        self.scan_beside(|p| {
+            if p.is_file() {
+                gguf::Split::open(p)
+                    .ok()
+                    .is_some_and(|s| refset::arch::draft::matches_mtp_header(&s, &facts))
+            } else if p.is_dir() {
+                matches_mtp_folder(p, &facts)
+            } else {
+                false
+            }
+        })
     }
 
     /// Every tensor's bytes, planned whole from the headers alone.
@@ -136,6 +230,85 @@ impl ModelFile {
 /// The rule that takes every tensor whole.
 fn whole(_: &str, _: GgmlType, _: &[u64]) -> Result<Take, Infallible> {
     Ok(Take::Whole)
+}
+
+fn matches_mmproj_header(path: &Path, projector_type: &str, target_hidden: u64) -> bool {
+    let Ok(g) = gguf::Gguf::open(path) else {
+        return false;
+    };
+    if g.architecture() != Some("clip") {
+        return false;
+    }
+    if g.value("clip.vision.projector_type")
+        .and_then(|v| v.as_str())
+        != Some(projector_type)
+    {
+        return false;
+    }
+    let Some(proj_dim) = g
+        .value("clip.vision.projection_dim")
+        .and_then(|v| v.as_unsigned())
+    else {
+        return false;
+    };
+    proj_dim == target_hidden
+}
+
+fn has_sole_safetensors(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let count = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+        .take(2)
+        .count();
+    count == 1
+}
+
+fn has_mtp_safetensors(dir: &Path) -> bool {
+    let nested = dir.join("mtp");
+    dir.join("model.safetensors").is_file()
+        || nested.join("model.safetensors").is_file()
+        || has_sole_safetensors(dir)
+        || has_sole_safetensors(&nested)
+}
+
+fn json_u64_field(json: &serde_json::Value, key: &str) -> Option<u64> {
+    json.get("text_config")
+        .and_then(|t| t.get(key))
+        .or_else(|| json.get(key))
+        .and_then(|v| v.as_u64())
+}
+
+fn matches_mtp_folder(dir: &Path, target: &refset::arch::draft::TargetFacts) -> bool {
+    if !has_mtp_safetensors(dir) {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let Some(model_type) = json.get("model_type").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if !model_type.contains("mtp") {
+        return false;
+    }
+    if let Some(th) = target.hidden
+        && json_u64_field(&json, "hidden_size") != Some(th)
+    {
+        return false;
+    }
+    if let Some(tv) = target.vocab
+        && json_u64_field(&json, "vocab_size") != Some(tv as u64)
+    {
+        return false;
+    }
+    true
 }
 
 /// Where a [`Weights`] reads from.
@@ -383,5 +556,227 @@ mod tests {
     #[ignore = "needs the fixture root's qwen35moe-mlx folder and its qwen35moe-mlxsplit split"]
     fn hw_a_qwen35_fixture_folder_reads_as_its_prepared_split() {
         assert_a_folder_reads_as_its_prepared_split("qwen35moe");
+    }
+
+    /// Write a minimal valid GGUF at `path` carrying `kv` metadata and F32 scalar `tensor_names`.
+    fn write_gguf(path: &Path, kv: &[(String, gguf::Value)], tensor_names: &[&str]) {
+        let bytes = 0.0f32.to_le_bytes();
+        let decls: Vec<TensorDecl> = tensor_names
+            .iter()
+            .map(|name| TensorDecl {
+                name: (*name).to_owned(),
+                dims: vec![1],
+                type_id: 0,
+                nbytes: 4,
+            })
+            .collect();
+        let layout = Layout::new(kv, decls).unwrap();
+        let mut writer = Writer::new(BufWriter::new(File::create(path).unwrap()), layout).unwrap();
+        for name in tensor_names {
+            writer.tensor(name, &bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    fn token_array(n: usize) -> gguf::Value {
+        gguf::Value::Array(
+            (0..n)
+                .map(|i| gguf::Value::String(format!("t{i}")))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn discover_mmproj_matches_by_clip_header_and_rejects_mismatch_or_ambiguity() {
+        let dir = temp_dir("model-file-discover-mmproj");
+        let target = dir.join("model.gguf");
+        write_gguf(
+            &target,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("qwen4exp".into()),
+                ),
+                ("qwen4exp.embedding_length".into(), gguf::Value::U32(2048)),
+            ],
+            &["blk.0.attn_norm.weight"],
+        );
+        let file = ModelFile::open(&target).unwrap();
+        assert_eq!(file.discover_mmproj("qwen3vl_merger"), None);
+
+        // Wrong projection_dim is skipped even if named like an mmproj.
+        let wrong_dim = dir.join("mmproj-wrong-dim.gguf");
+        write_gguf(
+            &wrong_dim,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("clip".into()),
+                ),
+                (
+                    "clip.vision.projector_type".into(),
+                    gguf::Value::String("qwen3vl_merger".into()),
+                ),
+                ("clip.vision.projection_dim".into(), gguf::Value::U32(4096)),
+            ],
+            &["v.patch_embd.weight"],
+        );
+        assert_eq!(file.discover_mmproj("qwen3vl_merger"), None);
+
+        // Another projector type with the right projection_dim is skipped (neither returned nor
+        // counted toward ambiguity once a valid projector sits beside it).
+        let wrong_type = dir.join("mmproj-other-type.gguf");
+        write_gguf(
+            &wrong_type,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("clip".into()),
+                ),
+                (
+                    "clip.vision.projector_type".into(),
+                    gguf::Value::String("pixtral".into()),
+                ),
+                ("clip.vision.projection_dim".into(), gguf::Value::U32(2048)),
+            ],
+            &["v.patch_embd.weight"],
+        );
+        assert_eq!(file.discover_mmproj("qwen3vl_merger"), None);
+
+        // Arbitrarily named compatible projector is discovered by header alone despite the
+        // wrong-type sibling beside it.
+        let right = dir.join("opaque_vision_blob.bin");
+        write_gguf(
+            &right,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("clip".into()),
+                ),
+                (
+                    "clip.vision.projector_type".into(),
+                    gguf::Value::String("qwen3vl_merger".into()),
+                ),
+                ("clip.vision.projection_dim".into(), gguf::Value::U32(2048)),
+            ],
+            &["v.patch_embd.weight"],
+        );
+        assert_eq!(file.discover_mmproj("qwen3vl_merger"), Some(right.clone()));
+
+        // Two compatible projectors are ambiguous -> None.
+        let second = dir.join("another_vision_blob.bin");
+        std::fs::copy(&right, &second).unwrap();
+        assert_eq!(file.discover_mmproj("qwen3vl_merger"), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn discover_mtp_matches_folder_and_gguf_sidecars_and_rejects_mismatch_or_ambiguity() {
+        let dir = temp_dir("model-file-discover-mtp");
+        let target = dir.join("target.gguf");
+        write_gguf(
+            &target,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("qwen35moe".into()),
+                ),
+                ("qwen35moe.embedding_length".into(), gguf::Value::U32(1024)),
+                ("tokenizer.ggml.tokens".into(), token_array(16)),
+            ],
+            &["blk.0.attn_q.weight"],
+        );
+        let file = ModelFile::open(&target).unwrap();
+        assert_eq!(file.discover_mtp(), None);
+
+        // Arbitrarily named compatible GGUF MTP sidecar is discovered via refset's rule.
+        let good_gguf = dir.join("opaque_draft.bin");
+        write_gguf(
+            &good_gguf,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("qwen35moe".into()),
+                ),
+                ("qwen35moe.embedding_length".into(), gguf::Value::U32(1024)),
+                ("tokenizer.ggml.tokens".into(), token_array(16)),
+            ],
+            &["blk.40.nextn.eh_proj.weight"],
+        );
+        assert_eq!(file.discover_mtp(), Some(good_gguf.clone()));
+
+        // Adding a compatible HF/MLX MTP folder makes discovery ambiguous -> None.
+        let good_folder = dir.join("opaque_draft_dir");
+        std::fs::create_dir(&good_folder).unwrap();
+        std::fs::write(
+            good_folder.join("config.json"),
+            r#"{"model_type":"qwen3_5_mtp","text_config":{"hidden_size":1024,"vocab_size":16}}"#,
+        )
+        .unwrap();
+        std::fs::write(good_folder.join("custom_weights.safetensors"), b"").unwrap();
+        assert_eq!(file.discover_mtp(), None);
+
+        // Removing the GGUF sidecar leaves the sole compatible HF/MLX MTP folder.
+        std::fs::remove_file(&good_gguf).unwrap();
+        assert_eq!(file.discover_mtp(), Some(good_folder.clone()));
+
+        // Missing or mismatched hidden_size / vocab_size rejects the folder (fail-closed).
+        for bad_cfg in [
+            r#"{"model_type":"qwen3_5_mtp","text_config":{"hidden_size":2048,"vocab_size":16}}"#,
+            r#"{"model_type":"qwen3_5_mtp","text_config":{"hidden_size":1024,"vocab_size":32}}"#,
+            r#"{"model_type":"qwen3_5_mtp","text_config":{"vocab_size":16}}"#,
+            r#"{"model_type":"qwen3_5_mtp","text_config":{"hidden_size":1024}}"#,
+        ] {
+            std::fs::write(good_folder.join("config.json"), bad_cfg).unwrap();
+            assert_eq!(file.discover_mtp(), None, "{bad_cfg}");
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn folder_model_discovers_sidecar_inside_folder_and_in_parent() {
+        let dir = temp_dir("model-file-folder-sidecar");
+        let model_dir = dir.join("qwen_folder");
+        std::fs::create_dir(&model_dir).unwrap();
+        small_qwen3_folder(&model_dir);
+        let file = ModelFile::open(&model_dir).unwrap();
+        let hidden = refset::arch::draft::TargetFacts::from_header(file.header())
+            .hidden
+            .unwrap();
+        assert_eq!(file.discover_mmproj("qwen3vl_merger"), None);
+
+        // Compatible projector placed in parent directory is found.
+        let parent_proj = dir.join("parent_vision.bin");
+        write_gguf(
+            &parent_proj,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("clip".into()),
+                ),
+                (
+                    "clip.vision.projector_type".into(),
+                    gguf::Value::String("qwen3vl_merger".into()),
+                ),
+                (
+                    "clip.vision.projection_dim".into(),
+                    gguf::Value::U32(hidden as u32),
+                ),
+            ],
+            &["v.patch_embd.weight"],
+        );
+        assert_eq!(
+            file.discover_mmproj("qwen3vl_merger"),
+            Some(parent_proj.clone())
+        );
+
+        // A projector inside the checkpoint folder takes precedence (nearest scope).
+        let inner_proj = model_dir.join("inner_vision.bin");
+        std::fs::copy(&parent_proj, &inner_proj).unwrap();
+        assert_eq!(file.discover_mmproj("qwen3vl_merger"), Some(inner_proj));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -273,10 +273,30 @@ fn beside_paths<'a>(path: &'static str, target: &'a Path) -> impl Iterator<Item 
 }
 
 /// Target GGUF facts needed to match a sibling draft by header.
-struct TargetFacts {
-    arch: Option<String>,
-    hidden: Option<u64>,
-    vocab: Option<usize>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetFacts {
+    pub arch: Option<String>,
+    pub hidden: Option<u64>,
+    pub vocab: Option<usize>,
+}
+
+impl TargetFacts {
+    /// Extract [`TargetFacts`] from an already-opened target GGUF header.
+    #[must_use]
+    pub fn from_header(split: &gguf::Split) -> TargetFacts {
+        let arch = split.architecture().map(str::to_owned);
+        let hidden = arch.as_deref().and_then(|a| {
+            split
+                .value(&format!("{a}.embedding_length"))
+                .and_then(|v| v.as_unsigned())
+        });
+        let vocab = gguf_vocab_len(split);
+        TargetFacts {
+            arch,
+            hidden,
+            vocab,
+        }
+    }
 }
 
 fn gguf_vocab_len(split: &gguf::Split) -> Option<usize> {
@@ -287,20 +307,14 @@ fn gguf_vocab_len(split: &gguf::Split) -> Option<usize> {
 }
 
 fn target_facts(target: &Path) -> TargetFacts {
-    let split = gguf::Split::open(target).ok();
-    let arch = split
-        .as_ref()
-        .and_then(|s| s.architecture().map(str::to_owned));
-    let hidden = split.as_ref().and_then(|s| {
-        let a = s.architecture()?;
-        s.value(&format!("{a}.embedding_length"))?.as_u64()
-    });
-    let vocab = split.as_ref().and_then(gguf_vocab_len);
-    TargetFacts {
-        arch,
-        hidden,
-        vocab,
-    }
+    gguf::Split::open(target).ok().map_or(
+        TargetFacts {
+            arch: None,
+            hidden: None,
+            vocab: None,
+        },
+        |s| TargetFacts::from_header(&s),
+    )
 }
 
 fn is_dflash_gguf(split: &gguf::Split) -> bool {
@@ -329,7 +343,15 @@ fn matches_dflash_header(split: &gguf::Split, target: &TargetFacts) -> bool {
     true
 }
 
-fn matches_mtp_header(split: &gguf::Split, target: &TargetFacts) -> bool {
+/// Whether `split` is a standalone MTP GGUF sidecar compatible with `target`.
+///
+/// Requires `nextn.eh_proj` without trunk `blk.0.attn_`/`blk.0.ssm_` tensors. When `target`
+/// states an architecture or hidden width, the candidate must state matching values (rejecting
+/// non-first split shards lacking `general.architecture` or `{arch}.embedding_length`). When
+/// both carry `tokenizer.ggml.tokens`, their lengths must match (stripped MTP sidecars without
+/// a tokenizer array remain eligible).
+#[must_use]
+pub fn matches_mtp_header(split: &gguf::Split, target: &TargetFacts) -> bool {
     let arch = split.architecture();
     if is_dflash_gguf(split) || arch == Some("clip") {
         return false;
@@ -343,18 +365,24 @@ fn matches_mtp_header(split: &gguf::Split, target: &TargetFacts) -> bool {
     if !has_eh || has_blk0 {
         return false;
     }
-    if let (Some(ta), Some(da)) = (target.arch.as_deref(), arch)
-        && ta != da
+    if let Some(ta) = target.arch.as_deref()
+        && arch != Some(ta)
     {
         return false;
     }
-    if let (Some(th), Some(da)) = (target.hidden, arch)
-        && let Some(dh) = split
+    if let Some(th) = target.hidden {
+        let Some(da) = arch else {
+            return false;
+        };
+        let Some(dh) = split
             .value(&format!("{da}.embedding_length"))
-            .and_then(|v| v.as_u64())
-        && th != dh
-    {
-        return false;
+            .and_then(|v| v.as_unsigned())
+        else {
+            return false;
+        };
+        if th != dh {
+            return false;
+        }
     }
     if let (Some(tv), Some(dv)) = (target.vocab, gguf_vocab_len(split))
         && tv != dv
@@ -364,12 +392,22 @@ fn matches_mtp_header(split: &gguf::Split, target: &TargetFacts) -> bool {
     true
 }
 
-fn sibling_dirs(target: &Path) -> Vec<PathBuf> {
-    let unresolved = target.parent().map(Path::to_path_buf);
+/// Parent directory of `target` (normalized to `.` when relative with no slash), followed by the
+/// canonicalized parent when `target` is a symlink pointing elsewhere.
+#[must_use]
+pub fn sibling_dirs(target: &Path) -> Vec<PathBuf> {
+    let normalize = |p: &Path| {
+        if p.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            p.to_path_buf()
+        }
+    };
+    let unresolved = target.parent().map(normalize);
     let resolved = target
         .canonicalize()
         .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .and_then(|p| p.parent().map(normalize))
         .filter(|dir| {
             unresolved
                 .as_ref()
@@ -386,12 +424,7 @@ fn header_scan_beside(target: &Path, want_dflash: bool) -> Option<PathBuf> {
     let facts = target_facts(target);
     let target_canon = target.canonicalize().ok();
     for dir in sibling_dirs(target) {
-        let listed = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir.as_path()
-        };
-        let Ok(entries) = std::fs::read_dir(listed) else {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         let mut found: Vec<PathBuf> = entries
@@ -496,18 +529,13 @@ pub fn dspark_beside(target: &Path) -> Result<Option<PathBuf>, DsparkBeside> {
     }
     let target_canon = target.canonicalize().ok();
     for dir in sibling_dirs(target) {
-        let listed = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir.as_path()
-        };
         let unread = |e: std::io::Error| DsparkBeside::Dir {
-            dir: listed.to_path_buf(),
+            dir: dir.clone(),
             error: e.to_string(),
         };
         let mut found = Vec::new();
         let mut header_found = Vec::new();
-        for entry in std::fs::read_dir(listed).map_err(unread)? {
+        for entry in std::fs::read_dir(&dir).map_err(unread)? {
             let name = entry.map_err(unread)?.file_name();
             let path = dir.join(&name);
             if !path.is_file() {
@@ -1218,6 +1246,38 @@ mod tests {
                 ),
                 ("qwen4exp.embedding_length".into(), gguf::Value::U64(2048)),
                 ("tokenizer.ggml.tokens".into(), vocab_b),
+            ],
+            &["blk.40.nextn.eh_proj.weight"],
+        );
+        assert_eq!(super::header_scan_beside(&target, false), None);
+
+        // Wrong architecture, missing architecture (non-first shard), and wrong hidden width
+        // must all be rejected (kills arch/hidden guard mutants).
+        let wrong_arch = mtp_dir.join("other_arch_sidecar.gguf");
+        write_tiny_gguf(
+            &wrong_arch,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("qwen35moe".into()),
+                ),
+                ("qwen35moe.embedding_length".into(), gguf::Value::U64(2048)),
+                ("tokenizer.ggml.tokens".into(), vocab_a.clone()),
+            ],
+            &["blk.40.nextn.eh_proj.weight"],
+        );
+        let no_arch_shard = mtp_dir.join("shard_00002_of_00002.gguf");
+        write_tiny_gguf(&no_arch_shard, &[], &["blk.40.nextn.eh_proj.weight"]);
+        let wrong_hidden = mtp_dir.join("other_hidden_sidecar.gguf");
+        write_tiny_gguf(
+            &wrong_hidden,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("qwen4exp".into()),
+                ),
+                ("qwen4exp.embedding_length".into(), gguf::Value::U64(4096)),
+                ("tokenizer.ggml.tokens".into(), vocab_a.clone()),
             ],
             &["blk.40.nextn.eh_proj.weight"],
         );
