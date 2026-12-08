@@ -156,10 +156,12 @@ pub(crate) fn write_row(
     streams: &[f32],
     p: u32,
 ) -> Result<(), GpuError> {
-    r.streams[0].copy_from_host(stream, streams)?;
-    r.pos.copy_from_host(stream, &[p])?;
-    r.vis.copy_from_host(stream, &[0, p + 1])?;
-    r.cnt.copy_from_host(stream, &[p + 1])?;
+    r.streams_stage
+        .write_and_upload(stream, &mut r.streams[0], streams)?;
+    r.pos_stage.write_and_upload(stream, &mut r.pos, &[p])?;
+    r.vis_stage
+        .write_and_upload(stream, &mut r.vis, &[0, p + 1])?;
+    r.cnt_stage.write_and_upload(stream, &mut r.cnt, &[p + 1])?;
     Ok(())
 }
 

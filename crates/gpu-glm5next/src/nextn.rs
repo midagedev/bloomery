@@ -1322,9 +1322,11 @@ impl Body {
         let ln = &nm.latent;
         row.x
             .copy_from_device_raw(&*span(WHAT, &a.x, r * n, n)?, stream)?;
-        row.pos.copy_from_host(stream, &[p])?;
-        row.vis.copy_from_host(stream, &[0, p + 1])?;
-        row.cnt.copy_from_host(stream, &[p + 1])?;
+        row.pos_stage.write_and_upload(stream, &mut row.pos, &[p])?;
+        row.vis_stage
+            .write_and_upload(stream, &mut row.vis, &[0, p + 1])?;
+        row.cnt_stage
+            .write_and_upload(stream, &mut row.cnt, &[p + 1])?;
         mla::latent_row(
             gpu,
             w,

@@ -6,10 +6,13 @@
 //!
 //! Two launches:
 //!
-//! - [`best_kernels::best_part`] — each block of 256 threads takes [`TILE`]
-//!   ids of every row (the tile in shared memory, read coalesced), and warp
-//!   `r` finds row `r`'s [`BEST`] best of them by [`BEST`] rounds of a warp
-//!   tournament ([`warp_best`]) and the tile's first NaN id;
+//! - [`best_kernels::best_part`] (for `m > 1`) — each block of 256 threads
+//!   takes [`TILE`] ids of every row (the tile in shared memory, read
+//!   coalesced), and warp `r` finds row `r`'s [`BEST`] best of them by
+//!   [`BEST`] rounds of a warp tournament ([`warp_best`]) and the tile's first
+//!   NaN id; for `m == 1`, [`best_kernels::best_part_1`] runs eight warps per
+//!   block over eight consecutive parts directly from global memory (coalesced,
+//!   no shared-memory tile, no barrier);
 //! - [`best_kernels::best_merge`] — one block a row: each of its eight warps
 //!   takes its share of the parts' lists down to [`BEST`] in batches, a
 //!   running list carried from batch to batch, then warp 0 takes the eight
@@ -241,6 +244,74 @@ mod best_kernels {
         unsafe { warp_best::<TILE_LANE, BEST>(v, id, out_v, out_i) };
     }
 
+    /// Single-row specialization of [`best_part`]: all eight warps per block
+    /// process eight consecutive parts directly from global memory (coalesced,
+    /// zero shared memory, zero `sync_threads`), avoiding seven idle warps per
+    /// block during single-token sampled decode.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            n >= 1,
+            n_parts >= 1,
+            n_parts * 1024 >= n,
+            x.len() >= n,
+            cv.len() >= n_parts * 64,
+            ci.len() >= n_parts * 64,
+            nan.len() >= n_parts
+        )
+    )]
+    pub fn best_part_1(
+        x: &[f32],
+        n: u32,
+        n_parts: u32,
+        mut cv: DisjointSlice<f32>,
+        mut ci: DisjointSlice<u32>,
+        mut nan: DisjointSlice<u32>,
+    ) {
+        let part = (thread::index_1d().get() / 32) as u32;
+        if part >= n_parts {
+            return;
+        }
+        let n = n as usize;
+        let base = part as usize * TILE;
+        let lane = warp::lane_id() as usize;
+        let mut v = [0.0f32; TILE_LANE];
+        let mut id = [0u32; TILE_LANE];
+        let mut first_nan = u32::MAX;
+        for j in 0..TILE_LANE {
+            thread::__unroll_config::<0>();
+            let at = base + lane + 32 * j;
+            let named = at < n;
+            let x = if named {
+                // SAFETY: `named` ensures `at < n <= x.len()` by the launch contract.
+                unsafe { *x.get_unchecked(at) }
+            } else {
+                f32::NEG_INFINITY
+            };
+            if named && x.is_nan() {
+                first_nan = first_nan.min(at as u32);
+            }
+            v[j] = if x.is_nan() { f32::NEG_INFINITY } else { x };
+            id[j] = if named { at as u32 } else { u32::MAX };
+        }
+        let first_nan = warp_min(first_nan);
+        let slot = part as usize;
+        if lane == 0 {
+            // SAFETY: slot < n_parts <= nan.len() by the launch contract.
+            unsafe { *nan.get_unchecked_mut(slot) = first_nan };
+        }
+        let (out_v, out_i) = (
+            cv.as_mut_ptr().wrapping_add(slot * BEST),
+            ci.as_mut_ptr().wrapping_add(slot * BEST),
+        );
+        // SAFETY: slot · BEST + BEST <= n_parts · BEST <= cv.len(), ci.len() by
+        // the launch contract; the slots of this part are this warp's alone.
+        unsafe { warp_best::<TILE_LANE, BEST>(v, id, out_v, out_i) };
+    }
+
     /// Row `blockIdx.x`'s merge: its `n_parts` lists of [`BEST`] into the
     /// row's [`BEST`], written as the module doc lays a row at `out[r ·
     /// ROW_WORDS ..]`, and the least of its parts' first NaN ids after them.
@@ -450,20 +521,38 @@ impl Best {
             launch_u32(WHAT, "m", m)?,
             launch_u32(WHAT, "n_parts", self.parts)?,
         );
-        let prep = self
-            .module
-            .prepare_best_part(LaunchConfig1D::new(parts, THREADS, 0))?;
-        self.module.best_part(
-            s,
-            &prep,
-            logits,
-            n,
-            mm,
-            parts,
-            &mut self.cand_v,
-            &mut self.cand_i,
-            &mut self.nan,
-        )?;
+        if m == 1 {
+            let prep = self.module.prepare_best_part_1(LaunchConfig1D::new(
+                parts.div_ceil(WARPS as u32),
+                THREADS,
+                0,
+            ))?;
+            self.module.best_part_1(
+                s,
+                &prep,
+                logits,
+                n,
+                parts,
+                &mut self.cand_v,
+                &mut self.cand_i,
+                &mut self.nan,
+            )?;
+        } else {
+            let prep = self
+                .module
+                .prepare_best_part(LaunchConfig1D::new(parts, THREADS, 0))?;
+            self.module.best_part(
+                s,
+                &prep,
+                logits,
+                n,
+                mm,
+                parts,
+                &mut self.cand_v,
+                &mut self.cand_i,
+                &mut self.nan,
+            )?;
+        }
         let prep = self
             .module
             .prepare_best_merge(LaunchConfig1D::new(mm, THREADS, 0))?;

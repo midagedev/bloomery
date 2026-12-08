@@ -3,9 +3,11 @@
 //! (`runtime::state::copied`) as one list, always in the same order, and
 //! this owns the pinned host slots, the ledger's rules and the copies.
 //!
-//! Every copy runs on the engine stream and is waited for before the call
-//! returns: the device is busy with it either way, and no pinned slot is
-//! ever read, reused or freed under a copy in flight. A cut is planned when
+//! Plain copies run on the engine stream: restores wait for their host-to-device
+//! transfer before returning, while takes without a window record a per-slot
+//! completion event (`Slot::done`) and return asynchronously — the next read,
+//! overwrite, or drop waits on that event (`Slot::wait_done`), so no pinned slot
+//! is ever read, reused or freed under a copy in flight. A cut is planned when
 //! the model is cut and carried out at the body's next device call
 //! ([`Checkpoints::apply`]), since a cut has no stream; a take carries out
 //! a waiting cut first. The one exception is a take of window rows
@@ -89,6 +91,31 @@ struct Slot {
     /// below the point, `[n_kv][keep][head]` in position order. Empty with no window.
     wins: Vec<PinnedHostBuffer<u16>>,
     holds: Option<u32>,
+    /// Completion event for an asynchronous store copy into `bufs`; waited on
+    /// lazily before reading, overwriting, or dropping the slot.
+    done: Mutex<Option<CudaEvent>>,
+}
+
+impl Slot {
+    fn wait_done(&self) -> Result<(), GpuError> {
+        let mut guard = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ev) = guard.as_ref() {
+            ev.synchronize()?;
+            *guard = None;
+        }
+        Ok(())
+    }
+
+    fn set_done(&mut self, ev: CudaEvent) {
+        *self.done.get_mut().unwrap_or_else(PoisonError::into_inner) = Some(ev);
+    }
+
+    fn has_done(&mut self) -> bool {
+        self.done
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
 }
 
 /// The window rows a point holds beside its f32 stores: the K and V planes of the windowed visits
@@ -409,6 +436,7 @@ impl Checkpoints {
                     bufs,
                     wins,
                     holds: None,
+                    done: Mutex::new(None),
                 })
             })
             .collect::<Result<Vec<_>, GpuError>>()?;
@@ -655,6 +683,7 @@ impl Checkpoints {
                     missing: "the restored checkpoint's slot",
                 })?;
                 seqstate::restorable(slot, src.holds, at).map_err(refused)?;
+                src.wait_done()?;
                 // SAFETY: synchronized unconditionally below before returning
                 // so `src`'s pinned buffers outlive every enqueued copy.
                 let mut r = unsafe { enqueue_slot(stream, src, stores) };
@@ -678,7 +707,9 @@ impl Checkpoints {
 
     /// A checkpoint of `stores` at `at`, the position the model stands at,
     /// after any waiting cut: a copy into a free, new or evicted slot, or
-    /// nothing where one stands or at 0. Waits for the copies.
+    /// nothing where one stands or at 0. Records a per-slot completion event
+    /// and returns asynchronously; the next read, overwrite, or drop waits on
+    /// that event ([`Slot::wait_done`]).
     pub fn take(
         &mut self,
         stream: &CudaStream,
@@ -747,6 +778,7 @@ impl Checkpoints {
             return Ok(None);
         };
         self.took(at, slot, evicted);
+        self.slots[slot].wait_done()?;
         self.slots[slot].holds = None;
         self.open += 1;
         Ok(Some(Pending {
@@ -793,21 +825,64 @@ impl Checkpoints {
                 missing: "the open take's slot",
             })?;
         // SAFETY: `dst` is the open take's slot's, which nothing else reads,
-        // writes or frees until the take is sealed or abandoned — both
-        // synchronize the stream first — or the checkpoints drop, which waits
-        // for the context while a take is open.
+        // writes or frees until the take is sealed (recording `slot.done` or
+        // synchronizing the stream) or abandoned (synchronizing the stream), or
+        // the checkpoints drop (synchronizing the context).
         unsafe { store.copy_to_pinned_host_async(stream, dst)? };
         pending.sent[i] = true;
         Ok(())
     }
 
-    /// The open take sealed: its copies waited for, its slot holding its
-    /// mark. A take a later open evicted (a budget of fewer slots than the
-    /// group's marks) is sealed as nothing, as the steps' take would have
-    /// been evicted there. Refused by name, the take given back, when a store
-    /// was not copied.
+    /// Close `pending`'s open count and check that its point is still live and
+    /// every store was copied. Returns `Ok(None)` when a later open evicted the
+    /// take; on a missing store, forgets the point and returns a named error.
+    fn check_seal(&mut self, pending: Pending) -> Result<Option<(u32, usize)>, GpuError> {
+        self.open = self.open.saturating_sub(1);
+        let Pending { at, slot, sent } = pending;
+        if !self.points.contains(&(at, slot)) {
+            return Ok(None);
+        }
+        if let Some(i) = sent.iter().position(|s| !s) {
+            self.forget(at)?;
+            return Err(GpuError::Shape {
+                what: WHAT,
+                detail: format!("the take at {at} sealed with store {i} not copied"),
+            });
+        }
+        Ok(Some((at, slot)))
+    }
+
+    /// The open take sealed: a completion event recorded on `stream` (waited on
+    /// lazily before the slot is read, reused, or dropped), its slot holding
+    /// its mark. A take a later open evicted (a budget of fewer slots than the
+    /// group's marks) is sealed as nothing. Refused by name, the take given
+    /// back, when a store was not copied.
     pub fn seal(&mut self, stream: &CudaStream, pending: Pending) -> Result<(), GpuError> {
-        self.seal_with(stream, pending, |_| Ok(()))
+        let checked = self.check_seal(pending);
+        let Some((at, slot)) = (match checked {
+            Ok(Some(live)) => Some(live),
+            Ok(None) => {
+                stream.synchronize()?;
+                None
+            }
+            Err(e) => {
+                let _ = stream.synchronize();
+                return Err(e);
+            }
+        }) else {
+            return Ok(());
+        };
+        let ev = match stream.record_event(None) {
+            Ok(ev) => ev,
+            Err(e) => {
+                let _ = stream.synchronize();
+                self.forget(at)?;
+                return Err(e.into());
+            }
+        };
+        self.slots[slot].set_done(ev);
+        self.slots[slot].holds = Some(at);
+        Ok(())
     }
 
     /// [`Checkpoints::seal`] with `edit` run over the slot's stores, in the
@@ -822,22 +897,13 @@ impl Checkpoints {
         edit: impl FnOnce(&mut [&mut [f32]]) -> Result<(), GpuError>,
     ) -> Result<(), GpuError> {
         let synced = stream.synchronize();
-        self.open = self.open.saturating_sub(1);
-        let Pending { at, slot, sent } = pending;
-        if !self.points.contains(&(at, slot)) {
+        let Some((at, slot)) = self.check_seal(pending)? else {
             synced?;
             return Ok(());
-        }
+        };
         if let Err(e) = synced {
             self.forget(at)?;
             return Err(e.into());
-        }
-        if let Some(i) = sent.iter().position(|s| !s) {
-            self.forget(at)?;
-            return Err(GpuError::Shape {
-                what: WHAT,
-                detail: format!("the take at {at} sealed with store {i} not copied"),
-            });
         }
         let mut stores: Vec<&mut [f32]> = (self.slots[slot].bufs.iter_mut())
             .map(PinnedHostBuffer::as_mut_slice)
@@ -901,6 +967,7 @@ impl Checkpoints {
             missing: "the point's slot",
         })?;
         seqstate::restorable(slot, src.holds, at).map_err(refused)?;
+        src.wait_done()?;
         Ok(src)
     }
 
@@ -1067,6 +1134,7 @@ impl Checkpoints {
                 missing: "the adopted point's slot",
             });
         };
+        dst.wait_done()?;
         let mut off = 0;
         for b in &mut dst.bufs {
             let n = b.len();
@@ -1090,12 +1158,14 @@ impl Checkpoints {
         }
     }
 
-    /// `stores`, which hold position `at`, into slot `slot`'s buffers. The stores' copies are
-    /// waited for before a take with no window returns and the slot holds `at` once every copy
-    /// has finished (nothing from the first enqueue on until then). With a window the rows are
-    /// enqueued on the lane behind the engine stream's work (the stores' copies included) and
-    /// the slot holds `at` when they land ([`Checkpoints::land`]); an enqueue that fails waits
-    /// for what was enqueued on both streams before it is returned.
+    /// `stores`, which hold position `at`, into slot `slot`'s buffers. With no
+    /// window (`win.is_none()`), records a completion event (`dst.done`) and
+    /// sets `dst.holds = Some(at)` so the call returns asynchronously; the next
+    /// read, overwrite, or drop waits on that event ([`Slot::wait_done`]). With
+    /// a window the rows are enqueued on the lane behind the engine stream's
+    /// work (the stores' copies included) and the slot holds `at` when they
+    /// land ([`Checkpoints::land`]); an enqueue that fails waits for what was
+    /// enqueued on both streams before it is returned.
     fn copy_into(
         &mut self,
         stream: &CudaStream,
@@ -1109,15 +1179,29 @@ impl Checkpoints {
             what: WHAT,
             missing: "the checkpoint's slot",
         })?;
+        dst.wait_done()?;
         dst.holds = None;
         let mut sent: Result<(), GpuError> = Ok(());
         for (s, h) in stores.iter().zip(dst.bufs.iter_mut()) {
-            // SAFETY: the stream is synchronized below, or the lane's event waited for
-            // ([`Checkpoints::land`]), before `h` is read or freed, whether or not every copy
-            // was enqueued: the slots are only touched through `&mut self`.
+            // SAFETY: `dst.done` is recorded below (for `win.is_none()`), or
+            // the stream/lane is synchronized before `h` is read, overwritten,
+            // or freed.
             sent = unsafe { s.copy_to_pinned_host_async(stream, h) }.map_err(GpuError::from);
             if sent.is_err() {
                 break;
+            }
+        }
+        if sent.is_ok() && win.is_none() {
+            match stream.record_event(None) {
+                Ok(ev) => {
+                    dst.set_done(ev);
+                    dst.holds = Some(at);
+                    return Ok(());
+                }
+                Err(e) => {
+                    let _ = stream.synchronize();
+                    return Err(e.into());
+                }
             }
         }
         let mut ready = None;
@@ -1389,7 +1473,13 @@ impl Drop for Checkpoints {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty();
-        if self.open > 0 || reading || self.inflight.is_some() || self.deferred.is_some() {
+        let slot_inflight = self.slots.iter_mut().any(Slot::has_done);
+        if self.open > 0
+            || reading
+            || self.inflight.is_some()
+            || self.deferred.is_some()
+            || slot_inflight
+        {
             let _ = crate::capsync::ctx_sync_in_drop(&self.ctx, "Checkpoints::drop");
         }
     }

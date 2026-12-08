@@ -605,6 +605,11 @@ pub(crate) struct RowScratch {
     // window row, then the selector's list length).
     pub pos: DeviceBuffer<u32>,
     pub vis: DeviceBuffer<u32>,
+    /// Pinned staging twins for async H2D row uploads (zero stream syncs).
+    pub streams_stage: bloomery_gpu::PinnedStage<f32>,
+    pub pos_stage: bloomery_gpu::PinnedStage<u32>,
+    pub vis_stage: bloomery_gpu::PinnedStage<u32>,
+    pub cnt_stage: bloomery_gpu::PinnedStage<u32>,
 }
 
 impl RowScratch {
@@ -664,6 +669,10 @@ impl RowScratch {
             no_bias: z(N_EXPERT)?,
             pos: DeviceBuffer::zeroed(stream, 1)?,
             vis: DeviceBuffer::zeroed(stream, 2)?,
+            streams_stage: bloomery_gpu::PinnedStage::new(stream.context(), HC_STREAMS * n)?,
+            pos_stage: bloomery_gpu::PinnedStage::new(stream.context(), 1)?,
+            vis_stage: bloomery_gpu::PinnedStage::new(stream.context(), 2)?,
+            cnt_stage: bloomery_gpu::PinnedStage::new(stream.context(), 1)?,
         })
     }
 

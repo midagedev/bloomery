@@ -1338,17 +1338,21 @@ mod native {
     }
 
     #[kernel]
-    #[launch_bounds(32)]
-    #[launch_contract(domain = 1, block = (32, 1, 1))]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
     pub fn quantize_nvfp4_32(
         q: &[u32],
         d: &[f32],
+        cols: u32,
         steps: u32,
         mut out: DisjointSlice<u32>,
         mut scales: DisjointSlice<u32>,
         mut global: DisjointSlice<f32>,
     ) {
-        let col = thread::blockIdx_x() as usize;
+        let col = thread::index_1d().get() / 32;
+        if col >= cols as usize {
+            return;
+        }
         let lane = warp::lane_id() as usize;
         let steps = steps as usize;
         let mut max = 0.0f32;
@@ -2528,14 +2532,17 @@ impl Kernels {
     ) -> Result<(), GpuError> {
         let filled = act.filled() as u32;
         if let Some(out) = act.native.as_mut() {
-            let prep = self
-                .module
-                .prepare_quantize_nvfp4_32(LaunchConfig1D::new(filled, 32, 0))?;
+            let prep = self.module.prepare_quantize_nvfp4_32(LaunchConfig1D::new(
+                filled.div_ceil(8),
+                256,
+                0,
+            ))?;
             self.module.quantize_nvfp4_32(
                 stream,
                 &prep,
                 &act.q,
                 &act.d,
+                filled,
                 (act.k / 64) as u32,
                 &mut out.q,
                 &mut out.e,

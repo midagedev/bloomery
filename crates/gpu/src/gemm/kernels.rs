@@ -1328,7 +1328,7 @@ mod gemm_kernels {
     }
 
     /// SwiGLU of `n_cols` slot columns of `256 · n_sb` values quantized to
-    /// q8_1 in one launch, one 32-thread block per 128-value block: lane `l`
+    /// q8_1 in one launch, one warp per 128-value block (eight warps per 256-thread block): lane `l`
     /// of block `(col, b)` takes values `128·b + 4·l .. +3` of column `col` of
     /// `g` and `u`, forms the gate·up rule `kquant::act::apply(act, limit, ..)`
     /// of each pair — `elem::silu_mul` (`ACT_SILU_MUL`), ik's clamped SwiGLU
@@ -1348,10 +1348,10 @@ mod gemm_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             act <= 4,
             g.len() >= n_cols * 256 * n_sb,
@@ -1413,10 +1413,10 @@ mod gemm_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             act <= 4,
             g.len() >= n_cols * 256 * n_sb,
@@ -1483,8 +1483,8 @@ mod gemm_kernels {
 
     /// The five planes `q3k_quantize_q8_1` writes for `n_cols` columns of
     /// `256·n_sb` values, from the q3 plane and the block scales it wrote
-    /// alone (a `Q8Act`'s two planes, the ones a tier image carries): one
-    /// 32-thread block per 128-value block, lane `l` of block `(col, b)` the
+    /// alone (a `Q8Act`'s two planes, the ones a tier image carries): one warp
+    /// per 128-value block (eight warps per 256-thread block), lane `l` of block `(col, b)` the
     /// column's word `32·b + l` ([`act_from_q3_block`]). The codes, their sums
     /// and the scales are the quantizer's integers and floats, so every plane
     /// holds the bytes the quantizer writes from the values the q3 plane was
@@ -1494,10 +1494,10 @@ mod gemm_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             q3_in.len() >= n_cols * 64 * half_it,
             d8_in.len() >= n_cols * 2 * n_sb,

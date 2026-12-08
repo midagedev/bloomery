@@ -182,8 +182,8 @@ pub type NemotronHModel = GpuModel<arch::nemotron_h::Body>;
 /// The nemotron_h_moe engine: the whole model on one card.
 pub type NemotronHMoeModel = GpuModel<arch::nemotron_h_moe::Body>;
 pub use tensor::{
-    DeviceTensor, HostFill, PartedBuffer, Pitched, Q8Act, TensorWindow, Window, WindowMut,
-    copy_row, dtod_2d, host_filled, to_host, window,
+    DeviceTensor, HostFill, PartedBuffer, PinnedStage, Pitched, Q8Act, TensorWindow, Window,
+    WindowMut, copy_row, dtod_2d, host_filled, to_host, window,
 };
 
 /// Host-side failure: context creation, module loading, device allocation,
@@ -1483,10 +1483,10 @@ mod kernels {
     /// chain in int behind ONE f32 FMA instead of one scale load + FMA per
     /// field.
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             x.len() >= x0 + m_cols * 256 * n_sb,
             q3.len() >= m_cols * 64 * half_it,
@@ -1514,8 +1514,8 @@ mod kernels {
         mut d8: DisjointSlice<f32>,
         fault: FaultSink,
     ) {
-        // One 32-thread block per 128-value quant block: blk is the BLOCK
-        // index (global tid / 32), not the thread id.
+        // One warp per 128-value quant block (eight warps per 256-thread CTA):
+        // blk is the global warp index (global tid / 32), not the thread id.
         let blk = thread::index_1d().get() / 32;
         let n_sb = n_sb as usize;
         let blocks_per_col = 2 * n_sb; // 128-value blocks per column
@@ -1555,10 +1555,10 @@ mod kernels {
     /// quantized for the down GEMM without the elem pass over the activation
     /// buffer — the same bytes, the values transform inside the load.
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             x.len() >= x0 + m_cols * 256 * n_sb,
             q3.len() >= m_cols * 64 * half_it,
@@ -1586,8 +1586,8 @@ mod kernels {
         mut d8: DisjointSlice<f32>,
         fault: FaultSink,
     ) {
-        // One 32-thread block per 128-value quant block: blk is the BLOCK
-        // index (global tid / 32), not the thread id.
+        // One warp per 128-value quant block (eight warps per 256-thread CTA):
+        // blk is the global warp index (global tid / 32), not the thread id.
         let blk = thread::index_1d().get() / 32;
         let n_sb = n_sb as usize;
         let blocks_per_col = 2 * n_sb; // 128-value blocks per column
@@ -3680,7 +3680,11 @@ impl Gpu {
         if relu_sqr {
             let prep = self
                 .module
-                .prepare_q3k_quantize_q8_1_relu_sqr(LaunchConfig1D::new(grid, 32, 0))?;
+                .prepare_q3k_quantize_q8_1_relu_sqr(LaunchConfig1D::new(
+                    grid.div_ceil(8),
+                    256,
+                    0,
+                ))?;
             self.module.q3k_quantize_q8_1_relu_sqr(
                 stream,
                 &prep,
@@ -3698,9 +3702,11 @@ impl Gpu {
                 fault,
             )?;
         } else {
-            let prep = self
-                .module
-                .prepare_q3k_quantize_q8_1(LaunchConfig1D::new(grid, 32, 0))?;
+            let prep = self.module.prepare_q3k_quantize_q8_1(LaunchConfig1D::new(
+                grid.div_ceil(8),
+                256,
+                0,
+            ))?;
             self.module.q3k_quantize_q8_1(
                 stream,
                 &prep,

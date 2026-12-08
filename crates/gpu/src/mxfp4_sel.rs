@@ -209,10 +209,10 @@ mod mxfp4_sel_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             x.len() >= x0 + m_cols * 256 * n_sb,
             q3.len() >= m_cols * 64 * half_it,
@@ -897,7 +897,7 @@ impl MxExpertKernels {
         let grid = launch_u32(what, "grid", n_cols * 2 * n_sb)?;
         let prep = self
             .module
-            .prepare_dflash_quantize_q8_1(LaunchConfig1D::new(grid, 32, 0))?;
+            .prepare_dflash_quantize_q8_1(LaunchConfig1D::new(grid.div_ceil(8), 256, 0))?;
         self.module.dflash_quantize_q8_1(
             stream,
             &prep,

@@ -198,7 +198,11 @@ impl Gpu {
         if relu_sqr {
             let prep = self
                 .module
-                .prepare_q3k_quantize_q8_1_relu_sqr(LaunchConfig1D::new(grid, 32, 0))?;
+                .prepare_q3k_quantize_q8_1_relu_sqr(LaunchConfig1D::new(
+                    grid.div_ceil(8),
+                    256,
+                    0,
+                ))?;
             self.module.q3k_quantize_q8_1_relu_sqr(
                 &self.stream,
                 &prep,
@@ -216,9 +220,11 @@ impl Gpu {
                 fault,
             )?;
         } else {
-            let prep = self
-                .module
-                .prepare_q3k_quantize_q8_1(LaunchConfig1D::new(grid, 32, 0))?;
+            let prep = self.module.prepare_q3k_quantize_q8_1(LaunchConfig1D::new(
+                grid.div_ceil(8),
+                256,
+                0,
+            ))?;
             self.module.q3k_quantize_q8_1(
                 &self.stream,
                 &prep,
@@ -274,9 +280,9 @@ impl GemmKernels {
         let grid = launch_u32(what, "grid", n_cols * n_sb * 2)?;
         let m = launch_u32(what, "n_cols", n_cols)?;
         let n_sb = launch_u32(what, "n_sb", n_sb)?;
-        let prep = self
-            .module
-            .prepare_gemm_act_from_q3(LaunchConfig1D::new(grid, 32, 0))?;
+        let prep =
+            self.module
+                .prepare_gemm_act_from_q3(LaunchConfig1D::new(grid.div_ceil(8), 256, 0))?;
         self.module.gemm_act_from_q3(
             stream,
             &prep,

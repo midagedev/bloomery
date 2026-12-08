@@ -601,10 +601,10 @@ mod q5_kernels {
     /// shuffles, in-bounds) and store nothing. The window padding past
     /// `8*k_blocks` words per column is never written or read.
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             x.len() >= m_cols * k_blocks * 32,
             q.len() >= m_cols * q_stride,
@@ -627,8 +627,8 @@ mod q5_kernels {
         mut d8: DisjointSlice<f32>,
         fault: FaultSink,
     ) {
-        // One 32-thread block per four 32-value quant blocks: grp is the
-        // GROUP index (global tid / 32), not the thread id.
+        // One warp per four 32-value quant blocks (eight warps per 256-thread
+        // CTA): grp is the global warp index (global tid / 32).
         let grp = thread::index_1d().get() / 32;
         let total = m_cols as usize * n_groups as usize;
         if grp >= total {
@@ -662,10 +662,10 @@ mod q5_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             x.len() >= (c0 + m_cols) * k_blocks * 32,
             sel.len() >= m_cols,
@@ -736,10 +736,10 @@ mod q5_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             x.len() >= x_rows * k_blocks * 32,
             c0 + m_cols <= x_rows * rep,
@@ -809,10 +809,10 @@ mod q5_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             x.len() >= (c0 + m_cols) * k_blocks * 32,
             sel.len() >= m_cols,
@@ -881,10 +881,10 @@ mod q5_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             xa.len() >= m_a * k_blocks * 32,
             qa.len() >= m_a * q_stride,
@@ -1609,9 +1609,9 @@ impl Q5Kernels {
         let n_groups = launch_u32(what, "n_groups", n_groups)?;
         let k_blocks = launch_u32(what, "k_blocks", k_blocks)?;
         let q_stride = launch_u32(what, "q_stride", q_stride)?;
-        let prep = self
-            .module
-            .prepare_q5_quantize_q8(LaunchConfig1D::new(grid, 32, 0))?;
+        let prep =
+            self.module
+                .prepare_q5_quantize_q8(LaunchConfig1D::new(grid.div_ceil(8), 256, 0))?;
         self.module.q5_quantize_q8(
             stream,
             &prep,
@@ -1648,9 +1648,11 @@ impl Q5Kernels {
         let (k_blocks, q_stride) = (act.k() / 32, act.q_stride());
         let n_groups = k_blocks.div_ceil(4);
         let grid = launch_u32(what, "grid", m * n_groups)?;
-        let prep = self
-            .module
-            .prepare_q5_quantize_q8_sel(LaunchConfig1D::new(grid, 32, 0))?;
+        let prep = self.module.prepare_q5_quantize_q8_sel(LaunchConfig1D::new(
+            grid.div_ceil(8),
+            256,
+            0,
+        ))?;
         self.module.q5_quantize_q8_sel(
             stream,
             &prep,
@@ -1699,9 +1701,11 @@ impl Q5Kernels {
         let (k_blocks, q_stride) = (act.k() / 32, act.q_stride());
         let n_groups = k_blocks.div_ceil(4);
         let grid = launch_u32(what, "grid", m * n_groups)?;
-        let prep = self
-            .module
-            .prepare_q5_quantize_q8_rep(LaunchConfig1D::new(grid, 32, 0))?;
+        let prep = self.module.prepare_q5_quantize_q8_rep(LaunchConfig1D::new(
+            grid.div_ceil(8),
+            256,
+            0,
+        ))?;
         self.module.q5_quantize_q8_rep(
             stream,
             &prep,
@@ -1744,7 +1748,7 @@ impl Q5Kernels {
         let grid = launch_u32(what, "grid", m * n_groups)?;
         let prep = self
             .module
-            .prepare_q5_quantize_q8_sel_relu_sqr(LaunchConfig1D::new(grid, 32, 0))?;
+            .prepare_q5_quantize_q8_sel_relu_sqr(LaunchConfig1D::new(grid.div_ceil(8), 256, 0))?;
         self.module.q5_quantize_q8_sel_relu_sqr(
             stream,
             &prep,
@@ -1815,7 +1819,7 @@ impl Q5Kernels {
         let n_sb = launch_u32(what, "n_sb", n_sb)?;
         let prep = self
             .module
-            .prepare_q5_q8_1_quantize_pair(LaunchConfig1D::new(blocks, 32, 0))?;
+            .prepare_q5_q8_1_quantize_pair(LaunchConfig1D::new(blocks.div_ceil(8), 256, 0))?;
         self.module.q5_q8_1_quantize_pair(
             stream,
             &prep,

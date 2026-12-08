@@ -101,7 +101,7 @@ use bloomery_gpu::weights::Weights;
 use bloomery_gpu::{
     DeviceBufferRaw, DeviceTensor, Gpu, GpuError, Pitched, Window, WindowMut, capturing, dtod_2d,
 };
-use cuda_core::{CudaContext, CudaStream, DeviceBuffer, DeviceCopy};
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
 use gguf::Split;
 use gguf::quant::GgmlType;
 use model::arch::ernie55::hparams::{Hca, Hparams, Rope};
@@ -678,6 +678,14 @@ struct Words {
     /// The gather's destination: token `t`'s value `j` at `t · head + j`,
     /// written at load.
     ape_dst: DeviceBuffer<u32>,
+    /// Pinned host staging buffers for async H2D uploads (zero stream syncs).
+    pos_stage: bloomery_gpu::PinnedStage<u32>,
+    vis_stage: bloomery_gpu::PinnedStage<u32>,
+    step_stage: bloomery_gpu::PinnedStage<u32>,
+    cs_fwd_stage: bloomery_gpu::PinnedStage<f32>,
+    cs_back_stage: bloomery_gpu::PinnedStage<f32>,
+    cs_comp_stage: bloomery_gpu::PinnedStage<f32>,
+    ape_src_stage: bloomery_gpu::PinnedStage<u32>,
 }
 
 /// The scratch one run's launches share, sized for a piece: the layers of a
@@ -783,6 +791,7 @@ impl HcaState {
             shadow: DeviceTensor::zeroed(stream, 1, LATENT)?,
             pre: DeviceBuffer::zeroed(stream, groups * LATENT)?,
         };
+        let ctx = stream.context();
         let words = Words {
             pos: DeviceBuffer::zeroed(stream, p)?,
             vis: DeviceBuffer::zeroed(stream, 2 * p)?,
@@ -792,6 +801,13 @@ impl HcaState {
             cs_comp: DeviceBuffer::zeroed(stream, groups * rope)?,
             ape_src: DeviceBuffer::zeroed(stream, p * lat)?,
             ape_dst: DeviceBuffer::from_host(stream, &ape_dst(p * lat)?)?,
+            pos_stage: bloomery_gpu::PinnedStage::new(ctx, p)?,
+            vis_stage: bloomery_gpu::PinnedStage::new(ctx, 2 * p)?,
+            step_stage: bloomery_gpu::PinnedStage::new(ctx, step_words)?,
+            cs_fwd_stage: bloomery_gpu::PinnedStage::new(ctx, p * rope)?,
+            cs_back_stage: bloomery_gpu::PinnedStage::new(ctx, p * rope)?,
+            cs_comp_stage: bloomery_gpu::PinnedStage::new(ctx, groups.max(1) * rope)?,
+            ape_src_stage: bloomery_gpu::PinnedStage::new(ctx, p * lat)?,
         };
         let table = RopeTable::new(&d.yarn).map_err(|e| GpuError::plan(WHAT, e.to_string()))?;
         let rows = |dir: Direction| {
@@ -972,58 +988,56 @@ impl HcaState {
             persist_dst: &dst,
         };
         let geom = d.geom(m, d.piece);
-        let mut step_h = vec![0u32; geom.words()];
-        geom.pack(&step, &mut step_h).map_err(|e| match e {
-            GpuError::Shape { detail, .. } => {
-                refuse(format!("the compressor's step of the run: {detail}"))
+        let step_len = geom.words();
+        let w = &mut self.words;
+        {
+            let step_h = &mut w.step_stage.host_mut()?[..step_len];
+            step_h.fill(0);
+            geom.pack(&step, step_h).map_err(|e| match e {
+                GpuError::Shape { detail, .. } => {
+                    refuse(format!("the compressor's step of the run: {detail}"))
+                }
+                e => e,
+            })?;
+        }
+        w.step_stage.upload_into(stream, &mut w.step, step_len)?;
+        w.pos_stage.write_and_upload(stream, &mut w.pos, &pos_h)?;
+        w.vis_stage.write_and_upload(stream, &mut w.vis, &vis_h)?;
+        let (at, to) = (b as usize * rope, (b as usize + m) * rope);
+        w.cs_fwd_stage
+            .write_and_upload(stream, &mut w.cs_fwd, &self.fwd[at..to])?;
+        w.cs_back_stage
+            .write_and_upload(stream, &mut w.cs_back, &self.back[at..to])?;
+        if groups > 0 {
+            let comp_len = groups * rope;
+            {
+                let comp_h = &mut w.cs_comp_stage.host_mut()?[..comp_len];
+                for g in 0..groups {
+                    let at = (j0 + g) * r * rope;
+                    comp_h[g * rope..(g + 1) * rope].copy_from_slice(&self.fwd[at..at + rope]);
+                }
             }
-            e => e,
-        })?;
-        let mut comp_h = Vec::with_capacity(groups * rope);
-        for g in 0..groups {
-            let at = (j0 + g) * r * rope;
-            comp_h.extend_from_slice(&self.fwd[at..at + rope]);
+            w.cs_comp_stage
+                .upload_into(stream, &mut w.cs_comp, comp_len)?;
         }
         let hd = d.head;
-        let mut ape_h = Vec::with_capacity(m * hd);
-        for t in 0..m {
-            let row = (b as usize + t) % r * hd;
-            for j in 0..hd {
-                ape_h.push(
-                    u32::try_from(row + j).map_err(|_| {
+        let ape_len = m * hd;
+        {
+            let ape_h = &mut w.ape_src_stage.host_mut()?[..ape_len];
+            for t in 0..m {
+                let row = (b as usize + t) % r * hd;
+                for j in 0..hd {
+                    ape_h[t * hd + j] = u32::try_from(row + j).map_err(|_| {
                         refuse(format!("a position-table index {} past u32", row + j))
-                    })?,
-                );
+                    })?;
+                }
             }
         }
-        // The words are sized for a piece; a run of `m` tokens writes the
-        // front `m` tokens' words of each and leaves the rest, which no
-        // launch of the run reads. The step layout is the piece's whole.
-        let w = &mut self.words;
-        write_front(stream, &mut w.pos, &pos_h)?;
-        write_front(stream, &mut w.vis, &vis_h)?;
-        w.step.copy_from_host(stream, &step_h)?;
-        let (at, to) = (b as usize * rope, (b as usize + m) * rope);
-        write_front(stream, &mut w.cs_fwd, &self.fwd[at..to])?;
-        write_front(stream, &mut w.cs_back, &self.back[at..to])?;
-        if groups > 0 {
-            write_front(stream, &mut w.cs_comp, &comp_h)?;
-        }
-        write_front(stream, &mut w.ape_src, &ape_h)?;
+        w.ape_src_stage
+            .upload_into(stream, &mut w.ape_src, ape_len)?;
         self.run = Some((b, m));
         Ok(())
     }
-}
-
-/// `host` written to the front `host.len()` values of `buf`. The words are
-/// sized for a piece; a run of fewer tokens writes only its own.
-fn write_front<T: DeviceCopy>(
-    stream: &CudaStream,
-    buf: &mut DeviceBuffer<T>,
-    host: &[T],
-) -> Result<(), GpuError> {
-    let mut front = WindowMut::<T>::of_mut(buf, 0, host.len())?;
-    Ok(front.copy_from_host(stream, host)?)
 }
 
 /// The cache of layer `l`: refused when the layer holds none (a latent layer,

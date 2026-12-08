@@ -47,7 +47,7 @@ pub struct GateLayout {
 mod gated_quant_kernels {
     use super::*;
 
-    /// One 32-thread block per 128-value block of a column, as
+    /// One warp per 128-value block of a column (eight warps per 256-thread block), as
     /// `q3k_quantize_q8_1`: block `blk` is column `blk / (2·n_sb)`, block
     /// `blk % (2·n_sb)`, lane `l` its values `4l .. +3`. A 128-value block lies
     /// in one head (`head` a multiple of 128, host-checked), so its gates are
@@ -60,10 +60,10 @@ mod gated_quant_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             x.len() >= m_cols * 256 * n_sb,
             g.len() >= m_cols * col_stride,
@@ -317,7 +317,7 @@ impl GatedQuantKernels {
         let n_sb = launch_u32(what, "n_sb", n_sb)?;
         let prep = self
             .module
-            .prepare_q8_1_quantize_gated(LaunchConfig1D::new(grid, 32, 0))?;
+            .prepare_q8_1_quantize_gated(LaunchConfig1D::new(grid.div_ceil(8), 256, 0))?;
         self.module.q8_1_quantize_gated(
             stream,
             &prep,

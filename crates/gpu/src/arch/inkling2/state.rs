@@ -208,21 +208,26 @@ pub(super) struct StepIn {
     pub(super) one: DeviceBuffer<f32>,
     pub(super) pos: DeviceBuffer<u32>,
     pub(super) n_keys: DeviceBuffer<u32>,
+    words_stage: crate::tensor::PinnedStage<u32>,
+    tau_stage: crate::tensor::PinnedStage<f32>,
 }
 
 impl StepIn {
     pub(super) fn new(stream: &CudaStream) -> Result<StepIn, GpuError> {
+        let ctx = stream.context();
         Ok(StepIn {
             words: DeviceBuffer::zeroed(stream, WORDS)?,
             tau: DeviceBuffer::from_host(stream, &[1.0f32])?,
             one: DeviceBuffer::from_host(stream, &[1.0f32])?,
             pos: DeviceBuffer::zeroed(stream, 1)?,
             n_keys: DeviceBuffer::zeroed(stream, 1)?,
+            words_stage: crate::tensor::PinnedStage::new(ctx, WORDS)?,
+            tau_stage: crate::tensor::PinnedStage::new(ctx, 1)?,
         })
     }
 
     /// The words and the factor of the step at `pos` of `token` under rings of `window` rows (0:
-    /// no visit rings): two copies.
+    /// no visit rings): two async pinned copies.
     pub(super) fn refresh(
         &mut self,
         stream: &CudaStream,
@@ -230,8 +235,10 @@ impl StepIn {
         (window, tau): (u32, f32),
     ) -> Result<(), GpuError> {
         let ring = if window == 0 { 0 } else { pos % window };
-        self.words.copy_from_host(stream, &[token, pos, ring])?;
-        self.tau.copy_from_host(stream, &[tau])?;
+        self.words_stage
+            .write_and_upload(stream, &mut self.words, &[token, pos, ring])?;
+        self.tau_stage
+            .write_and_upload(stream, &mut self.tau, &[tau])?;
         Ok(())
     }
 
