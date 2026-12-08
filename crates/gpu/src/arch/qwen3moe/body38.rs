@@ -202,6 +202,7 @@ use runtime::seqstate::{Kept, Price, Take};
 use runtime::swaprule::KeptRows;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use vision::mrope::MropeSeq;
 
@@ -4319,9 +4320,9 @@ impl Body38 {
         self.restamp(stream, lane, at)?;
         self.ple.hist = current;
         self.ple_points = points;
+        spans_within(arms, n, "stand_restored: the state's spans");
         self.arms = arms.below(at);
         self.held = at;
-        debug_assert!(self.arms.end() <= self.held, "spans past the held rows");
         Ok(())
     }
 
@@ -4392,9 +4393,9 @@ impl Body38 {
         }
         self.restamp(stream, lane, at)?;
         self.ple.hist = src.ple_points[h].1.clone();
+        spans_within(&src.arms, src.held, "stand_shared: the source's spans");
         self.arms = src.arms.below(at);
         self.held = at;
-        debug_assert!(self.arms.end() <= self.held, "spans past the held rows");
         if self.mtp.is_some() {
             let row = row.ok_or(GpuError::state(WHAT_SHARE, "the point's hidden row"))?;
             self.rejoin_draft(stream, at, &src.point_rows[row].1)?;
@@ -4507,7 +4508,7 @@ impl Body38 {
         self.held = s.pos + s.rows;
         self.wrote.set(self.last_walk, s.pos, s.rows, read);
         self.arms.wrote(self.last_walk, s.pos, s.rows);
-        debug_assert!(self.arms.end() <= self.held, "spans past the held rows");
+        spans_within(&self.arms, self.held, "launch: the sequence's spans");
         if let Some(d) = self.draft_taps.as_mut() {
             d.plan(rows);
         }
@@ -4919,7 +4920,8 @@ impl Body38 {
     /// it was drafted is not this rule but the sequence it starts from: no
     /// drafted window keeps a row past the answer's last id (a pass starts
     /// only while the request's budget holds its rows, `serve`'s generation
-    /// loop; a window keeps no row past an end id it takes,
+    /// loop, on an engine that declares `serve::Engine::steps_answer_tail`,
+    /// which this seat does; a window keeps no row past an end id it takes,
     /// `runtime::stops_after`), so a drafted and an undrafted answer leave
     /// the same rows by the same arms and the call starts at the same
     /// position with the same ids, at every length. An answer a stop word
@@ -5774,6 +5776,34 @@ impl Arms38 {
             floor = end;
         }
         Ok(Arms38 { ubatch })
+    }
+}
+
+/// `arms`' spans end at or below the `held` rows of the sequence they
+/// belong to ([`Arms38::end`]), checked where a sequence's spans are written,
+/// brought live or read for a put-back, before any cut to a point makes it
+/// true. Where they do not (a fault of the spans' bookkeeping) the row before
+/// the next call is read off spans of rows no longer held
+/// ([`Body38::resolve_call`]); the review of round q38trim read that the call
+/// then recomputes the rows from the prompt's mark, right bits and a slow
+/// call that showed nothing (read, not measured). A debug build panics; a
+/// release build names the site once, on stderr, and goes on.
+fn spans_within(arms: &Arms38, held: u32, site: &str) {
+    if arms.end() <= held {
+        return;
+    }
+    debug_assert!(
+        false,
+        "{site} end at {} past the {held} rows held",
+        arms.end()
+    );
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "qwen38 spans: {site} end at {} past the {held} rows held; a call reads its arm from \
+             them and may recompute from the prompt's mark (said once)",
+            arms.end()
+        );
     }
 }
 
@@ -7296,7 +7326,11 @@ impl Body38 {
         self.wrote.set(TargetRows::Ubatch, 0, 0, 0);
         std::mem::swap(&mut self.last_walk, &mut seq.last_walk);
         std::mem::swap(&mut self.arms, &mut seq.arms);
-        debug_assert!(self.arms.end() <= self.held, "spans past the held rows");
+        spans_within(
+            &self.arms,
+            self.held,
+            "exchange: the brought sequence's spans",
+        );
         // The arena rows a draft walk reads by position (the walk's graph
         // replays the shared arena's address, so the sequence's rows move as
         // the buffer the arena addresses, not as a copy).

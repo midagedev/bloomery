@@ -3366,6 +3366,9 @@ pub(crate) struct Gen {
     /// reads its rows ([`Pick::reads_rows`]) on an engine that drafts sampled
     /// requests.
     rows: usize,
+    /// The engine's declaration ([`Engine::steps_answer_tail`]): a pass starts
+    /// only while the request's own budget holds its `rows`.
+    tail_steps: bool,
     /// The last pass's kept tokens, and how many of them the loop has taken.
     kept: Vec<u32>,
     taken: usize,
@@ -3555,6 +3558,7 @@ impl Gen {
             stopping_word: String::new(),
             truncated: false,
             rows,
+            tail_steps: slot.engine.steps_answer_tail(),
             kept: Vec::with_capacity(rows),
             taken: 0,
             refused_after: None,
@@ -4161,18 +4165,19 @@ impl Gen {
             }
             // A pass takes `rows` positions from there, and every token it
             // keeps spends the think budget: it starts only while the budget
-            // holds them all, so no kept token spends past the cap. It starts
-            // only while the request's own budget holds them all too, so no
-            // pass keeps a row past the answer's last id: the sequence the
-            // answer leaves is the one its steps leave (its last id never
-            // fed), however far the draft reached, and a request that
-            // continues it answers the same bits whether the answer was
+            // holds them all, so no kept token spends past the cap. On an
+            // engine that steps its answer's tail ([`Engine::steps_answer_tail`])
+            // it starts only while the request's own budget holds them all
+            // too, so no pass keeps a row past the answer's last id: the
+            // sequence the answer leaves is the one its steps leave (its last
+            // id never fed), however far the draft reached, and a request
+            // that continues it answers the same bits whether the answer was
             // drafted or not; the ids left take one step each. A forced
             // call's held program steps until it takes over; a watch's pick
             // reads the span's close inside a pass.
             if self.rows > 1
                 && self.think_left() >= self.rows
-                && self.budget.saturating_sub(len) >= self.rows
+                && (!self.tail_steps || self.budget.saturating_sub(len) >= self.rows)
                 && n + len + self.rows - 1 <= self.ctx_max
                 && self.pick.held.as_ref().is_none_or(Walk::waiting)
             {
@@ -6908,6 +6913,9 @@ mod think_tests {
         fn advance_rows(&self) -> usize {
             self.inner.advance_rows()
         }
+        fn steps_answer_tail(&self) -> bool {
+            self.inner.steps_answer_tail()
+        }
         fn reset(&mut self) -> Result<(), EngineError> {
             self.inner.reset()
         }
@@ -7105,6 +7113,185 @@ mod think_tests {
             fed,
             vec![Q, 4, A, A, 4, A, 4, A, 4, CLOSE, MockTokenizer.eos()]
         );
+    }
+
+    /// A draft that keeps a whole pass of `rows` ids, then one fewer on each
+    /// pass after it down to one and round again: every count of ids a pass
+    /// keeps, at the width of a Qwen3.8 MTP pass (4), which [`DraftMock`]'s
+    /// two rows do not reach. Its ids are the plain mock's, whatever the
+    /// pass keeps.
+    struct Wide {
+        inner: MockEngine,
+        rows: usize,
+        passes: usize,
+        steps_tail: bool,
+    }
+
+    impl Engine for Wide {
+        fn tokenizer(&self) -> Arc<dyn Tokenizer> {
+            self.inner.tokenizer()
+        }
+        fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
+            self.inner.prefill(ids)
+        }
+        fn next(&mut self, last: u32, out: Option<&mut [f32]>) -> Result<u32, EngineError> {
+            self.inner.next(last, out)
+        }
+        fn advance(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, EngineError> {
+            let keep = self.rows - self.passes % self.rows;
+            self.passes += 1;
+            let mut id = last;
+            for _ in 0..keep {
+                id = self.inner.next(id, None)?;
+                out.push(id);
+            }
+            Ok(Drafted {
+                proposed: self.rows - 1,
+                accepted: keep - 1,
+            })
+        }
+        fn advance_rows(&self) -> usize {
+            self.rows
+        }
+        fn steps_answer_tail(&self) -> bool {
+            self.steps_tail
+        }
+        fn reset(&mut self) -> Result<(), EngineError> {
+            self.passes = 0;
+            self.inner.reset()
+        }
+        fn ctx_max(&self) -> usize {
+            self.inner.ctx_max()
+        }
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+    }
+
+    /// The budgets `1..=most` at which `drafted`'s run of `abcabcabc` was fed
+    /// other than the plain mock's run, each with how many ids more it was
+    /// fed; every run's tokens are the plain run's.
+    fn fed_past_the_answer<E: Engine + 'static>(
+        drafted: impl Fn() -> E,
+        most: usize,
+    ) -> Vec<(usize, i64)> {
+        let mut worse = Vec::new();
+        for n in 1..=most {
+            let set = |p: &mut GenParams| p.n_predict = n as i64;
+            let (fed_plain, plain) = run_with(MockEngine::new(4096), "abcabcabc", set);
+            let (fed_draft, draft) = run_with(drafted(), "abcabcabc", set);
+            assert_eq!(draft.tokens, plain.tokens, "n_predict {n}: the tokens");
+            if fed_draft != fed_plain {
+                worse.push((n, fed_draft.len() as i64 - fed_plain.len() as i64));
+            }
+        }
+        worse
+    }
+
+    /// An engine that declares [`Engine::steps_answer_tail`] is fed, for an
+    /// answer its budget ends, exactly what the plain mock's steps feed: no
+    /// pass keeps a row past the answer's last id, at every budget from 1 to
+    /// 14 on two rows (the passes' keep cycling accepted and refused) and
+    /// from 1 to 20 on four rows, every count of ids a pass keeps. Mutant:
+    /// the pump ignoring the declaration (a pass wherever the budget holds
+    /// one id) feeds one id more at the budgets 2, 4, 7, 9, 12 and 14 on two
+    /// rows.
+    // PIN(2026-12-08): a new test (round q38fix); the review of the pump's
+    // budget rule found no host test of it, and a regression of the rule was
+    // caught only on the box.
+    #[test]
+    fn a_declared_tail_leaves_the_sequence_its_steps_leave() {
+        let two = fed_past_the_answer(|| DraftMock::new(4096).stepping_answer_tail(), 14);
+        assert_eq!(
+            two,
+            [],
+            "two rows: (budget, ids fed more) of the budgets that differ"
+        );
+        let four = fed_past_the_answer(
+            || Wide {
+                inner: MockEngine::new(4096),
+                rows: 4,
+                passes: 0,
+                steps_tail: true,
+            },
+            20,
+        );
+        assert_eq!(
+            four,
+            [],
+            "four rows: (budget, ids fed more) of the budgets that differ"
+        );
+    }
+
+    /// An engine that does not declare it passes wherever its budget holds
+    /// one id, the last pass keeping rows past the answer's end as before the
+    /// declaration: on two rows the drafted run is fed one id more at the
+    /// budgets 2, 4, 7, 9, 12 and 14 of 1 to 14, and on four rows (the mock's
+    /// passes keeping 4, 3, 2, 1 ids in turn) by one to three ids at the
+    /// twelve budgets listed of 1 to 20. The default cannot flip to stepping
+    /// the tail without this test going red.
+    #[test]
+    fn an_engine_without_the_declaration_passes_to_the_end_of_its_budget() {
+        let two = fed_past_the_answer(|| DraftMock::new(4096), 14);
+        assert_eq!(two, [(2, 1), (4, 1), (7, 1), (9, 1), (12, 1), (14, 1)]);
+        let four = fed_past_the_answer(
+            || Wide {
+                inner: MockEngine::new(4096),
+                rows: 4,
+                passes: 0,
+                steps_tail: false,
+            },
+            20,
+        );
+        assert_eq!(
+            four,
+            [
+                (2, 3),
+                (3, 2),
+                (4, 1),
+                (6, 2),
+                (7, 1),
+                (9, 1),
+                (12, 3),
+                (13, 2),
+                (14, 1),
+                (16, 2),
+                (17, 1),
+                (19, 1)
+            ]
+        );
+    }
+
+    /// KNOWN GAP, pinned as it is (review q38review, F3): an answer ended by
+    /// a stop string leaves the rows of its window past the stop. The draft's
+    /// window `[ca]` verified the ids after the stop word's, `held` took
+    /// them with `last` (`Slot::advance`) and nothing cuts them, so on an
+    /// engine that declares [`Engine::steps_answer_tail`] too the engine is
+    /// fed one id more than the plain run's steps feed (`a`, the id past the
+    /// stop word), the same one origin/main feeds. The same holds for an
+    /// answer ended by a loop guard, an error or a closed connection. A
+    /// continued request then reads that row by the other arm, as before the
+    /// rule. The round that closes it commits a window's rows only after the
+    /// answer has taken them (consume-then-commit, `Gen::advanced`); when it
+    /// lands this test asserts no id more and loses its name's "still".
+    #[test]
+    fn a_stop_string_still_leaves_the_window_rows_past_the_answer() {
+        let set = |p: &mut GenParams| {
+            p.n_predict = 64;
+            p.stop = vec!["ca".to_owned()];
+        };
+        let (fed_plain, plain) = run_with(MockEngine::new(4096), "abcabcabc", set);
+        let (fed_draft, draft) = run_with(
+            DraftMock::new(4096).stepping_answer_tail(),
+            "abcabcabc",
+            set,
+        );
+        assert_eq!(draft.tokens, plain.tokens, "the answer's tokens");
+        assert_eq!(draft.stop, StopKind::Word);
+        assert_eq!(fed_plain.len(), 12);
+        assert_eq!(fed_draft.len(), 13, "one row past the stop word's answer");
+        assert_eq!(fed_draft[..12], fed_plain[..]);
+        assert_eq!(fed_draft[12], A, "the id past the stop word");
     }
 
     /// The mock ids the model-opened cases spell: `x` and `y`. A prompt

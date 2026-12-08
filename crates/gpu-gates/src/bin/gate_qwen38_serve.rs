@@ -6979,8 +6979,9 @@ mod gate {
     /// and continuation the bits a request answers do not depend on whether
     /// the answer before it was drafted, at every length, fresh or restored
     /// from a slot file — no drafted window keeps a row past the answer's
-    /// last id (a pass starts only while the request's budget holds its rows;
-    /// a window keeps no row past an end id it takes), so the continuation's
+    /// last id (the seat declares `Engine::steps_answer_tail`: a pass starts
+    /// only while the request's budget holds its rows; a window keeps no row
+    /// past an end id it takes), so the continuation's
     /// call starts where the answer's steps leave it. The answer, `reference`'s
     /// first [`ANSWER`] ids, is made two ways: drafted (one request of
     /// [`ANSWER`] ids, its passes' windows reaching past its end on a file
@@ -6999,7 +7000,8 @@ mod gate {
     /// ids there runs as ubatches) after a drafted answer of a prompt that
     /// fills the grid but for it: its kept prefix stands as far past the
     /// answer as the stepped answers' does, and the restore answers its bits.
-    /// Mutant: the generation loop's pass started while fewer ids than its
+    /// Mutant: the seat's declaration off (`Q38::steps_answer_tail` false), so
+    /// the generation loop's pass starts while fewer ids than its
     /// rows are left — a drafted answer's last window keeps rows past it
     /// where its draft is accepted (the real file), the kept prefixes differ
     /// and the cells from 8 ids on answer other bits.
@@ -7342,7 +7344,7 @@ mod gate {
             .get(spans_at..spans_at + 8)
             .map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
             .ok_or("a short slot file")? as usize;
-        if format != 3 || images != 0 || count == 0 || count % 2 != 0 {
+        if format != 3 || images != 0 || count == 0 || !count.is_multiple_of(2) {
             return Err(format!(
                 "the walk's slot file: format {format}, {images} images, {count} span words; \
                  format 3 with spans and no image expected"
@@ -8249,6 +8251,70 @@ mod gate {
         // `lookup_cost_warm_up_ends_on_both_slots` (two costs a slot), whose
         // costs no longer exist. No serve clause pins the round chooser's
         // costs; its own tests are `runtime::width`'s.
+        // PIN(2026-12-08): the erases print the records of two requests a stop string ends (round
+        // q38fix). Before round q38trim the erases printed the two requests' records and the clause
+        // read `widths.len() == before + 2`; the rule that a pass starts only while the request's
+        // budget holds its rows steps a capped answer's last id, and that step closes the chooser's
+        // passes out and prints the record before any erase unless the last pass ended on the
+        // budget (the draft's acceptance decides, so no count of the 64-id requests' records
+        // before the erases is derived: fixture tier `2 before the erases` on the rule, `0` before
+        // it), and the clause read `before <= 2 && widths.len() == 2`, which no count fails. A
+        // request a stop string ends takes no step after its last pass, so its record waits for
+        // the erase: the stop is the text of the draft-off answer's ids `STOP_AT` and the answer is
+        // that answer's own head. Each request below lands on a slot of the two requests above
+        // (both live at once, so one each) and closes that slot's record at its prompt call: 2
+        // records before the erases, and the erases print the 2 these requests leave. Mutant: the
+        // erase of slot 1 not printing (`SlotDrafts::restart` prints for slot 0 only) leaves 3.
+        const STOP_AT: std::ops::Range<usize> = 20..24;
+        let mut stops = Vec::new();
+        for (i, want) in plain.iter().enumerate() {
+            let ids = want.get(STOP_AT).ok_or_else(|| {
+                format!(
+                    "lookup cost: request {i}'s draft-off answer holds {} ids, not {STOP_AT:?}",
+                    want.len()
+                )
+            })?;
+            let (st, body) = curl(
+                &format!("http://{addr}/detokenize"),
+                Some(&json!({ "tokens": ids })),
+                false,
+            )?;
+            let answer = json_of("lookup cost detokenize", st, &body)?;
+            let text = answer["content"]
+                .as_str()
+                .filter(|t| !t.is_empty() && !t.contains('\u{fffd}'))
+                .ok_or_else(|| {
+                    format!(
+                        "lookup cost: request {i}'s ids {ids:?} are no usable stop string: {body}"
+                    )
+                })?;
+            stops.push(text.to_owned());
+        }
+        let mut ended = Vec::new();
+        for (text, stop) in texts.iter().zip(&stops) {
+            ended.push(streamed_with(
+                &addr,
+                json!({
+                    "prompt": text, "n_predict": 64, "temperature": 0, "return_tokens": true,
+                    "cache_prompt": false, "stream": true, "stop": [stop],
+                }),
+            )?);
+        }
+        for (i, ((h, rx), want)) in ended.into_iter().zip(plain).enumerate() {
+            h.join()
+                .map_err(|_| format!("lookup cost: stop request {i}'s thread panicked"))?;
+            let ran = rx
+                .recv()
+                .map_err(|_| format!("lookup cost: stop request {i}'s thread gave no answer"))??;
+            println!("lookup cost stop request={i} tokens {:?}", ran.tokens);
+            check(
+                &mut ok,
+                &format!("lookup_cost_stop_{i}_ends_on_its_stop_string_in_draft_off_ids"),
+                !ran.tokens.is_empty()
+                    && ran.tokens.len() < want.len()
+                    && want.starts_with(&ran.tokens),
+            );
+        }
         let before = seat_log(&err_log)?.all(&record::MTP_WIDTH)?.len();
         for slot in 0..2 {
             let (st, body) = curl(
@@ -8258,18 +8324,12 @@ mod gate {
             )?;
             slot_erased(&json_of("lookup cost erase", st, &body)?, slot, CTX as u64)?;
         }
-        // Each slot's request leaves one record, by its erase at the latest.
-        // PIN(2026-12-08): printed at the request's first step or at the erase (round q38trim): a
-        // pass starts only while the request's budget holds its rows, so its last ids step, and
-        // the first of them closes the chooser's passes out (`SlotDrafts::before_row`) unless its
-        // last pass ended on the budget; was printed by the erase alone (fixture tier: `2 before
-        // the erases` on the rule, `0` before it). The check keeps its name.
         let widths = seat_log(&err_log)?.all(&record::MTP_WIDTH)?;
         println!("lookup cost: width records {widths:?}, {before} before the erases");
         check(
             &mut ok,
             "lookup_cost_erase_prints_both_slots",
-            before <= 2 && widths.len() == 2,
+            before == 2 && widths.len() == 4,
         );
         println!("lookup cost server stopped: {}", served.stop()?);
         Ok(ok)

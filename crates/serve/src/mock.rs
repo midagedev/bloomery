@@ -1612,6 +1612,9 @@ pub struct DraftMock {
     /// Whether a sampled pass hands its sampler rows cut to the best logits
     /// it reads ([`DraftMock::with_best_rows`]).
     best_rows: bool,
+    /// [`Engine::steps_answer_tail`], false until
+    /// [`DraftMock::stepping_answer_tail`].
+    steps_tail: bool,
 }
 
 /// A hold on a mock's prompt calls: until it opens, every `prefill` blocks,
@@ -1693,6 +1696,7 @@ impl DraftMock {
             log: None,
             hold: None,
             best_rows: false,
+            steps_tail: false,
         }
     }
 
@@ -1721,6 +1725,16 @@ impl DraftMock {
     pub fn with_best_rows(self) -> Self {
         DraftMock {
             best_rows: true,
+            ..self
+        }
+    }
+
+    /// The same drafting mock declaring [`Engine::steps_answer_tail`]: a
+    /// bounded answer's last ids are stepped, never passed.
+    #[must_use]
+    pub fn stepping_answer_tail(self) -> Self {
+        DraftMock {
+            steps_tail: true,
             ..self
         }
     }
@@ -1908,6 +1922,10 @@ impl Engine for DraftMock {
     /// proposals when they are more.
     fn advance_rows(&self) -> usize {
         2.max(self.n_draft + 1)
+    }
+
+    fn steps_answer_tail(&self) -> bool {
+        self.steps_tail
     }
 
     fn advance_sampled(

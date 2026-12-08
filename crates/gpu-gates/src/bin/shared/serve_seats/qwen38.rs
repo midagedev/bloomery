@@ -4318,6 +4318,16 @@ impl Seat for Q38 {
         self.s.set_answer_ends(ids);
     }
 
+    /// Declared (`serve::Engine::steps_answer_tail`, which names the fact):
+    /// a pass's rows are the step arm's and a continued request's call is the
+    /// ubatch arm's (`Body38::resolve_call`), so no pass keeps a row past a
+    /// bounded answer's last id. The gate `gate-gpu-qwen38-serve`'s
+    /// `continued_after_an_answer_drafted_or_stepped_answers_the_same_bits`
+    /// goes red without it.
+    fn steps_answer_tail(&self) -> bool {
+        true
+    }
+
     /// [`Seat::keep`] under the MTP draft's break-even ([`Q38::draft_keep`]):
     /// a prefix whose keeping leaves the draft off is granted only at or past
     /// it, which a cut then leaves proposing nothing ([`Seat::rollback`]);

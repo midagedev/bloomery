@@ -2010,6 +2010,12 @@ pub trait Seat: 'static {
     fn drafts_sampled(&self) -> bool {
         false
     }
+    /// Whether a bounded answer's last ids are stepped, not passed
+    /// (`serve::Engine::steps_answer_tail`, which names the fact that forces
+    /// it and the gate that proves it). The default is false.
+    fn steps_answer_tail(&self) -> bool {
+        false
+    }
     /// The sequences this seat serves at once, each a sequence of its own
     /// the seat keeps resident (the server steps them together, one
     /// [`Seat::step`] each in one round). The default is 1: the seat serves
@@ -2256,6 +2262,8 @@ pub struct SeatEngine {
     drafts_sampled: bool,
     /// [`Seat::snapshots_async`], the opened seat's.
     snapshots_async: bool,
+    /// [`Seat::steps_answer_tail`], the opened seat's.
+    steps_answer_tail: bool,
     /// [`Seat::media_model`], the opened seat's.
     media: Option<SharedMediaModel>,
     /// [`Seat::prompt_quantum`], the opened seat's.
@@ -2322,6 +2330,7 @@ impl SeatEngine {
                     bool,
                     bool,
                     bool,
+                    bool,
                     Option<SharedMediaModel>,
                     Option<NonZeroUsize>,
                     EngineProps,
@@ -2351,6 +2360,7 @@ impl SeatEngine {
                         g.slot_drafts(),
                         g.drafts_sampled(),
                         g.snapshots_async(),
+                        g.steps_answer_tail(),
                         g.step_stats() && g.slots() >= 2,
                         g.media_model(),
                         g.prompt_quantum(),
@@ -2556,11 +2566,11 @@ impl SeatEngine {
             })?;
         let (ctx_max, rows, slots, drafts, media, quantum, props, counts, has_giveback) =
             match loaded.recv() {
-                Ok(Ok((c, rows, n, d, ds, sa, counts, m, q, props, has_giveback))) => (
+                Ok(Ok((c, rows, n, d, ds, sa, st, counts, m, q, props, has_giveback))) => (
                     c.min(defined),
                     rows,
                     n,
-                    [d, ds, sa],
+                    [d, ds, sa, st],
                     m,
                     q,
                     props,
@@ -2592,6 +2602,7 @@ impl SeatEngine {
             slot_drafts: drafts[0],
             drafts_sampled: drafts[1],
             snapshots_async: drafts[2],
+            steps_answer_tail: drafts[3],
             media,
             quantum,
             card,
@@ -4168,6 +4179,12 @@ impl Engine for SeatEngine {
     /// spawn.
     fn snapshots_async(&self) -> bool {
         self.snapshots_async
+    }
+
+    /// The seat's declaration ([`Seat::steps_answer_tail`]), read once at the
+    /// spawn.
+    fn steps_answer_tail(&self) -> bool {
+        self.steps_answer_tail
     }
 
     /// The seat's slots ([`Seat::slots`]), read once at the spawn: the

@@ -349,6 +349,26 @@ pub trait Engine: Send {
     fn advance_rows(&self) -> usize {
         1
     }
+    /// Whether a bounded answer's last ids are stepped, one a call, instead
+    /// of passed: a pass starts only while the request's own budget holds all
+    /// its `advance_rows` ids, so none keeps a row past the answer's last id
+    /// however far the draft reached. An engine declares it for one
+    /// architecture fact: the rows a pass keeps past the answer and the rows a
+    /// request that continues the answer computes for the same positions are
+    /// read by different arms. Qwen3.8 and Qwen4 (`Body38`) are those engines:
+    /// a pass's rows are the step arm's, the continuation's call is the
+    /// ubatch arm's from nine ids on, so the continuation of a drafted answer
+    /// answers other bits than that of the same answer stepped.
+    /// `gate-gpu-qwen38-serve`'s
+    /// `continued_after_an_answer_drafted_or_stepped_answers_the_same_bits`
+    /// proves it. It costs at most `advance_rows - 2` steps more an answer
+    /// that its budget ends [derived], so the default is false: an engine
+    /// whose rows no arm separates passes wherever its budget holds one id.
+    /// An answer a stop string, a loop guard, an error or a closed connection
+    /// ends leaves its window's rows whatever this says (`docs/serving.md`).
+    fn steps_answer_tail(&self) -> bool {
+        false
+    }
     /// One drafted pass for a request that reads its rows (it samples, bans an
     /// id, asks for probabilities or follows a program: `sampler` is its pick,
     /// which reads the row as it needs), by llama.cpp's
