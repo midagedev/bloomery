@@ -2502,6 +2502,15 @@ impl<'a> TierPin<'a> {
         self.token.as_ref().map_or(&[], |t| &t.ids)
     }
 
+    /// Take the underlying [`PinToken`] out of this guard without releasing it;
+    /// the caller takes ownership of releasing the token.
+    #[must_use]
+    pub fn into_token(mut self) -> PinToken {
+        self.token
+            .take()
+            .expect("a live TierPin always holds its PinToken")
+    }
+
     /// The card's address of part `part` (as [`TierSlots::slot`] counts
     /// parts) of `id`, one of this pin's ids, in its layer's slot: the bytes
     /// [`TierSlots::slot`] lends, which stay put while the pin lives. `None`

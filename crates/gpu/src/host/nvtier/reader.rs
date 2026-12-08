@@ -15,7 +15,7 @@
 //! time and the threads that find it taken go on to the next.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -96,6 +96,11 @@ pub(super) struct Job {
     /// value onto its queue entry at insert, so a later rearm does not race
     /// the threads that already hold the job.
     units: AtomicUsize,
+    /// Mirror of `JobState::left` for lock-free `is_open` checks.
+    left: AtomicUsize,
+    /// Mirror of `JobState::failed.is_some()` so reader threads skip failed
+    /// jobs without taking `state`'s mutex before running each unit.
+    failed: AtomicBool,
     run: Unit,
     state: Mutex<JobState>,
     done: Condvar,
@@ -123,6 +128,8 @@ impl Job {
         Job {
             kind: AtomicU8::new(kind.rank()),
             units: AtomicUsize::new(units),
+            left: AtomicUsize::new(units),
+            failed: AtomicBool::new(false),
             run: Box::new(run),
             state: Mutex::new(JobState {
                 left: units,
@@ -154,6 +161,8 @@ impl Job {
         s.first = None;
         s.last = None;
         s.run_counted = false;
+        self.failed.store(false, Ordering::Relaxed);
+        self.left.store(units, Ordering::Release);
     }
 
     fn lock(&self) -> MutexGuard<'_, JobState> {
@@ -166,12 +175,14 @@ impl Job {
         let mut s = self.lock();
         if let Err(error) = result {
             s.failed.get_or_insert(Failure { unit, error });
+            self.failed.store(true, Ordering::Release);
         }
         if let Some(t) = started {
             s.first.get_or_insert(t);
             s.last = Some(Instant::now());
         }
         s.left -= 1;
+        self.left.store(s.left, Ordering::Release);
         if s.left == 0 {
             self.done.notify_all();
         }
@@ -188,7 +199,7 @@ impl Job {
     /// Whether a unit of the job still runs or waits: the job's latch is
     /// open.
     fn is_open(&self) -> bool {
-        self.lock().left > 0
+        self.left.load(Ordering::Acquire) > 0
     }
 }
 
@@ -325,7 +336,7 @@ impl Shared {
     }
 
     fn run_unit(&self, job: &Job, unit: usize) {
-        if job.lock().failed.is_some() {
+        if job.failed.load(Ordering::Acquire) {
             // A job that failed runs no more of its units.
             job.finish_unit(unit, Ok(()), None);
             return;

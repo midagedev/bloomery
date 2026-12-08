@@ -58,7 +58,7 @@ use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer};
 use gguf::{GgmlType, Split, TensorInfo};
 use model::Tensor2;
 use model::arch::names::output_norm;
-use model::ops::{f32_tensor, matmul_q, rms_norm};
+use model::ops::{f32_tensor, matmul_q, matmul_q_into, rms_norm, rms_norm_into};
 use model::placement::heads::{self, HeadForm, HeadLayout};
 use model::placement::kernels::{self, HeadEntry};
 use model::placement::parts::Parts;
@@ -311,13 +311,15 @@ pub struct HostHead {
 
 /// What a [`HostHead`] reads into and keeps between readbacks, sized once at open.
 struct HostState {
+    /// Lazily allocated pinned staging buffer for copying `x` from the card.
+    x_pin: Option<PinnedHostBuffer<f32>>,
     /// The input row as copied from the card.
     x: Tensor2,
     /// The input row `normed` and `logits` were made from; they hold it only while `held`.
     from: Vec<f32>,
     held: bool,
-    normed: Vec<f32>,
-    logits: Vec<f32>,
+    normed: Tensor2,
+    logits: Tensor2,
 }
 
 impl HostHead {
@@ -367,6 +369,7 @@ impl HostHead {
             eps,
             n_vocab,
             state: Mutex::new(HostState {
+                x_pin: None,
                 x: Tensor2 {
                     ne0: hidden,
                     ne1: 1,
@@ -374,8 +377,16 @@ impl HostHead {
                 },
                 from: vec![0.0; hidden],
                 held: false,
-                normed: vec![0.0; hidden],
-                logits: vec![0.0; n_vocab],
+                normed: Tensor2 {
+                    ne0: hidden,
+                    ne1: 1,
+                    data: vec![0.0; hidden],
+                },
+                logits: Tensor2 {
+                    ne0: n_vocab,
+                    ne1: 1,
+                    data: vec![0.0; n_vocab],
+                },
             }),
         })
     }
@@ -405,34 +416,35 @@ impl HostHead {
         }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let st = &mut *guard;
-        x.copy_to_host(stream, &mut st.x.data)?;
-        let same =
-            st.x.data
-                .iter()
-                .zip(&st.from)
-                .all(|(a, b)| a.to_bits() == b.to_bits());
+        let x_pin = match st.x_pin.as_mut() {
+            Some(buf) => buf,
+            None => st
+                .x_pin
+                .insert(PinnedHostBuffer::zeroed(stream.context(), x.len())?),
+        };
+        // SAFETY: `x_pin` has `x.len()` elements and `stream.synchronize()`
+        // completes before `x_pin` is read or `HostState` is dropped.
+        let sent = unsafe { x.copy_to_pinned_host_async(stream, x_pin) };
+        let synced = stream.synchronize();
+        sent?;
+        synced?;
+        let x_vals = x_pin.as_slice();
+        let same = x_vals
+            .iter()
+            .zip(&st.from)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
         if !(st.held && same) {
             st.held = false;
-            let normed = rms_norm(&st.x, &self.gain, self.eps);
+            st.x.data.copy_from_slice(x_vals);
+            rms_norm_into(&st.x, &self.gain, self.eps, &mut st.normed);
             let gguf = self.file.shard(self.shard).ok_or_else(|| {
                 GpuError::shape(WHAT, format!("no shard {} in the file", self.shard))
             })?;
-            let logits = matmul_q(gguf, &self.out, &normed)?;
-            if (logits.ne0, logits.ne1) != (self.n_vocab, 1) {
-                return Err(GpuError::shape(
-                    WHAT,
-                    format!(
-                        "the projection wrote {} x {}, the head's row is {} logits",
-                        logits.ne0, logits.ne1, self.n_vocab
-                    ),
-                ));
-            }
-            st.normed.copy_from_slice(&normed.data);
-            st.logits.copy_from_slice(&logits.data);
+            matmul_q_into(gguf, &self.out, &st.normed, &mut st.logits)?;
             st.from.copy_from_slice(&st.x.data);
             st.held = true;
         }
-        Ok(read(&st.normed, &st.logits))
+        Ok(read(&st.normed.data, &st.logits.data))
     }
 }
 
@@ -1160,7 +1172,7 @@ impl Head {
         const WHAT: &str = "Head::tokens";
         let stream = gpu.stream();
         crate::host::await_done(WHAT, || stream.query())?;
-        if let Some(fault) = gpu.fault()? {
+        if let Some(fault) = gpu.fault_settled()? {
             return Err(GpuError::fault(WHAT, fault));
         }
         h.with_row(stream, &self.x, read)
@@ -1183,7 +1195,7 @@ impl Head {
         };
         let stream = gpu.stream();
         crate::host::await_done(WHAT, || stream.query())?;
-        if let Some(fault) = gpu.fault()? {
+        if let Some(fault) = gpu.fault_settled()? {
             return Err(GpuError::fault(WHAT, fault));
         }
         h.logits_rows(stream, x, rows).map(Some)

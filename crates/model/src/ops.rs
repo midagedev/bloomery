@@ -349,11 +349,26 @@ pub fn f32_tensor(gguf: &Gguf, t: &TensorInfo) -> Result<Vec<f32>, crate::ModelE
 
 /// RMS norm with a learned gain, per column — ggml's form: mean of squares over the row, `eps` inside the sqrt (added to the mean, not the result).
 pub fn rms_norm(x: &Tensor2, gain: &[f32], eps: f32) -> Tensor2 {
+    let mut out = Tensor2::scratch(x.ne0, x.ne1);
+    rms_norm_into(x, gain, eps, &mut out);
+    out
+}
+
+/// [`rms_norm`] into a caller-provided destination tensor of shape `(x.ne0, x.ne1)`.
+pub fn rms_norm_into(x: &Tensor2, gain: &[f32], eps: f32, out: &mut Tensor2) {
     // Profiler hook: `rows` = columns normed, `k` = elements each walks.
     let lvl = profile::level();
     let t_call = if lvl > 0 { Some(Instant::now()) } else { None };
     assert_eq!(gain.len(), x.ne0, "rms_norm gain must be ne0 long");
-    let mut out = Tensor2::scratch(x.ne0, x.ne1);
+    assert!(
+        out.ne0 == x.ne0 && out.ne1 == x.ne1 && out.data.len() == x.ne0 * x.ne1,
+        "rms_norm_into out shape ({}, {}, len {}) must match input ({}, {})",
+        out.ne0,
+        out.ne1,
+        out.data.len(),
+        x.ne0,
+        x.ne1
+    );
     for t in 0..x.ne1 {
         let src = x.col(t);
         // The reference's fused norm: f32 squares summed in f64, the mean
@@ -378,7 +393,6 @@ pub fn rms_norm(x: &Tensor2, gain: &[f32], eps: f32) -> Tensor2 {
             &acc,
         );
     }
-    out
 }
 
 // Per-thread dequantized-row scratch for `matmul_q`: rows run on the pool, so every worker needs its own, grown to the largest `k` seen.
@@ -613,6 +627,18 @@ unsafe impl Sync for ParWrite {}
 /// hundreds of times per second.
 pub fn matmul_q(gguf: &Gguf, w: &TensorInfo, x: &Tensor2) -> Result<Tensor2, crate::ModelError> {
     matmul_q_one("matmul_q", gguf, w, x)
+}
+
+/// [`matmul_q`] into a caller-provided destination tensor of shape `(n, x.ne1)`,
+/// avoiding per-call allocation on repeated large projections (such as a host
+/// lm_head).
+pub fn matmul_q_into(
+    gguf: &Gguf,
+    w: &TensorInfo,
+    x: &Tensor2,
+    out: &mut Tensor2,
+) -> Result<(), crate::ModelError> {
+    matmul_q_one_into("matmul_q_into", gguf, w, x, out)
 }
 
 /// The batched sibling of [`matmul_q`]: `y_i = W_i · x_i` for same-`(k, n)`
@@ -7222,9 +7248,33 @@ fn matmul_q_one(
     w: &TensorInfo,
     x: &Tensor2,
 ) -> Result<Tensor2, crate::ModelError> {
+    let Some((_, n, _)) = batch_shape(std::slice::from_ref(&w), std::slice::from_ref(&x))? else {
+        unreachable!("a one-pair batch is not empty")
+    };
+    let mut out = Tensor2::scratch(n, x.ne1);
+    matmul_q_one_into(site, gguf, w, x, &mut out)?;
+    Ok(out)
+}
+
+fn matmul_q_one_into(
+    site: &'static str,
+    gguf: &Gguf,
+    w: &TensorInfo,
+    x: &Tensor2,
+    out: &mut Tensor2,
+) -> Result<(), crate::ModelError> {
     let Some((k, n, ty)) = batch_shape(std::slice::from_ref(&w), std::slice::from_ref(&x))? else {
         unreachable!("a one-pair batch is not empty")
     };
+    if out.ne0 != n || out.ne1 != x.ne1 || out.data.len() != n * x.ne1 {
+        return Err(crate::ModelError::Shape {
+            what: "matmul_q_into out",
+            want_ne0: n,
+            want_ne1: x.ne1,
+            got_ne0: out.ne0,
+            got_ne1: out.ne1,
+        });
+    }
     // Profiler hook: level 0 one compare, level 1 one `Instant` pair, level 2
     // two more per row, none touching the arithmetic; chunks merge into one
     // `CallAcc`, so `record` fires once per call.
@@ -7275,7 +7325,6 @@ fn matmul_q_one(
         layout: RowLayout::Rows,
         scale: 1.0,
     });
-    let mut out = Tensor2::scratch(n, x.ne1);
     // SAFETY: the construction-site argument in `run_group`'s pair build —
     // one pair, the whole row split, the join publishes the writes.
     run_group(
@@ -7286,7 +7335,7 @@ fn matmul_q_one(
         },
         &bytes_f,
         &meta,
-        std::slice::from_mut(&mut out),
+        std::slice::from_mut(out),
         lvl,
         &mut pacc,
         Arm {
@@ -7307,7 +7356,7 @@ fn matmul_q_one(
             &pacc,
         );
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `matmul_q_one` for a one-column input, on the calling thread, no pool

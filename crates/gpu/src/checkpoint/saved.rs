@@ -77,7 +77,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, sys};
+use cuda_core::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer, sys};
 use gguf::Split;
 use runtime::savemap::{Per, Run, Strip, plan_prefix, plan_whole};
 
@@ -1402,18 +1402,34 @@ impl<T: HostBytes> SeqState<T> {
         }
         .put(w)?;
         w.count(runs.iter().map(Run::values).sum::<usize>())?;
+        let mut row_stage = pinned_stage::<u16>(
+            stream,
+            runs.iter().map(|r| r.len).max().unwrap_or(0),
+            w.card_chunk(),
+        )?;
         for (run, spans) in runs.iter().zip(lent.positional.iter()) {
             for plane in 0..run.planes {
                 let from = plane * run.stride;
-                w.from_card::<u16>(run.len, |at, out| {
+                let stage = row_stage
+                    .as_mut()
+                    .map_or(&mut [][..], PinnedHostBuffer::as_mut_slice);
+                w.from_card_with::<u16>(run.len, stage, |at, out| {
                     read_halves(stream, spans, from + at.start, out)
                 })?;
             }
         }
         let one: usize = lens.iter().sum();
         w.count(one * (1 + points.len()))?;
+        let mut rec_stage = pinned_stage::<f32>(
+            stream,
+            lent.recurrent.iter().map(|s| s.len()).max().unwrap_or(0),
+            w.card_chunk(),
+        )?;
         for store in lent.recurrent.iter() {
-            w.from_card::<f32>(store.len(), |at, out| {
+            let stage = rec_stage
+                .as_mut()
+                .map_or(&mut [][..], PinnedHostBuffer::as_mut_slice);
+            w.from_card_with::<f32>(store.len(), stage, |at, out| {
                 read_words(stream, store, at.start, out)
             })?;
         }
@@ -1779,9 +1795,17 @@ impl<T> StateHead<T> {
         take_rows_to_card(r, stream, &self.runs, lent.positional)?;
         let one: usize = self.lens.iter().sum();
         take_recurrent_count(r, &self.lens, self.points.len())?;
+        let mut rec_stage = pinned_stage::<f32>(
+            stream,
+            lent.recurrent.iter().map(|s| s.len()).max().unwrap_or(0),
+            r.card_chunk(),
+        )?;
         for store in lent.recurrent.iter_mut() {
             let n = store.len();
-            r.to_card::<f32>(n, "the recurrent stores' values", |at, chunk| {
+            let stage = rec_stage
+                .as_mut()
+                .map_or(&mut [][..], PinnedHostBuffer::as_mut_slice);
+            r.to_card_with::<f32>(n, "the recurrent stores' values", stage, |at, chunk| {
                 write_words(stream, store, at.start, chunk)
             })?;
         }
@@ -1853,18 +1877,42 @@ fn take_recurrent_count(r: &mut Take<'_>, lens: &[usize], points: usize) -> Resu
     Ok(rec_at)
 }
 
+/// Allocate one reusable pinned staging buffer for a checkpoint stream pass,
+/// capped at `card_chunk / size_of::<T>()` elements (`None` when `max_len == 0`).
+fn pinned_stage<T: cuda_core::DeviceCopy>(
+    stream: &CudaStream,
+    max_len: usize,
+    card_chunk: usize,
+) -> Result<Option<PinnedHostBuffer<T>>, Fail> {
+    let cap = max_len.min(card_chunk / size_of::<T>());
+    if cap == 0 {
+        return Ok(None);
+    }
+    PinnedHostBuffer::<T>::zeroed(stream.context(), cap)
+        .map(Some)
+        .map_err(|e| Fail::card(GpuError::from(e)))
+}
+
 /// The rows of `runs` from `r`, which stands at them, put on `positional`'s
-/// stores a bounded chunk at a time ([`Take::to_card`]).
+/// stores a bounded chunk at a time ([`Take::to_card_with`]).
 fn take_rows_to_card(
     r: &mut Take<'_>,
     stream: &CudaStream,
     runs: &[Run],
     positional: &mut [Spans<'_>],
 ) -> Result<(), Fail> {
+    let mut row_stage = pinned_stage::<u16>(
+        stream,
+        runs.iter().map(|run| run.len).max().unwrap_or(0),
+        r.card_chunk(),
+    )?;
     for (run, spans) in runs.iter().zip(positional.iter_mut()) {
         for plane in 0..run.planes {
             let from = plane * run.stride;
-            r.to_card::<u16>(run.len, "the rows", |at, chunk| {
+            let stage = row_stage
+                .as_mut()
+                .map_or(&mut [][..], PinnedHostBuffer::as_mut_slice);
+            r.to_card_with::<u16>(run.len, "the rows", stage, |at, chunk| {
                 write_halves(stream, spans, from + at.start, chunk)
             })?;
         }

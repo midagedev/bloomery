@@ -123,6 +123,12 @@ pub trait Le: Copy {
     fn put(self, out: &mut Vec<u8>);
     /// The value of `b`, [`Le::SIZE`] bytes.
     fn get(b: &[u8]) -> Self;
+    /// Append `vals` as little-endian bytes to `out`.
+    fn put_slice(vals: &[Self], out: &mut Vec<u8>);
+    /// Decode `b` (an exact multiple of [`Le::SIZE`] bytes) into `dst`.
+    fn get_into_slice(b: &[u8], dst: &mut [Self]);
+    /// Append `b` (an exact multiple of [`Le::SIZE`] bytes) decoded into `out`.
+    fn get_extend_vec(b: &[u8], out: &mut Vec<Self>);
 }
 
 macro_rules! le {
@@ -136,6 +142,89 @@ macro_rules! le {
                 let mut a = [0u8; size_of::<$t>()];
                 a.copy_from_slice(b);
                 <$t>::from_le_bytes(a)
+            }
+            #[cfg(target_endian = "little")]
+            fn put_slice(vals: &[Self], out: &mut Vec<u8>) {
+                // SAFETY: `Self` is a plain integer/float (`u8`, `u16`, `u32`,
+                // `u64`, `f32`) with no padding and native little-endian layout;
+                // `vals` is valid readable memory of `size_of_val(vals)` bytes.
+                let raw = unsafe {
+                    std::slice::from_raw_parts(
+                        vals.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(vals),
+                    )
+                };
+                out.extend_from_slice(raw);
+            }
+            #[cfg(not(target_endian = "little"))]
+            fn put_slice(vals: &[Self], out: &mut Vec<u8>) {
+                for &v in vals {
+                    v.put(out);
+                }
+            }
+            #[cfg(target_endian = "little")]
+            fn get_into_slice(b: &[u8], dst: &mut [Self]) {
+                assert_eq!(
+                    b.len(),
+                    dst.len() * Self::SIZE,
+                    "byte length must match destination slice"
+                );
+                // SAFETY: `Self` is a plain little-endian integer/float with
+                // no padding or invalid bit patterns; `b` and `dst` are valid,
+                // non-overlapping, and identical in byte length.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        b.as_ptr(),
+                        dst.as_mut_ptr().cast::<u8>(),
+                        b.len(),
+                    );
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            fn get_into_slice(b: &[u8], dst: &mut [Self]) {
+                assert_eq!(
+                    b.len(),
+                    dst.len() * Self::SIZE,
+                    "byte length must match destination slice"
+                );
+                for (d, c) in dst.iter_mut().zip(b.as_chunks::<{ size_of::<$t>() }>().0) {
+                    *d = <$t>::from_le_bytes(*c);
+                }
+            }
+            #[cfg(target_endian = "little")]
+            fn get_extend_vec(b: &[u8], out: &mut Vec<Self>) {
+                assert!(
+                    b.len().is_multiple_of(Self::SIZE),
+                    "byte length must be a multiple of element size"
+                );
+                let n = b.len() / Self::SIZE;
+                let old = out.len();
+                out.reserve(n);
+                // SAFETY: `out` has capacity for at least `old + n` elements,
+                // `Self` is a plain little-endian integer/float with no invalid
+                // bit patterns, and `b` is valid non-overlapping memory of
+                // `n * Self::SIZE` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        b.as_ptr(),
+                        out.as_mut_ptr().add(old).cast::<u8>(),
+                        b.len(),
+                    );
+                    out.set_len(old + n);
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            fn get_extend_vec(b: &[u8], out: &mut Vec<Self>) {
+                assert!(
+                    b.len().is_multiple_of(Self::SIZE),
+                    "byte length must be a multiple of element size"
+                );
+                out.extend(
+                    b.as_chunks::<{ size_of::<$t>() }>()
+                        .0
+                        .iter()
+                        .map(|c| <$t>::from_le_bytes(*c)),
+                );
             }
         }
     )*};
@@ -207,6 +296,12 @@ impl<'a> Put<'a> {
         self.bytes
     }
 
+    /// The byte size of one card staging chunk configured on this writer.
+    #[must_use]
+    pub fn card_chunk(&self) -> usize {
+        self.card
+    }
+
     pub fn one<T: Le>(&mut self, v: T) -> Result<(), Fail> {
         self.vals(&[v])
     }
@@ -216,9 +311,7 @@ impl<'a> Put<'a> {
             if self.buf.len() + c.len() * T::SIZE > CHUNK {
                 self.flush()?;
             }
-            for &v in c {
-                v.put(&mut self.buf);
-            }
+            T::put_slice(c, &mut self.buf);
         }
         Ok(())
     }
@@ -237,13 +330,31 @@ impl<'a> Put<'a> {
     pub fn from_card<T: Le + Default>(
         &mut self,
         len: usize,
-        mut read: impl FnMut(Range<usize>, &mut [T]) -> Result<(), GpuError>,
+        read: impl FnMut(Range<usize>, &mut [T]) -> Result<(), GpuError>,
     ) -> Result<(), Fail> {
         let per = per_chunk::<T>(self.card);
         let mut stage = staging::<T>(len.min(per))?;
+        self.from_card_with(len, &mut stage, read)
+    }
+
+    /// [`Put::from_card`] reusing a caller-supplied staging slice (such as a
+    /// pinned host buffer shared across planes). Chunks by at most
+    /// `stage.len()` and `card_chunk() / T::SIZE`.
+    pub fn from_card_with<T: Le>(
+        &mut self,
+        len: usize,
+        stage: &mut [T],
+        mut read: impl FnMut(Range<usize>, &mut [T]) -> Result<(), GpuError>,
+    ) -> Result<(), Fail> {
+        let per = per_chunk::<T>(self.card);
+        if len == 0 {
+            return Ok(());
+        }
+        let step = per.min(stage.len());
+        assert!(step > 0, "from_card_with staging slice must be non-empty");
         let mut at = 0;
         while at < len {
-            let n = per.min(len - at);
+            let n = step.min(len - at);
             read(at..at + n, &mut stage[..n]).map_err(Fail::card)?;
             self.vals(&stage[..n])?;
             at += n;
@@ -338,6 +449,12 @@ impl<'a> Take<'a> {
         self
     }
 
+    /// The byte size of one card staging chunk configured on this reader.
+    #[must_use]
+    pub fn card_chunk(&self) -> usize {
+        self.card
+    }
+
     /// The bytes read from `input` so far.
     #[must_use]
     pub fn bytes(&self) -> u64 {
@@ -378,7 +495,7 @@ impl<'a> Take<'a> {
             let b = self.exact(n * T::SIZE, part)?;
             v.try_reserve(n)
                 .map_err(|e| refused(format!("{part}: {len} values of host memory: {e}")))?;
-            v.extend(b.chunks_exact(T::SIZE).map(T::get));
+            T::get_extend_vec(b, &mut v);
             left -= n;
         }
         Ok(v)
@@ -398,22 +515,40 @@ impl<'a> Take<'a> {
         &mut self,
         len: usize,
         part: &str,
-        mut write: impl FnMut(Range<usize>, &[T]) -> Result<(), GpuError>,
+        write: impl FnMut(Range<usize>, &[T]) -> Result<(), GpuError>,
     ) -> Result<(), Fail> {
         let per = per_chunk::<T>(self.card);
         let mut stage = staging::<T>(len.min(per))?;
+        self.to_card_with(len, part, &mut stage, write)
+    }
+
+    /// [`Take::to_card`] reusing a caller-supplied staging slice (such as a
+    /// pinned host buffer shared across planes). Chunks by at most
+    /// `stage.len()` and `card_chunk() / T::SIZE`.
+    pub fn to_card_with<T: Le>(
+        &mut self,
+        len: usize,
+        part: &str,
+        stage: &mut [T],
+        mut write: impl FnMut(Range<usize>, &[T]) -> Result<(), GpuError>,
+    ) -> Result<(), Fail> {
+        let per = per_chunk::<T>(self.card);
+        if len == 0 {
+            return Ok(());
+        }
+        let step = per.min(stage.len());
+        assert!(step > 0, "to_card_with staging slice must be non-empty");
         let mut at = 0;
         while at < len {
-            let n = per.min(len - at);
-            stage.clear();
-            let mut left = n;
-            while left > 0 {
-                let m = left.min(CHUNK / T::SIZE);
+            let n = step.min(len - at);
+            let mut filled = 0;
+            while filled < n {
+                let m = (n - filled).min(CHUNK / T::SIZE);
                 let b = self.exact(m * T::SIZE, part)?;
-                stage.extend(b.chunks_exact(T::SIZE).map(T::get));
-                left -= m;
+                T::get_into_slice(b, &mut stage[filled..filled + m]);
+                filled += m;
             }
-            write(at..at + n, &stage).map_err(Fail::card)?;
+            write(at..at + n, &stage[..n]).map_err(Fail::card)?;
             at += n;
         }
         Ok(())
@@ -834,5 +969,61 @@ mod tests {
                 && text.contains("the card went"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn bulk_le_and_reused_card_stage_roundtrip_bit_for_bit() {
+        let mut wire = Vec::new();
+        let src_u16: Vec<u16> = (0..137)
+            .map(|i| (i as u16).wrapping_mul(317) ^ 0xA55A)
+            .collect();
+        let src_f32: Vec<f32> = (0..91)
+            .map(|i| match i {
+                0 => -0.0,
+                1 => 0.0,
+                2 => f32::NEG_INFINITY,
+                3 => f32::INFINITY,
+                _ => (i as f32 - 45.0) * 0.375,
+            })
+            .collect();
+        let mut stage_u16 = [0u16; 13];
+        let mut stage_f32 = [0.0f32; 7];
+        {
+            let mut w = Put::new(&mut wire).with_card_chunk(40);
+            w.from_card_with::<u16>(0, &mut [], |_, _| unreachable!("empty part"))
+                .expect("zero-length from_card_with");
+            w.from_card_with::<u16>(src_u16.len(), &mut stage_u16, |r, dst| {
+                dst.copy_from_slice(&src_u16[r]);
+                Ok(())
+            })
+            .expect("u16 from_card_with");
+            w.from_card_with::<f32>(src_f32.len(), &mut stage_f32, |r, dst| {
+                dst.copy_from_slice(&src_f32[r]);
+                Ok(())
+            })
+            .expect("f32 from_card_with");
+            w.flush().expect("flush");
+        }
+        let mut cur = io::Cursor::new(&wire);
+        let mut r = Take::new(&mut cur).with_card_chunk(40);
+        r.to_card_with::<u16>(0, "empty", &mut [], |_, _| unreachable!("empty part"))
+            .expect("zero-length to_card_with");
+        let mut got_u16 = vec![0u16; src_u16.len()];
+        r.to_card_with::<u16>(src_u16.len(), "u16s", &mut stage_u16, |range, chunk| {
+            got_u16[range].copy_from_slice(chunk);
+            Ok(())
+        })
+        .expect("u16 to_card_with");
+        assert_eq!(got_u16, src_u16, "u16 round-trip mismatch");
+        let mut got_f32 = vec![0.0f32; src_f32.len()];
+        r.to_card_with::<f32>(src_f32.len(), "f32s", &mut stage_f32, |range, chunk| {
+            got_f32[range].copy_from_slice(chunk);
+            Ok(())
+        })
+        .expect("f32 to_card_with");
+        r.end().expect("exact end of stream");
+        for (i, (&g, &w)) in got_f32.iter().zip(&src_f32).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "f32 index {i} bit mismatch");
+        }
     }
 }

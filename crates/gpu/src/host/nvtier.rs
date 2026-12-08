@@ -103,8 +103,8 @@
 use os::FileExt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -1621,26 +1621,31 @@ impl CardTicket<'_> {
         let ready = ticket
             .wait()
             .map_err(|e| GpuError::from(model::ModelError::Tier(e)))?;
-        let mut held = {
-            let _books = tier.books.lock().unwrap_or_else(|e| e.into_inner());
-            tier.arena_of(layer, WHAT)?.pin_batch(layer, ids, WHAT)?
+        // Transfer the ticket's pin directly into `CardHold` so dropping on
+        // any error below releases the pin without a second `books` lock or
+        // `pin_batch`.
+        let mut hold = CardHold {
+            tier: Arc::clone(tier),
+            token: Some(ready.into_token()),
         };
-        drop(ready);
-        if held.ids.len() != ids.len() || ids.iter().any(|id| !held.ids.contains(id)) {
+        let token = hold
+            .token
+            .as_mut()
+            .expect("a freshly constructed CardHold holds its PinToken");
+        if token.layer != layer
+            || token.ids.len() != ids.len()
+            || ids.iter().any(|id| !token.ids.contains(id))
+        {
             return Err(GpuError::state(WHAT, "a pin of exactly the asked ids"));
         }
-        held.ids.copy_from_slice(ids);
+        token.ids.copy_from_slice(ids);
         if tier.audit.get().is_some() {
             tier.audit_slots(layer, ids)?;
         }
-        let token = held.into_token();
         tier.stats
             .card_ids
             .fetch_add(token.ids.len() as u64, Ordering::Relaxed);
-        Ok(CardHold {
-            tier: Arc::clone(tier),
-            token: Some(token),
-        })
+        Ok(hold)
     }
 }
 
@@ -1953,11 +1958,23 @@ impl DropShared {
     }
 }
 
-/// The reads of the one reused step fill. The job's closure clones one part
-/// out and drops the lock before the read.
+/// The reads of the one reused step fill. Written once before submitting the
+/// job and read concurrently by reader threads under a shared read lock.
 struct StepBuf {
     mem: Arc<ArenaMem>,
-    reads: Mutex<Vec<PickRead>>,
+    reads: RwLock<Vec<PickRead>>,
+}
+
+/// Mutable state of [`StepSlot`], guarded by a single mutex instead of one
+/// mutex per field.
+struct StepState {
+    picks: Vec<Pick>,
+    evicted: Vec<usize>,
+    /// The pin a step ticket holds until it is waited for or dropped: the
+    /// same layer and ids a [`PinToken`] carries.
+    held: Option<PinToken>,
+    kind: Claim,
+    layer: usize,
 }
 
 /// One step fill, reused. A steady decode issues one prefetch at a time, so
@@ -1967,21 +1984,15 @@ struct StepBuf {
 struct StepSlot {
     active: AtomicBool,
     buf: Arc<StepBuf>,
-    job: Mutex<Arc<Job>>,
-    picks: Mutex<Vec<Pick>>,
-    evicted: Mutex<Vec<usize>>,
-    /// The pin a step ticket holds until it is waited for or dropped: the
-    /// same layer and ids a [`PinToken`] carries.
-    held: Mutex<Option<PinToken>>,
-    kind: Mutex<Claim>,
-    layer: AtomicUsize,
+    job: Arc<Job>,
+    state: Mutex<StepState>,
 }
 
 impl StepSlot {
     fn new(mem: Arc<ArenaMem>, slots: usize) -> StepSlot {
         let buf = Arc::new(StepBuf {
             mem,
-            reads: Mutex::new(Vec::with_capacity(slots)),
+            reads: RwLock::new(Vec::with_capacity(slots)),
         });
         let job_buf = Arc::clone(&buf);
         let job = Arc::new(Job::new(Kind::Step, 0, move |unit| {
@@ -1990,12 +2001,14 @@ impl StepSlot {
         StepSlot {
             active: AtomicBool::new(false),
             buf,
-            job: Mutex::new(job),
-            picks: Mutex::new(Vec::with_capacity(slots)),
-            evicted: Mutex::new(Vec::with_capacity(slots)),
-            held: Mutex::new(None),
-            kind: Mutex::new(Claim::Step),
-            layer: AtomicUsize::new(0),
+            job,
+            state: Mutex::new(StepState {
+                picks: Vec::with_capacity(slots),
+                evicted: Vec::with_capacity(slots),
+                held: None,
+                kind: Claim::Step,
+                layer: 0,
+            }),
         }
     }
 
@@ -3721,8 +3734,8 @@ impl NvTier {
                 GpuError::state(WHAT, "the layer's arena"),
             ));
         };
-        let mut picks = self.step.picks.lock().unwrap_or_else(|e| e.into_inner());
-        let mut evicted = self.step.evicted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.step.state.lock().unwrap_or_else(|e| e.into_inner());
+        let StepState { picks, evicted, .. } = &mut *state;
         let mut pinned = Vec::new();
         let filled = {
             let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
@@ -3733,8 +3746,8 @@ impl NvTier {
                 ids,
                 kind,
                 true,
-                &mut picks,
-                &mut evicted,
+                picks,
+                evicted,
                 &mut pinned,
             );
             if filled.is_ok() && kind == Claim::Step {
@@ -3758,9 +3771,8 @@ impl NvTier {
             evicted.len() as u64,
         );
         evicted.clear();
-        drop(evicted);
         if picks.is_empty() {
-            drop(picks);
+            drop(state);
             return Ok(Some(TierPin::new(arena, PinToken { layer, ids: pinned })));
         }
         self.stats.note_step_miss(kind);
@@ -3769,7 +3781,7 @@ impl NvTier {
                 .step
                 .buf
                 .reads
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner());
             reads.clear();
             for p in picks.iter() {
@@ -3777,24 +3789,17 @@ impl NvTier {
             }
         }
         let units = picks.len() * PARTS;
-        drop(picks);
-        *self.step.held.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(PinToken { layer, ids: pinned });
-        *self.step.kind.lock().unwrap_or_else(|e| e.into_inner()) = kind;
-        self.step.layer.store(layer, Ordering::Relaxed);
-        let job = Arc::clone(&self.step.job.lock().unwrap_or_else(|e| e.into_inner()));
+        state.held = Some(PinToken { layer, ids: pinned });
+        state.kind = kind;
+        state.layer = layer;
+        drop(state);
+        let job = Arc::clone(&self.step.job);
         job.rearm(Kind::of_claim(kind), units);
         if let Err(e) = self.reader.resubmit(&job) {
-            let mut picks = self.step.picks.lock().unwrap_or_else(|e| e.into_inner());
-            free_picks(arena, &picks);
-            picks.clear();
-            if let Some(held) = self
-                .step
-                .held
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
+            let mut state = self.step.state.lock().unwrap_or_else(|e| e.into_inner());
+            free_picks(arena, &state.picks);
+            state.picks.clear();
+            if let Some(held) = state.held.take() {
                 drop(BatchPin {
                     arena,
                     layer: held.layer,
@@ -3809,16 +3814,11 @@ impl NvTier {
     /// Join the step slot's fill, publish it, and return the pin. On a
     /// failure the picks are freed and the pin dropped.
     fn step_finish(&self) -> Result<TierPin<'_>, TierError> {
-        let layer = self.step.layer.load(Ordering::Relaxed);
-        let kind = *self.step.kind.lock().unwrap_or_else(|e| e.into_inner());
-        let job = Arc::clone(&self.step.job.lock().unwrap_or_else(|e| e.into_inner()));
-        let held = self
-            .step
-            .held
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .expect("a step fill holds its pin");
+        let mut state = self.step.state.lock().unwrap_or_else(|e| e.into_inner());
+        let layer = state.layer;
+        let kind = state.kind;
+        let job = Arc::clone(&self.step.job);
+        let held = state.held.take().expect("a step fill holds its pin");
         let arena = self
             .by_layer
             .get(held.layer)
@@ -3829,7 +3829,6 @@ impl NvTier {
             layer: held.layer,
             ids: held.ids,
         };
-        let mut picks = self.step.picks.lock().unwrap_or_else(|e| e.into_inner());
         let filled = settle_fill(
             TierParts {
                 arena,
@@ -3838,7 +3837,7 @@ impl NvTier {
                 reader: &self.reader,
             },
             kind,
-            &picks,
+            &state.picks,
             held,
             Some(job),
         );
@@ -3848,13 +3847,13 @@ impl NvTier {
                 self.audit_slots(layer, &held.ids)
                     .map_err(|e| seam_error(layer, &held.ids, e))?;
             }
-            if !picks.is_empty() {
-                count_fill(&self.stats, arena, &picks, wall, Some(kind));
+            if !state.picks.is_empty() {
+                count_fill(&self.stats, arena, &state.picks, wall, Some(kind));
                 self.stats.note_step_wall(kind, wall);
             }
             Ok(TierPin::new(arena, held.into_token()))
         })();
-        picks.clear();
+        state.picks.clear();
         result
     }
 
@@ -4150,7 +4149,7 @@ fn read_run_direct_multi(
 /// buffer before the read, so the three parts of a fill do not share the lock.
 fn step_read(buf: &StepBuf, unit: usize) -> Result<(), GpuError> {
     let (id, part) = {
-        let reads = buf.reads.lock().unwrap_or_else(|e| e.into_inner());
+        let reads = buf.reads.read().unwrap_or_else(|e| e.into_inner());
         let Some(read) = reads.get(unit / PARTS) else {
             return Err(GpuError::protocol(
                 "NvTier::fill",
@@ -7006,12 +7005,11 @@ pub(super) mod tests {
         assert_eq!((s.card_ids, s.step_fills), (2, 2));
         drop(hold);
         let buffers = || {
-            let picks = tier.step.picks.lock().unwrap();
-            let evicted = tier.step.evicted.lock().unwrap();
-            let reads = tier.step.buf.reads.lock().unwrap();
+            let state = tier.step.state.lock().unwrap();
+            let reads = tier.step.buf.reads.read().unwrap();
             (
-                (picks.as_ptr() as usize, picks.capacity()),
-                (evicted.as_ptr() as usize, evicted.capacity()),
+                (state.picks.as_ptr() as usize, state.picks.capacity()),
+                (state.evicted.as_ptr() as usize, state.evicted.capacity()),
                 (reads.as_ptr() as usize, reads.capacity()),
             )
         };
@@ -7027,7 +7025,7 @@ pub(super) mod tests {
             "the asked order, the hit after the miss"
         );
         {
-            let reads = tier.step.buf.reads.lock().unwrap();
+            let reads = tier.step.buf.reads.read().unwrap();
             assert_eq!(reads.len(), 1, "the resident fill reads only the miss");
             assert_eq!(reads[0].id, 5, "the card hold uses the resident step fill");
         }
