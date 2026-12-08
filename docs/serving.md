@@ -878,6 +878,12 @@ the most bytes of the tensors a step reads (`/props`' `engine.model.quant`); on 
 folder of safetensors, and for a GGUF the file's own `general.file_type` number as `ftype-N` (`unnamed` where the header
 holds none), so two files of one label are told apart by the model digest alone.
 
+`/props`' `engine.model.quant` is not that label on a Mac. It states the model as `engine.model` states it on a CUDA seat:
+for a GGUF the type that holds the most bytes of the tensors a step reads, and for a checkpoint folder what its
+`config.json` says, an MLX `quantization` block's bits and group (`mlx-4bit-g64`; a `mode` other than affine is named,
+`mlx-mxfp4-4bit-g32`; a module with an entry of its own in the block is not weighed against the block's default). A folder
+whose config has no such block states no `quant`, and the server prints one line naming each fact it leaves out.
+
 *Gates.* `save`, `load` and `delete` take the gates `POST /cache/clear` takes, in its order, from one function: the key
 check (401), the key's scope (`admin`, else 403), a request from a web page (a foreign `Origin`, with no API key) is a 403
 `cross_origin_write`, and with no API key a peer that is not loopback is a 403 `permission_error`; their preflights are
@@ -1009,8 +1015,8 @@ another context, delta files between entries, images in a seat's file (the encod
 seats yet, so an entry with images is refused by name), and startup and exit flags that save and load on their own.
 
 **Not in the routes above:** editing a cache (never: fork a new one); a card-side "no room at resume" that is transient instead of fatal
-(`seat_failure` in `crates/gpu-gates/src/bind.rs`, another round's file); running N items in one prompt pass (each item is its own request on its own slot); the Metal
-backend and the seats that run no prompt cache, which answer 501.
+(`seat_failure` in `crates/gpu-gates/src/bind.rs`, another round's file); running N items in one prompt pass (each item is its own request on its own slot); the seats
+that run no prompt cache, which answer 501 (`docs/support.tsv`, column `cache_file`).
 
 **A browser page cannot change the cache or a slot.** With no API key, a request to a route that changes state
 (`POST /cache/clear`, `POST /cache/fork`, `POST /cache/save`, `POST /cache/load`, `POST /cache/files/delete`, the slot

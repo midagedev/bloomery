@@ -1514,11 +1514,12 @@ pub struct PickProps {
 /// The model file (`engine.model`), from its header.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelProps {
-    /// The file format, `gguf`.
+    /// The file format: `gguf`, or `safetensors` for a Metal folder.
     pub format: Option<String>,
     /// The file's architecture name.
     pub arch: Option<String>,
-    /// The type name that holds the most bytes of the weights a step reads.
+    /// The type name that holds the most bytes of the weights a step reads (a GGUF), or the
+    /// folder's MLX bits and group (`mlx-4bit-g64`).
     pub quant: Option<String>,
     /// Bytes on disk, every shard.
     pub bytes: Option<u64>,

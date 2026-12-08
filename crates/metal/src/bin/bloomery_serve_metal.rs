@@ -118,7 +118,14 @@
 //! draft's side (`serve::target_seq`), so the draft proposes again after a restore.
 //!
 //! `/props`' `engine.draft` names the draft; each request's passes are one
-//! `draft:` line when the next request opens. `--draft mtp` without `--mtp`
+//! `draft:` line when the next request opens.
+//!
+//! `/props`' `engine.model` names the model every seat serves (`bloomery_metal::agent::props`):
+//! the architecture, the quant (a GGUF's dominant type, a folder's MLX bits and group), the bytes
+//! and files on disk, the layer and expert counts and the training context; a fact the file does
+//! not state is left out and named on one stderr line.
+//!
+//! `--draft mtp` without `--mtp`
 //! discovers an unambiguous sibling MTP sidecar by header/config and refuses at
 //! open when none exists; `--mtp` without `--draft mtp`, a `--draft` that is
 //! neither, and `BLOOMERY_MTP_WIDTH` beside no draft are refused by name, and so
@@ -159,6 +166,7 @@ mod cli {
     use bloomery_metal::agent::fit::{self, CTX_DEFAULT};
     use bloomery_metal::agent::flags::{Args, Draft};
     use bloomery_metal::agent::local::Local;
+    use bloomery_metal::agent::props;
     use bloomery_metal::agent::refuse::{self, Refusal, Terminal};
     use bloomery_metal::arch::qwen3moe::session::{
         CHECKPOINT_EVERY, MarkCopies, Session, StepMode,
@@ -173,8 +181,8 @@ mod cli {
     use serve::sampling::sampler_factory;
     use serve::vocab::{ChatSurface, Vocab};
     use serve::{
-        DraftProps, DraftWindow, EngineProps, FATAL_LINGER, ModelProps, Server, ServerConfig,
-        SlotConfig, TargetEngine,
+        DraftProps, DraftWindow, EngineProps, FATAL_LINGER, Server, ServerConfig, SlotConfig,
+        TargetEngine,
     };
 
     /// What a family that keeps a byte form of its sequence starts the optional parts with: no
@@ -415,6 +423,8 @@ mod cli {
         } else {
             None
         };
+        // What `/props` says of the model is read off the file while it is in hand.
+        let model_props = props::model_props(&file, path, session.trust_tier());
         // The session holds its own buffers: the file's mapping is not kept for the run.
         drop(file);
         let checkpoints = match session.checkpoint_every() {
@@ -441,15 +451,7 @@ mod cli {
                  restore puts it back"
             );
         }
-        let engine_props = EngineProps {
-            model: Some(ModelProps {
-                arch: Some(arch.clone()),
-                trust: Some(session.trust_tier().as_str().to_owned()),
-                ..ModelProps::default()
-            }),
-            cache_identity: identity,
-            ..EngineProps::default()
-        };
+        let engine_props = props::engine_props(model_props, identity);
         let engine: Box<dyn serve::Engine> = match a.draft {
             None => Box::new(
                 TargetEngine::new(session, head_rows, vocab, what, engine_props)?
@@ -537,6 +539,7 @@ mod cli {
         use bloomery_metal::agent::cacheid;
         use bloomery_metal::agent::cacheram::start_ram;
         use bloomery_metal::agent::flags::{ImageBounds, ImageInput};
+        use bloomery_metal::agent::props;
         use bloomery_metal::agent::refuse::Refusal;
         use bloomery_metal::arch::inkling2::Session;
         pub use bloomery_metal::arch::inkling2::{ARCH, is_arch};
@@ -550,7 +553,7 @@ mod cli {
         use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
-        use serve::{EngineProps, FATAL_LINGER, ModelProps, Server, ServerConfig, TargetEngine};
+        use serve::{FATAL_LINGER, Server, ServerConfig, TargetEngine};
         use vision::arch::inkling2v::PROJECTOR_TYPE;
         use vision::arch::inkling2v::media::{END_MESSAGE_ID, IMAGE_PAD_ID};
 
@@ -715,6 +718,8 @@ mod cli {
             let t0 = Instant::now();
             let mut session = Session::open_judged(&device, device.library(), &file, mx8, &judged)
                 .map_err(|e| e.to_string())?;
+            // What `/props` says of the model is read off the file while it is in hand.
+            let model_props = props::model_props(&file, path, model::arch::TrustTier::Verified);
             drop(file);
             eprintln!(
                 "bloomery-serve-metal: opened {} in {:.1} s, ctx {ctx}, prompt passes of up to \
@@ -743,15 +748,7 @@ mod cli {
                 head_rows,
                 vocab,
                 format!("metal {ARCH} session"),
-                EngineProps {
-                    model: Some(ModelProps {
-                        arch: Some(ARCH.to_owned()),
-                        trust: Some(model::arch::TrustTier::Verified.as_str().to_owned()),
-                        ..ModelProps::default()
-                    }),
-                    cache_identity: identity,
-                    ..EngineProps::default()
-                },
+                props::engine_props(model_props, identity),
             )?;
             let ram = start_ram(a.cache.ram, true, judged.left_after_load());
             eprintln!("{}", ram.line(ARCH));
@@ -1045,6 +1042,7 @@ mod cli {
         use bloomery_metal::agent::cacheid;
         use bloomery_metal::agent::cacheram::start_ram;
         use bloomery_metal::agent::flags::{ImageBounds, ImageInput};
+        use bloomery_metal::agent::props;
         use bloomery_metal::agent::refuse::Refusal;
         pub use bloomery_metal::arch::qwen4exp::ARCH;
         use bloomery_metal::arch::qwen4exp::Session;
@@ -1056,7 +1054,7 @@ mod cli {
         use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
-        use serve::{EngineProps, FATAL_LINGER, ModelProps, Server, ServerConfig, TargetEngine};
+        use serve::{FATAL_LINGER, Server, ServerConfig, TargetEngine};
         use vision::arch::qwen3vl::media::{IMAGE_TOKEN_ID, VISION_END_ID};
 
         use super::{Args, CTX_DEFAULT, bind, fit};
@@ -1178,6 +1176,8 @@ mod cli {
                     &session,
                 )?),
             };
+            // What `/props` says of the model is read off the file while it is in hand.
+            let model_props = props::model_props(&file, path, model::arch::TrustTier::Verified);
             drop(file);
             eprintln!(
                 "bloomery-serve-metal: opened {} in {:.1} s, ctx {ctx}, prompt passes of up to \
@@ -1202,15 +1202,7 @@ mod cli {
                 head_rows,
                 vocab,
                 format!("metal {ARCH} session"),
-                EngineProps {
-                    model: Some(ModelProps {
-                        arch: Some(ARCH.to_owned()),
-                        trust: Some(model::arch::TrustTier::Verified.as_str().to_owned()),
-                        ..ModelProps::default()
-                    }),
-                    cache_identity: identity,
-                    ..EngineProps::default()
-                },
+                props::engine_props(model_props, identity),
             )?;
             let ram = start_ram(a.cache.ram, true, judged.left_after_load());
             eprintln!("{}", ram.line(ARCH));
@@ -1553,4 +1545,47 @@ mod cli {
 fn main() -> std::process::ExitCode {
     eprintln!("bloomery-serve-metal: refused: the Metal server runs on macOS only");
     std::process::ExitCode::from(78)
+}
+
+/// A seat's engine takes its props from `bloomery_metal::agent::props` and nowhere else: a seat that
+/// built its engine's props by hand (a struct literal with a default for the rest) would state no
+/// model, and the desktop app keeps no conversation's engine state against a server that names none.
+/// A seat's constructor needs a `MetalDevice` and a loaded session, so no host-only test can open
+/// one; the closure is the one owner and this check of the source that no seat goes round it.
+#[cfg(all(test, target_os = "macos"))]
+mod seat_props {
+    /// The source above this module.
+    fn seats() -> &'static str {
+        let source = include_str!("bloomery_serve_metal.rs");
+        let marker = [
+            "#[cfg(all(test, target_os = ",
+            "\"macos\"))]\nmod seat_props",
+        ]
+        .concat();
+        source
+            .split(marker.as_str())
+            .next()
+            .expect("the source holds the seats before this module")
+    }
+
+    /// No seat builds `EngineProps` by hand, and every `TargetEngine::new` takes the owner's props.
+    /// Mutant: one seat's props left as `EngineProps { .., ..EngineProps::default() }`.
+    #[test]
+    fn every_seat_builds_its_props_through_the_owner() {
+        let source = seats();
+        let by_hand = ["EngineProps", " {"].concat();
+        let by_default = ["EngineProps", "::default"].concat();
+        assert!(
+            !source.contains(&by_hand) && !source.contains(&by_default),
+            "a seat builds its EngineProps by hand; it states no model that way (use \
+             bloomery_metal::agent::props::engine_props)"
+        );
+        let engines = source.matches("TargetEngine::new(").count();
+        let props = source.matches("props::engine_props(").count();
+        assert!(engines > 0, "no seat found");
+        assert_eq!(
+            props, engines,
+            "{engines} seats open a TargetEngine and {props} take their props from the owner"
+        );
+    }
 }

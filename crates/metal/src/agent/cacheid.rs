@@ -13,7 +13,7 @@ use crate::arch::inkling2::ARCH;
 
 /// The `.safetensors` shards of the checkpoint folder `model` (or the one file `model` names),
 /// sorted.
-fn folder_shards(model: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn folder_shards(model: &Path) -> Result<Vec<PathBuf>, String> {
     let mut shards: Vec<PathBuf> = if model.is_dir() {
         // An entry that cannot be read is no file to leave out: the digest would name a folder of
         // fewer shards than it holds, and a cache file would then load under another model.
