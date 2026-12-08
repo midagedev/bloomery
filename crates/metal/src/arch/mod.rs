@@ -52,7 +52,7 @@ pub const FAMILIES: &[Takes] = &[
         draft: false,
         mx8: false,
         image: true,
-        cache: false,
+        cache: true,
     },
 ];
 

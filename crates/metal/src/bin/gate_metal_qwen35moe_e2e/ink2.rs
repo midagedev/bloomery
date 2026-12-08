@@ -1028,6 +1028,51 @@ fn k_count(session: &mut Session, paper: &Result<Paper, String>) -> Clause {
     )))
 }
 
+/// What `k_cache` asks of the Inkling 2 session (`cache::Seat`).
+struct Ink2;
+
+/// The ids the long sequence runs past the session's ring rows, so that its window of keys wraps
+/// the ring.
+const PAST_RING: usize = 100;
+
+impl cache::Seat for Ink2 {
+    type S = Session;
+    const NAME: &'static str = "inkling2";
+
+    fn vocab_cut(s: &Session) -> usize {
+        s.vocab_cut()
+    }
+
+    fn identity(
+        path: &std::path::Path,
+        ctx: usize,
+        head_rows: usize,
+        s: &Session,
+    ) -> Result<::serve::cachefile::Identity, String> {
+        bloomery_metal::agent::cacheid::identity_of(path, ctx, head_rows, s)
+    }
+
+    fn vocab(path: &std::path::Path) -> Result<std::sync::Arc<::serve::vocab::Vocab>, String> {
+        let file = ModelFile::open(path).map_err(|e| e.to_string())?;
+        let tok = file.tokenizer().map_err(|e| e.to_string())?;
+        Ok(std::sync::Arc::new(::serve::vocab::Vocab::new(tok)?))
+    }
+
+    fn deep(s: &Session, ctx: usize) -> Result<cache::Deep, String> {
+        let (window, ring) = (s.checked().window, s.checked().ring_rows);
+        if ring >= ctx {
+            return Err(format!(
+                "a cache of {ctx} rows holds no ring of {ring} rows over a window of {window}: the \
+                 clause cannot reach the wrapped window"
+            ));
+        }
+        Ok(cache::Deep {
+            len: ring + PAST_RING,
+            passes: format!("the window {window} and the ring {ring}"),
+        })
+    }
+}
+
 /// The row's run: the open, then the clauses `only` leaves.
 pub fn run(
     args: &[String],
@@ -1188,7 +1233,7 @@ pub fn run(
             Session::open(&device, library, &file, CTX).map_err(|e| e.to_string())
         };
         let result = match &pinned {
-            Ok(p) => cache::k_cache(&open, &path, CTX, &p.ids),
+            Ok(p) => cache::k_cache::<Ink2>(&open, &path, CTX, &p.ids),
             Err(e) => Err(e.clone()),
         };
         report.clause("k_cache", result);

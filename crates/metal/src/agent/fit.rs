@@ -149,6 +149,15 @@ impl Judged {
         self.fits.ctx
     }
 
+    /// The device's free bytes the open's room rule leaves after the load: the figure the start
+    /// was judged at less the bytes the session asks of the driver at the rows it serves
+    /// ([`Fits::held_bytes`], the copies among them), 0 when the ask passes it (a load that
+    /// passed the rule leaves none past it). One reading of the census, the rule's own.
+    #[must_use]
+    pub fn left_after_load(&self) -> u64 {
+        self.free.saturating_sub(self.fits.held_bytes)
+    }
+
     /// The line naming the room's cut of an unset `--ctx`; none when the default stands or a
     /// count was asked.
     #[must_use]
@@ -332,11 +341,12 @@ mod tests {
             "{refused}"
         );
         // The cache flags: a family whose session keeps no byte form of its sequence (the default
-        // session and qwen4exp) refuses them in the usage class, naming the flags, before the shape
-        // is read; the family that keeps one (the first row) is refused nothing by them and its
-        // shape is judged. Mutants: `takes.cache` read the wrong way, the gate dropped.
-        let qwen4 = bare_file(&dir, crate::arch::FAMILIES[1].arch);
-        for path in [&b, &qwen4] {
+        // session, whatever the arch string) refuses them in the usage class, naming the flags,
+        // before the shape is read; the families that keep one (both rows) are refused nothing by
+        // them and their shape is judged. Mutants: `takes.cache` read the wrong way, the gate
+        // dropped.
+        let another = bare_file(&dir, "another-unregistered");
+        for path in [&b, &another] {
             let refused = of_path(path, &cache, 4096, u64::MAX).unwrap_err();
             assert_eq!(refused.code(), Code::Usage, "{refused}");
             assert!(
@@ -350,12 +360,15 @@ mod tests {
                 "{refused}"
             );
         }
-        assert!(crate::arch::FAMILIES[0].cache && !crate::arch::FAMILIES[1].cache);
-        assert_eq!(
-            of_path(&a, &cache, 4096, u64::MAX).unwrap_err().code(),
-            Code::Unsupported,
-            "a family that keeps a byte form is refused nothing by the flags"
-        );
+        assert!(crate::arch::FAMILIES.iter().all(|f| f.cache) && !crate::arch::DEFAULT.cache);
+        let qwen4 = bare_file(&dir, crate::arch::FAMILIES[1].arch);
+        for path in [&a, &qwen4] {
+            assert_eq!(
+                of_path(path, &cache, 4096, u64::MAX).unwrap_err().code(),
+                Code::Unsupported,
+                "a family that keeps a byte form is refused nothing by the flags"
+            );
+        }
         for (path, wants) in [(&a, &mx8), (&b, &draft), (&a, &Wants::default())] {
             let judged = of_path(path, wants, 4096, u64::MAX).unwrap_err();
             assert_eq!(judged.code(), Code::Unsupported, "{judged}");
@@ -578,5 +591,23 @@ mod tests {
             "{unread}"
         );
         fs::remove_dir_all(dir).expect("cleaned");
+    }
+
+    /// What the room leaves after the load is the judged figure less the plan's ask, and 0 where
+    /// the ask passes it. Mutants: the ask left out of the subtraction; the subtraction not
+    /// saturating.
+    #[test]
+    fn the_room_left_after_the_load_is_the_judged_free_less_the_ask() {
+        let judged = |free, held_bytes| Judged {
+            fits: Fits {
+                ctx: 4096,
+                held_bytes,
+                unasked: None,
+            },
+            free,
+        };
+        assert_eq!(judged(10_000, 3_000).left_after_load(), 7_000);
+        assert_eq!(judged(10_000, 10_000).left_after_load(), 0);
+        assert_eq!(judged(10_000, 12_000).left_after_load(), 0);
     }
 }

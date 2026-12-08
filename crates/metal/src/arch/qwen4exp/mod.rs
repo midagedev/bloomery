@@ -19,6 +19,8 @@ pub mod plan;
 #[cfg(target_os = "macos")]
 pub mod session;
 #[cfg(target_os = "macos")]
+mod state;
+#[cfg(target_os = "macos")]
 mod target;
 
 #[cfg(target_os = "macos")]

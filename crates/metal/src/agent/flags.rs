@@ -51,12 +51,15 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
   cut to the largest that fits the device's free bytes
   --checkpoint-budget SIZE  host bytes one sequence's checkpoints may hold, 512M, 4G or a byte count; default 4G
   --place, --parallel and -ngl are refused: the model sits in this Mac's unified memory, in one slot
-  --cache-ram MIB           host RAM, in MiB, the prompt cache may hold saved sequences in (an Inkling 2 file
-                            only: the other families keep no byte form of their sequence yet); a request that
-                            shares a saved sequence restores it instead of prompting it again; unset or 0, no
-                            prompt cache. A saved sequence is held whole: each of its positions' K/V rows
+  --cache-ram MIB           host RAM, in MiB, the prompt cache may hold saved sequences in (a Qwen4 or an
+                            Inkling 2 file: the other families keep no byte form of their sequence yet); a
+                            request that shares a saved sequence restores it instead of prompting it again;
+                            0 turns it off; unset, the least of 8 GiB, an eighth of this Mac's memory and
+                            half of what the room leaves after the load (the start line says which bound
+                            set it; a family with no byte form starts with the cache off and says so). A
+                            saved sequence is held whole: a request restores all of it or none of it
   --slot-save-path DIR      the directory POST /cache/save and /cache/load and the slot actions keep files in
-                            (it must exist; an Inkling 2 file only)
+                            (it must exist; a Qwen4 or an Inkling 2 file only)
   --cache-ttl SECONDS       drop a cached sequence and the one the idle slot holds after SECONDS without a
                             request; the next request prefills again; 0, the default, keeps them until room
                             is needed or another request replaces them
@@ -143,7 +146,7 @@ const OWNS_NO_BYTE_FORM: Owns = Owns {
 /// The cache flags `cache` held against the family a start opened (`family`): `--cache-ram` is
 /// refused by name, in the support table's words, where the family's session keeps no byte form of
 /// its sequence ([`crate::arch::Takes::cache`] false). `parse` takes the flag for the families that
-/// keep one (the Inkling 2 session's), so only the start knows the file's family. The start's fit
+/// keep one (the Inkling 2 and Qwen4 sessions'), so only the start knows the file's family. The start's fit
 /// check refuses it first, before anything is fetched ([`crate::agent::fit::of_path`]); this holds
 /// the open itself for a file that reaches it another way.
 ///
@@ -661,7 +664,7 @@ mod tests {
     }
 
     /// The cache flags are `serve::cachepolicy`'s: `--checkpoint-budget` and `--cache-ram` are taken
-    /// (the server prices every family's checkpoints; the Inkling 2 session keeps a prompt cache),
+    /// (the server prices every family's checkpoints; the Inkling 2 and Qwen4 sessions keep a prompt cache),
     /// the two others the server has no owner for are refused by name in the table's words, each flag takes a value past
     /// the agent scan, and a start with none is the default policy. Mutants: a flag out of
     /// `VALUE_FLAGS` (its value read as an agent flag), the budget not carried, a refusal skipped.
@@ -690,7 +693,7 @@ mod tests {
             assert_eq!(e.code, Code::Usage, "{flags}");
             assert_eq!(e.message, said, "{flags}");
         }
-        // The prompt cache is the Inkling 2 session's: `parse` takes `--cache-ram` and
+        // The prompt cache is the Inkling 2 and Qwen4 sessions': `parse` takes `--cache-ram` and
         // `--slot-save-path`, and the start of a family with no byte form of its sequence refuses
         // them in the table's words. Mutants: `OWNS` with the prompt cache missing again, a start
         // that never asks.
@@ -698,21 +701,23 @@ mod tests {
         assert_eq!(a.cache.ram, Some(256 << 20), "MiB to bytes");
         assert_eq!(a.slot_save_path, Some(PathBuf::from("/d")));
         assert_eq!(
-            hold_cache("qwen38", &a.cache).unwrap_err().message,
-            "--cache-ram: the qwen38 seat runs no prompt_cache (docs/support.tsv: prompt_cache missing)"
+            hold_cache("qwen35moe", &a.cache).unwrap_err().message,
+            "--cache-ram: the qwen35moe seat runs no prompt_cache (docs/support.tsv: prompt_cache missing)"
         );
         assert!(hold_cache("inkling2", &a.cache).is_ok());
+        assert!(hold_cache("qwen4exp", &a.cache).is_ok());
         assert_eq!(
-            a.refuse_slot_files("qwen38").unwrap_err().message,
-            "--slot-save-path: the qwen38 seat runs no slot_file (docs/support.tsv: slot_file missing)"
+            a.refuse_slot_files("qwen35moe").unwrap_err().message,
+            "--slot-save-path: the qwen35moe seat runs no slot_file (docs/support.tsv: slot_file missing)"
         );
         let none = parsed("--hf o/r").unwrap();
-        assert!(hold_cache("qwen38", &none.cache).is_ok());
-        assert!(none.refuse_slot_files("qwen38").is_ok());
-        // A family that keeps a byte form takes `--slot-save-path` (the Inkling 2 session's), and
+        assert!(hold_cache("qwen35moe", &none.cache).is_ok());
+        assert!(none.refuse_slot_files("qwen35moe").is_ok());
+        // A family that keeps a byte form takes `--slot-save-path` (the Inkling 2 and Qwen4 sessions'), and
         // the words the fit check names the asked flags in are the flags given. Mutants: a
         // `refuse_slot_files` that ignores the family, a `cache_asked` that names one flag.
         assert!(a.refuse_slot_files("inkling2").is_ok());
+        assert!(a.refuse_slot_files("qwen4exp").is_ok());
         assert_eq!(cache_asked(&a), Some("--cache-ram and --slot-save-path"));
         assert_eq!(
             cache_asked(&parsed("--hf o/r --cache-ram 0").unwrap()),

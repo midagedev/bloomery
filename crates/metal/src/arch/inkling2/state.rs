@@ -27,7 +27,7 @@
 //! A restore leaves the session at the saved position with no checkpoint below it, so a cut keeps
 //! the position itself or nothing; the prompt call that follows takes its own at its start.
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::ops::Range;
 
 use runtime::seqbytes::{SeqBytes, StateFault};
@@ -35,6 +35,9 @@ use runtime::seqbytes::{SeqBytes, StateFault};
 use super::check::CONV_CHANNELS;
 use super::{Checked, Session, Stream, window_element_ranges};
 use crate::inkling2_geom::{HEAD, KV_HEADS};
+use crate::session::seqform::{
+    self, bytes_of, bytes_of_mut, expect_word, plane_runs, put_runs, take_runs, word,
+};
 
 /// The byte form's tag and version.
 pub const FORMAT: &str = "inkling2-seq-v1";
@@ -47,38 +50,14 @@ const MAGIC: [u8; 8] = *b"BLINK2SQ";
 /// and a byte a visit that is 1 where the visit is windowed.
 const VERSION: u32 = 1;
 
-/// A word whose every bit pattern is a value and which has no padding: the two kinds of store the
-/// session keeps (`f32` conv rings, `u16` K and V rows), copied as their bytes.
-trait Word: Copy {}
-impl Word for f32 {}
-impl Word for u16 {}
-
-fn bytes_of<T: Word>(s: &[T]) -> &[u8] {
-    // SAFETY: `T` is `f32` or `u16` (sealed above): no padding, every byte initialised, and the
-    // byte view borrows `s` for exactly its lifetime.
-    unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
-}
-
-fn bytes_of_mut<T: Word>(s: &mut [T]) -> &mut [u8] {
-    // SAFETY: as [`bytes_of`]; every bit pattern is a valid `f32` or `u16`, so any bytes read in
-    // are a value, and the view borrows `s` mutably for exactly its lifetime.
-    unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
-}
-
+/// The family's words in a fault ([`seqform::engine`]).
 fn engine(e: impl std::fmt::Display) -> StateFault {
-    StateFault::Engine(format!("inkling2 session: {e}"))
-}
-
-/// The word `n` read from `r`, little endian.
-fn word<const N: usize>(r: &mut dyn Read) -> Result<[u8; N], StateFault> {
-    let mut b = [0u8; N];
-    r.read_exact(&mut b)?;
-    Ok(b)
+    seqform::engine("inkling2", e)
 }
 
 /// `n` as a header word, refused by name past `u32`.
 fn narrow(n: usize, what: &str) -> Result<u32, StateFault> {
-    u32::try_from(n).map_err(|_| engine(format!("{what} {n} does not fit a header word")))
+    seqform::narrow("inkling2", n, what)
 }
 
 /// One visit's stores, as the session keeps them: the conv ring, and the K and V planes.
@@ -125,9 +104,7 @@ impl Shape {
         if windowed && self.ring_rows < self.ctx && at as usize >= self.window {
             return window_element_ranges(self.ring_rows, self.window, at);
         }
-        (0..KV_HEADS)
-            .map(|h| h * rows * HEAD..(h * rows + at as usize) * HEAD)
-            .collect()
+        plane_runs(KV_HEADS, rows, HEAD, at as usize)
     }
 
     /// The header's bytes: the magic, the nine words and a byte a visit.
@@ -177,16 +154,7 @@ impl Shape {
                 "not an inkling2 sequence state (its first bytes are not the tag)".to_owned(),
             ));
         }
-        let mut get = |name: &str, want: u64| -> Result<(), StateFault> {
-            let got = u64::from(u32::from_le_bytes(word(r)?));
-            if got == want {
-                Ok(())
-            } else {
-                Err(StateFault::Format(format!(
-                    "the state's {name} is {got}; this session's is {want}"
-                )))
-            }
-        };
+        let mut get = |name: &str, want: u64| expect_word(r, name, want);
         get("version", u64::from(VERSION))?;
         get("ring rows", self.ring_rows as u64)?;
         get("window", self.window as u64)?;
@@ -224,25 +192,12 @@ impl Shape {
     /// read past the header, and a state cut short of its header is no state of this shape
     /// ([`StateFault::Format`], not the stream's `Io`).
     fn peek(&self, state: &[u8]) -> Result<u32, StateFault> {
-        let mut r = state;
-        let at = match self.read_header(&mut r) {
-            Err(StateFault::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-                return Err(StateFault::Format(format!(
-                    "the state is {} bytes, short of its {}-byte header",
-                    state.len(),
-                    self.header_bytes()
-                )));
-            }
-            read => read?,
-        };
-        let want = self.bytes_at(at);
-        if state.len() as u64 != want {
-            return Err(StateFault::Format(format!(
-                "the state is {} bytes; one of {at} positions of this session is {want}",
-                state.len()
-            )));
-        }
-        Ok(at)
+        seqform::peek(
+            state,
+            self.header_bytes(),
+            |r| self.read_header(r),
+            |at| self.bytes_at(at),
+        )
     }
 
     /// The state of `at` positions written to `out`: the header, then each visit's conv ring
@@ -258,12 +213,7 @@ impl Shape {
             let runs = self.runs(windowed, at);
             out.write_all(bytes_of(ring))?;
             for plane in [k, v] {
-                for r in &runs {
-                    let run = plane
-                        .get(r.clone())
-                        .ok_or_else(|| engine(format!("a state run {r:?} lies past its plane")))?;
-                    out.write_all(bytes_of(run))?;
-                }
+                put_runs("inkling2", out, plane, &runs)?;
             }
         }
         Ok(self.bytes_at(at))
@@ -281,12 +231,7 @@ impl Shape {
             let runs = self.runs(windowed, at);
             input.read_exact(bytes_of_mut(ring))?;
             for plane in [k, v] {
-                for r in &runs {
-                    let run = plane
-                        .get_mut(r.clone())
-                        .ok_or_else(|| engine(format!("a state run {r:?} lies past its plane")))?;
-                    input.read_exact(bytes_of_mut(run))?;
-                }
+                take_runs("inkling2", input, plane, &runs)?;
             }
         }
         Ok(())

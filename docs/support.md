@@ -6,7 +6,7 @@ not edit it by hand. `python3 tools/support.py render` rewrites it, and `python3
 tools/support.py check` fails when it is stale. `bloomery-serve --support` prints the same
 table without reading a model.
 
-24 rows, 528 cells: 218 yes, 141 n/a, 169 no.
+24 rows, 528 cells: 221 yes, 141 n/a, 166 no.
 
 ## How to read it
 
@@ -77,7 +77,7 @@ table without reading a model.
 | Amazon Ergo (`--model ergo`) | no [32] | no [45] | no [34] | no [35] | yes | n/a [36] |
 | DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [46] | n/a [47] | no [48] | no [48] | yes | n/a [49] |
 | Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`) | no [50] | yes | no [51] | no [51] | yes | n/a [52] |
-| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | no [50] | yes | no [51] | no [51] | yes | n/a [52] |
+| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [52] |
 | Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [52] |
 
 ### Requests
@@ -216,7 +216,7 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Amazon Ergo (`--model ergo`)**, 12 missing: Spark node [13], Expert stream [3], Residency [19], Prompt stream [6], Checkpoints [45], Block draft [7], Lookup draft [8], Parallel slots [67], K/V floor [5], Prompt cache [32], Slot files [34], Cache files [35]
 - **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [68], Prompt cache [46], Slot files [48], Cache files [48]
 - **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`)**, 8 missing: Block draft [25], Parallel slots [69], Context fit [24], Images [56], Prompt cache [50], Slot files [51], Cache files [51], Draft under sampling [26]
-- **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**, 8 missing: MTP draft [27], Block draft [25], Lookup draft [28], Parallel slots [69], Context fit [24], Prompt cache [50], Slot files [51], Cache files [51]
+- **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**, 5 missing: MTP draft [27], Block draft [25], Lookup draft [28], Parallel slots [69], Context fit [24]
 - **Inkling 2 Mini, on a Mac (`bloomery-serve-metal`)**, 5 missing: Block draft [25], Lookup draft [29], Parallel slots [69], Context fit [24], Images [57]
 
 ## Notes

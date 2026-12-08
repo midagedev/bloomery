@@ -16,6 +16,8 @@
 
 pub mod lanes;
 pub mod room;
+/// The parts of a family's sequence byte form no family owns: byte views, header words, K/V runs.
+pub mod seqform;
 
 #[cfg(target_os = "macos")]
 pub mod clock;

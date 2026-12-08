@@ -144,6 +144,8 @@ mod mutants;
 mod pass;
 #[path = "profile.rs"]
 mod profile;
+#[path = "qwen4.rs"]
+mod qwen4;
 #[path = "resident.rs"]
 mod resident;
 #[path = "row.rs"]
@@ -191,6 +193,7 @@ fn model_path() -> Result<PathBuf, String> {
     match spec.model {
         row::Model::Split => mlx_split::path(spec.arch),
         row::Model::Folder | row::Model::Family => mlx_split::folder(spec.arch),
+        row::Model::File => mlx_split::path(spec.arch),
     }
 }
 
@@ -478,9 +481,16 @@ fn tensor_text_of(
 
 pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(name) = ["--only", "--mutant", "--row", "--dump-layers", "--mtp"]
-        .into_iter()
-        .find(|name| args.last().is_some_and(|last| last == name))
+    if let Some(name) = [
+        "--only",
+        "--mutant",
+        "--row",
+        "--dump-layers",
+        "--mtp",
+        "--model",
+    ]
+    .into_iter()
+    .find(|name| args.last().is_some_and(|last| last == name))
     {
         println!("{GATE}: {name} takes a value");
         return ExitCode::from(64);
@@ -569,6 +579,9 @@ pub fn main() -> ExitCode {
     // The family's own session and clauses: no clause above runs on it.
     if row.model == row::Model::Family {
         return ink2::run(&args, mutant, only);
+    }
+    if row.model == row::Model::File {
+        return qwen4::run(&args, only);
     }
     if let Some(name) = only
         && !NAMES.contains(&name)

@@ -350,6 +350,33 @@ impl PleHost {
         Ok(out)
     }
 
+    /// The tokens a PLE history holds: the hash's `n_gram − 1` predecessors.
+    pub fn history_len(&self) -> usize {
+        self.hash.n_gram().saturating_sub(1)
+    }
+
+    /// The history a saved state carries, `tokens` and the position it stands before, held
+    /// against this hash: its length and every id a text token of the model. Refused by name; a
+    /// history that passes is the one a sequence that ran those ids would hold.
+    pub fn history_of(&self, tokens: Vec<u32>, next: u64) -> Result<History, SessionError> {
+        if tokens.len() != self.history_len() {
+            return Err(refuse(format!(
+                "a PLE history of {} tokens; this hash's holds {}",
+                tokens.len(),
+                self.history_len()
+            )));
+        }
+        let engram::hash::Window::Eos(window) = self.hash.window() else {
+            return Err(refuse("a PLE history read for a hash of mapped ids"));
+        };
+        for &t in &tokens {
+            window
+                .check(t)
+                .map_err(|e| refuse(format!("a saved PLE history: {e}")))?;
+        }
+        Ok(History::of(tokens, next))
+    }
+
     pub fn reset(&mut self) -> Result<(), SessionError> {
         self.hist = self
             .hash

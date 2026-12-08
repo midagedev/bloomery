@@ -138,6 +138,14 @@ impl Target for Session {
     fn reset(&mut self) -> Result<(), SessionError> {
         Session::reset(self)
     }
+
+    fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes> {
+        Some(self)
+    }
+
+    fn seq_bytes_mut(&mut self) -> Option<&mut dyn runtime::seqbytes::SeqBytes> {
+        Some(self)
+    }
 }
 
 impl PromptMedia for Session {

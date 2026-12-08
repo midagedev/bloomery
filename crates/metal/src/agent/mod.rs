@@ -8,10 +8,11 @@
 //!
 //! The pieces: [`rows`] the models and files this server starts by name, [`pick`] the rule that
 //! chooses a row for this Mac's memory, [`fit`] a file's plan from its header, [`flags`] the
-//! command line, [`refuse`] how a start ends in a named refusal, [`cacheid`] what an Inkling 2 cache file
-//! belongs to and [`drive`] the start itself.
+//! command line, [`refuse`] how a start ends in a named refusal, [`cacheid`] what a cache file
+//! belongs to, [`cacheram`] the prompt cache's budget when no flag gives one and [`drive`] the start itself.
 
 pub mod cacheid;
+pub mod cacheram;
 pub mod drive;
 pub mod fit;
 pub mod flags;

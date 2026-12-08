@@ -134,6 +134,7 @@ mod cli {
     use std::time::Instant;
 
     use bloomery_metal::MetalDevice;
+    use bloomery_metal::agent::cacheram::Ram;
     use bloomery_metal::agent::drive::{self, Env};
     use bloomery_metal::agent::fit::{self, CTX_DEFAULT};
     use bloomery_metal::agent::flags::{Args, Draft};
@@ -327,6 +328,17 @@ mod cli {
         let arch = split.architecture().unwrap_or("unnamed");
         bloomery_metal::agent::flags::hold_cache(arch, &a.cache)?;
         a.refuse_slot_files(arch)?;
+        // This start wires no prompt cache: a family that gains a byte form is wired here, by its
+        // own start or this one, and not left to start with a cache that is off without saying so.
+        if bloomery_metal::arch::takes(Some(arch)).cache {
+            return Err(Refusal::new(
+                Code::Unsupported,
+                format!(
+                    "{arch}: arch::Takes::cache is set for this family, but the generic start \
+                     wires no prompt cache for it"
+                ),
+            ));
+        }
         let judged = fit::at_open(split, path, a.ctx, CTX_DEFAULT)?;
         if let Some(note) = judged.note() {
             eprintln!("bloomery-serve-metal: {note}");
@@ -379,6 +391,8 @@ mod cli {
         );
         let head_rows = session.vocab();
         let what = format!("metal {arch} session");
+        // `hold_cache` refused an explicit flag above, so this family's cache is off by its rule.
+        eprintln!("{}", Ram::NoByteForm.line(&arch));
         let engine: Box<dyn serve::Engine> = match a.draft {
             None => Box::new(TargetEngine::new(
                 session,
@@ -455,6 +469,7 @@ mod cli {
 
         use bloomery_metal::MetalDevice;
         use bloomery_metal::agent::cacheid;
+        use bloomery_metal::agent::cacheram::start_ram;
         use bloomery_metal::agent::refuse::Refusal;
         pub use bloomery_metal::arch::inkling2::ARCH;
         use bloomery_metal::arch::inkling2::Session;
@@ -547,11 +562,9 @@ mod cli {
                     ..EngineProps::default()
                 },
             )?;
-            let ram = a.cache.ram.unwrap_or(0);
-            let engine = engine.with_cache_ram(ram)?;
-            if ram > 0 {
-                eprintln!("bloomery-serve-metal: prompt cache of up to {ram} bytes (--cache-ram)");
-            }
+            let ram = start_ram(a.cache.ram, judged.left_after_load());
+            eprintln!("{}", ram.line(ARCH));
+            let engine = engine.with_cache_ram(ram.bytes())?;
             let engine: Box<dyn serve::Engine> = Box::new(engine);
             let slots = a.slots();
             let config = ServerConfig {
@@ -578,6 +591,8 @@ mod cli {
         use std::time::Instant;
 
         use bloomery_metal::MetalDevice;
+        use bloomery_metal::agent::cacheid;
+        use bloomery_metal::agent::cacheram::start_ram;
         use bloomery_metal::agent::flags::ImageInput;
         use bloomery_metal::agent::refuse::Refusal;
         pub use bloomery_metal::arch::qwen4exp::ARCH;
@@ -638,6 +653,19 @@ mod cli {
             let t0 = Instant::now();
             let mut session = Session::open(&device, device.library(), path, ctx, Some(&judged))
                 .map_err(|e| e.to_string())?;
+            // What a cache file of this server belongs to is read off the file's header and
+            // shards, so it is made before the file is let go. A `--slot-save-path` that is no
+            // directory was refused before the fetch (`flags::check_files`).
+            let identity = match &a.slot_save_path {
+                None => None,
+                Some(_) => Some(cacheid::identity_of_gguf(
+                    file.header(),
+                    ARCH,
+                    ctx,
+                    session.vocab_cut(),
+                    &session,
+                )?),
+            };
             drop(file);
             eprintln!(
                 "bloomery-serve-metal: opened {} in {:.1} s, ctx {ctx}, prompt passes of up to \
@@ -659,8 +687,14 @@ mod cli {
                 head_rows,
                 vocab,
                 format!("metal {ARCH} session"),
-                EngineProps::default(),
+                EngineProps {
+                    cache_identity: identity,
+                    ..EngineProps::default()
+                },
             )?;
+            let ram = start_ram(a.cache.ram, judged.left_after_load());
+            eprintln!("{}", ram.line(ARCH));
+            let engine = engine.with_cache_ram(ram.bytes())?;
             let engine: Box<dyn serve::Engine> = match media {
                 None => Box::new(engine),
                 Some(media) => Box::new(engine.with_media(Box::new(media))),
@@ -673,7 +707,7 @@ mod cli {
                 chat_preparation: None,
                 sampler: Some(sampler_factory()),
                 fatal_linger: FATAL_LINGER,
-                slot_save_path: None,
+                slot_save_path: a.slot_save_path,
                 api_keys: a.api_keys,
             };
             let server = bind(engine, config, slots, listener, a.script_filter, ARCH)?;

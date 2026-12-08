@@ -241,9 +241,11 @@ id a pass, verified in a pass of two rows. The ids are the plain run's; the summ
 
 - A long prompt runs in batched passes (flash attention over the pass, the experts over its rows); decode runs one id a
   step.
-- A saved prompt cache across slots and slot files are an Inkling 2 file's only (`--cache-ram`, `--slot-save-path`; off
-  unless given, see `docs/serving.md` section 6); every other family refuses both flags by name at the start, and its
-  501 on a cache or slot route says its sessions keep no saved sequence state yet. No embeddings side model (the 501 of
+- A saved prompt cache across slots and slot files are an Inkling 2 or a Qwen4 file's (`--cache-ram`, `--slot-save-path`;
+  the cache is on by default, at the least of 8 GiB, an eighth of this Mac's memory and half the room the load leaves, and
+  the start line says which; `--cache-ram 0` turns it off, see `docs/serving.md` section 6); every other family starts
+  with the cache off and refuses both flags by name at the start, and its 501 on a cache or slot route says its sessions
+  keep no saved sequence state yet. No embeddings side model (the 501 of
   `/v1/embeddings` says the server has none and names no flag). Image input is a Qwen4 file's only, with `--mmproj` (above);
   MiniCPM-V's `mmproj` is not read. The
   server drafts only under `--draft lookup|mtp` (above); a request that samples is never drafted by the MTP layer.

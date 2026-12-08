@@ -1,7 +1,10 @@
-//! `k_cache` (the `inkling2` row): the server over the Inkling 2 session keeps a prompt cache, read
-//! through its HTTP surface as a client reads it (an in-process `serve::Server` on a loopback port,
-//! `POST /completion` of ids, greedy). Every cache number below is the server's own answer
-//! (`timings.cache_n`, `timings.prompt_n`, `GET /cache`), never the clause's count of what it did.
+//! `k_cache` (the `inkling2` and `qwen38` rows): the server over a family's session keeps a prompt
+//! cache, read through its HTTP surface as a client reads it (an in-process `serve::Server` on a
+//! loopback port, `POST /completion` of ids, greedy). The clause is the family-neutral one: what a
+//! family owes it is a [`Seat`] (its session's type, vocabulary, cache identity and the length of the
+//! long sequence that passes its rings and windows); the requests, the numbers and the mutants are
+//! the one. Every cache number below is the server's own answer (`timings.cache_n`,
+//! `timings.prompt_n`, `GET /cache`), never the clause's count of what it did.
 //!
 //! The run, on one server:
 //! 1. request A, a prompt of the pin's ids repeated: a cold slot, so `cache_n` 0, and the picks are
@@ -21,8 +24,10 @@
 //!    /slots/0?action=save`), the server cleared, the file restored (`action=restore`) and saved
 //!    again: the second file's bytes equal the first's, and its positions are the first's.
 //!
-//! Then the same on a sequence past the window and past the ring (`ring_rows + 100` ids, so its
-//! window of keys wraps the ring in two runs), on the one server:
+//! Then the same on a sequence past the family's rings and windows ([`Seat::deep`]: Inkling 2's
+//! `ring_rows + 100` ids, so its window of keys wraps the ring in two runs; Qwen4's one past the
+//! checkpoint spacing, so its two rings, its pool phase and its checkpoints are all passed), on the
+//! one server:
 //! 8. request P of those ids (cold), then its slot file `deep1`; request X of other ids, which
 //!    takes the slot and leaves its own checkpoints in the session; `deep1` restored (a restore
 //!    resets the session first, so X's checkpoints go) and saved again as `deep2`, whose bytes
@@ -44,7 +49,7 @@
 //! 0, and picks off the plain session's); a window of `window - 2` keys, a wrap run dropped, or a
 //! restore that reads another row than a save took reads in step 8's byte comparison and in Q's
 //! picks. The byte form's own checks (every header field, `peek` on every cut, the rows of every
-//! position) are Mac unit tests (`arch/inkling2/state.rs`).
+//! position) are Mac unit tests (`arch/inkling2/state.rs`, `arch/qwen4exp/state.rs`).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -53,11 +58,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bloomery_device::conformance::{Clause, Verdict};
-use bloomery_metal::agent::cacheid;
-use bloomery_metal::arch::inkling2::Session as InkSession;
-use model_hf::ModelFile;
 use runtime::{Target, Want};
 use serde_json::{Value, json};
+use serve::cachefile::Identity;
 use serve::flag::ApiKeys;
 use serve::listener::Listener;
 use serve::sampling::sampler_factory;
@@ -78,9 +81,42 @@ const NAME: &str = "a-seq";
 /// How long a request may take before the clause calls the server hung.
 const WAIT: Duration = Duration::from_secs(900);
 
+/// How long a family's long sequence is, and why: the clause's deep arm runs a sequence of `len`
+/// ids, which must pass every ring and window the family's state keeps.
+pub struct Deep {
+    pub len: usize,
+    /// What `len` passes, in the words of a refusal and of the verdict.
+    pub passes: String,
+}
+
+/// What `k_cache` asks of a family: its session, and the four facts the clause cannot know.
+pub trait Seat {
+    /// The family's session, the engine's target.
+    type S: Target + Send + 'static;
+
+    /// The family's name, in the engine's words.
+    const NAME: &'static str;
+
+    /// The rows of the session's head.
+    fn vocab_cut(s: &Self::S) -> usize;
+
+    /// What a cache file of the server over `s` belongs to (`bloomery_metal::agent::cacheid`): the
+    /// one function the server and this gate both call, so the file the gate saves is the file the
+    /// server loads.
+    fn identity(path: &Path, ctx: usize, head_rows: usize, s: &Self::S)
+    -> Result<Identity, String>;
+
+    /// The tokenizer the server over `path` reads ids with.
+    fn vocab(path: &Path) -> Result<Arc<Vocab>, String>;
+
+    /// The deep arm's sequence for a session `s` of a cache of `ctx` rows, or why the cache holds
+    /// none that passes the family's rings and windows.
+    fn deep(s: &Self::S, ctx: usize) -> Result<Deep, String>;
+}
+
 /// The plain session's greedy run as the server runs a request from the cache's end: the prompt
 /// call of every id but the last, then a step each, `n` picks.
-fn plain(s: &mut InkSession, ids: &[u32], n: usize) -> Result<Vec<u32>, String> {
+fn plain<S: Target>(s: &mut S, ids: &[u32], n: usize) -> Result<Vec<u32>, String> {
     let (&last, run) = ids.split_last().ok_or("a request of no ids")?;
     if !run.is_empty() {
         Target::prompt(s, run, Want::Argmax).map_err(|e| e.to_string())?;
@@ -310,23 +346,21 @@ fn files_equal(dir: &Path, names: (&str, &str), positions: u64, what: &str) -> R
 }
 
 /// A server over a fresh session on a loopback port, with the cache budget and `dir` for files.
-fn start(
-    open: &dyn Fn() -> Result<InkSession, String>,
+fn start<K: Seat>(
+    open: &dyn Fn() -> Result<K::S, String>,
     path: &Path,
     ctx: usize,
     dir: &Path,
 ) -> Result<SocketAddr, String> {
     let s = open()?;
-    let head_rows = s.vocab_cut();
-    let file = ModelFile::open(path).map_err(|e| e.to_string())?;
-    let vocab = Arc::new(Vocab::new(file.tokenizer().map_err(|e| e.to_string())?)?);
-    drop(file);
-    let identity = cacheid::identity_of(path, ctx, head_rows, &s)?;
+    let head_rows = K::vocab_cut(&s);
+    let vocab = K::vocab(path)?;
+    let identity = K::identity(path, ctx, head_rows, &s)?;
     let engine = TargetEngine::new(
         s,
         head_rows,
         vocab,
-        "the e2e inkling2 cache".into(),
+        format!("the e2e {} cache", K::NAME),
         EngineProps {
             cache_identity: Some(identity),
             ..EngineProps::default()
@@ -371,14 +405,10 @@ fn is(got: u64, want: u64, what: &str, field: &str) -> Result<(), String> {
 /// The ids of request A, the first of the pin's ids repeated.
 const SHORT: usize = 600;
 
-/// The ids the long sequence runs past the session's ring rows, so that its window of keys wraps
-/// the ring.
-const PAST_RING: usize = 100;
-
 /// `k_cache`: see the module's doc. `open` makes a fresh session each call; `ids` are the pin's,
 /// from which A's prompt, C's tail and the long sequence's ids are made.
-pub fn k_cache(
-    open: &dyn Fn() -> Result<InkSession, String>,
+pub fn k_cache<K: Seat>(
+    open: &dyn Fn() -> Result<K::S, String>,
     path: &Path,
     ctx: usize,
     ids: &[u32],
@@ -386,15 +416,15 @@ pub fn k_cache(
     let tail = ids.get(..20).ok_or("the pin holds fewer than 20 ids")?;
     let prompt: Vec<u32> = ids.iter().copied().cycle().take(SHORT).collect();
     let mut s = open()?;
-    let (window, ring) = (s.checked().window, s.checked().ring_rows);
-    let long = ring + PAST_RING;
-    if ring >= ctx || long + 2 * GEN + tail.len() >= ctx {
+    let deep_seq = K::deep(&s, ctx)?;
+    let (long, passes) = (deep_seq.len, deep_seq.passes);
+    if long + 2 * GEN + tail.len() >= ctx {
         return Err(format!(
-            "a cache of {ctx} rows holds no sequence of {long} ids (a ring of {ring} rows over a \
-             window of {window}) and its picks: the clause cannot reach the wrapped window"
+            "a cache of {ctx} rows holds no sequence of {long} ids and its picks ({passes}): the \
+             clause cannot pass what the family's state keeps"
         ));
     }
-    let head_rows = s.vocab_cut();
+    let head_rows = K::vocab_cut(&s);
     s.reset().map_err(|e| e.to_string())?;
     let first = plain(&mut s, &prompt, GEN)?;
     let mut extended = prompt.clone();
@@ -431,7 +461,7 @@ pub fn k_cache(
         std::env::temp_dir().join(format!("bloomery-e2e-cache-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let run = || -> Result<Verdict, String> {
-        let addr = start(open, path, ctx, &dir)?;
+        let addr = start::<K>(open, path, ctx, &dir)?;
 
         let a = complete(addr, &prompt, "request A (cold)")?;
         is(a.cache_n, 0, "request A (cold)", "cache_n")?;
@@ -604,7 +634,7 @@ pub fn k_cache(
              session's; after a clear C prompts all {} ids (cache_n 0) to the same picks; the saved \
              file loaded into the emptied server restores {at} positions to C again; a slot file \
              below the window saves, restores and saves to the same bytes; a sequence of {at2} \
-             positions (past the window {window} and the ring {ring}) does too, R inside it prompts \
+             positions (past {passes}) does too, R inside it prompts \
              all {} ids (cache_n 0) and Q after it restores {at2} positions (prompt_n {}), both to \
              the plain session's picks",
             prompt.len(),
