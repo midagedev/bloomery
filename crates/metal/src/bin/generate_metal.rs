@@ -59,13 +59,15 @@
 //! `Session::verify_serves`); any other file is refused by name before the
 //! run. `BLOOMERY_MTP_WIDTH` set beside no `--draft` is refused by name.
 //!
-//! `--draft mtp` (needs `--mtp SIDECAR`) is the same loop over the MTP draft the
+//! `--draft mtp` (using `--mtp SIDECAR` or an unambiguous sibling MTP sidecar
+//! discovered by header/config) is the same loop over the MTP draft the
 //! sidecar opened: `runtime::mtp::MtpDraft` with the session as its host behind
 //! the same chooser, the draft layer proposing the one id it predicts from the
 //! target's last hidden row (`--mtp-hidden`'s reading of it). The prompt
 //! call walks the draft over each unit as it completes, so its steps run with no token
 //! ahead. The ids are the plain run's, bit for bit, whatever the draft
-//! proposes; `--draft mtp` without `--mtp` is refused by name. Each run's summary
+//! proposes; `--draft mtp` without `--mtp` refuses at open when no unambiguous
+//! sibling sidecar is found. Each run's summary
 //! block adds, after `stop=`:
 //!
 //!     draft=<lookup|mtp> draft_width=<cost|fixed> draft_proposals=<passes that
@@ -331,7 +333,7 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
   --repeat N runs the prompt N times on one open, each run with its own summary block;
   --draft lookup runs the loop over the lookup draft, two rows a verify, the same ids as
   the plain run and the accept counts and the verify's wall beside the step's printed,
-  --draft mtp (needs --mtp) over the MTP draft layer the sidecar opened;
+  --draft mtp over the MTP draft layer (`--mtp SIDECAR`, or an unambiguous sibling sidecar);
   BLOOMERY_MTP_WIDTH=cost (unset) lets the width chooser verify a proposal only while its kept rows
   repay the verify's wall, =fixed verifies every proposal (it needs --draft);
   --profile [N] (default 32) steps N more tokens after the summary, each
@@ -746,9 +748,6 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         let width = WidthMode::of(width)
             .map_err(|_| format!("{}: cost or fixed", bloomery_levers::MTP_WIDTH))?;
         let mtp = flag("--mtp")?.map(std::path::PathBuf::from);
-        if draft == Draft::Mtp && mtp.is_none() {
-            return Err("--draft mtp: the draft layer is the sidecar's; give --mtp SIDECAR".into());
-        }
         let mtp_hidden = match flag("--mtp-hidden")?.as_deref() {
             None | Some("post") => HiddenRow::Post,
             Some("pre") => HiddenRow::Pre,
@@ -2951,6 +2950,18 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
                 "metal: trust=capability-matched (arch={arch_name} admitted by GGUF capabilities; no family gate verified its output)"
             );
         }
+        let mtp_path = a.mtp.clone().or_else(|| {
+            (a.draft == Draft::Mtp)
+                .then(|| file.discover_mtp())
+                .flatten()
+                .inspect(|p| eprintln!("generate_metal: discovered MTP sidecar {}", p.display()))
+        });
+        if a.draft == Draft::Mtp && mtp_path.is_none() {
+            return Err(
+                "--draft mtp: no --mtp SIDECAR given and no unambiguous sibling MTP sidecar found"
+                    .into(),
+            );
+        }
         // The session holds its own buffers: the file's mapping is not kept for the run.
         drop(file);
         session.set_prefill(a.prefill);
@@ -2963,7 +2974,7 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         // live device buffers this process holds; the arena keeps no sum of
         // its own.
         let allocated = device.allocated_bytes().map_err(|e| e.to_string())?;
-        if let Some(path) = &a.mtp {
+        if let Some(path) = &mtp_path {
             let opened = session.open_mtp(path).map_err(|e| e.to_string())?;
             let with = device.allocated_bytes().map_err(|e| e.to_string())?;
             eprintln!(
