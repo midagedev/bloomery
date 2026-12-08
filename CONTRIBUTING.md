@@ -29,8 +29,8 @@ The `cargo-oxide` install on a clean host has not been run yet ([`docs/BUILD.md`
 
 - **CI.** Fast diff-scoped `contrib-check t0` (`fmt`, `check-recipes`, changed pure-crate tests) and diff-scoped
   `clippy` run on every pull request (`.github/workflows/pr.yml`).
-- **Review.** Shingler (`.github/workflows/review.yml`) is opt-in via manual `workflow_dispatch`, so PRs do not wait on
-  automatic bot review loops.
+- **Review.** Shingler (`.github/workflows/review.yml`) reviews every ready pull request on its own. It is advice: a
+  merge waits on CI, not on the bot. `workflow_dispatch` with the PR number asks for another review.
 - **Gates.** If your change touches GPU or model code, run `just smoke` (single fixture smoke) or the targeted
   `just gate-<name>` for what you changed (`BLOOMERY_BOX_LOCAL=1 just gate-<name>` on a Linux machine with a card).
 - **Merge.** `main` takes changes through pull requests, by rebase (linear history), once CI is green.
