@@ -6,6 +6,69 @@ The reference engines' rows are on
 [rig-log's bench page](https://github.com/midagedev/rig-log/blob/main/docs/bloomery-bench.md) with their flags,
 measured in the same sitting as ours (the Mac's in [its own log](https://github.com/midagedev/rig-log/blob/main/log/2026-10-25.md#mac-m4pro-xeng)). Conditions: [`performance.md`](performance.md#conditions-of-the-numbers).
 
+## One RTX 5090 32 GB and one DGX Spark (GB10 128 GB) at the serving defaults (main 735102192)
+
+Lease-guarded warm sittings of `bloomery-serve 0.4.6 (commit 735102192)` at the serving defaults (`--place` unset,
+`--ctx-size` unset, every lever unset unless noted, greedy, 128 generated tokens, raw prose continuation, one fresh
+server a row, `[cold 0/n]`, `[cpu-busy 0/n]`, `[other-busy 0/n]`). Means and sample SDs in **tok/s**.
+
+### One RTX 5090 32 GB (`ws`, `sm_120a`)
+
+- **Machine**: NVIDIA GeForce RTX 5090 32 GB (600 W cap), driver `615.71.09`, Ubuntu 24.04.5 LTS (`6.8.0-151-generic`),
+  32-core AVX2 host, 256 GB RAM.
+- **Binary**: `bloomery-serve 0.4.6 (commit 735102192)`, `sm_120a`,
+  `sha256=6dacd1dd1f8db78739c8398e945b72e60f6d621d8b5d80162d0e3570ce28e1d8`.
+- **Prediction card**: [`docs/cards/refresh-5090-735102192.card`](cards/refresh-5090-735102192.card)
+  (`sha256=b29a91ecd692aef9c553c057165ee39f717f654241de3f6f8f3212f4874e091f`).
+- **Runner**: `tools/release/sitting.sh --tree bloomery-numbers --rounds 2 --no-tape --card docs/cards/refresh-5090-735102192.card`
+  (every cell 2 warm rounds, `n=2`).
+
+| Model | Plan (`place`, `ctx`) | Prompt 512 (sd) | Prompt 4,096 (sd) | Decode @ 512 (sd) | Decode @ 4,096 (sd) |
+|---|---|---:|---:|---:|---:|
+| **DeepSeek-V4.1-Flash** `bq3km` + r8 | `a`, `262144` | 302.97 (7.13) | 490.10 (11.63) | 69.35 (0.68) | 51.73 (0.28) |
+| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | `a`, `262144` | 879.07 (102.82) | 1,832.20 (111.26) | 113.72 (3.02) | 122.45 (4.50) |
+| **Qwen4-35B-A3B** `UD-Q4_K_XL` *(plain)* | `a`, `262144` | 8,151.71 (218.79) | 14,729.67 (121.52) | 264.27 (0.82) | 255.41 (0.70) |
+| **Qwen4-35B-A3B** `NVFP4` folder *(plain)* | `a`, `262144` | 7,047.90 (987.73) | 11,210.88 (3,102.06) | 248.85 (1.47) | 241.36 (1.60) |
+| **Nemotron 3.5 Bolt 74B-A9B** `24GB` | `a`, `262144` | 5,130.83 (3.16) | 7,361.11 (1.17) | 201.46 (0.21) | 199.44 (0.03) |
+| **Inkling 2 Mini** `UD-Q4_K_XL` *(recall)* | `a`, `262144` | 7,053.27 (10.35) | 6,802.67 (9.86) | 252.82 (0.21) | 166.12 (0.43) |
+| **Inkling 2 Mini** HF folder *(recall)* | `a`, `337920` | 4,956.65 (2.08) | 4,830.99 (6.97) | 249.76 (0.27) | 164.33 (0.08) |
+| **Inkling 2 Small** `UD-Q2_K_XL` | `a`, `262144` | 195.82 (2.94) | 198.05 (0.79) | 39.62 (0.10) | 37.62 (0.12) |
+| **Hy4-flash** `Q4_K_M` | `a`, `262144` | 460.17 (4.72) | 487.97 (0.27) | 45.82 (0.24) | 45.42 (0.09) |
+| **ERNIE 5.5 Flash Preview** `F8M4` | `a`, `262144` | 193.09 (3.01) | 172.63 (0.19) | 45.95 (0.26) | 38.81 (0.01) |
+| **GLM-5.3-Flash** `UD-Q4_K_XL` *(MTP)* | `a`, `262144` | 197.94 (6.26) | 204.61 (5.63) | 31.20 (0.91) | 26.38 (0.49) |
+
+Notes:
+- `Inkling 2 Mini` runs its default recall speculative draft under `ignore_eos`: `UD-Q4_K_XL` accepted `draft 143/95` at
+  D=512 and `115/39` at D=4,096; the HF folder accepted `141/95` at D=512 and `115/39` at D=4,096.
+- `GLM-5.3-Flash` MTP accepted `draft 62/58` at D=512 and `66/54` at D=4,096.
+- `Qwen4-35B-A3B` `NVFP4` prefill at D=4,096 spanned `[9,017.39..13,404.36]` across the two rounds; decode was tight
+  (`sd 1.47` / `1.60`).
+
+### DGX Spark (GB10, 128 GB unified memory, `sm_121a`)
+
+- **Machine**: NVIDIA GB10 128 GB unified memory, driver `580.178.04`, Ubuntu 24.04.5 LTS (DGX OS 7.6.0,
+  `7.0.0-1024-nvidia`).
+- **Binary**: `bloomery-serve 0.4.6 (commit 735102192)`, `sm_121a` cubin-packed (`tools/oxart-pack.sh`,
+  `ulea-scan: suspects=0`), `sha256=1199343c6a49269d55239d1af9c269b77c3a99015ab848d1ddeb198b845eb8c9`.
+- **Prediction card**: [`docs/cards/refresh-gb10-735102192.card`](cards/refresh-gb10-735102192.card)
+  (`sha256=c2d449edcb540d3010c7844eb62cb38a9b175191c2aed888f645fb4fed808dc4`).
+- **Runners**: default rows via `tools/release/sitting.sh --tree bloomery-numbers --rounds 2 --no-tape --card docs/cards/refresh-gb10-735102192.card` (`n=2`);
+  explicit draft rows (`+ shared MTP Q8_0` and `+ DFlash2 Q8_0`) via `tools/ref/depth-serve.sh` (`n=4`, `BLOOMERY_DRAFT=mtp` + `BLOOMERY_MTP_DRAFT=...` or `BLOOMERY_DRAFT=dspark` + `BLOOMERY_DSPARK_MODEL=...`).
+  Every model loads wholly on the GB10 (`place=a`, `ctx=262144`).
+
+| Model | Rounds | Prompt 512 (sd) | Prompt 4,096 (sd) | Decode @ 512 (sd) | Decode @ 4,096 (sd) |
+|---|---:|---:|---:|---:|---:|
+| **Qwen3.8-Flash-Next** `NVFP4` folder *(MTP default)* | 2 | 1,162.51 (9.41) | 2,038.53 (6.55) | 64.70 (0.49) | 49.61 (0.25) |
+| **Qwen3.8-Flash-Next** `FP4-Local` folder *(MTP default)* | 2 | 1,133.78 (2.21) | 2,249.01 (22.54) | 54.58 (0.73) | 51.76 (0.28) |
+| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(plain default)* | 2 | 881.51 (1.04) | 1,774.80 (2.84) | 29.26 (0.13) | 28.94 (0.13) |
+| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` + shared MTP `Q8_0` | 4 | 860.63 (4.12) | 1,721.12 (4.80) | 54.79 (0.05) | 45.34 (0.31) |
+| **Qwen4-35B-A3B** `NVFP4` folder *(plain default)* | 2 | 2,706.89 (6.29) | 3,700.11 (0.67) | 58.86 (0.99) | 56.86 (0.01) |
+| **Qwen4-35B-A3B** `UD-Q4_K_XL` *(plain default)* | 2 | 2,117.53 (9.71) | 3,257.21 (7.31) | 59.45 (0.05) | 57.64 (1.00) |
+| **Qwen4-35B-A3B** `NVFP4` folder + DFlash2 `Q8_0` *(prose)* | 4 | 1,744.21 (6.27) | 2,839.17 (6.34) | 54.77 (0.95) | 68.38 (1.40) |
+| **Qwen4-35B-A3B** `UD-Q4_K_XL` + DFlash2 `Q8_0` *(prose)* | 4 | 1,457.48 (17.20) | 2,551.96 (33.57) | 57.05 (0.53) | 59.99 (0.38) |
+
+Note: The DFlash2 rows above use `depth-serve.sh`'s raw English prose continuation (low repetition, `draft 189/47` at D=512 and `181/56` at D=4,096 on `UD-Q4_K_XL`). Structured code / reasoning prompts accept more draft tokens per step (see [the 0.4.2–0.4.3 domain breakdown](#qwen4-35b-a3b-cross-engine--causal-dflash2-042--043) below).
+
 ## One RTX 5090 with a DGX Spark as the expert tier, 0.3.18
 
 DeepSeek-V4.1-Flash `bq3km` + r8 on one RTX 5090 32 GB (32-core AVX2 host, 256 GB RAM), with a DGX Spark (GB10, 128 GB)

@@ -69,7 +69,7 @@ bloomery-serve --model qwen3.8-flash-next --port 0          # JSON events on std
 ## Why bloomery?
 
 - **Models larger than your VRAM — and larger than your RAM.** Routed experts split automatically across GPU, host RAM, and NVMe. While serving, bloomery tracks routing statistics and promotes the hottest experts onto the GPU live. Serve 200B–816B MoE models (DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, MiniMax-M3.1-Flash, Muse Spark Open, Amazon Ergo) on a single workstation.
-- **Measured speed — both larger-than-VRAM and whole-card.** On a single RTX 5090 + CPU split, **DeepSeek-V4.1-Flash** decodes at **71.5 tok/s** (with adaptive residency and dual-batch GPU+CPU prefill) and **Qwen3.8-Flash-Next** reaches **123.5 tok/s**. When the model fits on the card, **Qwen4-35B-A3B** hits **15,428 tok/s** prefill (+40.9 % vs `llama.cpp`) and **267 tok/s** plain decode (+19.7 %) — up to **588 tok/s** with causal DFlash2 speculative decoding.
+- **Measured speed — both larger-than-VRAM and whole-card.** On a single RTX 5090 + CPU split, **DeepSeek-V4.1-Flash** decodes at **69.4 tok/s** (with adaptive residency and dual-batch GPU+CPU prefill) and **Qwen3.8-Flash-Next** reaches **122.5 tok/s** (**1,832 tok/s** prefill). When the model fits on the card, **Qwen4-35B-A3B** hits **15,428 tok/s** prefill (+40.9 % vs `llama.cpp`) and **267 tok/s** plain decode (+19.7 %) — up to **588 tok/s** with causal DFlash2 speculative decoding.
 - **Load checkpoints as downloaded — no conversion rituals.** Open GGUF files, NVIDIA NVFP4 / FP4-Local safetensors folders, and Apple Silicon MLX 4-bit folders directly. Vision projectors (`mmproj`) and MTP drafts beside the model are discovered by header content automatically, and unsupported dense quantizations requantize cleanly at load time.
 - **Drop-in `llama-server` + persistent prompt cache.** Speaks OpenAI and Anthropic HTTP APIs and llama placement flags (`-dev`, `-ts`, `-ngl`, `--cpu-moe`, `-ot`, `--fit`). Saved prompt prefixes live in host RAM and survive intervening requests ([recorded session](https://tape.midagedev.com/r/u8fnay7pn4djqmy6vvaq)). Works out of the box with Claude Code, OpenCode, `pi`, and `dsh`.
 - **Decode-time Korean script guard (`--output-lang ko`).** Stops stray Chinese characters, kana, and Cyrillic from leaking into Korean replies without touching model weights (`7/10 → 0/10` leaked prompts on `Qwen4-35B-A3B` with soft bias `-5.0`, while still allowing explicit Chinese/Japanese requests).
@@ -108,42 +108,47 @@ Headline throughput in **tok/s** across representative machines. Every number is
 
 | Flagship workload | Hardware | Prefill (tok/s) | Decode (tok/s) |
 |---|---|---:|---:|
-| **DeepSeek-V4.1-Flash** `bq3km` + r8 *(Card + CPU)* | 1× RTX 5090 32 GB + RAM | 497 *(pp4096)* | **71.5** *(@ 512)* |
+| **DeepSeek-V4.1-Flash** `bq3km` + r8 *(Card + CPU)* | 1× RTX 5090 32 GB + RAM | 490 *(pp4096)* | **69.4** *(@ 512)* |
 | **Qwen4-35B-A3B** `NVFP4` / `UD-Q4_K_XL` | 1× RTX 5090 32 GB | **15,428–17,271** *(+40.9–58.6 % vs llama.cpp)* | 267–268 plain / **588** *(DFlash2)* |
 | **Qwen4-35B-A3B** `NVFP4` folder | DGX Spark GB10 128 GB | **4,006** *(pp2048)* | 61.0 plain / **153.9** *(DFlash2)* |
 | **Qwen4-35B-A3B** / **Qwen3.6-35B-A3B** | Apple M4 Pro / M5 Ultra *(Metal)* | 405.7 *(M4 Pro)* / **5,972** *(M5 Ultra)* | **50.6** *(M4 Pro)* / **211–212** *(M5 Ultra)* |
 
 ### One RTX 5090 32 GB (Linux workstation)
 
-32-core AVX2 host, 256 GB RAM, 600 W card. `Qwen4-35B-A3B` measured on 0.4.2 (`ctx=32768 --autotune on`); `Qwen3.6` on `e7180ea9` (`ctx=16896`, MTP on, range across Code / EN / KO); other rows on the 0.3.18 `sm120a` release sitting at serving defaults.
+32-core AVX2 host, 256 GB RAM, 600 W card (driver 615.71.09). `Qwen4-35B-A3B` measured on 0.4.2 (`ctx=32768 --autotune on`); `Qwen3.6` on `e7180ea9` (`ctx=16896`, MTP on, range across Code / EN / KO); all other rows on `main 735102192` (`sm_120a`) at the serving defaults (`ctx=262144`, 2 warm rounds; full 2-decimal table and `ctx=262144` `Qwen4-35B-A3B` defaults in [`docs/numbers.md`](docs/numbers.md#one-rtx-5090-32-gb-and-one-dgx-spark-gb10-128-gb-at-the-serving-defaults-main-735102192)).
 
 | Model | Placement | Prefill (512) | Prefill (4,096) | Decode @ 512 | Decode @ 4,096 |
 |---|---|---:|---:|---:|---:|
-| **DeepSeek-V4.1-Flash** `bq3km` + r8 ² | Card + CPU | 305 | 497 | **71.5** | **50.3** |
-| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 881 | 1,468 | **118.7** | **123.5** |
+| **DeepSeek-V4.1-Flash** `bq3km` + r8 ² | Card + CPU | 303 | 490 | **69.4** | **51.7** |
+| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 879 | 1,832 | **113.7** | **122.5** |
 | **Qwen4-35B-A3B** `UD-Q4_K_XL` ¹ | Whole card | 9,994 | 15,428 | 267–268 / **528** *(DFlash2)* | 262.6 / **481.0** *(DFlash2)* |
 | **Qwen4-35B-A3B** `NVFP4` folder ¹ | Whole card | 10,362 | 15,628 *(17,271 @ 2k)* | 251–252 / **588** *(DFlash2)* | 247.5 / **396.2** *(DFlash2)* |
 | **Qwen3.6-35B-A3B** `UD-Q4_K_M` *(MTP)* | Whole card | 7,922–8,326 | 11,223–11,245 | 273.8–296.0 | 244.5–294.3 |
-| **Nemotron 3.5 Bolt 74B-A9B** `24GB` | Whole card | 4,966 | 7,115 | 195.8 | 194.9 |
-| **Inkling 2 Mini** `UD-Q4_K_XL` | Whole card | 7,052 | 6,701 | 187.8 | 180.9 |
-| **Hy4-flash** `Q4_K_M` | Card + CPU | 438 | 462 | 48.9 | 41.4 |
-| **ERNIE 5.5 Flash Preview** `F8M4` | Card + CPU | 159 | 140 | 43.0 | 35.8 |
-| **GLM-5.3-Flash** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 184 | 205 | 29.3 | 26.2 |
+| **Nemotron 3.5 Bolt 74B-A9B** `24GB` | Whole card | 5,131 | 7,361 | 201.5 | 199.4 |
+| **Inkling 2 Mini** `UD-Q4_K_XL` *(recall)* ³ | Whole card | 7,053 | 6,803 | **252.8** | 166.1 |
+| **Inkling 2 Small** `UD-Q2_K_XL` | Card + CPU | 196 | 198 | 39.6 | 37.6 |
+| **Hy4-flash** `Q4_K_M` | Card + CPU | 460 | 488 | 45.8 | 45.4 |
+| **ERNIE 5.5 Flash Preview** `F8M4` | Card + CPU | 193 | 173 | 45.9 | 38.8 |
+| **GLM-5.3-Flash** `UD-Q4_K_XL` *(MTP)* | Card + CPU | 198 | 205 | 31.2 | 26.4 |
 
-¹ Against `llama.cpp 59b7165` on the same card and `UD-Q4_K_XL` file: prefill **+40.9 %** (15,428 vs 10,949), plain decode **+19.7 %** (267–268 vs 223.5), Korean chat **+23.1 %** (265.4 vs 215.6). Exact default-flag rows and DFlash2 domain breakdown: [`docs/numbers.md`](docs/numbers.md#qwen4-35b-a3b-cross-engine--causal-dflash2-042--043).
+¹ Against `llama.cpp 59b7165` on the same card and `UD-Q4_K_XL` file: prefill **+40.9 %** (15,428 vs 10,949), plain decode **+19.7 %** (267–268 vs 223.5), Korean chat **+23.1 %** (265.4 vs 215.6). Exact default-flag rows (`main 735102192` at `ctx=262144`: `UD-Q4_K_XL` 14,730 pp4096 / 264.3 plain; `NVFP4` 11,211 pp4096 / 248.9 plain) and DFlash2 domain breakdown: [`docs/numbers.md`](docs/numbers.md#qwen4-35b-a3b-cross-engine--causal-dflash2-042--043).
 ² Default resident router bonus (`lambda=0.100`, `BLOOMERY_ROUTE_RESIDENT_BONUS=0` turns it off); perplexity/task audit in [`docs/research/route-dials.md`](docs/research/route-dials.md).
+³ Serving-default recall speculative draft (`draft 143/95` @ 512, `115/39` @ 4,096 on raw prose continuation); HF folder row is in [`docs/numbers.md`](docs/numbers.md#one-rtx-5090-32-gb-and-one-dgx-spark-gb10-128-gb-at-the-serving-defaults-main-735102192).
 
 ### DGX Spark (GB10, 128 GB unified memory)
 
-Every model wholly on the GB10 (`sm_121a`). `Qwen4-35B-A3B` on 0.4.2 (`ctx=32768 --autotune on`); `Qwen3.8` / `Qwen3.6` measured by [@juliankang4](https://github.com/juliankang4) at `e7180ea9` (`ctx=16896`, MTP on, range across Code / EN / KO; full 3-corpus table in [`docs/numbers.md`](docs/numbers.md#dgx-spark--rtx-5090-three-corpus-breakdown-e7180ea9-by-juliankang4)).
+Every model wholly on the GB10 (`sm_121a`). `Qwen4-35B-A3B` on 0.4.2 (`ctx=32768 --autotune on`); `Qwen3.6` measured by [@juliankang4](https://github.com/juliankang4) at `e7180ea9` (`ctx=16896`, MTP on, range across Code / EN / KO; full 3-corpus table in [`docs/numbers.md`](docs/numbers.md#dgx-spark--rtx-5090-three-corpus-breakdown-e7180ea9-by-juliankang4)); `Qwen3.8-Flash-Next` rows on `main 735102192` (`sm_121a` cubin-packed, driver 580.178.04) at serving defaults (`ctx=262144`, warm rounds; full 8-row Spark table including `ctx=262144` `Qwen4-35B-A3B` defaults in [`docs/numbers.md`](docs/numbers.md#one-rtx-5090-32-gb-and-one-dgx-spark-gb10-128-gb-at-the-serving-defaults-main-735102192)).
 
 | Model | Prefill | Decode (plain / draft) |
 |---|---:|---:|
-| **Qwen4-35B-A3B** `NVFP4` folder | 4,006 *(pp2048)* | 61.0 plain / **153.9** *(DFlash2)* |
-| **Qwen4-35B-A3B** `UD-Q4_K_XL` | 3,552 *(pp2048)* | 61.6–62.1 plain / **130.4** *(DFlash2)* |
+| **Qwen4-35B-A3B** `NVFP4` folder ¹ | 4,006 *(pp2048)* | 61.0 plain / **153.9** *(DFlash2)* |
+| **Qwen4-35B-A3B** `UD-Q4_K_XL` ¹ | 3,552 *(pp2048)* | 61.6–62.1 plain / **130.4** *(DFlash2)* |
 | **Qwen3.6-35B-A3B** `UD-Q4_K_M` *(MTP)* | 2,826–2,848 *(pp4096)* | 78.0–84.4 *(@ 512)* / 68.0–83.8 *(@ 4096)* |
-| **Qwen3.8-Flash-Next** `FP4-Local` folder *(MTP)* | 2,840–2,894 *(pp4096)* | 49.4–59.1 *(@ 512)* / 39.4–69.6 *(@ 4096)* |
-| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(MTP)* | 1,708–1,747 *(pp4096)* | 45.1–47.3 *(@ 512)* / 38.6–48.8 *(@ 4096)* |
+| **Qwen3.8-Flash-Next** `NVFP4` folder *(MTP)* | 2,039 *(pp4096)* | **64.7** *(@ 512)* / 49.6 *(@ 4096)* |
+| **Qwen3.8-Flash-Next** `FP4-Local` folder *(MTP)* | 2,249 *(pp4096)* | 54.6 *(@ 512)* / **51.8** *(@ 4096)* |
+| **Qwen3.8-Flash-Next** `UD-Q4_K_XL` *(plain / MTP)* | 1,775 / 1,721 *(pp4096)* | 29.3 plain / **54.8** *(@ 512)*, 45.3 *(@ 4096)* *(MTP)* |
+
+¹ At `main 735102192` serving defaults (`ctx=262144`, plain): `NVFP4` prefill 3,700 *(pp4096)* / decode 58.9 *(@ 512)*, 56.9 *(@ 4096)*; `UD-Q4_K_XL` prefill 3,257 *(pp4096)* / decode 59.5 *(@ 512)*, 57.6 *(@ 4096)*.
 
 ### Apple Silicon (Metal)
 
