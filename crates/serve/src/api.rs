@@ -8865,7 +8865,9 @@ mod tests {
                 )
             };
             let mut big = std::net::TcpStream::connect(addr).expect("connect");
-            big.set_read_timeout(Some(Duration::from_secs(15)))
+            // PIN(2026-12-08): a guard against a hang, not a claim about speed. The large answer's head takes
+            // 7 to 11 s with the machine idle and passed 15 s (WouldBlock) three times under other builds.
+            big.set_read_timeout(Some(Duration::from_secs(120)))
                 .expect("timeout");
             write!(
                 big,
