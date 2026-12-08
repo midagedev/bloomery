@@ -52,8 +52,8 @@ pub const FAMILIES: &[Takes] = &[
     },
     Takes {
         arch: qwen4exp::ARCH,
-        draft_lookup: false,
-        draft_mtp: false,
+        draft_lookup: true,
+        draft_mtp: true,
         mx8: false,
         image: true,
         cache: true,
@@ -164,8 +164,8 @@ mod tests {
         }
         let q4 = takes(Some(qwen4exp::ARCH));
         assert_eq!(
-            (q4.draft_lookup, q4.draft_mtp, q4.image),
-            (false, false, true)
+            (q4.draft_lookup, q4.draft_mtp, q4.mx8, q4.image),
+            (true, true, false, true)
         );
         for arch in [Some("qwen35moe"), Some("qwen3moe"), Some("llama"), None] {
             let other = takes(arch);

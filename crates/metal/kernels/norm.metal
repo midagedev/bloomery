@@ -373,3 +373,72 @@ kernel void mtp_join(device const float *emb [[buffer(0)]],
         norm_rows_raise(faults, args.layer);
     }
 }
+
+struct MtpPackStreamsArgs {
+    uint cols;
+    uint streams;
+    uint rows;
+    uint layer;
+    float eps;
+};
+
+static_assert(sizeof(MtpPackStreamsArgs) == 20, "MtpPackStreamsArgs is 5 words");
+
+// Multi-stream MTP input pack (`qwen4exp`): one threadgroup per row `t` (`0..rows`).
+// Norms `emb[t]` over `cols` with `gain_e` and `hid[t]` over all `streams * cols`
+// with `gain_h`, then packs `[e_norm | h_norm[s]]` at `(t * streams + s) * (2 * cols)`.
+kernel void mtp_pack_streams(device const float *emb [[buffer(0)]],
+                             device const float *hid [[buffer(1)]],
+                             device const float *gain_e [[buffer(2)]],
+                             device const float *gain_h [[buffer(3)]],
+                             device float *y [[buffer(4)]],
+                             constant MtpPackStreamsArgs &args [[buffer(5)]],
+                             device atomic_uint *faults [[buffer(6)]],
+                             uint row [[threadgroup_position_in_grid]],
+                             uint tid [[thread_position_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= args.rows) {
+        return;
+    }
+    threadgroup float tg_sums[NORM_ROWS_SG];
+    const uint cols = args.cols;
+    const uint streams = args.streams;
+    const uint wide = streams * cols;
+    const uint f4s_e = cols / 4u;
+    const uint f4s_h = wide / 4u;
+    device const float *erow = emb + (ulong)row * (ulong)cols;
+    device const float *hrow = hid + (ulong)row * (ulong)wide;
+
+    const float total_e = mtp_join_sum(erow, f4s_e, tid, lane, sg, tg_sums);
+    const float scale_e = rms_scale(total_e, cols, args.eps);
+    const bool ok_e = rms_usable(total_e, scale_e);
+
+    const float total_h = mtp_join_sum(hrow, f4s_h, tid, lane, sg, tg_sums);
+    const float scale_h = rms_scale(total_h, wide, args.eps);
+    const bool ok_h = rms_usable(total_h, scale_h);
+
+    bool bad = !ok_e || !ok_h;
+    const ulong pitch = (ulong)(2u * cols);
+    const ulong row_out = (ulong)row * (ulong)streams * pitch;
+    for (uint f4 = tid; f4 < f4s_e; f4 += NORM_ROWS_THREADS) {
+        const float4 ve =
+            ok_e ? norm_rows_value(norm_rows_load4(erow, f4), norm_rows_load4(gain_e, f4), scale_e)
+                 : float4(NAN);
+        bad = bad || !all(isfinite(ve));
+        for (uint s = 0u; s < streams; ++s) {
+            const uint hf4 = s * f4s_e + f4;
+            const float4 vh =
+                ok_h ? norm_rows_value(norm_rows_load4(hrow, hf4), norm_rows_load4(gain_h, hf4), scale_h)
+                     : float4(NAN);
+            bad = bad || !all(isfinite(vh));
+            device float *dst = y + row_out + (ulong)s * pitch;
+            *((device float4 *)(dst + (ulong)f4 * 4u)) = ve;
+            *((device float4 *)(dst + (ulong)cols + (ulong)f4 * 4u)) = vh;
+        }
+    }
+    if (bad) {
+        norm_rows_raise(faults, args.layer);
+    }
+}

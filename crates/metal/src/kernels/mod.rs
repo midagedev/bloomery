@@ -77,6 +77,7 @@ mod shortconv_geom;
 pub mod vit;
 pub mod vit_attn;
 
+pub use attention::AttentionAppendRowsParams;
 pub use attention::AttentionPrefillParams;
 pub use attention::AttentionRowsParams;
 pub use attention::AttentionSelRowsParams;
@@ -132,7 +133,7 @@ pub use matvec_rows::{
     SegMParams, headnorm_m_serves, m_row_serves,
 };
 pub use norm::NormRowsParams;
-pub use norm::{HiddenRow, MtpJoinParams};
+pub use norm::{HiddenRow, MtpJoinParams, MtpPackStreamsParams};
 pub use norm::{NormAddNextParams, NormAddRowsParams, NormNextParams};
 pub use nvfp4::{Nvfp4Params, NvfpLayout};
 pub use out_gate::OutGateParams;
@@ -270,6 +271,9 @@ pub struct Kernels {
     /// The MTP draft's input join: the token's embedding row and the hidden
     /// row, each normed by its own gain, side by side.
     mtp_join: Pipeline,
+    /// Multi-stream MTP input pack (`qwen4exp`): norms `emb` over `cols` and
+    /// `hid` over `streams * cols`, then packs `[e_norm | h_norm[s]]` per stream.
+    mtp_pack_streams: Pipeline,
     /// An attention layer's q, k and v biases added to the P1 output's rows.
     bias_rows: Pipeline,
     /// A copy of f32 values: an image's rows over its positions' embedding rows.
@@ -576,6 +580,7 @@ impl Kernels {
             norm_rows: library.pipeline("norm_rows")?,
             norm_add_rows: library.pipeline("norm_add_rows")?,
             mtp_join: library.pipeline("mtp_join")?,
+            mtp_pack_streams: library.pipeline("mtp_pack_streams")?,
             bias_rows: library.pipeline("bias_rows")?,
             copy_f32: library.pipeline("copy_f32")?,
             shortconv: shortconv::Pipelines::new(library)?,

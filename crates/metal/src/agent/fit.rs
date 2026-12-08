@@ -758,11 +758,10 @@ mod tests {
             let judged = of_path(path, wants, 4096, u64::MAX).unwrap_err();
             assert_eq!(judged.code(), Code::Unsupported, "{judged}");
         }
-        // `qwen4exp` refuses both lookup and MTP drafts as Usage.
+        // `qwen4exp` accepts both lookup and MTP drafts, so shape checking runs (Unsupported on bare file).
         for wants in [&draft_lookup, &draft_mtp] {
-            let refused = of_path(&qwen4, wants, 4096, u64::MAX).unwrap_err();
-            assert_eq!(refused.code(), Code::Usage, "{refused}");
-            assert!(refused.to_string().contains("--draft"), "{refused}");
+            let judged = of_path(&qwen4, wants, 4096, u64::MAX).unwrap_err();
+            assert_eq!(judged.code(), Code::Unsupported, "{judged}");
         }
         fs::remove_dir_all(dir).expect("cleaned");
     }

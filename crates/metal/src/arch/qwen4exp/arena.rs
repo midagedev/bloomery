@@ -14,7 +14,7 @@ use model::arch::qwen35moe::names;
 
 use super::check::{
     Checked, GdnSites, HcSites, LayerPlan, MixerSites, MoeSites, PASS_ROWS, PleSites, QsaSites,
-    STREAMS, Site,
+    STREAMS, Site, VERIFY_ROWS,
 };
 use super::session::{SessionError, refuse};
 use crate::buffer::MetalBuffer;
@@ -25,7 +25,7 @@ use crate::kernels::{
 };
 use crate::residency::Alloc;
 
-fn zeroed<T: bloomery_device::Elem>(
+pub(super) fn zeroed<T: bloomery_device::Elem>(
     alloc: &Alloc<'_>,
     n: usize,
 ) -> Result<MetalBuffer<T>, SessionError> {
@@ -377,6 +377,24 @@ impl PleHost {
         Ok(History::of(tokens, next))
     }
 
+    pub(super) fn split(&self) -> &Arc<Split> {
+        &self.file
+    }
+
+    /// Advance `self.hist` over `tokens` from `pos0` without dequantizing rows
+    /// (used when rolling back speculative verify history to `accepted` tokens).
+    pub(super) fn advance_only(&mut self, pos0: u32, tokens: &[u32]) -> Result<(), SessionError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let need_ids = tokens.len() * self.per_token;
+        self.ids.resize(need_ids, 0);
+        self.hash
+            .ple_rows_into(&mut self.hist, u64::from(pos0), tokens, &mut self.ids)
+            .map_err(|e| refuse(format!("PLE history replay at pos {pos0}: {e}")))?;
+        Ok(())
+    }
+
     pub fn reset(&mut self) -> Result<(), SessionError> {
         self.hist = self
             .hash
@@ -527,6 +545,37 @@ pub struct Scratch {
     pub fault: MetalFaultWord,
 }
 
+/// Lazily allocated verify rollback buffers (only created when speculative
+/// verify or MTP drafting is used).
+pub struct VerifyBufs {
+    /// One `VERIFY_ROWS`-lane GDN state ring per GDN layer (in `arena.layers` GDN order).
+    pub gdn_rings: Vec<MetalBuffer<f32>>,
+    /// Constant lane index table `[0, 1, ..., VERIFY_ROWS - 1]` for `delta_rows_ring`.
+    pub lane_words: MetalBuffer<u32>,
+    /// Argmax picks for the `m` verified rows (`[VERIFY_ROWS]`).
+    pub picks: MetalBuffer<u32>,
+}
+
+impl VerifyBufs {
+    pub(super) fn alloc(alloc: &Alloc<'_>, c: &Checked) -> Result<Self, SessionError> {
+        let gdn_count = c.gdn_layers();
+        let lane_elems = c.gdn_n_v * c.gdn_head * c.gdn_head;
+        let mut gdn_rings = Vec::with_capacity(gdn_count);
+        for _ in 0..gdn_count {
+            gdn_rings.push(zeroed(alloc, VERIFY_ROWS * lane_elems)?);
+        }
+        let mut lane_words = alloc.buffer(Elems(VERIFY_ROWS))?;
+        let words: [u32; VERIFY_ROWS] = core::array::from_fn(|i| i as u32);
+        lane_words.write(&words)?;
+        let picks = zeroed(alloc, VERIFY_ROWS)?;
+        Ok(Self {
+            gdn_rings,
+            lane_words,
+            picks,
+        })
+    }
+}
+
 /// Complete Qwen4 Metal arena.
 pub struct Arena {
     pub embed: MetalBuffer<u8>,
@@ -538,6 +587,12 @@ pub struct Arena {
     pub ple_ring: MetalBuffer<f32>,
     pub ple_host: PleHost,
     pub rope: MetalBuffer<f32>,
+    /// Final combined 4-stream residual (`res_hc`) left by the last single-token
+    /// step (`[wide]`), immune to MTP walks overwriting `scratch`.
+    pub step_res: MetalBuffer<f32>,
+    /// Final combined 4-stream residuals (`res_hc`) left by the last prompt pass
+    /// or verify (`[PASS_ROWS * wide]`), immune to MTP walks overwriting `scratch`.
+    pub rows_res: MetalBuffer<f32>,
     pub scratch: Scratch,
 }
 
@@ -569,7 +624,7 @@ fn load_f32_vec(split: &Split, name: &str, want: usize) -> Result<Vec<f32>, Sess
     Ok(vals)
 }
 
-fn load_f32(
+pub(super) fn load_f32(
     alloc: &Alloc<'_>,
     split: &Split,
     name: &str,
@@ -581,7 +636,11 @@ fn load_f32(
     Ok(buf)
 }
 
-fn load_proj(alloc: &Alloc<'_>, split: &Split, s: &Site) -> Result<ProjBuf, SessionError> {
+pub(super) fn load_proj(
+    alloc: &Alloc<'_>,
+    split: &Split,
+    s: &Site,
+) -> Result<ProjBuf, SessionError> {
     let (shard, info) = split
         .find(&s.name)
         .ok_or_else(|| refuse(format!("missing tensor {}", s.name)))?;
@@ -614,7 +673,7 @@ fn load_proj(alloc: &Alloc<'_>, split: &Split, s: &Site) -> Result<ProjBuf, Sess
     })
 }
 
-fn load_hc(
+pub(super) fn load_hc(
     alloc: &Alloc<'_>,
     split: &Split,
     hc: &HcSites,
@@ -696,6 +755,8 @@ impl Arena {
         let mut rope = alloc.buffer(Elems(rope_vals.len()))?;
         rope.write(&rope_vals)?;
 
+        let step_res = zeroed(&alloc, c.wide)?;
+        let rows_res = zeroed(&alloc, PASS_ROWS * c.wide)?;
         let scratch = alloc_scratch(device, &alloc, c, geom)?;
 
         Ok(Self {
@@ -708,6 +769,8 @@ impl Arena {
             ple_ring,
             ple_host,
             rope,
+            step_res,
+            rows_res,
             scratch,
         })
     }
@@ -842,7 +905,7 @@ fn load_qsa(
     })
 }
 
-fn load_moe(
+pub(super) fn load_moe(
     alloc: &Alloc<'_>,
     split: &Split,
     c: &Checked,

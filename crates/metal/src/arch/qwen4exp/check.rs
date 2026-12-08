@@ -27,6 +27,12 @@ pub const STREAMS: usize = 4;
 /// Maximum tokens per batched prefill pass on Metal.
 pub const PASS_ROWS: usize = 64;
 
+/// Maximum rows verified in one speculative verify pass (`1 + MTP_WIDTH`).
+pub const VERIFY_ROWS: usize = 4;
+
+/// Maximum draft tokens proposed by the MTP chain (`VERIFY_ROWS - 1`).
+pub const MTP_WIDTH: usize = 3;
+
 /// A refusal from the header/tensor check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal(pub String);
@@ -395,7 +401,12 @@ impl Checked {
     }
 }
 
-fn find_site(split: &Split, name: String, rows: usize, cols: usize) -> Result<Site, Refusal> {
+pub(super) fn find_site(
+    split: &Split,
+    name: String,
+    rows: usize,
+    cols: usize,
+) -> Result<Site, Refusal> {
     let Some((_, t)) = split.find(&name) else {
         return Err(Refusal(format!("missing tensor {name}")));
     };
@@ -431,7 +442,7 @@ fn find_site(split: &Split, name: String, rows: usize, cols: usize) -> Result<Si
     })
 }
 
-fn find_stack(
+pub(super) fn find_stack(
     split: &Split,
     name: String,
     experts: usize,
@@ -469,7 +480,7 @@ fn find_stack(
     })
 }
 
-fn find_f32(split: &Split, name: String, want_elems: usize) -> Result<String, Refusal> {
+pub(super) fn find_f32(split: &Split, name: String, want_elems: usize) -> Result<String, Refusal> {
     let Some((_, t)) = split.find(&name) else {
         return Err(Refusal(format!("missing tensor {name}")));
     };
@@ -486,6 +497,39 @@ fn find_f32(split: &Split, name: String, want_elems: usize) -> Result<String, Re
         )));
     }
     Ok(name)
+}
+
+/// Validate one Hyper-Connection (HC) sub-block (`Attn` or `Ffn`) of layer `l` in `split`.
+pub(super) fn check_hc_site(
+    split: &Split,
+    l: usize,
+    sub: Sub,
+    wide: usize,
+    hc_rank: usize,
+) -> Result<HcSites, Refusal> {
+    let norm = find_f32(split, names::hc_norm(l, sub), wide)?;
+    let di_name = names::hc_down_inject(l, sub);
+    let (down_inject, down, inject) = if split.find(&di_name).is_some() {
+        (
+            Some(find_site(split, di_name, hc_rank + STREAMS, wide)?),
+            None,
+            None,
+        )
+    } else {
+        (
+            None,
+            Some(find_site(split, names::hc_down(l, sub), hc_rank, wide)?),
+            Some(find_site(split, names::hc_inject(l, sub), STREAMS, wide)?),
+        )
+    };
+    let up = find_site(split, names::hc_up(l, sub), wide, hc_rank)?;
+    Ok(HcSites {
+        norm,
+        down_inject,
+        down,
+        inject,
+        up,
+    })
 }
 
 /// Check a Qwen4 (`qwen4exp`) GGUF file at `ctx` positions.
@@ -654,31 +698,7 @@ pub fn check(split: &Split, ctx: usize) -> Outcome {
         }
     };
 
-    let check_hc = |l: usize, sub: Sub| -> Result<HcSites, Refusal> {
-        let norm = find_f32(split, names::hc_norm(l, sub), wide)?;
-        let di_name = names::hc_down_inject(l, sub);
-        let (down_inject, down, inject) = if split.find(&di_name).is_some() {
-            (
-                Some(find_site(split, di_name, hc_rank + STREAMS, wide)?),
-                None,
-                None,
-            )
-        } else {
-            (
-                None,
-                Some(find_site(split, names::hc_down(l, sub), hc_rank, wide)?),
-                Some(find_site(split, names::hc_inject(l, sub), STREAMS, wide)?),
-            )
-        };
-        let up = find_site(split, names::hc_up(l, sub), wide, hc_rank)?;
-        Ok(HcSites {
-            norm,
-            down_inject,
-            down,
-            inject,
-            up,
-        })
-    };
+    let check_hc = |l: usize, sub: Sub| check_hc_site(split, l, sub, wide, hc_rank);
 
     let gdn_ch = (2 * gdn_n_k + gdn_n_v) * gdn_head;
     let gdn_v = gdn_n_v * gdn_head;

@@ -49,7 +49,7 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
   --support [--json]        what each model family attaches on each backend (docs/support.tsv), no model read
   -m PATH                   a GGUF file (its first shard) or a checkpoint folder; --hf REPO is fetched into the cache
   --draft lookup            serves the n-gram lookup draft (no sidecar), two rows a pass
-  --draft mtp [--mtp SIDECAR] serves the MTP draft layer (explicit sidecar or unambiguous sibling), two rows a pass
+  --draft mtp [--mtp SIDECAR] serves the MTP draft layer (in-file for Qwen4, explicit sidecar, or unambiguous sibling)
   --mmproj FILE             takes images with the encoder file (a qwen3vl_merger projector for a Qwen4 model, an
                             inkling2v one for Inkling 2); omitting both --mmproj and --no-mmproj auto-discovers an
                             unambiguous sibling projector, else an Inkling 2 MLX folder's own tower; --no-mmproj
@@ -1002,9 +1002,9 @@ mod tests {
     /// is refused too.
     #[test]
     fn the_draft_flags_are_checked_together() {
-        // PIN(2026-12-08): `--draft mtp` without `--mtp` now defers to
+        // PIN(2026-12-08): `--draft mtp` without `--mtp` defers to in-file MTP (Qwen4) or
         // `ModelFile::discover_mtp()` at open time; `open()` still refuses with
-        // `Code::Usage` naming `--mtp SIDECAR` when no unambiguous sibling sidecar exists.
+        // `Code::Usage` naming `--mtp SIDECAR` when no unambiguous sidecar exists.
         let mtp_auto = parsed("-m /x --draft mtp").expect("--draft mtp without --mtp");
         assert_eq!(mtp_auto.draft, Some(Draft::Mtp));
         assert!(mtp_auto.mtp.is_none());

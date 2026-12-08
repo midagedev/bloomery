@@ -1328,6 +1328,124 @@ impl Kernels {
         )?;
         encoder.dispatch_groups(g.query_heads, p.rows, ONE_PASS_THREADS)
     }
+
+    /// Encode only the key/value norm, RoPE rotation and f16 cache append over
+    /// `p.rows` rows (no query projection or flash): used by MTP `WalkMode::Store`
+    /// prompt warmup.
+    #[must_use = "a refused launch encoded nothing"]
+    pub fn attention_append_rows(
+        &self,
+        encoder: &mut ComputeEncoder<'_>,
+        p: AttentionAppendRowsParams<'_>,
+    ) -> Result<(), DeviceError> {
+        const WHAT: &str = "attention append rows";
+        let g = &self.geom.attn;
+        if p.head_dim != g.head || p.kv_heads != g.kv_heads || p.rows == 0 || p.ctx == 0 {
+            return Err(refuse_in(
+                WHAT,
+                format!(
+                    "shape head={} kv={} rows={} ctx={} does not match library ({}/{})",
+                    p.head_dim, p.kv_heads, p.rows, p.ctx, g.head, g.kv_heads
+                ),
+            ));
+        }
+        let rows = word(WHAT, "rows", p.rows)?;
+        let ctx = word(WHAT, "ctx", p.ctx)?;
+        match p.from.checked_add(rows) {
+            Some(end) if end <= ctx => {}
+            _ => {
+                return Err(refuse_in(
+                    WHAT,
+                    format!("positions {}..+{rows} pass the cache's ctx {ctx}", p.from),
+                ));
+            }
+        }
+        let kv_row = g.kv_heads * g.head;
+        check_strided(WHAT, "k", p.k.len(), p.rows, p.k_stride, kv_row)?;
+        check_strided(WHAT, "v", p.v.len(), p.rows, p.v_stride, kv_row)?;
+        check_gain(WHAT, g, &p.k_gain, "k gain")?;
+        check_window_len(WHAT, "rope", p.rope.len(), p.ctx * g.rot)?;
+        let AttnCache::F16 {
+            k: cache_k,
+            v: cache_v,
+        } = &p.cache
+        else {
+            return Err(refuse_in(
+                WHAT,
+                "attention_append_rows takes f16 cache".to_string(),
+            ));
+        };
+        let cache_len = g
+            .f16_len(p.ctx)
+            .ok_or_else(|| refuse_in(WHAT, "the cache length wraps".to_string()))?;
+        check_window_len(WHAT, "cache_k", cache_k.len(), cache_len)?;
+        check_window_len(WHAT, "cache_v", cache_v.len(), cache_len)?;
+        for (name, w) in [("k cache", cache_k), ("v cache", cache_v)] {
+            let range = w
+                .byte_range()
+                .map_err(|e| refuse_in(WHAT, format!("the {name} window: {e}")))?;
+            if range.start.get() % 16 != 0 {
+                return Err(refuse_in(
+                    WHAT,
+                    format!(
+                        "the {name} starts {} bytes in, not on the 16-byte word the kernel reads",
+                        range.start.get()
+                    ),
+                ));
+            }
+        }
+        let q_stride = g
+            .qg_len()
+            .ok_or_else(|| refuse_in(WHAT, "the query length wraps".to_string()))?;
+        let out_stride = g
+            .out_len()
+            .ok_or_else(|| refuse_in(WHAT, "the output length wraps".to_string()))?;
+        let words = args_bytes([
+            1u32,
+            ctx,
+            p.layer,
+            p.eps.to_bits(),
+            g.scale.to_bits(),
+            p.from,
+            rows,
+            word(WHAT, "the q stride", q_stride)?,
+            word(WHAT, "the k stride", p.k_stride)?,
+            word(WHAT, "the v stride", p.v_stride)?,
+            word(WHAT, "the out stride", out_stride)?,
+        ]);
+        let args = with_window(words, g, 0);
+        encoder.set_pipeline(&self.attention.append_rows);
+        encoder.set_binding(0, Binding::of(&p.k)?)?;
+        encoder.set_binding(1, Binding::of(&p.v)?)?;
+        if let Some(gain) = &p.k_gain {
+            encoder.set_binding(2, Binding::of(gain)?)?;
+        }
+        encoder.set_binding(3, Binding::of(&p.rope)?)?;
+        encoder.set_binding(4, Binding::of_mut(cache_k)?)?;
+        encoder.set_binding(5, Binding::of_mut(cache_v)?)?;
+        encoder.set_binding(6, Binding::bytes(args.bytes())?)?;
+        encoder.set_binding(7, p.fault.binding())?;
+        encoder.dispatch_groups(g.kv_heads, p.rows, SIMD_WIDTH)
+    }
+}
+
+/// Parameters for [`Kernels::attention_append_rows`].
+pub struct AttentionAppendRowsParams<'w> {
+    pub head_dim: usize,
+    pub kv_heads: usize,
+    pub ctx: usize,
+    pub eps: f32,
+    pub layer: u32,
+    pub from: u32,
+    pub rows: usize,
+    pub k: Window<'w, f32, MetalDevice>,
+    pub k_stride: usize,
+    pub v: Window<'w, f32, MetalDevice>,
+    pub v_stride: usize,
+    pub k_gain: Option<Window<'w, f32, MetalDevice>>,
+    pub rope: Window<'w, f32, MetalDevice>,
+    pub cache: AttnCache<'w>,
+    pub fault: &'w MetalFaultWord,
 }
 
 /// Parameters for [`Kernels::attention_sel_rows`].

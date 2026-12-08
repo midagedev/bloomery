@@ -52,6 +52,7 @@ const WHAT_ADD: &str = "norm add rows";
 const WHAT_NEXT: &str = "norm add next";
 const WHAT_PLAIN: &str = "norm next";
 const WHAT_JOIN: &str = "mtp join";
+const WHAT_PACK: &str = "mtp pack streams";
 
 /// The argument words both norm kernels take: cols, layer, eps and the two
 /// strides.
@@ -169,6 +170,34 @@ pub struct MtpJoinParams<'w> {
     pub layer: u32,
 }
 
+/// Multi-stream MTP input pack (`qwen4exp`): for each row `t` in `0..rows` and
+/// stream `s` in `0..streams`, writes `[norm_ge(emb[t]) | norm_gh(hid[t])[s]]`
+/// at `(t * streams + s) * (2 * cols)`.
+pub struct MtpPackStreamsParams<'w> {
+    /// Values per stream (`hidden`): positive multiple of four.
+    pub cols: usize,
+    /// Residual stream count (4 for `qwen4exp`).
+    pub streams: usize,
+    /// Number of token rows (`1..`).
+    pub rows: usize,
+    /// Token embeddings, `rows * cols` values.
+    pub emb: Window<'w, f32, MetalDevice>,
+    /// Target hyper-connection streams, `rows * streams * cols` values.
+    pub hid: Window<'w, f32, MetalDevice>,
+    /// Embedding RMS gain (`nextn.enorm.weight`), `cols` values.
+    pub gain_emb: Window<'w, f32, MetalDevice>,
+    /// Hidden RMS gain (`nextn.hnorm.weight`), `streams * cols` values.
+    pub gain_hid: Window<'w, f32, MetalDevice>,
+    /// Packed output for `eh_proj`, `rows * streams * 2 * cols` values.
+    pub y: WindowMut<'w, f32, MetalDevice>,
+    /// RMS epsilon.
+    pub eps: f32,
+    /// Fault word.
+    pub fault: &'w MetalFaultWord,
+    /// Layer index for fault reporting.
+    pub layer: u32,
+}
+
 fn refuse(what: &'static str, detail: impl Into<String>) -> DeviceError {
     super::range(what, detail)
 }
@@ -229,6 +258,66 @@ impl Kernels {
             p.fault.binding(),
         ])?;
         slot.dispatch_groups(1, 1, self.router_threads())
+    }
+
+    /// Encode the multi-stream MTP input pack (`qwen4exp`): one threadgroup per row.
+    #[must_use = "a refused launch encoded nothing"]
+    pub fn mtp_pack_streams(
+        &self,
+        encoder: &mut ComputeEncoder<'_>,
+        p: MtpPackStreamsParams<'_>,
+    ) -> Result<(), DeviceError> {
+        let what = WHAT_PACK;
+        if p.rows == 0 || p.streams == 0 {
+            return Err(refuse(
+                what,
+                format!(
+                    "rows={} streams={}; both must be positive",
+                    p.rows, p.streams
+                ),
+            ));
+        }
+        if p.cols == 0 || !p.cols.is_multiple_of(4) {
+            return Err(refuse(
+                what,
+                format!("cols {} is not a multiple of four, whole float4s", p.cols),
+            ));
+        }
+        if !p.eps.is_finite() {
+            return Err(refuse(what, format!("the epsilon {} is not finite", p.eps)));
+        }
+        let wide = p.streams * p.cols;
+        check_window_len(what, "emb", p.emb.len(), p.rows * p.cols)?;
+        check_window_len(what, "hid", p.hid.len(), p.rows * wide)?;
+        check_window_len(what, "gain_emb", p.gain_emb.len(), p.cols)?;
+        check_window_len(what, "gain_hid", p.gain_hid.len(), wide)?;
+        check_window_len(what, "y", p.y.len(), p.rows * wide * 2)?;
+        for (name, start) in [
+            ("emb", p.emb.byte_range()?.start.get()),
+            ("hid", p.hid.byte_range()?.start.get()),
+            ("gain_emb", p.gain_emb.byte_range()?.start.get()),
+            ("gain_hid", p.gain_hid.byte_range()?.start.get()),
+            ("y", p.y.byte_range()?.start.get()),
+        ] {
+            check_weights_align(what, name, start, WeightAlign::Float4)?;
+        }
+        let args = args_bytes([
+            word(what, "cols", p.cols)?,
+            word(what, "streams", p.streams)?,
+            word(what, "rows", p.rows)?,
+            p.layer,
+            p.eps.to_bits(),
+        ]);
+        encoder.set_pipeline(&self.mtp_pack_streams);
+        let mut slot = Bindings::new(encoder);
+        slot.set(Binding::of(&p.emb)?)?;
+        slot.set(Binding::of(&p.hid)?)?;
+        slot.set(Binding::of(&p.gain_emb)?)?;
+        slot.set(Binding::of(&p.gain_hid)?)?;
+        slot.set(Binding::of_mut(&p.y)?)?;
+        slot.set(Binding::bytes(args.as_flattened())?)?;
+        slot.set(p.fault.binding())?;
+        slot.dispatch_groups(p.rows, 1, self.router_threads())
     }
 
     /// Encode the norm of a chunk of rows: one dispatch, a threadgroup a row.
@@ -443,5 +532,98 @@ impl Kernels {
             ])?;
         }
         slot.dispatch_groups(p.rows, 1, self.router_threads())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bloomery_device::fault::FaultWord;
+    use bloomery_device::{Buffer, Elems};
+
+    use super::*;
+    use crate::buffer::MetalBuffer;
+    use crate::device::MetalDevice;
+    use crate::instance::QWEN4_35B_A3B;
+
+    #[test]
+    fn mtp_pack_streams_matches_cpu_reference() {
+        let device = MetalDevice::open(&QWEN4_35B_A3B).expect("metal device");
+        let kernels = Kernels::new(&device).expect("kernels");
+        let stream = device.new_stream().expect("stream");
+        let cols = 16usize;
+        let streams = 4usize;
+        let rows = 3usize;
+        let wide = streams * cols;
+        let eps = 1e-6f32;
+
+        let emb: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.13 - 1.7).sin())
+            .collect();
+        let hid: Vec<f32> = (0..rows * wide)
+            .map(|i| ((i as f32) * 0.07 + 0.5).cos() * 2.0)
+            .collect();
+        let gain_e: Vec<f32> = (0..cols).map(|i| 0.5 + (i as f32) * 0.05).collect();
+        let gain_h: Vec<f32> = (0..wide).map(|i| 1.2 - (i as f32) * 0.01).collect();
+
+        let mut expected = vec![0.0f32; rows * wide * 2];
+        for t in 0..rows {
+            let er = &emb[t * cols..(t + 1) * cols];
+            let hr = &hid[t * wide..(t + 1) * wide];
+            let se = 1.0f32 / (er.iter().map(|v| v * v).sum::<f32>() / cols as f32 + eps).sqrt();
+            let sh = 1.0f32 / (hr.iter().map(|v| v * v).sum::<f32>() / wide as f32 + eps).sqrt();
+            for s in 0..streams {
+                let dst = &mut expected[(t * streams + s) * (2 * cols)..][..2 * cols];
+                for d in 0..cols {
+                    dst[d] = (er[d] * se) * gain_e[d];
+                    dst[cols + d] = (hr[s * cols + d] * sh) * gain_h[s * cols + d];
+                }
+            }
+        }
+
+        let mut b_emb = MetalBuffer::<f32>::new(device.handle(), Elems(emb.len())).unwrap();
+        let mut b_hid = MetalBuffer::<f32>::new(device.handle(), Elems(hid.len())).unwrap();
+        let mut b_ge = MetalBuffer::<f32>::new(device.handle(), Elems(gain_e.len())).unwrap();
+        let mut b_gh = MetalBuffer::<f32>::new(device.handle(), Elems(gain_h.len())).unwrap();
+        let mut b_y = MetalBuffer::<f32>::new(device.handle(), Elems(expected.len())).unwrap();
+        b_emb.write(&emb).unwrap();
+        b_hid.write(&hid).unwrap();
+        b_ge.write(&gain_e).unwrap();
+        b_gh.write(&gain_h).unwrap();
+        let fault = MetalFaultWord::new(device.handle()).unwrap();
+        fault.clear(&stream).unwrap();
+
+        let mut rec = stream.begin().unwrap().open_token_encoder().unwrap();
+        rec.encoder(|enc| {
+            kernels.mtp_pack_streams(
+                enc,
+                MtpPackStreamsParams {
+                    cols,
+                    streams,
+                    rows,
+                    emb: b_emb.window(Elems(0), b_emb.len())?,
+                    hid: b_hid.window(Elems(0), b_hid.len())?,
+                    gain_emb: b_ge.window(Elems(0), b_ge.len())?,
+                    gain_hid: b_gh.window(Elems(0), b_gh.len())?,
+                    y: b_y.window_mut(Elems(0), b_y.len())?,
+                    eps,
+                    fault: &fault,
+                    layer: 40,
+                },
+            )
+        })
+        .unwrap();
+        let (recording, _) = rec.finish();
+        let sig = stream.submit_signalled(recording).unwrap();
+        let _ = stream.settle(sig).unwrap();
+        assert!(fault.read(&stream).unwrap().is_none());
+
+        let mut got = vec![0.0f32; expected.len()];
+        b_y.pages().read_at(Elems(0), &mut got).unwrap();
+        let max_err = got
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-5, "max_err={max_err}");
     }
 }

@@ -1149,23 +1149,25 @@ mod cli {
         use bloomery_metal::MetalDevice;
         use bloomery_metal::agent::cacheid;
         use bloomery_metal::agent::cacheram::start_ram;
-        use bloomery_metal::agent::flags::{ImageBounds, ImageInput};
+        use bloomery_metal::agent::flags::{Draft, ImageBounds, ImageInput};
         use bloomery_metal::agent::props;
         use bloomery_metal::agent::refuse::Refusal;
         pub use bloomery_metal::arch::qwen4exp::ARCH;
         use bloomery_metal::arch::qwen4exp::Session;
+        use bloomery_metal::arch::qwen4exp::check::{MTP_WIDTH, VERIFY_ROWS};
         use bloomery_metal::model_arg::{self, Model};
         use bloomery_metal::session::media::TowerMedia;
         use bloomery_metal::vision::seat::{self, TextSide};
         use model_hf::ModelFile;
+        use runtime::{Chosen, Speculative};
         use serve::exit::Code;
         use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
-        use serve::{FATAL_LINGER, Server, ServerConfig, TargetEngine};
+        use serve::{DraftProps, FATAL_LINGER, Server, ServerConfig, TargetEngine};
         use vision::arch::qwen3vl::media::{IMAGE_TOKEN_ID, VISION_END_ID};
 
-        use super::{Args, CTX_DEFAULT, bind, fit, turns};
+        use super::{Args, CTX_DEFAULT, bind, fit, lookup_window, turns};
 
         /// The image input of a server on a Qwen4 file: `given` (`--mmproj`) when set; none under
         /// `no_mmproj`; else the one sibling projector `discover` finds, at the default limits
@@ -1213,16 +1215,16 @@ mod cli {
             file: ModelFile,
             listener: Listener,
         ) -> Result<Server, Refusal> {
-            if a.draft.is_some() || a.mtp.is_some() {
-                return Err(Refusal::new(
-                    Code::Usage,
-                    format!(
-                        "a {ARCH} file serves no draft yet on Metal: --draft and --mtp are the qwen3.5 family's"
-                    ),
-                ));
-            }
             bloomery_metal::agent::flags::hold_cache(ARCH, &a.cache)?;
             a.refuse_slot_files(ARCH)?;
+            if let Some(mtp_path) = a.mtp.as_deref()
+                && !mtp_path.exists()
+            {
+                return Err(Refusal::new(
+                    Code::NoModel,
+                    format!("--mtp {}: no such file or folder", mtp_path.display()),
+                ));
+            }
             let path = &model.path;
             let found = image_input(a.image.as_ref(), a.no_mmproj, &a.image_bounds, || {
                 file.discover_mmproj(vision::arch::qwen3vl::PROJECTOR_TYPE)
@@ -1256,8 +1258,8 @@ mod cli {
             }
             let ctx = judged.ctx();
             // The slots' parked states take their room first, before the load and before the
-            // prompt cache's share of what is left.
-            let parked = judged.parked(0)?;
+            // prompt cache's share of what is left. A draft's side is counted once open.
+            judged.parked(0)?;
             let ChatSurface { template, name } = ChatSurface::read(
                 path,
                 split.value("tokenizer.chat_template"),
@@ -1300,6 +1302,19 @@ mod cli {
                 session.checkpoint_bytes(),
                 session.checkpoint_capacity()
             );
+            let mtp_kv = if a.draft == Some(Draft::Mtp) {
+                let opened = session
+                    .open_mtp(a.mtp.as_deref())
+                    .map_err(|e| e.to_string())?;
+                let with = device.allocated_bytes().map_err(|e| e.to_string())?;
+                eprintln!(
+                    "bloomery-serve-metal: mtp_open weight_bytes={} kv_bytes={} allocated_bytes={with}",
+                    opened.weight_bytes, opened.kv_bytes
+                );
+                opened.kv_bytes
+            } else {
+                0
+            };
             let media = match image {
                 None => None,
                 Some(image) => Some(
@@ -1308,19 +1323,86 @@ mod cli {
                 ),
             };
             let head_rows = session.vocab_cut();
-            let engine = TargetEngine::new(
-                session,
-                head_rows,
-                vocab,
-                format!("metal {ARCH} session"),
-                props::engine_props(model_props, identity),
-            )?;
-            let ram = start_ram(a.cache.ram, true, parked.left);
-            eprintln!("{}", ram.line(ARCH));
-            let engine = engine.with_cache_ram(ram.bytes())?;
-            let engine: Box<dyn serve::Engine> = match media {
-                None => Box::new(engine),
-                Some(media) => Box::new(engine.with_media(Box::new(media))),
+            let what = format!("metal {ARCH} session");
+            let mut engine_props = props::engine_props(model_props, identity);
+            if a.draft.is_some() {
+                eprintln!(
+                    "bloomery-serve-metal: --draft: every state this server saves (a prompt cache entry, a \
+                     slot file, a cache file) carries the draft's side after the target's bytes, and a \
+                     restore puts it back"
+                );
+            }
+            let (engine, parked): (Box<dyn serve::Engine>, fit::Parked) = match a.draft {
+                None => {
+                    let parked = judged.parked(0)?;
+                    let ram = start_ram(a.cache.ram, true, parked.left);
+                    eprintln!("{}", ram.line(ARCH));
+                    let engine = TargetEngine::new(session, head_rows, vocab, what, engine_props)?
+                        .with_cache_ram(ram.bytes())?;
+                    let engine: Box<dyn serve::Engine> = match media {
+                        None => Box::new(engine),
+                        Some(media) => Box::new(engine.with_media(Box::new(media))),
+                    };
+                    (engine, parked)
+                }
+                Some(Draft::Mtp) => {
+                    let parked = judged.parked(mtp_kv)?;
+                    let ram = start_ram(a.cache.ram, true, parked.left);
+                    eprintln!("{}", ram.line(ARCH));
+                    let draft = session
+                        .mtp_draft()
+                        .and_then(|d| d.choosing(a.width).map_err(Into::into))
+                        .map_err(|e| e.to_string())?;
+                    let window = Speculative::<_, VERIFY_ROWS>::new(draft);
+                    engine_props.draft = Some(DraftProps {
+                        model: "mtp".to_owned(),
+                        n_max: Some(MTP_WIDTH as u64),
+                        kind: Some("mtp".to_owned()),
+                        path: a.mtp.as_ref().map(|p| p.display().to_string()),
+                        device: None,
+                    });
+                    let engine = TargetEngine::drafted(
+                        session,
+                        window,
+                        head_rows,
+                        vocab,
+                        what,
+                        engine_props,
+                    )?
+                    .with_cache_ram(ram.bytes())?;
+                    let engine: Box<dyn serve::Engine> = match media {
+                        None => Box::new(engine),
+                        Some(media) => Box::new(engine.with_media(Box::new(media))),
+                    };
+                    (engine, parked)
+                }
+                Some(Draft::Lookup) => {
+                    let window = lookup_window::<Session>(a.width)?;
+                    let parked = judged.parked(4 * ctx as u64 + 5)?;
+                    let ram = start_ram(a.cache.ram, true, parked.left);
+                    eprintln!("{}", ram.line(ARCH));
+                    engine_props.draft = Some(DraftProps {
+                        model: "lookup".to_owned(),
+                        n_max: Some(1),
+                        kind: Some("lookup".to_owned()),
+                        path: None,
+                        device: None,
+                    });
+                    let engine = TargetEngine::drafted(
+                        session,
+                        window,
+                        head_rows,
+                        vocab,
+                        what,
+                        engine_props,
+                    )?
+                    .with_cache_ram(ram.bytes())?;
+                    let engine: Box<dyn serve::Engine> = match media {
+                        None => Box::new(engine),
+                        Some(media) => Box::new(engine.with_media(Box::new(media))),
+                    };
+                    (engine, parked)
+                }
             };
             let engine = turns(engine, &parked, ARCH)?;
             let slots = a.slots();
