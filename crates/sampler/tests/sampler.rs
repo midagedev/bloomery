@@ -1039,3 +1039,100 @@ fn the_chain_is_its_frozen_form() {
          NaN, ascending and descending) and {FLOOR_ROWS} floor rows: same kept set and id on every one"
     );
 }
+
+#[test]
+fn sample_best_matches_sample_bit_for_bit() {
+    const BEST: usize = 64;
+    let mut g = Gen(11);
+    let top_pairs = |row: &[f32]| -> Vec<(u32, f32)> {
+        let mut pairs: Vec<(u32, f32)> = (0..row.len() as u32)
+            .map(|id| {
+                let v = row[id as usize];
+                (
+                    id,
+                    if v.is_nan() {
+                        f32::NEG_INFINITY
+                    } else {
+                        v + 0.0
+                    },
+                )
+            })
+            .collect();
+        pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        pairs.truncate(BEST);
+        pairs
+    };
+    for r in 0..400 {
+        let n = match g.below(3) {
+            0 => 1 + g.below(40) as usize,
+            1 => 64 + g.below(256) as usize,
+            _ => 512 + g.below(2048) as usize,
+        };
+        let shape = g.below(7);
+        let row = shaped_row(&mut g, n, shape);
+        let pairs = top_pairs(&row);
+        let penalize = g.below(2) == 0;
+        let repeat_last_n = if penalize { g.pick(&[0, 4, 16, 20]) } else { 0 };
+        let max_k = BEST.saturating_sub(repeat_last_n).max(1) as u32;
+        let p = SamplerParams {
+            temperature: if g.below(6) == 0 {
+                0.0
+            } else {
+                0.2 + 1.8 * g.unit() as f32
+            },
+            top_k: g.pick(&[1, 5, 20, max_k]).min(max_k),
+            top_p: g.pick(&[1.0, 0.95, 0.9, 0.5, 0.0]),
+            min_p: g.pick(&[0.0, 0.05, 0.2, 1.0]),
+            repeat_penalty: if penalize {
+                g.pick(&[1.0, 1.15, 1.5])
+            } else {
+                1.0
+            },
+            frequency_penalty: if penalize { g.pick(&[0.0, 0.4]) } else { 0.0 },
+            presence_penalty: if penalize { g.pick(&[0.0, 0.6]) } else { 0.0 },
+            repeat_last_n,
+            seed: g.u64(),
+        };
+        let recent: Vec<u32> = (0..g.below(48)).map(|_| g.below(n as u64) as u32).collect();
+        let exempt = (g.below(3) == 0).then(|| g.below(n as u64) as u32);
+        let extras = sampler::Extras {
+            penalty_exempt: exempt,
+            ..sampler::Extras::default()
+        };
+        let mut full = Sampler::with_extras(p, extras.clone()).expect("valid full sampler");
+        let mut fast = Sampler::with_extras(p, extras).expect("valid fast sampler");
+        let want = full.sample(&row, &recent);
+        let got = fast
+            .sample_best(&pairs, &recent)
+            .expect("plain chain supports sample_best");
+        let want_cand: Vec<(u32, u32)> = full
+            .candidates()
+            .iter()
+            .map(|c| (c.id, c.logit.to_bits()))
+            .collect();
+        let got_cand: Vec<(u32, u32)> = fast
+            .candidates()
+            .iter()
+            .map(|c| (c.id, c.logit.to_bits()))
+            .collect();
+        assert_eq!(
+            got_cand, want_cand,
+            "row {r} (n={n}) candidates under {p:?}"
+        );
+        assert_eq!(got, want, "row {r} (n={n}) drawn id under {p:?}");
+    }
+    // Non-plain chain refuses direct top-K sampling by returning None.
+    let mut non_plain = Sampler::with_extras(
+        SamplerParams::default(),
+        sampler::Extras {
+            typical_p: 0.9,
+            ..sampler::Extras::default()
+        },
+    )
+    .expect("valid typical_p sampler");
+    assert_eq!(
+        non_plain.sample_best(&[(0, 1.0)], &[]),
+        None,
+        "non-plain chain must return None from sample_best"
+    );
+}

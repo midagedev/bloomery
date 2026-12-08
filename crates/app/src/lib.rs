@@ -590,9 +590,30 @@ struct BestRows {
     row: Vec<f32>,
     /// The ids `row` holds a logit at; every other id is -inf.
     ids: Vec<u32>,
+    /// The compact `(id, logit)` pairs of `words`, best first, for direct
+    /// candidate sampling without scattering into `row`.
+    pairs: Vec<(u32, f32)>,
 }
 
 impl BestRows {
+    /// `words` as compact `(id, logit)` pairs, best first. Refused by name for
+    /// a row holding a NaN or an id past the vocabulary.
+    fn pairs(&mut self, n_vocab: usize, r: usize, pos: u32) -> Result<&[(u32, f32)], SessionError> {
+        if let Some(i) = best::row_nan(&self.words) {
+            return Err(nan_row(r, i as usize, pos));
+        }
+        self.pairs.clear();
+        for (id, v) in best::row_pairs(&self.words) {
+            if (id as usize) >= n_vocab {
+                return Err(SessionError::Refused(format!(
+                    "row {r}'s best names id {id} past {n_vocab} ids"
+                )));
+            }
+            self.pairs.push((id, v));
+        }
+        Ok(&self.pairs)
+    }
+
     /// `words` as the row a pick reads, the last row's ids back at -inf first.
     /// Refused by name for a row holding a NaN, as a whole row's read is, and
     /// for an id past the vocabulary.
@@ -1066,6 +1087,35 @@ where
             .slots_best_into(r, &mut self.best.stage, fetched, &mut self.best.words)?;
         let pos = self.model.pos();
         self.best.row(n_vocab, r, pos)
+    }
+
+    /// Row `r` of the last pass of several slots read as compact best
+    /// `(id, logit)` pairs (best first), for direct candidate sampling
+    /// (`sampler::Sampler::sample_best`) without scattering into a vocabulary
+    /// row. Refused as [`Session::slots_best`] refuses.
+    pub fn slots_best_pairs(
+        &mut self,
+        r: usize,
+        fetched: bool,
+    ) -> Result<&[(u32, f32)], SessionError> {
+        let n_vocab = self.model.n_vocab()?;
+        self.best.words.resize(best::ROW_WORDS, 0);
+        self.model
+            .slots_best_into(r, &mut self.best.stage, fetched, &mut self.best.words)?;
+        let pos = self.model.pos();
+        self.best.pairs(n_vocab, r, pos)
+    }
+
+    /// The last single-row step's best `(id, logit)` pairs (best first) read
+    /// from the card, or `None` when the head runs on the host.
+    pub fn step_best_pairs(&mut self) -> Result<Option<&[(u32, f32)]>, SessionError> {
+        let n_vocab = self.model.n_vocab()?;
+        self.best.words.resize(best::ROW_WORDS, 0);
+        if !self.model.step_best_into(&mut self.best.words)? {
+            return Ok(None);
+        }
+        let pos = self.model.pos();
+        self.best.pairs(n_vocab, 0, pos).map(Some)
     }
 
     /// Keep each slot's first `kept[i]` rows of the pass waiting for its
@@ -1549,11 +1599,20 @@ impl<B: Prompt + Keep + Rows + Rollback> RowLogits for Session<B> {
 
     /// Row `r` of the verify waiting for its commit read as its best logits
     /// ([`GpuModel::pass_best_into`]: the pass's rows' best read at the first
-    /// row asked), the row's [`best::BEST`] best logits in place and every
-    /// other id at -inf; a step's row 0 is read whole
-    /// ([`RowLogits::row_logits`]). Refused as `row_logits` refuses.
+    /// row asked), or a single step's row 0 via [`GpuModel::step_best_into`]
+    /// when the head sits on the card, leaving the row's [`best::BEST`] best
+    /// logits in place and every other id at -inf. Refused as `row_logits`
+    /// refuses.
     fn row_best(&mut self, r: usize) -> Result<&[f32], SessionError> {
         let Some(f) = &mut self.rows else {
+            if r == 0 {
+                let n_vocab = self.model.n_vocab()?;
+                self.best.words.resize(best::ROW_WORDS, 0);
+                if self.model.step_best_into(&mut self.best.words)? {
+                    let pos = self.model.pos();
+                    return self.best.row(n_vocab, 0, pos);
+                }
+            }
             return self.row_logits(r);
         };
         let n_vocab = self.model.n_vocab()?;

@@ -28,7 +28,7 @@
 
 use crate::elem::argmax_take;
 use crate::{Gpu, GpuError, launch_u32};
-use cuda_core::{CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, LaunchConfig1D, PinnedHostBuffer, sys};
 use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
 };
@@ -387,6 +387,15 @@ pub(crate) struct Best {
     cand_i: DeviceBuffer<u32>,
     nan: DeviceBuffer<u32>,
     out: DeviceBuffer<u32>,
+    host: PinnedHostBuffer<u32>,
+    done: CudaEvent,
+}
+
+impl Drop for Best {
+    fn drop(&mut self) {
+        // The pinned readback buffer must outlive any async copy targeting it.
+        let _ = self.done.synchronize();
+    }
 }
 
 impl Best {
@@ -411,6 +420,8 @@ impl Best {
             cand_i: DeviceBuffer::zeroed(stream, MAX_ROWS * parts * BEST)?,
             nan: DeviceBuffer::zeroed(stream, MAX_ROWS * parts)?,
             out: DeviceBuffer::zeroed(stream, MAX_ROWS * ROW_WORDS)?,
+            host: PinnedHostBuffer::zeroed(stream.context(), MAX_ROWS * ROW_WORDS)?,
+            done: stream.context().new_event_with_flags(None)?,
         })
     }
 
@@ -469,17 +480,38 @@ impl Best {
         Ok(())
     }
 
-    /// The readback of the last [`Best::enqueue`] into `words`, which holds
-    /// [`MAX_ROWS`] · [`ROW_WORDS`] words, row `r` at `r · ROW_WORDS`.
-    /// Blocking read.
-    pub(crate) fn read(&self, gpu: &Gpu, words: &mut [u32]) -> Result<(), GpuError> {
-        if words.len() != self.out.len() {
+    /// The readback of the last [`Best::enqueue`] of `m` rows into `words`,
+    /// which holds `m · ROW_WORDS` words, row `r` at `r · ROW_WORDS`.
+    /// Blocking read through the reusable pinned host buffer.
+    pub(crate) fn read(&mut self, gpu: &Gpu, m: usize, words: &mut [u32]) -> Result<(), GpuError> {
+        let count = m * ROW_WORDS;
+        if !(1..=MAX_ROWS).contains(&m) || words.len() != count {
             return Err(GpuError::shape(
                 WHAT,
-                format!("a readback of {} words for {}", words.len(), self.out.len()),
+                format!(
+                    "a readback of {} words for {m} rows ({count} words, 1..={MAX_ROWS} rows)",
+                    words.len()
+                ),
             ));
         }
-        self.out.copy_to_host(gpu.stream(), words)?;
+        let stream = gpu.stream();
+        let bytes = count * size_of::<u32>();
+        // SAFETY: `self.out` and `self.host` each hold `MAX_ROWS * ROW_WORDS`
+        // u32s (`count <= MAX_ROWS * ROW_WORDS`); `self.done` is waited on
+        // before reading `self.host`, and `Best::drop` synchronizes `self.done`
+        // before freeing `self.host`.
+        let rc = unsafe {
+            sys::cuMemcpyDtoHAsync_v2(
+                self.host.as_mut_ptr().cast(),
+                self.out.cu_deviceptr(),
+                bytes,
+                stream.cu_stream(),
+            )
+        };
+        crate::graph::cu(rc, "cuMemcpyDtoHAsync_v2 (best readback)")?;
+        self.done.record(stream)?;
+        crate::host::await_done(WHAT, || self.done.query())?;
+        words.copy_from_slice(&self.host.as_slice()[..count]);
         Ok(())
     }
 }
@@ -574,8 +606,8 @@ mod tests {
             let mut best = Best::new(&gpu, n).expect("the launches");
             let xb = DeviceBuffer::from_host(stream, &x).expect("logits");
             best.enqueue(&gpu, &xb, m).expect("enqueued");
-            let mut words = vec![0u32; MAX_ROWS * ROW_WORDS];
-            best.read(&gpu, &mut words).expect("read back");
+            let mut words = vec![0u32; m * ROW_WORDS];
+            best.read(&gpu, m, &mut words).expect("read back");
             for (r, row) in rows.iter().enumerate() {
                 let mut row = row.clone();
                 let mut nan = None;
