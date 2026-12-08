@@ -378,11 +378,14 @@ pub(crate) struct HostIn {
     pub(crate) hash: Option<(Hash, History)>,
     /// The engram sites' columns.
     pub(crate) cols: usize,
-    streams: Vec<f32>,
-    cs: Vec<f32>,
+    streams: bloomery_gpu::PinnedStage<f32>,
+    pos: bloomery_gpu::PinnedStage<u32>,
+    ring_pos: bloomery_gpu::PinnedStage<u32>,
+    n_keys: bloomery_gpu::PinnedStage<u32>,
+    cs: [bloomery_gpu::PinnedStage<f32>; 2],
     rows: Vec<u32>,
-    vals: Vec<f32>,
-    valid: Vec<f32>,
+    e_vals: Vec<bloomery_gpu::PinnedStage<f32>>,
+    e_valid: Vec<bloomery_gpu::PinnedStage<f32>>,
 }
 
 /// The gate's copies of one step's stages ([`TAP_STAGES`]), every layer, and of the head's fold.
@@ -1084,11 +1087,21 @@ impl Body {
                 rope,
                 hash,
                 cols,
-                streams: vec![0.0; HC * sh.hidden],
-                cs: Vec::with_capacity(ROPE),
+                streams: bloomery_gpu::PinnedStage::new(gpu.context(), HC * sh.hidden)?,
+                pos: bloomery_gpu::PinnedStage::new(gpu.context(), 1)?,
+                ring_pos: bloomery_gpu::PinnedStage::new(gpu.context(), 1)?,
+                n_keys: bloomery_gpu::PinnedStage::new(gpu.context(), 1)?,
+                cs: [
+                    bloomery_gpu::PinnedStage::new(gpu.context(), ROPE)?,
+                    bloomery_gpu::PinnedStage::new(gpu.context(), ROPE)?,
+                ],
                 rows: vec![0; sites * cols],
-                vals: vec![0.0; cols * ENGRAM_W],
-                valid: vec![0.0; cols],
+                e_vals: (0..sites)
+                    .map(|_| bloomery_gpu::PinnedStage::new(gpu.context(), cols * ENGRAM_W))
+                    .collect::<Result<_, _>>()?,
+                e_valid: (0..sites)
+                    .map(|_| bloomery_gpu::PinnedStage::new(gpu.context(), cols))
+                    .collect::<Result<_, _>>()?,
             },
             rope_rows,
             taps: None,
@@ -1174,20 +1187,21 @@ impl Body {
     pub(crate) fn write_position(&mut self, stream: &CudaStream, pos: u32) -> Result<(), GpuError> {
         let window = u32::try_from(self.sh.window)
             .map_err(|_| GpuError::shape(WHAT, "a window past u32"))?;
-        self.words.pos.copy_from_host(stream, &[pos])?;
-        self.words
-            .ring_pos
-            .copy_from_host(stream, &[pos % window])?;
-        self.words.n_keys.copy_from_host(stream, &[pos + 1])?;
         let h = &mut self.host;
-        for (table, dst) in h
+        h.pos
+            .write_and_upload(stream, &mut self.words.pos, &[pos])?;
+        h.ring_pos
+            .write_and_upload(stream, &mut self.words.ring_pos, &[pos % window])?;
+        h.n_keys
+            .write_and_upload(stream, &mut self.words.n_keys, &[pos + 1])?;
+        for ((table, stage), dst) in h
             .rope
             .iter()
+            .zip(&mut h.cs)
             .zip([&mut self.words.cs_dsa, &mut self.words.cs_swa])
         {
-            h.cs.clear();
-            table.push(pos, Direction::Forward, &mut h.cs);
-            dst.copy_from_host(stream, &h.cs)?;
+            table.write_into(pos, Direction::Forward, stage.host_mut()?);
+            stage.upload_into(stream, dst, ROPE)?;
         }
         Ok(())
     }
@@ -1204,12 +1218,15 @@ impl Body {
         let src = embd.get(at..at + row_bytes).ok_or_else(|| {
             GpuError::shape(WHAT, format!("token {token} past the embedding's rows"))
         })?;
-        gguf::dequant_row(ty, src, &mut h.streams[..n]).map_err(|e| GpuError::plan(WHAT, e))?;
-        let (first, rest) = h.streams.split_at_mut(n);
-        for c in rest.chunks_mut(n) {
-            c.copy_from_slice(first);
+        {
+            let streams = h.streams.host_mut()?;
+            gguf::dequant_row(ty, src, &mut streams[..n]).map_err(|e| GpuError::plan(WHAT, e))?;
+            let (first, rest) = streams.split_at_mut(n);
+            for c in rest.chunks_mut(n) {
+                c.copy_from_slice(first);
+            }
         }
-        self.s.hs[0].copy_from_host(stream, &h.streams)?;
+        h.streams.upload_into(stream, &mut self.s.hs[0], HC * n)?;
         // 2. The words and the cos/sin rows of both rope bases.
         self.write_position(stream, pos)?;
         let h = &mut self.host;
@@ -1220,24 +1237,29 @@ impl Body {
             hash.mapped_rows_into(hist, u64::from(pos), &[Some(token)], &mut h.rows, &mut live)
                 .map_err(|e| GpuError::plan(WHAT, e))?;
             let table = h.file.data(names::ENGRAM_TABLE)?;
-            h.valid.fill(if live[0] { 1.0 } else { 0.0 });
+            let mask_val = if live[0] { 1.0 } else { 0.0 };
             let sites = self
                 .words
                 .e_rows
                 .iter_mut()
-                .zip(self.words.e_valid.iter_mut());
-            for (e, (rows, mask)) in sites.enumerate() {
-                for c in 0..h.cols {
-                    let r = h.rows[e * h.cols + c] as usize;
-                    let src = table.get(r * ENGRAM_W..(r + 1) * ENGRAM_W).ok_or_else(|| {
-                        GpuError::shape(WHAT, format!("engram row {r} past the table"))
-                    })?;
-                    let dst = &mut h.vals[c * ENGRAM_W..(c + 1) * ENGRAM_W];
-                    gguf::dequant_row(GgmlType::F8E4M3, src, dst)
-                        .map_err(|e| GpuError::plan(WHAT, e))?;
+                .zip(self.words.e_valid.iter_mut())
+                .zip(h.e_vals.iter_mut().zip(h.e_valid.iter_mut()));
+            for (e, ((rows, mask), (vals_stage, valid_stage))) in sites.enumerate() {
+                {
+                    let vals = vals_stage.host_mut()?;
+                    for c in 0..h.cols {
+                        let r = h.rows[e * h.cols + c] as usize;
+                        let src = table.get(r * ENGRAM_W..(r + 1) * ENGRAM_W).ok_or_else(|| {
+                            GpuError::shape(WHAT, format!("engram row {r} past the table"))
+                        })?;
+                        let dst = &mut vals[c * ENGRAM_W..(c + 1) * ENGRAM_W];
+                        gguf::dequant_row(GgmlType::F8E4M3, src, dst)
+                            .map_err(|e| GpuError::plan(WHAT, e))?;
+                    }
                 }
-                rows.copy_from_host(stream, &h.vals)?;
-                mask.copy_from_host(stream, &h.valid)?;
+                vals_stage.upload_into(stream, rows, h.cols * ENGRAM_W)?;
+                valid_stage.host_mut()?.fill(mask_val);
+                valid_stage.upload_into(stream, mask, h.cols)?;
             }
         }
         Ok(())

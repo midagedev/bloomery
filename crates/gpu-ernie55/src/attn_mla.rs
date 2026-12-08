@@ -1303,6 +1303,8 @@ fn fill_nan<T: cuda_core::DeviceCopy + Copy>(
 pub struct SpanWords {
     words: DeviceBuffer<u32>,
     rope: DeviceBuffer<f32>,
+    words_stage: bloomery_gpu::PinnedStage<u32>,
+    rope_stage: bloomery_gpu::PinnedStage<f32>,
     table: RopeTable,
     max_span: usize,
     window: usize,
@@ -1324,9 +1326,12 @@ impl SpanWords {
                 format!("max_span {max_span}, top_k {top_k} and window {window}: at least 1 each"),
             ));
         }
+        let ctx = stream.context();
         Ok(SpanWords {
             words: DeviceBuffer::zeroed(stream, 3 * max_span + 1)?,
             rope: DeviceBuffer::zeroed(stream, max_span * ROPE)?,
+            words_stage: bloomery_gpu::PinnedStage::new(ctx, 3 * max_span + 1)?,
+            rope_stage: bloomery_gpu::PinnedStage::new(ctx, max_span * ROPE)?,
             table: RopeTable::new(&RopeSpec::window(rope_base, ROPE))?,
             max_span,
             window,
@@ -1336,8 +1341,8 @@ impl SpanWords {
     }
 
     /// The words and rope rows of the span `(pos0, t)`: `t` consecutive tokens from `pos0`.
-    /// Synchronizes `stream`; never inside a capture. Refused by name, before the write: no
-    /// token, more than `max_span`, a position past `u32`.
+    /// Asynchronous via pinned staging; never inside a capture. Refused by name, before the
+    /// write: no token, more than `max_span`, a position past `u32`.
     pub fn set(&mut self, stream: &CudaStream, pos0: u32, t: usize) -> Result<(), GpuError> {
         if t == 0 || t > self.max_span {
             return Err(GpuError::shape(
@@ -1348,25 +1353,34 @@ impl SpanWords {
         let word = |v: usize| {
             u32::try_from(v).map_err(|_| GpuError::shape(WHAT, format!("position {v} past u32")))
         };
-        let mut host = Vec::with_capacity(3 * self.max_span + 1);
-        for r in 0..self.max_span {
-            host.push(word(pos0 as usize + r)?);
+        let max_span = self.max_span;
+        let window = self.window;
+        let top_k = self.top_k;
+        let wlen = 3 * max_span + 1;
+        {
+            let host = self.words_stage.host_mut()?;
+            for r in 0..max_span {
+                let p = pos0 as usize + r;
+                host[r] = word(p)?;
+                host[max_span + r] = word(p + 1)?;
+                host[2 * max_span + r] = word((p + 1).saturating_sub(window))?;
+            }
+            host[3 * max_span] = top_k;
         }
-        for r in 0..self.max_span {
-            host.push(word(pos0 as usize + r + 1)?);
+        self.words_stage
+            .upload_into(stream, &mut self.words, wlen)?;
+        let rlen = t * ROPE;
+        {
+            let rows = self.rope_stage.host_mut()?;
+            for r in 0..t {
+                self.table.write_into(
+                    word(pos0 as usize + r)?,
+                    Direction::Forward,
+                    &mut rows[r * ROPE..(r + 1) * ROPE],
+                );
+            }
         }
-        for r in 0..self.max_span {
-            let p = pos0 as usize + r + 1;
-            host.push(word(p.saturating_sub(self.window))?);
-        }
-        host.push(self.top_k);
-        let mut rows = Vec::with_capacity(t * ROPE);
-        for r in 0..t {
-            self.table
-                .push(word(pos0 as usize + r)?, Direction::Forward, &mut rows);
-        }
-        self.words.copy_from_host(stream, &host)?;
-        WindowMut::<f32>::of_mut(&mut self.rope, 0, t * ROPE)?.copy_from_host(stream, &rows)?;
+        self.rope_stage.upload_into(stream, &mut self.rope, rlen)?;
         self.span = (pos0, t);
         Ok(())
     }

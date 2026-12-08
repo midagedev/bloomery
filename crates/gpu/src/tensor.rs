@@ -395,6 +395,88 @@ pub fn to_host<T: HostFill>(
     Ok(host)
 }
 
+/// Reusable page-locked host staging buffer paired with a completion event for
+/// asynchronous host-to-device uploads without `stream.synchronize()` stalls.
+/// This is the single owner of the pinned-host + completion-event invariant
+/// across GPU crates (`dspark::stage::Inbox` and `qwen3moe::scratch::Inbox`
+/// both compose it with a device twin).
+pub struct PinnedStage<T: DeviceCopy> {
+    host: PinnedHostBuffer<T>,
+    copied: CudaEvent,
+}
+
+impl<T: DeviceCopy> PinnedStage<T> {
+    /// Allocate a zeroed pinned staging buffer of `len` elements in `ctx`.
+    pub fn new(ctx: &Arc<CudaContext>, len: usize) -> Result<Self, GpuError> {
+        Ok(Self {
+            host: PinnedHostBuffer::zeroed(ctx, len)?,
+            copied: ctx.new_event_with_flags(None)?,
+        })
+    }
+
+    /// Wait for the previous async upload (if any) to finish reading the host
+    /// buffer, then return a writable slice of the pinned memory.
+    pub fn host_mut(&mut self) -> Result<&mut [T], GpuError> {
+        self.copied.synchronize()?;
+        Ok(self.host.as_mut_slice())
+    }
+
+    /// Enqueue an asynchronous copy of the first `len` elements into the front
+    /// of `dst` on `stream` and record the completion event.
+    pub fn upload_into(
+        &mut self,
+        stream: &CudaStream,
+        dst: &mut DeviceBuffer<T>,
+        len: usize,
+    ) -> Result<(), GpuError> {
+        if len == 0 || len > self.host.len() || len > dst.len() {
+            return Err(GpuError::shape(
+                "PinnedStage::upload_into",
+                format!(
+                    "upload of {len} elements into dst({}) from host({})",
+                    dst.len(),
+                    self.host.len()
+                ),
+            ));
+        }
+        let mut win = WindowMut::of_mut(dst, 0, len)?;
+        let src = &self.host.as_slice()[..len];
+        // SAFETY: `src` is pinned host memory owned by `self`; `host_mut` and
+        // `Drop` both synchronize `self.copied` before overwriting or freeing.
+        unsafe { win.copy_from_host_async_unchecked(stream, src)? };
+        self.copied.record(stream)?;
+        Ok(())
+    }
+
+    /// Copy `vals` into the pinned buffer (waiting for any prior upload first)
+    /// and enqueue an asynchronous upload into the front of `dst`.
+    pub fn write_and_upload(
+        &mut self,
+        stream: &CudaStream,
+        dst: &mut DeviceBuffer<T>,
+        vals: &[T],
+    ) -> Result<(), GpuError> {
+        let len = vals.len();
+        let host = self.host_mut()?;
+        let Some(slot) = host.get_mut(..len) else {
+            return Err(GpuError::shape(
+                "PinnedStage::write_and_upload",
+                format!("upload of {len} elements into host({})", host.len()),
+            ));
+        };
+        slot.copy_from_slice(vals);
+        self.upload_into(stream, dst, len)
+    }
+}
+
+impl<T: DeviceCopy> Drop for PinnedStage<T> {
+    fn drop(&mut self) {
+        // The pinned image outlives any copy still reading it. A failure on
+        // the drop path is unreportable and ignored.
+        let _ = self.copied.synchronize();
+    }
+}
+
 /// Reusable page-locked host readback buffer paired with a completion event for
 /// asynchronous device-to-host copies without pageable bounce copies or per-call
 /// heap allocations.

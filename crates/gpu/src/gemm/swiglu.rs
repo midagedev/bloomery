@@ -216,7 +216,7 @@ impl GemmKernels {
         if let Some((sel, n_card)) = sel {
             let prep = self
                 .module
-                .prepare_gemm_swiglu_quant_sel(LaunchConfig1D::new(grid, 32, 0))?;
+                .prepare_gemm_swiglu_quant_sel(LaunchConfig1D::new(grid.div_ceil(8), 256, 0))?;
             self.module.gemm_swiglu_quant_sel(
                 stream,
                 &prep,
@@ -238,9 +238,11 @@ impl GemmKernels {
                 fault,
             )?;
         } else {
-            let prep = self
-                .module
-                .prepare_gemm_swiglu_quant(LaunchConfig1D::new(grid, 32, 0))?;
+            let prep = self.module.prepare_gemm_swiglu_quant(LaunchConfig1D::new(
+                grid.div_ceil(8),
+                256,
+                0,
+            ))?;
             self.module.gemm_swiglu_quant(
                 stream,
                 &prep,

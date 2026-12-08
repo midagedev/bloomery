@@ -38,7 +38,7 @@ use bloomery_gpu::kquant::Act;
 use bloomery_gpu::kquant::act::SITU_LINEAR_BETA;
 use bloomery_gpu::site::{self, SiteTy, WideIn, WideKernels};
 use bloomery_gpu::weights::{DevWeight, Weights};
-use bloomery_gpu::{Gpu, GpuError, WindowMut, col_group_count};
+use bloomery_gpu::{Gpu, GpuError, col_group_count};
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
 use model::arch::ernie55::hparams::Hparams;
@@ -334,8 +334,9 @@ pub struct Trunk {
     /// `ds41_hc_post`'s fold of the new streams by the site's `pre`: the graph
     /// folds by the site's own mix before the sub-layer, so nothing reads this.
     post_fold: DeviceBuffer<f32>,
-    /// The host rows of an embed: a token's row in each of the four streams.
-    row: Vec<f32>,
+    /// The host rows of an embed: a token's row in each of the four streams,
+    /// pinned for async H2D staging.
+    row: bloomery_gpu::PinnedStage<f32>,
 }
 
 impl Trunk {
@@ -426,7 +427,7 @@ impl Trunk {
             lin: z(rows * hidden)?,
             normed: z(rows * hidden)?,
             post_fold: z(rows * hidden)?,
-            row: vec![0.0; rows * k],
+            row: bloomery_gpu::PinnedStage::new(gpu.context(), rows * k)?,
         })
     }
 
@@ -518,20 +519,21 @@ impl Trunk {
             ));
         }
         let span = HC_STREAMS * n;
-        let host = &mut self.row[..tokens.len() * span];
-        for (t, &token) in tokens.iter().enumerate() {
-            let rows = &mut host[t * span..][..span];
-            let (first, rest) = rows.split_at_mut(n);
-            self.embed
-                .row_into(token, first)
-                .map_err(|e| GpuError::plan(EMBED, e))?;
-            for other in rest.chunks_exact_mut(n) {
-                other.copy_from_slice(first);
+        let len = tokens.len() * span;
+        {
+            let host = &mut self.row.host_mut()?[..len];
+            for (t, &token) in tokens.iter().enumerate() {
+                let rows = &mut host[t * span..][..span];
+                let (first, rest) = rows.split_at_mut(n);
+                self.embed
+                    .row_into(token, first)
+                    .map_err(|e| GpuError::plan(EMBED, e))?;
+                for other in rest.chunks_exact_mut(n) {
+                    other.copy_from_slice(first);
+                }
             }
         }
-        // `copy_from_host` takes the whole buffer; the walk's tokens are a prefix of it.
-        WindowMut::<f32>::of_mut(&mut self.streams[0], 0, host.len())?
-            .copy_from_host(stream, host)?;
+        self.row.upload_into(stream, &mut self.streams[0], len)?;
         self.cur = 0;
         self.tokens = tokens.len();
         Ok(())

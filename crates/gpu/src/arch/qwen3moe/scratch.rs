@@ -42,7 +42,7 @@ use crate::rope_neox::{
 use crate::rope_norm::{NormArgs, NormQ8Args, RopeNormKernels};
 use crate::tensor::{Q8Act, WindowMut};
 use crate::weights::q8_0_planes;
-use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer};
+use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::quant::f32_to_f16_bits;
 use model::quant::quantize_q8_0;
 use std::ops::Range;
@@ -75,57 +75,35 @@ pub(super) fn put_input(rec: &mut [u32], ids: &[u32], pos0: u32) -> Result<(), G
     Ok(())
 }
 
-/// Input words on both sides: pinned host words the filler writes, their
-/// device twin the launches read, and the event that keeps the host side
-/// from being written while a copy still reads it. One asynchronous copy
-/// moves a prefix across, on the engine stream ahead of the launches or the
-/// replay that read it.
+/// Input words on both sides: pinned host words the filler writes (via
+/// [`crate::tensor::PinnedStage`]), their device twin the launches read, and
+/// the event that keeps the host side from being written while a copy still
+/// reads it. One asynchronous copy moves a prefix across, on the engine stream
+/// ahead of the launches or the replay that read it.
 pub(super) struct Inbox {
-    host: PinnedHostBuffer<u32>,
+    stage: crate::tensor::PinnedStage<u32>,
     dev: DeviceBuffer<u32>,
-    /// Recorded behind each copy.
-    copied: CudaEvent,
 }
 
 impl Inbox {
     /// `words` zeroed words on both sides. Load-time only.
     pub(super) fn new(stream: &CudaStream, words: usize) -> Result<Inbox, GpuError> {
-        let ctx = stream.context();
         Ok(Inbox {
-            host: PinnedHostBuffer::zeroed(ctx, words)?,
+            stage: crate::tensor::PinnedStage::new(stream.context(), words)?,
             dev: DeviceBuffer::zeroed(stream, words)?,
-            copied: ctx.new_event_with_flags(None)?,
         })
     }
 
     /// The host words, writable once the last copy has read them: blocks
     /// until then, and returns at once before the first copy.
     pub(super) fn host_mut(&mut self) -> Result<&mut [u32], GpuError> {
-        self.copied.synchronize()?;
-        Ok(self.host.as_mut_slice())
+        self.stage.host_mut()
     }
 
     /// Enqueue the copy of host words `0 .. words` to the same device words
     /// on `stream`. Asynchronous.
     pub(super) fn upload(&mut self, stream: &CudaStream, words: usize) -> Result<(), GpuError> {
-        let len = self.host.len();
-        let src = self.host.as_slice().get(..words).ok_or_else(|| {
-            GpuError::shape(
-                "qwen3moe::Inbox::upload",
-                format!("{words} words of a {len}-word inbox"),
-            )
-        })?;
-        // SAFETY: `words <= len`, the device side's length too, so the window
-        // lies inside it; it lives for this enqueue, and the device words stay
-        // in place for the inbox's life.
-        let mut dst = unsafe { param_view::<u32>(&self.dev, 0, words) };
-        // SAFETY: `src` is pinned memory this inbox owns; it is not written
-        // before `copied`, recorded right below, has passed
-        // ([`Inbox::host_mut`]), nor freed before it (the inbox's drop), so the
-        // copy reads it whole.
-        unsafe { dst.copy_from_host_async_unchecked(stream, src)? };
-        self.copied.record(stream)?;
-        Ok(())
+        self.stage.upload_into(stream, &mut self.dev, words)
     }
 
     /// The device words.
@@ -136,14 +114,6 @@ impl Inbox {
     /// Device bytes.
     pub(super) fn bytes(&self) -> usize {
         self.dev.num_bytes()
-    }
-}
-
-impl Drop for Inbox {
-    fn drop(&mut self) {
-        // The pinned words outlive any copy still reading them. A failure on
-        // the drop path is unreportable and ignored.
-        let _ = self.copied.synchronize();
     }
 }
 

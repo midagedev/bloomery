@@ -55,8 +55,8 @@ mod gemm32_kernels {
     use cuda_device::wmma::{ldmatrix_x4_shared_u32, mma_m16n8k32_s32_s8};
 
     /// Quantize `n_cols` f32 columns of `32 · blocks` values each into a
-    /// `GemmAct32` (`act32.rs`): one 32-thread block per column and group of
-    /// four 32-value blocks, lane ℓ taking values `128·g + 4ℓ .. + 3`
+    /// `GemmAct32` (`act32.rs`): one warp per column and group of
+    /// four 32-value blocks (eight warps per 256-thread block), lane ℓ taking values `128·g + 4ℓ .. + 3`
     /// ([`quant32_group`]). A block holding a non-finite value is refused
     /// (NaN scale, zero codes and sum) and raises [`FaultSite::QuantColumn`].
     #[allow(
@@ -64,10 +64,10 @@ mod gemm32_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             x.len() >= n_cols * 32 * blocks,
             2 * steps >= blocks,
@@ -140,10 +140,10 @@ mod gemm32_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             x.len() >= n_cols * 32 * blocks,
             2 * steps >= blocks,
@@ -214,10 +214,10 @@ mod gemm32_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             g.len() >= n_cols * 32 * blocks,
             u.len() >= n_cols * 32 * blocks,
@@ -293,10 +293,10 @@ mod gemm32_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             g.len() >= n_cols * 32 * blocks,
             u.len() >= n_cols * 32 * blocks,
@@ -2179,10 +2179,10 @@ mod gemm32_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             act <= 4,
             g.len() >= n_cols * 32 * blocks,

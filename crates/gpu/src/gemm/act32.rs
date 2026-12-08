@@ -686,9 +686,9 @@ impl Gemm32Kernels {
             act.fill(n_cols);
             return Ok(());
         }
-        let prep = self
-            .module
-            .prepare_quantize_gemm32(LaunchConfig1D::new(grid, 32, 0))?;
+        let prep =
+            self.module
+                .prepare_quantize_gemm32(LaunchConfig1D::new(grid.div_ceil(8), 256, 0))?;
         self.module.quantize_gemm32(
             stream, &prep, x, m, blocks, groups, steps, &mut act.q, &mut act.d, &mut act.s, fault,
         )?;
@@ -719,9 +719,9 @@ impl Gemm32Kernels {
                 format!("x.len() {} < n_cols*k = {n_cols}*{}", x.len(), act.k),
             ));
         }
-        let prep = self
-            .module
-            .prepare_relu_sqr_quant32(LaunchConfig1D::new(grid, 32, 0))?;
+        let prep =
+            self.module
+                .prepare_relu_sqr_quant32(LaunchConfig1D::new(grid.div_ceil(8), 256, 0))?;
         self.module.relu_sqr_quant32(
             stream, &prep, x, m, blocks, groups, steps, &mut act.q, &mut act.d, &mut act.s, fault,
         )?;
@@ -776,9 +776,9 @@ impl Gemm32Kernels {
             act.fill(n_cols);
             return Ok(());
         }
-        let prep = self
-            .module
-            .prepare_swiglu_quant32(LaunchConfig1D::new(grid, 32, 0))?;
+        let prep =
+            self.module
+                .prepare_swiglu_quant32(LaunchConfig1D::new(grid.div_ceil(8), 256, 0))?;
         self.module.swiglu_quant32(
             stream, &prep, g, u, m, blocks, groups, steps, &mut act.q, &mut act.d, &mut act.s,
             fault,
@@ -844,9 +844,11 @@ impl Gemm32Kernels {
             act.fill(n_cols);
             return Ok(());
         }
-        let prep = self
-            .module
-            .prepare_swiglu_act_quant32(LaunchConfig1D::new(grid, 32, 0))?;
+        let prep = self.module.prepare_swiglu_act_quant32(LaunchConfig1D::new(
+            grid.div_ceil(8),
+            256,
+            0,
+        ))?;
         self.module.swiglu_act_quant32(
             stream, &prep, g, u, code, limit, m, blocks, groups, steps, &mut act.q, &mut act.d,
             &mut act.s, fault,
@@ -919,9 +921,11 @@ impl Gemm32Kernels {
             act.fill(n_cols);
             return Ok(());
         }
-        let prep = self
-            .module
-            .prepare_swiglu_quant32_sel(LaunchConfig1D::new(grid, 32, 0))?;
+        let prep = self.module.prepare_swiglu_quant32_sel(LaunchConfig1D::new(
+            grid.div_ceil(8),
+            256,
+            0,
+        ))?;
         self.module.swiglu_quant32_sel(
             stream, &prep, g, u, sel, n_card, m, blocks, groups, steps, &mut act.q, &mut act.d,
             &mut act.s, fault,
