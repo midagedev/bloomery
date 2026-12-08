@@ -2621,7 +2621,7 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
                 Some((mmproj, _)) => seat::device_bytes(mmproj, seat::default_limits())?,
                 None => 0,
             };
-            let judged = fit::at_open_beside(file.header(), path, a.ctx, CTX_DEFAULT, beside)
+            let judged = fit::at_open_beside(file.header(), path, a.ctx, CTX_DEFAULT, beside, 1)
                 .map_err(|e| e.message)?;
             if let Some(note) = judged.note() {
                 eprintln!("generate_metal: {note}");

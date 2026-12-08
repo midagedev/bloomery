@@ -40,6 +40,12 @@
 //!   draft's side) restored on a plain engine, and a state a plain engine saved (no side) restored
 //!   on a drafted one (the MTP draft says `no-side` and proposes nothing until a request starts at
 //!   position 0; the lookup's context refills), continue with a cold run's ids.
+//! - `v_slots_turns`: two slots that take one session in turns (`serve::SwapEngine` over the plain
+//!   engine under `Park::States`, as `bloomery-serve-metal --parallel 2` starts it) serve two
+//!   requests at once over HTTP: both answer 200, each with the ids of its alone run (the plain
+//!   session's greedy run), the two answers differ, a slot was seen parked while the other ran,
+//!   `/slots` lists 2, `/props` says `total_slots` 2 and `/metrics` counts the switches that moved a
+//!   state and the budget the seat gave the parked states.
 //! - `k_serve` (the `inkling2` row): the engine over the Inkling 2 session
 //!   (`bloomery-serve-metal`'s, no draft) serves greedy requests by ids with
 //!   the plain session's picks: a fresh prompt the target runs in passes, a
@@ -48,11 +54,16 @@
 //!   no earlier position, so the engine starts from the checkpoint the first
 //!   request's prompt call took at its end).
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use bloomery_device::conformance::{Clause, Verdict};
 use bloomery_metal::arch::inkling2::Session as InkSession;
+use bloomery_metal::arch::qwen3moe::generate::greedy;
 use bloomery_metal::arch::qwen3moe::session::{Session, StepMode};
 use bloomery_metal::device::MetalDevice;
 use bloomery_metal::kernels::HiddenRow;
@@ -63,7 +74,10 @@ use runtime::prompt::{CallEnd, PrefillMode};
 use runtime::width::{Chosen, Mode as WidthMode, Wall};
 use runtime::{Choosing, Lookup, Speculative, Target, Want};
 use serve::vocab::Vocab;
-use serve::{DraftWindow, Engine, EngineProps, TargetEngine};
+use serve::{
+    DraftWindow, Engine, EngineProps, FATAL_LINGER, Park, Server, ServerConfig, SlotConfig,
+    SwapEngine, TargetEngine,
+};
 
 use super::mtp::{CTX, GEN, ROWS, plain};
 use super::{row, says, sets};
@@ -1972,6 +1986,252 @@ pub fn v_restore_serve(
         prompt.len() + GEN - 1,
         prompt.len(),
         lines.join("; ")
+    )))
+}
+
+/// The picks of each request of `v_slots_turns`: more than two quanta ([`serve::QUANTUM`]), so each
+/// request takes more than one turn of the session.
+const TURN_PICKS: usize = 160;
+
+/// The bytes the clause gives the parked states: far above two states of this row's session at
+/// the positions a request reaches, so no switch is refused for room.
+const TURN_BUDGET: u64 = 64 << 20;
+
+/// One HTTP/1.0 call: the status and the body.
+fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> Result<(u16, String), String> {
+    let mut c = TcpStream::connect(addr).map_err(|e| format!("{method} {path}: connect: {e}"))?;
+    c.set_read_timeout(Some(Duration::from_secs(120)))
+        .map_err(|e| e.to_string())?;
+    let req = format!(
+        "{method} {path} HTTP/1.0\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    c.write_all(req.as_bytes())
+        .map_err(|e| format!("{method} {path}: write: {e}"))?;
+    let mut raw = Vec::new();
+    c.read_to_end(&mut raw)
+        .map_err(|e| format!("{method} {path}: read: {e}"))?;
+    let raw = String::from_utf8(raw).map_err(|e| format!("{method} {path}: {e}"))?;
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("{method} {path}: no head in {raw:?}"))?;
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| format!("{method} {path}: no status in {head:?}"))?;
+    Ok((status, body.to_owned()))
+}
+
+/// A greedy `/completion` of `ids` for `n` picks, the answer's ids; a status other than 200 is
+/// the request's refusal, by name.
+fn complete(addr: SocketAddr, ids: &[u32], n: usize, what: &str) -> Result<Vec<u32>, String> {
+    let body = serde_json::json!({
+        "prompt": ids,
+        "n_predict": n,
+        "temperature": 0,
+        "ignore_eos": true,
+        "return_tokens": true,
+        "stream": false,
+    });
+    let (status, text) = http(addr, "POST", "/completion", &body.to_string())?;
+    if status != 200 {
+        return Err(format!("{what}: status {status}: {text}"));
+    }
+    let answer: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{what}: {e}: {text}"))?;
+    answer["tokens"]
+        .as_array()
+        .ok_or_else(|| format!("{what}: no tokens in {text}"))?
+        .iter()
+        .map(|id| {
+            id.as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| format!("{what}: token {id} is no id"))
+        })
+        .collect()
+}
+
+/// `v_slots_turns`: the server's two slots over one session in turns. Two requests (two prompts of
+/// generated ids, [`sets::plain_ids`], so the clause reads no frozen set) are in flight at once over
+/// HTTP, the second sent once the first is running, so it finds the session busy: both answer 200
+/// with [`TURN_PICKS`] ids, each the id list of the plain session's greedy run of its prompt alone
+/// (a state parked and put back carries the sequence on bit for bit), the two lists differ (a swapped answer is caught), a slot was seen parked while
+/// the other ran, `/slots` lists two slots, `/props` says two and `/metrics` counts the switches
+/// that moved a state and states the park budget.
+pub fn v_slots_turns(device: &MetalDevice, library: &Library, path: &Path) -> Clause {
+    let seg = sets::plain_ids(48)?;
+    let mut other = seg.clone();
+    other.rotate_left(17);
+    let prompts = [seg, other];
+    // Each prompt's answer alone: the plain session's greedy run.
+    let mut reference = Session::open(device, library, path, CTX).map_err(says)?;
+    reference.set_prefill(PrefillMode::Batch);
+    let mut alone = Vec::new();
+    for (i, prompt) in prompts.iter().enumerate() {
+        reference.reset().map_err(says)?;
+        let out = greedy(&mut reference, prompt, TURN_PICKS, &[], |_| {})
+            .map_err(|e| format!("request {i} alone: {e}"))?;
+        if out.ids.len() != TURN_PICKS {
+            return Err(format!(
+                "request {i} alone picked {} ids, not {TURN_PICKS}",
+                out.ids.len()
+            ));
+        }
+        alone.push(out.ids);
+    }
+    drop(reference);
+    if alone[0] == alone[1] {
+        return Err(
+            "the two prompts pick the same ids alone: the clause cannot tell a swapped \
+                    answer from its own"
+                .to_owned(),
+        );
+    }
+
+    // The server over the same session as two slots in turns.
+    let e = engine(
+        session_for_serve(device, library, path)?,
+        serve::Undrafted,
+        path,
+    )?;
+    let swap = SwapEngine::new(
+        Box::new(e),
+        2,
+        Park::States {
+            budget: TURN_BUDGET,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let config = ServerConfig {
+        model_alias: "e2e".to_owned(),
+        model_path: path.display().to_string(),
+        chat_template: "{% for m in messages %}{{ m['content'] }}{% endfor %}".to_owned(),
+        chat_preparation: None,
+        sampler: None,
+        fatal_linger: FATAL_LINGER,
+        slot_save_path: None,
+        api_keys: serve::flag::ApiKeys::default(),
+    };
+    let slots = SlotConfig {
+        parallel: 2,
+        ..SlotConfig::default()
+    };
+    let addr = Server::bind_with("127.0.0.1:0", Box::new(swap), config, slots)
+        .map_err(|e| format!("bind: {e}"))?
+        .spawn()
+        .map_err(|e| format!("spawn: {e}"))?;
+
+    let done = AtomicBool::new(false);
+    let slots_json = |what: &str| -> Result<Vec<serde_json::Value>, String> {
+        let (status, text) = http(addr, "GET", "/slots", "")?;
+        if status != 200 {
+            return Err(format!("{what}: GET /slots: status {status}: {text}"));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("{what}: GET /slots: {e}: {text}"))
+    };
+    let (first, second, parked_seen) = std::thread::scope(|sc| {
+        let a = sc.spawn(|| complete(addr, &prompts[0], TURN_PICKS, "the first request"));
+        // The second request goes once the first is on the session.
+        let t0 = Instant::now();
+        let running = loop {
+            let busy = slots_json("waiting for the first request")
+                .map(|v| v.iter().any(|s| s["is_processing"] == true));
+            match busy {
+                Ok(true) => break Ok(()),
+                Ok(false) if t0.elapsed() < Duration::from_secs(60) => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(false) => break Err("the first request never ran".to_owned()),
+                Err(e) => break Err(e),
+            }
+        };
+        let b = sc.spawn(|| complete(addr, &prompts[1], TURN_PICKS, "the second request"));
+        // While both are in flight, whether a slot is seen parked.
+        let watcher = sc.spawn(|| {
+            let mut parked = false;
+            while !done.load(Ordering::SeqCst) {
+                if let Ok(v) = slots_json("watching")
+                    && v.iter().any(|s| s["turn"] == "parked")
+                {
+                    parked = true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            parked
+        });
+        let first = a.join().expect("the first request's thread");
+        let second = b.join().expect("the second request's thread");
+        done.store(true, Ordering::SeqCst);
+        let parked = watcher.join().expect("the watcher's thread");
+        (running.and(first), second, parked)
+    });
+    let (first, second) = (first?, second?);
+    for (i, (got, want)) in [first, second].iter().zip(&alone).enumerate() {
+        if got != want {
+            let at = got.iter().zip(want).position(|(g, w)| g != w);
+            return Err(format!(
+                "request {i}: the ids it was served ({} of them) are not its alone run's ({}); \
+                 the first difference is at pick {at:?}",
+                got.len(),
+                want.len()
+            ));
+        }
+    }
+    if !parked_seen {
+        return Err(
+            "no slot was seen parked while both requests were in flight: the second \
+                    request did not take the session in turns"
+                .to_owned(),
+        );
+    }
+    let listed = slots_json("after")?;
+    if listed.len() != 2 {
+        return Err(format!(
+            "/slots lists {} slots, not 2: {listed:?}",
+            listed.len()
+        ));
+    }
+    let (status, props) = http(addr, "GET", "/props", "")?;
+    let props: serde_json::Value =
+        serde_json::from_str(&props).map_err(|e| format!("/props: {e}"))?;
+    if status != 200 || props["total_slots"] != 2 {
+        return Err(format!(
+            "/props: status {status}, total_slots {}",
+            props["total_slots"]
+        ));
+    }
+    let (status, metrics) = http(addr, "GET", "/metrics", "")?;
+    let metric = |name: &str| -> Result<u64, String> {
+        metrics
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .find_map(|l| {
+                let (key, value) = l.split_once(' ')?;
+                key.ends_with(name)
+                    .then(|| value.trim().parse::<f64>().ok())?
+            })
+            .map(|v| v as u64)
+            .ok_or_else(|| format!("/metrics (status {status}): no {name}"))
+    };
+    let swaps = metric("swaps_total")?;
+    let budget = metric("swap_park_budget_bytes")?;
+    let refused = metric("swap_refusals_total")?;
+    if swaps == 0 || budget != TURN_BUDGET || refused != 0 {
+        return Err(format!(
+            "/metrics: swaps_total {swaps} (it moved states), swap_park_budget_bytes {budget} \
+             (the seat's {TURN_BUDGET}), swap_refusals_total {refused} (none)"
+        ));
+    }
+    Ok(Verdict::Noted(format!(
+        "two requests in flight at once on two slots over one session (budget {budget} bytes) both \
+         answered 200 with {TURN_PICKS} ids, each its prompt's alone run's (a {}-id prompt and its \
+         rotation, picks starting {:?} and {:?}); a slot was seen parked; /slots lists 2, /props \
+         total_slots 2, /metrics swaps_total {swaps} and no refusal",
+        prompts[0].len(),
+        &alone[0][..4],
+        &alone[1][..4],
     )))
 }
 

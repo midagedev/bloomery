@@ -6,7 +6,7 @@
 //!                          [--recommend | --dry-run] [--json]
 //!                          [--host 127.0.0.1] [--port 8080] [--ctx C]
 //!                          [--chat-template-file PATH] [--alias NAME]
-//!                          [--queue-depth Q] [--api-key KEY] [--api-key-file F]
+//!                          [--queue-depth Q] [--parallel N] [--api-key KEY] [--api-key-file F]
 //!                          [--draft lookup | --draft mtp --mtp SIDECAR]
 //!                          [--mmproj FILE | --no-mmproj]
 //!                          [--image-min-tokens N] [--image-max-tokens N]
@@ -18,16 +18,19 @@
 //! events (`serve::event`) go to stdout, `/health` answers 503 with its `phase`
 //! until the model is open, and the exit status is the refusal's class
 //! (`serve::exit::Code`).
-//! `--place`, `--parallel` and `-ngl` are refused with 64, as an `error` event
-//! too: the Mac has one pool of memory and one slot.
+//! `--place` and `-ngl` are refused with 64, as an `error` event too: the Mac has
+//! one pool of memory. `--parallel N` (`-np`) serves N slots that take the one
+//! session in turns, the slot the session leaves parked on the host as a saved
+//! state (`serve::SwapEngine`): concurrency, not more tokens a second.
 //!
 //! The model of `-m` is a GGUF file's first shard or a checkpoint folder (an
 //! MLX folder as downloaded, no `prepare`); `--hf REPO` fetches a repo into the
 //! cache and opens it (`bloomery_metal::model_arg`). `--ctx-size` and `-c`
 //! are `--ctx` under llama-server's spellings; unset, the cache holds the
 //! smaller of 32768 rows and the file's `context_length`, cut to the largest
-//! cache whose session fits the device's free bytes (a line on stderr names
-//! the cut); an asked count that does not fit is refused by name. The file
+//! cache whose session, and the parked states of `--parallel`'s slots, fit the
+//! device's free bytes (a line on stderr names the cut); an asked count that
+//! does not fit is refused by name. The file
 //! gives the vocabulary, `tokenizer.chat_template` the chat template
 //! (`--chat-template-file` replaces it) and the alias (`--alias` replaces
 //! it): the catalog name of a start by name, else `general.name`, else the
@@ -36,7 +39,7 @@
 //! session's argmax, the ids `generate_metal --tokens` picks for the same
 //! prompt ids.
 //!
-//! One slot: the session is one sequence. A request keeps a prefix back to a
+//! One session, one sequence on the device. A request keeps a prefix back to a
 //! checkpoint of the delta layers' recurrent state: a prompt call takes one
 //! at its start, every `CHECKPOINT_EVERY` positions, at each message start
 //! the server marks inside it (`Target::prompt_marked`: a copy the pass
@@ -163,7 +166,7 @@ mod cli {
     use bloomery_metal::agent::cacheid;
     use bloomery_metal::agent::cacheram::start_ram;
     use bloomery_metal::agent::drive::{self, Env};
-    use bloomery_metal::agent::fit::{self, CTX_DEFAULT};
+    use bloomery_metal::agent::fit::{self, CTX_DEFAULT, Parked};
     use bloomery_metal::agent::flags::{Args, Draft};
     use bloomery_metal::agent::local::Local;
     use bloomery_metal::agent::props;
@@ -181,8 +184,8 @@ mod cli {
     use serve::sampling::sampler_factory;
     use serve::vocab::{ChatSurface, Vocab};
     use serve::{
-        DraftProps, DraftWindow, EngineProps, FATAL_LINGER, Server, ServerConfig, SlotConfig,
-        TargetEngine,
+        DraftProps, DraftWindow, EngineProps, FATAL_LINGER, Park, Server, ServerConfig, SlotConfig,
+        SwapEngine, TargetEngine,
     };
 
     /// What a family that keeps a byte form of its sequence starts the optional parts with: no
@@ -222,8 +225,12 @@ mod cli {
         ExitCode::from(drive::run(&mut world, &mut Terminal, &argv, &env))
     }
 
+    /// The window of two rows an MTP draft serves through, behind the width chooser.
+    type MtpWindow = Speculative<runtime::Choosing<MtpDraft<Session>>, 2>;
+
     /// The MTP draft layer of the sidecar at `path` opened beside `session`, as
-    /// the window of two rows behind the width chooser the server drafts with.
+    /// the window of two rows behind the width chooser the server drafts with, and the bytes of
+    /// the draft layer's K/V planes (the most a draft's side takes in a parked state).
     /// The draft reads the step's residual, which a token running ahead of the
     /// step would hold, so the session steps host-fed from here on.
     fn open_draft(
@@ -231,7 +238,7 @@ mod cli {
         session: &mut Session,
         path: &std::path::Path,
         width: WidthMode,
-    ) -> Result<Speculative<runtime::Choosing<MtpDraft<Session>>, 2>, String> {
+    ) -> Result<(MtpWindow, u64), String> {
         session.verify_serves().map_err(|e| e.to_string())?;
         let opened = session.open_mtp(path).map_err(|e| e.to_string())?;
         let with = device.allocated_bytes().map_err(|e| e.to_string())?;
@@ -246,7 +253,7 @@ mod cli {
             .mtp_draft()
             .and_then(|d| d.choosing(width).map_err(Into::into))
             .map_err(|e| e.to_string())?;
-        Ok(Speculative::new(draft))
+        Ok((Speculative::new(draft), opened.kv_bytes))
     }
 
     /// The n-gram lookup draft opened beside `session`, as the window of two
@@ -289,6 +296,36 @@ mod cli {
             TargetEngine::drafted(session, window, head_rows, vocab, what, props)?
                 .with_cache_ram(ram)?,
         ))
+    }
+
+    /// The engine of a start of `--parallel N`: `engine`, which holds one sequence, as N slots that
+    /// take it in turns (`serve::SwapEngine`, the common owner of turns: a slot the engine leaves
+    /// parks as the engine's saved state, under the budget the start took out of the room before
+    /// the prompt cache, `parked`). One slot is the engine as it is. A draft is the engine's own,
+    /// so it keeps drafting under turns, and so does an image tower. A turn parks the state as the
+    /// byte form of the sequence, so a family of `arch` whose session keeps none serves one slot:
+    /// `--parallel N` of it is refused by name ([`fit::refuse_turns`], which the plan's check of
+    /// the start makes before the fetch too).
+    fn turns(
+        engine: Box<dyn serve::Engine>,
+        parked: &Parked,
+        arch: &str,
+    ) -> Result<Box<dyn serve::Engine>, Refusal> {
+        fit::refuse_turns(arch, bloomery_metal::arch::takes(Some(arch)), parked.slots)
+            .map_err(|why| Refusal::new(Code::Usage, why))?;
+        if parked.slots <= 1 {
+            return Ok(engine);
+        }
+        eprintln!("{}", parked.line());
+        let swap = SwapEngine::new(
+            engine,
+            parked.slots,
+            Park::States {
+                budget: parked.budget,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Box::new(swap))
     }
 
     /// The server over `engine` on the `listener` the start bound first. Its 501 answers for a slot
@@ -353,7 +390,7 @@ mod cli {
         let arch = split.architecture().unwrap_or("unnamed");
         bloomery_metal::agent::flags::hold_cache(arch, &a.cache)?;
         a.refuse_slot_files(arch)?;
-        let judged = fit::at_open(split, path, a.ctx, CTX_DEFAULT)?;
+        let judged = fit::at_open_beside(split, path, a.ctx, CTX_DEFAULT, 0, a.slot_count())?;
         if let Some(note) = judged.note() {
             eprintln!("bloomery-serve-metal: {note}");
         }
@@ -362,13 +399,15 @@ mod cli {
             .architecture()
             .ok_or_else(|| format!("{}: the header names no architecture", path.display()))?
             .to_owned();
-        // Every family whose session keeps a byte form of its sequence opens its prompt cache here,
-        // at the budget its flag or the default's rule gives; a family that keeps none starts with
-        // it off and says so; a draft beside it changes nothing (every engine below takes `ram`).
-        // The identity of a cache file is read off the file's header and shards while it is in
-        // hand.
+        // The slots' parked states take their room first: slots the room cannot hold are refused
+        // before the load (a draft's side is counted once the draft is open, below).
+        judged.parked(0)?;
+        // Every family whose session keeps a byte form of its sequence opens its prompt cache at
+        // the budget its flag or the default's rule gives, of the room the parked states left; a
+        // family that keeps none starts with it off and says so; a draft beside it changes
+        // nothing (every engine below takes `ram`). The identity of a cache file is read off the
+        // file's header and shards while it is in hand.
         let keeps = bloomery_metal::arch::takes(Some(&arch)).cache;
-        let ram = start_ram(a.cache.ram, keeps, judged.left_after_load());
         let ChatSurface { template, name } = ChatSurface::read(
             path,
             split.value("tokenizer.chat_template"),
@@ -441,7 +480,6 @@ mod cli {
             t0.elapsed().as_secs_f64(),
         );
         let what = format!("metal {arch} session");
-        eprintln!("{}", ram.line(&arch));
         if a.draft.is_some() {
             // A drafting engine's states are larger than a plain one's by the draft's side; the
             // budget counts them whole.
@@ -452,11 +490,22 @@ mod cli {
             );
         }
         let engine_props = props::engine_props(model_props, identity);
-        let engine: Box<dyn serve::Engine> = match a.draft {
-            None => Box::new(
-                TargetEngine::new(session, head_rows, vocab, what, engine_props)?
-                    .with_cache_ram(ram.bytes())?,
-            ),
+        // The parked states and the prompt cache's budget, once the draft is open: its side rides
+        // in every state a slot parks, so it is counted in each ([`fit::PARK_SLACK`]'s headroom is
+        // the rest). The cache's rule reads what the parked states left.
+        let room = |side: u64| -> Result<(Parked, bloomery_metal::agent::cacheram::Ram), Refusal> {
+            let parked = judged.parked(side)?;
+            let ram = start_ram(a.cache.ram, keeps, parked.left);
+            eprintln!("{}", ram.line(&arch));
+            Ok((parked, ram))
+        };
+        let (engine, parked): (Box<dyn serve::Engine>, Parked) = match a.draft {
+            None => {
+                let (parked, ram) = room(0)?;
+                let engine = TargetEngine::new(session, head_rows, vocab, what, engine_props)?
+                    .with_cache_ram(ram.bytes())?;
+                (Box::new(engine), parked)
+            }
             Some(Draft::Mtp) => {
                 let path = a
                     .mtp
@@ -474,8 +523,11 @@ mod cli {
                         format!("--mtp {}: no such file or folder", path.display()),
                     ));
                 }
-                let window = open_draft(&device, &mut session, path, a.width)?;
-                drafted(
+                let (window, draft_kv) = open_draft(&device, &mut session, path, a.width)?;
+                // The draft's side is at most its layer's K/V planes at these rows, which
+                // `mtp_open` counted [derived].
+                let (parked, ram) = room(draft_kv)?;
+                let engine = drafted(
                     session,
                     window,
                     vocab,
@@ -489,11 +541,15 @@ mod cli {
                         path: Some(path.display().to_string()),
                         device: None,
                     },
-                )?
+                )?;
+                (engine, parked)
             }
             Some(Draft::Lookup) => {
                 let window = open_lookup(&mut session, a.width)?;
-                drafted(
+                // The lookup's side is the context's ids through the position: four bytes an id
+                // and the kind and count words ([`serve::target_engine`]'s lookup side).
+                let (parked, ram) = room(4 * ctx as u64 + 5)?;
+                let engine = drafted(
                     session,
                     window,
                     vocab,
@@ -507,9 +563,11 @@ mod cli {
                         path: None,
                         device: None,
                     },
-                )?
+                )?;
+                (engine, parked)
             }
         };
+        let engine = turns(engine, &parked, &arch)?;
         let slots = a.slots();
         let config = ServerConfig {
             model_alias: a.alias.unwrap_or(name),
@@ -557,7 +615,7 @@ mod cli {
         use vision::arch::inkling2v::PROJECTOR_TYPE;
         use vision::arch::inkling2v::media::{END_MESSAGE_ID, IMAGE_PAD_ID};
 
-        use super::{Args, CTX_DEFAULT, bind, fit};
+        use super::{Args, CTX_DEFAULT, bind, fit, turns};
 
         /// What a cache file of this server belongs to ([`cacheid::identity_of`]). A
         /// `--slot-save-path` that is no directory was refused before the fetch
@@ -683,7 +741,7 @@ mod cli {
                 Some(image) => seat::device_bytes(&image.mmproj, image.limits)
                     .map_err(|e| tower_refusal(from, Refusal::new(Code::Unsupported, e)))?,
             };
-            let judged = fit::at_open_beside(split, path, a.ctx, CTX_DEFAULT, beside).map_err(
+            let judged = fit::at_open_beside(split, path, a.ctx, CTX_DEFAULT, beside, a.slot_count()).map_err(
                 |mut r| {
                     match from.as_ref() {
                         Some(Found::Beside) => r.message.push_str(
@@ -701,6 +759,9 @@ mod cli {
                 eprintln!("bloomery-serve-metal: {note}");
             }
             let ctx = judged.ctx();
+            // The slots' parked states take their room first, before the load and before the
+            // prompt cache's share of what is left.
+            let parked = judged.parked(0)?;
             let ChatSurface { template, name } = ChatSurface::read(
                 path,
                 split.value("tokenizer.chat_template"),
@@ -750,13 +811,14 @@ mod cli {
                 format!("metal {ARCH} session"),
                 props::engine_props(model_props, identity),
             )?;
-            let ram = start_ram(a.cache.ram, true, judged.left_after_load());
+            let ram = start_ram(a.cache.ram, true, parked.left);
             eprintln!("{}", ram.line(ARCH));
             let engine = engine.with_cache_ram(ram.bytes())?;
             let engine: Box<dyn serve::Engine> = match media {
                 None => Box::new(engine),
                 Some(media) => Box::new(engine.with_media(Box::new(media))),
             };
+            let engine = turns(engine, &parked, ARCH)?;
             let slots = a.slots();
             let config = ServerConfig {
                 model_alias: a.alias.unwrap_or(name),
@@ -1057,7 +1119,7 @@ mod cli {
         use serve::{FATAL_LINGER, Server, ServerConfig, TargetEngine};
         use vision::arch::qwen3vl::media::{IMAGE_TOKEN_ID, VISION_END_ID};
 
-        use super::{Args, CTX_DEFAULT, bind, fit};
+        use super::{Args, CTX_DEFAULT, bind, fit, turns};
 
         /// The image input of a server on a Qwen4 file: `given` (`--mmproj`) when set; none under
         /// `no_mmproj`; else the one sibling projector `discover` finds, at the default limits
@@ -1133,7 +1195,7 @@ mod cli {
                 Some(image) => seat::device_bytes(&image.mmproj, image.limits)
                     .map_err(|e| tower_refusal(discovered, Refusal::new(Code::Unsupported, e)))?,
             };
-            let judged = fit::at_open_beside(split, path, a.ctx, CTX_DEFAULT, beside).map_err(
+            let judged = fit::at_open_beside(split, path, a.ctx, CTX_DEFAULT, beside, a.slot_count()).map_err(
                 |mut r| {
                     if discovered {
                         r.message.push_str(
@@ -1147,6 +1209,9 @@ mod cli {
                 eprintln!("bloomery-serve-metal: {note}");
             }
             let ctx = judged.ctx();
+            // The slots' parked states take their room first, before the load and before the
+            // prompt cache's share of what is left.
+            let parked = judged.parked(0)?;
             let ChatSurface { template, name } = ChatSurface::read(
                 path,
                 split.value("tokenizer.chat_template"),
@@ -1204,13 +1269,14 @@ mod cli {
                 format!("metal {ARCH} session"),
                 props::engine_props(model_props, identity),
             )?;
-            let ram = start_ram(a.cache.ram, true, judged.left_after_load());
+            let ram = start_ram(a.cache.ram, true, parked.left);
             eprintln!("{}", ram.line(ARCH));
             let engine = engine.with_cache_ram(ram.bytes())?;
             let engine: Box<dyn serve::Engine> = match media {
                 None => Box::new(engine),
                 Some(media) => Box::new(engine.with_media(Box::new(media))),
             };
+            let engine = turns(engine, &parked, ARCH)?;
             let slots = a.slots();
             let config = ServerConfig {
                 model_alias: a.alias.unwrap_or(name),

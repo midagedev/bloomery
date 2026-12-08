@@ -41,6 +41,18 @@ fn generated(n: usize, first: u32, lo: u32, hi: u32) -> Result<Vec<u32>, String>
     Ok(ids)
 }
 
+/// `n` ids no row's set holds: the generator's, drawn from `PLAIN_LO..PLAIN_HI`, the range the
+/// generated rows draw from. A clause whose prompt only has to be ids the vocabulary holds, and
+/// whose answer it compares with its own alone run, reads these and needs no frozen set (the d1k
+/// set is the box's and the fixture tier's, not every Mac's).
+pub fn plain_ids(n: usize) -> Result<Vec<u32>, String> {
+    generated(n, PLAIN_LO, PLAIN_LO, PLAIN_HI)
+}
+
+/// The range [`plain_ids`] draws from: the Qwen2 row's, 1000..100000.
+const PLAIN_LO: u32 = 1000;
+const PLAIN_HI: u32 = 100_000;
+
 /// The ids of a prompt of `n` ids for the current row.
 pub fn prompt_ids(n: usize) -> Result<Vec<u32>, String> {
     match &super::row::current().prompt {

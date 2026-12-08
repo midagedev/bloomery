@@ -91,6 +91,13 @@
 //!   after a commit keeps its contract, and what a verify refuses is refused by name. A file the pass does not serve prints each but `v_refused`
 //!   as SKIP with the pass's own reason.
 //!
+//! - `v_slots_turns` (`serve.rs`): two slots that take the session in turns (`serve::SwapEngine`, the
+//!   engine of `bloomery-serve-metal --parallel 2`) serve two requests at once over HTTP: both 200,
+//!   each with the ids of its alone run, a slot seen parked, `/slots` listing 2, `/props` and
+//!   `/metrics` stating the two slots, the switches and the park budget. The `inkling2` and `qwen38`
+//!   rows run their own clause lists, which do not hold it yet: `--parallel N` on those seats has no
+//!   e2e clause.
+//!
 //! - `k_cache`: the server over the session keeps a prompt cache (`cache.rs`, the one clause the
 //!   `inkling2` row runs too): the sequence of a request is parked, restored for a request that
 //!   shares it, written to a cache file and a slot file and read back, and every picked id and
@@ -527,7 +534,7 @@ pub fn main() -> ExitCode {
         println!("{GATE}: {name} takes a value");
         return ExitCode::from(64);
     }
-    const NAMES: [&str; 36] = [
+    const NAMES: [&str; 37] = [
         "d_count",
         "e_token_id",
         "b_chain",
@@ -561,6 +568,7 @@ pub fn main() -> ExitCode {
         "v_restore_serve",
         "v_restore_to_plain",
         "v_restore_from_plain",
+        "v_slots_turns",
         "k_cache",
         "k_cache_lookup",
         "k_cache_mtp",
@@ -787,6 +795,7 @@ pub fn main() -> ExitCode {
                 "v_restore_from_plain" => {
                     serve::v_restore_from_plain(&device, library, &path, sidecar.as_deref())
                 }
+                "v_slots_turns" => serve::v_slots_turns(&device, library, &path),
                 "k_cache" => cache::k_cache_row(&device, library, &path),
                 "k_cache_lookup" => cache::k_cache_lookup(&device, library, &path),
                 "k_cache_mtp" => cache::k_cache_mtp(&device, library, &path, sidecar.as_deref()),

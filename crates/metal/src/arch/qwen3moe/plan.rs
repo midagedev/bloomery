@@ -70,15 +70,15 @@ pub fn fit_at(
         );
         return Err(Unfit::Unsupported(format!("{}: {first}", model.display())));
     };
-    let held_bytes = checked
+    let bytes = checked
         .bytes()
-        .map_err(|e| Unfit::Unsupported(format!("{}: {e}", model.display())))?
-        .held()
-        .requested;
+        .map_err(|e| Unfit::Unsupported(format!("{}: {e}", model.display())))?;
+    let held_bytes = bytes.held().requested;
     match room::room(split, &checked, CHECKPOINT_EVERY, free) {
         Ok(()) => Ok(Fits {
             ctx,
             held_bytes,
+            seq_bytes: bytes.sequence(),
             unasked,
         }),
         Err(e) => Err(Unfit::NoFit {

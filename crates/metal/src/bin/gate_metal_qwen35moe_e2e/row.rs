@@ -420,11 +420,19 @@ pub static QWEN38D: Row = Row {
         dispatches: 42,
     }),
     mutants: Mutants::Dense,
-    skips: &[(
-        "p_profile",
-        "not on a dense FFN: the clause walks each layer's router picks and the experts' stack \
-         slices of the file's own tensors",
-    )],
+    skips: &[
+        (
+            "p_profile",
+            "not on a dense FFN: the clause walks each layer's router picks and the experts' stack \
+             slices of the file's own tensors",
+        ),
+        (
+            "v_slots_turns",
+            "the cut's two prompts pick the same ids alone (measured 2026-12-09 on the second Mac: its four \
+             layers pick the space token every step), so the clause cannot tell a swapped answer from its \
+             own; the other rows hold it",
+        ),
+    ],
 };
 
 /// Qwen3.5-4B's checkpoint folder cut to its first four layers (`tools/mlx-fixture-cuts/qwen35d4-mlx.json`,

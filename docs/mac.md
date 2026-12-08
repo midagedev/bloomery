@@ -254,9 +254,9 @@ against the free memory (`fit: estimate`, `ctx` null), and the start plans the f
 The flags it takes: `--model NAME[:VARIANT]` (a catalog name, never a path), `-m`/`--model-file` or `--hf` (one of the
 three), `--recommend`, `--dry-run`, `--json`, `--host`, `--port`, `--ctx` (also `--ctx-size` and `-c`; unset, the
 smaller of 32,768 and the file's `context_length`), `--chat-template-file`, `--alias` (unset: the catalog name of a
-start by name, else the file's `general.name`, else the folder's name, else the repo's), `--queue-depth`, `--api-key`
+start by name, else the file's `general.name`, else the folder's name, else the repo's), `--queue-depth`, `--parallel` (`-np`; slots in turns, below), `--api-key`
 and `--api-key-file`, the speculative drafts and the image input below. A `--model` value that is an existing path is
-refused with 64 and a `next` that offers `-m PATH`. Any other flag, `--place`, `--parallel`, `-ngl` and `--flash-attn`
+refused with 64 and a `next` that offers `-m PATH`. Any other flag, `--place`, `-ngl` and `--flash-attn`
 among them, is refused by name with exit 64 and an `error` event. With no argument it prints the usage and the models
 and exits 0.
 
@@ -362,9 +362,29 @@ row qwen38d` line naming both places and the row's own clauses print their SKIP 
 
 ## What it does and does not do yet
 
-- One slot: the server runs one sequence. A request keeps the prefix it shares with the slot back to the last
+- One session, one sequence on the device. A request keeps the prefix it shares with the slot back to the last
   checkpoint of the model's recurrent state; a checkpoint is taken at each message start, so a follow-up turn reads
   only its new messages. Any other prompt runs from position 0.
+- `--parallel N` (`-np N`, default 1) gives every family N slots that take the one session in turns
+  (`serve::SwapEngine`; `bloomery-serve-metal` is the only shipped binary that starts it): a request on
+  a free slot starts while another request is running, and the two take the session in turns of 64 tokens, the shorter
+  prompt first. A turn parks the state the session leaves, as the saved sequence a cache file holds, on the host, and puts
+  the next slot's back, so the session runs one request at a time. N buys concurrency, not tokens a second: the
+  aggregate rate is not above one request's. Every slot has the whole `--ctx`. The parked states take N saved sequences at
+  most (the sequence's own bytes at `--ctx` rows, a draft's side and 1 MiB each) out of the room the load leaves, before
+  the prompt cache reads what is left; the start line says the budget (`slots N, in turns ... park budget B bytes`). With
+  `--ctx` unset the rows are cut until the load and the N states fit, and a line names the cut (`--ctx unset: a cache of R
+  rows, the largest whose session and the parked states of its N slots fit ...`). An N the room cannot hold at an asked
+  `--ctx` is refused by name (`no-fit`, exit 80, as any other lack of room) with the most slots that fit at it and the
+  most `--ctx` rows that hold N (`next` offers `--ctx R`); where no count of rows holds N it says so. A GGUF file is
+  judged from its header before it is loaded, and before anything is fetched for a start by name; an MLX folder row is
+  planned by its bytes and judged after its download (so is a `--hf` repo), still before the load; a draft's side is
+  counted once the draft is open, so a start with a draft the rows left no room for refuses there, after the load, with
+  the most slots that fit and no count of rows. A draft keeps drafting and an image tower keeps taking images, but a
+  sequence that holds an image cannot be parked: a request that starts while an image request runs is refused with a
+  `503` that names that, and a request already waiting for its turn waits, with no error, until the image request ends.
+  The e2e gate's clause `v_slots_turns` holds this on the Qwen3.5/Qwen3 rows; Inkling 2 Mini had one real start's
+  check (two requests at once, both 200) and the Qwen4 seat none; neither has a gate clause yet.
 `generate_metal --mtp SIDECAR` (off by default) opens the MTP draft layer of a Qwen3.5-family file beside the model: the folder of
 `mlx-community/Qwen3.8-27B-MTP-4bit` (MLX's folders strip `mtp.*`, so it is a separate download of 239 MB). `--draft-step-times [N]` times N
 draft steps, and `--mtp-check DIR/FAMILY` holds the draft step to a `tools/mlx-logits.py mtp-dump` reference. `--draft mtp` (with `--mtp`) runs

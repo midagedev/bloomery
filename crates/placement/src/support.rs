@@ -257,7 +257,7 @@ impl Owner {
                 r"DraftWord::Lookup\b|Draft::Lookup\b|\bLookup::new\b|const DRAFTS: bool = true"
             }
             Owner::Parallel => {
-                r"\bAutoSlots\b|const RESIDENT: bool = true|type Sequences = ResidentSequences"
+                r"\bAutoSlots\b|const RESIDENT: bool = true|type Sequences = ResidentSequences|\bSwapEngine::new\("
             }
             Owner::Ctx => r"\bchoose_ctx\w*\(|\bfit_at\(",
             Owner::CtxFloor => {
@@ -520,8 +520,7 @@ const NO_DRAFT: &str =
 const NO_ROOMS: &str = "no K/V room past a floor (ctx_floor is not attached): the cache stays at its fitted size, so no room is given back";
 const GIVEBACK_OFF: &str = "--kv-giveback reset is refused by name: the seat has no set_kv_giveback, so a reset leaves the pool as the sequence left it";
 const ENCODER: &str = "an encoder: one pass a request, no token generated";
-const NO_SLOT_METAL: &str =
-    "the Mac server runs one slot over one pool of memory: there is no second slot to share with";
+const NO_SHARE_METAL: &str = "the Mac server's slots take one session in turns (serve::SwapEngine): only one slot's sequence is in the session at a time, so there are no two resident sequences to share K/V rows between";
 const NO_ROOMS_UNIFIED: &str =
     "one pool of unified memory: no K/V room past a floor, so no room is given back";
 
@@ -1197,7 +1196,7 @@ pub const ROWS: &[Row] = &[
         draft_mtp: at("crates/metal/src/arch/qwen3moe/session/mtp/host.rs", "MtpDraft"),
         draft_block: missing("no block draft on Metal"),
         draft_lookup: at("crates/metal/src/bin/bloomery_serve_metal.rs", "Lookup::new"),
-        parallel: missing("the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)"),
+        parallel: at("crates/metal/src/bin/bloomery_serve_metal.rs", "SwapEngine::new("),
         ctx: missing("unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes"),
         ctx_floor: na("one pool of unified memory: every weight is resident, there is no host tier"),
         tools: at("crates/metal/src/bin/bloomery_serve_metal.rs", "ChatSurface::read("),
@@ -1205,7 +1204,7 @@ pub const ROWS: &[Row] = &[
         prompt_cache: at("crates/metal/src/arch/qwen3moe/target.rs", "fn seq_bytes_mut(&mut self) -> Option<&mut dyn runtime::seqbytes::SeqBytes>"),
         slot_file: at("crates/metal/src/arch/qwen3moe/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),
         cache_file: at("crates/metal/src/arch/qwen3moe/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),
-        kv_share: na(NO_SLOT_METAL),
+        kv_share: missing(NO_SHARE_METAL),
         draft_sampled: missing("a request that samples reads the logits row, which leaves the draft off until the next reset (bloomery_serve_metal.rs)"),
         giveback: na(NO_ROOMS_UNIFIED),
         cut: at("crates/metal/src/arch/qwen3moe/target.rs", "fn keepable("),
@@ -1227,7 +1226,7 @@ pub const ROWS: &[Row] = &[
         draft_mtp: missing("the file carries next-token layers; the Metal qwen4exp session takes no draft (metal/src/arch/mod.rs draft: false)"),
         draft_block: missing("no block draft on Metal"),
         draft_lookup: missing("the Metal qwen4exp session takes no draft (draft: false)"),
-        parallel: missing("the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)"),
+        parallel: at("crates/metal/src/bin/bloomery_serve_metal.rs", "SwapEngine::new("),
         ctx: missing("unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes"),
         ctx_floor: na("one pool of unified memory: every weight is resident, there is no host tier"),
         tools: at("crates/metal/src/bin/bloomery_serve_metal.rs", "ChatSurface::read("),
@@ -1235,7 +1234,7 @@ pub const ROWS: &[Row] = &[
         prompt_cache: at("crates/metal/src/arch/qwen4exp/target.rs", "fn seq_bytes_mut(&mut self) -> Option<&mut dyn runtime::seqbytes::SeqBytes>"),
         slot_file: at("crates/metal/src/arch/qwen4exp/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),
         cache_file: at("crates/metal/src/arch/qwen4exp/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),
-        kv_share: na(NO_SLOT_METAL),
+        kv_share: missing(NO_SHARE_METAL),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS_UNIFIED),
         cut: at("crates/metal/src/arch/qwen4exp/session.rs", "fn keepable("),
@@ -1257,7 +1256,7 @@ pub const ROWS: &[Row] = &[
         draft_mtp: na("the file carries no next-token layer (the reader's mtp is empty)"),
         draft_block: missing("no block draft on Metal"),
         draft_lookup: missing("the Metal inkling2 session takes no draft (metal/src/arch/mod.rs draft: false)"),
-        parallel: missing("the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)"),
+        parallel: at("crates/metal/src/bin/bloomery_serve_metal.rs", "SwapEngine::new("),
         ctx: missing("unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes"),
         ctx_floor: na("one pool of unified memory: every weight is resident, there is no host tier"),
         tools: at("crates/metal/src/bin/bloomery_serve_metal.rs", "ChatSurface::read("),
@@ -1265,7 +1264,7 @@ pub const ROWS: &[Row] = &[
         prompt_cache: at("crates/metal/src/arch/inkling2/target.rs", "fn seq_bytes_mut(&mut self) -> Option<&mut dyn runtime::seqbytes::SeqBytes>"),
         slot_file: at("crates/metal/src/arch/inkling2/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),
         cache_file: at("crates/metal/src/arch/inkling2/target.rs", "fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>"),
-        kv_share: na(NO_SLOT_METAL),
+        kv_share: missing(NO_SHARE_METAL),
         draft_sampled: na(NO_DRAFT),
         giveback: na(NO_ROOMS_UNIFIED),
         cut: at("crates/metal/src/arch/inkling2/session.rs", "fn keepable("),

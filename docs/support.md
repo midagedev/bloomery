@@ -6,7 +6,7 @@ not edit it by hand. `python3 tools/support.py render` rewrites it, and `python3
 tools/support.py check` fails when it is stale. `bloomery-serve --support` prints the same
 table without reading a model.
 
-24 rows, 528 cells: 229 yes, 141 n/a, 158 no.
+24 rows, 528 cells: 232 yes, 138 n/a, 158 no.
 
 ## How to read it
 
@@ -135,9 +135,9 @@ table without reading a model.
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [64] | n/a [58] |
 | Amazon Ergo (`--model ergo`) | no [65] | n/a [58] |
 | DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [66] | n/a [58] |
-| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | no [67] | n/a [68] |
-| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | no [67] | n/a [68] |
-| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | no [67] | n/a [68] |
+| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`) | yes | no [67] |
+| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | yes | no [67] |
+| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | no [67] |
 
 Why a model holds one slot, as its own refusal says it:
 
@@ -151,9 +151,6 @@ Why a model holds one slot, as its own refusal says it:
 - **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**: the body holds one sequence (its visits' stores are one context's): Slots::new_seq refuses a second by name (gpu arch inkling2 seat.rs) and the seat refuses --parallel above 1 before any plan
 - **Amazon Ergo (`--model ergo`)**: the body holds one sequence and the plan counts one slot's stores; --parallel above 1 is refused by name before any plan
 - **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**: the host target holds one sequence (host_seat.rs); --parallel above 1 is refused by name
-- **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`)**: the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)
-- **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**: the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)
-- **Inkling 2 Mini, on a Mac (`bloomery-serve-metal`)**: the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)
 
 The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own card, so `--parallel` above 1 is refused by name while it runs (`draft_slots` in `serve_seats/served.rs`). The MTP and lookup drafts keep the slots. It holds for: DeepSeek-V4.1-Flash (`--model ds41`), Qwen3-30B-A3B-Instruct-2507 (`--model qwen3`), Qwen3.8-27B, Ornith-1.5-122B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B (`--model qwen3`), Qwen4-35B-A3B, Qwen3.8-Flash-Next (`--model qwen38`), Mistral Large 4 (`--model mistrallarge4`).
 
@@ -216,9 +213,9 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 5 missing: Spark node [13], Parallel slots [64], Prompt cache [33], Slot files [35], Cache files [36]
 - **Amazon Ergo (`--model ergo`)**, 12 missing: Spark node [13], Expert stream [2], Residency [19], Prompt stream [6], Checkpoints [46], Block draft [7], Lookup draft [8], Parallel slots [65], K/V floor [4], Prompt cache [33], Slot files [35], Cache files [36]
 - **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [66], Prompt cache [47], Slot files [49], Cache files [49]
-- **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`)**, 5 missing: Block draft [25], Parallel slots [67], Context fit [24], Images [55], Draft under sampling [27]
-- **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**, 5 missing: MTP draft [28], Block draft [25], Lookup draft [29], Parallel slots [67], Context fit [24]
-- **Inkling 2 Mini, on a Mac (`bloomery-serve-metal`)**, 4 missing: Block draft [25], Lookup draft [30], Parallel slots [67], Context fit [24]
+- **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, Qwen3.5-4B, Qwen3.5-9B, Qwen2.5-Coder-7B-Instruct, Kestrel-4B-Coder, on a Mac (`bloomery-serve-metal`)**, 5 missing: Block draft [25], Context fit [24], Images [55], K/V share between slots [67], Draft under sampling [27]
+- **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**, 5 missing: MTP draft [28], Block draft [25], Lookup draft [29], Context fit [24], K/V share between slots [67]
+- **Inkling 2 Mini, on a Mac (`bloomery-serve-metal`)**, 4 missing: Block draft [25], Lookup draft [30], Context fit [24], K/V share between slots [67]
 
 ## Notes
 
@@ -288,5 +285,4 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 64. the body holds one sequence (its visits' stores are one context's): Slots::new_seq refuses a second by name (gpu arch inkling2 seat.rs) and the seat refuses --parallel above 1 before any plan
 65. the body holds one sequence and the plan counts one slot's stores; --parallel above 1 is refused by name before any plan
 66. the host target holds one sequence (host_seat.rs); --parallel above 1 is refused by name
-67. the Mac server runs one slot over one pool of memory (the session holds one sequence): --parallel, --place and -ngl are refused with exit 64 (agent/flags.rs)
-68. the Mac server runs one slot over one pool of memory: there is no second slot to share with
+67. the Mac server's slots take one session in turns (serve::SwapEngine): only one slot's sequence is in the session at a time, so there are no two resident sequences to share K/V rows between

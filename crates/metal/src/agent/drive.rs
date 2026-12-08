@@ -149,6 +149,7 @@ fn begin(
         mx8: args.mx8,
         cache: flags::cache_asked(&args),
         bounds: args.image_bounds.named(),
+        parallel: args.parallel,
     };
     let target = agent.model.as_deref().map(target_of).transpose()?;
     if let (Some(target), Some(_)) = (&target, &args.model) {
@@ -849,6 +850,7 @@ mod tests {
             self.judge(wants).map(|ctx| Fits {
                 ctx,
                 held_bytes: 1,
+                seq_bytes: 1,
                 unasked: None,
             })
         }
@@ -1349,7 +1351,7 @@ mod tests {
     /// with `next` offering `--help`. Mutant: a parser that skips the flag and its value.
     #[test]
     fn the_refused_flags_end_as_a_usage_error_event() {
-        for flag in ["--place a", "--parallel 2", "-np 2", "-ngl 99"] {
+        for flag in ["--place a", "-ngl 99"] {
             for mode in [
                 "--model lfm3-1.7b",
                 "--recommend --json",
@@ -1984,7 +1986,7 @@ mod tests {
             width: None,
             mx8: Some("rows"),
         };
-        let argv = line("--model qwen3-coder --ctx 4096 --draft lookup --port 0");
+        let argv = line("--model qwen3-coder --ctx 4096 --draft lookup --parallel 3 --port 0");
         let prepared = prepare(&mut fake, &mut out, &argv, &env);
         assert!(matches!(prepared, Prepared::Serve(_)), "{:?}", out.stderr);
         let wants = Wants {
@@ -1994,6 +1996,7 @@ mod tests {
             mx8: Some("rows"),
             cache: None,
             bounds: None,
+            parallel: Some(3),
         };
         assert_eq!(fake.planned, [("mlx-4bit", wants)]);
         assert_eq!(fake.fitted, Some((wants, 64 * GB)));

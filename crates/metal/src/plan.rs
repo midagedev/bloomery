@@ -214,10 +214,22 @@ impl Unasked {
     /// counts and the room: none when the default stands.
     #[must_use]
     pub fn note(&self) -> Option<String> {
+        self.note_slots(1)
+    }
+
+    /// [`Unasked::note`] for a start of `slots` slots that take the session in turns: the cut is
+    /// the largest whose session and the slots' parked states fit the room, and says so.
+    #[must_use]
+    pub fn note_slots(&self, slots: usize) -> Option<String> {
         let free = self.free?;
         (self.ctx < self.default).then(|| {
+            let fits = if slots > 1 {
+                format!("session and the parked states of its {slots} slots fit")
+            } else {
+                "session fits".to_owned()
+            };
             format!(
-                "--ctx unset: a cache of {} rows, the largest whose session fits the device's \
+                "--ctx unset: a cache of {} rows, the largest whose {fits} the device's \
                  free bytes ({free}); the default is {} rows",
                 self.ctx, self.default
             )
@@ -251,6 +263,9 @@ pub struct Fits {
     /// The bytes the session asks of the driver at those rows, the copies it makes later among
     /// them.
     pub held_bytes: u64,
+    /// The bytes of the one sequence the session holds at those rows ([`Bytes::sequence`]): the
+    /// most a saved state of it takes, which `--parallel`'s parked states are priced at.
+    pub seq_bytes: u64,
     /// The cut of an unasked count, with the room it was judged at; none for a count that was
     /// asked.
     pub unasked: Option<Unasked>,

@@ -173,8 +173,8 @@ seat (`--model host`, the CPU engine with no card) hold one sequence and no resi
 
     --parallel 2: the ergo body holds one sequence and no resident slots; the seat serves --parallel 1
 
-`bloomery-serve-metal` refuses `--parallel` too (its start refuses it with exit 64: the session is one sequence in the
-Mac's one pool of memory). The decide seat answers one request at a time and takes no `--parallel`. The mimo2 seat serves
+`bloomery-serve-metal` is not one of them: it takes `--parallel N` as N slots that take its one session in turns, the other
+slots' states parked on the host (concurrency, not more tokens a second; [mac.md](mac.md)). The decide seat answers one request at a time and takes no `--parallel`. The mimo2 seat serves
 one slot beside an expert tier card: `--parallel` above 1 under a `--place` that names a tier card is refused by name,
 and `--parallel auto` there serves one slot.
 

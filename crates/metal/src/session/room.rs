@@ -88,6 +88,14 @@ impl Bytes {
     pub fn held(&self) -> Tally {
         sum(&[self.total(), self.copies])
     }
+
+    /// The bytes of the one sequence the session holds: its attention caches and its recurrent
+    /// stores (`kv` and `state`), the requested side. What a saved state of the sequence takes at
+    /// most: its byte form writes the rows a position holds from these, and a header.
+    #[must_use]
+    pub fn sequence(&self) -> u64 {
+        self.kv.requested + self.state.requested
+    }
 }
 
 /// The tallies `parts` summed.

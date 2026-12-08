@@ -36,7 +36,7 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             [--api-key KEY] [--api-key-file F]
                             [--output-lang LANG] [--output-lang-bias BIAS] [--output-lang-scope SCOPE]
                             [--output-lang-gloss on|off] [--checkpoint-budget SIZE] [--cache-ttl SECONDS]
-                            [--cache-ram MIB] [--slot-save-path DIR]
+                            [--cache-ram MIB] [--slot-save-path DIR] [--parallel N]
                             [--draft lookup | --draft mtp [--mtp SIDECAR]]
                             [--mmproj FILE | --no-mmproj] [--image-min-tokens N] [--image-max-tokens N]
                             | --support [--json] | --version
@@ -57,9 +57,20 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             encoder file's and a discovered tower's (unset: 8 and 1024, but 1 and 1024 for an Inkling 2
                             tower found with no --mmproj; at most 4096)
   --ctx (--ctx-size, -c) defaults to the smaller of 32768 and the file's context_length,
-  cut to the largest that fits the device's free bytes
+  cut to the largest that fits the device's free bytes (the --parallel slots' parked states among them)
   --checkpoint-budget SIZE  host bytes one sequence's checkpoints may hold, 512M, 4G or a byte count; default 4G
-  --place, --parallel and -ngl are refused: the model sits in this Mac's unified memory, in one slot
+  --parallel (-np) N        N slots (default 1): each slot is one request's conversation, and they take
+                            the one session in turns of 64 tokens, the slot the session leaves parked on
+                            the host as a saved state. No slot makes another faster: one session runs one
+                            request at a time, so what N buys is that a second request starts while the
+                            first is running, not more tokens a second. The parked states take N x one
+                            saved sequence at --ctx
+                            rows (the start line says the bytes) out of the room the load leaves, before
+                            the prompt cache. With --ctx unset the rows are cut until the load and the N
+                            states fit (a line names the cut); an N the room cannot hold at an asked --ctx
+                            is refused naming the most slots and the most --ctx rows that fit. A draft
+                            keeps drafting; every slot has the whole --ctx
+  --place and -ngl are refused: the model sits in this Mac's unified memory, one session on one device
   --cache-ram MIB           host RAM, in MiB, the prompt cache may hold saved sequences in (every family
                             whose session keeps a byte form of its sequence: all of them today); a request
                             that shares a saved sequence restores it instead of prompting it again; 0 turns
@@ -88,10 +99,6 @@ const REFUSED: &[(&[&str], &str)] = &[
     (
         &["--place"],
         "this server has no placement: the model sits in this Mac's unified memory",
-    ),
-    (
-        &["--parallel", "-np"],
-        "this server serves one slot: the session is one sequence",
     ),
     (
         &["-ngl", "--n-gpu-layers", "--gpu-layers"],
@@ -125,6 +132,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--kv-floor",
     "--kv-giveback",
     "--checkpoint-budget",
+    "--parallel",
+    "-np",
     "--draft",
     "--mtp",
     "--mmproj",
@@ -426,6 +435,9 @@ pub struct Args {
     pub cache: CachePolicy,
     /// `--slot-save-path`: the directory the cache files and slot files go to; `None` keeps none.
     pub slot_save_path: Option<PathBuf>,
+    /// `--parallel` (`-np`): the slots that take the session in turns, as given; `None` without
+    /// the flag ([`Args::slot_count`]).
+    pub parallel: Option<usize>,
     /// `--draft`: which draft the server runs beside the session.
     pub draft: Option<Draft>,
     /// `--mtp`: the sidecar of `--draft mtp`.
@@ -470,14 +482,22 @@ impl Args {
         Ok(())
     }
 
-    /// The server's slots: one, since the session is one sequence; the queue depth `--queue-depth`
-    /// gave, and the cache time to live `--cache-ttl` gave ([`CachePolicy::ttl`]), which drops the
-    /// sequence the slot holds, and the prompt cache's states ([`Args::cache`]), when they have
-    /// idled that long. The one place the three `bloomery-serve-metal` starts read the options from.
+    /// The slots a start serves: the `--parallel` count, one without the flag.
+    #[must_use]
+    pub fn slot_count(&self) -> usize {
+        self.parallel.unwrap_or(1)
+    }
+
+    /// The server's slots: the `--parallel` count, which the start gives the session in turns
+    /// (`serve::SwapEngine`, one when the flag is not given: the session is one sequence); the
+    /// queue depth `--queue-depth` gave, and the cache time to live `--cache-ttl` gave
+    /// ([`CachePolicy::ttl`]), which drops the sequence a slot holds, and the prompt cache's
+    /// states ([`Args::cache`]), when they have idled that long. The one place the three
+    /// `bloomery-serve-metal` starts read the options from.
     #[must_use]
     pub fn slots(&self) -> serve::SlotConfig {
         serve::SlotConfig {
-            parallel: 1,
+            parallel: self.slot_count(),
             queue_depth: self.queue_depth,
             cache_ttl: self.cache.ttl(),
             ..serve::SlotConfig::default()
@@ -510,6 +530,7 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
         script_filter: None,
         cache: CachePolicy::default(),
         slot_save_path: None,
+        parallel: None,
         draft: None,
         mtp: None,
         width: WidthMode::Cost,
@@ -539,6 +560,12 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
             s if flag::SCRIPT.contains(&s) => script.add(f, &val()?).map_err(usage)?,
             c if flag::CACHE.contains(&c) => a.cache.add(f, &val()?).map_err(usage)?,
             "--slot-save-path" => a.slot_save_path = Some(val()?.into()),
+            "--parallel" | "-np" => {
+                a.parallel = match flag::number(f, &val()?).map_err(usage)? {
+                    0 => return Err(usage(format!("{f} 0: at least one slot"))),
+                    slots => Some(slots),
+                };
+            }
             "--draft" => match val()?.as_str() {
                 "mtp" => a.draft = Some(Draft::Mtp),
                 "lookup" => a.draft = Some(Draft::Lookup),
@@ -748,8 +775,6 @@ mod tests {
     fn the_flags_this_server_cannot_honour_are_refused_by_name() {
         for (flags, why) in [
             ("--place a", "unified memory"),
-            ("--parallel 2", "one slot"),
-            ("-np 2", "one slot"),
             ("-ngl 99", "every layer"),
             ("--n-gpu-layers 99", "every layer"),
         ] {
@@ -761,6 +786,41 @@ mod tests {
         }
         let e = parsed("--hf o/r --embd-model x").unwrap_err();
         assert_eq!(e.message, "unknown flag --embd-model");
+    }
+
+    /// `--parallel N` and `-np N` ask N slots that take the session in turns: the count reaches the
+    /// server's slot config, the last of two flags wins, and no flag is one slot, as before the
+    /// flag. A count of 0, a value that is no number and a flag with no value are refused by name
+    /// in the usage class. Mutants: `--parallel` left in the refused list; `slots` reading a
+    /// constant; a count of 0 taken.
+    #[test]
+    fn parallel_asks_slots_in_turns_and_refuses_what_is_no_count_of_slots() {
+        for (flags, want) in [
+            ("--port 0", 1),
+            ("--parallel 1", 1),
+            ("--parallel 2", 2),
+            ("-np 3", 3),
+            ("--parallel 2 -np 4", 4),
+        ] {
+            let slots = parsed(&format!("--hf o/r {flags}")).expect(flags).slots();
+            assert_eq!(slots.parallel, want, "{flags}");
+        }
+        for (flags, why) in [
+            ("--parallel 0", "at least one slot"),
+            ("-np 0", "at least one slot"),
+            ("--parallel x", "invalid digit"),
+            ("-np -1", "invalid digit"),
+            ("--parallel", "needs a value"),
+        ] {
+            let e = parsed(&format!("--hf o/r {flags}")).unwrap_err();
+            assert_eq!(e.code, Code::Usage, "{flags}");
+            let flag = flags.split_whitespace().next().expect("a flag");
+            assert!(e.message.starts_with(flag), "{flags}: {}", e.message);
+            assert!(e.message.contains(why), "{flags}: {}", e.message);
+        }
+        // The agent scan takes the count as the flag's value, wherever the flag stands.
+        let (_, rest) = take_agent(&line("--parallel 2 --json -np 3")).expect("taken");
+        assert_eq!(rest, line("--parallel 2 -np 3"));
     }
 
     /// The cache flags are `serve::cachepolicy`'s: `--checkpoint-budget` and `--cache-ram` are taken

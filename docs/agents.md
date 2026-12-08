@@ -40,8 +40,9 @@ codes), and differs in these:
 
 - The models are the rows of [mac.md's table](mac.md#which-files-run): MLX folders and GGUF files of the Qwen, LFM,
   Inkling and Ornith families. A row that is "runs, unverified" starts only when named (`--model NAME:VARIANT`).
-- There is no placement. The model sits in the Mac's unified memory, in one slot: `place` is `unified`, `slots` 1 and
-  `paged` 0, and `machine.class` is `apple` with one `cards` entry (`cc` is `null`). Its `free` is the GPU working set
+- There is no placement. The model sits in the Mac's unified memory, in one session (`--parallel N` shares it between N
+  slots in turns, see [mac.md](mac.md#what-it-does-and-does-not-do-yet)): `place` is `unified`, `slots` 1 in a pick (the
+  `ready` event's `slots` is the `--parallel` count) and `paged` 0, and `machine.class` is `apple` with one `cards` entry (`cc` is `null`). Its `free` is the GPU working set
   less what the process holds, capped by the host's available memory, and a row is judged against it.
 - Available memory has one definition: the host's free and inactive pages, as its statistics count them. The cap in
   `cards[].free` and `machine.host.room` are the same reading. A reading that fails ends the command with exit 1
@@ -72,7 +73,7 @@ codes), and differs in these:
   and a start alike, before the pick.
 - A start by name follows `main` of each repo: there is no `--revision`, and the `start` of a dry run replays the row,
   not a commit.
-- `--place`, `--parallel` and `-ngl` are refused: exit 64 and an `error` event whose `next` is `["--help"]`.
+- `--place` and `-ngl` are refused: exit 64 and an `error` event whose `next` is `["--help"]`.
 - An offline start (`HF_HUB_OFFLINE=1`) with a folder row the cache holds in part is `offline-uncached`, and a pick
   with no other row ends 74 (`network`), not 65.
 

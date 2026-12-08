@@ -87,15 +87,15 @@ pub fn fit_at(
     let checked = check(split, ctx)
         .checked_or_first()
         .map_err(|e| Unfit::Unsupported(format!("{}: {e}", model.display())))?;
-    let held_bytes = checked
+    let bytes = checked
         .bytes_at(CHECKPOINT_EVERY)
-        .map_err(|e| Unfit::Unsupported(format!("{}: {e}", model.display())))?
-        .held()
-        .requested;
+        .map_err(|e| Unfit::Unsupported(format!("{}: {e}", model.display())))?;
+    let held_bytes = bytes.held().requested;
     match room::room(&File(split), &checked, CHECKPOINT_EVERY, free) {
         Ok(()) => Ok(Fits {
             ctx,
             held_bytes,
+            seq_bytes: bytes.sequence(),
             unasked,
         }),
         Err(e) => Err(Unfit::NoFit {

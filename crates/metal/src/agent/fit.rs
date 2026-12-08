@@ -12,7 +12,7 @@ use gguf::Split;
 use serve::exit::Code;
 
 use super::refuse::Refusal;
-use crate::plan::open_plan_header;
+use crate::plan::{Unasked, open_plan_header};
 use crate::session::room::{self, SessionBytes};
 
 pub use crate::plan::{Fits, Unfit};
@@ -39,6 +39,10 @@ pub struct Wants {
     /// names them in ([`super::flags::ImageBounds::named`]); they bound the tower of a family that
     /// takes images, so a family that takes none refuses them. `None` asks for no bound.
     pub bounds: Option<&'static str>,
+    /// `--parallel`: the slots that take the session in turns, as given (none, or 1: the one slot
+    /// of every start before the flag). Each slot's state waits parked on the host while another
+    /// has the session, so the room must hold the states ([`parked`]).
+    pub parallel: Option<usize>,
 }
 
 impl Wants {
@@ -129,6 +133,38 @@ fn refuse_cache(
     }
 }
 
+/// `--parallel` of `slots` held against what a family `takes`: the slots take the session in
+/// turns, and a turn parks the state the session leaves as the byte form of its sequence, so a
+/// family whose session keeps none serves one slot. The words, where it does not; the caller names
+/// the file and gives the class (the usage class).
+///
+/// # Errors
+/// The refusal's words.
+pub fn refuse_turns(named: &str, takes: crate::arch::Takes, slots: usize) -> Result<(), String> {
+    if slots > 1 && !takes.cache {
+        return Err(format!(
+            "--parallel {slots}: a {named} file serves one slot on Metal: the slots take the session \
+             in turns, parking each slot's sequence as its byte form, which its session has none of"
+        ));
+    }
+    Ok(())
+}
+
+/// [`refuse_turns`] for the file at `path` of the family `named`, as the plan's check of a start:
+/// the usage class, naming the file.
+///
+/// # Errors
+/// [`Unfit::Usage`].
+fn refuse_slots(
+    path: &Path,
+    named: &str,
+    takes: crate::arch::Takes,
+    wants: &Wants,
+) -> Result<(), Unfit> {
+    refuse_turns(named, takes, wants.parallel.unwrap_or(1))
+        .map_err(|why| Unfit::Usage(format!("{}: {why}", path.display())))
+}
+
 /// What the file at `path` asks of the Mac under `wants` (its `ctx` unasked: the open's default
 /// under `cap`), against `free` bytes of room: the device's less the image tower's
 /// ([`Wants::room_in`], the caller's to take). A GGUF's first shard or a checkpoint folder, read
@@ -164,6 +200,7 @@ pub fn of_path(path: &Path, wants: &Wants, cap: usize, free: u64) -> Result<Fits
         )));
     }
     refuse_cache(path, named, takes, wants)?;
+    refuse_slots(path, named, takes, wants)?;
     if let Some(value) = wants.mx8
         && !takes.mx8
     {
@@ -173,7 +210,211 @@ pub fn of_path(path: &Path, wants: &Wants, cap: usize, free: u64) -> Result<Fits
             bloomery_levers::METAL_MX8
         )));
     }
-    crate::arch::fit_at(split, path, wants.ctx, cap, free)
+    fit_slots(
+        split,
+        path,
+        wants.ctx,
+        cap,
+        free,
+        wants.parallel.unwrap_or(1),
+    )
+}
+
+/// The fit of the file `split` for a start of `slots` slots: the family's fit at `asked` cache
+/// rows (unasked: the default under `cap`, cut to the room the load asks) held to `free` bytes,
+/// then the room the slots' parked states ask ([`parked`]) out of what the load leaves. The one
+/// owner of the slots' share of a fit: the plan of a start ([`of_path`]) and the open of a start
+/// ([`at_open`]) both read it, so they agree on the rows.
+///
+/// - With no `--ctx` the rows are cut until the load and the states fit, as the load alone is cut
+///   to the room; the cut is stamped as the unasked rule's ([`Fits::unasked`]), so the start names
+///   it. A room no count of rows holds the states in is refused by name.
+/// - With an asked `--ctx` that the states do not fit, the refusal names the most slots that fit
+///   at that count and the most rows that hold the slots, `--ctx R` offered.
+///
+/// One slot parks nothing and is the family's fit as it is. The room the load itself lacks is the
+/// family's refusal, its offer of rows narrowed to the rows that hold the states too.
+///
+/// # Errors
+/// [`Unfit`], in the class a start ends in.
+fn fit_slots(
+    split: &Split,
+    path: &Path,
+    asked: Option<usize>,
+    cap: usize,
+    free: u64,
+    slots: usize,
+) -> Result<Fits, Unfit> {
+    let fit = |rows| crate::arch::fit_at(split, path, rows, cap, free);
+    let first = fit(asked);
+    if slots <= 1 {
+        return first;
+    }
+    let states = |at: &Fits| parked(free.saturating_sub(at.held_bytes), at.seq_bytes, 0, slots);
+    // The load and the states hold up to some count of rows and not past it: every class that
+    // scales with the rows never shrinks as they grow.
+    let holds = |rows: usize| fit(Some(rows)).is_ok_and(|at| states(&at).is_ok());
+    match first {
+        Ok(at) => {
+            let Err(many) = states(&at) else {
+                return Ok(at);
+            };
+            match (asked, largest_below(at.ctx, holds)) {
+                (None, Some(rows)) => {
+                    let cut = fit(Some(rows))?;
+                    Ok(Fits {
+                        unasked: at.unasked.map(|u| Unasked { ctx: rows, ..u }),
+                        ..cut
+                    })
+                }
+                (_, largest_ctx) => {
+                    let tail = match largest_ctx {
+                        Some(rows) => format!("; --ctx {rows} holds {slots} slots"),
+                        None => format!("; no --ctx holds {slots} slots"),
+                    };
+                    Err(Unfit::NoFit {
+                        message: format!("{}: {}{tail}", path.display(), many.words(at.ctx)),
+                        need: Some(at.held_bytes.saturating_add(many.need())),
+                        largest_ctx,
+                    })
+                }
+            }
+        }
+        // The load alone does not fit: the rows offered are the ones that hold the states too.
+        Err(Unfit::NoFit {
+            message,
+            need,
+            largest_ctx,
+        }) => Err(Unfit::NoFit {
+            message,
+            need,
+            largest_ctx: largest_ctx.and_then(|most| largest_below(most.saturating_add(1), holds)),
+        }),
+        Err(other) => Err(other),
+    }
+}
+
+/// The slack a parked state takes beyond the sequence's own bytes ([`Fits::seq_bytes`]): its
+/// header and the rows a draft waits on. A header is under a kilobyte and a draft's waiting rows
+/// at most a pass's rows of the hidden width in f32 [derived], so one MiB holds them.
+pub const PARK_SLACK: u64 = 1 << 20;
+
+/// What `--parallel N` takes of the room the load left: N slots over a session that holds one
+/// sequence give it in turns, and the state of a slot the session left waits parked on the host
+/// (`serve::Park::States`). Taken before the prompt cache's budget: the parked states and the
+/// cache must not both count the same bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parked {
+    /// The slots.
+    pub slots: usize,
+    /// The bytes one parked state takes at most: the sequence's at the open's rows, a draft's
+    /// side and [`PARK_SLACK`].
+    pub per_slot: u64,
+    /// The parked states' budget: every slot's state at its most, since a turn parks the state
+    /// it leaves before it takes its successor's out of the table. 0 for one slot, which parks
+    /// nothing.
+    pub budget: u64,
+    /// What the room leaves the prompt cache's rule after the parked states.
+    pub left: u64,
+}
+
+impl Parked {
+    /// The start line for a start of several slots: the words the slots, the park budget and what
+    /// is left for the prompt cache are read from.
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!(
+            "bloomery-serve-metal: slots {}, in turns (one sequence on the session, the others \
+             parked): park budget {} bytes ({} states of up to {} bytes each), taken from the \
+             room before the prompt cache; {} bytes left for the cache's rule",
+            self.slots, self.budget, self.slots, self.per_slot, self.left
+        )
+    }
+}
+
+/// `--parallel N` slots the room cannot hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooMany {
+    pub slots: usize,
+    pub per_slot: u64,
+    /// The room the load left.
+    pub left: u64,
+    /// The most slots that fit at these rows: 1 where not even two do.
+    pub largest: usize,
+}
+
+impl TooMany {
+    /// The bytes the slots' parked states ask.
+    #[must_use]
+    pub fn need(&self) -> u64 {
+        self.per_slot.saturating_mul(self.slots as u64)
+    }
+
+    /// The refusal's words at `ctx` cache rows.
+    #[must_use]
+    pub fn words(&self, ctx: usize) -> String {
+        format!(
+            "--parallel {}: the slots take the session in turns and each slot's state waits \
+             parked on the host: {} states of up to {} bytes at --ctx {ctx} are {} bytes, and the \
+             room the load leaves is {} bytes; at most --parallel {} fits at this --ctx-size \
+             (fewer cache rows make each state smaller)",
+            self.slots,
+            self.slots,
+            self.per_slot,
+            self.need(),
+            self.left,
+            self.largest
+        )
+    }
+}
+
+/// The slots' share of the room: `slots` states of the sequence's `seq_bytes` and a draft's
+/// `side`, each with [`PARK_SLACK`], against `left`, the room the load left. One slot parks
+/// nothing and takes none of it. Pure: the four terms are the whole input.
+///
+/// # Errors
+/// [`TooMany`], naming the most slots that fit.
+pub fn parked(left: u64, seq_bytes: u64, side: u64, slots: usize) -> Result<Parked, TooMany> {
+    let per_slot = seq_bytes.saturating_add(side).saturating_add(PARK_SLACK);
+    if slots <= 1 {
+        return Ok(Parked {
+            slots: 1,
+            per_slot,
+            budget: 0,
+            left,
+        });
+    }
+    let budget = per_slot.saturating_mul(slots as u64);
+    if budget > left {
+        let fit = usize::try_from(left / per_slot).unwrap_or(usize::MAX);
+        return Err(TooMany {
+            slots,
+            per_slot,
+            left,
+            largest: fit.max(1),
+        });
+    }
+    Ok(Parked {
+        slots,
+        per_slot,
+        budget,
+        left: left - budget,
+    })
+}
+
+/// The largest count of rows below `rows` for which `holds` says yes, `holds` true up to some
+/// count and false past it; `None` when no count of at least 1 holds.
+fn largest_below(rows: usize, holds: impl Fn(usize) -> bool) -> Option<usize> {
+    let (mut low, mut high) = (0, rows);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if holds(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    (low >= 1).then_some(low)
 }
 
 /// What an open is judged at: the file's fit and the device's free bytes it was judged at, the
@@ -184,6 +425,9 @@ pub fn of_path(path: &Path, wants: &Wants, cap: usize, free: u64) -> Result<Fits
 pub struct Judged {
     fits: Fits,
     free: u64,
+    /// The slots the start serves ([`Wants::parallel`]); the rows were cut to hold their parked
+    /// states ([`fit_slots`]).
+    slots: usize,
 }
 
 impl Judged {
@@ -202,11 +446,44 @@ impl Judged {
         self.free.saturating_sub(self.fits.held_bytes)
     }
 
-    /// The line naming the room's cut of an unset `--ctx`; none when the default stands or a
-    /// count was asked.
+    /// The parked states of the start's slots, `side` bytes of a draft's side beside each, taken
+    /// out of the room the load left ([`parked`]); what remains is the prompt cache's to divide
+    /// ([`Parked::left`]). The rows were cut and judged for the states of the sequence alone
+    /// ([`fit_slots`]), so a refusal here is a draft's side the rows left no room for: `no-fit`,
+    /// naming the most slots that fit at these rows (it cannot name the rows that would hold the
+    /// side: the draft's bytes are known once it is open).
+    ///
+    /// # Errors
+    /// The refusal, naming the most slots that fit at these rows.
+    pub fn parked(&self, side: u64) -> Result<Parked, Refusal> {
+        parked(
+            self.left_after_load(),
+            self.fits.seq_bytes,
+            side,
+            self.slots,
+        )
+        .map_err(|many| {
+            Refusal::new(Code::NoFit, many.words(self.fits.ctx)).lacking(
+                self.fits.held_bytes.saturating_add(many.need()),
+                self.free,
+                None,
+            )
+        })
+    }
+
+    /// The bytes of the sequence at the rows served ([`Fits::seq_bytes`]).
+    #[must_use]
+    pub fn seq_bytes(&self) -> u64 {
+        self.fits.seq_bytes
+    }
+
+    /// The line naming the room's cut of an unset `--ctx`, the slots' parked states among what
+    /// the cut counts; none when the default stands or a count was asked.
     #[must_use]
     pub fn note(&self) -> Option<String> {
-        self.fits.unasked.and_then(|unasked| unasked.note())
+        self.fits
+            .unasked
+            .and_then(|unasked| unasked.note_slots(self.slots))
     }
 }
 
@@ -246,12 +523,13 @@ pub fn at_open(
     asked: Option<usize>,
     cap: usize,
 ) -> Result<Judged, Refusal> {
-    at_open_beside(split, model, asked, cap, 0)
+    at_open_beside(split, model, asked, cap, 0, 1)
 }
 
 /// [`at_open`] with `beside` bytes of the device's room taken first by what the session serves
 /// beside it (the image tower, [`crate::vision::seat::device_bytes`]): the session is judged at
-/// what is left.
+/// what is left; and for `slots` slots that take it in turns, whose parked states take their room
+/// out of what the load leaves ([`fit_slots`]: an unset count of rows is cut to hold them too).
 ///
 /// # Errors
 /// As [`at_open`].
@@ -261,8 +539,9 @@ pub fn at_open_beside(
     asked: Option<usize>,
     cap: usize,
     beside: u64,
+    slots: usize,
 ) -> Result<Judged, Refusal> {
-    at_open_with(split, model, asked, cap, || {
+    at_open_with(split, model, asked, cap, slots, || {
         crate::plan::device_room().map(|d| room_beside(d.free, beside))
     })
 }
@@ -273,6 +552,7 @@ fn at_open_with(
     model: &Path,
     asked: Option<usize>,
     cap: usize,
+    slots: usize,
     read: impl FnOnce() -> Result<u64, String>,
 ) -> Result<Judged, Refusal> {
     let free = read().map_err(|e| {
@@ -282,9 +562,8 @@ fn at_open_with(
         )
     })?;
     // A room that cannot hold the file says the bytes it took, the room and the context that holds.
-    let fits =
-        crate::arch::fit_at(split, model, asked, cap, free).map_err(|e| e.refusal_at(free))?;
-    Ok(Judged { fits, free })
+    let fits = fit_slots(split, model, asked, cap, free, slots).map_err(|e| e.refusal_at(free))?;
+    Ok(Judged { fits, free, slots })
 }
 
 #[cfg(test)]
@@ -574,7 +853,7 @@ mod tests {
         let (path, header) = synthetic(&dir);
         let split = header.split();
         let held = |rows: usize| {
-            at_open_with(split, &path, Some(rows), 4096, || Ok(u64::MAX))
+            at_open_with(split, &path, Some(rows), 4096, 1, || Ok(u64::MAX))
                 .expect("the rows hold")
                 .fits
                 .held_bytes
@@ -585,7 +864,7 @@ mod tests {
         // The room the cut fills to within a fraction of a row, as a census leaves it.
         let free = held(rows) + row / 4;
         let mut reads = 0;
-        let judged = at_open_with(split, &path, None, 4096, || {
+        let judged = at_open_with(split, &path, None, 4096, 1, || {
             reads += 1;
             Ok(free)
         })
@@ -616,7 +895,7 @@ mod tests {
         let (path, header) = synthetic(&dir);
         let split = header.split();
         let held = |rows: usize| {
-            at_open_with(split, &path, Some(rows), 4096, || Ok(u64::MAX))
+            at_open_with(split, &path, Some(rows), 4096, 1, || Ok(u64::MAX))
                 .expect("the rows hold")
                 .fits
                 .held_bytes
@@ -624,7 +903,7 @@ mod tests {
         let rows = 48;
         // A byte short of one more row: the most room the cut can leave.
         let free = held(rows + 1) - 1;
-        let judged = at_open_with(split, &path, None, 4096, || Ok(free)).expect("the cut");
+        let judged = at_open_with(split, &path, None, 4096, 1, || Ok(free)).expect("the cut");
         assert_eq!(judged.ctx(), rows, "the cut leaves a byte short of one row");
         let asked = held(rows);
         assert!(asked <= free && free - asked < asked, "{asked} {free}");
@@ -665,13 +944,13 @@ mod tests {
         let (path, header) = synthetic(&dir);
         let split = header.split();
         let held = |rows: usize| {
-            at_open_with(split, &path, Some(rows), 4096, || Ok(u64::MAX))
+            at_open_with(split, &path, Some(rows), 4096, 1, || Ok(u64::MAX))
                 .expect("the rows hold")
                 .fits
                 .held_bytes
         };
         let free = held(1_000) - 1;
-        let refused = at_open_with(split, &path, Some(1_000), 4096, || Ok(free))
+        let refused = at_open_with(split, &path, Some(1_000), 4096, 1, || Ok(free))
             .expect_err("a count the free bytes cannot hold");
         assert_eq!(refused.code, Code::NoFit, "{refused}");
         assert_eq!(refused.code.status(), 80);
@@ -683,7 +962,7 @@ mod tests {
             (held(1_000), free, Some(999))
         );
 
-        let unread = at_open_with(split, &path, None, 4096, || Err("no census".to_owned()))
+        let unread = at_open_with(split, &path, None, 4096, 1, || Err("no census".to_owned()))
             .expect_err("no free bytes");
         assert_eq!(unread.code, Code::Refused);
         assert!(
@@ -695,6 +974,362 @@ mod tests {
         fs::remove_dir_all(dir).expect("cleaned");
     }
 
+    /// The slots' parked states take their room before the prompt cache's rule reads what is left:
+    /// one slot takes none; N slots take N states of the sequence's bytes, a draft's side and the
+    /// slack each (a turn parks the state it leaves before it takes the next one's out, so every
+    /// slot's state is in the table at once); the cache's default budget then reads the room less
+    /// that, so the two never count the same bytes. Mutants: the budget N - 1 states; the side or
+    /// the slack left out; the room handed on whole.
+    #[test]
+    fn the_parked_states_take_their_room_before_the_prompt_cache() {
+        const GIB: u64 = 1 << 30;
+        let one = parked(10 * GIB, 2 * GIB, 0, 1).expect("one slot");
+        assert_eq!((one.slots, one.budget, one.left), (1, 0, 10 * GIB));
+        let two = parked(10 * GIB, 2 * GIB, 0, 2).expect("two slots");
+        assert_eq!(two.per_slot, 2 * GIB + PARK_SLACK);
+        assert_eq!(two.budget, 2 * two.per_slot);
+        assert_eq!(two.left, 10 * GIB - two.budget);
+        let drafted = parked(10 * GIB, 2 * GIB, 64 << 20, 2).expect("two slots");
+        assert_eq!(drafted.per_slot, 2 * GIB + (64 << 20) + PARK_SLACK);
+        // The cache's rule reads what the states left: the states and half of the cache's room
+        // are no more than the room.
+        let cache = |left| crate::agent::cacheram::budget(128 * GIB, left, 8 * GIB).bytes;
+        assert!(cache(two.left) < cache(10 * GIB));
+        assert!(two.budget + 2 * cache(two.left) <= 10 * GIB);
+        // The room that holds exactly N states holds them; a byte less names the most that fit.
+        let exact = 3 * (2 * GIB + PARK_SLACK);
+        assert_eq!(parked(exact, 2 * GIB, 0, 3).expect("exactly").left, 0);
+        let short = parked(exact - 1, 2 * GIB, 0, 3).unwrap_err();
+        assert_eq!((short.slots, short.largest, short.left), (3, 2, exact - 1));
+        assert_eq!(short.need(), exact);
+        // Not even two fit: one always does.
+        assert_eq!(parked(GIB, 2 * GIB, 0, 2).unwrap_err().largest, 1);
+        assert_eq!(parked(0, 2 * GIB, 0, 2).unwrap_err().largest, 1);
+    }
+
+    /// A start's refusal of slots the room cannot hold is `no-fit`, naming the flag, the states'
+    /// bytes against the room, the most slots that fit and the cache rows; a room that holds them
+    /// hands on what is left. Mutants: the class `refused`; the largest left out.
+    #[test]
+    fn slots_the_room_cannot_hold_are_refused_by_name_with_the_most_that_fit() {
+        let judged = |slots, free, held_bytes, seq_bytes| Judged {
+            fits: Fits {
+                ctx: 32768,
+                held_bytes,
+                seq_bytes,
+                unasked: None,
+            },
+            free,
+            slots,
+        };
+        let seven = judged(7, 10_000_000_000, 4_000_000_000, 1_000_000_000);
+        let e = seven.parked(0).unwrap_err();
+        assert_eq!(e.code, Code::NoFit);
+        for words in [
+            "--parallel 7",
+            "7 states of up to 1001048576 bytes at --ctx 32768",
+            "the room the load leaves is 6000000000 bytes",
+            "at most --parallel 5 fits",
+        ] {
+            assert!(e.message.contains(words), "{words}: {}", e.message);
+        }
+        let five = judged(5, 10_000_000_000, 4_000_000_000, 1_000_000_000);
+        let ok = five.parked(0).expect("five fit");
+        assert_eq!(ok.left, 6_000_000_000 - 5 * 1_001_048_576);
+        assert!(ok.line().contains("slots 5, in turns"), "{}", ok.line());
+        assert!(
+            ok.line()
+                .contains(&format!("park budget {} bytes", ok.budget)),
+            "{}",
+            ok.line()
+        );
+        // A draft's side counts: the same five slots with 250 MB of side a state do not.
+        assert!(five.parked(250_000_000).is_err());
+        // One slot is never refused, whatever the room.
+        assert_eq!(
+            judged(1, 0, 4_000_000_000, 1 << 40)
+                .parked(0)
+                .expect("one")
+                .budget,
+            0
+        );
+    }
+
+    /// `--parallel N` of a family whose session keeps no byte form of its sequence is refused by
+    /// name in the usage class, naming the flag, the family and the file: the slots park their
+    /// sequences as that form. One slot, or a family that keeps one, is refused nothing. Every row
+    /// of [`crate::arch`] keeps one today, so the test hands it a [`crate::arch::Takes`] of its
+    /// own. Mutants: `takes.cache` read the wrong way; the count compared with `>= 1`; the guard
+    /// dropped.
+    #[test]
+    fn slots_of_a_family_with_no_byte_form_of_its_sequence_are_refused_by_name() {
+        let no_form = crate::arch::Takes {
+            cache: false,
+            ..crate::arch::DEFAULT
+        };
+        let path = Path::new("/models/fake.gguf");
+        let wants = |parallel| Wants {
+            parallel,
+            ..Wants::default()
+        };
+        let refused = refuse_slots(path, "fake", no_form, &wants(Some(2))).unwrap_err();
+        assert_eq!(refused.code(), Code::Usage, "{refused}");
+        for words in [
+            "/models/fake.gguf",
+            "--parallel 2",
+            "a fake file serves one slot",
+            "byte form",
+        ] {
+            assert!(refused.to_string().contains(words), "{words}: {refused}");
+        }
+        assert_eq!(
+            refuse_turns("fake", no_form, 3).unwrap_err(),
+            "--parallel 3: a fake file serves one slot on Metal: the slots take the session in \
+             turns, parking each slot's sequence as its byte form, which its session has none of"
+        );
+        for one in [None, Some(1)] {
+            assert!(
+                refuse_slots(path, "fake", no_form, &wants(one)).is_ok(),
+                "{one:?}"
+            );
+        }
+        assert!(refuse_turns("fake", no_form, 1).is_ok());
+        assert!(refuse_turns("fake", crate::arch::DEFAULT, 8).is_ok());
+        assert!(
+            crate::arch::FAMILIES.iter().all(|f| f.cache),
+            "every row keeps a byte form: the refusal is held on a family of the test's own"
+        );
+    }
+
+    /// What `--parallel 2` asks of a synthetic file at `rows` cache rows: the session's bytes and
+    /// the two parked states', the figure the cut and the refusal hold to `free`.
+    fn need_of(at: &Fits, slots: u64) -> u64 {
+        at.held_bytes + slots * (at.seq_bytes + PARK_SLACK)
+    }
+
+    /// With no `--ctx`, `--parallel N` cuts the rows until the load and the N parked states fit:
+    /// the start is not refused at the default for lack of the states' room, it opens at the
+    /// largest rows whose session and states fit, one more row does not, and the cache the plan of
+    /// one slot would take (the rows that fill the room) is more. The parked states fit the rows
+    /// the cut left. Mutant: the cut left to the load's room alone (the unasked rule of one slot).
+    #[test]
+    fn slots_with_no_ctx_cut_the_rows_until_the_load_and_the_states_fit() {
+        let dir = scratch("slots-cut");
+        let (path, _) = synthetic(&dir);
+        let at = |ctx: Option<usize>, parallel: Option<usize>, free: u64| {
+            of_path(
+                &path,
+                &Wants {
+                    ctx,
+                    parallel,
+                    ..Wants::default()
+                },
+                4096,
+                free,
+            )
+        };
+        let rows = 48;
+        let (a, b) = (
+            at(Some(rows), None, u64::MAX).expect("rows hold"),
+            at(Some(rows + 1), None, u64::MAX).expect("one more holds"),
+        );
+        let per_row = (b.held_bytes - a.held_bytes) + 2 * (b.seq_bytes - a.seq_bytes);
+        assert!(
+            per_row >= 4,
+            "a row costs bytes in the load and in each state: {per_row}"
+        );
+        // The room the cut fills to within a fraction of a row.
+        let free = need_of(&a, 2) + per_row / 4;
+        let cut = at(None, Some(2), free)
+            .expect("no --ctx: the rows are cut until the load and the two states fit");
+        assert_eq!(cut.ctx, rows, "the largest rows that hold both");
+        assert!(
+            need_of(&cut, 2) <= free,
+            "the states fit what the load left"
+        );
+        assert!(need_of(&b, 2) > free, "one more row would not");
+        assert!(
+            parked(free - cut.held_bytes, cut.seq_bytes, 0, 2).is_ok(),
+            "the states' own rule agrees"
+        );
+        let unasked = cut.unasked.expect("the cut is named");
+        assert_eq!((unasked.ctx, unasked.default), (rows, 4096));
+        // One slot, or the flag unset or 1, takes the room the load alone leaves: the rows that
+        // fill it, which is past the cut.
+        for one in [None, Some(1)] {
+            let alone = at(None, one, free).expect("one slot");
+            assert!(alone.ctx > cut.ctx, "{one:?}: {} rows", alone.ctx);
+        }
+        fs::remove_dir_all(dir).expect("cleaned");
+    }
+
+    /// With an asked `--ctx` the slots are refused by name: `no-fit`, naming the flag, the most
+    /// slots that fit at that count and the most rows that hold N, `--ctx R` offered. That count
+    /// starts and one more row is refused; where no count of rows holds N the refusal offers none
+    /// and says so. Mutant: the offer left out, or the largest rows searched over the load alone.
+    #[test]
+    fn slots_with_an_asked_ctx_that_cannot_hold_them_are_refused_with_the_rows_that_do() {
+        let dir = scratch("slots-asked");
+        let (path, _) = synthetic(&dir);
+        let at = |ctx: Option<usize>, parallel: usize, free: u64| {
+            of_path(
+                &path,
+                &Wants {
+                    ctx,
+                    parallel: Some(parallel),
+                    ..Wants::default()
+                },
+                4096,
+                free,
+            )
+        };
+        let rows = 48;
+        let (a, b) = (
+            at(Some(rows), 1, u64::MAX).expect("rows hold"),
+            at(Some(rows + 1), 1, u64::MAX).expect("one more holds"),
+        );
+        let per_row = (b.held_bytes - a.held_bytes) + 2 * (b.seq_bytes - a.seq_bytes);
+        let free = need_of(&a, 2) + per_row / 4;
+        // Rows the load holds and the states do not: the slots are refused, by name.
+        let load_holds = at(Some(100), 1, free).expect("the load alone holds 100 rows");
+        assert_eq!(load_holds.ctx, 100);
+        let refused = at(Some(100), 2, free).expect_err("100 rows with two states");
+        assert_eq!(refused.code(), Code::NoFit, "{refused}");
+        assert_eq!(refused.ctx_offer(), Some(rows), "{refused}");
+        assert_eq!(refused.refusal().next, [["--ctx", "48"]]);
+        for words in [
+            "--parallel 2",
+            "at most --parallel",
+            "--ctx 48 holds 2 slots",
+        ] {
+            assert!(refused.to_string().contains(words), "{words}: {refused}");
+        }
+        // Rows the load itself does not hold offer the rows that hold both, not the load's.
+        let past = at(Some(4096), 2, free).expect_err("4096 rows past the load");
+        assert_eq!(
+            (past.code(), past.ctx_offer()),
+            (Code::NoFit, Some(rows)),
+            "{past}"
+        );
+        assert_eq!(past.refusal().next, [["--ctx", "48"]]);
+        assert_eq!(at(Some(rows), 2, free).expect("the offer starts").ctx, rows);
+        assert!(
+            at(Some(rows + 1), 2, free).is_err(),
+            "one more row does not"
+        );
+        // A room whose load fits at the rows asked and whose states do not at any: no offer.
+        let none = at(Some(rows), 1_000_000, free).expect_err("a million states");
+        assert_eq!(none.code(), Code::NoFit, "{none}");
+        assert_eq!(none.ctx_offer(), None, "{none}");
+        assert_eq!(none.refusal().next, [] as [[&str; 2]; 0]);
+        assert!(
+            none.to_string().contains("no --ctx holds 1000000 slots"),
+            "{none}"
+        );
+        // A load that does not fit the rows asked offers the rows that hold the load and the
+        // states, not the load's alone: a room that holds the load at 48 rows and no state's
+        // slack offers 48 for one slot and none for two.
+        let tight = a.held_bytes + (b.held_bytes - a.held_bytes) / 4;
+        let one = at(Some(4096), 1, tight).expect_err("a load past the room");
+        assert_eq!(
+            (one.code(), one.ctx_offer()),
+            (Code::NoFit, Some(rows)),
+            "{one}"
+        );
+        let two = at(Some(4096), 2, tight).expect_err("a load past the room");
+        assert_eq!((two.code(), two.ctx_offer()), (Code::NoFit, None), "{two}");
+        fs::remove_dir_all(dir).expect("cleaned");
+    }
+
+    /// The start's open reads the same cut as the plan: a start of `--parallel N` with no `--ctx`
+    /// is judged at the rows the plan's check cut to, its parked states fit what the load left
+    /// (`Judged::parked` is no refusal at the cut), the note names the cut and the slots, and the
+    /// census is read once; an asked count the states do not fit is refused with the rows that
+    /// hold them, as the plan refuses it. Mutant: `at_open_with` cutting for the load alone.
+    #[test]
+    fn a_start_of_slots_is_judged_at_the_rows_the_plan_cut() {
+        let dir = scratch("slots-open");
+        let (path, header) = synthetic(&dir);
+        let split = header.split();
+        let held = |rows: usize| {
+            of_path(
+                &path,
+                &Wants {
+                    ctx: Some(rows),
+                    ..Wants::default()
+                },
+                4096,
+                u64::MAX,
+            )
+            .expect("the rows hold")
+        };
+        let rows = 48;
+        let (a, b) = (held(rows), held(rows + 1));
+        let per_row = (b.held_bytes - a.held_bytes) + 2 * (b.seq_bytes - a.seq_bytes);
+        let free = need_of(&a, 2) + per_row / 4;
+        let mut reads = 0;
+        let judged = at_open_with(split, &path, None, 4096, 2, || {
+            reads += 1;
+            Ok(free)
+        })
+        .expect("a start of two slots with no --ctx");
+        assert_eq!(reads, 1);
+        let planned = of_path(
+            &path,
+            &Wants {
+                parallel: Some(2),
+                ..Wants::default()
+            },
+            4096,
+            free,
+        )
+        .expect("the plan's check of the same start");
+        assert_eq!(
+            judged.ctx(),
+            planned.ctx,
+            "the plan and the open agree on the rows"
+        );
+        assert_eq!(judged.ctx(), rows);
+        let states = judged
+            .parked(0)
+            .expect("the states fit what the load left at the cut");
+        assert_eq!(states.slots, 2);
+        // An asked count the states do not fit is refused at the open as the plan refuses it:
+        // `no-fit`, with the rows that hold the slots offered and their bytes said.
+        let refused = at_open_with(split, &path, Some(100), 4096, 2, || Ok(free))
+            .expect_err("100 rows with two states");
+        assert_eq!(refused.code, Code::NoFit, "{refused}");
+        assert_eq!(refused.next, [["--ctx", "48"]]);
+        let short = refused.short.expect("a lack of room says its bytes");
+        assert_eq!((short.room, short.ctx_fits), (free, Some(48)));
+        let note = judged.note().expect("the cut is named");
+        for words in [
+            "--ctx unset",
+            &format!("a cache of {rows} rows"),
+            "2 slots",
+            &free.to_string(),
+        ] {
+            assert!(note.contains(words), "{words}: {note}");
+        }
+        fs::remove_dir_all(dir).expect("cleaned");
+    }
+
+    /// The most rows that hold, searched below the count asked: monotone holds find the edge, no
+    /// row holding is `None`, and the count asked is never offered back.
+    #[test]
+    fn the_largest_count_of_rows_that_holds_is_found_below_the_asked() {
+        for edge in [1usize, 2, 777, 4095] {
+            assert_eq!(
+                largest_below(4096, |rows| rows <= edge),
+                Some(edge),
+                "{edge}"
+            );
+        }
+        assert_eq!(largest_below(4096, |_| false), None);
+        assert_eq!(largest_below(4096, |_| true), Some(4095));
+        assert_eq!(largest_below(1, |_| true), None);
+    }
+
     /// What the room leaves after the load is the judged figure less the plan's ask, and 0 where
     /// the ask passes it. Mutants: the ask left out of the subtraction; the subtraction not
     /// saturating.
@@ -704,9 +1339,11 @@ mod tests {
             fits: Fits {
                 ctx: 4096,
                 held_bytes,
+                seq_bytes: 0,
                 unasked: None,
             },
             free,
+            slots: 1,
         };
         assert_eq!(judged(10_000, 3_000).left_after_load(), 7_000);
         assert_eq!(judged(10_000, 10_000).left_after_load(), 0);
