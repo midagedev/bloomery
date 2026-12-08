@@ -66,6 +66,14 @@
 //!   after `k_serve`: a cache hit restores the entry's positions (`cache_n`) and prompts only the tail
 //!   (`prompt_n`) to the plain session's picks, a clear empties the cache, and a saved file loaded
 //!   by a restarted server restores.
+//! - `k_lookup`: speculative verify and partial-commit rollback (`Verify` over
+//!   the Inkling 2 session) and n-gram lookup (`runtime::Lookup` behind
+//!   `runtime::width::Choosing`): uncommitted calls (`step`, `pass`, `logits_row`,
+//!   `checkpoint`, `cut`, a second `verify`) and invalid commits (`0`, `> m`,
+//!   no pending verify) are refused by name; a 3-row scripted draft forcing
+//!   every commit outcome (`accepted = 1`, `2`, `3`, and plain step) and real
+//!   `Lookup` in `Fixed` and `Cost` modes generate the plain greedy run's ids
+//!   bit for bit.
 //! - `k_serve`: the server's engine over the session (`serve.rs`), last but `k_cache`, since
 //!   the engine takes the session: a prompt of the pin's ids repeated to 600
 //!   (two passes), a request extending it by the pin's first 20 ids, and one
@@ -80,18 +88,21 @@ use std::time::Instant;
 use bloomery_device::DeviceError;
 use bloomery_device::conformance::{Clause, Report, Verdict, why};
 use bloomery_metal::arch::inkling2::count::{self, Group, TokenCount};
-use bloomery_metal::arch::inkling2::{ProfileGroup, Session, Tap};
+use bloomery_metal::arch::inkling2::{ProfileGroup, Session, SessionError, Tap};
 use bloomery_metal::device::MetalDevice;
 use bloomery_metal::library::Library;
+use bloomery_metal::session::generate::{greedy, greedy_with};
+use bloomery_metal::session::pass::PassOut;
 use bloomery_metal::session::room::PAGE;
 use model_hf::ModelFile;
-use runtime::{Target, Want};
+use runtime::width::{Chosen, Mode as WidthMode, Wall};
+use runtime::{Advance, Draft, Lookup, Speculative, TapNeed, Target, Verify, Want};
 
 use super::mlx::{Pin, distance, parse_pin, pin_of};
 use super::{GATE, cache, flag, mlx_split, mutants, row, serve};
 
 /// The row's clauses, in the order they run.
-pub const NAMES: [&str; 12] = [
+pub const NAMES: [&str; 13] = [
     "k_routes",
     "k_logits",
     "k_greedy",
@@ -102,6 +113,7 @@ pub const NAMES: [&str; 12] = [
     "k_pass_pin",
     "k_carry",
     "k_ckpt",
+    "k_lookup",
     "k_serve",
     "k_cache",
 ];
@@ -1028,6 +1040,307 @@ fn k_count(session: &mut Session, paper: &Result<Paper, String>) -> Clause {
     )))
 }
 
+/// Tokens generated per prompt arm in [`k_lookup`].
+const LOOKUP_GEN: usize = 24;
+
+/// Another valid token id in `0..vocab` distinct from `id`.
+fn other_id(id: u32, vocab: usize) -> u32 {
+    let next = (id as usize + 1) % vocab;
+    u32::try_from(next).expect("vocab fits u32")
+}
+
+/// Scripted 2-token draft (`M = 3` verify rows) cycling through every commit outcome:
+/// - `turn 0`: two wrong proposals -> `accepted = 1` of 3 (restores 2 conv-ring slots)
+/// - `turn 1`: one right, one wrong -> `accepted = 2` of 3 (restores 1 conv-ring slot)
+/// - `turn 2`: two right proposals -> `accepted = 3` of 3 (full accept)
+/// - `turn 3`: zero proposals -> plain step
+struct ScriptedLookup<'a> {
+    want: &'a [u32],
+    vocab: usize,
+    emitted: usize,
+    pass: usize,
+}
+
+impl Draft<Session> for ScriptedLookup<'_> {
+    const WIDTH: usize = 2;
+    const TAPS: TapNeed = TapNeed::None;
+
+    fn begin(&mut self, _: &Session, _: &[u32], _: u32) -> Result<(), SessionError> {
+        self.emitted = 1;
+        self.pass = 0;
+        Ok(())
+    }
+
+    fn propose(&mut self, _: &mut Session, _: u32, out: &mut [u32]) -> Result<usize, SessionError> {
+        let turn = self.pass % 4;
+        self.pass += 1;
+        let (Some(&a), Some(&b)) = (self.want.get(self.emitted), self.want.get(self.emitted + 1))
+        else {
+            return Ok(0);
+        };
+        match turn {
+            0 => {
+                out[0] = other_id(a, self.vocab);
+                out[1] = other_id(b, self.vocab);
+                Ok(2)
+            }
+            1 => {
+                out[0] = a;
+                out[1] = other_id(b, self.vocab);
+                Ok(2)
+            }
+            2 => {
+                out[0] = a;
+                out[1] = b;
+                Ok(2)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    fn accept(
+        &mut self,
+        _: &mut Session,
+        _: &[u32],
+        _: &[u32],
+        accepted: usize,
+    ) -> Result<(), SessionError> {
+        self.emitted += accepted;
+        Ok(())
+    }
+
+    fn stepped(&mut self, _: &mut Session, _: u32, _: u32) -> Result<(), SessionError> {
+        self.emitted += 1;
+        Ok(())
+    }
+}
+
+/// `k_lookup`: verify/commit protocol refusals, scripted 3-row partial-commit rollback parity
+/// against plain greedy steps, and real `runtime::Lookup` parity in both `Fixed` and `Cost` modes.
+fn k_lookup(session: &mut Session) -> Clause {
+    let err = |e: SessionError| e.to_string();
+    session.verify_serves().map_err(err)?;
+    let ids = pin(session)?.ids;
+    if ids.len() < 16 {
+        return Err(format!(
+            "the pin holds {} ids; k_lookup needs at least 16",
+            ids.len()
+        ));
+    }
+    let prompt: Vec<u32> = ids[..16].repeat(4);
+    let vocab = session.vocab_cut();
+
+    // 1. Verify/commit protocol invariants and refusals on the live session.
+    session.reset().map_err(err)?;
+    let first = session.pass(&prompt, PassOut::Last).map_err(err)?.id;
+    let from = session.pos();
+    if from as usize != prompt.len() {
+        return Err(format!(
+            "pos after prompt is {from}, expected {}",
+            prompt.len()
+        ));
+    }
+    let wrong1 = other_id(first, vocab);
+    let wrong2 = other_id(wrong1, vocab);
+    let picks_a = Verify::verify(session, [first, wrong1, wrong2]).map_err(err)?;
+    if session.pos() != from + 3 {
+        return Err(format!(
+            "pos during pending verify is {}, expected {}",
+            session.pos(),
+            from + 3
+        ));
+    }
+    if session.step(first).is_ok() {
+        return Err("step succeeded while a verify was uncommitted".into());
+    }
+    if session.pass(&[first], PassOut::Last).is_ok() {
+        return Err("pass succeeded while a verify was uncommitted".into());
+    }
+    if session.logits_row().is_ok() {
+        return Err("logits_row succeeded while a verify was uncommitted".into());
+    }
+    if session.checkpoint().is_ok() {
+        return Err("checkpoint succeeded while a verify was uncommitted".into());
+    }
+    if session.cut(0).is_ok() {
+        return Err("cut succeeded while a verify was uncommitted".into());
+    }
+    if Verify::verify(session, [first, wrong1]).is_ok() {
+        return Err("nested verify succeeded while a verify was uncommitted".into());
+    }
+    if Verify::commit(session, 0).is_ok() {
+        return Err("commit(0) succeeded; must require 1..=m".into());
+    }
+    if Verify::commit(session, 4).is_ok() {
+        return Err("commit(4) succeeded for a 3-row verify".into());
+    }
+    Verify::commit(session, 1).map_err(err)?;
+    if session.pos() != from + 1 {
+        return Err(format!(
+            "pos after commit(1) of 3-row verify is {}, expected {}",
+            session.pos(),
+            from + 1
+        ));
+    }
+    if Verify::commit(session, 1).is_ok() {
+        return Err("commit succeeded with no pending verify".into());
+    }
+    // Bit-for-bit rollback proof for partial commit(1) and commit(2) of a 3-row verify:
+    // changing rejected verify rows must leave zero trace in the conv ring or next-step logits.
+    let second = picks_a[0];
+    session.step(second).map_err(err)?;
+    let logits_c1_a = session.logits_row().map_err(err)?.to_vec();
+
+    session.reset().map_err(err)?;
+    let _ = session.pass(&prompt, PassOut::Last).map_err(err)?;
+    let alt1 = other_id(wrong2, vocab);
+    let alt2 = other_id(alt1, vocab);
+    let _ = Verify::verify(session, [first, alt1, alt2]).map_err(err)?;
+    Verify::commit(session, 1).map_err(err)?;
+    session.step(second).map_err(err)?;
+    let logits_c1_b = session.logits_row().map_err(err)?.to_vec();
+    let c1_diff = logits_c1_a
+        .iter()
+        .zip(&logits_c1_b)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    if c1_diff > 0 {
+        return Err(format!(
+            "commit(1) of 3-row verify leaked rejected rows into next step: {c1_diff} of {} logits differ",
+            logits_c1_a.len()
+        ));
+    }
+
+    session.reset().map_err(err)?;
+    let _ = session.pass(&prompt, PassOut::Last).map_err(err)?;
+    let picks_c2 = Verify::verify(session, [first, second, wrong1]).map_err(err)?;
+    Verify::commit(session, 2).map_err(err)?;
+    let third = picks_c2[1];
+    session.step(third).map_err(err)?;
+    let logits_c2_a = session.logits_row().map_err(err)?.to_vec();
+
+    session.reset().map_err(err)?;
+    let _ = session.pass(&prompt, PassOut::Last).map_err(err)?;
+    let _ = Verify::verify(session, [first, second, alt2]).map_err(err)?;
+    Verify::commit(session, 2).map_err(err)?;
+    session.step(third).map_err(err)?;
+    let logits_c2_b = session.logits_row().map_err(err)?.to_vec();
+    let c2_diff = logits_c2_a
+        .iter()
+        .zip(&logits_c2_b)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    if c2_diff > 0 {
+        return Err(format!(
+            "commit(2) of 3-row verify leaked rejected row into next step: {c2_diff} of {} logits differ",
+            logits_c2_a.len()
+        ));
+    }
+
+    // 2. Plain greedy baseline.
+    session.reset().map_err(err)?;
+    let plain = greedy(session, &prompt, LOOKUP_GEN, &[], |_| {}).map_err(|e| e.to_string())?;
+    if plain.ids.len() != LOOKUP_GEN {
+        return Err(format!(
+            "plain greedy picked {} ids, expected {LOOKUP_GEN}",
+            plain.ids.len()
+        ));
+    }
+
+    // 3. Scripted 3-row verify forcing accepted = 1, 2, 3 and plain steps.
+    session.reset().map_err(err)?;
+    let mut spec: Speculative<ScriptedLookup<'_>, 3> = Speculative::new(ScriptedLookup {
+        want: &plain.ids,
+        vocab,
+        emitted: 0,
+        pass: 0,
+    });
+    let first = Advance::prompt(&mut spec, session, &prompt).map_err(err)?;
+    Advance::begin(&mut spec, session, &prompt, first).map_err(err)?;
+    let mut scripted = vec![first];
+    let mut outcomes = [0usize; 4]; // [kept 1 of 3, kept 2 of 3, kept 3 of 3, plain step]
+    while scripted.len() < LOOKUP_GEN {
+        let last = scripted[scripted.len() - 1];
+        let c = Advance::pass(&mut spec, session, last, &mut scripted).map_err(err)?;
+        match (c.proposed, c.kept) {
+            (true, 1) => outcomes[0] += 1,
+            (true, 2) => outcomes[1] += 1,
+            (true, 3) => outcomes[2] += 1,
+            (false, 1) => outcomes[3] += 1,
+            other => return Err(format!("scripted 3-row pass returned unexpected {other:?}")),
+        }
+    }
+    if scripted[..LOOKUP_GEN] != plain.ids[..] {
+        let at = scripted.iter().zip(&plain.ids).position(|(a, b)| a != b);
+        return Err(format!(
+            "scripted 3-row verify diverged from plain greedy at index {at:?}: got {:?}, want {:?}",
+            &scripted[..LOOKUP_GEN],
+            plain.ids
+        ));
+    }
+    let want_pos = u32::try_from(prompt.len() + scripted.len() - 1).expect("pos fits u32");
+    if session.pos() != want_pos {
+        return Err(format!(
+            "pos after scripted verify run is {}, expected {want_pos}",
+            session.pos()
+        ));
+    }
+    if outcomes.contains(&0) {
+        return Err(format!(
+            "scripted run missed an outcome (kept1, kept2, kept3, step) = {outcomes:?}"
+        ));
+    }
+
+    // 4. Real `runtime::Lookup` behind `runtime::width::Choosing` in Fixed and Cost modes.
+    let mut mode_notes = Vec::new();
+    let mut fixed_proposals = 0usize;
+    for mode in [WidthMode::Fixed, WidthMode::Cost] {
+        session.reset().map_err(err)?;
+        let draft = <Lookup as Chosen<Session>>::choosing_by(
+            Lookup::new(),
+            mode,
+            Lookup::RULE,
+            Wall::new(),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut window: Speculative<_, 2> = Speculative::new(draft);
+        let got = greedy_with(session, &mut window, &prompt, LOOKUP_GEN, &[], |_| {})
+            .map_err(|e| format!("lookup ({}): {e}", mode.word()))?;
+        if got.ids != plain.ids {
+            let at = got.ids.iter().zip(&plain.ids).position(|(a, b)| a != b);
+            return Err(format!(
+                "lookup ({}) diverged from plain greedy at index {at:?}: got {:?}, want {:?}",
+                mode.word(),
+                got.ids,
+                plain.ids
+            ));
+        }
+        let t = got.tally();
+        if mode == WidthMode::Fixed {
+            fixed_proposals = t.proposals;
+        }
+        mode_notes.push(format!(
+            "{}: proposals {}, accepted {}, partial {}, steps {}",
+            mode.word(),
+            t.proposals,
+            t.accepted,
+            t.partial,
+            t.steps
+        ));
+    }
+
+    Ok(Verdict::Noted(format!(
+        "uncommitted/invalid-commit refusals held; {LOOKUP_GEN} ids match plain greedy bit for bit \
+         across scripted 3-row commits (kept1={}, kept2={}, kept3={}, step={}) and real Lookup \
+         (fixed proposals={fixed_proposals}; {})",
+        outcomes[0],
+        outcomes[1],
+        outcomes[2],
+        outcomes[3],
+        mode_notes.join("; ")
+    )))
+}
+
 /// What `k_cache` asks of the Inkling 2 session (`cache::Seat`).
 struct Ink2;
 
@@ -1079,7 +1392,11 @@ pub fn run(
         println!("{GATE}: row inkling2 has no clause named {name}; its clauses are {NAMES:?}");
         return ExitCode::from(64);
     }
-    let path = match model_path() {
+    let path = match flag(args, "--model") {
+        Some(p) => Ok(PathBuf::from(p)),
+        None => model_path(),
+    };
+    let path = match path {
         Ok(p) => p,
         Err(e) => {
             println!("clause open: FAIL ({e})");
@@ -1201,6 +1518,7 @@ pub fn run(
             "k_pass_pin" => k_pass_pin(&mut session),
             "k_carry" => k_carry(&mut session),
             "k_ckpt" => k_ckpt(&mut session),
+            "k_lookup" => k_lookup(&mut session),
             "k_serve" | "k_cache" => continue,
             other => Err(format!("no clause named {other}")),
         };

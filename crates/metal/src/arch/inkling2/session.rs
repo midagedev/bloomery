@@ -30,24 +30,28 @@ use std::fmt;
 use std::ops::Range;
 
 use bloomery_device::fault::{Fault, FaultWord};
-use bloomery_device::{DeviceError, Stream};
+use bloomery_device::{DeviceError, Elems, Stream};
 use model_hf::ModelFile;
+use objc2_metal::MTLDevice;
 
 use runtime::prompt::PrefillMode;
 use runtime::seqstate::Kept;
 use runtime::stores::window_keep_runs;
+use runtime::width::WidthError;
 
 use super::arena::Arena;
-use super::check::{self, Checked, Refusal};
+use super::check::{self, CONV_CHANNELS, Checked, Refusal};
 use super::clock::{StepClock, Trace};
 use super::ops::Walk;
 use super::pass::{self as rows, Pass, PassBufs, PassRoutes};
 use super::plan::File;
 use super::profile::ProfileGroup;
 use crate::agent::fit::{Judged, room_at_open};
+use crate::buffer::MetalBuffer;
 use crate::checkpoint::{self, Checkpoints, Dst, Src};
 use crate::device::MetalDevice;
 use crate::encode::EncodeCount;
+use crate::handle::Handle;
 use crate::inkling2_geom::{HEAD, KV_HEADS};
 use crate::instance::{INKLING2_MINI, Instance};
 use crate::kernels::{Kernels, NvfpLayout};
@@ -72,6 +76,10 @@ const WHAT: &str = "inkling2 session";
 /// points of a long conversation; the budget grants the points a whole prompt
 /// takes and one more ([`runtime::seqstate::Price::budget`]).
 pub const CHECKPOINT_EVERY: u32 = 4096;
+
+/// Maximum verified rows in one speculative verify call (`taps - 1 = 3` so every verified row
+/// occupies a distinct conv-ring slot, allowing exact bit-for-bit rollback on partial accept).
+pub const VERIFY_ROWS: usize = 3;
 
 /// Why a session refused or failed.
 #[derive(Debug)]
@@ -113,6 +121,12 @@ impl std::error::Error for SessionError {}
 impl From<DeviceError> for SessionError {
     fn from(e: DeviceError) -> Self {
         SessionError::Device(e)
+    }
+}
+
+impl From<WidthError> for SessionError {
+    fn from(e: WidthError) -> Self {
+        refuse(e.to_string())
     }
 }
 
@@ -203,14 +217,29 @@ pub type Routes<'a> = &'a mut dyn FnMut(usize) -> Result<([u32; 8], [f32; 8]), S
 /// step forces one.
 pub type Inputs<'a> = &'a mut dyn FnMut(usize, usize) -> Result<Option<Vec<f32>>, String>;
 
+/// Metadata for a pending speculative verify awaiting [`Session::commit_rows`] (`1 <= accepted <= m <= taps - 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingVerify {
+    from: u32,
+    m: usize,
+}
+
 /// An Inkling 2 model, open on one stream.
 pub struct Session {
+    device: Handle<dyn MTLDevice>,
     stream: MetalStream,
     kernels: Kernels,
     checked: Checked,
     arena: Arena,
     /// The prompt pass's buffers.
     rows: PassBufs,
+    /// Lazy device picks buffer for speculative verify (`VERIFY_ROWS` entries).
+    verify_ids: Option<MetalBuffer<u32>>,
+    /// Reusable host snapshot of each visit's conv ring, lazily sized on first verify so partial
+    /// commits restore rejected slots without per-verify heap allocations.
+    saved_rings: Vec<Vec<f32>>,
+    /// Uncommitted speculative verify waiting for [`Session::commit_rows`].
+    pending: Option<PendingVerify>,
     /// The bytes the open's pipeline build took of the device.
     pipelines: u64,
     prefill: PrefillMode,
@@ -377,12 +406,16 @@ impl Session {
             PrefillMode::Steps
         };
         Ok(Session {
+            device: device.handle().clone(),
             stream,
             kernels,
             logits: vec![0.0; checked.cut],
             checked,
             arena,
             rows,
+            verify_ids: None,
+            saved_rings: Vec::new(),
+            pending: None,
             pipelines,
             prefill,
             pos: 0,
@@ -465,6 +498,7 @@ impl Session {
         if let Some(f) = self.poisoned {
             return Err(SessionError::Poisoned(f));
         }
+        self.check_uncommitted()?;
         let (from, _) = check_call(self, ids.len(), marks)?;
         let media = self.media.as_mut().ok_or_else(|| {
             refuse("an image call on a session that takes none (Session::enable_media)")
@@ -602,12 +636,29 @@ impl Session {
         self.step_with(id, Some(taps), Some(routes)).map(|s| s.id)
     }
 
-    /// The refusals every step shares: a poisoned session, a position past
+    /// Whether an uncommitted speculative verify is waiting for [`Session::commit_rows`].
+    pub(super) fn has_pending_verify(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Refuse any sequence operation while a speculative verify is waiting for its commit.
+    fn check_uncommitted(&self) -> Result<(), SessionError> {
+        if let Some(p) = &self.pending {
+            return Err(refuse(format!(
+                "an uncommitted verify of {} rows at position {} is waiting for commit",
+                p.m, p.from
+            )));
+        }
+        Ok(())
+    }
+
+    /// The refusals every step shares: a poisoned session, an uncommitted verify, a position past
     /// the cache, an id past the vocabulary.
     fn ready(&self, id: u32) -> Result<(), SessionError> {
         if let Some(f) = self.poisoned {
             return Err(SessionError::Poisoned(f));
         }
+        self.check_uncommitted()?;
         if self.pos as usize >= self.checked.ctx {
             return Err(refuse(format!(
                 "a step at position {} of a cache of {} rows",
@@ -808,6 +859,7 @@ impl Session {
         if let Some(f) = self.poisoned {
             return Err(SessionError::Poisoned(f));
         }
+        self.check_uncommitted()?;
         if !rows::serves(&self.checked) {
             return Err(refuse(
                 "a pass over a file whose routed stacks or dense projections are in a form it does not read",
@@ -872,12 +924,150 @@ impl Session {
         self.pass_done(ran, end, head)
     }
 
+    /// Whether this session can run speculative verify passes (`--draft lookup`): requires the
+    /// batched pass path, at least 2 conv-ring slots (`taps >= 3`), and enough windowed KV-ring
+    /// slack beside the window for `VERIFY_ROWS`.
+    pub fn verify_serves(&self) -> Result<(), SessionError> {
+        if !rows::serves(&self.checked) {
+            return Err(refuse(
+                "verify requires the batched pass path, which this file's weights do not serve",
+            ));
+        }
+        let conv_slots = self.checked.taps.saturating_sub(1);
+        if conv_slots < 2 {
+            return Err(refuse(format!(
+                "verify needs at least 2 conv-ring slots, got {conv_slots}"
+            )));
+        }
+        if self.checked.ring_rows < self.checked.ctx
+            && self.checked.ring_rows + 1 < self.checked.window + VERIFY_ROWS.min(conv_slots)
+        {
+            return Err(refuse(format!(
+                "verify needs {} KV-ring rows beside window {}, got {}",
+                self.checked.window + VERIFY_ROWS.min(conv_slots) - 1,
+                self.checked.window,
+                self.checked.ring_rows
+            )));
+        }
+        Ok(())
+    }
+
+    /// Run `ids` (`2..=VERIFY_ROWS`) in one batched verify pass at [`Session::pos`], writing each
+    /// row's argmax pick into `picks`. Call [`Session::commit_rows`] next to commit `1..=m` rows
+    /// and restore rejected conv-ring slots.
+    pub(super) fn verify_rows(
+        &mut self,
+        ids: &[u32],
+        picks: &mut [u32],
+    ) -> Result<(), SessionError> {
+        if let Some(f) = self.poisoned {
+            return Err(SessionError::Poisoned(f));
+        }
+        self.check_uncommitted()?;
+        self.verify_serves()?;
+        let m = ids.len();
+        let max_m = VERIFY_ROWS.min(self.checked.taps.saturating_sub(1));
+        if !(2..=max_m).contains(&m) || picks.len() != m {
+            return Err(refuse(format!(
+                "a verify of {m} ids into {} picks; inkling2 verify takes 2 to {max_m}",
+                picks.len()
+            )));
+        }
+        let end = self.pass_ready(ids)?;
+        let from = self.pos;
+        if self.verify_ids.is_none() {
+            let residency = self
+                .stream
+                .residency()
+                .ok_or_else(|| refuse("the stream has no residency set"))?;
+            let staged = residency.stage();
+            let buf = Alloc::new(&self.device, &staged).buffer(Elems(VERIFY_ROWS))?;
+            staged.commit();
+            self.verify_ids = Some(buf);
+        }
+        if self.saved_rings.is_empty() {
+            self.saved_rings = self
+                .arena
+                .visits
+                .iter()
+                .map(|vb| vec![0.0f32; vb.ring.pages().len().get()])
+                .collect();
+        }
+        self.stream.sync()?;
+        // Snapshot each visit's conv ring (`taps - 1` rows) into the reusable buffer so partial
+        // commit can restore rejected slots `(from + accepted .. from + m) % (taps - 1)`.
+        for (vb, saved) in self.arena.visits.iter().zip(&mut self.saved_rings) {
+            // SAFETY: stream was synced above and `&mut self` excludes concurrent writes.
+            saved.copy_from_slice(unsafe { vb.ring.pages().as_slice() });
+        }
+        self.logits_fresh = false;
+        self.headless = true;
+        let verify_ids = self
+            .verify_ids
+            .as_mut()
+            .expect("verify_ids allocated above");
+        let mut pass = Pass {
+            c: &self.checked,
+            a: &mut self.arena,
+            p: &mut self.rows,
+            k: &self.kernels,
+            stream: &self.stream,
+            images: &[],
+        };
+        let ran = pass
+            .run_verify(ids, from, verify_ids, picks)
+            .map(|count| (0, count));
+        self.pass_done(ran, end, false)?;
+        self.pending = Some(PendingVerify { from, m });
+        Ok(())
+    }
+
+    /// Commit the first `accepted` (`1..=m`) rows of the pending speculative verify, restoring
+    /// rejected conv-ring slots back to their pre-verify values.
+    pub(super) fn commit_rows(&mut self, accepted: usize) -> Result<(), SessionError> {
+        let Some(p) = &self.pending else {
+            return Err(refuse(format!(
+                "a commit of {accepted} rows at position {}: no verify waits for its commit",
+                self.pos
+            )));
+        };
+        if accepted == 0 || accepted > p.m {
+            return Err(refuse(format!(
+                "a commit of {accepted} rows for a verify of {} rows at position {}",
+                p.m, p.from
+            )));
+        }
+        let p = self.pending.take().expect("checked above");
+        if accepted < p.m {
+            let ring_rows = self.checked.taps - 1;
+            self.stream.sync()?;
+            for (vb, saved) in self.arena.visits.iter_mut().zip(&self.saved_rings) {
+                // SAFETY: stream was synced above and `&mut self` holds exclusive access.
+                let ring = unsafe { vb.ring.pages_mut().as_mut_slice() };
+                restore_rejected_ring_slots(
+                    ring,
+                    saved,
+                    p.from as usize,
+                    accepted,
+                    p.m,
+                    ring_rows,
+                    CONV_CHANNELS,
+                );
+            }
+        }
+        self.pos = p.from + u32::try_from(accepted).expect("accepted fits u32");
+        self.headless = true;
+        self.logits_fresh = false;
+        Ok(())
+    }
+
     /// The last step's logits over the cut, after the epilogue (the scale and
     /// the soft cap, which leave the pick unmoved).
     ///
     /// # Errors
     /// No step has run since the open, the reset or the cut.
     pub fn logits_row(&mut self) -> Result<&[f32], SessionError> {
+        self.check_uncommitted()?;
         if self.pos == 0 {
             return Err(refuse("the logits of no step"));
         }
@@ -920,6 +1110,7 @@ impl Session {
         }
         self.checkpoints.clear();
         self.poisoned = None;
+        self.pending = None;
         self.pos = 0;
         self.logits_fresh = false;
         self.headless = false;
@@ -988,6 +1179,7 @@ impl Session {
         if let Some(f) = self.poisoned {
             return Err(SessionError::Poisoned(f));
         }
+        self.check_uncommitted()?;
         self.stream.sync()?;
         let at = self.pos;
         let window = self.window_ranges(at);
@@ -1056,6 +1248,7 @@ impl Session {
         if let Some(f) = self.poisoned {
             return Err(SessionError::Poisoned(f));
         }
+        self.check_uncommitted()?;
         if n == 0 {
             return self.reset();
         }
@@ -1096,11 +1289,73 @@ impl Session {
     }
 }
 
+/// Restore only the conv-ring slots overwritten by rejected verify tokens
+/// (`t in accepted..m`) from the pre-verify snapshot `saved`. Because `m <= ring_rows`,
+/// every slot `(from + t) % ring_rows` for `0..m` is distinct, so accepted slots
+/// (`0..accepted`) stay intact while rejected slots revert bit-for-bit to their pre-verify values.
+fn restore_rejected_ring_slots(
+    ring: &mut [f32],
+    saved: &[f32],
+    from: usize,
+    accepted: usize,
+    m: usize,
+    ring_rows: usize,
+    channels: usize,
+) {
+    for t in accepted..m {
+        let slot = (from + t) % ring_rows;
+        let start = slot * channels;
+        let end = start + channels;
+        ring[start..end].copy_from_slice(&saved[start..end]);
+    }
+}
+
 /// The checkpoints' error in the session's words: the device's as it is,
 /// every other by name.
 fn checkpoint_error(e: checkpoint::Error) -> SessionError {
     match e {
         checkpoint::Error::Device(e) => SessionError::Device(e),
         other => refuse(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::restore_rejected_ring_slots;
+
+    #[test]
+    fn restore_rejected_ring_slots_keeps_accepted_and_reverts_rejected_exact() {
+        let ring_rows = 3;
+        let ch = 4;
+        for from in 0..9usize {
+            for m in 2..=ring_rows {
+                for accepted in 1..=m {
+                    // Pre-verify ring holds predecessor positions `from - ring_rows .. from`.
+                    let mut saved = vec![0.0f32; ring_rows * ch];
+                    for back in 1..=ring_rows {
+                        let p = from + ring_rows - back; // unique tag per pre-verify slot
+                        let slot = p % ring_rows;
+                        saved[slot * ch..(slot + 1) * ch].fill(100.0 + p as f32);
+                    }
+                    // Simulate `conv_res` writing tokens `from .. from + m`.
+                    let mut ring = saved.clone();
+                    for t in 0..m {
+                        let slot = (from + t) % ring_rows;
+                        ring[slot * ch..(slot + 1) * ch].fill(1000.0 + (from + t) as f32);
+                    }
+                    restore_rejected_ring_slots(
+                        &mut ring, &saved, from, accepted, m, ring_rows, ch,
+                    );
+
+                    // Accepted slots keep their new verify values; every other slot equals `saved`.
+                    let mut expected = saved.clone();
+                    for t in 0..accepted {
+                        let slot = (from + t) % ring_rows;
+                        expected[slot * ch..(slot + 1) * ch].fill(1000.0 + (from + t) as f32);
+                    }
+                    assert_eq!(ring, expected, "from={from} m={m} accepted={accepted}");
+                }
+            }
+        }
     }
 }

@@ -564,9 +564,9 @@ cell	qwen38	metal	xstream	na	one pool of unified memory: every weight is residen
 cell	qwen38	metal	residency	na	one pool of unified memory: every weight is resident, there is no host tier	
 cell	qwen38	metal	prompt_stream	na	one pool of unified memory: every weight is resident, there is no host tier	
 cell	qwen38	metal	checkpoint	attached	crates/metal/src/arch/qwen4exp/session.rs	Checkpoints
-cell	qwen38	metal	draft_mtp	missing	the file carries next-token layers; the Metal qwen4exp session takes no draft (metal/src/arch/mod.rs draft: false)	
+cell	qwen38	metal	draft_mtp	missing	the file carries next-token layers; the Metal qwen4exp session takes no draft (metal/src/arch/mod.rs draft_mtp: false)	
 cell	qwen38	metal	draft_block	missing	no block draft on Metal	
-cell	qwen38	metal	draft_lookup	missing	the Metal qwen4exp session takes no draft (draft: false)	
+cell	qwen38	metal	draft_lookup	missing	the Metal qwen4exp session takes no draft (metal/src/arch/mod.rs draft_lookup: false)	
 cell	qwen38	metal	parallel	attached	crates/metal/src/bin/bloomery_serve_metal.rs	SwapEngine::new(
 cell	qwen38	metal	ctx	missing	unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes	
 cell	qwen38	metal	ctx_floor	na	one pool of unified memory: every weight is resident, there is no host tier	
@@ -590,7 +590,7 @@ cell	inkling2	metal	prompt_stream	na	one pool of unified memory: every weight is
 cell	inkling2	metal	checkpoint	attached	crates/metal/src/arch/inkling2/session.rs	Checkpoints
 cell	inkling2	metal	draft_mtp	na	the file carries no next-token layer (the reader's mtp is empty)	
 cell	inkling2	metal	draft_block	missing	no block draft on Metal	
-cell	inkling2	metal	draft_lookup	missing	the Metal inkling2 session takes no draft (metal/src/arch/mod.rs draft: false)	
+cell	inkling2	metal	draft_lookup	attached	crates/metal/src/bin/bloomery_serve_metal.rs	Lookup::new
 cell	inkling2	metal	parallel	attached	crates/metal/src/bin/bloomery_serve_metal.rs	SwapEngine::new(
 cell	inkling2	metal	ctx	missing	unset, the cache holds at most 32768 rows; --ctx asks more, up to the trained context, fit to the device's free bytes	
 cell	inkling2	metal	ctx_floor	na	one pool of unified memory: every weight is resident, there is no host tier	
@@ -600,7 +600,7 @@ cell	inkling2	metal	prompt_cache	attached	crates/metal/src/arch/inkling2/target.
 cell	inkling2	metal	slot_file	attached	crates/metal/src/arch/inkling2/target.rs	fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>
 cell	inkling2	metal	cache_file	attached	crates/metal/src/arch/inkling2/target.rs	fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>
 cell	inkling2	metal	kv_share	missing	the Mac server's slots take one session in turns (serve::SwapEngine): only one slot's sequence is in the session at a time, so there are no two resident sequences to share K/V rows between	
-cell	inkling2	metal	draft_sampled	na	no draft is attached (the three draft cells are off): nothing drafts a request that samples	
+cell	inkling2	metal	draft_sampled	missing	a request that samples reads the logits row, which leaves the draft off until the next reset (bloomery_serve_metal.rs)	
 cell	inkling2	metal	giveback	na	one pool of unified memory: no K/V room past a floor, so no room is given back	
 cell	inkling2	metal	cut	attached	crates/metal/src/arch/inkling2/session.rs	fn keepable(
 except	qwen35moe	metal	draft_lookup	`--draft lookup` is refused at open by name: the verify pass does not serve the file (Session::verify_serves in bloomery_serve_metal.rs open_lookup; Qwen2.5-Coder's biased projections have no M-row mat-vec, LFM3's sandwich residual no M-row join)	Qwen2.5-Coder-7B-Instruct	LFM3-1.7B

@@ -10,9 +10,9 @@
 
 use runtime::prompt::PrefillMode;
 use runtime::seqstate::Kept;
-use runtime::{Out, Target, Want};
+use runtime::{Out, Target, Verify, Want};
 
-use super::session::{Session, SessionError, refuse};
+use super::session::{Session, SessionError, VERIFY_ROWS, refuse};
 use crate::session::clock::{StepMode, Stepped};
 use crate::session::media::{ImageCall, PromptMedia};
 use crate::session::pass::{PassOut, Passed, StateOut};
@@ -182,5 +182,25 @@ impl PromptMedia for Session {
 
     fn logits(&mut self) -> Result<&[f32], SessionError> {
         self.logits_row()
+    }
+}
+
+impl Verify for Session {
+    const MAX_ROWS: usize = VERIFY_ROWS;
+
+    fn verify<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], SessionError> {
+        const {
+            assert!(
+                M >= 2 && M <= VERIFY_ROWS,
+                "a verify of the Metal inkling2 session takes 2 to VERIFY_ROWS rows"
+            );
+        }
+        let mut picks = [0u32; M];
+        Session::verify_rows(self, &rows, &mut picks)?;
+        Ok(picks)
+    }
+
+    fn commit(&mut self, accepted: usize) -> Result<(), SessionError> {
+        Session::commit_rows(self, accepted)
     }
 }
