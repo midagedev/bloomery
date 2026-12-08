@@ -655,7 +655,18 @@ cache: to change one, fork a new one, or make a cache of the same name with `ove
 
 - `name` follows the name rule above (a 400, `cache_name_invalid`, otherwise). `from` is a cache's name, `{"slot": i}`
   (what slot `i` held at the end of its last prompt: the prompt's positions, not its answer's) or absent (a fork from
-  nothing). `append` is `{"messages": [...]}`, rendered by the chat template and tokenised exactly as a chat request's
+  nothing). What a fork from a slot does depends on what the seat keeps of the prompt's end. A seat with a dense K/V
+  cache keeps every position: the slot is cut back to the end and nothing is fed again. A seat with a recurrent store
+  keeps a position only at a checkpoint (the server's prompt call takes its last one a position before the prompt's
+  end): the slot is cut back to the last checkpoint and the prompt's ids past it are fed again from the slot's own ids,
+  one id after a request's prompt, which the fork's `timings.prefill_ms` shows. A seat that keeps none of the prompt (an
+  engine that cannot cut its cache back at all, or has no checkpoint below the prompt's end) is refused, 409
+  `cache_slot_unavailable`: feeding the whole prompt again is
+  what a request of the client's own does, and a fork would run it in one call on the engine thread that no client can
+  cancel. The same 409 answers a fork whose positions to feed again hold an image, which a slot does not keep a feed
+  for, and one whose reuse of the slot's rows kept fewer positions than the cut (a cached state the engine could not
+  take back) with an image past them; the second leaves the slot holding nothing. `append` is `{"messages": [...]}`,
+  rendered by the chat template and tokenised exactly as a chat request's
   messages are, images included, with no generation prompt at the end; or `{"prompt": "text"}`, tokenised as a
   `/completion` prompt is, with no template. It may be left out only when `from` is a slot (the fork is the slot's
   prompt as it stands). A fork from a name needs something to append that renders at least one position.
@@ -763,8 +774,8 @@ The errors of the two routes, with the work they cost the engine:
 | `cache_system_unsupported` | 400 | the Messages route's `system` beside `cache`: the cache holds its system prompt, so fork it with the system message among the messages and leave `system` out | 0 |
 | `cache_fork_cancelled` | 499 | the client of a fork left while its prompt ran as calls; the slot is reset and nothing was kept (no one reads the answer) | the calls that ran |
 | `cache_lost` | 410 | the engine will never take the cache back; it is dropped | 0 |
-| `cache_unavailable` | 503 | the engine could not take the cache back now; it is kept (`Retry-After`) | 0 |
-| `cache_slot_empty` / `cache_slot_unavailable` | 409 | a fork from a slot that holds no prompt, or that the engine cannot cut back to its prompt's end | 0 |
+| `cache_unavailable` | 503 | the engine could not take the cache back now; it is kept (`Retry-After`). A fork's snapshot that holds other positions than the fork does is refused with it, without `Retry-After`, nothing kept | 0; for the snapshot, the fork's rows, then the slot is erased |
+| `cache_slot_empty` / `cache_slot_unavailable` | 409 | a fork from a slot that holds no prompt; whose engine keeps none of its prompt; or whose positions past what the engine keeps of it hold an image (the message names both counts and the image's positions) | 0; when the reuse fell below the cut with an image past it, the slot is erased |
 | `cache_unsupported_route` | 400 | the `cache` field sent to a route that has no named-cache path | 0 |
 
 **Slots.** On `--parallel N`, N requests that name one cache run at once, each on its own slot. A pinned state is what a

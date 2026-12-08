@@ -330,7 +330,8 @@ fn documented_fork_codes() -> BTreeMap<String, BTreeSet<u16>> {
 #[ignore = "gate: just gate-serve"]
 fn hw_the_fork_refusal_table_is_what_the_routes_answer() {
     /// The rows no gate reaches over HTTP, with what each needs: `cache_busy` 30 s of held slots,
-    /// `cache_slot_unavailable` an engine that cannot cut a slot back to its prompt's end,
+    /// `cache_slot_unavailable` an engine that keeps none of a slot's prompt, or one that keeps less and an
+    /// image in the positions it would feed again (the mock keeps every position),
     /// `cache_fork_cancelled` a client that leaves while the fork's prompt runs (a closed non-streaming
     /// connection is a FIN the server does not read as gone, and no one reads the answer anyway). The unit
     /// tests of `fork.rs` and `forkjob.rs` hold their codes. (A conversation past `cache_messages_too_large`

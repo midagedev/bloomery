@@ -27,7 +27,14 @@
 //!   cache file load, the host cache) and serves the plain run's ids after it, over the lookup
 //!   draft on any row the verify pass serves and over the MTP draft where `--mtp` names the
 //!   sidecar; the draft's side rides in the state's bytes, so the draft stands where the saved one
-//!   did and the request after the restore proposes and keeps what the live continuation does.
+//!   did and the request after the restore proposes and keeps what the live continuation does. The
+//!   saved request's tail is walked as the server walks it (`Tail::Served`): where the engine does not
+//!   step its answer's tail the last pass may keep one id past the request's last, so the sequence the
+//!   save holds is one position longer than the request's ids and the clause holds the save to that
+//!   count (the walk's own, and the target's position). The request after it is served as the server
+//!   serves one: the engine keeps what it grants of what the request shares with the sequence, all but
+//!   the request's last id, and the prompt call walks the rest (a request of the saved ids alone, one
+//!   past the engine's last pick, cuts back a position).
 //! - `v_restore_to_plain`, `v_restore_from_plain`: the same saved sequence crossing between a
 //!   server that drafts and one that does not. A state a drafted engine saved (its bytes carry the
 //!   draft's side) restored on a plain engine, and a state a plain engine saved (no side) restored
@@ -69,6 +76,9 @@ const MARK: usize = 24;
 /// that samples.
 const DRAWN: usize = 3;
 
+/// A fresh request's counts, and how many ids its last pass kept past the answer's kth pick (the walk's `past`).
+type Fresh = (Counts, usize);
+
 /// What a draft did in one request: the ids it proposed and the target kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Counts {
@@ -79,8 +89,8 @@ struct Counts {
 /// One greedy request through `e`: the prompt's tail from the cache's end, the
 /// ids picked until [`GEN`] of them are in hand, and the draft's counts. The
 /// first `drawn` ids are steps that read the logits row.
-fn serve_request<W: DraftWindow<Session> + Send>(
-    e: &mut TargetEngine<Session, W>,
+fn serve_request<E: Engine + ?Sized>(
+    e: &mut E,
     ids: &[u32],
     marks: &[usize],
     drawn: usize,
@@ -89,16 +99,67 @@ fn serve_request<W: DraftWindow<Session> + Send>(
     serve_request_n(e, ids, marks, drawn, GEN, what)
 }
 
-/// [`serve_request`] for `n` ids: a request of `n` = 1 ends with the prompt call's own id, the
-/// draft's last unit still waiting in the prompt call's arena.
-fn serve_request_n<W: DraftWindow<Session> + Send>(
-    e: &mut TargetEngine<Session, W>,
+/// [`serve_request`] for `n` ids, walked as the server walks it ([`Tail::Served`]): a request of `n` = 1
+/// ends with the prompt call's own id, the draft's last unit still waiting in the prompt call's arena.
+fn serve_request_n<E: Engine + ?Sized>(
+    e: &mut E,
     ids: &[u32],
     marks: &[usize],
     drawn: usize,
     n: usize,
     what: &str,
 ) -> Result<(Vec<u32>, Counts), String> {
+    let w = walk_request(e, ids, marks, drawn, n, Tail::Served, what)?;
+    Ok((w.ids, w.counts))
+}
+
+/// How a request's last ids are taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tail {
+    /// As the server takes them: a pass starts wherever the request's budget holds one id, unless the
+    /// engine steps its answer's tail (`Engine::steps_answer_tail`), when it starts only while the
+    /// budget holds all of the pass's rows, and the ids left are steps (`genloop.rs`'s `Gen::need`).
+    /// The Metal engines do not declare it, so their last pass keeps rows past the request's last id.
+    Served,
+    /// Always stepped, as an engine that declares it: no pass keeps a row past the request's last id, so
+    /// two engines that served the same request stand at the same position. The clauses that hold two
+    /// engines' state bytes equal need that.
+    Stepped,
+}
+
+/// One request through an engine: what the client reads, and where the engine stands.
+struct Walk {
+    /// The request's `n` ids.
+    ids: Vec<u32>,
+    counts: Counts,
+    /// The ids the last pass kept past the `n`th ([`Tail::Served`] on an engine that does not step its
+    /// tail): all but the last were fed with it, the last waits as the next call's first id.
+    past: Vec<u32>,
+    /// The positions the engine stands at: the prompt and every id fed. The prompt call feeds the
+    /// prompt's ids (its last as a step), each step one id, each pass `last` and the ids it kept but
+    /// its last, so the picks but the waiting one are fed.
+    held: usize,
+    /// The ids the engine holds: the prompt's and every pick fed, `held` of them.
+    fed: Vec<u32>,
+    /// The ids a client that reads the answer sends back: the prompt's and the request's `n` ids. One
+    /// more than `fed` where the last pass kept no id past the `n`th (the `n`th pick is not fed), the
+    /// same where it kept one.
+    sent: Vec<u32>,
+}
+
+/// One greedy request through `e`: the prompt `ids` from the cache's end, then picks until `n` of them are
+/// in hand, the first `drawn` of them steps that read the logits row. A pass starts as `tail` says; the
+/// request's ids are the first `n` picks and a pass that kept more leaves the rest in [`Walk::past`].
+fn walk_request<E: Engine + ?Sized>(
+    e: &mut E,
+    ids: &[u32],
+    marks: &[usize],
+    drawn: usize,
+    n: usize,
+    tail: Tail,
+    what: &str,
+) -> Result<Walk, String> {
+    let steps_tail = tail == Tail::Stepped || e.steps_answer_tail();
     let mut logits = vec![0.0f32; e.tokenizer().n_vocab()];
     let first = e
         .prefill_next(ids, &[], marks, (drawn > 0).then_some(&mut logits[..]))
@@ -117,6 +178,11 @@ fn serve_request_n<W: DraftWindow<Session> + Send>(
             got.push(next);
             continue;
         }
+        if steps_tail && n - got.len() < e.advance_rows() {
+            let next = e.next(last, None).map_err(|err| format!("{what}: {err}"))?;
+            got.push(next);
+            continue;
+        }
         let mut out = Vec::new();
         let d = e
             .advance(last, &mut out)
@@ -128,8 +194,18 @@ fn serve_request_n<W: DraftWindow<Session> + Send>(
         counts.accepted += d.accepted;
         got.extend(out);
     }
-    got.truncate(n);
-    Ok((got, counts))
+    let held = ids.len() + got.len() - 1;
+    let fed = [ids, &got[..got.len() - 1]].concat();
+    let past = got.split_off(n);
+    let sent = [ids, &got[..]].concat();
+    Ok(Walk {
+        ids: got,
+        counts,
+        past,
+        held,
+        fed,
+        sent,
+    })
 }
 
 /// `s` served through `window`, with the vocabulary of the file at `path`.
@@ -555,8 +631,8 @@ type Probe<'a, W> = &'a dyn Fn(&TargetEngine<Session, W>) -> Result<String, Stri
 /// Decode steps from the sequence the engine stands at with `last` the id waiting to be fed: no
 /// prompt call, the shape of a restore followed by a pure decode. The ids are the [`GEN`] that
 /// follow `last`.
-fn decode_from<W: DraftWindow<Session> + Send>(
-    e: &mut TargetEngine<Session, W>,
+fn decode_from<E: Engine + ?Sized>(
+    e: &mut E,
     last: u32,
     what: &str,
 ) -> Result<(Vec<u32>, Counts), String> {
@@ -783,7 +859,9 @@ fn describe(diffs: &[RegionDiff]) -> String {
 }
 
 /// The state `e` holds after a fresh request that kept `kept` ids, whole (the target's bytes and a
-/// draft's side), and the length of the target's part of it.
+/// draft's side), and the length of the target's part of it. The request's tail is stepped
+/// ([`Tail::Stepped`]): the readings hold two engines' state bytes equal, which they can only be at
+/// the same position, and a draft's last pass would leave its engine one past the plain engine's.
 fn state_after<W: DraftWindow<Session> + Send>(
     e: &mut TargetEngine<Session, W>,
     r: &Reference,
@@ -792,8 +870,8 @@ fn state_after<W: DraftWindow<Session> + Send>(
 ) -> Result<(Vec<u8>, usize), String> {
     e.reset().map_err(|err| format!("{who}: a reset: {err}"))?;
     let what = format!("{who}: a fresh request of {kept} ids");
-    let (ids, _) = serve_request_n(e, &r.prompt, &[], 0, kept, &what)?;
-    same(&ids, &r.plain_ids[..kept], &what)?;
+    let w = walk_request(e, &r.prompt, &[], 0, kept, Tail::Stepped, &what)?;
+    same(&w.ids, &r.plain_ids[..kept], &what)?;
     let mut bytes = Vec::new();
     e.save_state(&mut bytes)
         .map_err(|err| format!("{who}: the save: {err}"))?;
@@ -835,7 +913,8 @@ fn state_readings(
     let (prompt_only, prompt_target) = state_after(&mut plain_e, r, 1, "the engine with no draft")?;
     let d = region_diffs(&r.plain_state, &whole[..target.min(whole.len())])?;
     println!(
-        "v_restore_serve [state reading]: the engine with no draft after the prompt and {GEN} ids: \
+        "v_restore_serve [state reading]: the engine with no draft after the prompt and {GEN} ids (the \
+         request's tail stepped): \
          {} bytes against the plain session's {}: {}",
         whole.len(),
         r.plain_state.len(),
@@ -911,7 +990,8 @@ fn state_readings(
             ));
         }
         println!(
-            "v_restore_serve [state reading]: {name} after the prompt and {GEN} ids against the \
+            "v_restore_serve [state reading]: {name} after the prompt and {GEN} ids (the request's tail \
+             stepped) against the \
              engine with no draft: {} bytes ({gt} the target's); {}",
             g.len(),
             describe(&d)
@@ -937,31 +1017,131 @@ fn state_readings(
     }
 }
 
-/// The request that follows a restore: `p` = 0 is a decode step from `last`, else a prompt call of
-/// the `p` ids `ids_of_call` (`last` and the tail) and the steps after it.
-fn continue_from<W: DraftWindow<Session> + Send>(
-    e: &mut TargetEngine<Session, W>,
-    last: u32,
-    ids_of_call: &[u32],
+/// What the server's reuse (`Slot::reuse` in `genloop.rs`) leaves of the sequence the engine holds
+/// for the request that follows: `ask` is the most the request may keep (what it shares with the
+/// sequence, all but its own last id), `kept` what the engine keeps of those ([`Engine::keepable`]: a
+/// recurrent store keeps a position only at a checkpoint, so a cut back from where it stands may keep
+/// less, or none, and the request's prompt call walks the rest again), and `fed` the ids that call
+/// walks after the cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reuse {
+    ask: usize,
+    kept: usize,
+    fed: usize,
+}
+
+/// The server's reuse of the sequence the engine holds (`held`) for the request `req`, which tells the
+/// engine its reply first as a request does ([`Engine::will_reply`]): the engine keeps what
+/// [`Engine::keepable`] of the most the request may keep says, as a cut (a reset where it keeps
+/// nothing), and the request's prompt call is `req[kept..]`. Where the engine keeps less than that
+/// the request feeds more, as a request of the client's own does; the engine is never asked for more
+/// than it grants.
+fn reuse<E: Engine + ?Sized>(
+    e: &mut E,
+    held: &[u32],
+    req: &[u32],
+    what: &str,
+) -> Result<Reuse, String> {
+    e.will_reply(Some(GEN));
+    let common = held.iter().zip(req).take_while(|(a, b)| a == b).count();
+    let ask = common.min(req.len().saturating_sub(1));
+    let kept = e.keepable(ask);
+    if kept > ask {
+        return Err(format!(
+            "{what}: the engine keeps {kept} positions of the at most {ask} it was asked"
+        ));
+    }
+    if kept == 0 {
+        e.reset().map_err(|err| format!("{what}: a reset: {err}"))?;
+    } else if kept < held.len() {
+        e.cut(kept)
+            .map_err(|err| format!("{what}: a cut to {kept}: {err}"))?;
+    }
+    Ok(Reuse {
+        ask,
+        kept,
+        fed: req.len() - kept,
+    })
+}
+
+/// What a continuation measured: the ids it picked, the draft's counts, and the reuse the server's
+/// walk made of the sequence (none for a decode step, which is no request).
+struct Continued {
+    ids: Vec<u32>,
+    counts: Counts,
+    reuse: Option<Reuse>,
+}
+
+/// The request that follows the saved one `w` on the engine `e` stands in, for the case of `p` ids the
+/// restoring prompt call walks, with `GEN` ids picked: the ids the cold run picks after the saved request's
+/// `kept` ids and `tail[..p - 1]` (the plain run's `plain_more`).
+///
+/// - `p` = 0 is no request but the decode step that follows the sequence: from `last` where `w` ended
+///   with its `n`th pick waiting, from the pick that waits where its last pass kept one id past the `n`th
+///   (the `n`th is fed already).
+/// - Any other `p` is the request a client sends back: the saved request's ids and `tail[..p - 1]`.
+///   The server serves it as [`reuse`] says: the engine keeps what it grants of the positions the request
+///   shares with the sequence it holds, all but the request's last id, and the prompt call walks the rest.
+///   Where `w` ended with the `n`th pick waiting the engine stands at one position less than the ids the
+///   client reads, shares all of them and the call is `last` and the tail. Where `w`'s last pass kept
+///   one id past the `n`th (the server's walk on an engine that does not step its tail) the engine
+///   holds the `n`th pick already: a request that adds ids shares all the sequence, and `p` = 1 adds none,
+///   so it may keep one position less than the engine holds and the cut goes back to what the engine
+///   keeps of that, which a recurrent store may keep nothing near.
+/// - a pass that kept more past the `n`th is a draft of more rows than the windows here carry: refused by
+///   name, the sequence it leaves has no cold run to hold the continuation to.
+fn continue_after<E: Engine + ?Sized>(
+    e: &mut E,
+    w: &Walk,
+    (last, tail): (u32, &[u32]),
     p: usize,
     what: &str,
-) -> Result<(Vec<u32>, Counts), String> {
-    if p == 0 {
-        decode_from(e, last, what)
-    } else {
-        serve_request(e, ids_of_call, &[], 0, what)
+) -> Result<Continued, String> {
+    if w.past.len() > 1 {
+        return Err(format!(
+            "{what}: the saved request's last pass kept {} ids past its last, more than the one the \
+             windows of two rows leave; the continuation has no cold run to be held to",
+            w.past.len()
+        ));
     }
+    if p == 0 {
+        let (ids, counts) = match w.past.first() {
+            None => decode_from(e, last, what)?,
+            Some(waiting) => {
+                let (rest, counts) = decode_from(e, *waiting, what)?;
+                let mut ids = vec![*waiting];
+                ids.extend(&rest[..GEN - 1]);
+                (ids, counts)
+            }
+        };
+        return Ok(Continued {
+            ids,
+            counts,
+            reuse: None,
+        });
+    }
+    let req = [&w.sent[..], &tail[..p - 1]].concat();
+    let r = reuse(e, &w.fed, &req, what)?;
+    let (ids, counts) = serve_request(e, &req[r.kept..], &[], 0, what)?;
+    Ok(Continued {
+        ids,
+        counts,
+        reuse: Some(r),
+    })
 }
 
 /// One drafted engine's round through a saved sequence, for a restoring request whose prompt call
 /// walks `p` ids (`p` = 0: no prompt call, the first decode step follows the restore): a fresh
 /// request over `prompt` that ends after `kept` ids (the picks are `plain_ids[..kept]`: the
 /// whole `GEN`, or 1, the prompt call's own id, which leaves the draft's last unit waiting in the
-/// prompt call's arena), its sequence saved, then
+/// prompt call's arena), walked as the server walks it ([`Tail::Served`]: its last pass may keep one
+/// id past the `kept`th, which the sequence then holds, [`Walk::held`]), its sequence saved, then
 ///
-/// 1. the same engine goes on with the request that extends the sequence (its prompt call walks
-///    the id the fresh request left waiting and `p - 1` of `tail`): the live continuation, whose
-///    picks are the plain run's `plain_more` and whose counts are the reference;
+/// 1. the same engine goes on with the request that extends the sequence ([`continue_after`]: the
+///    saved ids sent back and `p - 1` of `tail`, served as the server serves a request, [`reuse`]: the
+///    engine keeps what it grants of what the request shares with it, all but the request's last id,
+///    and the prompt call walks the rest): the live continuation, whose picks are the plain run's
+///    `plain_more` and whose counts are the reference;
 /// 2. the engine is reset, made to serve another request, and the saved bytes restored: the draft
 ///    stands where the saved sequence's did (`probe` reads the same before the save and after the
 ///    restore);
@@ -971,8 +1151,14 @@ fn continue_from<W: DraftWindow<Session> + Send>(
 /// 4. the sequence is saved again and its bytes are the live continuation's, whole: the target's
 ///    rows and the draft's side.
 ///
-/// Returns the fresh request's counts, the live continuation's, the restored one's and the counts
-/// of a request after one more reset, which the draft joins from its first position.
+/// 3 and 4 hold where the server's reuse cuts the live sequence and the restored one to the same
+/// position (the same calls from the same state). Where it cuts them to different ones (the live
+/// engine keeps checkpoints a restored state does not) the two feed different calls: the picks stay the
+/// plain run's and the cell prints each cut.
+///
+/// Returns the fresh request's counts, the live continuation's, the restored one's, the counts of a
+/// request after one more reset (which the draft joins from its first position) and the reuse each
+/// continuation made ([`Round`]).
 fn restore_round<W: DraftWindow<Session> + Send>(
     e: &mut TargetEngine<Session, W>,
     prompt: &[u32],
@@ -981,30 +1167,27 @@ fn restore_round<W: DraftWindow<Session> + Send>(
     plain_more: &[u32],
     who: &str,
     probe: Probe<'_, W>,
-) -> Result<(Counts, Counts, Counts, Counts), String> {
+) -> Result<Round, String> {
     let who = format!("{who}, saved after {kept} ids, a restoring prompt call of {p} ids");
     let who = who.as_str();
     e.reset().map_err(|err| format!("{who}: a reset: {err}"))?;
     let what = format!("{who}: a fresh request");
-    let (ids, fresh) = serve_request_n(e, prompt, &[], 0, kept, &what)?;
-    same(&ids, &plain_ids[..kept], &what)?;
-    let at = prompt.len() + kept - 1;
+    let w = walk_request(e, prompt, &[], 0, kept, Tail::Served, &what)?;
+    same(&w.ids, &plain_ids[..kept], &what)?;
+    let fresh = w.counts;
+    let at = w.held;
     if e.target().pos() as usize != at {
         return Err(format!(
-            "{what}: the target stands at {} after the request; a sequence of the prompt's {} ids and \
-             the {kept} picks but the last holds {at}",
+            "{what}: the target stands at {} after the request; the walk fed the prompt's {} ids and \
+             the {} picks but the last it made, {at} positions",
             e.target().pos(),
             prompt.len(),
+            kept + w.past.len(),
         ));
     }
     let last = plain_ids[kept - 1];
-    let ids_of_call: Vec<u32> = std::iter::once(last)
-        .chain(tail.iter().copied())
-        .take(p)
-        .collect();
-    let go = |e: &mut TargetEngine<Session, W>, what: &str| {
-        continue_from(e, last, &ids_of_call, p, what)
-    };
+    let go =
+        |e: &mut TargetEngine<Session, W>, what: &str| continue_after(e, &w, (last, tail), p, what);
     let saved_draft = probe(e).map_err(|err| format!("{who}: before the save: {err}"))?;
     let mut bytes = Vec::new();
     let saved = e
@@ -1017,8 +1200,8 @@ fn restore_round<W: DraftWindow<Session> + Send>(
         ));
     }
     let what = format!("{who}: the live continuation");
-    let (ids, live) = go(e, &what)?;
-    same(&ids, plain_more, &what)?;
+    let live = go(e, &what)?;
+    same(&live.ids, plain_more, &what)?;
     let mut live_state = Vec::new();
     e.save_state(&mut live_state)
         .map_err(|err| format!("{who}: the save after the live continuation: {err}"))?;
@@ -1045,12 +1228,17 @@ fn restore_round<W: DraftWindow<Session> + Send>(
         ));
     }
     let what = format!("{who}: the request that continues the restored sequence");
-    let (ids, more) = go(e, &what)?;
-    same(&ids, plain_more, &what)?;
+    let more = go(e, &what)?;
+    same(&more.ids, plain_more, &what)?;
     let mut restored_state = Vec::new();
     e.save_state(&mut restored_state)
         .map_err(|err| format!("{who}: the save after the restored continuation: {err}"))?;
-    if restored_state != live_state {
+    // The two continuations are one walk where the server's reuse cuts the live sequence and the
+    // restored one to the same position: the same calls from the same state, so the same bytes. Where
+    // it cuts them to different positions (the cell prints each cut) they feed different calls: the
+    // picks are held to the cold run's, the bytes and the draft's counts are not held to each other.
+    let one_walk = live.reuse == more.reuse;
+    if one_walk && restored_state != live_state {
         let first = restored_state
             .iter()
             .zip(&live_state)
@@ -1067,7 +1255,25 @@ fn restore_round<W: DraftWindow<Session> + Send>(
     let what = format!("{who}: a request after one more reset");
     let (ids, again) = serve_request_n(e, prompt, &[], 0, kept, &what)?;
     same(&ids, &plain_ids[..kept], &what)?;
-    Ok((fresh, live, more, again))
+    Ok(Round {
+        fresh: (fresh, w.past.len()),
+        live: live.counts,
+        more: more.counts,
+        again,
+        reuses: (live.reuse, more.reuse),
+    })
+}
+
+/// What one round through a saved sequence measured ([`restore_round`]).
+struct Round {
+    fresh: Fresh,
+    /// The live continuation's draft counts, the restored one's, and a request's after one more reset.
+    live: Counts,
+    more: Counts,
+    again: Counts,
+    /// What the server's reuse kept for the live continuation and the restored one: the same cut, or two
+    /// walks.
+    reuses: (Option<Reuse>, Option<Reuse>),
 }
 
 /// The restored draft's counts are the live continuation's, from the draft's first call after the
@@ -1236,14 +1442,24 @@ fn cross_round<A: DraftWindow<Session> + Send, B: DraftWindow<Session> + Send>(
     (kept, p): (usize, usize),
     cold: &[u32],
     who: &str,
-) -> Result<(Counts, Option<&'static str>, Counts), String> {
+) -> Result<Cross, String> {
     let who = format!("{who}, saved after {kept} ids, a restoring prompt call of {p} ids");
     let who = who.as_str();
     from.reset().map_err(|e| format!("{who}: a reset: {e}"))?;
     let what = format!("{who}: a fresh request");
-    let (ids, fresh) = serve_request_n(from, &r.prompt, &[], 0, kept, &what)?;
-    same(&ids, &r.plain_ids[..kept], &what)?;
-    let at = r.prompt.len() + kept - 1;
+    let w = walk_request(from, &r.prompt, &[], 0, kept, Tail::Served, &what)?;
+    same(&w.ids, &r.plain_ids[..kept], &what)?;
+    let fresh = w.counts;
+    let at = w.held;
+    if from.target().pos() as usize != at {
+        return Err(format!(
+            "{what}: the target stands at {} after the request; the walk fed the prompt's {} ids and \
+             the {} picks but the last it made, {at} positions",
+            from.target().pos(),
+            r.prompt.len(),
+            kept + w.past.len(),
+        ));
+    }
     let mut bytes = Vec::new();
     let saved = from
         .save_state(&mut bytes)
@@ -1270,22 +1486,80 @@ fn cross_round<A: DraftWindow<Session> + Send, B: DraftWindow<Session> + Send>(
     }
     let off = to.draft_off();
     let last = r.plain_ids[kept - 1];
-    let ids_of_call: Vec<u32> = std::iter::once(last)
-        .chain(r.tail.iter().copied())
-        .take(p)
-        .collect();
     let what = format!("{who}: the request that continues the restored sequence");
-    let (ids, more) = continue_from(to, last, &ids_of_call, p, &what)?;
-    same(&ids, cold, &what)?;
-    Ok((fresh, off, more))
+    let more = continue_after(to, &w, (last, &r.tail), p, &what)?;
+    same(&more.ids, cold, &what)?;
+    Ok(Cross {
+        fresh: (fresh, w.past.len()),
+        off,
+        more: more.counts,
+        reuse: more.reuse,
+    })
+}
+
+/// What one round across two engines measured ([`cross_round`]): the fresh request's counts, the draft's
+/// word on the restoring engine right after the restore, the continuation's counts and the reuse the
+/// server's walk made of the restored sequence.
+struct Cross {
+    fresh: Fresh,
+    off: Option<&'static str>,
+    more: Counts,
+    reuse: Option<Reuse>,
 }
 
 /// What `v_restore_to_plain` and `v_restore_from_plain` print for a case.
-fn cross_cell((kept, p): (usize, usize), fresh: Counts, off: Option<&str>, more: Counts) -> String {
+fn cross_cell(
+    (kept, p): (usize, usize),
+    (fresh, past): (Counts, usize),
+    off: Option<&str>,
+    more: Counts,
+    reuse: Option<Reuse>,
+) -> String {
     format!(
-        "{kept}+{p}: fresh {}/{}, draft after the restore {off:?}, continuation {}/{}",
-        fresh.accepted, fresh.proposed, more.accepted, more.proposed
+        "{kept}+{p}: fresh {}/{}, draft after the restore {off:?}, continuation {}/{}{}",
+        fresh.accepted,
+        fresh.proposed,
+        more.accepted,
+        more.proposed,
+        past_note(kept, p, past, (reuse, reuse))
     )
+}
+
+/// What a case's printed cell says where the saved request's last pass kept `past` ids past its `kept`th
+/// (that id is fed already: a decode step goes on from the pick that waits, and a request is the
+/// saved ids and the tail) or the server's reuse kept less of the sequence than it may ([`Reuse`]), for
+/// the live continuation and the restored one. A walk that is neither leaves no note.
+fn past_note(kept: usize, p: usize, past: usize, reuses: (Option<Reuse>, Option<Reuse>)) -> String {
+    let short = |r: Option<Reuse>| r.is_some_and(|r| r.kept < r.ask);
+    if past == 0 && !short(reuses.0) && !short(reuses.1) {
+        return String::new();
+    }
+    let words = |who: &str, r: Reuse| {
+        format!(
+            "{who}the server's reuse keeps {} of the {} positions it may and feeds {} ids",
+            r.kept, r.ask, r.fed
+        )
+    };
+    let mut parts = Vec::new();
+    if past > 0 {
+        parts.push(format!(
+            "the last pass kept {past} id past the {kept}th: it is fed already{}",
+            if p == 0 {
+                ", so the step goes on from the waiting pick"
+            } else {
+                ""
+            }
+        ));
+    }
+    match reuses {
+        (None, None) => {}
+        (a, b) if a == b => parts.extend(a.map(|r| words("", r))),
+        (a, b) => {
+            parts.extend(a.map(|r| words("live: ", r)));
+            parts.extend(b.map(|r| words("restored: ", r)));
+        }
+    }
+    format!(" [{}]", parts.join("; "))
 }
 
 /// `v_restore_to_plain`: a state a drafted engine saved (its bytes carry the draft's side) restored on
@@ -1307,7 +1581,12 @@ pub fn v_restore_to_plain(
     let mut from = lookup_engine(device, library, path)?;
     let mut cells = Vec::new();
     for (&case, cold) in r.walks().iter().zip(&r.plain_more) {
-        let (fresh, off, more) = cross_round(
+        let Cross {
+            fresh: (fresh, past),
+            off,
+            more,
+            reuse,
+        } = cross_round(
             &mut from,
             &mut to,
             &r,
@@ -1322,7 +1601,7 @@ pub fn v_restore_to_plain(
                 more.proposed
             ));
         }
-        cells.push(cross_cell(case, fresh, off, more));
+        cells.push(cross_cell(case, (fresh, past), off, more, reuse));
     }
     lines.push(format!(
         "from the lookup (kept/proposed): {}",
@@ -1334,7 +1613,12 @@ pub fn v_restore_to_plain(
             let mut from = mtp_engine(device, library, path, sidecar)?;
             let mut cells = Vec::new();
             for (&case, cold) in r.walks().iter().zip(&r.plain_more) {
-                let (fresh, off, more) = cross_round(
+                let Cross {
+                    fresh: (fresh, past),
+                    off,
+                    more,
+                    reuse,
+                } = cross_round(
                     &mut from,
                     &mut to,
                     &r,
@@ -1349,7 +1633,7 @@ pub fn v_restore_to_plain(
                         more.proposed
                     ));
                 }
-                cells.push(cross_cell(case, fresh, off, more));
+                cells.push(cross_cell(case, (fresh, past), off, more, reuse));
             }
             lines.push(format!(
                 "from the MTP draft (kept/proposed): {}",
@@ -1394,7 +1678,12 @@ pub fn v_restore_from_plain(
     let mut to = lookup_engine(device, library, path)?;
     let mut cells = Vec::new();
     for (&case, cold) in r.walks().iter().zip(&r.plain_more) {
-        let (fresh, off, more) = cross_round(
+        let Cross {
+            fresh: (fresh, past),
+            off,
+            more,
+            reuse,
+        } = cross_round(
             &mut from,
             &mut to,
             &r,
@@ -1402,7 +1691,7 @@ pub fn v_restore_from_plain(
             cold,
             "plain server to a lookup one",
         )?;
-        cells.push(cross_cell(case, fresh, off, more));
+        cells.push(cross_cell(case, (fresh, past), off, more, reuse));
     }
     lines.push(format!(
         "to the lookup (kept/proposed): {}",
@@ -1414,7 +1703,12 @@ pub fn v_restore_from_plain(
             let mut to = mtp_engine(device, library, path, sidecar)?;
             let mut cells = Vec::new();
             for (&case, cold) in r.walks().iter().zip(&r.plain_more) {
-                let (fresh, off, more) = cross_round(
+                let Cross {
+                    fresh: (fresh, past),
+                    off,
+                    more,
+                    reuse,
+                } = cross_round(
                     &mut from,
                     &mut to,
                     &r,
@@ -1430,7 +1724,7 @@ pub fn v_restore_from_plain(
                         more.proposed
                     ));
                 }
-                cells.push(cross_cell(case, fresh, off, more));
+                cells.push(cross_cell(case, (fresh, past), off, more, reuse));
             }
             // A request that starts at position 0 on the same engine drafts again.
             to.reset().map_err(|e| format!("a reset: {e}"))?;
@@ -1527,7 +1821,13 @@ pub fn v_restore_serve(
     };
     let mut cells = Vec::new();
     for (&(kept, p), more_ids) in walks.iter().zip(&plain_more) {
-        let (fresh, live, more, again) = restore_round(
+        let Round {
+            fresh: (fresh, past),
+            live,
+            more,
+            again,
+            reuses,
+        } = restore_round(
             &mut e,
             &prompt,
             &plain_ids,
@@ -1545,13 +1845,19 @@ pub fn v_restore_serve(
                 fresh.proposed, more.proposed, again.proposed
             ));
         }
-        same_counts(
-            &format!("over the lookup, saved after {kept} ids, a restoring prompt call of {p} ids"),
-            live,
-            more,
-        )?;
+        // Where the server's reuse cuts the live sequence and the restored one to different positions the
+        // two feed different calls ([`restore_round`]) and the draft's counts are not held to each other.
+        if reuses.0 == reuses.1 {
+            same_counts(
+                &format!(
+                    "over the lookup, saved after {kept} ids, a restoring prompt call of {p} ids"
+                ),
+                live,
+                more,
+            )?;
+        }
         cells.push(format!(
-            "{kept}+{p}: fresh {}/{}, live {}/{}, restored {}/{}, after a reset {}/{}",
+            "{kept}+{p}: fresh {}/{}, live {}/{}, restored {}/{}, after a reset {}/{}{}",
             fresh.accepted,
             fresh.proposed,
             live.accepted,
@@ -1559,7 +1865,8 @@ pub fn v_restore_serve(
             more.accepted,
             more.proposed,
             again.accepted,
-            again.proposed
+            again.proposed,
+            past_note(kept, p, past, reuses)
         ));
     }
     lines.push(format!("the lookup (kept/proposed): {}", cells.join("; ")));
@@ -1581,7 +1888,13 @@ pub fn v_restore_serve(
             };
             let mut cells = Vec::new();
             for (&(kept, p), more_ids) in walks.iter().zip(&plain_more) {
-                let (fresh, live, more, again) = restore_round(
+                let Round {
+                    fresh: (fresh, past),
+                    live,
+                    more,
+                    again,
+                    reuses,
+                } = restore_round(
                     &mut e,
                     &prompt,
                     &plain_ids,
@@ -1600,15 +1913,17 @@ pub fn v_restore_serve(
                         fresh.proposed, more.proposed, again.proposed
                     ));
                 }
-                same_counts(
-                    &format!(
-                        "over the MTP draft, saved after {kept} ids, a restoring prompt call of {p} ids"
-                    ),
-                    live,
-                    more,
-                )?;
+                if reuses.0 == reuses.1 {
+                    same_counts(
+                        &format!(
+                            "over the MTP draft, saved after {kept} ids, a restoring prompt call of {p} ids"
+                        ),
+                        live,
+                        more,
+                    )?;
+                }
                 cells.push(format!(
-                    "{kept}+{p}: fresh {}/{}, live {}/{}, restored {}/{}, after a reset {}/{}",
+                    "{kept}+{p}: fresh {}/{}, live {}/{}, restored {}/{}, after a reset {}/{}{}",
                     fresh.accepted,
                     fresh.proposed,
                     live.accepted,
@@ -1616,7 +1931,8 @@ pub fn v_restore_serve(
                     more.accepted,
                     more.proposed,
                     again.accepted,
-                    again.proposed
+                    again.proposed,
+                    past_note(kept, p, past, reuses)
                 ));
             }
             lines.push(format!(
@@ -1635,13 +1951,22 @@ pub fn v_restore_serve(
         )),
     }
     Ok(Verdict::Noted(format!(
-        "a saved sequence of {} positions (or {}, saved right after the prompt call) restored into \
+        "a saved sequence of {} positions (or {}, saved right after the prompt call; one more where the \
+         last pass kept an id past the request's) restored into \
          the drafted engine continues with the plain run's {GEN} ids; the cases are (ids the saved \
          request kept, ids the restoring prompt call walks) {walks:?}, 0 being a decode step right \
          after the restore; the draft stands where the saved one did and proposes and keeps what \
          the live continuation of the sequence does, the state after the continuation is the live \
          one's (the draft's side in it), and the request after one more reset picks the plain ids \
-         again; the target bytes of a drafted engine's state are the engine with no draft's, which \
+         again; the saved request is walked as the server walks it, so where its last pass keeps an \
+         id past its last the save is one position longer (the cell says so), a decode step goes on \
+         from the pick that waits, and a restoring request of the saved ids alone may keep one \
+         position less than the sequence holds, which the server's reuse cuts back to what the engine \
+         keeps ([`reuse`]: the cell prints the cut and the ids fed again, for the live continuation \
+         and the restored one; where the two cut to different positions the bytes and the draft's \
+         counts are not held to each other and the picks are the plain run's); the target bytes of a \
+         drafted engine's state, read on a request \
+         whose tail is stepped, are the engine with no draft's, which \
          are the plain session's with the prompt's last id run as a step (the MTP draft's conv \
          rings aside, `state_readings`): {}",
         prompt.len() + GEN - 1,
@@ -1760,4 +2085,267 @@ pub fn k_serve(mut s: InkSession, path: &Path, prompt: &[u32], tail: &[u32]) -> 
         prompt.len(),
         extended.len() - at,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serve::media::MediaFeed;
+    use serve::{DraftMock, Drafted, Engine, EngineError, MockEngine, Tokenizer};
+
+    use super::{GEN, Reuse, Tail, continue_after, walk_request};
+
+    /// An engine behind a log of the ids its cache holds: the prompt call's, every step's `last`, and a
+    /// pass's `last` and kept ids but its last; a cut drops the rest and a reset all of them. `points`
+    /// make it a recurrent store's: it keeps its own end and the positions listed, and no other.
+    struct Fed<E> {
+        inner: E,
+        fed: Vec<u32>,
+        points: Option<Vec<usize>>,
+    }
+
+    impl<E> Fed<E> {
+        fn new(inner: E, points: Option<Vec<usize>>) -> Self {
+            Fed {
+                inner,
+                fed: Vec::new(),
+                points,
+            }
+        }
+    }
+
+    impl<E: Engine> Engine for Fed<E> {
+        fn tokenizer(&self) -> Arc<dyn Tokenizer> {
+            self.inner.tokenizer()
+        }
+        fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
+            self.fed.extend_from_slice(ids);
+            self.inner.prefill(ids)
+        }
+        fn next(&mut self, last: u32, out: Option<&mut [f32]>) -> Result<u32, EngineError> {
+            self.fed.push(last);
+            self.inner.next(last, out)
+        }
+        fn prefill_next(
+            &mut self,
+            ids: &[u32],
+            media: &[MediaFeed],
+            marks: &[usize],
+            out: Option<&mut [f32]>,
+        ) -> Result<u32, EngineError> {
+            self.fed.extend_from_slice(ids);
+            self.inner.prefill_next(ids, media, marks, out)
+        }
+        fn advance(&mut self, last: u32, out: &mut Vec<u32>) -> Result<Drafted, EngineError> {
+            let d = self.inner.advance(last, out)?;
+            self.fed.push(last);
+            self.fed.extend(&out[..out.len() - 1]);
+            Ok(d)
+        }
+        fn advance_rows(&self) -> usize {
+            self.inner.advance_rows()
+        }
+        fn steps_answer_tail(&self) -> bool {
+            self.inner.steps_answer_tail()
+        }
+        fn reset(&mut self) -> Result<(), EngineError> {
+            self.fed.clear();
+            self.inner.reset()
+        }
+        fn will_reply(&mut self, tokens: Option<usize>) {
+            self.inner.will_reply(tokens);
+        }
+        fn keepable(&self, n: usize) -> usize {
+            match &self.points {
+                None => self.inner.keepable(n),
+                Some(_) if n >= self.fed.len() => self.fed.len(),
+                Some(points) => points
+                    .iter()
+                    .copied()
+                    .filter(|&at| at <= n)
+                    .max()
+                    .unwrap_or(0),
+            }
+        }
+        fn cut(&mut self, n: usize) -> Result<(), EngineError> {
+            assert_eq!(
+                n,
+                self.keepable(n),
+                "a cut to {n}, which the engine did not grant"
+            );
+            self.fed.truncate(n);
+            self.inner.cut(n)
+        }
+        fn ctx_max(&self) -> usize {
+            self.inner.ctx_max()
+        }
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+    }
+
+    /// The prompt of the tests: 12 ids of the mock's letters.
+    fn prompt() -> Vec<u32> {
+        (0..12).map(|i| 97 + i % 20).collect()
+    }
+
+    /// The plain run's `n` ids after `ids` on a mock that drafts nothing: the cold run the walks are held to.
+    fn cold(ids: &[u32], n: usize) -> Vec<u32> {
+        let mut e = MockEngine::new(4096);
+        let mut got = vec![e.prefill_next(ids, &[], &[], None).expect("a prompt")];
+        while got.len() < n {
+            let last = *got.last().expect("a pick");
+            got.push(e.next(last, None).expect("a step"));
+        }
+        got
+    }
+
+    /// A request's last ids are walked as the server walks them (`Gen::need`): on an engine that declares
+    /// `steps_answer_tail` the engine stands at the prompt and the ids but the last, at every `n`; on
+    /// one that does not, a pass starts wherever the budget holds one id, and where the last pass keeps
+    /// two ids the engine stands one past that, with the one past the `n`th in `Walk::past`. `held` is
+    /// the walk's own count of what it fed, and it is what the engine holds. The mock's greedy pass keeps
+    /// two ids where its proposal agrees (two passes of three) and one where it does not, so some of the
+    /// counts end with a pass that keeps one id past the request's last and some do not.
+    /// `Tail::Stepped` steps on either, as the state readings need.
+    ///
+    /// Mutants: the declaration ignored (a pass wherever an id is left, as the walk was before 2026-12-08:
+    /// the declared engine ends one position past on some `n`; the `qwen3` row's "the save says 160
+    /// positions; the sequence holds 159"), and the tail always stepped (the undeclared engine never
+    /// ends past, and the second assertion finds no `n` that does).
+    #[test]
+    fn a_request_walks_its_tail_as_the_server_does() {
+        let prompt = prompt();
+        let mut past_somewhere = 0;
+        for n in 1..=16 {
+            let walk = |mut e: DraftMock, tail| {
+                let w = walk_request(&mut e, &prompt, &[], 0, n, tail, "the mock")
+                    .unwrap_or_else(|err| panic!("a request of {n} ids: {err}"));
+                assert_eq!(w.ids.len(), n, "the request's ids");
+                assert_eq!(
+                    e.keepable(usize::MAX),
+                    w.held,
+                    "a request of {n} ids: the positions the walk fed are the engine's"
+                );
+                assert_eq!(w.held, prompt.len() + n + w.past.len() - 1, "the count");
+                w
+            };
+            let declared = walk(DraftMock::new(4096).stepping_answer_tail(), Tail::Served);
+            assert!(
+                declared.past.is_empty(),
+                "a request of {n} ids on a declared tail"
+            );
+            let stepped = walk(DraftMock::new(4096), Tail::Stepped);
+            assert!(stepped.past.is_empty(), "a request of {n} ids stepped");
+            let served = walk(DraftMock::new(4096), Tail::Served);
+            assert!(served.past.len() <= 1, "two rows keep at most one past");
+            past_somewhere += served.past.len();
+        }
+        assert!(
+            past_somewhere > 0,
+            "some request's last pass kept a row past its last id"
+        );
+    }
+
+    /// The request after a walk continues the cold run of the sequence the client reads (the prompt, the
+    /// `n` ids, `tail[..p - 1]`), for every `n` of 1 to 16 and every case `p` of the clauses (0: a decode
+    /// step; 1: the saved ids sent back; 2, 3, 9: and the tail), on a seat that keeps every position
+    /// (`points` none) and on a recurrent one that keeps its end and the position before the prompt's
+    /// (`points` of one) or no position below its end (`points` of none): the server's reuse cuts the
+    /// engine to what it keeps of what the request may keep, and the request's call walks the rest. The
+    /// ids are the cold run's, and the cache the engine holds at the end is the cold run's sequence and
+    /// its picks, in that order, whatever the cut was.
+    ///
+    /// What the cut was: a request after a walk that kept no id past its last may keep the whole
+    /// sequence (the engine stands one position short of the ids the client reads), and one after a walk
+    /// that kept one past it, whose request adds no id (`p` 1), may keep one position less than the
+    /// engine holds: the dense seat cuts there and feeds the one id; the recurrent seat cuts to the
+    /// position before the prompt's end and feeds all the ids after it, or resets and feeds them all.
+    ///
+    /// Mutants: `continue_after` feeding `last` as a step where the last pass left an id past the `n`th
+    /// (the `n`th pick fed twice: the cache differs); the reuse asking `keepable` of every position the
+    /// request shares and not all but its last (the overshoot's `p` 1 asks for 160 of 160, cuts nothing
+    /// and has no id to feed).
+    #[test]
+    fn the_request_after_a_walk_continues_the_cold_run_by_the_servers_reuse() {
+        let prompt = prompt();
+        let tail: Vec<u32> = (0..12).map(|i| 100 + 3 * i % 17).collect();
+        let plain = cold(&prompt, 16);
+        let (mut over, mut cut_back, mut refed, mut whole) = (0, 0, 0, 0);
+        for points in [None, Some(vec![prompt.len() - 1]), Some(Vec::new())] {
+            for n in 1..=16 {
+                for p in [0, 1, 2, 3, 9] {
+                    let mut e = Fed::new(DraftMock::new(4096), points.clone());
+                    let w = walk_request(&mut e, &prompt, &[], 0, n, Tail::Served, "the mock")
+                        .expect("a request");
+                    assert_eq!(w.ids, plain[..n], "the request's ids");
+                    assert_eq!(
+                        w.fed, e.fed,
+                        "the ids the walk says it fed are the engine's"
+                    );
+                    over += w.past.len();
+                    let last = plain[n - 1];
+                    let held = w.fed.len();
+                    let c = continue_after(&mut e, &w, (last, &tail), p, "the mock")
+                        .unwrap_or_else(|err| panic!("n {n}, p {p}, points {points:?}: {err}"));
+                    let sequence =
+                        [&prompt[..], &plain[..n], &tail[..p.saturating_sub(1)]].concat();
+                    let picks = cold(&sequence, GEN);
+                    let at = format!("n {n}, p {p} (past {:?}), points {points:?}", w.past);
+                    assert_eq!(c.ids, picks, "{at}: the continuation's ids");
+                    let run = [sequence.clone(), picks].concat();
+                    let k = e.fed.len().min(run.len());
+                    assert!(
+                        e.fed.len() >= sequence.len() && e.fed[..k] == run[..k],
+                        "{at}: the cache is the cold run's sequence and the continuation's picks"
+                    );
+                    if p == 0 {
+                        assert_eq!(c.reuse, None, "{at}: a decode step is no request");
+                        continue;
+                    }
+                    let r = c.reuse.expect("a request is served by the reuse");
+                    // All but the request's last id: the whole sequence the engine holds, or one
+                    // position less where the request adds nothing to what it holds.
+                    let ask = held.min(sequence.len() - 1);
+                    assert_eq!(r.ask, ask, "{at}: what the request may keep");
+                    let kept = match &points {
+                        None => ask,
+                        Some(_) if ask >= held => held,
+                        Some(points) => points
+                            .iter()
+                            .copied()
+                            .filter(|&q| q <= ask)
+                            .max()
+                            .unwrap_or(0),
+                    };
+                    assert_eq!(
+                        r,
+                        Reuse {
+                            ask,
+                            kept,
+                            fed: sequence.len() - kept
+                        },
+                        "{at}: the reuse"
+                    );
+                    if r.kept < held {
+                        cut_back += 1;
+                    }
+                    if r.kept + 1 < r.ask + 1 {
+                        refed += 1;
+                    }
+                    if r.kept == 0 {
+                        whole += 1;
+                    }
+                }
+            }
+        }
+        assert!(over > 0, "some walk left a row past its last id");
+        assert!(cut_back > 0, "some request cut the engine back");
+        assert!(refed > 0, "some engine kept less than it was asked");
+        assert!(
+            whole > 0,
+            "some engine kept nothing and was fed the whole sequence"
+        );
+    }
 }

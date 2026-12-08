@@ -4,18 +4,20 @@
 //! leaves, its parent is cleared), and the tail rule's question about a slot that started from a named
 //! cache.
 
+use std::any::Any;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 use super::{ForkFail, ForkFrom, ForkJob, Forked, Forking, MESSAGES_TOTAL_BYTES, Refusal, Slot};
 use crate::api::Client;
-use crate::engine::SamplingParams;
-use crate::genloop::{GenParams, LoadRefused};
-use crate::media::Held;
+use crate::engine::{Engine, EngineError, SamplingParams, Saved, StateError, Tokenizer};
+use crate::genloop::{GenParams, LoadRefused, Timings, generate};
+use crate::media::{Held, ImageKey, MediaSpan};
 use crate::mock::MockEngine;
 use crate::promptcache::{Incoming, NamedMeta, Which};
 use crate::reasoning::{ThinkEntry, ThinkTags};
+use crate::sampling;
 
 /// The quantum a fork's calls are cut on.
 const Q: usize = 4;
@@ -81,6 +83,20 @@ fn job(name: &str, from: ForkFrom, held: Vec<u32>, client: &Arc<Client>) -> Arc<
 
 fn detached() -> Arc<Client> {
     Arc::new(Client::detached())
+}
+
+/// A fork of slot 0's last prompt and `tail`.
+fn from_slot(name: &str, tail: Vec<u32>, client: &Arc<Client>) -> Arc<ForkJob> {
+    job(name, ForkFrom::Slot { slot: 0, tail }, Vec::new(), client)
+}
+
+/// An image of three positions at `at`.
+fn image(at: usize) -> MediaSpan {
+    MediaSpan {
+        at,
+        len: 3,
+        key: ImageKey([1; 32]),
+    }
 }
 
 /// The fork made at once, or the test's failure.
@@ -295,4 +311,532 @@ fn a_slot_from_a_named_cache_is_skipped_only_while_the_cache_covers_it() {
     slot.clear_cache(Which::Ids(&[base.id])).expect("clear");
     let asked = slot.tail_ask(0, None).expect("no engine error");
     assert!(asked.is_none(), "nothing covers it: it is copied");
+}
+
+/// The mock under the cut rule of an engine with a recurrent store: it keeps the position it stands
+/// at, or a point a prompt call took at its end, and nothing between. The server's prompt call is
+/// all of a prompt but its last id, which [`Engine::prefill_next`]'s default then steps, so the
+/// prompt's own end is never a point (as on the Metal sessions and the CUDA closing call, whose
+/// checkpoints are those of the call less its last id). A restored state keeps its end alone.
+/// `fed` counts every id the engine runs: a prompt call's and a step's.
+struct Pointed {
+    inner: MockEngine,
+    points: Vec<usize>,
+    fed: Arc<AtomicUsize>,
+    knobs: Knobs,
+    /// The reply the engine was last told ([`Engine::will_reply`]).
+    reply: Option<usize>,
+}
+
+/// What a [`Pointed`] does besides keeping its points.
+#[derive(Clone, Default)]
+struct Knobs {
+    /// A state from the cache is refused when the engine is asked to take it back (a load that fails).
+    refuse_resume: Arc<AtomicBool>,
+    /// A point is kept only for a request that takes no pass: the reply told is `Some(0)` (the engine
+    /// whose break-even weighs a kept prefix against the reply, as the Qwen3.8 seat's draft rule does).
+    breakeven: bool,
+    /// The engine has no `cut` (and keeps nothing below its position: the defaults).
+    no_cut: bool,
+    /// Positions more than the engine holds that its snapshots claim.
+    skew: usize,
+}
+
+/// A state of [`Pointed`]: its end alone, as a restore leaves no point below it. `skew` positions more
+/// than the engine held are what its count claims (an engine whose snapshot is not the sequence it
+/// holds).
+struct Whole(Arc<dyn Saved>, usize);
+
+impl Saved for Whole {
+    fn n_tokens(&self) -> usize {
+        self.0.n_tokens() + self.1
+    }
+    fn n_bytes(&self) -> u64 {
+        self.0.n_bytes()
+    }
+    fn keepable(&self, n: usize) -> usize {
+        if n >= self.n_tokens() {
+            self.n_tokens()
+        } else {
+            0
+        }
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl Pointed {
+    /// The position the engine stands at.
+    fn at(&self) -> usize {
+        self.inner.keepable(usize::MAX)
+    }
+}
+
+impl Engine for Pointed {
+    fn tokenizer(&self) -> Arc<dyn Tokenizer> {
+        self.inner.tokenizer()
+    }
+    fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.fed.fetch_add(ids.len(), SeqCst);
+        self.inner.prefill(ids)?;
+        let at = self.at();
+        self.points.push(at);
+        Ok(())
+    }
+    fn next(&mut self, last: u32, out: Option<&mut [f32]>) -> Result<u32, EngineError> {
+        self.fed.fetch_add(1, SeqCst);
+        self.inner.next(last, out)
+    }
+    fn reset(&mut self) -> Result<(), EngineError> {
+        self.points.clear();
+        self.inner.reset()
+    }
+    fn will_reply(&mut self, tokens: Option<usize>) {
+        self.reply = tokens;
+    }
+    fn keepable(&self, n: usize) -> usize {
+        let at = self.at();
+        if n >= at {
+            return at;
+        }
+        if self.knobs.no_cut || (self.knobs.breakeven && self.reply != Some(0)) {
+            return 0;
+        }
+        self.points
+            .iter()
+            .copied()
+            .filter(|&p| p <= n)
+            .max()
+            .unwrap_or(0)
+    }
+    fn cut(&mut self, n: usize) -> Result<(), EngineError> {
+        if self.knobs.no_cut {
+            return Err(EngineError("pointed: cut is not supported".to_owned()));
+        }
+        let kept = self.keepable(n);
+        if kept != n {
+            return Err(EngineError(format!(
+                "pointed: a cut to {n}, of which it keeps {kept}"
+            )));
+        }
+        self.points.retain(|&p| p <= n);
+        self.inner.cut(n)
+    }
+    fn ctx_max(&self) -> usize {
+        self.inner.ctx_max()
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+    fn cache_ram(&self) -> u64 {
+        self.inner.cache_ram()
+    }
+    fn snapshot_size(&self) -> Result<Option<u64>, StateError> {
+        self.inner.snapshot_size()
+    }
+    fn snapshot(&self) -> Result<Arc<dyn Saved>, StateError> {
+        Ok(Arc::new(Whole(self.inner.snapshot()?, self.knobs.skew)))
+    }
+    fn resume(&mut self, state: &Arc<dyn Saved>) -> Result<(), StateError> {
+        if self.knobs.refuse_resume.load(SeqCst) {
+            return Err(StateError::Format("pointed: a state refused".to_owned()));
+        }
+        let Some(whole) = state.as_any().downcast_ref::<Whole>() else {
+            return Err(StateError::Format(
+                "a state this engine did not take".to_owned(),
+            ));
+        };
+        self.points.clear();
+        self.inner.resume(&whole.0)
+    }
+}
+
+/// One slot of a [`Pointed`] mock after a greedy request of `prompt` and an answer of 4 ids: the
+/// slot holds the prompt and the answer's fed ids, its prompt's end at `prompt.len()`, a point a
+/// position below it. Returns the slot and the count of ids the engine ran.
+fn answered(prompt: &[u32]) -> (Slot, Arc<AtomicUsize>) {
+    answered_with(prompt, Knobs::default())
+}
+
+/// [`answered`] on an engine that does what `knobs` say.
+fn answered_with(prompt: &[u32], knobs: Knobs) -> (Slot, Arc<AtomicUsize>) {
+    // The knobs that move what the engine keeps are the test's to read: the check below is the default's.
+    let plain_cut = knobs.breakeven || knobs.no_cut;
+    let fed = Arc::new(AtomicUsize::new(0));
+    let engine = Pointed {
+        inner: MockEngine::new(4096).with_cache_ram(1 << 20),
+        points: Vec::new(),
+        fed: Arc::clone(&fed),
+        knobs,
+        reply: None,
+    };
+    let mut slot = Slot::with_slots(Box::new(engine), 1);
+    slot.select(0).expect("slot 0");
+    let p = GenParams {
+        n_predict: 4,
+        ignore_eos: true,
+        ..params()
+    };
+    generate(
+        &mut slot,
+        &sampling::reference_factory(),
+        prompt,
+        &p,
+        &mut |_| Ok(()),
+        &mut |_| {},
+        &mut Timings::default(),
+    )
+    .expect("a request");
+    assert!(
+        slot.held_of(0).len() > prompt.len(),
+        "the slot holds the answer past the prompt: {} of {}",
+        slot.held_of(0).len(),
+        prompt.len()
+    );
+    if !plain_cut {
+        assert_eq!(
+            slot.engine.keepable(prompt.len()),
+            prompt.len() - 1,
+            "the engine keeps the prompt's end less its last id"
+        );
+    }
+    (slot, fed)
+}
+
+/// A fork from a slot on an engine that keeps the prompt's end less its last id (every engine with a
+/// recurrent store, as the server's prompt call steps that id) is made: the slot is cut to what the
+/// engine keeps and the prompt's last id is fed again from the slot's own ids, one id, then the tail.
+/// The cache holds the prompt's positions and the tail's. Mutant: the refusal when the engine keeps
+/// less than the prompt's end (before 2026-12-08: 409 `cache_slot_unavailable`, "it keeps 11 of the 12
+/// positions", the Inkling 2 Mac server's 566 of 567 on every slot fork).
+#[test]
+fn a_fork_from_a_slot_feeds_again_what_the_engine_cannot_keep_of_its_prompt() {
+    let prompt = ids(12, 0);
+    let client = detached();
+    let (mut slot, fed) = answered(&prompt);
+    let before = fed.load(SeqCst);
+    let f = made(slot.fork(
+        &job(
+            "p",
+            ForkFrom::Slot {
+                slot: 0,
+                tail: Vec::new(),
+            },
+            Vec::new(),
+            &client,
+        ),
+        None,
+    ));
+    assert_eq!((f.tokens, f.appended), (12, 0), "{f:?}");
+    assert_eq!(
+        fed.load(SeqCst) - before,
+        1,
+        "the prompt's last id, fed again"
+    );
+    assert_eq!(slot.held_of(0).ids, prompt, "the slot holds the prompt");
+
+    let (mut slot, fed) = answered(&prompt);
+    let before = fed.load(SeqCst);
+    let tail = ids(3, 7);
+    let f = made(slot.fork(
+        &job(
+            "p+",
+            ForkFrom::Slot {
+                slot: 0,
+                tail: tail.clone(),
+            },
+            Vec::new(),
+            &client,
+        ),
+        None,
+    ));
+    assert_eq!((f.tokens, f.appended), (15, 3), "{f:?}");
+    assert_eq!(
+        fed.load(SeqCst) - before,
+        4,
+        "the prompt's last id again, then the tail"
+    );
+    assert_eq!(slot.held_of(0).ids, [prompt, tail].concat());
+}
+
+/// A slot whose engine keeps nothing of its prompt (its state taken and given back whole, as a restore
+/// leaves it: no point below the end) is refused by name before the engine moves, with what the engine
+/// keeps: feeding the whole prompt again is a fresh request's work, run here on the engine thread in
+/// one call no client can cancel. The refusal is the same with an image among the positions. Mutant: the
+/// refusal removed (the fork feeds all 12 ids again, as the version of 2026-12-08 did).
+#[test]
+fn a_fork_from_a_slot_that_keeps_none_of_its_prompt_is_refused_by_name() {
+    let prompt = ids(12, 0);
+    let client = detached();
+    for image in [false, true] {
+        let (mut slot, fed) = answered(&prompt);
+        let state = slot.engine.snapshot().expect("a state of the slot");
+        slot.engine.resume(&state).expect("the state taken back");
+        assert_eq!(
+            slot.engine.keepable(prompt.len()),
+            0,
+            "no point below the end"
+        );
+        if image {
+            slot.held.media.push(MediaSpan {
+                at: 4,
+                len: 3,
+                key: ImageKey([1; 32]),
+            });
+        }
+        let (held, before) = (slot.held_of(0).len(), fed.load(SeqCst));
+        let r = refusal(slot.fork(&from_slot("p", Vec::new(), &client), None));
+        assert_eq!((r.status, r.code), (409, "cache_slot_unavailable"), "{r}");
+        assert!(
+            r.message.contains("keeps 0 of the 12"),
+            "image {image}: {r}"
+        );
+        assert_eq!(fed.load(SeqCst), before, "nothing was fed");
+        assert_eq!(slot.held_of(0).len(), held, "the slot holds what it held");
+        assert!(slot.cache.id_named("p").is_none(), "no entry");
+    }
+}
+
+/// The positions a fork from a slot would feed again are the slot's own ids, and an image among them
+/// has no feed there: such a fork is refused by name before the engine moves, with what the engine
+/// keeps and where the image lies. Mutant: the image check removed (the fork feeds the image's
+/// placeholder ids as text, which the mock takes and a real engine computes wrong rows from).
+#[test]
+fn a_fork_from_a_slot_that_would_feed_an_image_again_is_refused() {
+    let prompt = ids(12, 0);
+    let client = detached();
+    let (mut slot, fed) = answered(&prompt);
+    slot.held.media.push(MediaSpan {
+        at: 9,
+        len: 3,
+        key: ImageKey([1; 32]),
+    });
+    let (held, before) = (slot.held_of(0).len(), fed.load(SeqCst));
+    let r = refusal(slot.fork(
+        &job(
+            "p",
+            ForkFrom::Slot {
+                slot: 0,
+                tail: Vec::new(),
+            },
+            Vec::new(),
+            &client,
+        ),
+        None,
+    ));
+    assert_eq!((r.status, r.code), (409, "cache_slot_unavailable"), "{r}");
+    assert!(
+        r.message.contains("keeps 11 of the 12") && r.message.contains("9..12"),
+        "{r}"
+    );
+    assert_eq!(fed.load(SeqCst), before, "nothing was fed");
+    assert_eq!(slot.held_of(0).len(), held, "the slot holds what it held");
+}
+
+/// An engine that keeps a point only for a request that takes no pass (the reply told is `Some(0)`) is
+/// asked about the fork's reply, not the last request's: the reply the slot's last request told (3 ids
+/// past its first) is stale for a fork, which generates nothing. The fork is made
+/// and feeds the one id past the engine's point. Mutant: the reply not told before the slot's prompt
+/// end is read (the engine keeps 0 of the 12 positions, and the fork is refused though it would keep
+/// 11).
+#[test]
+fn a_fork_asks_what_the_engine_keeps_for_its_own_reply_not_the_last_requests() {
+    let prompt = ids(12, 0);
+    let client = detached();
+    let (mut slot, fed) = answered_with(
+        &prompt,
+        Knobs {
+            breakeven: true,
+            ..Knobs::default()
+        },
+    );
+    // What the slot's last request told its engine: a reply of 3 more ids past the first.
+    slot.engine.will_reply(Some(3));
+    assert_eq!(
+        slot.engine.keepable(prompt.len()),
+        0,
+        "the last request's reply is stale for the break-even"
+    );
+    let before = fed.load(SeqCst);
+    let f = made(slot.fork(&from_slot("p", Vec::new(), &client), None));
+    assert_eq!((f.tokens, f.appended), (12, 0), "{f:?}");
+    assert_eq!(
+        fed.load(SeqCst) - before,
+        1,
+        "the prompt's last id, fed again"
+    );
+}
+
+/// A cut to position 0 is a reset, as the reuse makes it at 0 positions: an engine without `cut` is
+/// reset, not asked. Mutant: `Engine::cut(0)` called (the engine's error).
+#[test]
+fn a_cut_to_nothing_is_a_reset() {
+    let (mut slot, _) = answered_with(
+        &ids(12, 0),
+        Knobs {
+            no_cut: true,
+            ..Knobs::default()
+        },
+    );
+    slot.cut_to(0).expect("a cut to 0 is a reset");
+    assert_eq!(slot.held_of(0).len(), 0, "the slot holds nothing");
+    assert_eq!(
+        slot.engine.keepable(usize::MAX),
+        0,
+        "the engine stands at 0"
+    );
+}
+
+/// A fork whose snapshot holds other positions than the fork says it holds is refused by name, as a
+/// slot's save is: the cache would be labelled with ids its state is not. Nothing is kept and the slot
+/// holds nothing. Mutant: the count not compared (the entry is made, 13 positions of state under 12
+/// ids).
+#[test]
+fn a_snapshot_of_other_positions_than_the_fork_holds_is_refused() {
+    let prompt = ids(12, 0);
+    let client = detached();
+    let (mut slot, _) = answered_with(
+        &prompt,
+        Knobs {
+            skew: 1,
+            ..Knobs::default()
+        },
+    );
+    let r = refusal(slot.fork(&from_slot("p", Vec::new(), &client), None));
+    assert_eq!((r.status, r.code), (503, "cache_unavailable"), "{r}");
+    assert!(
+        !r.retry_after,
+        "the slot is erased: a retry has no parent: {r}"
+    );
+    assert!(
+        r.message.contains("13 positions") && r.message.contains("12"),
+        "{r}"
+    );
+    assert!(slot.cache.id_named("p").is_none(), "no entry");
+    assert_eq!(slot.held_of(0).len(), 0, "the slot holds nothing");
+}
+
+/// The cache a reuse takes the slot's rows from may fail to come back (a load the engine refuses): the
+/// reuse then resets the slot and keeps 0 positions, below the keep the fork was checked against. The
+/// positions to feed are then the slot's own ids, an image's among them: refused by name with what the
+/// reuse kept, what the fork cut to and where the image lies, the slot holding nothing. Mutant: the
+/// check after the reuse removed (the fork feeds the image's 3 placeholder ids as text and keeps a
+/// cache labelled with an image it never computed).
+#[test]
+fn a_reuse_that_falls_below_the_keep_never_feeds_an_image_as_text() {
+    let prompt = ids(12, 0);
+    let client = detached();
+    let refuse = Arc::new(AtomicBool::new(false));
+    let (mut slot, fed) = answered_with(
+        &prompt,
+        Knobs {
+            refuse_resume: Arc::clone(&refuse),
+            ..Knobs::default()
+        },
+    );
+    // The image lies below what the engine keeps of the prompt (11 of 12).
+    slot.held.media.push(image(4));
+    assert_eq!(slot.engine.keepable(prompt.len()), prompt.len() - 1);
+    // The slot's whole sequence (the prompt, its answer and the image) goes into the cache; a fork whose
+    // tail is that answer and one id more shares all 15 of them, so the reuse prefers that state to the
+    // 11 positions the slot keeps, and the engine then refuses to take it back.
+    slot.save_held(None, false)
+        .expect("the slot's state is kept");
+    let tail = [slot.held_of(0).ids[prompt.len()..].to_vec(), ids(1, 7)].concat();
+    refuse.store(true, SeqCst);
+    let before = fed.load(SeqCst);
+    let r = refusal(slot.fork(&from_slot("p", tail, &client), None));
+    assert_eq!((r.status, r.code), (409, "cache_slot_unavailable"), "{r}");
+    assert!(
+        r.message.contains("kept 0") && r.message.contains("11") && r.message.contains("4..7"),
+        "{r}"
+    );
+    assert_eq!(fed.load(SeqCst), before, "no id was fed");
+    assert_eq!(slot.held_of(0).len(), 0, "the slot holds nothing");
+    assert!(slot.cache.id_named("p").is_none(), "no entry");
+}
+
+/// An image wholly below what the engine keeps is no obstacle: the fork is made, feeds the one id past
+/// the engine's point, and the slot still holds the image's span, so the cache it keeps is the
+/// prompt's with the image. Mutants: a refusal on any image among the slot's positions; one on an
+/// image that starts before the prompt's end.
+#[test]
+fn an_image_below_what_the_engine_keeps_is_kept_by_a_fork_from_a_slot() {
+    let prompt = ids(12, 0);
+    let client = detached();
+    let (mut slot, fed) = answered(&prompt);
+    slot.held.media.push(image(4));
+    let before = fed.load(SeqCst);
+    let f = made(slot.fork(&from_slot("p", Vec::new(), &client), None));
+    assert_eq!((f.tokens, f.appended), (12, 0), "{f:?}");
+    assert_eq!(fed.load(SeqCst) - before, 1, "the prompt's last id again");
+    assert_eq!(slot.held_of(0).ids, prompt);
+    assert_eq!(slot.held_of(0).media, [image(4)], "the span is kept");
+}
+
+/// A seat that keeps every position (a dense K/V cache) forks from its slot with nothing fed again, an
+/// image at the prompt's end among them: nothing is cut back that has to be fed. Mutant: a refusal on
+/// an image that ends at the prompt's end.
+#[test]
+fn a_dense_seat_forks_its_slot_with_an_image_and_feeds_nothing() {
+    let prompt = ids(12, 0);
+    let client = detached();
+    let (engine, rows) = MockEngine::new(4096).with_cache_ram(1 << 20).with_rows();
+    let mut slot = Slot::with_slots(Box::new(engine), 1);
+    slot.select(0).expect("slot 0");
+    let p = GenParams {
+        n_predict: 4,
+        ignore_eos: true,
+        ..params()
+    };
+    generate(
+        &mut slot,
+        &sampling::reference_factory(),
+        &prompt,
+        &p,
+        &mut |_| Ok(()),
+        &mut |_| {},
+        &mut Timings::default(),
+    )
+    .expect("a request");
+    assert_eq!(slot.engine.keepable(prompt.len()), prompt.len());
+    slot.held.media.push(image(9));
+    let before = rows.load(SeqCst);
+    let f = made(slot.fork(&from_slot("p", Vec::new(), &client), None));
+    assert_eq!((f.tokens, f.appended), (12, 0), "{f:?}");
+    assert_eq!(rows.load(SeqCst), before, "nothing was fed");
+    assert_eq!(slot.held_of(0).ids, prompt);
+    assert_eq!(slot.held_of(0).media, [image(9)], "the span is kept");
+}
+
+/// A fork from a slot whose prompt goes on as calls (another slot is generating) and whose engine keeps
+/// less than the prompt's end: the one id past the point and the tail run as the calls of the
+/// quantum, the fork is made when the last has run, and the cache holds the prompt and the tail.
+/// Mutant: the plan made from the prompt's end instead of what the reuse kept (the call's first id is
+/// the wrong one, or the ids past the point are not fed).
+#[test]
+fn a_fork_from_a_slot_that_feeds_again_goes_on_as_calls() {
+    let prompt = ids(12, 0);
+    let tail = ids(20, 7);
+    let client = detached();
+    let (mut slot, fed) = answered(&prompt);
+    slot.pace = NonZeroUsize::new(Q);
+    let before = fed.load(SeqCst);
+    let r = slot.fork(&from_slot("p", tail.clone(), &client), None);
+    assert!(
+        matches!(r, Ok(Forking::More(_))),
+        "the fork went on as calls"
+    );
+    let f = finished(r, &mut slot).expect("the fork is made");
+    assert_eq!((f.tokens, f.appended), (32, 20), "{f:?}");
+    assert_eq!(
+        fed.load(SeqCst) - before,
+        21,
+        "the prompt's last id again, then the tail"
+    );
+    assert_eq!(slot.held_of(0).ids, [prompt, tail].concat());
 }

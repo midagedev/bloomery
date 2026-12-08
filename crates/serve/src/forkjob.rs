@@ -187,6 +187,9 @@ pub(crate) struct ForkRun {
     parent_name: Option<String>,
     /// The positions of the parent: what the fork appends to.
     parent_tokens: usize,
+    /// For a slot parent: what the engine keeps of its prompt's end ([`Slot::prompt_end`]), where the
+    /// fork cuts the slot to and feeds the rest again from; `parent_tokens` for any other parent.
+    kept: usize,
     restore_ms: f64,
     /// The engine time of the calls that fed an image, so far.
     encode_ms: f64,
@@ -429,7 +432,7 @@ impl Slot {
             })
             .into());
         }
-        let (parent_tokens, held) = self.fork_prompt(job)?;
+        let (parent_tokens, kept, held) = self.fork_prompt(job)?;
         if job.client.check().is_err() {
             return Err(cancelled().into());
         }
@@ -440,6 +443,7 @@ impl Slot {
             job: Arc::clone(job),
             parent_name,
             parent_tokens,
+            kept,
             restore_ms: 0.0,
             encode_ms: 0.0,
             prompt_ms: 0.0,
@@ -515,14 +519,15 @@ impl Slot {
         }
     }
 
-    /// The positions of the fork's parent and the whole prompt the slot is to hold, read before the engine
+    /// The positions of the fork's parent, what the engine keeps of them (a slot parent's alone; the
+    /// parent's positions for any other) and the whole prompt the slot is to hold, read before the engine
     /// moves: the refusals that leave the slot as it was. The whole is held to the context here, on
     /// the engine thread, where a slot parent's prompt end is known: the HTTP thread can only
     /// see the tail it appends.
-    fn fork_prompt(&self, job: &ForkJob) -> Result<(usize, Held), ForkFail> {
-        let parent_tokens = match &job.from {
-            ForkFrom::Named { tokens, .. } => *tokens,
-            ForkFrom::Nothing => 0,
+    fn fork_prompt(&mut self, job: &ForkJob) -> Result<(usize, usize, Held), ForkFail> {
+        let (parent_tokens, kept) = match &job.from {
+            ForkFrom::Named { tokens, .. } => (*tokens, *tokens),
+            ForkFrom::Nothing => (0, 0),
             ForkFrom::Slot { .. } => self.prompt_end()?,
         };
         let held = match &job.from {
@@ -546,7 +551,7 @@ impl Slot {
         if held.ids.len() >= ctx_max {
             return Err(too_long(held.ids.len(), ctx_max, parent_tokens).into());
         }
-        Ok((parent_tokens, held))
+        Ok((parent_tokens, kept, held))
     }
 
     /// The prompt of a fork on the selected slot: the parent restored, the rest fed in one go, or planned as
@@ -559,16 +564,21 @@ impl Slot {
         sampler: Option<Sampler>,
     ) -> Result<(), ForkFail> {
         let job = Arc::clone(&run.job);
-        if matches!(job.from, ForkFrom::Slot { .. }) {
-            // The sequence is the parent: cut to the prompt's end, then the
-            // tail (if any) is fed by the request's own steps.
-            self.cut_to(run.parent_tokens)?;
-            if held.ids.len() == run.parent_tokens {
+        let slot_parent = matches!(job.from, ForkFrom::Slot { .. });
+        if slot_parent {
+            // The sequence is the parent: cut to what the engine keeps of the
+            // prompt's end ([`Slot::prompt_end`]), then the prompt's ids past
+            // it and the tail (if any) are fed by the request's own steps.
+            self.cut_to(run.kept)?;
+            if held.ids.len() == run.kept {
                 return Ok(());
             }
         }
         let mut walk = Gen::new(self, sampler, held.ids.len(), &job.p);
         let kept = walk.open(self, &held, &job.p)?;
+        if slot_parent {
+            self.refeed_holds_no_image(&held, run.kept, kept.cache_n)?;
+        }
         if let ForkFrom::Named { name, id, tokens } = &job.from {
             let ask = CacheAsk {
                 name: name.clone(),
@@ -595,9 +605,22 @@ impl Slot {
     }
 
     /// The positions of the selected slot's last prompt: where a fork of the
-    /// slot's sequence cuts, refused by name when the slot holds none or the
-    /// engine cannot cut back to it.
-    fn prompt_end(&self) -> Result<usize, Refusal> {
+    /// slot's sequence ends, and what the engine keeps of them
+    /// ([`Engine::keepable`], asked for a fork's own reply: nothing is
+    /// generated, so the reply the last request told is stale). The engine is
+    /// cut back to what it keeps and the fork feeds the rest again from the
+    /// slot's own ids. A dense seat keeps the end whole and feeds nothing; an
+    /// engine with a recurrent store keeps a position only at a checkpoint,
+    /// and the prompt call takes its last one a position before the prompt's
+    /// end, whose id is then stepped ([`Engine::prefill_next`]; on CUDA the
+    /// closing call's checkpoints are those of the call less that id), so
+    /// such an engine keeps the end less one and the fork feeds that id
+    /// again. Refused by name when the slot holds no prompt; when the engine
+    /// keeps none of it (the whole prompt would be fed again on the engine
+    /// thread in one call no client can cancel, which is what a request of
+    /// the client's own does); or when the positions to feed again hold an
+    /// image, whose feed a slot does not keep.
+    fn prompt_end(&mut self) -> Result<(usize, usize), Refusal> {
         let end = self.prompts[self.cur];
         if end == 0 || self.held.len() < end {
             return Err(Refusal::new(
@@ -611,25 +634,80 @@ impl Slot {
                 ),
             ));
         }
+        self.engine.will_reply(Some(0));
         let kept = self.engine.keepable(end);
-        if kept < end {
+        if kept == 0 {
             return Err(Refusal::new(
                 409,
                 "cache_slot_unavailable",
                 format!(
                     "the engine cannot cut slot {} back to its prompt's end: it keeps {kept} of \
-                     the {end} positions",
+                     the {end} positions, and a fork would feed all of them again, as a request \
+                     of its own does",
                     self.cur
                 ),
             ));
         }
-        Ok(end)
+        if let Some(s) = self
+            .held
+            .media
+            .iter()
+            .find(|s| s.at < end && s.end() > kept)
+        {
+            return Err(Refusal::new(
+                409,
+                "cache_slot_unavailable",
+                format!(
+                    "the engine cannot cut slot {} back to its prompt's end: it keeps {kept} of \
+                     the {end} positions, and the image at positions {}..{} past them is not fed \
+                     again from a slot",
+                    self.cur,
+                    s.at,
+                    s.end()
+                ),
+            ));
+        }
+        Ok((end, kept))
     }
 
-    /// The selected slot cut back to its first `n` positions.
+    /// A slot fork whose reuse kept less than the fork cut the slot to (`kept`; the cache a reuse took the
+    /// rows from failed to come back and the slot was reset, say) feeds the slot's own ids from `cache_n`
+    /// again, and an image among them has no feed there: refused by name, the image's positions in the
+    /// text, before a call is made.
+    fn refeed_holds_no_image(
+        &self,
+        held: &Held,
+        kept: usize,
+        cache_n: usize,
+    ) -> Result<(), Refusal> {
+        if cache_n >= kept {
+            return Ok(());
+        }
+        match held.media.iter().find(|s| s.end() > cache_n) {
+            None => Ok(()),
+            Some(s) => Err(Refusal::new(
+                409,
+                "cache_slot_unavailable",
+                format!(
+                    "the engine kept {cache_n} of the {kept} positions slot {} was cut back to, and \
+                     the image at positions {}..{} past them is not fed again from a slot",
+                    self.cur,
+                    s.at,
+                    s.end()
+                ),
+            )),
+        }
+    }
+
+    /// The selected slot cut back to its first `n` positions; a cut to none is a reset, as the reuse
+    /// makes it ([`Slot::reuse`]), which an engine without `cut` takes too.
     fn cut_to(&mut self, n: usize) -> Result<(), EngineError> {
         if n < self.held.len() {
-            self.rows()?.cut(n)?;
+            if n == 0 {
+                self.rows()?.reset()?;
+            } else {
+                self.rows()?.cut(n)?;
+            }
             self.held.truncate(n);
         }
         Ok(())
@@ -687,6 +765,18 @@ impl Slot {
                 .into());
             }
         };
+        if state.n_tokens() != tokens {
+            // No `Retry-After`: the slot is erased, and a slot parent is gone with it.
+            return Err(Refusal::new(
+                503,
+                "cache_unavailable",
+                format!(
+                    "the engine's snapshot holds {} positions; the fork holds {tokens}: nothing was kept",
+                    state.n_tokens()
+                ),
+            )
+            .into());
+        }
         let bytes = state.n_bytes();
         let parent = match (&parent_name, &job.from) {
             (Some(name), ForkFrom::Named { id, .. }) => Some(Parent {
