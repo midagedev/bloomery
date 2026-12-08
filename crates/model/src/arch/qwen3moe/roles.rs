@@ -15,6 +15,27 @@ use crate::placement::{ModelTensors, PlacementError};
 /// pre-FFN norm, the router and the routed stacks ([`names::LAYER`], in its order).
 pub(super) const STEMS: &[Stem] = &join::<12>(&[ATTENTION, MOE_ROUTER, MOE_STACKS]);
 
+/// [`STEMS`] with `attn_q_norm.weight` and `attn_k_norm.weight` marked optional
+/// (derived directly from `STEMS` so no stem name is listed twice).
+const fn optional_qk_norm<const N: usize>(base: &[Stem]) -> [Stem; N] {
+    let mut out = [base[0]; N];
+    let mut i = 0;
+    while i < N {
+        let mut s = base[i];
+        let b = s.name.as_bytes();
+        let is_q = b.len() == b"attn_q_norm.weight".len() && b[5] == b'q' && b[6] == b'_';
+        let is_k = b.len() == b"attn_k_norm.weight".len() && b[5] == b'k' && b[6] == b'_';
+        if is_q || is_k {
+            s.required = false;
+        }
+        out[i] = s;
+        i += 1;
+    }
+    out
+}
+
+const STEMS_OPT_QKNORM: &[Stem] = &optional_qk_norm::<12>(STEMS);
+
 /// Every tensor of `split` with its role and header facts, and the model's
 /// layer and expert counts from `hp`, the file's [`Hparams`].
 pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementError> {
@@ -24,6 +45,40 @@ pub fn classify(split: &Split, hp: &Hparams) -> Result<ModelTensors, PlacementEr
         &[STEMS],
         Counts::new(hp.n_layer, e.n_expert, e.n_used),
     )
+}
+
+/// Like [`classify`], allowing `attn_q_norm.weight` and `attn_k_norm.weight`
+/// to be omitted as a pair on each layer (while refusing half-present pairs).
+pub(crate) fn classify_optional_qk_norm(
+    split: &Split,
+    hp: &Hparams,
+) -> Result<ModelTensors, PlacementError> {
+    let e = &hp.experts;
+    let tensors = classify_groups(
+        split,
+        &[STEMS_OPT_QKNORM],
+        Counts::new(hp.n_layer, e.n_expert, e.n_used),
+    )?;
+    for l in 0..hp.n_layer {
+        let qn = super::names::attn_q_norm(l);
+        let kn = super::names::attn_k_norm(l);
+        match (split.find(&qn).is_some(), split.find(&kn).is_some()) {
+            (true, true) | (false, false) => {}
+            (true, false) => {
+                return Err(PlacementError::Tensor {
+                    name: kn,
+                    detail: format!("is missing while {qn} is present"),
+                });
+            }
+            (false, true) => {
+                return Err(PlacementError::Tensor {
+                    name: qn,
+                    detail: format!("is missing while {kn} is present"),
+                });
+            }
+        }
+    }
+    Ok(tensors)
 }
 
 #[cfg(test)]

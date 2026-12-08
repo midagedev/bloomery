@@ -115,6 +115,9 @@ impl Engine for SwapEngine {
     fn advance_rows(&self) -> usize {
         self.inner.advance_rows()
     }
+    fn steps_answer_tail(&self) -> bool {
+        self.inner.steps_answer_tail()
+    }
     fn slots(&self) -> usize {
         self.slots
     }

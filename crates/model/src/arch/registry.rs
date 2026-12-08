@@ -253,8 +253,10 @@ pub static ROWS: &[ArchRow] = &[
     ArchRow {
         // No `Arch` variant, and no family rows: the program that names the file is Qwen3.5's, whose
         // common rows have none for the normed NEOX head, so `coverage::check` lists it.
+        // Dense `qwen2` shares the exact same NEOX-RoPE dense GQA trunk (with optional QKV biases
+        // and without q/k head norms), all of which `llama::hparams` and `llama::roles` already read.
         arch: None,
-        names: &["qwen3"],
+        names: &["qwen3", "qwen2"],
         read: Some(llama::spec::read_qwen3),
         draft: None,
         coverage: None,

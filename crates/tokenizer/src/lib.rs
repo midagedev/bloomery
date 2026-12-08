@@ -118,6 +118,11 @@ pub struct Tokenizer {
     /// Partition order: longest text first.
     specials: Vec<u32>,
     finders: Vec<Finder<'static>>,
+    /// Single-pass prefilter for `partition` / `partition_leftmost`: maps each
+    /// leading byte to the indices into `specials`/`finders` whose needle starts
+    /// with that byte, plus the distinct leading bytes when there are at most 3
+    /// (allowing SIMD `memchr`/`memchr2`/`memchr3` scans).
+    special_prefilter: SpecialPrefilter,
     /// Whether the partition cuts leftmost-longest, as Hugging Face's `tokenizers` splits on its
     /// added tokens (a vocabulary marked as one, [`Pre::hf_reading`]), where the reference's
     /// order, kept for every other vocabulary, cuts the longest token first.
@@ -125,6 +130,114 @@ pub struct Tokenizer {
     /// The special tokens' spellings, as [`Tokenizer::guard`] searches them.
     spellings: guard::Spellings,
     pieces: Vec<Box<[u8]>>,
+}
+
+/// Single-pass prefilter indexing special tokens by their first byte so
+/// `partition` and `partition_leftmost` only run `memmem` over special tokens
+/// that actually occur in `text`.
+#[derive(Clone)]
+struct SpecialPrefilter {
+    /// 256-bit mask of leading bytes present in any special token.
+    first_mask: [u64; 4],
+    /// Up to 3 distinct leading bytes (enables SIMD `memchr`/`memchr2`/`memchr3`).
+    few: [u8; 3],
+    few_len: u8,
+    /// Per leading byte: indices into `specials`/`finders`.
+    by_first: Box<[Vec<u32>; 256]>,
+}
+
+impl SpecialPrefilter {
+    fn new(finders: &[Finder<'static>]) -> Self {
+        let mut first_mask = [0u64; 4];
+        let mut by_first: Box<[Vec<u32>; 256]> = Box::new(std::array::from_fn(|_| Vec::new()));
+        let mut few = [0u8; 3];
+        let mut few_len = 0usize;
+        for (k, finder) in finders.iter().enumerate() {
+            let needle = finder.needle();
+            let Some(&b0) = needle.first() else {
+                continue;
+            };
+            let bit = 1u64 << (b0 & 63);
+            if first_mask[(b0 >> 6) as usize] & bit == 0 {
+                first_mask[(b0 >> 6) as usize] |= bit;
+                if few_len < 3 {
+                    few[few_len] = b0;
+                }
+                few_len += 1;
+            }
+            by_first[b0 as usize].push(k as u32);
+        }
+        Self {
+            first_mask,
+            few,
+            few_len: few_len.min(4) as u8,
+            by_first,
+        }
+    }
+
+    /// Return the ascending indices into `specials`/`finders` of active special
+    /// tokens that appear at least once in `text`.
+    fn present(
+        &self,
+        text: &[u8],
+        specials: &[u32],
+        attrs: &[u32],
+        finders: &[Finder<'static>],
+        parse_special: bool,
+    ) -> Vec<usize> {
+        if specials.is_empty() || text.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = vec![false; specials.len()];
+        let mut found = Vec::new();
+        let mut check_at = |pos: usize| {
+            let b0 = text[pos];
+            let tail = &text[pos..];
+            for &k_u32 in &self.by_first[b0 as usize] {
+                let k = k_u32 as usize;
+                if seen[k] {
+                    continue;
+                }
+                if !parse_special
+                    && attrs[specials[k] as usize] & (attr::CONTROL | attr::UNKNOWN) != 0
+                {
+                    seen[k] = true;
+                    continue;
+                }
+                if tail.starts_with(finders[k].needle()) {
+                    seen[k] = true;
+                    found.push(k);
+                }
+            }
+        };
+        match self.few_len {
+            0 => return found,
+            1 => {
+                for pos in memchr::memchr_iter(self.few[0], text) {
+                    check_at(pos);
+                }
+            }
+            2 => {
+                for pos in memchr::memchr2_iter(self.few[0], self.few[1], text) {
+                    check_at(pos);
+                }
+            }
+            3 => {
+                for pos in memchr::memchr3_iter(self.few[0], self.few[1], self.few[2], text) {
+                    check_at(pos);
+                }
+            }
+            _ => {
+                for (pos, &b) in text.iter().enumerate() {
+                    if (self.first_mask[(b >> 6) as usize] >> (b & 63)) & 1 != 0 {
+                        check_at(pos);
+                    }
+                }
+            }
+        }
+        found.sort_unstable();
+        found
+    }
 }
 
 /// One stretch of the input after the special-token partition.
@@ -152,10 +265,11 @@ impl Tokenizer {
         let encoder = encoder::Encoder::new(encoding, &vocab)?;
         let spelling = encoder.spelling();
         let specials = vocab.special_order();
-        let finders = specials
+        let finders: Vec<Finder<'static>> = specials
             .iter()
             .map(|&id| Finder::new(vocab.texts[id as usize].as_bytes()).into_owned())
             .collect();
+        let special_prefilter = SpecialPrefilter::new(&finders);
         let spellings =
             guard::Spellings::new(specials.iter().map(|&id| vocab.texts[id as usize].as_str()));
         let pieces = decode::pieces(&vocab.texts, &vocab.attrs, spelling);
@@ -167,6 +281,7 @@ impl Tokenizer {
             encoder,
             specials,
             finders,
+            special_prefilter,
             leftmost,
             spellings,
             pieces,
@@ -308,17 +423,28 @@ impl Tokenizer {
         if self.leftmost {
             return self.partition_leftmost(text, cuts, parse_special);
         }
+        let present = self.special_prefilter.present(
+            text,
+            &self.specials,
+            &self.vocab.attrs,
+            &self.finders,
+            parse_special,
+        );
+        if present.is_empty() {
+            frags.push(Frag::Text {
+                start: 0,
+                len: text.len(),
+            });
+            return frags;
+        }
         frags.push(Frag::Text {
             start: 0,
             len: text.len(),
         });
         let mut next = Vec::new();
-        for (&id, finder) in self.specials.iter().zip(&self.finders) {
-            if !parse_special
-                && self.vocab.attrs[id as usize] & (attr::CONTROL | attr::UNKNOWN) != 0
-            {
-                continue;
-            }
+        for k in present {
+            let id = self.specials[k];
+            let finder = &self.finders[k];
             let tlen = finder.needle().len();
             next.clear();
             let mut changed = false;
@@ -368,13 +494,19 @@ impl Tokenizer {
     /// [`Tokenizer::partition`]'s. Each token's next occurrence is kept and searched again only
     /// when a cut passes it, so no byte is scanned more than once a token.
     fn partition_leftmost(&self, text: &[u8], cuts: &[usize], parse_special: bool) -> Vec<Frag> {
-        let active: Vec<usize> = (0..self.specials.len())
-            .filter(|&k| {
-                parse_special
-                    || self.vocab.attrs[self.specials[k] as usize] & (attr::CONTROL | attr::UNKNOWN)
-                        == 0
-            })
-            .collect();
+        let active = self.special_prefilter.present(
+            text,
+            &self.specials,
+            &self.vocab.attrs,
+            &self.finders,
+            parse_special,
+        );
+        if active.is_empty() {
+            return vec![Frag::Text {
+                start: 0,
+                len: text.len(),
+            }];
+        }
         let find = |k: usize, mut from: usize| {
             let tlen = self.finders[k].needle().len();
             while let Some(m) = self.finders[k].find(&text[from..]) {
@@ -2077,6 +2209,55 @@ mod tests {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join("\n")
+        );
+    }
+
+    #[test]
+    fn special_prefilter_mask_path_matches_four_plus_lead_bytes() {
+        let needles = [b"<|a|>".as_slice(), b"[BOS]", b"{END}", b"@SEP@"];
+        let finders: Vec<super::Finder<'static>> =
+            needles.iter().map(|&n| super::Finder::new(n)).collect();
+        let specials = [0u32, 1, 2, 3];
+        let attrs = [
+            attr::CONTROL,
+            attr::USER_DEFINED,
+            attr::CONTROL,
+            attr::USER_DEFINED,
+        ];
+        let pre = super::SpecialPrefilter::new(&finders);
+        assert_eq!(pre.few_len, 4, "4 distinct lead bytes use mask path");
+        assert!(
+            pre.present(
+                b"plain text without markers",
+                &specials,
+                &attrs,
+                &finders,
+                true
+            )
+            .is_empty(),
+            "no special markers present"
+        );
+        assert_eq!(
+            pre.present(
+                b"hi {END} [BOS] @SEP@ <|a|>",
+                &specials,
+                &attrs,
+                &finders,
+                true
+            ),
+            vec![0, 1, 2, 3],
+            "parse_special=true finds all four in ascending index order"
+        );
+        assert_eq!(
+            pre.present(
+                b"hi {END} [BOS] @SEP@ <|a|>",
+                &specials,
+                &attrs,
+                &finders,
+                false
+            ),
+            vec![1, 3],
+            "parse_special=false skips CONTROL specials"
         );
     }
 }

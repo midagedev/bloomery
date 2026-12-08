@@ -1156,8 +1156,10 @@ fn serve_resolved(
     let dt = dt?;
     if run.input == ExpertInput::AmaxF16 {
         for (d, &scale) in downs[..n].iter_mut().zip(&scales[..n]) {
-            for v in d.col_mut(0) {
-                *v *= scale;
+            if scale != 1.0 {
+                for v in d.col_mut(0) {
+                    *v *= scale;
+                }
             }
         }
     }
@@ -1170,9 +1172,22 @@ fn serve_resolved(
     }
     let t_sum = if lvl > 0 { Some(Instant::now()) } else { None };
     if let Some(post) = run.post {
-        for (&(e, w), d) in experts.iter().zip(&downs[..n]) {
-            post.add_normed(out, e, w, d.col(0));
-        }
+        const STACK_EXPERTS: usize = 16;
+        let mut stack_rows: [(u32, f32, &[f32]); STACK_EXPERTS] = [(0, 0.0, &[]); STACK_EXPERTS];
+        let mut heap_rows = Vec::new();
+        let rows: &[(u32, f32, &[f32])] = if n <= STACK_EXPERTS {
+            for (dst, (&(e, w), d)) in stack_rows.iter_mut().zip(experts.iter().zip(&downs[..n])) {
+                *dst = (e, w, d.col(0));
+            }
+            &stack_rows[..n]
+        } else {
+            heap_rows.reserve(n);
+            for (&(e, w), d) in experts.iter().zip(&downs[..n]) {
+                heap_rows.push((e, w, d.col(0)));
+            }
+            &heap_rows
+        };
+        post.add_normed_rows(out, rows);
     } else if n == 1 {
         let w = experts[0].1;
         for (o, &dv) in out.iter_mut().zip(downs[0].col(0)) {
@@ -2485,6 +2500,15 @@ impl<'a> TierPin<'a> {
     #[must_use]
     pub fn ids(&self) -> &[u32] {
         self.token.as_ref().map_or(&[], |t| &t.ids)
+    }
+
+    /// Take the underlying [`PinToken`] out of this guard without releasing it;
+    /// the caller takes ownership of releasing the token.
+    #[must_use]
+    pub fn into_token(mut self) -> PinToken {
+        self.token
+            .take()
+            .expect("a live TierPin always holds its PinToken")
     }
 
     /// The card's address of part `part` (as [`TierSlots::slot`] counts

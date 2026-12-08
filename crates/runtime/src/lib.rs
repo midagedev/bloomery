@@ -60,9 +60,9 @@ pub use history::HistoryDraft;
 pub use lookup::Lookup;
 pub use recall::{Matched, Recall, RecallError};
 pub use speculative::{
-    Argmax, Draft, Exhausted, Forced, NotAnId, NotBuilt, Pick, Picked, Picking, Program, RowLogits,
-    Sample, SampleBest, Speculative, TapNeed, TapSink, Tapped, TappedPrompt, Width, Widths, Window,
-    accepted_rows, ids_from, program,
+    Argmax, BestPair, BestPick, Draft, Exhausted, Forced, NotAnId, NotBuilt, Pick, Picked, Picking,
+    Program, RowLogits, Sample, SampleBestPairs, Speculative, TapNeed, TapSink, Tapped,
+    TappedPrompt, Width, Widths, Window, accepted_rows, ids_from, kept_rows, program, stops_after,
 };
 pub use stop::{NoTokens, Stop, StopReason};
 pub use width::{Choosing, Chosen, Rule, Tally, WidthError};
@@ -342,6 +342,16 @@ pub trait Verify: Target {
     /// Keep the first `accepted` rows of the last verify, 1 to its `M`; the
     /// positions of the rest are taken back.
     fn commit(&mut self, accepted: usize) -> Result<(), Self::Error>;
+
+    /// Whether an answer ends on `id` (the vocabulary's end-of-generation
+    /// ids, which a server hands its target once): a window keeps no row past
+    /// the row that took it ([`crate::kept_rows`], [`crate::stops_after`]), as
+    /// a run of steps never feeds the id an answer ends on. The default ends
+    /// on none.
+    fn ends_answer(&self, id: u32) -> bool {
+        let _ = id;
+        false
+    }
 }
 
 /// What one pass of an [`Advance`] kept.

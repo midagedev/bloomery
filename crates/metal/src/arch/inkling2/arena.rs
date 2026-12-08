@@ -394,13 +394,12 @@ fn rel_bias(
     filled(alloc, &t)
 }
 
-/// Layer `l`'s weights.
+/// One stored layer's weights.
 fn layer(
     alloc: Alloc<'_>,
     split: &Split,
     weights: &Weights<'_>,
     p: &LayerPlan,
-    l: usize,
 ) -> Result<LayerBufs, SessionError> {
     let qrg: Vec<u8> = p
         .qrg
@@ -419,16 +418,13 @@ fn layer(
     let opt = |s: &Option<Site>| s.as_ref().map(|s| site_buf(alloc, weights, s)).transpose();
     let (gate_up, gate_up_scale) = stack_buf(alloc, split, weights, &p.gate_up, true)?;
     let (down, down_scale) = stack_buf(alloc, split, weights, &p.down, false)?;
-    let mut controllers = Vec::new();
-    if p.core {
-        for m in ["attn", "k", "v", "mlp"] {
-            let n = |s: &str| format!("blk.{l}.loop_{m}_{s}.weight");
-            controllers.push([
-                f32_buf(alloc, weights, &n("down"))?,
-                f32_buf(alloc, weights, &n("gain"))?,
-                f32_buf(alloc, weights, &n("forget"))?,
-            ]);
-        }
+    let mut controllers = Vec::with_capacity(p.controllers.len());
+    for [down, gain, forget] in &p.controllers {
+        controllers.push([
+            f32_buf(alloc, weights, down)?,
+            f32_buf(alloc, weights, gain)?,
+            f32_buf(alloc, weights, forget)?,
+        ]);
     }
     Ok(LayerBufs {
         qrg: filled(alloc, &qrg)?,
@@ -480,8 +476,7 @@ impl Arena {
         let layers = c
             .layers
             .iter()
-            .enumerate()
-            .map(|(l, p)| layer(alloc, split, weights, p, l))
+            .map(|p| layer(alloc, split, weights, p))
             .collect::<Result<Vec<_>, _>>()?;
         let embed = site_buf(alloc, weights, &c.embed)?;
         let head_bytes = site_bytes(weights, &c.head)?;
@@ -492,20 +487,30 @@ impl Arena {
             globals.push(f32_buf(alloc, weights, name)?);
         }
         let embed_norm = floats(weights, "token_embd_norm.weight")?;
-        // Four rows a core layer: q (the attention table's even row), k and v
-        // (the k-and-v table's two rows), ffn (the attention table's odd row).
-        let attn = floats(weights, "loop_res_query.weight")?;
-        let kv = floats(weights, "loop_kv_res_query.weight")?;
+        // Four rows a core layer ([q, k, v, ffn]): Unsloth interleaves two model-level
+        // tables; llama.cpp master stores all four rows contiguously per core layer.
         let core = c.core.1 - c.core.0;
         let mut queries = Vec::with_capacity(core * 4 * n);
-        for i in 0..core {
-            for (table, row) in [
-                (&attn, 2 * i),
-                (&kv, 2 * i),
-                (&kv, 2 * i + 1),
-                (&attn, 2 * i + 1),
-            ] {
-                queries.extend_from_slice(&table[row * n..(row + 1) * n]);
+        match &c.loop_queries {
+            super::check::LoopQueries::Unsloth { attn, kv } => {
+                let attn = floats(weights, attn)?;
+                let kv = floats(weights, kv)?;
+                for i in 0..core {
+                    for (table, row) in [
+                        (&attn, 2 * i),
+                        (&kv, 2 * i),
+                        (&kv, 2 * i + 1),
+                        (&attn, 2 * i + 1),
+                    ] {
+                        queries.extend_from_slice(&table[row * n..(row + 1) * n]);
+                    }
+                }
+            }
+            super::check::LoopQueries::Master { per_layer } => {
+                for name in per_layer {
+                    let rows = floats(weights, name)?;
+                    queries.extend_from_slice(&rows);
+                }
             }
         }
         let loop_queries = filled(alloc, &queries)?;

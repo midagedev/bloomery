@@ -9,6 +9,15 @@
 /// The architecture the family's files name.
 pub const ARCH: &str = "inkling2";
 
+/// The llama.cpp master looped-layer dialect architecture string (`"inkling2_loop"`).
+pub const ARCH_LOOP: &str = models::INKLING2_LOOP;
+
+/// Whether a GGUF `general.architecture` string belongs to the Inkling 2 family.
+#[must_use]
+pub fn is_arch(arch: Option<&str>) -> bool {
+    matches!(arch, Some(ARCH | ARCH_LOOP))
+}
+
 #[cfg(target_os = "macos")]
 mod arena;
 #[cfg(target_os = "macos")]

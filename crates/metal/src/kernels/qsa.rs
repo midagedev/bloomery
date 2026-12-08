@@ -153,13 +153,15 @@ impl Kernels {
         .map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.qsa.pool);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.raw_k)?)?;
-        slot.set(Binding::of(&p.ring)?)?;
-        slot.set(Binding::of(&p.k_gain)?)?;
-        slot.set(Binding::of(&p.rope)?)?;
-        slot.set(Binding::of_mut(&p.pooled_k)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.raw_k)?,
+            Binding::of(&p.ring)?,
+            Binding::of(&p.k_gain)?,
+            Binding::of(&p.rope)?,
+            Binding::of_mut(&p.pooled_k)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(p.m, 1, POOL_THREADS)
     }
 
@@ -181,10 +183,12 @@ impl Kernels {
         let args = [word(WHAT, "m", p.m)?, p.pos0, p.layer].map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.qsa.append);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.raw_k)?)?;
-        slot.set(Binding::of_mut(&p.ring)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.raw_k)?,
+            Binding::of_mut(&p.ring)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(total.div_ceil(APPEND_THREADS), 1, APPEND_THREADS)
     }
 
@@ -233,13 +237,15 @@ impl Kernels {
         .map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.qsa.score);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.raw_q)?)?;
-        slot.set(Binding::of(&p.q_gain)?)?;
-        slot.set(Binding::of(&p.rope)?)?;
-        slot.set(Binding::of(&p.pooled_k)?)?;
-        slot.set(Binding::of_mut(&p.scores)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.raw_q)?,
+            Binding::of(&p.q_gain)?,
+            Binding::of(&p.rope)?,
+            Binding::of(&p.pooled_k)?,
+            Binding::of_mut(&p.scores)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(tiles, p.m, SCORE_THREADS)
     }
 
@@ -276,11 +282,13 @@ impl Kernels {
         .map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.qsa.topk);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.scores)?)?;
-        slot.set(Binding::of_mut(&p.token_list)?)?;
-        slot.set(Binding::of_mut(&p.vis_len)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.scores)?,
+            Binding::of_mut(&p.token_list)?,
+            Binding::of_mut(&p.vis_len)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(p.m, 1, TOPK_THREADS)
     }
 }

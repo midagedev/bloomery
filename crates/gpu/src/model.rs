@@ -3285,10 +3285,8 @@ impl<B: Rows> GpuModel<B> {
         let mut out = [0u32; M];
         match B::HEADS {
             RowHeads::PerRow => {
-                let heads = self.heads.get(..M).ok_or(no_head(WHAT))?;
-                for (o, head) in out.iter_mut().zip(heads) {
-                    *o = head.token(&self.gpu)?;
-                }
+                let heads = self.heads.get_mut(..M).ok_or(no_head(WHAT))?;
+                Head::read_rows(heads, &self.gpu, &mut out)?;
             }
             RowHeads::One => {
                 let head = one_head(&self.pass_heads, self.one_pass, M, WHAT)?;

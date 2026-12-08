@@ -507,11 +507,68 @@ impl Folder {
             .collect()
     }
 
-    /// The model folder `dir`.
+    /// The model folder `dir`: reads `model.safetensors.index.json` when present,
+    /// or scans `*.safetensors` directly when no index file exists (supporting
+    /// single-file and unindexed multi-file safetensors folders regardless of
+    /// shard filename).
     pub fn open(dir: &Path) -> Result<Folder, Error> {
+        let index_path = dir.join(Folder::INDEX);
+        if !index_path.exists() {
+            let mut st_names: Vec<String> = Vec::new();
+            let entries =
+                std::fs::read_dir(dir).map_err(|e| Error::Io(dir.display().to_string(), e))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| Error::Io(dir.display().to_string(), e))?;
+                let path = entry.path();
+                if path.is_file()
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && name.ends_with(".safetensors")
+                {
+                    st_names.push(name.to_owned());
+                }
+            }
+            st_names.sort();
+            if st_names.is_empty() {
+                return Err(bad(format!(
+                    "{}: no {} and no *.safetensors files found",
+                    dir.display(),
+                    Folder::INDEX
+                )));
+            }
+            let mut shards: Vec<(String, Safetensors)> = Vec::with_capacity(st_names.len());
+            let mut by_name: BTreeMap<String, usize> = BTreeMap::new();
+            for (at, file) in st_names.into_iter().enumerate() {
+                let st = match Safetensors::open(&dir.join(&file)) {
+                    Ok(st) => st,
+                    Err(Error::Format(what)) => return Err(bad(format!("{file}: {what}"))),
+                    Err(e) => return Err(e),
+                };
+                for name in st.names() {
+                    if let Some(&prev) = by_name.get(name) {
+                        return Err(bad(format!(
+                            "{name}: present in both {} and {file}",
+                            shards[prev].0
+                        )));
+                    }
+                    by_name.insert(name.to_owned(), at);
+                }
+                shards.push((file, st));
+            }
+            if by_name.is_empty() {
+                return Err(bad(format!(
+                    "{}: *.safetensors files hold no tensors",
+                    dir.display()
+                )));
+            }
+            return Ok(Folder {
+                dir: dir.to_path_buf(),
+                shards,
+                by_name,
+            });
+        }
         let mut files: Vec<String> = Vec::new();
         let mut by_name = BTreeMap::new();
-        for (name, file) in Folder::weight_map(&dir.join(Folder::INDEX))? {
+        for (name, file) in Folder::weight_map(&index_path)? {
             let at = files.iter().position(|f| *f == file).unwrap_or_else(|| {
                 files.push(file);
                 files.len() - 1
@@ -1191,7 +1248,18 @@ mod tests {
         d.index(&[]);
         refused(&d, "weight_map holds no tensors");
         std::fs::remove_file(d.0.join(Folder::INDEX)).unwrap();
+        // Without an index, Folder::open scans *.safetensors directly; invalid F4 is still refused.
+        refused(&d, "a is F4, a type this reader does not hold");
+        // With no index and no *.safetensors, Folder::open refuses naming the index.
+        std::fs::remove_file(d.0.join("s.safetensors")).unwrap();
         refused(&d, Folder::INDEX);
+        // With no index and an arbitrarily named valid safetensors file, Folder::open succeeds.
+        d.file(
+            "custom_weights.safetensors",
+            &write(&[("w", "F32", &[2], &[0u8; 8])]),
+        );
+        let opened = Folder::open(&d.0).expect("unindexed single safetensors opens");
+        assert!(opened.names().any(|n| n == "w"));
     }
 
     /// `name`, a real checkpoint's shard header kept gzipped in the fixtures, written as that

@@ -971,6 +971,67 @@ fn served_rows() -> Vec<GqaInst> {
     rows
 }
 
+/// Synthesize a dynamic Metal GQA flash row when no pre-registered row matches,
+/// for any shape Metal's parameterized attention kernels support (`head ∈ {64, 128, 256}`,
+/// `value_dim == head`, `gqa ∈ 1..=8`, no sinks/select/value_scale, with or without window).
+/// [`Geometry::check`] (`attention_geom::holds`) still enforces every kernel invariant.
+fn dynamic_gqa_row(g: &models::Gqa) -> Option<GqaInst> {
+    if g.head_dim != g.value_dim
+        || !matches!(g.head_dim, 64 | 128 | 256)
+        || g.kv_heads == 0
+        || !g.heads.is_multiple_of(g.kv_heads)
+        || g.sinks
+        || g.select.is_some()
+        || g.value_scale.is_some()
+    {
+        return None;
+    }
+    let gqa = g.heads / g.kv_heads;
+    if !(1..=8).contains(&gqa) {
+        return None;
+    }
+    Some(GqaInst {
+        head: g.head_dim,
+        value: g.value_dim,
+        pack: gqa,
+        group: shape::GroupRule::One,
+        window: g.window.is_some(),
+        sinks: false,
+        value_scale: false,
+        at: "metal dynamic attention",
+    })
+}
+
+/// Synthesize a dynamic Metal router row when no static CUDA router row matches,
+/// for any routed MoE whose scoring rule Metal's router kernel implements
+/// (`Score::Softmax`, no bias, `RouterNorm::SelectedSum`).
+/// [`Geometry::check`] (`router_geom::holds` + `experts_geom::holds`) still
+/// enforces every kernel invariant.
+fn dynamic_router_row(m: &models::Moe) -> Option<RouterInst> {
+    let rule = MoeShape::of(m).rule;
+    if !matches!(rule.score, models::Score::Softmax)
+        || rule.bias
+        || !matches!(rule.norm, models::RouterNorm::SelectedSum)
+        || m.top_k == 0
+        || m.experts < m.top_k
+    {
+        return None;
+    }
+    Some(RouterInst {
+        body: if rule.gated {
+            RouterBody::Qwen35moe
+        } else {
+            RouterBody::Softmax
+        },
+        rule,
+        norm_arg: false,
+        experts: m.experts,
+        top_k_min: m.top_k,
+        top_k_max: m.top_k,
+        at: "metal dynamic router",
+    })
+}
+
 impl Key {
     /// The axes of a file of `hidden` values a row whose layers are
     /// `layers`: each routed layer's router row through the shape table's
@@ -1003,8 +1064,10 @@ impl Key {
                                    projection",
                         });
                     }
-                    let row = shape::select_gqa_in(&flash, AttnShape::of(g))
-                        .map_err(|why| Refused::Row { layer, why })?;
+                    let row = match shape::select_gqa_in(&flash, AttnShape::of(g)) {
+                        Ok(row) => row,
+                        Err(why) => dynamic_gqa_row(g).ok_or(Refused::Row { layer, why })?,
+                    };
                     let axes = AttnAxes {
                         row,
                         n_head: g.heads,
@@ -1059,8 +1122,10 @@ impl Key {
             }
             let axes = match ffn {
                 Ffn::Moe(m) => {
-                    let router = shape::select_router(MoeShape::of(m))
-                        .map_err(|why| Refused::Row { layer, why })?;
+                    let router = match shape::select_router(MoeShape::of(m)) {
+                        Ok(row) => row,
+                        Err(why) => dynamic_router_row(m).ok_or(Refused::Row { layer, why })?,
+                    };
                     FfnAxes::Routed(MoeAxes {
                         router,
                         top_k: m.top_k,
@@ -1464,17 +1529,31 @@ mod tests {
             );
         }
 
-        // A shape the table has no row for: the table's own refusal, at the
-        // layer that asked.
+        // PIN(2026-12-08): A 128-expert gated Softmax router moved from `Refusal::RouterWidth`
+        // to `dynamic_router_row` (validated by `Geometry::check()`), so mixing it with 256-expert
+        // layer 0 now refuses as a layer FFN mismatch instead of a missing static CUDA table row.
+        let mut mixed_moe = layers.clone();
+        mixed_moe[1].1 = moe(128, 8, 768, true);
+        assert_eq!(
+            key(2048, &mixed_moe),
+            Err(Refused::Layers {
+                layer: 1,
+                what: "FFN"
+            }),
+            "two routed FFN shapes in one file"
+        );
+        // A router rule no Metal kernel or static table row serves (Softmax with
+        // selection bias) is still refused at the layer that asked.
         let mut no_row = layers.clone();
-        no_row[1].1 = moe(128, 8, 768, true);
+        if let Ffn::Moe(m) = &mut no_row[1].1 {
+            m.router.bias = true;
+        }
         let got = key(2048, &no_row);
         let Err(Refused::Row { layer: 1, why }) = &got else {
-            panic!("a gated router of 128 experts: {got:?}");
+            panic!("a biased softmax router: {got:?}");
         };
         assert!(
             matches!(why.shape, Shape::Moe(_))
-                && matches!(why.why, Refusal::RouterWidth { .. })
                 && got
                     .as_ref()
                     .unwrap_err()
@@ -1962,13 +2041,14 @@ mod tests {
         }
     }
 
-    /// A group or a head width no registered row serves is still refused by
-    /// name, with the groups the head's rows take, in the order they are
-    /// preferred: Llama-2-7B's 32 heads over 32 of 128 (a group of one) and
-    /// SmolLM2-135M's 9 over 3 of 64 (a group of three).
+    /// PIN(2026-12-08): Unregistered GQA groups that Metal's parameterized
+    /// attention kernels support (`head ∈ {64, 128, 256}`, `gqa ∈ 1..=8`, e.g.
+    /// Llama-2-7B 32/32 MHA and SmolLM2-135M 9/3 head 64) moved from static
+    /// `Refusal::GqaGroup` to `dynamic_gqa_row` + `Geometry::check()`, while
+    /// unsupported groups (`gqa > 8`) remain refused by name.
     #[test]
-    fn a_group_no_row_takes_is_refused_with_the_groups_its_head_serves() {
-        let refused = |heads: u32, kv: u32, head: u32| {
+    fn dynamic_gqa_groups_supported_by_kernels_open_while_unsupported_refuse() {
+        for (hidden, heads, kv, head) in [(4096u32, 32u32, 32u32, 128u32), (576, 9, 3, 64)] {
             let layers = vec![(
                 gqa_axes(
                     heads,
@@ -1981,36 +2061,37 @@ mod tests {
                 ),
                 dense_ffn(1536),
             )];
-            match key(576, &layers) {
-                Err(Refused::Row { layer: 0, why }) => why.why,
-                got => panic!("not a row's refusal at layer 0: {got:?}"),
-            }
-        };
-        let take = |groups: &[u32]| groups.iter().map(|g| format!("exactly {g}")).collect();
-        assert_eq!(
-            refused(32, 32, 128),
-            Refusal::GqaGroup {
-                group: 1,
-                served: take(&[8, 7, 6, 5, 4, 3, 2])
-            }
-        );
-        assert_eq!(
-            refused(9, 3, 64),
-            Refusal::GqaGroup {
-                group: 3,
-                served: take(&[7, 4])
-            }
-        );
+            let k = key(hidden, &layers).expect("dynamic GQA key");
+            let inst = open_key(k).expect("dynamic GQA opens");
+            assert_eq!(inst.name, UNREGISTERED);
+            assert_eq!(inst.key.attn.n_head, heads);
+            assert_eq!(inst.key.attn.n_kv, kv);
+            assert_eq!(inst.key.attn.row.pack, heads / kv);
+        }
+        // Group > 8 is outside Metal's attention kernel limit (PREFILL_ROWS = 8) and refused.
+        let wide_group = vec![(
+            gqa_axes(16, 1, 128, 128, OutGate::None, RopeMode::NormTail, false),
+            dense_ffn(1536),
+        )];
+        match key(2048, &wide_group) {
+            Err(Refused::Row {
+                layer: 0,
+                why:
+                    ShapeRefused {
+                        why: Refusal::GqaGroup { group: 16, .. },
+                        ..
+                    },
+            }) => {}
+            got => panic!("gqa=16 should be refused, got {got:?}"),
+        }
     }
 
-    /// A flash no registered row serves is refused by name at its layer, with
-    /// what this backend's rows serve: the widths are the registered rows',
-    /// not the card's table's (which lists head 192 too), and a window
-    /// or sinks the selected row has no column for are that row's refusals.
-    /// Mutant: `Key::of` selects over `shape::GQA`, or the row's window column
-    /// is read as true.
+    /// Unsupported head widths (160) and sinks are still refused by name;
+    /// windowed layers over supported `(head, gqa)` synthesize a dynamic
+    /// windowed key, and arbitrary-expert-count Softmax MoEs synthesize a
+    /// dynamic router key validated by `Geometry::check()`.
     #[test]
-    fn a_flash_no_registered_row_serves_is_refused_with_the_rows_it_serves() {
+    fn unsupported_flash_features_refuse_while_windowed_and_dynamic_moe_open() {
         let refused = |layers: &[(Mixer, Ffn)]| match key(2048, layers) {
             Err(Refused::Row { layer: 0, why }) => why.why,
             got => panic!("not a row's refusal at layer 0: {got:?}"),
@@ -2037,11 +2118,74 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(
-            refused(&edit(|g| g.window = Some(256))),
-            Refusal::Window { positions: 256 }
-        );
+        // PIN(2026-12-08): Windowed attention over a supported (head=128, gqa=8) moved from
+        // `Refusal::Window` to `dynamic_gqa_row` because Metal's attention kernels already
+        // accept a runtime sliding-window argument (`window: true`) validated by `Geometry::check()`.
+        let win_k = key(2048, &edit(|g| g.window = Some(256))).expect("windowed dynamic key");
+        assert!(win_k.attn.row.window);
+        let win_inst = open_key(win_k).expect("windowed dynamic instance opens");
+        assert_eq!(win_inst.name, UNREGISTERED);
+
+        // Sinks are still refused by name (no Metal kernel implements softmax sinks).
         assert_eq!(refused(&edit(|g| g.sinks = true)), Refusal::Sinks);
+
+        // PIN(2026-12-08): Arbitrary Softmax/SelectedSum expert counts (e.g. 64 experts, top-4)
+        // moved from static `Refusal::RouterWidth` to `dynamic_router_row` + `Geometry::check()`.
+        let moe64 = vec![(
+            gqa_gated(16, 2, 128, 128, OutGate::None),
+            moe(64, 4, 512, false),
+        )];
+        let moe_k = key(2048, &moe64).expect("64-expert dynamic key");
+        let moe_inst = open_key(moe_k).expect("64-expert dynamic instance opens");
+        assert_eq!(moe_inst.name, UNREGISTERED);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dynamic_mha_smollm_and_64exp_moe_compile_on_metal_gpu() {
+        use crate::device::MetalDevice;
+        use crate::kernels::Kernels;
+        use crate::library::Library;
+
+        let device = MetalDevice::open(&LLAMA_ATTN).expect("metal device");
+        let cases = [
+            // Llama-2-7B MHA (gqa = 1, head = 128)
+            (
+                4096u32,
+                vec![(
+                    gqa_axes(32, 32, 128, 128, OutGate::None, RopeMode::NormTail, false),
+                    dense_ffn(11008),
+                )],
+            ),
+            // SmolLM2-135M (gqa = 3, head = 64)
+            (
+                576u32,
+                vec![(
+                    gqa_axes(9, 3, 64, 64, OutGate::None, RopeMode::NormTail, false),
+                    dense_ffn(1536),
+                )],
+            ),
+            // Arbitrary 64-expert top-4 MoE with windowed attention
+            (
+                2048u32,
+                vec![(
+                    {
+                        let mut m = gqa_gated(16, 2, 128, 128, OutGate::None);
+                        if let Mixer::Gqa(g) = &mut m {
+                            g.window = Some(256);
+                        }
+                        m
+                    },
+                    moe(64, 4, 512, false),
+                )],
+            ),
+        ];
+        for (hidden, layers) in cases {
+            let k = key(hidden, &layers).expect("dynamic key");
+            let inst = open_key(k).expect("dynamic instance");
+            let lib = Library::compile(device.handle(), inst).expect("runtime Metal compile");
+            Kernels::from_library(&lib).expect("build pipelines from dynamic metallib");
+        }
     }
 
     /// Inkling 2's router row is the table's own 128-expert top-8

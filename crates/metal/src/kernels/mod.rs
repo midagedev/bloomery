@@ -691,82 +691,99 @@ pub(crate) enum WeightAlign {
 
 /// `start` is the window's first byte in its buffer. A misaligned window is
 /// refused by name: the message names the word the kernel loads.
+#[inline]
 pub(crate) fn check_weights_align(
     what: &'static str,
     name: &str,
     start: usize,
     kind: WeightAlign,
 ) -> Result<(), DeviceError> {
+    let ok = match kind {
+        WeightAlign::Float4 => start.is_multiple_of(16),
+        WeightAlign::Word => start.is_multiple_of(4),
+        WeightAlign::Half => start.is_multiple_of(2),
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(weights_align_err(what, name, start, kind))
+}
+
+#[cold]
+#[inline(never)]
+fn weights_align_err(
+    what: &'static str,
+    name: &str,
+    start: usize,
+    kind: WeightAlign,
+) -> DeviceError {
     match kind {
-        WeightAlign::Float4 => {
-            if start.is_multiple_of(16) {
-                return Ok(());
-            }
-            Err(range(
-                what,
-                format!(
-                    "the {name} window starts {start} bytes into its buffer and is not 16-byte aligned"
-                ),
-            ))
-        }
-        WeightAlign::Word => {
-            if start.is_multiple_of(4) {
-                return Ok(());
-            }
-            Err(range(
-                what,
-                format!(
-                    "the {name} weights start {start} bytes into their buffer: the kernels read 32-bit words"
-                ),
-            ))
-        }
-        WeightAlign::Half => {
-            if start.is_multiple_of(2) {
-                return Ok(());
-            }
-            Err(range(
-                what,
-                format!(
-                    "the {name} weights start {start} bytes into their buffer: the kernels read 16-bit words"
-                ),
-            ))
-        }
+        WeightAlign::Float4 => range(
+            what,
+            format!(
+                "the {name} window starts {start} bytes into its buffer and is not 16-byte aligned"
+            ),
+        ),
+        WeightAlign::Word => range(
+            what,
+            format!(
+                "the {name} weights start {start} bytes into their buffer: the kernels read 32-bit words"
+            ),
+        ),
+        WeightAlign::Half => range(
+            what,
+            format!(
+                "the {name} weights start {start} bytes into their buffer: the kernels read 16-bit words"
+            ),
+        ),
     }
 }
 
 /// The bytes of `rows` rows of `nblocks` quantized blocks. `None` when the
 /// product does not fit. An expert stack multiplies the result by the expert
 /// count.
+#[inline]
 pub(crate) fn weight_bytes(quant: Quant, rows: usize, nblocks: usize) -> Option<usize> {
     rows.checked_mul(nblocks)?.checked_mul(quant.block_bytes())
 }
 
 /// The bytes a kernel reads: `words` in order, each already in the machine's
 /// byte order.
+#[inline]
 pub(crate) fn pack<const N: usize>(words: &[[u8; 4]; N]) -> &[u8] {
     words.as_flattened()
 }
 
 /// A kernel's argument words, each in the machine's byte order. [`pack`] is
 /// the bytes.
+#[inline]
 pub(crate) fn args_bytes<const N: usize>(words: [u32; N]) -> [[u8; 4]; N] {
     words.map(u32::to_ne_bytes)
 }
 
 /// A count as the kernel's 32-bit word, refused by name when it does not fit.
+#[inline]
 pub(crate) fn word(what: &'static str, name: &str, n: usize) -> Result<u32, DeviceError> {
-    u32::try_from(n).map_err(|_| {
-        range(
-            what,
-            format!("{name} of {n} does not fit the kernel's 32-bit word"),
-        )
-    })
+    match u32::try_from(n) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(word_overflow(what, name, n)),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn word_overflow(what: &'static str, name: &str, n: usize) -> DeviceError {
+    range(
+        what,
+        format!("{name} of {n} does not fit the kernel's 32-bit word"),
+    )
 }
 
 /// A kernel window's length against the length the launch's shape needs,
 /// refused by name when they differ: `name` says which window. (The
 /// contract's [`bloomery_device::check_len`] is the other rule: a host slice
 /// against the window it is copied to or from.)
+#[inline]
 pub(crate) fn check_window_len(
     what: &'static str,
     name: &str,
@@ -776,11 +793,22 @@ pub(crate) fn check_window_len(
     if got.get() == want {
         return Ok(());
     }
-    Err(range(
+    Err(window_len_err(what, name, got, want))
+}
+
+#[cold]
+#[inline(never)]
+fn window_len_err(
+    what: &'static str,
+    name: &str,
+    got: bloomery_device::Elems,
+    want: usize,
+) -> DeviceError {
+    range(
         what,
         format!(
             "the {name} window holds {} elements, the shape needs {want}",
             got.get()
         ),
-    ))
+    )
 }

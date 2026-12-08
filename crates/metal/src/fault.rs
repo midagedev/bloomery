@@ -91,10 +91,7 @@ impl MetalFaultWord {
     fn write_clean(&self) -> Result<(), DeviceError> {
         let pages = self.buffer.pages();
         pages.store(0, FAULT_NONE, Ordering::Relaxed)?;
-        for i in 1..FAULT_WORDS {
-            pages.store(i, 0, Ordering::Relaxed)?;
-        }
-        Ok(())
+        pages.fill_relaxed(1, 0)
     }
 }
 

@@ -448,12 +448,14 @@ pub struct Checked {
     pub(super) geom: Geometry,
     pub(super) plans: Vec<LayerPlan>,
     pub(super) layout: Layout,
+    pub(super) trust: model::arch::TrustTier,
 }
 
 /// What the file's description says, once it reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Summary {
     pub arch: String,
+    pub trust: model::arch::TrustTier,
     pub layers: usize,
     pub delta: usize,
     pub conv: usize,
@@ -472,6 +474,20 @@ pub struct Outcome {
     pub spec: Option<Summary>,
     pub items: Vec<Item>,
     pub checked: Option<Checked>,
+}
+
+impl Outcome {
+    /// The verdict's trust tier: [`TrustTier::Refused`] when any check refused
+    /// the file, else the tier assigned when the description was read.
+    #[must_use]
+    pub fn trust_tier(&self) -> model::arch::TrustTier {
+        if !self.items.is_empty() {
+            return model::arch::TrustTier::Refused;
+        }
+        self.checked
+            .as_ref()
+            .map_or(model::arch::TrustTier::Refused, |c| c.trust)
+    }
 }
 
 /// The layers a pass of `cap` rows asks of the rows arena: the delta layers'
@@ -746,7 +762,7 @@ fn refused_sites(
 }
 
 /// The facts of `spec` a plan prints first, before any check.
-fn summarize(split: &Split, spec: &ModelSpec) -> Summary {
+fn summarize(split: &Split, spec: &ModelSpec, trust: model::arch::TrustTier) -> Summary {
     let count = |is: fn(&SpecMixer) -> bool| spec.layers.iter().filter(|l| is(&l.mixer)).count();
     let (experts, picks) = spec
         .layers
@@ -758,6 +774,7 @@ fn summarize(split: &Split, spec: &ModelSpec) -> Summary {
         .unwrap_or((0, 0));
     Summary {
         arch: split.architecture().unwrap_or("").to_owned(),
+        trust,
         layers: spec.layers.len(),
         delta: count(|m| matches!(m, SpecMixer::DeltaRule(_))),
         conv: count(|m| matches!(m, SpecMixer::ShortConv(_))),
@@ -781,8 +798,8 @@ fn read(
         .expect("a split holds a first shard")
         .display()
         .to_string();
-    let spec = match model::arch::spec(split) {
-        Ok(read) => read.spec,
+    let read = match model::arch::spec(split) {
+        Ok(read) => read,
         Err(e) => {
             At {
                 items: &mut *items,
@@ -792,7 +809,7 @@ fn read(
             return None;
         }
     };
-    read_spec(split, &spec, &path, ctx, items, summary)
+    read_spec(split, &read.spec, read.trust, &path, ctx, items, summary)
 }
 
 /// [`read`] from the description `spec` the header gave: the instance, the
@@ -800,12 +817,13 @@ fn read(
 fn read_spec(
     split: &Split,
     spec: &ModelSpec,
+    trust: model::arch::TrustTier,
     path: &str,
     ctx: usize,
     items: &mut Vec<Item>,
     summary: &mut Option<Summary>,
 ) -> Option<Checked> {
-    *summary = Some(summarize(split, spec));
+    *summary = Some(summarize(split, spec, trust));
     // The library a session of the file runs on: the instance its shape
     // selects (a registered one, or one made at open), a geometry no kernel
     // takes refused by name. The arena's rules below are judged at the
@@ -951,6 +969,7 @@ fn read_spec(
         instance: inst,
         geom,
         plans,
+        trust,
         layout: Layout {
             hidden,
             vocab: spec.vocab as usize,
@@ -2880,6 +2899,48 @@ pub(crate) mod tests {
         );
     }
 
+    /// An unregistered `mistral` GGUF opens through the generic capability reader
+    /// with `TrustTier::CapabilityMatched` and surfaces `trust=capability-matched`
+    /// in the plan verdict, while registered `llama` stays `Verified` and refused
+    /// files report `TrustTier::Refused`.
+    #[test]
+    fn capability_matched_mistral_surfaces_trust_tier_and_refusals_report_refused() {
+        use crate::plan::Verdict;
+        use model::arch::TrustTier;
+
+        let verified = check(&Synthetic::llama(false).split(), CTX);
+        assert_eq!(verified.trust_tier(), TrustTier::Verified);
+        assert!(
+            verified
+                .spec_line()
+                .is_some_and(|line| line.contains("trust=verified"))
+        );
+
+        let mut mistral = Synthetic::llama(false);
+        for (key, _) in &mut mistral.kvs {
+            if let Some(suffix) = key.strip_prefix("llama.") {
+                *key = format!("mistral.{suffix}");
+            }
+        }
+        mistral = mistral.kv("general.architecture", Value::String("mistral".to_owned()));
+        let outcome = check(&mistral.split(), CTX);
+        assert!(outcome.items.is_empty(), "{:?}", outcome.items);
+        assert_eq!(outcome.trust_tier(), TrustTier::CapabilityMatched);
+        assert!(
+            outcome
+                .spec_line()
+                .is_some_and(|line| line.contains("arch=mistral trust=capability-matched"))
+        );
+
+        let refused = check(&Synthetic::qwen3(128, false).split(), CTX);
+        assert_eq!(refused.trust_tier(), TrustTier::Refused);
+        assert!(
+            refused
+                .spec_line()
+                .is_some_and(|line| line.contains("trust=refused"))
+        );
+    }
+
     /// One class of buffers from the byte size of each: how many, the bytes
     /// asked of the driver and the bytes its pages count.
     fn class(sizes: &[u64]) -> Tally {
@@ -4291,6 +4352,7 @@ pub(crate) mod tests {
             let checked = read_spec(
                 &split,
                 &spec,
+                model::arch::TrustTier::Verified,
                 "synthetic.gguf",
                 CTX,
                 &mut items,

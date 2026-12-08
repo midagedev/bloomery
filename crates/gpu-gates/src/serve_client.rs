@@ -1063,7 +1063,13 @@ pub fn completion(
 }
 
 /// Greedy ids on the same loaded server without a speculative pass, and the
-/// reference requests' total draft count.
+/// reference requests' total draft count: the prompt fed fresh for one id,
+/// then each request the prompt and the ids so far, one id left to feed. An
+/// id is the decode step's where the engine feeds that one id as a step:
+/// a Qwen3.8 load does after a prompt of fewer than nine ids
+/// (`Prompt38::GEMM_FROM`; a call after a step's row runs at its length,
+/// `Body38::resolve_call`), while after a longer prompt, which closes by the
+/// ubatch walk, each id continues that walk as a ubatch row of its own.
 pub fn stepped_completion(
     url: &dyn Fn(&str) -> String,
     ids: &[u32],

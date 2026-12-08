@@ -54,8 +54,8 @@ use bloomery_gpu_gates::record::{self, Record};
 use runtime::prompt::CallEnd;
 use runtime::width::{Choosing, Chosen, Clock, Mode as WidthMode, Wall};
 use runtime::{
-    Advance, Argmax, Committed, Draft, HistoryDraft, Lookup, Pick, Plain, RowLogits, Rule, Sample,
-    SampleBest, Speculative, Target, Verify, Want, WidthError, Widths, Window,
+    Advance, Argmax, BestPick, Committed, Draft, HistoryDraft, Lookup, Pick, Plain, RowLogits,
+    Rule, Sample, SampleBestPairs, Speculative, Target, Verify, Want, WidthError, Widths, Window,
 };
 use serve::{DraftProps, Drafted, EngineProps, Sampler};
 
@@ -76,9 +76,34 @@ pub(crate) enum Taking<'a> {
     Argmax,
     /// Drawn from the row's logits, read whole.
     Sample(&'a mut dyn FnMut(&[f32]) -> u32),
-    /// Drawn from the row read as its best logits, for a draw that reads only
-    /// those ([`reads_best`]).
-    SampleBest(&'a mut dyn FnMut(&[f32]) -> u32),
+    /// Drawn from the row read as its best logits (compact pairs when the
+    /// sampler supports [`serve::SamplerDraw::sample_best`], falling back to
+    /// the scattered best row), for a draw that reads only those
+    /// ([`reads_best`]).
+    SampleBest(&'a mut dyn BestPick),
+}
+
+/// Bridges a `serve::Sampler` and its pass `history` to [`runtime::BestPick`]
+/// so both single-slot passes ([`SlotDrafts::pass_sampled`]) and multi-slot
+/// rounds (`rounds::pass_slots_round`) sample directly from compact best pairs
+/// when supported, falling back to the scattered best row otherwise.
+pub(crate) struct SampleRow<'a> {
+    pub(crate) sampler: &'a mut Sampler,
+    pub(crate) history: &'a mut Vec<u32>,
+}
+
+impl BestPick for SampleRow<'_> {
+    fn pick_row(&mut self, row: &[f32]) -> u32 {
+        let id = self.sampler.sample(row, self.history);
+        self.history.push(id);
+        id
+    }
+
+    fn pick_best(&mut self, pairs: &[(u32, f32)]) -> Option<u32> {
+        let id = self.sampler.sample_best(pairs, self.history)?;
+        self.history.push(id);
+        Some(id)
+    }
 }
 
 /// Whether a draw that reads at most `best` of a row's best logits
@@ -161,9 +186,7 @@ where
             Taking::Sample(f) => {
                 pass_in_turn(self, t, last, &mut Sample(|row: &[f32]| f(row)), out)
             }
-            Taking::SampleBest(f) => {
-                pass_in_turn(self, t, last, &mut SampleBest(|row: &[f32]| f(row)), out)
-            }
+            Taking::SampleBest(f) => pass_in_turn(self, t, last, &mut SampleBestPairs(f), out),
         }?)
     }
 
@@ -1116,16 +1139,22 @@ where
         out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
         let from = history.len();
-        let mut draw = |row: &[f32]| {
-            let id = sampler(row, history);
-            history.push(id);
-            id
-        };
-        let d = match (&mut self.history_drafts, reads_best(best)) {
-            (Some(l), true) => l.pass(s, slot, last, Taking::SampleBest(&mut draw), out),
-            (Some(l), false) => l.pass(s, slot, last, Taking::Sample(&mut draw), out),
-            (None, true) => self.pass_taking(s, slot, last, &mut SampleBest(&mut draw), out),
-            (None, false) => self.pass_taking(s, slot, last, &mut Sample(&mut draw), out),
+        let d = if reads_best(best) {
+            let mut row = SampleRow { sampler, history };
+            match &mut self.history_drafts {
+                Some(l) => l.pass(s, slot, last, Taking::SampleBest(&mut row), out),
+                None => self.pass_taking(s, slot, last, &mut SampleBestPairs(&mut row), out),
+            }
+        } else {
+            let mut draw = |row: &[f32]| {
+                let id = sampler.sample(row, history);
+                history.push(id);
+                id
+            };
+            match &mut self.history_drafts {
+                Some(l) => l.pass(s, slot, last, Taking::Sample(&mut draw), out),
+                None => self.pass_taking(s, slot, last, &mut Sample(&mut draw), out),
+            }
         };
         history.truncate(from);
         d

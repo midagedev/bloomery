@@ -15,7 +15,7 @@ use models::{
 
 use super::hparams::{Hparams, RopeMode as HpRopeMode};
 use super::roles;
-use crate::arch::{Read, chat_from_template, names, spec_u32, spm_pre_default};
+use crate::arch::{Read, TrustTier, chat_from_template, names, spec_u32, spm_pre_default};
 use crate::placement::{ModelTensors, PlacementError};
 
 /// `split`'s description and roles, and the defaults the key reads took:
@@ -23,12 +23,21 @@ use crate::placement::{ModelTensors, PlacementError};
 /// string is the architecture of several model families, so the chat surface's
 /// parsers are the ones the file's template teaches (`chat_from_template`).
 pub fn read(split: &Split) -> Result<Read, PlacementError> {
-    read_family(split, Family::LLAMA)
+    read_family(split, Family::LLAMA, TrustTier::Verified)
 }
 
 /// [`read`] for a `qwen3` file: the same trunk at Qwen3's family facts.
 pub fn read_qwen3(split: &Split) -> Result<Read, PlacementError> {
-    read_family(split, Family::QWEN3)
+    read_family(split, Family::QWEN3, TrustTier::Verified)
+}
+
+/// Capability-matched dense GQA read for an unregistered dialect with known RoPE pairing.
+pub(crate) fn read_generic(split: &Split, pairing: HpRopeMode) -> Result<Read, PlacementError> {
+    let family = match pairing {
+        HpRopeMode::Norm => Family::LLAMA,
+        HpRopeMode::Neox => Family::QWEN3,
+    };
+    read_family(split, family, TrustTier::CapabilityMatched)
 }
 
 /// One family of this reader: the description's architecture and the rope
@@ -50,7 +59,7 @@ impl Family {
 }
 
 /// The body of [`read`] and [`read_qwen3`], at `family`'s facts.
-fn read_family(split: &Split, family: Family) -> Result<Read, PlacementError> {
+fn read_family(split: &Split, family: Family, trust: TrustTier) -> Result<Read, PlacementError> {
     let hp = Hparams::read(split, family.pairing)?;
     let tensors = roles::classify(split, &hp)?;
     let chat = chat_from_template(split)?;
@@ -61,6 +70,7 @@ fn read_family(split: &Split, family: Family) -> Result<Read, PlacementError> {
         spec,
         tensors,
         defaults,
+        trust,
     })
 }
 
@@ -347,6 +357,39 @@ mod tests {
             panic!("a layer mixes with {mixer:?}");
         };
         assert_eq!((g.rope.mode, g.qk_norm), (RopeMode::Neox, true));
+    }
+
+    /// A dense `qwen2` file (NEOX RoPE, QKV biases, no q/k head norms) reads cleanly
+    /// through the architecture registry using the shared dense GQA reader.
+    #[test]
+    fn a_qwen2_file_reads_through_the_registry_with_qkv_biases_and_neox_rope() {
+        let mut t = tensors();
+        for l in 0..LAYERS {
+            t.push((format!("blk.{l}.attn_q.bias"), vec![HEADS * D]));
+            t.push((format!("blk.{l}.attn_k.bias"), vec![KV * D]));
+            t.push((format!("blk.{l}.attn_v.bias"), vec![KV * D]));
+        }
+        let global = vec![
+            ("tokenizer.ggml.model", V::Str("gpt2")),
+            ("tokenizer.ggml.pre", V::Str("qwen2")),
+            ("tokenizer.chat_template", V::Str("{{ messages }}")),
+        ];
+        let path = header_shaped("llama-spec-qwen2-registry", "qwen2", &keys(), &global, &t);
+        let split = gguf::Split::open(&path).expect("the synthetic qwen2 header opens");
+        let read = spec(&split).expect("the registry reads a qwen2 file");
+        drop(split);
+        std::fs::remove_file(&path).expect("remove the synthetic header");
+        let Mixer::Gqa(g) = &read.spec.layers[0].mixer else {
+            panic!("unexpected mixer: {:?}", read.spec.layers[0].mixer);
+        };
+        assert_eq!((g.rope.mode, g.qk_norm), (RopeMode::Neox, false));
+        assert!(
+            read.tensors
+                .tensors
+                .iter()
+                .any(|x| x.name == "blk.0.attn_q.bias"),
+            "qwen2 QKV biases are classified"
+        );
     }
 
     /// A template that writes the Qwen XML call markup and opens a `<think>`

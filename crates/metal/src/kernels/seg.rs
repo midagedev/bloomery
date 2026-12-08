@@ -250,12 +250,14 @@ impl Kernels {
         };
         encoder.set_pipeline(pipeline);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.weights)?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(Binding::of(p.norm.window())?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.weights)?,
+            Binding::of(&p.x)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(pack(&args))?,
+            Binding::of(p.norm.window())?,
+            p.fault.binding(),
+        ])?;
         let threads = self.threads_per_group();
         slot.dispatch_groups(shape.groups, 1, threads)
     }

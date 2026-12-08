@@ -439,23 +439,66 @@ impl Collector {
         self.heap.clear();
         self.fault = None;
         let mut max = f32::NEG_INFINITY;
-        for (i, &l) in row.iter().enumerate() {
-            let id = u32::try_from(i).expect("a vocabulary fits u32");
-            if l.is_nan() {
-                self.fault = Some(RowError::Nan(id));
-                return;
+        let top_n = self.top_n;
+        if top_n == 0 {
+            for (i, &l) in row.iter().enumerate() {
+                if !l.is_finite() {
+                    let id = u32::try_from(i).expect("a vocabulary fits u32");
+                    if l.is_nan() {
+                        self.fault = Some(RowError::Nan(id));
+                        return;
+                    }
+                    if l == f32::INFINITY {
+                        self.fault = Some(RowError::PosInf(id));
+                        return;
+                    }
+                }
+                max = max.max(l);
             }
-            if l == f32::INFINITY {
-                self.fault = Some(RowError::PosInf(id));
-                return;
-            }
-            max = max.max(l);
-            if self.heap.len() < self.top_n {
+        } else {
+            let fill = top_n.min(row.len());
+            for (i, &l) in row[..fill].iter().enumerate() {
+                let id = u32::try_from(i).expect("a vocabulary fits u32");
+                if l.is_nan() {
+                    self.fault = Some(RowError::Nan(id));
+                    return;
+                }
+                if l == f32::INFINITY {
+                    self.fault = Some(RowError::PosInf(id));
+                    return;
+                }
+                max = max.max(l);
                 self.heap.push(Rank(l, id));
-            } else if let Some(mut worst) = self.heap.peek_mut()
-                && Rank(l, id) < *worst
-            {
-                *worst = Rank(l, id);
+            }
+            if let Some(&first_worst) = self.heap.peek() {
+                let mut worst = first_worst;
+                for (offset, &l) in row[fill..].iter().enumerate() {
+                    if !l.is_finite() {
+                        let id = u32::try_from(fill + offset).expect("a vocabulary fits u32");
+                        if l.is_nan() {
+                            self.fault = Some(RowError::Nan(id));
+                            return;
+                        }
+                        if l == f32::INFINITY {
+                            self.fault = Some(RowError::PosInf(id));
+                            return;
+                        }
+                    }
+                    max = max.max(l);
+                    // Only entries with `l >= worst.0` can beat `worst` under
+                    // `Rank::cmp` (including `+0.0` beating `-0.0`).
+                    if l >= worst.0 {
+                        let id = u32::try_from(fill + offset).expect("a vocabulary fits u32");
+                        let cand = Rank(l, id);
+                        if cand < worst {
+                            {
+                                let mut top = self.heap.peek_mut().expect("non-empty top_n heap");
+                                *top = cand;
+                            }
+                            worst = *self.heap.peek().expect("non-empty top_n heap");
+                        }
+                    }
+                }
             }
         }
         if max == f32::NEG_INFINITY {
@@ -1561,5 +1604,59 @@ mod tests {
             super::piece(&WordTok, 3),
             ("word ".to_string(), json!([119, 111, 114, 100, 32]))
         );
+    }
+
+    #[test]
+    fn collector_read_cached_worst_handles_top_n_zero_ties_signed_zero_and_faults() {
+        // Signed-zero tie: +0.0 at a later id beats -0.0 under total_cmp, while
+        // equal bit patterns keep the lower id.
+        let row = [-0.0f32, -5.0, 2.0, 2.0, 0.0, 3.5, f32::NEG_INFINITY];
+        let ask = super::Ask::new(3, row.len());
+        let mut c = ask.collector();
+        c.read(&row);
+        assert!(c.fault.is_none(), "finite row must have no fault");
+        c.pick(5, &row);
+        c.take(5, "a").expect("take picked token");
+        let top_ids: Vec<u32> = c
+            .log
+            .lock()
+            .expect("log lock")
+            .top
+            .iter()
+            .map(|&(id, _)| id)
+            .collect();
+        assert_eq!(
+            top_ids,
+            vec![5, 2, 3],
+            "top-3 must rank highest logit then lowest id"
+        );
+
+        // Signed-zero ranking when top_n includes zero.
+        let row_z = [-0.0f32, -1.0, 0.0];
+        let mut cz = super::Ask::new(1, row_z.len()).collector();
+        cz.read(&row_z);
+        cz.pick(2, &row_z);
+        cz.take(2, "z").expect("take +0.0");
+        let z_ids: Vec<u32> = cz
+            .log
+            .lock()
+            .expect("log lock")
+            .top
+            .iter()
+            .map(|&(id, _)| id)
+            .collect();
+        assert_eq!(z_ids, vec![2], "+0.0 must beat -0.0 under Rank::cmp");
+
+        // top_n = 0 fast path still computes max/ln_sum and catches NaN/+inf.
+        let mut c0 = super::Ask::new(0, row.len()).collector();
+        c0.read(&row);
+        assert!(c0.fault.is_none(), "top_n=0 finite row must succeed");
+        assert_eq!(c0.max, 3.5, "top_n=0 must track row max");
+        c0.read(&[1.0, f32::NAN]);
+        assert_eq!(c0.fault, Some(super::RowError::Nan(1)));
+        c0.read(&[1.0, f32::INFINITY]);
+        assert_eq!(c0.fault, Some(super::RowError::PosInf(1)));
+        c0.read(&[f32::NEG_INFINITY, f32::NEG_INFINITY]);
+        assert_eq!(c0.fault, Some(super::RowError::NoFinite));
     }
 }

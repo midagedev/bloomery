@@ -405,8 +405,8 @@
 //! /residency/reset` moves it back to its seed on a free slot and prints a
 //! `residency reset` record (without the residency, the server's 501). The
 //! seat's prompt path is `auto` — passes below nine ids, ubatches from nine
-//! on and for a call that starts or ends on the inner checkpoint grid
-//! (`Body38::resolve_prompt`), never one step an id — unless `BLOOMERY_PREFILL=steps` feeds one step
+//! on and for a call after the ubatch walk's rows or ending on the inner
+//! checkpoint grid (`Body38::resolve_call`), never one step an id — unless `BLOOMERY_PREFILL=steps` feeds one step
 //! an id (below), which the machine does not run beside: the unset word
 //! resolves `off`, and a set word other than `off` is refused by name before
 //! the load, where the body would refuse the first prompt.
@@ -956,8 +956,8 @@ fn check_mtp_ctx(ctx: usize, slots: usize) -> Result<(), GateError> {
 #[derive(Clone, Copy)]
 pub(crate) struct Feed38 {
     /// [`Prompt38::Step`] under `BLOOMERY_PREFILL=steps`, else
-    /// [`Prompt38::Auto`]: the ubatch walk, passes below nine ids off the
-    /// inner checkpoint grid (`Body38::resolve_prompt`).
+    /// [`Prompt38::Auto`]: the ubatch walk, passes for a call below nine
+    /// ids after a step's or a pass's row (`Body38::resolve_call`).
     pub(crate) prompt: Prompt38,
     /// `BLOOMERY_ROUTE_TRACE` is set.
     pub(crate) traced: bool,
@@ -2655,7 +2655,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         &shard_paths,
         &model,
         (inputs.spec.vocab as u64, ctx as u64),
-        "BLMQ38SQ-2",
+        bloomery_gpu::arch::qwen3moe::STATE_FORM,
     )?;
     let props = EngineProps {
         cache_identity: Some(identity),
@@ -3960,8 +3960,9 @@ impl Seat for Q38 {
     }
 
     /// The prompt through the ubatch walk `--prefill auto` takes: `gemm`
-    /// from nine positions on and on the inner checkpoint grid, `pass` below
-    /// (`Body38::resolve_prompt`) — never one step per id;
+    /// from nine ids on, after the ubatch walk's rows and to the inner
+    /// checkpoint grid, `pass` below (`Body38::resolve_call`) — never one
+    /// step per id;
     /// under the draft the draft's own prompt call, its store walked over
     /// the prompt's units. Under `BLOOMERY_PREFILL=steps` one step per id
     /// ([`Q38::prefill_steps`]).
@@ -4062,7 +4063,7 @@ impl Seat for Q38 {
     /// is one of the marks the one call takes (`runtime::seqstate::marks`)
     /// and cuts its ubatches at, so the cut calls take the one call's
     /// checkpoints, and a part that starts or ends on the grid runs as the
-    /// ubatch walk whatever its length (`Body38::resolve_prompt`), as the one
+    /// ubatch walk whatever its length (`Body38::resolve_call`), as the one
     /// call's units there do; the walk leaves each position's bits a function
     /// of its own inputs. None with an image encoder ([`Seat::media_model`]):
     /// a prompt whose image lies before its last
@@ -4306,6 +4307,25 @@ impl Seat for Q38 {
             return d.keep(n, self.s.pos(), |m| self.s.keep_query(m));
         }
         self.s.keep_query(n)
+    }
+
+    /// The vocabulary's end ids into the session: every drafted window (the
+    /// MTP, lookup and DFlash2 drafts', one slot's or a round's) keeps no row
+    /// past one it takes (`app::Session::set_answer_ends`), so a drafted
+    /// answer that ends on one leaves its steps' sequence and a request that
+    /// continues it answers the same bits drafted or not.
+    fn answer_ends(&mut self, ids: &[u32]) {
+        self.s.set_answer_ends(ids);
+    }
+
+    /// Declared (`serve::Engine::steps_answer_tail`, which names the fact):
+    /// a pass's rows are the step arm's and a continued request's call is the
+    /// ubatch arm's (`Body38::resolve_call`), so no pass keeps a row past a
+    /// bounded answer's last id. The gate `gate-gpu-qwen38-serve`'s
+    /// `continued_after_an_answer_drafted_or_stepped_answers_the_same_bits`
+    /// goes red without it.
+    fn steps_answer_tail(&self) -> bool {
+        true
     }
 
     /// [`Seat::keep`] under the MTP draft's break-even ([`Q38::draft_keep`]):

@@ -159,12 +159,13 @@ impl Kernels {
         let args = router_words(&p)?;
         encoder.set_pipeline(&self.ink2.router_sigmoid);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.rows)?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(&p.bias)?)?;
+        slot.set_all(&[
+            Binding::of(&p.rows)?,
+            Binding::of(&p.x)?,
+            Binding::of(&p.bias)?,
+        ])?;
         bind_selection(&mut slot, &p)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[Binding::bytes(pack(&args))?, p.faults.binding()])?;
         slot.dispatch_groups(EXPERTS / ROUTER_ROWS_PER_GROUP, 1, ROUTER_THREADS)
     }
 
@@ -198,14 +199,15 @@ impl Kernels {
         let args = [words[0], words[1], words[2], p.eps.to_bits().to_ne_bytes()];
         encoder.set_pipeline(&self.ink2.router_sigmoid_norm);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&r.rows)?)?;
-        slot.set(Binding::of(&r.x)?)?;
-        slot.set(Binding::of(&p.gain)?)?;
-        slot.set(Binding::of_mut(&p.normed)?)?;
-        slot.set(Binding::of(&r.bias)?)?;
+        slot.set_all(&[
+            Binding::of(&r.rows)?,
+            Binding::of(&r.x)?,
+            Binding::of(&p.gain)?,
+            Binding::of_mut(&p.normed)?,
+            Binding::of(&r.bias)?,
+        ])?;
         bind_selection(&mut slot, r)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(r.faults.binding())?;
+        slot.set_all(&[Binding::bytes(pack(&args))?, r.faults.binding()])?;
         slot.dispatch_groups(EXPERTS / ROUTER_ROWS_PER_GROUP, 1, ROUTER_THREADS)
     }
 
@@ -242,11 +244,13 @@ impl Kernels {
         .map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.ink2.pair_situ);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.gate)?)?;
-        slot.set(Binding::of(&p.up)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.gate)?,
+            Binding::of(&p.up)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(pack(&args))?,
+            p.faults.binding(),
+        ])?;
         slot.dispatch_groups(p.n.div_ceil(SITU_THREADS), 1, SITU_THREADS)
     }
 }

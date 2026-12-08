@@ -881,11 +881,13 @@ impl Kernels {
         let args = args_bytes(check_next(&p)?);
         encoder.set_pipeline(&self.matvec_rows.next[slot_of(p.quant)]);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(&p.gain)?)?;
-        slot.set(Binding::of_mut(&p.out)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.x)?,
+            Binding::of(&p.gain)?,
+            Binding::of_mut(&p.out)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         slot.dispatch_groups(p.m, 1, self.router_threads())
     }
 
@@ -907,10 +909,12 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.matvec_rows.of(p.quant, p.m).resid);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.weights)?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of(&p.weights)?,
+            Binding::of(&p.x)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(pack(&args))?,
+        ])?;
         let threads = self.threads_per_group();
         slot.dispatch_groups(shape.groups, 1, threads)
     }
@@ -939,12 +943,14 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.matvec_rows.of(p.quant, p.m).headnorm);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.weights)?)?;
-        slot.set(Binding::of(&p.g)?)?;
-        slot.set(Binding::of(&p.partials)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.weights)?,
+            Binding::of(&p.g)?,
+            Binding::of(&p.partials)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(pack(&args))?,
+            p.fault.binding(),
+        ])?;
         let threads = self.threads_per_group();
         slot.dispatch_groups(shape.groups, 1, threads)
     }
@@ -966,12 +972,14 @@ impl Kernels {
             &entries.seg
         });
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.weights)?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(Binding::of(p.norm.window())?)?;
-        slot.set(p.fault.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.weights)?,
+            Binding::of(&p.x)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(pack(&args))?,
+            Binding::of(p.norm.window())?,
+            p.fault.binding(),
+        ])?;
         let threads = self.threads_per_group();
         slot.dispatch_groups(shape.groups, 1, threads)
     }
@@ -1002,18 +1010,20 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.matvec_rows.of(p.quant, p.m).pair);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.gate)?)?;
-        slot.set(Binding::of(&p.up)?)?;
-        // An instance with no shared slot binds the stacks in their places,
-        // which the kernel does not read.
-        slot.set(Binding::of(p.shared_gate.as_ref().unwrap_or(&p.gate))?)?;
-        slot.set(Binding::of(p.shared_up.as_ref().unwrap_or(&p.up))?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(&p.scale)?)?;
-        slot.set(Binding::of(&p.ids)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(p.fault.binding())?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of(&p.gate)?,
+            Binding::of(&p.up)?,
+            // An instance with no shared slot binds the stacks in their places,
+            // which the kernel does not read.
+            Binding::of(p.shared_gate.as_ref().unwrap_or(&p.gate))?,
+            Binding::of(p.shared_up.as_ref().unwrap_or(&p.up))?,
+            Binding::of(&p.x)?,
+            Binding::of(&p.scale)?,
+            Binding::of(&p.ids)?,
+            Binding::of_mut(&p.y)?,
+            p.fault.binding(),
+            Binding::bytes(pack(&args))?,
+        ])?;
         slot.dispatch_groups(
             shape.groups_x,
             self.geom.experts.slots,
@@ -1041,12 +1051,14 @@ impl Kernels {
         ]);
         encoder.set_pipeline(&self.matvec_rows.of(p.quant, p.m).head);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.weights)?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(&p.scale)?)?;
-        slot.set(Binding::of_mut(&p.logits)?)?;
-        slot.set(p.fault.binding())?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of(&p.weights)?,
+            Binding::of(&p.x)?,
+            Binding::of(&p.scale)?,
+            Binding::of_mut(&p.logits)?,
+            p.fault.binding(),
+            Binding::bytes(pack(&args))?,
+        ])?;
         slot.dispatch_groups(shape.groups, 1, self.threads_per_group())?;
         encoder.memory_barrier();
         // The pick over each row's own logits, the 1-row entry's own
@@ -1062,10 +1074,12 @@ impl Kernels {
             let pick_args = args_bytes([shape.rows, p.layer]);
             encoder.set_pipeline(&self.head_pick);
             let mut slot = Bindings::new(encoder);
-            slot.set(Binding::of_mut(&row)?)?;
-            slot.set(Binding::of_mut(&one)?)?;
-            slot.set(p.fault.binding())?;
-            slot.set(Binding::bytes(pack(&pick_args))?)?;
+            slot.set_all(&[
+                Binding::of_mut(&row)?,
+                Binding::of_mut(&one)?,
+                p.fault.binding(),
+                Binding::bytes(pack(&pick_args))?,
+            ])?;
             slot.dispatch_groups(1, 1, HEAD_THREADS)?;
         }
         Ok(())

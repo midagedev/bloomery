@@ -449,19 +449,25 @@ fn tag_of(name: &str) -> String {
 
 /// Checkpoint candidates for a download estimate: all safetensors files, top-level JSON
 /// configs and Jinja templates, and the two files a tiktoken tokenizer reads ([`TIKTOKEN_FILES`]).
-/// `None` without a top-level index. A resolve reads the index to select and require its shards;
-/// this listing alone does not prove completeness.
+/// Admits indexed checkpoints (`model.safetensors.index.json`) as well as single-file / unindexed
+/// safetensors checkpoints carrying `config.json` and top-level `*.safetensors` with no GGUF models.
 pub fn checkpoint_files(entries: &[Entry]) -> Option<Vec<Entry>> {
-    entries
-        .iter()
-        .any(|e| e.path == safetensors::Folder::INDEX)
-        .then(|| {
-            entries
-                .iter()
-                .filter(|e| e.path.ends_with(".safetensors") || checkpoint_config(e))
-                .cloned()
-                .collect()
-        })
+    let has_index = entries.iter().any(|e| e.path == safetensors::Folder::INDEX);
+    let has_unindexed_st = !has_index
+        && entries.iter().any(|e| e.path == "config.json")
+        && entries
+            .iter()
+            .any(|e| !e.path.contains('/') && e.path.ends_with(".safetensors"))
+        && !entries
+            .iter()
+            .any(|e| e.path.ends_with(".gguf") && is_model(e.name()));
+    (has_index || has_unindexed_st).then(|| {
+        entries
+            .iter()
+            .filter(|e| e.path.ends_with(".safetensors") || checkpoint_config(e))
+            .cloned()
+            .collect()
+    })
 }
 
 /// The top-level files a folder holds its tiktoken vocabulary in (Kimi's: [`vocab`] reads them).
@@ -1171,6 +1177,34 @@ mod tests {
                 "tokenization_kimi.py",
             ]
         );
+    }
+
+    #[test]
+    fn checkpoint_files_admits_unindexed_safetensors_and_refuses_gguf_mix() {
+        let got = |files: Vec<Entry>| files.into_iter().map(|e| e.path).collect::<Vec<_>>();
+        // Single-file / unindexed safetensors checkpoint (no model.safetensors.index.json).
+        let unindexed: Vec<Entry> = [
+            "config.json",
+            "weights.safetensors",
+            "tokenizer.json",
+            "README.md",
+        ]
+        .iter()
+        .map(|p| entry(p))
+        .collect();
+        assert_eq!(
+            got(checkpoint_files(&unindexed).expect("unindexed safetensors checkpoint admitted")),
+            ["config.json", "weights.safetensors", "tokenizer.json"]
+        );
+        // Without config.json, a bare safetensors repo is not treated as a full checkpoint.
+        let no_cfg: Vec<Entry> = ["weights.safetensors"].iter().map(|p| entry(p)).collect();
+        assert!(checkpoint_files(&no_cfg).is_none());
+        // A GGUF model repo that also contains a stray safetensors file is NOT admitted as a checkpoint.
+        let gguf_mix: Vec<Entry> = ["config.json", "weights.safetensors", "Model-Q4_K_M.gguf"]
+            .iter()
+            .map(|p| entry(p))
+            .collect();
+        assert!(checkpoint_files(&gguf_mix).is_none());
     }
 
     fn pick_of(files: &[&str], model: &str) -> Option<String> {

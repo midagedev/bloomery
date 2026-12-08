@@ -490,7 +490,6 @@ impl SeqBytes for Session {
         match self.restore_stores(&shape, input, at) {
             Ok(()) => {
                 self.pos = at;
-                self.logits_fresh = false;
                 self.headless = true;
                 Ok(at)
             }

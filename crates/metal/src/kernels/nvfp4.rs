@@ -291,18 +291,20 @@ impl Kernels {
         };
         encoder.set_pipeline(pipeline);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.weights)?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
-        slot.set(Binding::of(&p.ids)?)?;
-        slot.set(Binding::of(&p.scales)?)?;
-        // A gate·up reads no route weight: the scales stand in the slot.
-        slot.set(match &p.route_weights {
-            Some(w) => Binding::of(w)?,
-            None => Binding::of(&p.scales)?,
-        })?;
+        slot.set_all(&[
+            Binding::of(&p.weights)?,
+            Binding::of(&p.x)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(pack(&args))?,
+            p.faults.binding(),
+            Binding::of(&p.ids)?,
+            Binding::of(&p.scales)?,
+            // A gate·up reads no route weight: the scales stand in the slot.
+            match &p.route_weights {
+                Some(w) => Binding::of(w)?,
+                None => Binding::of(&p.scales)?,
+            },
+        ])?;
         if p.layout == NvfpLayout::Planes {
             return slot.dispatch_groups(
                 p.rows.div_ceil(PLANES_ROWS_PER_GROUP),

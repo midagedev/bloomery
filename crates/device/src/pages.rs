@@ -19,6 +19,8 @@ use core::sync::atomic::Ordering;
 use crate::{Atom, DeviceError, Elem, Elems};
 
 /// An index past the pages, refused by name.
+#[cold]
+#[inline(never)]
 fn index_refusal(what: &'static str, i: usize, pages: Elems) -> DeviceError {
     DeviceError::Range {
         what,
@@ -146,6 +148,7 @@ impl<T: Elem> HostPages<T> {
     }
 
     /// The element at `i`, an atomic load with `order`.
+    #[inline]
     pub fn load(&self, i: usize, order: Ordering) -> Result<T, DeviceError> {
         let atom = self
             .atoms()
@@ -155,12 +158,26 @@ impl<T: Elem> HostPages<T> {
     }
 
     /// The element at `i` becomes `v`, an atomic store with `order`.
+    #[inline]
     pub fn store(&self, i: usize, v: T, order: Ordering) -> Result<(), DeviceError> {
         let atom = self
             .atoms()
             .get(i)
             .ok_or_else(|| index_refusal("store", i, self.len))?;
         atom.store(v, order);
+        Ok(())
+    }
+
+    /// Every element from `start` to the end becomes `v` via relaxed atomic
+    /// stores; a `start` past the pages is refused by name.
+    pub fn fill_relaxed(&self, start: usize, v: T) -> Result<(), DeviceError> {
+        let atoms = self.atoms();
+        if start > atoms.len() {
+            return Err(index_refusal("store", start, self.len));
+        }
+        for atom in &atoms[start..] {
+            atom.store(v, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -289,6 +306,9 @@ mod tests {
         slice[0] = 4.0;
         assert_eq!(pages.load(0, Ordering::Relaxed).expect("inside"), 4.0);
         assert_eq!(pages.len(), Elems(3));
+        pages.fill_relaxed(1, 9.0).expect("inside");
+        assert_eq!(pages.to_vec(), [4.0, 9.0, 9.0]);
+        refused(pages.fill_relaxed(4, 0.0), "store");
     }
 
     /// A store from one host thread is what another loads: the flag a writer

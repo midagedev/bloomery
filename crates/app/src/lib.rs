@@ -562,6 +562,7 @@ impl<B: Open> Loaded<B> {
             tapped: Vec::new(),
             cleared: None,
             card,
+            ends: Vec::new(),
         })
     }
 }
@@ -682,6 +683,10 @@ pub struct Session<B: ChainBody> {
     /// loaded by no plan of the placed path or opened by its own
     /// constructor ([`Session::from_model`]).
     card: Option<CardSeat>,
+    /// The ids an answer ends on ([`Session::set_answer_ends`]): a window
+    /// keeps no row past one it takes ([`Verify::ends_answer`]). Empty until
+    /// set.
+    ends: Vec<u32>,
 }
 
 impl<B: ChainBody> Session<B> {
@@ -702,7 +707,24 @@ impl<B: ChainBody> Session<B> {
             tapped: Vec::new(),
             cleared: None,
             card: None,
+            ends: Vec::new(),
         }
+    }
+
+    /// The ids an answer ends on (a server's vocabulary's end-of-generation
+    /// ids, handed once): every window from here keeps no row past one it
+    /// takes ([`Verify::ends_answer`], [`Session::verify_rounds`]), so a
+    /// drafted answer that ends on one leaves the sequence its steps leave,
+    /// the end id never fed. An id an answer only passes through (a request
+    /// under `ignore_eos`, whose rows hold the end ids at -inf) is never
+    /// taken, so the rule never cuts it. Unset, a window keeps every row it
+    /// accepts.
+    pub fn set_answer_ends(&mut self, ids: &[u32]) {
+        self.ends = ids.to_vec();
+    }
+
+    fn ends_at(&self, id: u32) -> bool {
+        self.ends.contains(&id)
     }
 
     /// The session watched by `watch` from here, as one [`Loaded::open`]
@@ -886,6 +908,18 @@ impl<B: ChainBody> Session<B> {
             ))),
             (None, None) => Ok(()),
         }
+    }
+
+    /// The last single-row step's best `(id, logit)` pairs (best first) read
+    /// from the card, or `None` when the head runs on the host.
+    pub fn step_best_pairs(&mut self) -> Result<Option<&[(u32, f32)]>, SessionError> {
+        let n_vocab = self.model.n_vocab()?;
+        self.best.words.resize(best::ROW_WORDS, 0);
+        if !self.model.step_best_into(&mut self.best.words)? {
+            return Ok(None);
+        }
+        let pos = self.model.pos();
+        self.best.pairs(n_vocab, 0, pos).map(Some)
     }
 
     /// `argmax` as `want` asks: with the logits row read back and kept.
@@ -1106,18 +1140,6 @@ where
         self.best.pairs(n_vocab, r, pos)
     }
 
-    /// The last single-row step's best `(id, logit)` pairs (best first) read
-    /// from the card, or `None` when the head runs on the host.
-    pub fn step_best_pairs(&mut self) -> Result<Option<&[(u32, f32)]>, SessionError> {
-        let n_vocab = self.model.n_vocab()?;
-        self.best.words.resize(best::ROW_WORDS, 0);
-        if !self.model.step_best_into(&mut self.best.words)? {
-            return Ok(None);
-        }
-        let pos = self.model.pos();
-        self.best.pairs(n_vocab, 0, pos).map(Some)
-    }
-
     /// Keep each slot's first `kept[i]` rows of the pass waiting for its
     /// commit, in the pass's order ([`GpuModel::commit_slots`]). Refused by
     /// name with no pass waiting; a count the model refuses leaves the pass
@@ -1145,8 +1167,9 @@ where
     /// row in position order — the argmax, or a drawing window's draw from
     /// that row's logits ([`Session::slots_row`], or [`Session::slots_best`]
     /// for a draw that reads only the row's best) — up to the first that is
-    /// not the proposal's next (runtime's `Speculative::pass_picking`), those
-    /// rows kept, `heard` told of them (the window's index, the ids taken and
+    /// not the proposal's next or ends the answer ([`runtime::stops_after`],
+    /// [`Session::set_answer_ends`]; runtime's `Speculative::pass_picking`
+    /// keeps by the same rule), those rows kept, `heard` told of them (the window's index, the ids taken and
     /// how many were kept) and the ids appended to its `out`, before the
     /// commit of the pass's kept rows together ([`Session::commit_slots`]).
     /// Returns each window's commit, in the windows' order, and the passes
@@ -1187,23 +1210,29 @@ where
                 })?;
                 let ids = match w.draw.as_mut() {
                     None => {
-                        *k = runtime::accepted_rows(r, got);
+                        *k = runtime::kept_rows(r, got, |id| self.ends_at(id));
                         got
                     }
                     Some(draw) => {
                         taken.clear();
                         for j in 0..r.len() {
                             let id = if draw.best {
-                                let row = self.slots_best(at + j, best_fetched)?;
+                                let pairs = self.slots_best_pairs(at + j, best_fetched)?;
                                 best_fetched = true;
-                                (draw.take)(row)
+                                match draw.take.pick_best(pairs) {
+                                    Some(id) => id,
+                                    None => {
+                                        let row = self.slots_best(at + j, best_fetched)?;
+                                        draw.take.pick_row(row)
+                                    }
+                                }
                             } else {
                                 let row = self.slots_row(at + j, fetched)?;
                                 fetched = true;
-                                (draw.take)(row)
+                                draw.take.pick_row(row)
                             };
                             taken.push(id);
-                            if r.get(j + 1) != Some(&id) {
+                            if runtime::stops_after(r, j, id, |i| self.ends_at(i)) {
                                 break;
                             }
                         }
@@ -1339,11 +1368,11 @@ pub struct RoundWindow<'a> {
 }
 
 /// A drawing window's draw ([`RoundWindow::draw`]): the id it takes from a
-/// row's logits, one call a taken id (`runtime::Sample`'s closure), and
-/// whether it reads only the row's best ([`Session::slots_best`]) in place
-/// of the whole row ([`Session::slots_row`]).
+/// row's logits, one call a taken id (`runtime::BestPick`), and whether it
+/// reads only the row's best ([`Session::slots_best_pairs`] /
+/// [`Session::slots_best`]) in place of the whole row ([`Session::slots_row`]).
 pub struct Draw<'a> {
-    pub take: &'a mut dyn FnMut(&[f32]) -> u32,
+    pub take: &'a mut dyn runtime::BestPick,
     pub best: bool,
 }
 
@@ -1537,6 +1566,10 @@ impl<B: Prompt + Keep + Rows + Rollback> Verify for Session<B> {
         Ok(out)
     }
 
+    fn ends_answer(&self, id: u32) -> bool {
+        self.ends_at(id)
+    }
+
     fn commit(&mut self, accepted: usize) -> Result<(), SessionError> {
         let r = self.rows.ok_or_else(|| {
             SessionError::Refused(format!("a commit of {accepted} rows with no verify"))
@@ -1627,6 +1660,33 @@ impl<B: Prompt + Keep + Rows + Rollback> RowLogits for Session<B> {
         f.best_fetched = true;
         let pos = self.model.pos();
         self.best.row(n_vocab, r, pos)
+    }
+
+    /// Row `r` of the verify waiting for its commit read as compact best
+    /// `(id, logit)` pairs, or row 0 of a single step via
+    /// [`Session::step_best_pairs`] (`None` when the head runs on the host).
+    fn row_best_pairs(&mut self, r: usize) -> Result<Option<&[(u32, f32)]>, SessionError> {
+        let Some(f) = &mut self.rows else {
+            if r == 0 {
+                self.idle("row_best_pairs")?;
+                return self.step_best_pairs();
+            }
+            return Err(SessionError::Refused(format!(
+                "row {r} read back with no verify waiting"
+            )));
+        };
+        let n_vocab = self.model.n_vocab()?;
+        self.best.words.resize(best::ROW_WORDS, 0);
+        self.model.pass_best_into(
+            f.m,
+            r,
+            &mut self.best.stage,
+            f.best_fetched,
+            &mut self.best.words,
+        )?;
+        f.best_fetched = true;
+        let pos = self.model.pos();
+        self.best.pairs(n_vocab, r, pos).map(Some)
     }
 }
 

@@ -547,6 +547,8 @@ pub struct Session {
     seed: Option<mtp::Seed>,
     /// The MTP draft layer, once [`Session::open_mtp`] opened a sidecar.
     mtp: Option<mtp::Mtp>,
+    /// How the model file's architecture was admitted (`Verified` vs `CapabilityMatched`).
+    trust: model::arch::TrustTier,
 }
 
 /// The pass vocabulary — when the mark copies open ([`MarkCopies`]), how long
@@ -790,7 +792,14 @@ impl Session {
             },
             seed,
             mtp: None,
+            trust: checked.trust,
         })
+    }
+
+    /// How the model file's architecture was admitted ([`model::arch::TrustTier`]).
+    #[must_use]
+    pub fn trust_tier(&self) -> model::arch::TrustTier {
+        self.trust
     }
 
     /// The load half of [`Session::open_model_as`], run beside the pipeline
@@ -1601,7 +1610,6 @@ impl Session {
                 self.pos
             )));
         }
-        self.stream.sync()?;
         // SAFETY: no token runs ahead (refused above) and the last step
         // settled before it returned, so no device work writes these pages;
         // the row borrows the session, whose steps and stores all go through

@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use sampler::{Breakers, Dry, Extras, Mirostat, Sampler as Chain, SamplerParams, Stage};
 
-use crate::engine::{Sampler, SamplerFactory, SamplerRefused, SamplingParams, Tokenizer};
+use crate::engine::{
+    Sampler, SamplerDraw, SamplerFactory, SamplerRefused, SamplingParams, Tokenizer,
+};
 
 /// The factory the server uses when none is given. It takes every parameter
 /// the API lets through, so it refuses none.
@@ -59,16 +61,26 @@ pub fn sampler_params(p: &SamplingParams) -> SamplerParams {
     }
 }
 
+struct ChainSampler(Chain);
+
+impl SamplerDraw for ChainSampler {
+    fn sample(&mut self, logits: &[f32], history: &[u32]) -> u32 {
+        self.0.sample(logits, history)
+    }
+
+    fn sample_best(&mut self, best: &[(u32, f32)], history: &[u32]) -> Option<u32> {
+        self.0.sample_best(best, history)
+    }
+}
+
 /// A factory of sampler-crate samplers. A parameter the chain still refuses
 /// (a non-finite value) refuses the request, in the chain's own words.
 #[must_use]
 pub fn sampler_factory() -> SamplerFactory {
     Arc::new(|p: &SamplingParams| -> Result<Sampler, SamplerRefused> {
-        let mut s = Chain::with_extras(sampler_params(p), p.extras.clone())
+        let s = Chain::with_extras(sampler_params(p), p.extras.clone())
             .map_err(|e| SamplerRefused(e.to_string()))?;
-        Ok(Box::new(move |logits: &[f32], recent: &[u32]| {
-            s.sample(logits, recent)
-        }))
+        Ok(Box::new(ChainSampler(s)))
     })
 }
 
@@ -982,8 +994,8 @@ mod tests {
         );
         let (mut a, mut b) = (Vec::new(), Vec::new());
         for _ in 0..40 {
-            a.push(reference(&logits, &[]));
-            b.push(chain(&logits, &[]));
+            a.push(reference.sample(&logits, &[]));
+            b.push(chain.sample(&logits, &[]));
         }
         assert_eq!(a, b);
         // The cut keeps ids within 0.3 sigma of the best, which the plain draw does not.
@@ -992,7 +1004,7 @@ mod tests {
             ..on
         };
         let mut plain = reference_factory()(&off).unwrap_or_else(|e| panic!("{e}"));
-        let c: Vec<u32> = (0..40).map(|_| plain(&logits, &[])).collect();
+        let c: Vec<u32> = (0..40).map(|_| plain.sample(&logits, &[])).collect();
         assert_ne!(a, c, "top_n_sigma 0.3 moved no draw");
     }
 
@@ -1012,7 +1024,7 @@ mod tests {
         let mut pruned = row.clone();
         pruned[64..].fill(f32::NEG_INFINITY);
         let mut draw = reference_factory()(&p).unwrap_or_else(|e| panic!("refused: {e}"));
-        assert_eq!([draw(&row, &[]), draw(&pruned, &[])], [0, 0]);
+        assert_eq!([draw.sample(&row, &[]), draw.sample(&pruned, &[])], [0, 0]);
     }
 
     /// The factory's sampler is the sampler crate's chain over the request's
@@ -1029,7 +1041,12 @@ mod tests {
             ..SamplingParams::default()
         };
         let mut draw = factory(&greedy).unwrap_or_else(|e| panic!("refused: {e}"));
-        assert_eq!(draw(&[0.0, 3.0, 1.0], &[]), 1, "the chain's argmax");
+        assert_eq!(draw.sample(&[0.0, 3.0, 1.0], &[]), 1, "the chain's argmax");
+        assert_eq!(
+            draw.sample_best(&[(1, 3.0), (2, 1.0), (0, 0.0)], &[]),
+            Some(1),
+            "ChainSampler supports direct best-pairs sampling"
+        );
         let Err(refused) = factory(&SamplingParams {
             temperature: f32::NAN,
             ..greedy
@@ -1057,11 +1074,11 @@ mod tests {
         let f = |p: &SamplingParams| factory(p).expect("the reference refuses none");
         let a: Vec<u32> = {
             let mut s = f(&p);
-            (0..32).map(|_| s(&logits, &[])).collect()
+            (0..32).map(|_| s.sample(&logits, &[])).collect()
         };
         let b: Vec<u32> = {
             let mut s = f(&p);
-            (0..32).map(|_| s(&logits, &[])).collect()
+            (0..32).map(|_| s.sample(&logits, &[])).collect()
         };
         assert_eq!(a, b);
         assert!(
@@ -1072,15 +1089,15 @@ mod tests {
             top_k: 1,
             ..p.clone()
         });
-        assert!((0..16).all(|_| k1(&logits, &[]) == 2));
+        assert!((0..16).all(|_| k1.sample(&logits, &[]) == 2));
         assert_eq!(argmax(&logits), 2);
         let mut greedy = f(&SamplingParams {
             temperature: 0.0,
             presence_penalty: 0.5,
             ..p
         });
-        assert_eq!(greedy(&logits, &[]), 2);
-        assert_eq!(greedy(&logits, &[2]), 1, "1.1 - 0.5 < 1.0");
+        assert_eq!(greedy.sample(&logits, &[]), 2);
+        assert_eq!(greedy.sample(&logits, &[2]), 1, "1.1 - 0.5 < 1.0");
     }
 
     /// Ties go to the lowest id, NaN is above every number, and `-0.0` is

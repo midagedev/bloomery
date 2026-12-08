@@ -98,16 +98,15 @@ struct Committed {
 
 impl Committed {
     /// Commit `buffer` and register it; the buffers already complete are
-    /// dropped from the list first, so it holds only unfinished work and
-    /// errors not yet reported.
+    /// dropped from the list after commit so the GPU starts work immediately.
     fn commit(&mut self, buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>) {
-        self.pending
-            .retain(|b| b.0.status() != MTLCommandBufferStatus::Completed);
         #[cfg(feature = "encode-trace")]
         crate::trace::commit(&buffer);
         mark("commit", format_args!("submit {}", self.submits + 1));
         buffer.commit();
         self.submits += 1;
+        self.pending
+            .retain(|b| b.0.status() != MTLCommandBufferStatus::Completed);
         self.pending.push(CommandBufferHandle(buffer));
     }
 

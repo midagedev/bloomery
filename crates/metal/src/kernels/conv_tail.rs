@@ -174,13 +174,15 @@ impl Kernels {
         .map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.ink2.conv_res_join);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(&c.w)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::of_mut(&c.ring)?)?;
-        slot.set(Binding::of_mut(&p.stream)?)?;
-        slot.set(Binding::bytes(pack(&words))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.x)?,
+            Binding::of(&c.w)?,
+            Binding::of_mut(&p.y)?,
+            Binding::of_mut(&c.ring)?,
+            Binding::of_mut(&p.stream)?,
+            Binding::bytes(pack(&words))?,
+            p.faults.binding(),
+        ])?;
         slot.dispatch_groups((p.cols / 4).div_ceil(TAIL_THREADS), 1, TAIL_THREADS)
     }
 
@@ -232,14 +234,16 @@ impl Kernels {
         .map(u32::to_ne_bytes);
         encoder.set_pipeline(&self.ink2.combine_conv_join);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.y)?)?;
-        slot.set(Binding::of_mut(&p.x)?)?;
-        slot.set(Binding::of(&c.w)?)?;
-        slot.set(Binding::of_mut(&p.conv_out)?)?;
-        slot.set(Binding::of_mut(&c.ring)?)?;
-        slot.set(Binding::of_mut(&p.stream)?)?;
-        slot.set(Binding::bytes(pack(&words))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.y)?,
+            Binding::of_mut(&p.x)?,
+            Binding::of(&c.w)?,
+            Binding::of_mut(&p.conv_out)?,
+            Binding::of_mut(&c.ring)?,
+            Binding::of_mut(&p.stream)?,
+            Binding::bytes(pack(&words))?,
+            p.faults.binding(),
+        ])?;
         slot.dispatch_groups((p.cols / 4).div_ceil(TAIL_THREADS), 1, TAIL_THREADS)
     }
 }

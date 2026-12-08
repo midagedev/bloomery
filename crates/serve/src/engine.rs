@@ -349,6 +349,26 @@ pub trait Engine: Send {
     fn advance_rows(&self) -> usize {
         1
     }
+    /// Whether a bounded answer's last ids are stepped, one a call, instead
+    /// of passed: a pass starts only while the request's own budget holds all
+    /// its `advance_rows` ids, so none keeps a row past the answer's last id
+    /// however far the draft reached. An engine declares it for one
+    /// architecture fact: the rows a pass keeps past the answer and the rows a
+    /// request that continues the answer computes for the same positions are
+    /// read by different arms. Qwen3.8 and Qwen4 (`Body38`) are those engines:
+    /// a pass's rows are the step arm's, the continuation's call is the
+    /// ubatch arm's from nine ids on, so the continuation of a drafted answer
+    /// answers other bits than that of the same answer stepped.
+    /// `gate-gpu-qwen38-serve`'s
+    /// `continued_after_an_answer_drafted_or_stepped_answers_the_same_bits`
+    /// proves it. It costs at most `advance_rows - 2` steps more an answer
+    /// that its budget ends [derived], so the default is false: an engine
+    /// whose rows no arm separates passes wherever its budget holds one id.
+    /// An answer a stop string, a loop guard, an error or a closed connection
+    /// ends leaves its window's rows whatever this says (`docs/serving.md`).
+    fn steps_answer_tail(&self) -> bool {
+        false
+    }
     /// One drafted pass for a request that reads its rows (it samples, bans an
     /// id, asks for probabilities or follows a program: `sampler` is its pick,
     /// which reads the row as it needs), by llama.cpp's
@@ -1650,9 +1670,32 @@ impl SamplingParams {
     }
 }
 
+/// One request's sampler draw interface: draws from a full logits row
+/// ([`SamplerDraw::sample`]), and optionally directly from compact best
+/// `(id, logit)` pairs ([`SamplerDraw::sample_best`]) without scattering into
+/// a vocabulary-sized buffer. Every `FnMut(&[f32], &[u32]) -> u32 + Send`
+/// implements this trait automatically, returning `None` from `sample_best`.
+pub trait SamplerDraw: Send {
+    /// Draw the next token id from a full logits row and recent history.
+    fn sample(&mut self, logits: &[f32], history: &[u32]) -> u32;
+
+    /// Draw directly from compact best `(id, logit)` pairs (best first) and
+    /// recent history, returning `None` when a full row is required.
+    fn sample_best(&mut self, best: &[(u32, f32)], history: &[u32]) -> Option<u32> {
+        let _ = (best, history);
+        None
+    }
+}
+
+impl<F: FnMut(&[f32], &[u32]) -> u32 + Send> SamplerDraw for F {
+    fn sample(&mut self, logits: &[f32], history: &[u32]) -> u32 {
+        self(logits, history)
+    }
+}
+
 /// One request's sampler: `(logits, the history a draw sees) -> id` — the
 /// prompt's tail then the generated ids, oldest first.
-pub type Sampler = Box<dyn FnMut(&[f32], &[u32]) -> u32 + Send>;
+pub type Sampler = Box<dyn SamplerDraw>;
 
 /// A sampler factory's refusal of a request's sampling parameters, in the
 /// sampler's own words. The request fails with it, a 400, and is never run

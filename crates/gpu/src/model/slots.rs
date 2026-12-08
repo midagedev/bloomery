@@ -1319,13 +1319,12 @@ where
         self.one_pass = (B::HEADS == RowHeads::One).then_some(total);
         self.reads += 1;
         let ids = match B::HEADS {
-            RowHeads::PerRow => self
-                .heads
-                .get(..total)
-                .ok_or(no_head(what))?
-                .iter()
-                .map(|h| h.token(&self.gpu))
-                .collect::<Result<Vec<u32>, GpuError>>()?,
+            RowHeads::PerRow => {
+                let heads = self.heads.get_mut(..total).ok_or(no_head(what))?;
+                let mut ids = vec![0u32; total];
+                Head::read_rows(heads, &self.gpu, &mut ids)?;
+                ids
+            }
             RowHeads::One => {
                 let ids = super::one_head(&self.pass_heads, self.one_pass, total, what)?
                     .tokens(&self.gpu)?;

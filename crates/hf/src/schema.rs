@@ -39,13 +39,71 @@ impl Type {
 /// One table: each key and its rule.
 pub type Fields = [(&'static str, Rule)];
 
-/// Refuse, by `path` and key, a key of the object `value` that no table of `tables` names, and a
-/// value its rule does not allow.
+/// Standard Hugging Face `PretrainedConfig` / hub / training / generation-default
+/// metadata keys that never alter forward-pass math. When a reader's own `tables`
+/// explicitly specify a rule for any of these keys, the reader's rule takes
+/// precedence; otherwise they are tolerated automatically so real-world
+/// fine-tunes and newer `transformers` releases do not fail on harmless metadata.
+pub const COMMON_META_KEYS: &[&str] = &[
+    "_name_or_path",
+    "transformers_version",
+    "auto_map",
+    "model_id",
+    "finetuning_task",
+    "id2label",
+    "label2id",
+    "task_specific_params",
+    "problem_type",
+    "pruned_heads",
+    "return_dict",
+    "output_attentions",
+    "output_hidden_states",
+    "torchscript",
+    "use_bfloat16",
+    "tf_legacy_loss",
+    "tokenizer_class",
+    "prefix",
+    "sep_token_id",
+    "pad_token_id",
+    "decoder_start_token_id",
+    "bad_words_ids",
+    "force_words_ids",
+    "max_length",
+    "min_length",
+    "do_sample",
+    "early_stopping",
+    "temperature",
+    "top_k",
+    "top_p",
+    "typical_p",
+    "repetition_penalty",
+    "length_penalty",
+    "no_repeat_ngram_size",
+    "encoder_no_repeat_ngram_size",
+    "diversity_penalty",
+    "forced_bos_token_id",
+    "forced_eos_token_id",
+    "remove_invalid_values",
+    "exponential_decay_length_penalty",
+    "suppress_tokens",
+    "begin_suppress_tokens",
+    "use_cache",
+    "initializer_range",
+    "attention_dropout",
+    "dropout",
+    "hidden_dropout",
+    "classifier_dropout",
+    "unsloth_fixed",
+    "unsloth_version",
+];
+
+/// Refuse, by `path` and key, a key of the object `value` that neither `tables` nor
+/// [`COMMON_META_KEYS`] names, and any value whose rule in `tables` does not allow it.
 ///
 /// # Errors
 ///
-/// `value` that is not an object, an unknown key, a value outside an `Only` or `Need` list, an
-/// absent `Need` key, and an ignored key of another type.
+/// `value` that is not an object, an unknown non-metadata key, a value outside an `Only` or
+/// `Need` list, an absent `Need` key, and an ignored key of another type.
 pub fn check(value: &Json, path: &str, tables: &[&Fields]) -> Result<(), String> {
     let object = value
         .as_object()
@@ -58,11 +116,13 @@ pub fn check(value: &Json, path: &str, tables: &[&Fields]) -> Result<(), String>
             .map(|&(_, r)| r)
     };
     for (key, v) in object {
-        match rule(key).ok_or_else(|| format!("{path}.{key} is not a key this converter reads"))? {
-            Rule::Read => {}
-            Rule::Only(allowed) | Rule::Need(allowed) => allow(path, key, v, allowed)?,
-            Rule::Ignore(ty, _) if ty.holds(v) => {}
-            Rule::Ignore(ty, _) => return Err(format!("{path}.{key} {v} is not a {ty:?}")),
+        match rule(key) {
+            Some(Rule::Read) => {}
+            Some(Rule::Only(allowed) | Rule::Need(allowed)) => allow(path, key, v, allowed)?,
+            Some(Rule::Ignore(ty, _)) if ty.holds(v) => {}
+            Some(Rule::Ignore(ty, _)) => return Err(format!("{path}.{key} {v} is not a {ty:?}")),
+            None if COMMON_META_KEYS.contains(&key.as_str()) => {}
+            None => return Err(format!("{path}.{key} is not a key this converter reads")),
         }
     }
     for (key, rule) in tables.iter().flat_map(|t| t.iter()) {
@@ -82,4 +142,44 @@ fn allow(path: &str, key: &str, v: &Json, allowed: &str) -> Result<(), String> {
     Err(format!(
         "{path}.{key} {v} is unsupported; supported: {allowed}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const TABLE: &Fields = &[
+        ("hidden_act", Rule::Need(r#"["silu"]"#)),
+        ("attention_bias", Rule::Only("[false]")),
+    ];
+
+    #[test]
+    fn common_meta_keys_pass_while_math_rules_and_unknown_structural_keys_stay_checked() {
+        // Common HF/Unsloth metadata keys pass even when unlisted in TABLE.
+        let ok = json!({
+            "hidden_act": "silu",
+            "transformers_version": "4.55.0",
+            "unsloth_fixed": true,
+            "_name_or_path": "org/finetune",
+            "auto_map": {"AutoModel": "modeling.Custom"}
+        });
+        assert!(check(&ok, "config.json", &[TABLE]).is_ok());
+
+        // Math-rule violations are strictly refused.
+        let bad_act = json!({"hidden_act": "gelu", "transformers_version": "4.55.0"});
+        assert!(check(&bad_act, "config.json", &[TABLE]).is_err());
+
+        // Unknown structural keys and quantization metadata keys remain strictly refused.
+        for key in ["hc_count", "quantization_metadata"] {
+            let unknown = json!({"hidden_act": "silu", key: 4});
+            assert!(
+                check(&unknown, "config.json", &[TABLE])
+                    .unwrap_err()
+                    .contains(key),
+                "{key} must stay refused"
+            );
+        }
+    }
 }

@@ -1,7 +1,7 @@
 //! Forward pass encoding for Qwen4 (`qwen4exp`) on Metal: both single-token
 //! decode (`m = 1`) and batched prefill (`1..=PASS_ROWS`).
 
-use bloomery_device::fault::{FaultWord, LAYER_HEAD};
+use bloomery_device::fault::LAYER_HEAD;
 use bloomery_device::{Buffer, DeviceError, Elem, Elems, Window, WindowMut};
 
 use super::arena::{
@@ -16,12 +16,12 @@ use crate::fault::MetalFaultWord;
 use crate::kernels::router::RouterPlainParams;
 use crate::kernels::{
     AttentionSelRowsParams, AttnCache, CombineParams, DeltaParams, DeltaRowStrides,
-    DeltaRowsParams, EmbedParams, F32GemmParams, FoldParams, GemmMode, GemmParams, GemmXParams,
-    HEAD_SIMD_GROUPS, HcCombineParams, HcLoParams, HcMixParams, HcNormMode, HcNormParams, HeadMap,
-    HeadNormRowsParams, HeadParams, Kernels, LoadNorm, MatvecParams, Mode, Operand, PairParams,
-    PleConvParams, PleGateParams, QSA_DIM, QSA_HEADS, QsaAppendParams, QsaPoolParams,
-    QsaScoreParams, QsaTopkParams, Quant, RouteSelectParams, RouteTableParams, RoutedKind,
-    RoutedParams, SharedPlan, route_tiles,
+    DeltaRowsParams, EmbedParams, F32GemmParams, FoldParams, GemmMode, GemmParams, GemmX,
+    GemmXParams, HEAD_SIMD_GROUPS, HcCombineParams, HcLoParams, HcMixParams, HcNormMode,
+    HcNormParams, HeadMap, HeadNormRowsParams, HeadParams, Kernels, LoadNorm, MatvecParams, Mode,
+    Operand, PairParams, PleConvParams, PleGateParams, QSA_DIM, QSA_HEADS, QsaAppendParams,
+    QsaPoolParams, QsaScoreParams, QsaTopkParams, Quant, RouteSelectParams, RouteTableParams,
+    RoutedKind, RoutedParams, SharedPlan, route_tiles,
 };
 use crate::session::media::Splice;
 use crate::stream::MetalStream;
@@ -46,18 +46,50 @@ fn win_mut<T: Elem>(
     b.window_mut(Elems(at), Elems(len))
 }
 
-/// Encode `y[0..m, 0..proj.rows] = W * x[0..m, 0..proj.cols]`.
+/// Cast `x` (`m * cols` f32s) into `gemm_f16` once for a group of projections
+/// sharing the same input matrix when `m > 1`. `k.gemm_x` emits the barrier
+/// between the cast and the following GEMM dispatches.
 #[allow(clippy::too_many_arguments)]
-fn encode_proj(
+fn cast_proj_x<'w>(
+    enc: &mut ComputeEncoder<'_>,
+    k: &Kernels,
+    x: &'w MetalBuffer<f32>,
+    cols: usize,
+    m: usize,
+    gemm_f16: &'w mut MetalBuffer<u16>,
+    fault: &'w MetalFaultWord,
+    layer: u32,
+) -> Result<Option<GemmX<'w>>, SessionError> {
+    if m <= 1 {
+        return Ok(None);
+    }
+    Ok(Some(k.gemm_x(
+        enc,
+        GemmXParams {
+            x: win(x, 0, m * cols)?,
+            x_stride: cols,
+            cols,
+            acts: m,
+            operand: Operand::F16,
+            half: gemm_f16,
+            fault,
+            layer,
+        },
+    )?))
+}
+
+/// Encode `y[0..m, 0..proj.rows] = W * x[0..m, 0..proj.cols]`, reusing an
+/// already-cast `gx` when multiple projections share `x` at `m > 1`.
+#[allow(clippy::too_many_arguments)]
+fn encode_proj_with_x(
     enc: &mut ComputeEncoder<'_>,
     k: &Kernels,
     proj: &ProjBuf,
     x: &MetalBuffer<f32>,
+    gx: Option<GemmX<'_>>,
     y: &mut MetalBuffer<f32>,
     y_stride: usize,
     m: usize,
-    _one_scale: &MetalBuffer<f32>,
-    gemm_f16: &mut MetalBuffer<u16>,
     fault: &MetalFaultWord,
     layer: u32,
 ) -> Result<(), SessionError> {
@@ -100,20 +132,7 @@ fn encode_proj(
             },
         )?;
     } else {
-        let gx = k.gemm_x(
-            enc,
-            GemmXParams {
-                x: win(x, 0, m * proj.cols)?,
-                x_stride: proj.cols,
-                cols: proj.cols,
-                acts: m,
-                operand: Operand::F16,
-                half: gemm_f16,
-                fault,
-                layer,
-            },
-        )?;
-        enc.memory_barrier();
+        let gx = gx.ok_or_else(|| refuse("encode_proj_with_x missing pre-cast gemm_x"))?;
         k.gemm(
             enc,
             GemmParams {
@@ -133,6 +152,29 @@ fn encode_proj(
         )?;
     }
     Ok(())
+}
+
+/// Encode `y[0..m, 0..proj.rows] = W * x[0..m, 0..proj.cols]`.
+#[allow(clippy::too_many_arguments)]
+fn encode_proj(
+    enc: &mut ComputeEncoder<'_>,
+    k: &Kernels,
+    proj: &ProjBuf,
+    x: &MetalBuffer<f32>,
+    y: &mut MetalBuffer<f32>,
+    y_stride: usize,
+    m: usize,
+    _one_scale: &MetalBuffer<f32>,
+    gemm_f16: &mut MetalBuffer<u16>,
+    fault: &MetalFaultWord,
+    layer: u32,
+) -> Result<(), SessionError> {
+    let gx = if proj.quant != Quant::F32 {
+        cast_proj_x(enc, k, x, proj.cols, m, gemm_f16, fault, layer)?
+    } else {
+        None
+    };
+    encode_proj_with_x(enc, k, proj, x, gx, y, y_stride, m, fault, layer)
 }
 
 /// Encode HC down (+ optional inject) -> lo -> up -> mix.
@@ -187,30 +229,44 @@ fn encode_hc_body(
             .down
             .as_ref()
             .ok_or_else(|| refuse("HC missing down projection"))?;
-        encode_proj(
+        let needs_cast =
+            down.quant != Quant::F32 || hc.inject.as_ref().is_some_and(|p| p.quant != Quant::F32);
+        let gx = if needs_cast {
+            cast_proj_x(
+                enc,
+                k,
+                &s.xn,
+                down.cols,
+                m,
+                &mut s.gemm_f16,
+                &s.fault,
+                layer,
+            )?
+        } else {
+            None
+        };
+        encode_proj_with_x(
             enc,
             k,
             down,
             &s.xn,
+            gx,
             &mut s.hc_down,
             r,
             m,
-            &s.one_scale,
-            &mut s.gemm_f16,
             &s.fault,
             layer,
         )?;
         if let Some(inj) = &hc.inject {
-            encode_proj(
+            encode_proj_with_x(
                 enc,
                 k,
                 inj,
                 &s.xn,
+                gx,
                 &mut s.hc_inj,
                 STREAMS,
                 m,
-                &s.one_scale,
-                &mut s.gemm_f16,
                 &s.fault,
                 layer,
             )?;
@@ -291,29 +347,41 @@ fn encode_ple(
 ) -> Result<(), SessionError> {
     let wide = c.wide;
     let h = c.hidden;
-    encode_proj(
+    let gx = if ple.key.quant != Quant::F32 || ple.value.quant != Quant::F32 {
+        cast_proj_x(
+            enc,
+            k,
+            &s.ple_e,
+            ple.key.cols,
+            m,
+            &mut s.gemm_f16,
+            &s.fault,
+            layer,
+        )?
+    } else {
+        None
+    };
+    encode_proj_with_x(
         enc,
         k,
         &ple.key,
         &s.ple_e,
+        gx,
         &mut s.ple_key,
         wide,
         m,
-        &s.one_scale,
-        &mut s.gemm_f16,
         &s.fault,
         layer,
     )?;
-    encode_proj(
+    encode_proj_with_x(
         enc,
         k,
         &ple.value,
         &s.ple_e,
+        gx,
         &mut s.ple_val,
         h,
         m,
-        &s.one_scale,
-        &mut s.gemm_f16,
         &s.fault,
         layer,
     )?;
@@ -391,63 +459,84 @@ fn encode_gdn(
     let partials_stride = k.geom().delta.partials_stride;
 
     let merged_qkv = g.qkv_gate.is_some();
+    let merged_ba = g.beta_alpha.is_some();
+    let needs_cast = [
+        g.qkv_gate.as_ref(),
+        g.qkv.as_ref(),
+        g.gate.as_ref(),
+        g.beta_alpha.as_ref(),
+        g.beta.as_ref(),
+        g.alpha.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|p| p.quant != Quant::F32);
+    let gx = if needs_cast {
+        cast_proj_x(
+            enc,
+            k,
+            &s.mixed,
+            c.hidden,
+            m,
+            &mut s.gemm_f16,
+            &s.fault,
+            layer,
+        )?
+    } else {
+        None
+    };
     if let Some(qg) = &g.qkv_gate {
-        encode_proj(
+        encode_proj_with_x(
             enc,
             k,
             qg,
             &s.mixed,
+            gx,
             &mut s.gdn_qkv_z,
             qkv_z_stride,
             m,
-            &s.one_scale,
-            &mut s.gemm_f16,
             &s.fault,
             layer,
         )?;
     } else {
         let qkv = g.qkv.as_ref().ok_or_else(|| refuse("GDN missing qkv"))?;
         let gate = g.gate.as_ref().ok_or_else(|| refuse("GDN missing gate"))?;
-        encode_proj(
+        encode_proj_with_x(
             enc,
             k,
             qkv,
             &s.mixed,
+            gx,
             &mut s.gdn_qkv,
             ch,
             m,
-            &s.one_scale,
-            &mut s.gemm_f16,
             &s.fault,
             layer,
         )?;
-        encode_proj(
+        encode_proj_with_x(
             enc,
             k,
             gate,
             &s.mixed,
+            gx,
             &mut s.gdn_z,
             v_dim,
             m,
-            &s.one_scale,
-            &mut s.gemm_f16,
             &s.fault,
             layer,
         )?;
     }
 
-    let merged_ba = g.beta_alpha.is_some();
     if let Some(ba) = &g.beta_alpha {
-        encode_proj(
+        encode_proj_with_x(
             enc,
             k,
             ba,
             &s.mixed,
+            gx,
             &mut s.gdn_ba,
             ba_stride,
             m,
-            &s.one_scale,
-            &mut s.gemm_f16,
             &s.fault,
             layer,
         )?;
@@ -457,29 +546,27 @@ fn encode_gdn(
             .alpha
             .as_ref()
             .ok_or_else(|| refuse("GDN missing alpha"))?;
-        encode_proj(
+        encode_proj_with_x(
             enc,
             k,
             beta,
             &s.mixed,
+            gx,
             &mut s.gdn_beta,
             c.gdn_n_v,
             m,
-            &s.one_scale,
-            &mut s.gemm_f16,
             &s.fault,
             layer,
         )?;
-        encode_proj(
+        encode_proj_with_x(
             enc,
             k,
             alpha,
             &s.mixed,
+            gx,
             &mut s.gdn_alpha,
             c.gdn_n_v,
             m,
-            &s.one_scale,
-            &mut s.gemm_f16,
             &s.fault,
             layer,
         )?;
@@ -663,68 +750,80 @@ fn encode_qsa(
     let kv_stride = c.n_kv * c.head_dim;
     let out_stride = c.n_head * c.head_dim;
 
-    encode_proj(
+    let needs_cast = [&q.q, &q.k, &q.v, &q.idx_q, &q.idx_k]
+        .into_iter()
+        .any(|p| p.quant != Quant::F32);
+    let gx = if needs_cast {
+        cast_proj_x(
+            enc,
+            k,
+            &s.mixed,
+            c.hidden,
+            m,
+            &mut s.gemm_f16,
+            &s.fault,
+            layer,
+        )?
+    } else {
+        None
+    };
+    encode_proj_with_x(
         enc,
         k,
         &q.q,
         &s.mixed,
+        gx,
         &mut s.qsa_q,
         q_stride,
         m,
-        &s.one_scale,
-        &mut s.gemm_f16,
         &s.fault,
         layer,
     )?;
-    encode_proj(
+    encode_proj_with_x(
         enc,
         k,
         &q.k,
         &s.mixed,
+        gx,
         &mut s.qsa_k,
         kv_stride,
         m,
-        &s.one_scale,
-        &mut s.gemm_f16,
         &s.fault,
         layer,
     )?;
-    encode_proj(
+    encode_proj_with_x(
         enc,
         k,
         &q.v,
         &s.mixed,
+        gx,
         &mut s.qsa_v,
         kv_stride,
         m,
-        &s.one_scale,
-        &mut s.gemm_f16,
         &s.fault,
         layer,
     )?;
-    encode_proj(
+    encode_proj_with_x(
         enc,
         k,
         &q.idx_q,
         &s.mixed,
+        gx,
         &mut s.qsa_idx_q,
         QSA_HEADS * QSA_DIM,
         m,
-        &s.one_scale,
-        &mut s.gemm_f16,
         &s.fault,
         layer,
     )?;
-    encode_proj(
+    encode_proj_with_x(
         enc,
         k,
         &q.idx_k,
         &s.mixed,
+        gx,
         &mut s.qsa_idx_k,
         QSA_DIM,
         m,
-        &s.one_scale,
-        &mut s.gemm_f16,
         &s.fault,
         layer,
     )?;
@@ -1124,7 +1223,6 @@ pub fn run_tokens(
     let ple_vals = arena.ple_host.gather(pos0, tokens, &media.ple)?;
     arena.scratch.ple_e.write_at(Elems(0), ple_vals)?;
     arena.scratch.token_ids.write_at(Elems(0), tokens)?;
-    arena.scratch.fault.clear(stream)?;
 
     let mut rec = stream.begin()?.open_token_encoder()?;
     let wide = c.wide;
@@ -1412,9 +1510,9 @@ pub fn run_tokens(
 
     let (recording, count) = rec.finish();
     let signalled = stream.submit_signalled(recording)?;
-    let _settled = stream.settle(signalled)?;
+    let settled = stream.settle(signalled)?;
 
-    if let Some(f) = arena.scratch.fault.read(stream)? {
+    if let Some(f) = arena.scratch.fault.read_settled(&settled)? {
         return Err(SessionError::Fault(f));
     }
 

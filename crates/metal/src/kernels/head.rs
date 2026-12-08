@@ -230,12 +230,14 @@ impl Kernels {
         let args = args_bytes([shape.rows, shape.nblocks, p.layer, p.norm.eps().to_bits()]);
         encoder.set_pipeline(pipeline);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.weights)?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(p.norm.window())?)?;
-        slot.set(Binding::of_mut(&p.logits)?)?;
-        slot.set(p.fault.binding())?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of(&p.weights)?,
+            Binding::of(&p.x)?,
+            Binding::of(p.norm.window())?,
+            Binding::of_mut(&p.logits)?,
+            p.fault.binding(),
+            Binding::bytes(pack(&args))?,
+        ])?;
         slot.dispatch_groups(shape.groups, 1, self.threads_per_group())
     }
 
@@ -248,10 +250,12 @@ impl Kernels {
         let args = args_bytes([shape.rows, p.layer]);
         encoder.set_pipeline(&self.head_pick);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of_mut(&p.logits)?)?;
-        slot.set(Binding::of_mut(&p.step_id)?)?;
-        slot.set(p.fault.binding())?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of_mut(&p.logits)?,
+            Binding::of_mut(&p.step_id)?,
+            p.fault.binding(),
+            Binding::bytes(pack(&args))?,
+        ])?;
         slot.dispatch_groups(1, 1, HEAD_THREADS)
     }
 }

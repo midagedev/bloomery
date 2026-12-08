@@ -359,7 +359,7 @@ mod tests {
         // the flags and its shape is judged; a family that keeps none (a `Takes` of the test's own)
         // is refused in the usage class, naming the flags, before the shape is read. Mutants:
         // `takes.cache` read the wrong way, the gate dropped.
-        let qwen4 = bare_file(&dir, crate::arch::FAMILIES[1].arch);
+        let qwen4 = bare_file(&dir, crate::arch::qwen4exp::ARCH);
         assert!(
             crate::arch::FAMILIES.iter().all(|f| f.cache) && crate::arch::DEFAULT.cache,
             "every row keeps a byte form: the refusal below is held on a family of the test's own"

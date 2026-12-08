@@ -2010,6 +2010,12 @@ pub trait Seat: 'static {
     fn drafts_sampled(&self) -> bool {
         false
     }
+    /// Whether a bounded answer's last ids are stepped, not passed
+    /// (`serve::Engine::steps_answer_tail`, which names the fact that forces
+    /// it and the gate that proves it). The default is false.
+    fn steps_answer_tail(&self) -> bool {
+        false
+    }
     /// The sequences this seat serves at once, each a sequence of its own
     /// the seat keeps resident (the server steps them together, one
     /// [`Seat::step`] each in one round). The default is 1: the seat serves
@@ -2107,6 +2113,15 @@ pub trait Seat: 'static {
     fn keep_for(&self, n: usize, reply: Option<usize>) -> (usize, Option<String>) {
         let _ = reply;
         self.keep(n)
+    }
+    /// The ids an answer ends on (the vocabulary's end-of-generation ids),
+    /// handed once after the open ([`SeatEngine::spawn`]): a seat whose passes
+    /// verify drafted windows keeps no row past one a window takes
+    /// (`app::Session::set_answer_ends`), so a drafted answer that ends on one
+    /// leaves the sequence its steps leave. The default keeps every row a
+    /// window accepts.
+    fn answer_ends(&mut self, ids: &[u32]) {
+        let _ = ids;
     }
     /// Where to cut a prompt call of `first .. end` (from where the model
     /// stands) so the `marks` stay keepable (`serve::Engine::prefill_splits`).
@@ -2247,6 +2262,8 @@ pub struct SeatEngine {
     drafts_sampled: bool,
     /// [`Seat::snapshots_async`], the opened seat's.
     snapshots_async: bool,
+    /// [`Seat::steps_answer_tail`], the opened seat's.
+    steps_answer_tail: bool,
     /// [`Seat::media_model`], the opened seat's.
     media: Option<SharedMediaModel>,
     /// [`Seat::prompt_quantum`], the opened seat's.
@@ -2313,6 +2330,7 @@ impl SeatEngine {
                     bool,
                     bool,
                     bool,
+                    bool,
                     Option<SharedMediaModel>,
                     Option<NonZeroUsize>,
                     EngineProps,
@@ -2322,6 +2340,7 @@ impl SeatEngine {
             >,
         >();
         let n_vocab = vocab.n_vocab();
+        let ends = vocab.stops();
         let worker = std::thread::Builder::new()
             .name("engine".to_owned())
             .spawn(move || {
@@ -2332,6 +2351,7 @@ impl SeatEngine {
                         return;
                     }
                 };
+                g.answer_ends(&ends);
                 if opened
                     .send(Ok((
                         g.ctx_max(),
@@ -2340,6 +2360,7 @@ impl SeatEngine {
                         g.slot_drafts(),
                         g.drafts_sampled(),
                         g.snapshots_async(),
+                        g.steps_answer_tail(),
                         g.step_stats() && g.slots() >= 2,
                         g.media_model(),
                         g.prompt_quantum(),
@@ -2545,11 +2566,11 @@ impl SeatEngine {
             })?;
         let (ctx_max, rows, slots, drafts, media, quantum, props, counts, has_giveback) =
             match loaded.recv() {
-                Ok(Ok((c, rows, n, d, ds, sa, counts, m, q, props, has_giveback))) => (
+                Ok(Ok((c, rows, n, d, ds, sa, st, counts, m, q, props, has_giveback))) => (
                     c.min(defined),
                     rows,
                     n,
-                    [d, ds, sa],
+                    [d, ds, sa, st],
                     m,
                     q,
                     props,
@@ -2581,6 +2602,7 @@ impl SeatEngine {
             slot_drafts: drafts[0],
             drafts_sampled: drafts[1],
             snapshots_async: drafts[2],
+            steps_answer_tail: drafts[3],
             media,
             quantum,
             card,
@@ -4159,6 +4181,12 @@ impl Engine for SeatEngine {
         self.snapshots_async
     }
 
+    /// The seat's declaration ([`Seat::steps_answer_tail`]), read once at the
+    /// spawn.
+    fn steps_answer_tail(&self) -> bool {
+        self.steps_answer_tail
+    }
+
     /// The seat's slots ([`Seat::slots`]), read once at the spawn: the
     /// server serves this many sequences at once and steps them together.
     fn slots(&self) -> usize {
@@ -4659,7 +4687,7 @@ mod tests {
                     Cmd::PassSlots(mut rows) => {
                         for r in rows.iter_mut() {
                             let next = match r.draw.as_mut() {
-                                Some(d) => (d.sampler)(&[], &d.history),
+                                Some(d) => d.sampler.sample(&[], &d.history),
                                 None => r.last + 1,
                             };
                             if alter_history == Some(r.slot) {
@@ -4892,7 +4920,11 @@ mod tests {
         assert_eq!(a, vec![3, 4], "the first row's kept ids");
         assert_eq!(b, vec![5, 103], "the sampled row's draw, given its history");
         let mut back = sampler.expect("the sampled row's sampler came back");
-        assert_eq!(back(&[], &[]), 200, "the sampler's state moved one draw");
+        assert_eq!(
+            back.sample(&[], &[]),
+            200,
+            "the sampler's state moved one draw"
+        );
         assert_eq!(
             counts,
             vec![
@@ -4970,7 +5002,10 @@ mod tests {
         assert_eq!(e.0, "slot 1: a sampled pass handed back another history");
         assert_eq!(outputs, [vec![3, 1], vec![3, 1]]);
         for sampler in samplers {
-            assert_eq!(sampler.expect("every sampler comes back")(&[], &[]), 2);
+            assert_eq!(
+                sampler.expect("every sampler comes back").sample(&[], &[]),
+                2
+            );
         }
     }
 

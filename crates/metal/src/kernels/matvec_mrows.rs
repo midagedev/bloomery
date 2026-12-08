@@ -193,10 +193,12 @@ impl Kernels {
             &self.matvec_mrows.resid2
         });
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.weights)?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of(&p.weights)?,
+            Binding::of(&p.x)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(pack(&args))?,
+        ])?;
         slot.dispatch_groups(shape.groups, 1, SIMD_GROUPS * super::geometry::SIMD_WIDTH)
     }
 }
