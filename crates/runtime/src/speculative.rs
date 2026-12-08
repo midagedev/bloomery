@@ -311,6 +311,9 @@ pub fn accepted_rows(rows: &[u32], out: &[u32]) -> usize {
         .count()
 }
 
+/// One compact `(token_id, logit)` pair returned by [`RowLogits::row_best_pairs`].
+pub type BestPair = (u32, f32);
+
 /// A target that reads back the logits of its last call's rows.
 pub trait RowLogits: Target {
     /// Row `r`'s logits (one a vocabulary id): a step's or a prompt call's
@@ -324,6 +327,13 @@ pub trait RowLogits: Target {
     /// [`RowLogits::row_logits`] refuses. The default is the whole row.
     fn row_best(&mut self, r: usize) -> Result<&[f32], Self::Error> {
         self.row_logits(r)
+    }
+
+    /// Row `r`'s best `(id, logit)` pairs, best first, when the target
+    /// produces them directly without scattering into a vocabulary row.
+    /// `None` (the default) asks the caller to read [`RowLogits::row_best`].
+    fn row_best_pairs(&mut self, _r: usize) -> Result<Option<&[BestPair]>, Self::Error> {
+        Ok(None)
     }
 }
 
@@ -356,13 +366,41 @@ impl<T: RowLogits, F: FnMut(&[f32]) -> u32> Pick<T> for Sample<F> {
     }
 }
 
-/// [`Sample`] for a closure that reads only a row's best logits: each row
-/// read by [`RowLogits::row_best`].
-pub struct SampleBest<F>(pub F);
+/// A row picker that can draw directly from compact best `(id, logit)` pairs
+/// ([`BestPick::pick_best`]) and falls back to a full logits row
+/// ([`BestPick::pick_row`]).
+pub trait BestPick {
+    /// Draw an id from a full vocabulary-sized logits row.
+    fn pick_row(&mut self, row: &[f32]) -> u32;
 
-impl<T: RowLogits, F: FnMut(&[f32]) -> u32> Pick<T> for SampleBest<F> {
+    /// Draw directly from compact best `(id, logit)` pairs (best first),
+    /// returning `None` when a full row is needed.
+    fn pick_best(&mut self, pairs: &[(u32, f32)]) -> Option<u32> {
+        let _ = pairs;
+        None
+    }
+}
+
+impl<F: FnMut(&[f32]) -> u32> BestPick for F {
+    fn pick_row(&mut self, row: &[f32]) -> u32 {
+        self(row)
+    }
+}
+
+/// The sampled pick that reads only a row's best: it draws directly from
+/// compact `(id, logit)` pairs ([`RowLogits::row_best_pairs`]) when both the
+/// target and [`BestPick::pick_best`] provide them, and falls back to
+/// [`RowLogits::row_best`] otherwise.
+pub struct SampleBestPairs<'a, P: BestPick + ?Sized>(pub &'a mut P);
+
+impl<T: RowLogits, P: BestPick + ?Sized> Pick<T> for SampleBestPairs<'_, P> {
     fn pick(&mut self, t: &mut T, r: usize, _argmax: u32) -> Result<u32, T::Error> {
-        Ok((self.0)(t.row_best(r)?))
+        if let Some(pairs) = t.row_best_pairs(r)?
+            && let Some(id) = self.0.pick_best(pairs)
+        {
+            return Ok(id);
+        }
+        Ok(self.0.pick_row(t.row_best(r)?))
     }
 }
 
@@ -1766,7 +1804,104 @@ mod tests {
         assert_eq!(e.to_string(), "the MTP draft program is not built yet");
     }
 
-    use crate::Target;
+    use crate::{BestPick, Pick, SampleBestPairs, Target};
+
+    #[test]
+    fn sample_best_pairs_uses_pairs_when_available_and_falls_back() {
+        struct PairsTarget {
+            mock: Mock,
+            pairs: Option<Vec<(u32, f32)>>,
+            full_reads: usize,
+        }
+        impl Target for PairsTarget {
+            type Error = MockError;
+            fn pos(&self) -> u32 {
+                self.mock.pos()
+            }
+            fn ctx(&self) -> u32 {
+                self.mock.ctx()
+            }
+            fn prompt(&mut self, ids: &[u32], want: Want) -> Result<Out<'_>, MockError> {
+                self.mock.prompt(ids, want)
+            }
+            fn step(&mut self, id: u32, want: Want) -> Result<Out<'_>, MockError> {
+                self.mock.step(id, want)
+            }
+            fn keepable(&self, n: u32) -> u32 {
+                self.mock.keepable(n)
+            }
+            fn cut(&mut self, n: u32) -> Result<(), MockError> {
+                self.mock.cut(n)
+            }
+            fn reset(&mut self) -> Result<(), MockError> {
+                self.mock.reset()
+            }
+        }
+        impl RowLogits for PairsTarget {
+            fn row_logits(&mut self, r: usize) -> Result<&[f32], MockError> {
+                self.full_reads += 1;
+                self.mock.row_logits(r)
+            }
+            fn row_best_pairs(
+                &mut self,
+                _r: usize,
+            ) -> Result<Option<&[super::BestPair]>, MockError> {
+                Ok(self.pairs.as_deref())
+            }
+        }
+        struct PairPicker {
+            use_pairs: bool,
+            fallback: u32,
+        }
+        impl BestPick for PairPicker {
+            fn pick_row(&mut self, row: &[f32]) -> u32 {
+                if self.fallback != 0 {
+                    self.fallback
+                } else {
+                    u32::try_from(row.len()).expect("row len fits u32")
+                }
+            }
+            fn pick_best(&mut self, pairs: &[(u32, f32)]) -> Option<u32> {
+                self.use_pairs.then(|| pairs[0].0)
+            }
+        }
+
+        let mut t = PairsTarget {
+            mock: Mock::new(),
+            pairs: Some(vec![(3, 9.0), (1, 2.0)]),
+            full_reads: 0,
+        };
+        t.prompt(&[1, 2], Want::Argmax).expect("prompt succeeds");
+
+        // Direct best-pairs path avoids reading the full row.
+        let mut picker = PairPicker {
+            use_pairs: true,
+            fallback: 99,
+        };
+        let mut p = SampleBestPairs(&mut picker);
+        assert_eq!(p.pick(&mut t, 0, 0).expect("direct pair pick"), 3);
+        assert_eq!(t.full_reads, 0, "direct pair pick must not read full row");
+
+        // When pick_best returns None, falls back to row_best.
+        let mut picker = PairPicker {
+            use_pairs: false,
+            fallback: 0,
+        };
+        let mut p = SampleBestPairs(&mut picker);
+        let got = p.pick(&mut t, 0, 0).expect("fallback on pick_best None");
+        assert!(got > 0, "fallback must read non-empty full row");
+        assert_eq!(t.full_reads, 1, "fallback must read row_best once");
+
+        // When target returns None, falls back to row_best.
+        t.pairs = None;
+        let mut picker = PairPicker {
+            use_pairs: true,
+            fallback: 42,
+        };
+        let mut p = SampleBestPairs(&mut picker);
+        assert_eq!(p.pick(&mut t, 0, 0).expect("fallback on target None"), 42);
+        assert_eq!(t.full_reads, 2, "target None must read row_best");
+    }
 
     fn run<A: Advance<Mock>>(
         a: &mut A,

@@ -50,7 +50,7 @@ fn penalised() -> SamplerFactory {
                         *l = if *l > 0.0 { *l / 1.3 } else { *l * 1.3 };
                     }
                 }
-                draw(&row, history)
+                draw.sample(&row, history)
             }))
         },
     )
@@ -811,7 +811,7 @@ fn a_round_rejects_a_changed_history_and_restores_its_sampler() {
     engine.select_slot(1).expect("the second slot");
     engine.prefill(&[1, 2, 3]).expect("a prompt");
     let history = [1, 2, 3];
-    let mut sampler: Option<Sampler> = Some(Box::new(|_, _| 1));
+    let mut sampler: Option<Sampler> = Some(Box::new(|_: &[f32], _: &[u32]| 1));
     let mut out = Vec::new();
     let mut rows = [SlotPass {
         slot: 1,

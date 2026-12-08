@@ -4659,7 +4659,7 @@ mod tests {
                     Cmd::PassSlots(mut rows) => {
                         for r in rows.iter_mut() {
                             let next = match r.draw.as_mut() {
-                                Some(d) => (d.sampler)(&[], &d.history),
+                                Some(d) => d.sampler.sample(&[], &d.history),
                                 None => r.last + 1,
                             };
                             if alter_history == Some(r.slot) {
@@ -4892,7 +4892,11 @@ mod tests {
         assert_eq!(a, vec![3, 4], "the first row's kept ids");
         assert_eq!(b, vec![5, 103], "the sampled row's draw, given its history");
         let mut back = sampler.expect("the sampled row's sampler came back");
-        assert_eq!(back(&[], &[]), 200, "the sampler's state moved one draw");
+        assert_eq!(
+            back.sample(&[], &[]),
+            200,
+            "the sampler's state moved one draw"
+        );
         assert_eq!(
             counts,
             vec![
@@ -4970,7 +4974,10 @@ mod tests {
         assert_eq!(e.0, "slot 1: a sampled pass handed back another history");
         assert_eq!(outputs, [vec![3, 1], vec![3, 1]]);
         for sampler in samplers {
-            assert_eq!(sampler.expect("every sampler comes back")(&[], &[]), 2);
+            assert_eq!(
+                sampler.expect("every sampler comes back").sample(&[], &[]),
+                2
+            );
         }
     }
 
