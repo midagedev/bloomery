@@ -69,7 +69,7 @@ bloomery-serve --model qwen3.8-flash-next --port 0          # stdout JSON 이벤
 ## 왜 bloomery인가?
 
 - **VRAM보다 큰 모델, 심지어 RAM보다 큰 모델까지 한 대로.** MoE 라우팅 expert를 GPU·호스트 RAM·NVMe 3단 계층에 자동 배치하고, 실행 중 자주 호출되는 expert를 실시간으로 GPU에 승격합니다(Adaptive Residency). DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, MiniMax-M3.1-Flash, Muse Spark Open(816B), Amazon Ergo 같은 초대형 모델을 워크스테이션 한 대에서 서빙합니다.
-- **VRAM 초과 대형 MoE부터 단일 GPU 모델까지 실측으로 검증된 속도.** RTX 5090 1장 + CPU 하이브리드 구성에서 **DeepSeek-V4.1-Flash**가 **69.4 tok/s**(Adaptive Residency + GPU·CPU 동시 프리필), **Qwen3.8-Flash-Next**가 **122.5 tok/s**(prefill **1,832 tok/s**)로 동작합니다. GPU 단독 상주 시에는 **Qwen4-35B-A3B**가 prefill **15,428 tok/s**(`llama.cpp` 대비 +40.9 %), 일반 decode **267 tok/s**(+19.7 %), causal DFlash2 투기 디코딩 시 최대 **588 tok/s**를 기록합니다.
+- **VRAM 초과 대형 MoE부터 단일 GPU 모델까지 실측으로 검증된 속도.** RTX 5090 1장 + CPU 하이브리드 구성에서 **DeepSeek-V4.1-Flash**가 **69.4 tok/s**(@ 512, Adaptive Residency + GPU·CPU 동시 프리필), **Qwen3.8-Flash-Next**가 **122.5 tok/s**(@ 4,096, prefill **1,832 tok/s**)로 동작합니다. GPU 단독 상주 시에는 **Qwen4-35B-A3B**가 prefill **15,428 tok/s**(`llama.cpp` 대비 +40.9 %), 일반 decode **267 tok/s**(+19.7 %), causal DFlash2 투기 디코딩 시 최대 **588 tok/s**를 기록합니다.
 - **변환 없이 받은 폴더 그대로 실행.** GGUF는 물론 NVIDIA NVFP4 / FP4-Local safetensors 폴더와 Apple Silicon MLX 4-bit 폴더를 변환 없이 바로 엽니다. 모델 옆의 비전 프로젝터(`mmproj`)와 MTP 드래프트 파일도 파일명이 아닌 헤더 내용으로 자동 탐지하며, 커널 미지원 dense 양자화는 로드 시점에 `Q8_0`으로 자동 변환합니다.
 - **`llama-server` 드롭인 + 사라지지 않는 프롬프트 캐시.** OpenAI·Anthropic HTTP API와 llama 배치 플래그(`-dev`, `-ts`, `-ngl`, `--cpu-moe`, `-ot`, `--fit`)를 그대로 지원합니다. 저장된 프롬프트 prefix는 호스트 RAM에 유지되어 다른 요청이 슬롯을 쓰고 지나가도 복원됩니다([녹화 세션](https://tape.midagedev.com/r/u8fnay7pn4djqmy6vvaq)). Claude Code, OpenCode, `pi`, `dsh`와 바로 연결됩니다.
 - **한국어 스크립트 가드 (`--output-lang ko`).** 가중치 수정이나 파인튜닝 없이 디코드 시점에 뜬금없는 한자·가나·키릴 문자 혼입을 차단합니다(`Qwen4-35B-A3B` 기준 외래 문자 혼입 프롬프트 `7/10 → 0/10`, 기본 soft bias `-5.0`이라 사용자가 명시적으로 중국어·일본어를 요청하면 그대로 응답).
@@ -131,7 +131,7 @@ flowchart LR
 | **ERNIE 5.5 Flash Preview** `F8M4` | GPU + CPU | 193 | 173 | 45.9 | 38.8 |
 | **GLM-5.3-Flash** `UD-Q4_K_XL` *(MTP)* | GPU + CPU | 198 | 205 | 31.2 | 26.4 |
 
-¹ 동일 RTX 5090 및 `UD-Q4_K_XL` 파일 기준 `llama.cpp 59b7165` 대비 prefill **+40.9 %**(15,428 vs 10,949), 일반 decode **+19.7 %**(267–268 vs 223.5), 한국어 채팅 20문항 **+23.1 %**(265.4 vs 215.6). 서빙 기본값(`main 735102192`, `ctx=262144`: `UD-Q4_K_XL` pp4096 14,730 / 일반 264.3, `NVFP4` pp4096 11,211 / 일반 248.9) 및 DFlash2 상세 기록: [`docs/numbers.md`](docs/numbers.md#qwen4-35b-a3b-cross-engine--causal-dflash2-042--043).
+¹ 동일 RTX 5090 및 `UD-Q4_K_XL` 파일 기준 `llama.cpp 59b7165` 대비 prefill **+40.9 %**(15,428 vs 10,949), 일반 decode **+19.7 %**(267–268 vs 223.5), 한국어 채팅 20문항 **+23.1 %**(265.4 vs 215.6). 서빙 기본값(`main 735102192`, `ctx=262144`: `UD-Q4_K_XL` pp4096 14,730 / 일반 264.3, `NVFP4` pp4096 11,211 [2라운드 9,017–13,404] / 일반 248.9) 및 DFlash2 상세 기록: [`docs/numbers.md`](docs/numbers.md#qwen4-35b-a3b-cross-engine--causal-dflash2-042--043).
 ² 기본 상주 라우터 보너스(`lambda=0.100`, `BLOOMERY_ROUTE_RESIDENT_BONUS=0`으로 해제 가능) 적용. PPL/태스크 검증: [`docs/research/route-dials.md`](docs/research/route-dials.md).
 ³ 서빙 기본 recall 투기 디코딩 활성(산문 이어쓰기 기준 D=512 `draft 143/95`, D=4096 `115/39`); HF 폴더 행은 [`docs/numbers.md`](docs/numbers.md#one-rtx-5090-32-gb-and-one-dgx-spark-gb10-128-gb-at-the-serving-defaults-main-735102192) 참고.
 

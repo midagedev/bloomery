@@ -129,7 +129,8 @@ At `main 735102192` (`sm_121a` cubin-packed, driver `580.178.04`, serving defaul
 [serving-defaults table](numbers.md#dgx-spark-gb10-128-gb-unified-memory-sm_121a) record all eight Spark rows:
 `Qwen3.8-Flash-Next` `NVFP4` (2,038.53 pp4096 / 64.70 @ 512, 49.61 @ 4096 with MTP), `FP4-Local` (2,249.01 pp4096 /
 54.58 @ 512, 51.76 @ 4096 with MTP), `UD-Q4_K_XL` (29.26 plain / 54.79 @ 512, 45.34 @ 4096 with shared MTP `Q8_0`),
-and `Qwen4-35B-A3B` (`NVFP4` 3,700.11 pp4096 / 58.86 plain; `UD-Q4_K_XL` 3,257.21 pp4096 / 59.45 plain).
+and `Qwen4-35B-A3B` (`NVFP4` 3,700.11 pp4096 / 58.86 plain, 68.38 @ 4096 with DFlash2 prose; `UD-Q4_K_XL` 3,257.21
+pp4096 / 59.45 plain, 59.99 @ 4096 with DFlash2 prose).
 
 For the three-corpus (`Code / EN / KO`) comparison at `ctx=16896`, the
 [three-corpus breakdown](numbers.md#dgx-spark--rtx-5090-three-corpus-breakdown-e7180ea9-by-juliankang4) holds the values
