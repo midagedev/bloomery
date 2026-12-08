@@ -1800,12 +1800,14 @@ impl SwapSource for FileSwap {
 
     fn prepare_victim(&self, layer: usize, id: u32) -> Result<(), GpuError> {
         const WHAT: &str = "FileSwap::prepare_victim";
-        // A victim the arena serves fills its slot, never the page cache:
-        // the tier's own read, on its fill reader behind the prompt batches
-        // — never the pool's, whose dispatch mutex the chain's compute
-        // takes — and published before this returns, inside the deadline.
-        if let Some(tier) = self.tier_serving(layer, id) {
-            return tier.ensure_victim(layer, &[id]);
+        // An NVMe-paged expert evicted from a card is the coldest expert on
+        // that card; eagerly reading it from the drive into the bounded arena
+        // would evict a warmer expert and waste NVMe bandwidth. The arena fills
+        // it on demand if a host step or union routes to it later, and
+        // FileSwap stages unfilled experts directly from disk if a card
+        // promotes it again.
+        if self.tier_serving(layer, id).is_some() {
+            return Ok(());
         }
         let stacks = self.layer(layer, WHAT)?.tensors.len();
         for stack in 0..stacks {
