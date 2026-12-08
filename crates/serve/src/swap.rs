@@ -44,7 +44,7 @@ use crate::engine::{
     CacheNote, Drafted, Engine, EngineError, EngineProps, ResidencyReset, Saved, SavedState,
     SlotRow, StateError, Tokenizer, Waits,
 };
-use crate::media::MediaFeed;
+use crate::media::{MediaFeed, SharedMediaModel};
 
 /// Tokens a request takes on the engine before the next live request's turn:
 /// long enough that a turn's steps outweigh the two state copies that end it
@@ -203,22 +203,23 @@ impl Engine for SwapEngine {
     fn prefill_splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize> {
         self.inner.prefill_splits(first, end, marks)
     }
-    /// The inner engine's call with its marks; a call that carries images is
-    /// this engine's [`Engine::prefill_media`], which takes none.
+    /// The inner engine's call with its marks, images and all: an engine that takes images takes
+    /// them behind its turns, and one that takes none refuses the call by name as it does alone.
     fn prefill_marked(
         &mut self,
         ids: &[u32],
         media: &[MediaFeed],
         marks: &[usize],
     ) -> Result<(), EngineError> {
-        if media.is_empty() {
-            self.inner.prefill_marked(ids, media, marks)
-        } else {
-            self.prefill_media(ids, media)
-        }
+        self.inner.prefill_marked(ids, media, marks)
     }
-    /// The inner engine's call; a call that carries images is this engine's
-    /// [`Engine::prefill_media`] and [`Engine::next`].
+    fn prefill_media(&mut self, ids: &[u32], media: &[MediaFeed]) -> Result<(), EngineError> {
+        self.inner.prefill_media(ids, media)
+    }
+    fn media_model(&self) -> Option<SharedMediaModel> {
+        self.inner.media_model()
+    }
+    /// The inner engine's call, its own last row where it has one.
     fn prefill_next(
         &mut self,
         ids: &[u32],
@@ -226,14 +227,20 @@ impl Engine for SwapEngine {
         marks: &[usize],
         logits_out: Option<&mut [f32]>,
     ) -> Result<u32, EngineError> {
-        let Some((&last, run)) = ids.split_last() else {
-            return Err(EngineError("prefill_next of no ids".to_owned()));
-        };
-        if media.is_empty() {
-            return self.inner.prefill_next(ids, media, marks, logits_out);
-        }
-        self.prefill_media(run, media)?;
-        self.next(last, logits_out)
+        self.inner.prefill_next(ids, media, marks, logits_out)
+    }
+    fn draft_off(&self) -> Option<&'static str> {
+        self.inner.draft_off()
+    }
+    fn reads_saved(&self) -> bool {
+        self.inner.reads_saved()
+    }
+    fn read_saved(
+        &mut self,
+        state: Vec<u8>,
+        n_tokens: usize,
+    ) -> Result<Arc<dyn Saved>, StateError> {
+        self.inner.read_saved(state, n_tokens)
     }
     fn note(&self, note: &CacheNote) {
         self.inner.note(note);
@@ -409,6 +416,7 @@ mod tests {
     use std::any::Any;
 
     use super::*;
+    use crate::MockEngine;
 
     /// A saved state of no positions, its bytes the value.
     struct Bytes(u64);
@@ -484,13 +492,128 @@ mod tests {
         assert!(t.room(80, &[0]).is_err(), "slot 0 is kept: 30 + 80 > 100");
     }
 
+    /// An image of `len` span positions at index `at` of its call.
+    fn feed(at: usize, len: usize) -> crate::media::MediaFeed {
+        use crate::media::{ImageKey, MediaFeed};
+        MediaFeed {
+            at,
+            key: ImageKey([1; 32]),
+            prepared: Arc::new(vision::Prepared::of_grid(
+                len,
+                vision::Patches {
+                    plan: vision::GridPlan {
+                        n_llm_h: 1,
+                        n_llm_w: len,
+                        best_h: 16,
+                        best_w: len * 16,
+                    },
+                    n_vit_h: 1,
+                    n_vit_w: len,
+                    patch_len: 1,
+                    bf16: vec![0; len],
+                },
+            )),
+        }
+    }
+
+    /// An engine of images keeps taking them behind its turns: the swap engine names the inner
+    /// engine's image model (the server renders and accepts an image part only where there is one)
+    /// and hands an image call to the inner engine whole, marks and feeds as the server gave them,
+    /// whichever of the three prompt calls carries it. The Mac seats of Inkling 2 and Qwen4 are
+    /// such engines under `--parallel N`. Mutant: a swap engine that leaves `media_model` and
+    /// `prefill_media` to the trait's defaults, which name no model and refuse the call.
+    #[test]
+    fn a_swap_engine_gives_the_inner_engines_images_through() {
+        use crate::mock::IMAGE_ID;
+        let (mock, log) = MockEngine::new(64).with_media();
+        let mut e = SwapEngine::new(Box::new(mock), 2, Park::States { budget: 1 << 20 })
+            .expect("one slot inside");
+        assert!(e.media_model().is_some(), "the inner engine's image model");
+        let ids = [40, 41, IMAGE_ID, IMAGE_ID, IMAGE_ID, 42];
+        e.prefill_media(&ids, &[feed(2, 3)]).expect("an image call");
+        assert_eq!(log.lock().expect("log").len(), 1, "prefill_media");
+        e.reset().expect("reset");
+        e.prefill_marked(&ids, &[feed(2, 3)], &[])
+            .expect("a marked image call");
+        assert_eq!(log.lock().expect("log").len(), 2, "prefill_marked");
+        e.reset().expect("reset");
+        // The last id is the step's: the call before it carries the image.
+        let with_step = [40, 41, IMAGE_ID, IMAGE_ID, IMAGE_ID, 42, 43];
+        e.prefill_next(&with_step, &[feed(2, 3)], &[], None)
+            .expect("a prompt's last call with an image");
+        assert_eq!(log.lock().expect("log").len(), 3, "prefill_next");
+        let none = SwapEngine::new(Box::new(MockEngine::new(64)), 2, Park::Ids).expect("one slot");
+        assert!(
+            none.media_model().is_none(),
+            "no image model inside, none out"
+        );
+    }
+
+    /// The inner engine's words about its draft and its cache files reach the server: a draft that
+    /// is off for a stated reason (`/slots` and each request's `timings` say it) and the
+    /// byte-checked read of a cache file entry (`POST /cache/load`, a slot restore). An engine that
+    /// takes neither keeps the trait's answers. Mutant: the three left to the defaults, which say
+    /// the draft proposes and read no cache file entry by bytes.
+    #[test]
+    fn a_swap_engine_gives_the_inner_engines_draft_word_and_cache_reads_through() {
+        struct Probe(MockEngine);
+        impl Engine for Probe {
+            fn tokenizer(&self) -> Arc<dyn Tokenizer> {
+                self.0.tokenizer()
+            }
+            fn prefill(&mut self, ids: &[u32]) -> Result<(), EngineError> {
+                self.0.prefill(ids)
+            }
+            fn next(
+                &mut self,
+                last: u32,
+                logits_out: Option<&mut [f32]>,
+            ) -> Result<u32, EngineError> {
+                self.0.next(last, logits_out)
+            }
+            fn reset(&mut self) -> Result<(), EngineError> {
+                self.0.reset()
+            }
+            fn ctx_max(&self) -> usize {
+                self.0.ctx_max()
+            }
+            fn describe(&self) -> String {
+                "the probe".to_owned()
+            }
+            fn draft_off(&self) -> Option<&'static str> {
+                Some("no-side")
+            }
+            fn reads_saved(&self) -> bool {
+                true
+            }
+            fn read_saved(
+                &mut self,
+                _state: Vec<u8>,
+                _n_tokens: usize,
+            ) -> Result<Arc<dyn Saved>, StateError> {
+                Err(StateError::Format("the probe's own refusal".to_owned()))
+            }
+        }
+        let mut e = SwapEngine::new(Box::new(Probe(MockEngine::new(64))), 2, Park::Ids)
+            .expect("one slot inside");
+        assert_eq!(e.draft_off(), Some("no-side"));
+        assert!(e.reads_saved());
+        match e.read_saved(vec![1, 2, 3], 3) {
+            Err(StateError::Format(why)) => assert_eq!(why, "the probe's own refusal"),
+            other => panic!("the inner engine's own read: {:?}", other.map(|_| ())),
+        }
+        let plain = SwapEngine::new(Box::new(MockEngine::new(64)), 2, Park::Ids).expect("one");
+        assert_eq!(plain.draft_off(), None);
+        assert!(!plain.reads_saved());
+    }
+
     /// The swap engine answers for its inner engine's K/V give-back: the total goes through as the
     /// inner engine's resets move it, and an inner engine with none stays `None`. A wrapper that
     /// leaves the trait's default would read `None` for a seat that has one, and a clear through
     /// it would say `gave_back: null`. Mutant: the forward dropped.
     #[test]
     fn a_swap_engine_reports_the_inner_engines_give_back() {
-        use crate::{MockEngine, MockGiveback};
+        use crate::MockGiveback;
         let with = MockEngine::new(64).with_giveback(MockGiveback::Reset {
             floor: 2,
             bytes: 512,
