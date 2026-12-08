@@ -1980,22 +1980,23 @@ impl<B: ChainBody> GpuModel<B> {
             Some(launches) => launches,
             none => none.insert(Best::new(&self.gpu, n_vocab)?),
         };
-        read.stage.resize(best::MAX_ROWS * best::ROW_WORDS, 0);
         let at = match read.layout {
             RowHeads::PerRow => {
                 let head = self
                     .heads
                     .get(r)
                     .ok_or(GpuError::state(what, "no pass of these rows has run"))?;
+                read.stage.resize(best::ROW_WORDS, 0);
                 launches.enqueue(&self.gpu, head.logits(), 1)?;
-                launches.read(&self.gpu, read.stage)?;
+                launches.read(&self.gpu, 1, read.stage)?;
                 0
             }
             RowHeads::One => {
                 let head = one_head(&self.pass_heads, self.one_pass, m, what)?;
                 if !read.fetched {
+                    read.stage.resize(m * best::ROW_WORDS, 0);
                     launches.enqueue(&self.gpu, head.logits(), m)?;
-                    launches.read(&self.gpu, read.stage)?;
+                    launches.read(&self.gpu, m, read.stage)?;
                     read.fetched = true;
                 }
                 r * best::ROW_WORDS
@@ -2003,6 +2004,33 @@ impl<B: ChainBody> GpuModel<B> {
         };
         row.copy_from_slice(&read.stage[at..at + best::ROW_WORDS]);
         Ok(())
+    }
+
+    /// The last single-row `step` or `prompt` logits read as its [`best::BEST`]
+    /// best candidates into `row` ([`best::ROW_WORDS`] words) on the card.
+    /// Returns `Ok(true)` when the card produced the list, or `Ok(false)` when
+    /// the head runs on the host (where the full row already sits in RAM).
+    pub fn step_best_into(&mut self, row: &mut [u32]) -> Result<bool, GpuError> {
+        const WHAT: &str = "GpuModel::step_best_into";
+        self.refuse_one_pass(WHAT)?;
+        if row.len() != best::ROW_WORDS {
+            return Err(GpuError::shape(
+                WHAT,
+                format!("a readback of {} words for {}", row.len(), best::ROW_WORDS),
+            ));
+        }
+        let head = self.heads.first().ok_or(no_head(WHAT))?;
+        if head.reads_on_host() {
+            return Ok(false);
+        }
+        let n_vocab = self.n_vocab()?;
+        let launches = match &mut self.best {
+            Some(launches) => launches,
+            none => none.insert(Best::new(&self.gpu, n_vocab)?),
+        };
+        launches.enqueue(&self.gpu, head.logits(), 1)?;
+        launches.read(&self.gpu, 1, row)?;
+        Ok(true)
     }
 
     /// The heads a pass of `m` rows laid as `layout` writes: for

@@ -305,6 +305,61 @@ impl Sampler {
         self.draw()
     }
 
+    /// Draw the next token directly from a row's best `(id, logit)` candidates
+    /// (e.g. a GPU top-K list), without materializing or scanning a full
+    /// vocabulary row.
+    ///
+    /// Returns `None` when the sampler runs a non-plain chain (DRY, XTC,
+    /// Mirostat, top-n-sigma, typical-p, dynamic temperature, or a custom stage
+    /// order), where the full vocabulary row is required. On a plain chain
+    /// whose candidate list covers `top_k` plus any penalized ids, the draw
+    /// matches [`Sampler::sample`] bit for bit.
+    #[must_use]
+    pub fn sample_best(&mut self, cands: &[(u32, f32)], recent: &[u32]) -> Option<u32> {
+        if !matches!(self.plan, chain::Plan::Plain) {
+            return None;
+        }
+        let p = self.params;
+        self.cand.clear();
+        if cands.is_empty() {
+            return Some(0);
+        }
+        let window = &recent[recent.len().saturating_sub(p.repeat_last_n)..];
+        let penalize = !window.is_empty()
+            && (p.repeat_penalty != 1.0 || p.frequency_penalty != 0.0 || p.presence_penalty != 0.0);
+        let exempt = self.extras.penalty_exempt;
+        self.cand.reserve(cands.len());
+        for &(id, v) in cands {
+            let mut logit = sanitize(v);
+            if penalize && exempt != Some(id) {
+                let mut count = 0u32;
+                for &t in window {
+                    if t == id {
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    logit = p.penalized(logit, count);
+                }
+            }
+            self.cand.push(Candidate { id, logit });
+        }
+        if p.temperature <= 0.0 {
+            let (id, logit) = argmax(self.cand.iter().map(|c| (c.id, c.logit)));
+            self.cand.clear();
+            self.cand.push(Candidate { id, logit });
+            return Some(id);
+        }
+        let k = p.top_k as usize;
+        if k > 0 && k < self.cand.len() {
+            self.cand.select_nth_unstable_by(k - 1, best_first);
+            self.cand.truncate(k);
+        }
+        self.cand.sort_unstable_by(best_first);
+        self.top_p_min_p();
+        Some(self.draw())
+    }
+
     /// The candidates the last [`sample`](Self::sample) drew from, best first
     /// (logit descending, id ascending). After a greedy call this is the one
     /// token it chose.

@@ -462,7 +462,6 @@ impl Boundary {
             self.words.batch(
                 stream,
                 &mut [
-                    op_barrier_sys(),
                     op_write(self.page.dev_at(Word::Lyr(row).offset()), layer),
                     op_barrier_sys(),
                     op_add(self.page.dev_at(Word::Gen.offset()), 1),
@@ -976,9 +975,20 @@ impl StepPort {
         };
         let want = self.served.wrapping_add(1);
         let generation = word(&self.boundary.page, Word::Gen);
-        let early = !before(generation.load(Ordering::Acquire), want);
+        let first = generation.load(Ordering::Acquire);
+        let early = !before(first, want);
         let parks = threads::pool().stats().worker_parks;
-        let (seen, straggle) = wait_go(generation, want, entered + GO_DEADLINE, self.parallel_wait);
+        let (seen, straggle) = if early {
+            (first, 0)
+        } else {
+            wait_go(
+                generation,
+                want,
+                entered,
+                entered + GO_DEADLINE,
+                self.parallel_wait,
+            )
+        };
         let gap = nanos(entered.elapsed());
         let closed = Closed::close(self.window.as_ref());
         self.gaps[(self.stats.gaps % GAP_RING as u64) as usize] = gap;
@@ -1467,10 +1477,15 @@ fn reuse_slices<'a, 'b, T>(mut v: Vec<&'a [T]>) -> Vec<&'b [T]> {
 /// the spin window this job leaves them in. Returns the word as last read,
 /// and the nanoseconds from the calling thread seeing it to the job's end
 /// (the calling thread runs the last chunk and alone writes that stamp).
-fn wait_go(generation: &AtomicU32, want: u32, deadline: Instant, parallel: bool) -> (u32, u64) {
+fn wait_go(
+    generation: &AtomicU32,
+    want: u32,
+    base: Instant,
+    deadline: Instant,
+    parallel: bool,
+) -> (u32, u64) {
     let pool = threads::pool();
     let caller = pool.threads() - 1;
-    let base = Instant::now();
     let seen_at = AtomicU64::new(0);
     let wait = |chunk: std::ops::Range<usize>| {
         let mut spins = 0u32;
@@ -1518,7 +1533,7 @@ mod tests {
                     go.store(1, Ordering::Release);
                 });
             });
-            let (seen, _) = super::wait_go(&go, 1, deadline, false);
+            let (seen, _) = super::wait_go(&go, 1, std::time::Instant::now(), deadline, false);
             assert_eq!(seen, 1);
         });
     }

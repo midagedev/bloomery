@@ -27,12 +27,17 @@
 #   files at most two issues a run.
 name: Shingler
 
-# Manual on-demand review only (workflow_dispatch) — no automatic wait/re-review loop on every PR push.
+# Every ready pull request gets its review on its own, and nobody waits on it: a merge needs CI, not the bot.
+# workflow_dispatch with a PR number runs a full review past the cap. GitHub blocks pull_request_target on public
+# repositories by default (since 2026-12-02); the repository's Actions policy (Settings > Actions > Policies) allows
+# it for this file and labels.yml, and without that policy every such run ends startup_failure with no job.
 on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       pr:
-        description: Pull request number to review
+        description: Pull request number to review (a full review, past the re-review cap)
         required: true
 
 permissions:

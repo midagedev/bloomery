@@ -85,9 +85,11 @@ fn checkpoint_error(e: checkpoint::Error) -> SessionError {
 }
 
 pub struct Session {
+    // Declared first so `MetalStream::drop` drains the queue before `kernels`
+    // and `arena` drop (required for unretained command buffer references).
+    pub(super) stream: MetalStream,
     pub(super) checked: Checked,
     kernels: Kernels,
-    pub(super) stream: MetalStream,
     pub(super) arena: Arena,
     pipelines: u64,
     pub(super) pos: u32,

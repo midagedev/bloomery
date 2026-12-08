@@ -27,6 +27,7 @@ use crate::handle::Handle;
 #[derive(Clone, Copy)]
 pub struct MetalRaw {
     buffer: NonNull<ProtocolObject<dyn MTLBuffer>>,
+    length: usize,
 }
 
 // SAFETY: the pointer addresses an `MTLBuffer`, a resource Apple documents as
@@ -46,6 +47,13 @@ impl MetalRaw {
     pub(crate) unsafe fn buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
         // SAFETY: the caller's contract: the buffer outlives this borrow.
         unsafe { self.buffer.as_ref() }
+    }
+
+    /// The buffer's byte length, cached at window creation so bindings need
+    /// not send `length` across Objective-C on every slot.
+    #[must_use]
+    pub(crate) fn length(&self) -> usize {
+        self.length
     }
 
     /// Whether `self` and `other` name the same Metal buffer.
@@ -169,10 +177,11 @@ impl<T: Elem> MetalBuffer<T> {
         &mut self.pages
     }
 
-    /// The window's raw: the buffer.
+    /// The window's raw: the buffer and its byte length.
     fn raw(&self) -> MetalRaw {
         MetalRaw {
             buffer: NonNull::from(&*self.buffer),
+            length: self.pages.len().get() * size_of::<T>(),
         }
     }
 }

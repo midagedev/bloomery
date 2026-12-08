@@ -404,21 +404,23 @@ impl Kernels {
         ];
         encoder.set_pipeline(&self.delta);
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of(&p.conv_w)?)?;
-        slot.set(Binding::of(&p.b_raw)?)?;
-        slot.set(Binding::of(&p.a_raw)?)?;
-        slot.set(Binding::of(&p.dt_bias)?)?;
-        slot.set(Binding::of(&p.ssm_a)?)?;
-        slot.set(Binding::of(&p.z)?)?;
-        slot.set(Binding::of(&p.norm_w)?)?;
-        slot.set(Binding::of(&p.lane)?)?;
-        slot.set(Binding::of_mut(&p.state)?)?;
-        slot.set(Binding::of_mut(&p.ring)?)?;
-        slot.set(Binding::of_mut(&p.partials)?)?;
-        slot.set(Binding::of_mut(&p.g)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
-        slot.set(p.faults.binding())?;
+        slot.set_all(&[
+            Binding::of(&p.x)?,
+            Binding::of(&p.conv_w)?,
+            Binding::of(&p.b_raw)?,
+            Binding::of(&p.a_raw)?,
+            Binding::of(&p.dt_bias)?,
+            Binding::of(&p.ssm_a)?,
+            Binding::of(&p.z)?,
+            Binding::of(&p.norm_w)?,
+            Binding::of(&p.lane)?,
+            Binding::of_mut(&p.state)?,
+            Binding::of_mut(&p.ring)?,
+            Binding::of_mut(&p.partials)?,
+            Binding::of_mut(&p.g)?,
+            Binding::bytes(pack(&args))?,
+            p.faults.binding(),
+        ])?;
         slot.dispatch_groups(g.groups, 1, g.group_threads)
     }
 }
