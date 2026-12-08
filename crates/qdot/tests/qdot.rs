@@ -9521,3 +9521,91 @@ fn nvfp4_codes_to_blocks_follows_the_value_rule() {
     );
     assert!(dst.iter().all(|&b| b == 0xA5), "a refusal wrote into dst");
 }
+
+#[test]
+fn chunked_dot_rows_cols_and_f32_match_single_row_bit_for_bit() {
+    let mut rng = Rng(0x1400_C0DE);
+    let gen_f32s = |rng: &mut Rng, len: usize, scale: f32| -> Vec<f32> {
+        (0..len)
+            .map(|_| (((rng.next() & 0xFFFF) as f32 / 32768.0) - 1.0) * scale)
+            .collect()
+    };
+    let k = 256usize;
+    let nrows = 12usize;
+    let scale = 0.75f32;
+
+    // 1. dot_rows_cols across Q4_K, Q8_0, Q6_K, IQ2_XXS (wide) for 1, 5, 11 cols.
+    for (ty, vpb, bb) in [
+        (GgmlType::Q4_K, 256usize, 144usize),
+        (GgmlType::Q8_0, 32, 34),
+        (GgmlType::Q6_K, 256, 210),
+        (GgmlType::IQ2_XXS, 256, 66),
+    ] {
+        let nb = k / vpb;
+        let row_bytes = nb * bb;
+        let mut wbytes = random_bytes(&mut rng, nrows * row_bytes);
+        // Zero exponent NaN bits on f16 headers (first 4 bytes of every block).
+        for row in wbytes.chunks_exact_mut(row_bytes) {
+            for blk in row.chunks_exact_mut(bb) {
+                for b in blk.iter_mut().take(4) {
+                    *b &= 0x3F;
+                }
+            }
+        }
+        let cb = qdot::col_bytes(ty, k);
+        let acols_owned: Vec<Vec<u8>> = (0..11)
+            .map(|_| {
+                let x = gen_f32s(&mut rng, k, 2.0);
+                let mut buf = vec![0u8; cb];
+                qdot::quantize_col(ty, &x, &mut buf);
+                buf
+            })
+            .collect();
+        let acols: Vec<&[u8]> = acols_owned.iter().map(Vec::as_slice).collect();
+        for c in [1usize, 5, 11] {
+            let mut out_owned = vec![vec![0.0f32; nrows]; c];
+            let mut out_slices: Vec<&mut [f32]> =
+                out_owned.iter_mut().map(Vec::as_mut_slice).collect();
+            qdot::dot_rows_cols(
+                ty,
+                &wbytes,
+                row_bytes,
+                &acols[..c],
+                k,
+                scale,
+                &mut out_slices,
+            )
+            .expect("dot_rows_cols");
+            for j in 0..c {
+                for r in 0..nrows {
+                    let wrow = &wbytes[r * row_bytes..(r + 1) * row_bytes];
+                    let want = qdot::dot_row(ty, wrow, acols[j], k).expect("dot_row") * scale;
+                    assert_eq!(
+                        out_owned[j][r].to_bits(),
+                        want.to_bits(),
+                        "{ty:?} c={c} j={j} r={r}: chunked differs from dot_row"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. dot_f32_rows matches dot_f32 bit for bit.
+    let f32_rows = gen_f32s(&mut rng, nrows * k, 3.0);
+    let f32_bytes: Vec<u8> = f32_rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let x = gen_f32s(&mut rng, k, 2.0);
+    let mut got_f32 = vec![0.0f32; nrows];
+    assert!(
+        qdot::dot_f32_rows(&f32_bytes, k * 4, &x, scale, &mut got_f32),
+        "dot_f32_rows accepts k=256"
+    );
+    for r in 0..nrows {
+        let want =
+            qdot::dot_f32(&f32_bytes[r * k * 4..(r + 1) * k * 4], &x).expect("dot_f32") * scale;
+        assert_eq!(
+            got_f32[r].to_bits(),
+            want.to_bits(),
+            "dot_f32_rows row {r} differs from dot_f32"
+        );
+    }
+}
