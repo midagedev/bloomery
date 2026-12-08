@@ -281,6 +281,9 @@ impl SeqBytes for Session {
                 "a save while the session is poisoned by {f}"
             )));
         }
+        if self.has_pending_verify() {
+            return Err(engine("a save while a verify waits for its commit"));
+        }
         if self.pos == 0 {
             return Err(seqform::nothing_to_save(FAMILY));
         }

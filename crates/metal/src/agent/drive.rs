@@ -144,7 +144,7 @@ fn begin(
     args.mx8 = env.mx8;
     let wants = Wants {
         ctx: args.ctx,
-        draft: args.draft.is_some(),
+        draft: args.draft,
         image: image_bytes(&args)?,
         mx8: args.mx8,
         cache: flags::cache_asked(&args),
@@ -1991,7 +1991,7 @@ mod tests {
         assert!(matches!(prepared, Prepared::Serve(_)), "{:?}", out.stderr);
         let wants = Wants {
             ctx: Some(4096),
-            draft: true,
+            draft: Some(crate::agent::flags::Draft::Lookup),
             image: None,
             mx8: Some("rows"),
             cache: None,

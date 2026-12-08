@@ -25,8 +25,8 @@ pub const CTX_DEFAULT: usize = 32768;
 pub struct Wants {
     /// `--ctx`: the cache rows; none asks for the open's default.
     pub ctx: Option<usize>,
-    /// `--draft`: the session verifies a drafted window.
-    pub draft: bool,
+    /// `--draft`: the speculative draft mode, when asked.
+    pub draft: Option<super::flags::Draft>,
     /// `--mmproj`: the bytes the image tower takes on the device beside the session
     /// ([`crate::vision::seat::device_bytes`]); `None` takes no image.
     pub image: Option<u64>,
@@ -179,11 +179,20 @@ pub fn of_path(path: &Path, wants: &Wants, cap: usize, free: u64) -> Result<Fits
     let named = split
         .architecture()
         .unwrap_or("a file that names no architecture");
-    if wants.draft && !takes.draft {
-        return Err(Unfit::Usage(format!(
-            "{}: a {named} file serves no draft (--draft, --mtp)",
-            path.display()
-        )));
+    match wants.draft {
+        Some(super::flags::Draft::Lookup) if !takes.draft_lookup => {
+            return Err(Unfit::Usage(format!(
+                "{}: a {named} file serves no lookup draft (--draft lookup)",
+                path.display()
+            )));
+        }
+        Some(super::flags::Draft::Mtp) if !takes.draft_mtp => {
+            return Err(Unfit::Usage(format!(
+                "{}: a {named} file serves no MTP draft (--draft mtp, --mtp)",
+                path.display()
+            )));
+        }
+        _ => {}
     }
     if wants.image.is_some() && !takes.image {
         return Err(Unfit::Usage(format!(
@@ -633,8 +642,12 @@ mod tests {
         let dir = scratch("flags");
         let no_draft = crate::arch::FAMILIES[0].arch;
         let other = "unregistered";
-        let draft = Wants {
-            draft: true,
+        let draft_mtp = Wants {
+            draft: Some(crate::agent::flags::Draft::Mtp),
+            ..Wants::default()
+        };
+        let draft_lookup = Wants {
+            draft: Some(crate::agent::flags::Draft::Lookup),
             ..Wants::default()
         };
         let mx8 = Wants {
@@ -685,9 +698,16 @@ mod tests {
             Code::Unsupported,
             "a family that takes images is refused nothing by the bounds"
         );
-        let refused = of_path(&a, &draft, 4096, u64::MAX).unwrap_err();
+        let refused = of_path(&a, &draft_mtp, 4096, u64::MAX).unwrap_err();
         assert_eq!(refused.code(), Code::Usage, "{refused}");
         assert!(refused.to_string().contains("--draft"), "{refused}");
+        // `inkling2` accepts `--draft lookup`, so shape checking runs (Unsupported on bare file).
+        assert_eq!(
+            of_path(&a, &draft_lookup, 4096, u64::MAX)
+                .unwrap_err()
+                .code(),
+            Code::Unsupported
+        );
         let refused = of_path(&b, &mx8, 4096, u64::MAX).unwrap_err();
         assert_eq!(refused.code(), Code::Lever, "{refused}");
         assert!(
@@ -729,9 +749,20 @@ mod tests {
         );
         assert!(refuse_cache(&b, "fake", no_form, &Wants::default()).is_ok());
         assert!(refuse_cache(&b, "fake", crate::arch::DEFAULT, &cache).is_ok());
-        for (path, wants) in [(&a, &mx8), (&b, &draft), (&a, &Wants::default())] {
+        for (path, wants) in [
+            (&a, &mx8),
+            (&b, &draft_mtp),
+            (&b, &draft_lookup),
+            (&a, &Wants::default()),
+        ] {
             let judged = of_path(path, wants, 4096, u64::MAX).unwrap_err();
             assert_eq!(judged.code(), Code::Unsupported, "{judged}");
+        }
+        // `qwen4exp` refuses both lookup and MTP drafts as Usage.
+        for wants in [&draft_lookup, &draft_mtp] {
+            let refused = of_path(&qwen4, wants, 4096, u64::MAX).unwrap_err();
+            assert_eq!(refused.code(), Code::Usage, "{refused}");
+            assert!(refused.to_string().contains("--draft"), "{refused}");
         }
         fs::remove_dir_all(dir).expect("cleaned");
     }

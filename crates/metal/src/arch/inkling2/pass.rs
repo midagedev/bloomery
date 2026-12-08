@@ -483,23 +483,16 @@ pub(super) struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    /// `ids` at positions `pos ..`: the head's pick over the last row when
-    /// `head` is set (else the last id), and what the buffers encoded. With
-    /// `routes`, every visit's experts run at the route it gives.
-    ///
-    /// # Errors
-    /// A pass past the rows its buffers or the rings hold, a route the hook
-    /// refuses or one past the experts, or the device's error.
-    pub fn run(
+    /// Encode every visit of the pass over `m` rows at `pos`; returns the
+    /// number of closed residual banks left for the head.
+    fn walk_visits(
         &mut self,
-        ids: &[u32],
+        buffers: &mut LayerBuffers<'_>,
+        m: usize,
         pos: u32,
-        head: bool,
         mut routes: Option<PassRoutes<'_>>,
-    ) -> Result<(u32, EncodeCount), SessionError> {
+    ) -> Result<usize, SessionError> {
         let (c, stream) = (self.c, self.stream);
-        let m = self.prepare(ids, pos)?;
-        let mut buffers = LayerBuffers::new(stream);
         let mut banks = 0usize;
         let mut passes = 0usize;
         for (vi, v) in c.visits.iter().enumerate() {
@@ -524,14 +517,35 @@ impl Pass<'_> {
                 passes += 1;
             }
         }
+        Ok(banks)
+    }
+
+    /// `ids` at positions `pos ..`: the head's pick over the last row when
+    /// `head` is set (else the last id), and what the buffers encoded. With
+    /// `routes`, every visit's experts run at the route it gives.
+    ///
+    /// # Errors
+    /// A pass past the rows its buffers or the rings hold, a route the hook
+    /// refuses or one past the experts, or the device's error.
+    pub fn run(
+        &mut self,
+        ids: &[u32],
+        pos: u32,
+        head: bool,
+        routes: Option<PassRoutes<'_>>,
+    ) -> Result<(u32, EncodeCount), SessionError> {
+        let m = self.prepare(ids, pos)?;
+        let mut buffers = LayerBuffers::new(self.stream);
+        let banks = self.walk_visits(&mut buffers, m, pos, routes)?;
         if head {
+            let head_layer = self.c.visits.len();
             buffers
-                .at(Some(c.visits.len()))?
+                .at(Some(head_layer))?
                 .encoder(|enc| self.head(enc, m, banks))?;
         }
         buffers.finish()?;
         if let Some(s) = buffers.last.take() {
-            stream.settle(s)?;
+            self.stream.settle(s)?;
         }
         let pick = if head {
             let mut pick = [0u32];
@@ -545,6 +559,39 @@ impl Pass<'_> {
             ids[m - 1]
         };
         Ok((pick, buffers.count))
+    }
+
+    /// Verify `ids` (`2..=VERIFY_ROWS`) at positions `pos ..` and write each
+    /// row's argmax pick into `picks`, using `verify_ids` for the device picks
+    /// in one settled pass.
+    pub fn run_verify(
+        &mut self,
+        ids: &[u32],
+        pos: u32,
+        verify_ids: &mut MetalBuffer<u32>,
+        picks: &mut [u32],
+    ) -> Result<EncodeCount, SessionError> {
+        let m = self.prepare(ids, pos)?;
+        let mut buffers = LayerBuffers::new(self.stream);
+        let banks = self.walk_visits(&mut buffers, m, pos, None)?;
+        let head_layer = self.c.visits.len();
+        buffers.at(Some(head_layer))?.encoder(|enc| {
+            for r in 0..m {
+                if r > 0 {
+                    // Hazard: each row reuses `head_mix`, `mix_scores`, and `logits`.
+                    enc.memory_barrier();
+                }
+                let out = verify_ids.window_mut(Elems(r), Elems(1))?;
+                self.head_row(enc, r, banks, Some(out))?;
+            }
+            Ok::<(), SessionError>(())
+        })?;
+        buffers.finish()?;
+        if let Some(s) = buffers.last.take() {
+            self.stream.settle(s)?;
+        }
+        verify_ids.pages().read_at(Elems(0), picks)?;
+        Ok(buffers.count)
     }
 
     /// What a pass of `ids` at `pos` checks, and what it writes before its
@@ -1404,6 +1451,18 @@ impl Pass<'_> {
         m: usize,
         banks: usize,
     ) -> Result<(), SessionError> {
+        self.head_row(enc, m - 1, banks, None)
+    }
+
+    /// The head over row `row_idx`, writing the winning id into `step_id` (or
+    /// `self.a.scratch.step_id` when `None`).
+    fn head_row(
+        &mut self,
+        enc: &mut ComputeEncoder<'_>,
+        row_idx: usize,
+        banks: usize,
+        step_id: Option<WindowMut<'_, u32, MetalDevice>>,
+    ) -> Result<(), SessionError> {
         let (c, k) = (self.c, self.k);
         let n = c.hidden;
         let Arena {
@@ -1417,7 +1476,7 @@ impl Pass<'_> {
         let faults: &MetalFaultWord = faults;
         let pb = &*self.p;
         let slot = pb.cap * n;
-        let last = (m - 1) * n;
+        let off = row_idx * n;
         let layer = c.visits.len() as u32;
         enc.tag(Kind::HeadMix);
         k.res_mix(
@@ -1429,9 +1488,9 @@ impl Pass<'_> {
                 n_banks: banks,
                 stride: slot,
                 banks: (banks > 0)
-                    .then(|| win(&pb.rows, last, (banks - 1) * slot + n))
+                    .then(|| win(&pb.rows, off, (banks - 1) * slot + n))
                     .transpose()?,
-                cur: win(&pb.rows, banks * slot + last, n)?,
+                cur: win(&pb.rows, banks * slot + off, n)?,
                 queries: output_query.whole()?,
                 y: sc.head_mix.whole_mut()?,
                 scores: sc.mix_scores.whole_mut()?,
@@ -1444,6 +1503,10 @@ impl Pass<'_> {
         // Hazard: the head's mix, its input.
         enc.memory_barrier();
         enc.tag(Kind::Head);
+        let step_id = match step_id {
+            Some(out) => out,
+            None => sc.step_id.whole_mut()?,
+        };
         k.head(
             enc,
             HeadParams {
@@ -1458,7 +1521,7 @@ impl Pass<'_> {
                     eps: c.rms_eps,
                 },
                 logits: sc.logits.whole_mut()?,
-                step_id: sc.step_id.whole_mut()?,
+                step_id,
                 fault: faults,
                 layer,
             },

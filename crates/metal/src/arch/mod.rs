@@ -25,8 +25,10 @@ use crate::plan::{Fits, Unfit};
 pub struct Takes {
     /// The architecture string of the files the row is about.
     pub arch: &'static str,
-    /// `--draft`: the session verifies a drafted window.
-    pub draft: bool,
+    /// `--draft lookup`: the session verifies an n-gram lookup drafted window.
+    pub draft_lookup: bool,
+    /// `--draft mtp`: the session takes an MTP draft sidecar.
+    pub draft_mtp: bool,
     /// `BLOOMERY_METAL_MX8`: the files hold an MXFP8 coda whose layout it picks.
     pub mx8: bool,
     /// `--mmproj`: the session takes images (`session::media`).
@@ -42,32 +44,37 @@ pub struct Takes {
 pub const FAMILIES: &[Takes] = &[
     Takes {
         arch: inkling2::ARCH,
-        draft: false,
+        draft_lookup: true,
+        draft_mtp: false,
         mx8: true,
         image: true,
         cache: true,
     },
     Takes {
         arch: qwen4exp::ARCH,
-        draft: false,
+        draft_lookup: false,
+        draft_mtp: false,
         mx8: false,
         image: true,
         cache: true,
     },
     Takes {
         arch: inkling2::ARCH_LOOP,
-        draft: false,
+        draft_lookup: true,
+        draft_mtp: false,
         mx8: true,
         image: true,
         cache: true,
     },
 ];
 
-/// What the session every other architecture string goes to takes: a draft and a byte form of its
-/// sequence (`arch::qwen3moe::session::state`, `qwen3moe-seq-v1`), and no MXFP8 coda and no image.
+/// What the session every other architecture string goes to takes: lookup and MTP drafts and a
+/// byte form of its sequence (`arch::qwen3moe::session::state`, `qwen3moe-seq-v1`), and no MXFP8
+/// coda and no image.
 pub const DEFAULT: Takes = Takes {
     arch: "",
-    draft: true,
+    draft_lookup: true,
+    draft_mtp: true,
     mx8: false,
     image: false,
     cache: true,
@@ -149,11 +156,24 @@ mod tests {
     fn a_file_takes_the_flags_of_the_family_its_architecture_names() {
         for arch in [inkling2::ARCH, inkling2::ARCH_LOOP] {
             let ink = takes(Some(arch));
-            assert_eq!((ink.draft, ink.mx8), (false, true), "{arch}");
+            assert_eq!(
+                (ink.draft_lookup, ink.draft_mtp, ink.mx8),
+                (true, false, true),
+                "{arch}"
+            );
         }
+        let q4 = takes(Some(qwen4exp::ARCH));
+        assert_eq!(
+            (q4.draft_lookup, q4.draft_mtp, q4.image),
+            (false, false, true)
+        );
         for arch in [Some("qwen35moe"), Some("qwen3moe"), Some("llama"), None] {
             let other = takes(arch);
-            assert_eq!((other.draft, other.mx8), (true, false), "{arch:?}");
+            assert_eq!(
+                (other.draft_lookup, other.draft_mtp, other.mx8),
+                (true, true, false),
+                "{arch:?}"
+            );
         }
     }
 }

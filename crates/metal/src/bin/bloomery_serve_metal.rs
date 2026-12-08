@@ -256,6 +256,20 @@ mod cli {
         Ok((Speculative::new(draft), opened.kv_bytes))
     }
 
+    /// Build the n-gram lookup draft window of two rows behind the width chooser
+    /// (`Lookup::RULE`) for any [`runtime::Verify`] session.
+    fn lookup_window<S: runtime::Verify>(
+        width: WidthMode,
+    ) -> Result<Speculative<Choosing<Lookup>, 2>, String>
+    where
+        S::Error: From<runtime::width::WidthError>,
+    {
+        let draft =
+            <Lookup as Chosen<S>>::choosing_by(Lookup::new(), width, Lookup::RULE, Wall::new())
+                .map_err(|e| e.to_string())?;
+        Ok(Speculative::new(draft))
+    }
+
     /// The n-gram lookup draft opened beside `session`, as the window of two
     /// rows behind the width chooser by the lookup's own rule
     /// ([`Lookup::RULE`]), as `generate_metal --draft lookup` runs it. The
@@ -270,14 +284,7 @@ mod cli {
         session
             .set_argmax_mode(StepMode::HostFed)
             .map_err(|e| e.to_string())?;
-        let draft = <Lookup as Chosen<Session>>::choosing_by(
-            Lookup::new(),
-            width,
-            Lookup::RULE,
-            Wall::new(),
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(Speculative::new(draft))
+        lookup_window::<Session>(width)
     }
 
     /// The session served through `window`, which drafts as `draft` names.
@@ -586,7 +593,8 @@ mod cli {
     }
 
     /// The Inkling 2 family's server: its own session (`arch::inkling2`), a
-    /// prompt in passes of rows, a prompt cache of whole saved sequences, no draft, and images
+    /// prompt in passes of rows, a prompt cache of whole saved sequences,
+    /// n-gram lookup speculative decoding (`--draft lookup`), and images
     /// through an `inkling2v` encoder file (`--mmproj`, or the one sole such file beside the
     /// model).
     mod ink2 {
@@ -611,11 +619,11 @@ mod cli {
         use serve::listener::Listener;
         use serve::sampling::sampler_factory;
         use serve::vocab::{ChatSurface, Vocab};
-        use serve::{FATAL_LINGER, Server, ServerConfig, TargetEngine};
+        use serve::{DraftProps, FATAL_LINGER, Server, ServerConfig, TargetEngine};
         use vision::arch::inkling2v::PROJECTOR_TYPE;
         use vision::arch::inkling2v::media::{END_MESSAGE_ID, IMAGE_PAD_ID};
 
-        use super::{Args, CTX_DEFAULT, bind, fit, turns};
+        use super::{Args, CTX_DEFAULT, Draft, bind, fit, lookup_window, turns};
 
         /// What a cache file of this server belongs to ([`cacheid::identity_of`]). A
         /// `--slot-save-path` that is no directory was refused before the fetch
@@ -702,11 +710,11 @@ mod cli {
             file: ModelFile,
             listener: Listener,
         ) -> Result<Server, Refusal> {
-            if a.draft.is_some() || a.mtp.is_some() {
+            if matches!(a.draft, Some(Draft::Mtp)) || a.mtp.is_some() {
                 return Err(Refusal::new(
                     Code::Usage,
                     format!(
-                        "an {ARCH} file serves no draft: --draft and --mtp are the qwen3.5 family's"
+                        "an {ARCH} file serves no MTP draft: --draft mtp and --mtp are the qwen3.5 family's"
                     ),
                 ));
             }
@@ -760,8 +768,8 @@ mod cli {
             }
             let ctx = judged.ctx();
             // The slots' parked states take their room first, before the load and before the
-            // prompt cache's share of what is left.
-            let parked = judged.parked(0)?;
+            // prompt cache's share of what is left. A lookup draft's side is counted once open.
+            judged.parked(0)?;
             let ChatSurface { template, name } = ChatSurface::read(
                 path,
                 split.value("tokenizer.chat_template"),
@@ -804,19 +812,57 @@ mod cli {
                 None => None,
                 Some(_) => Some(cache_identity(path, ctx, head_rows, &session)?),
             };
-            let engine = TargetEngine::new(
-                session,
-                head_rows,
-                vocab,
-                format!("metal {ARCH} session"),
-                props::engine_props(model_props, identity),
-            )?;
-            let ram = start_ram(a.cache.ram, true, parked.left);
-            eprintln!("{}", ram.line(ARCH));
-            let engine = engine.with_cache_ram(ram.bytes())?;
-            let engine: Box<dyn serve::Engine> = match media {
-                None => Box::new(engine),
-                Some(media) => Box::new(engine.with_media(Box::new(media))),
+            let what = format!("metal {ARCH} session");
+            let mut engine_props = props::engine_props(model_props, identity);
+            if a.draft.is_some() {
+                eprintln!(
+                    "bloomery-serve-metal: --draft: every state this server saves (a prompt cache entry, a \
+                     slot file, a cache file) carries the draft's side after the target's bytes, and a \
+                     restore puts it back"
+                );
+            }
+            let (engine, parked): (Box<dyn serve::Engine>, fit::Parked) = match a.draft {
+                None => {
+                    let parked = judged.parked(0)?;
+                    let ram = start_ram(a.cache.ram, true, parked.left);
+                    eprintln!("{}", ram.line(ARCH));
+                    let engine = TargetEngine::new(session, head_rows, vocab, what, engine_props)?
+                        .with_cache_ram(ram.bytes())?;
+                    let engine: Box<dyn serve::Engine> = match media {
+                        None => Box::new(engine),
+                        Some(media) => Box::new(engine.with_media(Box::new(media))),
+                    };
+                    (engine, parked)
+                }
+                Some(Draft::Lookup) => {
+                    session.verify_serves().map_err(|e| e.to_string())?;
+                    let window = lookup_window::<Session>(a.width)?;
+                    let parked = judged.parked(4 * ctx as u64 + 5)?;
+                    let ram = start_ram(a.cache.ram, true, parked.left);
+                    eprintln!("{}", ram.line(ARCH));
+                    engine_props.draft = Some(DraftProps {
+                        model: "lookup".to_owned(),
+                        n_max: Some(1),
+                        kind: Some("lookup".to_owned()),
+                        path: None,
+                        device: None,
+                    });
+                    let engine = TargetEngine::drafted(
+                        session,
+                        window,
+                        head_rows,
+                        vocab,
+                        what,
+                        engine_props,
+                    )?
+                    .with_cache_ram(ram.bytes())?;
+                    let engine: Box<dyn serve::Engine> = match media {
+                        None => Box::new(engine),
+                        Some(media) => Box::new(engine.with_media(Box::new(media))),
+                    };
+                    (engine, parked)
+                }
+                Some(Draft::Mtp) => unreachable!("refused above"),
             };
             let engine = turns(engine, &parked, ARCH)?;
             let slots = a.slots();
