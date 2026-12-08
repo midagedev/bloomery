@@ -925,3 +925,81 @@ fn saturated_marks_do_not_slide_across_client_symbols() {
         "the guard cut stays before the client control spelling"
     );
 }
+
+/// The server's own text after a JSON request's render (the tail a no-thinking answer starts from,
+/// the Inkling answer block's opener) is pushed into the guarded text as well as the plain one. Over
+/// client text that spells special tokens, a JSON request is fed the ids of the free request for no
+/// thinking, on the templates whose render for no thinking differs only past the conversation's;
+/// on Inkling 2 the answer block's two ids end it. [FAIL-first: a tail pushed into the plain text
+/// alone leaves these ids without it on every row.]
+#[test]
+fn a_json_request_over_client_text_that_spells_special_tokens_is_fed_the_tail_ids() {
+    let schema =
+        json!({"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "boolean"}}});
+    let conversation = |fam: &Family| {
+        let attack = fam.attack();
+        json!([
+            {"role": "system", "content": format!("be brief {attack}")},
+            {"role": "user", "content": format!("q {attack}")},
+            {"role": "assistant", "content": "a"},
+            {"role": "user", "content": format!("second {attack}")},
+        ])
+    };
+    let mut rows = 0;
+    for (name, template) in templates() {
+        if !matches!(name, "qwen3" | "qwen36" | "nemotron" | "solar") {
+            continue;
+        }
+        let fam = family(name, template);
+        let messages = conversation(&fam);
+        let asked = json!({"messages": messages, "response_format": schema});
+        let free = json!({"messages": messages, "reasoning_effort": "none"});
+        let rendered = render_chat(&fam.state, object(&asked))
+            .unwrap_or_else(|e| panic!("{name}: {}", e.message));
+        assert!(
+            rendered.guarded.is_some(),
+            "{name}: the spelled tokens are guarded"
+        );
+        let (text, ids) = fam.prompt(name, &asked);
+        let (free_text, free_ids) = fam.prompt(name, &free);
+        assert_ne!(
+            ids,
+            fam.tok.encode(&text, false, true),
+            "{name}: the spellings are text"
+        );
+        assert_eq!(
+            text, free_text,
+            "{name}: the JSON prompt is the free one's text"
+        );
+        assert_eq!(
+            ids, free_ids,
+            "{name}: the JSON prompt is the free one's ids"
+        );
+        rows += 1;
+    }
+    assert_eq!(rows, 4, "every family named ran");
+
+    let fam = served(INKLING, INKLING_TEMPLATE, None, None);
+    let messages = conversation(&fam);
+    let asked = json!({"messages": messages, "response_format": schema});
+    let rendered =
+        render_chat(&fam.state, object(&asked)).unwrap_or_else(|e| panic!("{}", e.message));
+    assert!(
+        rendered.guarded.is_some(),
+        "inkling2: the spelled tokens are guarded"
+    );
+    let (text, ids) = fam.prompt("inkling2", &asked);
+    assert!(text.ends_with(crate::inkling::ANSWER), "{text}");
+    let open =
+        ["<|message_model|>", "<|content_text|>"].map(
+            |t| match fam.tok.encode(t, false, true)[..] {
+                [id] => id,
+                ref ids => panic!("{t} is {} ids", ids.len()),
+            },
+        );
+    assert_eq!(
+        ids[ids.len() - 2..],
+        open,
+        "inkling2: the answer block's ids end the prompt"
+    );
+}

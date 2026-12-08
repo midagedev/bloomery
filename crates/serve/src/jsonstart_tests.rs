@@ -433,3 +433,34 @@ fn an_inkling_json_reply_ends_its_prompt_in_the_answer_block() {
         assert!(ends(json!({"reasoning_effort": "none"})), "{key}");
     }
 }
+
+/// A template that always thinks: no switch and no effort word, its generation prompt leaves the
+/// span open.
+const ALWAYS_THINKS: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}\
+{% if add_generation_prompt %}<|im_start|>assistant\n<think>\n{% endif %}";
+
+/// A template that always thinks has no request for no thinking to start a document from
+/// (`"none"` is a 400 there), so a JSON reply keeps the template's own generation prompt, the span
+/// open, and the program closes it: the document is written outside the span on every effort the
+/// request names. Mutant: the tail of a request for no thinking asked of every template (not only
+/// of those that can be asked) is that 400 on a JSON request.
+#[test]
+fn a_json_document_on_a_template_that_always_thinks_is_written_outside_its_span() {
+    let tags = ThinkTags::THINK;
+    let state = state_of("always-thinks", ALWAYS_THINKS, tags);
+    assert_eq!(
+        state.thinking_off.word(),
+        "fixed",
+        "the premise: the template always thinks"
+    );
+    for extra in [json!({}), json!({"reasoning_effort": "high"})] {
+        let mut body = chat(extra.clone());
+        body["response_format"] = schema();
+        let tail = past_render(&state, &body).unwrap_or_else(|e| panic!("{extra}: {e}"));
+        assert!(!thinks(&tail, tags), "{extra}: starts {tail:?}");
+        assert!(
+            tail.starts_with("<|im_start|>assistant\n<think>\n"),
+            "{extra}: the template's own generation prompt stays: {tail:?}"
+        );
+    }
+}

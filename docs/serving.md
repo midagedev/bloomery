@@ -1830,16 +1830,17 @@ Structured output is served for `response_format` of type `json_schema` or `json
   template, which writes no span at its default choice, gets one, and a Qwen3.6 or Hy4 one is not closed a second time
   by the program with a newline more or less. A template whose no-thinking render does not continue its render with no
   generation prompt is a 500 naming it. On a template whose request for no thinking still leaves the span open (the
-  `"low_effort"` switch of GLM's), the prompt ends with what that request renders, and on a template with no way to
-  ask for no thinking with the template's own generation prompt; in both the program closes the open span at once (its
-  `</think>` and two newlines) and writes the document after it, and closes none the prompt closed. A forced call lets
-  the model reason freely until it generates the span's close itself, and the call starts after that; a model that
-  ends before closing the span is a 500 naming the missing call.
-  Size, measured with `tools/ref/schema-accuracy` (200 documents of a 10-class set, an 8,140-token taught context,
-  temperature 0, one request an item): on Inkling 2 Mini `UD-Q4_K_XL` (RTX 5090) a document started with no block
-  open was answered 77.0 % right with no thinking and 64.0 % at the template's default against 82.0 % for the free
-  answer, and 82.5 % each with the block open. On Qwen4-35B-A3B `UD-Q4_K_XL` (RTX 5090, `bloomery-serve-qwen38`,
-  default serving, one slot) the template's newline difference moved nothing measurable: free answer, no thinking
+  `"low_effort"` switch of GLM's) the prompt ends with what that request renders, and on a template with no way to
+  ask for no thinking it ends with the template's own generation prompt; in both the program closes the open span at
+  once (its `</think>` and two newlines) and writes the document after it, and closes none the prompt closed. A forced
+  call lets the model reason freely until it generates the span's close itself, and the call starts after that; a model
+  that ends before closing the span is a 500 naming the missing call.
+  Size, measured with `tools/ref/schema-accuracy` (200 documents of a 10-class set, one taught context, temperature 0,
+  one request an item): on Inkling 2 Mini `UD-Q4_K_XL` (RTX 5090, the context is 8,140 tokens in its tokenizer) a
+  document started with no block open was answered 77.0 % right with no thinking and 64.0 % at the template's default
+  against 82.0 % for the free answer, and 82.5 % each with the block open. On Qwen4-35B-A3B `UD-Q4_K_XL` (RTX 5090,
+  `bloomery-serve-qwen38`, default serving, one slot; its tokenizer shares 7,852 tokens of the context between the
+  items' prompts, `cache_n`) the template's newline difference moved nothing measurable: free answer, no thinking
   82.5 %; schema, no thinking 86.0 %; schema, template default with the program's own close 84.5 % (4 of 200 answers
   differ from the no-thinking schema arm, 3 of them from right to wrong and none the other way, exact McNemar p
   0.25). With the prompt ending the template's no-thinking way the same two arms read 86.0 % and 84.5 % again (the
@@ -1878,7 +1879,8 @@ already reads, so the engine makes the calls the same request without `scores` m
 its own block (Inkling 2) a JSON reply's scores are read from the row after the answer block's opener, where the
 document starts (section 11.4), not from the row at the template's own generation prompt, so `p` and `mass` of such a
 request differ from the numbers earlier builds gave for the same question, and a threshold chosen on those is chosen
-again.
+again. The same holds on a template with a think span that can be asked for no thinking: its document starts after that
+template's no-thinking tail now, where earlier builds had the program close the span first.
 
 - **Where it is.** Chat: `choices[i].scores`, and on a stream the chunk of that choice that carries `finish_reason`
   (`n` above 1 scores each choice by its own decisions). Messages: the message's own top-level `scores`, and on a stream
