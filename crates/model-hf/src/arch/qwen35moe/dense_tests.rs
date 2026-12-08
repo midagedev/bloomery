@@ -441,8 +441,11 @@ fn the_dense_config_accepts_its_values_and_refuses_others_by_name() {
     }
     let mut c = base.clone();
     c["architectures"] = json!(["Qwen3_5MoeForConditionalGeneration"]);
+    // PIN(2026-12-08): `do_sample` moved to tolerated non-math metadata in
+    // `hf::schema::COMMON_META_KEYS`, so a dense config checked under the MoE class
+    // now hits `generation_config` (still refused by name before `model_type`).
     match run(&c) {
-        Err(e) if e.contains("do_sample") || e.contains("model_type") => {}
+        Err(e) if e.contains("generation_config") || e.contains("model_type") => {}
         other => missed.push(format!("a dense config as the MoE class: {other:?}")),
     }
     assert!(

@@ -115,7 +115,6 @@ pub fn check(value: &Json, path: &str, tables: &[&Fields]) -> Result<(), String>
             .find(|(k, _)| *k == key)
             .map(|&(_, r)| r)
     };
-    let mut first_unknown: Option<&str> = None;
     for (key, v) in object {
         match rule(key) {
             Some(Rule::Read) => {}
@@ -123,18 +122,13 @@ pub fn check(value: &Json, path: &str, tables: &[&Fields]) -> Result<(), String>
             Some(Rule::Ignore(ty, _)) if ty.holds(v) => {}
             Some(Rule::Ignore(ty, _)) => return Err(format!("{path}.{key} {v} is not a {ty:?}")),
             None if COMMON_META_KEYS.contains(&key.as_str()) => {}
-            None => {
-                first_unknown.get_or_insert(key.as_str());
-            }
+            None => return Err(format!("{path}.{key} is not a key this converter reads")),
         }
     }
     for (key, rule) in tables.iter().flat_map(|t| t.iter()) {
         if matches!(rule, Rule::Need(_)) && !object.contains_key(*key) {
             return Err(format!("{path}.{key} is missing"));
         }
-    }
-    if let Some(key) = first_unknown {
-        return Err(format!("{path}.{key} is not a key this converter reads"));
     }
     Ok(())
 }

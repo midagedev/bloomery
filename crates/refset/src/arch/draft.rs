@@ -495,19 +495,7 @@ pub fn dspark_beside(target: &Path) -> Result<Option<PathBuf>, DsparkBeside> {
         return Ok(file.is_file().then_some(file));
     }
     let target_canon = target.canonicalize().ok();
-    let unresolved = target.parent().map(Path::to_path_buf);
-    let resolved = target
-        .canonicalize()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .filter(|dir| {
-            unresolved
-                .as_ref()
-                .and_then(|u| u.join(".").canonicalize().ok())
-                .as_deref()
-                != Some(dir.as_path())
-        });
-    for dir in unresolved.into_iter().chain(resolved) {
+    for dir in sibling_dirs(target) {
         let listed = if dir.as_os_str().is_empty() {
             Path::new(".")
         } else {
@@ -534,8 +522,7 @@ pub fn dspark_beside(target: &Path) -> Result<Option<PathBuf>, DsparkBeside> {
             if named {
                 found.push(path);
             } else if let Ok(split) = gguf::Split::open(&path)
-                && (split.architecture() == Some("dflash")
-                    || split.keys().iter().any(|(k, _)| k.starts_with("dflash.")))
+                && is_dflash_gguf(&split)
             {
                 header_found.push(path);
             }
@@ -1264,9 +1251,16 @@ mod tests {
             (matching_mtp, DraftFrom::Beside)
         );
 
-        // Arbitrarily named DFlash GGUF beside a GGUF target IS picked by dspark_beside header scan.
+        // Arbitrarily named DFlash GGUF beside a GGUF target: vocab-mismatched DFlash draft is
+        // skipped by `header_scan_beside`, while a matching DFlash draft is picked by both
+        // `header_scan_beside` and `dspark_beside`.
         let dflash_dir = root.join("dflash");
         std::fs::create_dir_all(&dflash_dir).unwrap();
+        let dvocab_a = gguf::Value::Array(vec![
+            gguf::Value::String("x".into()),
+            gguf::Value::String("y".into()),
+        ]);
+        let dvocab_b = gguf::Value::Array(vec![gguf::Value::String("x".into())]);
         let dtarget = dflash_dir.join("target_model.gguf");
         write_tiny_gguf(
             &dtarget,
@@ -1276,9 +1270,26 @@ mod tests {
                     gguf::Value::String("qwen35moe".into()),
                 ),
                 ("qwen35moe.embedding_length".into(), gguf::Value::U64(2048)),
+                ("tokenizer.ggml.tokens".into(), dvocab_a.clone()),
             ],
             &["blk.0.attn_q.weight"],
         );
+        let wrong_dflash = dflash_dir.join("other_dflash.gguf");
+        write_tiny_gguf(
+            &wrong_dflash,
+            &[
+                (
+                    "general.architecture".into(),
+                    gguf::Value::String("dflash".into()),
+                ),
+                ("dflash.embedding_length".into(), gguf::Value::U64(2048)),
+                ("tokenizer.ggml.tokens".into(), dvocab_b),
+            ],
+            &["fc.weight"],
+        );
+        assert_eq!(super::header_scan_beside(&dtarget, true), None);
+        std::fs::remove_file(&wrong_dflash).unwrap();
+
         let ddraft = dflash_dir.join("renamed_draft.gguf");
         write_tiny_gguf(
             &ddraft,
@@ -1288,8 +1299,13 @@ mod tests {
                     gguf::Value::String("dflash".into()),
                 ),
                 ("dflash.embedding_length".into(), gguf::Value::U64(2048)),
+                ("tokenizer.ggml.tokens".into(), dvocab_a),
             ],
             &["fc.weight"],
+        );
+        assert_eq!(
+            super::header_scan_beside(&dtarget, true),
+            Some(ddraft.clone())
         );
         assert_eq!(dspark_beside(&dtarget), Ok(Some(ddraft)));
 
