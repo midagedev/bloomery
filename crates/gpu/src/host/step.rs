@@ -430,10 +430,10 @@ impl Boundary {
     }
 
     /// Enqueue layer `layer`'s go alone, for a chain whose own launch wrote the
-    /// handoff's image ([`Boundary::handoff_target`]): a system barrier (the
-    /// image lands first), the layer into the page, a second barrier, and one
-    /// added to the generation word and to the sequence word the next handoff
-    /// carries. The host serves it once the chain says the layer is enqueued
+    /// handoff's image ([`Boundary::handoff_target`]): the layer into the page,
+    /// a system barrier (it flushes the image and the layer word before the
+    /// generation moves), and one added to the generation word and to the
+    /// sequence word the next handoff carries. The host serves it once the chain says the layer is enqueued
     /// ([`super::HostTier::layer_enqueued`]). Row 0's go.
     pub fn enqueue_go(&self, stream: &CudaStream, layer: usize) -> Result<(), GpuError> {
         self.enqueue_go_of(stream, layer, 0)

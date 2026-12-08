@@ -104,7 +104,11 @@ const CTX_MAX: u64 = workstation::CTX_MAX;
 /// The port's names of the compressed streams, in the planner's order.
 const STREAMS: [&str; 2] = ["csa", "hca"];
 /// Operations in a go batch and in a wait batch (`bloomery_gpu::hybrid`).
-const GO_OPS: u32 = 5;
+// PIN(2026-12-09): the go batch holds 4 operations (`Boundary::go_batch`, crates/gpu/src/host/step.rs: the
+// layer word's write, one system barrier, the generation's add, the sequence word's add). 6cf84df05 (2026-12-08)
+// dropped the leading system barrier, a duplicate of the one that follows the write, from the 5 the batch held
+// before; the step gate's own count of the one-token step reads `go {4}`.
+const GO_OPS: u32 = 4;
 const WAIT_OPS: u32 = 2;
 /// A row's own launches before its first layer: the attention piece's
 /// gather of the step words and the embedding broadcast.

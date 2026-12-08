@@ -173,8 +173,8 @@
 //! 13. A list entry at the cache's height raising `pool_select`, a length of
 //!     zero or past the width raising `key_count`: that row NaN, the other bit
 //!     for bit its clean output, in both entries, each raising the same word;
-//!     a group that is not twelve heads a key head refused by name by both
-//!     entries.
+//!     a group that is not eight or twelve heads a key head refused by name by
+//!     both entries.
 //! 14. The selector's three entries, the two selected flashes and their q8
 //!     entries (clause 21) compile with no local depot.
 //! 15. Deep: the selector and the selected flash at a cache of 262,144 rows
@@ -4396,10 +4396,13 @@ mod gate {
             ok &= f_ok;
         }
 
-        // The entry takes a key head's twelve heads in one block: a group of
-        // eight (16 heads over 2) and of twenty-four (48 over 2, two packs)
-        // are refused by name.
-        for n_head in [N_HEAD_Q38 / 3 * 2, N_HEAD_Q38 * 2] {
+        // The entry takes a key head's eight or twelve heads in one block: a
+        // group of sixteen (32 heads over 2, the 16-pack's own entry) and of
+        // twenty-four (48 over 2, two packs) are refused by name.
+        // PIN(2026-12-09): 942b71302 added the group of eight (Qwen4's PACK_8)
+        // to this entry, so the 16-heads-over-2 case this loop refused is
+        // admitted now, and the length check alone refuses its short buffers.
+        for n_head in [N_KV * 16, N_HEAD_Q38 * 2] {
             let qd = DeviceBuffer::from_host(stream, &q)?;
             let mut pv = DeviceBuffer::<f32>::zeroed(stream, 1)?;
             let mut pms = DeviceBuffer::<f32>::zeroed(stream, 1)?;

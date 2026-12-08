@@ -1800,8 +1800,9 @@ mod tests {
 
     /// `nodes` names each kernel node's entry and geometry in the order the
     /// launches were enqueued: the two-kernel sequence comes back as the
-    /// quantizer (one block of 32 threads per half super-block of the one
-    /// column) and then the Q4_K gemv (eight rows per block of 256 threads).
+    /// quantizer (one warp per half super-block of the one column, eight
+    /// warps per block of 256 threads) and then the Q4_K gemv (eight rows per
+    /// block of 256 threads).
     /// A structure gate that compares launch lists by name reads this order.
     #[test]
     #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
@@ -1818,13 +1819,21 @@ mod tests {
                 (k.name, k.grid, k.block)
             })
             .collect();
-        let quant_grid = u32::try_from(2 * (K / 256)).expect("fits");
+        // PIN(2026-12-09): #1300 (735102192) made the quantizer one warp per 128-value block,
+        // eight warps per 256-thread block (`Gpu::quantize_q8_1_cols_at_`:
+        // `LaunchConfig1D::new(grid.div_ceil(8), 256, 0)` over `grid` = `m * n_sb * 2` blocks), so
+        // the one column's `2 * (K / 256)` = 16 blocks launch as 2 blocks of 256 threads. Before
+        // it the pin read [16, 1, 1] x [32, 1, 1], one 32-thread block per quant block.
+        const QUANT_WARPS_PER_BLOCK: u32 = 8;
+        let quant_grid = u32::try_from(2 * (K / 256))
+            .expect("fits")
+            .div_ceil(QUANT_WARPS_PER_BLOCK);
         let gemv_grid = u32::try_from(ROWS / 8).expect("fits");
         let want = [
             (
                 "q3k_quantize_q8_1".to_owned(),
                 [quant_grid, 1, 1],
-                [32, 1, 1],
+                [32 * QUANT_WARPS_PER_BLOCK, 1, 1],
             ),
             (
                 if gpu.row_prefetch() {

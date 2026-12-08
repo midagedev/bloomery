@@ -70,9 +70,10 @@ generate_ds41 gemm_q6k 692 72
 generate_ds41 gemm_q6k_bf16 692 72
 generate_ds41 gqa_flash_seg_k192_ring 0 0
 generate_ds41 gqa_prefill_flash_g7_q8 0 0
-generate_ds41 hc_gated_up_mma_mix_4 56 24
-generate_ds41 hc_gated_up_mma_mix_4_bf16 56 24
-generate_ds41 hc_gated_up_mma_mix_4_mxfp8 56 24
+# PIN(2026-12-09): hc_gated_up_mma_mix_4, _bf16 and _mxfp8 56 -> 0 B spill, 24 -> 0 B JIT local (BELOW since before v0.4.5: the pin is stale). The three call `hc_gated::up_mma_mix_body`, which 942b71302 (v0.4.2, 2026-12-04) rewrote to take the bottleneck rank at run time (`(hidden, rank, m)`, Qwen4's rank-256 instance beside Qwen3.8's 320); it is the only commit that touched crates/gpu/src/hc_gated.rs since the 2026-11-24 re-pin (git log 6fc6f6d42..85d1a3c19; callees in other files are not separated). [measured: the gate-ptx-spill scan of this table's arch at 85d1a3c19 on an RTX 5090, ptxas 13.3.73, driver 615.71.09, 0/0 for all three]. [measured 2026-12-09: the same scan at eae0d60f2, the parent of 942b71302, reads 56/24 for all three (653 of 653 entries held, violations=0), and at 942b71302 0/0, same cuda-oxide rev ab2b6738, ptxas 13.3.73, driver 615.71.09, RTX 5090: 942b71302 moved it.] A lower pin only tightens the ratchet.
+generate_ds41 hc_gated_up_mma_mix_4 0 0
+generate_ds41 hc_gated_up_mma_mix_4_bf16 0 0
+generate_ds41 hc_gated_up_mma_mix_4_mxfp8 0 0
 generate_ds41 kq_gate_up_act_q4k_tiles 744 128
 generate_ds41 kq_gate_up_act_q5k_tiles 848 136
 generate_ds41 mxfp8_w8a8_gemm 0 8
@@ -469,7 +470,8 @@ generate_ds41 mxfp8_cols 0 0
 generate_ds41 mxfp8_gemv 0 0
 generate_ds41 mxfp8_gemv_ids 0 0
 generate_ds41 mxfp8_gemv_mcol 0 0
-generate_ds41 mxfp8_gemv_mcol_staged 0 0
+# PIN(2026-12-09) [provisional - backlog]: mxfp8_gemv_mcol_staged 0 -> 16 B spill, 0 -> 8 B JIT local: 942b71302 moved it (gate-ptx-spill scans on an RTX 5090, ptxas 13.3.73, driver 615.71.09, cuda-oxide rev ab2b6738: at 942b71302 rc 1, 16/8; at its parent eae0d60f2 rc 0, 0/0 [measured 2026-12-09]); verify-path only (the 4-, 7- and 8-row MXFP8 verify, not m=1 decode); cost unmeasured - a fix round reads 942b71302's `blocks_gemv_mcol_staged` walk with ncu.
+generate_ds41 mxfp8_gemv_mcol_staged 16 8
 generate_ds41 mxfp8_gemv_mcol_staged_wide 0 0
 generate_ds41 mxfp8_mma_gemm 0 0
 generate_ds41 mxfp8_tile_gemm 0 0
@@ -789,3 +791,39 @@ generate_ds41 route_cut_weights 0 0
 generate_ds41 route_resident_bias 0 0
 # PIN(2026-11-28): f32_gemv_mcol at 0/0 [measured: the gate-ptx-spill scan of this table's arch on an RTX 5090, driver 615.71.09].
 generate_ds41 f32_gemv_mcol 0 0
+# PIN(2026-12-09): best_part_1, the new entry of #1300 (735102192, 2026-12-08: the second best-logits partial kernel), at 0/0 [measured: the gate-ptx-spill scan of this table's arch at 85d1a3c19 on an RTX 5090, ptxas 13.3.73, driver 615.71.09].
+generate_ds41 best_part_1 0 0
+# PIN(2026-12-09): the 29 entries 942b71302 (v0.4.2, 2026-12-04: the Qwen4 CUDA port) added and no scan pinned (unpinned since before v0.4.5), each at 0/0 [measured: the gate-ptx-spill scan of this table's arch at 85d1a3c19 on an RTX 5090, ptxas 13.3.73, driver 615.71.09; jit_local provisional for driver 595.99.02].
+generate_ds41 bf16_gemv_1col_vec 0 0
+generate_ds41 bf16_gemv_mcol_vec 0 0
+generate_ds41 ds41_ffn_handoff_8_cols 0 0
+generate_ds41 ds41_ffn_handoff_8_cols_tier 0 0
+generate_ds41 embed_rows_iq4nl 0 0
+generate_ds41 gqa_flash_seg_mma_256_p8_sel 0 0
+generate_ds41 gqa_flash_seg_mma_256_p8_sel_q8 0 0
+generate_ds41 gqa_flash_seg_mma_256_p8_sel_seqs 0 0
+generate_ds41 gqa_prefill_flash_256_p8_sel 0 0
+generate_ds41 gqa_prefill_flash_256_p8_sel_gated 0 0
+generate_ds41 gqa_prefill_flash_256_p8_sel_gated_q8 0 0
+generate_ds41 gqa_prefill_flash_256_p8_sel_q8 0 0
+generate_ds41 hc_gated_down_4x256 0 0
+generate_ds41 hc_gated_down_bf16_4x256 0 0
+generate_ds41 hc_gated_up_mix_4x256 0 0
+generate_ds41 hc_gated_up_mix_bf16_1col_256 0 0
+generate_ds41 hc_gated_up_mix_bf16_4x256 0 0
+generate_ds41 ple_gate_2048 0 0
+generate_ds41 q38_card_tier_acc_8 0 0
+generate_ds41 q38_card_tier_acc_bf16_8 0 0
+generate_ds41 q38_card_tier_shared_add_8 0 0
+generate_ds41 q38_hc_stream_mean_bf16 0 0
+generate_ds41 q38_hc_stream_mean_f32 0 0
+generate_ds41 q8_0_gemv_mcol_staged 0 0
+generate_ds41 q8_0_gemv_mcol_staged_wide 0 0
+generate_ds41 qwen35moe_router_fused_bf16 0 0
+generate_ds41 qwen35moe_router_fused_bf16_mma 0 0
+generate_ds41 qwen35moe_router_logits_bf16 0 0
+generate_ds41 qwen35moe_router_logits_bf16_mma 0 0
+# PIN(2026-12-09): card_slot_expert_norm, the per-expert norm kernel of 10b79c31e (2026-12-05, the Ergo expert leg on the card), at 0/0 [measured: as the entries above].
+generate_ds41 card_slot_expert_norm 0 0
+# PIN(2026-12-09): head_norm_rope_norm_append_ring, the Ergo attention's head norm + NORM-pair rotation + ring append of e2a38f474 (2026-12-05), at 0/0 [measured: as the entries above].
+generate_ds41 head_norm_rope_norm_append_ring 0 0
