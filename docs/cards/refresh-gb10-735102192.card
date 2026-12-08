@@ -1,0 +1,16 @@
+# Refresh DGX Spark (GB10 128 GB unified) serving-defaults numbers at main 735102192 (post-PRs #1275-#1300):
+# Qwen3.8-Flash-Next (FP4-Local, NVFP4, UD-Q4_K_XL) and Qwen4-35B-A3B (UD-Q4_K_XL, NVFP4), two rounds, D = 512, 4096.
+kind: baseline
+question: What prompt and decode rates do Qwen3.8-Flash-Next and Qwen4-35B-A3B serve at the serving defaults
+  on the DGX Spark (GB10) at main 735102192?
+term: tg tok/s @ n=128, depth 512, Qwen3.8-Flash-Next FP4-Local, bloomery-serve at the serving defaults (no
+  --ctx-size), GB10 128 GB unified
+unit: tok/s
+predict: 44..64
+condition: quiet DGX Spark (GB10, driver 580.178.04, nvidia-smi empty at start), BLOOMERY_BOX_LOCAL=1,
+  tools/release/sitting.sh --binary tree --no-tape --keep-going at 735102192, two rounds, D=512,4096
+reason: 13282c88b baseline measured Qwen3.8-Flash-Next FP4-Local tg512 = 53.59 tok/s at the serving defaults
+  on this Spark; band 44..64 covers +-20% draft variance [derived]
+decide-in: update README.md and docs/numbers.md DGX Spark numbers with the measured means and conditions
+decide-below: inspect plan record (card_experts, draft, MemAvailable) and witness blocks before publishing
+decide-above: inspect draft accept counts and witness blocks before crediting the gain in README.md
