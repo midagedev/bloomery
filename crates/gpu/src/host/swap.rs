@@ -5651,7 +5651,11 @@ fn lent(slots: &SlotMap, lend: bool, layer: usize, id: u32) -> bool {
 
 /// The machine's one decision whether the host serves layer `layer`'s
 /// expert `id`, sent to the host at `site`, from resident pages, made on the
-/// machine's thread for every expert it sends there: resident now, it does;
+/// machine's thread for every expert it sends there: a paged NVMe expert at a
+/// prompt call's pick or restore ([`HostSite::Pick`], [`HostSite::Restore`])
+/// is served on demand through the NVMe tier's direct-IO arena (never through
+/// the file mapping), so the engine thread does not serially pre-fill cold
+/// prompt victims; otherwise resident now, it does;
 /// else its pages are read in again ([`SwapSource::prepare_victim`]) and it
 /// is asked once more — a page the page cache let go since the load or the
 /// lane's prepare, read back at a page fault's cost once and
@@ -5668,6 +5672,9 @@ fn host_serves(
     id: u32,
     site: HostSite,
 ) -> Result<Served, GpuError> {
+    if matches!(site, HostSite::Pick { .. } | HostSite::Restore) && source.paged(layer, id) {
+        return Ok(Served::Resident);
+    }
     if source.host_resident(layer, id)? {
         return Ok(Served::Resident);
     }
@@ -6125,6 +6132,155 @@ mod tests {
         assert_eq!(
             (gone.at, gone.budget_ns, terms(&gone)),
             (LateAt::Gone, 0, 0)
+        );
+    }
+
+    /// Prompt pick and restore sites skip synchronous victim pre-fills for
+    /// experts paged by the NVMe tier (which serves them on demand via direct
+    /// I/O), while decode boundaries and non-paged experts keep checking and
+    /// preparing residency as before.
+    #[test]
+    fn host_serves_skips_paged_prompt_pick_and_restore_victims() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use super::{HostSite, Piece, Rereads, Served, SwapSource, Unresidents, host_serves};
+
+        struct FakeSource {
+            paged: bool,
+            resident: AtomicBool,
+            prepares: AtomicUsize,
+        }
+
+        impl SwapSource for FakeSource {
+            fn part_bytes(&self, _layer: usize) -> &[usize] {
+                &[4096]
+            }
+
+            fn union_tag(&self) -> Result<String, crate::GpuError> {
+                Ok("fake".to_string())
+            }
+
+            fn source(
+                &self,
+                _layer: usize,
+                _id: u32,
+                _part: usize,
+            ) -> Result<Piece<'_>, crate::GpuError> {
+                Ok(Piece {
+                    bytes: &[],
+                    transform: Transform::Identity,
+                })
+            }
+
+            fn dest(
+                &self,
+                _layer: usize,
+                _part: usize,
+                _slot: u32,
+            ) -> Result<cuda_core::sys::CUdeviceptr, crate::GpuError> {
+                Ok(0)
+            }
+
+            fn prepare_victim(&self, _layer: usize, _id: u32) -> Result<(), crate::GpuError> {
+                self.prepares.fetch_add(1, Ordering::Relaxed);
+                self.resident.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn host_resident(&self, _layer: usize, _id: u32) -> Result<bool, crate::GpuError> {
+                Ok(self.resident.load(Ordering::Relaxed))
+            }
+
+            fn paged(&self, _layer: usize, _id: u32) -> bool {
+                self.paged
+            }
+
+            fn release_host(&self, _layer: usize, _id: u32) -> Result<u64, crate::GpuError> {
+                Ok(0)
+            }
+        }
+
+        let paged = FakeSource {
+            paged: true,
+            resident: AtomicBool::new(false),
+            prepares: AtomicUsize::new(0),
+        };
+        let rereads = Rereads::default();
+        let mut unresident = Unresidents::default();
+        for site in [HostSite::Pick { admit: 7 }, HostSite::Restore] {
+            let got = host_serves(&paged, &rereads, &mut unresident, 0, 3, site).unwrap();
+            assert_eq!(
+                got,
+                Served::Resident,
+                "paged prompt victim at {site:?} is served on demand by the NVMe tier"
+            );
+        }
+        assert_eq!(
+            paged.prepares.load(Ordering::Relaxed),
+            0,
+            "paged prompt pick and restore do not serially pre-fill victims"
+        );
+        assert_eq!(
+            rereads.take().0,
+            0,
+            "skipped paged prompt victims record no reread"
+        );
+
+        // Decode boundaries still prepare paged victims as before.
+        let boundary = host_serves(
+            &paged,
+            &rereads,
+            &mut unresident,
+            0,
+            3,
+            HostSite::Boundary { admit: 7, slot: 0 },
+        )
+        .unwrap();
+        assert_eq!(
+            boundary,
+            Served::Resident,
+            "boundary victim becomes resident after prepare"
+        );
+        assert_eq!(
+            paged.prepares.load(Ordering::Relaxed),
+            1,
+            "decode boundary still prepares an unresident paged victim"
+        );
+        assert_eq!(
+            rereads.take().0,
+            1,
+            "decode boundary prepare is counted as a reread"
+        );
+
+        // Non-paged sources still prepare and count prompt pick victims.
+        let unpaged = FakeSource {
+            paged: false,
+            resident: AtomicBool::new(false),
+            prepares: AtomicUsize::new(0),
+        };
+        let pick = host_serves(
+            &unpaged,
+            &rereads,
+            &mut unresident,
+            0,
+            3,
+            HostSite::Pick { admit: 7 },
+        )
+        .unwrap();
+        assert_eq!(
+            pick,
+            Served::Resident,
+            "non-paged pick victim becomes resident after prepare"
+        );
+        assert_eq!(
+            unpaged.prepares.load(Ordering::Relaxed),
+            1,
+            "non-paged pick still prepares an unresident victim"
+        );
+        assert_eq!(
+            rereads.take().0,
+            1,
+            "non-paged pick prepare is counted as a reread"
         );
     }
 }
