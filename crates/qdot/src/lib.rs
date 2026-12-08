@@ -467,10 +467,8 @@ pub fn quantize_col(w: GgmlType, x: &[f32], out: &mut [u8]) {
             let (xblocks, _) = x.as_chunks::<256>();
             let (oblocks, _) = out.as_chunks_mut::<296>();
             if avx2 {
-                for (xb, ob) in xblocks.iter().zip(oblocks.iter_mut()) {
-                    // SAFETY: AVX2 detected just above; fixed-size block arrays.
-                    unsafe { quantize_q8k_block_avx2(xb, ob) }
-                }
+                // SAFETY: AVX2 detected just above; fixed-size block slices.
+                unsafe { quantize_q8k_col_avx2(xblocks, oblocks) }
             } else {
                 for (xb, ob) in xblocks.iter().zip(oblocks.iter_mut()) {
                     quantize_q8k_block(xb, ob);
@@ -1872,87 +1870,93 @@ unsafe fn hmax_ps(v: __m256) -> f32 {
     }
 }
 
-/// AVX2 twin of `quantize_q8k_block`, byte-identical by construction. The max
-/// pick reproduces the scalar's first-strictly-greater rule: horizontal max,
-/// then the first lane whose |v| equals it. Codes round through
+/// AVX2 twin of `quantize_q8k_block` over a whole column, byte-identical by
+/// construction. Keeping the block loop inside one `#[target_feature(enable = "avx2")]`
+/// function avoids per-block AVX2 transitions and `vzeroupper` overhead.
+///
+/// The max pick reproduces the scalar's first-strictly-greater rule: horizontal
+/// max, then the first lane whose |v| equals it. Codes round through
 /// [`v_nearest_int`] with `iscale * v` a plain `_mm256_mul_ps` — no FMA in
 /// the value path — then clamp and wrap in the scalar's `.min(127) as i8`
 /// order. The one-sided +127 clamp is dormant in-domain
 /// (|fl(iscale) * v| <= 127·(1+2^-24)² < 127.5); both encoders carry it.
 ///
 /// # Safety
-/// CPU must support AVX2; `x`/`out` are the fixed 256-value/296-byte block.
+/// CPU must support AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn quantize_q8k_block_avx2(x: &[f32; 256], out: &mut [u8; 296]) {
-    // SAFETY: AVX2 present per contract; every load lands inside the 256-value
-    // block (whole 8-lane groups, no over-read) and every store inside the
+unsafe fn quantize_q8k_col_avx2(xblocks: &[[f32; 256]], oblocks: &mut [[u8; 296]]) {
+    // SAFETY: AVX2 present per contract; every load lands inside each 256-value
+    // block (whole 8-lane groups, no over-read) and every store inside each
     // 296-byte block.
     unsafe {
         let sgn = _mm256_set1_ps(-0.0);
-        let mut m = _mm256_setzero_ps();
-        let mut unord = _mm256_setzero_ps();
-        for i in 0..32 {
-            // SAFETY: 8-lane load at 8*i <= 248, inside the block.
-            let v = _mm256_loadu_ps(x.as_ptr().add(8 * i));
-            // `max_ps` returns its second operand when either is NaN, so the
-            // accumulator goes second and `m` never holds a NaN; the NaN
-            // itself is collected in `unord` and refused below.
-            m = _mm256_max_ps(_mm256_andnot_ps(sgn, v), m);
-            unord = _mm256_or_ps(unord, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
-        }
-        let amax = hmax_ps(m);
-        if _mm256_movemask_ps(unord) != 0 || !amax.is_finite() {
-            non_finite_activation(x, "qdot");
-        }
-        if amax == 0.0 {
-            *out = [0u8; Q8K_STRIDE];
-            return;
-        }
-        // First lane whose |v| equals amax: the scalar's strict-`>` pick.
-        let amax_v = _mm256_set1_ps(amax);
-        let mut first = 256usize;
-        for i in 0..32 {
-            // SAFETY: 8-lane load at 8*i <= 248, inside the block.
-            let v = _mm256_loadu_ps(x.as_ptr().add(8 * i));
-            let eq = _mm256_cmp_ps(_mm256_andnot_ps(sgn, v), amax_v, _CMP_EQ_OQ);
-            let mask = _mm256_movemask_ps(eq) as u32;
-            if mask != 0 {
-                first = 8 * i + mask.trailing_zeros() as usize;
-                break;
-            }
-        }
-        debug_assert!(first < 256, "amax came off these lanes; one must equal it");
-        let max = x[first];
-        let iscale = -127.0f32 / max;
-        let iscale_v = _mm256_set1_ps(iscale);
         let clamp = _mm256_set1_epi32(127);
-        for g in 0..8 {
-            let mut qi = [_mm256_setzero_si256(); 4];
-            for (j, q) in qi.iter_mut().enumerate() {
-                // SAFETY: 8-lane load at 32*g + 8*j <= 248, inside the block.
-                let v = _mm256_loadu_ps(x.as_ptr().add(32 * g + 8 * j));
-                let y = _mm256_mul_ps(v, iscale_v);
-                *q = v_wrap_i8(_mm256_min_epi32(v_nearest_int(y), clamp));
+        let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        for (x, out) in xblocks.iter().zip(oblocks.iter_mut()) {
+            let mut m = _mm256_setzero_ps();
+            let mut unord = _mm256_setzero_ps();
+            for i in 0..32 {
+                // SAFETY: 8-lane load at 8*i <= 248, inside the block.
+                let v = _mm256_loadu_ps(x.as_ptr().add(8 * i));
+                // `max_ps` returns its second operand when either is NaN, so the
+                // accumulator goes second and `m` never holds a NaN; the NaN
+                // itself is collected in `unord` and refused below.
+                m = _mm256_max_ps(_mm256_andnot_ps(sgn, v), m);
+                unord = _mm256_or_ps(unord, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
             }
-            // In-order i32 -> i8: two packs plus the 32-lane fixup; lanes are
-            // already in i8 range, so the saturating packs are identity.
-            let p0 = _mm256_packs_epi32(qi[0], qi[1]);
-            let p1 = _mm256_packs_epi32(qi[2], qi[3]);
-            let c = _mm256_packs_epi16(p0, p1);
-            let c = _mm256_permutevar8x32_epi32(c, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
-            // SAFETY: 32-byte store at 8 + 32*g <= 232, inside the codes span.
-            _mm256_storeu_si256(out.as_mut_ptr().add(8 + 32 * g) as *mut __m256i, c);
-            // i32 sums of codes 16j..16j+16 off the wrapped lanes; exact in
-            // any order at these magnitudes, then the scalar's `as i16`.
-            let slo = hsum_i32(_mm256_add_epi32(qi[0], qi[1]));
-            let shi = hsum_i32(_mm256_add_epi32(qi[2], qi[3]));
-            let base = 264 + 4 * g;
-            out[base..base + 2].copy_from_slice(&(slo as i16).to_le_bytes());
-            out[base + 2..base + 4].copy_from_slice(&(shi as i16).to_le_bytes());
+            let amax = hmax_ps(m);
+            if _mm256_movemask_ps(unord) != 0 || !amax.is_finite() {
+                non_finite_activation(x, "qdot");
+            }
+            if amax == 0.0 {
+                *out = [0u8; Q8K_STRIDE];
+                continue;
+            }
+            // First lane whose |v| equals amax: the scalar's strict-`>` pick.
+            let amax_v = _mm256_set1_ps(amax);
+            let mut first = 256usize;
+            for i in 0..32 {
+                // SAFETY: 8-lane load at 8*i <= 248, inside the block.
+                let v = _mm256_loadu_ps(x.as_ptr().add(8 * i));
+                let eq = _mm256_cmp_ps(_mm256_andnot_ps(sgn, v), amax_v, _CMP_EQ_OQ);
+                let mask = _mm256_movemask_ps(eq) as u32;
+                if mask != 0 {
+                    first = 8 * i + mask.trailing_zeros() as usize;
+                    break;
+                }
+            }
+            debug_assert!(first < 256, "amax came off these lanes; one must equal it");
+            let max = x[first];
+            let iscale = -127.0f32 / max;
+            let iscale_v = _mm256_set1_ps(iscale);
+            for g in 0..8 {
+                let mut qi = [_mm256_setzero_si256(); 4];
+                for (j, q) in qi.iter_mut().enumerate() {
+                    // SAFETY: 8-lane load at 32*g + 8*j <= 248, inside the block.
+                    let v = _mm256_loadu_ps(x.as_ptr().add(32 * g + 8 * j));
+                    let y = _mm256_mul_ps(v, iscale_v);
+                    *q = v_wrap_i8(_mm256_min_epi32(v_nearest_int(y), clamp));
+                }
+                // In-order i32 -> i8: two packs plus the 32-lane fixup; lanes are
+                // already in i8 range, so the saturating packs are identity.
+                let p0 = _mm256_packs_epi32(qi[0], qi[1]);
+                let p1 = _mm256_packs_epi32(qi[2], qi[3]);
+                let c = _mm256_packs_epi16(p0, p1);
+                let c = _mm256_permutevar8x32_epi32(c, perm);
+                // SAFETY: 32-byte store at 8 + 32*g <= 232, inside the codes span.
+                _mm256_storeu_si256(out.as_mut_ptr().add(8 + 32 * g) as *mut __m256i, c);
+                // i32 sums of codes 16j..16j+16 off the wrapped lanes; exact in
+                // any order at these magnitudes, then the scalar's `as i16`.
+                let slo = hsum_i32(_mm256_add_epi32(qi[0], qi[1]));
+                let shi = hsum_i32(_mm256_add_epi32(qi[2], qi[3]));
+                let base = 264 + 4 * g;
+                out[base..base + 2].copy_from_slice(&(slo as i16).to_le_bytes());
+                out[base + 2..base + 4].copy_from_slice(&(shi as i16).to_le_bytes());
+            }
+            out[0..4].copy_from_slice(&f32::to_le_bytes(1.0 / iscale));
+            out[4..8].fill(0);
         }
-        out[0..4].copy_from_slice(&f32::to_le_bytes(1.0 / iscale));
-        out[4..8].fill(0);
     }
 }
 
@@ -11433,6 +11437,12 @@ unsafe fn q_nope2_cells_avx2_inner(
 /// half onto lower, `movehl`, `movehdup`). Without AVX2+FMA the same lanes run
 /// one value at a time, `mul_add` for each fused add: the same bits. `None`
 /// when `k` is 0 or not a multiple of 8; the caller keeps its scalar loop for that.
+/// Whether [`dot_f32`] accepts a dot product of length `k`.
+#[must_use]
+pub fn has_dot_f32(k: usize) -> bool {
+    k > 0 && k.is_multiple_of(8)
+}
+
 pub fn dot_f32(wrow: &[u8], x: &[f32]) -> Option<f32> {
     assert_eq!(
         wrow.len(),

@@ -1169,14 +1169,34 @@ fn serve_resolved(
         }
     }
     let t_sum = if lvl > 0 { Some(Instant::now()) } else { None };
-    for (&(e, w), d) in experts.iter().zip(&downs[..n]) {
-        match run.post {
-            Some(post) => post.add_normed(out, e, w, d.col(0)),
-            None => {
-                for (o, &dv) in out.iter_mut().zip(d.col(0)) {
-                    *o += w * dv;
+    if let Some(post) = run.post {
+        for (&(e, w), d) in experts.iter().zip(&downs[..n]) {
+            post.add_normed(out, e, w, d.col(0));
+        }
+    } else if n == 1 {
+        let w = experts[0].1;
+        for (o, &dv) in out.iter_mut().zip(downs[0].col(0)) {
+            *o += w * dv;
+        }
+    } else if n > 1 {
+        // Strip-accumulate into `out` (which may reside in host-mapped PCIe
+        // memory) in 64-float strips: preserves exact left-to-right float
+        // addition order while reducing `out` RMW passes from `n` to 1.
+        const STRIP: usize = 64;
+        let width = out.len();
+        let mut at = 0usize;
+        while at < width {
+            let len = (width - at).min(STRIP);
+            let mut acc = [0.0f32; STRIP];
+            acc[..len].copy_from_slice(&out[at..at + len]);
+            for (&(_, w), d) in experts.iter().zip(&downs[..n]) {
+                let row = &d.col(0)[at..at + len];
+                for (a, &dv) in acc[..len].iter_mut().zip(row) {
+                    *a += w * dv;
                 }
             }
+            out[at..at + len].copy_from_slice(&acc[..len]);
+            at += len;
         }
     }
     if let Some(t_sum) = t_sum {

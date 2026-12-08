@@ -50,9 +50,7 @@ use super::{
     quantize_q82x4_col,
 };
 #[cfg(target_arch = "x86_64")]
-use super::{
-    hsum_float_8, lut4_codes, q2k_values, quantize_q8k_block_avx2, quantize_q82x4_col_avx2,
-};
+use super::{hsum_float_8, lut4_codes, q2k_values, quantize_q8k_col_avx2, quantize_q82x4_col_avx2};
 
 /// What a type is on the host.
 ///
@@ -229,13 +227,13 @@ impl Entry {
             HostAct::Q8K => {
                 let (xblocks, _) = x.as_chunks::<256>();
                 let (oblocks, _) = out.as_chunks_mut::<Q8K_STRIDE>();
+                #[cfg(target_arch = "x86_64")]
+                if avx2 {
+                    // SAFETY: AVX2 was detected above.
+                    unsafe { quantize_q8k_col_avx2(xblocks, oblocks) };
+                    return;
+                }
                 for (xb, ob) in xblocks.iter().zip(oblocks.iter_mut()) {
-                    #[cfg(target_arch = "x86_64")]
-                    if avx2 {
-                        // SAFETY: AVX2 was detected above.
-                        unsafe { quantize_q8k_block_avx2(xb, ob) };
-                        continue;
-                    }
                     quantize_q8k_block(xb, ob);
                 }
             }

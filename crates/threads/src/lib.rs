@@ -149,6 +149,9 @@ pub struct Pool {
     /// First panic caught in the current job, replayed to the caller once
     /// every participant has arrived.
     panic: Mutex<Option<Box<dyn Any + Send>>>,
+    /// Set by any participant that catches a panic so the common panic-free
+    /// dispatch skips locking `panic`.
+    has_panic: AtomicBool,
     /// Workers that have taken their starting `seen` snapshot. `pool()` does
     /// not return until this reaches the worker count, so no dispatch can
     /// race a starting worker: a worker whose first `seq` load happens after
@@ -385,10 +388,17 @@ impl Pool {
         let own = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(start..end)));
 
         // Wait for the workers: spin first (they are usually already done or
-        // mid-chunk), then park on cv_done.
+        // mid-chunk), then park on cv_done. A monotonic `cursor` avoids
+        // re-polling finished workers, and `Acquire` suffices in the spin loop
+        // (`SeqCst` is kept in the rare park recheck below).
         let mut spins = self.spin;
+        let mut cursor = 0usize;
+        let nworkers = self.done.len();
         loop {
-            if self.all_done(cur) {
+            while cursor < nworkers && self.done[cursor].0.load(Ordering::Acquire) == cur {
+                cursor += 1;
+            }
+            if cursor == nworkers {
                 break;
             }
             if spins > 0 {
@@ -410,12 +420,17 @@ impl Pool {
             if cell.is_none() {
                 *cell = Some(p);
             }
+            self.has_panic.store(true, Ordering::Relaxed);
         }
         // SAFETY of the resume: every worker has arrived (remaining == 0), so
         // none is still inside `f`; replaying the panic with the dispatch
         // lock released (a poisoned `dispatch` is recovered via into_inner)
         // leaves the pool in a consistent, reusable state.
-        let first = self.panic.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let first = if self.has_panic.swap(false, Ordering::Relaxed) {
+            self.panic.lock().unwrap_or_else(|e| e.into_inner()).take()
+        } else {
+            None
+        };
         drop(_dispatch);
         if let Some(p) = first {
             std::panic::resume_unwind(p);
@@ -466,6 +481,7 @@ impl Pool {
             cv_work: Condvar::new(),
             cv_done: Condvar::new(),
             panic: Mutex::new(None),
+            has_panic: AtomicBool::new(false),
             ready: AtomicUsize::new(0),
             dispatches: AtomicUsize::new(0),
             dispatcher_parks: AtomicUsize::new(0),
@@ -581,6 +597,7 @@ impl Pool {
                 if cell.is_none() {
                     *cell = Some(p);
                 }
+                self.has_panic.store(true, Ordering::Relaxed);
             }
             self.done[t].0.store(seen, Ordering::SeqCst);
             if self.dispatcher_parked.load(Ordering::SeqCst) {
