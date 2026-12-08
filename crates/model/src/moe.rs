@@ -1968,13 +1968,6 @@ fn serve_batched<'w>(
         let from = g.checked_sub(1).map_or(0, |p| ends[p]);
         from..ends[g]
     };
-    let whole = UnionCall::new(plan.view(), stacks, x, run.form)?
-        .spread_over(run.lanes)
-        .post_normed(run.post)
-        .expert_input(run.input, scales)?;
-    let mut xqs = whole.quantize_batched(xq, xq_up, passes);
-    slot.clear();
-    slot.resize(plan.n(), 0);
     let claim_of = |g: usize| {
         if g < cut.host + cut.keep {
             Claim::Keep
@@ -1982,6 +1975,8 @@ fn serve_batched<'w>(
             Claim::Transient
         }
     };
+    // Issue the first arena batch's NVMe prefetch ahead of input quantization
+    // so drive reads overlap with `quantize_batched` on every layer.
     let mut pending = Some(tier.slots.prefetch_pinned(
         tier.layer,
         &ids[span(cut.host)],
@@ -1989,6 +1984,13 @@ fn serve_batched<'w>(
         1,
         None,
     )?);
+    let whole = UnionCall::new(plan.view(), stacks, x, run.form)?
+        .spread_over(run.lanes)
+        .post_normed(run.post)
+        .expert_input(run.input, scales)?;
+    let mut xqs = whole.quantize_batched(xq, xq_up, passes);
+    slot.clear();
+    slot.resize(plan.n(), 0);
     let mut base = 0;
     for g in 0..ends.len() {
         let mut pin = None;

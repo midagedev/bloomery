@@ -175,6 +175,43 @@ pub enum DirectPart {
     BlockScales,
 }
 
+/// One part request for [`NvTier::read_direct_parts`]: names a stack, file
+/// slice, transform, and disjoint destination slice in the staging buffer.
+pub struct DirectPartReq<'a> {
+    /// Routed stack tensor name as recorded by the arena.
+    pub stack: &'a str,
+    /// Which run of the stack to read.
+    pub part: DirectPart,
+    /// Transform applied from file bytes into `dst`.
+    pub transform: Transform,
+    /// Destination slice in the pinned staging buffer.
+    pub dst: &'a mut [u8],
+    /// Set to `true` by [`NvTier::read_direct_parts`] when the arena owns
+    /// `stack` and populated `dst`.
+    pub handled: bool,
+}
+
+struct StageUnit {
+    file: Arc<DirectFile>,
+    run: Run,
+    transform: Transform,
+    dst_ptr: *mut u8,
+    dst_len: usize,
+}
+
+struct StageUnits(Vec<StageUnit>);
+
+// SAFETY: Every `StageUnit` holds a disjoint destination slice derived from
+// distinct `&mut [u8]` elements in `DirectPartReq` (Rust's aliasing rules
+// guarantee disjointness), and `NvTier::read_direct_parts` unconditionally
+// waits for `self.reader.wait(&job)` (including across panics) before
+// returning, so no reader thread can access any `dst_ptr` after the caller's
+// `&mut [u8]` borrows end.
+unsafe impl Send for StageUnits {}
+// SAFETY: Each unit index `i` in `StageUnits` is executed at most once by
+// `reader::Reader`, so no two threads ever access the same `StageUnit::dst_ptr`.
+unsafe impl Sync for StageUnits {}
+
 /// How long the tier's drop waits for the reader's threads to leave their
 /// reads.
 const READER_STOP_BOUND: Duration = Duration::from_secs(30);
@@ -2853,6 +2890,66 @@ impl NvTier {
         arena.close(layer, id, WHAT)
     }
 
+    fn resolve_direct_part(
+        arena: &LayerArena,
+        (layer, id): (usize, u32),
+        stack: &str,
+        part: DirectPart,
+        transform: Transform,
+        dst_len: usize,
+        what: &'static str,
+    ) -> Result<Option<(Arc<DirectFile>, Run)>, GpuError> {
+        let Some(row) = arena.names[..arena.rows].iter().position(|n| n == stack) else {
+            return Ok(None);
+        };
+        let range = arena.parts_of(id)[row];
+        let run = match part {
+            DirectPart::Codes => range.codes,
+            DirectPart::CodesSlice { off, len } => {
+                if off.checked_add(len).is_none_or(|end| end > range.codes.len) {
+                    return Err(GpuError::shape(
+                        what,
+                        format!(
+                            "layer {layer} expert {id} {stack}: slice [{off}, +{len}) past codes \
+                             run of {} B",
+                            range.codes.len
+                        ),
+                    ));
+                }
+                Run {
+                    shard: range.codes.shard,
+                    at: range.codes.at + off as u64,
+                    len,
+                }
+            }
+            DirectPart::BlockScales => range.scales.ok_or_else(|| {
+                GpuError::shape(
+                    what,
+                    format!("layer {layer} expert {id} {stack}: stack holds no block-scales run"),
+                )
+            })?,
+        };
+        if transform.target_len(run.len) != Some(dst_len) {
+            return Err(GpuError::shape(
+                what,
+                format!(
+                    "layer {layer} expert {id} {stack}: {} source bytes ({transform:?}) into a \
+                     slot part of {dst_len}",
+                    run.len,
+                ),
+            ));
+        }
+        Ok(Some((Arc::clone(arena.file_of(run.shard, id, row)), run)))
+    }
+
+    fn note_direct_read(&self, file: &DirectFile, len: u64) {
+        self.stats.direct_bytes.fetch_add(len, Ordering::Relaxed);
+        if !file.is_direct() {
+            self.stats.buffered_reads.fetch_add(1, Ordering::Relaxed);
+            self.stats.buffered_bytes.fetch_add(len, Ordering::Relaxed);
+        }
+    }
+
     /// Read `part` of stack `stack` for layer `layer`'s unfilled expert `id`
     /// straight from the tier's [`DirectFile`] handles, apply `transform`, and
     /// write the result into `dst`.
@@ -2884,56 +2981,119 @@ impl NvTier {
                 ),
             ));
         }
-        let Some(row) = arena.names[..arena.rows].iter().position(|n| n == stack) else {
+        let Some((file, run)) =
+            Self::resolve_direct_part(arena, (layer, id), stack, part, transform, dst.len(), WHAT)?
+        else {
             return Ok(false);
         };
-        let range = arena.parts_of(id)[row];
-        let run = match part {
-            DirectPart::Codes => range.codes,
-            DirectPart::CodesSlice { off, len } => {
-                if off.checked_add(len).is_none_or(|end| end > range.codes.len) {
-                    return Err(GpuError::shape(
-                        WHAT,
-                        format!(
-                            "layer {layer} expert {id} {stack}: slice [{off}, +{len}) past codes \
-                             run of {} B",
-                            range.codes.len
-                        ),
-                    ));
-                }
-                Run {
-                    shard: range.codes.shard,
-                    at: range.codes.at + off as u64,
-                    len,
-                }
-            }
-            DirectPart::BlockScales => range.scales.ok_or_else(|| {
-                GpuError::shape(
-                    WHAT,
-                    format!("layer {layer} expert {id} {stack}: stack holds no block-scales run"),
-                )
-            })?,
-        };
-        if transform.target_len(run.len) != Some(dst.len()) {
+        read_run_direct(&file, id, run, transform, dst, scratch)?;
+        self.note_direct_read(&file, run.len as u64);
+        Ok(true)
+    }
+
+    /// Read multiple direct parts of layer `layer`'s unfilled expert `id` in
+    /// parallel: part 0 runs inline on the caller with `scratch` while the
+    /// remaining parts fan out onto the tier's fill reader ([`reader::Kind::Stage`]).
+    ///
+    /// Sets `req.handled = true` for every request whose stack the arena owns
+    /// and leaves `handled = false` for host-segment ids or stacks outside the
+    /// arena so the caller can fall back to the mapping per part.
+    pub fn read_direct_parts(
+        &self,
+        (layer, id): (usize, u32),
+        reqs: &mut [DirectPartReq<'_>],
+        scratch: &mut DirectScratch,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "NvTier::read_direct_parts";
+        let arena = self.arena_of(layer, WHAT)?;
+        if arena.host.contains(&id) {
+            return Ok(());
+        }
+        if id >= arena.n_expert {
             return Err(GpuError::shape(
                 WHAT,
                 format!(
-                    "layer {layer} expert {id} {stack}: {} source bytes ({transform:?}) into a \
-                     slot part of {}",
-                    run.len,
-                    dst.len()
+                    "layer {layer} expert {id} is past the {} experts",
+                    arena.n_expert
                 ),
             ));
         }
-        let file = arena.file_of(run.shard, id, row);
-        read_run_direct(file, id, run, transform, dst, scratch)?;
-        let len = run.len as u64;
-        self.stats.direct_bytes.fetch_add(len, Ordering::Relaxed);
-        if !file.is_direct() {
-            self.stats.buffered_reads.fetch_add(1, Ordering::Relaxed);
-            self.stats.buffered_bytes.fetch_add(len, Ordering::Relaxed);
+        let mut units = Vec::with_capacity(reqs.len());
+        for req in reqs.iter_mut() {
+            if let Some((file, run)) = Self::resolve_direct_part(
+                arena,
+                (layer, id),
+                req.stack,
+                req.part,
+                req.transform,
+                req.dst.len(),
+                WHAT,
+            )? {
+                req.handled = true;
+                units.push(StageUnit {
+                    file,
+                    run,
+                    transform: req.transform,
+                    dst_ptr: req.dst.as_mut_ptr(),
+                    dst_len: req.dst.len(),
+                });
+            }
         }
-        Ok(true)
+        if units.is_empty() {
+            return Ok(());
+        }
+        if units.len() == 1 {
+            let u = &units[0];
+            // SAFETY: `u.dst_ptr` and `u.dst_len` came from a unique `&mut [u8]`
+            // in `reqs`, which remains live and unaliased for this call.
+            let slice = unsafe { std::slice::from_raw_parts_mut(u.dst_ptr, u.dst_len) };
+            read_run_direct(&u.file, id, u.run, u.transform, slice, scratch)?;
+            self.note_direct_read(&u.file, u.run.len as u64);
+            return Ok(());
+        }
+        let first = units.remove(0);
+        let rest = Arc::new(StageUnits(units));
+        let rest_job = Arc::clone(&rest);
+        let job = self.reader.submit(reader::Job::new(
+            reader::Kind::Stage,
+            rest_job.0.len(),
+            move |idx| {
+                thread_local! {
+                    static STAGE_SCRATCH: std::cell::RefCell<DirectScratch> =
+                        std::cell::RefCell::new(DirectScratch::default());
+                }
+                let u = &rest_job.0[idx];
+                // SAFETY: Each unit index `idx` runs at most once on the reader
+                // pool, targets a disjoint slice of `reqs`, and `read_direct_parts`
+                // waits for `job` to finish before returning.
+                let slice = unsafe { std::slice::from_raw_parts_mut(u.dst_ptr, u.dst_len) };
+                STAGE_SCRATCH.with(|cell| {
+                    let mut buf = cell.borrow_mut();
+                    read_run_direct(&u.file, id, u.run, u.transform, slice, &mut buf)
+                })
+            },
+        ))?;
+        let first_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `first` was removed from `units`, so its destination slice
+            // is disjoint from every slice in `rest` and remains live until return.
+            let slice = unsafe { std::slice::from_raw_parts_mut(first.dst_ptr, first.dst_len) };
+            read_run_direct(&first.file, id, first.run, first.transform, slice, scratch)
+        }));
+        let waited = self.reader.wait(&job);
+        let first_res = match first_res {
+            Ok(r) => r,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        if first_res.is_ok() {
+            self.note_direct_read(&first.file, first.run.len as u64);
+        }
+        if waited.is_ok() {
+            for u in &rest.0 {
+                self.note_direct_read(&u.file, u.run.len as u64);
+            }
+        }
+        first_res?;
+        waited.map(|_| ()).map_err(|f| f.error)
     }
 
     /// Layer `layer`'s expert `id` went to the card: its slot is freed — the
@@ -8402,6 +8562,70 @@ pub(super) mod tests {
         assert!(tier.slot_filled(LAYER, 1), "LRU skips the pinned slot");
         tier.end_direct_read(LAYER, 1, pinned).unwrap();
         assert_eq!(tier.stats().slot_reads, 1, "one filled slot read counted");
+
+        // Multi-part parallel direct staging across `NvTier::reader` (`Kind::Stage`)
+        // matches all three stacks bit-for-bit, leaves unknown stacks unhandled,
+        // and does not pollute step/prompt/victim reader counters.
+        let before_bytes = tier.stats().direct_bytes;
+        let before_reader = tier.reader_stats();
+        let mut p0 = vec![0u8; CARD_LEN];
+        let mut p1 = vec![0u8; CARD_LEN];
+        let mut p2 = vec![0u8; CARD_LEN];
+        let mut unknown = vec![0u8; 4];
+        let mut reqs = [
+            super::DirectPartReq {
+                stack: "blk.1.ffn_gate_exps.weight",
+                part: super::DirectPart::Codes,
+                transform: super::Transform::Identity,
+                dst: &mut p0,
+                handled: false,
+            },
+            super::DirectPartReq {
+                stack: "blk.1.ffn_up_exps.weight",
+                part: super::DirectPart::Codes,
+                transform: super::Transform::Identity,
+                dst: &mut p1,
+                handled: false,
+            },
+            super::DirectPartReq {
+                stack: "blk.1.ffn_down_exps.weight",
+                part: super::DirectPart::Codes,
+                transform: super::Transform::Identity,
+                dst: &mut p2,
+                handled: false,
+            },
+            super::DirectPartReq {
+                stack: "blk.1.unknown.weight",
+                part: super::DirectPart::Codes,
+                transform: super::Transform::Identity,
+                dst: &mut unknown,
+                handled: false,
+            },
+        ];
+        tier.read_direct_parts((LAYER, 3), &mut reqs, &mut buf)
+            .unwrap();
+        assert!(
+            reqs[0].handled && reqs[1].handled && reqs[2].handled && !reqs[3].handled,
+            "owned stacks are marked handled and unknown stacks stay unhandled"
+        );
+        for (row, got) in [&p0, &p1, &p2].into_iter().enumerate() {
+            let want = &card_bytes(row)[card_at(row, 3)..card_at(row, 3) + CARD_LEN];
+            assert_eq!(
+                got.as_slice(),
+                want,
+                "parallel direct read matches row {row} bytes"
+            );
+        }
+        assert_eq!(
+            tier.stats().direct_bytes - before_bytes,
+            (PARTS * CARD_LEN) as u64,
+            "parallel direct read accounts all three parts' bytes"
+        );
+        assert_eq!(
+            tier.reader_stats(),
+            before_reader,
+            "Kind::Stage reads do not alter step/prompt/victim reader counters"
+        );
     }
 
     /// Multi-chunk direct reads across the 2 MiB chunk boundary with non-zero
