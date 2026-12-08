@@ -312,7 +312,7 @@ mod cli {
                 ),
             ));
         }
-        if split.architecture() == Some(ink2::ARCH) {
+        if ink2::is_arch(split.architecture()) {
             return ink2::open(a, model, file, listener);
         }
         if let Some(w) = a.mx8 {
@@ -362,6 +362,11 @@ mod cli {
             &judged,
         )
         .map_err(|e| e.to_string())?;
+        if session.trust_tier() == model::arch::TrustTier::CapabilityMatched {
+            eprintln!(
+                "metal: trust=capability-matched (arch={arch} admitted by GGUF capabilities; no family gate verified its output)"
+            );
+        }
         // The session holds its own buffers: the file's mapping is not kept for the run.
         drop(file);
         let checkpoints = match session.checkpoint_every() {
@@ -456,8 +461,8 @@ mod cli {
         use bloomery_metal::MetalDevice;
         use bloomery_metal::agent::cacheid;
         use bloomery_metal::agent::refuse::Refusal;
-        pub use bloomery_metal::arch::inkling2::ARCH;
         use bloomery_metal::arch::inkling2::Session;
+        pub use bloomery_metal::arch::inkling2::{ARCH, is_arch};
         use bloomery_metal::kernels::NvfpLayout;
         use bloomery_metal::model_arg::{self, Model};
         use model_hf::ModelFile;

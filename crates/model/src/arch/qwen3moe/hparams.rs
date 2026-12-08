@@ -53,6 +53,8 @@ pub struct Hparams {
 /// How the rope pairs a head's values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RopeMode {
+    /// Value `2i` rotates with value `2i + 1` (`LLAMA_ROPE_TYPE_NORM`).
+    Norm,
     /// Value `i` rotates with value `i + dims/2` — `LLAMA_ROPE_TYPE_NEOX`,
     /// ik's rope type for this architecture (`llama_rope_type`,
     /// llama.cpp:9737, 9765).
@@ -102,6 +104,14 @@ impl Hparams {
     /// Read the file's hyperparameters, refusing every value this chain does
     /// not run. Load-time only.
     pub fn read(split: &Split) -> Result<Hparams, PlacementError> {
+        Self::read_with_rope(split, RopeMode::Neox)
+    }
+
+    /// Read a plain Softmax-MoE file's hyperparameters with explicit RoPE pairing.
+    pub(crate) fn read_with_rope(
+        split: &Split,
+        pairing: RopeMode,
+    ) -> Result<Hparams, PlacementError> {
         let n_layer = meta_usize(split, "block_count")?;
         let n_embd = meta_usize(split, "embedding_length")?;
         let n_head = meta_usize(split, "attention.head_count")?;
@@ -133,7 +143,7 @@ impl Hparams {
             n_head,
             n_head_kv,
             head_dim: key,
-            rope: Rope::read(split, key)?,
+            rope: Rope::read(split, key, pairing)?,
             rms_eps: meta_f32(split, "attention.layer_norm_rms_epsilon")?,
             n_vocab: n_vocab(split)?,
             n_ctx_train: meta_usize(split, "context_length")?,
@@ -149,7 +159,7 @@ impl Hparams {
 }
 
 impl Rope {
-    fn read(split: &Split, head_dim: usize) -> Result<Rope, PlacementError> {
+    fn read(split: &Split, head_dim: usize, mode: RopeMode) -> Result<Rope, PlacementError> {
         let dims = optional_usize(split, "rope.dimension_count")?.unwrap_or(head_dim);
         if dims != head_dim {
             return Err(metadata(
@@ -160,7 +170,7 @@ impl Rope {
         }
         plain_rope(split)?;
         Ok(Rope {
-            mode: RopeMode::Neox,
+            mode,
             base: meta_f32(split, "rope.freq_base")?,
             dims,
         })

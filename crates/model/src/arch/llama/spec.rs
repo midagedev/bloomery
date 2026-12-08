@@ -15,7 +15,7 @@ use models::{
 
 use super::hparams::{Hparams, RopeMode as HpRopeMode};
 use super::roles;
-use crate::arch::{Read, chat_from_template, names, spec_u32, spm_pre_default};
+use crate::arch::{Read, TrustTier, chat_from_template, names, spec_u32, spm_pre_default};
 use crate::placement::{ModelTensors, PlacementError};
 
 /// `split`'s description and roles, and the defaults the key reads took:
@@ -23,12 +23,21 @@ use crate::placement::{ModelTensors, PlacementError};
 /// string is the architecture of several model families, so the chat surface's
 /// parsers are the ones the file's template teaches (`chat_from_template`).
 pub fn read(split: &Split) -> Result<Read, PlacementError> {
-    read_family(split, Family::LLAMA)
+    read_family(split, Family::LLAMA, TrustTier::Verified)
 }
 
 /// [`read`] for a `qwen3` file: the same trunk at Qwen3's family facts.
 pub fn read_qwen3(split: &Split) -> Result<Read, PlacementError> {
-    read_family(split, Family::QWEN3)
+    read_family(split, Family::QWEN3, TrustTier::Verified)
+}
+
+/// Capability-matched dense GQA read for an unregistered dialect with known RoPE pairing.
+pub(crate) fn read_generic(split: &Split, pairing: HpRopeMode) -> Result<Read, PlacementError> {
+    let family = match pairing {
+        HpRopeMode::Norm => Family::LLAMA,
+        HpRopeMode::Neox => Family::QWEN3,
+    };
+    read_family(split, family, TrustTier::CapabilityMatched)
 }
 
 /// One family of this reader: the description's architecture and the rope
@@ -50,7 +59,7 @@ impl Family {
 }
 
 /// The body of [`read`] and [`read_qwen3`], at `family`'s facts.
-fn read_family(split: &Split, family: Family) -> Result<Read, PlacementError> {
+fn read_family(split: &Split, family: Family, trust: TrustTier) -> Result<Read, PlacementError> {
     let hp = Hparams::read(split, family.pairing)?;
     let tensors = roles::classify(split, &hp)?;
     let chat = chat_from_template(split)?;
@@ -61,6 +70,7 @@ fn read_family(split: &Split, family: Family) -> Result<Read, PlacementError> {
         spec,
         tensors,
         defaults,
+        trust,
     })
 }
 

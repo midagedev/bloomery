@@ -24,6 +24,7 @@ pub mod flint;
 pub mod gemma_embedding;
 pub mod gemma_embedding2;
 mod gemma_encoder;
+pub mod generic;
 pub mod glm5next;
 pub mod hy4;
 pub mod hybrid;
@@ -53,16 +54,43 @@ mod stems;
 /// caller names one crate for the model and its description.
 pub use models;
 
-/// `split`'s [`ModelSpec`] by its family's reader ([`registry::ROWS`]), with every tensor's role:
-/// what the coverage check ([`coverage::check`]) and the programs read. An
-/// architecture no reader here reads is [`ModelError::UnknownArchitecture`]
-/// with the string the file held. `deepseek2` has no reader.
+/// How a model file was admitted by [`spec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustTier {
+    /// Matched an explicit architecture row in [`registry::ROWS`].
+    Verified,
+    /// Unregistered `general.architecture` admitted by strict GGUF capability inspection ([`generic`]).
+    CapabilityMatched,
+    /// Refused by reader, plan, or kernel checks.
+    Refused,
+}
+
+impl TrustTier {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TrustTier::Verified => "verified",
+            TrustTier::CapabilityMatched => "capability-matched",
+            TrustTier::Refused => "refused",
+        }
+    }
+}
+
+/// `split`'s [`ModelSpec`] by its family's reader ([`registry::ROWS`]) or, for
+/// an unregistered standard GGUF dialect, the capability-driven fallback reader
+/// ([`generic::try_read`]), with every tensor's role: what the coverage check
+/// ([`coverage::check`]) and the programs read. An architecture no reader here
+/// reads is [`ModelError::UnknownArchitecture`] with the string the file held.
+/// `deepseek2` has no reader.
 pub fn spec(split: &Split) -> Result<Read, ModelError> {
     match reader_of(split) {
         Some(read) => read(split).map_err(ModelError::from),
-        None => Err(ModelError::UnknownArchitecture(
-            split.architecture().unwrap_or("<missing>").to_string(),
-        )),
+        None => match generic::try_read(split) {
+            Some(res) => res.map_err(ModelError::from),
+            None => Err(ModelError::UnknownArchitecture(
+                split.architecture().unwrap_or("<missing>").to_string(),
+            )),
+        },
     }
 }
 
@@ -73,10 +101,13 @@ pub fn spec(split: &Split) -> Result<Read, ModelError> {
 pub fn spec_placed(split: &Split) -> Result<Read, PlacementError> {
     match reader_of(split) {
         Some(read) => read(split),
-        None => Err(architecture_is(&format!(
-            "{:?}; no reader here reads it",
-            split.architecture().unwrap_or("<missing>")
-        ))),
+        None => match generic::try_read(split) {
+            Some(res) => res,
+            None => Err(architecture_is(&format!(
+                "{:?}; no reader here reads it",
+                split.architecture().unwrap_or("<missing>")
+            ))),
+        },
     }
 }
 
@@ -88,13 +119,15 @@ fn reader_of(split: &Split) -> Option<registry::Reader> {
         .and_then(|row| row.read)
 }
 
-/// A reader's output: the description, the roles, and the keys it took a
-/// default for (each with its value and the line that sets it).
+/// A reader's output: the description, the roles, the keys it took a
+/// default for (each with its value and the line that sets it), and its
+/// [`TrustTier`].
 #[derive(Debug)]
 pub struct Read {
     pub spec: ModelSpec,
     pub tensors: ModelTensors,
     pub defaults: Vec<String>,
+    pub trust: TrustTier,
 }
 
 /// The architecture string of the DSpark draft file ([`dspark`]). It is not an
@@ -127,7 +160,7 @@ pub const GLM5_NEXT_LLAMA_CPP: &str = "glm5-next";
 /// renamed loop keys and stems (`loop.start/end/count`, `blk.N.loop_msg_query`): the same model
 /// and program as the unsloth files' `inkling2`, read by the [`inkling2`] module under either
 /// string.
-pub const INKLING2_LOOP: &str = "inkling2_loop";
+pub use models::INKLING2_LOOP;
 
 /// Which of the [`deepseek41`] module's models `split` holds, by its
 /// `general.architecture`; any other string is an error naming it.

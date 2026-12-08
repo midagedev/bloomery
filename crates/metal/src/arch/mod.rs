@@ -54,6 +54,13 @@ pub const FAMILIES: &[Takes] = &[
         image: true,
         cache: false,
     },
+    Takes {
+        arch: inkling2::ARCH_LOOP,
+        draft: false,
+        mx8: true,
+        image: false,
+        cache: true,
+    },
 ];
 
 /// What the session every other architecture string goes to takes: a draft, and no MXFP8 coda, no
@@ -92,7 +99,9 @@ pub fn fit_at(
     free: u64,
 ) -> Result<Fits, Unfit> {
     match split.architecture() {
-        Some(inkling2::ARCH) => inkling2::plan::fit_at(split, model, asked, cap, free),
+        Some(inkling2::ARCH | inkling2::ARCH_LOOP) => {
+            inkling2::plan::fit_at(split, model, asked, cap, free)
+        }
         Some(qwen4exp::ARCH) => qwen4exp::plan::fit_at(split, model, asked, cap, free),
         _ => qwen3moe::plan::fit_at(split, model, asked, cap, free),
     }
@@ -138,8 +147,10 @@ mod tests {
     /// returns the first row for every string.
     #[test]
     fn a_file_takes_the_flags_of_the_family_its_architecture_names() {
-        let ink = takes(Some(inkling2::ARCH));
-        assert_eq!((ink.draft, ink.mx8), (false, true));
+        for arch in [inkling2::ARCH, inkling2::ARCH_LOOP] {
+            let ink = takes(Some(arch));
+            assert_eq!((ink.draft, ink.mx8), (false, true), "{arch}");
+        }
         for arch in [Some("qwen35moe"), Some("qwen3moe"), Some("llama"), None] {
             let other = takes(arch);
             assert_eq!((other.draft, other.mx8), (true, false), "{arch:?}");

@@ -14,7 +14,7 @@ use models::{
 
 use super::hparams::{Hparams, RopeMode as HpRopeMode, Score as HpScore};
 use super::{names, roles};
-use crate::arch::{Read, chat_of, spec_u32};
+use crate::arch::{Read, TrustTier, chat_from_template, chat_of, spec_u32};
 use crate::placement::{ModelTensors, PlacementError};
 
 /// `split`'s description and roles: [`Hparams::read`], then
@@ -30,6 +30,22 @@ pub fn read(split: &Split) -> Result<Read, PlacementError> {
         spec,
         tensors,
         defaults: Vec::new(),
+        trust: TrustTier::Verified,
+    })
+}
+
+/// Capability-matched plain Softmax-MoE read for an unregistered dialect with
+/// known RoPE pairing and optional paired q/k head norms.
+pub(crate) fn read_generic(split: &Split, pairing: HpRopeMode) -> Result<Read, PlacementError> {
+    let hp = Hparams::read_with_rope(split, pairing)?;
+    let tensors = roles::classify_optional_qk_norm(split, &hp)?;
+    let chat = chat_from_template(split)?;
+    let spec = spec_of(&hp, &tensors, chat)?;
+    Ok(Read {
+        spec,
+        tensors,
+        defaults: Vec::new(),
+        trust: TrustTier::CapabilityMatched,
     })
 }
 
@@ -43,6 +59,7 @@ pub fn spec_of(
     let has: HashSet<&str> = tensors.tensors.iter().map(|t| t.name.as_str()).collect();
     let rope = Rope {
         mode: match hp.rope.mode {
+            HpRopeMode::Norm => RopeMode::NormTail,
             HpRopeMode::Neox => RopeMode::Neox,
         },
         dims: spec_u32("rope.dimension_count", hp.rope.dims)?,
