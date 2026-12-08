@@ -80,6 +80,7 @@ use runtime::xsplit::{self, Constants, Tail};
 
 use super::batch::BatchKey;
 use super::costs::{self, CardRates, ExpertShape, Source, UnionCosts};
+use super::nvtier::DirectScratch;
 use super::slots::HOST;
 use super::swap::{SwapSource, Transform};
 use super::{Drain, poll_drained};
@@ -734,11 +735,10 @@ impl LaneShared {
         Ok(true)
     }
 
-    /// Copy `job`'s expert from its source into its staging slot, part
-    /// after part, once the slot's last copy has drained, between the
-    /// source's open of the read and its release, which follows the copy
-    /// whether it failed or not ([`SwapSource::open_read`]).
-    fn serve(&self, job: &Job) -> Result<bool, GpuError> {
+    /// Stage `job`'s expert from its source into its staging slot once the
+    /// slot's last copy has drained, through [`SwapSource::stage_expert`],
+    /// using `scratch` for any aligned direct reads of unfilled NVMe parts.
+    fn serve(&self, job: &Job, scratch: &mut DirectScratch) -> Result<bool, GpuError> {
         const WHAT: &str = "XStream staging";
         let prev = job.ticket - 1;
         let drained = || self.drained(job.slot).load(Ordering::Acquire) >= prev;
@@ -749,40 +749,26 @@ impl LaneShared {
         if delay > 0 {
             std::thread::sleep(Duration::from_micros(delay));
         }
-        self.source.open_read(job.layer, job.id)?;
-        let copied = (|| {
-            let mut at = job.slot * self.slot_bytes;
-            let end = at + self.slot_bytes;
-            for (part, &want) in self.source.part_bytes(job.layer).iter().enumerate() {
-                let piece = self.source.source(job.layer, job.id, part)?;
-                if piece.target_len() != Some(want) || at + want > end {
-                    return Err(GpuError::shape(
-                        WHAT,
-                        format!(
-                            "layer {} expert {} part {part}: {} source bytes ({:?}) for a part \
-                             of {want} in a staging slot of {}",
-                            job.layer,
-                            job.id,
-                            piece.bytes.len(),
-                            piece.transform,
-                            self.slot_bytes
-                        ),
-                    ));
-                }
-                // SAFETY: [at, at + want) lies inside the staging page (the
-                // slot's span, checked above); no copy reads the slot until
-                // its staged word publishes this use, and this thread holds
-                // the slot's only job until then, so this is the span's one
-                // reference while it lives. The word's Release store follows
-                // these stores in program order.
-                let dst = unsafe { std::slice::from_raw_parts_mut(self.staging.host_at(at), want) };
-                piece.transform.apply(piece.bytes, dst)?;
-                at += want;
-            }
-            Ok(())
-        })();
-        let released = self.source.release_read(job.layer, job.id);
-        copied.and(released).map(|()| true)
+        let total: usize = self.source.part_bytes(job.layer).iter().sum();
+        if total > self.slot_bytes {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "layer {} expert {}: parts total {total} B in a staging slot of {}",
+                    job.layer, job.id, self.slot_bytes
+                ),
+            ));
+        }
+        let at = job.slot * self.slot_bytes;
+        // SAFETY: [at, at + total) lies inside the staging page (the slot's
+        // span, checked above); no copy reads the slot until its staged word
+        // publishes this use, and this thread holds the slot's only job until
+        // then, so this is the span's one reference while it lives. The word's
+        // Release store follows these stores in program order.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.staging.host_at(at), total) };
+        self.source
+            .stage_expert(job.layer, job.id, dst, scratch)
+            .map(|()| true)
     }
 
     fn fail(&self, job: &Job, e: &str) {
@@ -801,6 +787,7 @@ impl LaneShared {
     /// A fill thread: each job served and its ticket published, a failure
     /// recorded and published all the same.
     fn run(&self, jobs: &Mutex<mpsc::Receiver<Job>>) {
+        let mut scratch = DirectScratch::default();
         loop {
             let job = {
                 let rx = jobs
@@ -811,7 +798,7 @@ impl LaneShared {
                     Err(_) => return,
                 }
             };
-            match catch_unwind(AssertUnwindSafe(|| self.serve(&job))) {
+            match catch_unwind(AssertUnwindSafe(|| self.serve(&job, &mut scratch))) {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => return,
                 Ok(Err(e)) => self.fail(&job, &e.to_string()),
@@ -1071,7 +1058,9 @@ impl XStream {
         );
         let store = costs::Store::shared();
         let mut rates = [0.0; 2];
-        for (rate, (name, (bytes, us))) in rates.iter_mut().zip([("held", held), ("paged", paged)])
+        for (rate, (name, (bytes, us))) in rates
+            .iter_mut()
+            .zip([("held", held), ("paged-direct", paged)])
         {
             if bytes == 0 {
                 continue;
@@ -1376,6 +1365,11 @@ impl XStream {
         let take = tail.min(self.ring.half);
         self.rank.clear();
         self.rank.extend_from_slice(&self.tail.stream[..take]);
+        // Upload RAM-ready experts (host segment or filled NVMe arena slots)
+        // ahead of disk-backed experts so the first landing batches finish at
+        // PCIe speed and overlap their card GEMMs with direct disk reads.
+        let source = Arc::clone(self.source());
+        order_resident_first(&mut self.rank, |id| source.fast_stage(layer, id));
         let host_columns = self.tail.host_columns
             + self.tail.stream[take..]
                 .iter()
@@ -1881,6 +1875,26 @@ impl XStream {
     }
 }
 
+/// Stable-partition `rank` so experts ready in host memory (`is_fast`) precede
+/// experts that must be read from the drive, preserving hottest-first order
+/// within each group. Evaluates `is_fast` once per id so a concurrent arena
+/// fill or eviction cannot make the partition inconsistent.
+fn order_resident_first(rank: &mut Vec<u32>, mut is_fast: impl FnMut(u32) -> bool) {
+    let mut slow = Vec::new();
+    let mut write = 0usize;
+    for read in 0..rank.len() {
+        let id = rank[read];
+        if is_fast(id) {
+            rank[write] = id;
+            write += 1;
+        } else {
+            slow.push(id);
+        }
+    }
+    rank.truncate(write);
+    rank.extend_from_slice(&slow);
+}
+
 impl Drop for XStream {
     fn drop(&mut self) {
         if let Lane::Pinned {
@@ -2258,5 +2272,48 @@ mod tests {
             Err("a card route has read its stream already")
         );
         assert!(!g.holds(unit_key(1)));
+    }
+
+    /// Resident-first ordering places RAM-ready experts ahead of disk-backed
+    /// experts while preserving hottest-first rank order within each group and
+    /// querying each id exactly once.
+    #[test]
+    fn order_resident_first_preserves_rank_and_queries_once() {
+        let mut mixed = vec![10, 4, 7, 2, 9, 1];
+        let mut seen = Vec::new();
+        super::order_resident_first(&mut mixed, |id| {
+            seen.push(id);
+            id % 2 == 0
+        });
+        assert_eq!(
+            mixed,
+            [10, 4, 2, 7, 9, 1],
+            "RAM-ready experts move ahead while keeping relative rank within each group"
+        );
+        assert_eq!(
+            seen,
+            [10, 4, 7, 2, 9, 1],
+            "each id is queried exactly once so concurrent arena changes stay consistent"
+        );
+
+        let mut all_fast = vec![5, 3, 1];
+        super::order_resident_first(&mut all_fast, |_| true);
+        assert_eq!(
+            all_fast,
+            [5, 3, 1],
+            "all-resident stream keeps original rank order unchanged"
+        );
+
+        let mut all_slow = vec![5, 3, 1];
+        super::order_resident_first(&mut all_slow, |_| false);
+        assert_eq!(
+            all_slow,
+            [5, 3, 1],
+            "all-disk stream keeps original rank order unchanged"
+        );
+
+        let mut empty: Vec<u32> = Vec::new();
+        super::order_resident_first(&mut empty, |_| true);
+        assert!(empty.is_empty(), "empty stream stays empty");
     }
 }

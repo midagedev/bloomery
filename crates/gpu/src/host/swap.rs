@@ -204,6 +204,7 @@ use runtime::swaprule::{Flip, KeptRows, Shape, SwapParams, SwapRule};
 use super::lane::{
     self, Job, Lane, LaneStats, NO_FLIP_LANDING, WORD_STRIDE, dispatch, ring_ticket,
 };
+use super::nvtier::DirectScratch;
 use super::slots::{HOST, Slot, SlotMap};
 use super::xstream::{LandBatch, LandRows, land_batch_size};
 use super::{Drain, drain_within, poll_drained};
@@ -515,6 +516,59 @@ pub trait SwapSource: Send + Sync {
     /// refusing the flip or sending the expert on.
     fn host_resident(&self, layer: usize, id: u32) -> Result<bool, GpuError>;
 
+    /// Stage every part of layer `layer`'s expert `id` into `dst`, packed in
+    /// [`SwapSource::part_bytes`] order, using `scratch` for any aligned direct
+    /// reads. The default opens the read, transforms each part from
+    /// [`SwapSource::source`], and releases the read whether or not a part
+    /// failed; a source backed by [`super::nvtier::NvTier`] overrides this to
+    /// stage unfilled NVMe experts directly via [`DirectFile`] instead of
+    /// faulting through the file mapping.
+    fn stage_expert(
+        &self,
+        layer: usize,
+        id: u32,
+        dst: &mut [u8],
+        _scratch: &mut DirectScratch,
+    ) -> Result<(), GpuError> {
+        const WHAT: &str = "SwapSource::stage_expert";
+        let parts = self.part_bytes(layer);
+        let total: usize = parts.iter().sum();
+        if dst.len() != total {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "layer {layer} expert {id}: staging buffer of {} B for parts totaling {total} B",
+                    dst.len()
+                ),
+            ));
+        }
+        self.open_read(layer, id)?;
+        let copied = (|| {
+            let mut at = 0usize;
+            for (part, &want) in parts.iter().enumerate() {
+                let piece = self.source(layer, id, part)?;
+                if piece.target_len() != Some(want) {
+                    return Err(GpuError::shape(
+                        WHAT,
+                        format!(
+                            "layer {layer} expert {id} part {part}: {} source bytes ({:?}) for a \
+                             slot of {want}",
+                            piece.bytes.len(),
+                            piece.transform
+                        ),
+                    ));
+                }
+                piece
+                    .transform
+                    .apply(piece.bytes, &mut dst[at..at + want])?;
+                at += want;
+            }
+            Ok(())
+        })();
+        let released = self.release_read(layer, id);
+        copied.and(released)
+    }
+
     /// Whether the NVMe tier pages layer `layer`'s expert `id`, so a lane's
     /// copy of it reads the drive rather than host memory: the plan's fact
     /// the expert stream prices its lane by ([`super::xstream`]). No by
@@ -522,6 +576,15 @@ pub trait SwapSource: Send + Sync {
     fn paged(&self, layer: usize, id: u32) -> bool {
         let _ = (layer, id);
         false
+    }
+
+    /// Whether layer `layer`'s expert `id` can be staged from host memory
+    /// without a drive read (resident in the host segment or currently filled
+    /// in the NVMe arena). [`super::xstream::XStream`] uses this to order
+    /// RAM-ready experts ahead of disk-backed experts within a layer's stream
+    /// so H2D uploads and card GEMMs overlap disk reads.
+    fn fast_stage(&self, layer: usize, id: u32) -> bool {
+        !self.paged(layer, id)
     }
 
     /// Release what the host holds of layer `layer`'s expert `id`, which
