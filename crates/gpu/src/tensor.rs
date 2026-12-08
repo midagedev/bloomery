@@ -414,11 +414,70 @@ impl<T: DeviceCopy> PinnedStage<T> {
         })
     }
 
+    /// Capacity of the pinned host buffer in elements.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.host.len()
+    }
+
+    /// Whether the pinned host buffer has zero capacity.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.host.is_empty()
+    }
+
     /// Wait for the previous async upload (if any) to finish reading the host
     /// buffer, then return a writable slice of the pinned memory.
     pub fn host_mut(&mut self) -> Result<&mut [T], GpuError> {
         self.copied.synchronize()?;
         Ok(self.host.as_mut_slice())
+    }
+
+    /// Enqueue an asynchronous copy of `len` elements from `src_off` of the
+    /// pinned buffer into `dst` starting at element `dst_off` on `stream` and
+    /// record the completion event.
+    pub fn upload_range(
+        &mut self,
+        stream: &CudaStream,
+        src_off: usize,
+        dst: &mut DeviceBuffer<T>,
+        dst_off: usize,
+        len: usize,
+    ) -> Result<(), GpuError> {
+        if len == 0
+            || src_off
+                .checked_add(len)
+                .is_none_or(|end| end > self.host.len())
+            || dst_off.checked_add(len).is_none_or(|end| end > dst.len())
+        {
+            return Err(GpuError::shape(
+                "PinnedStage::upload_range",
+                format!(
+                    "upload of {len} elements from {src_off} into dst({}) at {dst_off} from host({})",
+                    dst.len(),
+                    self.host.len()
+                ),
+            ));
+        }
+        let mut win = WindowMut::of_mut(dst, dst_off * size_of::<T>(), len)?;
+        let src = &self.host.as_slice()[src_off..src_off + len];
+        // SAFETY: `src` is pinned host memory owned by `self`; `host_mut` and
+        // `Drop` both synchronize `self.copied` before overwriting or freeing.
+        unsafe { win.copy_from_host_async_unchecked(stream, src)? };
+        self.copied.record(stream)?;
+        Ok(())
+    }
+
+    /// Enqueue an asynchronous copy of the first `len` elements into `dst`
+    /// starting at element `dst_off` on `stream` and record the completion event.
+    pub fn upload_at(
+        &mut self,
+        stream: &CudaStream,
+        dst: &mut DeviceBuffer<T>,
+        dst_off: usize,
+        len: usize,
+    ) -> Result<(), GpuError> {
+        self.upload_range(stream, 0, dst, dst_off, len)
     }
 
     /// Enqueue an asynchronous copy of the first `len` elements into the front
@@ -429,23 +488,28 @@ impl<T: DeviceCopy> PinnedStage<T> {
         dst: &mut DeviceBuffer<T>,
         len: usize,
     ) -> Result<(), GpuError> {
-        if len == 0 || len > self.host.len() || len > dst.len() {
+        self.upload_at(stream, dst, 0, len)
+    }
+
+    /// Copy `vals` into the pinned buffer (waiting for any prior upload first)
+    /// and enqueue an asynchronous upload into `dst` starting at `dst_off`.
+    pub fn write_and_upload_at(
+        &mut self,
+        stream: &CudaStream,
+        dst: &mut DeviceBuffer<T>,
+        dst_off: usize,
+        vals: &[T],
+    ) -> Result<(), GpuError> {
+        let len = vals.len();
+        let host = self.host_mut()?;
+        let Some(slot) = host.get_mut(..len) else {
             return Err(GpuError::shape(
-                "PinnedStage::upload_into",
-                format!(
-                    "upload of {len} elements into dst({}) from host({})",
-                    dst.len(),
-                    self.host.len()
-                ),
+                "PinnedStage::write_and_upload_at",
+                format!("upload of {len} elements into host({})", host.len()),
             ));
-        }
-        let mut win = WindowMut::of_mut(dst, 0, len)?;
-        let src = &self.host.as_slice()[..len];
-        // SAFETY: `src` is pinned host memory owned by `self`; `host_mut` and
-        // `Drop` both synchronize `self.copied` before overwriting or freeing.
-        unsafe { win.copy_from_host_async_unchecked(stream, src)? };
-        self.copied.record(stream)?;
-        Ok(())
+        };
+        slot.copy_from_slice(vals);
+        self.upload_at(stream, dst, dst_off, len)
     }
 
     /// Copy `vals` into the pinned buffer (waiting for any prior upload first)
@@ -456,16 +520,7 @@ impl<T: DeviceCopy> PinnedStage<T> {
         dst: &mut DeviceBuffer<T>,
         vals: &[T],
     ) -> Result<(), GpuError> {
-        let len = vals.len();
-        let host = self.host_mut()?;
-        let Some(slot) = host.get_mut(..len) else {
-            return Err(GpuError::shape(
-                "PinnedStage::write_and_upload",
-                format!("upload of {len} elements into host({})", host.len()),
-            ));
-        };
-        slot.copy_from_slice(vals);
-        self.upload_into(stream, dst, len)
+        self.write_and_upload_at(stream, dst, 0, vals)
     }
 }
 
@@ -475,6 +530,41 @@ impl<T: DeviceCopy> Drop for PinnedStage<T> {
         // the drop path is unreportable and ignored.
         let _ = self.copied.synchronize();
     }
+}
+
+/// Enqueue an asynchronous 32-bit device memset of `count` words of `dst` to
+/// `val` on `stream` (`cuMemsetD32Async`): zero host staging, zero stream wait.
+pub fn fill_u32_async(
+    stream: &CudaStream,
+    dst: &mut DeviceBuffer<u32>,
+    val: u32,
+    count: usize,
+) -> Result<(), GpuError> {
+    if count == 0 || count > dst.len() {
+        return Err(GpuError::shape(
+            "tensor::fill_u32_async",
+            format!("fill of {count} u32 words in a {}-word buffer", dst.len()),
+        ));
+    }
+    // SAFETY: `count <= dst.len()` and `dst` is 4-byte aligned on `stream`'s context.
+    let rc = unsafe { sys::cuMemsetD32Async(dst.cu_deviceptr(), val, count, stream.cu_stream()) };
+    cu(rc, "cuMemsetD32Async")
+}
+
+/// Write `val` asynchronously to a single-word `DeviceBuffer<u32>` on `stream`
+/// (`cuMemsetD32Async`): refuses a buffer of any length other than 1.
+pub fn write_u32_async(
+    stream: &CudaStream,
+    dst: &mut DeviceBuffer<u32>,
+    val: u32,
+) -> Result<(), GpuError> {
+    if dst.len() != 1 {
+        return Err(GpuError::shape(
+            "tensor::write_u32_async",
+            format!("1-word u32 write into a {}-word buffer", dst.len()),
+        ));
+    }
+    fill_u32_async(stream, dst, val, 1)
 }
 
 /// Reusable page-locked host readback buffer paired with a completion event for
@@ -1750,6 +1840,47 @@ mod tests {
             one.check("t", 0, 40, 40).is_ok(),
             "a single row has no pitch to overlap"
         );
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA device; `just gate-gpu-lib` runs it on the box"]
+    fn hw_pinned_stage_and_u32_async_writes_and_refusals() {
+        let (ctx, stream) = crate::capsync::fresh_stream(0).expect("CUDA device 0 with a stream");
+        let mut stage = PinnedStage::<u32>::new(&ctx, 6).expect("pinned stage");
+        stage
+            .host_mut()
+            .unwrap()
+            .copy_from_slice(&[10, 20, 30, 40, 50, 60]);
+        let mut dst = DeviceBuffer::<u32>::zeroed(&stream, 8).expect("dst");
+        stage
+            .upload_range(&stream, 2, &mut dst, 3, 4)
+            .expect("range upload");
+        assert_eq!(
+            to_host(&stream, &dst).unwrap(),
+            vec![0, 0, 0, 30, 40, 50, 60, 0]
+        );
+        stage
+            .write_and_upload_at(&stream, &mut dst, 1, &[77, 88])
+            .expect("write_and_upload_at");
+        assert_eq!(
+            to_host(&stream, &dst).unwrap(),
+            vec![0, 77, 88, 30, 40, 50, 60, 0]
+        );
+        assert!(stage.upload_range(&stream, 4, &mut dst, 0, 3).is_err());
+        assert!(stage.upload_range(&stream, 0, &mut dst, 6, 3).is_err());
+
+        fill_u32_async(&stream, &mut dst, 9, 5).expect("fill 5");
+        assert_eq!(
+            to_host(&stream, &dst).unwrap(),
+            vec![9, 9, 9, 9, 9, 50, 60, 0]
+        );
+        assert!(fill_u32_async(&stream, &mut dst, 9, 0).is_err());
+        assert!(fill_u32_async(&stream, &mut dst, 9, 9).is_err());
+        assert!(write_u32_async(&stream, &mut dst, 42).is_err());
+
+        let mut word = DeviceBuffer::<u32>::zeroed(&stream, 1).expect("1-word dst");
+        write_u32_async(&stream, &mut word, 42).expect("write 1 word");
+        assert_eq!(to_host(&stream, &word).unwrap(), vec![42]);
     }
 
     /// A device-to-device copy checks both spans: four rows of 40 bytes read

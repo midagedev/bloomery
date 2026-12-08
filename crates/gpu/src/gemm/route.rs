@@ -417,10 +417,7 @@ impl GemmKernels {
             ));
         }
         let stream_key = stream.cu_stream() as usize;
-        if !crate::graph::capturing(stream)?
-            && !route.captured
-            && route.dense_ready == Some((n_cols, stream_key))
-        {
+        if !crate::graph::capturing(stream)? && route.dense_ready == Some((n_cols, stream_key)) {
             return Ok(());
         }
         let zeros = route

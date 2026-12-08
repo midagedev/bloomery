@@ -136,10 +136,11 @@ struct NextnNames {
 /// The walk's rows' buffers, up to [`WALK_ROWS`] rows, and the full row's
 /// own: its residual, its block's input and output, the host sums.
 struct Arena {
-    /// The rows' embedding values on the host before their upload.
-    e_host: Vec<f32>,
-    pos_host: Vec<u32>,
-    cnt_host: Vec<u32>,
+    /// Pinned staging for the rows' embedding values and position words before
+    /// async upload.
+    e_stage: bloomery_gpu::PinnedStage<f32>,
+    pos_stage: bloomery_gpu::PinnedStage<u32>,
+    cnt_stage: bloomery_gpu::PinnedStage<u32>,
     emb: DeviceBuffer<f32>,
     /// The hidden rows' streams' means, and the rows normed by `output_norm`.
     hid: DeviceBuffer<f32>,
@@ -170,11 +171,12 @@ struct Arena {
 impl Arena {
     fn new(stream: &CudaStream, n: usize, stack: usize) -> Result<Arena, GpuError> {
         let r = WALK_ROWS;
+        let ctx = stream.context();
         let z = |len: usize| DeviceBuffer::<f32>::zeroed(stream, len);
         Ok(Arena {
-            e_host: vec![0.0; r * n],
-            pos_host: vec![0; r],
-            cnt_host: vec![0; r],
+            e_stage: bloomery_gpu::PinnedStage::new(ctx, r * n)?,
+            pos_stage: bloomery_gpu::PinnedStage::new(ctx, r)?,
+            cnt_stage: bloomery_gpu::PinnedStage::new(ctx, r)?,
             emb: z(r * n)?,
             hid: z(r * n)?,
             hn: z(r * n)?,
@@ -1108,23 +1110,27 @@ impl Body {
         let src = hidden_src(s, prompt, &nx.pair0, wrote, layers, want)?;
         let stream = gpu.stream();
         let Nextn { names, a, .. } = nx;
-        // The rows' embeddings and positions.
-        for t in 0..m {
-            let p = u32::try_from(pos0 + t).expect("a walk's positions are under the store's rows");
-            let r = at + t;
-            let e = &mut a.e_host[r * n..(r + 1) * n];
-            match feed.media.and_then(|rows| rows.row(p)) {
-                Some(row) => widen_bf16(row, e),
-                None => embd.row_into(feed.tokens[t], e)?,
+        // The rows' embeddings and positions, staged in pinned memory and
+        // uploaded asynchronously.
+        {
+            let e_host = a.e_stage.host_mut()?;
+            let pos_host = a.pos_stage.host_mut()?;
+            let cnt_host = a.cnt_stage.host_mut()?;
+            for t in 0..m {
+                let p =
+                    u32::try_from(pos0 + t).expect("a walk's positions are under the store's rows");
+                let e = &mut e_host[t * n..(t + 1) * n];
+                match feed.media.and_then(|rows| rows.row(p)) {
+                    Some(row) => widen_bf16(row, e),
+                    None => embd.row_into(feed.tokens[t], e)?,
+                }
+                pos_host[t] = p;
+                cnt_host[t] = p + 1;
             }
-            a.pos_host[r] = p;
-            a.cnt_host[r] = p + 1;
         }
-        let rows = at..at + m;
-        span_mut(WHAT, &mut a.emb, at * n, m * n)?
-            .copy_from_host(stream, &a.e_host[at * n..(at + m) * n])?;
-        span_mut(WHAT, &mut a.pos, at, m)?.copy_from_host(stream, &a.pos_host[rows.clone()])?;
-        span_mut(WHAT, &mut a.cnt, at, m)?.copy_from_host(stream, &a.cnt_host[rows])?;
+        a.e_stage.upload_at(stream, &mut a.emb, at * n, m * n)?;
+        a.pos_stage.upload_at(stream, &mut a.pos, at, m)?;
+        a.cnt_stage.upload_at(stream, &mut a.cnt, at, m)?;
         enqueue_hidden(
             gpu,
             tw,

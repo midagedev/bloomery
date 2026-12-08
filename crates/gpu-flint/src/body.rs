@@ -80,7 +80,7 @@ pub struct FlintBody<R: RouterEntry = FlintRouter> {
     /// The MTP layer, on a load that opened it ([`FlintBody::open_placed_slots_drafted`]).
     pub(crate) draft: Option<Draft>,
     pub(crate) embed: EmbedTable,
-    row: Vec<f32>,
+    row: bloomery_gpu::PinnedStage<f32>,
     pub(crate) slots: Arc<DeviceTensor<u32>>,
     pub(crate) at: u32,
     pub(crate) ctx: usize,
@@ -315,7 +315,7 @@ impl<R: RouterEntry> FlintBody<R> {
             rope,
             ffn,
             embed,
-            row: vec![0.0; hidden],
+            row: bloomery_gpu::PinnedStage::new(gpu.context(), PASS_ROWS * hidden)?,
             slots,
             at: 0,
             ctx,
@@ -357,25 +357,35 @@ impl<R: RouterEntry> FlintBody<R> {
                 tokens.len()
             )));
         }
-        for (r, &token) in tokens.iter().enumerate() {
-            let at = u32::try_from(r)
-                .ok()
-                .and_then(|r| pos.checked_add(r))
-                .filter(|&at| (at as usize) < self.ctx)
-                .ok_or_else(|| {
-                    shape(format!(
-                        "row {r} at position {pos} + {r} past context {}",
-                        self.ctx
-                    ))
-                })?;
-            self.embed.row_into(token, &mut self.row)?;
+        let hidden = self.hidden;
+        {
+            let stage = self.row.host_mut()?;
+            for (r, &token) in tokens.iter().enumerate() {
+                let at = u32::try_from(r)
+                    .ok()
+                    .and_then(|r| pos.checked_add(r))
+                    .filter(|&at| (at as usize) < self.ctx)
+                    .ok_or_else(|| {
+                        shape(format!(
+                            "row {r} at position {pos} + {r} past context {}",
+                            self.ctx
+                        ))
+                    })?;
+                self.embed
+                    .row_into(token, &mut stage[r * hidden..(r + 1) * hidden])?;
+                let _ = at;
+            }
+        }
+        for r in 0..tokens.len() {
+            let at = pos + (r as u32);
             let rows = match r {
                 0 => &mut self.s,
                 r => &mut self.rows[r - 1],
             };
-            rows.x.copy_from_host(stream, &self.row)?;
-            rows.pos.copy_from_host(stream, &[at])?;
-            rows.n_keys.copy_from_host(stream, &[at + 1])?;
+            self.row
+                .upload_range(stream, r * hidden, &mut rows.x, 0, hidden)?;
+            bloomery_gpu::write_u32_async(stream, &mut rows.pos, at)?;
+            bloomery_gpu::write_u32_async(stream, &mut rows.n_keys, at + 1)?;
             self.at = self.at.max(at + 1);
         }
         if let Some(d) = self.draft.as_mut() {
@@ -576,13 +586,14 @@ macro_rules! chain_body {
                 if pos as usize >= self.ctx {
                     return Err(shape(format!("position {pos} past context {}", self.ctx)));
                 }
-                self.embed.row_into(token, &mut self.row)?;
+                let hidden = self.hidden;
+                self.embed.row_into(token, &mut self.row.host_mut()?[..hidden])?;
                 Ok(StepInput { pos })
             }
             fn refresh(&mut self, stream: &CudaStream, input: &StepInput) -> Result<(), GpuError> {
-                self.s.x.copy_from_host(stream, &self.row)?;
-                self.s.pos.copy_from_host(stream, &[input.pos])?;
-                self.s.n_keys.copy_from_host(stream, &[input.pos + 1])?;
+                self.row.upload_into(stream, &mut self.s.x, self.hidden)?;
+                bloomery_gpu::write_u32_async(stream, &mut self.s.pos, input.pos)?;
+                bloomery_gpu::write_u32_async(stream, &mut self.s.n_keys, input.pos + 1)?;
                 self.at = self.at.max(input.pos + 1);
                 if let Some(d) = self.draft.as_mut() {
                     d.stepping(input.pos);

@@ -348,8 +348,8 @@ impl Batch {
 /// one dequantized row and the GQA word record.
 pub(crate) struct HostIn {
     pub(crate) table: EmbedTable,
-    row: Vec<f32>,
-    words: Vec<u32>,
+    row: bloomery_gpu::PinnedStage<f32>,
+    words: bloomery_gpu::PinnedStage<u32>,
 }
 
 /// The Solar body. Field order is drop order: the shell, whose host tier
@@ -815,8 +815,8 @@ impl Body {
             prefill: extra,
             embd: HostIn {
                 table,
-                row: vec![0.0; dims.embd],
-                words: vec![0; WORD_ROWS + dims.kv_heads],
+                row: bloomery_gpu::PinnedStage::new(gpu.context(), dims.embd)?,
+                words: bloomery_gpu::PinnedStage::new(gpu.context(), WORD_ROWS + dims.kv_heads)?,
             },
             cur: StepInput { token: 0, pos: 0 },
             ckpt,
@@ -1254,36 +1254,43 @@ impl ChainBody for Body {
             )));
         }
         self.held_at(pos)?;
-        self.embd.table.row_into(token, &mut self.embd.row)?;
+        self.embd.table.row_into(token, self.embd.row.host_mut()?)?;
         self.cur = StepInput { token, pos };
         Ok(self.cur)
     }
 
     /// A waiting cut carried out, then the embedding row into `x`, the
-    /// position, the live key count and the GQA word record: four
-    /// host-to-device copies. Once they are sent the stores count the
+    /// position, the live key count and the GQA word record: four async
+    /// host-to-device writes. Once they are sent the stores count the
     /// position: what follows launches.
     fn refresh(&mut self, stream: &CudaStream, input: &StepInput) -> Result<(), GpuError> {
         let pos = input.pos;
         self.apply_cut(stream)?;
         let ctx = self.dims.ctx;
-        let words = &mut self.embd.words;
-        words[WORD_POS] = pos;
-        for (h, word) in words[WORD_ROWS..].iter_mut().enumerate() {
-            *word = h
-                .checked_mul(ctx)
-                .and_then(|r| r.checked_add(pos as usize))
-                .and_then(|r| u32::try_from(r).ok())
-                .ok_or_else(|| {
-                    shape(format!(
-                        "row {h} · {ctx} + {pos} does not fit a u32 row word"
-                    ))
-                })?;
+        let words_len = self.embd.words.len();
+        {
+            let words = self.embd.words.host_mut()?;
+            words[WORD_POS] = pos;
+            for (h, word) in words[WORD_ROWS..].iter_mut().enumerate() {
+                *word = h
+                    .checked_mul(ctx)
+                    .and_then(|r| r.checked_add(pos as usize))
+                    .and_then(|r| u32::try_from(r).ok())
+                    .ok_or_else(|| {
+                        shape(format!(
+                            "row {h} · {ctx} + {pos} does not fit a u32 row word"
+                        ))
+                    })?;
+            }
         }
-        self.s.x.copy_from_host(stream, &self.embd.row)?;
-        self.s.pos.copy_from_host(stream, &[pos])?;
-        self.s.n_keys.copy_from_host(stream, &[pos + 1])?;
-        self.s.words.copy_from_host(stream, words)?;
+        self.embd
+            .row
+            .upload_into(stream, &mut self.s.x, self.dims.embd)?;
+        bloomery_gpu::write_u32_async(stream, &mut self.s.pos, pos)?;
+        bloomery_gpu::write_u32_async(stream, &mut self.s.n_keys, pos + 1)?;
+        self.embd
+            .words
+            .upload_into(stream, &mut self.s.words, words_len)?;
         self.at = pos + 1;
         Ok(())
     }

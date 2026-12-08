@@ -323,23 +323,27 @@ impl Scratch {
 /// type [`EmbedTable`] reads, one dequantized per step.
 struct Embedding {
     table: EmbedTable,
-    row: Vec<f32>,
+    row: bloomery_gpu::PinnedStage<f32>,
 }
 
 impl Embedding {
-    fn new(file: Arc<Split>, n_embd: usize) -> Result<Embedding, GpuError> {
+    fn new(
+        ctx: &Arc<cuda_core::CudaContext>,
+        file: Arc<Split>,
+        n_embd: usize,
+    ) -> Result<Embedding, GpuError> {
         let name = names::token_embd();
         let table = EmbedTable::new(file, &name, n_embd)?;
         Ok(Embedding {
             table,
-            row: vec![0.0; n_embd],
+            row: bloomery_gpu::PinnedStage::new(ctx, n_embd)?,
         })
     }
 
-    /// Row `token`, dequantized; a token past the vocabulary is refused by
-    /// name.
+    /// Row `token`, dequantized into pinned staging; a token past the
+    /// vocabulary is refused by name.
     fn fill(&mut self, token: u32) -> Result<(), GpuError> {
-        self.table.row_into(token, &mut self.row)?;
+        self.table.row_into(token, self.row.host_mut()?)?;
         Ok(())
     }
 
@@ -873,7 +877,7 @@ impl Body {
             )?;
         }
         let who = Identity::of_load("mimo2", &file, gpu, ctx)?;
-        let embd = Embedding::new(file, dims.embd)?;
+        let embd = Embedding::new(gpu.context(), file, dims.embd)?;
         if embd.table.n_vocab() != hp.n_vocab {
             return Err(shape(format!(
                 "the embedding has {} rows, the file's vocabulary {}",
@@ -1213,11 +1217,13 @@ impl ChainBody for Body {
     }
 
     /// The embedding row into `x`, the position and the live key count: three
-    /// host-to-device copies.
+    /// async host-to-device writes.
     fn refresh(&mut self, stream: &CudaStream, input: &StepInput) -> Result<(), GpuError> {
-        self.s.x.copy_from_host(stream, &self.embd.row)?;
-        self.s.pos.copy_from_host(stream, &[input.pos])?;
-        self.s.n_keys.copy_from_host(stream, &[input.pos + 1])?;
+        self.embd
+            .row
+            .upload_into(stream, &mut self.s.x, self.dims.embd)?;
+        bloomery_gpu::write_u32_async(stream, &mut self.s.pos, input.pos)?;
+        bloomery_gpu::write_u32_async(stream, &mut self.s.n_keys, input.pos + 1)?;
         Ok(())
     }
 

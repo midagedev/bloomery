@@ -56,13 +56,15 @@ impl GpuModel<Body35> {
         }
         let (hidden, rows_cap) = (body.s.dims.hidden, body.u.rows.max(body.a.rows));
         let free = gpu.alloc_room()?;
-        body.draft = Some(DraftTaps::new(
+        let mut taps = DraftTaps::new(
             gpu.stream(),
             layers,
             body.plans.len(),
             (hidden, rows_cap),
             free,
-        )?);
+        )?;
+        taps.warm_host(rows_cap)?;
+        body.draft = Some(taps);
         Ok(())
     }
 
@@ -75,20 +77,25 @@ impl GpuModel<Body35> {
     }
 
     /// The first `rows` rows of the last walk — a step's one, a verify's
-    /// `m`, a prompt unit's — one [`GpuModel::draft_tap_width`] row each.
-    /// Blocking. Refused by name with no taps set, and for more rows than
-    /// the last walk laid in.
-    pub fn draft_taps(&mut self, rows: usize) -> Result<Vec<f32>, GpuError> {
+    /// `m`, a prompt unit's — one [`GpuModel::draft_tap_width`] row each,
+    /// borrowed from the taps' pinned readback buffer. Blocking. Refused by
+    /// name with no taps set, and for more rows than the last walk laid in.
+    pub fn draft_taps_slice(&mut self, rows: usize) -> Result<&[f32], GpuError> {
         self.draft_tap_rows(0, rows)
     }
 
-    fn draft_tap_rows(&mut self, from: usize, rows: usize) -> Result<Vec<f32>, GpuError> {
+    /// Owned copy of [`GpuModel::draft_taps_slice`].
+    pub fn draft_taps(&mut self, rows: usize) -> Result<Vec<f32>, GpuError> {
+        self.draft_tap_rows(0, rows).map(<[f32]>::to_vec)
+    }
+
+    fn draft_tap_rows(&mut self, from: usize, rows: usize) -> Result<&[f32], GpuError> {
         const WHAT_T: &str = "qwen35moe::draft_taps";
         let (gpu, _, body) = self.body_parts(WHAT_T)?;
         body.draft
-            .as_ref()
+            .as_mut()
             .ok_or(GpuError::state(WHAT_T, "taps set (set_draft_taps)"))?
-            .read(gpu.stream(), from, rows)
+            .read_into(gpu.stream(), from, rows)
     }
 
     /// [`GpuModel::prefill_with`] with the tapped rows of the call's last
@@ -119,7 +126,7 @@ impl GpuModel<Body35> {
             let from = first.max(held);
             let skip = (from - first) as usize;
             let rows = m.draft_tap_rows(skip, rows - skip)?;
-            sink(from, &rows)
+            sink(from, rows)
         };
         let next = self.prefill_hooked(tokens, path, Some(&mut unit), CallEnd::Argmax)?;
         next.ok_or(GpuError::state(WHAT_P, "a token read after the last unit"))

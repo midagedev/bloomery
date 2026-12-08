@@ -77,7 +77,7 @@ pub(super) const LOAD_ROWS: usize = PAGE_ROWS;
 /// The token embedding as the host reads it: the table and one dequantized row.
 pub(super) struct EmbedHost {
     pub(super) table: EmbedTable,
-    row: Vec<f32>,
+    row: crate::tensor::PinnedStage<f32>,
 }
 
 /// The stage card's side of a placed load beside the common one ([`PlacedSide`]): the tier's sum
@@ -218,7 +218,7 @@ impl Placed {
             },
             embed: EmbedHost {
                 table,
-                row: vec![0.0; hp.n_embd],
+                row: crate::tensor::PinnedStage::new(gpu.context(), hp.n_embd)?,
             },
             pass: None,
         })
@@ -304,12 +304,13 @@ impl Placed {
         at: u32,
     ) -> Result<(), GpuError> {
         let EmbedHost { table, row } = &mut self.embed;
+        let n = row.len();
         table
-            .row_into(token, row)
+            .row_into(token, row.host_mut()?)
             .map_err(|e| GpuError::shape(STEP, format!("token {token}: {e}")))?;
-        y.copy_from_host(stream, row)?;
-        pos.copy_from_host(stream, &[at])?;
-        n_keys.copy_from_host(stream, &[at + 1])?;
+        row.upload_into(stream, y, n)?;
+        crate::tensor::write_u32_async(stream, pos, at)?;
+        crate::tensor::write_u32_async(stream, n_keys, at + 1)?;
         Ok(())
     }
 }

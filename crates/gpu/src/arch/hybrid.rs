@@ -344,22 +344,28 @@ impl Scratch {
     }
 }
 
-/// The step record's host words, rewritten by every refresh.
+/// The step record's pinned host words, rewritten by every refresh.
 pub(crate) struct Words {
-    host: Vec<u32>,
+    host: crate::tensor::PinnedStage<u32>,
+    len: usize,
 }
 
 impl Words {
     /// The record of `n_kv` key heads. Load-time only.
-    pub(crate) fn new(n_kv: usize) -> Words {
-        Words {
-            host: vec![0; ROW_WORDS + n_kv],
-        }
+    pub(crate) fn new(
+        ctx: &std::sync::Arc<cuda_core::CudaContext>,
+        n_kv: usize,
+    ) -> Result<Words, GpuError> {
+        let len = ROW_WORDS + n_kv;
+        Ok(Words {
+            host: crate::tensor::PinnedStage::new(ctx, len)?,
+            len,
+        })
     }
 
-    /// The record in one copy into `dev`: the position, the token and, for
-    /// each key head, the row `h · ctx + pos` its plane's append lands at.
-    /// `what` names the refusal of a row that does not fit a u32 word.
+    /// The record in one async pinned copy into `dev`: the position, the token
+    /// and, for each key head, the row `h · ctx + pos` its plane's append lands
+    /// at. `what` names the refusal of a row that does not fit a u32 word.
     pub(crate) fn refresh(
         &mut self,
         what: &'static str,
@@ -370,22 +376,25 @@ impl Words {
     ) -> Result<(), GpuError> {
         let DecodeInput { token, pos } = *input;
         let ctx = sh.ctx;
-        self.host[WORD_POS] = pos;
-        self.host[WORD_TOKEN] = token;
-        for h in 0..sh.n_kv {
-            let row = h
-                .checked_mul(ctx)
-                .and_then(|r| r.checked_add(pos as usize))
-                .and_then(|r| u32::try_from(r).ok())
-                .ok_or_else(|| {
-                    GpuError::shape(
-                        what,
-                        format!("row {h} · {ctx} + {pos} does not fit a u32 row word"),
-                    )
-                })?;
-            self.host[ROW_WORDS + h] = row;
+        {
+            let host = self.host.host_mut()?;
+            host[WORD_POS] = pos;
+            host[WORD_TOKEN] = token;
+            for h in 0..sh.n_kv {
+                let row = h
+                    .checked_mul(ctx)
+                    .and_then(|r| r.checked_add(pos as usize))
+                    .and_then(|r| u32::try_from(r).ok())
+                    .ok_or_else(|| {
+                        GpuError::shape(
+                            what,
+                            format!("row {h} · {ctx} + {pos} does not fit a u32 row word"),
+                        )
+                    })?;
+                host[ROW_WORDS + h] = row;
+            }
         }
-        Ok(dev.copy_from_host(stream, &self.host)?)
+        self.host.upload_into(stream, dev, self.len)
     }
 }
 

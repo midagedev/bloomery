@@ -261,7 +261,7 @@ impl Lanes {
     pub(crate) fn commit(&mut self, stream: &CudaStream, keep: usize) -> Result<u32, GpuError> {
         let (lane, pos) = self.book.kept(keep)?;
         if lane != self.book.committed {
-            self.word.copy_from_host(stream, &[lane])?;
+            crate::tensor::write_u32_async(stream, &mut self.word, lane)?;
         }
         self.book.committed = lane;
         self.book.waiting = None;
@@ -271,7 +271,7 @@ impl Lanes {
     /// Lane 0, nothing waiting, the word's copy enqueued: beside
     /// [`clear_store`] of every store. Never inside a capture.
     pub(crate) fn reset(&mut self, stream: &CudaStream) -> Result<(), GpuError> {
-        self.word.copy_from_host(stream, &[0u32])?;
+        crate::tensor::write_u32_async(stream, &mut self.word, 0)?;
         self.book.committed = 0;
         self.book.waiting = None;
         Ok(())

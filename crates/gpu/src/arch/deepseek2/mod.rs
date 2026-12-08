@@ -469,19 +469,23 @@ impl ChainBody for Body {
 
     /// The token id, the KV landing row, the live key count and the rope
     /// cos/sin cache (host YaRN math, one position) all share `step_params`,
-    /// so the refresh is one host-to-device copy.
+    /// so the refresh is one async pinned host-to-device copy.
     fn refresh(&mut self, stream: &CudaStream, input: &DecodeInput) -> Result<(), GpuError> {
         let DecodeInput { token, pos } = *input;
-        let mut cs = Vec::new();
-        self.mla.rope.cache_into(pos, &mut cs);
         let s = &mut self.scratch;
-        s.params_host.clear();
-        s.params_host.push(token);
-        s.params_host.push(pos);
-        s.params_host.push(pos + 1);
-        s.params_host.extend(cs.iter().map(|v| v.to_bits()));
-        let (params, image) = (&mut s.step_params, &s.params_host);
-        params.copy_from_host(stream, image)?;
+        self.mla.rope.cache_into(pos, &mut s.cs_host);
+        let len = 3 + s.cs_host.len();
+        {
+            let host = s.params_stage.host_mut()?;
+            host[0] = token;
+            host[1] = pos;
+            host[2] = pos + 1;
+            for (dst, &v) in host[3..len].iter_mut().zip(&s.cs_host) {
+                *dst = v.to_bits();
+            }
+        }
+        s.params_stage
+            .upload_into(stream, &mut s.step_params, len)?;
         s.pos_host = pos;
         Ok(())
     }

@@ -258,7 +258,7 @@ pub struct ErgoBody {
     pub(crate) layers: Vec<ErgoLayer>,
     pub(crate) f: FfnRows,
     pub(crate) embed: EmbedTable,
-    row: Vec<f32>,
+    row: bloomery_gpu::PinnedStage<f32>,
     pub(crate) slots: Arc<DeviceTensor<u32>>,
     pub(crate) at: u32,
     pub(crate) ctx: usize,
@@ -566,7 +566,7 @@ impl ErgoBody {
             rope,
             route,
             embed,
-            row: vec![0.0; hidden],
+            row: bloomery_gpu::PinnedStage::new(gpu.context(), hidden)?,
             slots,
             at: 0,
             ctx,
@@ -774,13 +774,13 @@ impl ChainBody for ErgoBody {
         if pos as usize >= self.ctx {
             return Err(shape(format!("position {pos} past context {}", self.ctx)));
         }
-        self.embed.row_into(token, &mut self.row)?;
+        self.embed.row_into(token, self.row.host_mut()?)?;
         Ok(StepInput { pos })
     }
     fn refresh(&mut self, stream: &CudaStream, input: &StepInput) -> Result<(), GpuError> {
-        self.s.x.copy_from_host(stream, &self.row)?;
-        self.s.pos.copy_from_host(stream, &[input.pos])?;
-        self.s.n_keys.copy_from_host(stream, &[input.pos + 1])?;
+        self.row.upload_into(stream, &mut self.s.x, self.hidden)?;
+        bloomery_gpu::write_u32_async(stream, &mut self.s.pos, input.pos)?;
+        bloomery_gpu::write_u32_async(stream, &mut self.s.n_keys, input.pos + 1)?;
         self.at = self.at.max(input.pos + 1);
         Ok(())
     }

@@ -59,13 +59,14 @@ impl FeatureTap {
         group: usize,
     ) -> Result<FeatureTap, GpuError> {
         let states = n_layer + 1;
-        let step = DraftTaps::new(
+        let mut step = DraftTaps::new(
             gpu.stream(),
             layers,
             states,
             (hidden, PASS_ROWS),
             gpu.alloc_room()?,
         )?;
+        step.warm_host(PASS_ROWS)?;
         let sets = group_sets(group);
         let batch = DraftTaps::new(
             gpu.stream(),
@@ -173,12 +174,12 @@ impl Body {
     /// of position `pos + r`. Blocking on the engine stream. Refused by name without a tap, for
     /// more rows than the last walk laid in, and after a prompt call (which lays its rows in the
     /// prompt buffer, [`FeatureRows`]).
-    pub fn read_features(&self, gpu: &Gpu, rows: usize) -> Result<Vec<f32>, GpuError> {
-        let f = self.feat.as_ref().ok_or(GpuError::State {
+    pub fn read_features(&mut self, gpu: &Gpu, rows: usize) -> Result<&[f32], GpuError> {
+        let f = self.feat.as_mut().ok_or(GpuError::State {
             what: WHAT,
             missing: "a feature tap (attach_features)",
         })?;
-        f.step.read(gpu.stream(), 0, rows)
+        f.step.read_into(gpu.stream(), 0, rows)
     }
 }
 
@@ -270,8 +271,8 @@ impl Entering for Call<'_, '_, '_> {
             let from = run.start.max(self.held);
             let skip = (from - run.start) as usize;
             let rows = (run.end - from) as usize;
-            let tapped = self.taps.read(stream, at + skip, rows)?;
-            (self.sink)(from, &tapped)?;
+            let tapped = self.taps.read_into(stream, at + skip, rows)?;
+            (self.sink)(from, tapped)?;
         }
         Ok(())
     }

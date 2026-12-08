@@ -599,6 +599,7 @@ impl Kernels {
 pub(super) struct Sel {
     top_k: usize,
     host: [u32; WORDS],
+    words_stage: crate::tensor::PinnedStage<u32>,
     /// `[pos + 1, top_k, min(pos + 1, top_k)]`.
     words: DeviceBuffer<u32>,
     /// `[d]`, `[heads · d]`, `[heads]`: the key's, the queries' and the weights' projections.
@@ -629,6 +630,7 @@ impl Sel {
         Ok(Sel {
             top_k,
             host: [0, top, 0],
+            words_stage: crate::tensor::PinnedStage::new(stream.context(), WORDS)?,
             words: DeviceBuffer::from_host(stream, &[0, top, 0])?,
             ik: DeviceBuffer::zeroed(stream, d)?,
             iq: DeviceBuffer::zeroed(stream, heads * d)?,
@@ -642,7 +644,8 @@ impl Sel {
     /// The count words of the step at `pos`, in one copy before the step's launches.
     pub(super) fn words(&mut self, stream: &CudaStream, pos: u32) -> Result<(), GpuError> {
         self.host = count_words(pos, self.host[TOP_K_AT])?;
-        Ok(self.words.copy_from_host(stream, &self.host)?)
+        self.words_stage
+            .write_and_upload(stream, &mut self.words, &self.host)
     }
 
     /// The lists' width, `top_k`.

@@ -1958,8 +1958,8 @@ impl ChainBody for Body {
         self.fit(input.pos as usize, 1)?;
         match self.placed.as_mut() {
             None => {
-                self.step_in.ids.copy_from_host(stream, &[input.token])?;
-                self.step_in.pos0.copy_from_host(stream, &[input.pos])?;
+                crate::tensor::write_u32_async(stream, &mut self.step_in.ids, input.token)?;
+                crate::tensor::write_u32_async(stream, &mut self.step_in.pos0, input.pos)?;
             }
             Some(p) => p.refresh(
                 stream,

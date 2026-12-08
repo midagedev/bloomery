@@ -235,7 +235,8 @@ impl DraftTaps {
     /// Rows `from .. from + rows` of the last walk, one [`DraftTaps::width`]
     /// row each, a position's taps in the order the layers were named.
     /// Blocking. Refused by name past the rows the last walk laid in.
-    pub fn read(
+    #[cfg(test)]
+    pub(crate) fn read(
         &self,
         stream: &CudaStream,
         from: usize,
@@ -321,6 +322,7 @@ impl DraftTaps {
     /// The rows `from ..` of every tap into `out` (a position's taps side by
     /// side), each tap's rows through `stage` (`rows · hidden` values) as one
     /// device copy.
+    #[cfg(test)]
     fn gather(
         &self,
         stream: &CudaStream,

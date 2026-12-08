@@ -88,7 +88,7 @@ pub(super) struct Open<'a> {
 /// The token embedding as the host reads it: the table and one dequantized row.
 struct EmbedHost {
     table: EmbedTable,
-    row: Vec<f32>,
+    row: crate::tensor::PinnedStage<f32>,
 }
 
 /// The placed side of a load: the common host tier and stage-card side, and the token embedding.
@@ -298,7 +298,7 @@ impl Placed {
             host: PlacedHost::new(gpu, TierShell::new(hybrid, glue, hp.n_embd, PLACED), side)?,
             embed: EmbedHost {
                 table,
-                row: vec![0.0; hp.n_embd],
+                row: crate::tensor::PinnedStage::new(gpu.context(), hp.n_embd)?,
             },
             pass: None,
             xs: StreamSide::default(),
@@ -460,12 +460,13 @@ impl Placed {
         at: u32,
     ) -> Result<(), GpuError> {
         let EmbedHost { table, row } = &mut self.embed;
+        let n = row.len();
         table
-            .row_into(token, row)
+            .row_into(token, row.host_mut()?)
             .map_err(|e| GpuError::shape(STEP, format!("token {token}: {e}")))?;
-        emb.copy_from_host(stream, row)?;
-        pos.copy_from_host(stream, &[at])?;
-        n_keys.copy_from_host(stream, &[at + 1])?;
+        row.upload_into(stream, emb, n)?;
+        crate::tensor::write_u32_async(stream, pos, at)?;
+        crate::tensor::write_u32_async(stream, n_keys, at + 1)?;
         Ok(())
     }
 }
