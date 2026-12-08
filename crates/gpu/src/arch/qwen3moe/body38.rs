@@ -329,6 +329,15 @@ const STATE_TAG: [u8; 8] = *b"BLMQ38SQ";
 // continues a put-back state resolves by the row before it (`Body38::resolve_call`).
 const STATE_FORMAT: u32 = 3;
 
+/// The byte form before [`STATE_FORMAT`] 3 (0.4.3–0.4.5's slot files): the
+/// same parts less the ubatch walk's spans. Those releases resolved every
+/// call at its end position, the rule [`Body38::resolve_call`] takes after a
+/// row the walk wrote, so a state of this form is read as one whose every row
+/// the walk wrote ([`Arms38::walked`]): its next call resolves as the release
+/// that wrote it resolved it. A short continuation of an answer it holds then
+/// runs as ubatches where a state this release wrote runs it as passes.
+const STATE_FORMAT_WALKED: u32 = 2;
+
 /// The name a server's cache files carry for this byte form: [`STATE_TAG`] and [`STATE_FORMAT`]
 /// (a test holds the three together), so a seat that names its files' form cannot miss a raise.
 pub const STATE_FORM: &str = "BLMQ38SQ-3";
@@ -4312,6 +4321,7 @@ impl Body38 {
         self.ple_points = points;
         self.arms = arms.below(at);
         self.held = at;
+        debug_assert!(self.arms.end() <= self.held, "spans past the held rows");
         Ok(())
     }
 
@@ -4384,6 +4394,7 @@ impl Body38 {
         self.ple.hist = src.ple_points[h].1.clone();
         self.arms = src.arms.below(at);
         self.held = at;
+        debug_assert!(self.arms.end() <= self.held, "spans past the held rows");
         if self.mtp.is_some() {
             let row = row.ok_or(GpuError::state(WHAT_SHARE, "the point's hidden row"))?;
             self.rejoin_draft(stream, at, &src.point_rows[row].1)?;
@@ -4496,6 +4507,7 @@ impl Body38 {
         self.held = s.pos + s.rows;
         self.wrote.set(self.last_walk, s.pos, s.rows, read);
         self.arms.wrote(self.last_walk, s.pos, s.rows);
+        debug_assert!(self.arms.end() <= self.held, "spans past the held rows");
         if let Some(d) = self.draft_taps.as_mut() {
             d.plan(rows);
         }
@@ -4893,21 +4905,33 @@ impl Body38 {
     ///   are a step's, and the two arms round differently, so a resumed call
     ///   run as passes would answer other bits than the prompt sent whole;
     /// - after a step's, a pass's or a verify's row — a request that
-    ///   continues an answer — at its length: the rows before it are one
-    ///   arm's bits, so a continuation of fewer than [`Prompt38::GEMM_FROM`]
-    ///   ids runs as passes and answers the same bits wherever the answer
-    ///   before it stopped and whatever rows a draft's last window left past
-    ///   it, which the run without the draft holds as its next call's. A
-    ///   call there that ends on the inner checkpoint grid runs as ubatches:
-    ///   it is the first part of a call cut there (a serve seat's prompt
-    ///   quantum, which cuts only a call of more ids than the grid's
-    ///   spacing), whose one call runs as ubatches.
+    ///   continues an answer — at its length: a continuation of fewer than
+    ///   [`Prompt38::GEMM_FROM`] ids runs as passes, a step's bits, so it
+    ///   answers what the answer's own run would have answered next; one of
+    ///   more runs as ubatches. A call there that ends on the inner
+    ///   checkpoint grid runs as ubatches whatever its length: it is the
+    ///   first part of a call cut there (a serve seat's prompt quantum,
+    ///   which cuts only a call of more ids than the grid's spacing), whose
+    ///   one call runs as ubatches, so a short continuation that ends there
+    ///   is not its answer's own run.
+    ///
+    /// What makes a continuation's bits the same whether the answer before
+    /// it was drafted is not this rule but the sequence it starts from: no
+    /// drafted window keeps a row past the answer's last id (a pass starts
+    /// only while the request's budget holds its rows, `serve`'s generation
+    /// loop; a window keeps no row past an end id it takes,
+    /// `runtime::stops_after`), so a drafted and an undrafted answer leave
+    /// the same rows by the same arms and the call starts at the same
+    /// position with the same ids, at every length. An answer a stop word
+    /// ends (a text match the engine does not see) can still leave a
+    /// drafted window's rows past it.
     ///
     /// `Auto` runs ubatches at every length on a load with an expert tier.
     // PIN(2026-12-08): by the row before the call (round q38arm); was the end position for every
-    // call (2026-12-05), which ran a continuation of an answer as ubatches over rows the drafted
-    // run had fed as a verify's and the undrafted run feeds as the call's: another answer by
-    // where a draft window stopped (`continued_after_windows_drafts_the_plain_ids`).
+    // call (2026-12-05), which ran a short continuation of an answer as ubatches, not the passes
+    // its answer's own run feeds (`continued_after_windows_drafts_the_plain_ids`). Round q38trim:
+    // the drafted/undrafted equality moved to the sequence an answer leaves (no window row past
+    // it), which holds at every length; this rule no longer carries it.
     #[must_use]
     pub fn resolve_call(&self, path: Prompt38, from: u32, n: usize) -> Prompt38 {
         let walked = from.checked_sub(1).is_none_or(|r| self.arms.ubatch_at(r));
@@ -5691,11 +5715,28 @@ impl Arms38 {
         }
     }
 
+    /// A state of `positions` positions whose every row the ubatch walk
+    /// wrote: how a state of [`STATE_FORMAT_WALKED`] is read.
+    fn walked(positions: u32) -> Arms38 {
+        Arms38 {
+            ubatch: (positions > 0)
+                .then_some((0, positions))
+                .into_iter()
+                .collect(),
+        }
+    }
+
     /// The spans below `pos`: what a state taken or put back at `pos` holds.
     fn below(&self, pos: u32) -> Arms38 {
         let mut a = self.clone();
         a.cut(pos);
         a
+    }
+
+    /// One past the last row the walk wrote, 0 for none: never past the
+    /// sequence's held rows (each update's `debug_assert`).
+    fn end(&self) -> u32 {
+        self.ubatch.last().map_or(0, |&(_, end)| end)
     }
 
     /// Whether the ubatch walk wrote the row at `p`.
@@ -5705,8 +5746,8 @@ impl Arms38 {
             .any(|&(start, end)| start <= p && p < end)
     }
 
-    /// In a state's byte form: the span count (u32), then each span's start
-    /// and end (u32 each).
+    /// In a state's byte form: the words' count (u64, two a span), then each
+    /// span's start and end (u32 each).
     fn put(&self, w: &mut Put<'_>) -> Result<(), Fail> {
         let flat: Vec<u32> = self.ubatch.iter().flat_map(|&(s, e)| [s, e]).collect();
         w.array(&flat)
@@ -6045,7 +6086,8 @@ impl GpuModel<Body38> {
     /// [`GpuModel::seq_put`] wrote, which the skeleton of
     /// [`crate::checkpoint::restore::restore_streamed`] runs before it
     /// resets the model: the tag and the format, the images, the ubatch
-    /// walk's spans ([`Arms38`]), the shared state's head
+    /// walk's spans ([`Arms38`]; a state of [`STATE_FORMAT_WALKED`] carries
+    /// none and is read as the walk's whole), the shared state's head
     /// ([`SeqState::take_state_head`]) and the PLE histories, checked
     /// against this load and its stores. Refused by name, the model
     /// untouched, for another tag or format, spans that do not rise inside
@@ -6060,17 +6102,23 @@ impl GpuModel<Body38> {
         let (_, _, body) = self.body_parts(WHAT_R).map_err(Fail::card)?;
         let tag = r.vals::<u8>(STATE_TAG.len(), "the tag")?;
         let format: u32 = r.one("the format")?;
-        if tag != STATE_TAG || format != STATE_FORMAT {
+        if tag != STATE_TAG || (format != STATE_FORMAT && format != STATE_FORMAT_WALKED) {
             return Err(refused(format!(
                 "a stream of tag {:?} and format {format}, not a Qwen3.8 state of format \
-                 {STATE_FORMAT}",
+                 {STATE_FORMAT} or {STATE_FORMAT_WALKED}",
                 String::from_utf8_lossy(&tag)
             )));
         }
         let images = take_images(r, u32::MAX)?;
-        let arms: Vec<u32> = r.array("the ubatch walk's spans")?;
+        let arms: Option<Vec<u32>> = match format {
+            STATE_FORMAT => Some(r.array("the ubatch walk's spans")?),
+            _ => None,
+        };
         let head = SeqState::<History>::take_state_head(r, &body.who)?;
-        let arms = Arms38::of_words(&arms, head.positions())?;
+        let arms = match arms {
+            Some(words) => Arms38::of_words(&words, head.positions())?,
+            None => Arms38::walked(head.positions()),
+        };
         if let Some(last) = images.spans().last()
             && last.0 + last.1 * last.2 > head.positions() as usize
         {
@@ -7248,6 +7296,7 @@ impl Body38 {
         self.wrote.set(TargetRows::Ubatch, 0, 0, 0);
         std::mem::swap(&mut self.last_walk, &mut seq.last_walk);
         std::mem::swap(&mut self.arms, &mut seq.arms);
+        debug_assert!(self.arms.end() <= self.held, "spans past the held rows");
         // The arena rows a draft walk reads by position (the walk's graph
         // replays the shared arena's address, so the sequence's rows move as
         // the buffer the arena addresses, not as a copy).
@@ -8217,6 +8266,13 @@ mod tests {
         for bad in [&[0, 5, 4, 9][..], &[0, 0], &[0, 10], &[0], &[3, 5, 1, 2]] {
             assert!(Arms38::of_words(bad, 9).is_err(), "{bad:?}");
         }
+
+        // A format 2 state's rows are the walk's whole: a call from any of
+        // its positions resolves at its end position.
+        let walked = Arms38::walked(9);
+        assert_eq!(walked.ubatch, [(0, 9)]);
+        assert!((0..9).all(|p| walked.ubatch_at(p)) && !walked.ubatch_at(9));
+        assert_eq!(Arms38::walked(0).ubatch, []);
     }
 
     /// Every position of a saved text history rejects image and out-of-vocab

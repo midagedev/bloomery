@@ -303,16 +303,35 @@ impl<D, const M: usize> Speculative<D, M> {
 /// The rows of a greedy verify that are kept: row 0 always, and row `r + 1`
 /// while row `r`'s argmax is the proposal's id at `r + 1`. `rows` and `out`
 /// have one entry a row; `rows` holds at least row 0 (an empty one panics).
+/// [`kept_rows`] with no id that ends the answer.
 pub fn accepted_rows(rows: &[u32], out: &[u32]) -> usize {
+    kept_rows(rows, out, |_| false)
+}
+
+/// The rows of a greedy verify a window keeps: [`accepted_rows`]' rule,
+/// stopped at the first row whose id ends the answer (`ends`,
+/// [`crate::Verify::ends_answer`]) — that id is the window's last kept, the
+/// row that would feed it is never run as a kept row, so the sequence an
+/// answer leaves is its steps' (its last id never fed) wherever the window
+/// reached.
+pub fn kept_rows(rows: &[u32], out: &[u32], ends: impl Fn(u32) -> bool) -> usize {
     1 + rows[1..]
         .iter()
         .zip(out)
-        .take_while(|(d, o)| d == o)
+        .take_while(|&(d, o)| d == o && !ends(*o))
         .count()
 }
 
 /// One compact `(token_id, logit)` pair returned by [`RowLogits::row_best_pairs`].
 pub type BestPair = (u32, f32);
+
+/// Whether a window stops after row `r`, whose taken id is `id`: a row past
+/// it is in the window (`rows`) and its id is not `id`, or `id` ends the
+/// answer (`ends`, as [`kept_rows`]). The rule every window that takes its
+/// ids row by row reads.
+pub fn stops_after(rows: &[u32], r: usize, id: u32, ends: impl Fn(u32) -> bool) -> bool {
+    rows.get(r + 1).is_some_and(|&d| d != id || ends(id))
+}
 
 /// A target that reads back the logits of its last call's rows.
 pub trait RowLogits: Target {
@@ -594,8 +613,9 @@ impl<T: Target, A: Picking<T>, P: Pick<T>> Advance<T> for Picked<'_, A, P> {
 
 /// One verify of the proposal in `rows`, [`Width::run`] at the proposal's
 /// width: each row's id taken by `pick` in position order, the rows through
-/// the first whose id is not the proposal's next kept, the draft hearing of
-/// them before the rest is taken back.
+/// the first whose id is not the proposal's next, or ends the answer
+/// ([`stops_after`]), kept, the draft hearing of them before the rest is
+/// taken back.
 struct VerifyRows<'a, T, D, P> {
     t: &'a mut T,
     draft: &'a mut D,
@@ -635,7 +655,7 @@ impl<T: Verify, D: Draft<T>, P: Pick<T>> VerifyRows<'_, T, D, P> {
         let mut kept = R;
         for (r, (id, &a)) in taken.iter_mut().zip(&argmax).enumerate() {
             *id = self.pick.pick(self.t, r, a)?;
-            if rows.get(r + 1).is_some_and(|&d| d != *id) {
+            if stops_after(&rows, r, *id, |i| self.t.ends_answer(i)) {
                 kept = r + 1;
                 break;
             }
@@ -788,7 +808,9 @@ pub fn program(spec: &DraftSpec) -> Result<Program<'_>, NotBuilt> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NotBuilt, Program, Width, Widths, Window, accepted_rows, program};
+    use super::{
+        NotBuilt, Program, Width, Widths, Window, accepted_rows, kept_rows, program, stops_after,
+    };
     use crate::mock::{Call, Mock, MockError, Quiet};
     use crate::{
         Advance, Argmax, Committed, Draft, Forced, GenOutcome, Lookup, Out, PassSink, Picked,
@@ -804,6 +826,30 @@ mod tests {
         assert_eq!(accepted_rows(&[5, 7, 9, 2], &[7, 9, 1, 4]), 3);
         assert_eq!(accepted_rows(&[5, 7, 9, 2], &[7, 9, 2, 4]), 4);
         assert_eq!(accepted_rows(&[5, 7, 9, 2], &[6, 9, 2, 4]), 1);
+    }
+
+    /// A window keeps no row past an id that ends the answer: the proposal
+    /// `[5, 7, 9, 2]` accepted whole by the argmax `[7, 9, 2, 4]` keeps its
+    /// four rows, but with 9 an end id the row of 9 is past the answer, so
+    /// two rows are kept (5 and 7; 9 the last id taken, never fed), as
+    /// [`stops_after`] stops after row 1. An end id at the last row changes
+    /// nothing; one that is not taken changes nothing. Mutant: `kept_rows`
+    /// without its `ends` test keeps four.
+    #[test]
+    fn a_window_keeps_no_row_past_an_end_id() {
+        let ends = |id| id == 9;
+        assert_eq!(kept_rows(&[5, 7, 9, 2], &[7, 9, 2, 4], ends), 2);
+        assert_eq!(kept_rows(&[5, 7, 9, 2], &[7, 9, 2, 4], |_| false), 4);
+        assert_eq!(kept_rows(&[5, 7, 9], &[7, 3, 9], ends), 2);
+        assert_eq!(kept_rows(&[5, 7, 2], &[7, 2, 9], ends), 3);
+        assert_eq!(kept_rows(&[5, 9, 2], &[9, 2, 4], ends), 1);
+        assert!(stops_after(&[5, 7, 9, 2], 1, 9, ends));
+        assert!(!stops_after(&[5, 7, 9, 2], 0, 7, ends));
+        assert!(stops_after(&[5, 7, 9, 2], 0, 8, ends));
+        assert!(
+            !stops_after(&[5, 7, 9], 2, 9, ends),
+            "the last row: nothing past it"
+        );
     }
 
     /// Lossless: the lookup's passes emit the plain run's tokens, and every

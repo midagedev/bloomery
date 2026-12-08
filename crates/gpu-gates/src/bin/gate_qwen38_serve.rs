@@ -23,7 +23,17 @@
 //! `plain` runs the main server with the draft off, then every clause of
 //! its own below. `drafted` runs the main
 //! server with MTP and its drafted clauses alone, stopped before the one
-//! other server it starts, the slot-file clause's. These last two arms load
+//! other server it starts, the slot-file clause's. That server also holds
+//! the law a continuation stands on: for a fixed prompt and continuation the
+//! bits do not depend on whether the answer before it was drafted, at every
+//! length (1 to 17 ids past it and one ending on the checkpoint grid), fresh
+//! or restored from a slot file, because no window keeps a row past an
+//! answer (`continued_drafted_or_stepped`); and it reads a format 2 slot
+//! file (0.4.3–0.4.5) as the walk's rows (`walked_format_2`). Not held: an
+//! answer a stop word ends (a text match the engine does not see) can leave
+//! a window's rows past it; a continuation of 9 or more ids, or one ending
+//! on the grid, runs as ubatches and is not the answer's own run's bits.
+//! These last two arms load
 //! their mains, the slots clause's two, the width chooser's one, the sampled
 //! rounds' one, the slot-file clause's one, the unhosted-pool clause's one
 //! and the draft share clause's unset-draft one (stopped at its `load
@@ -156,7 +166,8 @@
 //!   computation): at least one round carries both slots (`rows=2`), and
 //!   every record of the window is `cmd=pass` of both slots in one pass
 //!   (`passes=1`) — both requests advance in the same drafted pass while
-//!   both are live. The records are the engine's own count, so no load on
+//!   both are live — but for the step rounds that end it (the requests'
+//!   last ids, fewer than a pass's rows, which no pass starts for). The records are the engine's own count, so no load on
 //!   the box moves them; how many rounds carry both is (v2)'s, from the
 //!   server's own call counters. A turn-taking server prints no round of
 //!   both, and a seat that runs its rounds a slot at a time prints
@@ -664,6 +675,12 @@ mod gate {
     const POLL: Duration = Duration::from_secs(5);
     /// The greedy requests' length, `generate_qwen3moe -n 16`'s.
     const N_PREDICT: usize = 16;
+    /// The answer `continued_drafted_or_stepped` continues, in ids.
+    const ANSWER: usize = 8;
+    /// The ids `continued_drafted_or_stepped` adds past the answer: calls of
+    /// one more (the answer's last id), on both sides of
+    /// [`Prompt38::GEMM_FROM`].
+    const CONTINUED_LENGTHS: &[usize] = &[1, 4, 8, 9, 10, 17];
     /// The shared-prefix clause's prompt A in ids, the ids C shares with it,
     /// the `cache_n` C keeps (the checkpoints' first multiple, the doubling
     /// multiple nearest at or below the shared ids) and the context its
@@ -1462,10 +1479,12 @@ mod gate {
     /// Three joins: after a request
     /// fed fresh that ended on its first step (`n_predict` 1), extended by the id it generated: its prompt call is
     /// empty, the join is its first step's, and no `mtp prompt` record says
-    /// it skipped; after drafted windows (the held sequence is at most 11
-    /// ids past the prompt: 8 generated, the last window's 3 past them),
-    /// extended by `reference`'s next ids, a prompt call of 1 to 4 ids and
-    /// its record; and after a first step again, extended by ids the model
+    /// it skipped; after drafted windows (the held sequence ends at the 8
+    /// generated ids: no window keeps a row past an answer,
+    /// [`continued_drafted_or_stepped`]),
+    /// extended by `reference`'s next 2 ids, a prompt call of 2 ids and its
+    /// record, then 6 ids asked (a pass starts only while the request's
+    /// budget holds its rows); and after a first step again, extended by ids the model
     /// did not generate, against the same prompt fed fresh. That first step
     /// is the prompt resent, which keeps the prompt's end (one short of it)
     /// by a cut that rejoins the draft there (the point at the first prompt
@@ -1514,7 +1533,11 @@ mod gate {
             x1.ok && x1.draft_n > 0 && x1.tokens == reference[1..9],
         );
 
-        let x2 = greedy(url, err_log, &with(&reference[..13]), 3, true)?;
+        // PIN(2026-12-08): extended by 9 of the plain ids, then 6 asked (round q38trim): a pass
+        // starts only while the request's budget holds its rows (4 under the fixed window), so a
+        // request of 3 ids steps them all (fixture tier: `cache_n=13 draft_n=0` on the rule); was
+        // extended by 12, then 3 asked.
+        let x2 = greedy(url, err_log, &with(&reference[..10]), 6, true)?;
         x2.show("continued: after windows, extended by the plain ids");
         check(
             &mut ok,
@@ -1524,7 +1547,7 @@ mod gate {
         check(
             &mut ok,
             "continued_after_windows_drafts_the_plain_ids",
-            x2.ok && x2.draft_n > 0 && x2.tokens == reference[13..16],
+            x2.ok && x2.draft_n > 0 && x2.tokens == reference[10..16],
         );
 
         let ext: Vec<u32> = ids.iter().copied().skip(1).take(3).collect();
@@ -1580,20 +1603,19 @@ mod gate {
     /// extended by its id for an answer of 8 ids and, from the prompt fed
     /// fresh again, of 7, then each extended by `reference`'s first 13 ids
     /// for 3 more with their positions' two likeliest ids
-    /// ([`after_answer`]). The longer answer's last window fed the row of
-    /// its last id, which the shorter answer leaves to the continuation's
-    /// prompt call, so the two continuations keep different prefixes
-    /// (`cache_n`) and give the same ids and the same log-probabilities bit
-    /// for bit: a call that continues a decoded row (a step's or a verify's)
+    /// ([`after_answer`]). The longer answer holds the row of the shorter's
+    /// last id, which the shorter answer leaves to the continuation's prompt
+    /// call, so the two continuations keep different prefixes (`cache_n`)
+    /// and give the same ids and the same log-probabilities bit for bit: a call that continues a decoded row (a step's or a verify's)
     /// runs at its length ([`Body38::resolve_call`]), as passes, whose rows
     /// are a step's bits, the rows the longer answer's verify fed — so what
     /// an earlier request's windows left held changes no answer, as an
     /// undrafted run of the same requests (its last id never fed) keeps the
-    /// shorter answer's prefix. Where the two answers leave the same prefix
-    /// (an accepted window past both ends, on a file whose draft is
-    /// accepted) the clause has nothing to compare and says so by name.
-    /// Mutant: the call resolved at its end position whatever the row before
-    /// it (0332c134d), which runs the shorter answer's call as ubatches: the
+    /// shorter answer's prefix. No window keeps a row past its answer
+    /// ([`continued_drafted_or_stepped`]), so the longer answer keeps exactly
+    /// one position more; anything else is a FAIL, never a skip. Mutant: the
+    /// call resolved at its end position whatever the row before it
+    /// (0332c134d), which runs the shorter answer's call as ubatches: the
     /// log-probabilities differ.
     ///
     /// [`Body38::resolve_call`]: bloomery_gpu::arch::qwen3moe::Body38::resolve_call
@@ -1617,19 +1639,16 @@ mod gate {
         };
         shown(&long);
         shown(&short);
-        if long.ok && short.ok && long.cache_n == short.cache_n {
-            println!(
-                "skip {NAME}: both answers left {} positions, the same continuation",
-                long.cache_n
-            );
-            return Ok(true);
-        }
         let mut ok = true;
+        // Each answer leaves its steps' sequence (no window row past it), so
+        // the longer keeps one position more: the two continuations' calls
+        // differ, and the clause compares something.
         check(
             &mut ok,
             NAME,
             long.ok
                 && short.ok
+                && long.cache_n == short.cache_n + 1
                 && long.tokens.len() == 3
                 && long.tokens == short.tokens
                 && long.probs.as_array().is_some_and(|p| p.len() == 3)
@@ -2081,10 +2100,9 @@ mod gate {
     /// state saved when B took the slot and put back — and the greedy ids
     /// against a run of A with no switch between:
     /// - (a) A's conversation resent verbatim with a later turn: it keeps
-    ///   every position A held (under the draft, whose last window fed rows
-    ///   past the reply it returned, the resend shares fewer than held and
-    ///   keeps the turn's prompt end, as the same session does with no
-    ///   switch), and its ids are those of the same two requests run back to
+    ///   every position A held (under the draft too: no window keeps a row
+    ///   past the reply, so the resend shares all A held, as the same
+    ///   session does with no switch), and its ids are those of the same two requests run back to
     ///   back (fresh, then the resend), run first. Not a fresh run
     ///   of the resend: the positions A's generation fed were steps, which a
     ///   fresh prompt call would run through the ubatch walk. The plain
@@ -2102,9 +2120,10 @@ mod gate {
     ///   or off, and its ids are a fresh run's of the same ids (every prompt
     ///   call of at least nine ids is the ubatch walk, whose bits do not
     ///   depend on where a call is cut);
-    /// - under the draft, the cuts (the resend with no switch, the stripped
-    ///   resend: the turn's end; the switched resend: all but its last id)
-    ///   each keep their point with the draft rejoined there: each point is
+    /// - under the draft, the resend with no switch keeps A's held positions
+    ///   with the draft joined there, and the cuts (the stripped resend: the
+    ///   turn's end; the switched resend: all but its last id) each keep
+    ///   their point with the draft rejoined there, on both tiers: each point is
     ///   a prompt call's end, which holds the target's row before it, and
     ///   the draft's store reaches it, so the seat's break-even weighs
     ///   nothing ([`Q38::draft_keep`]); each request prints no draft-off line
@@ -2169,7 +2188,12 @@ mod gate {
         // was the turn's end only at or past the seat's break-even for the reply, the draft off,
         // else a reset.
         let keep38 = drafted.then(|| Keep38::read(err_log)).transpose()?;
-        let want = if drafted { turn_end } else { held };
+        // PIN(2026-12-08): under the draft too the verbatim resend keeps A's held positions, no
+        // cut (round q38trim): no window keeps a row past the reply, so the held sequence is the
+        // plain run's and the resend shares all of it; was the turn's end, where the cut went
+        // because the last window's rows past the reply were not the resend's (real tier:
+        // `cache_n=86` on the rule against the turn's end 70; fixture tier the same).
+        let want = held;
         // PIN(2026-10-11): the plain switched resend keeps every id of the resend but its last,
         // not A's held positions; the lane saved the first resend's end state (its ids and its
         // reply) when that request ended, the erase kept it, and the switched resend takes the
@@ -2182,21 +2206,17 @@ mod gate {
         // (`cache load positions=121 common=105 kept=105`, `mtp keep branch=kept prefix=105
         // break_even=86`), else a reset.
         let all_but_last = resend.len() as u64 - 1;
-        let kept = if drafted {
-            a2.cache_n == all_but_last && r2.cache_n == want
-        } else {
-            r2.cache_n == held && a2.cache_n == all_but_last && a2.cache_n >= held
-        };
-        // Under the draft, whether a verbatim resend cuts depends on where the draft's last call
-        // left its rows, which the file's acceptance decides: the fixture tier defers it by name.
+        let kept = r2.cache_n == want && a2.cache_n == all_but_last && a2.cache_n >= held;
+        // PIN(2026-12-08): run on both tiers under the draft too (round q38trim): whether a
+        // verbatim resend cuts no longer depends on where the draft's last call left its rows
+        // (none is left past the reply), so the file's acceptance decides nothing; was deferred by
+        // name on the fixture tier.
         let name = format!("cache_{label}_a_keeps_every_held_position_after_the_switch");
-        if !drafted || tier::run_clause(&name, Tag::FileBound)? {
-            check(
-                &mut ok,
-                &name,
-                r1.ok && a1.ok && b1.ok && a2.ok && !a1.tokens.is_empty() && kept,
-            );
-        }
+        check(
+            &mut ok,
+            &name,
+            r1.ok && a1.ok && b1.ok && a2.ok && !a1.tokens.is_empty() && kept,
+        );
         check(
             &mut ok,
             &format!("cache_{label}_a_ids_are_the_run_with_no_switch"),
@@ -2244,8 +2264,10 @@ mod gate {
         // id stepped as before that commit, a step's bits where the prompt sent whole runs a
         // ubatch row (real tier: `cache_n=105 joins []` before it, `[Join { start: 105, .. }]` on
         // it).
+        // PIN(2026-12-08): the resend with no switch keeps A's held positions with the draft
+        // joined there (round q38trim; `want` above); was a cut to the turn's end.
         let named = if drafted {
-            r2.rejoined_at(turn_end, resend.len())
+            r2.rejoined_at(want, resend.len())
                 && a2.closed_at(all_but_last, resend.len())
                 && a3.rejoined_at(turn_end, strip.len())
                 && f3.draft_n > 0
@@ -2253,10 +2275,10 @@ mod gate {
         } else {
             [&r2, &a2, &a3, &f3].iter().all(|g| g.offs.is_empty())
         };
+        // Run on both tiers (round q38trim, as `…_a_keeps_every_held_position_…`); was deferred
+        // by name on the fixture tier under the draft.
         let name = format!("cache_{label}_cuts_leave_the_draft_off_by_name");
-        if !drafted || tier::run_clause(&name, Tag::FileBound)? {
-            check(&mut ok, &name, named);
-        }
+        check(&mut ok, &name, named);
         if let Some(k) = keep38 {
             ok &= break_even(url, err_log, k, &pb)?;
         }
@@ -2552,7 +2574,8 @@ mod gate {
     /// both slots (`rows=2`), and every such round ran them as one pass
     /// (`passes=1`) of the seat's two slots. With `cmd` named, every record
     /// of the window is also a round of that command (the drafted rounds'
-    /// `pass`) of two rows.
+    /// `pass`) of two rows, but for the step rounds that end it, fewer than
+    /// a pass's rows: the requests' last ids, which no pass starts for.
     // PIN(2026-10-05): (v3) reads the engine's own round records, not the SSE
     // arrival timestamps — a client-side clock on a shared box clumped one
     // stream's events under load average 15.6 and turned the window rule red
@@ -2574,18 +2597,36 @@ mod gate {
                 r.u64("rows") == Ok(2) && (r.u64("passes") != Ok(1) || r.u64("slots") != Ok(2))
             })
             .count();
-        let other = cmd.map_or(0, |c| {
+        // PIN(2026-12-08): the requests' last ids step (round q38trim): a pass starts only while
+        // its request's budget holds all its rows (`serve::genloop`'s pump), so each request's
+        // last ids, fewer than a pass's rows, take one step each, after its last pass — the
+        // window of a drafting load (`cmd` not `step`) ends in at most `PASS_ROWS - 1` step
+        // rounds, then nothing else; was every record a round of `cmd` (fixture tier: `93
+        // record(s) … 2 of another command or width than Some("pass") of two rows` on the rule).
+        let tail = cmd.filter(|&c| c != "step").map_or(0, |_| {
             window
+                .iter()
+                .rev()
+                .take_while(|r| r.word("cmd") == Ok("step"))
+                .count()
+        });
+        let other = cmd.map_or(0, |c| {
+            window[..window.len() - tail]
                 .iter()
                 .filter(|r| r.word("cmd") != Ok(c) || r.u64("rows") != Ok(2))
                 .count()
         });
         println!(
             "{name}: {} record(s) in the together window, {both} of both slots, {split} of them \
-             in more than one pass, {other} of another command or width than {cmd:?} of two rows",
+             in more than one pass, {other} of another command or width than {cmd:?} of two rows \
+             before the {tail} step round(s) the requests' last ids take",
             window.len(),
         );
-        check(ok, name, both > 0 && split == 0 && other == 0);
+        check(
+            ok,
+            name,
+            both > 0 && split == 0 && other == 0 && tail < Prompt38::PASS_ROWS,
+        );
         Ok(())
     }
 
@@ -2596,7 +2637,8 @@ mod gate {
     /// requests run together are their alone runs' ((v1) — the per-slot
     /// draft park is the rejoin the swap clause held), a round carries both
     /// slots and nothing swaps ((v2)), every round of the together run is
-    /// one `pass` of both slots ((v3), [`rounds_carry_both_in_one_pass`]),
+    /// one `pass` of both slots but its closing steps ((v3),
+    /// [`rounds_carry_both_in_one_pass`]),
     /// and the load, `listening` and `/props` name the split ((v4)). Then,
     /// on the same server, the off slot beside a drafted window and the late
     /// request in both orders ([`slots_drafted_beside`]). The second server,
@@ -4247,9 +4289,10 @@ mod gate {
     /// server, after [`slots_drafted_beside`]: the sampled pair of `ids`
     /// banning the end ids, which draws in drafted passes alone and together
     /// on this drafted load, every together round one `pass` of both slots'
-    /// windows ([`sampled_pair`], `slots_drafted_sampled_*`); the same pair
-    /// asking a probability a token, which drafts on this load too, every
-    /// together round one `pass` of both windows (`slots_drafted_probs_*`);
+    /// windows but the closing steps ([`sampled_pair`],
+    /// `slots_drafted_sampled_*`); the same pair asking a probability a
+    /// token, which drafts on this load too, the same
+    /// (`slots_drafted_probs_*`);
     /// then the pair with no ban,
     /// `ids[1]` asking [`DRAFTED_SAMPLED_SHORT`] ids, so `ids[0]` drafts
     /// beside it and then alone from the state its windows in the shared
@@ -6927,7 +6970,425 @@ mod gate {
         );
         println!("server stopped: {}", served.stop()?);
         ok &= slot_file(dir, levers, ids)?;
+        ok &= walks_follow_their_sequence(dir, levers, ids)?;
         ok &= card_bytes_at_max_ctx(dir, true)?;
+        Ok(ok)
+    }
+
+    /// The law a continuation stands on (round q38trim): for a fixed prompt
+    /// and continuation the bits a request answers do not depend on whether
+    /// the answer before it was drafted, at every length, fresh or restored
+    /// from a slot file — no drafted window keeps a row past the answer's
+    /// last id (a pass starts only while the request's budget holds its rows;
+    /// a window keeps no row past an end id it takes), so the continuation's
+    /// call starts where the answer's steps leave it. The answer, `reference`'s
+    /// first [`ANSWER`] ids, is made two ways: drafted (one request of
+    /// [`ANSWER`] ids, its passes' windows reaching past its end on a file
+    /// whose draft is accepted) and stepped (the prompt's first id, then one
+    /// request of one id a further id: each a call of one id after a step's
+    /// row, a pass — a step's bits, as `steps_of` reads). Each is extended by
+    /// `reference`'s next ids, then the prompt's, for `L` of
+    /// [`CONTINUED_LENGTHS`] more ids (calls of `L + 1` ids: passes below
+    /// [`Prompt38::GEMM_FROM`], ubatches from it), three ids asked with their
+    /// two likeliest; straight, and again after the answer is saved to a
+    /// slot file, erased and restored. All four answer the same ids and
+    /// log-probabilities bit for bit and keep the same prefix. A cell where
+    /// the drafted answer drafted nothing is a named FAIL. Then one
+    /// continuation that ends on the checkpoint grid
+    /// ([`CHECKPOINT_EVERY`]; a call of fewer than [`Prompt38::GEMM_FROM`]
+    /// ids there runs as ubatches) after a drafted answer of a prompt that
+    /// fills the grid but for it: its kept prefix stands as far past the
+    /// answer as the stepped answers' does, and the restore answers its bits.
+    /// Mutant: the generation loop's pass started while fewer ids than its
+    /// rows are left — a drafted answer's last window keeps rows past it
+    /// where its draft is accepted (the real file), the kept prefixes differ
+    /// and the cells from 8 ids on answer other bits.
+    // PIN(2026-12-08): a new clause (round q38trim); the review of c54fe3edc found its rule closed
+    // only continuations of fewer than 9 ids.
+    fn continued_drafted_or_stepped(
+        url: &dyn Fn(&str) -> String,
+        err_log: &Path,
+        save: &Path,
+        ids: &[u32],
+        reference: &[u32],
+    ) -> Result<bool, GateError> {
+        const NAME: &str = "continued_after_an_answer_drafted_or_stepped_answers_the_same_bits";
+        const FILE: &str = "q38-answer.slot";
+        if reference.len() <= ANSWER || ids.len() >= Prompt38::GEMM_FROM {
+            return Err(format!(
+                "--ids {ids:?}: `{NAME}` needs fewer than {} prompt ids (a stepped answer's calls \
+                 are passes only after a step's row) and a reference past {ANSWER} ids, which \
+                 holds {}",
+                Prompt38::GEMM_FROM,
+                reference.len()
+            )
+            .into());
+        }
+        let p = ids.len();
+        let answered: Vec<u32> = ids.iter().chain(&reference[..ANSWER]).copied().collect();
+        let tail = |l: usize| -> Vec<u32> {
+            answered
+                .iter()
+                .chain(reference[ANSWER..].iter().chain(ids.iter().cycle()).take(l))
+                .copied()
+                .collect()
+        };
+        let probe = |prompt: &[u32]| -> Result<(u64, Vec<u32>, Value), GateError> {
+            let body = json!({
+                "prompt": prompt, "n_predict": 3, "temperature": 0,
+                "return_tokens": true, "cache_prompt": true, "n_probs": 2,
+            });
+            let (st, text) = curl(&url("/completion"), Some(&body), false)?;
+            let v = json_of("/completion", st, &text)?;
+            let cache_n = v["timings"]["cache_n"]
+                .as_u64()
+                .ok_or("/completion: missing or invalid timings.cache_n")?;
+            Ok((
+                cache_n,
+                ids_of(&v["tokens"])?,
+                v["completion_probabilities"].clone(),
+            ))
+        };
+        // The answer made `drafted` or stepped, then the continuation straight
+        // and after a save, an erase and a restore.
+        let cell =
+            |drafted: bool, cont: &[u32]| -> Result<[(u64, Vec<u32>, Value); 2], GateError> {
+                let made = if drafted {
+                    let a = greedy(url, err_log, ids, ANSWER, false)?;
+                    a.ok && a.tokens == reference[..ANSWER] && a.draft_n > 0
+                } else {
+                    let a = greedy(url, err_log, ids, 1, false)?;
+                    let mut made = a.ok && a.tokens == reference[..1];
+                    for i in 1..ANSWER {
+                        let s = greedy(url, err_log, &answered[..p + i], 1, true)?;
+                        made &= s.ok && s.tokens == reference[i..=i];
+                    }
+                    made
+                };
+                if !made {
+                    return Err(format!(
+                        "`{NAME}`: the {} answer of {ANSWER} ids is not `reference`'s first, or \
+                     drafted nothing",
+                        if drafted { "drafted" } else { "stepped" }
+                    )
+                    .into());
+                }
+                let file = json!({ "filename": FILE });
+                let (st_save, _) = slot_action(url, 0, "save", &file)?;
+                let straight = probe(cont)?;
+                let (st_erase, _) = slot_action(url, 0, "erase", &json!({}))?;
+                let (st_restore, _) = slot_action(url, 0, "restore", &file)?;
+                let back = probe(cont)?;
+                if (st_save, st_erase, st_restore) != (200, 200, 200) {
+                    return Err(format!(
+                        "`{NAME}`: the slot file's save, erase and restore answered {st_save}, \
+                     {st_erase} and {st_restore}"
+                    )
+                    .into());
+                }
+                let _ = std::fs::remove_file(save.join(FILE));
+                Ok([straight, back])
+            };
+        let mut ok = true;
+        let mut stood = None;
+        for &l in CONTINUED_LENGTHS {
+            let cont = tail(l);
+            let [d, dr] = cell(true, &cont)?;
+            let [s, sr] = cell(false, &cont)?;
+            for (what, (cache_n, tokens, probs)) in [
+                ("drafted", &d),
+                ("drafted, restored", &dr),
+                ("stepped", &s),
+                ("stepped, restored", &sr),
+            ] {
+                println!(
+                    "continued by {l} ids after an answer {what}: kept {cache_n} tokens {tokens:?} \
+                     probabilities {probs}"
+                );
+            }
+            stood = Some(s.0 as i64 - (p + ANSWER) as i64);
+            check(
+                &mut ok,
+                &format!("{NAME}_by_{l}"),
+                s.1.len() == 3
+                    && s.2.as_array().is_some_and(|a| a.len() == 3)
+                    && [&d, &dr, &sr]
+                        .iter()
+                        .all(|c| c.0 == s.0 && c.1 == s.1 && c.2 == s.2),
+            );
+        }
+        let stood = stood.ok_or("no continued length")?;
+        // The grid cell: a prompt of the grid's positions less the answer,
+        // the call's ids and its answer's room.
+        let grid = CHECKPOINT_EVERY as usize;
+        let short = Prompt38::GEMM_FROM - 2;
+        let long: Vec<u32> = ids
+            .iter()
+            .cycle()
+            .take(grid - ANSWER - short)
+            .copied()
+            .collect();
+        let a = greedy(url, err_log, &long, ANSWER, false)?;
+        let cont: Vec<u32> = long
+            .iter()
+            .chain(&a.tokens)
+            .chain(ids.iter().cycle().take(short))
+            .copied()
+            .collect();
+        let file = json!({ "filename": FILE });
+        let (st_save, _) = slot_action(url, 0, "save", &file)?;
+        let straight = probe(&cont)?;
+        let (st_erase, _) = slot_action(url, 0, "erase", &json!({}))?;
+        let (st_restore, _) = slot_action(url, 0, "restore", &file)?;
+        let back = probe(&cont)?;
+        let _ = std::fs::remove_file(save.join(FILE));
+        for (what, (cache_n, tokens, probs)) in [("straight", &straight), ("restored", &back)] {
+            println!(
+                "continued to the grid ({} ids) after a drafted answer, {what}: kept {cache_n} \
+                 tokens {tokens:?} probabilities {probs}",
+                cont.len()
+            );
+        }
+        check(
+            &mut ok,
+            &format!("{NAME}_on_the_grid"),
+            cont.len() == grid
+                && a.ok
+                && a.tokens.len() == ANSWER
+                && a.draft_n > 0
+                && (st_save, st_erase, st_restore) == (200, 200, 200)
+                && straight.0 as i64 - (long.len() + ANSWER) as i64 == stood
+                && straight.1.len() == 3
+                && straight.2.as_array().is_some_and(|p| p.len() == 3)
+                && back == straight,
+        );
+        Ok(ok)
+    }
+
+    /// The ubatch walk's spans (`Arms38`) travel with their sequence on the
+    /// two ways a served sequence leaves the engine and comes back: parked
+    /// beside another slot's (`Slot38::exchange`) and saved to the prompt
+    /// cache at its request's end, then put back (`Body38::save_state_async`,
+    /// `stand_restored`). On a two-slot server with the prompt cache: a prompt
+    /// of [`Prompt38::GEMM_FROM`] + 3 ids walked (one id asked), then the
+    /// same prompt and two more ids, three asked with their two likeliest,
+    /// whose call of two ids after a walked row runs as ubatches (the end
+    /// rule) — straight; after another prompt took the second slot and the
+    /// prompt cache was cleared (the walk parked and brought back, kept from
+    /// its slot); and after a third prompt replaced the first slot's
+    /// sequence (put back from the prompt cache, which holds the straight
+    /// run's end state by then). Each keeps at least [`Prompt38::GEMM_FROM`]
+    /// ids and answers the straight
+    /// run's ids and log-probabilities bit for bit. Mutants: `exchange`
+    /// leaving the spans behind (the parked slot comes back holding the other
+    /// prompt's, which walked nothing: its two ids run as a pass, other
+    /// bits); the cache's save taking no spans (the same, after the put-back;
+    /// fixture tier: `-10.694928…` against `-10.696228…`).
+    // PIN(2026-12-08): a new clause (round q38trim): the review of c54fe3edc found no mutant at
+    // `exchange` or at the cache's save of the spans.
+    fn walks_follow_their_sequence(
+        dir: &Path,
+        levers: &bloomery_levers::Levers,
+        ids: &[u32],
+    ) -> Result<bool, GateError> {
+        const NAME: &str = "walked_spans_follow_their_sequence";
+        let own = dir.join("walk-spans");
+        std::fs::create_dir_all(&own)?;
+        let err_log = own.join("server.err");
+        let ctx = CTX.to_string();
+        let args = [
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--place",
+            "gate",
+            "--ctx-size",
+            &ctx,
+            "--parallel",
+            "2",
+        ];
+        let mut cmd = Command::new(Served38::exe()?);
+        cmd.env(bloomery_levers::DRAFT, "mtp")
+            .env(bloomery_levers::RESIDENCY, "off")
+            .env(bloomery_levers::MTP_WIDTH, "fixed");
+        drafted_card_budget(&mut cmd, levers, 2)?;
+        let mut served = Served38::spawn_with(&args, &own, &mut cmd)?;
+        println!("walk-spans server pid {}", served.child.id());
+        let addr = served.address(&err_log, POLLS, POLL)?;
+        let url = |p: &str| format!("http://{addr}{p}");
+        let walk: Vec<u32> = ids
+            .iter()
+            .cycle()
+            .take(Prompt38::GEMM_FROM + 3)
+            .copied()
+            .collect();
+        let more: Vec<u32> = walk.iter().chain(ids.iter().take(2)).copied().collect();
+        // Prompts that share no first id with the walk or each other: the
+        // slot choice gives `other` the empty slot (the walk parked), and
+        // `third` the slot the engine is on (`serve::sched`'s order).
+        let other: Vec<u32> = ids.iter().rev().copied().collect();
+        let third: Vec<u32> = ids
+            .iter()
+            .skip(1)
+            .chain(ids.iter().take(1))
+            .copied()
+            .collect();
+        if other[0] == walk[0] || third[0] == walk[0] || other[0] == third[0] {
+            return Err(format!("--ids {ids:?}: `{NAME}` needs three distinct first ids").into());
+        }
+        let probed = |prompt: &[u32]| -> Result<(u64, Vec<u32>, Value), GateError> {
+            let body = json!({
+                "prompt": prompt, "n_predict": 3, "temperature": 0,
+                "return_tokens": true, "cache_prompt": true, "n_probs": 2,
+            });
+            let (st, text) = curl(&url("/completion"), Some(&body), false)?;
+            let v = json_of("/completion", st, &text)?;
+            let cache_n = v["timings"]["cache_n"]
+                .as_u64()
+                .ok_or("/completion: missing or invalid timings.cache_n")?;
+            Ok((
+                cache_n,
+                ids_of(&v["tokens"])?,
+                v["completion_probabilities"].clone(),
+            ))
+        };
+        let one = |prompt: &[u32]| -> Result<bool, GateError> {
+            Ok(greedy(&url, &err_log, prompt, 1, true)?.ok)
+        };
+        let mut made = one(&walk)?;
+        let straight = probed(&more)?;
+        made &= one(&walk)?;
+        made &= one(&other)?;
+        // The straight run's end state, which the cache saved, shares more
+        // of `more` than the parked walk does and would be put back in its
+        // place: cleared, the slot's held sequences left.
+        let (st, text) = curl(
+            &url("/cache/clear"),
+            Some(&json!({ "kind": "prompt" })),
+            false,
+        )?;
+        json_of("/cache/clear", st, &text)?;
+        let parked = probed(&more)?;
+        // The engine is on the walk's slot and the other slot holds `other`:
+        // `third` replaces the walk, whose state the cache saved at its end.
+        made &= one(&walk)?;
+        made &= one(&third)?;
+        let cached = probed(&more)?;
+        for (what, (cache_n, tokens, probs)) in [
+            ("straight", &straight),
+            ("parked and brought back", &parked),
+            ("put back from the prompt cache", &cached),
+        ] {
+            println!(
+                "{} ids walked, then two more, {what}: kept {cache_n} tokens {tokens:?} \
+                 probabilities {probs}",
+                walk.len()
+            );
+        }
+        let floor = Prompt38::GEMM_FROM as u64;
+        let mut ok = true;
+        check(
+            &mut ok,
+            NAME,
+            made && straight.0 >= floor
+                && straight.1.len() == 3
+                && straight.2.as_array().is_some_and(|p| p.len() == 3)
+                && [&parked, &cached]
+                    .iter()
+                    .all(|c| c.0 >= floor && c.1 == straight.1 && c.2 == straight.2),
+        );
+        println!("walk-spans server stopped: {}", served.stop()?);
+        Ok(ok)
+    }
+
+    /// A slot file of the byte form before the ubatch walk's spans (format 2,
+    /// 0.4.3–0.4.5's): `walk`'s file with its format word set to 2 and its
+    /// spans taken out reads as a state whose every row the walk wrote
+    /// (`Body38`'s `STATE_FORMAT_WALKED`), which a walked prompt's state is,
+    /// so the continuation answers what the format 3 file answers
+    /// (`walked`, the straight run's). A format past 3 is refused by name.
+    /// Mutant: the format 2 file refused, or its spans read empty (the two
+    /// ids after it run as passes: other bits).
+    // PIN(2026-12-08): a new clause (round q38trim): format 2 is read, not refused.
+    fn walked_format_2(
+        url: &dyn Fn(&str) -> String,
+        save: &Path,
+        more: &[u32],
+        walked: &(u64, Vec<u32>, Value),
+        walk: &str,
+    ) -> Result<bool, GateError> {
+        const OLD: &str = "q38-walk-format-2.slot";
+        const NEW: &str = "q38-walk-format-9.slot";
+        let bytes = std::fs::read(save.join(walk))?;
+        let tag = bytes
+            .windows(8)
+            .position(|w| w == b"BLMQ38SQ")
+            .ok_or("the walk's slot file holds no Qwen3.8 state tag")?;
+        let word = |at: usize| -> Result<u32, GateError> {
+            Ok(u32::from_le_bytes(
+                bytes
+                    .get(at..at + 4)
+                    .ok_or("a short slot file")?
+                    .try_into()
+                    .expect("four bytes"),
+            ))
+        };
+        // Text only: the tag, the format, no image, then the spans' count
+        // (u64) and their words.
+        let (format, images) = (word(tag + 8)?, word(tag + 12)?);
+        let spans_at = tag + 16;
+        let count = bytes
+            .get(spans_at..spans_at + 8)
+            .map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
+            .ok_or("a short slot file")? as usize;
+        if format != 3 || images != 0 || count == 0 || count % 2 != 0 {
+            return Err(format!(
+                "the walk's slot file: format {format}, {images} images, {count} span words; \
+                 format 3 with spans and no image expected"
+            )
+            .into());
+        }
+        let mut old = bytes[..tag + 8].to_vec();
+        old.extend_from_slice(&2u32.to_le_bytes());
+        old.extend_from_slice(&bytes[tag + 12..spans_at]);
+        old.extend_from_slice(&bytes[spans_at + 8 + 4 * count..]);
+        std::fs::write(save.join(OLD), &old)?;
+        let mut new = bytes.clone();
+        new[tag + 8..tag + 12].copy_from_slice(&9u32.to_le_bytes());
+        std::fs::write(save.join(NEW), &new)?;
+        let (st_erase, _) = slot_action(url, 0, "erase", &json!({}))?;
+        let (st_old, _) = slot_action(url, 0, "restore", &json!({ "filename": OLD }))?;
+        let body = json!({
+            "prompt": more, "n_predict": 3, "temperature": 0,
+            "return_tokens": true, "cache_prompt": true, "n_probs": 2,
+        });
+        let (st, text) = curl(&url("/completion"), Some(&body), false)?;
+        let v = json_of("/completion", st, &text)?;
+        let back = (
+            v["timings"]["cache_n"].as_u64().unwrap_or(u64::MAX),
+            ids_of(&v["tokens"])?,
+            v["completion_probabilities"].clone(),
+        );
+        println!(
+            "slot file of format 2: kept {} tokens {:?} probabilities {}",
+            back.0, back.1, back.2
+        );
+        let (st_new, said) = slot_action(url, 0, "restore", &json!({ "filename": NEW }))?;
+        let mut ok = true;
+        check(
+            &mut ok,
+            "slot_file_format_2_reads_as_the_walk",
+            st_erase == 200 && st_old == 200 && back == *walked,
+        );
+        check(
+            &mut ok,
+            "slot_file_format_past_3_is_refused_by_name",
+            st_new == 400
+                && said["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("format 9, not a Qwen3.8 state of format 3 or 2")),
+        );
         Ok(ok)
     }
 
@@ -6995,7 +7456,9 @@ mod gate {
             .to_str()
             .ok_or_else(|| format!("{}: not UTF-8", save.display()))?;
         let err_log = own.join("server.err");
-        let ctx = CTX.to_string();
+        // Room past the checkpoint grid for `continued_drafted_or_stepped`'s
+        // continuation that ends on it.
+        let ctx = PREFIX_CTX.to_string();
         let args = [
             "--host",
             "127.0.0.1",
@@ -7120,6 +7583,9 @@ mod gate {
                 && walk_straight.2.as_array().is_some_and(|p| p.len() == 3)
                 && walk_back.2 == walk_straight.2,
         );
+
+        ok &= continued_drafted_or_stepped(&url, &err_log, &save, ids, &first.tokens)?;
+        ok &= walked_format_2(&url, &save, &more, &walk_straight, WALK)?;
 
         let bytes = std::fs::read(save.join(FILE))?;
         std::fs::write(save.join(CUT), &bytes[..bytes.len().saturating_sub(1)])?;
@@ -7792,13 +8258,18 @@ mod gate {
             )?;
             slot_erased(&json_of("lookup cost erase", st, &body)?, slot, CTX as u64)?;
         }
-        // Each erase prints its slot's record of the request.
+        // Each slot's request leaves one record, by its erase at the latest.
+        // PIN(2026-12-08): printed at the request's first step or at the erase (round q38trim): a
+        // pass starts only while the request's budget holds its rows, so its last ids step, and
+        // the first of them closes the chooser's passes out (`SlotDrafts::before_row`) unless its
+        // last pass ended on the budget; was printed by the erase alone (fixture tier: `2 before
+        // the erases` on the rule, `0` before it). The check keeps its name.
         let widths = seat_log(&err_log)?.all(&record::MTP_WIDTH)?;
         println!("lookup cost: width records {widths:?}, {before} before the erases");
         check(
             &mut ok,
             "lookup_cost_erase_prints_both_slots",
-            widths.len() == before + 2,
+            before <= 2 && widths.len() == 2,
         );
         println!("lookup cost server stopped: {}", served.stop()?);
         Ok(ok)

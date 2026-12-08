@@ -4309,6 +4309,15 @@ impl Seat for Q38 {
         self.s.keep_query(n)
     }
 
+    /// The vocabulary's end ids into the session: every drafted window (the
+    /// MTP, lookup and DFlash2 drafts', one slot's or a round's) keeps no row
+    /// past one it takes (`app::Session::set_answer_ends`), so a drafted
+    /// answer that ends on one leaves its steps' sequence and a request that
+    /// continues it answers the same bits drafted or not.
+    fn answer_ends(&mut self, ids: &[u32]) {
+        self.s.set_answer_ends(ids);
+    }
+
     /// [`Seat::keep`] under the MTP draft's break-even ([`Q38::draft_keep`]):
     /// a prefix whose keeping leaves the draft off is granted only at or past
     /// it, which a cut then leaves proposing nothing ([`Seat::rollback`]);

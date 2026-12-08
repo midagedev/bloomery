@@ -562,6 +562,7 @@ impl<B: Open> Loaded<B> {
             tapped: Vec::new(),
             cleared: None,
             card,
+            ends: Vec::new(),
         })
     }
 }
@@ -682,6 +683,10 @@ pub struct Session<B: ChainBody> {
     /// loaded by no plan of the placed path or opened by its own
     /// constructor ([`Session::from_model`]).
     card: Option<CardSeat>,
+    /// The ids an answer ends on ([`Session::set_answer_ends`]): a window
+    /// keeps no row past one it takes ([`Verify::ends_answer`]). Empty until
+    /// set.
+    ends: Vec<u32>,
 }
 
 impl<B: ChainBody> Session<B> {
@@ -702,7 +707,24 @@ impl<B: ChainBody> Session<B> {
             tapped: Vec::new(),
             cleared: None,
             card: None,
+            ends: Vec::new(),
         }
+    }
+
+    /// The ids an answer ends on (a server's vocabulary's end-of-generation
+    /// ids, handed once): every window from here keeps no row past one it
+    /// takes ([`Verify::ends_answer`], [`Session::verify_rounds`]), so a
+    /// drafted answer that ends on one leaves the sequence its steps leave,
+    /// the end id never fed. An id an answer only passes through (a request
+    /// under `ignore_eos`, whose rows hold the end ids at -inf) is never
+    /// taken, so the rule never cuts it. Unset, a window keeps every row it
+    /// accepts.
+    pub fn set_answer_ends(&mut self, ids: &[u32]) {
+        self.ends = ids.to_vec();
+    }
+
+    fn ends_at(&self, id: u32) -> bool {
+        self.ends.contains(&id)
     }
 
     /// The session watched by `watch` from here, as one [`Loaded::open`]
@@ -1145,8 +1167,9 @@ where
     /// row in position order — the argmax, or a drawing window's draw from
     /// that row's logits ([`Session::slots_row`], or [`Session::slots_best`]
     /// for a draw that reads only the row's best) — up to the first that is
-    /// not the proposal's next (runtime's `Speculative::pass_picking`), those
-    /// rows kept, `heard` told of them (the window's index, the ids taken and
+    /// not the proposal's next or ends the answer ([`runtime::stops_after`],
+    /// [`Session::set_answer_ends`]; runtime's `Speculative::pass_picking`
+    /// keeps by the same rule), those rows kept, `heard` told of them (the window's index, the ids taken and
     /// how many were kept) and the ids appended to its `out`, before the
     /// commit of the pass's kept rows together ([`Session::commit_slots`]).
     /// Returns each window's commit, in the windows' order, and the passes
@@ -1187,7 +1210,7 @@ where
                 })?;
                 let ids = match w.draw.as_mut() {
                     None => {
-                        *k = runtime::accepted_rows(r, got);
+                        *k = runtime::kept_rows(r, got, |id| self.ends_at(id));
                         got
                     }
                     Some(draw) => {
@@ -1209,7 +1232,7 @@ where
                                 draw.take.pick_row(row)
                             };
                             taken.push(id);
-                            if r.get(j + 1) != Some(&id) {
+                            if runtime::stops_after(r, j, id, |i| self.ends_at(i)) {
                                 break;
                             }
                         }
@@ -1541,6 +1564,10 @@ impl<B: Prompt + Keep + Rows + Rollback> Verify for Session<B> {
         });
         self.card_check(CardPhase::FirstStep)?;
         Ok(out)
+    }
+
+    fn ends_answer(&self, id: u32) -> bool {
+        self.ends_at(id)
     }
 
     fn commit(&mut self, accepted: usize) -> Result<(), SessionError> {

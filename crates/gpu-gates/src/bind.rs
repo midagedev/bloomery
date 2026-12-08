@@ -2108,6 +2108,15 @@ pub trait Seat: 'static {
         let _ = reply;
         self.keep(n)
     }
+    /// The ids an answer ends on (the vocabulary's end-of-generation ids),
+    /// handed once after the open ([`SeatEngine::spawn`]): a seat whose passes
+    /// verify drafted windows keeps no row past one a window takes
+    /// (`app::Session::set_answer_ends`), so a drafted answer that ends on one
+    /// leaves the sequence its steps leave. The default keeps every row a
+    /// window accepts.
+    fn answer_ends(&mut self, ids: &[u32]) {
+        let _ = ids;
+    }
     /// Where to cut a prompt call of `first .. end` (from where the model
     /// stands) so the `marks` stay keepable (`serve::Engine::prefill_splits`).
     fn splits(&self, first: usize, end: usize, marks: &[usize]) -> Vec<usize>;
@@ -2322,6 +2331,7 @@ impl SeatEngine {
             >,
         >();
         let n_vocab = vocab.n_vocab();
+        let ends = vocab.stops();
         let worker = std::thread::Builder::new()
             .name("engine".to_owned())
             .spawn(move || {
@@ -2332,6 +2342,7 @@ impl SeatEngine {
                         return;
                     }
                 };
+                g.answer_ends(&ends);
                 if opened
                     .send(Ok((
                         g.ctx_max(),

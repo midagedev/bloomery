@@ -4161,11 +4161,18 @@ impl Gen {
             }
             // A pass takes `rows` positions from there, and every token it
             // keeps spends the think budget: it starts only while the budget
-            // holds them all, so no kept token spends past the cap. A forced
+            // holds them all, so no kept token spends past the cap. It starts
+            // only while the request's own budget holds them all too, so no
+            // pass keeps a row past the answer's last id: the sequence the
+            // answer leaves is the one its steps leave (its last id never
+            // fed), however far the draft reached, and a request that
+            // continues it answers the same bits whether the answer was
+            // drafted or not; the ids left take one step each. A forced
             // call's held program steps until it takes over; a watch's pick
             // reads the span's close inside a pass.
             if self.rows > 1
                 && self.think_left() >= self.rows
+                && self.budget.saturating_sub(len) >= self.rows
                 && n + len + self.rows - 1 <= self.ctx_max
                 && self.pick.held.as_ref().is_none_or(Walk::waiting)
             {

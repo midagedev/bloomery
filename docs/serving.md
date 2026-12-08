@@ -217,6 +217,18 @@ on any slot count. The qwen3 seat's in-file MTP draft serves one slot: with `--p
 there costs the draft, and each request decodes with plain steps where one slot would draft. A request under DSpark
 decodes one token a step.
 
+**What an answer leaves for the next request.** A drafted pass verifies several rows at once, and it could keep rows
+past the answer's last id, which an undrafted run never feeds. None is kept: a pass starts only while the request's
+`n_predict` holds all its rows (the last few ids of a capped answer take one step each), and on Qwen3.8 a window keeps
+no row past an end-of-generation id it takes. So a request that continues an answer (`cache_prompt`) starts from the
+same rows whether the answer was drafted or not, and on Qwen3.8 it returns the same ids and log-probabilities bit for
+bit at every continuation length, fresh or after a slot file or the prompt cache put the state back. Not covered: an
+answer a `stop` string ends can still leave a drafted window's rows past it. Separately, a Qwen3.8 continuation of
+fewer than 9 ids runs as passes and returns what the answer's own run would have returned next; one of 9 or more ids,
+or one that ends on a multiple of 4096 positions, runs as ubatches and returns other bits than that run. A Qwen3.8
+slot file saved by 0.4.3–0.4.5 (format 2) still loads: its rows are read as prompt rows, so its next request runs as
+those releases ran it.
+
 The model-specific details of each draft (where the DSpark draft sits, which files a qwen3-seat draft fits, the
 checkpoint folder's own MTP layer) are in section 9.
 
