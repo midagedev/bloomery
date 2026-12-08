@@ -397,8 +397,9 @@ pub fn check_with(split: &Split, ctx: usize, mx8: NvfpLayout) -> Outcome {
         }
     };
     let checked = read(split, &spec, ctx, mx8, &mut items);
+    let arch = split.architecture().unwrap_or(super::ARCH);
     Outcome {
-        spec_line: Some(arch_line(&spec)),
+        spec_line: Some(arch_line(arch, &spec)),
         checked: checked.filter(|_| items.is_empty()),
         items,
     }
@@ -436,12 +437,12 @@ pub fn check_room(split: &Split, ctx: usize, free: Result<u64, String>) -> Outco
 }
 
 /// The description's line in the plan.
-fn arch_line(spec: &ModelSpec) -> String {
+fn arch_line(arch: &str, spec: &ModelSpec) -> String {
     let (cs, ce, passes) = spec
         .loop_
         .map_or((0, 0, 1), |l| (l.core_start, l.core_end, l.passes));
     format!(
-        "arch=inkling2 layers={} visits={} (core {cs}..{ce} x{passes}) hidden={} vocab={} \
+        "arch={arch} layers={} visits={} (core {cs}..{ce} x{passes}) hidden={} vocab={} \
          trained_ctx={}",
         spec.layers.len(),
         spec.visits().len(),
@@ -698,7 +699,7 @@ fn read(
         top_k,
         experts,
         loop_queries,
-        arch_line: arch_line(spec),
+        arch_line: arch_line(split.architecture().unwrap_or(super::ARCH), spec),
     })
 }
 

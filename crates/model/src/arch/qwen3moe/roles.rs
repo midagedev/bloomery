@@ -8,26 +8,33 @@ use gguf::Split;
 
 use super::hparams::Hparams;
 use crate::arch::classify::{Counts, classify_groups};
-use crate::arch::stems::{ATTENTION, MOE_ROUTER, MOE_STACKS, Stem, join, opt, req};
-use crate::placement::{ModelTensors, PlacementError, Role};
+use crate::arch::stems::{ATTENTION, MOE_ROUTER, MOE_STACKS, Stem, join};
+use crate::placement::{ModelTensors, PlacementError};
 
 /// The stems every layer carries and nothing else: the attention block with its per-head norms, the
 /// pre-FFN norm, the router and the routed stacks ([`names::LAYER`], in its order).
 pub(super) const STEMS: &[Stem] = &join::<12>(&[ATTENTION, MOE_ROUTER, MOE_STACKS]);
 
-/// Attention stems with optional q/k head norms (for generic Softmax-MoE dialects
-/// such as Mixtral / Qwen2-MoE that omit `attn_{q,k}_norm.weight`).
-const ATTENTION_OPT_QKNORM: &[Stem] = &[
-    req("attn_norm.weight", Role::Attention),
-    req("attn_q.weight", Role::Attention),
-    req("attn_k.weight", Role::Attention),
-    req("attn_v.weight", Role::Attention),
-    req("attn_output.weight", Role::Attention),
-    opt("attn_q_norm.weight", Role::Attention),
-    opt("attn_k_norm.weight", Role::Attention),
-];
+/// [`STEMS`] with `attn_q_norm.weight` and `attn_k_norm.weight` marked optional
+/// (derived directly from `STEMS` so no stem name is listed twice).
+const fn optional_qk_norm<const N: usize>(base: &[Stem]) -> [Stem; N] {
+    let mut out = [base[0]; N];
+    let mut i = 0;
+    while i < N {
+        let mut s = base[i];
+        let b = s.name.as_bytes();
+        let is_q = b.len() == b"attn_q_norm.weight".len() && b[5] == b'q' && b[6] == b'_';
+        let is_k = b.len() == b"attn_k_norm.weight".len() && b[5] == b'k' && b[6] == b'_';
+        if is_q || is_k {
+            s.required = false;
+        }
+        out[i] = s;
+        i += 1;
+    }
+    out
+}
 
-const STEMS_OPT_QKNORM: &[Stem] = &join::<12>(&[ATTENTION_OPT_QKNORM, MOE_ROUTER, MOE_STACKS]);
+const STEMS_OPT_QKNORM: &[Stem] = &optional_qk_norm::<12>(STEMS);
 
 /// Every tensor of `split` with its role and header facts, and the model's
 /// layer and expert counts from `hp`, the file's [`Hparams`].

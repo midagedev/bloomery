@@ -28,6 +28,10 @@ pub use role::Role;
 /// A trunk layer's index, 0-based.
 pub type LayerIdx = u32;
 
+/// llama.cpp master's spelling of the looped Inkling 2 architecture (`"inkling2_loop"`),
+/// shared across host and device backends from one owner.
+pub const INKLING2_LOOP: &str = "inkling2_loop";
+
 /// One model: its trunk, the draft layers it carries, and the model-wide parts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelSpec {

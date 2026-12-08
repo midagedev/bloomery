@@ -52,14 +52,6 @@ const DIALECTS: &[Dialect] = &[
         rope: Pairing::Norm,
     },
     Dialect {
-        arch: "smollm3",
-        rope: Pairing::Norm,
-    },
-    Dialect {
-        arch: "granite",
-        rope: Pairing::Norm,
-    },
-    Dialect {
         arch: "codellama",
         rope: Pairing::Norm,
     },
@@ -132,14 +124,21 @@ fn refuse_unsupported_features(split: &Split) -> Result<(), PlacementError> {
             format!("is {w}; generic capability reader does not model sliding windows"),
         ));
     }
-    if let Some(v) = split.value(&split.arch_key("logit_scale"))
-        && v.as_f32().is_none_or(|s| (s - 1.0).abs() > f32::EPSILON)
-    {
-        return Err(metadata(
-            split,
-            "logit_scale",
-            format!("is {v:?}; generic capability reader requires unit logit scale"),
-        ));
+    for key in [
+        "logit_scale",
+        "attention.scale",
+        "residual_scale",
+        "embedding_scale",
+    ] {
+        if let Some(v) = split.value(&split.arch_key(key))
+            && v.as_f32().is_none_or(|s| (s - 1.0).abs() > f32::EPSILON)
+        {
+            return Err(metadata(
+                split,
+                key,
+                format!("is {v:?}; generic capability reader requires unit {key}"),
+            ));
+        }
     }
     for key in ["final_logit_softcapping", "attn_logit_softcapping"] {
         if let Some(v) = split.value(&split.arch_key(key))
@@ -357,19 +356,40 @@ mod tests {
 
     #[test]
     fn generic_reader_strictly_refuses_unsupported_features_and_unknown_trunk_tensors() {
-        // Sliding window is refused by key name.
-        let mut swa = dense_keys();
-        swa.push(("attention.sliding_window", V::U32(4096)));
-        let err = read_synthetic("gen-swa", "mistral", &swa, &dense_tensors())
-            .expect_err("sliding window refused");
-        assert!(err.to_string().contains("sliding_window"), "{err}");
+        // Every unsupported scalar/float/usize feature is refused by key name.
+        for (key, val) in [
+            ("attention.sliding_window", V::U32(4096)),
+            ("logit_scale", V::F32(0.5)),
+            ("attention.scale", V::F32(0.125)),
+            ("residual_scale", V::F32(0.22)),
+            ("embedding_scale", V::F32(12.0)),
+            ("final_logit_softcapping", V::F32(30.0)),
+            ("attn_logit_softcapping", V::F32(50.0)),
+            ("attention.kv_lora_rank", V::U32(512)),
+            ("ssm.state_size", V::U32(16)),
+            ("expert_shared_count", V::U32(1)),
+        ] {
+            let mut k = dense_keys();
+            k.push((key, val));
+            let err = read_synthetic(
+                &format!("gen-refuse-{key}"),
+                "mistral",
+                &k,
+                &dense_tensors(),
+            )
+            .expect_err(key);
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
 
-        // Logit softcapping is refused by key name.
-        let mut cap = dense_keys();
-        cap.push(("final_logit_softcapping", V::F32(30.0)));
-        let err = read_synthetic("gen-cap", "mistral", &cap, &dense_tensors())
-            .expect_err("softcapping refused");
-        assert!(err.to_string().contains("final_logit_softcapping"), "{err}");
+        // LayerNorm without RMSNorm is refused by key name.
+        let mut ln: Vec<(&str, V)> = dense_keys()
+            .into_iter()
+            .filter(|(k, _)| *k != "attention.layer_norm_rms_epsilon")
+            .collect();
+        ln.push(("attention.layer_norm_epsilon", V::F32(1e-5)));
+        let err = read_synthetic("gen-ln", "mistral", &ln, &dense_tensors())
+            .expect_err("LayerNorm refused");
+        assert!(err.to_string().contains("layer_norm_epsilon"), "{err}");
 
         // Unknown trunk tensor is still refused by name.
         let mut bad_t = dense_tensors();
@@ -378,14 +398,19 @@ mod tests {
             .expect_err("unknown trunk tensor refused");
         assert!(err.to_string().contains("blk.0.mystery.weight"), "{err}");
 
-        // Truly unknown architecture string still returns UnknownArchitecture.
-        let err = read_synthetic(
-            "gen-unknown",
-            "alien_arch_v9",
-            &dense_keys(),
-            &dense_tensors(),
-        )
-        .expect_err("unknown arch refused");
-        assert!(matches!(err, ModelError::UnknownArchitecture(ref s) if s == "alien_arch_v9"));
+        // Truly unknown architecture strings (and non-dialect smollm3/granite) return UnknownArchitecture.
+        for arch in ["alien_arch_v9", "smollm3", "granite"] {
+            let err = read_synthetic(
+                &format!("gen-unk-{arch}"),
+                arch,
+                &dense_keys(),
+                &dense_tensors(),
+            )
+            .expect_err(arch);
+            assert!(
+                matches!(err, ModelError::UnknownArchitecture(ref s) if s == arch),
+                "{arch}: {err:?}"
+            );
+        }
     }
 }

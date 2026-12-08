@@ -160,7 +160,7 @@ pub const GLM5_NEXT_LLAMA_CPP: &str = "glm5-next";
 /// renamed loop keys and stems (`loop.start/end/count`, `blk.N.loop_msg_query`): the same model
 /// and program as the unsloth files' `inkling2`, read by the [`inkling2`] module under either
 /// string.
-pub const INKLING2_LOOP: &str = "inkling2_loop";
+pub use models::INKLING2_LOOP;
 
 /// Which of the [`deepseek41`] module's models `split` holds, by its
 /// `general.architecture`; any other string is an error naming it.
