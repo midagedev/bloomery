@@ -52,6 +52,7 @@ use bloomery_gpu_gates::GateError;
 use bloomery_gpu_gates::bind::call_token;
 use bloomery_gpu_gates::record::{self, Record};
 use runtime::prompt::CallEnd;
+use runtime::stores::PASS_ROWS;
 use runtime::width::{Choosing, Chosen, Clock, Mode as WidthMode, Wall};
 use runtime::{
     Advance, Argmax, BestPick, Committed, Draft, HistoryDraft, Lookup, Pick, Plain, RowLogits,
@@ -361,6 +362,18 @@ impl<T> HistoryDrafts<T> {
         self.window(0).rows()
     }
 
+    /// Whether a pass can take each row's id by a draw from the row's logits
+    /// ([`Taking::Sample`], [`Taking::SampleBest`]): a window within the captured pass
+    /// ([`PASS_ROWS`] rows) can. A wide window's widest proposal is walked as one wide pass
+    /// ([`Verify::verify_wide`]) that keeps no row's logits, only each row's argmax; a proposal of
+    /// up to [`PASS_ROWS`] − 1 ids on the same window verifies captured and keeps them. The rule is
+    /// the window's, not the proposal's, and conservative: a wide window takes [`Taking::Argmax`]
+    /// alone ([`HistoryDrafts::pass`] refuses the others by name, whatever the proposal's length)
+    /// and a seat whose window is wide declares no sampled drafting (`Seat::drafts_sampled`).
+    pub(crate) fn takes_sampled(&self) -> bool {
+        self.rows() <= PASS_ROWS
+    }
+
     /// The draft's name, as `/props` and `BLOOMERY_DRAFT` spell it.
     fn kind(&self) -> &'static str {
         self.window(0).history().kind()
@@ -508,7 +521,8 @@ impl<T: Target> HistoryDrafts<T> {
     /// One pass on `slot`, the target's selected one, from `last`: the
     /// context stood at the target's position, then the slot's window's
     /// pass ([`HistoryWindow::pass`]), each row's id taken by `take`; the kept
-    /// ids into `out`.
+    /// ids into `out`. Refused by name, before the context or the target moves, for a draw
+    /// from the rows' logits on a wide window ([`HistoryDrafts::takes_sampled`]).
     pub(crate) fn pass(
         &mut self,
         t: &mut T,
@@ -517,6 +531,13 @@ impl<T: Target> HistoryDrafts<T> {
         take: Taking<'_>,
         out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
+        if !matches!(take, Taking::Argmax) && !self.takes_sampled() {
+            return Err(format!(
+                "a sampled pass on a window of {} rows: a wide verify keeps no row's logits",
+                self.rows()
+            )
+            .into());
+        }
         let pos = t.pos() as usize;
         self.before(t, slot, pos, Call::Pass)?.stand(pos, last);
         Ok(drafted(self.windows[slot].pass(t, last, take, out)?))
@@ -1580,6 +1601,10 @@ mod tests {
     /// these drive it as that seat's constructor does.
     const RECALL_ROWS: usize = 8;
     const RECALL_WIDTH: usize = RECALL_ROWS - 1;
+    /// The rows of the recall draft's wide window on the Inkling 2 seat
+    /// (`BLOOMERY_RECALL_WIDE=32`), and the ids its proposal holds.
+    const WIDE_ROWS: usize = 32;
+    const WIDE_WIDTH: usize = WIDE_ROWS - 1;
 
     /// A draw takes the card's best read only when it reads no more of a
     /// row's best than the read holds.
@@ -1786,6 +1811,8 @@ mod tests {
 
     impl Verify for Position {
         const MAX_ROWS: usize = RECALL_ROWS;
+        /// The wide window the Inkling 2 seat's recall draft serves ([`WIDE_ROWS`]).
+        const WINDOW_ROWS: usize = WIDE_ROWS;
         /// Causal: row `r`'s argmax is the stream's id after position
         /// `at + r` while every row up to it held the stream's own id, and
         /// `POISON` once one did not, so a pass that keeps what stood past a
@@ -1805,6 +1832,10 @@ mod tests {
                     POISON
                 }
             }))
+        }
+        /// A wide window's rows are the same causal walk.
+        fn verify_wide<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], WidthError> {
+            self.verify(rows)
         }
         fn commit(&mut self, accepted: usize) -> Result<(), WidthError> {
             self.pos -= self.verified - u32::try_from(accepted).unwrap();
@@ -1868,6 +1899,17 @@ mod tests {
         )
     }
 
+    /// The recall draft of `slots` slots over the wide window ([`WIDE_ROWS`]) the Inkling 2 seat
+    /// serves by default, every width verified (`Fixed`), on `clock`.
+    fn wide_recalls(slots: usize, clock: &Rc<Cell<Duration>>) -> HistoryDrafts<Position> {
+        table::<Recall<WIDE_WIDTH>, WIDE_ROWS>(
+            slots,
+            Recall::served,
+            (WidthMode::Fixed, Recall::<WIDE_WIDTH>::RULE),
+            clock,
+        )
+    }
+
     /// What `slot`'s chooser's gate stands on.
     fn gate(l: &HistoryDrafts<Position>, slot: usize) -> runtime::width::GateState {
         l.windows[slot].gate_state()
@@ -1876,6 +1918,60 @@ mod tests {
     /// The medians of a plain step's and a verify's own walls.
     fn walls() -> Vec<Option<f64>> {
         [STEP, VERIFY].map(|w| Some(w.as_secs_f64() * 1e3)).to_vec()
+    }
+
+    /// A draft takes a sampled pass while its window is within the captured pass: the lookup's
+    /// two rows and the recall draft's eight, not the recall draft's wide window, whose widest
+    /// verify keeps no row's logits (`GpuModel::step_wide`).
+    #[test]
+    fn a_wide_window_takes_no_sampled_pass() {
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        assert!(lookups(1, Lookup::RULE, &clock).takes_sampled());
+        assert!(recalls(1, &clock).takes_sampled());
+        assert!(!wide_recalls(1, &clock).takes_sampled());
+    }
+
+    /// A draw from the rows' logits on a wide window is refused by name before the target or the
+    /// context moves; the same window's greedy pass runs.
+    #[test]
+    fn a_sampled_pass_on_a_wide_window_is_refused_before_it_runs() {
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        let ids: Rc<[u32]> = Rc::new([1_u32, 2, 3, 4]);
+        let mut t = Position::new(&ids, &clock);
+        let mut l = wide_recalls(1, &clock);
+        t.begin(&mut l, 0);
+        let (pos, context) = (t.pos, l.windows[0].history().context().to_vec());
+        let last = t.id(pos);
+        let mut draw = |_: &[f32]| 0_u32;
+        let mut out = Vec::new();
+        for take in [Taking::Sample(&mut draw), Taking::SampleBest(&mut NoBest)] {
+            let e = l.pass(&mut t, 0, last, take, &mut out).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                format!(
+                    "a sampled pass on a window of {WIDE_ROWS} rows: a wide verify keeps no row's logits"
+                )
+            );
+            assert_eq!(
+                (t.pos, &out[..]),
+                (pos, &[][..]),
+                "the target stands where it stood"
+            );
+            assert_eq!(l.windows[0].history().context(), &context[..]);
+        }
+        t.pass(&mut l, 0);
+        assert!(t.pos > pos, "the greedy pass ran");
+    }
+
+    /// A draw nothing reads: the wide window's refusal comes before any row is.
+    struct NoBest;
+    impl BestPick for NoBest {
+        fn pick_row(&mut self, _: &[f32]) -> u32 {
+            unreachable!()
+        }
+        fn pick_best(&mut self, _: &[(u32, f32)]) -> Option<u32> {
+            unreachable!()
+        }
     }
 
     /// A table of no draft runs every slot's pass as one plain step, none of

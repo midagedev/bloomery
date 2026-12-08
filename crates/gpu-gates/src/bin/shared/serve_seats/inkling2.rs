@@ -1293,8 +1293,12 @@ impl Seat for Inkling2 {
             .pass_sampled(&mut self.s, last, history, sampler, best, out)
     }
 
+    /// The recall draft's wide window (`BLOOMERY_RECALL_WIDE`: the default where the whole-card
+    /// plan holds its conv rings, else the eight-row window) takes only argmax rows, so a sampled
+    /// request runs as plain steps there, its `timings.draft_off` naming `sampling`; the DSpark
+    /// draft and the recall draft's eight-row window draft it ([`ServedDraft::drafts_sampled`]).
     fn drafts_sampled(&self) -> bool {
-        self.draft.drafts()
+        self.draft.drafts_sampled()
     }
 
     /// The lookup's state is a context a slot ([`ServedDraft::slot_drafts`]); the DSpark draft

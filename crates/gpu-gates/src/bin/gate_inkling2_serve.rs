@@ -199,6 +199,14 @@
 //!   runs, never a token: every kept token is the target's argmax, and a commit's rollback lands
 //!   inside the conv ring's reach or is refused by name. The gate refuses to start with
 //!   `BLOOMERY_DSPARK_MODEL` set, which would turn the plan and serve clauses' servers drafted.
+//! - `sampled_request_follows_the_window` (two servers, one prompt of the gate's, `temperature` 0.8,
+//!   `cache_prompt` off): on the default whole-card load (the draft word and `BLOOMERY_RECALL_WIDE`
+//!   unset, the `draft rule` record naming the recall draft on 32 rows) the request is a 200 with
+//!   tokens whose `timings.draft_off` says `sampling`: the seat declares no sampled drafting on the
+//!   wide window (`Seat::drafts_sampled`), whose widest verify keeps no row's logits, so the request
+//!   takes plain steps. On the 8-row window (`BLOOMERY_RECALL_WIDE=off`, its rule naming 8 rows) the
+//!   same request is a 200 with no `draft_off`: the captured verify keeps its rows' logits, and the
+//!   request takes the draft's passes. The two arms hold the seat's declaration both ways.
 //!
 //! PIN(2026-11-23): `rollback_is_refused_by_name` is `rollback_is_refused_past_the_reach`: the
 //! body takes positions back down to its written end less the reach, so the old refusal of every
@@ -1885,6 +1893,110 @@ mod gate {
         Ok(same && judged.holds())
     }
 
+    /// `sampled_request_follows_the_window` (the module header).
+    fn sampled_request_follows_the_window(
+        dir: &Path,
+        file: &Path,
+        a: &Answers,
+    ) -> Result<bool, GateError> {
+        let mut ok = true;
+        let ids = plain_of(a)?
+            .first()
+            .map(|(_, run)| run.prompt.clone())
+            .ok_or("the plain server answered no prompt")?;
+        let draft = bloomery_levers::DRAFT;
+        // Each arm: the server's name, its levers, the window its `draft rule` names, and the
+        // `timings.draft_off` its sampled request carries (`None`: the key is absent).
+        let arms: [(&str, &[(&str, Option<&str>)], &str, Option<&str>); 2] = [
+            (
+                "serve-sampled-wide",
+                &[(draft, None), (DSPARK_MODEL, None), (RECALL_WIDE, None)],
+                WINDOW_DEFAULT,
+                Some("sampling"),
+            ),
+            (
+                "serve-sampled-captured",
+                &[
+                    (draft, Some("recall")),
+                    (DSPARK_MODEL, None),
+                    (RECALL_WIDE, Some("off")),
+                ],
+                "verify window 8 rows (BLOOMERY_RECALL_WIDE=off)",
+                None,
+            ),
+        ];
+        for (name, env, window, off) in arms {
+            let d = dir.join(name);
+            std::fs::create_dir_all(&d)?;
+            let (mut cmd, mut all) = SEAT.command(file)?;
+            for &(k, v) in env {
+                match v {
+                    Some(v) => cmd.env(k, v),
+                    None => cmd.env_remove(k),
+                };
+            }
+            all.extend(["--port".to_owned(), "0".to_owned()]);
+            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+            let mut s = Served::spawn_cmd(cmd, &all, &d)?;
+            let err_log = d.join("server.err");
+            let reply = match s.address(&err_log, LISTEN_POLLS, Duration::from_secs(1)) {
+                Ok(addr) => {
+                    let body = json!({
+                        "prompt": ids, "n_predict": N, "temperature": 0.8, "seed": 7,
+                        "return_tokens": true, "cache_prompt": false,
+                    });
+                    Some(curl(
+                        &format!("http://{addr}/completion"),
+                        Some(&body),
+                        false,
+                    )?)
+                }
+                Err(e) => {
+                    println!("{name}: the server never listened: {e}");
+                    None
+                }
+            };
+            println!("{name}: server stopped: {}", s.stop()?);
+            let log = server_log(&err_log, record::BLOOMERY_SERVE_INKLING2).ok();
+            let Some((status, text)) = reply else {
+                check(
+                    &mut ok,
+                    &format!("sampled_request_follows_the_window {name}"),
+                    false,
+                );
+                continue;
+            };
+            std::fs::write(d.join("sampled.json"), &text)?;
+            let reply: Option<Value> = serde_json::from_str(&text).ok();
+            let tokens = reply
+                .as_ref()
+                .and_then(|v| ids_of(&v["tokens"]).ok())
+                .map_or(0, |t| t.len());
+            let said = reply
+                .as_ref()
+                .and_then(|v| v["timings"]["draft_off"].as_str());
+            let rule = log.as_ref().and_then(|l| rule_of(l).ok().flatten());
+            let on_window = rule
+                .as_ref()
+                .is_some_and(|(word, why)| word == "recall" && why.contains(window));
+            println!(
+                "sampled {name}: HTTP {status}{}, {tokens} tokens, timings.draft_off {said:?} (want \
+                 {off:?}), the draft rule {rule:?} names {window:?} {on_window}",
+                if status == 200 {
+                    String::new()
+                } else {
+                    format!(" {text}")
+                }
+            );
+            check(
+                &mut ok,
+                &format!("sampled_request_follows_the_window {name}"),
+                status == 200 && tokens > 0 && said == off && on_window,
+            );
+        }
+        Ok(ok)
+    }
+
     /// `draft_on_is_the_plain_ids` (the module header).
     fn draft_on_is_the_plain_ids(dir: &Path, file: &Path, a: &Answers) -> Result<bool, GateError> {
         let mut ok = true;
@@ -2187,6 +2299,7 @@ mod gate {
         drop(m);
         if let Some(a) = &answers {
             ok &= draft_on_is_the_plain_ids(&dir, &file, a)?;
+            ok &= sampled_request_follows_the_window(&dir, &file, a)?;
         }
         if !ok {
             return Err(checks_failed());
@@ -2200,7 +2313,9 @@ mod gate {
              rollback within the conv ring's reach and refuses a deeper one by name, pins its engine \
              thread under the pin lever's default and leaves it floating under 0, answers the plain \
              run's ids under \
-             the lookup, the recall and the DSpark drafts, and names what the draft word resolved to"
+             the lookup, the recall and the DSpark drafts, names what the draft word resolved to, and \
+             leaves a sampled request to plain steps on the wide window and to the draft's passes on \
+             the captured one"
         );
         Ok(())
     }

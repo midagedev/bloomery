@@ -594,6 +594,24 @@ where
         self.dspark.is_some() || self.history_drafts.is_some()
     }
 
+    /// Whether the attached draft takes a sampled pass ([`ServedDraft::pass_sampled`]): the
+    /// DSpark draft always, a history draft while its window is within the captured pass
+    /// ([`HistoryDrafts::takes_sampled`]: a wide window takes argmax rows only). The one a seat
+    /// whose body walks a wide window (the Inkling 2 seat's recall draft) declares through
+    /// `Seat::drafts_sampled`; the other seats' windows are the captured pass's, where it reads
+    /// as [`ServedDraft::drafts`].
+    #[allow(
+        dead_code,
+        reason = "only a seat whose body walks a wide window wires it into `Seat::drafts_sampled`"
+    )]
+    pub fn drafts_sampled(&self) -> bool {
+        self.dspark.is_some()
+            || self
+                .history_drafts
+                .as_ref()
+                .is_some_and(HistoryDrafts::takes_sampled)
+    }
+
     /// One sampled drafted pass from `last`: each verified row's id drawn by
     /// `sampler` given `history` and the ids this pass took before it; refused
     /// by name when no draft is attached.
