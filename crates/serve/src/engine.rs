@@ -295,6 +295,22 @@ pub trait Engine: Send {
     /// With `Some(out)` (length `n_vocab`) it also writes those logits; a
     /// greedy request passes `None` and the engine may skip reading them.
     fn next(&mut self, last: u32, logits_out: Option<&mut [f32]>) -> Result<u32, EngineError>;
+    /// Whether [`Engine::last_logits`] can read the last step's logits after
+    /// [`Engine::next`] was called with `None`. Engines that support this let
+    /// greedy requests with `ignore_eos` or negative `logit_bias` skip copying
+    /// the full vocabulary row unless the argmax is actually moved.
+    fn supports_deferred_logits(&self) -> bool {
+        false
+    }
+    /// Reads the last step's logits into `out` (length `n_vocab`) after a
+    /// [`Engine::next`] call with `logits_out: None`. Called only when
+    /// [`Engine::supports_deferred_logits`] is true.
+    fn last_logits(&mut self, out: &mut [f32]) -> Result<(), EngineError> {
+        let _ = out;
+        Err(EngineError(
+            "this engine does not support deferred logits readback".to_owned(),
+        ))
+    }
     /// [`Engine::next`] of a greedy request that reads no logits and feeds
     /// the answer back unless its generation stops there: the answer, and
     /// what the engine did besides ([`Ahead`]). With `ahead` the engine may

@@ -925,6 +925,13 @@ fn call_alone(slot: &mut Slot, a: &mut Active, need: Need) -> Result<(), EngineE
 fn step_alone(slot: &mut Slot, a: &mut Active, t: u32) -> Result<(), EngineError> {
     let g = match a.job.step_ahead() {
         Some(ahead) => slot.next_ahead(t, ahead && slot.slots() == 1)?,
+        None if a.job.deferred_logits_step(slot.supports_deferred_logits()) => {
+            let g = slot.next(t, None)?;
+            if a.job.needs_logits_for(g) {
+                slot.last_logits(a.job.logits_slice_mut())?;
+            }
+            g
+        }
         None => slot.next(t, a.job.logits_out())?,
     };
     a.job.stepped(g);
@@ -3281,6 +3288,136 @@ mod tests {
             assert_eq!(b.n_past(), 0, "parallel {parallel}: the /metrics sum");
             assert_eq!(b.free(), parallel, "every slot is released");
         }
+    }
+
+    /// `step_alone` defers the logits readback when `ignore_eos` is greedy and
+    /// the engine supports deferred logits: non-EOS steps pass `None` to
+    /// `Engine::next`, and only an EOS argmax triggers `Engine::last_logits`.
+    /// Mutant: dropping the `deferred_logits_step` arm in `step_alone`.
+    #[test]
+    fn step_alone_defers_logits_until_eos_argmax() {
+        use crate::engine::SamplingParams;
+        use crate::genloop::{Gen, GenParams, Need};
+        use crate::media::Held;
+        use crate::mock::MockTokenizer;
+        use crate::reasoning::{ThinkEntry, ThinkTags};
+
+        struct DeferredEngine {
+            eos: u32,
+            step: usize,
+            eager_reads: Arc<AtomicUsize>,
+            deferred_reads: Arc<AtomicUsize>,
+        }
+
+        impl Engine for DeferredEngine {
+            fn tokenizer(&self) -> Arc<dyn Tokenizer> {
+                Arc::new(MockTokenizer)
+            }
+            fn prefill(&mut self, _ids: &[u32]) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn next(
+                &mut self,
+                _last: u32,
+                logits_out: Option<&mut [f32]>,
+            ) -> Result<u32, EngineError> {
+                let g = if self.step == 2 { self.eos } else { 3 };
+                self.step += 1;
+                if let Some(out) = logits_out {
+                    self.eager_reads.fetch_add(1, Ordering::Relaxed);
+                    out.fill(-10.0);
+                    out[g as usize] = 10.0;
+                    out[4] = 5.0;
+                }
+                Ok(g)
+            }
+            fn supports_deferred_logits(&self) -> bool {
+                true
+            }
+            fn last_logits(&mut self, out: &mut [f32]) -> Result<(), EngineError> {
+                self.deferred_reads.fetch_add(1, Ordering::Relaxed);
+                out.fill(-10.0);
+                out[self.eos as usize] = 10.0;
+                out[4] = 5.0;
+                Ok(())
+            }
+            fn reset(&mut self) -> Result<(), EngineError> {
+                self.step = 0;
+                Ok(())
+            }
+            fn ctx_max(&self) -> usize {
+                64
+            }
+            fn describe(&self) -> String {
+                "deferred-worker-test".to_owned()
+            }
+        }
+
+        let eager = Arc::new(AtomicUsize::new(0));
+        let deferred = Arc::new(AtomicUsize::new(0));
+        let eos = MockTokenizer.eos();
+        let mut slot = Slot::new(Box::new(DeferredEngine {
+            eos,
+            step: 0,
+            eager_reads: Arc::clone(&eager),
+            deferred_reads: Arc::clone(&deferred),
+        }));
+        let p = GenParams {
+            n_predict: 4,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                ..SamplingParams::default()
+            },
+            stop: Vec::new(),
+            ignore_eos: true,
+            stream: false,
+            timings_per_token: false,
+            return_progress: false,
+            include_usage: false,
+            cache_prompt: false,
+            reasoning_budget: None,
+            reasoning_loop: false,
+            think_entry: ThinkEntry::Closed,
+            think: ThinkTags::THINK,
+            think_split: None,
+            logprobs: None,
+            constraint: None,
+            logit_bias: Vec::new(),
+            script: None,
+        };
+        let held = Held::from(vec![1, 2]);
+        let mut job = Gen::new(&slot, None, held.ids.len(), &p);
+        let kept = job.open(&mut slot, &held, &p).expect("open");
+        job.prompt_whole(&mut slot, &held.ids, &[], kept, &p, &mut |_| Ok(()))
+            .expect("prompt");
+        let (tx, _rx) = mpsc::channel();
+        let mut active = super::Active {
+            slot: 0,
+            job,
+            events: super::Events::new(tx, 0, None),
+            name: ReqName {
+                id: 1,
+                route: "/v1/completions".to_owned(),
+                choice: 0,
+                choices: 1,
+            },
+            noted: 0,
+            need: None,
+            left: 0,
+            batch: 0,
+        };
+        loop {
+            match active.job.pump(&mut |_| Ok(()), &mut |_| {}).expect("pump") {
+                Need::Step(t) => super::step_alone(&mut slot, &mut active, t).expect("step"),
+                Need::Done => break,
+                _ => panic!("unexpected need in deferred step_alone test"),
+            }
+        }
+        let outcome = active.job.finish(&mut |_| Ok(())).expect("finish");
+        assert_eq!(outcome.stop, StopKind::Limit);
+        assert_eq!(outcome.tokens, vec![3, 3, 4, 3]);
+        assert_eq!(eager.load(Ordering::Relaxed), 1);
+        assert_eq!(deferred.load(Ordering::Relaxed), 1);
     }
 }
 

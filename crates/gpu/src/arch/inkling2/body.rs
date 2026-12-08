@@ -704,7 +704,7 @@ impl GpuModel<Body> {
             free,
         )?;
         t.plan(1);
-        t.warm_host(body.pass_rows());
+        t.warm_host(body.pass_rows())?;
         body.draft = Some(t);
         Ok(())
     }

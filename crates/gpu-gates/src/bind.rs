@@ -1684,6 +1684,11 @@ enum Cmd {
         last: u32,
         logits: Option<Vec<f32>>,
     },
+    /// Deferred readback of the last step's logits into the lent buffer
+    /// ([`Seat::logits_into`]).
+    LastLogits {
+        logits: Option<Vec<f32>>,
+    },
     /// A greedy step whose answer the caller feeds back unless it stops
     /// ([`Seat::step_ahead`]): `ahead` when the answer's step may be launched
     /// before it is read back.
@@ -2836,6 +2841,12 @@ impl Link {
         self.call_lent(|logits| Cmd::Next { last, logits }, logits_out)
     }
 
+    /// Deferred readback of the last step's logits ([`Cmd::LastLogits`]).
+    fn last_logits(&mut self, logits_out: &mut [f32]) -> Result<(), EngineError> {
+        self.call_lent(|logits| Cmd::LastLogits { logits }, Some(logits_out))?;
+        Ok(())
+    }
+
     /// A greedy step on the engine thread ([`Cmd::NextAhead`]): the answer
     /// and what the seat did besides. A reply with no account of the step is
     /// refused by name: a default would book no step launched ahead while
@@ -3250,6 +3261,22 @@ fn serve_cmd<S: Seat>(
         Cmd::Next { last, mut logits } => {
             let arg = next_row(g, last, logits.as_deref_mut(), n_vocab);
             return (arg, logits);
+        }
+        Cmd::LastLogits { mut logits } => {
+            let res = match logits.as_deref_mut() {
+                Some(row) if row.len() == n_vocab => g
+                    .logits_into(row)
+                    .map(|()| 0)
+                    .map_err(|e| format!("last logits at position {at}: {e}")),
+                Some(row) => Err(format!(
+                    "last logits at position {at}: buffer holds {}, vocab is {n_vocab}",
+                    row.len()
+                )),
+                None => Err(format!(
+                    "last logits at position {at}: no logits buffer lent"
+                )),
+            };
+            return (res, logits);
         }
         Cmd::NextAfter { ids, mut logits } => {
             let arg = prefill_row(g, &ids, logits.as_deref_mut(), n_vocab, S::prefill_row);
@@ -4105,6 +4132,18 @@ impl Engine for SeatEngine {
 
     fn next(&mut self, last: u32, logits_out: Option<&mut [f32]>) -> Result<u32, EngineError> {
         self.link.next(last, logits_out)
+    }
+
+    /// Deferred logits readback is sound whenever `self.rows == 1`: every seat
+    /// whose `step_row` differs from `step` followed by `logits_into` (`qwen3`,
+    /// `glm`, `qwen38`, `hybrid`) does so only because an attached draft runs
+    /// after the target's step, which sets `Seat::pass_rows() > 1` at load time.
+    fn supports_deferred_logits(&self) -> bool {
+        self.rows == 1
+    }
+
+    fn last_logits(&mut self, out: &mut [f32]) -> Result<(), EngineError> {
+        self.link.last_logits(out)
     }
 
     fn next_ahead(&mut self, last: u32, ahead: bool) -> Result<(u32, Ahead), EngineError> {

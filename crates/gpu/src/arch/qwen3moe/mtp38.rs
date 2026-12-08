@@ -1493,6 +1493,10 @@ struct MtpArena {
     /// bits (two words a walk), then the last walk's fault word and site
     /// mask — read once a window ([`Mtp38::run_chain`]).
     chain: DeviceBuffer<u32>,
+    /// Reusable pinned host readback buffers for `out`, `chain`, and `read_chains`.
+    out_read: std::sync::Mutex<crate::tensor::PinnedRead<u32>>,
+    chain_read: std::sync::Mutex<crate::tensor::PinnedRead<u32>>,
+    chains_read: std::sync::Mutex<crate::tensor::PinnedRead<u32>>,
     taps: Option<TapBufs>,
     st: StoreArena,
     vocab: usize,
@@ -1560,6 +1564,18 @@ impl MtpArena {
             done: u(1)?,
             no_map: u(1)?,
             chain: u(2 * MTP_GRAPH_ROWS + 2)?,
+            out_read: std::sync::Mutex::new(crate::tensor::PinnedRead::new(
+                stream.context(),
+                2 * r + 2,
+            )?),
+            chain_read: std::sync::Mutex::new(crate::tensor::PinnedRead::new(
+                stream.context(),
+                2 * MTP_GRAPH_ROWS + 2,
+            )?),
+            chains_read: std::sync::Mutex::new(crate::tensor::PinnedRead::new(
+                stream.context(),
+                2 * CHAIN_PAIRS + 2,
+            )?),
             taps: None,
             st: StoreArena::new(stream, g, geometry, store_rows)?,
             vocab,
@@ -2287,7 +2303,11 @@ impl Mtp38 {
         };
         word.copy_from_device_raw(&w_word, stream)?;
         sites.copy_from_device_raw(&w_sites, stream)?;
-        let out = a.chain.to_host_vec(stream)?;
+        let mut rd = a
+            .chain_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let out = rd.read_all(stream, &a.chain)?;
         let n = walks.len();
         let (Some(&word), Some(&sites)) =
             (out.get(2 * MTP_GRAPH_ROWS), out.get(2 * MTP_GRAPH_ROWS + 1))
@@ -2493,8 +2513,12 @@ impl Mtp38 {
         stream: &CudaStream,
         blocks: &[ChainBlock],
     ) -> Result<Vec<Proposal>, GpuError> {
-        let pos = &self.arena_ref()?.st.pos;
-        let out = Window::<u32>::of(pos, 0, 2 * CHAIN_PAIRS + 2)?.to_host_vec(stream)?;
+        let a = self.arena_ref()?;
+        let mut rd = a
+            .chains_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let out = rd.read_range(stream, &a.st.pos, 0, 2 * CHAIN_PAIRS + 2)?;
         let (Some(&word), Some(&sites)) = (out.get(2 * CHAIN_PAIRS), out.get(2 * CHAIN_PAIRS + 1))
         else {
             return Err(GpuError::state(
@@ -3503,7 +3527,11 @@ fn splice_media(
 /// bits, then the fault word and its site mask. Blocking; a raised fault is
 /// [`GpuError::Fault`].
 fn read_draft(a: &MtpArena, stream: &CudaStream, m: usize) -> Result<Proposal, GpuError> {
-    let out = a.out.to_host_vec(stream)?;
+    let mut rd = a
+        .out_read
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = rd.read_all(stream, &a.out)?;
     let (Some(&word), Some(&sites)) = (out.get(2 * m), out.get(2 * m + 1)) else {
         return Err(GpuError::state(WHAT, "a readback of 2m + 2 words"));
     };

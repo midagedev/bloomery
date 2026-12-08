@@ -214,7 +214,7 @@ where
 }
 
 /// A single slot's pass, completed before the caller runs another slot.
-fn pass_in_turn<T, D, C, P, const M: usize>(
+pub(crate) fn pass_in_turn<T, D, C, P, const M: usize>(
     spec: &mut Speculative<Choosing<D, C>, M>,
     t: &mut T,
     last: u32,

@@ -1963,7 +1963,7 @@ impl<B: ChainBody> GpuModel<B> {
         read: &mut PassRead<'_, u32>,
         r: usize,
         row: &mut [u32],
-    ) -> Result<(), GpuError> {
+    ) -> Result<bool, GpuError> {
         let m = read.rows;
         if r >= m || row.len() != best::ROW_WORDS {
             return Err(GpuError::shape(
@@ -1974,6 +1974,17 @@ impl<B: ChainBody> GpuModel<B> {
                     best::ROW_WORDS
                 ),
             ));
+        }
+        let reads_on_host = match read.layout {
+            RowHeads::PerRow => self
+                .heads
+                .get(r)
+                .ok_or(GpuError::state(what, "no pass of these rows has run"))?
+                .reads_on_host(),
+            RowHeads::One => one_head(&self.pass_heads, self.one_pass, m, what)?.reads_on_host(),
+        };
+        if reads_on_host {
+            return Ok(false);
         }
         let n_vocab = self.n_vocab()?;
         let launches = match &mut self.best {
@@ -2003,7 +2014,7 @@ impl<B: ChainBody> GpuModel<B> {
             }
         };
         row.copy_from_slice(&read.stage[at..at + best::ROW_WORDS]);
-        Ok(())
+        Ok(true)
     }
 
     /// The last single-row `step` or `prompt` logits read as its [`best::BEST`]
@@ -3381,6 +3392,8 @@ impl<B: Rows> GpuModel<B> {
     /// best logits into `row` ([`best::ROW_WORDS`] words): as
     /// [`GpuModel::pass_row_into`], the pass's rows read once into `stage`
     /// unless `fetched` says they are there ([`GpuModel::pass_best`]).
+    /// Returns `Ok(false)` when the head runs on the host (where the full row
+    /// already sits in RAM).
     pub fn pass_best_into(
         &mut self,
         m: usize,
@@ -3388,7 +3401,7 @@ impl<B: Rows> GpuModel<B> {
         stage: &mut Vec<u32>,
         fetched: bool,
         row: &mut [u32],
-    ) -> Result<(), GpuError> {
+    ) -> Result<bool, GpuError> {
         let mut read = PassRead {
             layout: B::HEADS,
             rows: m,

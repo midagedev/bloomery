@@ -537,6 +537,8 @@ pub struct Selector {
     unary: DeviceBuffer<f32>,
     /// The lattice: [`ROW_WORDS`] a scored row, then two fault words.
     lattice: DeviceBuffer<u32>,
+    /// Reusable pinned host readback buffer for `lattice`.
+    lattice_read: std::sync::Mutex<crate::tensor::PinnedRead<u32>>,
 }
 
 impl Selector {
@@ -613,6 +615,10 @@ impl Selector {
             cand_i: DeviceBuffer::zeroed(stream, scored * parts * TOP_K)?,
             unary: DeviceBuffer::zeroed(stream, scored * TOP_K)?,
             lattice: DeviceBuffer::zeroed(stream, scored * ROW_WORDS + 2)?,
+            lattice_read: std::sync::Mutex::new(crate::tensor::PinnedRead::new(
+                ctx,
+                scored * ROW_WORDS + 2,
+            )?),
         })
     }
 
@@ -735,7 +741,11 @@ impl Selector {
     /// [`GpuError::Fault`], not a lattice. Blocking.
     pub fn lattice(&self, stream: &CudaStream, m: usize) -> Result<Vec<u32>, GpuError> {
         self.check(m)?;
-        let words = self.lattice.to_host_vec(stream)?;
+        let mut rd = self
+            .lattice_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let words = rd.read_all(stream, &self.lattice)?;
         let at = (m - 1) * ROW_WORDS;
         if let Some(fault) = crate::Fault::from_words(words[at], words[at + 1]) {
             return Err(GpuError::fault("dspark::selector::lattice", fault));

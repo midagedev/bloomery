@@ -5,7 +5,9 @@
 
 use crate::GpuError;
 use crate::graph::cu;
-use cuda_core::{CudaContext, CudaStream, DeviceBuffer, DeviceCopy, sys};
+use cuda_core::{
+    CudaContext, CudaEvent, CudaStream, DeviceBuffer, DeviceCopy, PinnedHostBuffer, sys,
+};
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, align_of, size_of};
 use std::ops::{Deref, DerefMut};
@@ -391,6 +393,100 @@ pub fn to_host<T: HostFill>(
     let mut host = host_filled(src.len());
     src.copy_to_host(stream, &mut host)?;
     Ok(host)
+}
+
+/// Reusable page-locked host readback buffer paired with a completion event for
+/// asynchronous device-to-host copies without pageable bounce copies or per-call
+/// heap allocations.
+pub struct PinnedRead<T: DeviceCopy> {
+    host: PinnedHostBuffer<T>,
+    copied: CudaEvent,
+}
+
+impl<T: DeviceCopy> PinnedRead<T> {
+    /// Allocate a zeroed pinned readback buffer of `len` elements in `ctx`.
+    pub fn new(ctx: &Arc<CudaContext>, len: usize) -> Result<Self, GpuError> {
+        Ok(Self {
+            host: PinnedHostBuffer::zeroed(ctx, len)?,
+            copied: ctx.new_event_with_flags(None)?,
+        })
+    }
+
+    /// Read the whole device buffer `src` asynchronously into the pinned buffer
+    /// and wait on the completion event, returning the host slice.
+    pub fn read_all(
+        &mut self,
+        stream: &CudaStream,
+        src: &DeviceBuffer<T>,
+    ) -> Result<&[T], GpuError> {
+        if src.len() != self.host.len() {
+            return Err(GpuError::shape(
+                "PinnedRead::read_all",
+                format!(
+                    "device buffer len {} does not match pinned readback len {}",
+                    src.len(),
+                    self.host.len()
+                ),
+            ));
+        }
+        // SAFETY: `self.host` has exact length `src.len()`; we synchronize
+        // `self.copied` immediately below before returning a reference to it,
+        // and `Drop` synchronizes `self.copied` before freeing.
+        unsafe { src.copy_to_pinned_host_async(stream, &mut self.host)? };
+        self.copied.record(stream)?;
+        self.copied.synchronize()?;
+        Ok(self.host.as_slice())
+    }
+
+    /// Read `len` elements starting at element `offset` from `src` into the
+    /// front of the pinned buffer via async 2D copy and wait on the event.
+    pub fn read_range(
+        &mut self,
+        stream: &CudaStream,
+        src: &DeviceBuffer<T>,
+        offset: usize,
+        len: usize,
+    ) -> Result<&[T], GpuError> {
+        if len == 0 || len > self.host.len() || offset + len > src.len() {
+            return Err(GpuError::shape(
+                "PinnedRead::read_range",
+                format!(
+                    "read {offset}..{} of device({}) into host({})",
+                    offset + len,
+                    src.len(),
+                    self.host.len()
+                ),
+            ));
+        }
+        let bytes = len * size_of::<T>();
+        let shape = Pitched {
+            width: bytes,
+            rows: 1,
+            dev_pitch: bytes,
+            host_pitch: bytes,
+        };
+        // SAFETY: `self.host` is pinned memory of at least `bytes` bytes;
+        // `self.copied` is synchronized immediately below before reading.
+        unsafe {
+            dtoh_2d(
+                stream,
+                src,
+                offset * size_of::<T>(),
+                self.host.as_mut_slice().as_mut_ptr().cast(),
+                bytes,
+                shape,
+            )?;
+        }
+        self.copied.record(stream)?;
+        self.copied.synchronize()?;
+        Ok(&self.host.as_slice()[..len])
+    }
+}
+
+impl<T: DeviceCopy> Drop for PinnedRead<T> {
+    fn drop(&mut self) {
+        let _ = self.copied.synchronize();
+    }
 }
 
 /// Enqueue the 2-D copy `shape` from `dev` (from byte `dev_off`) to the host

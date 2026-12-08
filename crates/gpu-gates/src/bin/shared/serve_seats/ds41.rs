@@ -1577,6 +1577,25 @@ impl Seat for V41 {
         self.draft.rows()
     }
 
+    fn pass_sampled(
+        &mut self,
+        last: u32,
+        history: &mut Vec<u32>,
+        sampler: &mut serve::Sampler,
+        best: Option<usize>,
+        out: &mut Vec<u32>,
+    ) -> Result<Drafted, GateError> {
+        let counts = self
+            .draft
+            .pass_sampled(&mut self.s, last, history, sampler, best, out)?;
+        self.print_passes()?;
+        Ok(counts)
+    }
+
+    fn drafts_sampled(&self) -> bool {
+        self.draft.drafts()
+    }
+
     /// The resident sequences the load made ([`Session::slots`]): one a
     /// `--parallel 1` load (and under the DSpark draft), the `--parallel`
     /// the seat served past it.

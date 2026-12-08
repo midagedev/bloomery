@@ -954,6 +954,9 @@ pub struct Head {
     /// [`Head::enqueue_p`]'s readback: each row's token, its probability's
     /// bits, then the fault's two words. `2 · rows + 2` words.
     probs: DeviceBuffer<u32>,
+    /// Reusable pinned host readback buffers for `tok` and `probs`.
+    tok_read: std::sync::Mutex<crate::tensor::PinnedRead<u32>>,
+    probs_read: std::sync::Mutex<crate::tensor::PinnedRead<u32>>,
     /// That launch's ticket count: one word, zero between launches.
     done: DeviceBuffer<u32>,
     /// The stand-in for the row map the probabilities' argmax takes none of.
@@ -1138,6 +1141,14 @@ impl Head {
             logits: DeviceBuffer::zeroed(s, rows * n_head)?,
             tok: DeviceBuffer::zeroed(s, rows + 2)?,
             probs: DeviceBuffer::zeroed(s, 2 * rows + 2)?,
+            tok_read: std::sync::Mutex::new(crate::tensor::PinnedRead::new(
+                gpu.context(),
+                rows + 2,
+            )?),
+            probs_read: std::sync::Mutex::new(crate::tensor::PinnedRead::new(
+                gpu.context(),
+                2 * rows + 2,
+            )?),
             done: DeviceBuffer::zeroed(s, 1)?,
             no_map: DeviceBuffer::zeroed(s, 1)?,
             hidden,
@@ -1630,7 +1641,11 @@ impl Head {
         if let Some(sel) = &self.sel {
             return Ok(Head::walked(sel, stream, m)?.0);
         }
-        let out = self.tok.to_host_vec(stream)?;
+        let mut rd = self
+            .tok_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let out = rd.read_all(stream, &self.tok)?;
         if let Some(fault) = Fault::from_words(out[m], out[m + 1]) {
             return Err(GpuError::fault("dspark::head::tokens", fault));
         }
@@ -1649,7 +1664,11 @@ impl Head {
         if let Some(sel) = &self.sel {
             return Head::walked(sel, stream, m);
         }
-        let out = self.probs.to_host_vec(stream)?;
+        let mut rd = self
+            .probs_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let out = rd.read_all(stream, &self.probs)?;
         if let Some(fault) = Fault::from_words(out[2 * m], out[2 * m + 1]) {
             return Err(GpuError::fault("dspark::head::tokens_p", fault));
         }

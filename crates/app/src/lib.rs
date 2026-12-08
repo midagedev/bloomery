@@ -1650,13 +1650,15 @@ impl<B: Prompt + Keep + Rows + Rollback> RowLogits for Session<B> {
         };
         let n_vocab = self.model.n_vocab()?;
         self.best.words.resize(best::ROW_WORDS, 0);
-        self.model.pass_best_into(
+        if !self.model.pass_best_into(
             f.m,
             r,
             &mut self.best.stage,
             f.best_fetched,
             &mut self.best.words,
-        )?;
+        )? {
+            return self.row_logits(r);
+        }
         f.best_fetched = true;
         let pos = self.model.pos();
         self.best.row(n_vocab, r, pos)
@@ -1677,13 +1679,15 @@ impl<B: Prompt + Keep + Rows + Rollback> RowLogits for Session<B> {
         };
         let n_vocab = self.model.n_vocab()?;
         self.best.words.resize(best::ROW_WORDS, 0);
-        self.model.pass_best_into(
+        if !self.model.pass_best_into(
             f.m,
             r,
             &mut self.best.stage,
             f.best_fetched,
             &mut self.best.words,
-        )?;
+        )? {
+            return Ok(None);
+        }
         f.best_fetched = true;
         let pos = self.model.pos();
         self.best.pairs(n_vocab, r, pos).map(Some)

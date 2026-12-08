@@ -1523,6 +1523,22 @@ impl<B: Body3> Seat for Q3<B> {
         self.draft.rows()
     }
 
+    fn pass_sampled(
+        &mut self,
+        last: u32,
+        history: &mut Vec<u32>,
+        sampler: &mut serve::Sampler,
+        best: Option<usize>,
+        out: &mut Vec<u32>,
+    ) -> Result<Drafted, GateError> {
+        self.draft
+            .pass_sampled(&mut self.s, last, history, sampler, best, out)
+    }
+
+    fn drafts_sampled(&self) -> bool {
+        self.draft.drafts()
+    }
+
     fn logits_into(&self, row: &mut [f32]) -> Result<(), GateError> {
         Ok(self.s.model().logits_into(row)?)
     }

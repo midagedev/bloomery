@@ -4192,8 +4192,9 @@ impl Seat for Q38 {
         self.drafts.pass_rows(self.s.selected())
     }
 
-    /// One sampled pass from `last` ([`SlotDrafts::pass_sampled`]): under
-    /// the draft the draft's window of four rows, each row's id the sampler's draw.
+    /// One sampled pass from `last` ([`ServedSpark::pass_sampled`] or
+    /// [`SlotDrafts::pass_sampled`]): under the draft the draft's window,
+    /// each row's id the sampler's draw.
     fn pass_sampled(
         &mut self,
         last: u32,
@@ -4204,17 +4205,20 @@ impl Seat for Q38 {
     ) -> Result<Drafted, GateError> {
         self.before_call();
         let sel = self.s.selected();
-        let d = self
-            .drafts
-            .pass_sampled(&mut self.s, sel, last, history, sampler, best, out)?;
+        let d = if let Some(sp) = &mut self.dspark {
+            sp.pass_sampled(&mut self.s, last, history, sampler, best, out)?
+        } else {
+            self.drafts
+                .pass_sampled(&mut self.s, sel, last, history, sampler, best, out)?
+        };
         self.read_ahead(out)?;
         self.print_passes()?;
         Ok(d)
     }
 
-    /// The sampled pass drafts while the MTP draft runs.
+    /// The sampled pass drafts while the MTP, lookup, or DFlash2 draft runs.
     fn drafts_sampled(&self) -> bool {
-        self.drafts.drafts()
+        self.drafts.drafts() || self.dspark.is_some()
     }
 
     /// The lever the binary parsed ([`Q38::stats`]).
