@@ -413,17 +413,15 @@ values, not measured ones: the eighth and the half keep the cache clear of the w
 holds, on the one pool of unified memory. A bound that comes to 0 means the cache is off, and the line names it (`prompt
 cache off (default of 0 bytes: half of the 0 bytes the room leaves after the load was the least of the three bounds)`); a
 start with no cache still serves correctly, every state computed again. `--cache-ram 0` turns it off (`prompt cache off
-(--cache-ram 0)`) and `--cache-ram MIB` takes the figure as given. A start with `--draft` has the cache off and says so (`the
-prompt cache is off: a draft is on`), since the engine keeps no prompt cache beside a draft: the default does not turn a
-`--draft` start into a refusal, and an explicit `--cache-ram N` above 0 beside `--draft` is refused by name (exit 64,
-before the model is fetched). A family whose session keeps no byte form of its sequence (none does today) starts with the
+(--cache-ram 0)`) and `--cache-ram MIB` takes the figure as given. A start with `--draft` opens the cache at the same budget
+as any other start (the same start line); what a drafting engine saves carries the draft's side, below. A family whose session keeps no byte form of its sequence (none does today) starts with the
 cache off and says so (`prompt cache off: a <family> session keeps no byte form of its sequence`), and an explicit
 `--cache-ram` or `--slot-save-path` there keeps its refusal by name. The cache keeps the sequence the slot held
 in host RAM when another request takes the slot, and a later request whose prompt starts with all of that sequence restores
 it and prompts only the rest (`timings.cache_n` is the restored positions, `timings.prompt_n` the tail). `--cache-ttl`,
 `GET /cache` and `POST /cache/clear` act on it as on the seats above. `--slot-save-path DIR` adds `POST /cache/save`, `POST
 /cache/load`, `GET /cache/files`, `POST /cache/files/delete` and the slot actions, over the same bytes in a file; with the
-cache off (`--cache-ram 0`, a default of 0, or a draft) `POST /cache/load` answers 409 `cache_off` (a loaded entry has nowhere to
+cache off (`--cache-ram 0` or a default of 0) `POST /cache/load` answers 409 `cache_off` (a loaded entry has nowhere to
 live); the slot actions do not need the cache. A cache file names the model's sampled digest, the vocabulary, the
 context and the byte form (`inkling2-seq-v1`, `qwen3moe-seq-v1`, `qwen4exp-seq-v1`), so a cache file of another model or another `--ctx-size`
 is refused by name. A slot file (`/slots?action=save|restore`) checks the vocabulary size, the state's geometry and the context size
@@ -453,10 +451,23 @@ bytes a position: **263,516, 26,215,772, 2,147,485,020, 8,589,935,964** [derived
 `config.json`, not measured; `a_state_holds_only_what_the_sequence_holds` in `qwen3moe/session/state.rs` pins the
 arithmetic]. A restore resets the session first and leaves no checkpoint, so a request that diverges inside a restored
 sequence prompts every id again on a file with a recurrent store (gated delta, short conv) and, on a pure attention file
-(Qwen3-30B-A3B, Qwen3-32B, Llama), cuts the restored sequence to the shared prefix. A slot file or a cache file with a
-draft is kept (a prompt cache is not: see above), and the draft starts over from the restored sequence: the MTP draft proposes nothing until the next reset
-(its first prompt call after a restore is skipped, and the log line says so) and the lookup draft's context starts empty;
-the ids are the target's either way.
+(Qwen3-30B-A3B, Qwen3-32B, Llama), cuts the restored sequence to the shared prefix. `--cache-ram` is taken beside `--draft`, and the slot files and cache files beside it: a state a drafting
+engine saves (a host-cache entry, a slot file, a cache file) is the target's bytes above followed by the draft's
+side (a 16-byte tail, the side's length and `BLDRAFT1`; a plain engine reads past it, and a state with no tail is a plain
+state). The MTP draft's side is its own K/V store through the positions it walked (`2 x kv_heads x head x 2` bytes a
+position, f16, on top of the target's bytes), the rows that wait for its next walk and the target's hidden rows they read
+(`hidden x 4` bytes a row); the lookup draft's is the ids of its context. A restore puts them back with the target's
+rows, so the draft stands where the saved sequence's did and proposes again at the first decode step after the
+restoring request's prompt call, with the acceptance of the sequence that never left (the gate holds the counts to the
+live continuation's); the ids are the target's either way. A state with no side (saved by a server with no draft or with
+the other draft, or with the MTP draft off) restores with the draft skipped for that request, and the join line names
+why and the step it resumes at: the first request that starts at position 0 (the draft's store below the restored
+positions cannot be rebuilt without the target's hidden rows, which such a state does not hold); the lookup draft's
+context is refilled from the ids the engine knows, so it proposes at once. A tail the file's bytes damage is a refusal by
+name and never a fault of the engine: a side length past the file, or one that cuts the target's bytes short, or less
+than the side (the target then reads bytes left over), a magic that is not `BLDRAFT1` (the same bytes left over), a side
+that ends inside its parts, one of no kind byte or of a kind no draft writes. The slot restore answers 400, the cache
+load 409 `cache_identity_mismatch`, the session is untouched and the server stays up.
 
 A Qwen4 (`qwen4exp`) sequence is saved by the same rule, in the form `qwen4exp-seq-v1`: a 104-byte header on the real
 model (the tag, the version, the layout's words, the cache's rows, the positions and a flag byte a layer), the PLE conv ring

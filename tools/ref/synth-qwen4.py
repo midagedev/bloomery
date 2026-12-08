@@ -33,12 +33,18 @@ import sys
 
 # The seed: every byte of every tensor is a function of it and the tensor's name.
 # PIN(2026-12-08): seed 2. Seed 1 failed the Qwen4 row's `k_cache` on an M1 Pro: after a clear, a cold 636-id prompt
-# call picked 49626 where the plain session's chunked path (a 599-id call, 15 steps, a 20-id call) picked 174727. With
-# random weights a pick can sit within the numeric noise of a tie, and the two paths round differently; seeds 2 and 3
-# passed there. Reading, not measured: the top two of 248,320 normal logits sit about a quarter of a sigma apart, so
-# a relative noise of 1e-3 between the paths (an assumed figure) would flip about one pick in 150, and over the
-# clause's ~100 picks that is some draws in ten; one of three seeds failed. A new seed is a new pin: run
-# `--row qwen38` on it, on every kind of Mac, before it lands.
+# call picked 49626 where the plain session's chunked path (a 599-id call, 16 steps, a 20-id call, steps) picked 174727,
+# at pick 1 of request C. Measured (the gate's `Probe`, `--row qwen38 --only k_cache`): a tie of the two paths, not a
+# defect. The server's two largest log-probabilities at each of the 16 picks equal a fresh session's fed the same ids in
+# the same call (the clear leaves nothing behind); at pick 1 the plain feed's two largest logits are 2.0101252 (174727)
+# and 2.01005 (49626), a gap of 7.5e-5, the cold feed's 2.0101833 (49626) and 2.009956 (174727), a gap of 2.3e-4, and
+# the two feeds' rows differ by up to 1.9e-3 (the contenders' own by 1.7e-4). Seed 2: the smallest top-two gap over C's
+# 16 picks is 4.9e-3 (pick 15) with the feeds' rows at most 1.37e-3 apart anywhere (a gap moves by less than twice
+# that, so no pick can flip), and its tightest pick (3) has a gap 133x the distance of the feeds' rows at its
+# contenders; seed 3's tightest is 27x (a gap of 2.8e-2 at pick 14); seed 1's is 0.44x. The gate holds every run to
+# 8x its own measured contender distance (`TIE_FACTOR` in `crates/metal/src/bin/gate_metal_qwen35moe_e2e/qwen4.rs`),
+# so a seed or a chip whose picks sit inside the paths' noise fails there as a tie, by name, with both feeds'
+# numbers. A new seed is a new pin: run `--row qwen38` on it, on every kind of Mac, before it lands.
 SEED = 2
 TAG = b"bloomery-synth-qwen4/v%d/" % SEED
 NAME = "qwen4exp-synth4.gguf"

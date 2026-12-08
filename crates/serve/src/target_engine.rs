@@ -54,13 +54,15 @@ use crate::target_seq;
 use crate::{
     Drafted, Engine, EngineError, EngineProps, Saved, SavedState, StateBytes, StateError, Tokenizer,
 };
+use runtime::mtp::side as mtp_side;
 use runtime::mtp::{Host, MtpDraft, Parked, Refused};
 use runtime::prompt::CallEnd;
-use runtime::seqbytes::SeqBytes;
+use runtime::seqbytes::{SeqBytes, StateFault};
 use runtime::{
     Advance, Choosing, Committed, Draft, Lookup, Out, Plain, Speculative, Target, Verify, Want,
     WidthError, Widths, Window,
 };
+use std::io::Write;
 
 /// The draft a [`TargetEngine`] runs beside its target: what the engine's
 /// calls do to it and what a pass is. [`Undrafted`] is no draft, one step a
@@ -119,6 +121,51 @@ pub trait DraftWindow<T: Target> {
 
     /// How the last prompt call joined the draft to the sequence, once.
     fn joined(&mut self) -> Option<String>;
+
+    /// The bytes of the draft's side of the sequence the target holds, which the engine's saved
+    /// state carries after the target's own ([`DraftWindow::save_side`]): what a restored sequence
+    /// needs for the draft to propose again where the saved one stood. `None` (the default): this
+    /// draft keeps no side, and a state is the target's bytes alone.
+    fn side_len(&self, t: &T) -> Option<u64> {
+        let _ = t;
+        None
+    }
+
+    /// The draft's side, exactly [`DraftWindow::side_len`] bytes, the draft and the target
+    /// unchanged. Called only where `side_len` answered.
+    ///
+    /// # Errors
+    ///
+    /// The stream's, or the draft's own.
+    fn save_side(&self, t: &T, out: &mut dyn Write) -> Result<(), StateFault> {
+        let _ = (t, out);
+        Ok(())
+    }
+
+    /// A state's draft side held against the draft and the sequence of `at` positions, nothing
+    /// touched: a side of the other kind of draft this binary writes is no refusal (it is put back
+    /// as no side).
+    ///
+    /// # Errors
+    ///
+    /// [`StateFault::Format`] for a side of this kind of draft that does not fit this draft or
+    /// this sequence, and for a side of no kind byte or of a kind no draft writes.
+    fn check_side(&self, t: &T, at: u32, side: &[u8]) -> Result<(), StateFault> {
+        let _ = (t, at, side);
+        Ok(())
+    }
+
+    /// The target was just restored to `at` positions and the draft reset: the draft's side the
+    /// state carried is put back (`None`: it carried none, or none of this kind of draft's), so the
+    /// draft proposes again from the next call, or skips for a reason it names.
+    ///
+    /// # Errors
+    ///
+    /// [`StateFault::Format`] for a side that does not fit, else the stream's or the draft's own.
+    fn restore_side(&mut self, t: &mut T, at: u32, side: Option<&[u8]>) -> Result<(), StateFault> {
+        let _ = (t, at, side);
+        Ok(())
+    }
 }
 
 /// No draft: the target's own calls, one step a pass.
@@ -253,6 +300,94 @@ where
                 ),
             })
     }
+
+    /// The side is the host's ([`Host::side_len`]) for the draft's parked state, after the kind
+    /// byte [`MTP_SIDE`].
+    fn side_len(&self, t: &H) -> Option<u64> {
+        t.side_len(&self.draft().draft().park()).map(|n| 1 + n)
+    }
+
+    fn save_side(&self, t: &H, out: &mut dyn Write) -> Result<(), StateFault> {
+        out.write_all(&[MTP_SIDE])?;
+        t.side_save(&self.draft().draft().park(), out)
+    }
+
+    fn check_side(&self, t: &H, at: u32, side: &[u8]) -> Result<(), StateFault> {
+        match side_body(side, MTP_SIDE)? {
+            Some(body) => t.side_check(at, body).map_err(side_defect),
+            None => Ok(()),
+        }
+    }
+
+    /// A state with no side of this draft's kind leaves the draft off, for a reason that names
+    /// it; one with a side puts the draft's store back and the draft takes up the waiting rows
+    /// ([`MtpDraft::unpark`]), so its next call joins as it would have after no restore.
+    fn restore_side(&mut self, t: &mut H, at: u32, side: Option<&[u8]>) -> Result<(), StateFault> {
+        let body = side.map(|s| side_body(s, MTP_SIDE)).transpose()?.flatten();
+        match body {
+            Some(mut body) => {
+                let parked = t.side_restore(at, &mut body).map_err(side_defect)?;
+                if !body.is_empty() {
+                    return Err(StateFault::Format(format!(
+                        "a draft side with {} bytes left after the draft's",
+                        body.len()
+                    )));
+                }
+                let chooser = self.draft_mut();
+                chooser.forget_pass();
+                chooser.draft_mut().unpark(&parked);
+            }
+            _ => self.skip(mtp_side::NO_SIDE),
+        }
+        Ok(())
+    }
+}
+
+/// The kind byte of an MTP draft's side.
+const MTP_SIDE: u8 = 1;
+
+/// The kind byte of a lookup's side: its context's ids.
+const LOOKUP_SIDE: u8 = 2;
+
+/// The kinds of draft side this binary writes and so knows: a state with a side of any other
+/// kind byte is damaged.
+const SIDE_KINDS: [u8; 2] = [MTP_SIDE, LOOKUP_SIDE];
+
+/// The body of a state's draft side for the draft whose kind byte is `mine`: `Some` for a side of
+/// its own kind, `None` for a side of the other kind this binary writes (the state is a good one,
+/// saved beside another draft; it is put back as no side). A side with no kind byte or a kind
+/// byte no draft writes is refused by name: it is no side, and taking it for none would hide the
+/// damage.
+///
+/// # Errors
+///
+/// [`StateFault::Format`] for a side of no bytes or of an unknown kind.
+fn side_body(side: &[u8], mine: u8) -> Result<Option<&[u8]>, StateFault> {
+    let Some((&kind, body)) = side.split_first() else {
+        return Err(StateFault::Format(
+            "a draft side of no bytes: it has no kind byte".to_owned(),
+        ));
+    };
+    if kind == mine {
+        Ok(Some(body))
+    } else if SIDE_KINDS.contains(&kind) {
+        Ok(None)
+    } else {
+        Err(StateFault::Format(format!(
+            "a draft side of kind {kind}: the kinds a draft writes are {SIDE_KINDS:?}"
+        )))
+    }
+}
+
+/// A draft side read from bytes in hand that ended short is the side's own defect, a refusal by
+/// name: a slice holds no stream to fail, so an end of file inside the draft's parts is the bytes'.
+fn side_defect(e: StateFault) -> StateFault {
+    match e {
+        StateFault::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            StateFault::Format(format!("a draft side that ends inside its parts: {e}"))
+        }
+        e => e,
+    }
 }
 
 /// The lookup window of a [`Verify`] target behind the width chooser: the
@@ -334,6 +469,74 @@ where
     fn joined(&mut self) -> Option<String> {
         None
     }
+
+    /// The context's ids through the target's position: the kind byte, a count and the ids.
+    fn side_len(&self, t: &T) -> Option<u64> {
+        Some(1 + 4 + 4 * lookup_ids(self, t).len() as u64)
+    }
+
+    fn save_side(&self, t: &T, out: &mut dyn Write) -> Result<(), StateFault> {
+        let ids = lookup_ids(self, t);
+        let n = u32::try_from(ids.len())
+            .map_err(|_| StateFault::Engine(format!("a lookup context of {} ids", ids.len())))?;
+        out.write_all(&[LOOKUP_SIDE])?;
+        out.write_all(&n.to_le_bytes())?;
+        for &id in ids {
+            out.write_all(&id.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn check_side(&self, _t: &T, at: u32, side: &[u8]) -> Result<(), StateFault> {
+        match side_body(side, LOOKUP_SIDE)? {
+            Some(body) => lookup_ids_of(body, at).map(drop),
+            None => Ok(()),
+        }
+    }
+
+    /// The context is made the ids the saved sequence's lookup held, so the draft proposes from
+    /// the restored sequence's n-grams as the saved one did; a state with another kind of side (or
+    /// none) leaves the context empty, which the next call's position fills from its own ids.
+    fn restore_side(&mut self, _t: &mut T, at: u32, side: Option<&[u8]>) -> Result<(), StateFault> {
+        let body = side
+            .map(|s| side_body(s, LOOKUP_SIDE))
+            .transpose()?
+            .flatten();
+        if let Some(body) = body {
+            let ids = lookup_ids_of(body, at)?;
+            let chooser = self.draft_mut();
+            chooser.forget_pass();
+            chooser.draft_mut().rebuild(&ids);
+        }
+        Ok(())
+    }
+}
+
+/// The lookup's context ids the target has run: at most its position, the id waiting to be fed
+/// excluded.
+fn lookup_ids<'a, T: Verify, const M: usize>(
+    window: &'a Speculative<Choosing<Lookup>, M>,
+    t: &T,
+) -> &'a [u32] {
+    let ctx = window.draft().draft().context();
+    &ctx[..ctx.len().min(t.pos() as usize)]
+}
+
+/// The ids a lookup side carries (its count first), held against a sequence of `at` positions.
+fn lookup_ids_of(body: &[u8], at: u32) -> Result<Vec<u32>, StateFault> {
+    let bad = |m: String| StateFault::Format(format!("a lookup draft side: {m}"));
+    let (n, ids) = body
+        .split_first_chunk::<4>()
+        .ok_or_else(|| bad("it ends inside its count".to_owned()))?;
+    let n = u32::from_le_bytes(*n);
+    if n > at || ids.len() != 4 * n as usize {
+        return Err(bad(format!(
+            "a count of {n} ids with {} bytes after it, on a sequence of {at} positions",
+            ids.len()
+        )));
+    }
+    let (words, _) = ids.as_chunks::<4>();
+    Ok(words.iter().map(|&w| u32::from_le_bytes(w)).collect())
 }
 
 /// What the passes of one request drafted, for the line the next request
@@ -435,26 +638,19 @@ impl<T: Target, W: DraftWindow<T>> TargetEngine<T, W> {
 
     /// The engine keeping a prompt cache of up to `bytes` host bytes (`--cache-ram`; 0 keeps
     /// none). Refused by name for a target with no byte form of its sequence
-    /// ([`Target::seq_bytes`]) and for an engine with a draft, whose rows a restored state does
-    /// not carry: the flag is never taken and ignored.
+    /// ([`Target::seq_bytes`]): the flag is never taken and ignored. A draft takes no part in the
+    /// refusal: its side of the sequence rides in the saved state ([`DraftWindow::side_len`]), so a
+    /// restored sequence drafts on.
     ///
     /// # Errors
     ///
-    /// The engine's target keeps no byte form, or the engine drafts.
+    /// The engine's target keeps no byte form.
     pub fn with_cache_ram(mut self, bytes: u64) -> Result<TargetEngine<T, W>, String> {
-        if bytes > 0 {
-            if self.target.seq_bytes().is_none() {
-                return Err(format!(
-                    "{}: this target has no byte form of its sequence, so it keeps no prompt cache",
-                    self.what
-                ));
-            }
-            if W::ROWS != 1 {
-                return Err(format!(
-                    "{}: a draft keeps rows a restored state does not carry, so a drafting engine keeps no prompt cache",
-                    self.what
-                ));
-            }
+        if bytes > 0 && self.target.seq_bytes().is_none() {
+            return Err(format!(
+                "{}: this target has no byte form of its sequence, so it keeps no prompt cache",
+                self.what
+            ));
         }
         self.cache_ram = bytes;
         Ok(self)
@@ -702,13 +898,20 @@ impl<T: Target + Send, W: DraftWindow<T> + Send> Engine for TargetEngine<T, W> {
     }
 
     fn snapshot_size(&self) -> Result<Option<u64>, StateError> {
-        Ok(self.target.seq_bytes().map(SeqBytes::bytes_now))
+        Ok(self
+            .target
+            .seq_bytes()
+            .map(|seq| target_seq::bytes_now(seq, self.window.side_len(&self.target))))
     }
 
     /// The sequence's bytes, held on the host in a buffer made at their size: its state is
-    /// every position it holds, which a cut cannot go below.
+    /// every position it holds, which a cut cannot go below. The draft's side follows the target's
+    /// bytes ([`DraftWindow::side_len`]).
     fn snapshot(&self) -> Result<Arc<dyn Saved>, StateError> {
-        target_seq::snapshot(self.seq()?, self.target.pos() as usize)
+        let len = self.window.side_len(&self.target);
+        let write = |out: &mut dyn Write| self.window.save_side(&self.target, out);
+        let side = len.map(|len| target_seq::Side { len, write: &write });
+        target_seq::snapshot(self.seq()?, self.target.pos() as usize, side)
     }
 
     fn resume(&mut self, state: &Arc<dyn Saved>) -> Result<(), StateError> {
@@ -736,18 +939,41 @@ impl<T: Target + Send, W: DraftWindow<T> + Send> Engine for TargetEngine<T, W> {
     }
 
     fn save_state(&self, out: &mut dyn std::io::Write) -> Result<SavedState, StateError> {
-        target_seq::save_slot_state(self.seq()?, self.target.pos() as usize, out)
+        let len = self.window.side_len(&self.target);
+        let write = |out: &mut dyn Write| self.window.save_side(&self.target, out);
+        let side = len.map(|len| target_seq::Side { len, write: &write });
+        target_seq::save_slot_state(self.seq()?, self.target.pos() as usize, out, side)
     }
 
+    /// The target's bytes first, then the draft's side when the state carries one: the draft starts
+    /// over from the restored sequence ([`DraftWindow::reset`]) and takes its side back, so it
+    /// proposes again from the next call; a state with no side of this draft's kind leaves it off
+    /// for a reason that says so ([`DraftWindow::restore_side`]).
     fn restore_state(&mut self, input: &mut dyn std::io::Read) -> Result<SavedState, StateError> {
         let seq = self
             .target
             .seq_bytes_mut()
             .ok_or(StateError::Unsupported("a prompt cache state"))?;
         let restored = target_seq::restore_state(seq, input);
-        // The draft, where there is one, starts over from the restored sequence.
         self.window.reset();
-        restored
+        let (state, side) = restored?;
+        let at = u32::try_from(state.n_tokens)
+            .map_err(|_| StateError::Format(format!("a state of {} positions", state.n_tokens)))?;
+        match self
+            .window
+            .restore_side(&mut self.target, at, side.as_deref())
+        {
+            Ok(()) => Ok(state),
+            Err(e) => {
+                let _ = self.target.reset();
+                self.window.reset();
+                Err(match e {
+                    StateFault::Format(m) => StateError::Format(m),
+                    StateFault::Io(e) => StateError::Io(e),
+                    StateFault::Engine(m) => StateError::Engine(EngineError(m)),
+                })
+            }
+        }
     }
 
     fn read_saved(
@@ -755,7 +981,10 @@ impl<T: Target + Send, W: DraftWindow<T> + Send> Engine for TargetEngine<T, W> {
         state: Vec<u8>,
         n_tokens: usize,
     ) -> Result<Arc<dyn Saved>, StateError> {
-        target_seq::read_saved(self.seq()?, state, n_tokens)
+        let (window, target) = (&self.window, &self.target);
+        target_seq::read_saved(self.seq()?, state, n_tokens, |at, side| {
+            window.check_side(target, at, side)
+        })
     }
 }
 
@@ -771,7 +1000,10 @@ mod tests {
     use runtime::width::{Chosen, Mode};
     use runtime::{Committed, Lookup, Out, Speculative, Target, Verify, Want, WidthError};
 
-    use super::{DraftWindow, MediaTarget, TargetEngine};
+    use super::{
+        DraftWindow, LOOKUP_SIDE, MTP_SIDE, MediaTarget, SIDE_KINDS, TargetEngine, side_body,
+        side_defect,
+    };
     use crate::StateError;
 
     /// A target whose every step writes a row of `row` zeros and picks 0;
@@ -1434,7 +1666,7 @@ mod tests {
     }
 
     /// The prompt cache's budget is taken only by an engine whose target keeps a byte form of its
-    /// sequence and drafts nothing: the flag is never taken and ignored.
+    /// sequence, drafting or not: the flag is never taken and ignored.
     #[test]
     fn a_cache_budget_is_taken_only_by_a_target_with_a_byte_form() {
         let n = MockTokenizer.n_vocab();
@@ -1543,5 +1775,373 @@ mod tests {
         let read = e.restore_state(&mut bytes.as_slice()).expect("a restore");
         assert_eq!((read.n_tokens, read.n_bytes), (5, 24));
         assert_eq!(e.target().ids, [9, 8, 7, 6, 5]);
+    }
+
+    /// A window that keeps a side of its own: a few bytes it saves with the sequence and takes
+    /// back, and what it was told on the last restore (`None`: the state carried no side).
+    struct Sided {
+        mem: Vec<u8>,
+        told: Option<Option<Vec<u8>>>,
+        /// A restore this window refuses.
+        refuse: bool,
+    }
+
+    impl DraftWindow<Held> for Sided {
+        const ROWS: usize = 2;
+
+        fn prompt(&mut self, t: &mut Held, ids: &[u32], _marks: &[u32]) -> Result<(), io::Error> {
+            t.prompt(ids, Want::Argmax).map(|_| ())
+        }
+
+        fn before_step(&mut self, _t: &mut Held, _last: u32) -> Result<(), io::Error> {
+            Ok(())
+        }
+
+        fn stepped(&mut self, _t: &mut Held, _last: u32, _next: u32) -> Result<(), io::Error> {
+            Ok(())
+        }
+
+        fn pass(
+            &mut self,
+            t: &mut Held,
+            last: u32,
+            _out: &mut Vec<u32>,
+        ) -> Result<Committed, io::Error> {
+            let pos = t.pos();
+            t.step(last, Want::Argmax)?;
+            Ok(Committed {
+                pos,
+                rows: 1,
+                kept: 1,
+                proposed: false,
+            })
+        }
+
+        fn reset(&mut self) {
+            self.mem.clear();
+            self.told = None;
+        }
+
+        fn rejoins(&self, _t: &Held, _n: u32) -> bool {
+            true
+        }
+
+        fn cut(&mut self, _at: u32, _rejoins: bool) {}
+
+        fn skip(&mut self, _why: &'static str) {}
+
+        fn joined(&mut self) -> Option<String> {
+            None
+        }
+
+        fn side_len(&self, _t: &Held) -> Option<u64> {
+            Some(1 + self.mem.len() as u64)
+        }
+
+        fn save_side(&self, _t: &Held, out: &mut dyn io::Write) -> Result<(), StateFault> {
+            out.write_all(&[7])?;
+            out.write_all(&self.mem)?;
+            Ok(())
+        }
+
+        fn check_side(&self, _t: &Held, at: u32, side: &[u8]) -> Result<(), StateFault> {
+            match side.split_first() {
+                Some((7, _)) if at > 0 => Ok(()),
+                _ => Err(StateFault::Format(
+                    "a side that is not this window's".to_owned(),
+                )),
+            }
+        }
+
+        fn restore_side(
+            &mut self,
+            _t: &mut Held,
+            _at: u32,
+            side: Option<&[u8]>,
+        ) -> Result<(), StateFault> {
+            if self.refuse {
+                return Err(StateFault::Format("a side that does not fit".to_owned()));
+            }
+            self.told = Some(side.map(<[u8]>::to_vec));
+            if let Some((7, body)) = side.and_then(|s| s.split_first()) {
+                self.mem = body.to_vec();
+            }
+            Ok(())
+        }
+    }
+
+    fn sided(ids: &[u32], mem: &[u8]) -> TargetEngine<Held, Sided> {
+        let n = MockTokenizer.n_vocab();
+        TargetEngine::drafted(
+            Held {
+                ids: ids.to_vec(),
+                lie: false,
+            },
+            Sided {
+                mem: mem.to_vec(),
+                told: None,
+                refuse: false,
+            },
+            n,
+            Arc::new(MockTokenizer),
+            "sided".to_owned(),
+            EngineProps::default(),
+        )
+        .expect("a head of the vocabulary's rows")
+    }
+
+    /// A drafting engine keeps a prompt cache: the draft's side rides after the target's bytes in
+    /// the snapshot, the stream a slot file takes and the size the cache counts, which all agree;
+    /// a resume puts the side back into a draft that held nothing.
+    /// Mutant: the side left out of the size, the stream or the resume.
+    #[test]
+    fn a_drafting_engine_keeps_a_prompt_cache_with_the_drafts_side() {
+        let e = sided(&[5, 6, 7], b"abc")
+            .with_cache_ram(1 << 20)
+            .expect("a drafting engine");
+        assert_eq!(e.cache_ram(), 1 << 20);
+        // The target's 16 bytes, the side's kind byte and 3 bytes, its length and its magic.
+        let want = 16 + 4 + 16;
+        assert_eq!(e.snapshot_size().expect("a size"), Some(want));
+        let state = e.snapshot().expect("a snapshot");
+        assert_eq!(state.n_bytes(), want);
+        let mut file = Vec::new();
+        let saved = e.save_state(&mut file).expect("a save");
+        assert_eq!((saved.n_tokens, saved.n_bytes), (3, want));
+        let mut written = Vec::new();
+        state.write_state(&mut written).expect("a write");
+        assert_eq!(written, file, "the snapshot's bytes are the stream's");
+        assert!(file.ends_with(b"BLDRAFT1"));
+
+        let mut other = sided(&[1], b"zz");
+        other.resume(&state).expect("a resume");
+        assert_eq!(other.target().ids, [5, 6, 7]);
+        assert_eq!(other.window().mem, b"abc", "the draft's side came back");
+        assert_eq!(other.window().told, Some(Some(vec![7, b'a', b'b', b'c'])));
+        let read = other
+            .restore_state(&mut file.as_slice())
+            .expect("a stream restore");
+        assert_eq!((read.n_tokens, read.n_bytes), (3, want));
+
+        // A plain engine takes the same state and leaves the side unread.
+        let mut plain = held(&[], false);
+        plain
+            .resume(&state)
+            .expect("a plain engine resumes a drafted state");
+        assert_eq!(plain.target().ids, [5, 6, 7]);
+    }
+
+    /// A state of the target alone (a plain engine's) is put back into a drafting engine with no
+    /// side: the window is told so, and the state is no refusal. A side that does not fit leaves
+    /// the engine reset and the refusal by name; bytes after the target's that are no side are
+    /// refused.
+    #[test]
+    fn a_state_with_no_side_tells_the_draft_and_one_that_does_not_fit_is_refused() {
+        let mut bytes = Vec::new();
+        held(&[5, 6, 7], false)
+            .save_state(&mut bytes)
+            .expect("a save");
+        let mut e = sided(&[], b"old");
+        e.restore_state(&mut bytes.as_slice())
+            .expect("a plain state");
+        assert_eq!(
+            e.window().told,
+            Some(None),
+            "told the state carried no side"
+        );
+        assert!(e.window().mem.is_empty());
+
+        let mut refusing = sided(&[], b"");
+        refusing.window.refuse = true;
+        let mut drafted_bytes = Vec::new();
+        sided(&[5, 6, 7], b"abc")
+            .save_state(&mut drafted_bytes)
+            .expect("a save");
+        let err = refusing
+            .restore_state(&mut drafted_bytes.as_slice())
+            .expect_err("a side that does not fit");
+        assert!(
+            matches!(&err, StateError::Format(m) if m.contains("does not fit")),
+            "{err}"
+        );
+        assert_eq!(refusing.target().pos(), 0, "the engine is reset");
+
+        let mut junk = bytes.clone();
+        junk.extend_from_slice(b"not a side at all");
+        let err = e
+            .restore_state(&mut junk.as_slice())
+            .expect_err("bytes after the state");
+        assert!(
+            matches!(&err, StateError::Format(m) if m.contains("no draft side")),
+            "{err}"
+        );
+    }
+
+    /// A cache file's entry is checked with its side: the target's bytes against the target, the
+    /// side against the window, before the entry is held. Mutant: the check run over the whole
+    /// bytes (the target's peek refuses a state with a side), or the side never checked.
+    #[test]
+    fn a_cache_files_entry_with_a_side_is_checked_in_both_halves() {
+        let mut e = sided(&[], b"");
+        let mut bytes = Vec::new();
+        sided(&[5, 6, 7], b"abc")
+            .save_state(&mut bytes)
+            .expect("a save");
+        let state = e
+            .read_saved(bytes.clone(), 3)
+            .expect("an entry with its side");
+        e.resume(&state).expect("a resume");
+        assert_eq!(e.window().mem, b"abc");
+        let at = bytes.len() - 16 - 4;
+        let mut bad = bytes.clone();
+        bad[at] = 9;
+        let err = e.read_saved(bad, 3).err().expect("another kind of side");
+        assert!(
+            matches!(&err, StateError::Format(m) if m.contains("not this window's")),
+            "{err}"
+        );
+        let mut short = bytes.clone();
+        short.remove(2);
+        assert!(
+            e.read_saved(short, 3).is_err(),
+            "a target half one byte short"
+        );
+        let err = e.read_saved(bytes, 4).err().expect("other positions");
+        assert!(
+            matches!(&err, StateError::Format(m) if m.contains("the entry says 4")),
+            "{err}"
+        );
+    }
+
+    /// A draft side is read by its kind byte: its own kind gives the body, the other kind a draft
+    /// writes is no refusal (a good state saved beside another draft, put back as no side), and no
+    /// kind byte or one no draft writes is refused by name, as is a side that ends inside its
+    /// parts (a slice holds no stream to fail, so an end of file is the bytes').
+    /// Mutant: an unknown kind or an empty side taken as the other kind's; an end of file left as
+    /// the stream's fault.
+    #[test]
+    fn a_side_is_read_by_its_kind_byte_and_a_short_one_is_refused_by_name() {
+        fn body(side: &[u8], mine: u8) -> Option<&[u8]> {
+            side_body(side, mine).expect("a side of a kind a draft writes")
+        }
+        assert_eq!(body(&[MTP_SIDE, 7, 8], MTP_SIDE), Some(&[7u8, 8][..]));
+        assert_eq!(body(&[MTP_SIDE, 7, 8], LOOKUP_SIDE), None, "the other kind");
+        assert_eq!(body(&[LOOKUP_SIDE], LOOKUP_SIDE), Some(&[][..]));
+        for (side, says) in [
+            (&[][..], "no bytes"),
+            (&[0u8, 1][..], "kind 0"),
+            (&[3, 1][..], "kind 3"),
+            (&[255][..], "kind 255"),
+        ] {
+            for mine in SIDE_KINDS {
+                let e = side_body(side, mine).expect_err("no draft's side");
+                assert!(
+                    matches!(&e, StateFault::Format(m) if m.contains(says)),
+                    "{e:?}"
+                );
+            }
+        }
+        let short = StateFault::Io(io::Error::from(io::ErrorKind::UnexpectedEof));
+        assert!(matches!(side_defect(short), StateFault::Format(m) if m.contains("ends inside")));
+        let other = StateFault::Io(io::Error::other("a disk"));
+        assert!(
+            matches!(side_defect(other), StateFault::Io(_)),
+            "the stream's own stays"
+        );
+        let engine = StateFault::Engine("a device".to_owned());
+        assert!(
+            matches!(side_defect(engine), StateFault::Engine(_)),
+            "the engine's own stays"
+        );
+    }
+
+    /// The lookup's side is its context through the position the target stands at (the id waiting
+    /// to be fed left out): written, checked against the sequence and put back, it leaves a
+    /// fresh window the context the saved one held, so the restored sequence drafts from its own
+    /// n-grams. A side that names more ids than the sequence holds, or whose bytes do not fit its
+    /// count, is refused; a state with no side leaves the context empty.
+    /// Mutant: the context saved whole (the waiting id included), or the ids not put back.
+    #[test]
+    fn a_lookups_side_is_its_context_through_the_targets_position() {
+        let n = MockTokenizer.n_vocab();
+        let window = || {
+            Speculative::<_, 2>::new(
+                Chosen::<Cycle>::choosing(Lookup::new(), Mode::Fixed).expect("the lookup's rule"),
+            )
+        };
+        let mut e = TargetEngine::drafted(
+            Cycle {
+                pos: 0,
+                row: vec![0.0; n],
+                rows: 0,
+            },
+            window(),
+            n,
+            Arc::new(MockTokenizer),
+            "cycle".to_owned(),
+            EngineProps::default(),
+        )
+        .expect("a head of the vocabulary's rows");
+        let history = [0, 1, 2, 3, 4, 0, 1, 2];
+        e.prefill(&history).expect("a prompt call");
+        assert_eq!(e.next(3, None).expect("the last id's step"), 4);
+        let at = e.target().pos();
+        let ctx = e.window().draft().draft().context().to_vec();
+        assert_eq!(
+            ctx.len(),
+            at as usize + 1,
+            "the context holds the id waiting to be fed"
+        );
+        let len = e
+            .window()
+            .side_len(e.target())
+            .expect("a lookup keeps a side");
+        let mut side = Vec::new();
+        e.window().save_side(e.target(), &mut side).expect("a save");
+        assert_eq!(side.len() as u64, len);
+        assert_eq!(side[0], super::LOOKUP_SIDE);
+        assert_eq!(
+            side[1..5],
+            at.to_le_bytes(),
+            "a count of the ids the target ran"
+        );
+
+        let mut fresh = window();
+        let mut target = Cycle {
+            pos: at,
+            row: vec![0.0; n],
+            rows: 0,
+        };
+        fresh
+            .check_side(&target, at, &side)
+            .expect("a side that fits");
+        fresh
+            .restore_side(&mut target, at, Some(&side))
+            .expect("a put back");
+        assert_eq!(fresh.draft().draft().context(), &ctx[..at as usize]);
+
+        let short = fresh
+            .check_side(&target, at - 1, &side)
+            .expect_err("more ids than positions");
+        assert!(short.to_string().contains("on a sequence of"), "{short}");
+        let mut cut = side.clone();
+        cut.pop();
+        assert!(
+            fresh.check_side(&target, at, &cut).is_err(),
+            "bytes short of the count"
+        );
+        let mut other = vec![super::MTP_SIDE];
+        other.extend_from_slice(&side[1..]);
+        fresh
+            .check_side(&target, at, &other)
+            .expect("another kind of side is no refusal");
+        let mut none = window();
+        none.restore_side(&mut target, at, Some(&other))
+            .expect("another kind");
+        none.restore_side(&mut target, at, None).expect("no side");
+        assert!(
+            none.draft().draft().context().is_empty(),
+            "no lookup side, no context"
+        );
     }
 }

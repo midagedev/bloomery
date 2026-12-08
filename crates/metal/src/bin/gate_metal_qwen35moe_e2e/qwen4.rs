@@ -60,6 +60,17 @@ const PROBE: [usize; 7] = [601, 602, 603, 604, 4097, 4100, 12001];
 /// of anything the form rounds at.
 const PAST_SPACING: usize = 7;
 
+/// How many times the distance of the two float paths at a pick's contenders (the gate measures it on
+/// the chip it runs on: one logits row of a step against the same row of a prompt call, at the ids that
+/// are each feed's two largest) the gap of that pick must be (`cache::Seat::tie_factor`).
+/// PIN(2026-12-08): 8. A pick's gap moves between two feeds by the sum of two differences, at most twice
+/// the distance, so a gap of 2x or less can flip; 8 is four times that bound, so a chip or a kernel
+/// whose paths are four times further apart than this M1 Pro's still cannot flip a pick. Measured on
+/// that chip (`--only k_cache --row qwen38`, request C after the clear, 16 picks): seed 2 (the pin of
+/// `tools/ref/synth-qwen4.py`) has its tightest pick at 133x, seed 3 at 27x, and seed 1, the one that
+/// failed, at 0.44x (a gap of 7.5e-5 at pick 1, its contenders 1.7e-4 apart).
+const TIE_FACTOR: f32 = 8.0;
+
 /// What `k_cache` asks of the Qwen4 session (`cache::Seat`).
 struct Qwen4;
 
@@ -86,6 +97,10 @@ impl cache::Seat for Qwen4 {
             head_rows,
             s,
         )
+    }
+
+    fn tie_factor() -> Option<f32> {
+        Some(TIE_FACTOR)
     }
 
     fn deep(s: &Session, ctx: usize) -> Result<cache::Deep, String> {

@@ -48,9 +48,26 @@ mod test_support {
         out
     }
 
-    /// [`fixture`] as JSON.
+    /// [`fixture`] as JSON, every fractional number written as `serde_json` writes an `f64`. A
+    /// multi-package build can turn on `serde_json`'s `arbitrary_precision` (`bloomery-serve` does,
+    /// and the feature is the whole build's): a number is then its text, so a fixture's `1e-06` is
+    /// no `1e-6` a test builds from an `f32`. The write is the same without the feature.
     pub(crate) fn json(name: &str) -> Json {
-        serde_json::from_slice(&fixture(name)).unwrap()
+        canonical(serde_json::from_slice(&fixture(name)).unwrap())
+    }
+
+    fn canonical(v: Json) -> Json {
+        match v {
+            Json::Number(n) if n.is_f64() => Json::Number(
+                serde_json::Number::from_f64(n.as_f64().expect("a finite float"))
+                    .expect("a finite float"),
+            ),
+            Json::Array(a) => Json::Array(a.into_iter().map(canonical).collect()),
+            Json::Object(o) => {
+                Json::Object(o.into_iter().map(|(k, v)| (k, canonical(v))).collect())
+            }
+            v => v,
+        }
     }
 
     /// A header key's value as the committed key files write it: `[type, value]`, an array

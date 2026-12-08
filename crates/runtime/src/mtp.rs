@@ -72,6 +72,7 @@ mod draft;
 mod host;
 mod points;
 mod policy;
+pub mod side;
 
 pub use draft::{MtpDraft, WindowDraft};
 pub use host::{Host, HostSink, Unit};

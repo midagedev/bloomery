@@ -55,10 +55,9 @@ usage: bloomery-serve-metal [--model NAME[:VARIANT] | -m PATH | --model-file PAT
                             whose session keeps a byte form of its sequence: all of them today); a request
                             that shares a saved sequence restores it instead of prompting it again; 0 turns
                             it off; unset, the least of 8 GiB, an eighth of this Mac's memory and half of
-                            what the room leaves after the load (the start line says which bound set it; a
-                            start with --draft has it off and says so, and --cache-ram N beside --draft is
-                            refused by name). A saved sequence is held whole: a request restores all of it
-                            or none of it
+                            what the room leaves after the load (the start line says which bound set it;
+                            beside --draft too: a saved sequence carries the draft's side). A saved sequence
+                            is held whole: a request restores all of it or none of it
   --slot-save-path DIR      the directory POST /cache/save and /cache/load and the slot actions keep files in
                             (it must exist; every family whose session keeps a byte form of its sequence)
   --cache-ttl SECONDS       drop a cached sequence and the one the idle slot holds after SECONDS without a
@@ -497,12 +496,6 @@ pub fn parse(width: Option<&str>, args: &[String]) -> Result<Args, Refusal> {
         }
         _ => {}
     }
-    if a.draft.is_some()
-        && let Some(bytes) = a.cache.ram
-        && bytes > 0
-    {
-        return Err(usage(super::cacheram::DRAFT_REFUSAL));
-    }
     if let Some(w) = width
         && a.draft.is_none()
     {
@@ -756,15 +749,37 @@ mod tests {
             crate::arch::FAMILIES.iter().all(|f| f.cache) && crate::arch::DEFAULT.cache,
             "no row is without a byte form: the refusals above are held on the test's own family"
         );
-        // The prompt cache is the engine's without a draft: `--cache-ram N` beside `--draft` is
-        // refused by name before anything is fetched, a flag of 0 and an unset flag are not.
-        // Mutants: the refusal dropped, the refusal for a flag of 0.
-        let e = parsed("--hf o/r --draft lookup --cache-ram 256").unwrap_err();
-        assert_eq!(e.code, Code::Usage);
-        assert_eq!(e.message, crate::agent::cacheram::DRAFT_REFUSAL);
-        assert!(parsed("--hf o/r --draft lookup --cache-ram 0").is_ok());
-        assert!(parsed("--hf o/r --draft lookup").is_ok());
-        assert!(parsed("--hf o/r --cache-ram 256").is_ok());
+        // A draft beside the prompt cache changes no flag: `--cache-ram N` beside `--draft` is
+        // taken as given (the saved state carries the draft's side), 0 is off, and an unset flag
+        // reads the default's budget, the draft's start no different from any other's. Mutants:
+        // the refusal of the flag beside a draft restored, a draft that turns the default off.
+        let ram = |flags: &str| parsed(flags).unwrap().cache.ram;
+        assert_eq!(
+            ram("--hf o/r --draft lookup --cache-ram 256"),
+            Some(256 << 20)
+        );
+        assert_eq!(ram("--hf o/r --draft lookup --cache-ram 0"), Some(0));
+        assert_eq!(ram("--hf o/r --draft lookup"), None);
+        assert_eq!(ram("--hf o/r --cache-ram 256"), Some(256 << 20));
+        let line = |asked: Option<u64>| {
+            use crate::agent::cacheram::{Ram, budget};
+            const GIB: u64 = 1 << 30;
+            Ram::of(asked, true, || budget(32 * GIB, 100 * GIB, 8 * GIB)).line("qwen35moe")
+        };
+        assert_eq!(
+            line(ram("--hf o/r --draft lookup")),
+            "bloomery-serve-metal: prompt cache of up to 4294967296 bytes (default: one eighth of \
+             this Mac's 34359738368 bytes of memory was the least of the three bounds)",
+            "a draft with no --cache-ram takes the default budget"
+        );
+        assert_eq!(
+            line(ram("--hf o/r --draft lookup --cache-ram 512")),
+            "bloomery-serve-metal: prompt cache of up to 536870912 bytes (--cache-ram)"
+        );
+        assert_eq!(
+            line(ram("--hf o/r --draft lookup --cache-ram 0")),
+            "bloomery-serve-metal: prompt cache off (--cache-ram 0)"
+        );
         // The words the fit check names the asked flags in are the flags given. Mutant: a
         // `cache_asked` that names one flag.
         assert_eq!(cache_asked(&a), Some("--cache-ram and --slot-save-path"));

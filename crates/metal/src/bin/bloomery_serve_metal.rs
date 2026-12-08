@@ -99,6 +99,10 @@
 //! position, so a cut back and a request that samples leave it drafting. The ids
 //! are the plain server's, bit for bit.
 //!
+//! A draft keeps the prompt cache and the cache files like any other start: every start path
+//! takes `--cache-ram` (or the default's budget), and a state a drafting engine saves carries the
+//! draft's side (`serve::target_seq`), so the draft proposes again after a restore.
+//!
 //! `/props`' `engine.draft` names the draft; each request's passes are one
 //! `draft:` line when the next request opens. `--draft mtp` without `--mtp`,
 //! `--mtp` without `--draft mtp`, a `--draft` that is neither, and
@@ -253,21 +257,25 @@ mod cli {
         vocab: Arc<Vocab>,
         what: String,
         identity: Option<serve::cachefile::Identity>,
+        ram: u64,
         props: DraftProps,
     ) -> Result<Box<dyn serve::Engine>, String> {
         let head_rows = session.vocab();
-        Ok(Box::new(TargetEngine::drafted(
-            session,
-            window,
-            head_rows,
-            vocab,
-            what,
-            EngineProps {
-                draft: Some(props),
-                cache_identity: identity,
-                ..EngineProps::default()
-            },
-        )?))
+        Ok(Box::new(
+            TargetEngine::drafted(
+                session,
+                window,
+                head_rows,
+                vocab,
+                what,
+                EngineProps {
+                    draft: Some(props),
+                    cache_identity: identity,
+                    ..EngineProps::default()
+                },
+            )?
+            .with_cache_ram(ram)?,
+        ))
     }
 
     /// The server over `engine` on the `listener` the start bound first. Its 501 answers for a slot
@@ -342,16 +350,11 @@ mod cli {
             .to_owned();
         // Every family whose session keeps a byte form of its sequence opens its prompt cache here,
         // at the budget its flag or the default's rule gives; a family that keeps none starts with
-        // it off and says so, and a draft turns the default off (`Ram::of`). The identity of a
-        // cache file is read off the file's header and shards while it is in hand.
+        // it off and says so; a draft beside it changes nothing (every engine below takes `ram`).
+        // The identity of a cache file is read off the file's header and shards while it is in
+        // hand.
         let keeps = bloomery_metal::arch::takes(Some(&arch)).cache;
-        let ram = start_ram(
-            a.cache.ram,
-            keeps,
-            a.draft.is_some(),
-            judged.left_after_load(),
-        )
-        .map_err(|e| Refusal::new(Code::Usage, e))?;
+        let ram = start_ram(a.cache.ram, keeps, judged.left_after_load());
         let ChatSurface { template, name } = ChatSurface::read(
             path,
             split.value("tokenizer.chat_template"),
@@ -439,6 +442,7 @@ mod cli {
                     vocab,
                     what,
                     identity,
+                    ram.bytes(),
                     DraftProps {
                         model: "mtp".to_owned(),
                         n_max: Some(1),
@@ -456,6 +460,7 @@ mod cli {
                     vocab,
                     what,
                     identity,
+                    ram.bytes(),
                     DraftProps {
                         model: "lookup".to_owned(),
                         n_max: Some(1),
@@ -584,7 +589,7 @@ mod cli {
                     ..EngineProps::default()
                 },
             )?;
-            let ram = start_ram(a.cache.ram, true, false, judged.left_after_load())?;
+            let ram = start_ram(a.cache.ram, true, judged.left_after_load());
             eprintln!("{}", ram.line(ARCH));
             let engine = engine.with_cache_ram(ram.bytes())?;
             let engine: Box<dyn serve::Engine> = Box::new(engine);
@@ -715,7 +720,7 @@ mod cli {
                     ..EngineProps::default()
                 },
             )?;
-            let ram = start_ram(a.cache.ram, true, false, judged.left_after_load())?;
+            let ram = start_ram(a.cache.ram, true, judged.left_after_load());
             eprintln!("{}", ram.line(ARCH));
             let engine = engine.with_cache_ram(ram.bytes())?;
             let engine: Box<dyn serve::Engine> = match media {

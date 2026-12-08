@@ -97,6 +97,13 @@
 //!   every cache count is the server's own answer, equal to the plain session's, from the three
 //!   lanes a gated delta state can stand in and past the checkpoint spacing.
 //!
+//! - `k_cache_lookup`, `k_cache_mtp`: `k_cache` over a server that drafts, `--cache-ram` beside
+//!   `--draft lookup` (any row the verify pass serves) and beside `--draft mtp` (the `--mtp` rows):
+//!   the same picks and cache counts, a save, a restore and a save write the same bytes with the
+//!   draft's side in them (a drafting server's target rows are the verify pass's, so they are not
+//!   held to the plain session's bytes), and a request that restores a sequence is drafted
+//!   (`timings.draft_n` above 0, the cold run's counts).
+//!
 //! `--dump-layers DIR` is a tool: the first host-fed step's residual after
 //! each op, read back through the traced step's probe (`layers.rs`).
 //! `--ops` is a tool: each op's wall in the traced step,
@@ -501,7 +508,7 @@ pub fn main() -> ExitCode {
         println!("{GATE}: {name} takes a value");
         return ExitCode::from(64);
     }
-    const NAMES: [&str; 32] = [
+    const NAMES: [&str; 34] = [
         "d_count",
         "e_token_id",
         "b_chain",
@@ -534,6 +541,8 @@ pub fn main() -> ExitCode {
         "v_refused",
         "v_restore_serve",
         "k_cache",
+        "k_cache_lookup",
+        "k_cache_mtp",
     ];
     if args.iter().any(|a| a == "--list") {
         for name in NAMES {
@@ -730,6 +739,8 @@ pub fn main() -> ExitCode {
                     serve::v_restore_serve(&device, library, &path, sidecar.as_deref())
                 }
                 "k_cache" => cache::k_cache_row(&device, library, &path),
+                "k_cache_lookup" => cache::k_cache_lookup(&device, library, &path),
+                "k_cache_mtp" => cache::k_cache_mtp(&device, library, &path, sidecar.as_deref()),
                 other => Err(format!("no clause named {other}")),
             },
         };

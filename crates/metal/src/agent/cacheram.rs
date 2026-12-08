@@ -18,11 +18,8 @@
 //! sequence starts with the cache off and says so; its explicit flag keeps the named refusal
 //! ([`crate::agent::flags::hold_cache`]).
 //!
-//! A drafting server keeps no prompt cache: the common engine refuses `--cache-ram` beside
-//! `--draft` by name (a draft keeps rows a restored state does not carry). The default must not turn
-//! a `--draft` start into that refusal, so with a draft on and no flag the cache is off and the line
-//! says why; an explicit `--cache-ram N` above 0 beside `--draft` keeps the refusal ([`Ram::of`],
-//! [`DRAFT_REFUSAL`]). Temporary: it goes when a drafting engine keeps a prompt cache.
+//! A drafting server keeps the cache like any other: `--draft` changes neither the default's rule
+//! nor the flag's meaning (the draft's side rides in the saved state, `serve::target_seq`).
 
 use serve::cachepolicy::CACHE_RAM_DEFAULT;
 
@@ -31,12 +28,6 @@ pub const PHYSICAL_DIVISOR: u64 = 8;
 
 /// The share of the room the load leaves the cache may take at most: one half. A design value.
 pub const ROOM_DIVISOR: u64 = 2;
-
-/// What a start says of `--cache-ram N` (N above 0) beside `--draft`: the engine's own refusal,
-/// said by the start before the model is opened.
-pub const DRAFT_REFUSAL: &str = "--cache-ram with --draft: a draft keeps rows a restored state does \
-     not carry, so a drafting engine keeps no prompt cache (drop one of the two; --slot-save-path \
-     files are kept with a draft, which starts over from the restored sequence)";
 
 /// The bound that set a default budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,30 +96,17 @@ pub enum Ram {
     Default(Budget),
     /// No flag, and the family's session keeps no byte form of its sequence: the cache is off.
     NoByteForm,
-    /// No flag, and a draft is on: the cache is off, since the engine refuses a prompt cache
-    /// beside a draft ([`DRAFT_REFUSAL`]).
-    DraftOn,
 }
 
 impl Ram {
     /// The start's budget: the flag as given, else [`budget`] of the terms `read` gives (not
-    /// called where the flag is given, where the family keeps no byte form (`keeps` false) or where
-    /// a draft is on (`draft`)).
-    ///
-    /// # Errors
-    /// [`DRAFT_REFUSAL`], for a flag above 0 beside a draft.
-    pub fn of(
-        asked: Option<u64>,
-        keeps: bool,
-        draft: bool,
-        read: impl FnOnce() -> Budget,
-    ) -> Result<Ram, String> {
+    /// called where the flag is given or where the family keeps no byte form (`keeps` false)).
+    /// A draft beside the cache changes nothing here.
+    pub fn of(asked: Option<u64>, keeps: bool, read: impl FnOnce() -> Budget) -> Ram {
         match asked {
-            Some(bytes) if bytes > 0 && draft => Err(DRAFT_REFUSAL.to_owned()),
-            Some(bytes) => Ok(Ram::Asked(bytes)),
-            None if !keeps => Ok(Ram::NoByteForm),
-            None if draft => Ok(Ram::DraftOn),
-            None => Ok(Ram::Default(read())),
+            Some(bytes) => Ram::Asked(bytes),
+            None if !keeps => Ram::NoByteForm,
+            None => Ram::Default(read()),
         }
     }
 
@@ -138,7 +116,7 @@ impl Ram {
         match self {
             Ram::Asked(bytes) => *bytes,
             Ram::Default(b) => b.bytes,
-            Ram::NoByteForm | Ram::DraftOn => 0,
+            Ram::NoByteForm => 0,
         }
     }
 
@@ -154,9 +132,6 @@ impl Ram {
                 "{head} off: a {family} session keeps no byte form of its sequence (--cache-ram \
                  and --slot-save-path are refused by name)"
             ),
-            Ram::DraftOn => "bloomery-serve-metal: the prompt cache is off: a draft is on \
-                 (--cache-ram N beside --draft is refused by name)"
-                .to_owned(),
             Ram::Default(b) => {
                 let why = match b.bound {
                     Bound::Default => format!(
@@ -186,13 +161,11 @@ impl Ram {
 
 /// The budget of a start: the flag as given, else the default's rule at this Mac's memory and the
 /// `left` bytes the room rule leaves after the load; `keeps` is whether the family's session keeps
-/// a byte form of its sequence, `draft` whether a draft is on ([`Ram::of`]).
-///
-/// # Errors
-/// [`DRAFT_REFUSAL`], for a flag above 0 beside a draft.
+/// a byte form of its sequence ([`Ram::of`]).
 #[cfg(target_os = "macos")]
-pub fn start_ram(asked: Option<u64>, keeps: bool, draft: bool, left: u64) -> Result<Ram, String> {
-    Ram::of(asked, keeps, draft, || {
+#[must_use]
+pub fn start_ram(asked: Option<u64>, keeps: bool, left: u64) -> Ram {
+    Ram::of(asked, keeps, || {
         budget(physical_memory(), left, CACHE_RAM_DEFAULT)
     })
 }
@@ -257,9 +230,9 @@ mod tests {
     fn the_flag_as_given_wins_and_a_family_with_no_byte_form_is_off() {
         let never = || -> Budget { panic!("the terms are read only for a default") };
         for asked in [0, 1, 10 * GIB, 1000 * GIB] {
-            let r = Ram::of(Some(asked), true, false, never).expect("a flag, no draft");
+            let r = Ram::of(Some(asked), true, never);
             assert_eq!((r, r.bytes()), (Ram::Asked(asked), asked));
-            let r = Ram::of(Some(asked), false, false, never).expect("a flag, no draft");
+            let r = Ram::of(Some(asked), false, never);
             assert_eq!(
                 r,
                 Ram::Asked(asked),
@@ -267,43 +240,13 @@ mod tests {
             );
         }
         assert_eq!(
-            Ram::of(None, false, false, never),
-            Ok(Ram::NoByteForm),
-            "no byte form, no draft"
+            Ram::of(None, false, never),
+            Ram::NoByteForm,
+            "no byte form, no flag"
         );
         assert_eq!(Ram::NoByteForm.bytes(), 0);
-        let r = Ram::of(None, true, false, || budget(32 * GIB, 100 * GIB, 8 * GIB))
-            .expect("no flag, no draft");
+        let r = Ram::of(None, true, || budget(32 * GIB, 100 * GIB, 8 * GIB));
         assert_eq!(r.bytes(), 4 * GIB);
-    }
-
-    /// A draft beside the default is off and says why, and beside an explicit flag it is the engine's
-    /// refusal, whichever order the flags came in: `--draft` with no `--cache-ram` starts with the
-    /// cache off (the terms are not read), `--draft` with `--cache-ram 0` is off as given,
-    /// `--draft` with `--cache-ram N` above 0 is refused by name, and no `--draft` is the default
-    /// rule. Mutants: the draft ignored (the default on beside a draft, so the engine refuses a
-    /// start nobody asked a cache of), the refusal dropped (an explicit flag taken and ignored), the
-    /// refusal for a flag of 0.
-    #[test]
-    fn a_draft_turns_the_default_off_and_keeps_the_explicit_refusal() {
-        let never = || -> Budget { panic!("the terms are read only for a default") };
-        let r = Ram::of(None, true, true, never).expect("no flag, a draft");
-        assert_eq!((r, r.bytes()), (Ram::DraftOn, 0));
-        assert_eq!(
-            r.line("qwen35moe"),
-            "bloomery-serve-metal: the prompt cache is off: a draft is on (--cache-ram N beside \
-             --draft is refused by name)"
-        );
-        let r = Ram::of(Some(0), true, true, never).expect("a flag of 0, a draft");
-        assert_eq!(r, Ram::Asked(0));
-        for asked in [1, 512 << 20, 10 * GIB] {
-            let said = Ram::of(Some(asked), true, true, never).expect_err("refused by name");
-            assert_eq!(said, DRAFT_REFUSAL);
-            assert!(said.contains("--cache-ram with --draft"), "{said}");
-        }
-        let r = Ram::of(None, true, false, || budget(32 * GIB, 100 * GIB, 8 * GIB))
-            .expect("no flag, no draft");
-        assert_eq!(r.bytes(), 4 * GIB, "no draft: the default's rule");
     }
 
     /// The start line names the budget and which bound set it, or why the cache is off: a flag
