@@ -3174,6 +3174,23 @@ impl FfnPiece {
                 gpu.layer_sink(layer)?,
                 &mut b.sh_h,
             )?,
+            (gate @ DevWeight::Q8_0 { .. }, up @ DevWeight::Q8_0 { .. }) => {
+                for t0 in (0..m).step_by(8) {
+                    let cols = (m - t0).min(8);
+                    let x = span(WHAT, &b.x, (at + t0) * n, cols * n)?;
+                    let mut h = span_mut(WHAT, &mut b.sh_h, t0 * ff, cols * ff)?;
+                    self.experts.enqueue_shexp_gate_up_mcol(
+                        stream,
+                        gate,
+                        up,
+                        &x,
+                        cols,
+                        c.limit_shared,
+                        gpu.layer_sink(layer)?,
+                        &mut h,
+                    )?;
+                }
+            }
             (gate, up) => {
                 for t in 0..m {
                     let x = span(WHAT, &b.x, (at + t) * n, n)?;

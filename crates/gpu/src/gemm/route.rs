@@ -113,6 +113,13 @@ pub struct GemmRoute {
     pub(super) n_experts: usize,
     /// The slot count of the last enqueued fill.
     pub(super) filled: Option<usize>,
+    /// `(n_cols, stream)` when the card already holds the deterministic
+    /// one-expert dense table for `n_cols` on that stream and no graph capture
+    /// has ever referenced this table.
+    pub(super) dense_ready: Option<(usize, usize)>,
+    /// Set once any launch against this table runs inside a graph capture, so a
+    /// replay can never silently invalidate an eager dense-table cache hit.
+    pub(super) captured: bool,
 }
 
 impl GemmRoute {
@@ -150,6 +157,8 @@ impl GemmRoute {
             max_slots,
             n_experts,
             filled: None,
+            dense_ready: None,
+            captured: false,
         })
     }
 
@@ -368,12 +377,21 @@ impl GemmKernels {
                 ),
             ));
         }
+        if crate::graph::capturing(stream)? {
+            route.captured = true;
+            route.dense_ready = None;
+        } else {
+            route.dense_ready = None;
+        }
         self.route_launch(stream, ids, n_slots, route, fault)
     }
 
     /// Enqueue the dense table: `n_cols` slots, all on expert 0 of a
     /// one-expert table, slot `s` reading column `s` — the GEMM is then a
-    /// plain `y = W · x` over `n_cols` columns.
+    /// plain `y = W · x` over `n_cols` columns. Outside graph capture on a
+    /// table no capture has touched, a repeat call for the same `(n_cols,
+    /// stream)` is a no-op: the deterministic identity table is already in
+    /// place on that stream.
     pub fn enqueue_route_dense(
         &self,
         stream: &CudaStream,
@@ -394,12 +412,25 @@ impl GemmKernels {
                 format!("1 <= n_cols <= {}, got {n_cols}", route.max_slots),
             ));
         }
+        let stream_key = stream.cu_stream() as usize;
+        let capturing = crate::graph::capturing(stream)?;
+        if capturing {
+            route.captured = true;
+            route.dense_ready = None;
+        } else if !route.captured && route.dense_ready == Some((n_cols, stream_key)) {
+            return Ok(());
+        }
         let zeros = route
             .zeros
             .take()
             .ok_or_else(|| GpuError::state(what, "the one-expert table's zero ids"))?;
         let r = self.route_launch(stream, &zeros, n_cols, route, fault);
         route.zeros = Some(zeros);
+        if r.is_ok() && !capturing && !route.captured {
+            route.dense_ready = Some((n_cols, stream_key));
+        } else {
+            route.dense_ready = None;
+        }
         r
     }
 

@@ -753,7 +753,7 @@ mod q4k_sel_kernels {
     /// The q8_1 form of the first `start[n_experts]` columns of `x` — the
     /// entries of a grouped slot table (the module doc's layout), column `j` the
     /// activation of slot `order[j]` — each into the same column of the five
-    /// planes: one 32-thread block per 128-value block of column `j <
+    /// planes: one warp per 128-value block of column `j <
     /// m_cols`, `q8_1_quant_block` as in [`q8_1_quantize_sel`], which does
     /// not depend on the column's position, so column `j` holds the bytes the
     /// plain quantizer writes for it. Columns from the count on return before
@@ -764,10 +764,10 @@ mod q4k_sel_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             x.len() >= m_cols * 256 * n_sb,
             start.len() >= n_experts + 1,
@@ -801,7 +801,7 @@ mod q4k_sel_kernels {
         }
         let (j, b) = (blk / blocks_per_col, blk % blocks_per_col);
         // SAFETY: n_experts < start.len() by the launch contract. The 32 lanes
-        // of the block share `j`: the return is uniform.
+        // of the warp share `j`: the return is uniform.
         if j >= unsafe { *start.get_unchecked(n_experts as usize) } as usize {
             return;
         }
@@ -831,7 +831,7 @@ mod q4k_sel_kernels {
     }
 
     /// The q8_1 form of the activation columns the card's expert slots read:
-    /// one 32-thread block per 128-value block of column `c0 + j` (`j <
+    /// one warp per 128-value block of column `c0 + j` (`j <
     /// m_cols`), which quantizes it from the same column of `x` into the five
     /// planes — `q8_1_quant_block`, the body of every q8_1 quantizer, so a
     /// column's bytes are the plain quantizer's — when its slot's place
@@ -844,10 +844,10 @@ mod q4k_sel_kernels {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(32)]
+    #[launch_bounds(256)]
     #[launch_contract(
         domain = 1,
-        block = (32, 1, 1),
+        block = (256, 1, 1),
         requires = (
             x.len() >= (c0 + m_cols) * 256 * n_sb,
             sel.len() >= m_cols,
@@ -882,7 +882,7 @@ mod q4k_sel_kernels {
         }
         let (j, b) = (blk / blocks_per_col, blk % blocks_per_col);
         // SAFETY: j < m_cols <= sel.len() by the launch contract. The 32
-        // lanes of the block share `blk`, hence `j`: the return is uniform.
+        // lanes of the warp share `blk`, hence `j`: the return is uniform.
         if unsafe { *sel.get_unchecked(j) } >= n_card {
             return;
         }
@@ -1276,10 +1276,10 @@ impl Q4kSelKernels {
                 ),
             ));
         }
-        let grid = launch_u32(what, "grid", m_cols * 2 * n_sb)?;
+        let grid = launch_u32(what, "grid", (m_cols * 2 * n_sb).div_ceil(8))?;
         let prep = self
             .module
-            .prepare_q8_1_quantize_ord(LaunchConfig1D::new(grid, 32, 0))?;
+            .prepare_q8_1_quantize_ord(LaunchConfig1D::new(grid, 256, 0))?;
         self.module.q8_1_quantize_ord(
             stream,
             &prep,
@@ -1338,10 +1338,10 @@ impl Q4kSelKernels {
                 ),
             ));
         }
-        let grid = launch_u32(what, "grid", m * 2 * n_sb)?;
+        let grid = launch_u32(what, "grid", (m * 2 * n_sb).div_ceil(8))?;
         let prep = self
             .module
-            .prepare_q8_1_quantize_sel(LaunchConfig1D::new(grid, 32, 0))?;
+            .prepare_q8_1_quantize_sel(LaunchConfig1D::new(grid, 256, 0))?;
         self.module.q8_1_quantize_sel(
             stream,
             &prep,

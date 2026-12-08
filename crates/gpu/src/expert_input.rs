@@ -47,8 +47,8 @@ mod expert_input_kernels {
 
     #[allow(clippy::too_many_arguments, reason = "flat device ABI")]
     #[kernel]
-    #[launch_bounds(32)]
-    #[launch_contract(domain = 1, block = (32, 1, 1), requires = (
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1), requires = (
         ids.len() >= slots, counts.len() >= 2 * routed, h.len() >= slots * width,
         scales.len() >= slots, u.len() >= activate * slots * width
     ))]
@@ -122,8 +122,8 @@ mod expert_input_kernels {
 
     #[allow(clippy::too_many_arguments, reason = "flat device ABI")]
     #[kernel]
-    #[launch_bounds(32)]
-    #[launch_contract(domain = 1, block = (32, 1, 1), requires = (
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1), requires = (
         ids.len() >= slots, counts.len() >= 2 * routed, y.len() >= slots * width, scales.len() >= slots
     ))]
     pub fn restore(
@@ -186,7 +186,7 @@ impl ExpertInputKernels {
         let n_card = launch_u32(what, "n_card", slots.n_card)?;
         let prep = self
             .module
-            .prepare_normalize(LaunchConfig1D::new(len, 32, 0))?;
+            .prepare_normalize(LaunchConfig1D::new(len.div_ceil(8), 256, 0))?;
         self.module.normalize(
             gpu.stream(),
             &prep,
@@ -221,7 +221,7 @@ impl ExpertInputKernels {
         let n_card = launch_u32(what, "n_card", slots.n_card)?;
         let prep = self
             .module
-            .prepare_restore(LaunchConfig1D::new(len, 32, 0))?;
+            .prepare_restore(LaunchConfig1D::new(len.div_ceil(8), 256, 0))?;
         self.module.restore(
             gpu.stream(),
             &prep,

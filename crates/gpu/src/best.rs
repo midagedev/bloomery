@@ -30,7 +30,7 @@
 //! ids, then the first NaN id (`u32::MAX` for none).
 
 use crate::elem::argmax_take;
-use crate::{Gpu, GpuError, launch_u32};
+use crate::{Gpu, GpuError, WindowMut, launch_u32};
 use cuda_core::{CudaEvent, CudaStream, DeviceBuffer, LaunchConfig1D, PinnedHostBuffer, sys};
 use cuda_device::{
     DisjointSlice, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
@@ -515,44 +515,29 @@ impl Best {
                 ),
             ));
         }
+        if m == 1 {
+            return self.enqueue_at(gpu, logits, 0);
+        }
         let s: &CudaStream = gpu.stream();
         let (n, mm, parts) = (
             launch_u32(WHAT, "n", self.n)?,
             launch_u32(WHAT, "m", m)?,
             launch_u32(WHAT, "n_parts", self.parts)?,
         );
-        if m == 1 {
-            let prep = self.module.prepare_best_part_1(LaunchConfig1D::new(
-                parts.div_ceil(WARPS as u32),
-                THREADS,
-                0,
-            ))?;
-            self.module.best_part_1(
-                s,
-                &prep,
-                logits,
-                n,
-                parts,
-                &mut self.cand_v,
-                &mut self.cand_i,
-                &mut self.nan,
-            )?;
-        } else {
-            let prep = self
-                .module
-                .prepare_best_part(LaunchConfig1D::new(parts, THREADS, 0))?;
-            self.module.best_part(
-                s,
-                &prep,
-                logits,
-                n,
-                mm,
-                parts,
-                &mut self.cand_v,
-                &mut self.cand_i,
-                &mut self.nan,
-            )?;
-        }
+        let prep = self
+            .module
+            .prepare_best_part(LaunchConfig1D::new(parts, THREADS, 0))?;
+        self.module.best_part(
+            s,
+            &prep,
+            logits,
+            n,
+            mm,
+            parts,
+            &mut self.cand_v,
+            &mut self.cand_i,
+            &mut self.nan,
+        )?;
         let prep = self
             .module
             .prepare_best_merge(LaunchConfig1D::new(mm, THREADS, 0))?;
@@ -565,6 +550,66 @@ impl Best {
             parts,
             mm,
             &mut self.out,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue the best of one single-row `logits` (`n_vocab` f32) into output
+    /// slot `row_at` (`0..MAX_ROWS`) of `self.out`, so `m` separate per-row
+    /// heads can enqueue back-to-back before one batched [`Best::read`].
+    pub(crate) fn enqueue_at(
+        &mut self,
+        gpu: &Gpu,
+        logits: &DeviceBuffer<f32>,
+        row_at: usize,
+    ) -> Result<(), GpuError> {
+        if row_at >= MAX_ROWS || logits.len() != self.n {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "row {row_at} of {} logits for a row of {} (0..{MAX_ROWS} rows)",
+                    logits.len(),
+                    self.n
+                ),
+            ));
+        }
+        let s: &CudaStream = gpu.stream();
+        let (n, parts) = (
+            launch_u32(WHAT, "n", self.n)?,
+            launch_u32(WHAT, "n_parts", self.parts)?,
+        );
+        let prep = self.module.prepare_best_part_1(LaunchConfig1D::new(
+            parts.div_ceil(WARPS as u32),
+            THREADS,
+            0,
+        ))?;
+        self.module.best_part_1(
+            s,
+            &prep,
+            logits,
+            n,
+            parts,
+            &mut self.cand_v,
+            &mut self.cand_i,
+            &mut self.nan,
+        )?;
+        let mut out = WindowMut::<u32>::of_mut(
+            &mut self.out,
+            row_at * ROW_WORDS * size_of::<u32>(),
+            ROW_WORDS,
+        )?;
+        let prep = self
+            .module
+            .prepare_best_merge(LaunchConfig1D::new(1, THREADS, 0))?;
+        self.module.best_merge(
+            s,
+            &prep,
+            &self.cand_v,
+            &self.cand_i,
+            &self.nan,
+            parts,
+            1,
+            &mut out,
         )?;
         Ok(())
     }
@@ -697,6 +742,21 @@ mod tests {
             best.enqueue(&gpu, &xb, m).expect("enqueued");
             let mut words = vec![0u32; m * ROW_WORDS];
             best.read(&gpu, m, &mut words).expect("read back");
+            let mut per_row = rows.clone();
+            if let Some((a, b)) = nan_at {
+                per_row[m - 1][a] = f32::NAN;
+                per_row[m - 1][b] = f32::NAN;
+            }
+            let row_bufs: Vec<DeviceBuffer<f32>> = per_row
+                .iter()
+                .map(|r| DeviceBuffer::from_host(stream, r).expect("row logits"))
+                .collect();
+            for (r, rb) in row_bufs.iter().enumerate() {
+                best.enqueue_at(&gpu, rb, r).expect("enqueued at row");
+            }
+            let mut words_at = vec![0u32; m * ROW_WORDS];
+            best.read(&gpu, m, &mut words_at).expect("read back at");
+            assert_eq!(words_at, words, "{case}: per-row enqueue_at");
             for (r, row) in rows.iter().enumerate() {
                 let mut row = row.clone();
                 let mut nan = None;

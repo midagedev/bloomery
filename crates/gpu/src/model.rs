@@ -1993,14 +1993,18 @@ impl<B: ChainBody> GpuModel<B> {
         };
         let at = match read.layout {
             RowHeads::PerRow => {
-                let head = self
-                    .heads
-                    .get(r)
-                    .ok_or(GpuError::state(what, "no pass of these rows has run"))?;
-                read.stage.resize(best::ROW_WORDS, 0);
-                launches.enqueue(&self.gpu, head.logits(), 1)?;
-                launches.read(&self.gpu, 1, read.stage)?;
-                0
+                if !read.fetched {
+                    if self.heads.len() < m {
+                        return Err(GpuError::state(what, "no pass of these rows has run"));
+                    }
+                    read.stage.resize(m * best::ROW_WORDS, 0);
+                    for i in 0..m {
+                        launches.enqueue_at(&self.gpu, self.heads[i].logits(), i)?;
+                    }
+                    launches.read(&self.gpu, m, read.stage)?;
+                    read.fetched = true;
+                }
+                r * best::ROW_WORDS
             }
             RowHeads::One => {
                 let head = one_head(&self.pass_heads, self.one_pass, m, what)?;

@@ -348,16 +348,18 @@ unsafe fn arrive(p: *mut u32) -> u32 {
 }
 
 /// Dynamic shared bytes of `fused_swiglu` for a K-wide column: its Q8 words,
-/// block scales and two warp maxima.
+/// block scales and eight warp maxima.
 const fn act_shared_bytes(k: u32) -> u32 {
-    (k / 4 + k / 32 + 2) * 4
+    (k / 4 + k / 32 + 8) * 4
 }
 // `#[launch_contract(dynamic_shared_range = ...)]` takes literals: the two SwiGLU kernel entries
 // spell out the cap's byte count, and this is the three agreeing.
-// PIN(2026-11-06): 38_024 = (33_792 / 4 + 33_792 / 32 + 2) * 4 = (8_448 + 1_056 + 2) * 4, the cap
-// raised from 24_576 (27_656, itself raised from 22_016) for Kimi K3's lead-layer FFN down
-// (K = 33_792); well inside the 48 KiB default, so no opt-in.
-const _: () = assert!(act_shared_bytes(crate::tensor::Q8ACT_MAX_K as u32) == 38_024);
+// PIN(2026-12-09): 38_048 = (33_792 / 4 + 33_792 / 32 + 8) * 4 = (8_448 + 1_056 + 8) * 4 (min 104
+// at K = 64), widened from 2 warps (`+ 2`, 80..=38_024) to 8 warps (`+ 8`) for 256-thread blocks;
+// still well inside the 48 KiB default, so no opt-in.
+const _: () = assert!(
+    act_shared_bytes(64) == 104 && act_shared_bytes(crate::tensor::Q8ACT_MAX_K as u32) == 38_048
+);
 
 /// Bytes of [`native::mxfp8_w8a8_gemm`]'s stages in its dynamic shared
 /// memory; the stage barriers follow them.
@@ -471,7 +473,7 @@ mod swiglu {
                     largest
                 };
             }
-            group += 2;
+            group += 8;
         }
         let mut delta = 16;
         while delta > 0 {
@@ -479,15 +481,20 @@ mod swiglu {
             delta /= 2;
         }
         if lane == 0 {
-            // SAFETY: each warp owns one of the two shared reduction words after the cached prefix.
+            // SAFETY: each warp owns one of the eight shared reduction words after the cached prefix.
             unsafe {
                 *cache.add(words + blocks + tid / 32) = largest.to_bits();
             }
         }
         thread::sync_threads();
-        // SAFETY: the two warps published these adjacent reduction words after the cached prefix.
-        let maxima = unsafe { cache.add(words + blocks).cast::<[u32; 2]>().read() };
-        let largest = f32::from_bits(maxima[0]).max(f32::from_bits(maxima[1]));
+        // SAFETY: the eight warps published these adjacent reduction words after the cached prefix.
+        let maxima = unsafe { cache.add(words + blocks).cast::<[u32; 8]>().read() };
+        let mut largest = f32::from_bits(maxima[0]);
+        let mut w = 1usize;
+        while w < 8 {
+            largest = largest.max(f32::from_bits(maxima[w]));
+            w += 1;
+        }
         let gs = if !largest.is_finite() {
             f32::NAN
         } else if largest > 0.0 {
@@ -528,7 +535,7 @@ mod swiglu {
                     *scales.get_unchecked_mut(col * steps + block / 4) = word;
                 }
             }
-            block += 64;
+            block += 256;
         }
     }
 }
@@ -1277,8 +1284,8 @@ mod native {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(64)]
-    #[launch_contract(domain = 1, block = (64, 1, 1), dynamic_shared_range = (80, 38024))]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (104, 38048))]
     pub fn swiglu_nvfp4_32(
         g: &[f32],
         u: &[f32],
@@ -1304,8 +1311,8 @@ mod native {
         reason = "kernel entry: the device ABI takes the arguments flat (rust-quality R8)"
     )]
     #[kernel]
-    #[launch_bounds(64)]
-    #[launch_contract(domain = 1, block = (64, 1, 1), dynamic_shared_range = (80, 38024))]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (104, 38048))]
     pub fn swiglu_nvfp4_32_sel(
         g: &[f32],
         u: &[f32],
@@ -2564,7 +2571,7 @@ impl Kernels {
         let shared = act_shared_bytes(k);
         let prep = self
             .module
-            .prepare_swiglu_nvfp4_32(LaunchConfig1D::new(cols, 64, shared))?;
+            .prepare_swiglu_nvfp4_32(LaunchConfig1D::new(cols, 256, shared))?;
         let out = act
             .native
             .as_mut()
@@ -2620,7 +2627,7 @@ impl Kernels {
             .native
             .as_mut()
             .ok_or_else(|| GpuError::shape("NVFP4 activation", "K must divide 64"))?;
-        let config = LaunchConfig1D::new(cols, 64, shared);
+        let config = LaunchConfig1D::new(cols, 256, shared);
         if let Some((sel, n_card)) = selected {
             let prep = self.module.prepare_swiglu_nvfp4_32_sel(config)?;
             self.module.swiglu_nvfp4_32_sel(

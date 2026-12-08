@@ -4207,7 +4207,7 @@ gate-gpu-dspark-kv:
     BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-dspark-kv && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin gate_dspark_kv && __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_dspark_kv'
 
 # DSpark 드래프트의 블록 패스와 헤드를 시드 입력 블록으로 돌린다. w=5 재실행 비트 동일(ik 규칙 arm은 앞 3행이 w=3과 비트
-# 동일), 캡처 노드 수 = 커널 목록(패스 73 + 8w, 링 append 8). DraftBody가 로드 때 잡은 그래프는 블록 0–2·폭 1–5에서 eager와
+# 동일), 캡처 노드 수 = 커널 목록(패스 79 + 2w, 링 append 8). DraftBody가 로드 때 잡은 그래프는 블록 0–2·폭 1–5에서 eager와
 # 비트 동일, 시드 블록 전체에서 id와 링이 eager 쌍둥이와 같다. ik 규칙 arm의 그래프 재생은 이름으로 거부된다.
 gate-gpu-dspark-graph:
     BLOOMERY_MODEL=deepseek41 ./tools/box.sh 'bash tools/ref/real-only.sh gate-gpu-dspark-graph && cargo oxide build --arch {{arch}} -- -p bloomery-gpu-gates --features deepseek41 --release --bin gate_dspark_graph && __s=$(. tools/ref/ref-paths.sh && dspark_model) && export BLOOMERY_DSPARK_MODEL="$__s" && BLOOMERY_GATE_CARD=${BLOOMERY_GATE_CARD:-any} bash tools/gpu-gate.sh gate_dspark_graph'

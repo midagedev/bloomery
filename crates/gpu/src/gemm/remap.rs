@@ -155,6 +155,10 @@ impl Gemm32Kernels {
             &mut route.n_tiles,
             fault,
         )?;
+        if crate::graph::capturing(stream)? {
+            route.captured = true;
+        }
+        route.dense_ready = None;
         route.filled = Some(n_slots);
         Ok(())
     }
