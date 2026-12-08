@@ -75,6 +75,42 @@ pub(crate) fn split_side(state: &[u8]) -> Result<(&[u8], Option<&[u8]>), StateFa
     Ok((&state[..body], Some(&state[body..at])))
 }
 
+/// The kind byte of the draft side the entry of `len` bytes at `off` of `file` ends in, read from
+/// its last bytes alone (the trailer, then the side's first byte): `None` for an entry whose
+/// bytes carry no side (a target's alone, or one too short for a trailer).
+///
+/// # Errors
+///
+/// The file's own, and [`std::io::ErrorKind::InvalidData`] for a trailer whose length is none the
+/// entry can hold.
+pub(crate) fn side_kind_in(
+    file: &mut std::fs::File,
+    off: u64,
+    len: u64,
+) -> std::io::Result<Option<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let Some(at) = len.checked_sub(TRAILER) else {
+        return Ok(None);
+    };
+    let mut tail = [0u8; TRAILER as usize];
+    file.seek(SeekFrom::Start(off + at))?;
+    file.read_exact(&mut tail)?;
+    if tail[8..] != MAGIC {
+        return Ok(None);
+    }
+    let side = u64::from_le_bytes(tail[..8].try_into().expect("eight bytes"));
+    if side == 0 || side > at {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("a draft side of {side} bytes in an entry of {len} bytes"),
+        ));
+    }
+    let mut kind = [0u8; 1];
+    file.seek(SeekFrom::Start(off + at - side))?;
+    file.read_exact(&mut kind)?;
+    Ok(Some(kind[0]))
+}
+
 /// A target's byte-form failure as the server's: the request's refusal of bytes that are no state
 /// of this target, the stream's own failure, or the target's.
 fn state_error(e: StateFault) -> StateError {
@@ -167,7 +203,21 @@ pub(crate) fn read_saved(
     check: impl FnOnce(u32, &[u8]) -> Result<(), StateFault>,
 ) -> Result<Arc<dyn Saved>, StateError> {
     let (target, side) = split_side(&state).map_err(state_error)?;
-    let at = seq.peek(target).map_err(state_error)?;
+    let at = seq.peek(target).map_err(|e| match (e, side) {
+        // Say how the bytes were cut: bytes no trailer frames are the target's, and so are the
+        // ones before a framed side, which is all a refusal of the length can tell of a state
+        // that is too long.
+        (StateFault::Format(m), None) => state_error(StateFault::Format(format!(
+            "{m} (taken as the target's alone: no draft side is framed by a trailer)"
+        ))),
+        (StateFault::Format(m), Some(side)) => state_error(StateFault::Format(format!(
+            "{m} (the trailer frames a draft side of {} bytes; the {} bytes before it were taken \
+             as the target's)",
+            side.len(),
+            target.len()
+        ))),
+        (e, _) => state_error(e),
+    })?;
     if at as usize != n_tokens {
         return Err(StateError::Format(format!(
             "the state holds {at} positions; the entry says {n_tokens}"

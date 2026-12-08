@@ -148,6 +148,9 @@ pub(crate) struct SlotView {
     /// The running request's `n_predict` (`-1` unbounded).
     pub n_predict: i64,
     pub n_past: usize,
+    /// Why the engine's draft was off for the slot's sequence when its last request or action
+    /// ended ([`Engine::draft_off`]); `None` when it drafted.
+    pub draft_why: Option<&'static str>,
     pub n_decoded: usize,
     pub stopped_eos: bool,
     pub stopped_word: bool,

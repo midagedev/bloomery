@@ -1414,7 +1414,7 @@ impl Worker {
             if self.turns.is_none() {
                 if let Reserve::One(i) = what {
                     // `/slots` shows the positions the action holds as its pieces run.
-                    relock(&self.sh.board).view_mut(i).n_past = self.slot.held_of(i).len();
+                    self.show_held(&mut relock(&self.sh.board), i);
                 }
                 self.resuming.push(Resuming { what, next });
                 return Ok(());
@@ -1425,12 +1425,12 @@ impl Worker {
             let mut b = relock(&self.sh.board);
             match what {
                 Reserve::One(i) => {
-                    b.view_mut(i).n_past = self.slot.held_of(i).len();
+                    self.show_held(&mut b, i);
                     b.release(i);
                 }
                 Reserve::All => {
                     for i in 0..b.slots().len() {
-                        b.view_mut(i).n_past = self.slot.held_of(i).len();
+                        self.show_held(&mut b, i);
                         b.release(i);
                     }
                 }
@@ -1830,6 +1830,18 @@ impl Worker {
         s.waits = waits.since(self.waits_from);
     }
 
+    /// `/slots`'s view of slot `i` after an action: the positions it holds and, where the engine
+    /// holds its sequence now, why the engine's draft is off for it. A slot the engine does not
+    /// hold keeps what its last request or action left.
+    fn show_held(&self, b: &mut Board<Submit, Action>, i: usize) {
+        let held = self.slot.held_of(i).len();
+        let v = b.view_mut(i);
+        v.n_past = held;
+        if self.slot.holds(i) {
+            v.draft_why = self.slot.draft_off_of(i);
+        }
+    }
+
     /// `/metrics`' wait totals brought up to the engine's after engine work
     /// that no round or request end books (a slot action, a prompt call, a
     /// prompt cache save, a change of hands), so a scrape of an idle server
@@ -1961,6 +1973,7 @@ impl Worker {
             let v = b.view_mut(a.slot);
             v.n_past = t.n_past;
             v.n_decoded = t.predicted_n;
+            v.draft_why = t.draft_state;
             if let Ok(o) = &r {
                 v.stopped_eos = o.stop == StopKind::Eos;
                 v.stopped_word = o.stop == StopKind::Word;
@@ -2259,6 +2272,7 @@ impl Worker {
         let ended = match pumped {
             Ok(Need::Done) => {
                 let mut a = self.active.remove(i);
+                a.job.note_draft_state(self.slot.draft_off_of(a.slot));
                 let r = a.job.finish(&mut sink_of(&a.events));
                 Some((a, r))
             }

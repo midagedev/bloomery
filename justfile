@@ -183,7 +183,7 @@ lab-metal-e2e:
     cargo test -p bloomery-model-hf --lib -- --ignored hw_a_
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e
     run ./tools/mac-gate.sh gate_metal_qwen35moe_e2e --row qwen3moe
-    # The qwen38d row's MTP clauses (`v_mtp`, `v_mtp_serve`, the MTP half of `v_restore_serve`) read the draft's sidecar: the folder of
+    # The qwen38d row's MTP clauses (`v_mtp`, `v_mtp_serve`, the MTP half of `v_restore_serve`, `v_restore_to_plain` and `v_restore_from_plain`) read the draft's sidecar: the folder of
     # mlx-community/Qwen3.8-27B-MTP-4bit, named by $BLOOMERY_MTP_SIDECAR (set and not a folder: an error) or, unset, at
     # $BLOOMERY_FIXTURE_ROOT/qwen38d-mtp. With neither the row runs without it and this step says so: a SKIP line naming both places.
     if [ -n "${BLOOMERY_MTP_SIDECAR:-}" ]; then

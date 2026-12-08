@@ -8,7 +8,9 @@
 //!   a save and a restore still work after it.
 //! - A save of a sequence that has no byte form (a conversation that holds an image) is a 409 by name
 //!   on `/slots` and on `/cache/save` alike, never a 500.
-//! - A restore of a file the target refuses, or of one that ends short, is a 400, the slot left empty.
+//! - A restore of a file that ends short is a 400 and the slot holds what it held (the engine's part of the
+//!   file is read to memory and checked first); one the target's own restore refuses is a 400, the slot
+//!   left empty.
 //! - A fault that leaves the session in no defined state (a poisoned session) is still fatal: the save
 //!   answers 500 and `/health` 503. Without this arm the rule above is "no fault ends the server".
 //!
@@ -17,8 +19,12 @@
 //! damaged (its magic, its length longer or shorter than the side, cut inside the side or inside the
 //! trailer), whose side has no kind byte or one no draft writes, or whose body ends inside its parts
 //! is a 400 by name and a cache file's entry with such a side a 409; a side of the other kind a draft
-//! writes is a good state restored with the draft's side left off. After each the session takes a
-//! request and the good file restores.
+//! writes is a good state restored with the draft's side left off. After each refusal the slot holds
+//! the positions it held and a request that continues them reuses them, the session takes a request
+//! and the good file restores.
+//!
+//! A draft that is off (a state with no side, a side of another kind, one saved off) says so in
+//! `GET /slots`, in the next request's `timings` and, for an entry of a cache file, in the file's listing.
 //!
 //! Every arm asks `/health` after it: 200 for a request's refusal.
 
@@ -269,6 +275,24 @@ fn ask(addr: SocketAddr, prompt: &str) {
     assert_eq!(r.status, 200, "{}", r.body);
 }
 
+/// A greedy request's `timings`.
+fn ask_timings(addr: SocketAddr, prompt: &str) -> Value {
+    let r = post(
+        addr,
+        "/completion",
+        &json!({"prompt": prompt, "n_predict": 2, "temperature": 0}),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json()["timings"].clone()
+}
+
+/// The positions slot 0 holds, as `GET /slots` reports them.
+fn held(addr: SocketAddr) -> u64 {
+    let r = get(addr, "/slots");
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json()[0]["n_past"].as_u64().expect("n_past")
+}
+
 fn slot(addr: SocketAddr, action: &str, file: &str) -> Reply {
     post(
         addr,
@@ -382,9 +406,11 @@ fn hw_a_save_of_a_sequence_with_no_byte_form_is_a_409_on_both_routes() {
     drop_dir(&dir);
 }
 
-/// A restore of a file the target refuses is a 400 and leaves the slot empty; so is one that ends inside
-/// the target's state (the stream's own fault, the request's file). The server stays up after each.
-/// Mutants: a refused restore answers 500; a refusal is passed to the engine as its own fault.
+/// A restore of a file that ends inside the target's state (the request's file) is a 400, and the engine
+/// refuses it from the bytes it read to memory, so the slot holds what it held; a file the target's own
+/// restore refuses after the state was taken for its length is a 400 that leaves the slot empty. The
+/// server stays up after each. Mutants: a refused restore answers 500; a refusal is passed to the engine
+/// as its own fault; a short file is streamed into the target (the slot is emptied).
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_a_restore_of_a_file_the_target_refuses_is_a_400_and_the_server_stays_up() {
@@ -399,6 +425,7 @@ fn hw_a_restore_of_a_file_the_target_refuses_is_a_400_and_the_server_stays_up() 
     // The same file with the end of the target's state cut off.
     let bytes = std::fs::read(dir.join("whole.bin")).expect("read");
     std::fs::write(dir.join("short.bin"), &bytes[..bytes.len() - 6]).expect("write");
+    let held_before = held(addr);
     let short = slot(addr, "restore", "short.bin");
     eprintln!(
         "restore of a short file ({len} bytes cut by 6): HTTP {} {}",
@@ -406,6 +433,11 @@ fn hw_a_restore_of_a_file_the_target_refuses_is_a_400_and_the_server_stays_up() 
     );
     assert_eq!(short.status, 400, "{}", short.body);
     assert_up(addr, "a restore of a short file");
+    assert_eq!(
+        held(addr),
+        held_before,
+        "a short file is refused from memory: the slot holds what it held"
+    );
     drop_dir(&dir);
 
     let dir = fresh_dir("statefaults-refused");
@@ -425,6 +457,11 @@ fn hw_a_restore_of_a_file_the_target_refuses_is_a_400_and_the_server_stays_up() 
         refused.body
     );
     assert_up(addr, "a restore the target refuses");
+    assert_eq!(
+        held(addr),
+        0,
+        "the target's own refusal came after the state was taken: the slot is empty"
+    );
     ask(addr, "efgh");
     drop_dir(&dir);
 }
@@ -530,6 +567,266 @@ impl DraftWindow<Seq> for Mangled {
     }
 }
 
+/// A window that is the MTP draft's in what a state does to it, over the lookup window's passes: it
+/// writes the side `[1, off]` (kind byte 1, then 1 when its draft is off), takes the side of its kind
+/// as on (off again when the side says it was saved off), and is off for a reason when the state it
+/// was given carries no side or one of another kind, until the next reset, which starts it over.
+struct Offable {
+    inner: Lookup2,
+    /// The word its reason has in `/slots` and `timings`.
+    off: Option<&'static str>,
+}
+
+impl DraftWindow<Seq> for Offable {
+    const ROWS: usize = <Lookup2 as DraftWindow<Seq>>::ROWS;
+
+    fn prompt(&mut self, t: &mut Seq, ids: &[u32], marks: &[u32]) -> Result<(), SeqError> {
+        DraftWindow::prompt(&mut self.inner, t, ids, marks)
+    }
+
+    fn before_step(&mut self, t: &mut Seq, last: u32) -> Result<(), SeqError> {
+        DraftWindow::before_step(&mut self.inner, t, last)
+    }
+
+    fn stepped(&mut self, t: &mut Seq, last: u32, next: u32) -> Result<(), SeqError> {
+        DraftWindow::stepped(&mut self.inner, t, last, next)
+    }
+
+    fn pass(&mut self, t: &mut Seq, last: u32, out: &mut Vec<u32>) -> Result<Committed, SeqError> {
+        DraftWindow::pass(&mut self.inner, t, last, out)
+    }
+
+    fn reset(&mut self) {
+        self.off = None;
+        DraftWindow::<Seq>::reset(&mut self.inner);
+    }
+
+    fn rejoins(&self, t: &Seq, n: u32) -> bool {
+        DraftWindow::rejoins(&self.inner, t, n)
+    }
+
+    fn cut(&mut self, at: u32, rejoins: bool) {
+        DraftWindow::<Seq>::cut(&mut self.inner, at, rejoins);
+    }
+
+    fn skip(&mut self, why: &'static str) {
+        self.off = Some(why);
+    }
+
+    fn joined(&mut self) -> Option<String> {
+        DraftWindow::<Seq>::joined(&mut self.inner)
+    }
+
+    fn off(&self, _t: &Seq) -> Option<&'static str> {
+        self.off
+    }
+
+    fn side_len(&self, _t: &Seq) -> Option<u64> {
+        Some(2)
+    }
+
+    fn save_side(&self, _t: &Seq, out: &mut dyn Write) -> Result<(), StateFault> {
+        Ok(out.write_all(&[1, u8::from(self.off.is_some())])?)
+    }
+
+    fn check_side(&self, _t: &Seq, _at: u32, side: &[u8]) -> Result<(), StateFault> {
+        match side {
+            [1, 0 | 1] | [2, ..] => Ok(()),
+            _ => Err(StateFault::Format(
+                "a side that is not this window's".to_owned(),
+            )),
+        }
+    }
+
+    fn restore_side(
+        &mut self,
+        _t: &mut Seq,
+        _at: u32,
+        side: Option<&[u8]>,
+    ) -> Result<(), StateFault> {
+        self.off = match side {
+            None => Some("no-side"),
+            Some([1, 0]) => None,
+            Some([1, _]) => Some("saved-off"),
+            Some(_) => Some("other-kind"),
+        };
+        Ok(())
+    }
+}
+
+/// A server of one slot over a drafting [`Seq`] whose window is [`Offable`], with a prompt cache.
+fn start_offable(dir: &Path) -> SocketAddr {
+    let props = EngineProps {
+        cache_identity: Some(identity()),
+        ..EngineProps::default()
+    };
+    let window = Offable {
+        inner: Speculative::new(
+            Chosen::<Seq>::choosing(Lookup::new(), Mode::Fixed).expect("the lookup's rule"),
+        ),
+        off: None,
+    };
+    let engine = TargetEngine::drafted(
+        Seq::new(Form::Whole),
+        window,
+        MockTokenizer.n_vocab(),
+        Arc::new(MockTokenizer),
+        "statefaults offable".to_owned(),
+        props,
+    )
+    .expect("an engine")
+    .with_cache_ram(1 << 20)
+    .expect("a cache");
+    start_slots(Box::new(engine), dir)
+}
+
+/// What `GET /slots` says of slot 0's draft: the `draft` and `draft_why` fields, `None` where they are
+/// absent (the draft is on).
+fn draft_of_slot(addr: SocketAddr) -> Option<(String, String)> {
+    let r = get(addr, "/slots");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    let s = &v[0];
+    match (s.get("draft"), s.get("draft_why")) {
+        (None, None) => None,
+        (Some(d), Some(w)) => Some((
+            d.as_str().expect("draft").to_owned(),
+            w.as_str().expect("why").to_owned(),
+        )),
+        other => panic!("`draft` and `draft_why` come together: {other:?} in {s}"),
+    }
+}
+
+/// The `draft` and `draft_why` of a request's `timings`.
+fn draft_of_timings(t: &Value) -> Option<(String, String)> {
+    match (t.get("draft"), t.get("draft_why")) {
+        (None, None) => None,
+        (Some(d), Some(w)) => Some((
+            d.as_str().expect("draft").to_owned(),
+            w.as_str().expect("why").to_owned(),
+        )),
+        other => panic!("`draft` and `draft_why` come together: {other:?} in {t}"),
+    }
+}
+
+/// The `draft_side` of each entry of the cache file `file` as `GET /cache/files` lists it.
+fn side_of_file(addr: SocketAddr, file: &str) -> Vec<String> {
+    let r = get(addr, "/cache/files");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    let f = v["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .find(|f| f["file"] == file)
+        .unwrap_or_else(|| panic!("{file} in {}", r.body));
+    f["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| e["draft_side"].as_str().expect("draft_side").to_owned())
+        .collect()
+}
+
+/// A draft that is off says so. A state with no draft side (a plain server's), one with a side of
+/// another kind (a lookup's) and one saved with the draft off, restored on a server whose draft is
+/// the MTP draft's kind, leave the draft off for a reason, and `GET /slots` (`draft`, `draft_why`) and
+/// the next request's `timings` name it: `no-side`, `other-kind`, `saved-off`. An off draft's save
+/// carries the mark on, and an erase and a request that starts at position 0 turn it on again.
+/// The cache files' listing says of each entry whether it carries a draft side and of which kind:
+/// `none`, `lookup`, `mtp`. Mutants: the reason left out of `/slots` or of `timings`; an erase that
+/// keeps the mark; `other-kind` told as `no-side`; the listing's `draft_side` read from the wrong
+/// end of the entry.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_a_a_draft_that_is_off_says_so_in_slots_in_timings_and_in_the_cache_listing() {
+    let dir = fresh_dir("statefaults-draft-off");
+    // The states: a plain server's, a lookup server's, as slot files and as cache files.
+    let plain = start(Form::Whole, &dir, true);
+    ask(plain, "abcd");
+    assert_eq!(slot(plain, "save", "plain.bin").status, 200);
+    let c = post(
+        plain,
+        "/cache/save",
+        &json!({"slot": 0, "name": "plain", "file": "plainf"}),
+    );
+    assert_eq!(c.status, 200, "{}", c.body);
+    let lookup = start_drafted(&dir, None);
+    ask(lookup, "abcd");
+    assert_eq!(slot(lookup, "save", "lookup.bin").status, 200);
+    let c = post(
+        lookup,
+        "/cache/save",
+        &json!({"slot": 0, "name": "lookup", "file": "lookupf"}),
+    );
+    assert_eq!(c.status, 200, "{}", c.body);
+
+    let addr = start_offable(&dir);
+    ask(addr, "abcd");
+    assert_eq!(
+        draft_of_slot(addr),
+        None,
+        "a request from position 0 drafts"
+    );
+    let t = ask_timings(addr, "abcd");
+    assert_eq!(draft_of_timings(&t), None, "{t}");
+    let c = post(
+        addr,
+        "/cache/save",
+        &json!({"slot": 0, "name": "offable", "file": "offablef"}),
+    );
+    assert_eq!(c.status, 200, "{}", c.body);
+
+    for (file, want) in [("plain.bin", "no-side"), ("lookup.bin", "other-kind")] {
+        let r = slot(addr, "restore", file);
+        assert_eq!(r.status, 200, "{file}: {}", r.body);
+        assert_eq!(
+            draft_of_slot(addr),
+            Some(("off".to_owned(), want.to_owned())),
+            "{file}: `/slots` after the restore"
+        );
+        let t = ask_timings(addr, "abcd");
+        eprintln!(
+            "restore of {file}: the next request's timings carry {:?}",
+            draft_of_timings(&t)
+        );
+        assert_eq!(
+            draft_of_timings(&t),
+            Some(("off".to_owned(), want.to_owned())),
+            "{file}: the request after the restore: {t}"
+        );
+    }
+    // The mark goes on in what an off draft saves: its side is the kind byte and the off byte, and a
+    // restore of it, on a server whose draft is fresh, is off for `saved-off`.
+    assert_eq!(slot(addr, "save", "off.bin").status, 200);
+    let bytes = std::fs::read(dir.join("off.bin")).expect("off.bin");
+    assert_eq!(
+        parts(&bytes).1,
+        [1, 1],
+        "the saved side: the MTP kind and the off byte"
+    );
+    assert_eq!(slot(addr, "erase", "off.bin").status, 200);
+    assert_eq!(draft_of_slot(addr), None, "an erase starts the draft over");
+    let r = slot(addr, "restore", "off.bin");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        draft_of_slot(addr),
+        Some(("off".to_owned(), "saved-off".to_owned())),
+        "a state saved with its draft off"
+    );
+    // A request from position 0 turns the draft on.
+    assert_eq!(slot(addr, "erase", "x").status, 200);
+    let t = ask_timings(addr, "wxyz");
+    assert_eq!(draft_of_timings(&t), None, "{t}");
+    assert_eq!(draft_of_slot(addr), None);
+
+    // The listing of the cache files: an entry's side by its kind.
+    assert_eq!(side_of_file(addr, "plainf"), ["none"]);
+    assert_eq!(side_of_file(addr, "lookupf"), ["lookup"]);
+    assert_eq!(side_of_file(addr, "offablef"), ["mtp"]);
+    drop_dir(&dir);
+}
+
 /// A server of one slot over a drafting [`Seq`] (the lookup window) with a prompt cache; `side`
 /// replaces the draft's side in every state it writes ([`Mangled`]).
 fn start_drafted(dir: &Path, side: Option<Vec<u8>>) -> SocketAddr {
@@ -601,7 +898,13 @@ fn good_file(dir: &Path) -> (SocketAddr, Vec<u8>) {
 
 /// `damaged` restored over the server `addr`: refused with `status` and words holding `says`, the server up,
 /// the session taking a request, and the good file restoring after it.
+///
+/// A refusal leaves the slot as it was: the slot holds the positions it held before the restore
+/// (`GET /slots` `n_past`), and a request that continues its sequence reuses them as it did.
 fn refused_and_usable(addr: SocketAddr, dir: &Path, damaged: &[u8], what: &str, says: &str) {
+    let before = held(addr);
+    assert!(before > 0, "{what}: the slot holds a sequence to keep");
+    let reused = ask_timings(addr, "abcd")["cache_n"].as_u64();
     std::fs::write(dir.join("damaged.bin"), damaged).expect("write");
     let r = slot(addr, "restore", "damaged.bin");
     eprintln!("restore of {what}: HTTP {} {}", r.status, r.body);
@@ -612,6 +915,21 @@ fn refused_and_usable(addr: SocketAddr, dir: &Path, damaged: &[u8], what: &str, 
         r.body
     );
     assert_up(addr, what);
+    let after = held(addr);
+    eprintln!("restore of {what}: the slot held {before} positions and holds {after}");
+    assert_eq!(
+        after, before,
+        "{what}: the refused restore left the slot's positions"
+    );
+    let again = ask_timings(addr, "abcd")["cache_n"].as_u64();
+    assert!(
+        reused > Some(0),
+        "{what}: the request reuses the slot's sequence: {reused:?}"
+    );
+    assert_eq!(
+        again, reused,
+        "{what}: the continued request reuses what it reused before"
+    );
     ask(addr, "efgh");
     let good = slot(addr, "restore", "good.bin");
     assert_eq!(
@@ -675,6 +993,9 @@ fn hw_a_a_drafting_state_with_a_damaged_trailer_is_a_400_and_the_server_stays_up
     let n = good.len();
     let (_, side, len) = parts(&good);
     let no_side = "no draft side";
+    // A state is read to memory and cut at its trailer before the engine is touched, so a length
+    // that frames more or less than the side is told by the target's own length.
+    let framed = "were taken as the target's";
     let with_len = |len: u64| {
         let mut b = good.clone();
         b[n - 16..n - 8].copy_from_slice(&len.to_le_bytes());
@@ -693,9 +1014,9 @@ fn hw_a_a_drafting_state_with_a_damaged_trailer_is_a_400_and_the_server_stays_up
         (
             "a length shorter than the side",
             with_len(len as u64 - 1),
-            no_side,
+            framed,
         ),
-        ("a length of 0", with_len(0), no_side),
+        ("a length of 0", with_len(0), framed),
         (
             "a file cut inside the side's body",
             good[..n - 16 - 3].to_vec(),

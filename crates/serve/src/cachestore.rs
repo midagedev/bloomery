@@ -69,6 +69,7 @@ use crate::media::Held;
 use crate::promptcache::{Incoming, NamedMeta, Saveable};
 use crate::sched::Reserve;
 use crate::slotfile::{cache_name_key, valid_cache_name};
+use crate::{target_engine, target_seq};
 
 /// The files one `GET /cache/files` answer may carry at the most; a request for more is held to it.
 const FILES_LIMIT_MAX: usize = 4096;
@@ -1255,7 +1256,7 @@ fn files_of(state: &State, req: &Request) -> Result<Value, Refusal> {
         .files
         .iter()
         .take(limit)
-        .map(|f| file_json(f, server.as_ref()))
+        .map(|f| file_json(f, root.dir(), server.as_ref()))
         .collect();
     let next = if cut {
         page.files.get(limit - 1).map(|f| f.file_name.clone())
@@ -1270,7 +1271,22 @@ fn files_of(state: &State, req: &Request) -> Result<Value, Refusal> {
     }))
 }
 
-fn file_json(f: &cachefile::Listed, server: Option<&Identity>) -> Value {
+/// What the draft side at the end of the entry `e` of the file `path` is: `none` for an entry
+/// with no side, the kind's name (`mtp`, `lookup`) for one with a side, `unreadable` where the
+/// entry's last bytes cannot be read or frame no side that fits it. The entry's bytes are not
+/// read past its trailer and the side's first byte.
+fn draft_side_of(file: &mut Option<std::fs::File>, e: &cachefile::Entry) -> String {
+    let Some(file) = file else {
+        return "unreadable".to_owned();
+    };
+    match target_seq::side_kind_in(file, e.off, e.len) {
+        Ok(None) => "none".to_owned(),
+        Ok(Some(kind)) => target_engine::side_kind_name(kind),
+        Err(_) => "unreadable".to_owned(),
+    }
+}
+
+fn file_json(f: &cachefile::Listed, dir: &Path, server: Option<&Identity>) -> Value {
     let name = f
         .file_name
         .strip_suffix(cachefile::SUFFIX)
@@ -1286,6 +1302,7 @@ fn file_json(f: &cachefile::Listed, server: Option<&Identity>) -> Value {
     };
     v["bytes"] = json!(l.file_len);
     v["checksummed"] = json!(l.verified());
+    let mut open = std::fs::File::open(dir.join(&f.file_name)).ok();
     v["entries"] = match &l.contents {
         Contents::Container(m) => json!(
             m.entries
@@ -1294,6 +1311,7 @@ fn file_json(f: &cachefile::Listed, server: Option<&Identity>) -> Value {
                     "name": e.name, "tokens": e.tokens, "bytes": e.len,
                     "kind": match e.kind { EntryKind::Slot(_) => "slot", EntryKind::Prompt => "prompt" },
                     "pinned": e.pinned,
+                    "draft_side": draft_side_of(&mut open, e),
                 }))
                 .collect::<Vec<_>>()
         ),

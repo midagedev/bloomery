@@ -410,6 +410,15 @@ mod cli {
         );
         let what = format!("metal {arch} session");
         eprintln!("{}", ram.line(&arch));
+        if a.draft.is_some() {
+            // A drafting engine's states are larger than a plain one's by the draft's side; the
+            // budget counts them whole.
+            eprintln!(
+                "bloomery-serve-metal: --draft: every state this server saves (a prompt cache entry, a \
+                 slot file, a cache file) carries the draft's side after the target's bytes, and a \
+                 restore puts it back"
+            );
+        }
         let engine: Box<dyn serve::Engine> = match a.draft {
             None => Box::new(
                 TargetEngine::new(

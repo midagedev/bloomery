@@ -202,7 +202,7 @@ cache, slot file, cache file) carries the draft's side after the target's bytes 
 positions it walked, the rows waiting for its next walk and their hidden rows; the lookup's context ids), so a restore
 leaves the draft where the saved sequence's stood and it proposes from the first decode step after the restoring
 request's prompt call; a state with no side (saved with no draft, or with the MTP draft off) leaves the MTP draft skipped,
-named in the join line, until the first request that starts at position 0. `--draft mtp` without `--mtp`, `--mtp` without `--draft mtp`, `--draft lookup`
+named in the join line and in `GET /slots` and the request's `timings` (`draft: "off"`, `draft_why`: `no-side`, `other-kind`, `saved-off`), until the first request that starts at position 0 (`docs/serving.md` says why the draft cannot be rebuilt sooner). `--draft mtp` without `--mtp`, `--mtp` without `--draft mtp`, `--draft lookup`
 with `--mtp` and any other `--draft` word (DSpark has no Metal draft model) are refused by name with exit 64,
 `BLOOMERY_MTP_WIDTH` beside no draft (or with a value other than `cost` or `fixed`) with exit 78, and a file the two-row
 pass does not serve before the server listens. `/props`' `engine.draft`
@@ -245,7 +245,7 @@ reference; the pinned state sizes (9,201,996, 16,585,548 and 33,278,796 bytes at
 of the file's shapes. The weights are random, so `k_cache` is not free of luck: a pick can sit within the numeric noise of a
 tie between a cold prompt call and a cached run's chunks, and the script's seed is one that passed on an M1 Pro (seed 1 did not);
 a new seed or a new kind of Mac is a new `--row qwen38` run. The row has no kernel mutants (`--mutants-all` is refused on it). The
-`qwen38d` row's MTP clauses (`v_mtp`, `v_mtp_serve`, the MTP half of `v_restore_serve`) run in the same recipe when the
+`qwen38d` row's MTP clauses (`v_mtp`, `v_mtp_serve`, the MTP half of `v_restore_serve`, `v_restore_to_plain` and `v_restore_from_plain`) run in the same recipe when the
 sidecar folder of `mlx-community/Qwen3.8-27B-MTP-4bit` is at `$BLOOMERY_MTP_SIDECAR` (set to a missing folder: an error)
 or, with that unset, at `$BLOOMERY_FIXTURE_ROOT/qwen38d-mtp`. With neither, the recipe prints a `SKIP the MTP clauses of
 row qwen38d` line naming both places and the row's own clauses print their SKIP lines: a skip by name, never a pass.

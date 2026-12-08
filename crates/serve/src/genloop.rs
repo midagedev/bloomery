@@ -234,6 +234,12 @@ pub(crate) struct Timings {
     /// ([`Engine::drafts_sampled`]). `None` for a request that took passes
     /// and on an engine that does not draft.
     pub draft_off: Option<&'static str>,
+    /// Why the engine's draft was off for the sequence the request ended on
+    /// ([`Engine::draft_off`]: a state put back with no draft side, a side of another
+    /// kind or one saved with the draft off, or a call that left it behind), which no
+    /// request but one that starts at position 0 repairs and a save carries on (ours;
+    /// `None` when it drafts, and on an engine that has no such draft).
+    pub draft_state: Option<&'static str>,
     /// The passes that verified a proposal (llama-server's
     /// `n_draft_verif_steps`; not a `timings` field).
     pub draft_passes: usize,
@@ -282,7 +288,9 @@ impl Timings {
     /// per-token fields, which serialize as `null` exactly as nlohmann writes
     /// them. The draft's two counts are there once a pass proposed, as
     /// llama-server's are; `draft_off` is there when the request ran plain
-    /// steps on a drafting engine, naming why; `script_cut` is there when the
+    /// steps on a drafting engine, naming why; `draft` is `off` with `draft_why`
+    /// when the engine's draft was off for the sequence the request ended on;
+    /// `script_cut` is there when the
     /// output-language filter's answer carries a broken sequence; a request
     /// that follows a program adds `constrained`, its [`Jump`] counts;
     /// `cache_refused` is there when a named cache was not taken back for the
@@ -309,6 +317,10 @@ impl Timings {
         }
         if let Some(why) = self.draft_off {
             v["draft_off"] = json!(why);
+        }
+        if let Some(why) = self.draft_state {
+            v["draft"] = json!("off");
+            v["draft_why"] = json!(why);
         }
         if self.script_cut > 0 {
             v["script_cut"] = json!(self.script_cut);
@@ -1311,6 +1323,24 @@ impl Slot {
         self.select(slot)?;
         self.off = true;
         Ok(())
+    }
+
+    /// Why the engine's draft is off for `slot`'s sequence ([`Engine::draft_off`]), when the
+    /// engine holds that sequence now (the slot is the selected one and its state is on the
+    /// engine): `None` when the draft is on, and when the engine does not hold the sequence,
+    /// which [`Slot::holds`] tells apart.
+    pub(crate) fn draft_off_of(&self, slot: usize) -> Option<&'static str> {
+        if self.holds(slot) {
+            self.engine.draft_off()
+        } else {
+            None
+        }
+    }
+
+    /// Whether the engine holds `slot`'s sequence now: it is the selected slot, and its state
+    /// has not gone to the park table or the prompt cache.
+    pub(crate) fn holds(&self, slot: usize) -> bool {
+        !self.off && self.selected == Some(slot) && self.cur == slot && self.away.is_none()
     }
 
     /// What `slot`'s cache holds: its ids and their image spans.
@@ -2563,14 +2593,23 @@ impl Slot {
     /// the engine reads its part (unreadable, another tag, version or
     /// vocabulary, a count past the context, an id past the vocabulary, a
     /// span outside the ids) and an engine that does not restore leave the
-    /// cache as it was; once the engine has read, any failure resets it and
-    /// the slot holds nothing. Returns the positions restored and the file's
-    /// bytes.
+    /// cache as it was. An engine that reads saved states ([`Engine::reads_saved`])
+    /// has the file's engine part read to memory and checked first
+    /// ([`Engine::read_saved`]: the target's header and length, the draft's
+    /// side), so a part it refuses leaves the cache as it was too. Where the
+    /// engine is streamed from the file, or has taken a checked state and
+    /// fails putting it back, any failure resets it and the slot holds
+    /// nothing. Returns the positions restored and the file's bytes.
     pub(crate) fn restore(&mut self, path: &Path) -> Result<(usize, u64), StateError> {
-        let mut r = Counting::new(BufReader::new(File::open(path)?));
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        let mut r = Counting::new(BufReader::new(file));
         let stored = slotfile::read_header(&mut r, self.vocab.n_vocab(), self.engine.ctx_max())?;
         let head = r.bytes;
         self.settle(self.cur).map_err(StateError::Engine)?;
+        if self.rows().map_err(StateError::Engine)?.reads_saved() {
+            return self.restore_checked(r, size.saturating_sub(head), stored);
+        }
         let held = std::mem::take(&mut self.held);
         let restored = match self
             .rows()
@@ -2611,6 +2650,46 @@ impl Slot {
             self.prompts[self.cur] = 0;
             self.rows()?.reset()?;
             return Err(StateError::Format(m));
+        }
+        let n = stored.len();
+        self.held = stored;
+        self.prompts[self.cur] = n;
+        Ok((n, r.bytes))
+    }
+
+    /// [`Slot::restore`] for an engine that reads saved states: the `size` bytes left in `r` are
+    /// read to host memory and held against the engine ([`Engine::read_saved`], which touches
+    /// nothing of it), and only a state that passed is put back. A file the engine refuses, or
+    /// that cannot be read to its end, leaves the cache as it was.
+    fn restore_checked(
+        &mut self,
+        mut r: Counting<BufReader<File>>,
+        size: u64,
+        stored: Held,
+    ) -> Result<(usize, u64), StateError> {
+        let mut state = Vec::new();
+        state
+            .try_reserve_exact(usize::try_from(size).unwrap_or(usize::MAX))
+            .map_err(|_| {
+                StateError::Io(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!("no host memory for a state file of {size} bytes"),
+                ))
+            })?;
+        r.read_to_end(&mut state)?;
+        let saved = self
+            .rows()
+            .map_err(StateError::Engine)?
+            .read_saved(state, stored.len())?;
+        self.held = Held::default();
+        match self.rows().map_err(StateError::Engine)?.resume(&saved) {
+            Ok(()) => {}
+            Err(e @ StateError::Engine(_)) => return Err(e),
+            Err(e) => {
+                self.prompts[self.cur] = 0;
+                self.rows()?.reset()?;
+                return Err(e);
+            }
         }
         let n = stored.len();
         self.held = stored;
@@ -3576,6 +3655,12 @@ impl Gen {
     /// The timings so far.
     pub(crate) fn timings(&self) -> &Timings {
         &self.tim
+    }
+
+    /// Books why the engine's draft is off for the sequence this request ends on
+    /// ([`Slot::draft_off_of`]), for the timings the answer carries.
+    pub(crate) fn note_draft_state(&mut self, why: Option<&'static str>) {
+        self.tim.draft_state = why;
     }
 
     /// The draft's counts by depth so far, depth `d` at index `d - 1`.

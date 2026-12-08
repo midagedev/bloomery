@@ -122,6 +122,14 @@ pub trait DraftWindow<T: Target> {
     /// How the last prompt call joined the draft to the sequence, once.
     fn joined(&mut self) -> Option<String>;
 
+    /// Why the draft proposes nothing for the sequence the target holds, as a word
+    /// ([`off_word`]), until the next reset; `None` when it drafts, and for a draft that cannot
+    /// be off (the default).
+    fn off(&self, t: &T) -> Option<&'static str> {
+        let _ = t;
+        None
+    }
+
     /// The bytes of the draft's side of the sequence the target holds, which the engine's saved
     /// state carries after the target's own ([`DraftWindow::save_side`]): what a restored sequence
     /// needs for the draft to propose again where the saved one stood. `None` (the default): this
@@ -288,6 +296,10 @@ where
         });
     }
 
+    fn off(&self, _t: &H) -> Option<&'static str> {
+        self.draft().draft().park().skip.map(off_word)
+    }
+
     fn joined(&mut self) -> Option<String> {
         self.draft_mut()
             .draft_mut()
@@ -324,8 +336,8 @@ where
     /// ([`MtpDraft::unpark`]), so its next call joins as it would have after no restore.
     fn restore_side(&mut self, t: &mut H, at: u32, side: Option<&[u8]>) -> Result<(), StateFault> {
         let body = side.map(|s| side_body(s, MTP_SIDE)).transpose()?.flatten();
-        match body {
-            Some(mut body) => {
+        match (side, body) {
+            (_, Some(mut body)) => {
                 let parked = t.side_restore(at, &mut body).map_err(side_defect)?;
                 if !body.is_empty() {
                     return Err(StateFault::Format(format!(
@@ -337,9 +349,37 @@ where
                 chooser.forget_pass();
                 chooser.draft_mut().unpark(&parked);
             }
-            _ => self.skip(mtp_side::NO_SIDE),
+            (Some(_), None) => self.skip(mtp_side::OTHER_KIND),
+            (None, None) => self.skip(mtp_side::NO_SIDE),
         }
         Ok(())
+    }
+}
+
+/// The word a reason the MTP draft is off goes by in `/slots` and `timings` (`draft_why`): the state
+/// put back carried no side (`no-side`), the side of another kind of draft (`other-kind`) or one saved
+/// with its draft off (`saved-off`); the draft skipped after a cut it cannot rejoin (`cut`), a step
+/// that read the logits row (`logits-row`), an image call (`image`) or a join it could not make
+/// (`no-join`). The reason's own text goes to the server's log.
+fn off_word(why: &'static str) -> &'static str {
+    match why {
+        w if w == mtp_side::NO_SIDE => "no-side",
+        w if w == mtp_side::OTHER_KIND => "other-kind",
+        w if w == mtp_side::SAVED_OFF => "saved-off",
+        CUT_SKIP => "cut",
+        ROW_SKIP => "logits-row",
+        IMAGE_SKIP => "image",
+        _ => "no-join",
+    }
+}
+
+/// What a draft side's kind byte is called in a cache file's listing: `mtp`, `lookup`, or the
+/// byte itself for a kind this binary does not write.
+pub(crate) fn side_kind_name(kind: u8) -> String {
+    match kind {
+        MTP_SIDE => "mtp".to_owned(),
+        LOOKUP_SIDE => "lookup".to_owned(),
+        k => format!("kind {k}"),
     }
 }
 
@@ -976,6 +1016,14 @@ impl<T: Target + Send, W: DraftWindow<T> + Send> Engine for TargetEngine<T, W> {
         }
     }
 
+    fn reads_saved(&self) -> bool {
+        self.target.seq_bytes().is_some()
+    }
+
+    fn draft_off(&self) -> Option<&'static str> {
+        self.window.off(&self.target)
+    }
+
     fn read_saved(
         &mut self,
         state: Vec<u8>,
@@ -1001,8 +1049,8 @@ mod tests {
     use runtime::{Committed, Lookup, Out, Speculative, Target, Verify, Want, WidthError};
 
     use super::{
-        DraftWindow, LOOKUP_SIDE, MTP_SIDE, MediaTarget, SIDE_KINDS, TargetEngine, side_body,
-        side_defect,
+        CUT_SKIP, DraftWindow, IMAGE_SKIP, LOOKUP_SIDE, MTP_SIDE, MediaTarget, ROW_SKIP,
+        SIDE_KINDS, TargetEngine, off_word, side_body, side_defect, side_kind_name,
     };
     use crate::StateError;
 
@@ -2143,5 +2191,30 @@ mod tests {
             none.draft().draft().context().is_empty(),
             "no lookup side, no context"
         );
+    }
+
+    /// Every reason an MTP draft is off for has its own word in `/slots` and `timings`, and the three a
+    /// restore leaves it off for (no side, a side of another kind, a side saved off) are told apart
+    /// from each other and from a join the draft could not make. The kinds of side a listing names are
+    /// the two this binary writes, and a byte no draft writes by its number.
+    #[test]
+    fn a_draft_that_is_off_has_a_word_for_each_reason_and_a_side_a_name_for_each_kind() {
+        use runtime::mtp::{SKIPS, side as mtp_side};
+        for (why, word) in [
+            (mtp_side::NO_SIDE, "no-side"),
+            (mtp_side::OTHER_KIND, "other-kind"),
+            (mtp_side::SAVED_OFF, "saved-off"),
+            (CUT_SKIP, "cut"),
+            (ROW_SKIP, "logits-row"),
+            (IMAGE_SKIP, "image"),
+        ] {
+            assert_eq!(off_word(why), word, "{why}");
+        }
+        for why in SKIPS {
+            assert_eq!(off_word(why), "no-join", "{why}");
+        }
+        assert_eq!(side_kind_name(MTP_SIDE), "mtp");
+        assert_eq!(side_kind_name(LOOKUP_SIDE), "lookup");
+        assert_eq!(side_kind_name(9), "kind 9");
     }
 }

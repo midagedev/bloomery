@@ -28,11 +28,18 @@ pub const SAVED_OFF: &str = "the sequence was saved with its draft off: a draft 
                              from the first request that starts at position 0";
 
 /// Why a draft is off after a state with no draft side was put back: the state was saved by a
-/// server with no draft, with another kind of draft, or with this draft off, and the draft's store
-/// cannot be rebuilt without the target's hidden rows, which the state does not hold.
+/// server with no draft, and the draft's store cannot be rebuilt without the target's hidden rows,
+/// which the state does not hold.
 pub const NO_SIDE: &str = "the restored state carries no draft side (it was saved with no MTP \
                            draft): the draft proposes again from the first request that starts \
                            at position 0";
+
+/// Why a draft is off after a state whose draft side is of another kind of draft (a lookup's) was
+/// put back: that side holds no store of this draft, which cannot be rebuilt without the target's
+/// hidden rows either.
+pub const OTHER_KIND: &str = "the restored state carries the draft side of another kind of draft \
+                              (a lookup's), which holds no MTP store: the draft proposes again \
+                              from the first request that starts at position 0";
 
 /// The code a skip has in the form.
 const OWN: u8 = 255;

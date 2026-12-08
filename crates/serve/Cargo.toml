@@ -49,7 +49,7 @@ crc32fast = "1.5"
 flate2 = "1.1.10"
 # `preserve_order`: an object keeps the key order it was parsed or built in, as a Python dict
 # does, so a chat template's `tojson` and `.items()` see a request's objects as jinja2 does.
-# `arbitrary_precision`: tool arguments keep JSON numbers outside the f64 range.
+# `arbitrary_precision`: tool arguments keep JSON numbers outside the f64 range. A number is then its text, so `serde_json::Value` equality is textual (`1e-06` is not `1e-6`), and the feature is the whole build's: model-hf's tests write their fixtures' numbers as `f64`s for that reason.
 # `raw_value`: a cache file's manifest keeps an entry's `messages` as the JSON text it was given (`cachefile`),
 # never expanded into a tree on a listing.
 serde_json = { version = "=1.0.151", features = ["preserve_order", "arbitrary_precision", "raw_value"] }

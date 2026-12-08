@@ -565,12 +565,14 @@ where
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::fmt;
+    use std::io::{Read, Write};
     use std::rc::Rc;
 
     use super::*;
-    use crate::mock::{Mock, MockError};
-    use crate::mtp::{Hidden, HostSink, Walk};
-    use crate::{Out, Target, Verify, Want};
+    use crate::mock::{Mock, MockError, rule};
+    use crate::mtp::{Hidden, HostSink, Walk, side};
+    use crate::seqbytes::StateFault;
+    use crate::{Advance, Out, Speculative, Target, Verify, Want};
 
     /// The arena kinds of a host whose prompt runs through ubatches, its verify
     /// through the pass arena and its plain step through the step's.
@@ -687,6 +689,9 @@ mod tests {
         log: RefCell<Vec<Ev>>,
         store: Cell<usize>,
         fail_walks: Cell<bool>,
+        /// The draft layer's rows and the target's arenas, for a rig that models them
+        /// ([`Rig::modelled`]); `None` for the rest, whose chain proposes constants.
+        model: RefCell<Option<Model>>,
     }
 
     impl Shared {
@@ -707,6 +712,9 @@ mod tests {
             self.log
                 .borrow_mut()
                 .push(walk(head, w.mode, w.pos0, w.tokens, hidden));
+            if let Some(m) = self.model.borrow_mut().as_mut() {
+                m.walked(w);
+            }
             self.store.set(w.pos0 as usize + w.tokens.len());
             Ok(())
         }
@@ -731,6 +739,228 @@ mod tests {
         }
     }
 
+    /// One hidden row of the model below: two integers a float holds exactly.
+    type Row = [f32; HIDDEN];
+
+    /// What the draft layer's store holds for one position: the token the position was walked with
+    /// and the hidden row it read, as the row's key. A walk writes it and a chain reads every one
+    /// below the refresh, as the layer's attention reads its keys and values.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct Entry {
+        tok: u32,
+        hid: u64,
+    }
+
+    /// Bytes of one entry in a side: its token and its row's key.
+    const ENTRY_BYTES: usize = 4 + 8;
+
+    /// Rows each arena of the model holds.
+    const ARENA_ROWS: usize = 8;
+
+    fn mix(a: u64, b: u64) -> u64 {
+        let mut z = a
+            .wrapping_add(b.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// The target's final hidden row after the ids `hist`: a function of all of them, as the
+    /// row of a position is of the sequence through it.
+    fn row_of(hist: &[u32]) -> Row {
+        let h = hist.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &id| {
+            (h ^ u64::from(id)).wrapping_mul(0x0100_0000_01b3)
+        });
+        [(h & 0xFF_FFFF) as f32, ((h >> 24) & 0xFF_FFFF) as f32]
+    }
+
+    /// A row as the number it holds.
+    fn key(r: &Row) -> u64 {
+        (r[0] as u64) | ((r[1] as u64) << 24)
+    }
+
+    /// A draft layer that reads what it was given: its store ([`Entry`] a position), the target's
+    /// arenas (the hidden row each row of a call left, [`row_of`] of the sequence through it) and
+    /// a chain whose proposal is a function of the store, the waiting rows' tokens and hidden
+    /// rows and the position. The proposal is the mock target's own next id (`rule`) bent by that
+    /// state on about one id in three, so the target keeps some proposals and refuses others,
+    /// and a draft restored wrongly proposes other ids than one restored right.
+    #[derive(Debug)]
+    struct Model {
+        kv: Vec<Entry>,
+        arena: [Vec<Row>; 3],
+        /// Each chain's proposal, in order.
+        proposals: Vec<Vec<u32>>,
+    }
+
+    impl Model {
+        fn new() -> Model {
+            Model {
+                kv: Vec::new(),
+                arena: std::array::from_fn(|_| vec![[0.0; HIDDEN]; ARENA_ROWS]),
+                proposals: Vec::new(),
+            }
+        }
+
+        /// Row `i` of the hidden rows a walk reads.
+        fn hidden(&self, h: &Hidden<'_, Ar>, i: usize) -> Row {
+            match *h {
+                Hidden::Host(v) => {
+                    let mut r = [0.0; HIDDEN];
+                    if let Some(from) = v.get(i * HIDDEN..(i + 1) * HIDDEN) {
+                        r.copy_from_slice(from);
+                    }
+                    r
+                }
+                Hidden::Target { walk, first } => self.arena[walk as usize][first + i],
+            }
+        }
+
+        /// A walk ran: the store holds its rows from `pos0` on.
+        fn walked(&mut self, w: &Walk<'_, Ar>) {
+            self.kv.truncate(w.pos0 as usize);
+            for (i, &tok) in w.tokens.iter().enumerate() {
+                let hid = key(&self.hidden(&w.hidden, i));
+                self.kv.push(Entry { tok, hid });
+            }
+        }
+
+        /// The target's call left the hidden rows of positions `first ..` of `hist` in `arena`.
+        fn left(&mut self, arena: Ar, hist: &[u32], first: usize, n: usize) {
+            for i in 0..n {
+                self.arena[arena as usize][i] = row_of(&hist[..=first + i]);
+            }
+        }
+
+        /// A chain: the refresh walked into the store, then `n` ids from what the store holds.
+        fn chain(&mut self, c: &Chain<Ar>, n: usize) -> Vec<u32> {
+            let r = &c.refresh;
+            self.kv.truncate(r.pos0 as usize);
+            for (i, &tok) in r.tokens.iter().enumerate() {
+                let hid = key(&self.arena[r.walk as usize][r.first + i]);
+                self.kv.push(Entry { tok, hid });
+            }
+            let digest = self.kv.iter().enumerate().fold(0u64, |d, (p, e)| {
+                mix(mix(d, (p as u64) ^ (u64::from(e.tok) << 32)), e.hid)
+            });
+            let here = self.kv.len();
+            let mut a = *r.tokens.last().expect("a refresh of at least one row");
+            let mut b = match r.tokens.len().checked_sub(2) {
+                Some(i) => r.tokens[i],
+                None => r.pos0.checked_sub(1).map_or(0, |p| self.kv[p as usize].tok),
+            };
+            (0..n)
+                .map(|i| {
+                    let mut id = rule(here + i, a, b);
+                    if mix(digest, i as u64 + 1).is_multiple_of(3) {
+                        id = (id + 1) % 5;
+                    }
+                    (a, b) = (id, a);
+                    id
+                })
+                .collect()
+        }
+    }
+
+    /// How a modelled rig puts a draft side back: right, or one of the wrong ways a restored
+    /// draft has to be told from a right one.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Restore {
+        Right,
+        /// The waiting rows' hidden rows written one row late.
+        RowShifted,
+        /// The last position's keys and values not put back, the draft holding its count.
+        KvShort,
+        /// The draft's store claimed one position past what the side held.
+        HeldPlusOne,
+    }
+
+    /// The arena codes of a modelled rig's side.
+    const STEP_CODE: u8 = 0;
+    const PASS_CODE: u8 = 1;
+
+    fn code(a: Ar) -> u8 {
+        match a {
+            Ar::Step => STEP_CODE,
+            Ar::Pass => PASS_CODE,
+            Ar::Ubatch => 2,
+        }
+    }
+
+    fn arena_of(c: u8) -> Option<(Ar, usize)> {
+        match c {
+            STEP_CODE => Some((Ar::Step, 1)),
+            PASS_CODE => Some((Ar::Pass, ARENA_ROWS)),
+            _ => None,
+        }
+    }
+
+    /// The positions a side of `parked` holds for a store of `held` on a sequence of `at`: none
+    /// for a draft that is off, never past the sequence.
+    fn side_held(parked: &Parked<Ar>, held: usize, at: u32) -> usize {
+        if parked.skip.is_some() {
+            0
+        } else {
+            held.min(at as usize)
+        }
+    }
+
+    /// The rows a side's waiting rows name.
+    fn waiting_rows(parked: &Parked<Ar>) -> usize {
+        side::waiting(parked).iter().map(|&(_, _, n)| n).sum()
+    }
+
+    /// A side read back: the positions it holds, the parked state, the waiting rows' hidden rows
+    /// and the store's entries.
+    struct SideRead {
+        held: usize,
+        parked: Parked<Ar>,
+        rows: Vec<Row>,
+        kv: Vec<Entry>,
+    }
+
+    fn read_side(at: u32, r: &mut dyn Read) -> Result<SideRead, StateFault> {
+        let mut w = [0u8; 4];
+        r.read_exact(&mut w)?;
+        let held = u32::from_le_bytes(w);
+        if held > at {
+            return Err(StateFault::Format(format!(
+                "the draft's store holds {held} positions of a sequence of {at}"
+            )));
+        }
+        let parked = side::take(r, at, arena_of)?;
+        if parked.skip.is_some() && held != 0 {
+            return Err(StateFault::Format(
+                "a draft that is off holds a store".to_owned(),
+            ));
+        }
+        let mut rows = Vec::new();
+        for _ in 0..waiting_rows(&parked) {
+            let mut row = [0.0f32; HIDDEN];
+            for v in &mut row {
+                r.read_exact(&mut w)?;
+                *v = f32::from_le_bytes(w);
+            }
+            rows.push(row);
+        }
+        let mut kv = Vec::new();
+        for _ in 0..held {
+            let mut e = [0u8; ENTRY_BYTES];
+            r.read_exact(&mut e)?;
+            kv.push(Entry {
+                tok: u32::from_le_bytes(e[..4].try_into().expect("four bytes")),
+                hid: u64::from_le_bytes(e[4..].try_into().expect("eight bytes")),
+            });
+        }
+        Ok(SideRead {
+            held: held as usize,
+            parked,
+            rows,
+            kv,
+        })
+    }
+
     /// A host with no card: the mock target (greedy, with a position and a
     /// context) beside a draft whose walks, chains and prompt units are
     /// recorded. `PROBS` is whether its chain's readback holds probabilities.
@@ -739,6 +969,8 @@ mod tests {
         shared: Rc<Shared>,
         /// A prompt call that ends at the argmax gives none.
         no_token: bool,
+        /// How a modelled rig puts a draft side back.
+        restore: Restore,
     }
 
     impl<const PROBS: bool> Rig<PROBS> {
@@ -747,6 +979,23 @@ mod tests {
                 target: Mock::new(),
                 shared: Rc::new(Shared::default()),
                 no_token: false,
+                restore: Restore::Right,
+            }
+        }
+
+        /// A rig whose draft layer reads what it was given ([`Model`]): its walks write a store
+        /// and the target's calls leave hidden rows in arenas, and its chain proposes from them.
+        fn modelled() -> Self {
+            let rig = Rig::new();
+            *rig.shared.model.borrow_mut() = Some(Model::new());
+            rig
+        }
+
+        /// The target's hidden rows of `n` positions from `first`, left in `arena` by the call
+        /// just run (`hist` the ids it holds).
+        fn left(&self, arena: Ar, hist: &[u32], first: usize, n: usize) {
+            if let Some(m) = self.shared.model.borrow_mut().as_mut() {
+                m.left(arena, hist, first, n);
             }
         }
 
@@ -771,6 +1020,9 @@ mod tests {
         }
 
         fn step(&mut self, id: u32, want: Want) -> Result<Out<'_>, RigError> {
+            let mut hist = self.target.history().to_vec();
+            hist.push(id);
+            self.left(Ar::Step, &hist, hist.len() - 1, 1);
             Ok(self.target.step(id, want)?)
         }
 
@@ -791,7 +1043,10 @@ mod tests {
         const MAX_ROWS: usize = 4;
 
         fn verify<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], RigError> {
-            Ok(self.target.verify(rows)?)
+            let out = self.target.verify(rows)?;
+            let hist = self.target.history().to_vec();
+            self.left(Ar::Pass, &hist, hist.len() - M, M);
+            Ok(out)
         }
 
         fn commit(&mut self, accepted: usize) -> Result<(), RigError> {
@@ -835,8 +1090,18 @@ mod tests {
                 head,
                 read_p: p.is_some(),
             });
-            for (i, o) in out[..n].iter_mut().enumerate() {
-                *o = 100 + i as u32;
+            if let Some(m) = self.shared.model.borrow_mut().as_mut() {
+                if c.refresh.pos0 as usize > self.shared.store.get() {
+                    return Err(Cause("a walk from past the draft's store"));
+                }
+                let ids = m.chain(c, n);
+                out[..n].copy_from_slice(&ids);
+                self.shared.store.set(m.kv.len());
+                m.proposals.push(ids);
+            } else {
+                for (i, o) in out[..n].iter_mut().enumerate() {
+                    *o = 100 + i as u32;
+                }
             }
             if let Some(p) = p {
                 if !PROBS {
@@ -873,13 +1138,17 @@ mod tests {
                     .prompt(run, Want::Argmax)
                     .map_err(|_| Cause("the target's prompt failed"))?
                     .argmax();
+                // A run of one id is a decode step of the target, whose row is the step arena's;
+                // the modelled rig says so, the other rigs keep their one prompt arena.
+                let arena = if run.len() == 1 && self.shared.model.borrow().is_some() {
+                    Ar::Step
+                } else {
+                    Ar::Ubatch
+                };
+                let hist = self.target.history().to_vec();
+                self.left(arena, &hist, first as usize, run.len());
                 if let Some(sink) = sink.as_deref_mut() {
-                    sink(
-                        &mut Unit4(self.shared.clone()),
-                        Ar::Ubatch,
-                        first,
-                        run.len(),
-                    )?;
+                    sink(&mut Unit4(self.shared.clone()), arena, first, run.len())?;
                 }
             }
             Ok((end.head() && !self.no_token).then_some(argmax))
@@ -890,7 +1159,90 @@ mod tests {
                 .log
                 .borrow_mut()
                 .push(Ev::Retain(walk, first, pos));
+            if let Some(m) = self.shared.model.borrow_mut().as_mut() {
+                m.arena[Ar::Step as usize][0] = m.arena[walk as usize][first];
+            }
             Ok(())
+        }
+
+        /// The store's entries, the waiting rows' hidden rows and the policy part, for a rig that
+        /// models them: the form is a count of positions, the policy part ([`side`]), a row of
+        /// [`HIDDEN`] floats a waiting row and an [`ENTRY_BYTES`] entry a position.
+        fn side_len(&self, parked: &Parked<Ar>) -> Option<u64> {
+            let model = self.shared.model.borrow();
+            model.as_ref()?;
+            let held = side_held(parked, self.shared.store.get(), self.target.pos());
+            Some(
+                4 + side::len(parked)
+                    + (waiting_rows(parked) * HIDDEN * 4) as u64
+                    + (held * ENTRY_BYTES) as u64,
+            )
+        }
+
+        fn side_save(&self, parked: &Parked<Ar>, out: &mut dyn Write) -> Result<(), StateFault> {
+            let model = self.shared.model.borrow();
+            let m = model
+                .as_ref()
+                .ok_or_else(|| StateFault::Engine("an unmodelled rig has no side".to_owned()))?;
+            let held = side_held(parked, self.shared.store.get(), self.target.pos());
+            out.write_all(&(held as u32).to_le_bytes())?;
+            side::put(out, parked, code)?;
+            for (arena, first, n) in side::waiting(parked) {
+                for r in first..first + n {
+                    for v in m.arena[arena as usize][r] {
+                        out.write_all(&v.to_le_bytes())?;
+                    }
+                }
+            }
+            for p in 0..held {
+                let e = m.kv.get(p).copied().unwrap_or_default();
+                out.write_all(&e.tok.to_le_bytes())?;
+                out.write_all(&e.hid.to_le_bytes())?;
+            }
+            Ok(())
+        }
+
+        fn side_check(&self, at: u32, side: &[u8]) -> Result<(), StateFault> {
+            let mut r = side;
+            read_side(at, &mut r)?;
+            if r.is_empty() {
+                Ok(())
+            } else {
+                Err(StateFault::Format(format!(
+                    "{} bytes left after the draft's side",
+                    r.len()
+                )))
+            }
+        }
+
+        fn side_restore(
+            &mut self,
+            at: u32,
+            input: &mut dyn Read,
+        ) -> Result<Parked<Ar>, StateFault> {
+            let read = read_side(at, input)?;
+            let mut model = self.shared.model.borrow_mut();
+            let m = model
+                .as_mut()
+                .ok_or_else(|| StateFault::Engine("an unmodelled rig has no side".to_owned()))?;
+            let mut kv = read.kv;
+            if self.restore == Restore::KvShort
+                && let Some(last) = kv.last_mut()
+            {
+                *last = Entry::default();
+            }
+            let mut k = 0;
+            for (arena, first, n) in side::waiting(&read.parked) {
+                for r in first..first + n {
+                    let to = r + usize::from(self.restore == Restore::RowShifted);
+                    m.arena[arena as usize][to] = read.rows[k];
+                    k += 1;
+                }
+            }
+            m.kv = kv;
+            let held = read.held + usize::from(self.restore == Restore::HeldPlusOne);
+            self.shared.store.set(held);
+            Ok(read.parked)
         }
 
         fn prompt_scope<R>(&mut self, call: impl FnOnce(&mut Self) -> R) -> R {
@@ -1284,5 +1636,363 @@ mod tests {
     #[should_panic(expected = "MTP window: a store walk of 3 rows")]
     fn a_draft_opened_under_a_proposals_rows_is_refused_by_name() {
         let _ = MtpDraft::<Rig<false>>::new((), HEAD, WalkMode::Graph, HIDDEN, 3);
+    }
+
+    // ---- a restored side drafts what a never-saved run drafts ----------------------------------
+
+    /// The window over the modelled rig, as a server drives it: `WIDTH + 1` rows a pass.
+    type Window4 = Speculative<MtpDraft<Rig<false>>, 4>;
+
+    /// One pass as a run saw it: where it stood, what the draft proposed, how many of its rows
+    /// the target kept and the ids it took.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Pass {
+        at: u32,
+        proposed: Vec<u32>,
+        kept: usize,
+        rows: usize,
+        taken: Vec<u32>,
+    }
+
+    /// How a run goes on from a cut: the next pass from the token waiting, or a prompt call of
+    /// that token and these ids first (a request that continues the sequence).
+    #[derive(Clone, Copy, Debug)]
+    enum Goes {
+        Pass,
+        Prompt(&'static [u32]),
+    }
+
+    /// A drafted run over a modelled rig: the window, the target and the token waiting to be fed.
+    struct Run {
+        window: Window4,
+        t: Rig<false>,
+        last: u32,
+    }
+
+    /// What a run holds at a cut: the target's half is its ids, the draft's the side it writes.
+    struct Cut {
+        at: u32,
+        last: u32,
+        hist: Vec<u32>,
+        side: Vec<u8>,
+    }
+
+    impl Run {
+        /// The prompt of [`IDS`] and the draft's `begin`.
+        fn start() -> Run {
+            let (mut window, mut t) = (Window4::new(draft::<false>()), Rig::<false>::modelled());
+            let first = window.prompt(&mut t, &IDS).unwrap();
+            window.begin(&t, &IDS, first).unwrap();
+            Run {
+                window,
+                t,
+                last: first,
+            }
+        }
+
+        fn pass(&mut self) -> Pass {
+            let mut taken = Vec::new();
+            let c = self
+                .window
+                .pass(&mut self.t, self.last, &mut taken)
+                .unwrap();
+            self.last = *taken.last().expect("a pass keeps a row");
+            let proposed = if c.proposed {
+                let model = self.t.shared.model.borrow();
+                model.as_ref().unwrap().proposals.last().unwrap().clone()
+            } else {
+                Vec::new()
+            };
+            Pass {
+                at: c.pos,
+                proposed,
+                kept: c.kept,
+                rows: c.rows,
+                taken,
+            }
+        }
+
+        fn passes(&mut self, n: usize) -> Vec<Pass> {
+            (0..n).map(|_| self.pass()).collect()
+        }
+
+        /// The run goes on from a cut for `n` passes.
+        fn goes(&mut self, how: Goes, n: usize) -> Vec<Pass> {
+            if let Goes::Prompt(more) = how {
+                let (ids, first) = self.prompt_call(more);
+                self.begin(&ids, first);
+            }
+            self.passes(n)
+        }
+
+        /// A prompt call of the waiting token and `more`, the draft not yet told it ended: the
+        /// call's ids and its pick.
+        fn prompt_call(&mut self, more: &[u32]) -> (Vec<u32>, u32) {
+            let ids: Vec<u32> = [self.last]
+                .into_iter()
+                .chain(more.iter().copied())
+                .collect();
+            let first = self.window.prompt(&mut self.t, &ids).unwrap();
+            (ids, first)
+        }
+
+        /// The draft told the prompt call of `ids` ended on `first`, which waits to be fed.
+        fn begin(&mut self, ids: &[u32], first: u32) {
+            self.window.begin(&self.t, ids, first).unwrap();
+            self.last = first;
+        }
+
+        /// The sequence as a state would hold it now: the target's ids and the draft's side.
+        fn cut(&self) -> Cut {
+            let parked = self.window.draft().park();
+            assert!(
+                parked.skip.is_none(),
+                "a cut where the draft is off: {parked:?}"
+            );
+            let len = self
+                .t
+                .side_len(&parked)
+                .expect("a modelled rig writes a side");
+            let mut side = Vec::new();
+            self.t.side_save(&parked, &mut side).unwrap();
+            assert_eq!(
+                side.len() as u64,
+                len,
+                "the side's length is what it reports"
+            );
+            Cut {
+                at: self.t.pos(),
+                last: self.last,
+                hist: self.t.target.history().to_vec(),
+                side,
+            }
+        }
+
+        /// A new window over a new rig put where `cut` stood: the target's ids fed back, the side
+        /// checked and restored the way `how` says, the draft taking up what the side parked.
+        fn restored(cut: &Cut, how: Restore) -> Run {
+            let (mut window, mut t) = (Window4::new(draft::<false>()), Rig::<false>::modelled());
+            t.restore = how;
+            Target::prompt(&mut t, &cut.hist, Want::Argmax).unwrap();
+            t.side_check(cut.at, &cut.side).expect("a side that checks");
+            let parked = t.side_restore(cut.at, &mut cut.side.as_slice()).unwrap();
+            window.draft_mut().unpark(&parked);
+            Run {
+                window,
+                t,
+                last: cut.last,
+            }
+        }
+    }
+
+    /// Where two byte strings first differ, or that one ends first.
+    fn first_difference(a: &[u8], b: &[u8]) -> String {
+        match a.iter().zip(b).position(|(x, y)| x != y) {
+            Some(i) => format!("byte {i}"),
+            None => format!("one ends at {}, the other at {}", a.len(), b.len()),
+        }
+    }
+
+    /// What differs between a run that was never saved and one restored from its cut, going on
+    /// by `how` for as many passes as the straight run made: the side the restored run writes
+    /// again, and the first pass whose proposal or kept rows differ.
+    #[derive(Debug, Default)]
+    struct Told {
+        resaved: Option<String>,
+        pass: Option<String>,
+    }
+
+    impl Told {
+        fn is_clean(&self) -> bool {
+            self.resaved.is_none() && self.pass.is_none()
+        }
+    }
+
+    /// The straight run to the cut after `before` passes (a prompt's own cut for 0, which keeps
+    /// the prompt's waiting row), the cut it holds there and the `tail` passes it makes after.
+    fn straight(before: usize, how: Goes, tail: usize) -> (Cut, Vec<Pass>) {
+        let mut run = Run::start();
+        run.passes(before);
+        if before == 0 {
+            run.window.draft_mut().retain_prompt(&mut run.t).unwrap();
+        }
+        let cut = run.cut();
+        let after = run.goes(how, tail);
+        (cut, after)
+    }
+
+    fn told(straight: &(Cut, Vec<Pass>), how: Goes, restore: Restore) -> Told {
+        let (cut, want) = straight;
+        let mut run = Run::restored(cut, restore);
+        let mut told = Told::default();
+        let again = run.cut();
+        if again.side != cut.side {
+            told.resaved = Some(format!(
+                "the side saved again after the restore is not the side restored: {}",
+                first_difference(&cut.side, &again.side)
+            ));
+        }
+        let got = run.goes(how, want.len());
+        if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
+            told.pass = Some(format!(
+                "pass {i} after the cut at position {}: the saved run proposed {:?} and kept {} of {} rows, \
+                 the restored run proposed {:?} and kept {} of {}",
+                cut.at,
+                want[i].proposed,
+                want[i].kept,
+                want[i].rows,
+                got[i].proposed,
+                got[i].kept,
+                got[i].rows
+            ));
+        }
+        told
+    }
+
+    /// Passes the runs make after a cut.
+    const TAIL: usize = 12;
+
+    /// The cuts the tests use: after the prompt (its waiting row kept), after the first window the
+    /// target refused part of, after the first it kept whole, and in the middle of the run.
+    fn cuts() -> [(&'static str, usize); 4] {
+        let probe = Run::start().passes(24);
+        let refused = probe
+            .iter()
+            .position(|p| p.kept < p.rows)
+            .expect("a refused window");
+        let whole = probe
+            .iter()
+            .position(|p| p.kept == p.rows)
+            .expect("a kept window");
+        [
+            ("after the prompt", 0),
+            ("after a window the target refused part of", refused + 1),
+            ("after a window the target kept whole", whole + 1),
+            ("in the middle of the run", 12),
+        ]
+    }
+
+    /// The modelled draft is right on some ids and wrong on others, or no comparison could tell a
+    /// draft from garbage: over the straight run the target kept some of what it proposed and
+    /// refused some, and the proposals are not all one id.
+    #[test]
+    fn the_modelled_draft_is_kept_in_part() {
+        let passes = Run::start().passes(24);
+        let (proposed, kept): (usize, usize) = passes
+            .iter()
+            .filter(|p| !p.proposed.is_empty())
+            .fold((0, 0), |(n, k), p| (n + p.rows - 1, k + p.kept - 1));
+        assert!(
+            0 < kept && kept < proposed,
+            "{kept} of {proposed} proposed ids kept"
+        );
+        let ids: std::collections::BTreeSet<u32> = passes
+            .iter()
+            .flat_map(|p| p.proposed.iter().copied())
+            .collect();
+        assert!(ids.len() > 1, "proposals of {ids:?}");
+        let rows: Vec<usize> = passes.iter().map(|p| p.kept).collect();
+        assert!(rows.contains(&1) && rows.contains(&4), "kept rows {rows:?}");
+    }
+
+    /// A restored MTP side drafts what a never-saved run drafts: at the cuts of [`cuts`], a
+    /// state written by `side_save`, checked, put back into a new rig and taken up by a new
+    /// window proposes the same ids and has the target keep the same rows as the straight run,
+    /// going on by a pass and by a prompt call that continues the sequence (a request). The
+    /// fixture's real draft keeps none of what it proposes, so no gate on a device can tell a
+    /// right restore from one whose every proposal is refused; here the target keeps what the
+    /// right state proposes and refuses what a wrong state proposes.
+    ///
+    /// Mutants: the waiting hidden rows written one row late, the last position's keys and
+    /// values not put back, the draft's store claimed one position past the side's
+    /// ([`a_wrong_restore_is_told_from_a_right_one`]).
+    #[test]
+    fn a_restored_side_drafts_what_a_never_saved_run_drafts() {
+        for how in [Goes::Pass, Goes::Prompt(&[3, 4])] {
+            for (when, before) in cuts() {
+                let run = straight(before, how, TAIL);
+                let t = told(&run, how, Restore::Right);
+                assert!(t.is_clean(), "{how:?} {when}: {t:?}");
+                assert!(
+                    run.1.iter().any(|p| p.kept > 1),
+                    "{how:?} {when}: the straight run's tail keeps some proposal"
+                );
+            }
+        }
+    }
+
+    /// The comparison is a test of the restore: each wrong way of putting a side back is told
+    /// from the right one. The rows written one row late and the last position's keys and values
+    /// missing change what the draft proposes (and what the target keeps) at every cut, and the
+    /// side saved again shows them. The store claimed one position past the side's is a count the
+    /// next walk overwrites, so the draft proposes the same ids; the side saved again shows it
+    /// where more than one row waits (the count is held to the sequence's own positions, and with
+    /// one waiting row the store already stands at the sequence's last position).
+    #[test]
+    fn a_wrong_restore_is_told_from_a_right_one() {
+        for how in [Goes::Pass, Goes::Prompt(&[3, 4])] {
+            for (when, before) in cuts() {
+                let run = straight(before, how, TAIL);
+                for wrong in [Restore::RowShifted, Restore::KvShort] {
+                    let t = told(&run, how, wrong);
+                    assert!(
+                        t.pass.is_some(),
+                        "{how:?} {wrong:?} {when}: the proposals are told: {t:?}"
+                    );
+                    assert!(
+                        t.resaved.is_some(),
+                        "{how:?} {wrong:?} {when}: the side saved again is told: {t:?}"
+                    );
+                }
+                let waiting = match before {
+                    0 => 1,
+                    n => Run::start().passes(n)[n - 1].kept,
+                };
+                let t = told(&run, how, Restore::HeldPlusOne);
+                assert!(
+                    t.pass.is_none(),
+                    "{how:?} {when}: a count the next walk overwrites: {t:?}"
+                );
+                assert_eq!(
+                    t.resaved.is_some(),
+                    waiting > 1,
+                    "{how:?} {when}, {waiting} waiting rows: the count past the side shows in the side saved again only with more than one: {t:?}"
+                );
+            }
+        }
+    }
+
+    /// A cut where the draft holds only the last unit of a prompt call of one id (a decode step of
+    /// the target, in the step arena), no refresh waiting, before the call's `begin`: the policy
+    /// part carries the unit, and a restored draft takes it up and drafts what the straight run
+    /// drafts. Mutant: `unpark` leaving the last unit out (the restored `begin` finds a prompt the
+    /// draft never saw).
+    #[test]
+    fn a_restored_side_holding_only_a_prompts_last_unit_drafts_what_a_never_saved_run_drafts() {
+        let mut run = Run::start();
+        run.passes(3);
+        let (ids, first) = run.prompt_call(&[]);
+        let parked = run.window.draft().park();
+        assert!(
+            parked.next.is_none() && parked.last_unit == Some((Ar::Step, 1)),
+            "a unit and no refresh: {parked:?}"
+        );
+        let cut = run.cut();
+        run.begin(&ids, first);
+        let want = run.passes(TAIL);
+        assert!(
+            want.iter().any(|p| p.kept > 1),
+            "the straight run keeps some proposal"
+        );
+        let mut restored = Run::restored(&cut, Restore::Right);
+        restored.begin(&ids, first);
+        assert_eq!(restored.passes(TAIL), want);
+        let mut wrong = Run::restored(&cut, Restore::RowShifted);
+        wrong.begin(&ids, first);
+        assert_ne!(
+            wrong.passes(TAIL),
+            want,
+            "a row put back one row late is told"
+        );
     }
 }

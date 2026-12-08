@@ -28,6 +28,11 @@
 //!   draft on any row the verify pass serves and over the MTP draft where `--mtp` names the
 //!   sidecar; the draft's side rides in the state's bytes, so the draft stands where the saved one
 //!   did and the request after the restore proposes and keeps what the live continuation does.
+//! - `v_restore_to_plain`, `v_restore_from_plain`: the same saved sequence crossing between a
+//!   server that drafts and one that does not. A state a drafted engine saved (its bytes carry the
+//!   draft's side) restored on a plain engine, and a state a plain engine saved (no side) restored
+//!   on a drafted one (the MTP draft says `no-side` and proposes nothing until a request starts at
+//!   position 0; the lookup's context refills), continue with a cold run's ids.
 //! - `k_serve` (the `inkling2` row): the engine over the Inkling 2 session
 //!   (`bloomery-serve-metal`'s, no draft) serves greedy requests by ids with
 //!   the plain session's picks: a fresh prompt the target runs in passes, a
@@ -578,6 +583,376 @@ fn decode_from<W: DraftWindow<Session> + Send>(
     Ok((got, counts))
 }
 
+/// One region of a qwen3moe sequence state ([`bloomery_metal::arch::qwen3moe::session`]'s byte form
+/// `qwen3moe-seq-v1`): the header, a layer's record, or one of its stores, by its place in the bytes.
+#[derive(Debug)]
+struct Region {
+    name: String,
+    range: std::ops::Range<usize>,
+    /// The store holds f16 words (an attention layer's K and V), else f32 (a lane or a ring).
+    half: bool,
+    /// For an attention plane: the bytes of one position's row of one key head, and the positions the
+    /// state holds (the plane is `heads` runs of that many rows).
+    rows: Option<(usize, usize)>,
+}
+
+/// The regions of a state, read off its own header: the 28-byte header, a 21-byte record a layer,
+/// then each layer's stores in the file's order (an attention layer's K then V, rows `0 .. at` of every
+/// key head; a gated delta layer's lane then its conv ring; a short conv layer's ring). `Err` for bytes
+/// that are not a state of this form.
+fn regions(state: &[u8]) -> Result<Vec<Region>, String> {
+    let word = |at: usize, n: usize| -> Result<&[u8], String> {
+        state
+            .get(at..at + n)
+            .ok_or_else(|| format!("the state ends inside its header at byte {at}"))
+    };
+    if word(0, 8)? != b"BLQ3MOSQ" {
+        return Err("not a qwen3moe sequence state".to_owned());
+    }
+    let at = u32::from_le_bytes(word(20, 4)?.try_into().expect("four bytes")) as usize;
+    let layers = u32::from_le_bytes(word(24, 4)?.try_into().expect("four bytes")) as usize;
+    let mut out = vec![Region {
+        name: "header".to_owned(),
+        range: 0..28,
+        half: false,
+        rows: None,
+    }];
+    let mut off = 28 + 21 * layers;
+    out.push(Region {
+        name: "layer table".to_owned(),
+        range: 28..off,
+        half: false,
+        rows: None,
+    });
+    for l in 0..layers {
+        let rec = 28 + 21 * l;
+        let kind = word(rec, 1)?[0];
+        let a = u64::from_le_bytes(word(rec + 1, 8)?.try_into().expect("eight bytes")) as usize;
+        let b = u64::from_le_bytes(word(rec + 9, 8)?.try_into().expect("eight bytes")) as usize;
+        let mut put = |what: &str, bytes: usize, half: bool, rows: Option<(usize, usize)>| {
+            out.push(Region {
+                name: format!("layer {l} {what}"),
+                range: off..off + bytes,
+                half,
+                rows,
+            });
+            off += bytes;
+        };
+        match kind {
+            0 => {
+                // `a` key heads of `b` wide: rows 0..at of each, f16.
+                put("attention K", a * at * b * 2, true, Some((b * 2, at)));
+                put("attention V", a * at * b * 2, true, Some((b * 2, at)));
+            }
+            1 => {
+                put("delta lane", a * 4, false, None);
+                put("delta ring", b * 4, false, None);
+            }
+            2 => put("conv ring", a * 4, false, None),
+            k => return Err(format!("layer {l} of kind {k}")),
+        }
+    }
+    if off > state.len() {
+        return Err(format!(
+            "the header's layers end at byte {off}, past the state's {} bytes",
+            state.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// An f16 word as an f32.
+fn f16(bits: u16) -> f32 {
+    let (sign, exp, frac) = (
+        u32::from(bits >> 15),
+        u32::from((bits >> 10) & 0x1f),
+        u32::from(bits & 0x3ff),
+    );
+    let v = match exp {
+        0 => frac as f32 * 2f32.powi(-24),
+        31 if frac == 0 => f32::INFINITY,
+        31 => f32::NAN,
+        e => (1.0 + frac as f32 / 1024.0) * 2f32.powi(e as i32 - 15),
+    };
+    if sign == 1 { -v } else { v }
+}
+
+/// How one region of two states differs.
+#[derive(Debug, PartialEq)]
+struct RegionDiff {
+    name: String,
+    bytes: usize,
+    /// The first differing byte within the region and the largest |a - b| of its values, `None`
+    /// where the region is equal.
+    first: Option<(usize, f32)>,
+    /// For an attention plane that differs: the positions whose rows differ in some key head (the
+    /// first, the last, how many) and how many (head, position) rows differ.
+    positions: Option<(usize, usize, usize, usize)>,
+}
+
+/// The regions of `a`, each held to the same bytes of `b` (`b` may carry more after the target's: a drafted
+/// engine's state has the draft's side behind it): where each first differs and by how much.
+fn region_diffs(a: &[u8], b: &[u8]) -> Result<Vec<RegionDiff>, String> {
+    regions(a)?
+        .into_iter()
+        .map(|r| {
+            let (x, y) = (
+                &a[r.range.clone()],
+                b.get(r.range.clone())
+                    .ok_or("the second state is shorter than the first's regions")?,
+            );
+            let first = x.iter().zip(y).position(|(p, q)| p != q).map(|at| {
+                let width = if r.half { 2 } else { 4 };
+                let max = x
+                    .chunks_exact(width)
+                    .zip(y.chunks_exact(width))
+                    .map(|(p, q)| {
+                        if r.half {
+                            (f16(u16::from_le_bytes([p[0], p[1]]))
+                                - f16(u16::from_le_bytes([q[0], q[1]])))
+                            .abs()
+                        } else {
+                            (f32::from_le_bytes([p[0], p[1], p[2], p[3]])
+                                - f32::from_le_bytes([q[0], q[1], q[2], q[3]]))
+                            .abs()
+                        }
+                    })
+                    .fold(0.0f32, f32::max);
+                (at, max)
+            });
+            let positions = match (first, r.rows) {
+                (Some(_), Some((row, at))) => {
+                    let mut differing = std::collections::BTreeSet::new();
+                    let mut pairs = 0;
+                    for (n, (p, q)) in x.chunks_exact(row).zip(y.chunks_exact(row)).enumerate() {
+                        if p != q {
+                            differing.insert(n % at);
+                            pairs += 1;
+                        }
+                    }
+                    differing
+                        .first()
+                        .zip(differing.last())
+                        .map(|(&lo, &hi)| (lo, hi, differing.len(), pairs))
+                }
+                _ => None,
+            };
+            Ok(RegionDiff {
+                name: r.name,
+                bytes: r.range.len(),
+                first,
+                positions,
+            })
+        })
+        .collect()
+}
+
+/// `region_diffs` in a sentence: the regions that differ (where first, by how much) and the regions
+/// that are equal.
+fn describe(diffs: &[RegionDiff]) -> String {
+    let differing: Vec<String> = diffs
+        .iter()
+        .filter_map(|d| {
+            d.first.map(|(at, max)| {
+                let rows = d.positions.map_or(String::new(), |(lo, hi, n, pairs)| {
+                    format!(
+                        ", the rows that differ are at {n} positions from {lo} to {hi} ({pairs} head rows)"
+                    )
+                });
+                format!(
+                    "{} ({} bytes): first differing byte {at}, largest |difference| {max:e}{rows}",
+                    d.name, d.bytes
+                )
+            })
+        })
+        .collect();
+    let equal: Vec<&str> = diffs
+        .iter()
+        .filter(|d| d.first.is_none())
+        .map(|d| d.name.as_str())
+        .collect();
+    format!(
+        "regions that differ: {}; regions equal: {}",
+        if differing.is_empty() {
+            "none".to_owned()
+        } else {
+            differing.join("; ")
+        },
+        equal.join(", ")
+    )
+}
+
+/// The state `e` holds after a fresh request that kept `kept` ids, whole (the target's bytes and a
+/// draft's side), and the length of the target's part of it.
+fn state_after<W: DraftWindow<Session> + Send>(
+    e: &mut TargetEngine<Session, W>,
+    r: &Reference,
+    kept: usize,
+    who: &str,
+) -> Result<(Vec<u8>, usize), String> {
+    e.reset().map_err(|err| format!("{who}: a reset: {err}"))?;
+    let what = format!("{who}: a fresh request of {kept} ids");
+    let (ids, _) = serve_request_n(e, &r.prompt, &[], 0, kept, &what)?;
+    same(&ids, &r.plain_ids[..kept], &what)?;
+    let mut bytes = Vec::new();
+    e.save_state(&mut bytes)
+        .map_err(|err| format!("{who}: the save: {err}"))?;
+    let target = regions(&bytes)?
+        .last()
+        .map(|last| last.range.end)
+        .ok_or("a state with no region")?;
+    Ok((bytes, target))
+}
+
+/// What the state a drafted engine saves holds of the target, region by region (the printed `state
+/// reading` lines), and the rules it shows. The reference run (`plain`: the prompt's whole call as one
+/// pass) is not the engine's path: `Engine::prefill_next` runs the prompt's last id as a step, so from the
+/// position of that id every row of K and V and every delta lane and ring differs from the reference's by
+/// the pass's against the step's rounding (measured 2026-12-08 on the fixture row: K and V rows at the 64
+/// positions 95..=158 of a 96-id prompt and 64 ids, 1.95e-3 to 3.9e-3 in f16, the delta lanes 6.5e-6 to
+/// 4.3e-4, the rings of layers 1 and 2 2.6e-2 and 2.9e-2). The verify pass is no part of it. Held:
+///
+/// - the plain session driven as the engine drives it (the prompt but its last id as one pass, that id
+///   as a step, then the steps) leaves the engine with no draft's target bytes, every region equal;
+/// - the engine over the lookup, whose verifies keep every proposal here, leaves the same bytes (every
+///   region equal), after the 64 ids and after the prompt call alone;
+/// - the engine over the MTP draft leaves the same header, delta lanes, K and V (what a step reads), and
+///   the same bytes after the prompt call alone; its conv rings differ after the 64 ids (measured
+///   2026-12-08: from byte 204,800 of 450,560, largest difference 32.9, 1.7 and 1.9 in the three delta
+///   layers; the draft's 63 proposals were all rejected, the lookup's all kept). Cause not determined: a
+///   ring's slot a step at the position does not read is the first suspect, unread; the clause holds no
+///   ring bytes of it.
+fn state_readings(
+    device: &MetalDevice,
+    library: &Library,
+    path: &Path,
+    sidecar: Option<&Path>,
+    r: &Reference,
+) -> Result<(), String> {
+    let mut broken: Vec<String> = Vec::new();
+    let mut plain_e = plain_engine(device, library, path)?;
+    let (whole, target) = state_after(&mut plain_e, r, GEN, "the engine with no draft")?;
+    let (prompt_only, prompt_target) = state_after(&mut plain_e, r, 1, "the engine with no draft")?;
+    let d = region_diffs(&r.plain_state, &whole[..target.min(whole.len())])?;
+    println!(
+        "v_restore_serve [state reading]: the engine with no draft after the prompt and {GEN} ids: \
+         {} bytes against the plain session's {}: {}",
+        whole.len(),
+        r.plain_state.len(),
+        describe(&d)
+    );
+    // The plain session driven the way the engine drives it: the prompt but its last id as the prompt
+    // call, the last id as a step (`Engine::prefill_next`'s default), then the steps.
+    let mut s = session_for_serve(device, library, path)?;
+    let (last, run) = r.prompt.split_last().ok_or("an empty prompt")?;
+    Target::prompt(&mut s, run, Want::Argmax).map_err(says)?;
+    let mut id = Target::step(&mut s, *last, Want::Argmax)
+        .map_err(says)?
+        .argmax();
+    let mut ids = vec![id];
+    while ids.len() < GEN {
+        id = Target::step(&mut s, id, Want::Argmax)
+            .map_err(says)?
+            .argmax();
+        ids.push(id);
+    }
+    same(
+        &ids,
+        &r.plain_ids,
+        "the plain session with the prompt's last id stepped",
+    )?;
+    let mut stepped = Vec::new();
+    s.seq_bytes()
+        .ok_or("the session keeps no byte form of its sequence")?
+        .save(&mut stepped)
+        .map_err(|e| e.to_string())?;
+    drop(s);
+    let d = region_diffs(&whole[..target], &stepped)?;
+    if d.iter().any(|d| d.first.is_some()) {
+        broken.push(format!(
+            "the plain session with the prompt's last id stepped is not the engine with no draft's state: {}",
+            describe(&d)
+        ));
+    }
+    println!(
+        "v_restore_serve [state reading]: the plain session with the prompt's last id run as a \
+         step (the rest of the prompt as a pass, then {} steps) against the engine with no draft: {} bytes \
+         against {}; {}",
+        GEN - 1,
+        stepped.len(),
+        target,
+        describe(&d)
+    );
+    let mut lookup = lookup_engine(device, library, path)?;
+    let mut readings = vec![("the lookup engine", {
+        let (g, gt) = state_after(&mut lookup, r, GEN, "the lookup engine")?;
+        let (o, ot) = state_after(&mut lookup, r, 1, "the lookup engine")?;
+        (g, gt, o, ot)
+    })];
+    drop(lookup);
+    if let Some(sidecar) = sidecar.filter(|_| ROWS.contains(&row::current().name)) {
+        let mut mtp = mtp_engine(device, library, path, sidecar)?;
+        let (g, gt) = state_after(&mut mtp, r, GEN, "the MTP engine")?;
+        let (o, ot) = state_after(&mut mtp, r, 1, "the MTP engine")?;
+        readings.push(("the MTP engine", (g, gt, o, ot)));
+    }
+    for (name, (g, gt, o, ot)) in readings {
+        let d = region_diffs(&whole[..target], &g[..gt.min(g.len())])?;
+        // The MTP engine's conv rings are the one region allowed to differ (the doc above).
+        let ring_only = name == "the MTP engine";
+        if let Some(bad) = d
+            .iter()
+            .find(|d| d.first.is_some() && !(ring_only && d.name.ends_with("delta ring")))
+        {
+            broken.push(format!(
+                "{name} after the prompt and {GEN} ids: {} differs from the engine with no draft's: {}",
+                bad.name,
+                describe(&d)
+            ));
+        }
+        println!(
+            "v_restore_serve [state reading]: {name} after the prompt and {GEN} ids against the \
+             engine with no draft: {} bytes ({gt} the target's); {}",
+            g.len(),
+            describe(&d)
+        );
+        let d = region_diffs(&prompt_only[..prompt_target], &o[..ot.min(o.len())])?;
+        if d.iter().any(|d| d.first.is_some()) {
+            broken.push(format!(
+                "{name} after the prompt call alone is not the engine with no draft's state: {}",
+                describe(&d)
+            ));
+        }
+        println!(
+            "v_restore_serve [state reading]: {name} after the prompt and 1 id (the prompt call alone) \
+             against the engine with no draft: {} bytes ({ot} the target's); {}",
+            o.len(),
+            describe(&d)
+        );
+    }
+    if broken.is_empty() {
+        Ok(())
+    } else {
+        Err(broken.join("; "))
+    }
+}
+
+/// The request that follows a restore: `p` = 0 is a decode step from `last`, else a prompt call of
+/// the `p` ids `ids_of_call` (`last` and the tail) and the steps after it.
+fn continue_from<W: DraftWindow<Session> + Send>(
+    e: &mut TargetEngine<Session, W>,
+    last: u32,
+    ids_of_call: &[u32],
+    p: usize,
+    what: &str,
+) -> Result<(Vec<u32>, Counts), String> {
+    if p == 0 {
+        decode_from(e, last, what)
+    } else {
+        serve_request(e, ids_of_call, &[], 0, what)
+    }
+}
+
 /// One drafted engine's round through a saved sequence, for a restoring request whose prompt call
 /// walks `p` ids (`p` = 0: no prompt call, the first decode step follows the restore): a fresh
 /// request over `prompt` that ends after `kept` ids (the picks are `plain_ids[..kept]`: the
@@ -603,7 +978,7 @@ fn restore_round<W: DraftWindow<Session> + Send>(
     prompt: &[u32],
     plain_ids: &[u32],
     (kept, p, tail): (usize, usize, &[u32]),
-    (plain_more, plain_state): (&[u32], &[u8]),
+    plain_more: &[u32],
     who: &str,
     probe: Probe<'_, W>,
 ) -> Result<(Counts, Counts, Counts, Counts), String> {
@@ -628,32 +1003,13 @@ fn restore_round<W: DraftWindow<Session> + Send>(
         .take(p)
         .collect();
     let go = |e: &mut TargetEngine<Session, W>, what: &str| {
-        if p == 0 {
-            decode_from(e, last, what)
-        } else {
-            serve_request(e, &ids_of_call, &[], 0, what)
-        }
+        continue_from(e, last, &ids_of_call, p, what)
     };
     let saved_draft = probe(e).map_err(|err| format!("{who}: before the save: {err}"))?;
     let mut bytes = Vec::new();
     let saved = e
         .save_state(&mut bytes)
         .map_err(|err| format!("{who}: the save: {err}"))?;
-    if kept == GEN && p == 0 {
-        // A side reading, not a clause: the drafted engine's target rows against the plain
-        // session's after the same ids, before any restore is in play. The verify pass writes
-        // its rows with the two-row kernels, the plain step with the one-row ones.
-        let n = plain_state.len().min(bytes.len());
-        let first = bytes[..n].iter().zip(plain_state).position(|(a, b)| a != b);
-        println!(
-            "v_restore_serve [side reading, no clause]: {who}: the drafted engine's state after the fresh \
-             request is {} bytes (the target's {} of them), the plain session's {}; the first byte \
-             that differs from the plain session's: {first:?}",
-            bytes.len(),
-            plain_state.len(),
-            plain_state.len()
-        );
-    }
     if saved.n_tokens != at {
         return Err(format!(
             "{who}: the save says {} positions; the sequence holds {at}",
@@ -728,6 +1084,393 @@ fn same_counts(who: &str, live: Counts, more: Counts) -> Result<(), String> {
     ))
 }
 
+/// The cases of the restore clauses: (ids the saved request kept, ids the restoring prompt call walks).
+/// The sizes of the restoring request's prompt call: none (a decode step follows the restore), the one
+/// id the saved sequence left waiting, the arena's rows (8) and one past them, and the whole tail. The
+/// sequence is saved after the whole `GEN` ids, or (the last two) right after the prompt call, when the
+/// draft's last unit is still in the prompt call's arena.
+fn walks(tail: usize) -> [(usize, usize); 7] {
+    [
+        (GEN, 0),
+        (GEN, 1),
+        (GEN, 8),
+        (GEN, 9),
+        (GEN, tail + 1),
+        (1, 0),
+        (1, 9),
+    ]
+}
+
+/// The plain session's runs the restore clauses hold the drafted engines to.
+struct Reference {
+    /// The prompt: a segment twice over, so the lookup's n-grams find the second lap in the first.
+    prompt: Vec<u32>,
+    tail: Vec<u32>,
+    /// The plain run's ids after the prompt.
+    plain_ids: Vec<u32>,
+    /// The plain session's state after that run, saved.
+    plain_state: Vec<u8>,
+    /// The plain run's ids after each of [`walks`]' extended sequences (a cold run of each).
+    plain_more: Vec<Vec<u32>>,
+}
+
+impl Reference {
+    fn walks(&self) -> [(usize, usize); 7] {
+        walks(self.tail.len())
+    }
+}
+
+/// The plain session's runs for the restore clauses, or the clause's SKIP verdict when the verify pass
+/// does not serve the file.
+fn reference(
+    device: &MetalDevice,
+    library: &Library,
+    path: &Path,
+) -> Result<Result<Reference, Verdict>, String> {
+    let seg = sets::prompt_ids(48)?;
+    let prompt = [seg.clone(), seg].concat();
+    let tail = sets::prompt_ids(20)?;
+    let mut reference = Session::open(device, library, path, CTX).map_err(says)?;
+    if let Err(e) = reference.verify_serves() {
+        return Ok(Err(Verdict::Skip(format!(
+            "the verify pass does not serve this file: {e}"
+        ))));
+    }
+    let plain_ids = plain(&mut reference, &prompt, PrefillMode::Batch)?;
+    let mut plain_state = Vec::new();
+    reference
+        .seq_bytes()
+        .ok_or("the session keeps no byte form of its sequence")?
+        .save(&mut plain_state)
+        .map_err(|e| e.to_string())?;
+    let mut plain_more = Vec::new();
+    for &(kept, p) in &walks(tail.len()) {
+        let mut extended = prompt.clone();
+        extended.extend(&plain_ids[..kept]);
+        extended.extend(&tail[..p.saturating_sub(1)]);
+        plain_more.push(plain(&mut reference, &extended, PrefillMode::Batch)?);
+    }
+    Ok(Ok(Reference {
+        prompt,
+        tail,
+        plain_ids,
+        plain_state,
+        plain_more,
+    }))
+}
+
+type LookupWindow = Speculative<Choosing<Lookup>, 2>;
+type MtpWindow = Speculative<Choosing<MtpDraft<Session>>, 2>;
+
+/// The session every restore clause serves through: batch prefill, host-fed steps.
+fn session_for_serve(
+    device: &MetalDevice,
+    library: &Library,
+    path: &Path,
+) -> Result<Session, String> {
+    let mut s = Session::open(device, library, path, CTX).map_err(says)?;
+    s.set_prefill(PrefillMode::Batch);
+    s.set_argmax_mode(StepMode::HostFed).map_err(says)?;
+    Ok(s)
+}
+
+/// The engine with no draft.
+fn plain_engine(
+    device: &MetalDevice,
+    library: &Library,
+    path: &Path,
+) -> Result<TargetEngine<Session>, String> {
+    let s = session_for_serve(device, library, path)?;
+    engine(s, serve::Undrafted, path)
+}
+
+/// The engine over the lookup draft behind the fixed-width chooser.
+fn lookup_engine(
+    device: &MetalDevice,
+    library: &Library,
+    path: &Path,
+) -> Result<TargetEngine<Session, LookupWindow>, String> {
+    let s = session_for_serve(device, library, path)?;
+    let window: LookupWindow = Speculative::new(
+        <Lookup as Chosen<Session>>::choosing_by(
+            Lookup::new(),
+            WidthMode::Fixed,
+            Lookup::RULE,
+            Wall::new(),
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    engine(s, window, path)
+}
+
+/// The engine over the MTP draft of `sidecar` behind the fixed-width chooser.
+fn mtp_engine(
+    device: &MetalDevice,
+    library: &Library,
+    path: &Path,
+    sidecar: &Path,
+) -> Result<TargetEngine<Session, MtpWindow>, String> {
+    let mut s = Session::open(device, library, path, CTX).map_err(says)?;
+    s.open_mtp(sidecar).map_err(says)?;
+    s.set_mtp_reading(HiddenRow::Post).map_err(says)?;
+    s.set_prefill(PrefillMode::Batch);
+    s.set_argmax_mode(StepMode::HostFed).map_err(says)?;
+    let window: MtpWindow = Speculative::new(
+        s.mtp_draft()
+            .map_err(says)?
+            .choosing(WidthMode::Fixed)
+            .map_err(|e| e.to_string())?,
+    );
+    engine(s, window, path)
+}
+
+/// One sequence saved by `from` and restored into `to` (another sequence on it first, so the restore has
+/// every row to put back), then the request that continues it on `to`: the draft kinds may differ, or
+/// one side may have none. Returns what the fresh request on `from` proposed and kept, the draft's
+/// word on `to` right after the restore (`Engine::draft_off`), and what the continuation on `to`
+/// proposed and kept. The ids of both requests are the plain run's: the continuation's are a cold run's.
+fn cross_round<A: DraftWindow<Session> + Send, B: DraftWindow<Session> + Send>(
+    from: &mut TargetEngine<Session, A>,
+    to: &mut TargetEngine<Session, B>,
+    r: &Reference,
+    (kept, p): (usize, usize),
+    cold: &[u32],
+    who: &str,
+) -> Result<(Counts, Option<&'static str>, Counts), String> {
+    let who = format!("{who}, saved after {kept} ids, a restoring prompt call of {p} ids");
+    let who = who.as_str();
+    from.reset().map_err(|e| format!("{who}: a reset: {e}"))?;
+    let what = format!("{who}: a fresh request");
+    let (ids, fresh) = serve_request_n(from, &r.prompt, &[], 0, kept, &what)?;
+    same(&ids, &r.plain_ids[..kept], &what)?;
+    let at = r.prompt.len() + kept - 1;
+    let mut bytes = Vec::new();
+    let saved = from
+        .save_state(&mut bytes)
+        .map_err(|e| format!("{who}: the save: {e}"))?;
+    if saved.n_tokens != at {
+        return Err(format!(
+            "{who}: the save says {} positions; the sequence holds {at}",
+            saved.n_tokens
+        ));
+    }
+    to.reset().map_err(|e| format!("{who}: a reset: {e}"))?;
+    let other: Vec<u32> = r.prompt.iter().map(|&t| t + 1).collect();
+    serve_request(to, &other, &[], 0, &format!("{who}: another sequence"))?;
+    let restored = to
+        .restore_state(&mut bytes.as_slice())
+        .map_err(|e| format!("{who}: the restore: {e}"))?;
+    if restored.n_tokens != at || to.target().pos() as usize != at {
+        return Err(format!(
+            "{who}: the restore says {} positions and the target stands at {}; the saved sequence \
+             held {at}",
+            restored.n_tokens,
+            to.target().pos()
+        ));
+    }
+    let off = to.draft_off();
+    let last = r.plain_ids[kept - 1];
+    let ids_of_call: Vec<u32> = std::iter::once(last)
+        .chain(r.tail.iter().copied())
+        .take(p)
+        .collect();
+    let what = format!("{who}: the request that continues the restored sequence");
+    let (ids, more) = continue_from(to, last, &ids_of_call, p, &what)?;
+    same(&ids, cold, &what)?;
+    Ok((fresh, off, more))
+}
+
+/// What `v_restore_to_plain` and `v_restore_from_plain` print for a case.
+fn cross_cell((kept, p): (usize, usize), fresh: Counts, off: Option<&str>, more: Counts) -> String {
+    format!(
+        "{kept}+{p}: fresh {}/{}, draft after the restore {off:?}, continuation {}/{}",
+        fresh.accepted, fresh.proposed, more.accepted, more.proposed
+    )
+}
+
+/// `v_restore_to_plain`: a state a drafted engine saved (its bytes carry the draft's side) restored on
+/// a server with no draft: the continuation's picks are a cold run's. The side is read past by the
+/// target's own restore and dropped, never taken for target bytes. Over the lookup on any row the verify
+/// pass serves and over the MTP draft where `--mtp` names the sidecar of the `qwen38d` row.
+pub fn v_restore_to_plain(
+    device: &MetalDevice,
+    library: &Library,
+    path: &Path,
+    sidecar: Option<&Path>,
+) -> Clause {
+    let r = match reference(device, library, path)? {
+        Ok(r) => r,
+        Err(skip) => return Ok(skip),
+    };
+    let mut to = plain_engine(device, library, path)?;
+    let mut lines = Vec::new();
+    let mut from = lookup_engine(device, library, path)?;
+    let mut cells = Vec::new();
+    for (&case, cold) in r.walks().iter().zip(&r.plain_more) {
+        let (fresh, off, more) = cross_round(
+            &mut from,
+            &mut to,
+            &r,
+            case,
+            cold,
+            "lookup server to a plain one",
+        )?;
+        if more.proposed != 0 || off.is_some() {
+            return Err(format!(
+                "lookup server to a plain one, case {case:?}: the plain engine proposed {} ids and \
+                 says its draft is {off:?}",
+                more.proposed
+            ));
+        }
+        cells.push(cross_cell(case, fresh, off, more));
+    }
+    lines.push(format!(
+        "from the lookup (kept/proposed): {}",
+        cells.join("; ")
+    ));
+    drop(from);
+    match sidecar {
+        Some(sidecar) if ROWS.contains(&row::current().name) => {
+            let mut from = mtp_engine(device, library, path, sidecar)?;
+            let mut cells = Vec::new();
+            for (&case, cold) in r.walks().iter().zip(&r.plain_more) {
+                let (fresh, off, more) = cross_round(
+                    &mut from,
+                    &mut to,
+                    &r,
+                    case,
+                    cold,
+                    "MTP server to a plain one",
+                )?;
+                if more.proposed != 0 || off.is_some() {
+                    return Err(format!(
+                        "MTP server to a plain one, case {case:?}: the plain engine proposed {} ids \
+                         and says its draft is {off:?}",
+                        more.proposed
+                    ));
+                }
+                cells.push(cross_cell(case, fresh, off, more));
+            }
+            lines.push(format!(
+                "from the MTP draft (kept/proposed): {}",
+                cells.join("; ")
+            ));
+        }
+        _ => lines.push(format!(
+            "from the MTP draft: SKIP, not run: row {} with {} (named by --mtp SIDECAR)",
+            row::current().name,
+            if sidecar.is_some() {
+                "a sidecar named, a row the sidecar is not made for"
+            } else {
+                "no sidecar named"
+            }
+        )),
+    }
+    Ok(Verdict::Noted(format!(
+        "a sequence a drafted engine saved (the draft's side behind the target's bytes) restored on a \
+         plain engine continues with a cold run's {GEN} ids, for the cases (ids the saved request kept, \
+         ids the restoring prompt call walks) {:?}, and the plain engine proposes nothing: {}",
+        r.walks(),
+        lines.join("; ")
+    )))
+}
+
+/// `v_restore_from_plain`: a state a plain engine saved (no side) restored on a server that drafts: the
+/// continuation's picks are a cold run's, the MTP draft says it is off for the reason `no-side`
+/// until a request starts at position 0 (and then drafts again), the lookup's context refills from the
+/// ids fed after the restore.
+pub fn v_restore_from_plain(
+    device: &MetalDevice,
+    library: &Library,
+    path: &Path,
+    sidecar: Option<&Path>,
+) -> Clause {
+    let r = match reference(device, library, path)? {
+        Ok(r) => r,
+        Err(skip) => return Ok(skip),
+    };
+    let mut from = plain_engine(device, library, path)?;
+    let mut lines = Vec::new();
+    let mut to = lookup_engine(device, library, path)?;
+    let mut cells = Vec::new();
+    for (&case, cold) in r.walks().iter().zip(&r.plain_more) {
+        let (fresh, off, more) = cross_round(
+            &mut from,
+            &mut to,
+            &r,
+            case,
+            cold,
+            "plain server to a lookup one",
+        )?;
+        cells.push(cross_cell(case, fresh, off, more));
+    }
+    lines.push(format!(
+        "to the lookup (kept/proposed): {}",
+        cells.join("; ")
+    ));
+    drop(to);
+    match sidecar {
+        Some(sidecar) if ROWS.contains(&row::current().name) => {
+            let mut to = mtp_engine(device, library, path, sidecar)?;
+            let mut cells = Vec::new();
+            for (&case, cold) in r.walks().iter().zip(&r.plain_more) {
+                let (fresh, off, more) = cross_round(
+                    &mut from,
+                    &mut to,
+                    &r,
+                    case,
+                    cold,
+                    "plain server to an MTP one",
+                )?;
+                if off != Some("no-side") || more.proposed != 0 {
+                    return Err(format!(
+                        "plain server to an MTP one, case {case:?}: the draft says {off:?} right after \
+                         the restore and the continuation proposed {} ids; a state with no side leaves \
+                         the draft off for `no-side`",
+                        more.proposed
+                    ));
+                }
+                cells.push(cross_cell(case, fresh, off, more));
+            }
+            // A request that starts at position 0 on the same engine drafts again.
+            to.reset().map_err(|e| format!("a reset: {e}"))?;
+            let (ids, again) =
+                serve_request(&mut to, &r.prompt, &[], 0, "the request after a reset")?;
+            same(&ids, &r.plain_ids, "the request after a reset")?;
+            if again.proposed == 0 || to.draft_off().is_some() {
+                return Err(format!(
+                    "plain server to an MTP one: the request after a reset proposed {} ids and the \
+                     draft says {:?}; a request from position 0 drafts again",
+                    again.proposed,
+                    to.draft_off()
+                ));
+            }
+            lines.push(format!(
+                "to the MTP draft (kept/proposed): {}; after a reset {}/{}",
+                cells.join("; "),
+                again.accepted,
+                again.proposed
+            ));
+        }
+        _ => lines.push(format!(
+            "to the MTP draft: SKIP, not run: row {} with {} (named by --mtp SIDECAR)",
+            row::current().name,
+            if sidecar.is_some() {
+                "a sidecar named, a row the sidecar is not made for"
+            } else {
+                "no sidecar named"
+            }
+        )),
+    }
+    Ok(Verdict::Noted(format!(
+        "a sequence a plain engine saved (no draft side) restored on a drafted engine continues with a \
+         cold run's {GEN} ids, for the cases (ids the saved request kept, ids the restoring prompt call \
+         walks) {:?}: {}",
+        r.walks(),
+        lines.join("; ")
+    )))
+}
+
 /// `v_restore_serve`: the server's engine over a draft takes a saved sequence back
 /// (`Engine::restore_state`, what a slot file restore, a cache file load and the host cache run)
 /// and serves the plain run's ids after it, the draft proposing again.
@@ -754,61 +1497,22 @@ pub fn v_restore_serve(
     path: &Path,
     sidecar: Option<&Path>,
 ) -> Clause {
-    // The prompt twice over: the lookup's n-grams find the second lap in the first.
-    let seg = sets::prompt_ids(48)?;
-    let prompt = [seg.clone(), seg].concat();
-    let tail = sets::prompt_ids(20)?;
-    let mut reference = Session::open(device, library, path, CTX).map_err(says)?;
-    if let Err(e) = reference.verify_serves() {
-        return Ok(Verdict::Skip(format!(
-            "the verify pass does not serve this file: {e}"
-        )));
-    }
-    let plain_ids = plain(&mut reference, &prompt, PrefillMode::Batch)?;
-    let mut plain_state = Vec::new();
-    reference
-        .seq_bytes()
-        .ok_or("the session keeps no byte form of its sequence")?
-        .save(&mut plain_state)
-        .map_err(|e| e.to_string())?;
-    // The sizes of the restoring request's prompt call: none (a decode step follows the restore),
-    // the one id the saved sequence left waiting, the arena's rows (8) and one past them, and the
-    // whole tail. The plain run's ids after each.
-    // The sequence is saved after the whole `GEN` ids, or (the last two) right after the prompt
-    // call, when the draft's last unit is still in the prompt call's arena.
-    let walks = [
-        (GEN, 0),
-        (GEN, 1),
-        (GEN, 8),
-        (GEN, 9),
-        (GEN, tail.len() + 1),
-        (1, 0),
-        (1, 9),
-    ];
-    let mut plain_more = Vec::new();
-    for &(kept, p) in &walks {
-        let mut extended = prompt.clone();
-        extended.extend(&plain_ids[..kept]);
-        extended.extend(&tail[..p.saturating_sub(1)]);
-        plain_more.push(plain(&mut reference, &extended, PrefillMode::Batch)?);
-    }
-    drop(reference);
-
+    let r = match reference(device, library, path)? {
+        Ok(r) => r,
+        Err(skip) => return Ok(skip),
+    };
+    state_readings(device, library, path, sidecar, &r)?;
+    let Reference {
+        prompt,
+        tail,
+        plain_ids,
+        plain_more,
+        ..
+    } = r;
+    let walks = walks(tail.len());
     let mut lines = Vec::new();
-    let mut s = Session::open(device, library, path, CTX).map_err(says)?;
-    s.set_prefill(PrefillMode::Batch);
-    s.set_argmax_mode(StepMode::HostFed).map_err(says)?;
-    let window: Speculative<_, 2> = Speculative::new(
-        <Lookup as Chosen<Session>>::choosing_by(
-            Lookup::new(),
-            WidthMode::Fixed,
-            Lookup::RULE,
-            Wall::new(),
-        )
-        .map_err(|e| e.to_string())?,
-    );
-    let mut e = engine(s, window, path)?;
-    let lookup_probe = |e: &TargetEngine<Session, Speculative<Choosing<Lookup>, 2>>| {
+    let mut e = lookup_engine(device, library, path)?;
+    let lookup_probe = |e: &TargetEngine<Session, LookupWindow>| {
         // The context the window holds of the sequence: the ids the target has run.
         let ctx = e.window().draft().draft().context();
         let pos = e.target().pos() as usize;
@@ -828,7 +1532,7 @@ pub fn v_restore_serve(
             &prompt,
             &plain_ids,
             (kept, p, &tail),
-            (more_ids, &plain_state),
+            more_ids,
             "over the lookup",
             &lookup_probe,
         )?;
@@ -864,29 +1568,17 @@ pub fn v_restore_serve(
     let name = row::current().name;
     match sidecar {
         Some(sidecar) if ROWS.contains(&name) => {
-            let mut s = Session::open(device, library, path, CTX).map_err(says)?;
-            s.open_mtp(sidecar).map_err(says)?;
-            s.set_mtp_reading(HiddenRow::Post).map_err(says)?;
-            s.set_prefill(PrefillMode::Batch);
-            s.set_argmax_mode(StepMode::HostFed).map_err(says)?;
-            let window: Speculative<_, 2> = Speculative::new(
-                s.mtp_draft()
-                    .map_err(says)?
-                    .choosing(WidthMode::Fixed)
-                    .map_err(|e| e.to_string())?,
-            );
-            let mut e = engine(s, window, path)?;
-            let mtp_probe =
-                |e: &TargetEngine<Session, Speculative<Choosing<MtpDraft<Session>>, 2>>| {
-                    // What the draft holds of the sequence between two calls: the rows waiting for
-                    // its next walk (or why it proposes nothing) and the positions its store holds.
-                    let draft = e.window().draft().draft();
-                    Ok(format!(
-                        "{:?} with {} positions of store",
-                        draft.park(),
-                        Host::held(e.target()).map_err(|err| err.to_string())?
-                    ))
-                };
+            let mut e = mtp_engine(device, library, path, sidecar)?;
+            let mtp_probe = |e: &TargetEngine<Session, MtpWindow>| {
+                // What the draft holds of the sequence between two calls: the rows waiting for
+                // its next walk (or why it proposes nothing) and the positions its store holds.
+                let draft = e.window().draft().draft();
+                Ok(format!(
+                    "{:?} with {} positions of store",
+                    draft.park(),
+                    Host::held(e.target()).map_err(|err| err.to_string())?
+                ))
+            };
             let mut cells = Vec::new();
             for (&(kept, p), more_ids) in walks.iter().zip(&plain_more) {
                 let (fresh, live, more, again) = restore_round(
@@ -894,7 +1586,7 @@ pub fn v_restore_serve(
                     &prompt,
                     &plain_ids,
                     (kept, p, &tail),
-                    (more_ids, &plain_state),
+                    more_ids,
                     "over the MTP draft",
                     &mtp_probe,
                 )?;
@@ -949,7 +1641,9 @@ pub fn v_restore_serve(
          after the restore; the draft stands where the saved one did and proposes and keeps what \
          the live continuation of the sequence does, the state after the continuation is the live \
          one's (the draft's side in it), and the request after one more reset picks the plain ids \
-         again: {}",
+         again; the target bytes of a drafted engine's state are the engine with no draft's, which \
+         are the plain session's with the prompt's last id run as a step (the MTP draft's conv \
+         rings aside, `state_readings`): {}",
         prompt.len() + GEN - 1,
         prompt.len(),
         lines.join("; ")

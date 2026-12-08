@@ -76,7 +76,7 @@
 //!   (`resident.rs`): the set holds every byte the open and the first pass
 //!   allocated, and a submit after an idle gap renews its request once.
 //!
-//! - `v_forced`, `v_count`, `v_segments`, `v_lookup`, `v_mtp`, `v_mtp_serve`, `v_mtp_point`, `v_lookup_serve`, `v_restore_serve`, `v_cut`, `v_refused`: the verify
+//! - `v_forced`, `v_count`, `v_segments`, `v_lookup`, `v_mtp`, `v_mtp_serve`, `v_mtp_point`, `v_lookup_serve`, `v_restore_serve`, `v_restore_to_plain`, `v_restore_from_plain`, `v_cut`, `v_refused`: the verify
 //!   pass of two rows (`Session::verify_rows`) and the commit that keeps the first rows
 //!   of it (`verify.rs`): each row is the bits of the plain step at its position, a
 //!   verify is one command buffer and one wait with the groups, dispatches and barriers
@@ -508,7 +508,7 @@ pub fn main() -> ExitCode {
         println!("{GATE}: {name} takes a value");
         return ExitCode::from(64);
     }
-    const NAMES: [&str; 34] = [
+    const NAMES: [&str; 36] = [
         "d_count",
         "e_token_id",
         "b_chain",
@@ -540,6 +540,8 @@ pub fn main() -> ExitCode {
         "v_cut",
         "v_refused",
         "v_restore_serve",
+        "v_restore_to_plain",
+        "v_restore_from_plain",
         "k_cache",
         "k_cache_lookup",
         "k_cache_mtp",
@@ -737,6 +739,12 @@ pub fn main() -> ExitCode {
                 "v_refused" => verify::v_refused(&mut session),
                 "v_restore_serve" => {
                     serve::v_restore_serve(&device, library, &path, sidecar.as_deref())
+                }
+                "v_restore_to_plain" => {
+                    serve::v_restore_to_plain(&device, library, &path, sidecar.as_deref())
+                }
+                "v_restore_from_plain" => {
+                    serve::v_restore_from_plain(&device, library, &path, sidecar.as_deref())
                 }
                 "k_cache" => cache::k_cache_row(&device, library, &path),
                 "k_cache_lookup" => cache::k_cache_lookup(&device, library, &path),

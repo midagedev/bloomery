@@ -157,6 +157,11 @@ impl Mock {
         &self.calls
     }
 
+    /// The ids the mock holds, a verify's pending rows included.
+    pub(crate) fn history(&self) -> &[u32] {
+        &self.history
+    }
+
     /// The greedy token after the history: an order-two chain over five ids
     /// whose rule flips every seven positions, so a lookup both hits and
     /// misses.
@@ -210,7 +215,7 @@ impl Mock {
 }
 
 /// [`Mock`]'s next token after a history of `n` ids ending `b`, `a`.
-fn rule(n: usize, a: u32, b: u32) -> u32 {
+pub(crate) fn rule(n: usize, a: u32, b: u32) -> u32 {
     (a * 3 + b + u32::from((n / 7) % 2 == 1)) % 5
 }
 

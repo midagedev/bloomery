@@ -3112,6 +3112,12 @@ fn slots(state: &State) -> Value {
                 m.insert("state".into(), json!(i32::from(busy)));
                 m.insert("is_processing".into(), json!(busy));
                 m.insert("n_past".into(), json!(s.n_past));
+                if let Some(why) = s.draft_why {
+                    // The engine's draft is off for what the slot holds (ours): until a request
+                    // that starts at position 0, and on in every state a save writes from it.
+                    m.insert("draft".into(), json!("off"));
+                    m.insert("draft_why".into(), json!(why));
+                }
                 if let Some(t) = turns.as_ref().and_then(|t| t.get(id)) {
                     m.insert("turn".into(), json!(t.as_str()));
                 }

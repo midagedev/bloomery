@@ -561,6 +561,25 @@ pub trait Engine: Send {
         let _ = (state, n_tokens);
         Err(StateError::Unsupported("a cache file entry"))
     }
+    /// Why the engine's draft proposes nothing for the sequence the selected slot holds, as a
+    /// word (`no-side`, `other-kind`, `saved-off`, `cut`, `logits-row`, `image`, `no-join`): the
+    /// state put back carried no draft side, a side of another kind or one saved with the draft
+    /// off, or a call after it left the draft behind. `None` when it drafts, and for an engine
+    /// with no draft that can be off (the default). It is the engine's state, which a save carries
+    /// on to the states it writes: `/slots` and each request's `timings` say it.
+    fn draft_off(&self) -> Option<&'static str> {
+        None
+    }
+    /// Whether [`Engine::read_saved`] takes the bytes [`Engine::save_state`] writes, so that a state
+    /// file can be read to host memory and held against the engine before anything of the engine
+    /// changes. `POST /slots/N?action=restore` then reads the file's engine part to memory
+    /// (transiently one copy of the state), has it checked, and restores from the checked bytes:
+    /// every refusal of the bytes, the draft's side and the trailer's included, leaves the slot as
+    /// it was. An engine that does not (the default) is streamed from the file, and a refusal after
+    /// its first byte leaves the slot empty.
+    fn reads_saved(&self) -> bool {
+        false
+    }
     /// Returns the engine's adaptive expert residency to the placement it
     /// loaded with, the sequence left as it stands: the one explicit call a
     /// runner makes before a timed request (`POST /residency/reset`); no
