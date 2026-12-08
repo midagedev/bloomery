@@ -1187,8 +1187,26 @@ pub fn run(
             let file = ModelFile::open(&path).map_err(|e| e.to_string())?;
             Session::open(&device, library, &file, CTX).map_err(|e| e.to_string())
         };
+        let long = |s: &Session| {
+            let (window, ring) = (s.checked().window, s.checked().ring_rows);
+            (
+                ring + cache::PAST_RING,
+                format!("a ring of {ring} rows over a window of {window}"),
+            )
+        };
+        let identity =
+            |s: &Session| bloomery_metal::agent::cacheid::identity_of(&path, CTX, s.vocab_cut(), s);
+        let seat = cache::Seat {
+            open: &open,
+            head_rows: &|s: &Session| s.vocab_cut(),
+            identity: &identity,
+            what: "the e2e inkling2 cache",
+            lengths: &[cache::SHORT],
+            long: &long,
+            recurrent: true,
+        };
         let result = match &pinned {
-            Ok(p) => cache::k_cache(&open, &path, CTX, &p.ids),
+            Ok(p) => cache::k_cache(&seat, &path, CTX, &p.ids),
             Err(e) => Err(e.clone()),
         };
         report.clause("k_cache", result);

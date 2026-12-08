@@ -6,7 +6,7 @@ not edit it by hand. `python3 tools/support.py render` rewrites it, and `python3
 tools/support.py check` fails when it is stale. `bloomery-serve --support` prints the same
 table without reading a model.
 
-24 rows, 528 cells: 218 yes, 141 n/a, 169 no.
+24 rows, 528 cells: 221 yes, 141 n/a, 166 no.
 
 ## How to read it
 
@@ -76,9 +76,9 @@ table without reading a model.
 | Inkling 2 Small, Inkling 2 Mini (`--model inkling2`) | no [32] | yes | no [34] | no [35] | yes | yes |
 | Amazon Ergo (`--model ergo`) | no [32] | no [45] | no [34] | no [35] | yes | n/a [36] |
 | DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`) | no [46] | n/a [47] | no [48] | no [48] | yes | n/a [49] |
-| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`) | no [50] | yes | no [51] | no [51] | yes | n/a [52] |
-| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | no [50] | yes | no [51] | no [51] | yes | n/a [52] |
-| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [52] |
+| Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [50] |
+| Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`) | no [51] | yes | no [52] | no [52] | yes | n/a [50] |
+| Inkling 2 Mini, on a Mac (`bloomery-serve-metal`) | yes | yes | yes | yes | yes | n/a [50] |
 
 ### Requests
 
@@ -215,8 +215,8 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 - **Inkling 2 Small, Inkling 2 Mini (`--model inkling2`)**, 6 missing: Spark node [13], Parallel slots [66], Prompt cache [32], Slot files [34], Cache files [35], Draft under sampling [2]
 - **Amazon Ergo (`--model ergo`)**, 12 missing: Spark node [13], Expert stream [3], Residency [19], Prompt stream [6], Checkpoints [45], Block draft [7], Lookup draft [8], Parallel slots [67], K/V floor [5], Prompt cache [32], Slot files [34], Cache files [35]
 - **DeepSeek-V2-Lite-Chat (and other DeepSeek-V2 files, on the CPU alone) (`--model host`)**, 6 missing: Block draft [7], Lookup draft [8], Parallel slots [68], Prompt cache [46], Slot files [48], Cache files [48]
-- **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`)**, 8 missing: Block draft [25], Parallel slots [69], Context fit [24], Images [56], Prompt cache [50], Slot files [51], Cache files [51], Draft under sampling [26]
-- **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**, 8 missing: MTP draft [27], Block draft [25], Lookup draft [28], Parallel slots [69], Context fit [24], Prompt cache [50], Slot files [51], Cache files [51]
+- **Qwen3.8-27B, Ornith-1.5-35B-A3B, MiniCPM-V 4.7 35B-A3B, Sage-A1.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B-Instruct, Qwen3-30B-A3B-Instruct-2507, LFM3-1.7B, on a Mac (`bloomery-serve-metal`)**, 5 missing: Block draft [25], Parallel slots [69], Context fit [24], Images [56], Draft under sampling [26]
+- **Qwen4-35B-A3B, on a Mac (`bloomery-serve-metal`)**, 8 missing: MTP draft [27], Block draft [25], Lookup draft [28], Parallel slots [69], Context fit [24], Prompt cache [51], Slot files [52], Cache files [52]
 - **Inkling 2 Mini, on a Mac (`bloomery-serve-metal`)**, 5 missing: Block draft [25], Lookup draft [29], Parallel slots [69], Context fit [24], Images [57]
 
 ## Notes
@@ -270,9 +270,9 @@ The block draft (`BLOOMERY_DRAFT=dspark`) holds one sequence's window on its own
 47. MLA latent K/V only, no window or recurrent state: a prefix is its K/V rows
 48. the host seat takes no --slot-save-path: the start refuses it by name (it runs no prompt cache)
 49. no card: the host engine holds no K/V room to give back
-50. the session keeps no byte form of its sequence (runtime::seqbytes::SeqBytes; Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --cache-ram by name (agent::fit::of_path before the fetch, agent::flags::hold_cache at the open); the Inkling 2 session has one
-51. the session keeps no byte form of its sequence (Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --slot-save-path by name (agent::fit::of_path before the fetch, Args::refuse_slot_files at the open)
-52. one pool of unified memory: no K/V room past a floor, so no room is given back
+50. one pool of unified memory: no K/V room past a floor, so no room is given back
+51. the session keeps no byte form of its sequence (runtime::seqbytes::SeqBytes; Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --cache-ram by name (agent::fit::of_path before the fetch, agent::flags::hold_cache at the open); the Inkling 2 session has one
+52. the session keeps no byte form of its sequence (Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --slot-save-path by name (agent::fit::of_path before the fetch, Args::refuse_slot_files at the open)
 53. Qwen3-30B-A3B has no image input: the qwen3 seat refuses --mmproj for its files by name
 54. no vision tower in crates/vision/src/arch reads this family's checkpoint
 55. crates/vision reads the RADIO tower (nemotron_omni projector); the nemotron seat takes no --mmproj

@@ -1,6 +1,7 @@
 //! The session core: what every family's session on this backend shares —
 //! the lane algebra of a recurrent state ([`lanes`]) and the room rule that
-//! holds a load to the device's free bytes ([`room`]) on every OS; and, on
+//! holds a load to the device's free bytes ([`room`]) and the parts of a family's sequence byte
+//! form they share ([`seqform`]) on every OS; and, on
 //! macOS, the step vocabulary and its clock ([`clock`]), the pass's
 //! command-buffer machinery and vocabulary ([`pass`]), the prompt machinery over
 //! the [`prompt`] family seam, the greedy generation loop ([`generate`]),
@@ -16,6 +17,7 @@
 
 pub mod lanes;
 pub mod room;
+pub mod seqform;
 
 #[cfg(target_os = "macos")]
 pub mod clock;

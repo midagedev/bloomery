@@ -547,9 +547,9 @@ cell	qwen35moe	metal	ctx	missing	unset, the cache holds at most 32768 rows; --ct
 cell	qwen35moe	metal	ctx_floor	na	one pool of unified memory: every weight is resident, there is no host tier	
 cell	qwen35moe	metal	tools	attached	crates/metal/src/bin/bloomery_serve_metal.rs	ChatSurface::read(
 cell	qwen35moe	metal	images	missing	--mmproj takes qwen4exp files only (metal/src/arch/mod.rs DEFAULT image: false)	
-cell	qwen35moe	metal	prompt_cache	missing	the session keeps no byte form of its sequence (runtime::seqbytes::SeqBytes; Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --cache-ram by name (agent::fit::of_path before the fetch, agent::flags::hold_cache at the open); the Inkling 2 session has one	
-cell	qwen35moe	metal	slot_file	missing	the session keeps no byte form of its sequence (Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --slot-save-path by name (agent::fit::of_path before the fetch, Args::refuse_slot_files at the open)	
-cell	qwen35moe	metal	cache_file	missing	the session keeps no byte form of its sequence (Target::seq_bytes is None, arch::Takes::cache is false), so the start refuses --slot-save-path by name (agent::fit::of_path before the fetch, Args::refuse_slot_files at the open)	
+cell	qwen35moe	metal	prompt_cache	attached	crates/metal/src/arch/qwen3moe/target.rs	fn seq_bytes_mut(&mut self) -> Option<&mut dyn runtime::seqbytes::SeqBytes>
+cell	qwen35moe	metal	slot_file	attached	crates/metal/src/arch/qwen3moe/target.rs	fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>
+cell	qwen35moe	metal	cache_file	attached	crates/metal/src/arch/qwen3moe/target.rs	fn seq_bytes(&self) -> Option<&dyn runtime::seqbytes::SeqBytes>
 cell	qwen35moe	metal	kv_share	na	the Mac server runs one slot over one pool of memory: there is no second slot to share with	
 cell	qwen35moe	metal	draft_sampled	missing	a request that samples reads the logits row, which leaves the draft off until the next reset (bloomery_serve_metal.rs)	
 cell	qwen35moe	metal	giveback	na	one pool of unified memory: no K/V room past a floor, so no room is given back	

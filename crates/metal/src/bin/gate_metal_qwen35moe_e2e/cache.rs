@@ -1,9 +1,14 @@
-//! `k_cache` (the `inkling2` row): the server over the Inkling 2 session keeps a prompt cache, read
-//! through its HTTP surface as a client reads it (an in-process `serve::Server` on a loopback port,
-//! `POST /completion` of ids, greedy). Every cache number below is the server's own answer
+//! `k_cache` (the `inkling2` row and the qwen rows): the server over a session keeps a prompt cache,
+//! read through its HTTP surface as a client reads it (an in-process `serve::Server` on a loopback
+//! port, `POST /completion` of ids, greedy). Every cache number below is the server's own answer
 //! (`timings.cache_n`, `timings.prompt_n`, `GET /cache`), never the clause's count of what it did.
+//! The clause is the one text of both rows: a row hands it a [`Seat`] (how to open its session, the
+//! identity of its files, the lengths of the sequences to walk and whether it holds a recurrent
+//! store), and what differs between the rows is read off the seat, never copied.
 //!
-//! The run, on one server:
+//! The run, on one server (steps 1 to 7 once for each length the seat names: the qwen rows walk
+//! three lengths a position apart, so that a gated delta layer's state is saved and restored from
+//! each of its three lanes):
 //! 1. request A, a prompt of the pin's ids repeated: a cold slot, so `cache_n` 0, and the picks are
 //!    the plain session's;
 //! 2. the file of A's sequence is saved (`POST /cache/save`, slot 0);
@@ -27,9 +32,10 @@
 //!    takes the slot and leaves its own checkpoints in the session; `deep1` restored (a restore
 //!    resets the session first, so X's checkpoints go) and saved again as `deep2`, whose bytes
 //!    equal `deep1`'s;
-//! 9. request R, P's ids and one that is not P's pick: it shares P's ids with the restored slot
-//!    and no checkpoint is left to cut back to, so it prompts every id (`cache_n` 0) to the plain
-//!    session's picks;
+//! 9. request R, P's ids and one that is not P's pick: it shares P's ids with the restored slot.
+//!    Where the session holds a recurrent store no checkpoint is left to cut back to, so it
+//!    prompts every id (`cache_n` 0); where it holds none, the slot is cut to P's ids and R prompts
+//!    the one (`cache_n` P's ids). Either way to the plain session's picks;
 //! 10. `deep1` restored again and request Q, P's ids and picks and a tail: it keeps the whole
 //!    restored sequence (`cache_n` its positions, `prompt_n` the tail) to the plain session's
 //!    picks.
@@ -43,8 +49,9 @@
 //! session leaves X's checkpoint at P's length, which R cuts back to (`cache_n` P's length, not
 //! 0, and picks off the plain session's); a window of `window - 2` keys, a wrap run dropped, or a
 //! restore that reads another row than a save took reads in step 8's byte comparison and in Q's
-//! picks. The byte form's own checks (every header field, `peek` on every cut, the rows of every
-//! position) are Mac unit tests (`arch/inkling2/state.rs`).
+//! picks; a delta state read from another lane than the one a save took reads in C's picks. The
+//! byte forms' own checks (every header field, `peek` on every cut, the rows of every position)
+//! are Mac unit tests (`arch/inkling2/state.rs`, `arch/qwen3moe/session/state.rs`).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -54,10 +61,13 @@ use std::time::Duration;
 
 use bloomery_device::conformance::{Clause, Verdict};
 use bloomery_metal::agent::cacheid;
-use bloomery_metal::arch::inkling2::Session as InkSession;
+use bloomery_metal::arch::qwen3moe::session::Session;
+use bloomery_metal::device::MetalDevice;
+use bloomery_metal::library::Library;
 use model_hf::ModelFile;
 use runtime::{Target, Want};
 use serde_json::{Value, json};
+use serve::cachefile::Identity;
 use serve::flag::ApiKeys;
 use serve::listener::Listener;
 use serve::sampling::sampler_factory;
@@ -71,8 +81,7 @@ const GEN: usize = 16;
 /// fixture, with room to spare.
 const BUDGET: u64 = 512 << 20;
 
-/// The file the clause saves A's sequence to, and the name inside it.
-const FILE: &str = "warm";
+/// The name inside the file the clause saves A's sequence to (the file's own name is the case's).
 const NAME: &str = "a-seq";
 
 /// How long a request may take before the clause calls the server hung.
@@ -80,7 +89,7 @@ const WAIT: Duration = Duration::from_secs(900);
 
 /// The plain session's greedy run as the server runs a request from the cache's end: the prompt
 /// call of every id but the last, then a step each, `n` picks.
-fn plain(s: &mut InkSession, ids: &[u32], n: usize) -> Result<Vec<u32>, String> {
+fn plain<T: Target>(s: &mut T, ids: &[u32], n: usize) -> Result<Vec<u32>, String> {
     let (&last, run) = ids.split_last().ok_or("a request of no ids")?;
     if !run.is_empty() {
         Target::prompt(s, run, Want::Argmax).map_err(|e| e.to_string())?;
@@ -309,24 +318,45 @@ fn files_equal(dir: &Path, names: (&str, &str), positions: u64, what: &str) -> R
     Ok(())
 }
 
+/// What the clause asks of a row besides [`Target`]: the row hands it one, and everything a row
+/// differs in is read from it.
+pub struct Seat<'a, T> {
+    /// A fresh session on each call.
+    pub open: &'a dyn Fn() -> Result<T, String>,
+    /// The rows the session's head writes: the vocabulary's count.
+    pub head_rows: &'a dyn Fn(&T) -> usize,
+    /// What a cache file of this session belongs to ([`serve::cachefile::Identity`]).
+    pub identity: &'a dyn Fn(&T) -> Result<Identity, String>,
+    /// What the server's engine is called.
+    pub what: &'static str,
+    /// The ids of request A, one case each: lengths a position apart so that a delta state is
+    /// saved and restored from each lane it can stand in.
+    pub lengths: &'a [usize],
+    /// The ids of the long sequence P and what makes that length ("a ring of 11 rows over a window
+    /// of 4096"), read off the session the clause opens first and named in its refusal when the
+    /// cache cannot hold it.
+    pub long: &'a dyn Fn(&T) -> (usize, String),
+    /// Whether the session holds a recurrent store: where it does, a request that diverges inside
+    /// a restored sequence has no checkpoint to cut back to and prompts every id.
+    pub recurrent: bool,
+}
+
 /// A server over a fresh session on a loopback port, with the cache budget and `dir` for files.
-fn start(
-    open: &dyn Fn() -> Result<InkSession, String>,
-    path: &Path,
-    ctx: usize,
-    dir: &Path,
-) -> Result<SocketAddr, String> {
-    let s = open()?;
-    let head_rows = s.vocab_cut();
+fn start<T>(seat: &Seat<'_, T>, path: &Path, dir: &Path) -> Result<SocketAddr, String>
+where
+    T: Target + Send + 'static,
+{
+    let s = (seat.open)()?;
+    let head_rows = (seat.head_rows)(&s);
     let file = ModelFile::open(path).map_err(|e| e.to_string())?;
     let vocab = Arc::new(Vocab::new(file.tokenizer().map_err(|e| e.to_string())?)?);
     drop(file);
-    let identity = cacheid::identity_of(path, ctx, head_rows, &s)?;
+    let identity = (seat.identity)(&s)?;
     let engine = TargetEngine::new(
         s,
         head_rows,
         vocab,
-        "the e2e inkling2 cache".into(),
+        seat.what.into(),
         EngineProps {
             cache_identity: Some(identity),
             ..EngineProps::default()
@@ -368,40 +398,244 @@ fn is(got: u64, want: u64, what: &str, field: &str) -> Result<(), String> {
     Err(format!("{what}: {field} is {got}; it must be {want}"))
 }
 
-/// The ids of request A, the first of the pin's ids repeated.
-const SHORT: usize = 600;
+/// The ids of request A's longest prompt: the first of the pin's ids repeated, and the case's
+/// lengths are taken from the seat.
+pub const SHORT: usize = 600;
 
 /// The ids the long sequence runs past the session's ring rows, so that its window of keys wraps
 /// the ring.
-const PAST_RING: usize = 100;
+pub const PAST_RING: usize = 100;
 
-/// `k_cache`: see the module's doc. `open` makes a fresh session each call; `ids` are the pin's,
-/// from which A's prompt, C's tail and the long sequence's ids are made.
-pub fn k_cache(
-    open: &dyn Fn() -> Result<InkSession, String>,
-    path: &Path,
-    ctx: usize,
-    ids: &[u32],
-) -> Clause {
-    let tail = ids.get(..20).ok_or("the pin holds fewer than 20 ids")?;
-    let prompt: Vec<u32> = ids.iter().copied().cycle().take(SHORT).collect();
-    let mut s = open()?;
-    let (window, ring) = (s.checked().window, s.checked().ring_rows);
-    let long = ring + PAST_RING;
-    if ring >= ctx || long + 2 * GEN + tail.len() >= ctx {
-        return Err(format!(
-            "a cache of {ctx} rows holds no sequence of {long} ids (a ring of {ring} rows over a \
-             window of {window}) and its picks: the clause cannot reach the wrapped window"
-        ));
-    }
-    let head_rows = s.vocab_cut();
+/// One walk of steps 1 to 7: request A's prompt and the plain session's picks, the extension C
+/// continues it with, and the ids that share nothing with A.
+struct Case {
+    prompt: Vec<u32>,
+    first: Vec<u32>,
+    extended: Vec<u32>,
+    more: Vec<u32>,
+    other: Vec<u32>,
+    /// The positions A's slot holds: its prompt and every pick but the last.
+    at: usize,
+    tail_n: u64,
+    /// The plain session's byte form after C's run (`extended` and its picks but the last): the
+    /// state the server's slot holds after C, restored and continued, must end in the same bytes.
+    state: Vec<u8>,
+}
+
+/// The case of a prompt of `len` ids made of `ids` cycled, `tail` the ids C adds, run on `s`.
+fn case_of<T: Target>(s: &mut T, ids: &[u32], tail: &[u32], len: usize) -> Result<Case, String> {
+    let prompt: Vec<u32> = ids.iter().copied().cycle().take(len).collect();
     s.reset().map_err(|e| e.to_string())?;
-    let first = plain(&mut s, &prompt, GEN)?;
+    let first = plain(s, &prompt, GEN)?;
     let mut extended = prompt.clone();
     extended.extend(&first);
     extended.extend(tail);
     let at = prompt.len() + GEN - 1;
-    let more = plain(&mut s, &extended[at..], GEN)?;
+    let more = plain(s, &extended[at..], GEN)?;
+    let other = prompt.iter().map(|&t| t + 1).collect();
+    let tail_n = (extended.len() - at) as u64;
+    let mut state = Vec::new();
+    let wrote = s
+        .seq_bytes()
+        .ok_or("the session keeps no byte form of its sequence")?
+        .save(&mut state)
+        .map_err(|e| e.to_string())?;
+    if wrote != state.len() as u64 {
+        return Err(format!(
+            "the plain session's save reports {wrote} bytes and wrote {}",
+            state.len()
+        ));
+    }
+    Ok(Case {
+        prompt,
+        first,
+        extended,
+        more,
+        other,
+        at,
+        tail_n,
+        state,
+    })
+}
+
+/// Steps 1 to 7 of the module's doc on `addr`, for the case `c` (number `n`: the files of each
+/// case have a name of their own).
+fn walk(addr: SocketAddr, dir: &Path, n: usize, c: &Case) -> Result<(), String> {
+    let at = c.at as u64;
+    let what = |step: &str| format!("case {n} (a prompt of {} ids): {step}", c.prompt.len());
+    clear_all(addr, &what("before the case"))?;
+    let (file, below) = (
+        format!("warm{n}"),
+        (format!("below{n}a.bin"), format!("below{n}b.bin")),
+    );
+
+    let a = complete(addr, &c.prompt, &what("request A (cold)"))?;
+    is(a.cache_n, 0, &what("request A (cold)"), "cache_n")?;
+    same(&a.ids, &c.first, &what("request A (cold)"))?;
+    let held = listed(addr, "slot", &what("after A"))?;
+    is(
+        held.first()
+            .copied()
+            .ok_or_else(|| what("after A: GET /cache lists no slot"))?,
+        at,
+        &what("after A"),
+        "slot 0 tokens",
+    )?;
+
+    let (status, saved) = http(
+        addr,
+        "POST",
+        "/cache/save",
+        Some(&json!({"file": file, "slot": 0, "name": NAME})),
+    )?;
+    if status != 200 {
+        return Err(format!("POST /cache/save answered {status}: {saved}"));
+    }
+
+    let b = complete(addr, &c.other, &what("request B (shares nothing with A)"))?;
+    is(b.cache_n, 0, &what("request B"), "cache_n")?;
+    let entries = listed(addr, "prompt", &what("after B"))?;
+    if entries != [at] {
+        return Err(format!(
+            "{}: GET /cache lists prompt entries of {entries:?} tokens; A's sequence, {at} tokens, \
+             must be the one entry",
+            what("after B")
+        ));
+    }
+
+    let r = complete(addr, &c.extended, &what("request C (hit)"))?;
+    is(r.cache_n, at, &what("request C (hit)"), "cache_n")?;
+    is(r.prompt_n, c.tail_n, &what("request C (hit)"), "prompt_n")?;
+    same(&r.ids, &c.more, &what("request C (hit)"))?;
+    // The picks are the argmax of a state; the state itself is held to the plain session's bits:
+    // the slot's file ends in the engine's state, the byte form the plain session saves at the
+    // same position after the same ids.
+    let chit = format!("chit{n}.bin");
+    let held = (c.extended.len() + GEN - 1) as u64;
+    slot_file(addr, "save", &chit, "n_saved", held, &what("C's slot file"))?;
+    let bytes = std::fs::read(dir.join(&chit)).map_err(|e| {
+        format!(
+            "{}: {}: {e}",
+            what("C's slot file"),
+            dir.join(&chit).display()
+        )
+    })?;
+    if !bytes.ends_with(&c.state) {
+        let from = bytes.len().saturating_sub(c.state.len());
+        let at_byte = bytes[from..].iter().zip(&c.state).position(|(x, y)| x != y);
+        return Err(format!(
+            "{}: the state the slot holds after request C (restored, then continued) is not the \
+             plain session's: {} bytes against {}, the first byte that differs {at_byte:?}",
+            what("request C (hit)"),
+            bytes.len() - from,
+            c.state.len()
+        ));
+    }
+
+    clear_all(addr, &what("after C"))?;
+    let left = listed(addr, "prompt", &what("after the clear"))?;
+    if !left.is_empty() {
+        return Err(format!(
+            "{}: GET /cache still lists prompt entries of {left:?} tokens",
+            what("after the clear")
+        ));
+    }
+    let slots = listed(addr, "slot", &what("after the clear"))?;
+    if slots.iter().any(|&t| t != 0) {
+        return Err(format!(
+            "{}: a slot still holds {slots:?} tokens",
+            what("after the clear")
+        ));
+    }
+    let d = complete(addr, &c.extended, &what("request C (after the clear)"))?;
+    is(
+        d.cache_n,
+        0,
+        &what("request C (after the clear)"),
+        "cache_n",
+    )?;
+    is(
+        d.prompt_n,
+        c.extended.len() as u64,
+        &what("request C (after the clear)"),
+        "prompt_n",
+    )?;
+    same(&d.ids, &c.more, &what("request C (after the clear)"))?;
+
+    // What a restart leaves: an empty slot, an empty cache, and the file. A second session does
+    // not fit beside the first on the Inkling 2 row's Mac (the fixture's load asks 9.3 GB of a
+    // Mac with 6.5 GB free beside it), so the server is not made again: everything it holds is
+    // cleared, and the file is loaded into it.
+    clear_all(addr, &what("before the load"))?;
+    let none = listed(addr, "prompt", &what("before the load"))?;
+    if !none.is_empty()
+        || listed(addr, "slot", &what("before the load"))?
+            .iter()
+            .any(|&t| t != 0)
+    {
+        return Err(format!(
+            "{}: the cache lists prompt entries of {none:?} tokens, or a slot holds rows",
+            what("before the load")
+        ));
+    }
+    let (status, loaded) = http(addr, "POST", "/cache/load", Some(&json!({"file": file})))?;
+    if status != 200 {
+        return Err(format!("POST /cache/load answered {status}: {loaded}"));
+    }
+    let entries = listed(addr, "prompt", &what("after the load"))?;
+    if entries != [at] {
+        return Err(format!(
+            "{}: GET /cache lists prompt entries of {entries:?} tokens; the saved sequence, {at} \
+             tokens, must be the one entry",
+            what("after the load")
+        ));
+    }
+    let e = complete(addr, &c.extended, &what("request C (file loaded)"))?;
+    is(e.cache_n, at, &what("request C (file loaded)"), "cache_n")?;
+    is(
+        e.prompt_n,
+        c.tail_n,
+        &what("request C (file loaded)"),
+        "prompt_n",
+    )?;
+    same(&e.ids, &c.more, &what("request C (file loaded)"))?;
+
+    // A slot file below the window: saved, the server cleared, restored, saved again.
+    slot_round_trip(
+        addr,
+        dir,
+        (&below.0, &below.1),
+        (c.extended.len() + GEN - 1) as u64,
+        &what("a slot file"),
+    )
+}
+
+/// `k_cache`: see the module's doc. `ids` are the pin's, from which each case's prompt, C's tail
+/// and the long sequence's ids are made.
+pub fn k_cache<T>(seat: &Seat<'_, T>, path: &Path, ctx: usize, ids: &[u32]) -> Clause
+where
+    T: Target + Send + 'static,
+{
+    let tail = ids.get(..20).ok_or("the pin holds fewer than 20 ids")?;
+    let mut s = (seat.open)()?;
+    let (long, long_why) = (seat.long)(&s);
+    if long + 2 * GEN + tail.len() >= ctx
+        || seat
+            .lengths
+            .iter()
+            .any(|&l| l + 2 * GEN + tail.len() >= ctx)
+    {
+        return Err(format!(
+            "a cache of {ctx} rows holds no sequence of {long} ids ({long_why}) and its picks: the \
+             clause cannot reach the long sequence"
+        ));
+    }
+    let head_rows = (seat.head_rows)(&s);
+    let cases = seat
+        .lengths
+        .iter()
+        .map(|&len| case_of(&mut s, ids, tail, len))
+        .collect::<Result<Vec<_>, _>>()?;
     // The long sequence P, past the window and the ring, its extension Q, and R, which is P and
     // one id that is not P's first pick.
     s.reset().map_err(|e| e.to_string())?;
@@ -423,122 +657,23 @@ pub fn k_cache(
     s.reset().map_err(|e| e.to_string())?;
     let r_picks = plain(&mut s, &r_ids, GEN)?;
     drop(s);
-    let other: Vec<u32> = prompt.iter().map(|&t| t + 1).collect();
     let deep_other: Vec<u32> = deep.iter().map(|&t| t + 1).collect();
-    let tail_n = (extended.len() - at) as u64;
+    // R shares P's ids with the restored slot: with a recurrent store there is no checkpoint to
+    // cut the slot back to, so every id is prompted; without one the slot is cut to P's ids.
+    let (r_cache, r_prompt) = if seat.recurrent {
+        (0, r_ids.len() as u64)
+    } else {
+        (deep.len() as u64, 1)
+    };
 
     let dir: PathBuf =
         std::env::temp_dir().join(format!("bloomery-e2e-cache-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let run = || -> Result<Verdict, String> {
-        let addr = start(open, path, ctx, &dir)?;
-
-        let a = complete(addr, &prompt, "request A (cold)")?;
-        is(a.cache_n, 0, "request A (cold)", "cache_n")?;
-        same(&a.ids, &first, "request A (cold)")?;
-        let held = listed(addr, "slot", "after A")?;
-        is(
-            held.first()
-                .copied()
-                .ok_or("after A: GET /cache lists no slot")?,
-            at as u64,
-            "after A",
-            "slot 0 tokens",
-        )?;
-
-        let (status, saved) = http(
-            addr,
-            "POST",
-            "/cache/save",
-            Some(&json!({"file": FILE, "slot": 0, "name": NAME})),
-        )?;
-        if status != 200 {
-            return Err(format!("POST /cache/save answered {status}: {saved}"));
+        let addr = start(seat, path, &dir)?;
+        for (n, c) in cases.iter().enumerate() {
+            walk(addr, &dir, n, c)?;
         }
-
-        let b = complete(addr, &other, "request B (shares nothing with A)")?;
-        is(b.cache_n, 0, "request B", "cache_n")?;
-        let entries = listed(addr, "prompt", "after B")?;
-        if entries != [at as u64] {
-            return Err(format!(
-                "after B: GET /cache lists prompt entries of {entries:?} tokens; A's sequence, \
-                 {at} tokens, must be the one entry"
-            ));
-        }
-
-        let c = complete(addr, &extended, "request C (hit)")?;
-        is(c.cache_n, at as u64, "request C (hit)", "cache_n")?;
-        is(c.prompt_n, tail_n, "request C (hit)", "prompt_n")?;
-        same(&c.ids, &more, "request C (hit)")?;
-
-        let (status, cleared) = http(addr, "POST", "/cache/clear", Some(&json!({"all": true})))?;
-        if status != 200 {
-            return Err(format!("POST /cache/clear answered {status}: {cleared}"));
-        }
-        let left = listed(addr, "prompt", "after the clear")?;
-        if !left.is_empty() {
-            return Err(format!(
-                "after the clear: GET /cache still lists prompt entries of {left:?} tokens"
-            ));
-        }
-        let slots = listed(addr, "slot", "after the clear")?;
-        if slots.iter().any(|&t| t != 0) {
-            return Err(format!(
-                "after the clear: a slot still holds {slots:?} tokens"
-            ));
-        }
-        let d = complete(addr, &extended, "request C (after the clear)")?;
-        is(d.cache_n, 0, "request C (after the clear)", "cache_n")?;
-        is(
-            d.prompt_n,
-            extended.len() as u64,
-            "request C (after the clear)",
-            "prompt_n",
-        )?;
-        same(&d.ids, &more, "request C (after the clear)")?;
-
-        // What a restart leaves: an empty slot, an empty cache, and the file. A second session
-        // does not fit beside the first (the fixture's load asks 9.3 GB of a Mac with 6.5 GB
-        // free beside it), so the server is not made again: everything it holds is cleared, and
-        // the file is loaded into it.
-        let (status, cleared) = http(addr, "POST", "/cache/clear", Some(&json!({"all": true})))?;
-        if status != 200 {
-            return Err(format!("POST /cache/clear answered {status}: {cleared}"));
-        }
-        let none = listed(addr, "prompt", "before the load")?;
-        if !none.is_empty()
-            || listed(addr, "slot", "before the load")?
-                .iter()
-                .any(|&t| t != 0)
-        {
-            return Err(format!(
-                "before the load: the cache lists prompt entries of {none:?} tokens, or a slot holds rows"
-            ));
-        }
-        let (status, loaded) = http(addr, "POST", "/cache/load", Some(&json!({"file": FILE})))?;
-        if status != 200 {
-            return Err(format!("POST /cache/load answered {status}: {loaded}"));
-        }
-        let entries = listed(addr, "prompt", "after the load")?;
-        if entries != [at as u64] {
-            return Err(format!(
-                "after the load: GET /cache lists prompt entries of {entries:?} tokens; the saved \
-                 sequence, {at} tokens, must be the one entry"
-            ));
-        }
-        let e = complete(addr, &extended, "request C (file loaded)")?;
-        is(e.cache_n, at as u64, "request C (file loaded)", "cache_n")?;
-        is(e.prompt_n, tail_n, "request C (file loaded)", "prompt_n")?;
-        same(&e.ids, &more, "request C (file loaded)")?;
-
-        // A slot file below the window: saved, the server cleared, restored, saved again.
-        slot_round_trip(
-            addr,
-            &dir,
-            ("below1.bin", "below2.bin"),
-            (extended.len() + GEN - 1) as u64,
-            "a sequence below the window",
-        )?;
 
         // The long sequence, past the window and the ring.
         clear_all(addr, "before the long sequence")?;
@@ -582,10 +717,10 @@ pub fn k_cache(
             "a sequence past the window and the ring",
         )?;
         // R diverges from the restored P at P's length, where X's checkpoint would be: a restore
-        // leaves none, so R prompts every id.
+        // leaves none.
         let r = complete(addr, &r_ids, "request R (diverges inside the restored P)")?;
-        is(r.cache_n, 0, "request R", "cache_n")?;
-        is(r.prompt_n, r_ids.len() as u64, "request R", "prompt_n")?;
+        is(r.cache_n, r_cache, "request R", "cache_n")?;
+        is(r.prompt_n, r_prompt, "request R", "prompt_n")?;
         same(&r.ids, &r_picks, "request R")?;
         slot("restore", "deep1.bin", "n_restored", "P's file again")?;
         let q = complete(addr, &q_ids, "request Q (continues the restored P)")?;
@@ -598,23 +733,71 @@ pub fn k_cache(
         )?;
         same(&q.ids, &deep_more, "request Q")?;
 
+        let walked: Vec<String> = cases
+            .iter()
+            .map(|c| {
+                format!(
+                    "a prompt of {} ids parks {} positions (B shares nothing), C ({} ids) restores \
+                     them (cache_n {}, prompt_n {}) and picks the plain session's, a clear makes C \
+                     prompt all of them, the saved file loaded into the emptied server restores \
+                     them again, and a slot file saves, restores and saves to the same bytes",
+                    c.prompt.len(),
+                    c.at,
+                    c.extended.len(),
+                    c.at,
+                    c.tail_n
+                )
+            })
+            .collect();
         Ok(Verdict::Noted(format!(
-            "{} prompt ids, {GEN} picks {first:?}; B shares nothing and parks A's {at} positions; C \
-             ({} ids) restores them (cache_n {at}, prompt_n {tail_n}) and picks {more:?}, the plain \
-             session's; after a clear C prompts all {} ids (cache_n 0) to the same picks; the saved \
-             file loaded into the emptied server restores {at} positions to C again; a slot file \
-             below the window saves, restores and saves to the same bytes; a sequence of {at2} \
-             positions (past the window {window} and the ring {ring}) does too, R inside it prompts \
-             all {} ids (cache_n 0) and Q after it restores {at2} positions (prompt_n {}), both to \
-             the plain session's picks",
-            prompt.len(),
-            extended.len(),
-            extended.len(),
-            r_ids.len(),
+            "{GEN} picks a request; {}; a sequence of {at2} positions ({}) does the slot file too, R \
+             inside it takes cache_n {r_cache} (prompt_n {r_prompt}) and Q after it restores {at2} \
+             positions (prompt_n {}), all to the plain session's picks",
+            walked.join("; "),
+            long_why,
             q_ids.len() - at2,
         )))
     };
     let verdict = run();
     let _ = std::fs::remove_dir_all(&dir);
     verdict
+}
+
+/// The cache the qwen rows' sessions open `k_cache` over: rows for a long sequence past the
+/// checkpoints' spacing, its picks, and the longest of the short cases, with room to spare.
+const CTX_ROW: usize = 2304;
+
+/// The lengths of request A on a qwen row: three, a position apart, so that the position a state
+/// is saved at stands in each of a gated delta layer's three lanes (`at % LANES` is 0, 1 and 2).
+const LENGTHS: [usize; 3] = [SHORT, SHORT + 1, SHORT + 2];
+
+/// `k_cache` over the default session of the current row: the file at `path`, the ids of the row's
+/// prompt, a session of [`CTX_ROW`] rows a call, and the long sequence 52 ids past the session's
+/// checkpoint spacing (so that a state left by a request in front of the restore stands at a
+/// checkpoint a diverging request would be cut back to).
+pub fn k_cache_row(device: &MetalDevice, library: &Library, path: &Path) -> Clause {
+    let ids = super::sets::prompt_ids(64)?;
+    let open = || Session::open(device, library, path, CTX_ROW).map_err(|e| e.to_string());
+    let long = |s: &Session| {
+        let every = s.checkpoint_every().map_or(2048, |e| e as usize);
+        (
+            every + 52,
+            format!("52 past the checkpoint spacing of {every}"),
+        )
+    };
+    let identity = |s: &Session| {
+        let file = ModelFile::open(path).map_err(|e| e.to_string())?;
+        let arch = file.header().architecture().unwrap_or("unnamed");
+        cacheid::identity_of_model(path, file.header(), arch, CTX_ROW, s.vocab(), s)
+    };
+    let seat = Seat {
+        open: &open,
+        head_rows: &|s: &Session| s.vocab(),
+        identity: &identity,
+        what: "the e2e qwen3moe-session cache",
+        lengths: &LENGTHS,
+        long: &long,
+        recurrent: super::row::current().recurrent,
+    };
+    k_cache(&seat, path, CTX_ROW, &ids)
 }

@@ -129,6 +129,7 @@ use crate::stream::{GpuInterval, MetalStream, Settled, Signalled, host_secs};
 use objc2_metal::MTLDevice;
 
 mod mtp;
+mod state;
 mod verify;
 
 pub(super) use mtp::HiddenSrc;

@@ -56,14 +56,14 @@ pub const FAMILIES: &[Takes] = &[
     },
 ];
 
-/// What the session every other architecture string goes to takes: a draft, and no MXFP8 coda, no
-/// image and no byte form of its sequence.
+/// What the session every other architecture string goes to takes: a draft and a byte form of its
+/// sequence (`arch::qwen3moe::session::state`, `qwen3moe-seq-v1`), and no MXFP8 coda and no image.
 pub const DEFAULT: Takes = Takes {
     arch: "",
     draft: true,
     mx8: false,
     image: false,
-    cache: false,
+    cache: true,
 };
 
 /// What the family of a file of architecture `arch` takes of the flags.

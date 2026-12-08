@@ -76,7 +76,7 @@
 //!   (`resident.rs`): the set holds every byte the open and the first pass
 //!   allocated, and a submit after an idle gap renews its request once.
 //!
-//! - `v_forced`, `v_count`, `v_segments`, `v_lookup`, `v_mtp`, `v_mtp_serve`, `v_mtp_point`, `v_lookup_serve`, `v_cut`, `v_refused`: the verify
+//! - `v_forced`, `v_count`, `v_segments`, `v_lookup`, `v_mtp`, `v_mtp_serve`, `v_mtp_point`, `v_lookup_serve`, `v_restore_serve`, `v_cut`, `v_refused`: the verify
 //!   pass of two rows (`Session::verify_rows`) and the commit that keeps the first rows
 //!   of it (`verify.rs`): each row is the bits of the plain step at its position, a
 //!   verify is one command buffer and one wait with the groups, dispatches and barriers
@@ -90,6 +90,12 @@
 //!   serves them with the same proposals from a cut and after a reset, a cut
 //!   after a commit keeps its contract, and what a verify refuses is refused by name. A file the pass does not serve prints each but `v_refused`
 //!   as SKIP with the pass's own reason.
+//!
+//! - `k_cache`: the server over the session keeps a prompt cache (`cache.rs`, the one clause the
+//!   `inkling2` row runs too): the sequence of a request is parked, restored for a request that
+//!   shares it, written to a cache file and a slot file and read back, and every picked id and
+//!   every cache count is the server's own answer, equal to the plain session's, from the three
+//!   lanes a gated delta state can stand in and past the checkpoint spacing.
 //!
 //! `--dump-layers DIR` is a tool: the first host-fed step's residual after
 //! each op, read back through the traced step's probe (`layers.rs`).
@@ -485,7 +491,7 @@ pub fn main() -> ExitCode {
         println!("{GATE}: {name} takes a value");
         return ExitCode::from(64);
     }
-    const NAMES: [&str; 30] = [
+    const NAMES: [&str; 32] = [
         "d_count",
         "e_token_id",
         "b_chain",
@@ -516,6 +522,8 @@ pub fn main() -> ExitCode {
         "v_lookup_serve",
         "v_cut",
         "v_refused",
+        "v_restore_serve",
+        "k_cache",
     ];
     if args.iter().any(|a| a == "--list") {
         for name in NAMES {
@@ -705,6 +713,10 @@ pub fn main() -> ExitCode {
                 "v_lookup_serve" => serve::v_lookup_serve(&device, library, &path),
                 "v_cut" => verify::v_cut(&device, library, &path),
                 "v_refused" => verify::v_refused(&mut session),
+                "v_restore_serve" => {
+                    serve::v_restore_serve(&device, library, &path, sidecar.as_deref())
+                }
+                "k_cache" => cache::k_cache_row(&device, library, &path),
                 other => Err(format!("no clause named {other}")),
             },
         };

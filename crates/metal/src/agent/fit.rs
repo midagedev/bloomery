@@ -331,31 +331,35 @@ mod tests {
             refused.to_string().contains("BLOOMERY_METAL_MX8=rows"),
             "{refused}"
         );
-        // The cache flags: a family whose session keeps no byte form of its sequence (the default
-        // session and qwen4exp) refuses them in the usage class, naming the flags, before the shape
-        // is read; the family that keeps one (the first row) is refused nothing by them and its
-        // shape is judged. Mutants: `takes.cache` read the wrong way, the gate dropped.
+        // The cache flags: a family whose session keeps no byte form of its sequence (qwen4exp)
+        // refuses them in the usage class, naming the flags, before the shape is read; the families
+        // that keep one (the first row and the default session) are refused nothing by them and
+        // their shape is judged. Mutants: `takes.cache` read the wrong way, the gate dropped.
         let qwen4 = bare_file(&dir, crate::arch::FAMILIES[1].arch);
-        for path in [&b, &qwen4] {
-            let refused = of_path(path, &cache, 4096, u64::MAX).unwrap_err();
-            assert_eq!(refused.code(), Code::Usage, "{refused}");
-            assert!(
-                refused
-                    .to_string()
-                    .contains("--cache-ram and --slot-save-path"),
-                "{refused}"
-            );
-            assert!(
-                refused.to_string().contains("no saved sequence state"),
-                "{refused}"
+        let refused = of_path(&qwen4, &cache, 4096, u64::MAX).unwrap_err();
+        assert_eq!(refused.code(), Code::Usage, "{refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains("--cache-ram and --slot-save-path"),
+            "{refused}"
+        );
+        assert!(
+            refused.to_string().contains("no saved sequence state"),
+            "{refused}"
+        );
+        assert!(
+            crate::arch::FAMILIES[0].cache
+                && !crate::arch::FAMILIES[1].cache
+                && crate::arch::DEFAULT.cache
+        );
+        for path in [&a, &b] {
+            assert_eq!(
+                of_path(path, &cache, 4096, u64::MAX).unwrap_err().code(),
+                Code::Unsupported,
+                "a family that keeps a byte form is refused nothing by the flags"
             );
         }
-        assert!(crate::arch::FAMILIES[0].cache && !crate::arch::FAMILIES[1].cache);
-        assert_eq!(
-            of_path(&a, &cache, 4096, u64::MAX).unwrap_err().code(),
-            Code::Unsupported,
-            "a family that keeps a byte form is refused nothing by the flags"
-        );
         for (path, wants) in [(&a, &mx8), (&b, &draft), (&a, &Wants::default())] {
             let judged = of_path(path, wants, 4096, u64::MAX).unwrap_err();
             assert_eq!(judged.code(), Code::Unsupported, "{judged}");
