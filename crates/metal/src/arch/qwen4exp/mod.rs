@@ -13,6 +13,8 @@ pub mod check;
 #[cfg(target_os = "macos")]
 pub mod generate;
 #[cfg(target_os = "macos")]
+pub mod mtp;
+#[cfg(target_os = "macos")]
 mod ops;
 #[cfg(target_os = "macos")]
 pub mod plan;
@@ -24,4 +26,6 @@ mod state;
 mod target;
 
 #[cfg(target_os = "macos")]
-pub use session::{Session, SessionError};
+pub use mtp::MtpOpened;
+#[cfg(target_os = "macos")]
+pub use session::{MtpArena, Session, SessionError};

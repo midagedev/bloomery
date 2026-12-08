@@ -5,9 +5,9 @@ use bloomery_device::fault::LAYER_HEAD;
 use bloomery_device::{Buffer, DeviceError, Elem, Elems, Window, WindowMut};
 
 use super::arena::{
-    Arena, GdnBufs, HcBufs, MixerBufs, MoeBufs, PleBufs, ProjBuf, QsaBufs, Scratch,
+    Arena, GdnBufs, HcBufs, MixerBufs, MoeBufs, PleBufs, ProjBuf, QsaBufs, Scratch, VerifyBufs,
 };
-use super::check::{Checked, EmbedKind, PASS_ROWS, STREAMS};
+use super::check::{Checked, EmbedKind, PASS_ROWS, STREAMS, VERIFY_ROWS};
 use super::session::{SessionError, refuse};
 use crate::buffer::MetalBuffer;
 use crate::device::MetalDevice;
@@ -26,11 +26,11 @@ use crate::kernels::{
 use crate::session::media::Splice;
 use crate::stream::MetalStream;
 
-fn all<T: Elem>(b: &MetalBuffer<T>) -> Result<Window<'_, T, MetalDevice>, DeviceError> {
+pub(super) fn all<T: Elem>(b: &MetalBuffer<T>) -> Result<Window<'_, T, MetalDevice>, DeviceError> {
     b.window(Elems(0), b.len())
 }
 
-fn win<T: Elem>(
+pub(super) fn win<T: Elem>(
     b: &MetalBuffer<T>,
     at: usize,
     len: usize,
@@ -38,7 +38,7 @@ fn win<T: Elem>(
     b.window(Elems(at), Elems(len))
 }
 
-fn win_mut<T: Elem>(
+pub(super) fn win_mut<T: Elem>(
     b: &mut MetalBuffer<T>,
     at: usize,
     len: usize,
@@ -156,7 +156,7 @@ fn encode_proj_with_x(
 
 /// Encode `y[0..m, 0..proj.rows] = W * x[0..m, 0..proj.cols]`.
 #[allow(clippy::too_many_arguments)]
-fn encode_proj(
+pub(super) fn encode_proj(
     enc: &mut ComputeEncoder<'_>,
     k: &Kernels,
     proj: &ProjBuf,
@@ -179,7 +179,7 @@ fn encode_proj(
 
 /// Encode HC down (+ optional inject) -> lo -> up -> mix.
 #[allow(clippy::too_many_arguments)]
-fn encode_hc_body(
+pub(super) fn encode_hc_body(
     enc: &mut ComputeEncoder<'_>,
     k: &Kernels,
     c: &Checked,
@@ -435,12 +435,17 @@ fn encode_ple(
     Ok(())
 }
 
-fn all_mut<T: Elem>(b: &mut MetalBuffer<T>) -> Result<WindowMut<'_, T, MetalDevice>, DeviceError> {
+pub(super) fn all_mut<T: Elem>(
+    b: &mut MetalBuffer<T>,
+) -> Result<WindowMut<'_, T, MetalDevice>, DeviceError> {
     let len = b.len();
     b.window_mut(Elems(0), len)
 }
 
 /// Encode GDN mixer (`m = 1` or `m > 1`). Writes `s.y`.
+/// When `verify_ring` is `Some((ring_state, lane_words))`, copies `g.state` into
+/// lane 0 of `ring_state` and runs `delta_rows_ring` so row `r`'s end state lands
+/// in lane `(r + 1) % VERIFY_ROWS` (leaving `g.state` untouched until commit).
 #[allow(clippy::too_many_arguments)]
 fn encode_gdn(
     enc: &mut ComputeEncoder<'_>,
@@ -451,6 +456,7 @@ fn encode_gdn(
     m: usize,
     pos0: u32,
     layer: u32,
+    verify_ring: Option<(&mut MetalBuffer<f32>, &MetalBuffer<u32>)>,
 ) -> Result<(), SessionError> {
     let ch = c.gdn_channels();
     let v_dim = c.gdn_v_dim();
@@ -657,47 +663,94 @@ fn encode_gdn(
             .delta
             .prepared_elems(c.gdn_n_k)
             .ok_or_else(|| refuse("delta prep layout"))?;
-        k.delta_rows(
-            enc,
-            DeltaRowsParams {
-                x: x_win,
-                conv_w: all(&g.conv1d)?,
-                b_raw: b_win,
-                a_raw: a_win,
-                dt_bias: all(&g.dt_bias)?,
-                ssm_a: all(&g.ssm_a)?,
-                z: z_win,
-                norm_w: all(&g.norm)?,
-                lane: win(&s.lane_zero, 0, 1)?,
-                state: all_mut(&mut g.state)?,
-                ring: all_mut(&mut g.ring)?,
-                partials: win_mut(&mut s.gdn_partials, 0, m * partials_stride)?,
-                g: win_mut(&mut s.gdn_g, 0, m * v_dim)?,
-                prep: win_mut(&mut s.gdn_prep, 0, m * prep_row)?,
-                faults: &s.fault,
-                n_v: c.gdn_n_v,
-                head: c.gdn_head,
-                taps: c.gdn_conv_taps,
-                n_k: c.gdn_n_k,
-                map: HeadMap::Tiled,
-                lanes: 1,
-                lane_at: 0,
-                lane_to: 0,
-                layer,
-                rows: m,
-                pos: pos0,
-                strides: DeltaRowStrides {
-                    x: x_stride,
-                    z: z_stride,
-                    b: b_stride,
-                    a: a_stride,
-                    g: v_dim,
-                    partials: partials_stride,
+        if let Some((ring_state, lane_words)) = verify_ring {
+            let state_elems = c.gdn_n_v * c.gdn_head * c.gdn_head;
+            k.copy_f32(enc, all(&g.state)?, win_mut(ring_state, 0, state_elems)?)?;
+            enc.memory_barrier();
+            k.delta_rows_ring(
+                enc,
+                DeltaRowsParams {
+                    x: x_win,
+                    conv_w: all(&g.conv1d)?,
+                    b_raw: b_win,
+                    a_raw: a_win,
+                    dt_bias: all(&g.dt_bias)?,
+                    ssm_a: all(&g.ssm_a)?,
+                    z: z_win,
+                    norm_w: all(&g.norm)?,
+                    lane: all(lane_words)?,
+                    state: all_mut(ring_state)?,
+                    ring: all_mut(&mut g.ring)?,
+                    partials: win_mut(&mut s.gdn_partials, 0, m * partials_stride)?,
+                    g: win_mut(&mut s.gdn_g, 0, m * v_dim)?,
+                    prep: win_mut(&mut s.gdn_prep, 0, m * prep_row)?,
+                    faults: &s.fault,
+                    n_v: c.gdn_n_v,
+                    head: c.gdn_head,
+                    taps: c.gdn_conv_taps,
+                    n_k: c.gdn_n_k,
+                    map: HeadMap::Tiled,
+                    lanes: VERIFY_ROWS,
+                    lane_at: 0,
+                    lane_to: m % VERIFY_ROWS,
+                    layer,
+                    rows: m,
+                    pos: pos0,
+                    strides: DeltaRowStrides {
+                        x: x_stride,
+                        z: z_stride,
+                        b: b_stride,
+                        a: a_stride,
+                        g: v_dim,
+                        partials: partials_stride,
+                    },
+                    eps: c.eps,
+                    snaps: None,
                 },
-                eps: c.eps,
-                snaps: None,
-            },
-        )?;
+            )?;
+        } else {
+            k.delta_rows(
+                enc,
+                DeltaRowsParams {
+                    x: x_win,
+                    conv_w: all(&g.conv1d)?,
+                    b_raw: b_win,
+                    a_raw: a_win,
+                    dt_bias: all(&g.dt_bias)?,
+                    ssm_a: all(&g.ssm_a)?,
+                    z: z_win,
+                    norm_w: all(&g.norm)?,
+                    lane: win(&s.lane_zero, 0, 1)?,
+                    state: all_mut(&mut g.state)?,
+                    ring: all_mut(&mut g.ring)?,
+                    partials: win_mut(&mut s.gdn_partials, 0, m * partials_stride)?,
+                    g: win_mut(&mut s.gdn_g, 0, m * v_dim)?,
+                    prep: win_mut(&mut s.gdn_prep, 0, m * prep_row)?,
+                    faults: &s.fault,
+                    n_v: c.gdn_n_v,
+                    head: c.gdn_head,
+                    taps: c.gdn_conv_taps,
+                    n_k: c.gdn_n_k,
+                    map: HeadMap::Tiled,
+                    lanes: 1,
+                    lane_at: 0,
+                    lane_to: 0,
+                    layer,
+                    rows: m,
+                    pos: pos0,
+                    strides: DeltaRowStrides {
+                        x: x_stride,
+                        z: z_stride,
+                        b: b_stride,
+                        a: a_stride,
+                        g: v_dim,
+                        partials: partials_stride,
+                    },
+                    eps: c.eps,
+                    snaps: None,
+                },
+            )?;
+        }
     }
     enc.memory_barrier();
 
@@ -948,7 +1001,7 @@ fn encode_qsa(
 }
 
 /// Encode MoE FFN (`m = 1` decode or `m > 1` batched prefill). Writes `s.y`.
-fn encode_moe(
+pub(super) fn encode_moe(
     enc: &mut ComputeEncoder<'_>,
     k: &Kernels,
     c: &Checked,
@@ -1190,12 +1243,24 @@ pub struct RunMedia<'a> {
     pub ple: Vec<std::ops::Range<usize>>,
 }
 
-/// Run `tokens` (1..=PASS_ROWS) from `pos0`, optionally computing the head on the last row.
+/// What `run_tokens` writes at the end of the target layers.
+pub enum RunKind<'a> {
+    /// Single-token decode step: saves `res_hc` to `arena.step_res`, runs head on row 0.
+    Step,
+    /// Prompt pass: saves `res_hc[0..m]` to `arena.rows_res`, optionally runs head on row `m - 1`.
+    Pass { want_head: bool },
+    /// Speculative verify (`2..=VERIFY_ROWS` rows): saves `res_hc[0..m]` to `arena.rows_res`,
+    /// preserves each GDN layer's state after every row in `verify.gdn_rings`, and runs the
+    /// head on all `m` rows writing `verify.picks[0..m]`.
+    Verify(&'a mut VerifyBufs),
+}
+
+/// Run `tokens` (1..=PASS_ROWS) from `pos0`.
 /// `media`'s copies put each image row over the embedding row of its position, right after the
 /// embedding kernel and before the first layer reads them.
 #[allow(
     clippy::too_many_arguments,
-    reason = "one run's inputs, each named (model, arena, kernels, stream, window, head, images)"
+    reason = "one run's inputs, each named (model, arena, kernels, stream, window, kind, images)"
 )]
 pub fn run_tokens(
     c: &Checked,
@@ -1204,7 +1269,8 @@ pub fn run_tokens(
     stream: &MetalStream,
     tokens: &[u32],
     pos0: u32,
-    want_head: bool,
+    mut kind: RunKind<'_>,
+    save_res: bool,
     media: &RunMedia<'_>,
 ) -> Result<(Option<u32>, EncodeCount), SessionError> {
     let m = tokens.len();
@@ -1269,8 +1335,14 @@ pub fn run_tokens(
 
     // 3. Layers 0..n_layer.
     let mut cur: usize = 0;
+    let mut gdn_idx: usize = 0;
     for l in 0..c.n_layer {
         let layer_u32 = l as u32;
+        let is_gdn = matches!(arena.layers[l].mixer, MixerBufs::Gdn(_));
+        let cur_gdn = gdn_idx;
+        if is_gdn {
+            gdn_idx += 1;
+        }
         rec.encoder(|enc| -> Result<(), SessionError> {
             let lb = &mut arena.layers[l];
             let s = &mut arena.scratch;
@@ -1366,7 +1438,13 @@ pub fn run_tokens(
 
             // Mixer -> s.y
             match &mut lb.mixer {
-                MixerBufs::Gdn(g) => encode_gdn(enc, k, c, g, s, m, pos0, layer_u32)?,
+                MixerBufs::Gdn(g) => {
+                    let verify_ring = match &mut kind {
+                        RunKind::Verify(vb) => Some((&mut vb.gdn_rings[cur_gdn], &vb.lane_words)),
+                        _ => None,
+                    };
+                    encode_gdn(enc, k, c, g, s, m, pos0, layer_u32, verify_ring)?
+                }
                 MixerBufs::Qsa(q) => encode_qsa(enc, k, c, q, &arena.rope, s, m, pos0, layer_u32)?,
             }
 
@@ -1399,111 +1477,183 @@ pub fn run_tokens(
         })?;
     }
 
-    // 4. Final combine + output head (on last row when `want_head`).
-    if want_head {
+    // 4. Final combine (when running the head, or when `save_res` snapshots `res_hc` for MTP)
+    //    + output head (last row for Step / Pass{want_head: true}, all m rows for Verify).
+    let want_head = match &kind {
+        RunKind::Step | RunKind::Verify(_) => true,
+        RunKind::Pass { want_head } => *want_head,
+    };
+    if want_head || save_res {
         rec.encoder(|enc| -> Result<(), SessionError> {
             let s = &mut arena.scratch;
-            // Combine last layer's FFN y into res[cur] and norm with output_hc_norm.
-            k.hc_gated_norm(
-                enc,
-                HcNormParams {
-                    hidden: h,
-                    streams: STREAMS,
-                    m,
-                    mode: HcNormMode::Combine,
-                    res: win_mut(&mut s.res[cur], 0, m * wide)?,
-                    y: Some(win(&s.y, 0, m * h)?),
-                    wgt: Some(win(&s.hc_wgt, 0, m * STREAMS)?),
-                    gamma: all(&arena.out_hc_norm)?,
-                    xn: win_mut(&mut s.xn, 0, m * wide)?,
-                    eps: c.eps,
-                    layer: LAYER_HEAD,
-                    fault: &s.fault,
-                },
-            )?;
-            enc.memory_barrier();
-
-            // Output HC mix (no inject) on all m rows (or last row).
-            let r = c.hc_rank;
-            encode_proj(
-                enc,
-                k,
-                &arena.out_hc_down,
-                &s.xn,
-                &mut s.hc_down,
-                r,
-                m,
-                &s.one_scale,
-                &mut s.gemm_f16,
-                &s.fault,
-                LAYER_HEAD,
-            )?;
-            enc.memory_barrier();
-            k.hc_gated_lo(
-                enc,
-                HcLoParams {
-                    rank: r,
-                    streams: STREAMS,
-                    m,
-                    down_stride: r,
-                    inj_stride: STREAMS,
-                    down_raw: win(&s.hc_down, 0, m * r)?,
-                    inj_raw: None,
-                    lo: win_mut(&mut s.hc_lo, 0, m * r)?,
-                    wgt: None,
-                    layer: LAYER_HEAD,
-                    fault: &s.fault,
-                },
-            )?;
-            enc.memory_barrier();
-            encode_proj(
-                enc,
-                k,
-                &arena.out_hc_up,
-                &s.hc_lo,
-                &mut s.hc_g,
-                wide,
-                m,
-                &s.one_scale,
-                &mut s.gemm_f16,
-                &s.fault,
-                LAYER_HEAD,
-            )?;
-            enc.memory_barrier();
-            k.hc_gated_mix(
-                enc,
-                HcMixParams {
-                    hidden: h,
-                    streams: STREAMS,
-                    m,
-                    xn: win(&s.xn, 0, m * wide)?,
-                    g: win(&s.hc_g, 0, m * wide)?,
-                    mixed: win_mut(&mut s.mixed, 0, m * h)?,
-                    layer: LAYER_HEAD,
-                    fault: &s.fault,
-                },
-            )?;
-            enc.memory_barrier();
-
-            // Head logits + argmax on the last row `(m - 1) * h`.
-            k.head(
-                enc,
-                HeadParams {
-                    quant: arena.head.quant,
-                    rows: c.vocab,
-                    k: h,
-                    simdgroups: HEAD_SIMD_GROUPS,
-                    weights: all(&arena.head.data)?,
-                    x: win(&s.mixed, (m - 1) * h, h)?,
-                    norm: LoadNorm::Scaled {
-                        scale: win(&s.one_scale, 0, 1)?,
+            if want_head {
+                // Combine last layer's FFN y into res[cur] and norm with output_hc_norm.
+                k.hc_gated_norm(
+                    enc,
+                    HcNormParams {
+                        hidden: h,
+                        streams: STREAMS,
+                        m,
+                        mode: HcNormMode::Combine,
+                        res: win_mut(&mut s.res[cur], 0, m * wide)?,
+                        y: Some(win(&s.y, 0, m * h)?),
+                        wgt: Some(win(&s.hc_wgt, 0, m * STREAMS)?),
+                        gamma: all(&arena.out_hc_norm)?,
+                        xn: win_mut(&mut s.xn, 0, m * wide)?,
+                        eps: c.eps,
+                        layer: LAYER_HEAD,
+                        fault: &s.fault,
                     },
-                    logits: all_mut(&mut s.logits)?,
-                    step_id: win_mut(&mut s.step_id, 0, 1)?,
-                    fault: &s.fault,
-                    layer: LAYER_HEAD,
-                },
-            )?;
+                )?;
+            } else {
+                k.hc_gated_combine(
+                    enc,
+                    HcCombineParams {
+                        hidden: h,
+                        streams: STREAMS,
+                        m,
+                        res: win_mut(&mut s.res[cur], 0, m * wide)?,
+                        y: win(&s.y, 0, m * h)?,
+                        wgt: win(&s.hc_wgt, 0, m * STREAMS)?,
+                        layer: LAYER_HEAD,
+                        fault: &s.fault,
+                    },
+                )?;
+            }
+            enc.memory_barrier();
+
+            // Snapshot final combined `res_hc` only when MTP is open (adds zero launches on plain
+            // decode and lookup).
+            if save_res {
+                match &kind {
+                    RunKind::Step => {
+                        k.copy_f32(
+                            enc,
+                            win(&s.res[cur], 0, wide)?,
+                            win_mut(&mut arena.step_res, 0, wide)?,
+                        )?;
+                    }
+                    RunKind::Pass { .. } | RunKind::Verify(_) => {
+                        k.copy_f32(
+                            enc,
+                            win(&s.res[cur], 0, m * wide)?,
+                            win_mut(&mut arena.rows_res, 0, m * wide)?,
+                        )?;
+                    }
+                }
+            }
+
+            if want_head {
+                // Output HC mix (no inject) on all m rows.
+                let r = c.hc_rank;
+                encode_proj(
+                    enc,
+                    k,
+                    &arena.out_hc_down,
+                    &s.xn,
+                    &mut s.hc_down,
+                    r,
+                    m,
+                    &s.one_scale,
+                    &mut s.gemm_f16,
+                    &s.fault,
+                    LAYER_HEAD,
+                )?;
+                enc.memory_barrier();
+                k.hc_gated_lo(
+                    enc,
+                    HcLoParams {
+                        rank: r,
+                        streams: STREAMS,
+                        m,
+                        down_stride: r,
+                        inj_stride: STREAMS,
+                        down_raw: win(&s.hc_down, 0, m * r)?,
+                        inj_raw: None,
+                        lo: win_mut(&mut s.hc_lo, 0, m * r)?,
+                        wgt: None,
+                        layer: LAYER_HEAD,
+                        fault: &s.fault,
+                    },
+                )?;
+                enc.memory_barrier();
+                encode_proj(
+                    enc,
+                    k,
+                    &arena.out_hc_up,
+                    &s.hc_lo,
+                    &mut s.hc_g,
+                    wide,
+                    m,
+                    &s.one_scale,
+                    &mut s.gemm_f16,
+                    &s.fault,
+                    LAYER_HEAD,
+                )?;
+                enc.memory_barrier();
+                k.hc_gated_mix(
+                    enc,
+                    HcMixParams {
+                        hidden: h,
+                        streams: STREAMS,
+                        m,
+                        xn: win(&s.xn, 0, m * wide)?,
+                        g: win(&s.hc_g, 0, m * wide)?,
+                        mixed: win_mut(&mut s.mixed, 0, m * h)?,
+                        layer: LAYER_HEAD,
+                        fault: &s.fault,
+                    },
+                )?;
+                enc.memory_barrier();
+
+                match &mut kind {
+                    RunKind::Verify(vb) => {
+                        for row in 0..m {
+                            k.head(
+                                enc,
+                                HeadParams {
+                                    quant: arena.head.quant,
+                                    rows: c.vocab,
+                                    k: h,
+                                    simdgroups: HEAD_SIMD_GROUPS,
+                                    weights: all(&arena.head.data)?,
+                                    x: win(&s.mixed, row * h, h)?,
+                                    norm: LoadNorm::Scaled {
+                                        scale: win(&s.one_scale, 0, 1)?,
+                                    },
+                                    logits: all_mut(&mut s.logits)?,
+                                    step_id: win_mut(&mut vb.picks, row, 1)?,
+                                    fault: &s.fault,
+                                    layer: LAYER_HEAD,
+                                },
+                            )?;
+                            if row + 1 < m {
+                                enc.memory_barrier();
+                            }
+                        }
+                    }
+                    RunKind::Step | RunKind::Pass { .. } => {
+                        k.head(
+                            enc,
+                            HeadParams {
+                                quant: arena.head.quant,
+                                rows: c.vocab,
+                                k: h,
+                                simdgroups: HEAD_SIMD_GROUPS,
+                                weights: all(&arena.head.data)?,
+                                x: win(&s.mixed, (m - 1) * h, h)?,
+                                norm: LoadNorm::Scaled {
+                                    scale: win(&s.one_scale, 0, 1)?,
+                                },
+                                logits: all_mut(&mut s.logits)?,
+                                step_id: win_mut(&mut s.step_id, 0, 1)?,
+                                fault: &s.fault,
+                                layer: LAYER_HEAD,
+                            },
+                        )?;
+                    }
+                }
+            }
             Ok(())
         })?;
     }
@@ -1516,13 +1666,49 @@ pub fn run_tokens(
         return Err(SessionError::Fault(f));
     }
 
-    let pick = if want_head {
-        let mut id = [0u32; 1];
-        arena.scratch.step_id.pages().read_at(Elems(0), &mut id)?;
-        Some(id[0])
-    } else {
-        None
+    let pick = match &kind {
+        RunKind::Step | RunKind::Pass { want_head: true } => {
+            let mut id = [0u32; 1];
+            arena.scratch.step_id.pages().read_at(Elems(0), &mut id)?;
+            Some(id[0])
+        }
+        RunKind::Pass { want_head: false } | RunKind::Verify(_) => None,
     };
 
     Ok((pick, count))
+}
+
+/// Commit a pending verify by copying the `accepted`-th GDN state lane
+/// (`accepted % VERIFY_ROWS`) from `verify.gdn_rings` into each GDN layer's
+/// resident `g.state`.
+pub fn commit_verify_gdn(
+    c: &Checked,
+    arena: &mut Arena,
+    verify: &VerifyBufs,
+    k: &Kernels,
+    stream: &MetalStream,
+    accepted: usize,
+) -> Result<(), SessionError> {
+    let state_elems = c.gdn_n_v * c.gdn_head * c.gdn_head;
+    let lane = accepted % VERIFY_ROWS;
+    let src_off = lane * state_elems;
+    let mut rec = stream.begin()?.open_token_encoder()?;
+    rec.encoder(|enc| -> Result<(), SessionError> {
+        let mut gdn_idx = 0usize;
+        for lb in &mut arena.layers {
+            if let MixerBufs::Gdn(g) = &mut lb.mixer {
+                k.copy_f32(
+                    enc,
+                    win(&verify.gdn_rings[gdn_idx], src_off, state_elems)?,
+                    win_mut(&mut g.state, 0, state_elems)?,
+                )?;
+                gdn_idx += 1;
+            }
+        }
+        Ok(())
+    })?;
+    let (recording, _) = rec.finish();
+    let signalled = stream.submit_signalled(recording)?;
+    let _settled = stream.settle(signalled)?;
+    Ok(())
 }

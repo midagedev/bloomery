@@ -442,6 +442,11 @@ impl SeqBytes for Session {
                 "a save while the session is poisoned by {f}"
             )));
         }
+        if self.pending.is_some() {
+            return Err(engine(
+                "a save while a speculative verify waits for its commit",
+            ));
+        }
         if self.pos == 0 {
             return Err(seqform::nothing_to_save("qwen4exp"));
         }
@@ -489,6 +494,10 @@ impl SeqBytes for Session {
         let at = shape.read_header(input)?;
         match self.restore_stores(&shape, input, at) {
             Ok(()) => {
+                self.pending = None;
+                if let Some(mtp) = self.mtp.as_mut() {
+                    mtp.reset();
+                }
                 self.pos = at;
                 self.headless = true;
                 Ok(at)

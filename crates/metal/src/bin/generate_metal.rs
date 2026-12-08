@@ -2036,6 +2036,11 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
     /// ([`Generated::tally`]), the verify's mean wall beside the step's and
     /// the width chooser's account ([`Generated::width`]).
     fn print_draft(out: &Generated, session: &Session, draft: Draft) {
+        print_draft_stats(out, draft);
+        eprintln!("discarded_ahead={}", session.stats().discarded);
+    }
+
+    fn print_draft_stats(out: &Generated, draft: Draft) {
         let t = out.tally();
         let ms = |d: Option<Duration>| {
             d.map_or_else(
@@ -2092,7 +2097,6 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             eprintln!("draft_a={}", list(&a, 3));
             eprintln!("draft_rates={}", list(&c.gate.rates, 6));
         }
-        eprintln!("discarded_ahead={}", session.stats().discarded);
     }
 
     /// The Inkling 2 family's run: plain greedy steps (a prompt runs as steps,
@@ -2594,7 +2598,7 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
 
         use bloomery_metal::arch::qwen4exp::{
             ARCH as QWEN4_ARCH, Session,
-            generate::{Generated, greedy},
+            generate::{Generated, greedy, greedy_lookup, greedy_mtp},
         };
         use bloomery_metal::device::MetalDevice;
         use bloomery_metal::session::media::{ImageCall, Staged};
@@ -2604,7 +2608,8 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         use vision::media::MediaModel;
 
         use super::{
-            Args, CTX_DEFAULT, Draft, Opened, Prompt, Stream, fit, ids_run, print_plain_run,
+            Args, CTX_DEFAULT, Draft, Opened, Prompt, Stream, fit, ids_run, print_draft_stats,
+            print_plain_run,
         };
 
         pub const ARCH: &str = QWEN4_ARCH;
@@ -2669,17 +2674,19 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
                 return ids_run(a, path, file, |file| open(a, path, file));
             }
             let other = [
-                (a.draft != Draft::None, "--draft"),
-                (a.mtp.is_some(), "--mtp"),
                 (a.mtp_check.is_some(), "--mtp-check"),
                 (a.pass_times.is_some(), "--pass-times"),
                 (a.logits_hash.is_some(), "--logits-hash"),
                 (a.draft_step_times.is_some(), "--draft-step-times"),
             ];
             if let Some((_, flag)) = other.iter().find(|(on, _)| *on) {
-                return Err(format!(
-                    "a {ARCH} file runs plain greedy steps: {flag} is another family's"
-                ));
+                return Err(format!("a {ARCH} file does not take {flag} on Metal"));
+            }
+            if a.draft != Draft::None && a.image.is_some() {
+                return Err("--draft with --image is not supported in generate_metal".into());
+            }
+            if a.mtp.is_some() && a.draft != Draft::Mtp {
+                return Err("--mtp requires --draft mtp".into());
             }
             let needs = matches!(a.prompt, Prompt::Text(_)) || !a.print_ids || !a.ignore_eos;
             let tok = if needs || a.image.is_some() {
@@ -2714,6 +2721,16 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             } = open(a, path, &file)?;
             drop(file);
             let allocated = device.allocated_bytes().map_err(|e| e.to_string())?;
+            if a.draft == Draft::Mtp {
+                let opened = session
+                    .open_mtp(a.mtp.as_deref())
+                    .map_err(|e| e.to_string())?;
+                let with = device.allocated_bytes().map_err(|e| e.to_string())?;
+                eprintln!(
+                    "mtp_open weight_bytes={} kv_bytes={} allocated_bytes={with}",
+                    opened.weight_bytes, opened.kv_bytes
+                );
+            }
             // With an image: the seat on the device, the image prepared, the turn rendered and
             // its image token expanded to the image's span.
             let mut picture = match (&a.image, &tok, &template, &a.prompt) {
@@ -2741,8 +2758,16 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
                         .map(|tok| tokenizer::Decoder::new(tok, true)),
                 };
                 let out = match picture.as_mut() {
-                    None => greedy(session, &prompt, a.n, eog, |id| stream.id(id))
-                        .map_err(|e| e.to_string())?,
+                    None => match a.draft {
+                        Draft::None => greedy(session, &prompt, a.n, eog, |id| stream.id(id)),
+                        Draft::Lookup => {
+                            greedy_lookup(session, &prompt, a.n, eog, a.width, |id| stream.id(id))
+                        }
+                        Draft::Mtp => {
+                            greedy_mtp(session, &prompt, a.n, eog, a.width, |id| stream.id(id))
+                        }
+                    }
+                    .map_err(|e| e.to_string())?,
                     Some(p) => {
                         let calls = p.calls()?;
                         let mut staged = Staged::new(session, calls);
@@ -2774,12 +2799,18 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
             let first = (a.repeat > 1).then_some(1);
             let mut out = run_once(&mut session)?;
             print_plain_run(&out, prompt.len(), first);
+            if a.draft != Draft::None {
+                print_draft_stats(&out, a.draft);
+            }
             let first_ids = out.ids.clone();
             for run in 2..=a.repeat {
                 session.reset().map_err(|e| e.to_string())?;
                 out = run_once(&mut session)?;
                 super::same_ids(&first_ids, &out.ids, run)?;
                 print_plain_run(&out, prompt.len(), Some(run));
+                if a.draft != Draft::None {
+                    print_draft_stats(&out, a.draft);
+                }
             }
             Ok(())
         }

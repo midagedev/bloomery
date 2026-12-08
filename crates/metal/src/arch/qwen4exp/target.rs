@@ -2,9 +2,10 @@
 
 use runtime::prompt::PrefillMode;
 use runtime::seqstate::Kept;
-use runtime::{Out, Target, Want};
+use runtime::{Out, Target, Verify, Want};
 
-use super::session::{Session, SessionError, refuse};
+use super::check::VERIFY_ROWS;
+use super::session::{HiddenRowRef, MtpArena, Session, SessionError, refuse};
 use crate::session::clock::{StepMode, Stepped};
 use crate::session::media::{ImageCall, PromptMedia};
 use crate::session::pass::{PassOut, Passed, StateOut};
@@ -22,15 +23,19 @@ fn read(s: &mut Session, pick: u32, want: Want) -> Result<Out<'_>, SessionError>
 
 impl Family for Session {
     type Error = SessionError;
-    type Arena = ();
-    type Row = ();
+    type Arena = MtpArena;
+    type Row = HiddenRowRef;
 
-    const STEP_ARENA: () = ();
-    const ROWS_ARENA: () = ();
+    const STEP_ARENA: MtpArena = MtpArena::Step;
+    const ROWS_ARENA: MtpArena = MtpArena::Rows;
 
-    fn step_row() {}
+    fn step_row() -> HiddenRowRef {
+        HiddenRowRef::Step
+    }
 
-    fn rows_row(_row: usize) {}
+    fn rows_row(row: usize) -> HiddenRowRef {
+        HiddenRowRef::Rows(row)
+    }
 
     fn pos(&self) -> u32 {
         Session::pos(self)
@@ -60,11 +65,15 @@ impl Family for Session {
         Session::checkpoint(self)
     }
 
-    fn checkpoint_hidden(&mut self, _hidden: ()) -> Result<(), SessionError> {
-        Session::checkpoint(self)
+    fn checkpoint_hidden(&mut self, hidden: HiddenRowRef) -> Result<(), SessionError> {
+        Session::checkpoint_hidden(self, hidden)
     }
 
-    fn checkpoint_copy_hidden(&mut self, at: u32, _hidden: ()) -> Result<(), SessionError> {
+    fn checkpoint_copy_hidden(
+        &mut self,
+        at: u32,
+        _hidden: HiddenRowRef,
+    ) -> Result<(), SessionError> {
         Err(refuse(format!("checkpoint inside pass at {at}")))
     }
 
@@ -145,6 +154,26 @@ impl Target for Session {
 
     fn seq_bytes_mut(&mut self) -> Option<&mut dyn runtime::seqbytes::SeqBytes> {
         Some(self)
+    }
+}
+
+impl Verify for Session {
+    const MAX_ROWS: usize = VERIFY_ROWS;
+
+    fn verify<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], SessionError> {
+        const {
+            assert!(
+                M >= 2 && M <= VERIFY_ROWS,
+                "verify row count must be in 2..=VERIFY_ROWS"
+            );
+        }
+        let mut picks = [0u32; M];
+        self.verify_rows(&rows, &mut picks)?;
+        Ok(picks)
+    }
+
+    fn commit(&mut self, accepted: usize) -> Result<(), SessionError> {
+        self.commit_rows(accepted)
     }
 }
 

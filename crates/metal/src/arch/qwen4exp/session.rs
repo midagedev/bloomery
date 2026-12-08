@@ -11,16 +11,19 @@ use bloomery_device::{Buffer, DeviceError, Elems, Stream};
 use engram::hash::History;
 use gguf::Split;
 use model_hf::ModelFile;
+use objc2_metal::MTLDevice;
 use runtime::prompt::PrefillMode;
 use runtime::seqstate::Kept;
 
-use super::arena::{Arena, MixerBufs};
-use super::check::{Checked, PASS_ROWS, Refusal, WHAT, check};
-use super::ops::{self, RunMedia};
+use super::arena::{Arena, MixerBufs, VerifyBufs};
+use super::check::{Checked, PASS_ROWS, Refusal, VERIFY_ROWS, WHAT, check};
+use super::mtp::MtpState;
+use super::ops::{self, RunKind, RunMedia};
 use super::plan::File;
 use crate::agent::fit::{Judged, room_at_open};
 use crate::checkpoint::{self, Checkpoints, Dst, Src};
 use crate::device::MetalDevice;
+use crate::handle::Handle;
 use crate::instance::{Instance, QWEN4_35B_A3B};
 use crate::kernels::Kernels;
 use crate::library::Library;
@@ -70,6 +73,41 @@ impl From<DeviceError> for SessionError {
     }
 }
 
+impl From<runtime::mtp::Refused> for SessionError {
+    fn from(e: runtime::mtp::Refused) -> Self {
+        refuse(e.0)
+    }
+}
+
+impl From<runtime::WidthError> for SessionError {
+    fn from(e: runtime::WidthError) -> Self {
+        refuse(e.to_string())
+    }
+}
+
+/// Which target hidden-row buffer an MTP walk reads from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MtpArena {
+    /// The one combined 4-stream row left by a settled single-token step (`arena.step_res`).
+    Step,
+    /// The combined 4-stream rows left by a prompt pass or verify (`arena.rows_res`).
+    Rows,
+}
+
+/// Which target hidden row a prompt checkpoint captures alongside its recurrent state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HiddenRowRef {
+    Step,
+    Rows(usize),
+}
+
+pub(super) struct PendingVerify {
+    from: u32,
+    m: usize,
+    tokens: [u32; VERIFY_ROWS],
+    ple_hist_before: History,
+}
+
 pub(super) fn refuse(detail: impl Into<String>) -> SessionError {
     SessionError::Shape {
         what: WHAT,
@@ -85,12 +123,16 @@ fn checkpoint_error(e: checkpoint::Error) -> SessionError {
 }
 
 pub struct Session {
-    // Declared first so `MetalStream::drop` drains the queue before `kernels`
-    // and `arena` drop (required for unretained command buffer references).
+    // Declared first so `MetalStream::drop` drains the queue before `kernels`, `arena`,
+    // `verify` and `mtp` drop (required for unretained command buffer references).
     pub(super) stream: MetalStream,
+    pub(super) device: Handle<dyn MTLDevice>,
     pub(super) checked: Checked,
-    kernels: Kernels,
+    pub(super) kernels: Kernels,
     pub(super) arena: Arena,
+    pub(super) verify: Option<VerifyBufs>,
+    pub(super) mtp: Option<MtpState>,
+    pub(super) pending: Option<PendingVerify>,
     pipelines: u64,
     pub(super) pos: u32,
     pub(super) poisoned: Option<Fault>,
@@ -98,6 +140,7 @@ pub struct Session {
     prefill: PrefillMode,
     checkpoints: Checkpoints,
     ple_histories: BTreeMap<u32, History>,
+    pub(super) checkpoint_hiddens: BTreeMap<u32, Vec<f32>>,
     /// The images the sequence holds, on a session made to take them
     /// ([`Session::enable_media`]); `None` on a text session, whose every call is the text path.
     pub(super) media: Option<SeqMedia>,
@@ -157,10 +200,14 @@ impl Session {
         .map_err(checkpoint_error)?;
 
         Ok(Self {
+            device: device.handle().clone(),
             checked,
             kernels,
             stream,
             arena,
+            verify: None,
+            mtp: None,
+            pending: None,
             pipelines,
             pos: 0,
             poisoned: None,
@@ -168,6 +215,7 @@ impl Session {
             prefill: PrefillMode::Batch,
             checkpoints,
             ple_histories: BTreeMap::new(),
+            checkpoint_hiddens: BTreeMap::new(),
             media: None,
         })
     }
@@ -289,6 +337,7 @@ impl Session {
         if let Some(f) = self.poisoned {
             return Err(SessionError::Poisoned(f));
         }
+        self.not_pending("prompt_media")?;
         let (from, _) = check_call(self, ids.len(), marks)?;
         let media = self.media.as_mut().ok_or_else(|| {
             refuse("an image call on a session that takes none (Session::enable_media)")
@@ -393,6 +442,144 @@ impl Session {
         Ok(b)
     }
 
+    /// Refuse while a speculative verify waits for its commit.
+    pub(super) fn not_pending(&self, what: &str) -> Result<(), SessionError> {
+        if let Some(p) = &self.pending {
+            return Err(refuse(format!(
+                "{what} while a verify of {} rows at position {} waits for commit",
+                p.m, p.from
+            )));
+        }
+        Ok(())
+    }
+
+    /// Lazily allocate verify rollback buffers in the session's residency set.
+    pub(super) fn ensure_verify_bufs(&mut self) -> Result<(), SessionError> {
+        if self.verify.is_some() {
+            return Ok(());
+        }
+        let residency = self
+            .stream
+            .residency()
+            .ok_or_else(|| refuse("residency set missing"))?;
+        let staged = residency.stage();
+        let alloc = Alloc::new(&self.device, &staged);
+        let bufs = VerifyBufs::alloc(&alloc, &self.checked)?;
+        staged.commit();
+        self.verify = Some(bufs);
+        Ok(())
+    }
+
+    /// Run `ids` (`2..=VERIFY_ROWS`) from `self.pos` as one speculative verify
+    /// pass, writing each row's argmax pick into `picks`. Leaves the session
+    /// pending until [`Session::commit_rows`] (or [`Session::reset`]).
+    pub fn verify_rows(&mut self, ids: &[u32], picks: &mut [u32]) -> Result<(), SessionError> {
+        if let Some(f) = self.poisoned {
+            return Err(SessionError::Poisoned(f));
+        }
+        self.not_pending("verify")?;
+        self.refuse_inside("verify")?;
+        let m = ids.len();
+        if !(2..=VERIFY_ROWS).contains(&m) || picks.len() != m {
+            return Err(refuse(format!(
+                "verify of {m} ids into {} picks; expected 2..={VERIFY_ROWS}",
+                picks.len()
+            )));
+        }
+        if self.pos as usize + m > self.checked.ctx {
+            return Err(refuse(format!(
+                "verify of {m} from {} passes ctx {}",
+                self.pos, self.checked.ctx
+            )));
+        }
+        self.ensure_verify_bufs()?;
+        let from = self.pos;
+        let ple_hist_before = self.arena.ple_host.hist.clone();
+        let run = run_media(self.media.as_ref(), from, m)?;
+        self.headless = true;
+        let save_res = self.mtp.is_some();
+        let verify = self.verify.as_mut().expect("allocated above");
+        let res = ops::run_tokens(
+            &self.checked,
+            &mut self.arena,
+            &self.kernels,
+            &self.stream,
+            ids,
+            from,
+            RunKind::Verify(verify),
+            save_res,
+            &run,
+        );
+        drop(run);
+        match res {
+            Ok(_) => {}
+            Err(SessionError::Fault(f)) => {
+                self.poisoned = Some(f);
+                return Err(SessionError::Fault(f));
+            }
+            Err(e) => {
+                self.arena.ple_host.hist = ple_hist_before;
+                return Err(e);
+            }
+        }
+        let verify = self.verify.as_ref().expect("allocated above");
+        verify.picks.pages().read_at(Elems(0), picks)?;
+        let mut tokens = [0u32; VERIFY_ROWS];
+        tokens[..m].copy_from_slice(ids);
+        self.pos = from + m as u32;
+        self.pending = Some(PendingVerify {
+            from,
+            m,
+            tokens,
+            ple_hist_before,
+        });
+        Ok(())
+    }
+
+    /// Commit the first `accepted` (`1..=m`) rows of the pending verify, rolling
+    /// back GDN recurrent state and PLE host history to `from + accepted`.
+    /// (GDN conv ring, PLE conv ring, and QSA indexer/KV rings all preserve the
+    /// committed window without rollback for `m <= VERIFY_ROWS`.)
+    pub fn commit_rows(&mut self, accepted: usize) -> Result<(), SessionError> {
+        if let Some(f) = self.poisoned {
+            return Err(SessionError::Poisoned(f));
+        }
+        let Some(p) = self.pending.as_ref() else {
+            return Err(refuse(format!(
+                "commit({accepted}) at position {}: no verify waits for commit",
+                self.pos
+            )));
+        };
+        if accepted == 0 || accepted > p.m {
+            return Err(refuse(format!(
+                "commit({accepted}) outside 1..={} for pending verify at {}",
+                p.m, p.from
+            )));
+        }
+        let p = self.pending.take().expect("checked above");
+        let verify = self
+            .verify
+            .as_ref()
+            .ok_or_else(|| refuse("commit with no verify buffers"))?;
+        ops::commit_verify_gdn(
+            &self.checked,
+            &mut self.arena,
+            verify,
+            &self.kernels,
+            &self.stream,
+            accepted,
+        )?;
+        if accepted < p.m {
+            self.arena.ple_host.hist = p.ple_hist_before;
+            self.arena
+                .ple_host
+                .advance_only(p.from, &p.tokens[..accepted])?;
+        }
+        self.pos = p.from + accepted as u32;
+        self.headless = true;
+        Ok(())
+    }
+
     pub fn step(&mut self, id: u32) -> Result<u32, SessionError> {
         Ok(self.step_counted(id)?.id)
     }
@@ -401,6 +588,7 @@ impl Session {
         if let Some(f) = self.poisoned {
             return Err(SessionError::Poisoned(f));
         }
+        self.not_pending("step")?;
         if self.pos as usize >= self.checked.ctx {
             return Err(refuse(format!(
                 "position {} reaches ctx {}",
@@ -409,6 +597,7 @@ impl Session {
         }
         let run = run_media(self.media.as_ref(), self.pos, 1)?;
         self.headless = false;
+        let save_res = self.mtp.is_some();
         let res = ops::run_tokens(
             &self.checked,
             &mut self.arena,
@@ -416,7 +605,8 @@ impl Session {
             &self.stream,
             &[id],
             self.pos,
-            true,
+            RunKind::Step,
+            save_res,
             &run,
         );
         drop(run);
@@ -439,6 +629,7 @@ impl Session {
         if let Some(f) = self.poisoned {
             return Err(SessionError::Poisoned(f));
         }
+        self.not_pending("pass")?;
         if ids.is_empty() || ids.len() > PASS_ROWS {
             return Err(refuse(format!("pass of {} ids", ids.len())));
         }
@@ -452,6 +643,7 @@ impl Session {
         }
         let want_head = out == PassOut::Last;
         let run = run_media(self.media.as_ref(), self.pos, ids.len())?;
+        let save_res = self.mtp.is_some();
         let res = ops::run_tokens(
             &self.checked,
             &mut self.arena,
@@ -459,7 +651,8 @@ impl Session {
             &self.stream,
             ids,
             self.pos,
-            want_head,
+            RunKind::Pass { want_head },
+            save_res,
             &run,
         );
         drop(run);
@@ -478,6 +671,7 @@ impl Session {
     }
 
     pub fn logits_row(&mut self) -> Result<&[f32], SessionError> {
+        self.not_pending("logits_row")?;
         if self.pos == 0 {
             return Err(refuse("the logits of no step"));
         }
@@ -521,6 +715,7 @@ impl Session {
         if let Some(f) = self.poisoned {
             return Err(SessionError::Poisoned(f));
         }
+        self.not_pending("checkpoint")?;
         self.stream.sync()?;
         let at = self.pos;
         let mut src: Vec<Src<'_>> = Vec::with_capacity(1 + 2 * self.arena.layers.len());
@@ -548,6 +743,36 @@ impl Session {
         let kept_positions = self.checkpoints.positions();
         self.ple_histories
             .retain(|p, _| kept_positions.binary_search(p).is_ok());
+        self.checkpoint_hiddens
+            .retain(|p, _| kept_positions.binary_search(p).is_ok());
+        Ok(())
+    }
+
+    /// Snapshot recurrent stores plus the target's final 4-stream hidden row
+    /// (`res_hc`) at `self.pos` so prefix cuts can rejoin MTP drafting.
+    pub(super) fn checkpoint_hidden(&mut self, row: HiddenRowRef) -> Result<(), SessionError> {
+        self.checkpoint()?;
+        if self.mtp.is_none() {
+            return Ok(());
+        }
+        let at = self.pos;
+        let wide = self.checked.wide;
+        let mut buf = vec![0.0f32; wide];
+        match row {
+            HiddenRowRef::Step => {
+                self.arena.step_res.pages().read_at(Elems(0), &mut buf)?;
+            }
+            HiddenRowRef::Rows(r) => {
+                if r >= PASS_ROWS {
+                    return Err(refuse(format!("checkpoint hidden row {r} >= {PASS_ROWS}")));
+                }
+                self.arena
+                    .rows_res
+                    .pages()
+                    .read_at(Elems(r * wide), &mut buf)?;
+            }
+        }
+        self.checkpoint_hiddens.insert(at, buf);
         Ok(())
     }
 
@@ -560,6 +785,7 @@ impl Session {
         if let Some(f) = self.poisoned {
             return Err(SessionError::Poisoned(f));
         }
+        self.not_pending("cut")?;
         if n == 0 {
             return self.reset();
         }
@@ -615,6 +841,14 @@ impl Session {
         let kept_positions = self.checkpoints.positions();
         self.ple_histories
             .retain(|p, _| kept_positions.binary_search(p).is_ok());
+        self.checkpoint_hiddens
+            .retain(|p, _| kept_positions.binary_search(p).is_ok());
+        if let Some(row) = self.checkpoint_hiddens.get(&n) {
+            self.arena.step_res.write_at(Elems(0), row)?;
+        }
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.held.cut_to(n);
+        }
         self.pos = n;
         self.headless = true;
         if let Some(m) = self.media.as_mut() {
@@ -633,6 +867,11 @@ impl Session {
         }
         self.checkpoints.clear();
         self.ple_histories.clear();
+        self.checkpoint_hiddens.clear();
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.reset();
+        }
+        self.pending = None;
         self.poisoned = None;
         self.pos = 0;
         self.headless = false;
