@@ -206,6 +206,40 @@ pub(crate) fn shaped<'a>(
 /// name with the site. The family comes from [`SiteTy::of_ggml`] or, for a
 /// type no card launch reads, [`BACKEND_SITES`], so a backend whose list
 /// names such a family reads it while a card's list refuses it by name.
+/// Like [`file_site`], also falling back to [`SiteTy::Q8_0`] when `requant_q8_0`
+/// is true, `allowed` includes `SiteTy::Q8_0`, the stored type has a host f32
+/// dequantization without companion scale tensors (`has_dequant() && !reads_scale()`),
+/// and the row width `shape.1` is a multiple of 32 (one Q8_0 block).
+pub fn file_site_or_q8(
+    file: &Split,
+    what: &'static str,
+    name: &str,
+    shape: (usize, usize),
+    allowed: &[SiteTy],
+    requant_q8_0: bool,
+) -> Result<SiteTy, ChainError> {
+    let t = shaped(file, what, name, shape)?;
+    if let Some(ty) = family_of(t.ty).filter(|ty| allowed.contains(ty)) {
+        return Ok(ty);
+    }
+    if requant_q8_0
+        && allowed.contains(&SiteTy::Q8_0)
+        && t.ty.has_dequant()
+        && !t.ty.reads_scale()
+        && shape.1.is_multiple_of(32)
+    {
+        return Ok(SiteTy::Q8_0);
+    }
+    Err(ChainError::shape(
+        what,
+        format!(
+            "{name} is {} in the file; this site launches {}",
+            t.ty,
+            list(allowed)
+        ),
+    ))
+}
+
 pub fn file_site(
     file: &Split,
     what: &'static str,
@@ -213,18 +247,7 @@ pub fn file_site(
     shape: (usize, usize),
     allowed: &[SiteTy],
 ) -> Result<SiteTy, ChainError> {
-    let t = shaped(file, what, name, shape)?;
-    match family_of(t.ty).filter(|ty| allowed.contains(ty)) {
-        Some(ty) => Ok(ty),
-        None => Err(ChainError::shape(
-            what,
-            format!(
-                "{name} is {} in the file; this site launches {}",
-                t.ty,
-                list(allowed)
-            ),
-        )),
-    }
+    file_site_or_q8(file, what, name, shape, allowed, false)
 }
 
 /// The family of a file tensor of type `ty`: [`SiteTy::of_ggml`]'s, or its
@@ -294,5 +317,39 @@ mod tests {
             assert!(!family.kquant(), "{family}");
             assert_eq!(SiteTy::of_ggml(ty), None, "{ty} has a card family");
         }
+    }
+
+    #[test]
+    fn file_site_or_q8_promotes_dequantizable_types_and_refuses_unrequantizable_ones() {
+        use gguf::Split;
+        use gguf::write::{Layout, TensorDecl};
+        let make = |name: &str, dims: &[u64], ty: GgmlType| {
+            let nbytes = gguf::ggml_type_info(ty.as_u32())
+                .and_then(|(_, blck, tsz)| gguf::tensor_bytes(blck, tsz, dims))
+                .unwrap_or(64);
+            let decl = TensorDecl {
+                name: name.to_owned(),
+                dims: dims.to_vec(),
+                type_id: ty.as_u32(),
+                nbytes,
+            };
+            let layout = Layout::new(&[], vec![decl]).expect("layout");
+            Split::header_only(std::path::PathBuf::from("synth.gguf"), &layout).expect("split")
+        };
+        let allowed = &[SiteTy::Q4K, SiteTy::Q8_0];
+        let q3k = make("w", &[256, 4], GgmlType::Q3_K);
+        assert!(super::file_site(&q3k, "t", "w", (4, 256), allowed).is_err());
+        assert_eq!(
+            super::file_site_or_q8(&q3k, "t", "w", (4, 256), allowed, true).unwrap(),
+            SiteTy::Q8_0
+        );
+        // Unaligned columns (not a multiple of 32) stay refused even with requant_q8_0.
+        let unaligned = make("w", &[30, 4], GgmlType::F16);
+        assert!(super::file_site_or_q8(&unaligned, "t", "w", (4, 30), allowed, true).is_err());
+        // Types without host dequantization (TQ1_0) or requiring companion scales (NVFP4) stay refused.
+        let tq1 = make("w", &[256, 4], GgmlType::TQ1_0);
+        assert!(super::file_site_or_q8(&tq1, "t", "w", (4, 256), allowed, true).is_err());
+        let nvfp4 = make("w", &[256, 4], GgmlType::NVFP4);
+        assert!(super::file_site_or_q8(&nvfp4, "t", "w", (4, 256), allowed, true).is_err());
     }
 }

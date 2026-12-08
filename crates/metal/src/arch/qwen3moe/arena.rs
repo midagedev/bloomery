@@ -400,6 +400,7 @@ struct Loader<'a> {
     device: Alloc<'a>,
     source: Source<'a>,
     geom: &'a Geometry,
+    tally: std::sync::Mutex<gguf::requant::Tally>,
 }
 
 /// Tensor bytes a loader reads that no model file holds: a tensor by the name
@@ -431,6 +432,7 @@ pub(super) fn load_layer(
         device,
         source: Source::Other(source),
         geom,
+        tally: std::sync::Mutex::new(gguf::requant::Tally::default()),
     }
     .layer(layout)
 }
@@ -446,6 +448,7 @@ pub(super) fn load_site(
         device,
         source: Source::Other(source),
         geom,
+        tally: std::sync::Mutex::new(gguf::requant::Tally::default()),
     }
     .site(s)
 }
@@ -461,6 +464,7 @@ pub(super) fn load_values(
         device,
         source: Source::Other(source),
         geom,
+        tally: std::sync::Mutex::new(gguf::requant::Tally::default()),
     }
     .values(v)
 }
@@ -522,7 +526,7 @@ impl<'a> Loader<'a> {
                     *x = f32::from_le_bytes(*b);
                 }
             }
-            GgmlType::MLX_A8 | GgmlType::MLX_A8H => {
+            GgmlType::F16 | GgmlType::BF16 | GgmlType::MLX_A8 | GgmlType::MLX_A8H => {
                 gguf::quant::dequant_row(v.ty, &bytes, &mut values)
                     .map_err(|e| refuse(format!("{}: {e}", v.name)))?;
             }
@@ -579,8 +583,28 @@ impl<'a> Loader<'a> {
         Ok(rope_rows(&table, ctx, rot))
     }
 
-    /// Site `s` as its own buffer, written from its part.
+    /// Site `s` bytes in its launch quant (`s.quant`), requantizing from `s.stored`
+    /// to `Q8_0` at load (and recording into `self.tally`) when `s.is_requantized()`.
+    fn site_bytes(&self, s: &Site) -> Result<Vec<u8>, SessionError> {
+        let part = self.part(&s.name)?;
+        let src = joined(&part.spans());
+        let t0 = std::time::Instant::now();
+        let rows = gguf::requant::q8_0_of_rows(s.stored, &src, s.rows, s.cols)
+            .map_err(|e| refuse(format!("{}: {e}", s.name)))?;
+        if let Ok(mut tally) = self.tally.lock() {
+            tally.add(s.stored, src.len(), &rows, t0.elapsed());
+        }
+        Ok(rows.bytes)
+    }
+
+    /// Site `s` as its own buffer, written from its part (or requantized to `Q8_0`).
     fn site(&self, s: &Site) -> Result<MetalBuffer<u8>, SessionError> {
+        if s.is_requantized() {
+            let bytes = self.site_bytes(s)?;
+            let mut buffer = self.device.buffer(Elems(bytes.len()))?;
+            buffer.write(&bytes)?;
+            return Ok(buffer);
+        }
         let part = self.part(&s.name)?;
         let spans = part.spans();
         let mut buffer = self
@@ -597,17 +621,31 @@ impl<'a> Loader<'a> {
     fn p1(&self, p: &P1Layout) -> Result<(P1, Vec<Range<usize>>), SessionError> {
         let mut parts: Vec<P1Part> = Vec::with_capacity(p.dispatches.len());
         for d in &p.dispatches {
-            let held: Vec<Part<'a>> = d
-                .members
+            let mut held_parts: Vec<Option<Part<'a>>> = Vec::with_capacity(d.members.len());
+            let mut held_owned: Vec<Option<Vec<u8>>> = Vec::with_capacity(d.members.len());
+            for &i in &d.members {
+                let site = &p.sites[i];
+                if site.is_requantized() {
+                    held_parts.push(None);
+                    held_owned.push(Some(self.site_bytes(site)?));
+                } else {
+                    held_parts.push(Some(self.part(&site.name)?));
+                    held_owned.push(None);
+                }
+            }
+            let total: usize = held_parts
                 .iter()
-                .map(|&i| self.part(&p.sites[i].name))
-                .collect::<Result<_, _>>()?;
-            let spans: Vec<Vec<&[u8]>> = held.iter().map(Part::spans).collect();
-            let total: usize = spans.iter().flatten().map(|b| b.len()).sum();
+                .zip(&held_owned)
+                .map(|(part, owned)| match (part, owned) {
+                    (Some(part), None) => part.spans().iter().map(|b| b.len()).sum(),
+                    (None, Some(bytes)) => bytes.len(),
+                    _ => 0,
+                })
+                .sum();
             let mut weights = self.device.buffer(Elems(total))?;
             let mut segments = Vec::with_capacity(d.members.len());
             let mut at = 0;
-            for (&i, s) in d.members.iter().zip(&spans) {
+            for ((&i, part), owned) in d.members.iter().zip(&held_parts).zip(&held_owned) {
                 let site = &p.sites[i];
                 segments.push(Segment {
                     cols: site.cols,
@@ -615,7 +653,11 @@ impl<'a> Loader<'a> {
                     weight_blocks: at / d.quant.block_bytes(),
                     out_offset: p.range(i).start,
                 });
-                at = put(&mut weights, at, s)?;
+                at = match (part, owned) {
+                    (Some(part), None) => put(&mut weights, at, &part.spans())?,
+                    (None, Some(bytes)) => put(&mut weights, at, &[bytes.as_slice()])?,
+                    _ => at,
+                };
             }
             parts.push(P1Part {
                 quant: d.quant,
@@ -882,12 +924,16 @@ impl Arena {
             device,
             source: Source::Model(weights),
             geom,
+            tally: std::sync::Mutex::new(gguf::requant::Tally::default()),
         };
         let Loads {
             embed,
             head: head_w,
             layers,
         } = load.weights(g)?;
+        if let Some(note) = load.tally.lock().ok().and_then(|t| t.note()) {
+            eprintln!("metal: {note}");
+        }
         let head_norm = load.values(&g.head_norm)?;
         let mut ropes = Vec::with_capacity(g.ropes.len());
         for r in &g.ropes {
@@ -1706,5 +1752,118 @@ mod tests {
                 "{s:?}: the session's LAUNCHED and Quant::dense disagree"
             );
         }
+    }
+
+    /// Real load-time fallback round-trip on Apple Silicon Metal: a BF16 weight matrix
+    /// requantizes to Q8_0 in `Loader::site` (recording into `Tally`), and F16/BF16 norm
+    /// vectors widen cleanly to f32 in `Loader::host_values`.
+    #[test]
+    fn loader_requantizes_bf16_site_to_q8_0_and_widens_f16_bf16_values() {
+        use super::{Loader, PartSource, Source};
+        use crate::arch::qwen3moe::check::{Site, Values};
+        use crate::device::MetalDevice;
+        use crate::instance::LLAMA_ATTN;
+        use crate::kernels::Geometry;
+        use crate::residency::Alloc;
+        use bloomery_device::{Buffer, Elems};
+        use gguf::TensorInfo;
+        use gguf::quant::GgmlType;
+        use model::part::Part;
+
+        struct MemSource {
+            mat_bf16: Vec<u8>,
+            norm_f16: Vec<u8>,
+            norm_bf16: Vec<u8>,
+        }
+        impl PartSource for MemSource {
+            fn part(&self, name: &str) -> Result<Part<'static>, super::SessionError> {
+                let (bytes, dims, ty) = match name {
+                    "mat" => (self.mat_bf16.clone(), vec![32, 2], GgmlType::BF16),
+                    "nf16" => (self.norm_f16.clone(), vec![4], GgmlType::F16),
+                    "nbf16" => (self.norm_bf16.clone(), vec![4], GgmlType::BF16),
+                    _ => return Err(super::refuse(format!("unknown {name}"))),
+                };
+                let nbytes = bytes.len() as u64;
+                let info = TensorInfo {
+                    name: name.to_owned(),
+                    dims,
+                    ty,
+                    offset: 0,
+                    nbytes,
+                };
+                Ok(Part::made(info, bytes, None))
+            }
+        }
+
+        // 2 rows x 32 cols of BF16 (1.5f32 = 0x3FC0_0000 -> BF16 0x3FC0)
+        let mut mat_bf16 = Vec::with_capacity(2 * 32 * 2);
+        for _ in 0..(2 * 32) {
+            mat_bf16.extend_from_slice(&0x3FC0u16.to_le_bytes());
+        }
+        // F16 1.5 = 0x3E00, BF16 2.0 = 0x4000
+        let norm_f16: Vec<u8> = [0x3E00u16; 4]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let norm_bf16: Vec<u8> = [0x4000u16; 4]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+
+        let src = MemSource {
+            mat_bf16,
+            norm_f16,
+            norm_bf16,
+        };
+        let device = MetalDevice::open(&LLAMA_ATTN).expect("metal device");
+        let geom = Geometry::of(&LLAMA_ATTN);
+        let mut stream = device.new_stream().expect("metal stream");
+        stream
+            .enable_residency(device.metal())
+            .expect("enable residency");
+        let staged = stream.residency().expect("residency").stage();
+        let load = Loader {
+            device: Alloc::new(device.handle(), &staged),
+            source: Source::Other(&src),
+            geom: &geom,
+            tally: std::sync::Mutex::new(gguf::requant::Tally::default()),
+        };
+
+        let site = Site {
+            name: "mat".to_owned(),
+            cols: 32,
+            rows: 2,
+            quant: Quant::Q8_0,
+            stored: GgmlType::BF16,
+        };
+        assert!(site.is_requantized());
+        let buf = load
+            .site(&site)
+            .expect("requantized BF16 -> Q8_0 site loads");
+        assert_eq!(buf.len(), Elems(2 * 34), "two Q8_0 blocks of 34 bytes");
+        let note = load
+            .tally
+            .lock()
+            .unwrap()
+            .note()
+            .expect("tally records requantization");
+        assert!(note.contains("bf16") && note.contains("q8_0"), "{note}");
+
+        let f16_vals = load
+            .host_values(&Values {
+                name: "nf16".to_owned(),
+                len: 4,
+                ty: GgmlType::F16,
+            })
+            .expect("F16 values widen");
+        assert_eq!(f16_vals, [1.5, 1.5, 1.5, 1.5]);
+        let bf16_vals = load
+            .host_values(&Values {
+                name: "nbf16".to_owned(),
+                len: 4,
+                ty: GgmlType::BF16,
+            })
+            .expect("BF16 values widen");
+        assert_eq!(bf16_vals, [2.0, 2.0, 2.0, 2.0]);
     }
 }

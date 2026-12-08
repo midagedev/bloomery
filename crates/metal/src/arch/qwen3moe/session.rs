@@ -235,6 +235,7 @@ pub const SITES: Sites35 = Sites35 {
     down: LAUNCHED,
     shared: LAUNCHED,
     bias: true,
+    requant_q8_0: true,
 };
 
 /// How long a profiled group's stamps wait for the completed status its

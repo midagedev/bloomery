@@ -88,6 +88,7 @@ const WIDEST: Sites35 = Sites35 {
     down: ANY,
     shared: ANY,
     bias: true,
+    requant_q8_0: true,
 };
 
 fn refuse(detail: impl Into<String>) -> SessionError {
@@ -147,11 +148,12 @@ impl Table<'_> {
         Ok((info.ty, &info.dims))
     }
 
-    /// F32 tensor `name` of `len` values.
+    /// F32 tensor `name` of `len` values, or F16/BF16 widened to F32 at load.
     fn f32s(&self, name: &str, len: usize) -> Result<Values, SessionError> {
         let (ty, dims) = self.info(name)?;
         let n: u64 = dims.iter().product();
-        if ty != GgmlType::F32 || usize::try_from(n).ok() != Some(len) {
+        let ok_ty = matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+        if !ok_ty || usize::try_from(n).ok() != Some(len) {
             return Err(refuse(format!(
                 "{name} is {ty:?} {dims:?}; the step reads {len} F32 values"
             )));
@@ -159,10 +161,8 @@ impl Table<'_> {
         Ok(Values::new(name, len, ty))
     }
 
-    /// F32 tensor `name` of `len` values, or MLX's affine 8-bit tensor of the
-    /// same values — BF16- or F16-scaled (`MLX_A8`, `MLX_A8H`) — which the
-    /// open dequantizes exactly: the router and the shared-expert gate never
-    /// run a kernel, so no 8-bit path exists on the card.
+    /// F32 tensor `name` of `len` values, F16/BF16 widened at load, or MLX's
+    /// affine 8-bit tensor (`MLX_A8`, `MLX_A8H`) dequantized exactly at open.
     fn f32s_or_a8(&self, name: &str, len: usize) -> Result<Values, SessionError> {
         let (ty, dims) = self.info(name)?;
         let n: u64 = dims.iter().product();
@@ -172,7 +172,11 @@ impl Table<'_> {
             )));
         }
         match ty {
-            GgmlType::F32 | GgmlType::MLX_A8 | GgmlType::MLX_A8H => Ok(Values::new(name, len, ty)),
+            GgmlType::F32
+            | GgmlType::F16
+            | GgmlType::BF16
+            | GgmlType::MLX_A8
+            | GgmlType::MLX_A8H => Ok(Values::new(name, len, ty)),
             other => Err(refuse(format!(
                 "{name} is {other:?}; the step reads F32, MLX_A8 or MLX_A8H"
             ))),
@@ -209,32 +213,49 @@ impl Table<'_> {
                 "{name} is {dims:?}; the step reads {rows} rows of {cols}"
             )));
         }
-        let quant = Quant::of_ggml(ty).filter(|&q| has(q)).ok_or_else(|| {
-            refuse(format!(
-                "{name} is {ty:?}, which no mat-vec of this backend runs ({})",
-                runs(has).join(", ")
-            ))
-        })?;
+        let quant = Quant::of_ggml(ty)
+            .filter(|&q| has(q))
+            .or_else(|| {
+                (has(Quant::Q8_0)
+                    && ty.has_dequant()
+                    && !ty.reads_scale()
+                    && cols.is_multiple_of(32))
+                .then_some(Quant::Q8_0)
+            })
+            .ok_or_else(|| {
+                refuse(format!(
+                    "{name} is {ty:?}, which no mat-vec of this backend runs ({})",
+                    runs(has).join(", ")
+                ))
+            })?;
         Ok(Site {
             name: name.to_owned(),
             cols,
             rows,
             quant,
+            stored: ty,
         })
     }
 }
 
 /// A weight matrix the loader copies into a buffer of its own: `rows` rows of
-/// `cols` values in the mat-vec type `quant`.
+/// `cols` values in the mat-vec type `quant`, stored in the file as `stored`
+/// (requantized to `Q8_0` at load when `stored != quant.ggml()`).
 #[derive(Clone)]
 pub(super) struct Site {
     pub(super) name: String,
     pub(super) cols: usize,
     pub(super) rows: usize,
     pub(super) quant: Quant,
+    pub(super) stored: GgmlType,
 }
 
 impl Site {
+    /// Whether this site must be requantized from `stored` to `quant` (`Q8_0`) at load.
+    pub(super) fn is_requantized(&self) -> bool {
+        self.stored != self.quant.ggml()
+    }
+
     /// The bytes of the tensor: `rows * cols / values_per_block()` blocks.
     pub(super) fn bytes(&self) -> u64 {
         count(self.rows)
@@ -525,16 +546,6 @@ fn runs(has: fn(Quant) -> bool) -> Vec<String> {
         .filter(|&q| has(q))
         .map(|q| q.ggml().to_string().to_ascii_uppercase())
         .collect()
-}
-
-/// [`runs`] as "A, B or C": the words a site's refusal names its types in.
-fn reading(has: fn(Quant) -> bool) -> String {
-    let names = runs(has);
-    match names.split_last() {
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
-        None => String::new(),
-    }
 }
 
 impl Outcome {
@@ -1063,32 +1074,9 @@ fn head_checks(at: &mut At<'_>, t: &Table<'_>, spec: &ModelSpec, ctx: usize) -> 
         ));
         ok = false;
     }
-    let embed = at
-        .ok(t.site(&names::token_embd(), hidden, vocab))
-        .filter(|s| {
-            let fits = s.quant.embeds();
-            if !fits {
-                at.push(refuse(format!(
-                    "{} is {:?}; the embedding reads {}",
-                    names::token_embd(),
-                    s.quant,
-                    reading(Quant::embeds)
-                )));
-            }
-            fits
-        });
+    let embed = at.ok(t.site_of(&names::token_embd(), hidden, vocab, Quant::embeds));
     let head_name = head_tensor(t.split);
-    let head = at.ok(t.site(&head_name, hidden, vocab)).filter(|s| {
-        let fits = s.quant.heads();
-        if !fits {
-            at.push(refuse(format!(
-                "{head_name} is {:?}; the head reads {}",
-                s.quant,
-                reading(Quant::heads)
-            )));
-        }
-        fits
-    });
+    let head = at.ok(t.site_of(&head_name, hidden, vocab, Quant::heads));
     let head_norm = at.ok(t.f32s(&names::output_norm(), hidden));
     let (rope_len, attn_partials) = lens?;
     ok.then_some(HeadChecks {
@@ -1213,18 +1201,7 @@ fn delta_checks(
         ],
         hidden,
     );
-    let out = at.ok(t.site(&d.ssm_out, z_len, hidden)).filter(|s| {
-        let fits = s.quant.headnorms();
-        if !fits {
-            at.push(refuse(format!(
-                "{} is {:?}; the head-norm projection reads {}",
-                d.ssm_out,
-                s.quant,
-                reading(Quant::headnorms)
-            )));
-        }
-        fits
-    });
+    let out = at.ok(t.site_of(&d.ssm_out, z_len, hidden, Quant::headnorms));
     let state = at.ok(g
         .state_elems(LANES)
         .ok_or_else(|| refuse("the delta state does not fit")));
@@ -1568,18 +1545,28 @@ fn dense_ffn_checks(
         return None;
     }
     let f = &plan.ffn;
-    let gate = at.ok(t.site(&f.gate, hidden, experts.k));
-    let up = at.ok(t.site(&f.up, hidden, experts.k));
+    let mut gate = at.ok(t.site(&f.gate, hidden, experts.k));
+    let mut up = at.ok(t.site(&f.up, hidden, experts.k));
     let down = at.ok(t.site(&f.down, experts.k, hidden));
     let mut ok = true;
-    if let (Some(g), Some(u)) = (&gate, &up)
+    if let (Some(g), Some(u)) = (&mut gate, &mut up)
         && u.quant != g.quant
     {
-        at.push(refuse(format!(
-            "gate {:?}, up {:?}; the pair runs one type",
-            g.quant, u.quant
-        )));
-        ok = false;
+        if hidden.is_multiple_of(32)
+            && g.stored.has_dequant()
+            && !g.stored.reads_scale()
+            && u.stored.has_dequant()
+            && !u.stored.reads_scale()
+        {
+            g.quant = Quant::Q8_0;
+            u.quant = Quant::Q8_0;
+        } else {
+            at.push(refuse(format!(
+                "gate {:?}, up {:?}; the pair runs one type",
+                g.quant, u.quant
+            )));
+            ok = false;
+        }
     }
     let norm = at.ok(t.f32s(&f.ffn_norm, hidden));
     let (gate, up, down) = (gate?, up?, down?);
@@ -3145,19 +3132,21 @@ pub(crate) mod tests {
         assert_eq!(bytes.rows, class(&rows));
     }
 
-    /// A dense layer the pair cannot run is refused by name at its layer.
+    /// A dense layer the pair cannot run is refused by name at its layer;
+    /// PIN(2026-12-08): mixed dequantizable dense `gate`/`up` types (e.g. `Q4_K` + `Q6_K`)
+    /// and `F32` dense matrices now requantize to `Q8_0` at load, while un-requantizable
+    /// types (`TQ1_0`) and mismatched dims remain refused by name.
     #[test]
     fn a_dense_layer_the_launches_cannot_run_is_refused_by_name() {
         let mut inst = instance::QWEN35MOE_A3B;
         inst.key.ffn = FfnAxes::Dense { ff: 512 };
-        // The gate and the up in two types: the pair launch reads one.
+        // Mixed Q4_K gate + Q6_K up promotes both to Q8_0 at load.
         let t = Synthetic::of(&inst).ty("blk.0.ffn_up.weight", GgmlType::Q6_K);
-        let got = texts(&t.split(), CTX);
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert!(
-            got[0].ends_with("layer 0: gate Q4K, up Q6K; the pair runs one type"),
-            "{got:?}"
-        );
+        let out = check(&t.split(), CTX);
+        assert!(out.items.is_empty(), "{:?}", out.items);
+        let ffn0 = &out.checked.expect("checked").layout.layers[0].ffn;
+        assert_eq!((ffn0.gate.quant, ffn0.up.quant), (Quant::Q8_0, Quant::Q8_0));
+        assert!(ffn0.gate.is_requantized() && ffn0.up.is_requantized());
         // A down of another width than the experts run.
         let t = Synthetic::of(&inst).dims("blk.1.ffn_down.weight", &[1024, 2048]);
         let got = texts(&t.split(), CTX);
@@ -3165,8 +3154,12 @@ pub(crate) mod tests {
             got.iter().any(|e| e.contains("blk.1.ffn_down.weight")),
             "{got:?}"
         );
-        // F32 rows have no pair or fold entry.
+        // F32 dense gate requantizes to Q8_0 (alongside matching up).
         let t = Synthetic::of(&inst).ty("blk.0.ffn_gate.weight", GgmlType::F32);
+        let out = check(&t.split(), CTX);
+        assert!(out.items.is_empty(), "{:?}", out.items);
+        // Un-requantizable TQ1_0 stays refused by name.
+        let t = Synthetic::of(&inst).ty("blk.0.ffn_gate.weight", GgmlType::TQ1_0);
         let got = texts(&t.split(), CTX);
         assert!(
             got.iter().any(|e| e.contains("blk.0.ffn_gate.weight")),
@@ -3233,16 +3226,30 @@ pub(crate) mod tests {
         assert_eq!(bytes.weights.requested, t.tensor_bytes(), "the weights");
     }
 
+    /// PIN(2026-12-08): `Q3_K` now requantizes to `Q8_0` at load via `Sites35::requant_q8_0`,
+    /// while an un-requantizable type (`TQ1_0`, `has_dequant() == false`) remains refused by
+    /// the chain's words as the open's first item.
     #[test]
     fn a_site_type_no_mat_vec_runs_is_the_chain_words_and_the_opens_first() {
-        let t = Synthetic::new().ty("blk.0.attn_qkv.weight", GgmlType::Q3_K);
+        // Dequantizable Q3_K now opens as a load-time Q8_0 requantized site.
+        let q3k = Synthetic::new().ty("blk.0.attn_qkv.weight", GgmlType::Q3_K);
+        let out = check(&q3k.split(), CTX);
+        assert!(out.items.is_empty(), "{:?}", out.items);
+        let MixerLayout::Delta(d) = &out.checked.expect("q3_K opens").layout.layers[0].mixer else {
+            panic!("layer 0 is delta");
+        };
+        assert_eq!(d.p1.sites[0].quant, Quant::Q8_0);
+        assert!(d.p1.sites[0].is_requantized());
+
+        // Un-requantizable TQ1_0 stays refused by the chain's words.
+        let t = Synthetic::new().ty("blk.0.attn_qkv.weight", GgmlType::TQ1_0);
         let split = t.split();
         let got = texts(&split, CTX);
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0], old_plan_error(&split));
         assert_eq!(
             got[0],
-            "qwen35moe session: the plan: qwen35moe session: blk.0.attn_qkv.weight is q3_K in the \
+            "qwen35moe session: the plan: qwen35moe session: blk.0.attn_qkv.weight is tq1_0 in the \
              file; this site launches Q4_K, Q6_K, MLX_A4, MLX_A8, MLX_A4H, MLX_A8H, Q8_0, Q5_K, F32"
         );
     }
@@ -3480,11 +3487,12 @@ pub(crate) mod tests {
         assert_eq!(d.p1.sites[2].bytes(), 4 * 32 * 2048);
     }
 
-    /// F32 is a type of the P1's projections only: every other site that
-    /// reads it refuses it by name.
+    /// PIN(2026-12-08): F32 dense/head/embed/headnorm projections now requantize to
+    /// `Q8_0` at load (instead of failing on F32 weights); routed stack / shared parts
+    /// still respect the dispatch lists (`LAUNCHED` excludes F32) and un-requantizable
+    /// types (`TQ1_0`) remain refused by name at every site.
     #[test]
     fn f32_is_refused_by_name_beyond_a_p1_projection() {
-        // A site the arena judges names its tensor.
         for name in [
             "blk.0.ssm_out.weight",
             "blk.1.attn_output.weight",
@@ -3492,13 +3500,20 @@ pub(crate) mod tests {
             "output.weight",
         ] {
             let t = Synthetic::new().ty(name, GgmlType::F32);
-            let got = texts(&t.split(), CTX);
+            let out = check(&t.split(), CTX);
+            assert!(
+                out.items.is_empty(),
+                "{name} in F32 requantizes: {:?}",
+                out.items
+            );
+            let bad = Synthetic::new().ty(name, GgmlType::TQ1_0);
+            let got = texts(&bad.split(), CTX);
             assert!(
                 got.iter().any(|g| g.contains(name)),
-                "{name} in F32 is not an item: {got:?}"
+                "{name} in TQ1_0 is not an item: {got:?}"
             );
         }
-        // A stack or a shared part is judged by the dispatch lists.
+        // A stack or a shared part is judged by the dispatch lists (`LAUNCHED` has no F32).
         for name in ["blk.0.ffn_gate_exps.weight", "blk.1.ffn_down_shexp.weight"] {
             let t = Synthetic::new().ty(name, GgmlType::F32);
             let got = texts(&t.split(), CTX);
@@ -3568,12 +3583,15 @@ pub(crate) mod tests {
         );
     }
 
+    /// PIN(2026-12-08): `Q3_K`, `BF16`, and `Q5_0` now requantize to `Q8_0` at load;
+    /// `NVFP4` (`reads_scale() == true`, inside `WIDEST` but outside `SITES` and not
+    /// Q8_0-requantizable) tests the reader's multi-site refusal order.
     #[test]
     fn every_site_of_a_half_the_lists_refuse_is_an_item_in_the_readers_order() {
         let t = Synthetic::new()
-            .ty("blk.0.attn_qkv.weight", GgmlType::Q3_K)
-            .ty("blk.0.ssm_beta.weight", GgmlType::BF16)
-            .ty("blk.0.attn_gate.weight", GgmlType::Q5_0);
+            .ty("blk.0.attn_qkv.weight", GgmlType::NVFP4)
+            .ty("blk.0.ssm_beta.weight", GgmlType::NVFP4)
+            .ty("blk.0.attn_gate.weight", GgmlType::NVFP4);
         let split = t.split();
         let got = texts(&split, CTX);
         assert_eq!(got[0], old_plan_error(&split));
@@ -3600,12 +3618,14 @@ pub(crate) mod tests {
         );
     }
 
+    /// PIN(2026-12-08): uses un-requantizable `TQ1_0`/`TQ2_0` so the reader's refusal
+    /// ordering stays pinned after `Q3_K`/`Q5_0` moved to load-time `Q8_0` requantization.
     #[test]
     fn the_shared_parts_and_the_stacks_of_an_ffn_are_listed_in_the_readers_order() {
         let t = Synthetic::new()
-            .ty("blk.1.ffn_down_shexp.weight", GgmlType::Q3_K)
-            .ty("blk.1.ffn_down_exps.weight", GgmlType::Q5_0)
-            .ty("blk.1.ffn_gate_shexp.weight", GgmlType::Q3_K);
+            .ty("blk.1.ffn_down_shexp.weight", GgmlType::TQ1_0)
+            .ty("blk.1.ffn_down_exps.weight", GgmlType::TQ2_0)
+            .ty("blk.1.ffn_gate_shexp.weight", GgmlType::TQ1_0);
         let split = t.split();
         let got = texts(&split, CTX);
         assert_eq!(got[0], old_plan_error(&split));
@@ -3684,29 +3704,47 @@ pub(crate) mod tests {
 
     #[test]
     fn the_head_and_the_embedding_are_judged_by_their_kernels() {
-        let got = texts(
+        // PIN(2026-12-08): Q6_K `token_embd.weight` and Q4_K `output.weight` now requantize
+        // to Q8_0 at load instead of failing, while un-requantizable TQ1_0 stays refused by name.
+        let emb_q6k = check(
             &Synthetic::new()
                 .ty("token_embd.weight", GgmlType::Q6_K)
                 .split(),
             CTX,
         );
-        assert_eq!(
-            got,
-            [
-                "qwen35moe arena: token_embd.weight is Q6K; the embedding reads Q4_K, MLX_A4, \
-                 MLX_A8, MLX_A4H, MLX_A8H, Q8_0 or Q5_K"
-            ]
-        );
-        let got = texts(
+        assert!(emb_q6k.items.is_empty(), "{:?}", emb_q6k.items);
+        let emb_site = &emb_q6k.checked.expect("Q6_K embed opens").layout.embed;
+        assert_eq!(emb_site.quant, Quant::Q8_0);
+        assert!(emb_site.is_requantized());
+
+        let head_q4k = check(
             &Synthetic::new().ty("output.weight", GgmlType::Q4_K).split(),
             CTX,
         );
-        assert_eq!(
-            got,
-            [
-                "qwen35moe arena: output.weight is Q4K; the head reads Q6_K, MLX_A4, MLX_A8, \
-                 MLX_A4H, MLX_A8H, Q8_0 or Q5_K"
-            ]
+        assert!(head_q4k.items.is_empty(), "{:?}", head_q4k.items);
+        let head_site = &head_q4k.checked.expect("Q4_K head opens").layout.head;
+        assert_eq!(head_site.quant, Quant::Q8_0);
+        assert!(head_site.is_requantized());
+
+        let got = texts(
+            &Synthetic::new()
+                .ty("token_embd.weight", GgmlType::TQ1_0)
+                .split(),
+            CTX,
+        );
+        assert!(
+            got.len() == 1 && got[0].contains("token_embd.weight is TQ1_0"),
+            "{got:?}"
+        );
+        let got = texts(
+            &Synthetic::new()
+                .ty("output.weight", GgmlType::TQ1_0)
+                .split(),
+            CTX,
+        );
+        assert!(
+            got.len() == 1 && got[0].contains("output.weight is TQ1_0"),
+            "{got:?}"
         );
     }
 
@@ -3762,42 +3800,50 @@ pub(crate) mod tests {
                  MLX_A8 or MLX_A8H"
             ]
         );
-        // A norm in a type the step does not read.
-        let got = texts(
+        // PIN(2026-12-08): F16/BF16 norms now widen to F32 at load; quantized norms (Q4_K) stay refused.
+        let f16_norm = check(
             &Synthetic::new()
                 .ty("blk.0.attn_norm.weight", GgmlType::F16)
+                .split(),
+            CTX,
+        );
+        assert!(f16_norm.items.is_empty(), "{:?}", f16_norm.items);
+        let got = texts(
+            &Synthetic::new()
+                .ty("blk.0.attn_norm.weight", GgmlType::Q4_K)
                 .split(),
             CTX,
         );
         assert_eq!(
             got,
             [
-                "qwen35moe arena: layer 0: blk.0.attn_norm.weight is F16 [2048]; the step reads 2048 F32 values"
+                "qwen35moe arena: layer 0: blk.0.attn_norm.weight is Q4_K [2048]; the step reads 2048 F32 values"
             ]
         );
     }
 
+    /// PIN(2026-12-08): uses un-requantizable `TQ1_0` for both plan and arena faults so
+    /// the plan-before-arena ordering invariant stays pinned after Q3_K/Q4_K moved to Q8_0 fallback.
     #[test]
     fn two_faults_give_both_the_plans_before_the_arenas() {
         let t = Synthetic::new()
-            .ty("output.weight", GgmlType::Q4_K)
-            .ty("blk.0.attn_qkv.weight", GgmlType::Q3_K);
+            .ty("output.weight", GgmlType::TQ1_0)
+            .ty("blk.0.attn_qkv.weight", GgmlType::TQ1_0);
         let split = t.split();
         let got = texts(&split, CTX);
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(got[0], old_plan_error(&split));
-        assert!(
-            got[1].contains("output.weight is Q4K; the head reads"),
-            "{got:?}"
-        );
+        assert!(got[1].contains("output.weight is TQ1_0"), "{got:?}");
     }
 
+    /// PIN(2026-12-08): uses un-requantizable `TQ1_0` so multi-layer refusal ordering
+    /// stays pinned after Q3_K moved to load-time Q8_0 requantization.
     #[test]
     fn a_refused_layer_does_not_hide_the_next_and_the_first_is_the_opens() {
         // Layer 0's FFN, then layer 1's mixer: the order `layer_plans` reads.
         let t = Synthetic::new()
-            .ty("blk.1.attn_q.weight", GgmlType::Q3_K)
-            .ty("blk.0.ffn_down_exps.weight", GgmlType::Q3_K);
+            .ty("blk.1.attn_q.weight", GgmlType::TQ1_0)
+            .ty("blk.0.ffn_down_exps.weight", GgmlType::TQ1_0);
         let split = t.split();
         let out = check(&split, CTX);
         let layers: Vec<Option<usize>> = out.items.iter().map(|i| i.layer).collect();
@@ -4107,18 +4153,30 @@ pub(crate) mod tests {
             ]
         );
 
-        let got = texts(
+        // PIN(2026-12-08): tied Q4_K `token_embd.weight` now keeps native Q4_K for embedding
+        // and requantizes the tied head copy to Q8_0 at load; un-requantizable TQ1_0 stays refused.
+        let tied_q4k = check(
             &Synthetic::of(inst)
                 .ty("token_embd.weight", GgmlType::Q4_K)
                 .split(),
             CTX,
         );
-        assert_eq!(
-            got,
-            [
-                "qwen35moe arena: token_embd.weight is Q4K; the head reads Q6_K, MLX_A4, MLX_A8, \
-                 MLX_A4H, MLX_A8H, Q8_0 or Q5_K"
-            ]
+        assert!(tied_q4k.items.is_empty(), "{:?}", tied_q4k.items);
+        let layout = &tied_q4k.checked.expect("tied Q4_K opens").layout;
+        assert_eq!(layout.embed.quant, Quant::Q4K);
+        assert!(!layout.embed.is_requantized());
+        assert_eq!(layout.head.quant, Quant::Q8_0);
+        assert!(layout.head.is_requantized());
+
+        let got = texts(
+            &Synthetic::of(inst)
+                .ty("token_embd.weight", GgmlType::TQ1_0)
+                .split(),
+            CTX,
+        );
+        assert!(
+            got.iter().any(|e| e.contains("token_embd.weight is TQ1_0")),
+            "{got:?}"
         );
     }
 
@@ -4224,10 +4282,12 @@ pub(crate) mod tests {
                 Synthetic::of(inst).dims("rope_freqs.weight", &[31]),
                 "rope_freqs.weight is F32 [31]; the step reads 64 F32 values",
             ),
+            // PIN(2026-12-08): F16/BF16 `rope_freqs.weight` now widens to F32 at load;
+            // quantized types (`Q8_0`) stay refused by name.
             (
                 "type",
-                Synthetic::of(inst).ty("rope_freqs.weight", GgmlType::F16),
-                "rope_freqs.weight is F16 [64]; the step reads 64 F32 values",
+                Synthetic::of(inst).ty("rope_freqs.weight", GgmlType::Q8_0),
+                "rope_freqs.weight is Q8_0 [64]; the step reads 64 F32 values",
             ),
         ] {
             let split = t.split();
