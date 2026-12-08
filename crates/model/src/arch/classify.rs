@@ -273,6 +273,30 @@ pub(crate) fn classify_folding(
     classify_scaled(split, role_of, counts, true)
 }
 
+/// Auxiliary non-trunk modality or draft prefixes that may be bundled in a GGUF
+/// without altering the text trunk's forward pass. Unknown tensors inside
+/// `blk.<0..n_trunk>.*` are never matched here and remain refused as `Unclassified`.
+pub(crate) fn is_aux_modality_tensor(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "v.blk.",
+        "v.patch_",
+        "v.post_",
+        "v.pre_",
+        "v.pos_",
+        "v.class_",
+        "vision.",
+        "vision_tower.",
+        "visual.",
+        "mm.",
+        "audio.",
+        "audio_tower.",
+        "a.blk.",
+        "projector.",
+        "mtp.",
+    ];
+    PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
 fn classify_scaled(
     split: &Split,
     role_of: impl Fn(&str) -> Option<(Role, Option<usize>)>,
@@ -285,6 +309,7 @@ fn classify_scaled(
         let Some((role, layer)) = role_of(&t.name)
             .or_else(|| tensor_scale_role(split, &t.name, &role_of, folds))
             .or_else(|| input_scale_role(split, &t.name, &role_of))
+            .or_else(|| is_aux_modality_tensor(&t.name).then_some((Role::Unused, None)))
         else {
             unclassified.push(t.name.clone());
             continue;
@@ -596,6 +621,54 @@ mod tests {
                 "rope_freqs.weight".to_string()
             ],
             "every unclaimed name, in file order"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Bundled non-trunk vision/audio/projector/mtp auxiliary tensors are classified as
+    /// `Role::Unused` so multimodal/MTP GGUFs can run text inference without refusal.
+    #[test]
+    fn aux_modality_tensors_are_tolerated_as_unused() {
+        let path = synthetic::header(
+            "classify-aux",
+            "qwen3moe",
+            &[],
+            &[
+                "token_embd.weight".to_string(),
+                "blk.0.attn_q.weight".to_string(),
+                "v.blk.0.attn_q.weight".to_string(),
+                "vision_tower.patch_embed.weight".to_string(),
+                "audio_tower.conv.weight".to_string(),
+                "mm.0.weight".to_string(),
+                "mtp.eh_proj.weight".to_string(),
+            ],
+        );
+        let split = gguf::Split::open(&path).expect("the synthetic header opens");
+        let classified = classify_with(
+            &split,
+            role,
+            Counts {
+                layers: 1,
+                experts: 8,
+                experts_used: 2,
+            },
+        )
+        .expect("aux modality tensors should classify as Role::Unused");
+        let unused: Vec<&str> = classified
+            .tensors
+            .iter()
+            .filter(|t| t.role == Role::Unused)
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(
+            unused,
+            &[
+                "v.blk.0.attn_q.weight",
+                "vision_tower.patch_embed.weight",
+                "audio_tower.conv.weight",
+                "mm.0.weight",
+                "mtp.eh_proj.weight",
+            ]
         );
         let _ = std::fs::remove_file(&path);
     }

@@ -272,6 +272,107 @@ fn beside_paths<'a>(path: &'static str, target: &'a Path) -> impl Iterator<Item 
     first.into_iter().chain(resolved)
 }
 
+/// Scan sibling directories of `target` for a GGUF draft file by inspecting
+/// GGUF headers (never filename prefixes), returning the sole matching path.
+fn header_scan_beside(target: &Path, want_dflash: bool) -> Option<PathBuf> {
+    let target_split = gguf::Split::open(target).ok();
+    let target_arch = target_split
+        .as_ref()
+        .and_then(|s| s.architecture().map(str::to_owned));
+    let target_hidden = target_split.as_ref().and_then(|s| {
+        let a = s.architecture()?;
+        s.value(&format!("{a}.embedding_length"))?.as_u64()
+    });
+    let target_canon = target.canonicalize().ok();
+
+    let unresolved = target.parent().map(Path::to_path_buf);
+    let resolved = target
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|dir| {
+            unresolved
+                .as_ref()
+                .and_then(|u| u.join(".").canonicalize().ok())
+                .as_deref()
+                != Some(dir.as_path())
+        });
+
+    for dir in unresolved.into_iter().chain(resolved) {
+        let listed = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir.as_path()
+        };
+        let Ok(entries) = std::fs::read_dir(listed) else {
+            continue;
+        };
+        let mut found = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if target_canon.is_some() && p.canonicalize().ok() == target_canon {
+                continue;
+            }
+            let Ok(split) = gguf::Split::open(&p) else {
+                continue;
+            };
+            let arch = split.architecture();
+            let is_dflash = arch == Some("dflash")
+                || split.keys().iter().any(|(k, _)| k.starts_with("dflash."));
+            if want_dflash {
+                if !is_dflash {
+                    continue;
+                }
+                if let (Some(th), Some(dh)) = (
+                    target_hidden,
+                    split
+                        .value("dflash.embedding_length")
+                        .and_then(|v| v.as_u64()),
+                ) && th != dh
+                {
+                    continue;
+                }
+                found.push(p);
+            } else {
+                if is_dflash || arch == Some("clip") {
+                    continue;
+                }
+                let has_eh = split
+                    .iter_tensors()
+                    .any(|(_, t)| t.name.contains("nextn.eh_proj"));
+                let has_blk0 = split.iter_tensors().any(|(_, t)| {
+                    t.name.starts_with("blk.0.attn_") || t.name.starts_with("blk.0.ssm_")
+                });
+                if !has_eh || has_blk0 {
+                    continue;
+                }
+                if let (Some(ta), Some(da)) = (target_arch.as_deref(), arch)
+                    && ta != da
+                {
+                    continue;
+                }
+                if let (Some(th), Some(da)) = (target_hidden, arch)
+                    && let Some(dh) = split
+                        .value(&format!("{da}.embedding_length"))
+                        .and_then(|v| v.as_u64())
+                    && th != dh
+                {
+                    continue;
+                }
+                found.push(p);
+            }
+        }
+        found.sort();
+        if found.len() == 1 {
+            return Some(found.remove(0));
+        }
+    }
+    None
+}
+
 /// [`BesideDraft::pick`]'s rule over one path, `lever` the row's.
 fn pick_path(
     path: &'static str,
@@ -282,10 +383,14 @@ fn pick_path(
     if let Some(p) = set {
         return (p.to_path_buf(), DraftFrom::Lever(lever));
     }
-    match beside_paths(path, target).find(|p| p.is_file()) {
-        Some(p) => (p, DraftFrom::Beside),
-        None => (PathBuf::from(path), DraftFrom::Family(lever)),
+    if let Some(p) = beside_paths(path, target).find(|p| p.is_file()) {
+        return (p, DraftFrom::Beside);
     }
+    let want_dflash = lever == DSPARK_LEVER;
+    if let Some(p) = header_scan_beside(target, want_dflash) {
+        return (p, DraftFrom::Beside);
+    }
+    (PathBuf::from(path), DraftFrom::Family(lever))
 }
 
 /// `BLOOMERY_DSPARK_MODEL`, the lever of the DSpark-kind draft files (V4.1's
@@ -338,8 +443,37 @@ pub enum DsparkBeside {
 pub fn dspark_beside(target: &Path) -> Result<Option<PathBuf>, DsparkBeside> {
     if target.is_dir() {
         let file = target.join(DSPARK_FOLDER_FILE);
-        return Ok(file.is_file().then_some(file));
+        if file.is_file() {
+            return Ok(Some(file));
+        }
+        // Fallback: check any standalone *.safetensors in the folder whose header holds draft tensors.
+        let mut st_hits = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(target) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension() == Some(OsStr::new("safetensors"))
+                    && let Ok(st) = safetensors::Safetensors::open(&p)
+                    && st
+                        .names()
+                        .any(|n| n.contains("dflash") || n.starts_with("mtp."))
+                {
+                    st_hits.push(p);
+                }
+            }
+        }
+        st_hits.sort();
+        return match st_hits.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(one.clone())),
+            [first, second, ..] => Err(DsparkBeside::Two {
+                target: target.to_path_buf(),
+                first: first.clone(),
+                second: second.clone(),
+            }),
+        };
     }
+    let target_canon = target.canonicalize().ok();
     let unresolved = target.parent().map(Path::to_path_buf);
     let resolved = target
         .canonicalize()
@@ -363,18 +497,35 @@ pub fn dspark_beside(target: &Path) -> Result<Option<PathBuf>, DsparkBeside> {
             error: e.to_string(),
         };
         let mut found = Vec::new();
+        let mut header_found = Vec::new();
         for entry in std::fs::read_dir(listed).map_err(unread)? {
             let name = entry.map_err(unread)?.file_name();
+            let path = dir.join(&name);
+            if !path.is_file() {
+                continue;
+            }
+            if target_canon.is_some() && path.canonicalize().ok() == target_canon {
+                continue;
+            }
             let named = name
                 .to_str()
                 .is_some_and(|n| n.starts_with("dspark-") && n.ends_with(".gguf"));
-            let path = dir.join(&name);
-            if named && path.is_file() {
+            if named {
                 found.push(path);
+            } else if let Ok(split) = gguf::Split::open(&path)
+                && (split.architecture() == Some("dflash")
+                    || split.keys().iter().any(|(k, _)| k.starts_with("dflash.")))
+            {
+                header_found.push(path);
             }
         }
-        found.sort();
-        match found.as_slice() {
+        let picked = if !found.is_empty() {
+            &mut found
+        } else {
+            &mut header_found
+        };
+        picked.sort();
+        match picked.as_slice() {
             [] => {}
             [one] => return Ok(Some(one.clone())),
             [first, second, ..] => {
@@ -418,20 +569,38 @@ pub enum DsparkForm {
 }
 
 impl DsparkForm {
-    /// The form `path` is: a folder holding `config.json` and [`DSPARK_FOLDER_FILE`], or that
-    /// file itself (its folder), or a file named `*.gguf`. Any other path is refused by name.
+    /// The form `path` is: a folder holding `config.json` and [`DSPARK_FOLDER_FILE`] (or any
+    /// `*.safetensors`), a `.safetensors` file in such a folder, or a GGUF file (by extension or
+    /// `GGUF` magic bytes). Any other path is refused by name.
     pub fn of(path: &Path) -> Result<DsparkForm, DsparkBeside> {
+        let has_any_st = |dir: &Path| {
+            dir.join(DSPARK_FOLDER_FILE).is_file()
+                || std::fs::read_dir(dir).ok().is_some_and(|rd| {
+                    rd.flatten().any(|e| {
+                        let p = e.path();
+                        p.is_file() && p.extension() == Some(OsStr::new("safetensors"))
+                    })
+                })
+        };
         let folder = |dir: &Path| {
-            (dir.join("config.json").is_file() && dir.join(DSPARK_FOLDER_FILE).is_file())
+            (dir.join("config.json").is_file() && has_any_st(dir))
                 .then(|| DsparkForm::Folder(dir.to_path_buf()))
+        };
+        let is_gguf_magic = |p: &Path| {
+            use std::io::Read;
+            let mut magic = [0u8; 4];
+            std::fs::File::open(p)
+                .and_then(|mut f| f.read_exact(&mut magic))
+                .is_ok()
+                && &magic == b"GGUF"
         };
         let form = if path.is_dir() {
             folder(path)
         } else if !path.is_file() {
             None
-        } else if path.file_name() == Some(OsStr::new(DSPARK_FOLDER_FILE)) {
+        } else if path.extension() == Some(OsStr::new("safetensors")) {
             path.parent().and_then(folder)
-        } else if path.extension() == Some(OsStr::new("gguf")) {
+        } else if path.extension() == Some(OsStr::new("gguf")) || is_gguf_magic(path) {
             Some(DsparkForm::Gguf(path.to_path_buf()))
         } else {
             None

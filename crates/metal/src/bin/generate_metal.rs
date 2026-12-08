@@ -1919,7 +1919,7 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         ctx: Option<usize>,
     ) -> Result<plan::Printed, plan::OpenError> {
         let header = plan::open_plan_header(model)?;
-        if header.split().architecture() == Some(ink2::ARCH) {
+        if ink2::is_arch(header.split().architecture()) {
             return bloomery_metal::arch::inkling2::plan::plan_of(model, &header, ctx, CTX_DEFAULT)
                 .map_err(plan::OpenError::Unreadable);
         }
@@ -2120,7 +2120,7 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
         };
 
         /// The architecture the family's files name.
-        pub const ARCH: &str = "inkling2";
+        pub use bloomery_metal::arch::inkling2::{ARCH, is_arch};
 
         /// The session of `file` at the run's cache rows, the open's checks and the room
         /// rule among them: the device, the session, its rows and the open's wall.
@@ -2889,7 +2889,7 @@ generate_metal [-m PATH | --hf REPO] --plan [--ctx C]
                 qwen4::ARCH
             ));
         }
-        if file.header().architecture() == Some(ink2::ARCH) {
+        if ink2::is_arch(file.header().architecture()) {
             return ink2::generate(a, &model.path, file);
         }
         if let Some(p) = &a.ids {

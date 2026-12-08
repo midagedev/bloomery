@@ -85,7 +85,23 @@ impl Draft {
         let at = folder.join("config.json");
         let text = std::fs::read_to_string(&at).map_err(|e| format!("{}: {e}", at.display()))?;
         let d = config::read(&text).map_err(|e| format!("{WHAT}: {}: {e}", at.display()))?;
-        let file = folder.join("mtp.safetensors");
+        let default = folder.join("mtp.safetensors");
+        let file = if default.is_file() {
+            default
+        } else {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(folder)
+                .map_err(|e| format!("{WHAT}: {}: {e}", folder.display()))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("safetensors")
+                })
+                .collect();
+            found.sort();
+            match found.as_slice() {
+                [one] => one.clone(),
+                _ => default,
+            }
+        };
         let st =
             Safetensors::open(&file).map_err(|e| format!("{WHAT}: {}: {e}", file.display()))?;
         Ok(Draft {

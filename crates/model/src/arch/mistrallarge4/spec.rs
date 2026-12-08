@@ -797,8 +797,22 @@ mod tests {
             err.contains("blk.2.attn_k_b.weight") && err.contains("want [16, 16, 2]"),
             "{err}"
         );
+        // Bundled non-trunk vision projector tensors are tolerated as Role::Unused.
+        {
+            let mut t = tensors();
+            t.push(("v.patch_embd.weight".to_string(), vec![16], Ty::F32));
+            let read = load_with("ml4-vis", "mistral-large4", &keys(), &t)
+                .expect("bundled vision tensor classifies as Unused");
+            assert!(
+                read.tensors
+                    .tensors
+                    .iter()
+                    .any(|x| x.name == "v.patch_embd.weight" && x.role == models::Role::Unused)
+            );
+        }
+        // Unknown non-modality / trunk tensors remain refused by name.
         for (name, what) in [
-            ("v.patch_embd.weight", "a vision projector"),
+            ("blk.0.mystery.weight", "an unknown trunk tensor"),
             ("markov_w1.weight", "a DSpark stage"),
         ] {
             let mut t = tensors();

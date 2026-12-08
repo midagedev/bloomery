@@ -449,19 +449,25 @@ fn tag_of(name: &str) -> String {
 
 /// Checkpoint candidates for a download estimate: all safetensors files, top-level JSON
 /// configs and Jinja templates, and the two files a tiktoken tokenizer reads ([`TIKTOKEN_FILES`]).
-/// `None` without a top-level index. A resolve reads the index to select and require its shards;
-/// this listing alone does not prove completeness.
+/// Admits indexed checkpoints (`model.safetensors.index.json`) as well as single-file / unindexed
+/// safetensors checkpoints carrying `config.json` and top-level `*.safetensors` with no GGUF models.
 pub fn checkpoint_files(entries: &[Entry]) -> Option<Vec<Entry>> {
-    entries
-        .iter()
-        .any(|e| e.path == safetensors::Folder::INDEX)
-        .then(|| {
-            entries
-                .iter()
-                .filter(|e| e.path.ends_with(".safetensors") || checkpoint_config(e))
-                .cloned()
-                .collect()
-        })
+    let has_index = entries.iter().any(|e| e.path == safetensors::Folder::INDEX);
+    let has_unindexed_st = !has_index
+        && entries.iter().any(|e| e.path == "config.json")
+        && entries
+            .iter()
+            .any(|e| !e.path.contains('/') && e.path.ends_with(".safetensors"))
+        && !entries
+            .iter()
+            .any(|e| e.path.ends_with(".gguf") && is_model(e.name()));
+    (has_index || has_unindexed_st).then(|| {
+        entries
+            .iter()
+            .filter(|e| e.path.ends_with(".safetensors") || checkpoint_config(e))
+            .cloned()
+            .collect()
+    })
 }
 
 /// The top-level files a folder holds its tiktoken vocabulary in (Kimi's: [`vocab`] reads them).

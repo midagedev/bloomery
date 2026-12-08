@@ -240,13 +240,26 @@ impl Sidecar {
         let (config, file) = if path.is_dir() {
             let direct = path.join("model.safetensors");
             let nested = path.join("mtp").join("model.safetensors");
+            let find_sole_st = |dir: &Path| -> Option<PathBuf> {
+                let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+                    .ok()?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("safetensors")
+                    })
+                    .collect();
+                found.sort();
+                (found.len() == 1).then(|| found.remove(0))
+            };
             let file = if direct.is_file() {
                 direct
             } else if nested.is_file() {
                 nested
+            } else if let Some(p) = find_sole_st(path).or_else(|| find_sole_st(&path.join("mtp"))) {
+                p
             } else {
                 return Err(mtp_refuse(format!(
-                    "{}: no model.safetensors or mtp/model.safetensors in the sidecar folder",
+                    "{}: no model.safetensors or mtp/model.safetensors (or sole *.safetensors) in the sidecar folder",
                     path.display()
                 )));
             };

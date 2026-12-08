@@ -592,14 +592,22 @@ fn the_hf_dense_config_accepts_its_values_and_refuses_others_by_name() {
         ("quantization", json!({"bits": 4})),
         ("eos_token_id", json!([248046, 248044])),
         ("generation_config", json!({})),
+    ] {
+        match run(&with("", key, &value)) {
+            Err(e) if e.contains(key) => {}
+            other => missed.push(format!("root {key}: {other:?}")),
+        }
+    }
+    // Generation-default sampling keys (`do_sample`, `temperature`, `top_k`, `top_p`)
+    // do not change forward-pass math and are tolerated by `schema::COMMON_META_KEYS`.
+    for (key, value) in [
         ("do_sample", json!(true)),
         ("temperature", json!(0.6)),
         ("top_k", json!(40)),
         ("top_p", json!(0.8)),
     ] {
-        match run(&with("", key, &value)) {
-            Err(e) if e.contains(key) => {}
-            other => missed.push(format!("root {key}: {other:?}")),
+        if let Err(e) = run(&with("", key, &value)) {
+            missed.push(format!("root {key} should be tolerated: {e}"));
         }
     }
     assert!(
