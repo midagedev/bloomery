@@ -537,25 +537,46 @@ fn bind_flash(
     args: &[u8],
     layer: &AttnLayer<'_>,
 ) -> Result<(), DeviceError> {
-    encoder.set_binding(0, Binding::of(&p.q)?)?;
-    encoder.set_binding(1, Binding::of(&p.k)?)?;
-    encoder.set_binding(2, Binding::of(&p.v)?)?;
-    if let Some(gain) = &p.q_gain {
-        encoder.set_binding(3, Binding::of(gain)?)?;
+    match (&p.q_gain, &p.k_gain) {
+        (Some(qg), Some(kg)) => encoder.set_bindings(
+            0,
+            &[
+                Binding::of(&p.q)?,
+                Binding::of(&p.k)?,
+                Binding::of(&p.v)?,
+                Binding::of(qg)?,
+                Binding::of(kg)?,
+                Binding::of(&p.rope)?,
+            ],
+        )?,
+        _ => {
+            encoder.set_bindings(
+                0,
+                &[Binding::of(&p.q)?, Binding::of(&p.k)?, Binding::of(&p.v)?],
+            )?;
+            if let Some(gain) = &p.q_gain {
+                encoder.set_binding(3, Binding::of(gain)?)?;
+            }
+            if let Some(gain) = &p.k_gain {
+                encoder.set_binding(4, Binding::of(gain)?)?;
+            }
+            encoder.set_binding(5, Binding::of(&p.rope)?)?;
+        }
     }
-    if let Some(gain) = &p.k_gain {
-        encoder.set_binding(4, Binding::of(gain)?)?;
-    }
-    encoder.set_binding(5, Binding::of(&p.rope)?)?;
     match &p.cache {
         AttnCache::F16 { k, v } => {
-            encoder.set_binding(6, Binding::of_mut(k)?)?;
-            encoder.set_binding(7, Binding::of_mut(v)?)?;
-            encoder.set_binding(8, Binding::of_mut(&p.partials)?)?;
-            encoder.set_binding(9, Binding::of_mut(&p.out)?)?;
-            encoder.set_binding(10, Binding::bytes(args)?)?;
-            encoder.set_binding(11, p.fault.binding())?;
-            encoder.set_binding(12, Binding::of_mut(&p.ticket)?)?;
+            encoder.set_bindings(
+                6,
+                &[
+                    Binding::of_mut(k)?,
+                    Binding::of_mut(v)?,
+                    Binding::of_mut(&p.partials)?,
+                    Binding::of_mut(&p.out)?,
+                    Binding::bytes(args)?,
+                    p.fault.binding(),
+                    Binding::of_mut(&p.ticket)?,
+                ],
+            )?;
             if let Some(gate) = &layer.head_gate {
                 encoder.set_binding(13, Binding::of(gate)?)?;
             }
@@ -566,15 +587,20 @@ fn bind_flash(
             v_codes,
             v_scales,
         } => {
-            encoder.set_binding(6, Binding::of_mut(k_codes)?)?;
-            encoder.set_binding(7, Binding::of_mut(k_scales)?)?;
-            encoder.set_binding(8, Binding::of_mut(v_codes)?)?;
-            encoder.set_binding(9, Binding::of_mut(v_scales)?)?;
-            encoder.set_binding(10, Binding::of_mut(&p.partials)?)?;
-            encoder.set_binding(11, Binding::of_mut(&p.out)?)?;
-            encoder.set_binding(12, Binding::bytes(args)?)?;
-            encoder.set_binding(13, p.fault.binding())?;
-            encoder.set_binding(14, Binding::of_mut(&p.ticket)?)?;
+            encoder.set_bindings(
+                6,
+                &[
+                    Binding::of_mut(k_codes)?,
+                    Binding::of_mut(k_scales)?,
+                    Binding::of_mut(v_codes)?,
+                    Binding::of_mut(v_scales)?,
+                    Binding::of_mut(&p.partials)?,
+                    Binding::of_mut(&p.out)?,
+                    Binding::bytes(args)?,
+                    p.fault.binding(),
+                    Binding::of_mut(&p.ticket)?,
+                ],
+            )?;
             if let Some(gate) = &layer.head_gate {
                 encoder.set_binding(15, Binding::of(gate)?)?;
             }

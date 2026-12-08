@@ -549,10 +549,24 @@ impl MetalStream {
     }
 
     /// A command buffer of this stream's queue, not yet committed.
+    ///
+    /// When a residency set is active, every session resource is kept resident
+    /// by the set and [`MetalStream::drop`] drains the queue before the session
+    /// drops its buffers and pipelines, so unretained references avoid
+    /// per-binding ARC retain/release traffic on the hot encode path.
     fn command_buffer(
         &self,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, DeviceError> {
-        let made = self.queue.commandBuffer().ok_or_else(|| {
+        let made = if self.residency.is_some() {
+            // When residency is enabled, every session buffer and pipeline
+            // bound to this stream outlives GPU completion (all sessions
+            // declare `stream` first so `MetalStream::drop` drains the queue
+            // before dropping resources).
+            self.queue.commandBufferWithUnretainedReferences()
+        } else {
+            self.queue.commandBuffer()
+        }
+        .ok_or_else(|| {
             DeviceError::backend(
                 "command buffer",
                 "the queue made no command buffer".to_string(),
@@ -928,5 +942,96 @@ impl HostEvent {
     /// The host signals the event: the work that waits for it may run.
     pub fn signal(&self) {
         self.event.event.setSignaledValue(self.event.value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bloomery_device::{Buffer, Elems};
+
+    use crate::device::MetalDevice;
+    use crate::encode::Binding;
+    use crate::instance::HOST;
+    use crate::library::Library;
+    use crate::residency::Alloc;
+
+    /// A residency-enabled stream uses unretained command buffers, deduplicates
+    /// consecutive `set_pipeline` binds, and batches contiguous buffer bindings
+    /// via `setBuffers:offsets:withRange:`.
+    #[test]
+    fn unretained_residency_batched_encode() {
+        let device = MetalDevice::open(&HOST).expect("a Metal device");
+        let mut stream = device.new_stream().expect("a stream");
+        stream
+            .enable_residency(device.metal())
+            .expect("residency set");
+        let staged = stream.residency().expect("residency active").stage();
+        let alloc = Alloc::new(device.handle(), &staged);
+        let mut a = alloc.buffer::<u32>(Elems(4)).expect("buf a");
+        let mut b = alloc.buffer::<u32>(Elems(4)).expect("buf b");
+        let mut out = alloc.buffer::<u32>(Elems(4)).expect("buf out");
+        staged.commit();
+
+        a.write(&[10u32, 20, 30, 40]).expect("upload a");
+        b.write(&[1u32, 2, 3, 4]).expect("upload b");
+        out.zero();
+
+        let src = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void add_u32(
+                device const uint* a [[buffer(0)]],
+                device const uint* b [[buffer(1)]],
+                device uint* out [[buffer(2)]],
+                constant uint& bias [[buffer(3)]],
+                uint tid [[thread_position_in_grid]]
+            ) {
+                out[tid] = a[tid] + b[tid] + bias;
+            }
+        "#;
+        let lib = Library::from_source_text(&device, src).expect("compile kernel");
+        let pipe = lib.pipeline("add_u32").expect("pipeline");
+
+        let mut rec = stream.begin().expect("begin");
+        {
+            let mut enc = rec.compute_encoder().expect("encoder");
+            let wa = a.window(Elems(0), Elems(4)).expect("wa");
+            let wb = b.window(Elems(0), Elems(4)).expect("wb");
+            let wout = out.window_mut(Elems(0), Elems(4)).expect("wout");
+            let bias1 = 5u32.to_ne_bytes();
+            let bias2 = 100u32.to_ne_bytes();
+            // Two consecutive dispatches with the same pipeline exercise
+            // `current_pipeline` deduplication and batched `set_bindings`.
+            enc.set_pipeline(&pipe);
+            enc.set_bindings(
+                0,
+                &[
+                    Binding::of(&wa).expect("ba"),
+                    Binding::of(&wb).expect("bb"),
+                    Binding::of_mut(&wout).expect("bout"),
+                    Binding::bytes(&bias1).expect("bbias1"),
+                ],
+            )
+            .expect("bind 1");
+            enc.dispatch_groups(1, 1, 4).expect("dispatch 1");
+
+            enc.set_pipeline(&pipe);
+            enc.set_bindings(
+                0,
+                &[
+                    Binding::of(&wa).expect("ba"),
+                    Binding::of(&wb).expect("bb"),
+                    Binding::of_mut(&wout).expect("bout"),
+                    Binding::bytes(&bias2).expect("bbias2"),
+                ],
+            )
+            .expect("bind 2");
+            enc.dispatch_groups(1, 1, 4).expect("dispatch 2");
+        }
+        let sig = stream.submit_signalled(rec).expect("submit");
+        let _settled = stream.settle(sig).expect("settle");
+        let mut got = [0u32; 4];
+        out.pages().read(&mut got).expect("download");
+        assert_eq!(got, [111, 122, 133, 144], "second batched dispatch output");
     }
 }

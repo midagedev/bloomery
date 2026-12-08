@@ -427,13 +427,14 @@ impl Kernels {
             .ok_or_else(|| refuse(format!("{} has no plain mat-vec entry", p.quant.name())))?;
         encoder.set_pipeline(family.of(&p.mode));
         let mut slot = Bindings::new(encoder);
-        slot.set(Binding::of(&p.weights)?)?;
-        slot.set(Binding::of(&p.x)?)?;
-        slot.set(Binding::of_mut(&p.y)?)?;
-        slot.set(Binding::bytes(pack(&args))?)?;
+        slot.set_all(&[
+            Binding::of(&p.weights)?,
+            Binding::of(&p.x)?,
+            Binding::of_mut(&p.y)?,
+            Binding::bytes(pack(&args))?,
+        ])?;
         if let Mode::NormOnLoad(norm) = &p.mode {
-            slot.set(Binding::of(&norm.gain)?)?;
-            slot.set(norm.fault.binding())?;
+            slot.set_all(&[Binding::of(&norm.gain)?, norm.fault.binding()])?;
         }
         let threads = self.threads_per_group();
         slot.dispatch_groups(shape.groups, 1, threads)
