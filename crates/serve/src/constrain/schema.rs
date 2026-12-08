@@ -1151,12 +1151,31 @@ fn watch(
     )))
 }
 
-/// Whether the request's fields ask for a program that starts with the first generated id: a
-/// forced tool call or a JSON `response_format`. A field [`request`] refuses is read as asking for
-/// none; the refusal is made where the request runs.
-pub(crate) fn starts_at_once(o: &Map<String, Value>) -> bool {
-    matches!(tool_choice(o), Ok(Some(_)))
-        || matches!(response_schema(o), Ok(Reply::Schema(_) | Reply::Object))
+/// What a request's reply is, by its `response_format` and `tool_choice`: the one reading of
+/// them, for every caller that treats the three apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplyKind {
+    /// A forced tool call: the program writes the call's own header and starts with the first
+    /// generated id, or at the model's own close of its reasoning.
+    Call,
+    /// A JSON document (`response_format` of type `json_schema` or `json_object`): the program
+    /// starts with the first generated id, where a no-thinking answer is written.
+    Document,
+    /// Neither: free text, which a `tool_choice: auto` watch may end in a call.
+    Free,
+}
+
+/// The [`ReplyKind`] a request's fields ask for. A forced call comes first (a request that asks
+/// for both is refused where it runs, [`request`]). A field [`request`] refuses is read as asking
+/// for neither; the refusal is made where the request runs.
+pub(crate) fn reply_kind(o: &Map<String, Value>) -> ReplyKind {
+    if matches!(tool_choice(o), Ok(Some(_))) {
+        ReplyKind::Call
+    } else if matches!(response_schema(o), Ok(Reply::Schema(_) | Reply::Object)) {
+        ReplyKind::Document
+    } else {
+        ReplyKind::Free
+    }
 }
 
 /// The constraint a request's fields ask for, `None` for a request that

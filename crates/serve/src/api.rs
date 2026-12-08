@@ -3600,8 +3600,8 @@ impl Rendered {
 /// special-token spelling in the client's text (a message, a tool call, a tool,
 /// a `chat_template_kwargs` value; not an assistant message's content or
 /// reasoning, which the model wrote) reaches the template marked
-/// ([`crate::guard`]) and is text in the prompt. A request for no thinking on a template that
-/// writes no generation prompt ends the prompt in the template's answer block
+/// ([`crate::guard`]) and is text in the prompt. A request for no thinking or for a JSON reply on
+/// a template that writes no generation prompt ends the prompt in the template's answer block
 /// ([`thinking_off_prompt`]), after the guarded render.
 fn render_chat(state: &State, b: &Map<String, Value>) -> Result<Rendered, ApiError> {
     let Some(Value::Array(msgs)) = b.get("messages") else {
@@ -4138,32 +4138,40 @@ fn probe_answer_open(t: &ChatTemplate, format: ToolFormat) -> Option<&'static st
     (head == inkling::ANSWER).then_some(inkling::ANSWER)
 }
 
-/// What a request for no thinking appends to the rendered prompt: [`State::answer_open`] on a
-/// template whose model opens its own block, so that it starts inside its answer. Asked by
-/// `off` (the thinking vars, [`thinking_vars`], and a `reasoning_budget` of 0), and not where
-/// the client asked for no generation prompt or a program starts at the first id (a forced call
-/// writes its own header, a JSON document its own text: none of them thinks). Nor where the
-/// output is scanned for calls ([`parses_tools`]): the answer block is a text block and takes the
-/// slot where the model opens its call, so such a request keeps the template's own effort-0
-/// render and the model opens the block it needs, a thinking block before its call among them
-/// ([`thinking_off_calls`]). A request for no thinking on a template of that kind with no such
-/// prompt is a 400.
+/// What a chat request appends to the rendered prompt on a template whose model opens its own
+/// block: [`State::answer_open`], so that the reply starts inside its answer. Two kinds of
+/// request take it: a request for no thinking (`off`: the thinking vars, [`thinking_vars`], and a
+/// `reasoning_budget` of 0) and a JSON document ([`constrain::ReplyKind::Document`]), which is
+/// written where a no-thinking answer is, whatever the thinking choice and the tools beside it
+/// (its program is the whole reply, so no call opens in the block). A forced call writes its own
+/// header, so it takes none. Nor does a request whose output is scanned for calls
+/// ([`parses_tools`]) and whose reply is free text: the answer block is a text block and takes the
+/// slot where the model opens its call, so such a request keeps the template's own effort-0 render
+/// and the model opens the block it needs, a thinking block before its call among them
+/// ([`thinking_off_calls`]). Nor does a request that asks for no generation prompt. A request that
+/// needs the block on a template of that kind with no such prompt is a 400.
 fn thinking_off_prompt(
     state: &State,
     b: &Map<String, Value>,
     off: bool,
 ) -> Result<Option<&'static str>, ApiError> {
-    if state.tool_format != ToolFormat::Inkling {
+    if state.tool_format != ToolFormat::Inkling
+        || !get_b(b, "add_generation_prompt")?.unwrap_or(true)
+    {
         return Ok(None);
     }
-    let generating = get_b(b, "add_generation_prompt")?.unwrap_or(true);
-    if !off || !generating || constrain::starts_at_once(b) || parses_tools(b) {
+    let in_answer = match constrain::reply_kind(b) {
+        constrain::ReplyKind::Call => false,
+        constrain::ReplyKind::Document => true,
+        constrain::ReplyKind::Free => off && !parses_tools(b),
+    };
+    if !in_answer {
         return Ok(None);
     }
     state.answer_open.map(Some).ok_or_else(|| {
         invalid(format!(
             "this chat template's assistant turn is not a block that opens with {}: a request \
-             for no thinking has no prompt to end in",
+             for no thinking or for a JSON reply has no prompt to end in",
             inkling::ANSWER
         ))
     })
@@ -4215,11 +4223,11 @@ fn thinking_off_calls(b: &Map<String, Value>) -> Result<bool, ApiError> {
     Ok(parses_tools(b) && get_b(b, "add_generation_prompt")?.unwrap_or(true))
 }
 
-/// A chat request whose prompt ends in Inkling 2's answer block (a request for no thinking,
-/// [`thinking_off_prompt`]) ends its generation where the answer block ends: the model's next
-/// block being a thinking or a text one ([`inkling::after_answer_stops`]) is the model going on
-/// past its answer, and what it wrote there would join the answer in `content` or leak as
-/// reasoning. A call block after the answer is not stopped, as the model wrote it. A prompt that
+/// A chat request whose prompt ends in Inkling 2's answer block (a request for no thinking or
+/// for a JSON reply, [`thinking_off_prompt`]) ends its generation where the answer block ends:
+/// the model's next block being a thinking or a text one ([`inkling::after_answer_stops`]) is
+/// the model going on past its answer, and what it wrote there would join the answer in
+/// `content` or leak as reasoning. A call block after the answer is not stopped, as the model wrote it. A prompt that
 /// does not end in the answer block (a request that carries tools) sets no stop: its thinking
 /// block is the reasoning and its call block the call.
 fn stop_after_answer(state: &State, p: &mut GenParams, prompt: &str) {
@@ -6364,6 +6372,10 @@ mod fixture_templates;
 #[cfg(test)]
 #[path = "ctl_tests.rs"]
 mod ctl_tests;
+
+#[cfg(test)]
+#[path = "jsonstart_tests.rs"]
+mod jsonstart_tests;
 
 #[cfg(test)]
 mod tests {
@@ -12438,9 +12450,9 @@ mod tests {
     }
 
     /// A template that teaches Inkling 2's blocks but whose assistant turn is not a block that opens
-    /// with `<|message_model|><|content_text|>` has no prompt a request for no thinking could end
-    /// in: the request is a 400 naming that, never a prompt the parser would misread, and a request
-    /// that asks for no such thing renders.
+    /// with `<|message_model|><|content_text|>` has no prompt a request for no thinking or for a
+    /// JSON reply could end in: the request is a 400 naming that, never a prompt the parser would
+    /// misread, and a request that asks for no such thing renders.
     #[test]
     fn an_inkling_template_with_no_answer_block_refuses_a_request_for_no_thinking() {
         const ODD: &str = "{% for m in messages %}<|message_model|>{{ m.content }}\
@@ -12454,6 +12466,7 @@ mod tests {
             json!({ "reasoning_effort": "none" }),
             json!({ "enable_thinking": false }),
             json!({ "reasoning_budget": 0 }),
+            json!({ "response_format": { "type": "json_object" } }),
         ] {
             let mut body = json!({ "messages": messages() });
             body.as_object_mut()

@@ -117,6 +117,17 @@
 //!   weights the reply holds no call block either way, so this half carries the served route's
 //!   outcome only; the scan's refusal to read a call at `none` is held by the host test
 //!   `hw_inkling2_tool_choice_none_reads_no_call` (`gate-serve`).
+//! - `json_reply_starts_in_the_answer_block` (c): a chat request with a `json_schema`
+//!   `response_format` renders to the ids the template renders for the same messages with the
+//!   answer block's opener (`<|message_model|><|content_text|>`, two special ids) appended: the
+//!   prompt the engine is fed (`/apply-template` with `return_prompt_ids`, and the answer's
+//!   `usage.prompt_tokens`) ends with the opener's ids and the template's own render is whole
+//!   before them. The reply is a 200 whose `content` parses as the schema's document (one `city`
+//!   drawn from the enum), with no `reasoning_content` and the finish `stop`. The document is
+//!   written where a no-thinking answer is: with no block open the model's first id is the
+//!   program's, and the document is a reply the model was not asked in. FAIL-first: a server that
+//!   starts a document at the template's end (the opener left to the thinking request alone)
+//!   renders the free prompt and the clause is red by name.
 //! - `edit_resend_is_a_fresh_run`: a prompt answered with the prompt cache, then resent with all
 //!   but its first quarter changed, answers the ids of the same request run from an empty cache
 //!   and keeps nothing (`cache_n` 0). Its premise is checked first, under its own name: after the
@@ -239,8 +250,8 @@ mod gate {
     use bloomery_gpu_gates::plan_hold;
     use bloomery_gpu_gates::record;
     use bloomery_gpu_gates::serve_client::{
-        Answer, SeatGate, Served, agree, chat_is_those_ids, check, curl, greedy, json_of, rendered,
-        server_log, tokenized,
+        Answer, SeatGate, Served, agree, chat_is_those_ids, check, curl, greedy, ids_of, json_of,
+        rendered, server_log, tokenized,
     };
     use bloomery_gpu_gates::tier::Tier;
     use bloomery_gpu_gates::{GateError, checks_failed, gpu_census, ref_model_path};
@@ -346,6 +357,10 @@ mod gate {
     const HELLO_RENDER: &str = "<|message_system|><|content_text|>Thinking effort level: \
                                 0.9<|end_message|><|message_user|><|content_text|>Hello<|end_message|>";
 
+    /// The text the model's answer block opens with, which the template does not write: the two
+    /// special tokens `<|message_model|>` and `<|content_text|>`.
+    const ANSWER_OPEN: &str = "<|message_model|><|content_text|>";
+
     /// The oracle prompts: the text of each and the reference tokenizer's ids of it, one decimal id
     /// a line (`tools/ref/data/inkling2`).
     const ORACLE: [(&str, &str, &str); 5] = [
@@ -429,6 +444,27 @@ mod gate {
             "messages": [{ "role": "user", "content": TOOL_ASK }],
             "tools": tools(),
             "tool_choice": choice,
+            "temperature": 0,
+            "max_tokens": 96,
+            "stream": false,
+        })
+    }
+
+    /// A chat request of [`TOOL_ASK`] whose reply is a JSON document of one `city` drawn from an
+    /// enum, at temperature 0: the document ends in a bounded number of ids whatever the model's
+    /// logits are.
+    fn json_request() -> Value {
+        json!({
+            "messages": [{ "role": "user", "content": TOOL_ASK }],
+            "response_format": { "type": "json_schema", "json_schema": {
+                "name": "weather",
+                "schema": {
+                    "type": "object",
+                    "properties": { "city": { "type": "string", "enum": ["Seoul", "Busan"] } },
+                    "required": ["city"],
+                    "additionalProperties": false,
+                },
+            } },
             "temperature": 0,
             "max_tokens": 96,
             "stream": false,
@@ -823,6 +859,52 @@ mod gate {
         Ok(calls.is_empty() && finish != "tool_calls")
     }
 
+    /// `json_reply_starts_in_the_answer_block` (the module header).
+    fn json_reply_starts_in_the_answer_block(
+        url: &dyn Fn(&str) -> String,
+        dir: &Path,
+    ) -> Result<bool, GateError> {
+        let opener = tokenized(url, ANSWER_OPEN)?;
+        let free = rendered(url, json!([{ "role": "user", "content": TOOL_ASK }]))?;
+        let mut ask = json_request();
+        ask["return_prompt_ids"] = json!(true);
+        let (st, text) = curl(&url("/apply-template"), Some(&ask), false)?;
+        std::fs::write(dir.join("json-apply-template.json"), &text)?;
+        let applied = json_of("/apply-template", st, &text)?;
+        let ids = ids_of(&applied["prompt_ids"])?;
+        let ends = ids.ends_with(&opener);
+        let whole = ids.len() == free.len() + opener.len() && ids.starts_with(&free);
+        println!(
+            "json prompt: {} ids, the opener's {} ids at the end {ends}; the template's own {} ids \
+             before them {whole}",
+            ids.len(),
+            opener.len(),
+            free.len()
+        );
+        let (st, text) = curl(&url("/v1/chat/completions"), Some(&json_request()), false)?;
+        std::fs::write(dir.join("json-reply.json"), &text)?;
+        let v = json_of("/v1/chat/completions", st, &text)?;
+        let choice = &v["choices"][0];
+        let content = choice["message"]["content"].as_str().unwrap_or("");
+        let document: Option<Value> = serde_json::from_str(content).ok();
+        let in_schema = document.as_ref().is_some_and(|d| {
+            d.as_object().is_some_and(|o| o.len() == 1)
+                && matches!(d["city"].as_str(), Some("Seoul" | "Busan"))
+        });
+        let reasoning = choice["message"]["reasoning_content"]
+            .as_str()
+            .unwrap_or_default();
+        let fed = v["usage"]["prompt_tokens"].as_u64() == Some(ids.len() as u64);
+        let finish = choice["finish_reason"].as_str().unwrap_or("");
+        println!(
+            "json reply: content {content:?} is the schema's document {in_schema}; reasoning {:?}; \
+             finish {finish:?}; the engine was fed the {} ids rendered {fed}",
+            reasoning,
+            ids.len()
+        );
+        Ok(ends && whole && in_schema && reasoning.is_empty() && finish == "stop" && fed)
+    }
+
     /// The most the server's conv rings take back, in positions: the rows of the verify window
     /// its `draft rule` record names (`verify window <rows> rows`), the captured verify's
     /// ([`PASS_ROWS`]) where the server plans no draft or its rule names no window.
@@ -1165,6 +1247,10 @@ mod gate {
         run(
             "tool_choice_none_reads_no_call",
             tool_choice_none_reads_no_call(&url, &d),
+        );
+        run(
+            "json_reply_starts_in_the_answer_block",
+            json_reply_starts_in_the_answer_block(&url, &d),
         );
         // The edit clause's premise under its own name, then the clause: a prompt too short for the
         // premise fails with that name, not with the clause's own message.

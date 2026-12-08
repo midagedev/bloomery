@@ -401,7 +401,7 @@ fn hw_a_save_of_a_sequence_with_no_byte_form_is_a_409_on_both_routes() {
         "the target's words: {}",
         c.body
     );
-    assert_ne!(error(&c)["type"], "cache_failed", "{}", c.body);
+    assert_eq!(error(&c)["type"], "cache_unsavable", "{}", c.body);
     assert_up(addr, "a cache save of an imaged sequence");
     drop_dir(&dir);
 }

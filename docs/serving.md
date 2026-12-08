@@ -970,6 +970,12 @@ row; no mock can hold 256 MiB of conversations, so the unit tests hold the bound
 fork's conversation is held to the container's 4 MiB when the fork is asked, so a save never meets one past it.
 `cache_manifest_too_large` is answered by no route: a manifest stays far under its bound.
 
+Two more codes answer a save and are not rows of the table, which is pinned against one mock folder that reaches neither.
+`cache_unsavable` (409) is the save of a slot whose sequence has no byte form (an image in it): the target's words
+follow, the server stays up and no file is left (`hw_a_save_of_a_sequence_with_no_byte_form_is_a_409_on_both_routes`).
+`cache_messages_invalid` (400) is the save of a named cache whose kept conversation is no JSON array or nests deeper
+than 64 levels (`MESSAGES_DEPTH_MAX`, `crates/serve/src/cachefile.rs`; the unit tests of `cachefile/tests/fix2.rs` hold it).
+
 *Sizes.* A file is `17 + Σ entries (8 + 32 + 4·tokens + 48·image spans + state) + manifest + 20` bytes
 (`crates/serve/src/cachefile.rs:5`: the container; `crates/serve/src/slotfile.rs:3`: the entry's 32 fixed bytes, 4 per
 id, 48 per image span; the manifest is 522 bytes for the mock's one entry and 1,680 for the one entry of a two-shard Qwen3.8 file, 300 or so
@@ -1403,6 +1409,9 @@ it. A `--head` beside a `clef` file replaces the file's own head.
 image when the seat has no encoder, upstream's `confidence` formula). A generative seat answers the same route too,
 section 11.1.
 
+A failure of the engine while it answers is a 500 `server_error` carrying the engine's words, and it is the failure that
+ends the server (`Shared::fail`, `crates/serve/src/decide.rs`).
+
 ### 9.6 The other launchers
 
 The release ships `bloomery-serve` alone. A source build also has `generate_ds41` (token ids in, greedy ids out),
@@ -1805,13 +1814,21 @@ Structured output is served for `response_format` of type `json_schema` or `json
 - **Drafts.** A forced `tool_choice` is a program the server reads a row at a time, so a draft that does not take such
   requests (Inkling 2's recall draft) is off for it: the request runs plain steps, its `timings` carry no draft counts,
   and `draft_off` is `"constraint"` unless `ignore_eos`, `logit_bias`, `output_lang`, sampling or `logprobs` holds first.
-- **Thinking.** A JSON `response_format` closes an open think span at once and writes the document after it. A forced
+- **Thinking.** A JSON `response_format` is written where a no-thinking answer is written, whatever the request says
+  about thinking: a request that asks for thinking with a JSON reply still does not think. On a template whose model
+  opens its own block (Inkling 2) the prompt ends in the answer block, `<|message_model|><|content_text|>`, appended after
+  the template's own render, so a prefix the request shares with an earlier one is still reused; it does so beside
+  `tools` too, since the document is the whole reply. A template that writes no such block there is a 400. On a template
+  with a think span that the prompt leaves open, the program closes the span at once (its own `</think>` and two
+  newlines, which can differ from the template's render for no thinking) and writes the document after it. A forced
   call lets the model reason freely until it generates the span's close itself, and the call starts after that; a
   model that ends before closing the span is a 500 naming the missing call.
 - **The jump arm.** By default each run of ids the schema fixes is fed as one call instead of one step each, so a fixed
   run costs one engine call. `BLOOMERY_SCHEMAJUMP=off` returns to stepping every id. The two arms give the same text and
   finish reason; their token lists can differ in the last id, and a decision inside a rounding tie can differ. A
-  request that asks for `logprobs` or sets a penalty takes the step arm. `timings.constrained` counts the arm's work
+  request that asks for `logprobs` or sets a penalty takes the step arm. `bloomery-serve-metal` reads no
+  `BLOOMERY_SCHEMAJUMP`: a set one is refused at start (exit 78, `lever`), so the jump arm is its default and a request
+  reaches the step arm there by asking for `logprobs`. `timings.constrained` counts the arm's work
   (`spans`, `span_ids`, `decisions`, `free_steps`, `next_calls`, `prefill_calls`, `next_after_calls`, `lead`, `tail`).
 - **Refused by name**: any other schema keyword (`oneOf`, `allOf`, `pattern`, `minLength`, `minItems`, `minimum`,
   `minProperties`, a list of types, ...), a `$ref` outside the schema or a recursive one, a schema that writes out to

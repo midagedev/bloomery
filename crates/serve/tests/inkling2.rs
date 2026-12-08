@@ -641,14 +641,16 @@ fn hw_inkling2_thinking_off_ends_the_prompt_in_the_answer_block() {
     }
 }
 
-/// A request that may open a call takes no answer block: a forced call writes its own header and
-/// a JSON document its own text, and a `tool_choice: "auto"` request (or none given) with tools
-/// is a model free to open a call, which the answer block (a text block) would take the slot of.
-/// Under `reasoning_effort: "none"` they render the effort-0 prompt alone, and the model thinks
-/// as that prompt lets it. A request that reads no call (`tool_choice: "none"`, no tools) still
-/// ends in the answer block. Mutant: a server that appends the block whatever the program leaves
-/// a forced call's header after it; one that appends it to a `tool_choice: "auto"` request
-/// cuts the model's call off (`hw_inkling2_a_thinking_off_request_with_tools_may_think_and_call`).
+/// A request that may open a call takes no answer block: a forced call writes its own header, and
+/// a `tool_choice: "auto"` request (or none given) with tools is a model free to open a call,
+/// which the answer block (a text block) would take the slot of. Under `reasoning_effort: "none"`
+/// they render the effort-0 prompt alone, and the model thinks as that prompt lets it. A request
+/// that reads no call (`tool_choice: "none"`, no tools) still ends in the answer block, and so does
+/// a JSON document, beside tools or not: its program is the whole reply, so no call opens in the
+/// block (`hw_inkling2_a_json_reply_starts_in_the_answer_block`). Mutant: a server that appends the
+/// block whatever the program leaves a forced call's header after it; one that appends it to a
+/// `tool_choice: "auto"` request cuts the model's call off
+/// (`hw_inkling2_a_thinking_off_request_with_tools_may_think_and_call`).
 #[test]
 #[ignore = "gate: just gate-serve"]
 fn hw_inkling2_a_request_that_may_call_gets_no_answer_block() {
@@ -672,7 +674,6 @@ fn hw_inkling2_a_request_that_may_call_gets_no_answer_block() {
     for extra in [
         json!({"tool_choice": "required"}),
         json!({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}),
-        json!({"response_format": {"type": "json_object"}}),
         json!({}),
         json!({"tool_choice": "auto"}),
     ] {
@@ -680,11 +681,306 @@ fn hw_inkling2_a_request_that_may_call_gets_no_answer_block() {
         assert!(p.contains("Thinking effort level: 0<"), "{extra}: {p}");
         assert!(!p.ends_with(ANSWER), "{extra}: {p}");
     }
+    // PIN(2026-12-08): a JSON document ends the prompt in the answer block, beside tools or not.
+    // Derivation: a request with a `response_format` of `json_object` and no forced call is a
+    // document, whose program is the whole reply (no call opens in the block), and a document
+    // that started with no block open was answered less often than the same question asked for
+    // free text (`tools/ref/schema-accuracy/README.md`). It stood in the first list above.
+    for extra in [
+        json!({"response_format": {"type": "json_object"}}),
+        json!({"response_format": {"type": "json_object"}, "tool_choice": "auto"}),
+    ] {
+        let p = prompt(extra.clone());
+        assert!(p.contains("Thinking effort level: 0<"), "{extra}: {p}");
+        assert!(p.ends_with(ANSWER), "{extra}: {p}");
+    }
     for extra in [json!({"tool_choice": "none"}), json!({"tools": []})] {
         let p = prompt(extra.clone());
         assert!(p.contains("Thinking effort level: 0<"), "{extra}: {p}");
         assert!(p.ends_with(ANSWER), "{extra}: {p}");
     }
+}
+
+/// The ids `/apply-template` renders `body` to: the ids a chat request with that body feeds the
+/// engine.
+fn prompt_ids(addr: std::net::SocketAddr, body: &Value) -> Vec<u64> {
+    let mut b = body.clone();
+    b["return_prompt_ids"] = json!(true);
+    let r = post(addr, "/apply-template", &b);
+    assert_eq!(r.status, 200, "{body}: {}", r.body);
+    r.json()["prompt_ids"]
+        .as_array()
+        .expect("prompt ids")
+        .iter()
+        .map(|v| v.as_u64().expect("an id"))
+        .collect()
+}
+
+/// The ids of the answer block's opener, as the prompt tokenizes it.
+fn answer_ids(addr: std::net::SocketAddr) -> Vec<u64> {
+    let r = post(
+        addr,
+        "/tokenize",
+        &json!({"content": ANSWER, "add_special": false, "parse_special": true}),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json()["tokens"]
+        .as_array()
+        .expect("tokens")
+        .iter()
+        .map(|v| v.as_u64().expect("an id"))
+        .collect()
+}
+
+/// A `json_schema` format whose document the scripted reply of these gates is.
+fn label_schema() -> Value {
+    json!({"type": "json_schema", "json_schema": {"name": "answer", "schema": {
+        "type": "object",
+        "properties": {"label": {"type": "string", "enum": ["A", "B"]}},
+        "required": ["label"],
+        "additionalProperties": false}}})
+}
+
+const DOC: &str = r#"{"label":"A"}"#;
+
+/// Whether `content` is a bare JSON document and nothing else: no block marker, and for the
+/// `json_schema` the scripted [`DOC`] (parsed, so the program's own spacing is not pinned), for
+/// the `json_object` any object (its program lets the engine write whatever it writes).
+fn is_doc(content: &str, kind: &str) -> bool {
+    let parsed = serde_json::from_str::<Value>(content).ok();
+    !content.contains("<|")
+        && match kind {
+            "schema" => parsed == serde_json::from_str(DOC).ok(),
+            _ => parsed.is_some_and(|v| v.is_object()),
+        }
+}
+
+/// A chat body of one user message with `extra` fields.
+fn chat_with(extra: Value) -> Value {
+    let mut body = json!({"messages": [{"role": "user", "content": "Hello"}]});
+    body.as_object_mut()
+        .expect("an object")
+        .extend(extra.as_object().expect("an object").clone());
+    body
+}
+
+/// A JSON reply is written where a no-thinking answer is: its prompt is the free prompt of the same
+/// request with the answer block's opener at the end, whatever the thinking choice (the template's
+/// own, none, a high effort, the kwargs' switch), for a `json_schema` and a `json_object`, on both
+/// templates; the ids the chat request feeds the engine are the ones `/apply-template` renders
+/// (`usage.prompt_tokens`), and `/v1/responses` with a `text.format` counts the same ids. A free
+/// request that already ends in the block (no thinking) is not given a second one; a request that
+/// asks for no generation prompt gets none; a forced call is a call, on `/v1/messages` too, whose
+/// prompt carries no block. Mutant: a server that starts a document with no block open renders the
+/// free prompt alone for the template's choice and for a high effort.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_a_json_reply_starts_in_the_answer_block() {
+    for (key, template) in [("mini", MINI), ("small", SMALL)] {
+        let addr = start(DOC, template);
+        let opener = answer_ids(addr);
+        assert!(!opener.is_empty(), "{key}: the opener tokenizes to ids");
+        for (kind, format) in [
+            ("schema", label_schema()),
+            ("object", json!({"type": "json_object"})),
+        ] {
+            for think in [
+                json!({}),
+                json!({"reasoning_effort": "none"}),
+                json!({"reasoning_effort": "high"}),
+                json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            ] {
+                let free = prompt_ids(addr, &chat_with(think.clone()));
+                let mut extra = think.clone();
+                extra["response_format"] = format.clone();
+                let body = chat_with(extra.clone());
+                let want = if free.ends_with(&opener) {
+                    free.clone()
+                } else {
+                    [free.clone(), opener.clone()].concat()
+                };
+                let got = prompt_ids(addr, &body);
+                assert_eq!(got, want, "{key} {kind} {think}");
+                // the engine is fed the ids that are rendered
+                let mut b = body.clone();
+                b["max_tokens"] = json!(32);
+                let r = post(addr, "/v1/chat/completions", &b);
+                assert_eq!(r.status, 200, "{key} {kind} {think}: {}", r.body);
+                assert_eq!(
+                    r.json()["usage"]["prompt_tokens"].as_u64(),
+                    Some(got.len() as u64),
+                    "{key} {kind} {think}"
+                );
+                // no generation prompt asked: the template's render, nothing appended
+                let mut b = body.clone();
+                b["add_generation_prompt"] = json!(false);
+                let bare = prompt_ids(addr, &b);
+                assert!(!bare.ends_with(&opener), "{key} {kind} {think}: bare");
+                assert!(bare.len() < got.len(), "{key} {kind} {think}: bare");
+            }
+        }
+        // the same request on `/v1/responses` counts the same ids
+        for (think, effort) in [
+            (json!({}), None),
+            (json!({"reasoning_effort": "none"}), Some("none")),
+        ] {
+            let mut extra = think.clone();
+            extra["response_format"] = label_schema();
+            let want = prompt_ids(addr, &chat_with(extra)).len() as u64;
+            let mut body = json!({"input": "Hello", "text": {"format": {
+                "type": "json_schema", "name": "answer", "strict": true,
+                "schema": label_schema()["json_schema"]["schema"].clone()}}});
+            if let Some(effort) = effort {
+                body["reasoning"] = json!({"effort": effort});
+            }
+            let r = post(addr, "/v1/responses/input_tokens", &body);
+            assert_eq!(r.status, 200, "{key} {think}: {}", r.body);
+            assert_eq!(
+                r.json()["input_tokens"].as_u64(),
+                Some(want),
+                "{key} {think}: /v1/responses"
+            );
+        }
+        // a forced call writes its own header: `/v1/messages` counts what the chat route renders
+        let call_choice = json!({"type": "function", "function": {"name": "get_weather"}});
+        let chat_call = prompt_ids(
+            addr,
+            &chat_with(json!({"tools": tools(), "tool_choice": call_choice})),
+        );
+        assert!(!chat_call.ends_with(&opener), "{key}: a forced call");
+        let r = post(
+            addr,
+            "/v1/messages/count_tokens",
+            &json!({"messages": [{"role": "user", "content": "Hello"}],
+                    "tools": [{"name": "get_weather", "input_schema": {"type": "object",
+                        "properties": {"city": {"type": "string"}, "unit": {"type": "string"}}}},
+                        {"name": "get_time", "input_schema": {"type": "object", "properties": {}}}],
+                    "tool_choice": {"type": "tool", "name": "get_weather"}}),
+        );
+        assert_eq!(r.status, 200, "{key}: {}", r.body);
+        assert_eq!(
+            r.json()["input_tokens"].as_u64(),
+            Some(chat_call.len() as u64),
+            "{key}: /v1/messages, a forced call"
+        );
+    }
+}
+
+/// A JSON reply's message is the bare document: `content` is the document with no block marker, no
+/// `reasoning_content`, no call, the finish `stop`, streamed and not, on every thinking choice,
+/// beside tools with `tool_choice: "auto"` (the document is the whole reply), and with `n` above
+/// 1; `/v1/responses` answers the same document as its output text. A request that asks for
+/// thinking with a JSON reply still does not think. The reply reads the same with the opener and
+/// without it (the program is the whole reply), so this pins what the opener must not change; the
+/// prompt it adds is `hw_inkling2_a_json_reply_starts_in_the_answer_block`'s.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_a_json_reply_is_the_bare_document() {
+    for (kind, format) in [
+        ("schema", label_schema()),
+        ("object", json!({"type": "json_object"})),
+    ] {
+        for think in [
+            json!({}),
+            json!({"reasoning_effort": "none"}),
+            json!({"reasoning_effort": "high"}),
+        ] {
+            for stream in [false, true] {
+                for beside in [json!({}), json!({"tools": tools(), "tool_choice": "auto"})] {
+                    let addr = start(&format!("{DOC}{E}"), MINI);
+                    let mut body = plain_body(stream);
+                    body["response_format"] = format.clone();
+                    for extra in [&think, &beside] {
+                        body.as_object_mut()
+                            .expect("an object")
+                            .extend(extra.as_object().expect("an object").clone());
+                    }
+                    let (finish, reasoning, content, calls) =
+                        message_of(&post(addr, "/v1/chat/completions", &body), stream, &[H, E]);
+                    assert_eq!(
+                        (finish, reasoning.as_str(), calls.len()),
+                        (json!("stop"), "", 0),
+                        "{kind} {think} {beside} stream {stream}"
+                    );
+                    assert!(
+                        is_doc(&content, kind),
+                        "{kind} {think} {beside} stream {stream}: {content:?}"
+                    );
+                }
+            }
+        }
+    }
+    // `n` above 1: every choice is the document
+    let addr = start(&format!("{DOC}{E}"), MINI);
+    let mut body = plain_body(false);
+    body["response_format"] = label_schema();
+    body["n"] = json!(2);
+    let r = post(addr, "/v1/chat/completions", &body);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    let choices = v["choices"].as_array().expect("choices");
+    assert_eq!(choices.len(), 2, "{v}");
+    for c in choices {
+        assert_eq!(
+            (&c["finish_reason"], &c["message"]["reasoning_content"]),
+            (&json!("stop"), &Value::Null),
+            "{v}"
+        );
+        assert!(
+            is_doc(c["message"]["content"].as_str().expect("content"), "schema"),
+            "{v}"
+        );
+    }
+    // `/v1/responses`
+    let addr = start(&format!("{DOC}{E}"), MINI);
+    let r = post(
+        addr,
+        "/v1/responses",
+        &json!({"input": "Hello", "text": {"format": {
+            "type": "json_schema", "name": "answer",
+            "schema": label_schema()["json_schema"]["schema"].clone()}}}),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    let text = v["output"]
+        .as_array()
+        .expect("output")
+        .iter()
+        .filter(|o| o["type"] == "message")
+        .flat_map(|o| o["content"].as_array().expect("content").iter())
+        .filter_map(|c| c["text"].as_str())
+        .collect::<String>();
+    assert!(is_doc(&text, "schema"), "{v}");
+}
+
+/// The opener is at the end of the prompt, so the prefix a JSON request shares with the request
+/// before it is still reused: after a free request on a context, a JSON request over the same
+/// context keeps all of the free request's prompt (`cache_n` is its length), and a JSON request
+/// repeated keeps all of its own prompt up to the last id. Mutant: an opener placed where the
+/// template's render changes (a prompt that differs from the free one before its end) keeps less.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_a_json_request_keeps_the_prompt_cache() {
+    let addr = common::start_templated(Box::new(serve::MockEngine::new(4096)), MINI);
+    let context = "abc ".repeat(40);
+    let free = json!({"messages": [{"role": "user", "content": context}],
+                      "max_tokens": 4, "temperature": 0});
+    let free_ids = prompt_ids(addr, &free).len() as u64;
+    let r = post(addr, "/v1/chat/completions", &free);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["timings"]["cache_n"], 0, "{}", r.body);
+    let mut asked = free;
+    asked["response_format"] = json!({"type": "json_object"});
+    asked["max_tokens"] = json!(16);
+    let r = post(addr, "/v1/chat/completions", &asked);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["timings"]["cache_n"], free_ids, "{v}");
+    assert_eq!(
+        v["usage"]["prompt_tokens"].as_u64(),
+        Some(free_ids + answer_ids(addr).len() as u64),
+        "{v}"
+    );
 }
 
 // ---------------------------------------------------------------- the server
